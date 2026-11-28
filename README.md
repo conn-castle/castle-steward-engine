@@ -96,6 +96,8 @@ the next `agent-layer` release (expected `v1.5.0`):
 
 ## Development
 
+Python 3.14 and 3.15 are supported; local `make install` defaults to `3.15.2` (to switch an existing `.venv` to 3.14, run `rm -rf .venv && UV_PYTHON=3.14 make install`).
+
 ```bash
 make bootstrap    # create .venv, install editable package + dev deps, install hooks
 make check        # ruff format --check, ruff check, mypy, pytest

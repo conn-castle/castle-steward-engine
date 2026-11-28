@@ -7,7 +7,7 @@ override BIN := .venv/bin
 bootstrap: hooks           ## one-time setup in a clone
 
 install:                   ## create the virtual environment and install development dependencies
-	uv venv --allow-existing .venv
+	uv venv --allow-existing --python $(or $(UV_PYTHON),3.15.2) .venv
 	uv pip install --python $(BIN)/python --group dev -e .
 
 hooks: install             ## install the pre-commit and pre-push git hooks
