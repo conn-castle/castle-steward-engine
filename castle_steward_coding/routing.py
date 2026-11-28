@@ -52,15 +52,21 @@ class AssignedReviewer(BaseModel):
     agent: AgentSpec
 
 
-class Assignment(BaseModel):
-    """Deterministic coder and cross-family reviewer assignment for a job."""
+class _AssignmentBase(BaseModel):
+    """Shared coder and reviewer assignment fields for coding workflows."""
 
     model_config = _ROUTING_MODEL_CONFIG
 
     coder_profile: _NonBlankStr
     coder: AgentSpec
-    reviewers: tuple[AssignedReviewer, ...] = Field(min_length=2)
+    reviewers: tuple[AssignedReviewer, ...]
     summary: _NonBlankStr
+
+
+class Assignment(_AssignmentBase):
+    """Deterministic coder and cross-family reviewer assignment for a job."""
+
+    reviewers: tuple[AssignedReviewer, ...] = Field(min_length=2)
 
 
 def _fmt_ratio(ratio: float | None) -> str:

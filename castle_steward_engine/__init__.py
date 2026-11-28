@@ -1,7 +1,7 @@
 """Public SDK surface (eagerly loads only stdlib + pydantic workflow primitives).
 
 Runtime symbols (`Engine`, `AgentLayer`, `EngineSettings`, exceptions, etc.) are exposed via
-PEP 562 `__getattr__` lazy loading so stdio MCP server startup (`stew mcp`) never imports
+PEP 562 `__getattr__` lazy loading so stdio MCP server startup (`stew-engine mcp`) never imports
 LangGraph or SQLite when loading workflow definitions.
 """
 

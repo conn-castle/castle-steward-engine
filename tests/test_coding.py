@@ -7,7 +7,6 @@ import json
 import os
 import stat
 import string
-import subprocess
 import sys
 import threading
 import time
@@ -77,6 +76,11 @@ from castle_steward_coding.tools import TaskAssessment, WrittenPlan
 from castle_steward_engine import AgentSpec, AvailableAgent, Engine, QuotaReading, QuotaSnapshot
 from castle_steward_engine.mcp_server import SessionToolHost
 from castle_steward_engine.testing import FakeAgentLayer, FakeTurnContext
+from tests.conftest import commit as _commit
+from tests.conftest import git as _git
+from tests.conftest import init_repo as _init_repo
+
+pytestmark = pytest.mark.usefixtures("isolate_git_env")
 
 _ALL_AGENTS: dict[str, AvailableAgent] = {
     "antigravity": AvailableAgent(agent="antigravity", session_mcp=True),
@@ -106,56 +110,6 @@ def _fake_al(
         available_agents=_ALL_AGENTS if available_agents is None else available_agents,
         quota=quota,
     )
-
-
-@pytest.fixture(autouse=True)
-def _isolate_git_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    for key in list(os.environ):
-        if key.startswith(("GIT_", "STEW_ENGINE_CODING_")):
-            monkeypatch.delenv(key, raising=False)
-    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
-    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-    monkeypatch.setenv("GIT_AUTHOR_NAME", "Test User")
-    monkeypatch.setenv("GIT_AUTHOR_EMAIL", "test@example.com")
-    monkeypatch.setenv("GIT_COMMITTER_NAME", "Test User")
-    monkeypatch.setenv("GIT_COMMITTER_EMAIL", "test@example.com")
-
-
-def _git(repo: Path, *args: str) -> str:
-    return subprocess.run(
-        ["git", "-C", str(repo), *args], capture_output=True, text=True, check=True
-    ).stdout.strip()
-
-
-def _init_repo(
-    tmp_path: Path,
-    name: str = "repo",
-    *,
-    gitignore_path: str | None = ".gitignore",
-    gitignore: str = "/.agent-layer/\n",
-) -> Path:
-    repo = tmp_path / name
-    repo.mkdir()
-    _git(repo, "init", "-b", "main")
-    (repo / "README.md").write_text("init\n", encoding="utf-8")
-    files = ["README.md"]
-    if gitignore_path is not None:
-        gi = repo / gitignore_path
-        gi.parent.mkdir(parents=True, exist_ok=True)
-        gi.write_text(gitignore, encoding="utf-8")
-        files.append(gitignore_path)
-    _git(repo, "add", *files)
-    _git(repo, "commit", "-m", "initial")
-    _git(repo, "checkout", "-b", "feat/task")
-    return repo
-
-
-def _commit(repo: Path, filename: str, content: str, msg: str) -> str:
-    (repo / filename).write_text(content, encoding="utf-8")
-    _git(repo, "add", filename)
-    _git(repo, "commit", "-m", msg)
-    return _git(repo, "rev-parse", "HEAD")
 
 
 def _install_fake_gh(gh_dir: Path, monkeypatch: pytest.MonkeyPatch, state: dict[str, Any]) -> Path:

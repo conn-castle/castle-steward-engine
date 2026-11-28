@@ -8,7 +8,7 @@ from typing import Any
 
 from castle_steward_coding import prompt_templates as tpl
 from castle_steward_coding.models import (
-    CodeState,
+    CodeStateBase,
     PullRequest,
     ReviewItem,
     ShipStateBase,
@@ -213,12 +213,12 @@ def task_summary(state: WorkflowState) -> str:
     return state.task_text or tpl.SHIP_DEFAULT_TASK
 
 
-def coordinate_prompt(state: CodeState) -> str:
-    return _render(tpl.COORDINATE, task=state.input.task)
+def coordinate_prompt(state: CodeStateBase) -> str:
+    return _render(tpl.COORDINATE, task=state.task_text)
 
 
-def write_plan_prompt(state: CodeState) -> str:
-    return _render(tpl.WRITE_PLAN, task=state.input.task)
+def write_plan_prompt(state: CodeStateBase) -> str:
+    return _render(tpl.WRITE_PLAN, task=state.task_text)
 
 
 def review_plan_prompt(item: ReviewItem) -> str:
@@ -230,7 +230,7 @@ def review_plan_prompt(item: ReviewItem) -> str:
     )
 
 
-def revise_plan_prompt(state: CodeState) -> str:
+def revise_plan_prompt(state: CodeStateBase) -> str:
     plan = state.latest_plan
     assert plan is not None and plan.ref is not None
     return _render(
@@ -240,7 +240,7 @@ def revise_plan_prompt(state: CodeState) -> str:
     )
 
 
-def implement_prompt(state: CodeState) -> str:
+def implement_prompt(state: CodeStateBase) -> str:
     plan_ref = state.latest_plan.ref if state.latest_plan else None
     if plan_ref:
         return _render(
@@ -248,13 +248,13 @@ def implement_prompt(state: CodeState) -> str:
             plan_ref=plan_ref,
             implement_guidance=tpl.IMPLEMENT_GUIDANCE,
             head=state.head,
-            task=state.input.task,
+            task=state.task_text,
         )
     return _render(
         tpl.IMPLEMENT,
         implement_guidance=tpl.IMPLEMENT_GUIDANCE,
         head=state.head,
-        task=state.input.task,
+        task=state.task_text,
     )
 
 

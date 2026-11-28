@@ -1,4 +1,4 @@
-"""CLI, EngineSettings, and real stdio `stew mcp` smoke tests."""
+"""CLI, EngineSettings, and real stdio `stew-engine mcp` smoke tests."""
 
 from __future__ import annotations
 
@@ -25,6 +25,7 @@ def test_cli_workflows_settings_start_inspect_and_stop(
         ("code-and-ship", "2.0.0"),
         ("code", "2.0.0"),
         ("ship", "2.0.0"),
+        ("single-agent-code", "2.0.0"),
     }
 
     env_state = tmp_path / "env-state"

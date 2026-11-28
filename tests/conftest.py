@@ -1,0 +1,59 @@
+"""Shared Git environment isolation and repository helpers for workflow tests."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+
+@pytest.fixture
+def isolate_git_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in list(os.environ):
+        if key.startswith(("GIT_", "STEW_ENGINE_CODING_")):
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_AUTHOR_NAME", "Test User")
+    monkeypatch.setenv("GIT_AUTHOR_EMAIL", "test@example.com")
+    monkeypatch.setenv("GIT_COMMITTER_NAME", "Test User")
+    monkeypatch.setenv("GIT_COMMITTER_EMAIL", "test@example.com")
+
+
+def git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args], capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+
+def init_repo(
+    tmp_path: Path,
+    name: str = "repo",
+    *,
+    gitignore_path: str | None = ".gitignore",
+    gitignore: str = "/.agent-layer/\n",
+) -> Path:
+    repo = tmp_path / name
+    repo.mkdir()
+    git(repo, "init", "-b", "main")
+    (repo / "README.md").write_text("init\n", encoding="utf-8")
+    files = ["README.md"]
+    if gitignore_path is not None:
+        gi = repo / gitignore_path
+        gi.parent.mkdir(parents=True, exist_ok=True)
+        gi.write_text(gitignore, encoding="utf-8")
+        files.append(gitignore_path)
+    git(repo, "add", *files)
+    git(repo, "commit", "-m", "initial")
+    git(repo, "checkout", "-b", "feat/task")
+    return repo
+
+
+def commit(repo: Path, filename: str, content: str, msg: str) -> str:
+    (repo / filename).write_text(content, encoding="utf-8")
+    git(repo, "add", filename)
+    git(repo, "commit", "-m", msg)
+    return git(repo, "rev-parse", "HEAD")

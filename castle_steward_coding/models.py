@@ -10,7 +10,13 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt, StringConstraints,
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from castle_steward_coding.github import MergeMethod, MergeResult, PrReadiness
-from castle_steward_coding.routing import AgentProfiles, Assignment, Difficulty, RoutingPolicy
+from castle_steward_coding.routing import (
+    AgentProfiles,
+    Assignment,
+    Difficulty,
+    RoutingPolicy,
+    _AssignmentBase,
+)
 from castle_steward_coding.tools import MergeGateOutcome, ReviewFindings
 from castle_steward_engine import AgentSpec, AppendList
 
@@ -70,12 +76,10 @@ class CodingSettings(BaseSettings, CodingConfig):
         return CodingConfig.model_validate(self.model_dump())
 
 
-class _WorkflowInput(BaseModel):
+class _CheckoutInput(BaseModel):
     model_config = _STATE_MODEL_CONFIG
 
     checkout: Path
-    orchestrator: AgentSpec | None = None
-    config: CodingConfig | None = None
 
     @field_validator("checkout")
     @classmethod
@@ -85,10 +89,17 @@ class _WorkflowInput(BaseModel):
         return value.resolve()
 
 
-class CodeInput(_WorkflowInput):
-    """Validated input accepted when starting a `code` or `code-and-ship` job."""
-
+class _TaskInput(_CheckoutInput):
     task: _NonBlankStr
+
+
+class _WorkflowInput(_CheckoutInput):
+    orchestrator: AgentSpec | None = None
+    config: CodingConfig | None = None
+
+
+class CodeInput(_WorkflowInput, _TaskInput):
+    """Validated input accepted when starting a `code` or `code-and-ship` job."""
 
 
 class ShipInput(_WorkflowInput):
@@ -272,9 +283,9 @@ class WorkflowState(BaseModel, ABC):
     model_config = _STATE_MODEL_CONFIG
 
     # --- Setup & assignment (each written once) ---
-    input: _WorkflowInput  # Validated job request (engine-required)
+    input: _CheckoutInput  # Validated job request (engine-required)
     setup: RunSetup | None = None  # Resolved config and orchestrator agent
-    assignment: Assignment | None = None  # Deterministic coder and reviewer assignments
+    assignment: _AssignmentBase | None = None  # Coder and reviewer assignments
 
     # --- Append-only revision & review records ---
     revisions: tuple[CodeRevision, ...] = ()  # Git revisions (base..head + optional triage)
@@ -323,10 +334,10 @@ class WorkflowState(BaseModel, ABC):
         )
 
 
-class CodeState(WorkflowState):
-    """Durable checkpoint state for `code`."""
+class CodeStateBase(WorkflowState):
+    """Shared coordination and plan channels for code-stage workflows."""
 
-    input: CodeInput
+    input: _TaskInput
     coordination: TaskClassification | None = None  # Task difficulty, needs_plan, and rationale
     plans: tuple[PlanVersion, ...] = ()  # Plan versions (v1, v2); len(plans) is current version
 
@@ -339,9 +350,18 @@ class CodeState(WorkflowState):
         return self.plans[-1] if self.plans else None
 
 
+class CodeState(CodeStateBase):
+    """Durable checkpoint state for `code`."""
+
+    input: CodeInput
+    assignment: Assignment | None = None
+
+
 class ShipStateBase(WorkflowState):
     """Shared PR, escalation, and retry channels for `ship` and `code-and-ship`."""
 
+    input: _WorkflowInput
+    assignment: Assignment | None = None
     pr: PullRequest | None = None  # PR number + chronological shipment attempts
     escalations: AppendList[EscalationRecord] = Field(default_factory=list)  # Human escalations
     retries: RetryCounters = Field(default_factory=RetryCounters)  # Auto-repair & readiness counts

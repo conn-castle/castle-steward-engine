@@ -1,4 +1,4 @@
-"""Thin CLI: `stew [--state-dir PATH] {workflows, start, run, reply, stop, inspect, mcp}`.
+"""Thin CLI: `stew-engine [--state-dir PATH] {workflows, start, run, reply, stop, inspect, mcp}`.
 
 Command / execution split:
 - `workflows` lists installed workflow entry points (name + version).
@@ -60,8 +60,8 @@ def _load_json_arg(raw: str | None, file_path: str | None) -> Any:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    """Construct the `stew` argument parser covering all seven subcommands."""
-    parser = argparse.ArgumentParser(prog="stew", description="Castle Steward Engine CLI")
+    """Construct the `stew-engine` argument parser covering all seven subcommands."""
+    parser = argparse.ArgumentParser(prog="stew-engine", description="Castle Steward Engine CLI")
     parser.add_argument(
         "--state-dir",
         type=Path,
@@ -101,10 +101,10 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Dispatch a `stew` CLI invocation and return its process exit code (`0` or `1`).
+    """Dispatch a `stew-engine` CLI invocation and return its process exit code (`0` or `1`).
 
-    Imports heavy engine/SQLite/LangGraph modules lazily so `stew mcp` and `stew workflows`
-    start cleanly without loading the runtime or database stack.
+    Imports heavy engine/SQLite/LangGraph modules lazily so `stew-engine mcp` and
+    `stew-engine workflows` start cleanly without loading the runtime or database stack.
     """
     parser = _build_parser()
     args = parser.parse_args(argv)

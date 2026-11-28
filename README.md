@@ -8,7 +8,7 @@ points (`castle_steward_engine.workflows`).
 
 - `castle_steward_engine`: Generic workflow SDK, SQLite state store + LangGraph checkpointing,
   thin `al -q dispatch` client, per-session stdio MCP server (session files + completion checks;
-  never touches SQLite), and `stew` CLI. Never imports workflow packages.
+  never touches SQLite), and `stew-engine` CLI. Never imports workflow packages.
 - `castle_steward_coding`: Declarative coding workflows registered via entry points: combined
   `code-and-ship` (`resolve_setup -> coordinate -> assign_agents -> plan? -> implement -> parallel
   review -> ship -> merge gate -> exact-head merge -> verify -> cleanup`) alongside separately
@@ -38,16 +38,18 @@ explicitly from `castle_steward_engine.testing`.
 ## CLI
 
 ```bash
-stew workflows
-stew start code-and-ship --input '{"task": "...", "checkout": "/path/to/repo"}'
-stew start code --input '{"task": "...", "checkout": "/path/to/repo"}'
-stew start ship --input '{"checkout": "/path/to/repo", "difficulty": "medium"}'
-stew run <job_id>
-stew inspect <job_id>
-stew reply <job_id> <wait_id> --value '{"approved": true}'
-stew stop <job_id>
-stew mcp --session-dir <session_dir>
+stew-engine workflows
+stew-engine start code-and-ship --input '{"task": "...", "checkout": "/path/to/repo"}'
+stew-engine start code --input '{"task": "...", "checkout": "/path/to/repo"}'
+stew-engine start ship --input '{"checkout": "/path/to/repo", "difficulty": "medium"}'
+stew-engine run <job_id>
+stew-engine inspect <job_id>
+stew-engine reply <job_id> <wait_id> --value '{"approved": true}'
+stew-engine stop <job_id>
+stew-engine mcp --session-dir <session_dir>
 ```
+
+`stew-engine workflows` also lists `single-agent-code`, a benchmark-only single-agent `code` workflow.
 
 ## Coding Workflow Configuration & Routing
 

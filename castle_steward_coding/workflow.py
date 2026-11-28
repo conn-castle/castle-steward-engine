@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
 from uuid import UUID
@@ -184,20 +185,31 @@ def _step_noop(_state: models.WorkflowState, _job: JobInfo) -> dict[str, Any]:
     return {}
 
 
-def _resolve_common_setup(
-    state: models.WorkflowState, job: JobInfo
-) -> tuple[Path, models.CodingConfig, dict[str, AvailableAgent], AgentSpec]:
-    checkout = github.verify_checkout_root(state.input.checkout)
-    config = state.input.config or models.CodingSettings().to_config()
+def _eligible_agents(job: JobInfo, checkout: Path) -> dict[str, AvailableAgent]:
+    avail = job.available_agents(checkout)
+    return {name: info for name, info in avail.items() if info.session_mcp}
+
+
+def _prepare_checkout_and_eligible(
+    checkout: Path, config: models.CodingConfig, job: JobInfo
+) -> tuple[Path, dict[str, AvailableAgent]]:
+    verified_checkout = github.verify_checkout_root(checkout)
     _require_ignored_artifact_path(
-        checkout,
+        verified_checkout,
         config.artifact_mirror_dir,
         _artifact_mirror_rel_path(config.artifact_mirror_dir, job.job_id, _PROBE_ARTIFACT_NAME),
     )
-    avail = job.available_agents(checkout)
-    eligible = {name: info for name, info in avail.items() if info.session_mcp}
+    eligible = _eligible_agents(job, verified_checkout)
     if not eligible:
         raise ValueError("No available agents support session-scoped MCP (session_mcp=True)")
+    return verified_checkout, eligible
+
+
+def _resolve_common_setup(
+    state: models.CodeState | models.ShipStateBase, job: JobInfo
+) -> tuple[Path, models.CodingConfig, dict[str, AvailableAgent], AgentSpec]:
+    config = state.input.config or models.CodingSettings().to_config()
+    checkout, eligible = _prepare_checkout_and_eligible(state.input.checkout, config, job)
     orchestrator = routing.resolve_agent(state.input.orchestrator or config.orchestrator, eligible)
     return checkout, config, eligible, orchestrator
 
@@ -233,8 +245,7 @@ def _step_assign_agents(state: models.CodeState, job: JobInfo) -> dict[str, Any]
     setup = _setup(state)
     coord = state.coordination
     assert coord is not None
-    avail = job.available_agents(state.input.checkout)
-    eligible = {name: info for name, info in avail.items() if info.session_mcp}
+    eligible = _eligible_agents(job, state.input.checkout)
     quota = job.agent_quota(state.input.checkout)
     assignment = routing.assign_agents(
         difficulty=coord.difficulty,
@@ -246,7 +257,7 @@ def _step_assign_agents(state: models.CodeState, job: JobInfo) -> dict[str, Any]
     return {"assignment": assignment}
 
 
-def _step_save_plan(state: models.CodeState, job: JobInfo) -> dict[str, Any]:
+def _step_save_plan(state: models.CodeStateBase, job: JobInfo) -> dict[str, Any]:
     plan = state.latest_plan
     assert plan is not None
     ref = _write_artifact(
@@ -260,12 +271,12 @@ def _step_save_plan(state: models.CodeState, job: JobInfo) -> dict[str, Any]:
     return {"plans": (*state.plans[:-1], updated)}
 
 
-def _step_collect_plan_reviews(state: models.CodeState, job: JobInfo) -> dict[str, Any]:
+def _step_collect_plan_reviews(state: models.CodeStateBase, job: JobInfo) -> dict[str, Any]:
     _sync_latest_plan_mirror(state, job)
     return {}
 
 
-def _step_record_baseline(state: models.CodeState, job: JobInfo) -> dict[str, Any]:
+def _step_record_baseline(state: models.CodeStateBase, job: JobInfo) -> dict[str, Any]:
     _sync_latest_plan_mirror(state, job)
     sha = github.head_sha(state.input.checkout)
     return {"revisions": (models.CodeRevision(base_sha=sha, head_sha=sha),)}
@@ -391,11 +402,11 @@ def _ask_escalation(state: models.ShipStateBase) -> Wait:
     )
 
 
-def _route_coordination(state: models.CodeState) -> str:
+def _route_coordination(state: models.CodeStateBase) -> str:
     return "plan" if (state.coordination and state.coordination.needs_plan) else "implement"
 
 
-def _route_plan_reviews(state: models.CodeState) -> str:
+def _route_plan_reviews(state: models.CodeStateBase) -> str:
     return "skip" if state.reviews_clean("plan") else "revise"
 
 
@@ -498,8 +509,14 @@ def _add_code_review_loop[S: models.WorkflowState](g: Graph[S], *, after_review:
     g.edge("address_review", after_review)
 
 
-def _add_code_stage[S: models.CodeState](g: Graph[S], *, after_review: str) -> None:
-    g.step("resolve_setup", _step_resolve_setup)
+def _add_code_stage[S: models.CodeStateBase](
+    g: Graph[S],
+    *,
+    after_review: str,
+    resolve_setup: Callable[[S, JobInfo], dict[str, Any]],
+    assign_agents: Callable[[S, JobInfo], dict[str, Any]],
+) -> None:
+    g.step("resolve_setup", resolve_setup)
     g.agent(
         "coordinate",
         role=ORCHESTRATOR,
@@ -516,7 +533,7 @@ def _add_code_stage[S: models.CodeState](g: Graph[S], *, after_review: str) -> N
             )
         },
     )
-    g.step("assign_agents", _step_assign_agents)
+    g.step("assign_agents", assign_agents)
     g.agent(
         "write_plan",
         role=CODER,
@@ -739,14 +756,28 @@ def _add_ship_stage[S: models.ShipStateBase](g: Graph[S]) -> None:
 
 def _build_code_and_ship_graph() -> Graph[models.CodeAndShipState]:
     g: Graph[models.CodeAndShipState] = Graph()
-    _add_code_stage(g, after_review="ship_pr")
+    _add_code_stage(
+        g,
+        after_review="ship_pr",
+        resolve_setup=_step_resolve_setup,
+        assign_agents=_step_assign_agents,
+    )
     _add_ship_stage(g)
     return g
 
 
-def _build_code_graph() -> Graph[models.CodeState]:
-    g: Graph[models.CodeState] = Graph()
-    _add_code_stage(g, after_review="cleanup_mirror")
+def _build_code_graph[S: models.CodeStateBase](
+    *,
+    resolve_setup: Callable[[S, JobInfo], dict[str, Any]],
+    assign_agents: Callable[[S, JobInfo], dict[str, Any]],
+) -> Graph[S]:
+    g: Graph[S] = Graph()
+    _add_code_stage(
+        g,
+        after_review="cleanup_mirror",
+        resolve_setup=resolve_setup,
+        assign_agents=assign_agents,
+    )
     g.step("cleanup_mirror", _step_cleanup_mirror)
     g.edge("cleanup_mirror", END)
     return g
@@ -778,7 +809,10 @@ CODE_WORKFLOW = Workflow(
     version="2.0.0",
     input=models.CodeInput,
     state=models.CodeState,
-    graph=_build_code_graph(),
+    graph=_build_code_graph(
+        resolve_setup=_step_resolve_setup,
+        assign_agents=_step_assign_agents,
+    ),
 )
 SHIP_WORKFLOW = Workflow(
     name="ship",
