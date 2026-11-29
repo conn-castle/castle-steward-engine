@@ -1,0 +1,17 @@
+{
+  "version": 2,
+  "instructions": [
+    {
+      "name": "rules.md",
+      "repository": "https://github.com/nicholasjconn/skills.git",
+      "selector": "instructions/rules.md",
+      "selected_path": "instructions/rules.md",
+      "configured_ref": "",
+      "resolved_ref": "main",
+      "ref_kind": "branch",
+      "tracking": "tracked",
+      "commit": "99172b7e5fb29d6fe77183e1c26493da408845c1",
+      "tree_hash": "sha256:1ccc3d24371407c3cc77ae364f7f23cda03fa215f6fe70bd362f88f596abc927"
+    }
+  ]
+}

@@ -1,0 +1,41 @@
+{
+  "version": 2,
+  "skills": [
+    {
+      "name": "find-docs",
+      "repository": "https://github.com/nicholasjconn/skills.git",
+      "selector": "skills/tools/find-docs",
+      "selected_path": "skills/tools/find-docs",
+      "configured_ref": "",
+      "resolved_ref": "main",
+      "ref_kind": "branch",
+      "tracking": "tracked",
+      "commit": "99172b7e5fb29d6fe77183e1c26493da408845c1",
+      "tree_hash": "sha256:508845528c74b42332b47e6986d4f2235d38e635f96ce9d381d327129c9b702a"
+    },
+    {
+      "name": "playwright",
+      "repository": "https://github.com/nicholasjconn/skills.git",
+      "selector": "skills/tools/playwright",
+      "selected_path": "skills/tools/playwright",
+      "configured_ref": "",
+      "resolved_ref": "main",
+      "ref_kind": "branch",
+      "tracking": "tracked",
+      "commit": "99172b7e5fb29d6fe77183e1c26493da408845c1",
+      "tree_hash": "sha256:245b096f5ecd5e9e124a4e085e2562f848e5dc7d5227cd0e849eae070cd82abd"
+    },
+    {
+      "name": "tavily-web",
+      "repository": "https://github.com/nicholasjconn/skills.git",
+      "selector": "skills/tools/tavily-web",
+      "selected_path": "skills/tools/tavily-web",
+      "configured_ref": "",
+      "resolved_ref": "main",
+      "ref_kind": "branch",
+      "tracking": "tracked",
+      "commit": "99172b7e5fb29d6fe77183e1c26493da408845c1",
+      "tree_hash": "sha256:a5baf8246bf3fcdca14d80a883334aec4d49730ca03bf2ed4340c881a276a9a3"
+    }
+  ]
+}
