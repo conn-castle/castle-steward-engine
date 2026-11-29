@@ -181,8 +181,8 @@ def _remove_mirror_dir(checkout: Path, mirror_root: Path, job_id: UUID) -> None:
         shutil.rmtree(mirror_dir)
 
 
-def _step_noop(_state: models.WorkflowState, _job: JobInfo) -> dict[str, Any]:
-    return {}
+def _step_collect_code_reviews(state: models.WorkflowState, _job: JobInfo) -> dict[str, Any]:
+    return _replace_latest_revision(state, review_rounds=_revision(state).review_rounds + 1)
 
 
 def _eligible_agents(job: JobInfo, checkout: Path) -> dict[str, AvailableAgent]:
@@ -359,6 +359,11 @@ def _review_items(
 ) -> list[models.ReviewItem]:
     assert state.assignment is not None
     plan = state.latest_plan
+    human_instructions = (
+        state.review_code_instructions()
+        if stage == "code" and isinstance(state, models.ReviewEscalationState)
+        else None
+    )
     return [
         models.ReviewItem(
             stage=stage,
@@ -370,6 +375,7 @@ def _review_items(
             plan_ref=plan.ref if plan else None,
             baseline=state.diff_base if stage == "code" else None,
             reviewed_head=state.head if stage == "code" else None,
+            human_instructions=human_instructions,
         )
         for r in state.assignment.reviewers
     ]
@@ -389,6 +395,21 @@ def _ask_approval(state: models.ShipStateBase) -> Wait:
             "url": readiness.url,
             "head_sha": readiness.head_sha,
             "reason": verdict.reason,
+        },
+    )
+
+
+def _ask_review_escalation(state: models.ReviewEscalationState) -> Wait:
+    reason = prompts.review_escalation_reason(state)
+    rev = _revision(state)
+    return Wait(
+        kind="review_escalation",
+        prompt=f"Code review escalated at {github.short_sha(rev.head_sha)}: {reason}",
+        payload={
+            "revision": state.revision,
+            "head_sha": rev.head_sha,
+            "review_rounds": rev.review_rounds,
+            "reason": reason,
         },
     )
 
@@ -417,7 +438,20 @@ def _route_repair_triage(state: models.ShipStateBase) -> str:
 
 
 def _route_code_reviews(state: models.WorkflowState) -> str:
-    return "skip" if state.reviews_clean("code", head_sha=state.head) else "address"
+    if state.reviews_clean("code", head_sha=state.head):
+        return "clean"
+    if _revision(state).review_rounds < _setup(state).config.max_code_review_rounds:
+        return "address"
+    return "limit"
+
+
+def _route_address_review(state: models.WorkflowState) -> str:
+    return "review" if state.head != state.latest_code_review_head() else "stalled"
+
+
+def _route_review_escalation(state: models.ReviewEscalationState) -> str:
+    assert state.review_escalations
+    return state.review_escalations[-1].action
 
 
 def _route_merge_gate(state: models.ShipStateBase) -> str:
@@ -464,7 +498,9 @@ def _route_ship_entry(state: models.ShipStateBase) -> str:
 # --- Declarative graph ---
 
 
-def _add_code_review_loop[S: models.WorkflowState](g: Graph[S], *, after_review: str) -> None:
+def _add_code_review_loop[S: models.WorkflowState](
+    g: Graph[S], *, after_review: str, on_limit: str
+) -> None:
     g.step("dispatch_code_review", _step_dispatch_code_review)
     g.agent(
         "review_code",
@@ -478,7 +514,7 @@ def _add_code_review_loop[S: models.WorkflowState](g: Graph[S], *, after_review:
         ),
         then=lambda item, r: {"reviews": [item.to_review(r)]},
     )
-    g.step("collect_code_reviews", _step_noop)
+    g.step("collect_code_reviews", _step_collect_code_reviews)
     g.agent(
         "address_review",
         role=CODER,
@@ -504,15 +540,47 @@ def _add_code_review_loop[S: models.WorkflowState](g: Graph[S], *, after_review:
     g.branch(
         "collect_code_reviews",
         _route_code_reviews,
-        {"skip": after_review, "address": "address_review"},
+        {"clean": after_review, "address": "address_review", "limit": on_limit},
     )
-    g.edge("address_review", after_review)
+    g.branch(
+        "address_review",
+        _route_address_review,
+        {"review": "dispatch_code_review", "stalled": on_limit},
+    )
+
+
+def _add_review_escalation[S: models.ReviewEscalationState](
+    g: Graph[S], *, after_review: str
+) -> None:
+    g.wait(
+        "escalate_review",
+        reply=models.ReviewEscalationReply,
+        ask=_ask_review_escalation,
+        then=lambda s, reply: {
+            "review_escalations": [
+                models.ReviewEscalationRecord(
+                    revision=s.revision,
+                    head_sha=_revision(s).head_sha,
+                    reason=prompts.review_escalation_reason(s),
+                    action=reply.action,
+                    instructions=reply.instructions,
+                )
+            ],
+            **(_replace_latest_revision(s, review_rounds=0) if reply.action == "retry" else {}),
+        },
+    )
+    g.branch(
+        "escalate_review",
+        _route_review_escalation,
+        {"retry": "address_review", "proceed": after_review, "abort": END},
+    )
 
 
 def _add_code_stage[S: models.CodeStateBase](
     g: Graph[S],
     *,
     after_review: str,
+    on_review_limit: str,
     resolve_setup: Callable[[S, JobInfo], dict[str, Any]],
     assign_agents: Callable[[S, JobInfo], dict[str, Any]],
 ) -> None:
@@ -592,7 +660,7 @@ def _add_code_stage[S: models.CodeStateBase](
         ),
         then=lambda s, r: _replace_latest_revision(s, head_sha=r.head_sha),
     )
-    _add_code_review_loop(g, after_review=after_review)
+    _add_code_review_loop(g, after_review=after_review, on_limit=on_review_limit)
 
     g.entry("resolve_setup")
     g.edge("resolve_setup", "coordinate")
@@ -759,14 +827,31 @@ def _build_code_and_ship_graph() -> Graph[models.CodeAndShipState]:
     _add_code_stage(
         g,
         after_review="ship_pr",
+        on_review_limit="escalate_review",
         resolve_setup=_step_resolve_setup,
         assign_agents=_step_assign_agents,
     )
+    _add_review_escalation(g, after_review="ship_pr")
     _add_ship_stage(g)
     return g
 
 
-def _build_code_graph[S: models.CodeStateBase](
+def _build_code_graph() -> Graph[models.CodeState]:
+    g: Graph[models.CodeState] = Graph()
+    _add_code_stage(
+        g,
+        after_review="cleanup_mirror",
+        on_review_limit="escalate_review",
+        resolve_setup=_step_resolve_setup,
+        assign_agents=_step_assign_agents,
+    )
+    _add_review_escalation(g, after_review="cleanup_mirror")
+    g.step("cleanup_mirror", _step_cleanup_mirror)
+    g.edge("cleanup_mirror", END)
+    return g
+
+
+def _build_single_agent_code_graph[S: models.CodeStateBase](
     *,
     resolve_setup: Callable[[S, JobInfo], dict[str, Any]],
     assign_agents: Callable[[S, JobInfo], dict[str, Any]],
@@ -775,6 +860,7 @@ def _build_code_graph[S: models.CodeStateBase](
     _add_code_stage(
         g,
         after_review="cleanup_mirror",
+        on_review_limit="cleanup_mirror",
         resolve_setup=resolve_setup,
         assign_agents=assign_agents,
     )
@@ -786,7 +872,8 @@ def _build_code_graph[S: models.CodeStateBase](
 def _build_ship_graph() -> Graph[models.ShipState]:
     g: Graph[models.ShipState] = Graph()
     g.step("resolve_ship_setup", _step_resolve_ship_setup)
-    _add_code_review_loop(g, after_review="ship_pr")
+    _add_code_review_loop(g, after_review="ship_pr", on_limit="escalate_review")
+    _add_review_escalation(g, after_review="ship_pr")
     _add_ship_stage(g)
     g.entry("resolve_ship_setup")
     g.branch(
@@ -799,24 +886,21 @@ def _build_ship_graph() -> Graph[models.ShipState]:
 
 CODE_AND_SHIP_WORKFLOW = Workflow(
     name="code-and-ship",
-    version="2.0.0",
+    version="0.0.2",
     input=models.CodeInput,
     state=models.CodeAndShipState,
     graph=_build_code_and_ship_graph(),
 )
 CODE_WORKFLOW = Workflow(
     name="code",
-    version="2.0.0",
+    version="0.0.2",
     input=models.CodeInput,
     state=models.CodeState,
-    graph=_build_code_graph(
-        resolve_setup=_step_resolve_setup,
-        assign_agents=_step_assign_agents,
-    ),
+    graph=_build_code_graph(),
 )
 SHIP_WORKFLOW = Workflow(
     name="ship",
-    version="2.0.0",
+    version="0.0.2",
     input=models.ShipInput,
     state=models.ShipState,
     graph=_build_ship_graph(),

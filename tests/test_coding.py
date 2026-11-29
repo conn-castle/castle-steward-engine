@@ -50,6 +50,9 @@ from castle_steward_coding.models import (
     PrAttempt,
     PullRequest,
     RepairTriageVerdict,
+    ReviewEscalationRecord,
+    ReviewEscalationReply,
+    ReviewEscalationState,
     ReviewItem,
     ReviewRecord,
     RunSetup,
@@ -297,6 +300,7 @@ def test_plan_artifacts_validations_pending_ci_session_continuity_and_merge(
     sibling_file.write_text("keep\n", encoding="utf-8")
     plan_writes = 0
     plan_reviews_seen = 0
+    code_commits = 0
     review_lock = threading.Lock()
     job_ctx: dict[str, Any] = {}
 
@@ -311,7 +315,7 @@ def test_plan_artifacts_validations_pending_ci_session_continuity_and_merge(
         return mirror
 
     def handler(ctx: FakeTurnContext) -> None:
-        nonlocal plan_writes, plan_reviews_seen
+        nonlocal plan_writes, plan_reviews_seen, code_commits
         tool = ctx.active_turn.expects_tool
         check = ctx.active_turn.expects_check
         if tool == "submit_assessment":
@@ -346,15 +350,16 @@ def test_plan_artifacts_validations_pending_ci_session_continuity_and_merge(
             if "git diff" in ctx.prompt:
                 _assert_mirror(plan_ref, "plan-v2.md")
                 checks_done["tampered_restored"] = True
+                findings = ["tighten check"] if code_commits == 1 else []
             else:
                 with review_lock:
                     mirror = _assert_mirror(plan_ref, "plan-v1.md")
                     plan_reviews_seen += 1
                     if plan_reviews_seen == 2:
                         mirror.unlink()
-            # Emit a concrete finding so revise_plan and address_review both execute
+                findings = ["tighten check"]
             assert not ctx.call_tool(
-                "submit_review", {"approved": True, "summary": "nit", "findings": ["tighten check"]}
+                "submit_review", {"approved": True, "summary": "nit", "findings": findings}
             ).is_error
         elif check == "commit":
             if not checks_done["dirty"]:
@@ -368,6 +373,7 @@ def test_plan_artifacts_validations_pending_ci_session_continuity_and_merge(
                 bad = ctx.call_tool("check_done", {})
                 assert bad.is_error and "uncommitted changes" in bad.text.lower()
                 _commit(repo, "feature.py", "x = 1\n", "impl")
+                code_commits = 1
             else:
                 sha = _git(repo, "rev-parse", "HEAD")
                 if not checks_done["rewind"]:
@@ -376,6 +382,8 @@ def test_plan_artifacts_validations_pending_ci_session_continuity_and_merge(
                     rewound = ctx.call_tool("check_done", {})
                     assert rewound.is_error and "not a descendant" in rewound.text.lower()
                     _git(repo, "reset", "--hard", sha)
+                _commit(repo, "feature.py", "x = 2\n", "address review")
+                code_commits = 2
             assert not ctx.call_tool("check_done", {}).is_error
         elif check == "pr":
             sha = _git(repo, "rev-parse", "HEAD")
@@ -446,9 +454,8 @@ def test_plan_artifacts_validations_pending_ci_session_continuity_and_merge(
         rev0 = data["revisions"][0]
         assert len(data["revisions"]) == 1 and rev0["base_sha"] == baseline_sha
         assert all(r["head_sha"] is None for r in data["reviews"] if r["stage"] == "plan")
-        assert all(
-            r["head_sha"] == rev0["head_sha"] for r in data["reviews"] if r["stage"] == "code"
-        )
+        code_revs = [r for r in data["reviews"] if r["stage"] == "code"]
+        assert len(code_revs) == 4 and all(r["head_sha"] == rev0["head_sha"] for r in code_revs[2:])
 
         coder_calls = [c for c in al.calls if c.role == "coder"]
         assert len({c.handle for c in coder_calls}) == 1
@@ -457,10 +464,11 @@ def test_plan_artifacts_validations_pending_ci_session_continuity_and_merge(
         assert len({c.handle for c in rev_calls}) == 2
         for h in {c.handle for c in rev_calls}:
             handle_calls = [c for c in rev_calls if c.handle == h]
-            assert [c.is_continue for c in handle_calls] == [False, True]
+            assert [c.is_continue for c in handle_calls] == [False, True, True]
             assert f"Plan file:\n{data['plans'][0]['ref']}" in handle_calls[0].prompt
             assert f"Plan file:\n{data['plans'][-1]['ref']}" in handle_calls[1].prompt
             assert "plan-v2.md" in handle_calls[1].prompt
+            assert "tighten check" not in handle_calls[2].prompt
         orch_calls = [c for c in al.calls if c.role == "orchestrator"]
         assert [c.expects_tool for c in orch_calls] == [
             "submit_assessment",
@@ -723,7 +731,7 @@ def test_repair_triage_escalation_retry_and_reviewer_continuity(
             commits.append(sha)
             assert not ctx.call_tool("check_done", {}).is_error
         elif tool == "submit_review":
-            findings = ["tighten"] if triages == 2 else []
+            findings = ["tighten"] if triages == 2 and len(commits) == 3 else []
             ctx.call_tool(
                 "submit_review", {"approved": True, "summary": "ok", "findings": findings}
             )
@@ -783,7 +791,7 @@ def test_repair_triage_escalation_retry_and_reviewer_continuity(
                 assert "repair triage skipped re-review" not in ctx.prompt
                 dec, reason = "escalate", "gate-2"
             elif gates == 3:
-                assert "before post-review updates advanced PR head" in ctx_doc
+                assert f"(head {commits[3]}): ok" in ctx_doc
                 assert "add boundary guard" in ctx_doc
                 assert "Prior Merge Gate Verdicts" in ctx_doc
                 dec, reason = "request_changes", "gate-3"
@@ -831,14 +839,14 @@ def test_repair_triage_escalation_retry_and_reviewer_continuity(
         assert len(data["pr"]["attempts"]) == 4
         assert len(data["escalations"]) == 1 and data["escalations"][0]["action"] == "retry"
         assert sorted({r["revision"] for r in data["reviews"]}) == [0, 2]
-        assert len(data["reviews"]) == 4
+        assert len(data["reviews"]) == 6
 
         # Both cross-family reviewer sessions continued across rev 0 -> rev 2 (rev 1 & 3 skipped)
         rev_calls = [c for c in al.calls if c.role == "reviewer"]
         assert len({c.handle for c in rev_calls}) == 2
         for h in {c.handle for c in rev_calls}:
             handle_calls = [c for c in rev_calls if c.handle == h]
-            assert [c.is_continue for c in handle_calls] == [False, True]
+            assert [c.is_continue for c in handle_calls] == [False, True, True]
             assert all("Plan file:" not in c.prompt for c in handle_calls)
         # Orchestrator runs fresh sessions (never continued) with distinct handles across all steps
         orch_calls = [c for c in al.calls if c.role == "orchestrator"]
@@ -1104,9 +1112,10 @@ def test_repair_rejects_noop_after_address_review_and_stop_interrupts_ci_polling
                 _commit(repo, "f.txt", "repaired\n", "repair")
             assert not ctx.call_tool("check_done", {}).is_error
         elif tool == "submit_review":
-            # Emit a finding so address_review executes and advances head
+            # Emit a finding on round 1 so address_review executes and advances head
+            findings = ["polish"] if commit_step == 1 else []
             ctx.call_tool(
-                "submit_review", {"approved": True, "summary": "nit", "findings": ["polish"]}
+                "submit_review", {"approved": True, "summary": "nit", "findings": findings}
             )
         elif tool == "submit_repair_triage":
             sha = _git(repo, "rev-parse", "HEAD")
@@ -1236,10 +1245,7 @@ def test_prompts_omit_checkout_use_plan_ref_and_isolate_retry_instructions(
     assert "where appropriate" in wp
     with_plan = state.model_copy(update={"plans": (PlanVersion(text="# P", ref=plan_ref),)})
     rp = revise_plan_prompt(with_plan)
-    assert (
-        "Read your current plan in the plan file below and revise it to address "
-        "the review findings below." in rp
-    )
+    assert "Revise the plan below to address the valid, in-scope review findings." in rp
     assert no_edits in rp and f"Plan file:\n{plan_ref}" in rp and "Review findings:\n" in rp
     assert "Call `submit_plan` with the full updated plan" in rp and "(head " not in rp
     plan_p = review_plan_prompt(base_item)
@@ -1451,6 +1457,22 @@ def test_input_checkout_and_submission_constraints(tmp_path: Path) -> None:
     for bad_instr in ("", "   "):
         with pytest.raises(ValidationError):
             EscalationReply(action="retry", instructions=bad_instr)
+    assert ReviewEscalationReply(action="retry", instructions="focus").instructions == "focus"
+    for bad_action in ("proceed", "abort"):
+        with pytest.raises(ValidationError, match="retry"):
+            ReviewEscalationReply.model_validate({"action": bad_action, "instructions": "nope"})
+        with pytest.raises(ValidationError, match="retry"):
+            ReviewEscalationRecord.model_validate(
+                {
+                    "revision": 0,
+                    "head_sha": "a",
+                    "reason": "r",
+                    "action": bad_action,
+                    "instructions": "x",
+                }
+            )
+    with pytest.raises(ValidationError):
+        CodingSettings(max_code_review_rounds=0)
     for bad_pr in (0, True):
         with pytest.raises(ValidationError):
             VerifiedPr.model_validate({"pr_number": bad_pr, "head_sha": "a"})
@@ -1504,7 +1526,7 @@ def test_input_checkout_and_submission_constraints(tmp_path: Path) -> None:
 
 def test_composable_state_schemas_and_input_invariants(tmp_path: Path) -> None:
     inp = CodeInput(task="t", checkout=tmp_path)
-    for abstract_cls in (WorkflowState, ShipStateBase):
+    for abstract_cls in (WorkflowState, ReviewEscalationState, ShipStateBase):
         with pytest.raises(TypeError):
             abstract_cls(input=inp)  # type: ignore[abstract]
     assert set(CodeState.model_fields) == {
@@ -1513,6 +1535,7 @@ def test_composable_state_schemas_and_input_invariants(tmp_path: Path) -> None:
         "assignment",
         "revisions",
         "reviews",
+        "review_escalations",
         "coordination",
         "plans",
     }
@@ -1523,12 +1546,13 @@ def test_composable_state_schemas_and_input_invariants(tmp_path: Path) -> None:
         "assignment",
         "revisions",
         "reviews",
+        "review_escalations",
         "pr",
         "escalations",
         "retries",
     }
     assert ShipState.model_fields["input"].annotation is ShipInput
-    assert len(CodeAndShipState.model_fields) == 10
+    assert len(CodeAndShipState.model_fields) == 11
     assert CodeAndShipState.model_fields["input"].annotation is CodeInput
     with pytest.raises(ValidationError, match="task"):
         CodeInput.model_validate({"checkout": tmp_path})
@@ -1553,9 +1577,17 @@ def test_code_workflow_completes_locally_and_cleans_mirror(tmp_path: Path) -> No
         elif t == "submit_plan":
             ctx.call_tool(t, {"plan": "# Plan\n- step\n"})
         elif t == "submit_review":
-            ctx.call_tool(t, {"approved": True, "summary": "nit", "findings": ["f"]})
+            clean = commits >= 2
+            if clean:
+                assert "missing guard" not in ctx.prompt
+            ctx.call_tool(
+                t,
+                {"approved": clean, "summary": "r", "findings": [] if clean else ["missing guard"]},
+            )
         elif chk == "commit":
             commits += 1
+            if commits == 2:
+                assert "missing guard" in ctx.prompt
             _commit(repo, "feat.py", f"v = {commits}\n", f"c{commits}")
             assert not ctx.call_tool("check_done", {}).is_error
 
@@ -1567,6 +1599,7 @@ def test_code_workflow_completes_locally_and_cleans_mirror(tmp_path: Path) -> No
         d = cast(dict[str, Any], st.state)
         assert "pr" not in d and "escalations" not in d and "retries" not in d
         assert len(d["plans"]) == 2 and len(d["revisions"]) == 1
+        assert d["revisions"][0]["review_rounds"] == 2 and d["review_escalations"] == []
         assert not (repo / ".agent-layer/cache/steward-engine" / str(jid)).exists()
         assert (eng.store.artifacts_dir(jid) / "plan-v2.md").is_file()
         assert _git(repo, "rev-parse", "HEAD") == d["revisions"][0]["head_sha"]
@@ -1577,6 +1610,10 @@ def test_code_workflow_completes_locally_and_cleans_mirror(tmp_path: Path) -> No
             "commit",
             "commit",
         ]
+        rev_calls = [c for c in al.calls if c.role == "reviewer"]
+        assert len({c.handle for c in rev_calls}) == 2
+        for h in {c.handle for c in rev_calls}:
+            assert [c.is_continue for c in rev_calls if c.handle == h] == [False, True, True]
         reloaded = CodeState.model_validate(d)
         assert reloaded.input.task == "Add feature" and len(reloaded.plans) == 2
 
@@ -1662,7 +1699,8 @@ def test_ship_workflow_flows_resume_and_fail_fast_setup(
             assert f"{head0}.." in ctx.prompt
             ctx.call_tool(t, {"needs_code_review": True, "head_sha": sha, "reason": "logic"})
         elif t == "submit_review":
-            ctx.call_tool(t, {"approved": True, "summary": "nit", "findings": ["p"]})
+            findings = ["p"] if rep_commits == 1 else []
+            ctx.call_tool(t, {"approved": True, "summary": "nit", "findings": findings})
 
     al_rep = _fake_al(h_rep)
     ship_in = {"checkout": r_rep, "difficulty": "low", "pr_number": 55, "config": cfg}
@@ -1753,3 +1791,119 @@ def test_ship_workflow_flows_resume_and_fail_fast_setup(
     ):
         eng.run(eng.start("ship", {"checkout": r_fail, "difficulty": "low", "config": cfg}))
     assert al_none.calls == []
+
+
+def test_bounded_code_review_escalations_retry_proceed_and_abort(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Cap + multi-stall retry + once-only instruction isolation + proceed -> merge_gate context
+    r_esc = _init_repo(tmp_path, "esc")
+    gh_file = _install_fake_gh(
+        tmp_path / "gh-esc",
+        monkeypatch,
+        {
+            "number": 88,
+            "url": "https://example.test/pr/88",
+            "state": "OPEN",
+            "headRefOid": "",
+            "headRefName": "feat/task",
+            "baseRefName": "main",
+            "checks": [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+        },
+    )
+    turns = gates = 0
+    heads: list[str] = []
+
+    def h_esc(ctx: FakeTurnContext) -> None:
+        nonlocal turns, gates
+        t, chk = ctx.active_turn.expects_tool, ctx.active_turn.expects_check
+        if t == "submit_assessment":
+            ctx.call_tool(t, {"difficulty": "low", "needs_plan": False, "rationale": "small"})
+        elif chk == "commit":
+            turns += 1
+            if turns == 2:  # retry #1 -> stalls (no commit)
+                assert "note-1" in ctx.prompt
+            elif turns == 3:  # retry #2 after stall -> only note-2, then commits H2
+                assert "note-2" in ctx.prompt and "note-1" not in ctx.prompt
+                heads.append(_commit(r_esc, "f.py", "v = 2\n", "fix-2"))
+            else:  # turn 1 (H1), turn 4 (retry #3 no instructions -> H3), turn 5 (rev-1 repair H4)
+                assert "note-1" not in ctx.prompt and "note-2" not in ctx.prompt
+                heads.append(_commit(r_esc, "f.py", f"v = {turns}\n", f"c{turns}"))
+            assert not ctx.call_tool("check_done", {}).is_error
+        elif t == "submit_review":
+            if len(heads) == 2:
+                assert "note-1\nnote-2" in ctx.prompt
+            else:
+                assert "note-1" not in ctx.prompt and "note-2" not in ctx.prompt
+            clean = len(heads) >= 4
+            ctx.call_tool(
+                t, {"approved": clean, "summary": "r", "findings": [] if clean else ["x"]}
+            )
+        elif chk == "pr":
+            _sync_gh_head(gh_file, _git(r_esc, "rev-parse", "HEAD"))
+            assert not ctx.call_tool("check_done", {}).is_error
+        elif t == "submit_gate_decision":
+            gates += 1
+            sha = _git(r_esc, "rev-parse", "HEAD")
+            ctx_doc = (
+                r_esc / ctx.prompt.split("Context file:\n", 1)[1].splitlines()[0]
+            ).read_text()
+            assert "Code Review Escalation History" not in ctx_doc
+            accepted = (
+                f"Review context: the human chose to proceed with commit `{heads[2]}` "
+                "with unresolved code review findings."
+            )
+            assert (
+                (accepted in ctx_doc) if gates == 1 else ("human chose to proceed" not in ctx_doc)
+            )
+            dec = "request_changes" if gates == 1 else "merge"
+            ctx.call_tool(t, {"decision": dec, "head_sha": sha, "reason": f"g{gates}"})
+        elif t == "submit_repair_triage":
+            ctx.call_tool(t, {"needs_code_review": True, "head_sha": heads[-1], "reason": "logic"})
+
+    al_esc = _fake_al(h_esc)
+    with Engine(state_dir=tmp_path / "st-esc", agent_layer=al_esc, workflows=_WORKFLOWS) as eng:
+        jid = eng.start(
+            "code-and-ship",
+            _base_input(
+                r_esc, config={"allow_unattended_merge": True, "max_code_review_rounds": 1}
+            ),
+        )
+        limit_msg = "Reached the limit for code review rounds (1)."
+        steps: list[tuple[str, dict[str, Any]]] = [
+            (limit_msg, {"action": "retry", "instructions": "note-1"}),
+            ("Coder made no changes", {"action": "retry", "instructions": "note-2"}),
+            (limit_msg, {"action": "retry"}),
+            (limit_msg, {"action": "proceed"}),
+        ]
+        for expected_reason, reply_val in steps:
+            p = eng.run(jid)
+            assert p.phase == "paused" and p.pending_waits[0].kind == "review_escalation"
+            assert expected_reason in p.pending_waits[0].prompt
+            eng.reply(jid, p.pending_waits[0].wait_id, reply_val)
+        done = eng.run(jid)
+        assert done.phase == "completed" and json.loads(gh_file.read_text())["state"] == "MERGED"
+
+    # 2. Abort terminates cleanly at review_escalation
+    r_ab = _init_repo(tmp_path, "abort")
+
+    def h_ab(ctx: FakeTurnContext) -> None:
+        t, chk = ctx.active_turn.expects_tool, ctx.active_turn.expects_check
+        if t == "submit_assessment":
+            ctx.call_tool(t, {"difficulty": "low", "needs_plan": False, "rationale": "small"})
+        elif chk == "commit":
+            _commit(r_ab, "a.py", "v = 1\n", "c1")
+            assert not ctx.call_tool("check_done", {}).is_error
+        elif t == "submit_review":
+            ctx.call_tool(t, {"approved": False, "summary": "r", "findings": ["x"]})
+
+    al_ab = _fake_al(h_ab)
+    with Engine(state_dir=tmp_path / "st-ab", agent_layer=al_ab, workflows=_WORKFLOWS) as eng:
+        jid_a = eng.start("code", _base_input(r_ab, config={"max_code_review_rounds": 1}))
+        pa = eng.run(jid_a)
+        assert pa.phase == "paused" and pa.pending_waits[0].kind == "review_escalation"
+        n_before = len(al_ab.calls)
+        eng.reply(jid_a, pa.pending_waits[0].wait_id, {"action": "abort"})
+        ab = eng.run(jid_a)
+        assert ab.phase == "completed" and len(al_ab.calls) == n_before
+        assert cast(dict[str, Any], ab.state)["review_escalations"][-1]["action"] == "abort"

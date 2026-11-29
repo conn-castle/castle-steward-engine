@@ -22,10 +22,10 @@ def test_cli_workflows_settings_start_inspect_and_stop(
     assert main(["workflows"]) == 0
     wfs = json.loads(capsys.readouterr().out)
     assert {(item["name"], item["version"]) for item in wfs} >= {
-        ("code-and-ship", "2.0.0"),
-        ("code", "2.0.0"),
-        ("ship", "2.0.0"),
-        ("single-agent-code", "2.0.0"),
+        ("code-and-ship", "0.0.2"),
+        ("code", "0.0.2"),
+        ("ship", "0.0.2"),
+        ("single-agent-code", "0.0.2"),
     }
 
     env_state = tmp_path / "env-state"

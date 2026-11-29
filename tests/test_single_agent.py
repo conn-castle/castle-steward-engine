@@ -231,3 +231,40 @@ def test_single_agent_entry_point_mcp_discovery_and_boundaries(tmp_path: Path) -
             reviewers=(AssignedReviewer(profile="single_reviewer", agent=other),),
             summary="s",
         )
+
+
+def test_single_agent_code_exits_at_review_cap_and_stall_without_escalating(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert "review_escalations" not in SingleAgentCodeState.model_fields
+    workflows = {"single-agent-code": SINGLE_AGENT_CODE_WORKFLOW}
+
+    for name, cap, stall, expected_rounds in (("cap", 2, False, 2), ("stall", 3, True, 1)):
+        repo = _init_repo(tmp_path, name)
+        monkeypatch.setenv("STEW_ENGINE_CODING_MAX_CODE_REVIEW_ROUNDS", str(cap))
+        commits = 0
+
+        def handler(ctx: FakeTurnContext, *, _repo: Path = repo, _stall: bool = stall) -> None:
+            nonlocal commits
+            t, chk = ctx.active_turn.expects_tool, ctx.active_turn.expects_check
+            if t == "submit_assessment":
+                ctx.call_tool(t, {"difficulty": "low", "needs_plan": False, "rationale": "quick"})
+            elif t == "submit_review":
+                ctx.call_tool(t, {"approved": False, "summary": "bad", "findings": ["fix"]})
+            elif chk == "commit":
+                commits += 1
+                if commits == 1 or not _stall:
+                    _commit(_repo, "f.py", f"v = {commits}\n", f"c{commits}")
+                assert not ctx.call_tool("check_done", {}).is_error
+
+        al = FakeAgentLayer(workflows, handler, available_agents=_CODEX_ONLY)
+        with Engine(state_dir=tmp_path / f"st-{name}", agent_layer=al, workflows=workflows) as eng:
+            jid = eng.start(
+                "single-agent-code",
+                {"task": "Do work", "checkout": repo, "agent": AgentSpec(agent="codex")},
+            )
+            st = eng.run(jid)
+            assert st.phase == "completed" and st.pending_waits == [] and st.state is not None
+            reloaded = SingleAgentCodeState.model_validate(cast(dict[str, Any], st.state))
+            assert reloaded.revisions[0].review_rounds == expected_rounds
+            assert not (repo / ".agent-layer/cache/steward-engine" / str(jid)).exists()

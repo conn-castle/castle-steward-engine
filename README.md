@@ -12,7 +12,7 @@ points (`castle_steward_engine.workflows`).
 - `castle_steward_coding`: Declarative coding workflows registered via entry points: combined
   `code-and-ship` (`resolve_setup -> coordinate -> assign_agents -> plan? -> implement -> parallel
   review -> ship -> merge gate -> exact-head merge -> verify -> cleanup`) alongside separately
-  runnable `code` (local implementation + single-pass code review + mirror cleanup) and `ship` (PR shipment,
+  runnable `code` (local implementation + bounded code-review loop + mirror cleanup) and `ship` (PR shipment,
   readiness, merge gate, repair + repair code-review loop, exact-head merge, and cleanup; `code`
   and `ship` do not chain statefully, and `ship` reviews repair commits rather than the initial
   branch). Consolidates `coordinate`, `triage_repair`, and `merge_gate` under a fresh-session
@@ -56,6 +56,11 @@ stew-engine mcp --session-dir <session_dir>
 - **Environment defaults:** `CodingSettings` reads `STEW_ENGINE_CODING_*` environment variables
   (e.g., `STEW_ENGINE_CODING_ALLOW_UNATTENDED_MERGE`, `STEW_ENGINE_CODING_MAX_AUTO_REPAIRS`) once
   in `resolve_setup` / `resolve_ship_setup` and checkpoints the resolved `CodingConfig` on the job.
+- **Bounded code-review loop:** Code reviews iterate up to `CodingConfig.max_code_review_rounds`
+  (`STEW_ENGINE_CODING_MAX_CODE_REVIEW_ROUNDS`, default `3`) per revision, re-reviewing after each
+  `address_review` commit. Reaching the round limit or stalling without a new commit pauses on a
+  `review_escalation` wait (`retry` with optional `instructions`, `proceed`, or `abort`);
+  `single-agent-code` exits cleanly at the limit or stall without escalating.
 - **Standalone `ship` input:** `ShipInput` requires `checkout` and `difficulty` (`low` | `medium` |
   `high`); `pr_number` is optional.
 - **Orchestrator:** Defaults to `antigravity` / `gemini-4-neon-high` on `CodingConfig.orchestrator`;

@@ -91,7 +91,7 @@ Call `submit_review`, then confirm with `check_done` before ending your turn.
 #   plan_ref = ".agent-layer/cache/steward-engine/<job-id>/plan-v1.md"
 #   reviews  = "- opus_high [CHANGES REQUESTED]: Missing error path\n  * Handle invalid flag combinations"
 REVISE_PLAN = """
-Read your current plan in the plan file below and revise it to address the review findings below.
+Revise the plan below to address the valid, in-scope review findings.
 
 Do not edit, create, or delete any files in the repository; using `submit_plan` is all that is required.
 
@@ -145,10 +145,11 @@ Commit your changes locally (do not push), then call `check_done` before ending 
 """
 
 # Placeholders:
-#   baseline      = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
-#   reviewed_head = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
-#   review_focus  = CODE_REVIEW_FOCUS
-#   task          = "Add --dry-run flag to the deploy CLI"
+#   baseline           = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
+#   reviewed_head      = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
+#   review_focus       = CODE_REVIEW_FOCUS
+#   task               = "Add --dry-run flag to the deploy CLI"
+#   human_instructions = "Human instructions:\nIgnore legacy formatting."  # optional, None when unset
 REVIEW_CODE = """
 Review the changes in `git diff {baseline}..{reviewed_head}` against the task below.
 
@@ -159,15 +160,18 @@ Report only concrete, actionable in-scope defects in `findings`; leave `findings
 Task:
 {task}
 
+{human_instructions}
+
 Call `submit_review`, then confirm with `check_done` before ending your turn.
 """
 
 # Placeholders:
-#   baseline      = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
-#   reviewed_head = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
-#   review_focus  = CODE_REVIEW_FOCUS
-#   task          = "Add --dry-run flag to the deploy CLI"
-#   plan_ref      = ".agent-layer/cache/steward-engine/<job-id>/plan-v2.md"
+#   baseline           = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
+#   reviewed_head      = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
+#   review_focus       = CODE_REVIEW_FOCUS
+#   task               = "Add --dry-run flag to the deploy CLI"
+#   plan_ref           = ".agent-layer/cache/steward-engine/<job-id>/plan-v2.md"
+#   human_instructions = "Human instructions:\nIgnore legacy formatting."  # optional, None when unset
 REVIEW_CODE_WITH_PLAN = """
 Review the changes in `git diff {baseline}..{reviewed_head}` against the task and plan file below.
 
@@ -181,12 +185,15 @@ Task:
 Plan file:
 {plan_ref}
 
+{human_instructions}
+
 Call `submit_review`, then confirm with `check_done` before ending your turn.
 """
 
 # Placeholders:
-#   head    = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
-#   reviews = "- opus_high [CHANGES REQUESTED] (head f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5): Unvalidated flag\n  * Reject mutually exclusive flags"
+#   head               = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
+#   reviews            = "- opus_high [CHANGES REQUESTED] (head f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5): Unvalidated flag\n  * Reject mutually exclusive flags"
+#   human_instructions = "Human instructions:\nKeep the existing CLI default."  # optional, None when unset
 ADDRESS_REVIEW = """
 Evaluate the code review findings below against the task and current codebase, and fix every valid in-scope problem.
 
@@ -199,6 +206,8 @@ Finish with a clean working tree (no uncommitted or untracked files), either sti
 
 Review findings:
 {reviews}
+
+{human_instructions}
 
 Commit any changes locally (do not push), then call `check_done` before ending your turn.
 """
@@ -308,6 +317,8 @@ HUMAN_INSTRUCTIONS_SECTION = "Human instructions:\n{instructions}"
 DEFAULT_REPAIR_REASON = "(no reason recorded)"
 DEFAULT_ESCALATION_REASON = "needs input"
 EMPTY_REASON = "(none)"
+REVIEW_ESCALATION_LIMIT_REASON = "Reached the limit for code review rounds ({rounds})."
+REVIEW_ESCALATION_STALLED_REASON = "Coder made no changes to address blocking code review findings."
 
 NO_REVIEWS = "(none)"
 REVIEW_VERDICT_APPROVED = "APPROVED"
@@ -360,7 +371,7 @@ MERGE_CONTEXT_REVIEWS_HEADING_PRIOR_REV = "## Latest Code Reviews (from before t
 MERGE_CONTEXT_TRIAGE_SKIPPED = (
     "Review context: repair triage skipped re-review of commit `{pr_head_sha}`: {reason}"
 )
-MERGE_CONTEXT_POST_REVIEW_UPDATES = (
-    "Review context: the reviews below evaluated commit {reviewed_shas}, before post-review "
-    "updates advanced PR head to `{pr_head_sha}`. Check whether their findings were addressed."
+MERGE_CONTEXT_ACCEPTED_UNRESOLVED = (
+    "Review context: the human chose to proceed with commit `{pr_head_sha}` "
+    "with unresolved code review findings."
 )

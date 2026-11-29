@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import re
 import textwrap
+from collections.abc import Sequence
 from typing import Any
 
 from castle_steward_coding import prompt_templates as tpl
 from castle_steward_coding.models import (
     CodeStateBase,
     PullRequest,
+    ReviewEscalationState,
     ReviewItem,
+    ReviewRecord,
     ShipStateBase,
     WorkflowState,
 )
@@ -19,7 +22,7 @@ _STANDALONE_FIELD_RE = re.compile(r"\{(\w+)\}")
 
 
 def _render(template: str, **fields: Any) -> str:
-    """Dedent template, omit empty standalone placeholder lines, and format values verbatim."""
+    """Dedent template, omit None standalone placeholder lines, and format values verbatim."""
     lines = textwrap.dedent(template).strip().splitlines()
     kept = [
         line
@@ -27,19 +30,14 @@ def _render(template: str, **fields: Any) -> str:
         if not (
             (match := _STANDALONE_FIELD_RE.fullmatch(line.strip()))
             and match.group(1) in fields
-            and not str(fields[match.group(1)])
+            and fields[match.group(1)] is None
         )
     ]
     cleaned_template = re.sub(r"\n{3,}", "\n\n", "\n".join(kept))
     return cleaned_template.format(**fields)
 
 
-def _format_reviews(state: WorkflowState, *, stage: str, revision: int | None = None) -> str:
-    items = [
-        r
-        for r in state.reviews
-        if r.stage == stage and (revision is None or r.revision == revision)
-    ]
+def _format_reviews(items: Sequence[ReviewRecord]) -> str:
     if not items:
         return tpl.NO_REVIEWS
     lines: list[str] = []
@@ -69,35 +67,25 @@ def _format_reviews(state: WorkflowState, *, stage: str, revision: int | None = 
     return "\n".join(lines)
 
 
-def _latest_code_review_revision(state: WorkflowState) -> int | None:
-    code_revs = [r.revision for r in state.reviews if r.stage == "code"]
-    if not code_revs:
-        return None
-    return state.revision if state.revision in code_revs else max(code_revs)
+def _latest_code_review_target(state: WorkflowState) -> tuple[int, str] | None:
+    if (head := state.latest_code_review_head()) is not None:
+        return state.revision, head
+    for r in reversed(state.reviews):
+        if r.stage == "code" and r.head_sha is not None:
+            return r.revision, r.head_sha
+    return None
 
 
-def _format_review_context_note(
-    state: WorkflowState, pr_head_sha: str, reviewed_revision: int | None
-) -> str:
+def _format_review_context_note(state: ShipStateBase, pr_head_sha: str) -> str | None:
     rev = state.current_revision
     if rev is not None and rev.triage is not None and not rev.triage.needs_code_review:
         return tpl.MERGE_CONTEXT_TRIAGE_SKIPPED.format(
             pr_head_sha=pr_head_sha,
             reason=rev.triage.reason,
         )
-    if reviewed_revision is None:
-        return ""
-    rev_reviews = [
-        r for r in state.reviews if r.stage == "code" and r.revision == reviewed_revision
-    ]
-    reviewed_shas = sorted({r.head_sha for r in rev_reviews if r.head_sha})
-    if pr_head_sha and reviewed_shas and reviewed_shas != [pr_head_sha]:
-        listed = ", ".join(f"`{sha}`" for sha in reviewed_shas)
-        return tpl.MERGE_CONTEXT_POST_REVIEW_UPDATES.format(
-            reviewed_shas=listed,
-            pr_head_sha=pr_head_sha,
-        )
-    return ""
+    if state.accepted_unresolved_head(pr_head_sha):
+        return tpl.MERGE_CONTEXT_ACCEPTED_UNRESOLVED.format(pr_head_sha=pr_head_sha)
+    return None
 
 
 def _render_pr_section(pr: PullRequest, pr_head_sha: str) -> str:
@@ -124,7 +112,7 @@ def _render_pr_section(pr: PullRequest, pr_head_sha: str) -> str:
         pr_number=pr.number,
         url_suffix=url_suffix,
         head_sha=pr_head_sha,
-        readiness_lines="\n".join(readiness_lines),
+        readiness_lines="\n".join(readiness_lines) or None,
     )
 
 
@@ -171,22 +159,20 @@ def _render_prior_verdicts_section(pr: PullRequest) -> str:
     )
 
 
-def _render_reviews_section(state: WorkflowState, pr_head_sha: str) -> str:
-    reviewed_rev = _latest_code_review_revision(state)
+def _render_reviews_section(state: ShipStateBase, pr_head_sha: str) -> str:
+    target = _latest_code_review_target(state)
     heading = (
         tpl.MERGE_CONTEXT_REVIEWS_HEADING_PRIOR_REV
-        if reviewed_rev is not None and reviewed_rev != state.revision
+        if target is not None and target[0] != state.revision
         else tpl.MERGE_CONTEXT_REVIEWS_HEADING
     )
     reviews = (
-        _format_reviews(state, stage="code", revision=reviewed_rev)
-        if reviewed_rev is not None
-        else tpl.NO_REVIEWS
+        _format_reviews(state.code_reviews_for(*target)) if target is not None else tpl.NO_REVIEWS
     )
     return _render(
         tpl.MERGE_CONTEXT_REVIEWS_SECTION,
         heading=heading,
-        review_note=_format_review_context_note(state, pr_head_sha, reviewed_rev),
+        review_note=_format_review_context_note(state, pr_head_sha),
         reviews=reviews,
     )
 
@@ -205,8 +191,8 @@ def render_merge_gate_context(state: ShipStateBase, pr: PullRequest) -> str:
     return "\n\n".join(section for section in sections if section) + "\n"
 
 
-def _format_human_instructions(raw: str | None) -> str:
-    return tpl.HUMAN_INSTRUCTIONS_SECTION.format(instructions=raw) if raw is not None else ""
+def _format_human_instructions(raw: str | None) -> str | None:
+    return tpl.HUMAN_INSTRUCTIONS_SECTION.format(instructions=raw) if raw is not None else None
 
 
 def task_summary(state: WorkflowState) -> str:
@@ -236,7 +222,7 @@ def revise_plan_prompt(state: CodeStateBase) -> str:
     return _render(
         tpl.REVISE_PLAN,
         plan_ref=plan.ref,
-        reviews=_format_reviews(state, stage="plan"),
+        reviews=_format_reviews([r for r in state.reviews if r.stage == "plan"]),
     )
 
 
@@ -259,6 +245,7 @@ def implement_prompt(state: CodeStateBase) -> str:
 
 
 def review_code_prompt(item: ReviewItem) -> str:
+    human_instructions = _format_human_instructions(item.human_instructions)
     if item.plan_ref:
         return _render(
             tpl.REVIEW_CODE_WITH_PLAN,
@@ -267,6 +254,7 @@ def review_code_prompt(item: ReviewItem) -> str:
             review_focus=tpl.CODE_REVIEW_FOCUS,
             task=item.task,
             plan_ref=item.plan_ref,
+            human_instructions=human_instructions,
         )
     return _render(
         tpl.REVIEW_CODE,
@@ -274,6 +262,7 @@ def review_code_prompt(item: ReviewItem) -> str:
         reviewed_head=item.reviewed_head,
         review_focus=tpl.CODE_REVIEW_FOCUS,
         task=item.task,
+        human_instructions=human_instructions,
     )
 
 
@@ -281,8 +270,21 @@ def address_review_prompt(state: WorkflowState) -> str:
     return _render(
         tpl.ADDRESS_REVIEW,
         head=state.head,
-        reviews=_format_reviews(state, stage="code", revision=state.revision),
+        reviews=_format_reviews(state.blocking_code_reviews()),
+        human_instructions=_format_human_instructions(
+            state.address_review_instructions()
+            if isinstance(state, ReviewEscalationState)
+            else None
+        ),
     )
+
+
+def review_escalation_reason(state: WorkflowState) -> str:
+    rev = state.current_revision
+    assert rev is not None and state.setup is not None
+    if rev.review_rounds >= state.setup.config.max_code_review_rounds:
+        return tpl.REVIEW_ESCALATION_LIMIT_REASON.format(rounds=rev.review_rounds)
+    return tpl.REVIEW_ESCALATION_STALLED_REASON
 
 
 def ship_pr_prompt(state: ShipStateBase) -> str:
@@ -292,10 +294,10 @@ def ship_pr_prompt(state: ShipStateBase) -> str:
                 tpl.SHIP_PR_UPDATE,
                 head=state.head,
                 pr_number=state.initial_pr_number,
-                readiness_note="",
+                readiness_note=None,
             )
         return _render(tpl.SHIP_PR_INITIAL, head=state.head)
-    readiness_note = ""
+    readiness_note: str | None = None
     if (
         (last := state.pr.current).merge is not None
         and last.merge.status == "readiness_changed"

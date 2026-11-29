@@ -6,7 +6,15 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, StringConstraints, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictInt,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from castle_steward_coding.github import MergeMethod, MergeResult, PrReadiness
@@ -42,6 +50,7 @@ class CodingConfig(BaseModel):
     routing: RoutingPolicy = Field(default_factory=RoutingPolicy)
     artifact_mirror_dir: Path = Path(".agent-layer/cache/steward-engine")
     allow_unattended_merge: bool = False
+    max_code_review_rounds: int = Field(default=3, ge=1)
     max_auto_repairs: int = Field(default=1, ge=0)
     max_readiness_retries: int = Field(default=3, ge=0)
     merge_method: MergeMethod = "squash"
@@ -171,6 +180,7 @@ class CodeRevision(BaseModel):
 
     base_sha: _NonBlankStr  # Pre-revision commit SHA (lineage & diff base for verify/review/triage)
     head_sha: _NonBlankStr  # Latest verified SHA (== base_sha at baseline before implement)
+    review_rounds: int = Field(default=0, ge=0)  # Completed review rounds since start or retry
     triage: RepairTriageVerdict | None = None  # Post-repair triage (populated on revisions >= 1)
 
 
@@ -239,6 +249,24 @@ class EscalationRecord(BaseModel):
     reason: _NonBlankStr  # Failure reason presented to the human
     action: Literal["retry", "abort"]  # Human escalation decision
     instructions: _NonBlankStr | None = None  # Optional live human retry instructions
+
+
+class ReviewEscalationRecord(BaseModel):
+    """Recorded human escalation pause and reply for the code-review loop."""
+
+    model_config = _STATE_MODEL_CONFIG
+
+    revision: int = Field(ge=0)
+    head_sha: _NonBlankStr
+    reason: _NonBlankStr
+    action: Literal["retry", "proceed", "abort"]
+    instructions: _NonBlankStr | None = None
+
+    @model_validator(mode="after")
+    def _reject_non_retry_instructions(self) -> ReviewEscalationRecord:
+        if self.instructions is not None and self.action != "retry":
+            raise ValueError("instructions are only allowed when action is 'retry'")
+        return self
 
 
 class RetryCounters(BaseModel):
@@ -333,6 +361,62 @@ class WorkflowState(BaseModel, ABC):
             latest[name].approved and not latest[name].findings for name in reviewers
         )
 
+    def code_reviews_for(self, revision: int, head_sha: str) -> list[ReviewRecord]:
+        return [
+            r
+            for r in self.reviews
+            if r.stage == "code" and r.revision == revision and r.head_sha == head_sha
+        ]
+
+    def latest_code_review_head(self) -> str | None:
+        for r in reversed(self.reviews):
+            if r.stage == "code" and r.revision == self.revision and r.head_sha:
+                return r.head_sha
+        return None
+
+    def blocking_code_reviews(self) -> list[ReviewRecord]:
+        head = self.latest_code_review_head()
+        return (
+            [r for r in self.code_reviews_for(self.revision, head) if not r.approved or r.findings]
+            if head
+            else []
+        )
+
+
+class ReviewEscalationState(WorkflowState):
+    """Shared code-review escalation channel for interactive coding workflows."""
+
+    review_escalations: AppendList[ReviewEscalationRecord] = Field(default_factory=list)
+
+    def address_review_instructions(self) -> str | None:
+        last = self.review_escalations[-1] if self.review_escalations else None
+        if (
+            last
+            and last.action == "retry"
+            and last.revision == self.revision
+            and last.head_sha == self.head
+        ):
+            return last.instructions
+        return None
+
+    def review_code_instructions(self) -> str | None:
+        head = self.latest_code_review_head()
+        notes = [
+            e.instructions
+            for e in self.review_escalations
+            if e.action == "retry"
+            and e.revision == self.revision
+            and e.head_sha == head
+            and e.instructions
+        ]
+        return "\n".join(notes) if head and notes else None
+
+    def accepted_unresolved_head(self, head_sha: str) -> bool:
+        return any(
+            e.action == "proceed" and e.revision == self.revision and e.head_sha == head_sha
+            for e in self.review_escalations
+        )
+
 
 class CodeStateBase(WorkflowState):
     """Shared coordination and plan channels for code-stage workflows."""
@@ -350,14 +434,14 @@ class CodeStateBase(WorkflowState):
         return self.plans[-1] if self.plans else None
 
 
-class CodeState(CodeStateBase):
+class CodeState(CodeStateBase, ReviewEscalationState):
     """Durable checkpoint state for `code`."""
 
     input: CodeInput
     assignment: Assignment | None = None
 
 
-class ShipStateBase(WorkflowState):
+class ShipStateBase(ReviewEscalationState):
     """Shared PR, escalation, and retry channels for `ship` and `code-and-ship`."""
 
     input: _WorkflowInput
@@ -437,6 +521,7 @@ class ReviewItem(BaseModel):
     plan_ref: _NonEmptyStr | None = None
     baseline: _NonBlankStr | None = None
     reviewed_head: _NonBlankStr | None = None
+    human_instructions: _NonBlankStr | None = None
 
     def to_review(self, findings: ReviewFindings) -> ReviewRecord:
         return ReviewRecord(
@@ -460,3 +545,18 @@ class EscalationReply(BaseModel):
 
     action: Literal["retry", "abort"]
     instructions: _NonBlankStr | None = None
+
+
+class ReviewEscalationReply(BaseModel):
+    """Human reply to an `escalate_review` wait pause."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    action: Literal["retry", "proceed", "abort"]
+    instructions: _NonBlankStr | None = None
+
+    @model_validator(mode="after")
+    def _reject_non_retry_instructions(self) -> ReviewEscalationReply:
+        if self.instructions is not None and self.action != "retry":
+            raise ValueError("instructions are only allowed when action is 'retry'")
+        return self
