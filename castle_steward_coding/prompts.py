@@ -8,6 +8,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from castle_steward_coding import prompt_templates as tpl
+from castle_steward_coding.github import PrComment
 from castle_steward_coding.models import (
     CodeReview,
     CodeReviewItem,
@@ -15,6 +16,7 @@ from castle_steward_coding.models import (
     FindingStatus,
     PlanReview,
     PlanReviewItem,
+    PrCommentStatus,
     PullRequest,
     ReviewEscalationCause,
     ReviewEscalationState,
@@ -210,6 +212,46 @@ def _render_findings_section(template: str, items: Sequence[FindingStatus]) -> s
     return _render(template, entries="\n".join(_format_finding_status(item) for item in items))
 
 
+def _format_pr_comments(items: Sequence[PrComment]) -> str:
+    blocks: list[str] = []
+    for c in items:
+        meta = [c.author]
+        if c.location:
+            meta.append(c.location)
+        if c.outdated:
+            meta.append(tpl.PR_COMMENT_OUTDATED)
+        header = tpl.PR_COMMENT_HEADER.format(
+            comment_id=c.id,
+            requirement=tpl.PR_COMMENT_REQUIRED if c.required else tpl.PR_COMMENT_OPTIONAL,
+            meta=", ".join(meta),
+        )
+        blocks.append(f"{header}\n{textwrap.indent(c.body, '  ')}")
+    return "\n".join(blocks)
+
+
+def _render_open_pr_comments_section(state: ShipStateBase) -> str:
+    items = state.open_pr_comments()
+    if not items:
+        return ""
+    return _render(tpl.MERGE_CONTEXT_OPEN_PR_COMMENTS_SECTION, entries=_format_pr_comments(items))
+
+
+def _render_pr_comment_statuses_section(template: str, items: Sequence[PrCommentStatus]) -> str:
+    if not items:
+        return ""
+    entries = [
+        tpl.PR_COMMENT_STATUS_LINE.format(
+            comment_id=item.comment.id,
+            author=item.comment.author,
+            disposition=item.disposition,
+            reason=item.reason,
+            body=textwrap.indent(item.comment.body, "  "),
+        )
+        for item in items
+    ]
+    return _render(template, entries="\n".join(entries))
+
+
 def render_merge_gate_context(state: ShipStateBase, pr: PullRequest) -> str:
     """Render the per-attempt Markdown context artifact read by `merge_gate`."""
     readiness = pr.current.readiness
@@ -222,6 +264,13 @@ def render_merge_gate_context(state: ShipStateBase, pr: PullRequest) -> str:
         _render_reviews_section(state, pr_head_sha),
         _render_findings_section(tpl.MERGE_CONTEXT_UNRESOLVED_SECTION, state.unresolved_findings()),
         _render_findings_section(tpl.MERGE_CONTEXT_DEFERRED_SECTION, state.deferred_findings()),
+        _render_open_pr_comments_section(state),
+        _render_pr_comment_statuses_section(
+            tpl.MERGE_CONTEXT_DEFERRED_PR_COMMENTS_SECTION, state.deferred_pr_comments()
+        ),
+        _render_pr_comment_statuses_section(
+            tpl.MERGE_CONTEXT_DISAGREED_PR_COMMENTS_SECTION, state.disagreed_pr_comments()
+        ),
     ]
     return "\n\n".join(section for section in sections if section) + "\n"
 
@@ -342,28 +391,10 @@ def review_escalation_reason(state: WorkflowState) -> str:
 
 
 def ship_pr_prompt(state: ShipStateBase) -> str:
-    if state.pr is None:
-        if state.initial_pr_number is not None:
-            return _render(
-                tpl.SHIP_PR_UPDATE,
-                head=state.head,
-                pr_number=state.initial_pr_number,
-                readiness_note=None,
-            )
+    pr_number = state.pr.number if state.pr is not None else state.initial_pr_number
+    if pr_number is None:
         return _render(tpl.SHIP_PR_INITIAL, head=state.head)
-    readiness_note: str | None = None
-    if (
-        (last := state.pr.current).merge is not None
-        and last.merge.status == "readiness_changed"
-        and last.head_sha == state.head
-    ):
-        readiness_note = tpl.READINESS_CHANGED_NOTE.format(reasons="; ".join(last.merge.reasons))
-    return _render(
-        tpl.SHIP_PR_UPDATE,
-        head=state.head,
-        pr_number=state.pr.number,
-        readiness_note=readiness_note,
-    )
+    return _render(tpl.SHIP_PR_UPDATE, head=state.head, pr_number=pr_number)
 
 
 def merge_gate_prompt(state: ShipStateBase) -> str:
@@ -388,6 +419,8 @@ def format_repair_reason(state: ShipStateBase, *, default: str = "") -> str:
         return tpl.REPAIR_CAUSE_READINESS_CHANGED.format(reasons=joined)
     if cause.kind == "pr_not_ready":
         return tpl.REPAIR_CAUSE_PR_NOT_READY.format(reasons=joined)
+    if cause.kind == "pr_comments":
+        return tpl.REPAIR_CAUSE_PR_COMMENTS.format(reasons=joined)
     return joined or default
 
 
@@ -395,13 +428,30 @@ def escalation_reason(state: ShipStateBase) -> str:
     return format_repair_reason(state, default=tpl.DEFAULT_ESCALATION_REASON)
 
 
-def repair_prompt(state: ShipStateBase) -> str:
+def resolve_pr_blockers_prompt(
+    state: ShipStateBase, *, require_new_commit: bool | None = None
+) -> str:
     assert state.pr is not None
+    if require_new_commit is None:
+        require_new_commit = state.requires_pr_repair_commit()
+    open_comments = state.open_pr_comments()
+    pr_comments = (
+        tpl.PR_COMMENTS_SECTION.format(entries=_format_pr_comments(open_comments))
+        if open_comments
+        else None
+    )
+    commit_requirement = (
+        tpl.RESOLVE_PR_COMMIT_REQUIRED.format(head=state.head)
+        if require_new_commit
+        else tpl.RESOLVE_PR_COMMIT_OPTIONAL.format(head=state.head)
+    )
     return _render(
-        tpl.REPAIR,
+        tpl.RESOLVE_PR_BLOCKERS,
         pr_number=state.pr.number,
         head=state.head,
+        commit_requirement=commit_requirement,
         reason=format_repair_reason(state, default=tpl.DEFAULT_REPAIR_REASON),
+        pr_comments=pr_comments,
         human_instructions=_format_human_instructions(state.repair_instructions()),
     )
 

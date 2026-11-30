@@ -1,6 +1,6 @@
 """Coding workflow package registered via the `castle_steward_engine.workflows` entry point."""
 
-from castle_steward_coding.github import MergeResult, PrReadiness
+from castle_steward_coding.github import MergeResult, PrComment, PrReadiness
 from castle_steward_coding.models import (
     CodeAndShipState,
     CodeInput,
@@ -11,6 +11,7 @@ from castle_steward_coding.models import (
     FindingStatus,
     MergeApprovalPayload,
     MergeApprovalReply,
+    PrCommentStatus,
     PrEscalationPayload,
     PrRef,
     ReviewEscalationPayload,
@@ -50,6 +51,8 @@ __all__ = [
     "MergeApprovalPayload",
     "MergeApprovalReply",
     "MergeResult",
+    "PrComment",
+    "PrCommentStatus",
     "PrEscalationPayload",
     "PrReadiness",
     "PrRef",

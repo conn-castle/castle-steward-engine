@@ -223,21 +223,18 @@ Commit any changes locally (do not push), call `submit_review_response` with `he
 SHIP_PR_INITIAL = """
 Push commit `{head}` and open a non-draft pull request for it with a clear title and summary derived from the changes. If this branch already has an open pull request, update that one instead (and mark it ready for review if it is a draft).
 
-Push `{head}` as-is with a clean working tree. Do not edit, create, or delete any files in the repository or change `HEAD`.
+Push `{head}` as-is with a clean working tree. Do not edit, create, or delete any files in the repository or change `HEAD`. Do not post GitHub PR comments.
 
 Call `check_done` before ending your turn.
 """
 
 # Placeholders:
-#   head           = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
-#   pr_number      = 42
-#   readiness_note = "Previous merge aborted because PR readiness changed: PR mergeStateStatus is DIRTY. Do not fix readiness in this step; later steps handle it."  # optional, blank when unset
+#   head      = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
+#   pr_number = 42
 SHIP_PR_UPDATE = """
 Push commit `{head}` to existing PR #{pr_number}. Do not open a new pull request; ensure PR #{pr_number} is open and non-draft.
 
-Push `{head}` as-is with a clean working tree. Do not edit, create, or delete any files in the repository or change `HEAD`.
-
-{readiness_note}
+Push `{head}` as-is with a clean working tree. Do not edit, create, or delete any files in the repository or change `HEAD`. Do not post GitHub PR comments.
 
 Call `check_done` before ending your turn.
 """
@@ -248,7 +245,7 @@ Call `check_done` before ending your turn.
 #   task        = "Add --dry-run flag to the deploy CLI"
 #   context_ref = ".agent-layer/cache/steward-engine/<job-id>/merge-context-a1.md"
 MERGE_GATE = """
-Decide the next action for PR #{pr_number} at commit `{pr_head_sha}`. Inspect live PR checks and mergeability on GitHub via `gh`, and read the context file below for local review findings, prior merge gate verdicts, and any human escalation instructions (human instructions outrank earlier verdicts and reviews). Do not edit, create, or delete any files in the repository.
+Decide the next action for PR #{pr_number} at commit `{pr_head_sha}`. Inspect live PR checks and mergeability on GitHub via `gh` (read-only), and read the context file below for local review findings, PR feedback, prior merge gate verdicts, and any human escalation instructions (human instructions outrank earlier verdicts and reviews). Do not edit, create, or delete any files in the repository.
 
 - `merge` — The PR is mergeable at its exact current head, every required check and repository gate is green, any repo-specific PR policy criteria are met, the task and any human instructions are satisfied, and no valid in-scope review finding remains unaddressed.
 - `request_human_approval` — Technically ready to merge, but involves judgment or risk the agent cannot responsibly approve on the user's behalf (such as architectural choices with lasting consequences, subjective end-user changes, security/data/operational risk, or irreversible actions).
@@ -267,24 +264,30 @@ Call `submit_gate_decision` for commit `{pr_head_sha}`, then confirm with `check
 # Placeholders:
 #   pr_number          = 42
 #   head               = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
+#   commit_requirement = "Commit your fix on top of `f6e5d4c3...` (a new commit is required this round)."
 #   reason             = "PR not ready: check 'ci' concluded FAILURE"
-#   human_instructions = "Human instructions:\nFix the timeout in test_deploy_cli instead of skipping the test."  # optional, blank when unset
-REPAIR = """
-Fix what is blocking PR #{pr_number} from merging.
+#   pr_comments        = "Open PR comments:\n- [thread-1] (required) alice, a.py:1:\n  Fix guard"  # optional, None when empty
+#   human_instructions = "Human instructions:\nFix the timeout in test_deploy_cli instead of skipping the test."  # optional, None when unset
+RESOLVE_PR_BLOCKERS = """
+Resolve what is blocking PR #{pr_number} from merging.
 
-- Diagnose and fix the root cause of the problem below rather than working around it.
+- Diagnose and fix the root cause of the blocking issue below rather than working around it.
 - If a CI or GitHub check failed, inspect its logs on GitHub before choosing a fix.
 - If the branch has merge conflicts, fetch and merge the PR's base branch rather than rebasing so `{head}` stays an ancestor.
-- Run appropriate checks for your final changes and fix any failures before committing; reuse valid results when the tree has not changed.
+- For any open PR comments listed below, fix valid in-scope issues, defer out-of-scope or pre-existing work, or disagree when a request is wrong or harmful.
+- Do not post PR comments on GitHub — your `submit_pr_resolution` responses are posted automatically.
+- Before committing code changes, run relevant checks and fix failures (no need to re-run checks that already passed on unchanged code).
 
-Finish with a clean working tree (no uncommitted or untracked files) and at least one new commit descending from `{head}`. Do not amend, rebase, or rewind.
+Leave the working tree clean (no uncommitted or untracked files) and do not push, amend, rebase, or rewind `{head}`. {commit_requirement}
 
 Blocking issue:
 {reason}
 
+{pr_comments}
+
 {human_instructions}
 
-Commit your changes locally (do not push), then call `check_done` before ending your turn.
+Call `submit_pr_resolution` once with the final `head_sha` and one response (`fixed`, `deferred`, or `disagreed`) for every required `[comment_id]` listed above, then call `check_done` before ending your turn.
 """
 
 # Placeholders:
@@ -313,12 +316,22 @@ Call `submit_repair_triage` for commit `{head}`, then confirm with `check_done` 
 
 # --- Conditional and formatted text snippets ---
 
-READINESS_CHANGED_NOTE = (
-    "Previous merge aborted because PR readiness changed: {reasons}. "
-    "Do not fix readiness in this step; later steps handle it."
-)
 REPAIR_CAUSE_READINESS_CHANGED = "PR readiness changed: {reasons}"
 REPAIR_CAUSE_PR_NOT_READY = "PR not ready: {reasons}"
+REPAIR_CAUSE_PR_COMMENTS = "Open PR comments: {reasons}"
+RESOLVE_PR_COMMIT_REQUIRED = (
+    "Commit your fix on top of `{head}` (a new commit is required this round)."
+)
+RESOLVE_PR_COMMIT_OPTIONAL = (
+    "If you make code changes (or mark any comment `fixed`), commit them on top of `{head}`; "
+    "if you are only deferring or disagreeing with PR comments, leave `HEAD` at `{head}`."
+)
+PR_COMMENTS_SECTION = "Open PR comments:\n{entries}"
+PR_COMMENT_HEADER = "- [{comment_id}] ({requirement}) {meta}:"
+PR_COMMENT_REQUIRED = "required"
+PR_COMMENT_OPTIONAL = "optional"
+PR_COMMENT_OUTDATED = "outdated"
+PR_COMMENT_STATUS_LINE = "- [{comment_id}] ({author}) — {disposition}: {reason}\n{body}"
 HUMAN_INSTRUCTIONS_SECTION = "Human instructions:\n{instructions}"
 DEFAULT_REPAIR_REASON = "(no reason recorded)"
 DEFAULT_ESCALATION_REASON = "needs input"
@@ -390,5 +403,17 @@ The human chose to proceed past these unresolved local code review findings.
 """
 MERGE_CONTEXT_DEFERRED_SECTION = """
 ## Deferred Code Review Findings
+{entries}
+"""
+MERGE_CONTEXT_OPEN_PR_COMMENTS_SECTION = """
+## Open Pull Request Feedback
+{entries}
+"""
+MERGE_CONTEXT_DEFERRED_PR_COMMENTS_SECTION = """
+## Deferred Pull Request Comments
+{entries}
+"""
+MERGE_CONTEXT_DISAGREED_PR_COMMENTS_SECTION = """
+## Disagreed Pull Request Comments
 {entries}
 """

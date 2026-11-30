@@ -32,7 +32,9 @@ from castle_steward_coding import (
 from castle_steward_coding.github import (
     GitHubError,
     MergeResult,
+    PrComment,
     PrReadiness,
+    fetch_pr_comments,
     is_ignored,
     merge_pr_exact_head,
     pr_readiness,
@@ -54,6 +56,7 @@ from castle_steward_coding.models import (
     PlanReviewItem,
     PlanVersion,
     PrAttempt,
+    PrCommentStatus,
     PrEscalationPayload,
     PullRequest,
     RepairTriageVerdict,
@@ -72,7 +75,7 @@ from castle_steward_coding.prompts import (
     implement_prompt,
     merge_gate_prompt,
     render_merge_gate_context,
-    repair_prompt,
+    resolve_pr_blockers_prompt,
     review_code_prompt,
     review_plan_prompt,
     revise_plan_prompt,
@@ -85,6 +88,8 @@ from castle_steward_coding.tools import (
     CodeReviewFindings,
     FindingResponse,
     PlanReviewFindings,
+    PrCommentResponse,
+    PrResolutionSubmission,
     ReviewResponseSubmission,
     TaskAssessment,
     WrittenPlan,
@@ -172,7 +177,6 @@ if args[:2] == ["pr", "view"]:
     flips = st.get("flip_dirty_on_views", [])
     if st.get("flip_dirty_on_view") == v or v in flips:
         mstatus = "DIRTY"
-        st["mergeStateStatus"] = "DIRTY"
     save(st)
     print(json.dumps({{
         "number": st["number"],
@@ -200,6 +204,54 @@ elif args[:2] == ["pr", "merge"]:
     st["merges"] = st.get("merges", 0) + 1
     save(st)
     print("merged")
+elif args[:1] == ["api"]:
+    rest = args[1:]
+    slurp = "--paginate" in rest and "--slurp" in rest
+    rest = [a for a in rest if a not in ("--paginate", "--slurp")]
+    endpoint = rest[0]
+    if slurp:
+        if endpoint == "graphql":
+            pages = st.get("graphql_pages")
+            if pages is None:
+                pages = [{{"data": {{"repository": {{"pullRequest": {{
+                    "reviewThreads": {{"nodes": st.get("review_threads", [])}},
+                }}}}}}}}]
+            print(json.dumps(pages))
+        elif endpoint.endswith("/pulls/" + str(st["number"]) + "/reviews"):
+            print(json.dumps(st.get("review_pages", [st.get("reviews", [])])))
+        elif endpoint.endswith("/issues/" + str(st["number"]) + "/comments"):
+            print(json.dumps(st.get("issue_comment_pages", [st.get("issue_comments", [])])))
+        else:
+            sys.stderr.write(f"unsupported gh api endpoint: {{endpoint}}\\n")
+            sys.exit(2)
+    else:
+        if "-F" in rest:
+            sys.stderr.write("must use -f, not -F, for reply body\\n")
+            sys.exit(2)
+        body = rest[rest.index("-f") + 1].removeprefix("body=")
+        rid = st.get("next_reply_id", 1000)
+        st["next_reply_id"] = rid + 1
+        ts = f"2026-01-01T00:00:{{rid % 60:02d}}Z"
+        posted = st.setdefault("posted_replies", [])
+        posted.append({{"endpoint": endpoint, "id": rid, "body": body}})
+        if endpoint.endswith("/replies"):
+            root_id = int(endpoint.split("/")[-2])
+            reply_node = {{
+                "fullDatabaseId": str(rid), "author": {{"login": "pr-owner"}}, "body": body,
+                "url": f"https://example.test/c/{{rid}}", "createdAt": ts, "updatedAt": ts,
+            }}
+            for t in st.get("review_threads", []):
+                nodes = t.setdefault("comments", {{}}).setdefault("nodes", [])
+                if nodes and nodes[0].get("fullDatabaseId") == str(root_id):
+                    nodes.append(reply_node)
+                    break
+        else:
+            st.setdefault("issue_comments", []).append({{
+                "id": rid, "body": body, "user": {{"login": "pr-owner", "type": "User"}},
+                "created_at": ts, "updated_at": ts, "html_url": f"https://example.test/i/{{rid}}",
+            }})
+        save(st)
+        print(json.dumps({{"id": rid}}))
 else:
     sys.stderr.write(f"unsupported gh args: {{args}}\\n")
     sys.exit(2)
@@ -209,6 +261,18 @@ else:
     gh.chmod(gh.stat().st_mode | stat.S_IEXEC)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
     return state_file
+
+
+def _gh_pr_state(num: int, head: str = "", **extra: Any) -> dict[str, Any]:
+    return {
+        "number": num,
+        "url": f"https://example.test/pr/{num}",
+        "state": "OPEN",
+        "headRefOid": head,
+        "headRefName": "feat/task",
+        "baseRefName": "main",
+        **extra,
+    }
 
 
 def _base_input(
@@ -273,19 +337,11 @@ def test_setup_filters_session_mcp_and_idempotent_already_merged_replay(
 
     sha = _git(repo, "rev-parse", "HEAD")
     gh_file = _install_fake_gh(
-        tmp_path / "gh",
-        monkeypatch,
-        {
-            "number": 5,
-            "url": "https://example.test/pr/5",
-            "state": "MERGED",
-            "headRefOid": sha,
-            "headRefName": "feat/task",
-            "baseRefName": "main",
-            "mergeCommit": "abc123",
-        },
+        tmp_path / "gh", monkeypatch, _gh_pr_state(5, sha, state="MERGED", mergeCommit="abc123")
     )
-    res = merge_pr_exact_head(repo, 5, sha)
+    res, _ = merge_pr_exact_head(
+        repo, 5, sha, expected_comment_keys=frozenset(), excluded_reply_ids={}
+    )
     assert res.status == "merged" and res.merge_commit_sha == "abc123"
     assert json.loads(gh_file.read_text()).get("merges", 0) == 0
 
@@ -297,16 +353,11 @@ def test_plan_artifacts_validations_pending_ci_session_continuity_and_merge(
     gh_file = _install_fake_gh(
         tmp_path / "gh",
         monkeypatch,
-        {
-            "number": 42,
-            "url": "https://example.test/pr/42",
-            "state": "OPEN",
-            "pending_views": 4,
-            "headRefOid": "",
-            "headRefName": "feat/task",
-            "baseRefName": "main",
-            "checks": [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
-        },
+        _gh_pr_state(
+            42,
+            pending_views=4,
+            checks=[{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+        ),
     )
     checks_done = {
         "dirty": False,
@@ -504,18 +555,7 @@ def test_clean_plan_and_code_reviews_skip_revise_and_address(
 ) -> None:
     repo = _init_repo(tmp_path, gitignore_path=".agent-layer/.gitignore", gitignore="/cache/\n")
     baseline = _git(repo, "rev-parse", "HEAD")
-    gh_file = _install_fake_gh(
-        tmp_path / "gh",
-        monkeypatch,
-        {
-            "number": 3,
-            "url": "https://example.test/pr/3",
-            "state": "OPEN",
-            "headRefOid": "",
-            "headRefName": "feat/task",
-            "baseRefName": "main",
-        },
-    )
+    gh_file = _install_fake_gh(tmp_path / "gh", monkeypatch, _gh_pr_state(3))
     deleted_restored = False
 
     def handler(ctx: FakeTurnContext) -> None:
@@ -604,21 +644,13 @@ def test_approval_request_human_approval_and_readiness_changed(
         gh_file = _install_fake_gh(
             tmp_path / f"gh-{name}",
             monkeypatch,
-            {
-                "number": 7,
-                "url": "https://example.test/pr/7",
-                "state": "OPEN",
-                "headRefOid": "",
-                "headRefName": "feat/task",
-                "baseRefName": "main",
-                # ship_pr uses 2 views (check_done + read_outcome), check_readiness 3rd, merge 4th
-                "flip_dirty_on_view": 4 if flip_dirty else 0,
-            },
+            # ship_pr uses 2 views (check_done + read_outcome), check_readiness 3rd, merge 4th
+            _gh_pr_state(7, flip_dirty_on_view=4 if flip_dirty else 0),
         )
-        ships = 0
+        ships = gates = 0
 
         def handler(ctx: FakeTurnContext) -> None:
-            nonlocal ships
+            nonlocal ships, gates
             tool = ctx.active_turn.expects_tool
             check = ctx.active_turn.expects_check
             if tool == "submit_assessment":
@@ -634,14 +666,12 @@ def test_approval_request_human_approval_and_readiness_changed(
             elif check == "pr":
                 ships += 1
                 sha = _git(repo, "rev-parse", "HEAD")
-                if ships == 2:
-                    assert "existing PR #7" in ctx.prompt
-                    assert "Previous merge aborted because PR readiness changed" in ctx.prompt
                 _sync_gh_head(gh_file, sha, merge_state="CLEAN")
                 assert not ctx.call_tool("check_done", {}).is_error
             elif tool == "submit_gate_decision":
+                gates += 1
                 sha = _git(repo, "rev-parse", "HEAD")
-                use_dec = second_decision if (second_decision and ships >= 2) else decision
+                use_dec = second_decision if (second_decision and gates >= 2) else decision
                 reason = "architecture mismatch" if use_dec == "escalate" else "gate"
                 ctx.call_tool(
                     "submit_gate_decision",
@@ -667,7 +697,8 @@ def test_approval_request_human_approval_and_readiness_changed(
             eng.reply(jid, st.pending_waits[0].wait_id, {"approved": approve})
             st = eng.run(jid)
             if flip_dirty:
-                assert st.phase == "paused" and ships == 2
+                # merge_exact_head bounces directly to check_readiness without re-running ship_pr
+                assert st.phase == "paused" and ships == 1 and gates == 2
                 gate_calls = [c for c in al.calls if c.expects_tool == "submit_gate_decision"]
                 assert len(gate_calls) == 2 and all(not c.is_continue for c in gate_calls)
                 assert len({c.handle for c in gate_calls}) == 2
@@ -717,15 +748,7 @@ def test_repair_triage_escalation_retry_and_reviewer_continuity(
     gh_file = _install_fake_gh(
         tmp_path / "gh",
         monkeypatch,
-        {
-            "number": 9,
-            "url": "https://example.test/pr/9",
-            "state": "OPEN",
-            "headRefOid": "",
-            "headRefName": "feat/task",
-            "baseRefName": "main",
-            "checks": [{"name": "ci", "status": "COMPLETED", "conclusion": "FAILURE"}],
-        },
+        _gh_pr_state(9, checks=[{"name": "ci", "status": "COMPLETED", "conclusion": "FAILURE"}]),
     )
     commits: list[str] = []
     gates = 0
@@ -741,6 +764,10 @@ def test_repair_triage_escalation_retry_and_reviewer_continuity(
                 {"difficulty": "low", "needs_plan": False, "rationale": "small change"},
             )
         elif check == "commit":
+            sha = _commit(repo, "f.txt", "v1\n", "commit 1")
+            commits.append(sha)
+            assert not ctx.call_tool("check_done", {}).is_error
+        elif tool == "submit_pr_resolution":
             n = len(commits) + 1
             if n == 2:
                 assert "PR not ready: check 'ci' concluded FAILURE" in ctx.prompt
@@ -753,7 +780,7 @@ def test_repair_triage_escalation_retry_and_reviewer_continuity(
                 assert "add boundary guard" not in ctx.prompt and "gate-2" not in ctx.prompt
             sha = _commit(repo, "f.txt", f"v{n}\n", f"commit {n}")
             commits.append(sha)
-            assert not ctx.call_tool("check_done", {}).is_error
+            assert not ctx.call_tool(tool, {"head_sha": sha, "responses": []}).is_error
         elif tool == "submit_review_response":
             sha = _commit(repo, "f.txt", f"v{len(commits) + 1}\n", f"commit {len(commits) + 1}")
             commits.append(sha)
@@ -831,7 +858,7 @@ def test_repair_triage_escalation_retry_and_reviewer_continuity(
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
         jid = eng.start(
             "code-and-ship",
-            _base_input(repo, config={"allow_unattended_merge": True, "max_auto_repairs": 2}),
+            _base_input(repo, config={"allow_unattended_merge": True, "max_auto_resolutions": 2}),
         )
         st = eng.run(jid)
         assert st.phase == "paused" and st.pending_waits[0].kind == "escalation"
@@ -895,31 +922,23 @@ def test_settings_env_checkpoint_immunity_max_repairs_zero_and_bounded_readiness
 ) -> None:
     repo = _init_repo(tmp_path, gitignore="/.custom-cache/\n")
     monkeypatch.setenv("STEW_ENGINE_CODING_ALLOW_UNATTENDED_MERGE", "true")
-    monkeypatch.setenv("STEW_ENGINE_CODING_MAX_AUTO_REPAIRS", "0")
+    monkeypatch.setenv("STEW_ENGINE_CODING_MAX_AUTO_RESOLUTIONS", "0")
     monkeypatch.setenv("STEW_ENGINE_CODING_MAX_READINESS_RETRIES", "1")
     monkeypatch.setenv("STEW_ENGINE_CODING_READINESS_POLL_SECONDS", "0.01")
     monkeypatch.setenv("STEW_ENGINE_CODING_READINESS_TIMEOUT_SECONDS", "1.0")
     monkeypatch.setenv("STEW_ENGINE_CODING_ARTIFACT_MIRROR_DIR", ".custom-cache/steward")
     cfg = CodingSettings().to_config()
-    assert type(cfg) is CodingConfig and cfg.max_auto_repairs == 0
+    assert type(cfg) is CodingConfig and cfg.max_auto_resolutions == 0
     assert cfg.artifact_mirror_dir == Path(".custom-cache/steward")
     inp_from_settings = CodeInput(task="Env test", checkout=repo, config=CodingSettings())
     assert type(inp_from_settings.config) is CodingConfig
-    assert inp_from_settings.config.max_auto_repairs == 0
+    assert inp_from_settings.config.max_auto_resolutions == 0
 
     gh_file = _install_fake_gh(
         tmp_path / "gh",
         monkeypatch,
-        {
-            "number": 15,
-            "url": "https://example.test/pr/15",
-            "state": "OPEN",
-            "headRefOid": "",
-            "headRefName": "feat/task",
-            "baseRefName": "main",
-            # Flip DIRTY on both merge_exact_head views (7 & 11; each ship_pr uses 2 views)
-            "flip_dirty_on_views": [7, 11],
-        },
+        # Flip DIRTY on both merge_exact_head views (7 & 9; bounce goes straight to check_readiness)
+        _gh_pr_state(15, flip_dirty_on_views=[7, 9]),
     )
     gates = 0
     commits = 0
@@ -937,6 +956,10 @@ def test_settings_env_checkpoint_immunity_max_repairs_zero_and_bounded_readiness
             commits += 1
             _commit(repo, "e.txt", f"v{commits}\n", f"c{commits}")
             assert not ctx.call_tool("check_done", {}).is_error
+        elif tool == "submit_pr_resolution":
+            commits += 1
+            sha = _commit(repo, "e.txt", f"v{commits}\n", f"c{commits}")
+            assert not ctx.call_tool(tool, {"head_sha": sha, "responses": []}).is_error
         elif tool == "submit_code_review":
             ctx.call_tool(tool, {"approved": True, "summary": "ok"})
         elif tool == "submit_repair_triage":
@@ -962,14 +985,14 @@ def test_settings_env_checkpoint_immunity_max_repairs_zero_and_bounded_readiness
         # Omit explicit `config` so resolve_setup loads CodingSettings().to_config()
         jid = eng.start("code-and-ship", {"task": "Env test", "checkout": repo})
         st = eng.run(jid)
-        # max_auto_repairs=0 escalates immediately on first request_changes
+        # max_auto_resolutions=0 escalates immediately on first request_changes
         assert st.phase == "paused" and st.pending_waits[0].kind == "escalation"
         assert st.state is not None
-        assert cast(dict[str, Any], st.state)["retries"]["auto_repairs"] == 0
+        assert cast(dict[str, Any], st.state)["retries"]["auto_resolutions"] == 0
 
         # Mutating env vars mid-run must NOT alter checkpointed state.setup.config
         monkeypatch.setenv("STEW_ENGINE_CODING_ALLOW_UNATTENDED_MERGE", "false")
-        monkeypatch.setenv("STEW_ENGINE_CODING_MAX_AUTO_REPAIRS", "99")
+        monkeypatch.setenv("STEW_ENGINE_CODING_MAX_AUTO_RESOLUTIONS", "99")
         monkeypatch.setenv("STEW_ENGINE_CODING_MAX_READINESS_RETRIES", "99")
         monkeypatch.setenv("STEW_ENGINE_CODING_ARTIFACT_MIRROR_DIR", ".other-cache/steward")
         eng.reply(jid, st.pending_waits[0].wait_id, {"action": "retry", "instructions": "fix"})
@@ -981,7 +1004,7 @@ def test_settings_env_checkpoint_immunity_max_repairs_zero_and_bounded_readiness
         env_data = cast(dict[str, Any], st.state)
         persisted_cfg = env_data["setup"]["config"]
         assert persisted_cfg["allow_unattended_merge"] is True
-        assert persisted_cfg["max_auto_repairs"] == 0
+        assert persisted_cfg["max_auto_resolutions"] == 0
         assert persisted_cfg["max_readiness_retries"] == 1
         assert persisted_cfg["artifact_mirror_dir"] == ".custom-cache/steward"
         assert env_data["retries"]["readiness_checks"] == 2
@@ -1008,18 +1031,14 @@ def test_readiness_blocked_pending_transition_and_git_failure_validation(
     gh_file = _install_fake_gh(
         tmp_path / "gh-r1",
         monkeypatch,
-        {
-            "number": 11,
-            "url": "https://example.test/pr/11",
-            "state": "OPEN",
-            "pending_views": 1,
-            "pending_merge_state": "BLOCKED",
-            "mergeStateStatus": "CLEAN",
-            "headRefOid": sha,
-            "headRefName": "feat/task",
-            "baseRefName": "main",
-            "checks": [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
-        },
+        _gh_pr_state(
+            11,
+            sha,
+            pending_views=1,
+            pending_merge_state="BLOCKED",
+            mergeStateStatus="CLEAN",
+            checks=[{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+        ),
     )
     ready = wait_for_readiness(repo, head=sha, pr_number=11, poll_seconds=0.01, timeout_seconds=1.0)
     assert ready.ready is True and ready.pending is False and ready.reasons == ()
@@ -1028,19 +1047,15 @@ def test_readiness_blocked_pending_transition_and_git_failure_validation(
     _install_fake_gh(
         tmp_path / "gh-r1-fail",
         monkeypatch,
-        {
-            "number": 12,
-            "url": "https://example.test/pr/12",
-            "state": "OPEN",
-            "pending_views": 1,
-            "pending_merge_state": "UNSTABLE",
-            "pending_checks": [{"name": "ci", "status": "QUEUED", "conclusion": ""}],
-            "mergeStateStatus": "BLOCKED",
-            "headRefOid": sha,
-            "headRefName": "feat/task",
-            "baseRefName": "main",
-            "checks": [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
-        },
+        _gh_pr_state(
+            12,
+            sha,
+            pending_views=1,
+            pending_merge_state="UNSTABLE",
+            pending_checks=[{"name": "ci", "status": "QUEUED", "conclusion": ""}],
+            mergeStateStatus="BLOCKED",
+            checks=[{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+        ),
     )
     unstable_pending = pr_readiness(repo, sha, pr_number=12)
     assert unstable_pending.ready is False and unstable_pending.pending is True
@@ -1097,18 +1112,13 @@ def test_repair_rejects_noop_after_address_review_and_stop_interrupts_ci_polling
     gh_file = _install_fake_gh(
         tmp_path / "gh",
         monkeypatch,
-        {
-            "number": 21,
-            "url": "https://example.test/pr/21",
-            "state": "OPEN",
-            "pending_views": 0,
-            "pending_merge_state": "BLOCKED",
-            "mergeStateStatus": "CLEAN",
-            "headRefOid": "",
-            "headRefName": "feat/task",
-            "baseRefName": "main",
-            "checks": [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
-        },
+        _gh_pr_state(
+            21,
+            pending_views=0,
+            pending_merge_state="BLOCKED",
+            mergeStateStatus="CLEAN",
+            checks=[{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+        ),
     )
     commit_step = 0
     addressed_sha = ""
@@ -1126,15 +1136,16 @@ def test_repair_rejects_noop_after_address_review_and_stop_interrupts_ci_polling
             )
         elif check == "commit":
             commit_step += 1
-            if commit_step == 1:
-                _commit(repo, "f.txt", "impl\n", "implement")
-            else:
-                assert addressed_sha in ctx.prompt
-                noop = ctx.call_tool("check_done", {})
-                assert noop.is_error and "equals baseline" in noop.text.lower()
-                noop_rejected = True
-                _commit(repo, "f.txt", "repaired\n", "repair")
+            _commit(repo, "f.txt", "impl\n", "implement")
             assert not ctx.call_tool("check_done", {}).is_error
+        elif tool == "submit_pr_resolution":
+            commit_step += 1
+            assert addressed_sha in ctx.prompt
+            noop = ctx.call_tool(tool, {"head_sha": addressed_sha, "responses": []})
+            assert noop.is_error and "equals baseline" in noop.text.lower()
+            noop_rejected = True
+            sha = _commit(repo, "f.txt", "repaired\n", "repair")
+            assert not ctx.call_tool(tool, {"head_sha": sha, "responses": []}).is_error
         elif tool == "submit_review_response":
             commit_step += 1
             addressed_sha = _commit(repo, "f.txt", "addressed\n", "address review")
@@ -1347,7 +1358,9 @@ def test_prompts_omit_checkout_use_plan_ref_and_isolate_retry_instructions(
             ),
         ),
     )
-    esc = EscalationRecord(revision=0, reason="fix bug", action="retry", instructions="retry-note")
+    esc = EscalationRecord(
+        revision=0, attempt=1, reason="fix bug", action="retry", instructions="retry-note"
+    )
     st_rev0 = CodeAndShipState(
         input=CodeInput(task="Do task", checkout=tmp_path),
         revisions=(CodeRevision(base_sha="b0", head_sha=full_sha),),
@@ -1371,22 +1384,27 @@ def test_prompts_omit_checkout_use_plan_ref_and_isolate_retry_instructions(
     assert "Human Escalation History" not in render_merge_gate_context(
         st_rev0.model_copy(update={"escalations": []}), pr_bounced
     )
-    no_instr = EscalationRecord(revision=0, reason="fix bug", action="retry")
+    no_instr = EscalationRecord(revision=0, attempt=1, reason="fix bug", action="retry")
     no_instr_ctx = render_merge_gate_context(
         st_rev0.model_copy(update={"escalations": [no_instr]}), pr_bounced
     )
     assert "- Revision 0 (retry): fix bug\n" in no_instr_ctx
     assert "(original issue:" not in no_instr_ctx
 
-    rev0_repair, rev0_ship = repair_prompt(st_rev0), ship_pr_prompt(st_rev0)
-    assert "Fix what is blocking PR #5 from merging." in rev0_repair and "retry-note" in rev0_repair
-    assert "Blocking issue:\n" in rev0_repair
-    assert "reuse valid results when the tree has not changed." in rev0_repair
+    rev0_repair, rev0_ship = resolve_pr_blockers_prompt(st_rev0), ship_pr_prompt(st_rev0)
+    assert "Resolve what is blocking PR #5 from merging." in rev0_repair
+    assert "retry-note" in rev0_repair and "Blocking issue:\n" in rev0_repair
+    assert "no need to re-run checks that already passed on unchanged code" in rev0_repair
+    assert "Do not post PR comments on GitHub" in rev0_repair
+    assert "a new commit is required this round" in rev0_repair
+    assert "only deferring or disagreeing" in resolve_pr_blockers_prompt(
+        st_rev0, require_new_commit=False
+    )
+    assert "Do not post GitHub PR comments." in rev0_ship
     assert (
         f"Push `{full_sha}` as-is with a clean working tree. "
         "Do not edit, create, or delete any files in the repository or change `HEAD`." in rev0_ship
     )
-    assert "Previous merge aborted because PR readiness changed" in rev0_ship
     assert str(tmp_path) not in rev0_repair and str(tmp_path) not in rev0_ship
 
     revs1 = (
@@ -1396,12 +1414,11 @@ def test_prompts_omit_checkout_use_plan_ref_and_isolate_retry_instructions(
     st_rev1 = st_rev0.model_copy(update={"revisions": revs1})
     rev1_triage, rev1_repair, rev1_ship = (
         triage_repair_prompt(st_rev1),
-        repair_prompt(st_rev1),
+        resolve_pr_blockers_prompt(st_rev1),
         ship_pr_prompt(st_rev1),
     )
-    assert "Blocking issue:\n" in rev1_triage
+    assert "Blocking issue:\n" in rev1_triage and "PR readiness changed: DIRTY" in rev1_triage
     assert "retry-note" in rev1_triage and "retry-note" not in rev1_repair
-    assert "Previous merge aborted because PR readiness changed" not in rev1_ship
     assert str(tmp_path) not in rev1_triage
     assert "\n\n\n" not in rev1_repair and "\n\n\n" not in rev1_ship
 
@@ -1534,7 +1551,13 @@ def test_input_checkout_and_submission_constraints(tmp_path: Path) -> None:
             tmp_path / "mcp-coder-list", CODE_AND_SHIP_WORKFLOW.roles["coder"]
         ).list_tools()
     ]
-    assert coder_tools == ["submit_plan", "submit_review_response", "ask", "check_done"]
+    assert coder_tools == [
+        "submit_plan",
+        "submit_review_response",
+        "submit_pr_resolution",
+        "ask",
+        "check_done",
+    ]
     submission_tools = 0
     for role in CODE_AND_SHIP_WORKFLOW.roles.values():
         host = SessionToolHost(tmp_path / f"mcp-{role.name}", role)
@@ -1548,7 +1571,7 @@ def test_input_checkout_and_submission_constraints(tmp_path: Path) -> None:
                 isinstance(prop.get("description"), str) and prop["description"].strip()
                 for prop in props.values()
             )
-    assert submission_tools == 7
+    assert submission_tools == 8
     with pytest.raises(ValueError, match="Cannot change PR number"):
         PullRequest.ship(PullRequest.ship(None, number=7, head_sha="a"), number=8, head_sha="b")
 
@@ -1580,11 +1603,14 @@ def test_composable_state_schemas_and_input_invariants(tmp_path: Path) -> None:
         "finding_responses",
         "review_escalations",
         "pr",
+        "pr_comments",
+        "pr_comment_responses",
+        "posted_pr_replies",
         "escalations",
         "retries",
     }
     assert ShipState.model_fields["input"].annotation is ShipInput
-    assert len(CodeAndShipState.model_fields) == 13
+    assert len(CodeAndShipState.model_fields) == 16
     assert CodeAndShipState.model_fields["input"].annotation is CodeInput
     with pytest.raises(ValidationError, match="task"):
         CodeInput.model_validate({"checkout": tmp_path})
@@ -1729,10 +1755,10 @@ def test_ship_workflow_flows_resume_and_fail_fast_setup(
             assert prompt_templates.SHIP_DEFAULT_TASK in ctx.prompt
             dec = "request_changes" if gates == 1 else "merge"
             ctx.call_tool(t, {"decision": dec, "head_sha": sha, "reason": f"g{gates}"})
-        elif chk == "commit":
+        elif t == "submit_pr_resolution":
             rep_commits += 1
-            _commit(r_rep, "auth.py", f"ok = {rep_commits + 1}\n", f"fix {rep_commits}")
-            assert not ctx.call_tool("check_done", {}).is_error
+            new_sha = _commit(r_rep, "auth.py", f"ok = {rep_commits + 1}\n", f"fix {rep_commits}")
+            assert not ctx.call_tool(t, {"head_sha": new_sha, "responses": []}).is_error
         elif t == "submit_review_response":
             rep_commits += 1
             new_sha = _commit(r_rep, "auth.py", f"ok = {rep_commits + 1}\n", f"fix {rep_commits}")
@@ -1760,7 +1786,7 @@ def test_ship_workflow_flows_resume_and_fail_fast_setup(
         assert [c.is_continue for c in coder] == [False, True, True, True]
         assert [c.expects_tool or c.expects_check for c in coder] == [
             "pr",
-            "commit",
+            "submit_pr_resolution",
             "submit_review_response",
             "pr",
         ]
@@ -1848,15 +1874,7 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
     gh_file = _install_fake_gh(
         tmp_path / "gh-esc",
         monkeypatch,
-        {
-            "number": 88,
-            "url": "https://example.test/pr/88",
-            "state": "OPEN",
-            "headRefOid": "",
-            "headRefName": "feat/task",
-            "baseRefName": "main",
-            "checks": [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
-        },
+        _gh_pr_state(88, checks=[{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}]),
     )
     turns = gates = 0
     heads: list[str] = []
@@ -1871,6 +1889,11 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
             assert "note-1" not in ctx.prompt and "note-2" not in ctx.prompt
             heads.append(_commit(r_esc, "f.py", f"v = {turns}\n", f"c{turns}"))
             assert not ctx.call_tool("check_done", {}).is_error
+        elif t == "submit_pr_resolution":
+            turns += 1
+            assert "note-1" not in ctx.prompt and "note-2" not in ctx.prompt
+            heads.append(_commit(r_esc, "f.py", f"v = {turns}\n", f"c{turns}"))
+            assert not ctx.call_tool(t, {"head_sha": heads[-1], "responses": []}).is_error
         elif t == "submit_review_response":
             turns += 1
             fids = cast(list[str], ctx.active_turn.context["finding_ids"])
@@ -2046,16 +2069,9 @@ def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo = _init_repo(tmp_path, "acct")
-    gh_st = {
-        "number": 61,
-        "url": "https://example.test/pr/61",
-        "state": "OPEN",
-        "headRefOid": "",
-        "headRefName": "feat/task",
-        "baseRefName": "main",
-        "flip_dirty_on_view": 4,
-    }
-    gh_file = _install_fake_gh(tmp_path / "gh-acct", monkeypatch, gh_st)
+    gh_file = _install_fake_gh(
+        tmp_path / "gh-acct", monkeypatch, _gh_pr_state(61, flip_dirty_on_view=4)
+    )
     gates = addressed = 0
     rev_handles: list[str] = []
 
@@ -2149,3 +2165,399 @@ def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
         assert done.phase == "completed" and done.state is not None
         reloaded = CodeAndShipState.model_validate(cast(dict[str, Any], done.state))
         assert {d.text for d in reloaded.deferred_findings()} == {"acc-defer"}
+
+
+def _gh_comment(
+    cid: int, body: str, user: str = "alice", ts: str = "2026T01Z", **kw: Any
+) -> dict[str, Any]:
+    utype = "Bot" if kw.pop("bot", False) else "User"
+    return {
+        "id": cid,
+        "body": body,
+        "user": {"login": user, "type": utype},
+        "created_at": ts,
+        "updated_at": kw.pop("updated_at", ts),
+        "html_url": f"https://example.test/c/{cid}",
+        **kw,
+    }
+
+
+def _gh_review(
+    rid: int, state: str, commit_id: str, body: str = "", user: str = "bob", ts: str = "2026T01Z"
+) -> dict[str, Any]:
+    return {
+        "id": rid,
+        "state": state,
+        "commit_id": commit_id,
+        "body": body,
+        "submitted_at": ts,
+        "user": {"login": user},
+        "html_url": f"https://example.test/r/{rid}",
+    }
+
+
+def _gh_tcomment(
+    cid: int, body: str, author: str = "alice", ts: str = "2026T01Z", updated_at: str | None = None
+) -> dict[str, Any]:
+    return {
+        "fullDatabaseId": str(cid),
+        "author": {"login": author},
+        "body": body,
+        "url": f"https://example.test/c/{cid}",
+        "createdAt": ts,
+        "updatedAt": updated_at or ts,
+    }
+
+
+def _gh_thread(
+    *comments: dict[str, Any],
+    path: str = "app.py",
+    line: int | None = 1,
+    original_line: int | None = None,
+    resolved: bool = False,
+    outdated: bool = False,
+    has_next: bool = False,
+) -> dict[str, Any]:
+    return {
+        "isResolved": resolved,
+        "isOutdated": outdated,
+        "path": path,
+        "line": line,
+        "originalLine": original_line,
+        "comments": {"pageInfo": {"hasNextPage": has_next}, "nodes": list(comments)},
+    }
+
+
+def _pr_resp(cid: str, disp: str = "fixed", reason: str | None = None) -> dict[str, Any]:
+    return {"comment_id": cid, "disposition": disp, **({"reason": reason} if reason else {})}
+
+
+def _append_gh_thread_reply(gh_file: Path, root_id: int, reply: dict[str, Any]) -> None:
+    st = json.loads(gh_file.read_text(encoding="utf-8"))
+    for thread in st.get("review_threads", []):
+        nodes = thread["comments"]["nodes"]
+        if nodes and nodes[0]["fullDatabaseId"] == str(root_id):
+            nodes.append(reply)
+            break
+    gh_file.write_text(json.dumps(st), encoding="utf-8")
+
+
+def _ship_fixture(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    num: int,
+    *,
+    config: dict[str, Any] | None = None,
+    **gh_extra: Any,
+) -> tuple[Path, str, Path, dict[str, Any]]:
+    repo = _init_repo(tmp_path, name)
+    head0 = _commit(repo, "app.py", "x = 1\n", "init")
+    gh_file = _install_fake_gh(
+        tmp_path / f"gh-{name}", monkeypatch, _gh_pr_state(num, head0, **gh_extra)
+    )
+    cfg = _base_input(repo, config={"allow_unattended_merge": True, **(config or {})})["config"]
+    return repo, head0, gh_file, {"checkout": repo, "difficulty": "low", "config": cfg}
+
+
+def _ship_engine(tmp_path: Path, name: str, handler: Any) -> Engine:
+    return Engine(
+        state_dir=tmp_path / f"st-{name}", agent_layer=_fake_al(handler), workflows=_WORKFLOWS
+    )
+
+
+def test_pr_resolution_submission_validation(tmp_path: Path) -> None:
+    for disp in ("deferred", "disagreed"):
+        with pytest.raises(ValidationError, match="requires a non-empty reason"):
+            PrCommentResponse(comment_id="thread-1", disposition=disp)
+    assert PrCommentResponse(comment_id="thread-1", disposition="fixed").reason is None
+
+    c_t = PrComment(
+        kind="thread",
+        github_id=1,
+        updated_at="2026-01-01T00Z",
+        author="alice",
+        url="https://u/c1",
+        body="fix",
+        required=True,
+    )
+    c_r = c_t.model_copy(update={"kind": "review", "github_id": 2, "url": "https://u/r2"})
+    for comment, disp, reason, expected in (
+        (c_t, "fixed", None, "Fixed in abc."),
+        (c_t, "fixed", "guard", "Fixed in abc. guard"),
+        (c_r, "deferred", "later", "In response to https://u/r2:\n\nDeferred. later"),
+        (c_r, "disagreed", "ok", "In response to https://u/r2:\n\nDisagreed. ok"),
+    ):
+        assert (
+            PrCommentStatus.model_validate(
+                {"comment": comment, "disposition": disp, "reason": reason}
+            ).reply_body("abc")
+            == expected
+        )
+
+    repo = _init_repo(tmp_path, "pr-res-val")
+    base = _git(repo, "rev-parse", "HEAD")
+    ctx: dict[str, Any] = {
+        "checkout": str(repo),
+        "baseline": base,
+        "required_comment_ids": ["thread-1"],
+        "known_comment_ids": ["thread-1", "comment-2"],
+        "require_new_commit": False,
+    }
+    r1 = _pr_resp("thread-1", "deferred", "a")
+    for resps, extra, pat in (
+        ([], {}, "Missing disposition"),
+        ([r1, _pr_resp("thread-1", "disagreed", "a")], {}, "Duplicate"),
+        ([r1, _pr_resp("comment-99", "deferred", "a")], {}, "Unknown"),
+        ([_pr_resp("thread-1")], {}, "equals baseline"),
+        ([r1], {"require_new_commit": True}, "equals baseline"),
+    ):
+        with pytest.raises(ValidationError, match=pat):
+            PrResolutionSubmission.model_validate(
+                {"head_sha": base, "responses": resps}, context={**ctx, **extra}
+            )
+    PrResolutionSubmission.model_validate({"head_sha": base, "responses": [r1]}, context=ctx)
+
+
+def test_fetch_pr_comments_pagination_grouping_and_filtering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_repo(tmp_path, "fb")
+    sha = _git(repo, "rev-parse", "HEAD")
+
+    def _gql_page(*threads: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": list(threads)}}}}
+        }
+
+    big_id = 4_745_174_531  # >32-bit GitHub fullDatabaseId
+    t_open = _gh_thread(
+        _gh_tcomment(big_id, "root note", "rev1"),
+        _gh_tcomment(11, "wf reply", "pr-owner", "2026T02Z", updated_at="2026T09Z"),
+        _gh_tcomment(12, "still need fix", "rev1", "2026T03Z", updated_at="2026T03:30Z"),
+        path="a.py",
+        line=None,
+        original_line=7,
+        outdated=True,
+    )
+    t_resolved = _gh_thread(
+        _gh_tcomment(20, "resolved", "rev1"), path="b.py", line=3, resolved=True
+    )
+    gh_st = _gh_pr_state(
+        19,
+        sha,
+        graphql_pages=[_gql_page(t_open), _gql_page(t_resolved)],
+        review_pages=[
+            [
+                _gh_review(30, "PENDING", sha, "draft", "rev1"),
+                _gh_review(31, "DISMISSED", sha, "old", "rev1"),
+                _gh_review(32, "CHANGES_REQUESTED", "oldsha", "split", "rev1", "2026T02Z"),
+                _gh_review(34, "CHANGES_REQUESTED", "oldsha", "old req", "rev3", "2026T02Z"),
+            ],
+            [
+                _gh_review(33, "APPROVED", sha, "", "rev2", "2026T04Z"),
+                _gh_review(35, "APPROVED", sha, "", "rev3", "2026T05Z"),
+            ],
+        ],
+        issue_comment_pages=[
+            [
+                _gh_comment(40, "bot noise", "ci-bot", bot=True),
+                _gh_comment(41, "wf issue reply", "pr-owner", "2026T02Z"),
+            ],
+            [_gh_comment(42, "human author note", "pr-owner", "2026T03Z")],
+        ],
+    )
+    gh_file = _install_fake_gh(tmp_path / "gh-fb", monkeypatch, gh_st)
+    comments = fetch_pr_comments(repo, 19, excluded_reply_ids={"thread": {11}, "comment": {41}})
+    assert [(c.id, c.required) for c in comments] == [
+        ("comment-42", False),
+        ("review-32", True),
+        ("review-34", False),  # superseded by rev3's later empty-body APPROVED review
+        (f"thread-{big_id}", True),
+    ]
+    thread = comments[3]
+    assert (
+        thread.location == "a.py:7"
+        and thread.outdated is True
+        and thread.updated_at == "2026T03:30Z"
+        and thread.body == "root note\n\nFollow-up (rev1):\nstill need fix"
+    )
+    # Editing a review body without changing submitted_at alters key and bounces merge
+    gh_st["review_pages"][0][2]["body"] = "split AND rename"
+    gh_file.write_text(json.dumps(gh_st), encoding="utf-8")
+    res, updated = merge_pr_exact_head(
+        repo,
+        19,
+        sha,
+        expected_comment_keys=frozenset(c.key for c in comments),
+        excluded_reply_ids={"thread": {11}, "comment": {41}},
+    )
+    assert res.status == "readiness_changed" and updated is not None
+    assert updated[1].key != comments[1].key
+    # Fail loudly if a review thread exceeds 100 replies rather than truncating silently
+    gh_st["graphql_pages"] = [_gql_page(_gh_thread(_gh_tcomment(10, "huge"), has_next=True))]
+    gh_file.write_text(json.dumps(gh_st), encoding="utf-8")
+    with pytest.raises(GitHubError, match="exceeds 100 comments"):
+        fetch_pr_comments(repo, 19, excluded_reply_ids={})
+
+
+def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, head0, gh_file, ship_in = _ship_fixture(
+        tmp_path,
+        monkeypatch,
+        "pr-fb-e2e",
+        51,
+        config={"max_auto_resolutions": 3},
+        checks=[{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+        review_threads=[_gh_thread(_gh_tcomment(101, "guard zero"))],
+    )
+    st0 = json.loads(gh_file.read_text())
+    st0["reviews"] = [_gh_review(201, "CHANGES_REQUESTED", head0, "rename helper")]
+    gh_file.write_text(json.dumps(st0))
+    resolves = gates = 0
+    heads: list[str] = [head0]
+
+    def handler(ctx: FakeTurnContext) -> None:
+        nonlocal resolves, gates
+        t, chk, sha = (
+            ctx.active_turn.expects_tool,
+            ctx.active_turn.expects_check,
+            _git(repo, "rev-parse", "HEAD"),
+        )
+        if t == "submit_gate_decision":
+            gates += 1
+            ctx_doc = (repo / ctx.prompt.split("Context file:\n", 1)[1].splitlines()[0]).read_text()
+            if gates == 1:
+                assert "## Open Pull Request Feedback" in ctx_doc and "[thread-101]" in ctx_doc
+                dec = "merge"  # overridden deterministically by open required PR comments
+            elif gates == 2:
+                assert "## Deferred Pull Request Comments" in ctx_doc and "[thread-101]" in ctx_doc
+                assert "## Disagreed Pull Request Comments" in ctx_doc and "[review-201]" in ctx_doc
+                _append_gh_thread_reply(
+                    gh_file,
+                    101,
+                    _gh_tcomment(102, "actually required now", ts="2026T05Z"),
+                )
+                dec = "request_human_approval"
+            elif gates == 3:
+                assert "actually required now" in ctx_doc
+                dec = "merge"
+            else:
+                assert "## Deferred Pull Request Comments" not in ctx_doc
+                dec = "request_human_approval"
+            ctx.call_tool(t, {"decision": dec, "head_sha": sha, "reason": f"g{gates}"})
+        elif t == "submit_pr_resolution":
+            resolves += 1
+            if resolves == 1:
+                assert (
+                    "[thread-101] (required)" in ctx.prompt
+                    and "[review-201] (required)" in ctx.prompt
+                )
+                resps = [
+                    _pr_resp("thread-101", "deferred", "later"),
+                    _pr_resp("review-201", "disagreed", "clear"),
+                ]
+                payload: dict[str, Any] = {"head_sha": sha, "responses": resps}
+            else:
+                assert "actually required now" in ctx.prompt and "[review-201]" not in ctx.prompt
+                heads.append(_commit(repo, "app.py", "x = 2\n", "guard zero"))
+                payload = {"head_sha": heads[-1], "responses": [_pr_resp("thread-101")]}
+            assert not ctx.call_tool(t, payload).is_error
+        elif t == "submit_repair_triage":
+            ctx.call_tool(t, {"needs_code_review": False, "head_sha": sha, "reason": "tiny"})
+        elif chk == "pr":
+            _sync_gh_head(gh_file, sha)
+            assert not ctx.call_tool("check_done", {}).is_error
+
+    al = _fake_al(handler)
+    with Engine(state_dir=tmp_path / "st-e2e", agent_layer=al, workflows=_WORKFLOWS) as eng:
+        jid = eng.start("ship", ship_in)
+        p1 = eng.run(jid)
+        w1 = p1.pending_waits[0]
+        assert p1.phase == "paused" and w1.kind == "merge_approval"
+        mp1 = MergeApprovalPayload.model_validate(w1.payload)
+        assert [c.comment.id for c in mp1.deferred_pr_comments] == ["thread-101"]
+        assert [c.comment.id for c in mp1.disagreed_pr_comments] == ["review-201"]
+        assert [c.expects_tool or c.expects_check for c in al.calls if c.role == "coder"] == [
+            "submit_pr_resolution"
+        ]
+        assert not [c for c in al.calls if c.expects_tool == "submit_repair_triage"]
+
+        eng.reply(jid, w1.wait_id, {"approved": True})
+        p2 = eng.run(jid)
+        w2 = p2.pending_waits[0]
+        assert p2.phase == "paused" and w2.kind == "merge_approval"
+        assert MergeApprovalPayload.model_validate(w2.payload).deferred_pr_comments == ()
+        eng.reply(jid, w2.wait_id, {"approved": True})
+        done = eng.run(jid)
+        assert done.phase == "completed" and done.state is not None
+        assert (
+            ShipState.model_validate(cast(dict[str, Any], done.state)).deferred_pr_comments() == ()
+        )
+        posted = json.loads(gh_file.read_text())["posted_replies"]
+        assert [p["body"] for p in posted] == [
+            "Deferred. later",
+            "In response to https://example.test/r/201:\n\nDisagreed. clear",
+            f"Fixed in {heads[-1]}.",
+        ]
+        assert posted[0]["endpoint"].endswith("/pulls/51/comments/101/replies")
+        assert posted[1]["endpoint"].endswith("/issues/51/comments")
+
+    # Escalation retry instructions expire after reply-only round; gate request_changes with
+    # only an optional comment still requires a new commit
+    r_esc, _, gh_esc, ship_esc = _ship_fixture(
+        tmp_path,
+        monkeypatch,
+        "reply-only-esc",
+        53,
+        config={"max_auto_resolutions": 2},
+        review_threads=[_gh_thread(_gh_tcomment(30, "required thread"))],
+        issue_comments=[_gh_comment(99, "optional fyi", user="carol")],
+    )
+    esc_gates = esc_resolves = 0
+
+    def h_reply_esc(ctx: FakeTurnContext) -> None:
+        nonlocal esc_gates, esc_resolves
+        t, chk, sha = (
+            ctx.active_turn.expects_tool,
+            ctx.active_turn.expects_check,
+            _git(r_esc, "rev-parse", "HEAD"),
+        )
+        if t == "submit_gate_decision":
+            esc_gates += 1
+            dec = ("escalate", "request_changes", "merge")[esc_gates - 1]
+            ctx.call_tool(t, {"decision": dec, "head_sha": sha, "reason": f"g{esc_gates}"})
+        elif t == "submit_pr_resolution":
+            esc_resolves += 1
+            if esc_resolves == 1:
+                assert "keep-scope-tight" in ctx.prompt
+                payload: dict[str, Any] = {
+                    "head_sha": sha,
+                    "responses": [_pr_resp("thread-30", "deferred", "later")],
+                }
+            else:
+                assert "keep-scope-tight" not in ctx.prompt
+                bypass = ctx.call_tool(
+                    t, {"head_sha": sha, "responses": [_pr_resp("comment-99", "deferred", "skip")]}
+                )
+                assert bypass.is_error and "equals baseline" in bypass.text.lower()
+                payload = {"head_sha": _commit(r_esc, "app.py", "a = 2\n", "fix"), "responses": []}
+            assert not ctx.call_tool(t, payload).is_error
+        elif t == "submit_repair_triage":
+            ctx.call_tool(t, {"needs_code_review": False, "head_sha": sha, "reason": "safe"})
+        elif chk == "pr":
+            _sync_gh_head(gh_esc, sha)
+            assert not ctx.call_tool("check_done", {}).is_error
+
+    with _ship_engine(tmp_path, "reply-esc", h_reply_esc) as eng:
+        jid = eng.start("ship", ship_esc)
+        paused = eng.run(jid)
+        assert paused.phase == "paused" and paused.pending_waits[0].kind == "escalation"
+        eng.reply(
+            jid,
+            paused.pending_waits[0].wait_id,
+            {"action": "retry", "instructions": "keep-scope-tight"},
+        )
+        assert eng.run(jid).phase == "completed" and esc_resolves == 2 and esc_gates == 3

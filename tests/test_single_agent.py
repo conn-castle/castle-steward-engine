@@ -195,7 +195,13 @@ def test_single_agent_entry_point_mcp_discovery_and_boundaries(tmp_path: Path) -
             "ask",
             "check_done",
         },
-        "coder": {"submit_plan", "submit_review_response", "ask", "check_done"},
+        "coder": {
+            "submit_plan",
+            "submit_review_response",
+            "submit_pr_resolution",
+            "ask",
+            "check_done",
+        },
         "reviewer": {"submit_plan_review", "submit_code_review", "check_done"},
     }
     for role, tools in expected_tools.items():

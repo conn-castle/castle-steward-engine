@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StringConstraints
 
 MergeMethod = Literal["squash", "merge", "rebase"]
+PrCommentKind = Literal["thread", "review", "comment"]
 _NonBlankStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 _NonEmptyStr = Annotated[str, StringConstraints(min_length=1)]
 SHORT_SHA_LENGTH = 12
@@ -38,6 +40,34 @@ _PR_VIEW_FIELDS = (
     "number,url,state,isDraft,mergeStateStatus,headRefOid,headRefName,"
     "baseRefName,statusCheckRollup,mergeCommit"
 )
+# GitHub's REST API and gh pr view do not expose thread resolution or outdated status.
+_PR_THREADS_QUERY = """query($owner: String!, $repo: String!, $pr: Int!, $endCursor: String) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $pr) {
+      reviewThreads(first: 100, after: $endCursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          isResolved
+          isOutdated
+          path
+          line
+          originalLine
+          comments(first: 100) {
+            pageInfo { hasNextPage }
+            nodes {
+              fullDatabaseId
+              author { login }
+              body
+              url
+              createdAt
+              updatedAt
+            }
+          }
+        }
+      }
+    }
+  }
+}"""
 
 
 def short_sha(sha: str) -> str:
@@ -71,6 +101,35 @@ class MergeResult(BaseModel):
     merge_commit_sha: _NonBlankStr | None = None
     cleaned_branch: _NonEmptyStr | None = None
     reasons: tuple[str, ...] = ()
+
+
+class PrComment(BaseModel):
+    """Normalized GitHub PR feedback item (inline thread, submitted review, or issue comment)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
+
+    kind: PrCommentKind  # Feedback source: 'thread', 'review', or 'comment'
+    github_id: StrictInt = Field(gt=0)  # Thread root ID, review ID, or issue comment ID
+    updated_at: _NonBlankStr  # Latest non-excluded update/submission timestamp
+    author: _NonBlankStr  # GitHub login of the comment or thread-root author
+    url: str  # GitHub HTML URL for the comment or review
+    body: str  # Comment text (threads append non-excluded follow-ups)
+    required: bool  # True for unresolved threads and CHANGES_REQUESTED reviews
+    location: str | None = None  # File path and line for inline threads; None otherwise
+    outdated: bool = False  # True when GitHub marks an inline thread outdated
+
+    @property
+    def id(self) -> str:
+        return f"{self.kind}-{self.github_id}"
+
+    @property
+    def version(self) -> str:
+        digest = hashlib.sha256(self.body.encode("utf-8")).hexdigest()[:12]
+        return f"{self.updated_at}:{digest}"
+
+    @property
+    def key(self) -> tuple[str, str]:
+        return (self.id, self.version)
 
 
 def _scrubbed_env() -> dict[str, str]:
@@ -410,6 +469,220 @@ def wait_for_readiness(
     return readiness
 
 
+def _gh_api_pages(checkout: Path, *args: str) -> list[Any]:
+    """Run `gh api --paginate --slurp` and return the JSON array of fetched pages."""
+    proc = _run_gh(checkout, "api", "--paginate", "--slurp", *args)
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise GitHubError(f"Invalid JSON from gh api {args[0] if args else ''}: {exc}") from exc
+    if not isinstance(data, list):
+        raise GitHubError(f"Expected JSON list from gh api --slurp, got {type(data).__name__}")
+    return data
+
+
+def _fetch_rest_pages(checkout: Path, endpoint: str) -> list[dict[str, Any]]:
+    """Flatten paginated GitHub REST JSON array pages into a single list of objects."""
+    items: list[dict[str, Any]] = []
+    for page in _gh_api_pages(checkout, endpoint):
+        if not isinstance(page, list):
+            raise GitHubError(
+                f"Expected JSON array page from gh api {endpoint}, got {type(page).__name__}"
+            )
+        for item in page:
+            if not isinstance(item, dict):
+                raise GitHubError(
+                    f"Expected JSON object in gh api {endpoint}, got {type(item).__name__}"
+                )
+            items.append(item)
+    return items
+
+
+def _login(entry: dict[str, Any], key: str = "user") -> str:
+    """Extract a GitHub login from a nested user/author object, defaulting to 'unknown'."""
+    user = entry.get(key)
+    login = user.get("login") if isinstance(user, dict) else None
+    return str(login).strip() if login else "unknown"
+
+
+def _positive_int(raw: Any, label: str) -> int:
+    """Validate a positive int or ASCII-digit BigInt string (e.g. GraphQL fullDatabaseId)."""
+    if type(raw) is int and raw > 0:
+        return raw
+    if type(raw) is str and raw.isascii() and raw.isdigit() and (val := int(raw)) > 0:
+        return val
+    raise GitHubError(f"Expected positive integer for {label}, got {raw!r}")
+
+
+def _parse_review_thread(node: dict[str, Any], excluded_ids: set[int]) -> PrComment | None:
+    """Convert one GraphQL reviewThread node into a PrComment, or None if resolved or excluded."""
+    if node.get("isResolved"):
+        return None
+    conn = node.get("comments") or {}
+    if not isinstance(conn, dict):
+        raise GitHubError(f"Expected JSON object reviewThread comments, got {type(conn).__name__}")
+    if (conn.get("pageInfo") or {}).get("hasNextPage"):
+        raise GitHubError("PR review thread exceeds 100 comments and cannot be fetched completely")
+    raw_comments = conn.get("nodes") or ()
+    if not raw_comments:
+        return None
+    pairs: list[tuple[int, dict[str, Any]]] = []
+    for item in raw_comments:
+        if not isinstance(item, dict):
+            raise GitHubError(
+                f"Expected JSON object reviewThread comment, got {type(item).__name__}"
+            )
+        pairs.append(
+            (_positive_int(item.get("fullDatabaseId"), "reviewThread comment fullDatabaseId"), item)
+        )
+    root_id = pairs[0][0]
+    visible = [item for cid, item in pairs if cid not in excluded_ids]
+    if not visible:
+        return None
+    first = visible[0]
+    parts = [str(first.get("body") or "").strip()] + [
+        f"Follow-up ({_login(f, 'author')}):\n{str(f.get('body') or '').strip()}"
+        for f in visible[1:]
+    ]
+    path, line = node.get("path"), node.get("line") or node.get("originalLine")
+    return PrComment(
+        kind="thread",
+        github_id=root_id,
+        updated_at=max(str(c.get("updatedAt") or c.get("createdAt") or "") for c in visible),
+        author=_login(first, "author"),
+        url=str(first.get("url") or ""),
+        body="\n\n".join(parts),
+        required=True,
+        location=(f"{path}:{line}" if line else str(path)) if path else None,
+        outdated=bool(node.get("isOutdated")),
+    )
+
+
+def _parse_review_threads(pages: list[Any], excluded_ids: set[int]) -> list[PrComment]:
+    """Extract open inline review threads from paginated GraphQL `reviewThreads` responses."""
+    out: list[PrComment] = []
+    for page in pages:
+        if not isinstance(page, dict):
+            raise GitHubError(
+                f"Expected JSON object page from gh api graphql, got {type(page).__name__}"
+            )
+        pr = ((page.get("data") or {}).get("repository") or {}).get("pullRequest")
+        if not isinstance(pr, dict):
+            raise GitHubError("GraphQL pullRequest payload missing from gh api graphql")
+        for node in (pr.get("reviewThreads") or {}).get("nodes") or ():
+            if not isinstance(node, dict):
+                raise GitHubError(
+                    f"Expected JSON object reviewThread node, got {type(node).__name__}"
+                )
+            if comment := _parse_review_thread(node, excluded_ids):
+                out.append(comment)
+    return out
+
+
+def _parse_reviews(raw: list[dict[str, Any]]) -> list[PrComment]:
+    """Normalize submitted non-empty PR reviews from REST payloads into PrComment items."""
+    entries: list[tuple[int, str, str, str, str, str]] = []
+    latest_decisive: dict[str, tuple[str, int]] = {}
+    for rev in raw:
+        state = str(rev.get("state") or "").upper()
+        submitted_at = str(rev.get("submitted_at") or "").strip()
+        if state in ("PENDING", "DISMISSED") or not submitted_at:
+            continue
+        rid = _positive_int(rev.get("id"), "review id")
+        author = _login(rev)
+        if state in ("APPROVED", "CHANGES_REQUESTED"):
+            order = (submitted_at, rid)
+            if author not in latest_decisive or order > latest_decisive[author]:
+                latest_decisive[author] = order
+        if body := str(rev.get("body") or "").strip():
+            entries.append((rid, state, submitted_at, author, str(rev.get("html_url") or ""), body))
+    return [
+        PrComment(
+            kind="review",
+            github_id=rid,
+            updated_at=submitted_at,
+            author=author,
+            url=url,
+            body=body,
+            required=(
+                state == "CHANGES_REQUESTED" and latest_decisive.get(author) == (submitted_at, rid)
+            ),
+        )
+        for rid, state, submitted_at, author, url, body in entries
+    ]
+
+
+def _parse_issue_comments(raw: list[dict[str, Any]], excluded_ids: set[int]) -> list[PrComment]:
+    """Normalize non-bot, non-excluded PR issue comments from REST payloads into PrComment items."""
+    out: list[PrComment] = []
+    for item in raw:
+        cid = _positive_int(item.get("id"), "issue comment id")
+        user = item.get("user")
+        body = str(item.get("body") or "").strip()
+        if (
+            cid in excluded_ids
+            or (isinstance(user, dict) and user.get("type") == "Bot")
+            or not body
+        ):
+            continue
+        out.append(
+            PrComment(
+                kind="comment",
+                github_id=cid,
+                updated_at=str(item.get("updated_at") or item.get("created_at") or ""),
+                author=_login(item),
+                url=str(item.get("html_url") or ""),
+                body=body,
+                required=False,
+            )
+        )
+    return out
+
+
+def fetch_pr_comments(
+    checkout: Path,
+    pr_number: int,
+    *,
+    excluded_reply_ids: Mapping[PrCommentKind, Collection[int]],
+) -> tuple[PrComment, ...]:
+    """Fetch open PR review threads, reviews, and human issue comments sorted by (kind, id)."""
+    threads = _parse_review_threads(
+        _gh_api_pages(
+            checkout,
+            "graphql",
+            "-F",
+            "owner={owner}",
+            "-F",
+            "repo={repo}",
+            "-F",
+            f"pr={pr_number}",
+            "-f",
+            f"query={_PR_THREADS_QUERY}",
+        ),
+        set(excluded_reply_ids.get("thread", ())),
+    )
+    reviews = _parse_reviews(
+        _fetch_rest_pages(checkout, f"repos/{{owner}}/{{repo}}/pulls/{pr_number}/reviews")
+    )
+    issue_comments = _parse_issue_comments(
+        _fetch_rest_pages(checkout, f"repos/{{owner}}/{{repo}}/issues/{pr_number}/comments"),
+        set(excluded_reply_ids.get("comment", ())),
+    )
+    return tuple(sorted([*threads, *reviews, *issue_comments], key=lambda c: (c.kind, c.github_id)))
+
+
+def post_pr_comment_reply(checkout: Path, pr_number: int, comment: PrComment, body: str) -> int:
+    """Post a reply to a PR thread or issue comment stream via `gh api` and return its ID."""
+    endpoint = (
+        f"repos/{{owner}}/{{repo}}/pulls/{pr_number}/comments/{comment.github_id}/replies"
+        if comment.kind == "thread"
+        else f"repos/{{owner}}/{{repo}}/issues/{pr_number}/comments"
+    )
+    args = ("api", endpoint, "-f", f"body={body}")
+    data = _parse_pr_json(_run_gh(checkout, *args).stdout, args, checkout)
+    return _positive_int(data.get("id"), f"reply id from {endpoint}")
+
+
 def _reconcile_pr_view(data: dict[str, Any], pr: int, head: str) -> MergeResult | None:
     """Return a merged/readiness_changed MergeResult from `gh pr view`, or None if ready."""
     if str(data.get("state") or "") == "MERGED" and str(data.get("headRefOid") or "") == head:
@@ -436,10 +709,23 @@ def merge_pr_exact_head(
     head: str,
     *,
     merge_method: MergeMethod = "squash",
-) -> MergeResult:
+    expected_comment_keys: frozenset[tuple[str, str]],
+    excluded_reply_ids: Mapping[PrCommentKind, Collection[int]],
+) -> tuple[MergeResult, tuple[PrComment, ...] | None]:
     """Idempotently verify readiness and merge exact head via `gh pr merge`."""
     if result := _reconcile_pr_view(_view_pr(checkout, pr), pr, head):
-        return result
+        return result, None
+    comments = fetch_pr_comments(checkout, pr, excluded_reply_ids=excluded_reply_ids)
+    if frozenset(c.key for c in comments) - expected_comment_keys:
+        return (
+            MergeResult(
+                status="readiness_changed",
+                pr_number=pr,
+                head_sha=head,
+                reasons=("PR feedback changed since readiness check",),
+            ),
+            comments,
+        )
 
     proc = _run_gh(
         checkout,
@@ -453,10 +739,10 @@ def merge_pr_exact_head(
     )
     if proc.returncode != 0:
         if result := _reconcile_pr_view(_view_pr(checkout, pr), pr, head):
-            return result
+            return result, None
         detail = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
         raise GitHubError(f"gh pr merge #{pr} failed: {detail}")
-    return MergeResult(status="merged", pr_number=pr, head_sha=head)
+    return MergeResult(status="merged", pr_number=pr, head_sha=head), None
 
 
 def verify_pr_merged(checkout: Path, pr: int, head: str) -> MergeResult:

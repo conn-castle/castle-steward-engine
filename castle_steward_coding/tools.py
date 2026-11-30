@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Self
 
 from pydantic import (
     BaseModel,
@@ -137,23 +137,22 @@ class CodeReviewFindings(BaseModel):
         return self
 
 
-def _validate_finding_cover(expected: Sequence[str], provided: Sequence[str]) -> None:
+def _validate_id_cover(
+    provided: Sequence[str], *, required: Sequence[str], known: Sequence[str], label: str
+) -> None:
     counts = Counter(provided)
-    if dupes := sorted(fid for fid, count in counts.items() if count > 1):
-        raise ValueError(f"Duplicate finding ID(s) across dispositions: {', '.join(dupes)}")
-    expected_set, provided_set = set(expected), set(provided)
-    if missing := sorted(expected_set - provided_set):
-        raise ValueError(f"Missing disposition for finding ID(s): {', '.join(missing)}")
-    if unknown := sorted(provided_set - expected_set):
-        raise ValueError(f"Unknown finding ID(s): {', '.join(unknown)}")
+    if dupes := sorted(item_id for item_id, count in counts.items() if count > 1):
+        raise ValueError(f"Duplicate {label} ID(s): {', '.join(dupes)}")
+    provided_set = set(provided)
+    if unknown := sorted(provided_set - set(known)):
+        raise ValueError(f"Unknown {label} ID(s): {', '.join(unknown)}")
+    if missing := sorted(set(required) - provided_set):
+        raise ValueError(f"Missing disposition for {label} ID(s): {', '.join(missing)}")
 
 
-class FindingResponse(BaseModel):
-    """Disposition for one blocking code review finding."""
-
+class _DispositionResponse(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
 
-    finding_id: _NonBlankStr = Field(description="Finding ID from the review prompt.")
     disposition: Disposition = Field(
         description=(
             "'fixed' if resolved in a new commit, 'deferred' if worthwhile out-of-scope or "
@@ -169,10 +168,16 @@ class FindingResponse(BaseModel):
     )
 
     @model_validator(mode="after")
-    def _require_reason_unless_fixed(self) -> FindingResponse:
+    def _require_reason_unless_fixed(self) -> Self:
         if self.disposition != "fixed" and self.reason is None:
             raise ValueError(f"disposition={self.disposition!r} requires a non-empty reason")
         return self
+
+
+class FindingResponse(_DispositionResponse):
+    """Disposition for one blocking code review finding."""
+
+    finding_id: _NonBlankStr = Field(description="Finding ID from the review prompt.")
 
 
 class ReviewResponseSubmission(BaseModel):
@@ -190,7 +195,12 @@ class ReviewResponseSubmission(BaseModel):
     @model_validator(mode="after")
     def _check_response(self, info: ValidationInfo) -> ReviewResponseSubmission:
         raw_ids = _require_str_list_ctx(info, "finding_ids")
-        _validate_finding_cover(raw_ids, [r.finding_id for r in self.responses])
+        _validate_id_cover(
+            [r.finding_id for r in self.responses],
+            required=raw_ids,
+            known=raw_ids,
+            label="finding",
+        )
         checkout = Path(str(_require_ctx(info, "checkout")))
         baseline = str(_require_ctx(info, "baseline"))
         verify_commit_lineage(
@@ -198,6 +208,52 @@ class ReviewResponseSubmission(BaseModel):
             baseline_sha=baseline,
             expected_head=self.head_sha,
             require_new_commit=any(r.disposition == "fixed" for r in self.responses),
+        )
+        return self
+
+
+class PrCommentResponse(_DispositionResponse):
+    """Disposition for one GitHub PR comment, review, or review thread."""
+
+    comment_id: _NonBlankStr = Field(
+        description="PR comment ID from the prompt (without brackets)."
+    )
+
+
+class PrResolutionSubmission(BaseModel):
+    """Submit the verified HEAD commit and responses to PR comments after resolving PR blockers."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    head_sha: _NonBlankStr = Field(
+        description="Full 40-character Git commit SHA of HEAD after resolving PR blockers."
+    )
+    responses: tuple[PrCommentResponse, ...] = Field(
+        default=(),
+        description=(
+            "Responses for PR comments listed in the prompt (required comments must be "
+            "answered; optional comments may be answered or omitted)."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _check_resolution(self, info: ValidationInfo) -> PrResolutionSubmission:
+        _validate_id_cover(
+            [r.comment_id for r in self.responses],
+            required=_require_str_list_ctx(info, "required_comment_ids"),
+            known=_require_str_list_ctx(info, "known_comment_ids"),
+            label="PR comment",
+        )
+        checkout = Path(str(_require_ctx(info, "checkout")))
+        baseline = str(_require_ctx(info, "baseline"))
+        require_new_commit = bool(_require_ctx(info, "require_new_commit")) or any(
+            r.disposition == "fixed" for r in self.responses
+        )
+        verify_commit_lineage(
+            checkout,
+            baseline_sha=baseline,
+            expected_head=self.head_sha,
+            require_new_commit=require_new_commit,
         )
         return self
 

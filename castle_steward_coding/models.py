@@ -17,7 +17,14 @@ from pydantic import (
 )
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from castle_steward_coding.github import MergeMethod, MergeResult, PrReadiness, short_sha
+from castle_steward_coding.github import (
+    MergeMethod,
+    MergeResult,
+    PrComment,
+    PrCommentKind,
+    PrReadiness,
+    short_sha,
+)
 from castle_steward_coding.routing import (
     AgentProfiles,
     Assignment,
@@ -34,7 +41,7 @@ from castle_steward_coding.tools import (
 )
 from castle_steward_engine import AgentSpec, AppendList
 
-WORKFLOW_VERSION = "0.0.3"
+WORKFLOW_VERSION = "0.0.4"
 ReviewEscalationCause = Literal["stalled", "round_limit"]
 _NonBlankStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 _NonEmptyStr = Annotated[str, StringConstraints(min_length=1)]
@@ -59,7 +66,7 @@ class CodingConfig(BaseModel):
     artifact_mirror_dir: Path = Path(".agent-layer/cache/steward-engine")
     allow_unattended_merge: bool = False
     max_code_review_rounds: int = Field(default=3, ge=1)
-    max_auto_repairs: int = Field(default=1, ge=0)
+    max_auto_resolutions: int = Field(default=1, ge=0)
     max_readiness_retries: int = Field(default=3, ge=0)
     merge_method: MergeMethod = "squash"
     readiness_poll_seconds: float = Field(default=5.0, ge=0.0)
@@ -256,6 +263,43 @@ class MergeApprovalReply(BaseModel):
     approved: bool  # Whether the human approved merging this shipment
 
 
+class PrCommentStatus(BaseModel):
+    """Coder's recorded disposition for a specific GitHub PR comment snapshot."""
+
+    model_config = _STATE_MODEL_CONFIG
+
+    comment: PrComment  # Exact PR comment snapshot (id + version) that was answered
+    disposition: Disposition  # Coder disposition ('fixed', 'deferred', or 'disagreed')
+    reason: _NonBlankStr | None = None  # Justification (required for deferred/disagreed)
+
+    def reply_body(self, head_sha: str) -> str:
+        """Render the deterministic GitHub reply text citing `head_sha` for fixes."""
+        if self.disposition == "fixed":
+            text = f"Fixed in {head_sha}." + (f" {self.reason}" if self.reason else "")
+        elif self.disposition == "deferred":
+            text = f"Deferred. {self.reason}"
+        else:
+            text = f"Disagreed. {self.reason}"
+        if self.comment.kind != "thread" and self.comment.url:
+            return f"In response to {self.comment.url}:\n\n{text}"
+        return text
+
+
+class PostedPrReply(BaseModel):
+    """Durable record of one GitHub PR reply posted by the workflow."""
+
+    model_config = _STATE_MODEL_CONFIG
+
+    comment_id: _NonBlankStr  # Target PrComment.id (e.g., 'thread-123')
+    target_version: _NonBlankStr  # Target PrComment.version answered by this reply
+    kind: PrCommentKind  # Target comment kind (determines GitHub REST namespace)
+    reply_id: StrictInt = Field(gt=0)  # GitHub integer ID of the posted reply comment
+
+    @property
+    def target_key(self) -> tuple[str, str]:
+        return (self.comment_id, self.target_version)
+
+
 class PrAttempt(BaseModel):
     """Chronological record of one PR shipment through readiness, gate, approval, and merge."""
 
@@ -300,6 +344,7 @@ class EscalationRecord(BaseModel):
     model_config = _STATE_MODEL_CONFIG
 
     revision: int = Field(ge=0)  # Revision index active when escalation paused
+    attempt: int = Field(ge=0)  # PR attempt count active when escalation paused
     reason: _NonBlankStr  # Failure reason presented to the human
     action: Literal["retry", "abort"]  # Human escalation decision
     instructions: _NonBlankStr | None = None  # Optional live human retry instructions
@@ -328,17 +373,17 @@ class RetryCounters(BaseModel):
 
     model_config = _STATE_MODEL_CONFIG
 
-    # Repairs since start or last human retry (includes the retry repair itself)
-    auto_repairs: int = Field(default=0, ge=0)
+    # Auto PR resolutions since start or last human retry (includes the retry resolution itself)
+    auto_resolutions: int = Field(default=0, ge=0)
     readiness_checks: int = Field(default=0, ge=0)  # Merge readiness bounces since start or retry
 
 
 class RepairCause(BaseModel):
-    """Structured cause explaining why the latest PR attempt requires repair or escalation."""
+    """Structured cause explaining why the latest PR attempt requires resolution or escalation."""
 
     model_config = _STATE_MODEL_CONFIG
 
-    kind: Literal["readiness_changed", "gate_verdict", "pr_not_ready"]
+    kind: Literal["readiness_changed", "gate_verdict", "pr_not_ready", "pr_comments"]
     details: tuple[str, ...] = ()
 
 
@@ -546,17 +591,58 @@ class CodeState(CodeStateBase, ReviewEscalationState):
 
 
 class ShipStateBase(ReviewEscalationState):
-    """Shared PR, escalation, and retry channels for `ship` and `code-and-ship`."""
+    """Shared PR, feedback, escalation, and retry channels for `ship` and `code-and-ship`."""
 
     input: _WorkflowInput
     assignment: Assignment | None = None
     pr: PullRequest | None = None  # PR number + chronological shipment attempts
+    pr_comments: tuple[PrComment, ...] = ()  # Latest fetched PR feedback snapshot
+    pr_comment_responses: AppendList[PrCommentStatus] = Field(
+        default_factory=list
+    )  # Coder PR comment dispositions
+    posted_pr_replies: AppendList[PostedPrReply] = Field(
+        default_factory=list
+    )  # Workflow-posted PR replies
     escalations: AppendList[EscalationRecord] = Field(default_factory=list)  # Human escalations
-    retries: RetryCounters = Field(default_factory=RetryCounters)  # Auto-repair & readiness counts
+    retries: RetryCounters = Field(default_factory=RetryCounters)  # Resolution & readiness counts
 
     @property
     def initial_pr_number(self) -> int | None:
         return None
+
+    def excluded_reply_ids(self) -> dict[PrCommentKind, set[int]]:
+        """Map workflow-posted reply IDs into GitHub's REST comment namespaces."""
+        excluded: dict[PrCommentKind, set[int]] = {"thread": set(), "comment": set()}
+        for posted in self.posted_pr_replies:
+            bucket: PrCommentKind = "thread" if posted.kind == "thread" else "comment"
+            excluded[bucket].add(posted.reply_id)
+        return excluded
+
+    def open_pr_comments(self) -> tuple[PrComment, ...]:
+        answered = {r.comment.key for r in self.pr_comment_responses}
+        return tuple(c for c in self.pr_comments if c.key not in answered)
+
+    def open_required_pr_comments(self) -> tuple[PrComment, ...]:
+        return tuple(c for c in self.open_pr_comments() if c.required)
+
+    def unposted_pr_replies(self) -> tuple[PrCommentStatus, ...]:
+        posted = {p.target_key for p in self.posted_pr_replies}
+        latest_by_id = {r.comment.id: r for r in self.pr_comment_responses}
+        return tuple(r for r in latest_by_id.values() if r.comment.key not in posted)
+
+    def _pr_comments_by_disposition(self, disposition: Disposition) -> tuple[PrCommentStatus, ...]:
+        latest_by_id = {r.comment.id: r for r in self.pr_comment_responses}
+        return tuple(r for r in latest_by_id.values() if r.disposition == disposition)
+
+    def deferred_pr_comments(self) -> tuple[PrCommentStatus, ...]:
+        return self._pr_comments_by_disposition("deferred")
+
+    def disagreed_pr_comments(self) -> tuple[PrCommentStatus, ...]:
+        return self._pr_comments_by_disposition("disagreed")
+
+    def requires_pr_repair_commit(self) -> bool:
+        readiness = self.pr.current.readiness if self.pr is not None else None
+        return (readiness is None or not readiness.ready) or not self.open_required_pr_comments()
 
     def repair_cause(self) -> RepairCause | None:
         if self.pr is None:
@@ -564,13 +650,15 @@ class ShipStateBase(ReviewEscalationState):
         attempt = self.pr.current
         if attempt.merge and attempt.merge.status == "readiness_changed":
             return RepairCause(kind="readiness_changed", details=attempt.merge.reasons)
-        if attempt.verdict and attempt.verdict.decision in (
-            "request_changes",
-            "escalate",
-        ):
+        if attempt.verdict and attempt.verdict.decision in ("request_changes", "escalate"):
             return RepairCause(kind="gate_verdict", details=(attempt.verdict.reason,))
         if attempt.readiness and not attempt.readiness.ready:
             return RepairCause(kind="pr_not_ready", details=attempt.readiness.reasons)
+        if open_req := self.open_required_pr_comments():
+            return RepairCause(
+                kind="pr_comments",
+                details=tuple(f"{c.id} ({c.author})" for c in open_req),
+            )
         return None
 
     def _retry_instructions(self, *, for_revision: int) -> str | None:
@@ -578,11 +666,12 @@ class ShipStateBase(ReviewEscalationState):
             self.escalations
             and (last := self.escalations[-1]).action == "retry"
             and last.revision == for_revision
+            and (self.pr is None or last.attempt == len(self.pr.attempts))
         ):
             return last.instructions
         return None
 
-    # `repair` runs before `repair.then` appends the new revision; `triage_repair` runs after.
+    # `resolve_pr_blockers` runs before appending a new revision; `triage_repair` runs after.
     def repair_instructions(self) -> str | None:
         return self._retry_instructions(for_revision=self.revision)
 
@@ -704,6 +793,8 @@ class MergeApprovalPayload(BaseModel):
     gate: MergeGateVerdict  # Merge-gate decision and rationale for this shipment
     unresolved_findings: tuple[FindingStatus, ...] = ()  # Human-proceeded unresolved findings
     deferred_findings: tuple[FindingStatus, ...] = ()  # Reviewer-accepted deferred findings
+    deferred_pr_comments: tuple[PrCommentStatus, ...] = ()  # Coder-deferred PR feedback items
+    disagreed_pr_comments: tuple[PrCommentStatus, ...] = ()  # Coder-disagreed PR feedback items
     context_ref: _NonEmptyStr | None = None  # Workspace-relative path to merge-gate context
 
 

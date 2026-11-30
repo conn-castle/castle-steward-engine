@@ -22,10 +22,10 @@ def test_cli_workflows_settings_start_inspect_and_stop(
     assert main(["workflows"]) == 0
     wfs = json.loads(capsys.readouterr().out)
     assert {(item["name"], item["version"]) for item in wfs} >= {
-        ("code-and-ship", "0.0.3"),
-        ("code", "0.0.3"),
-        ("ship", "0.0.3"),
-        ("single-agent-code", "0.0.3"),
+        ("code-and-ship", "0.0.4"),
+        ("code", "0.0.4"),
+        ("ship", "0.0.4"),
+        ("single-agent-code", "0.0.4"),
     }
 
     env_state = tmp_path / "env-state"
@@ -33,7 +33,7 @@ def test_cli_workflows_settings_start_inspect_and_stop(
     monkeypatch.setenv("STEW_ENGINE_STATE_DIR", str(env_state))
     monkeypatch.setenv("STEW_ENGINE_AGENT_LAYER_EXECUTABLE", "custom-al")
     # Verify STEW_ENGINE_CODING_* env vars do not trip EngineSettings(extra="forbid").
-    monkeypatch.setenv("STEW_ENGINE_CODING_MAX_AUTO_REPAIRS", "0")
+    monkeypatch.setenv("STEW_ENGINE_CODING_MAX_AUTO_RESOLUTIONS", "0")
     settings = EngineSettings()
     assert settings.state_dir == env_state and settings.agent_layer_executable == "custom-al"
 
@@ -90,7 +90,13 @@ def test_real_stdio_mcp_server_smoke(tmp_path: Path) -> None:
         ):
             await client.initialize()
             tools = [t.name for t in (await client.list_tools()).tools]
-            assert tools == ["submit_plan", "submit_review_response", "ask", "check_done"]
+            assert tools == [
+                "submit_plan",
+                "submit_review_response",
+                "submit_pr_resolution",
+                "ask",
+                "check_done",
+            ]
             before = await client.call_tool("check_done", {})
             assert "Incomplete" in before.content[0].text  # type: ignore[union-attr]
             ok = await client.call_tool("submit_plan", {"plan": "# Plan\n1. Do work\n"})

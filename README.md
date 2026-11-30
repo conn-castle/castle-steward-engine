@@ -13,7 +13,7 @@ points (`castle_steward_engine.workflows`).
   `code-and-ship` (`resolve_setup -> coordinate -> assign_agents -> plan? -> implement -> parallel
   review -> ship -> merge gate -> exact-head merge -> verify -> cleanup`) alongside separately
   runnable `code` (local implementation + bounded code-review loop + mirror cleanup) and `ship` (PR shipment,
-  readiness, merge gate, repair + repair code-review loop, exact-head merge, and cleanup; `code`
+  readiness, merge gate, blocker resolution + repair code-review loop, exact-head merge, and cleanup; `code`
   and `ship` do not chain statefully, and `ship` reviews repair commits rather than the initial
   branch). Consolidates `coordinate`, `triage_repair`, and `merge_gate` under a fresh-session
   `orchestrator` role paired with deterministic, quota-aware coder and cross-family reviewer
@@ -55,8 +55,9 @@ stew-engine mcp --session-dir <session_dir>
 ## Coding Workflow Configuration & Routing
 
 - **Environment defaults:** `CodingSettings` reads `STEW_ENGINE_CODING_*` environment variables
-  (e.g., `STEW_ENGINE_CODING_ALLOW_UNATTENDED_MERGE`, `STEW_ENGINE_CODING_MAX_AUTO_REPAIRS`) once
-  in `resolve_setup` / `resolve_ship_setup` and checkpoints the resolved `CodingConfig` on the job.
+  (e.g., `STEW_ENGINE_CODING_ALLOW_UNATTENDED_MERGE`, `STEW_ENGINE_CODING_MAX_AUTO_RESOLUTIONS`)
+  once in `resolve_setup` / `resolve_ship_setup` and checkpoints the resolved `CodingConfig` on the
+  job.
 - **Bounded code-review loop:** Code reviews iterate up to `CodingConfig.max_code_review_rounds`
   (`STEW_ENGINE_CODING_MAX_CODE_REVIEW_ROUNDS`, default `3`) per revision, re-reviewing after each
   `address_review` commit. Reaching the round limit or stalling without a new commit pauses on a
@@ -69,11 +70,18 @@ stew-engine mcp --session-dir <session_dir>
   Runs fresh sessions for `coordinate` (`submit_assessment`), `triage_repair`
   (`submit_repair_triage`), and each `merge_gate` attempt (`submit_gate_decision`, including
   `escalate`).
-- **Check-only coder completion & review responses:** `implement`, `repair`, and `ship_pr` verify
-  live Git lineage and GitHub PR state directly inside `check_done` (no `submit_commit` or
-  `submit_ship` MCP tools); `address_review` submits per-finding dispositions and verified Git
-  lineage via `submit_review_response`. The `coder` role exposes `submit_plan`,
-  `submit_review_response`, `ask`, and `check_done`.
+- **PR feedback and deterministic replies:** `check_readiness` fetches live PR review threads,
+  reviews, and human issue comments via `gh api --paginate --slurp`, excluding workflow-posted
+  replies by GitHub ID. `resolve_pr_blockers` submits verified Git lineage and per-comment
+  dispositions (`fixed`, `deferred`, `disagreed`) through `submit_pr_resolution`, and
+  `post_pr_replies` posts replies deterministically one per checkpoint (bounding mid-POST crash
+  replays to at most one duplicate). `merge_exact_head` verifies PR feedback has not changed before
+  merging and bounces directly to `check_readiness` if readiness or comments change.
+- **Check-only coder completion & submission tools:** `implement` and `ship_pr` verify live Git
+  lineage and GitHub PR state directly inside `check_done` (no `submit_commit` or `submit_ship` MCP
+  tools); `address_review` submits via `submit_review_response` and `resolve_pr_blockers` submits
+  via `submit_pr_resolution`. The `coder` role exposes `submit_plan`, `submit_review_response`,
+  `submit_pr_resolution`, `ask`, and `check_done`.
 - **Immutable artifact mirrors:** Plans (`plan-vN.md`) and merge-gate context files
   (`merge-context-aN.md`) are written canonically under `<state_dir>/artifacts/<job_id>/` and
   mirrored read-only (`0o444`) under `CodingConfig.artifact_mirror_dir` (configurable via
