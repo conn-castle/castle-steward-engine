@@ -1272,7 +1272,6 @@ def test_prompts_omit_checkout_use_plan_ref_and_isolate_retry_instructions(
     )
     wp = write_plan_prompt(state)
     assert wp.startswith("Write an implementation plan") and no_edits in wp
-    assert "where appropriate" in wp
     with_plan = state.model_copy(update={"plans": (PlanVersion(text="# P", ref=plan_ref),)})
     rp = revise_plan_prompt(with_plan)
     assert "Revise the plan below to address the valid, in-scope review findings." in rp

@@ -52,7 +52,7 @@ Call `submit_assessment` with your `difficulty` and `needs_plan` determination, 
 WRITE_PLAN = """
 Write an implementation plan for the task below. Independent reviewers will check the plan before implementation begins.
 
-Reuse existing code and established patterns where appropriate, and resolve substantive design tradeoffs in the plan. Include the codebase context needed to execute the plan, the concrete changes to make, and a verification checklist covering every requirement and the behavioral tests to run.
+Ground the plan in the existing codebase — check how similar features and callers are structured, match established patterns where they fit, and keep the design scoped to what the task requires. Include the codebase context needed to execute the plan, the concrete changes to make, and a verification checklist covering every requirement and the behavioral tests to run.
 
 Do not edit, create, or delete any files in the repository; using `submit_plan` is all that is required.
 
@@ -76,7 +76,7 @@ In addition to a general review, pay particular attention to:
 - anything in the plan that doesn't match the code around it
 - verification gaps, or planned tests that are tautological instead of testing real behavior
 
-Report only concrete, actionable in-scope problems in `findings`; leave `findings` empty when the plan is ready to implement. Do not edit, create, or delete any files in the repository.
+Report only concrete, actionable problems in `findings` — do not expand the task's scope. Leave `findings` empty when the plan is ready to implement. Do not edit, create, or delete any files in the repository.
 
 Task:
 {task}
@@ -177,7 +177,7 @@ Call `submit_code_review`, then confirm with `check_done` before ending your tur
 #   prior_responses    = "Coder's responses to your previous blocking findings:\n  * [grok-a1b2c3d-1] ..."  # optional, None on round 1
 #   human_instructions = "Human instructions:\nIgnore legacy formatting."  # optional, None when unset
 REVIEW_CODE_WITH_PLAN = """
-Review the changes in `git diff {baseline}..{reviewed_head}` against the task and plan file below.
+Review the changes in `git diff {baseline}..{reviewed_head}` against the task, the plan file below, and the surrounding codebase. Flag unexplained departures from the plan, but don't treat the plan as infallible — call out problems in the code even if the plan called for them.
 
 {review_focus}
 
