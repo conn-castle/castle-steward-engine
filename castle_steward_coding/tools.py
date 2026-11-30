@@ -6,6 +6,9 @@ as the MCP tool specification (`description` and JSON Schema `properties`).
 
 from __future__ import annotations
 
+from collections import Counter
+from collections.abc import Sequence
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from pydantic import (
@@ -17,8 +20,10 @@ from pydantic import (
     model_validator,
 )
 
+from castle_steward_coding.github import verify_commit_lineage
 from castle_steward_coding.routing import Difficulty
 
+Disposition = Literal["fixed", "deferred", "disagreed"]
 MergeGateOutcome = Literal["merge", "request_human_approval", "request_changes", "escalate"]
 _NonBlankStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
@@ -27,6 +32,13 @@ def _require_ctx(info: ValidationInfo, key: str) -> Any:
     if not isinstance(info.context, dict) or key not in info.context or info.context[key] is None:
         raise ValueError(f"Validation context missing required key {key!r}")
     return info.context[key]
+
+
+def _require_str_list_ctx(info: ValidationInfo, key: str) -> list[str]:
+    raw = _require_ctx(info, key)
+    if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
+        raise ValueError(f"Validation context {key!r} must be a list of strings")
+    return raw
 
 
 class TaskAssessment(BaseModel):
@@ -51,14 +63,14 @@ class WrittenPlan(BaseModel):
     )
 
 
-class ReviewFindings(BaseModel):
-    """Submit your review verdict and any problems to fix."""
+class PlanReviewFindings(BaseModel):
+    """Submit your plan review verdict and any problems to fix."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     approved: bool = Field(
         description=(
-            "Set to true if this is ready as-is with no problems to fix, "
+            "Set to true if the plan is ready as-is with no problems to fix, "
             "or false if changes are needed."
         )
     )
@@ -66,10 +78,128 @@ class ReviewFindings(BaseModel):
     findings: tuple[_NonBlankStr, ...] = Field(
         default=(),
         description=(
-            "List of specific problems to fix, one per item "
-            "(include file and line when reviewing code). Leave empty when approved is true."
+            "List of specific problems to fix, one per item. Leave empty when approved is true."
         ),
     )
+
+    @model_validator(mode="after")
+    def _validate_approved_matches_findings(self) -> PlanReviewFindings:
+        if self.approved and self.findings:
+            raise ValueError("approved=True requires empty findings")
+        if not self.approved and not self.findings:
+            raise ValueError("approved=False requires at least one finding")
+        return self
+
+
+class CodeReviewFindings(BaseModel):
+    """Submit your code review verdict, any still-blocking prior finding IDs, and new defects."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    approved: bool = Field(
+        description=(
+            "Set to true if the changes are ready to ship with no blocking issues, "
+            "or false if changes are needed."
+        )
+    )
+    summary: _NonBlankStr = Field(description="Short summary of your review (1-2 sentences).")
+    still_blocking: tuple[_NonBlankStr, ...] = Field(
+        default=(),
+        description=(
+            "Prior finding IDs from your previous review that remain unresolved "
+            "(do not duplicate them in findings). Leave empty on round 1 or when approved."
+        ),
+    )
+    findings: tuple[_NonBlankStr, ...] = Field(
+        default=(),
+        description=(
+            "List of new concrete defects to fix, one per item (include file and line). "
+            "Leave empty when approved is true."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _validate_code_review(self, info: ValidationInfo) -> CodeReviewFindings:
+        has_blockers = bool(self.still_blocking or self.findings)
+        if self.approved and has_blockers:
+            raise ValueError("approved=True requires empty still_blocking and findings")
+        if not self.approved and not has_blockers:
+            raise ValueError(
+                "approved=False requires at least one item in still_blocking or findings"
+            )
+        if self.still_blocking:
+            counts = Counter(self.still_blocking)
+            if dupes := sorted(fid for fid, count in counts.items() if count > 1):
+                raise ValueError(f"Duplicate finding ID(s) in still_blocking: {', '.join(dupes)}")
+            open_ids = _require_str_list_ctx(info, "open_finding_ids")
+            if unknown := sorted(set(self.still_blocking) - set(open_ids)):
+                raise ValueError(f"Unknown finding ID(s) in still_blocking: {', '.join(unknown)}")
+        return self
+
+
+def _validate_finding_cover(expected: Sequence[str], provided: Sequence[str]) -> None:
+    counts = Counter(provided)
+    if dupes := sorted(fid for fid, count in counts.items() if count > 1):
+        raise ValueError(f"Duplicate finding ID(s) across dispositions: {', '.join(dupes)}")
+    expected_set, provided_set = set(expected), set(provided)
+    if missing := sorted(expected_set - provided_set):
+        raise ValueError(f"Missing disposition for finding ID(s): {', '.join(missing)}")
+    if unknown := sorted(provided_set - expected_set):
+        raise ValueError(f"Unknown finding ID(s): {', '.join(unknown)}")
+
+
+class FindingResponse(BaseModel):
+    """Disposition for one blocking code review finding."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
+
+    finding_id: _NonBlankStr = Field(description="Finding ID from the review prompt.")
+    disposition: Disposition = Field(
+        description=(
+            "'fixed' if resolved in a new commit, 'deferred' if worthwhile out-of-scope or "
+            "pre-existing work left for later, or 'disagreed' if unsupported/harmful."
+        )
+    )
+    reason: _NonBlankStr | None = Field(
+        default=None,
+        description=(
+            "Concrete justification (required for 'deferred' and 'disagreed'; "
+            "optional for 'fixed')."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _require_reason_unless_fixed(self) -> FindingResponse:
+        if self.disposition != "fixed" and self.reason is None:
+            raise ValueError(f"disposition={self.disposition!r} requires a non-empty reason")
+        return self
+
+
+class ReviewResponseSubmission(BaseModel):
+    """Submit per-finding dispositions and the verified HEAD commit after addressing code review."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    head_sha: _NonBlankStr = Field(
+        description="Full 40-character Git commit SHA of HEAD after addressing the review findings."
+    )
+    responses: tuple[FindingResponse, ...] = Field(
+        description="Exactly one response per blocking finding ID listed in the review prompt."
+    )
+
+    @model_validator(mode="after")
+    def _check_response(self, info: ValidationInfo) -> ReviewResponseSubmission:
+        raw_ids = _require_str_list_ctx(info, "finding_ids")
+        _validate_finding_cover(raw_ids, [r.finding_id for r in self.responses])
+        checkout = Path(str(_require_ctx(info, "checkout")))
+        baseline = str(_require_ctx(info, "baseline"))
+        verify_commit_lineage(
+            checkout,
+            baseline_sha=baseline,
+            expected_head=self.head_sha,
+            require_new_commit=any(r.disposition == "fixed" for r in self.responses),
+        )
+        return self
 
 
 class MergeGateDecision(BaseModel):

@@ -34,7 +34,13 @@ from castle_steward_engine.agent_layer import (
     AgentLayerClient,
     NoProviderConversationError,
 )
-from castle_steward_engine.mcp_server import SUBMISSION_FILENAME, SessionDir
+from castle_steward_engine.mcp_server import (
+    INVALID_OUTCOME_FILENAME,
+    SUBMISSION_FILENAME,
+    SessionDir,
+    atomic_write_text,
+    format_validation_error,
+)
 from castle_steward_engine.store import (
     SQLITE_BUSY_TIMEOUT_SECONDS,
     SessionRecord,
@@ -207,6 +213,18 @@ def _missing_outcome_nudge(expects_tool: str | None) -> str:
     return (
         f"Your turn ended without verifying completion with {CHECK_DONE_TOOL_NAME}. "
         f"Continue until you are done, as verified by {CHECK_DONE_TOOL_NAME}."
+    )
+
+
+def _invalid_outcome_nudge(expects_tool: str | None, detail: str) -> str:
+    if expects_tool is not None:
+        return (
+            f"Your turn ended with an invalid {expects_tool} submission:\n{detail}\n"
+            f"Fix this, re-call {expects_tool}, and confirm with {CHECK_DONE_TOOL_NAME}."
+        )
+    return (
+        f"Your turn ended with an invalid state after {CHECK_DONE_TOOL_NAME}: {detail}\n"
+        f"Fix this and confirm with {CHECK_DONE_TOOL_NAME}."
     )
 
 
@@ -483,21 +501,18 @@ def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[_RunContext]) 
                 turn_dir, expects=node.expects, context=initial_turn.context, check_fn=check_fn
             )
         except (ValueError, ValidationError) as exc:
-            if check_fn is None:
-                raise
+            detail = format_validation_error(exc) if isinstance(exc, ValidationError) else str(exc)
+            atomic_write_text(turn_dir / INVALID_OUTCOME_FILENAME, detail)
             (turn_dir / SUBMISSION_FILENAME).unlink(missing_ok=True)
             if not nudged:
                 nudged = True
-                prompt = (
-                    f"Your turn ended with an invalid state after {CHECK_DONE_TOOL_NAME}: {exc}\n"
-                    f"Fix this and confirm with {CHECK_DONE_TOOL_NAME}."
-                )
+                prompt = _invalid_outcome_nudge(expects_tool, detail)
                 round_index += 1
                 continue
             _mark_turn_failed(ctx, turn_key)
+            target = expects_tool or CHECK_DONE_TOOL_NAME
             raise IncompleteWork(
-                f"Node {node.name!r} ended with invalid state after {CHECK_DONE_TOOL_NAME} "
-                f"nudge: {exc}"
+                f"Node {node.name!r} ended with invalid state after {target} nudge: {detail}"
             ) from exc
 
         if kind == "question":
@@ -506,7 +521,7 @@ def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[_RunContext]) 
                     "kind": ASK_TOOL_NAME,
                     "prompt": payload,
                     "node": node.name,
-                    "session": initial_turn.session,
+                    "payload": {"session": initial_turn.session},
                 }
             )
             answer = _validate_ask_reply(raw_answer)

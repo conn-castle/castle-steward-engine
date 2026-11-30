@@ -7,7 +7,7 @@ import shutil
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 from uuid import UUID
 
 from pydantic import JsonValue
@@ -76,11 +76,21 @@ ORCHESTRATOR = Role(
 )
 CODER = Role(
     name="coder",
-    tools={"submit_plan": tools.WrittenPlan},
+    tools={
+        "submit_plan": tools.WrittenPlan,
+        "submit_review_response": tools.ReviewResponseSubmission,
+    },
     checks={"commit": _check_commit, "pr": _check_pr},
     can_ask_human=True,
 )
-REVIEWER = Role(name="reviewer", tools={"submit_review": tools.ReviewFindings}, can_ask_human=False)
+REVIEWER = Role(
+    name="reviewer",
+    tools={
+        "submit_plan_review": tools.PlanReviewFindings,
+        "submit_code_review": tools.CodeReviewFindings,
+    },
+    can_ask_human=False,
+)
 
 
 # --- Step & routing helpers ---
@@ -354,72 +364,115 @@ def _step_cleanup_mirror(state: models.WorkflowState, job: JobInfo) -> dict[str,
     return {}
 
 
-def _review_items(
-    state: models.WorkflowState, stage: Literal["plan", "code"]
-) -> list[models.ReviewItem]:
+def _plan_review_items(state: models.CodeStateBase) -> list[models.PlanReviewItem]:
     assert state.assignment is not None
     plan = state.latest_plan
-    human_instructions = (
-        state.review_code_instructions()
-        if stage == "code" and isinstance(state, models.ReviewEscalationState)
-        else None
-    )
+    assert plan is not None and plan.ref is not None
     return [
-        models.ReviewItem(
-            stage=stage,
+        models.PlanReviewItem(
             reviewer=r.profile,
             agent=r.agent,
             checkout=state.input.checkout,
             task=prompts.task_summary(state),
-            revision=state.revision,
-            plan_ref=plan.ref if plan else None,
-            baseline=state.diff_base if stage == "code" else None,
-            reviewed_head=state.head if stage == "code" else None,
-            human_instructions=human_instructions,
+            plan_ref=plan.ref,
         )
         for r in state.assignment.reviewers
     ]
 
 
+def _code_review_items(state: models.WorkflowState) -> list[models.CodeReviewItem]:
+    assert state.assignment is not None
+    rev = _revision(state)
+    plan = state.latest_plan
+    blocking = state.blocking_findings()
+    human_instructions = (
+        state.review_code_instructions()
+        if isinstance(state, models.ReviewEscalationState)
+        else None
+    )
+    return [
+        models.CodeReviewItem(
+            reviewer=r.profile,
+            agent=r.agent,
+            checkout=state.input.checkout,
+            task=prompts.task_summary(state),
+            revision=state.revision,
+            baseline=rev.base_sha,
+            reviewed_head=rev.head_sha,
+            plan_ref=plan.ref if plan else None,
+            human_instructions=human_instructions,
+            prior_findings=tuple(f for f in blocking if f.reviewer == r.profile),
+        )
+        for r in state.assignment.reviewers
+    ]
+
+
+def _pr_ref(readiness: github.PrReadiness) -> models.PrRef:
+    return models.PrRef(
+        number=readiness.pr_number,
+        url=readiness.url,
+        head_sha=readiness.head_sha,
+        base_branch=readiness.base_branch,
+        head_branch=readiness.head_branch,
+    )
+
+
 def _ask_approval(state: models.ShipStateBase) -> Wait:
+    pr = _pr(state)
     readiness = _readiness(state)
-    verdict = _pr(state).current.verdict
+    verdict = pr.current.verdict
     assert verdict is not None
+    payload = models.MergeApprovalPayload(
+        pr=_pr_ref(readiness),
+        gate=verdict,
+        unresolved_findings=state.unresolved_findings(),
+        deferred_findings=state.deferred_findings(),
+        context_ref=pr.current.context_ref,
+    )
     return Wait(
         kind="merge_approval",
         prompt=(
             f"Approve merging PR #{readiness.pr_number} ({github.short_sha(readiness.head_sha)})?"
         ),
-        payload={
-            "pr_number": readiness.pr_number,
-            "url": readiness.url,
-            "head_sha": readiness.head_sha,
-            "reason": verdict.reason,
-        },
+        payload=payload.model_dump(mode="json"),
     )
 
 
 def _ask_review_escalation(state: models.ReviewEscalationState) -> Wait:
+    cause = prompts.review_escalation_cause(state)
     reason = prompts.review_escalation_reason(state)
     rev = _revision(state)
+    payload = models.ReviewEscalationPayload(
+        cause=cause,
+        base_sha=rev.base_sha,
+        head_sha=rev.head_sha,
+        review_rounds=rev.review_rounds,
+        max_review_rounds=_setup(state).config.max_code_review_rounds,
+        blocking_findings=state.blocking_findings(),
+    )
     return Wait(
         kind="review_escalation",
         prompt=f"Code review escalated at {github.short_sha(rev.head_sha)}: {reason}",
-        payload={
-            "revision": state.revision,
-            "head_sha": rev.head_sha,
-            "review_rounds": rev.review_rounds,
-            "reason": reason,
-        },
+        payload=payload.model_dump(mode="json"),
     )
 
 
 def _ask_escalation(state: models.ShipStateBase) -> Wait:
     reason = prompts.escalation_reason(state)
+    attempt = _pr(state).current
+    readiness = _readiness(state)
+    cause = state.repair_cause()
+    assert cause is not None
+    payload = models.PrEscalationPayload(
+        pr=_pr_ref(readiness),
+        cause=cause,
+        gate=attempt.verdict,
+        context_ref=attempt.context_ref,
+    )
     return Wait(
         kind="escalation",
         prompt=f"Workflow escalated after revision {state.revision}: {reason}",
-        payload={"revision": state.revision, "reason": reason},
+        payload=payload.model_dump(mode="json"),
     )
 
 
@@ -428,7 +481,7 @@ def _route_coordination(state: models.CodeStateBase) -> str:
 
 
 def _route_plan_reviews(state: models.CodeStateBase) -> str:
-    return "skip" if state.reviews_clean("plan") else "revise"
+    return "skip" if state.plan_reviews_clean() else "revise"
 
 
 def _route_repair_triage(state: models.ShipStateBase) -> str:
@@ -438,7 +491,7 @@ def _route_repair_triage(state: models.ShipStateBase) -> str:
 
 
 def _route_code_reviews(state: models.WorkflowState) -> str:
-    if state.reviews_clean("code", head_sha=state.head):
+    if state.code_reviews_clean(head_sha=state.head):
         return "clean"
     if _revision(state).review_rounds < _setup(state).config.max_code_review_rounds:
         return "address"
@@ -498,6 +551,15 @@ def _route_ship_entry(state: models.ShipStateBase) -> str:
 # --- Declarative graph ---
 
 
+def _apply_review_response(
+    state: models.WorkflowState, resp: tools.ReviewResponseSubmission
+) -> dict[str, Any]:
+    update: dict[str, Any] = {"finding_responses": list(resp.responses)}
+    if resp.head_sha != state.head:
+        update.update(_replace_latest_revision(state, head_sha=resp.head_sha))
+    return update
+
+
 def _add_code_review_loop[S: models.WorkflowState](
     g: Graph[S], *, after_review: str, on_limit: str
 ) -> None:
@@ -505,37 +567,35 @@ def _add_code_review_loop[S: models.WorkflowState](
     g.agent(
         "review_code",
         role=REVIEWER,
-        expects=tools.ReviewFindings,
+        expects=tools.CodeReviewFindings,
         ask=lambda item: Turn(
             session=f"reviewer:{item.reviewer}",
             prompt=prompts.review_code_prompt(item),
+            context={"open_finding_ids": [f.id for f in item.prior_findings]},
             agent=item.agent,
             workdir=item.checkout,
         ),
-        then=lambda item, r: {"reviews": [item.to_review(r)]},
+        then=lambda item, r: {"code_reviews": [item.to_review(r)]},
     )
     g.step("collect_code_reviews", _step_collect_code_reviews)
     g.agent(
         "address_review",
         role=CODER,
-        expects=models.VerifiedCommit,
-        check="commit",
+        expects=tools.ReviewResponseSubmission,
         ask=lambda s: Turn(
             session="coder",
             prompt=prompts.address_review_prompt(s),
             context={
                 "checkout": str(s.input.checkout),
                 "baseline": s.head,
-                "require_new_commit": False,
+                "finding_ids": [f.id for r in s.blocking_code_reviews() for f in r.findings],
             },
             agent=s.coder_agent(),
             workdir=s.input.checkout,
         ),
-        then=lambda s, r: _replace_latest_revision(s, head_sha=r.head_sha),
+        then=_apply_review_response,
     )
-    g.fan_out(
-        "dispatch_code_review", "review_code", models.ReviewItem, lambda s: _review_items(s, "code")
-    )
+    g.fan_out("dispatch_code_review", "review_code", models.CodeReviewItem, _code_review_items)
     g.edge("review_code", "collect_code_reviews")
     g.branch(
         "collect_code_reviews",
@@ -618,14 +678,14 @@ def _add_code_stage[S: models.CodeStateBase](
     g.agent(
         "review_plan",
         role=REVIEWER,
-        expects=tools.ReviewFindings,
+        expects=tools.PlanReviewFindings,
         ask=lambda item: Turn(
             session=f"reviewer:{item.reviewer}",
             prompt=prompts.review_plan_prompt(item),
             agent=item.agent,
             workdir=item.checkout,
         ),
-        then=lambda item, r: {"reviews": [item.to_review(r)]},
+        then=lambda item, r: {"plan_reviews": [item.to_review(r)]},
     )
     g.step("collect_plan_reviews", _step_collect_plan_reviews)
     g.agent(
@@ -671,7 +731,7 @@ def _add_code_stage[S: models.CodeStateBase](
         {"plan": "write_plan", "implement": "record_baseline"},
     )
     g.edge("write_plan", "save_plan")
-    g.fan_out("save_plan", "review_plan", models.ReviewItem, lambda s: _review_items(s, "plan"))
+    g.fan_out("save_plan", "review_plan", models.PlanReviewItem, _plan_review_items)
     g.edge("review_plan", "collect_plan_reviews")
     g.branch(
         "collect_plan_reviews",
@@ -886,21 +946,21 @@ def _build_ship_graph() -> Graph[models.ShipState]:
 
 CODE_AND_SHIP_WORKFLOW = Workflow(
     name="code-and-ship",
-    version="0.0.2",
+    version=models.WORKFLOW_VERSION,
     input=models.CodeInput,
     state=models.CodeAndShipState,
     graph=_build_code_and_ship_graph(),
 )
 CODE_WORKFLOW = Workflow(
     name="code",
-    version="0.0.2",
+    version=models.WORKFLOW_VERSION,
     input=models.CodeInput,
     state=models.CodeState,
     graph=_build_code_graph(),
 )
 SHIP_WORKFLOW = Workflow(
     name="ship",
-    version="0.0.2",
+    version=models.WORKFLOW_VERSION,
     input=models.ShipInput,
     state=models.ShipState,
     graph=_build_ship_graph(),

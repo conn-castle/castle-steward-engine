@@ -17,7 +17,7 @@ from pydantic import (
 )
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from castle_steward_coding.github import MergeMethod, MergeResult, PrReadiness
+from castle_steward_coding.github import MergeMethod, MergeResult, PrReadiness, short_sha
 from castle_steward_coding.routing import (
     AgentProfiles,
     Assignment,
@@ -25,9 +25,17 @@ from castle_steward_coding.routing import (
     RoutingPolicy,
     _AssignmentBase,
 )
-from castle_steward_coding.tools import MergeGateOutcome, ReviewFindings
+from castle_steward_coding.tools import (
+    CodeReviewFindings,
+    Disposition,
+    FindingResponse,
+    MergeGateOutcome,
+    PlanReviewFindings,
+)
 from castle_steward_engine import AgentSpec, AppendList
 
+WORKFLOW_VERSION = "0.0.3"
+ReviewEscalationCause = Literal["stalled", "round_limit"]
 _NonBlankStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 _NonEmptyStr = Annotated[str, StringConstraints(min_length=1)]
 _STATE_MODEL_CONFIG = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
@@ -149,18 +157,64 @@ class PlanVersion(BaseModel):
     ref: _NonEmptyStr | None = None  # Mirror path set by save_plan/save_revised_plan
 
 
-class ReviewRecord(BaseModel):
-    """Single reviewer verdict for a plan or code revision."""
+class PlanReview(BaseModel):
+    """Single reviewer verdict for an implementation plan."""
 
     model_config = _STATE_MODEL_CONFIG
 
-    stage: Literal["plan", "code"]  # Review stage (plan or code)
+    reviewer: _NonBlankStr  # Assigned reviewer profile name (e.g., opus_high, grok)
+    approved: bool  # Whether the reviewer approved the plan without blocking concerns
+    summary: _NonBlankStr  # Concise plan review summary
+    findings: tuple[_NonBlankStr, ...] = ()  # Concrete plan problems to revise
+
+
+class Finding(BaseModel):
+    """Code review finding with a stable, deterministic identifier."""
+
+    model_config = _STATE_MODEL_CONFIG
+
+    id: _NonBlankStr  # Stable finding ID ({reviewer}-{short_sha(head)}-{i})
+    text: _NonBlankStr  # Concrete problem description reported by the reviewer
+
+
+class CodeReview(BaseModel):
+    """Single reviewer verdict for a code commit."""
+
+    model_config = _STATE_MODEL_CONFIG
+
     revision: int = Field(ge=0)  # Code revision index active during review
+    head_sha: _NonBlankStr  # Reviewed commit SHA
     reviewer: _NonBlankStr  # Assigned reviewer profile name (e.g., opus_high, grok)
     approved: bool  # Whether the reviewer approved without blocking concerns
-    summary: _NonBlankStr  # Concise review summary
-    findings: tuple[_NonBlankStr, ...] = ()  # Concrete actionable review findings
-    head_sha: _NonBlankStr | None = None  # Reviewed commit SHA (None for plan reviews)
+    summary: _NonBlankStr  # Concise code review summary
+    findings: tuple[Finding, ...] = ()  # Carried still-blocking and newly minted findings
+
+
+class FindingStatus(BaseModel):
+    """Derived view pairing a code review finding with its latest coder disposition."""
+
+    model_config = _STATE_MODEL_CONFIG
+
+    id: _NonBlankStr  # Stable finding identifier
+    reviewer: _NonBlankStr  # Reviewer profile that raised the finding
+    text: _NonBlankStr  # Original finding description
+    disposition: Disposition | None = None  # Latest coder disposition, if answered
+    reason: _NonBlankStr | None = None  # Coder's justification, if provided
+
+    @classmethod
+    def from_finding(
+        cls,
+        reviewer: str,
+        finding: Finding,
+        response: FindingResponse | None = None,
+    ) -> FindingStatus:
+        return cls(
+            id=finding.id,
+            reviewer=reviewer,
+            text=finding.text,
+            disposition=response.disposition if response else None,
+            reason=response.reason if response else None,
+        )
 
 
 class RepairTriageVerdict(BaseModel):
@@ -317,7 +371,10 @@ class WorkflowState(BaseModel, ABC):
 
     # --- Append-only revision & review records ---
     revisions: tuple[CodeRevision, ...] = ()  # Git revisions (base..head + optional triage)
-    reviews: AppendList[ReviewRecord] = Field(default_factory=list)  # Parallel plan & code reviews
+    code_reviews: AppendList[CodeReview] = Field(default_factory=list)  # Parallel code reviews
+    finding_responses: AppendList[FindingResponse] = Field(
+        default_factory=list
+    )  # Coder responses to blocking findings
 
     @property
     @abstractmethod
@@ -347,40 +404,63 @@ class WorkflowState(BaseModel, ABC):
         assert self.assignment is not None
         return self.assignment.coder
 
-    def reviews_clean(self, stage: Literal["plan", "code"], *, head_sha: str | None = None) -> bool:
+    def code_reviews_clean(self, *, head_sha: str | None) -> bool:
         assert self.assignment is not None
         reviewers = {r.profile for r in self.assignment.reviewers}
-        if not reviewers or (stage == "code" and head_sha is None):
+        if not reviewers or head_sha is None:
             return False
         latest = {
             r.reviewer: r
-            for r in self.reviews
-            if r.stage == stage and (head_sha is None or r.head_sha == head_sha)
+            for r in self.code_reviews
+            if r.revision == self.revision and r.head_sha == head_sha
         }
-        return reviewers.issubset(latest) and all(
-            latest[name].approved and not latest[name].findings for name in reviewers
-        )
+        return reviewers.issubset(latest) and all(latest[name].approved for name in reviewers)
 
-    def code_reviews_for(self, revision: int, head_sha: str) -> list[ReviewRecord]:
-        return [
-            r
-            for r in self.reviews
-            if r.stage == "code" and r.revision == revision and r.head_sha == head_sha
-        ]
+    def code_reviews_for(self, revision: int, head_sha: str) -> list[CodeReview]:
+        return [r for r in self.code_reviews if r.revision == revision and r.head_sha == head_sha]
 
     def latest_code_review_head(self) -> str | None:
-        for r in reversed(self.reviews):
-            if r.stage == "code" and r.revision == self.revision and r.head_sha:
+        for r in reversed(self.code_reviews):
+            if r.revision == self.revision:
                 return r.head_sha
         return None
 
-    def blocking_code_reviews(self) -> list[ReviewRecord]:
+    def blocking_code_reviews(self) -> list[CodeReview]:
         head = self.latest_code_review_head()
         return (
-            [r for r in self.code_reviews_for(self.revision, head) if not r.approved or r.findings]
+            [r for r in self.code_reviews_for(self.revision, head) if not r.approved]
             if head
             else []
         )
+
+    def latest_finding_responses(self) -> dict[str, FindingResponse]:
+        return {resp.finding_id: resp for resp in self.finding_responses}
+
+    def blocking_findings(self) -> tuple[FindingStatus, ...]:
+        responses = self.latest_finding_responses()
+        return tuple(
+            FindingStatus.from_finding(r.reviewer, f, responses.get(f.id))
+            for r in self.blocking_code_reviews()
+            for f in r.findings
+        )
+
+    def deferred_findings(self) -> tuple[FindingStatus, ...]:
+        """Return reviewer-accepted code review findings whose latest disposition is `deferred`."""
+        responses = self.latest_finding_responses()
+        latest_by_key = {(r.revision, r.reviewer): r for r in self.code_reviews}
+        open_by_key = {key: {f.id for f in rec.findings} for key, rec in latest_by_key.items()}
+        seen: set[str] = set()
+        deferred: list[FindingStatus] = []
+        for rec in self.code_reviews:
+            still_open = open_by_key[(rec.revision, rec.reviewer)]
+            for finding in rec.findings:
+                if finding.id in seen or finding.id in still_open:
+                    continue
+                resp = responses.get(finding.id)
+                if resp is not None and resp.disposition == "deferred":
+                    seen.add(finding.id)
+                    deferred.append(FindingStatus.from_finding(rec.reviewer, finding, resp))
+        return tuple(deferred)
 
 
 class ReviewEscalationState(WorkflowState):
@@ -411,11 +491,26 @@ class ReviewEscalationState(WorkflowState):
         ]
         return "\n".join(notes) if head and notes else None
 
-    def accepted_unresolved_head(self, head_sha: str) -> bool:
-        return any(
-            e.action == "proceed" and e.revision == self.revision and e.head_sha == head_sha
-            for e in self.review_escalations
-        )
+    def unresolved_findings(self) -> tuple[FindingStatus, ...]:
+        """Return findings from blocking reviews that the human chose to proceed past."""
+        responses = self.latest_finding_responses()
+        seen: set[str] = set()
+        unresolved: list[FindingStatus] = []
+        for esc in self.review_escalations:
+            if esc.action != "proceed":
+                continue
+            for rec in self.code_reviews_for(esc.revision, esc.head_sha):
+                if rec.approved:
+                    continue
+                for finding in rec.findings:
+                    if finding.id not in seen:
+                        seen.add(finding.id)
+                        unresolved.append(
+                            FindingStatus.from_finding(
+                                rec.reviewer, finding, responses.get(finding.id)
+                            )
+                        )
+        return tuple(unresolved)
 
 
 class CodeStateBase(WorkflowState):
@@ -424,6 +519,7 @@ class CodeStateBase(WorkflowState):
     input: _TaskInput
     coordination: TaskClassification | None = None  # Task difficulty, needs_plan, and rationale
     plans: tuple[PlanVersion, ...] = ()  # Plan versions (v1, v2); len(plans) is current version
+    plan_reviews: AppendList[PlanReview] = Field(default_factory=list)  # Parallel plan reviews
 
     @property
     def task_text(self) -> str:
@@ -432,6 +528,14 @@ class CodeStateBase(WorkflowState):
     @property
     def latest_plan(self) -> PlanVersion | None:
         return self.plans[-1] if self.plans else None
+
+    def plan_reviews_clean(self) -> bool:
+        assert self.assignment is not None
+        reviewers = {r.profile for r in self.assignment.reviewers}
+        if not reviewers:
+            return False
+        latest = {r.reviewer: r for r in self.plan_reviews}
+        return reviewers.issubset(latest) and all(latest[name].approved for name in reviewers)
 
 
 class CodeState(CodeStateBase, ReviewEscalationState):
@@ -507,35 +611,111 @@ class CodeAndShipState(CodeState, ShipStateBase):
     input: CodeInput
 
 
-class ReviewItem(BaseModel):
-    """Per-reviewer fan-out item passed into `review_plan` and `review_code` nodes."""
+class PlanReviewItem(BaseModel):
+    """Per-reviewer fan-out item passed into `review_plan`."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    stage: Literal["plan", "code"]
-    reviewer: _NonBlankStr
-    agent: AgentSpec
-    checkout: Path
-    task: _NonBlankStr
-    revision: int = Field(ge=0)
-    plan_ref: _NonEmptyStr | None = None
-    baseline: _NonBlankStr | None = None
-    reviewed_head: _NonBlankStr | None = None
-    human_instructions: _NonBlankStr | None = None
+    reviewer: _NonBlankStr  # Assigned reviewer profile name
+    agent: AgentSpec  # Reviewer agent configuration
+    checkout: Path  # Repository checkout root
+    task: _NonBlankStr  # Task summary for the reviewer
+    plan_ref: _NonEmptyStr  # Workspace-relative mirror path to the plan file
 
-    def to_review(self, findings: ReviewFindings) -> ReviewRecord:
-        return ReviewRecord(
-            stage=self.stage,
-            revision=self.revision,
+    def to_review(self, findings: PlanReviewFindings) -> PlanReview:
+        return PlanReview(
             reviewer=self.reviewer,
             approved=findings.approved,
             summary=findings.summary,
             findings=findings.findings,
-            head_sha=self.reviewed_head if self.stage == "code" else None,
         )
 
 
-# --- Human wait reply models ---
+class CodeReviewItem(BaseModel):
+    """Per-reviewer fan-out item passed into `review_code`."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    reviewer: _NonBlankStr  # Assigned reviewer profile name
+    agent: AgentSpec  # Reviewer agent configuration
+    checkout: Path  # Repository checkout root
+    task: _NonBlankStr  # Task summary for the reviewer
+    revision: int = Field(ge=0)  # Active code revision index
+    baseline: _NonBlankStr  # Revision baseline commit SHA (diff start)
+    reviewed_head: _NonBlankStr  # Commit SHA being reviewed (diff end)
+    plan_ref: _NonEmptyStr | None = None  # Optional workspace-relative mirror path to the plan
+    human_instructions: _NonBlankStr | None = None  # Optional human retry instructions
+    prior_findings: tuple[FindingStatus, ...] = ()  # Prior blockers + coder responses (Round 2+)
+
+    def to_review(self, findings: CodeReviewFindings) -> CodeReview:
+        prior_by_id = {f.id: f for f in self.prior_findings}
+        carried = tuple(
+            Finding(id=fid, text=prior_by_id[fid].text) for fid in findings.still_blocking
+        )
+        prefix = f"{self.reviewer}-{short_sha(self.reviewed_head)}"
+        new_findings = tuple(
+            Finding(id=f"{prefix}-{i}", text=text)
+            for i, text in enumerate(findings.findings, start=1)
+        )
+        return CodeReview(
+            revision=self.revision,
+            head_sha=self.reviewed_head,
+            reviewer=self.reviewer,
+            approved=findings.approved,
+            summary=findings.summary,
+            findings=(*carried, *new_findings),
+        )
+
+
+# --- Human wait payload & reply models ---
+
+
+class PrRef(BaseModel):
+    """Pull request identity and branch metadata surfaced in PR-stage wait payloads."""
+
+    model_config = _STATE_MODEL_CONFIG
+
+    number: StrictInt = Field(gt=0)  # GitHub PR number
+    url: str  # Pull request URL from GitHub
+    head_sha: _NonBlankStr  # Exact PR head commit SHA
+    base_branch: str  # Target base branch name
+    head_branch: str  # Source head branch name
+
+
+class ReviewEscalationPayload(BaseModel):
+    """Structured wait payload for `review_escalation` pauses."""
+
+    model_config = _STATE_MODEL_CONFIG
+
+    cause: ReviewEscalationCause  # Why review escalated ('stalled' or 'round_limit')
+    base_sha: _NonBlankStr  # Revision baseline commit SHA (diff start)
+    head_sha: _NonBlankStr  # Latest verified commit SHA (diff end)
+    review_rounds: int = Field(ge=0)  # Completed review rounds since start or last retry
+    max_review_rounds: int = Field(ge=1)  # Configured per-cycle code review round cap
+    blocking_findings: tuple[FindingStatus, ...] = ()  # Unresolved blocking findings + responses
+
+
+class MergeApprovalPayload(BaseModel):
+    """Structured wait payload for `merge_approval` pauses."""
+
+    model_config = _STATE_MODEL_CONFIG
+
+    pr: PrRef  # Target pull request identity and head commit
+    gate: MergeGateVerdict  # Merge-gate decision and rationale for this shipment
+    unresolved_findings: tuple[FindingStatus, ...] = ()  # Human-proceeded unresolved findings
+    deferred_findings: tuple[FindingStatus, ...] = ()  # Reviewer-accepted deferred findings
+    context_ref: _NonEmptyStr | None = None  # Workspace-relative path to merge-gate context
+
+
+class PrEscalationPayload(BaseModel):
+    """Structured wait payload for PR-stage `escalation` pauses."""
+
+    model_config = _STATE_MODEL_CONFIG
+
+    pr: PrRef  # Target pull request identity and head commit
+    cause: RepairCause  # Structured failure cause triggering escalation
+    gate: MergeGateVerdict | None = None  # Latest merge-gate verdict for this attempt, if any
+    context_ref: _NonEmptyStr | None = None  # Workspace-relative path to merge-gate context
 
 
 class EscalationReply(BaseModel):
@@ -543,8 +723,8 @@ class EscalationReply(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    action: Literal["retry", "abort"]
-    instructions: _NonBlankStr | None = None
+    action: Literal["retry", "abort"]  # Human escalation decision
+    instructions: _NonBlankStr | None = None  # Optional retry instructions for repair and triage
 
 
 class ReviewEscalationReply(BaseModel):
@@ -552,8 +732,10 @@ class ReviewEscalationReply(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    action: Literal["retry", "proceed", "abort"]
-    instructions: _NonBlankStr | None = None
+    action: Literal["retry", "proceed", "abort"]  # Human code-review escalation decision
+    instructions: _NonBlankStr | None = (
+        None  # Optional retry instructions (only when action='retry')
+    )
 
     @model_validator(mode="after")
     def _reject_non_retry_instructions(self) -> ReviewEscalationReply:

@@ -93,6 +93,11 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_inspect = sub.add_parser("inspect", help="Inspect job status without blocking")
     p_inspect.add_argument("job_id", help="Job UUID")
+    p_inspect.add_argument(
+        "--waits",
+        action="store_true",
+        help="Print only pending waits as a JSON array",
+    )
 
     p_mcp = sub.add_parser("mcp", help="Run the per-session stdio MCP server")
     p_mcp.add_argument("--session-dir", type=Path, required=True, help="Session directory path")
@@ -152,7 +157,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 engine.stop(UUID(args.job_id))
                 print(json.dumps({"ok": True, "job_id": args.job_id}, indent=2))
             elif args.command == "inspect":
-                print(engine.inspect(UUID(args.job_id)).model_dump_json(indent=2))
+                status = engine.inspect(UUID(args.job_id))
+                if args.waits:
+                    print(json.dumps(status.model_dump(mode="json")["pending_waits"], indent=2))
+                else:
+                    print(status.model_dump_json(indent=2))
         return 0
     except Exception as exc:
         print(json.dumps({"error": type(exc).__name__, "message": str(exc)}), file=sys.stderr)

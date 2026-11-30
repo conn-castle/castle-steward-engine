@@ -44,6 +44,7 @@ _PROMPT_FILENAME = "prompt.md"
 _QUESTION_FILENAME = "question.json"
 _HISTORY_FILENAME = "history.jsonl"
 SUBMISSION_FILENAME = "submission.json"
+INVALID_OUTCOME_FILENAME = "invalid_outcome.txt"
 _MCP_SERVER_NAME = "castle-steward"
 
 
@@ -223,6 +224,9 @@ class SessionDir:
         if q_path.exists():
             asked = AskQuestion.model_validate_json(q_path.read_text(encoding="utf-8"))
             return ("question", asked.question)
+        inv_path = turn_dir / INVALID_OUTCOME_FILENAME
+        if inv_path.exists():
+            raise ValueError(inv_path.read_text(encoding="utf-8"))
         s_path = turn_dir / SUBMISSION_FILENAME
         if not s_path.exists():
             return ("missing", None)
@@ -280,7 +284,11 @@ class SessionToolHost:
             tools.append(
                 mcp_types.Tool(
                     name=ASK_TOOL_NAME,
-                    description="Pause the turn and ask the human a clarifying question.",
+                    description=(
+                        "Pause the turn and ask the human a clarifying question. The human sees "
+                        "only this question — make it self-contained with all context needed to "
+                        "answer."
+                    ),
                     input_schema=AskQuestion.model_json_schema(),
                 )
             )
@@ -446,7 +454,7 @@ class SessionToolHost:
             kind, _payload = self._session.read_outcome(
                 turn_dir, expects=model, context=turn.context
             )
-        except (json.JSONDecodeError, ValidationError) as exc:
+        except (ValueError, ValidationError) as exc:
             detail = format_validation_error(exc) if isinstance(exc, ValidationError) else str(exc)
             return self._fail(
                 turn_dir,

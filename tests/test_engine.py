@@ -13,7 +13,7 @@ from uuid import uuid4
 import pytest
 from alembic.autogenerate import compare_metadata
 from alembic.runtime.migration import MigrationContext
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, ValidationInfo, model_validator
 
 from castle_steward_engine import (
     END,
@@ -40,6 +40,7 @@ from castle_steward_engine import (
     WorkflowVersionMismatchError,
 )
 from castle_steward_engine.agent_layer import EXIT_QUOTA_NONE, EXIT_QUOTA_PARTIAL
+from castle_steward_engine.cli import main as cli_main
 from castle_steward_engine.mcp_server import SessionDir
 from castle_steward_engine.store import METADATA, Store, TurnRecord, include_name
 from castle_steward_engine.testing import (
@@ -620,6 +621,7 @@ def test_fanout_parallel_ask_partial_reply_exclusivity_and_loop(tmp_path: Path) 
         assert seen_quota == [expected_quota]
         assert st.phase == "paused" and len(st.pending_waits) == 2
         w1, w2 = st.pending_waits
+        assert {str(w.payload["session"]) for w in (w1, w2)} == {"w-x", "w-y"}
         with pytest.raises(ValueError):
             eng.reply(jid, w1.wait_id, "   ")
         eng.reply(jid, w1.wait_id, f"from-{'x' if 'need x' in w1.prompt else 'y'}")
@@ -1119,3 +1121,68 @@ def test_branch_router_preserves_subclass_state(tmp_path: Path) -> None:
         bad = True
         with pytest.raises(EngineError, match=r"'init'.*'bogus'.*done, go"):
             eng.run(eng.start("sub", {}))
+
+
+class _MarkerWork(WorkResult):
+    @model_validator(mode="after")
+    def _check(self, info: ValidationInfo) -> _MarkerWork:
+        if not (info.context and Path(str(info.context["m"])).is_file()):
+            raise ValueError("marker missing")
+        return self
+
+
+def test_tool_validation_nudge_and_crash_replay(tmp_path: Path) -> None:
+    marker = tmp_path / "m"
+    g: Graph[DemoState] = Graph()
+    g.agent(
+        "work",
+        role=Role("r", {"submit_res": _MarkerWork}),
+        expects=_MarkerWork,
+        ask=lambda _s: Turn("s", "go", {"m": str(marker)}, SPEC, tmp_path),
+        then=lambda _s, r: {"summary": r.value},
+    ).entry("work").edge("work", END)
+    wf = Workflow("val", "1.0.0", DemoInput, DemoState, g)
+
+    def handler(ctx: FakeTurnContext) -> None:
+        if len(al.calls) == 1:
+            marker.touch()
+            assert not ctx.call_tool("submit_res", {"value": "bad"}).is_error
+            marker.unlink()
+            assert ctx.call_tool("check_done", {}).is_error
+            eng.stop(jid)
+        else:
+            assert all(t in ctx.prompt for t in ("marker missing", "submit_res", "check_done"))
+            assert not ctx.call_tool("submit_res", {"value": "recovered"}).is_error
+
+    al = FakeAgentLayer({"val": wf}, handler)
+    with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows={"val": wf}) as eng:
+        jid = eng.start("val", {})
+        assert eng.run(jid).phase == "stopped"
+        marker.touch()
+        done = eng.run(jid)
+        assert done.phase == "completed" and done.state and done.state["summary"] == "recovered"
+
+
+def test_ask_session_payload_and_cli_inspect_waits(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wf = _make_workflow(workdir=tmp_path)
+
+    def handler(ctx: FakeTurnContext) -> None:
+        if not ctx.is_continue:
+            assert not ctx.call_tool("ask", {"question": "clarify?"}).is_error
+        else:
+            assert "yes" in ctx.prompt
+            assert not ctx.call_tool("submit_choice", {"go": True, "note": "ok"}).is_error
+
+    al = FakeAgentLayer({"demo": wf}, handler)
+    monkeypatch.setattr("castle_steward_engine.engine.load_workflow", lambda _n: wf)
+    st_dir = tmp_path / "st"
+    with Engine(state_dir=st_dir, agent_layer=al, workflows={"demo": wf}) as eng:
+        jid = eng.start("demo", {"items": ["a"]})
+        assert eng.run(jid).phase == "paused"
+        assert cli_main(["--state-dir", str(st_dir), "inspect", str(jid), "--waits"]) == 0
+        (w,) = json.loads(capsys.readouterr().out)
+        assert w["payload"] == {"session": "lead"} and w["prompt"] == "clarify?"
+        eng.reply(jid, w["wait_id"], "yes")
+        assert eng.run(jid).phase == "paused"

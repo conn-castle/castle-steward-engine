@@ -44,6 +44,7 @@ stew-engine start code --input '{"task": "...", "checkout": "/path/to/repo"}'
 stew-engine start ship --input '{"checkout": "/path/to/repo", "difficulty": "medium"}'
 stew-engine run <job_id>
 stew-engine inspect <job_id>
+stew-engine inspect <job_id> --waits
 stew-engine reply <job_id> <wait_id> --value '{"approved": true}'
 stew-engine stop <job_id>
 stew-engine mcp --session-dir <session_dir>
@@ -68,9 +69,11 @@ stew-engine mcp --session-dir <session_dir>
   Runs fresh sessions for `coordinate` (`submit_assessment`), `triage_repair`
   (`submit_repair_triage`), and each `merge_gate` attempt (`submit_gate_decision`, including
   `escalate`).
-- **Check-only coder completion:** `implement`, `address_review`, `repair`, and `ship_pr` verify
+- **Check-only coder completion & review responses:** `implement`, `repair`, and `ship_pr` verify
   live Git lineage and GitHub PR state directly inside `check_done` (no `submit_commit` or
-  `submit_ship` MCP tools); the `coder` role exposes only `submit_plan`, `ask`, and `check_done`.
+  `submit_ship` MCP tools); `address_review` submits per-finding dispositions and verified Git
+  lineage via `submit_review_response`. The `coder` role exposes `submit_plan`,
+  `submit_review_response`, `ask`, and `check_done`.
 - **Immutable artifact mirrors:** Plans (`plan-vN.md`) and merge-gate context files
   (`merge-context-aN.md`) are written canonically under `<state_dir>/artifacts/<job_id>/` and
   mirrored read-only (`0o444`) under `CodingConfig.artifact_mirror_dir` (configurable via

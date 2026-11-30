@@ -4,19 +4,24 @@ from __future__ import annotations
 
 import re
 import textwrap
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from castle_steward_coding import prompt_templates as tpl
 from castle_steward_coding.models import (
+    CodeReview,
+    CodeReviewItem,
     CodeStateBase,
+    FindingStatus,
+    PlanReview,
+    PlanReviewItem,
     PullRequest,
+    ReviewEscalationCause,
     ReviewEscalationState,
-    ReviewItem,
-    ReviewRecord,
     ShipStateBase,
     WorkflowState,
 )
+from castle_steward_coding.tools import FindingResponse
 
 _STANDALONE_FIELD_RE = re.compile(r"\{(\w+)\}")
 
@@ -37,42 +42,64 @@ def _render(template: str, **fields: Any) -> str:
     return cleaned_template.format(**fields)
 
 
-def _format_reviews(items: Sequence[ReviewRecord]) -> str:
+def _verdict_label(approved: bool) -> str:
+    return tpl.REVIEW_VERDICT_APPROVED if approved else tpl.REVIEW_VERDICT_CHANGES_REQUESTED
+
+
+def _format_finding_status(item: FindingStatus) -> str:
+    line = tpl.REVIEW_FINDING_LINE.format(finding_id=item.id, finding=item.text)
+    if item.disposition is None:
+        return line
+    suffix = f"{item.disposition}: {item.reason}" if item.reason is not None else item.disposition
+    return f"{line} — {suffix}"
+
+
+def _format_plan_reviews(items: Sequence[PlanReview]) -> str:
     if not items:
         return tpl.NO_REVIEWS
     lines: list[str] = []
     for r in items:
-        verdict = (
-            tpl.REVIEW_VERDICT_APPROVED if r.approved else tpl.REVIEW_VERDICT_CHANGES_REQUESTED
+        lines.append(
+            tpl.REVIEW_LINE_PLAN.format(
+                reviewer=r.reviewer,
+                verdict=_verdict_label(r.approved),
+                summary=r.summary,
+            )
         )
-        if r.head_sha:
-            lines.append(
-                tpl.REVIEW_LINE_CODE.format(
-                    reviewer=r.reviewer,
-                    verdict=verdict,
-                    head_sha=r.head_sha,
-                    summary=r.summary,
-                )
+        lines.extend(tpl.PLAN_FINDING_LINE.format(finding=finding) for finding in r.findings)
+    return "\n".join(lines)
+
+
+def _format_code_reviews(
+    items: Sequence[CodeReview],
+    responses: Mapping[str, FindingResponse] | None = None,
+) -> str:
+    if not items:
+        return tpl.NO_REVIEWS
+    lines: list[str] = []
+    for r in items:
+        lines.append(
+            tpl.REVIEW_LINE_CODE.format(
+                reviewer=r.reviewer,
+                verdict=_verdict_label(r.approved),
+                head_sha=r.head_sha,
+                summary=r.summary,
             )
-        else:
-            lines.append(
-                tpl.REVIEW_LINE_PLAN.format(
-                    reviewer=r.reviewer,
-                    verdict=verdict,
-                    summary=r.summary,
-                )
-            )
+        )
         for finding in r.findings:
-            lines.append(tpl.REVIEW_FINDING_LINE.format(finding=finding))
+            resp = responses.get(finding.id) if responses is not None else None
+            lines.append(
+                _format_finding_status(FindingStatus.from_finding(r.reviewer, finding, resp))
+            )
     return "\n".join(lines)
 
 
 def _latest_code_review_target(state: WorkflowState) -> tuple[int, str] | None:
     if (head := state.latest_code_review_head()) is not None:
         return state.revision, head
-    for r in reversed(state.reviews):
-        if r.stage == "code" and r.head_sha is not None:
-            return r.revision, r.head_sha
+    if state.code_reviews:
+        last = state.code_reviews[-1]
+        return last.revision, last.head_sha
     return None
 
 
@@ -83,8 +110,6 @@ def _format_review_context_note(state: ShipStateBase, pr_head_sha: str) -> str |
             pr_head_sha=pr_head_sha,
             reason=rev.triage.reason,
         )
-    if state.accepted_unresolved_head(pr_head_sha):
-        return tpl.MERGE_CONTEXT_ACCEPTED_UNRESOLVED.format(pr_head_sha=pr_head_sha)
     return None
 
 
@@ -167,7 +192,9 @@ def _render_reviews_section(state: ShipStateBase, pr_head_sha: str) -> str:
         else tpl.MERGE_CONTEXT_REVIEWS_HEADING
     )
     reviews = (
-        _format_reviews(state.code_reviews_for(*target)) if target is not None else tpl.NO_REVIEWS
+        _format_code_reviews(state.code_reviews_for(*target), state.latest_finding_responses())
+        if target is not None
+        else tpl.NO_REVIEWS
     )
     return _render(
         tpl.MERGE_CONTEXT_REVIEWS_SECTION,
@@ -175,6 +202,12 @@ def _render_reviews_section(state: ShipStateBase, pr_head_sha: str) -> str:
         review_note=_format_review_context_note(state, pr_head_sha),
         reviews=reviews,
     )
+
+
+def _render_findings_section(template: str, items: Sequence[FindingStatus]) -> str:
+    if not items:
+        return ""
+    return _render(template, entries="\n".join(_format_finding_status(item) for item in items))
 
 
 def render_merge_gate_context(state: ShipStateBase, pr: PullRequest) -> str:
@@ -187,8 +220,19 @@ def render_merge_gate_context(state: ShipStateBase, pr: PullRequest) -> str:
         _render_escalations_section(state),
         _render_prior_verdicts_section(pr),
         _render_reviews_section(state, pr_head_sha),
+        _render_findings_section(tpl.MERGE_CONTEXT_UNRESOLVED_SECTION, state.unresolved_findings()),
+        _render_findings_section(tpl.MERGE_CONTEXT_DEFERRED_SECTION, state.deferred_findings()),
     ]
     return "\n\n".join(section for section in sections if section) + "\n"
+
+
+def _format_prior_responses(items: Sequence[FindingStatus]) -> str | None:
+    if not items:
+        return None
+    return _render(
+        tpl.PRIOR_RESPONSES_SECTION,
+        entries="\n".join(_format_finding_status(item) for item in items),
+    )
 
 
 def _format_human_instructions(raw: str | None) -> str | None:
@@ -207,8 +251,7 @@ def write_plan_prompt(state: CodeStateBase) -> str:
     return _render(tpl.WRITE_PLAN, task=state.task_text)
 
 
-def review_plan_prompt(item: ReviewItem) -> str:
-    assert item.plan_ref is not None
+def review_plan_prompt(item: PlanReviewItem) -> str:
     return _render(
         tpl.REVIEW_PLAN,
         task=item.task,
@@ -222,7 +265,7 @@ def revise_plan_prompt(state: CodeStateBase) -> str:
     return _render(
         tpl.REVISE_PLAN,
         plan_ref=plan.ref,
-        reviews=_format_reviews([r for r in state.reviews if r.stage == "plan"]),
+        reviews=_format_plan_reviews(state.plan_reviews),
     )
 
 
@@ -244,7 +287,8 @@ def implement_prompt(state: CodeStateBase) -> str:
     )
 
 
-def review_code_prompt(item: ReviewItem) -> str:
+def review_code_prompt(item: CodeReviewItem) -> str:
+    prior_responses = _format_prior_responses(item.prior_findings)
     human_instructions = _format_human_instructions(item.human_instructions)
     if item.plan_ref:
         return _render(
@@ -254,6 +298,7 @@ def review_code_prompt(item: ReviewItem) -> str:
             review_focus=tpl.CODE_REVIEW_FOCUS,
             task=item.task,
             plan_ref=item.plan_ref,
+            prior_responses=prior_responses,
             human_instructions=human_instructions,
         )
     return _render(
@@ -262,6 +307,7 @@ def review_code_prompt(item: ReviewItem) -> str:
         reviewed_head=item.reviewed_head,
         review_focus=tpl.CODE_REVIEW_FOCUS,
         task=item.task,
+        prior_responses=prior_responses,
         human_instructions=human_instructions,
     )
 
@@ -270,7 +316,7 @@ def address_review_prompt(state: WorkflowState) -> str:
     return _render(
         tpl.ADDRESS_REVIEW,
         head=state.head,
-        reviews=_format_reviews(state.blocking_code_reviews()),
+        reviews=_format_code_reviews(state.blocking_code_reviews()),
         human_instructions=_format_human_instructions(
             state.address_review_instructions()
             if isinstance(state, ReviewEscalationState)
@@ -279,10 +325,18 @@ def address_review_prompt(state: WorkflowState) -> str:
     )
 
 
-def review_escalation_reason(state: WorkflowState) -> str:
+def review_escalation_cause(state: WorkflowState) -> ReviewEscalationCause:
     rev = state.current_revision
     assert rev is not None and state.setup is not None
     if rev.review_rounds >= state.setup.config.max_code_review_rounds:
+        return "round_limit"
+    return "stalled"
+
+
+def review_escalation_reason(state: WorkflowState) -> str:
+    rev = state.current_revision
+    assert rev is not None
+    if review_escalation_cause(state) == "round_limit":
         return tpl.REVIEW_ESCALATION_LIMIT_REASON.format(rounds=rev.review_rounds)
     return tpl.REVIEW_ESCALATION_STALLED_REASON
 

@@ -77,7 +77,7 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(tmp_path: Path) -
             ctx.call_tool(t, {"difficulty": "medium", "needs_plan": True, "rationale": "plan"})
         elif t == "submit_plan":
             ctx.call_tool(t, {"plan": "# Plan\n- add feat\n"})
-        elif t == "submit_review":
+        elif t in ("submit_plan_review", "submit_code_review"):
             ctx.call_tool(t, {"approved": True, "summary": "lgtm", "findings": []})
         elif chk == "commit":
             _commit(repo, "feat.py", "v = 1\n", "feat")
@@ -97,10 +97,8 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(tmp_path: Path) -
         assert reloaded.assignment.coder == expected
         assert [r.profile for r in reloaded.assignment.reviewers] == ["single_reviewer"]
         assert reloaded.assignment.reviewers[0].agent == expected
-        assert {(r.stage, r.reviewer) for r in reloaded.reviews} == {
-            ("plan", "single_reviewer"),
-            ("code", "single_reviewer"),
-        }
+        assert [r.reviewer for r in reloaded.plan_reviews] == ["single_reviewer"]
+        assert [r.reviewer for r in reloaded.code_reviews] == ["single_reviewer"]
         assert not (repo / ".agent-layer/cache/steward-engine" / str(jid)).exists()
 
     assert all(c.agent == expected for c in al.calls)
@@ -171,7 +169,7 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(tmp_path: Path) -
         elif chk == "commit":
             _commit(repo_pin, "pin.py", "x = 1\n", "pin")
             assert not ctx.call_tool("check_done", {}).is_error
-        elif t == "submit_review":
+        elif t == "submit_code_review":
             ctx.call_tool(t, {"approved": True, "summary": "ok", "findings": []})
 
     al_pin = _ShiftingFakeAL(workflows, pin_handler, available_agents={"codex": current_codex})
@@ -197,8 +195,8 @@ def test_single_agent_entry_point_mcp_discovery_and_boundaries(tmp_path: Path) -
             "ask",
             "check_done",
         },
-        "coder": {"submit_plan", "ask", "check_done"},
-        "reviewer": {"submit_review", "check_done"},
+        "coder": {"submit_plan", "submit_review_response", "ask", "check_done"},
+        "reviewer": {"submit_plan_review", "submit_code_review", "check_done"},
     }
     for role, tools in expected_tools.items():
         sdir = tmp_path / f"session-{role}"
@@ -249,13 +247,31 @@ def test_single_agent_code_exits_at_review_cap_and_stall_without_escalating(
             t, chk = ctx.active_turn.expects_tool, ctx.active_turn.expects_check
             if t == "submit_assessment":
                 ctx.call_tool(t, {"difficulty": "low", "needs_plan": False, "rationale": "quick"})
-            elif t == "submit_review":
+            elif t == "submit_code_review":
                 ctx.call_tool(t, {"approved": False, "summary": "bad", "findings": ["fix"]})
             elif chk == "commit":
                 commits += 1
-                if commits == 1 or not _stall:
-                    _commit(_repo, "f.py", f"v = {commits}\n", f"c{commits}")
+                _commit(_repo, "f.py", f"v = {commits}\n", f"c{commits}")
                 assert not ctx.call_tool("check_done", {}).is_error
+            elif t == "submit_review_response":
+                fids = cast(list[str], ctx.active_turn.context["finding_ids"])
+                if _stall:
+                    sha = str(ctx.active_turn.context["baseline"])
+                    resp: dict[str, Any] = {
+                        "head_sha": sha,
+                        "responses": [
+                            {"finding_id": fid, "disposition": "deferred", "reason": "ok"}
+                            for fid in fids
+                        ],
+                    }
+                else:
+                    commits += 1
+                    sha = _commit(_repo, "f.py", f"v = {commits}\n", f"c{commits}")
+                    resp = {
+                        "head_sha": sha,
+                        "responses": [{"finding_id": fid, "disposition": "fixed"} for fid in fids],
+                    }
+                assert not ctx.call_tool(t, resp).is_error
 
         al = FakeAgentLayer(workflows, handler, available_agents=_CODEX_ONLY)
         with Engine(state_dir=tmp_path / f"st-{name}", agent_layer=al, workflows=workflows) as eng:

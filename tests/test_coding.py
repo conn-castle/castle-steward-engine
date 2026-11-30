@@ -41,20 +41,26 @@ from castle_steward_coding.github import (
     wait_for_readiness,
 )
 from castle_steward_coding.models import (
+    CodeReview,
+    CodeReviewItem,
     CodeRevision,
     EscalationRecord,
     EscalationReply,
+    Finding,
+    MergeApprovalPayload,
     MergeApprovalReply,
     MergeGateVerdict,
+    PlanReview,
+    PlanReviewItem,
     PlanVersion,
     PrAttempt,
+    PrEscalationPayload,
     PullRequest,
     RepairTriageVerdict,
+    ReviewEscalationPayload,
     ReviewEscalationRecord,
     ReviewEscalationReply,
     ReviewEscalationState,
-    ReviewItem,
-    ReviewRecord,
     RunSetup,
     ShipStateBase,
     VerifiedPr,
@@ -75,7 +81,14 @@ from castle_steward_coding.prompts import (
     triage_repair_prompt,
     write_plan_prompt,
 )
-from castle_steward_coding.tools import TaskAssessment, WrittenPlan
+from castle_steward_coding.tools import (
+    CodeReviewFindings,
+    FindingResponse,
+    PlanReviewFindings,
+    ReviewResponseSubmission,
+    TaskAssessment,
+    WrittenPlan,
+)
 from castle_steward_engine import AgentSpec, AvailableAgent, Engine, QuotaReading, QuotaSnapshot
 from castle_steward_engine.mcp_server import SessionToolHost
 from castle_steward_engine.testing import FakeAgentLayer, FakeTurnContext
@@ -205,6 +218,14 @@ def _base_input(
     if config:
         cfg.update(config)
     return {"task": "Add feature", "checkout": repo, "config": cfg, **extra}
+
+
+def _fix_all(ctx: FakeTurnContext, sha: str) -> dict[str, Any]:
+    fids = cast(list[str], ctx.active_turn.context["finding_ids"])
+    return {
+        "head_sha": sha,
+        "responses": [{"finding_id": fid, "disposition": "fixed"} for fid in fids],
+    }
 
 
 def _sync_gh_head(gh_file: Path, sha: str, *, merge_state: str | None = None) -> None:
@@ -345,9 +366,9 @@ def test_plan_artifacts_validations_pending_ci_session_continuity_and_merge(
                 else "# Plan v2\n- step 1\n- tightened\n"
             )
             assert not ctx.call_tool("submit_plan", {"plan": plan_body}).is_error
-        elif tool == "submit_review":
+        elif tool in ("submit_plan_review", "submit_code_review"):
             plan_ref = ctx.prompt.split("Plan file:\n", 1)[1].splitlines()[0]
-            if "git diff" in ctx.prompt:
+            if tool == "submit_code_review":
                 _assert_mirror(plan_ref, "plan-v2.md")
                 checks_done["tampered_restored"] = True
                 findings = ["tighten check"] if code_commits == 1 else []
@@ -359,32 +380,31 @@ def test_plan_artifacts_validations_pending_ci_session_continuity_and_merge(
                         mirror.unlink()
                 findings = ["tighten check"]
             assert not ctx.call_tool(
-                "submit_review", {"approved": True, "summary": "nit", "findings": findings}
+                tool, {"approved": not findings, "summary": "nit", "findings": findings}
             ).is_error
         elif check == "commit":
-            if not checks_done["dirty"]:
-                checks_done["dirty"] = True
-                plan_ref = ctx.prompt.split("Plan file:\n", 1)[1].splitlines()[0]
-                mirror_plan = _assert_mirror(plan_ref, "plan-v2.md")
-                os.chmod(mirror_plan, 0o644)
-                mirror_plan.write_text("tampered\n", encoding="utf-8")
-                assert _git(repo, "status", "--porcelain") == ""
-                (repo / "feature.py").write_text("x = 1\n", encoding="utf-8")
-                bad = ctx.call_tool("check_done", {})
-                assert bad.is_error and "uncommitted changes" in bad.text.lower()
-                _commit(repo, "feature.py", "x = 1\n", "impl")
-                code_commits = 1
-            else:
-                sha = _git(repo, "rev-parse", "HEAD")
-                if not checks_done["rewind"]:
-                    checks_done["rewind"] = True
-                    _git(repo, "reset", "--hard", baseline_sha)
-                    rewound = ctx.call_tool("check_done", {})
-                    assert rewound.is_error and "not a descendant" in rewound.text.lower()
-                    _git(repo, "reset", "--hard", sha)
-                _commit(repo, "feature.py", "x = 2\n", "address review")
-                code_commits = 2
+            checks_done["dirty"] = True
+            plan_ref = ctx.prompt.split("Plan file:\n", 1)[1].splitlines()[0]
+            mirror_plan = _assert_mirror(plan_ref, "plan-v2.md")
+            os.chmod(mirror_plan, 0o644)
+            mirror_plan.write_text("tampered\n", encoding="utf-8")
+            assert _git(repo, "status", "--porcelain") == ""
+            (repo / "feature.py").write_text("x = 1\n", encoding="utf-8")
+            bad = ctx.call_tool("check_done", {})
+            assert bad.is_error and "uncommitted changes" in bad.text.lower()
+            _commit(repo, "feature.py", "x = 1\n", "impl")
+            code_commits = 1
             assert not ctx.call_tool("check_done", {}).is_error
+        elif tool == "submit_review_response":
+            sha = _git(repo, "rev-parse", "HEAD")
+            checks_done["rewind"] = True
+            _git(repo, "reset", "--hard", baseline_sha)
+            rewound = ctx.call_tool(tool, _fix_all(ctx, baseline_sha))
+            assert rewound.is_error and "not a descendant" in rewound.text.lower()
+            _git(repo, "reset", "--hard", sha)
+            new_sha = _commit(repo, "feature.py", "x = 2\n", "address review")
+            code_commits = 2
+            assert not ctx.call_tool(tool, _fix_all(ctx, new_sha)).is_error
         elif check == "pr":
             sha = _git(repo, "rev-parse", "HEAD")
             if not checks_done["ship_mismatch"]:
@@ -453,8 +473,8 @@ def test_plan_artifacts_validations_pending_ci_session_continuity_and_merge(
         assert "feat/task" not in _git(repo, "branch")
         rev0 = data["revisions"][0]
         assert len(data["revisions"]) == 1 and rev0["base_sha"] == baseline_sha
-        assert all(r["head_sha"] is None for r in data["reviews"] if r["stage"] == "plan")
-        code_revs = [r for r in data["reviews"] if r["stage"] == "code"]
+        assert len(data["plan_reviews"]) == 2
+        code_revs = data["code_reviews"]
         assert len(code_revs) == 4 and all(r["head_sha"] == rev0["head_sha"] for r in code_revs[2:])
 
         coder_calls = [c for c in al.calls if c.role == "coder"]
@@ -468,7 +488,8 @@ def test_plan_artifacts_validations_pending_ci_session_continuity_and_merge(
             assert f"Plan file:\n{data['plans'][0]['ref']}" in handle_calls[0].prompt
             assert f"Plan file:\n{data['plans'][-1]['ref']}" in handle_calls[1].prompt
             assert "plan-v2.md" in handle_calls[1].prompt
-            assert "tighten check" not in handle_calls[2].prompt
+            assert "Coder's responses" not in handle_calls[1].prompt
+            assert "tighten check — fixed" in handle_calls[2].prompt
         orch_calls = [c for c in al.calls if c.role == "orchestrator"]
         assert [c.expects_tool for c in orch_calls] == [
             "submit_assessment",
@@ -508,16 +529,16 @@ def test_clean_plan_and_code_reviews_skip_revise_and_address(
             )
         elif tool == "submit_plan":
             ctx.call_tool("submit_plan", {"plan": "# Clean Plan\n"})
-        elif tool == "submit_review":
+        elif tool in ("submit_plan_review", "submit_code_review"):
             plan_ref = ctx.prompt.split("Plan file:\n", 1)[1].splitlines()[0]
-            if "git diff" in ctx.prompt:
+            if tool == "submit_code_review":
                 mirror = repo / plan_ref
                 assert mirror.read_text(encoding="utf-8") == "# Clean Plan"
                 assert stat.S_IMODE(mirror.stat().st_mode) == 0o444
                 deleted_restored = True
             else:
                 (repo / plan_ref).unlink(missing_ok=True)
-            ctx.call_tool("submit_review", {"approved": True, "summary": "lgtm", "findings": []})
+            ctx.call_tool(tool, {"approved": True, "summary": "lgtm", "findings": []})
         elif check == "commit":
             plan_ref = ctx.prompt.split("Plan file:\n", 1)[1].splitlines()[0]
             mirror = repo / plan_ref
@@ -608,8 +629,8 @@ def test_approval_request_human_approval_and_readiness_changed(
             elif check == "commit":
                 _commit(repo, "a.txt", "v1\n", "impl")
                 assert not ctx.call_tool("check_done", {}).is_error
-            elif tool == "submit_review":
-                ctx.call_tool("submit_review", {"approved": True, "summary": "ok"})
+            elif tool == "submit_code_review":
+                ctx.call_tool(tool, {"approved": True, "summary": "ok"})
             elif check == "pr":
                 ships += 1
                 sha = _git(repo, "rev-parse", "HEAD")
@@ -682,7 +703,10 @@ def test_approval_request_human_approval_and_readiness_changed(
     assert len(esc_data["pr"]["attempts"]) == 2
     assert "architecture mismatch" in st_esc.pending_waits[0].prompt
     assert "PR readiness changed" not in st_esc.pending_waits[0].prompt
-    assert st_esc.pending_waits[0].payload["reason"] == "architecture mismatch"
+    assert st_esc.pending_waits[0].payload["cause"] == {
+        "kind": "gate_verdict",
+        "details": ["architecture mismatch"],
+    }
 
 
 def test_repair_triage_escalation_retry_and_reviewer_continuity(
@@ -730,11 +754,13 @@ def test_repair_triage_escalation_retry_and_reviewer_continuity(
             sha = _commit(repo, "f.txt", f"v{n}\n", f"commit {n}")
             commits.append(sha)
             assert not ctx.call_tool("check_done", {}).is_error
-        elif tool == "submit_review":
+        elif tool == "submit_review_response":
+            sha = _commit(repo, "f.txt", f"v{len(commits) + 1}\n", f"commit {len(commits) + 1}")
+            commits.append(sha)
+            assert not ctx.call_tool(tool, _fix_all(ctx, sha)).is_error
+        elif tool == "submit_code_review":
             findings = ["tighten"] if triages == 2 and len(commits) == 3 else []
-            ctx.call_tool(
-                "submit_review", {"approved": True, "summary": "ok", "findings": findings}
-            )
+            ctx.call_tool(tool, {"approved": not findings, "summary": "ok", "findings": findings})
         elif tool == "submit_repair_triage":
             triages += 1
             sha = _git(repo, "rev-parse", "HEAD")
@@ -838,8 +864,8 @@ def test_repair_triage_escalation_retry_and_reviewer_continuity(
         assert data["pr"]["attempts"][-1]["merge"]["status"] == "merged"
         assert len(data["pr"]["attempts"]) == 4
         assert len(data["escalations"]) == 1 and data["escalations"][0]["action"] == "retry"
-        assert sorted({r["revision"] for r in data["reviews"]}) == [0, 2]
-        assert len(data["reviews"]) == 6
+        assert sorted({r["revision"] for r in data["code_reviews"]}) == [0, 2]
+        assert len(data["code_reviews"]) == 6
 
         # Both cross-family reviewer sessions continued across rev 0 -> rev 2 (rev 1 & 3 skipped)
         rev_calls = [c for c in al.calls if c.role == "reviewer"]
@@ -911,8 +937,8 @@ def test_settings_env_checkpoint_immunity_max_repairs_zero_and_bounded_readiness
             commits += 1
             _commit(repo, "e.txt", f"v{commits}\n", f"c{commits}")
             assert not ctx.call_tool("check_done", {}).is_error
-        elif tool == "submit_review":
-            ctx.call_tool("submit_review", {"approved": True, "summary": "ok"})
+        elif tool == "submit_code_review":
+            ctx.call_tool(tool, {"approved": True, "summary": "ok"})
         elif tool == "submit_repair_triage":
             sha = _git(repo, "rev-parse", "HEAD")
             ctx.call_tool(
@@ -1102,8 +1128,6 @@ def test_repair_rejects_noop_after_address_review_and_stop_interrupts_ci_polling
             commit_step += 1
             if commit_step == 1:
                 _commit(repo, "f.txt", "impl\n", "implement")
-            elif commit_step == 2:
-                addressed_sha = _commit(repo, "f.txt", "addressed\n", "address review")
             else:
                 assert addressed_sha in ctx.prompt
                 noop = ctx.call_tool("check_done", {})
@@ -1111,12 +1135,14 @@ def test_repair_rejects_noop_after_address_review_and_stop_interrupts_ci_polling
                 noop_rejected = True
                 _commit(repo, "f.txt", "repaired\n", "repair")
             assert not ctx.call_tool("check_done", {}).is_error
-        elif tool == "submit_review":
+        elif tool == "submit_review_response":
+            commit_step += 1
+            addressed_sha = _commit(repo, "f.txt", "addressed\n", "address review")
+            assert not ctx.call_tool(tool, _fix_all(ctx, addressed_sha)).is_error
+        elif tool == "submit_code_review":
             # Emit a finding on round 1 so address_review executes and advances head
             findings = ["polish"] if commit_step == 1 else []
-            ctx.call_tool(
-                "submit_review", {"approved": True, "summary": "nit", "findings": findings}
-            )
+            ctx.call_tool(tool, {"approved": not findings, "summary": "nit", "findings": findings})
         elif tool == "submit_repair_triage":
             sha = _git(repo, "rev-parse", "HEAD")
             ctx.call_tool(
@@ -1199,16 +1225,22 @@ def test_prompts_omit_checkout_use_plan_ref_and_isolate_retry_instructions(
     plan_ref = ".agent-layer/cache/steward-engine/job-1/plan-v1.md"
     ctx_ref_1 = ".agent-layer/cache/steward-engine/job-1/merge-context-a1.md"
     ctx_ref_2 = ".agent-layer/cache/steward-engine/job-1/merge-context-a2.md"
-    base_item = ReviewItem(
-        stage="plan",
+    plan_item = PlanReviewItem(
+        reviewer="opus_high",
+        agent=spec,
+        checkout=tmp_path,
+        task="Do task",
+        plan_ref=plan_ref,
+    )
+    code_item = CodeReviewItem(
         reviewer="opus_high",
         agent=spec,
         checkout=tmp_path,
         task="Do task",
         revision=0,
-        plan_ref=plan_ref,
         baseline="aaa",
         reviewed_head="bbb",
+        plan_ref=plan_ref,
     )
 
     full_sha = "0123456789abcdef0123456789abcdef01234567"
@@ -1216,17 +1248,15 @@ def test_prompts_omit_checkout_use_plan_ref_and_isolate_retry_instructions(
         input=CodeInput(task="Do task", checkout=tmp_path),
         setup=RunSetup(config=CodingConfig(), orchestrator=spec),
         revisions=(CodeRevision(base_sha="aaa", head_sha="aaa"),),
-        reviews=[
-            ReviewRecord(
-                stage="plan", revision=0, reviewer="opus_high", approved=True, summary="ok"
-            ),
-            ReviewRecord(
-                stage="code",
+        plan_reviews=[PlanReview(reviewer="opus_high", approved=True, summary="ok")],
+        code_reviews=[
+            CodeReview(
                 revision=0,
+                head_sha=full_sha,
                 reviewer="grok",
                 approved=False,
                 summary="fix edge",
-                head_sha=full_sha,
+                findings=(Finding(id="grok-0123456-1", text="check bounds"),),
             ),
         ],
     )
@@ -1248,18 +1278,19 @@ def test_prompts_omit_checkout_use_plan_ref_and_isolate_retry_instructions(
     assert "Revise the plan below to address the valid, in-scope review findings." in rp
     assert no_edits in rp and f"Plan file:\n{plan_ref}" in rp and "Review findings:\n" in rp
     assert "Call `submit_plan` with the full updated plan" in rp and "(head " not in rp
-    plan_p = review_plan_prompt(base_item)
+    plan_p = review_plan_prompt(plan_item)
     assert "Review the implementation plan in the plan file below" in plan_p
     assert "- anything in the plan that doesn't match the code around it" in plan_p
-    assert f"Plan file:\n{plan_ref}\n\nCall `submit_review`" in plan_p
-    with pytest.raises(AssertionError):
-        review_plan_prompt(base_item.model_copy(update={"plan_ref": None}))
+    assert f"Plan file:\n{plan_ref}\n\nCall `submit_plan_review`" in plan_p
+    with pytest.raises(ValidationError):
+        PlanReviewItem.model_validate({**plan_item.model_dump(), "plan_ref": None})
     ar = address_review_prompt(state)
     assert f"- grok [CHANGES REQUESTED] (head {full_sha}): fix edge" in ar
+    assert "  * [grok-0123456-1] check bounds" in ar
     assert "Review findings:\n" in ar and "reuse valid results when the tree has not changed." in ar
     assert "You may defer worthwhile new features" in ar
     assert "You may disagree with unsupported, harmful, or non-beneficial findings." in ar
-    assert "Commit any changes locally (do not push), then call `check_done`" in ar
+    assert "call `submit_review_response`" in ar and "confirm with `check_done`" in ar
     impl, impl_plan = implement_prompt(state), implement_prompt(with_plan)
     assert impl.startswith("Implement the task below.")
     assert "Reuse existing code and established patterns where appropriate." in impl
@@ -1274,10 +1305,10 @@ def test_prompts_omit_checkout_use_plan_ref_and_isolate_retry_instructions(
         "Do not amend, rebase, or rewind." in impl_plan and f"Plan file:\n{plan_ref}" in impl_plan
     )
     focus = "In addition to a general review, pay particular attention to:"
-    rc = review_code_prompt(base_item)
-    assert f"Plan file:\n{plan_ref}" in rc and focus in rc
+    rc = review_code_prompt(code_item)
+    assert f"Plan file:\n{plan_ref}" in rc and focus in rc and "Call `submit_code_review`" in rc
     assert "- anything that doesn't match the code around it" in rc
-    no_ref_code = review_code_prompt(base_item.model_copy(update={"plan_ref": None}))
+    no_ref_code = review_code_prompt(code_item.model_copy(update={"plan_ref": None}))
     assert focus in no_ref_code and "Plan file:" not in no_ref_code
     assert "None" not in no_ref_code and "\n\n\n" not in no_ref_code
     ship_init = ship_pr_prompt(state)
@@ -1389,18 +1420,17 @@ def test_prompts_omit_checkout_use_plan_ref_and_isolate_retry_instructions(
         ),
     )
     rev2_triage_v = RepairTriageVerdict(head_sha="h3", needs_code_review=False, reason="lint-only")
-    rev0_code_review = ReviewRecord(
-        stage="code",
+    rev0_code_review = CodeReview(
         revision=0,
+        head_sha=full_sha,
         reviewer="opus_high",
         approved=True,
         summary="solid",
-        head_sha=full_sha,
     )
     st_rev2 = st_rev1.model_copy(
         update={
             "revisions": (*revs1, CodeRevision(base_sha="h2", head_sha="h3", triage=rev2_triage_v)),
-            "reviews": [rev0_code_review],
+            "code_reviews": [rev0_code_review],
             "pr": pr_attempt2,
         }
     )
@@ -1492,7 +1522,7 @@ def test_input_checkout_and_submission_constraints(tmp_path: Path) -> None:
         with pytest.raises(ValidationError):
             MergeResult.model_validate({"status": "merged", "pr_number": bad_pr, "head_sha": "a"})
     with pytest.raises(ValidationError):
-        ReviewRecord(stage="code", revision=-1, reviewer="grok", approved=True, summary="ok")
+        CodeReview(revision=-1, head_sha="a", reviewer="grok", approved=True, summary="ok")
     with pytest.raises(ValidationError, match="at least 1 character"):
         WrittenPlan(plan="  \n\t ")
     with pytest.raises(ValidationError):
@@ -1505,7 +1535,7 @@ def test_input_checkout_and_submission_constraints(tmp_path: Path) -> None:
             tmp_path / "mcp-coder-list", CODE_AND_SHIP_WORKFLOW.roles["coder"]
         ).list_tools()
     ]
-    assert coder_tools == ["submit_plan", "ask", "check_done"]
+    assert coder_tools == ["submit_plan", "submit_review_response", "ask", "check_done"]
     submission_tools = 0
     for role in CODE_AND_SHIP_WORKFLOW.roles.values():
         host = SessionToolHost(tmp_path / f"mcp-{role.name}", role)
@@ -1519,7 +1549,7 @@ def test_input_checkout_and_submission_constraints(tmp_path: Path) -> None:
                 isinstance(prop.get("description"), str) and prop["description"].strip()
                 for prop in props.values()
             )
-    assert submission_tools == 5
+    assert submission_tools == 7
     with pytest.raises(ValueError, match="Cannot change PR number"):
         PullRequest.ship(PullRequest.ship(None, number=7, head_sha="a"), number=8, head_sha="b")
 
@@ -1534,10 +1564,12 @@ def test_composable_state_schemas_and_input_invariants(tmp_path: Path) -> None:
         "setup",
         "assignment",
         "revisions",
-        "reviews",
+        "code_reviews",
+        "finding_responses",
         "review_escalations",
         "coordination",
         "plans",
+        "plan_reviews",
     }
     assert CodeState.model_fields["input"].annotation is CodeInput
     assert set(ShipState.model_fields) == {
@@ -1545,14 +1577,15 @@ def test_composable_state_schemas_and_input_invariants(tmp_path: Path) -> None:
         "setup",
         "assignment",
         "revisions",
-        "reviews",
+        "code_reviews",
+        "finding_responses",
         "review_escalations",
         "pr",
         "escalations",
         "retries",
     }
     assert ShipState.model_fields["input"].annotation is ShipInput
-    assert len(CodeAndShipState.model_fields) == 11
+    assert len(CodeAndShipState.model_fields) == 13
     assert CodeAndShipState.model_fields["input"].annotation is CodeInput
     with pytest.raises(ValidationError, match="task"):
         CodeInput.model_validate({"checkout": tmp_path})
@@ -1576,20 +1609,26 @@ def test_code_workflow_completes_locally_and_cleans_mirror(tmp_path: Path) -> No
             ctx.call_tool(t, {"difficulty": "medium", "needs_plan": True, "rationale": "p"})
         elif t == "submit_plan":
             ctx.call_tool(t, {"plan": "# Plan\n- step\n"})
-        elif t == "submit_review":
+        elif t in ("submit_plan_review", "submit_code_review"):
             clean = commits >= 2
-            if clean:
-                assert "missing guard" not in ctx.prompt
+            if t == "submit_code_review":
+                if clean:
+                    assert "missing guard — fixed" in ctx.prompt
+                else:
+                    assert "Coder's responses" not in ctx.prompt
             ctx.call_tool(
                 t,
                 {"approved": clean, "summary": "r", "findings": [] if clean else ["missing guard"]},
             )
         elif chk == "commit":
             commits += 1
-            if commits == 2:
-                assert "missing guard" in ctx.prompt
             _commit(repo, "feat.py", f"v = {commits}\n", f"c{commits}")
             assert not ctx.call_tool("check_done", {}).is_error
+        elif t == "submit_review_response":
+            commits += 1
+            assert "missing guard" in ctx.prompt
+            sha = _commit(repo, "feat.py", f"v = {commits}\n", f"c{commits}")
+            assert not ctx.call_tool(t, _fix_all(ctx, sha)).is_error
 
     al = _fake_al(handler)
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
@@ -1608,7 +1647,7 @@ def test_code_workflow_completes_locally_and_cleans_mirror(tmp_path: Path) -> No
             "submit_plan",
             "submit_plan",
             "commit",
-            "commit",
+            "submit_review_response",
         ]
         rev_calls = [c for c in al.calls if c.role == "reviewer"]
         assert len({c.handle for c in rev_calls}) == 2
@@ -1695,12 +1734,16 @@ def test_ship_workflow_flows_resume_and_fail_fast_setup(
             rep_commits += 1
             _commit(r_rep, "auth.py", f"ok = {rep_commits + 1}\n", f"fix {rep_commits}")
             assert not ctx.call_tool("check_done", {}).is_error
+        elif t == "submit_review_response":
+            rep_commits += 1
+            new_sha = _commit(r_rep, "auth.py", f"ok = {rep_commits + 1}\n", f"fix {rep_commits}")
+            assert not ctx.call_tool(t, _fix_all(ctx, new_sha)).is_error
         elif t == "submit_repair_triage":
             assert f"{head0}.." in ctx.prompt
             ctx.call_tool(t, {"needs_code_review": True, "head_sha": sha, "reason": "logic"})
-        elif t == "submit_review":
+        elif t == "submit_code_review":
             findings = ["p"] if rep_commits == 1 else []
-            ctx.call_tool(t, {"approved": True, "summary": "nit", "findings": findings})
+            ctx.call_tool(t, {"approved": not findings, "summary": "nit", "findings": findings})
 
     al_rep = _fake_al(h_rep)
     ship_in = {"checkout": r_rep, "difficulty": "low", "pr_number": 55, "config": cfg}
@@ -1716,7 +1759,12 @@ def test_ship_workflow_flows_resume_and_fail_fast_setup(
         coder = [c for c in al_rep.calls if c.role == "coder"]
         assert len({c.handle for c in coder}) == 1
         assert [c.is_continue for c in coder] == [False, True, True, True]
-        assert [c.expects_check for c in coder] == ["pr", "commit", "commit", "pr"]
+        assert [c.expects_tool or c.expects_check for c in coder] == [
+            "pr",
+            "commit",
+            "submit_review_response",
+            "pr",
+        ]
 
     # 3. Existing open PR at HEAD -> skips ship_pr, uses SHIP_DEFAULT_TASK
     r_open = _init_repo(tmp_path, "open-pr")
@@ -1821,16 +1869,31 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
             ctx.call_tool(t, {"difficulty": "low", "needs_plan": False, "rationale": "small"})
         elif chk == "commit":
             turns += 1
-            if turns == 2:  # retry #1 -> stalls (no commit)
+            assert "note-1" not in ctx.prompt and "note-2" not in ctx.prompt
+            heads.append(_commit(r_esc, "f.py", f"v = {turns}\n", f"c{turns}"))
+            assert not ctx.call_tool("check_done", {}).is_error
+        elif t == "submit_review_response":
+            turns += 1
+            fids = cast(list[str], ctx.active_turn.context["finding_ids"])
+            if turns == 2:  # retry #1 -> stalls (no commit; defer finding)
                 assert "note-1" in ctx.prompt
+                payload = {
+                    "head_sha": heads[-1],
+                    "responses": [
+                        {"finding_id": fid, "disposition": "deferred", "reason": "follow-up"}
+                        for fid in fids
+                    ],
+                }
             elif turns == 3:  # retry #2 after stall -> only note-2, then commits H2
                 assert "note-2" in ctx.prompt and "note-1" not in ctx.prompt
                 heads.append(_commit(r_esc, "f.py", "v = 2\n", "fix-2"))
-            else:  # turn 1 (H1), turn 4 (retry #3 no instructions -> H3), turn 5 (rev-1 repair H4)
+                payload = _fix_all(ctx, heads[-1])
+            else:  # turn 4 (retry #3 no instructions -> H3)
                 assert "note-1" not in ctx.prompt and "note-2" not in ctx.prompt
                 heads.append(_commit(r_esc, "f.py", f"v = {turns}\n", f"c{turns}"))
-            assert not ctx.call_tool("check_done", {}).is_error
-        elif t == "submit_review":
+                payload = _fix_all(ctx, heads[-1])
+            assert not ctx.call_tool(t, payload).is_error
+        elif t == "submit_code_review":
             if len(heads) == 2:
                 assert "note-1\nnote-2" in ctx.prompt
             else:
@@ -1849,14 +1912,9 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
                 r_esc / ctx.prompt.split("Context file:\n", 1)[1].splitlines()[0]
             ).read_text()
             assert "Code Review Escalation History" not in ctx_doc
-            accepted = (
-                f"Review context: the human chose to proceed with commit `{heads[2]}` "
-                "with unresolved code review findings."
-            )
-            assert (
-                (accepted in ctx_doc) if gates == 1 else ("human chose to proceed" not in ctx_doc)
-            )
-            dec = "request_changes" if gates == 1 else "merge"
+            # Human-accepted unresolved findings persist across subsequent repair revisions
+            assert "## Human-Accepted Unresolved Findings" in ctx_doc
+            dec = "request_changes" if gates == 1 else "request_human_approval"
             ctx.call_tool(t, {"decision": dec, "head_sha": sha, "reason": f"g{gates}"})
         elif t == "submit_repair_triage":
             ctx.call_tool(t, {"needs_code_review": True, "head_sha": heads[-1], "reason": "logic"})
@@ -1870,17 +1928,32 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
             ),
         )
         limit_msg = "Reached the limit for code review rounds (1)."
-        steps: list[tuple[str, dict[str, Any]]] = [
-            (limit_msg, {"action": "retry", "instructions": "note-1"}),
-            ("Coder made no changes", {"action": "retry", "instructions": "note-2"}),
-            (limit_msg, {"action": "retry"}),
-            (limit_msg, {"action": "proceed"}),
+        steps: list[tuple[str, str, dict[str, Any]]] = [
+            ("round_limit", limit_msg, {"action": "retry", "instructions": "note-1"}),
+            ("stalled", "Coder made no changes", {"action": "retry", "instructions": "note-2"}),
+            ("round_limit", limit_msg, {"action": "retry"}),
+            ("round_limit", limit_msg, {"action": "proceed"}),
         ]
-        for expected_reason, reply_val in steps:
+        for idx, (exp_cause, expected_reason, reply_val) in enumerate(steps):
             p = eng.run(jid)
-            assert p.phase == "paused" and p.pending_waits[0].kind == "review_escalation"
-            assert expected_reason in p.pending_waits[0].prompt
-            eng.reply(jid, p.pending_waits[0].wait_id, reply_val)
+            w = p.pending_waits[0]
+            assert p.phase == "paused" and w.kind == "review_escalation"
+            assert expected_reason in w.prompt
+            rp = ReviewEscalationPayload.model_validate(w.payload)
+            assert rp.cause == exp_cause and rp.max_review_rounds == 1
+            if idx == 1:
+                assert rp.blocking_findings and all(
+                    b.disposition == "deferred" and b.reason == "follow-up"
+                    for b in rp.blocking_findings
+                )
+            eng.reply(jid, w.wait_id, reply_val)
+        # After repair rev 1, merge_approval payload still carries rev-0 unresolved_findings
+        appr = eng.run(jid)
+        aw = appr.pending_waits[0]
+        assert appr.phase == "paused" and aw.kind == "merge_approval"
+        mp = MergeApprovalPayload.model_validate(aw.payload)
+        assert mp.pr.number == 88 and {f.text for f in mp.unresolved_findings} == {"x"}
+        eng.reply(jid, aw.wait_id, {"approved": True})
         done = eng.run(jid)
         assert done.phase == "completed" and json.loads(gh_file.read_text())["state"] == "MERGED"
 
@@ -1894,7 +1967,7 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
         elif chk == "commit":
             _commit(r_ab, "a.py", "v = 1\n", "c1")
             assert not ctx.call_tool("check_done", {}).is_error
-        elif t == "submit_review":
+        elif t == "submit_code_review":
             ctx.call_tool(t, {"approved": False, "summary": "r", "findings": ["x"]})
 
     al_ab = _fake_al(h_ab)
@@ -1907,3 +1980,173 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
         ab = eng.run(jid_a)
         assert ab.phase == "completed" and len(al_ab.calls) == n_before
         assert cast(dict[str, Any], ab.state)["review_escalations"][-1]["action"] == "abort"
+
+
+def test_review_and_response_tool_validation(tmp_path: Path) -> None:
+    with pytest.raises(ValidationError, match="at least one finding"):
+        PlanReviewFindings(approved=False, summary="bad")
+    with pytest.raises(ValidationError, match="empty findings"):
+        PlanReviewFindings(approved=True, summary="ok", findings=("nit",))
+    with pytest.raises(ValidationError, match="requires a non-empty reason"):
+        FindingResponse(finding_id="r-1", disposition="deferred")
+    with pytest.raises(ValidationError, match="requires a non-empty reason"):
+        FindingResponse(finding_id="r-1", disposition="disagreed")
+    assert FindingResponse(finding_id="r-1", disposition="fixed").reason is None
+    for bad_cr, ctx_cr, pat in (
+        ({"approved": False, "summary": "x"}, None, "at least one item"),
+        (
+            {"approved": True, "summary": "x", "still_blocking": ["r-1"]},
+            {"open_finding_ids": ["r-1"]},
+            "empty",
+        ),
+        (
+            {"approved": False, "summary": "x", "still_blocking": ["r-1", "r-1"]},
+            {"open_finding_ids": ["r-1"]},
+            "Duplicate",
+        ),
+        (
+            {"approved": False, "summary": "x", "still_blocking": ["r-9"]},
+            {"open_finding_ids": ["r-1"]},
+            "Unknown",
+        ),
+        ({"approved": False, "summary": "x", "still_blocking": ["r-1"]}, None, "open_finding_ids"),
+    ):
+        with pytest.raises(ValidationError, match=pat):
+            CodeReviewFindings.model_validate(bad_cr, context=ctx_cr)
+
+    repo = _init_repo(tmp_path, "val")
+    base = _git(repo, "rev-parse", "HEAD")
+    ctx_val = {"checkout": str(repo), "baseline": base, "finding_ids": ["r-1", "r-2"]}
+
+    def _d(fid: str, disp: str = "deferred") -> dict[str, str]:
+        return {"finding_id": fid, "disposition": disp, "reason": "r"}
+
+    for bad_payload, pat in (
+        ({"head_sha": base, "responses": [_d("r-1")]}, "Missing"),
+        (
+            {"head_sha": base, "responses": [_d("r-1"), _d("r-1", "disagreed"), _d("r-2")]},
+            "Duplicate",
+        ),
+        ({"head_sha": base, "responses": [_d("r-1"), _d("r-2"), _d("r-9")]}, "Unknown"),
+        (
+            {
+                "head_sha": base,
+                "responses": [{"finding_id": "r-1", "disposition": "fixed"}, _d("r-2")],
+            },
+            "equals baseline",
+        ),
+    ):
+        with pytest.raises(ValidationError, match=pat):
+            ReviewResponseSubmission.model_validate(bad_payload, context=ctx_val)
+    ReviewResponseSubmission.model_validate(
+        {"head_sha": base, "responses": [_d("r-1"), _d("r-2", "disagreed")]}, context=ctx_val
+    )
+
+
+def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_repo(tmp_path, "acct")
+    gh_st = {
+        "number": 61,
+        "url": "https://example.test/pr/61",
+        "state": "OPEN",
+        "headRefOid": "",
+        "headRefName": "feat/task",
+        "baseRefName": "main",
+        "flip_dirty_on_view": 4,
+    }
+    gh_file = _install_fake_gh(tmp_path / "gh-acct", monkeypatch, gh_st)
+    gates = addressed = 0
+    rev_handles: list[str] = []
+
+    def handler(ctx: FakeTurnContext) -> None:
+        nonlocal gates, addressed
+        t, chk = ctx.active_turn.expects_tool, ctx.active_turn.expects_check
+        if t == "submit_assessment":
+            ctx.call_tool(t, {"difficulty": "low", "needs_plan": False, "rationale": "small"})
+        elif chk == "commit":
+            _commit(repo, "f.py", "v = 1\n", "impl")
+            assert not ctx.call_tool("check_done", {}).is_error
+        elif t == "submit_code_review":
+            if ctx.handle not in rev_handles:
+                rev_handles.append(ctx.handle)
+            is_first = ctx.handle == rev_handles[0]
+            open_ids = cast(list[str], ctx.active_turn.context["open_finding_ids"])
+            if addressed == 0:
+                assert "Coder's responses" not in ctx.prompt and open_ids == []
+                findings = ["rej-defer", "acc-defer"] if is_first else ["r1-only"]
+                ctx.call_tool(t, {"approved": False, "summary": "r1", "findings": findings})
+            elif addressed == 1:
+                if is_first:
+                    assert "rej-defer — deferred: skip-1" in ctx.prompt
+                    assert "acc-defer — deferred: follow-up" in ctx.prompt
+                    assert "r1-only" not in ctx.prompt
+                    # Reject rej-defer via still_blocking; accept acc-defer by dropping it
+                    res = ctx.call_tool(
+                        t, {"approved": False, "summary": "r2", "still_blocking": [open_ids[0]]}
+                    )
+                    assert not res.is_error
+                else:
+                    assert "r1-only — fixed" in ctx.prompt and "rej-defer" not in ctx.prompt
+                    assert not ctx.call_tool(t, {"approved": True, "summary": "ok"}).is_error
+            else:
+                if is_first:
+                    assert "rej-defer — fixed" in ctx.prompt and "acc-defer" not in ctx.prompt
+                else:
+                    assert "Coder's responses" not in ctx.prompt and open_ids == []
+                assert not ctx.call_tool(t, {"approved": True, "summary": "clean"}).is_error
+        elif t == "submit_review_response":
+            addressed += 1
+            fids = cast(list[str], ctx.active_turn.context["finding_ids"])
+            sha = _commit(repo, "f.py", f"v = {addressed + 1}\n", f"addr {addressed}")
+            if addressed == 1:
+                responses: list[dict[str, str]] = []
+                for fid in fids:
+                    if f"[{fid}] rej-defer" in ctx.prompt:
+                        responses.append(
+                            {"finding_id": fid, "disposition": "deferred", "reason": "skip-1"}
+                        )
+                    elif f"[{fid}] acc-defer" in ctx.prompt:
+                        responses.append(
+                            {"finding_id": fid, "disposition": "deferred", "reason": "follow-up"}
+                        )
+                    else:
+                        responses.append({"finding_id": fid, "disposition": "fixed"})
+                assert not ctx.call_tool(t, {"head_sha": sha, "responses": responses}).is_error
+            else:
+                assert len(fids) == 1 and "rej-defer" in ctx.prompt
+                assert not ctx.call_tool(t, _fix_all(ctx, sha)).is_error
+        elif chk == "pr":
+            _sync_gh_head(gh_file, _git(repo, "rev-parse", "HEAD"), merge_state="CLEAN")
+            assert not ctx.call_tool("check_done", {}).is_error
+        elif t == "submit_gate_decision":
+            gates += 1
+            ctx_doc = (repo / ctx.prompt.split("Context file:\n", 1)[1].splitlines()[0]).read_text()
+            assert "## Deferred Code Review Findings" in ctx_doc
+            assert "acc-defer — deferred: follow-up" in ctx_doc and "rej-defer" not in ctx_doc
+            dec = "request_human_approval" if gates == 1 else "escalate"
+            sha = _git(repo, "rev-parse", "HEAD")
+            ctx.call_tool(t, {"decision": dec, "head_sha": sha, "reason": f"g{gates}"})
+
+    al = _fake_al(handler)
+    with Engine(state_dir=tmp_path / "st-acct", agent_layer=al, workflows=_WORKFLOWS) as eng:
+        jid = eng.start("code-and-ship", _base_input(repo, config={"allow_unattended_merge": True}))
+        assert eng.run(jid).phase == "paused"
+        w1 = eng.inspect(jid).pending_waits[0]
+        assert w1.kind == "merge_approval"
+        mp = MergeApprovalPayload.model_validate(w1.payload)
+        assert mp.pr.number == 61 and mp.gate.reason == "g1"
+        assert {d.text for d in mp.deferred_findings} == {"acc-defer"}
+        eng.reply(jid, w1.wait_id, {"approved": True})
+        assert eng.run(jid).phase == "paused"
+        w2 = eng.inspect(jid).pending_waits[0]
+        assert w2.kind == "escalation"
+        ep = PrEscalationPayload.model_validate(w2.payload)
+        assert ep.pr.number == 61 and ep.cause.kind == "gate_verdict"
+        assert ep.gate and ep.gate.decision == "escalate"
+        eng.reply(jid, w2.wait_id, {"action": "abort"})
+        done = eng.run(jid)
+        assert done.phase == "completed" and done.state is not None
+        reloaded = CodeAndShipState.model_validate(cast(dict[str, Any], done.state))
+        assert {d.text for d in reloaded.deferred_findings()} == {"acc-defer"}

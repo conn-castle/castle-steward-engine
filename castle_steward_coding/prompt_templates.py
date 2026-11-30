@@ -84,7 +84,7 @@ Task:
 Plan file:
 {plan_ref}
 
-Call `submit_review`, then confirm with `check_done` before ending your turn.
+Call `submit_plan_review`, then confirm with `check_done` before ending your turn.
 """
 
 # Placeholders:
@@ -149,6 +149,7 @@ Commit your changes locally (do not push), then call `check_done` before ending 
 #   reviewed_head      = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
 #   review_focus       = CODE_REVIEW_FOCUS
 #   task               = "Add --dry-run flag to the deploy CLI"
+#   prior_responses    = "Coder's responses to your previous blocking findings:\n  * [grok-a1b2c3d-1] ..."  # optional, None on round 1
 #   human_instructions = "Human instructions:\nIgnore legacy formatting."  # optional, None when unset
 REVIEW_CODE = """
 Review the changes in `git diff {baseline}..{reviewed_head}` against the task below.
@@ -160,9 +161,11 @@ Report only concrete, actionable in-scope defects in `findings`; leave `findings
 Task:
 {task}
 
+{prior_responses}
+
 {human_instructions}
 
-Call `submit_review`, then confirm with `check_done` before ending your turn.
+Call `submit_code_review`, then confirm with `check_done` before ending your turn.
 """
 
 # Placeholders:
@@ -171,6 +174,7 @@ Call `submit_review`, then confirm with `check_done` before ending your turn.
 #   review_focus       = CODE_REVIEW_FOCUS
 #   task               = "Add --dry-run flag to the deploy CLI"
 #   plan_ref           = ".agent-layer/cache/steward-engine/<job-id>/plan-v2.md"
+#   prior_responses    = "Coder's responses to your previous blocking findings:\n  * [grok-a1b2c3d-1] ..."  # optional, None on round 1
 #   human_instructions = "Human instructions:\nIgnore legacy formatting."  # optional, None when unset
 REVIEW_CODE_WITH_PLAN = """
 Review the changes in `git diff {baseline}..{reviewed_head}` against the task and plan file below.
@@ -185,14 +189,16 @@ Task:
 Plan file:
 {plan_ref}
 
+{prior_responses}
+
 {human_instructions}
 
-Call `submit_review`, then confirm with `check_done` before ending your turn.
+Call `submit_code_review`, then confirm with `check_done` before ending your turn.
 """
 
 # Placeholders:
 #   head               = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
-#   reviews            = "- opus_high [CHANGES REQUESTED] (head f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5): Unvalidated flag\n  * Reject mutually exclusive flags"
+#   reviews            = "- opus_high [CHANGES REQUESTED] (head f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5): Unvalidated flag\n  * [opus_high-f6e5d4c-1] Reject mutually exclusive flags"
 #   human_instructions = "Human instructions:\nKeep the existing CLI default."  # optional, None when unset
 ADDRESS_REVIEW = """
 Evaluate the code review findings below against the task and current codebase, and fix every valid in-scope problem.
@@ -209,7 +215,7 @@ Review findings:
 
 {human_instructions}
 
-Commit any changes locally (do not push), then call `check_done` before ending your turn.
+Commit any changes locally (do not push), call `submit_review_response` with `head_sha` and one response (`fixed`, `deferred`, or `disagreed`) per `[finding_id]` listed above, then confirm with `check_done` before ending your turn.
 """
 
 # Placeholders:
@@ -324,8 +330,14 @@ NO_REVIEWS = "(none)"
 REVIEW_VERDICT_APPROVED = "APPROVED"
 REVIEW_VERDICT_CHANGES_REQUESTED = "CHANGES REQUESTED"
 REVIEW_LINE_PLAN = "- {reviewer} [{verdict}]: {summary}"
+PLAN_FINDING_LINE = "  * {finding}"
 REVIEW_LINE_CODE = "- {reviewer} [{verdict}] (head {head_sha}): {summary}"
-REVIEW_FINDING_LINE = "  * {finding}"
+REVIEW_FINDING_LINE = "  * [{finding_id}] {finding}"
+PRIOR_RESPONSES_SECTION = """
+Coder's responses to your previous blocking findings:
+{entries}
+Put any finding ID above that is still unresolved in `still_blocking` (do not duplicate it in `findings`), and report only brand-new defects in `findings`.
+"""
 
 
 # --- Merge gate context artifact ---
@@ -371,7 +383,12 @@ MERGE_CONTEXT_REVIEWS_HEADING_PRIOR_REV = "## Latest Code Reviews (from before t
 MERGE_CONTEXT_TRIAGE_SKIPPED = (
     "Review context: repair triage skipped re-review of commit `{pr_head_sha}`: {reason}"
 )
-MERGE_CONTEXT_ACCEPTED_UNRESOLVED = (
-    "Review context: the human chose to proceed with commit `{pr_head_sha}` "
-    "with unresolved code review findings."
-)
+MERGE_CONTEXT_UNRESOLVED_SECTION = """
+## Human-Accepted Unresolved Findings
+The human chose to proceed past these unresolved local code review findings.
+{entries}
+"""
+MERGE_CONTEXT_DEFERRED_SECTION = """
+## Deferred Code Review Findings
+{entries}
+"""

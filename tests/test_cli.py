@@ -22,10 +22,10 @@ def test_cli_workflows_settings_start_inspect_and_stop(
     assert main(["workflows"]) == 0
     wfs = json.loads(capsys.readouterr().out)
     assert {(item["name"], item["version"]) for item in wfs} >= {
-        ("code-and-ship", "0.0.2"),
-        ("code", "0.0.2"),
-        ("ship", "0.0.2"),
-        ("single-agent-code", "0.0.2"),
+        ("code-and-ship", "0.0.3"),
+        ("code", "0.0.3"),
+        ("ship", "0.0.3"),
+        ("single-agent-code", "0.0.3"),
     }
 
     env_state = tmp_path / "env-state"
@@ -45,6 +45,8 @@ def test_cli_workflows_settings_start_inspect_and_stop(
 
     assert main(["inspect", job_id]) == 0
     assert json.loads(capsys.readouterr().out)["phase"] == "pending"
+    assert main(["inspect", job_id, "--waits"]) == 0
+    assert json.loads(capsys.readouterr().out) == []
 
     assert main(["stop", job_id]) == 0
     capsys.readouterr()
@@ -88,7 +90,7 @@ def test_real_stdio_mcp_server_smoke(tmp_path: Path) -> None:
         ):
             await client.initialize()
             tools = [t.name for t in (await client.list_tools()).tools]
-            assert tools == ["submit_plan", "ask", "check_done"]
+            assert tools == ["submit_plan", "submit_review_response", "ask", "check_done"]
             before = await client.call_tool("check_done", {})
             assert "Incomplete" in before.content[0].text  # type: ignore[union-attr]
             ok = await client.call_tool("submit_plan", {"plan": "# Plan\n1. Do work\n"})
