@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Annotated, Any, Literal, cast
 from uuid import UUID, uuid4
 
-from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.errors import GraphDrained
 from langgraph.graph import END as LG_END
@@ -720,9 +719,7 @@ class Engine:
         self._workflows: dict[str, Workflow] = dict(workflows) if workflows is not None else {}
         self._allow_entry_points = workflows is None
         self._cp_conn = open_checkpointer_conn(self.store.db_path)
-        self._checkpointer = SqliteSaver(
-            self._cp_conn, serde=JsonPlusSerializer(allowed_msgpack_modules=True)
-        )
+        self._checkpointer = SqliteSaver(self._cp_conn)
         self._compiled: dict[str, CompiledStateGraph[Any, _RunContext, Any, Any]] = {}
 
     def close(self) -> None:

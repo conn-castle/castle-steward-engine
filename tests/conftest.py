@@ -4,9 +4,26 @@ from __future__ import annotations
 
 import os
 import subprocess
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+
+import castle_steward_engine  # noqa: F401 — set LANGGRAPH_STRICT_MSGPACK before langgraph loads
+
+
+@pytest.fixture(autouse=True)
+def fail_on_unregistered_msgpack_serde() -> Iterator[None]:
+    from langgraph.checkpoint.serde.event_hooks import SerdeEvent, register_serde_event_listener
+
+    events: list[SerdeEvent] = []
+    unregister = register_serde_event_listener(events.append)
+    try:
+        yield
+    finally:
+        unregister()
+    bad = [e for e in events if e["kind"] in ("msgpack_blocked", "msgpack_unregistered_allowed")]
+    assert not bad, f"Unexpected msgpack serde event(s): {bad}"
 
 
 @pytest.fixture

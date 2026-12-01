@@ -8,7 +8,11 @@ LangGraph or SQLite when loading workflow definitions.
 from __future__ import annotations
 
 import importlib
+import os
 from typing import TYPE_CHECKING, Any
+
+# Opt into LangGraph's built-in strict msgpack auto-allowlist before langgraph is imported.
+os.environ.setdefault("LANGGRAPH_STRICT_MSGPACK", "true")
 
 from castle_steward_engine.workflow import (
     END,
