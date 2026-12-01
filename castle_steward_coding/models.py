@@ -41,11 +41,23 @@ from castle_steward_coding.tools import (
 )
 from castle_steward_engine import AgentSpec, AppendList
 
-WORKFLOW_VERSION = "0.0.5"
+WORKFLOW_VERSION = "0.0.6"
 ReviewEscalationCause = Literal["stalled", "round_limit"]
+ReviewEscalationAction = Literal["retry", "proceed", "proceed_with_instructions", "abort"]
 _NonBlankStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 _NonEmptyStr = Annotated[str, StringConstraints(min_length=1)]
 _STATE_MODEL_CONFIG = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
+
+
+def _validate_review_escalation_instructions(
+    action: ReviewEscalationAction, instructions: str | None
+) -> None:
+    if action == "proceed_with_instructions" and instructions is None:
+        raise ValueError("instructions are required when action is 'proceed_with_instructions'")
+    if instructions is not None and action not in ("retry", "proceed_with_instructions"):
+        raise ValueError(
+            "instructions are only allowed when action is 'retry' or 'proceed_with_instructions'"
+        )
 
 
 def validated_replace[M: BaseModel](model: M, **changes: Any) -> M:
@@ -372,13 +384,12 @@ class ReviewEscalationRecord(BaseModel):
     revision: int = Field(ge=0)
     head_sha: _NonBlankStr
     reason: _NonBlankStr
-    action: Literal["retry", "proceed", "abort"]
+    action: ReviewEscalationAction
     instructions: _NonBlankStr | None = None
 
     @model_validator(mode="after")
-    def _reject_non_retry_instructions(self) -> ReviewEscalationRecord:
-        if self.instructions is not None and self.action != "retry":
-            raise ValueError("instructions are only allowed when action is 'retry'")
+    def _validate_instructions(self) -> ReviewEscalationRecord:
+        _validate_review_escalation_instructions(self.action, self.instructions)
         return self
 
 
@@ -533,11 +544,23 @@ class ReviewEscalationState(WorkflowState):
         last = self.review_escalations[-1] if self.review_escalations else None
         if (
             last
-            and last.action == "retry"
+            and last.action in ("retry", "proceed_with_instructions")
             and last.revision == self.revision
             and last.head_sha == self.head
         ):
             return last.instructions
+        return None
+
+    def proceed_with_instructions_escalation(self) -> ReviewEscalationRecord | None:
+        # Compare to latest_code_review_head() because address_review may advance self.head.
+        last = self.review_escalations[-1] if self.review_escalations else None
+        if (
+            last
+            and last.action == "proceed_with_instructions"
+            and last.revision == self.revision
+            and last.head_sha == self.latest_code_review_head()
+        ):
+            return last
         return None
 
     def review_code_instructions(self) -> str | None:
@@ -558,7 +581,7 @@ class ReviewEscalationState(WorkflowState):
         seen: set[str] = set()
         unresolved: list[FindingStatus] = []
         for esc in self.review_escalations:
-            if esc.action != "proceed":
+            if esc.action not in ("proceed", "proceed_with_instructions"):
                 continue
             for rec in self.code_reviews_for(esc.revision, esc.head_sha):
                 if rec.approved:
@@ -841,13 +864,12 @@ class ReviewEscalationReply(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    action: Literal["retry", "proceed", "abort"]  # Human code-review escalation decision
+    action: ReviewEscalationAction  # Human code-review escalation decision
     instructions: _NonBlankStr | None = (
-        None  # Optional retry instructions (only when action='retry')
+        None  # Optional for 'retry'; required for 'proceed_with_instructions'
     )
 
     @model_validator(mode="after")
-    def _reject_non_retry_instructions(self) -> ReviewEscalationReply:
-        if self.instructions is not None and self.action != "retry":
-            raise ValueError("instructions are only allowed when action is 'retry'")
+    def _validate_instructions(self) -> ReviewEscalationReply:
+        _validate_review_escalation_instructions(self.action, self.instructions)
         return self

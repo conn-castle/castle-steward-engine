@@ -405,6 +405,11 @@ MERGE_CONTEXT_REVIEWS_HEADING_PRIOR_REV = "## Latest Code Reviews (from before t
 MERGE_CONTEXT_TRIAGE_SKIPPED = (
     "Review context: repair triage skipped re-review of commit `{pr_head_sha}`: {reason}"
 )
+MERGE_CONTEXT_PROCEED_WITH_INSTRUCTIONS = (
+    "After the reviews below escalated, the human directed the coder to apply final "
+    "instructions and proceed to commit `{pr_head_sha}` without another local review round. "
+    "Human instructions: {instructions}"
+)
 MERGE_CONTEXT_UNRESOLVED_SECTION = """
 ## Human-Accepted Unresolved Findings
 The human chose to proceed past these unresolved local code review findings.

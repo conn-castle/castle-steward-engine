@@ -125,6 +125,11 @@ def _format_review_context_note(state: ShipStateBase, pr_head_sha: str) -> str |
             pr_head_sha=pr_head_sha,
             reason=rev.triage.reason,
         )
+    if (esc := state.proceed_with_instructions_escalation()) is not None:
+        return tpl.MERGE_CONTEXT_PROCEED_WITH_INSTRUCTIONS.format(
+            pr_head_sha=pr_head_sha,
+            instructions=esc.instructions,
+        )
     return None
 
 

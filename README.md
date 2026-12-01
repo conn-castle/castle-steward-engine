@@ -63,8 +63,10 @@ stew-engine mcp --session-dir <session_dir>
   `address_review` commit. Plan and code reviewers classify issues into `blocking_findings`
   (which gate approval) and optional `non_blocking_findings` (which do not block approval or
   trigger revision/escalation rounds). Reaching the round limit or stalling without a new commit
-  pauses on a `review_escalation` wait (`retry` with optional `instructions`, `proceed`, or
-  `abort`); `single-agent-code` exits cleanly at the limit or stall without escalating.
+  pauses on a `review_escalation` wait (`retry` with optional `instructions`,
+  `proceed_with_instructions` with required `instructions` for one final `address_review` turn
+  without local re-review, `proceed`, or `abort`); `single-agent-code` exits cleanly at the limit
+  or stall without escalating.
 - **Standalone `ship` input:** `ShipInput` requires `checkout` and `difficulty` (`low` | `medium` |
   `high`); `pr_number` is optional.
 - **Orchestrator:** Defaults to `antigravity` / `gemini-4-neon-high` on `CodingConfig.orchestrator`;

@@ -1529,19 +1529,19 @@ def test_input_checkout_and_submission_constraints(tmp_path: Path) -> None:
         with pytest.raises(ValidationError):
             EscalationReply(action="retry", instructions=bad_instr)
     assert ReviewEscalationReply(action="retry", instructions="focus").instructions == "focus"
-    for bad_action in ("proceed", "abort"):
-        with pytest.raises(ValidationError, match="retry"):
-            ReviewEscalationReply.model_validate({"action": bad_action, "instructions": "nope"})
-        with pytest.raises(ValidationError, match="retry"):
-            ReviewEscalationRecord.model_validate(
-                {
-                    "revision": 0,
-                    "head_sha": "a",
-                    "reason": "r",
-                    "action": bad_action,
-                    "instructions": "x",
-                }
-            )
+    assert ReviewEscalationReply(action="proceed_with_instructions", instructions="w").instructions
+    rec_base: dict[str, Any] = {"revision": 0, "head_sha": "a", "reason": "r"}
+    for bad in (
+        {"action": "proceed_with_instructions"},
+        {"action": "proceed_with_instructions", "instructions": ""},
+        {"action": "proceed_with_instructions", "instructions": "   "},
+        {"action": "proceed", "instructions": "nope"},
+        {"action": "abort", "instructions": "nope"},
+    ):
+        with pytest.raises(ValidationError):
+            ReviewEscalationReply.model_validate(bad)
+        with pytest.raises(ValidationError):
+            ReviewEscalationRecord.model_validate({**rec_base, **bad})
     with pytest.raises(ValidationError):
         CodingSettings(max_code_review_rounds=0)
     for bad_pr in (0, True):
@@ -1933,7 +1933,8 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
                 assert "note-2" in ctx.prompt and "note-1" not in ctx.prompt
                 heads.append(_commit(r_esc, "f.py", "v = 2\n", "fix-2"))
                 payload = _fix_all(ctx, heads[-1])
-            else:  # turn 4 (retry #3 no instructions -> H3)
+            else:  # retry without instructions (H3, H6) or proceed_with_instructions (H4)
+                assert ("ship tweak" in ctx.prompt) is (turns == 5)
                 assert "note-1" not in ctx.prompt and "note-2" not in ctx.prompt
                 heads.append(_commit(r_esc, "f.py", f"v = {turns}\n", f"c{turns}"))
                 payload = _fix_all(ctx, heads[-1])
@@ -1942,10 +1943,9 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
             if len(heads) == 2:
                 assert "note-1\nnote-2" in ctx.prompt
             else:
-                assert "note-1" not in ctx.prompt and "note-2" not in ctx.prompt
-            clean = len(heads) >= 4
-            bf = [] if clean else ["x"]
-            ctx.call_tool(t, {"approved": clean, "summary": "r", "blocking_findings": bf})
+                assert all(s not in ctx.prompt for s in ("note-1", "note-2", "ship tweak"))
+            bf = ["x"] if len(heads) <= 3 else ["y"]
+            ctx.call_tool(t, {"approved": False, "summary": "r", "blocking_findings": bf})
         elif chk == "pr":
             _sync_gh_head(gh_file, _git(r_esc, "rev-parse", "HEAD"))
             assert not ctx.call_tool("check_done", {}).is_error
@@ -1956,8 +1956,11 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
                 r_esc / ctx.prompt.split("Context file:\n", 1)[1].splitlines()[0]
             ).read_text()
             assert "Code Review Escalation History" not in ctx_doc
-            # Human-accepted unresolved findings persist across subsequent repair revisions
-            assert "## Human-Accepted Unresolved Findings" in ctx_doc
+            assert "## Human-Accepted Unresolved Findings" in ctx_doc and "x — fixed" in ctx_doc
+            assert (
+                f"proceed to commit `{sha}`" in ctx_doc
+                and "Human instructions: ship tweak" in ctx_doc
+            ) is (gates == 1)
             dec = "request_changes" if gates == 1 else "request_human_approval"
             ctx.call_tool(t, {"decision": dec, "head_sha": sha, "reason": f"g{gates}"})
         elif t == "submit_repair_triage":
@@ -1972,9 +1975,12 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
             ),
         )
         limit_msg = "Reached the limit for code review rounds (1)."
+        pwi = {"action": "proceed_with_instructions", "instructions": "ship tweak"}
         steps: list[tuple[str, str, dict[str, Any]]] = [
             ("round_limit", limit_msg, {"action": "retry", "instructions": "note-1"}),
             ("stalled", "Coder made no changes", {"action": "retry", "instructions": "note-2"}),
+            ("round_limit", limit_msg, {"action": "retry"}),
+            ("round_limit", limit_msg, pwi),
             ("round_limit", limit_msg, {"action": "retry"}),
             ("round_limit", limit_msg, {"action": "proceed"}),
         ]
@@ -1991,28 +1997,37 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
                     for b in rp.blocking_findings
                 )
             eng.reply(jid, w.wait_id, reply_val)
-        # After repair rev 1, merge_approval payload still carries rev-0 unresolved_findings
+        # After repair rev 1, merge_approval carries rev-0 (fixed) + rev-1 unresolved findings
         appr = eng.run(jid)
         aw = appr.pending_waits[0]
         assert appr.phase == "paused" and aw.kind == "merge_approval"
         mp = MergeApprovalPayload.model_validate(aw.payload)
-        assert mp.pr.number == 88 and {f.text for f in mp.unresolved_findings} == {"x"}
+        got = {(f.text, f.disposition) for f in mp.unresolved_findings}
+        assert mp.pr.number == 88 and got == {("x", "fixed"), ("y", None)}
         eng.reply(jid, aw.wait_id, {"approved": True})
         done = eng.run(jid)
         assert done.phase == "completed" and json.loads(gh_file.read_text())["state"] == "MERGED"
+        assert cast(dict[str, Any], done.state)["revisions"][0]["review_rounds"] == 1
 
-    # 2. Abort terminates cleanly at review_escalation
+    # 2. `code`: abort + proceed_with_instructions without a new commit (no re-review / no stall)
     r_ab = _init_repo(tmp_path, "abort")
+    h1 = ""
 
     def h_ab(ctx: FakeTurnContext) -> None:
+        nonlocal h1
         t, chk = ctx.active_turn.expects_tool, ctx.active_turn.expects_check
         if t == "submit_assessment":
             ctx.call_tool(t, {"difficulty": "low", "needs_plan": False, "rationale": "small"})
         elif chk == "commit":
-            _commit(r_ab, "a.py", "v = 1\n", "c1")
+            h1 = _commit(r_ab, "a.py", f"v = {len(al_ab.calls)}\n", "c")
             assert not ctx.call_tool("check_done", {}).is_error
         elif t == "submit_code_review":
             ctx.call_tool(t, {"approved": False, "summary": "r", "blocking_findings": ["x"]})
+        elif t == "submit_review_response":
+            assert "final touch" in ctx.prompt
+            fids = cast(list[str], ctx.active_turn.context["finding_ids"])
+            resps = [{"finding_id": f, "disposition": "deferred", "reason": "ok"} for f in fids]
+            assert not ctx.call_tool(t, {"head_sha": h1, "responses": resps}).is_error
 
     al_ab = _fake_al(h_ab)
     with Engine(state_dir=tmp_path / "st-ab", agent_layer=al_ab, workflows=_WORKFLOWS) as eng:
@@ -2024,6 +2039,16 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
         ab = eng.run(jid_a)
         assert ab.phase == "completed" and len(al_ab.calls) == n_before
         assert cast(dict[str, Any], ab.state)["review_escalations"][-1]["action"] == "abort"
+
+        jp = eng.start("code", _base_input(r_ab, config={"max_code_review_rounds": 1}))
+        wp = eng.run(jp).pending_waits[0].wait_id
+        n_before = len(al_ab.calls)
+        eng.reply(jp, wp, {"action": "proceed_with_instructions", "instructions": "final touch"})
+        done_p = eng.run(jp)
+        st_p = cast(dict[str, Any], done_p.state)
+        assert done_p.phase == "completed" and len(al_ab.calls) == n_before + 1
+        assert st_p["revisions"][0]["head_sha"] == h1
+        assert not (r_ab / ".agent-layer/cache/steward-engine" / str(jp)).exists()
 
 
 def test_review_and_response_tool_validation(tmp_path: Path) -> None:

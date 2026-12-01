@@ -540,6 +540,11 @@ def _route_code_reviews(state: models.WorkflowState) -> str:
 
 
 def _route_address_review(state: models.WorkflowState) -> str:
+    if (
+        isinstance(state, models.ReviewEscalationState)
+        and state.proceed_with_instructions_escalation() is not None
+    ):
+        return "proceed"
     return "review" if state.head != state.latest_code_review_head() else "stalled"
 
 
@@ -662,7 +667,7 @@ def _add_code_review_loop[S: models.WorkflowState](
     g.branch(
         "address_review",
         _route_address_review,
-        {"review": "dispatch_code_review", "stalled": on_limit},
+        {"review": "dispatch_code_review", "proceed": after_review, "stalled": on_limit},
     )
 
 
@@ -689,7 +694,12 @@ def _add_review_escalation[S: models.ReviewEscalationState](
     g.branch(
         "escalate_review",
         _route_review_escalation,
-        {"retry": "address_review", "proceed": after_review, "abort": END},
+        {
+            "retry": "address_review",
+            "proceed": after_review,
+            "proceed_with_instructions": "address_review",
+            "abort": END,
+        },
     )
 
 
