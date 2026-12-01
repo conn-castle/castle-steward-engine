@@ -60,9 +60,11 @@ stew-engine mcp --session-dir <session_dir>
   job.
 - **Bounded code-review loop:** Code reviews iterate up to `CodingConfig.max_code_review_rounds`
   (`STEW_ENGINE_CODING_MAX_CODE_REVIEW_ROUNDS`, default `3`) per revision, re-reviewing after each
-  `address_review` commit. Reaching the round limit or stalling without a new commit pauses on a
-  `review_escalation` wait (`retry` with optional `instructions`, `proceed`, or `abort`);
-  `single-agent-code` exits cleanly at the limit or stall without escalating.
+  `address_review` commit. Plan and code reviewers classify issues into `blocking_findings`
+  (which gate approval) and optional `non_blocking_findings` (which do not block approval or
+  trigger revision/escalation rounds). Reaching the round limit or stalling without a new commit
+  pauses on a `review_escalation` wait (`retry` with optional `instructions`, `proceed`, or
+  `abort`); `single-agent-code` exits cleanly at the limit or stall without escalating.
 - **Standalone `ship` input:** `ShipInput` requires `checkout` and `difficulty` (`low` | `medium` |
   `high`); `pr_number` is optional.
 - **Orchestrator:** Defaults to `antigravity` / `gemini-4-neon-high` on `CodingConfig.orchestrator`;

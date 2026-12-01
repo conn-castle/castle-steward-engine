@@ -41,7 +41,7 @@ from castle_steward_coding.tools import (
 )
 from castle_steward_engine import AgentSpec, AppendList
 
-WORKFLOW_VERSION = "0.0.4"
+WORKFLOW_VERSION = "0.0.5"
 ReviewEscalationCause = Literal["stalled", "round_limit"]
 _NonBlankStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 _NonEmptyStr = Annotated[str, StringConstraints(min_length=1)]
@@ -172,7 +172,14 @@ class PlanReview(BaseModel):
     reviewer: _NonBlankStr  # Assigned reviewer profile name (e.g., opus_high, grok)
     approved: bool  # Whether the reviewer approved the plan without blocking concerns
     summary: _NonBlankStr  # Concise plan review summary
-    findings: tuple[_NonBlankStr, ...] = ()  # Concrete plan problems to revise
+    blocking_findings: tuple[_NonBlankStr, ...] = ()  # Concrete plan problems to revise
+    non_blocking_findings: tuple[_NonBlankStr, ...] = ()  # Optional non-blocking findings
+
+    @model_validator(mode="after")
+    def _validate_approved_matches_blockers(self) -> PlanReview:
+        if self.approved == bool(self.blocking_findings):
+            raise ValueError("approved must match whether blocking_findings is empty")
+        return self
 
 
 class Finding(BaseModel):
@@ -194,7 +201,14 @@ class CodeReview(BaseModel):
     reviewer: _NonBlankStr  # Assigned reviewer profile name (e.g., opus_high, grok)
     approved: bool  # Whether the reviewer approved without blocking concerns
     summary: _NonBlankStr  # Concise code review summary
-    findings: tuple[Finding, ...] = ()  # Carried still-blocking and newly minted findings
+    blocking_findings: tuple[Finding, ...] = ()  # Carried still-blocking and newly minted findings
+    non_blocking_findings: tuple[_NonBlankStr, ...] = ()  # Optional non-blocking findings
+
+    @model_validator(mode="after")
+    def _validate_approved_matches_blockers(self) -> CodeReview:
+        if self.approved == bool(self.blocking_findings):
+            raise ValueError("approved must match whether blocking_findings is empty")
+        return self
 
 
 class FindingStatus(BaseModel):
@@ -486,19 +500,21 @@ class WorkflowState(BaseModel, ABC):
         return tuple(
             FindingStatus.from_finding(r.reviewer, f, responses.get(f.id))
             for r in self.blocking_code_reviews()
-            for f in r.findings
+            for f in r.blocking_findings
         )
 
     def deferred_findings(self) -> tuple[FindingStatus, ...]:
         """Return reviewer-accepted code review findings whose latest disposition is `deferred`."""
         responses = self.latest_finding_responses()
         latest_by_key = {(r.revision, r.reviewer): r for r in self.code_reviews}
-        open_by_key = {key: {f.id for f in rec.findings} for key, rec in latest_by_key.items()}
+        open_by_key = {
+            key: {f.id for f in rec.blocking_findings} for key, rec in latest_by_key.items()
+        }
         seen: set[str] = set()
         deferred: list[FindingStatus] = []
         for rec in self.code_reviews:
             still_open = open_by_key[(rec.revision, rec.reviewer)]
-            for finding in rec.findings:
+            for finding in rec.blocking_findings:
                 if finding.id in seen or finding.id in still_open:
                     continue
                 resp = responses.get(finding.id)
@@ -547,7 +563,7 @@ class ReviewEscalationState(WorkflowState):
             for rec in self.code_reviews_for(esc.revision, esc.head_sha):
                 if rec.approved:
                     continue
-                for finding in rec.findings:
+                for finding in rec.blocking_findings:
                     if finding.id not in seen:
                         seen.add(finding.id)
                         unresolved.append(
@@ -716,7 +732,8 @@ class PlanReviewItem(BaseModel):
             reviewer=self.reviewer,
             approved=findings.approved,
             summary=findings.summary,
-            findings=findings.findings,
+            blocking_findings=findings.blocking_findings,
+            non_blocking_findings=findings.non_blocking_findings,
         )
 
 
@@ -744,7 +761,7 @@ class CodeReviewItem(BaseModel):
         prefix = f"{self.reviewer}-{short_sha(self.reviewed_head)}"
         new_findings = tuple(
             Finding(id=f"{prefix}-{i}", text=text)
-            for i, text in enumerate(findings.findings, start=1)
+            for i, text in enumerate(findings.blocking_findings, start=1)
         )
         return CodeReview(
             revision=self.revision,
@@ -752,7 +769,8 @@ class CodeReviewItem(BaseModel):
             reviewer=self.reviewer,
             approved=findings.approved,
             summary=findings.summary,
-            findings=(*carried, *new_findings),
+            blocking_findings=(*carried, *new_findings),
+            non_blocking_findings=findings.non_blocking_findings,
         )
 
 

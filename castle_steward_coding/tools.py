@@ -64,68 +64,83 @@ class WrittenPlan(BaseModel):
 
 
 class PlanReviewFindings(BaseModel):
-    """Submit your plan review verdict and any problems to fix."""
+    """Submit your plan review verdict with blocking and optional non-blocking findings."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     approved: bool = Field(
         description=(
-            "Set to true if the plan is ready as-is with no problems to fix, "
-            "or false if changes are needed."
+            "Set to true when no blocking findings remain (non-blocking findings are still "
+            "allowed), or false if blocking findings must be revised before coding."
         )
     )
     summary: _NonBlankStr = Field(description="Short summary of your review (1-2 sentences).")
-    findings: tuple[_NonBlankStr, ...] = Field(
+    blocking_findings: tuple[_NonBlankStr, ...] = Field(
         default=(),
         description=(
-            "List of specific problems to fix, one per item. Leave empty when approved is true."
+            "Concrete in-scope problems that must be revised before coding, one per item. "
+            "Leave empty when approved is true."
+        ),
+    )
+    non_blocking_findings: tuple[_NonBlankStr, ...] = Field(
+        default=(),
+        description=(
+            "Optional polish, simplifications, or low-risk edge cases that do not block approval. "
+            "Allowed whether approved is true or false."
         ),
     )
 
     @model_validator(mode="after")
     def _validate_approved_matches_findings(self) -> PlanReviewFindings:
-        if self.approved and self.findings:
-            raise ValueError("approved=True requires empty findings")
-        if not self.approved and not self.findings:
-            raise ValueError("approved=False requires at least one finding")
+        if self.approved and self.blocking_findings:
+            raise ValueError("approved=True requires empty blocking_findings")
+        if not self.approved and not self.blocking_findings:
+            raise ValueError("approved=False requires at least one item in blocking_findings")
         return self
 
 
 class CodeReviewFindings(BaseModel):
-    """Submit your code review verdict, any still-blocking prior finding IDs, and new defects."""
+    """Submit your code review verdict with blocking and optional non-blocking findings."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     approved: bool = Field(
         description=(
-            "Set to true if the changes are ready to ship with no blocking issues, "
-            "or false if changes are needed."
+            "Set to true when ready to ship with no blocking findings (non-blocking findings are "
+            "still allowed), or false if blocking findings must be fixed before shipping."
         )
     )
     summary: _NonBlankStr = Field(description="Short summary of your review (1-2 sentences).")
     still_blocking: tuple[_NonBlankStr, ...] = Field(
         default=(),
         description=(
-            "Prior finding IDs from your previous review that remain unresolved "
-            "(do not duplicate them in findings). Leave empty on round 1 or when approved."
+            "Prior blocking finding IDs from your previous review that remain unresolved "
+            "(do not duplicate them in blocking_findings). Leave empty on round 1 or when approved."
         ),
     )
-    findings: tuple[_NonBlankStr, ...] = Field(
+    blocking_findings: tuple[_NonBlankStr, ...] = Field(
         default=(),
         description=(
-            "List of new concrete defects to fix, one per item (include file and line). "
+            "New concrete in-scope defects that must be fixed before shipping, one per item. "
             "Leave empty when approved is true."
+        ),
+    )
+    non_blocking_findings: tuple[_NonBlankStr, ...] = Field(
+        default=(),
+        description=(
+            "Optional polish, style preferences, simplifications, or low-risk edge cases that do "
+            "not block shipping. Allowed whether approved is true or false."
         ),
     )
 
     @model_validator(mode="after")
     def _validate_code_review(self, info: ValidationInfo) -> CodeReviewFindings:
-        has_blockers = bool(self.still_blocking or self.findings)
+        has_blockers = bool(self.still_blocking or self.blocking_findings)
         if self.approved and has_blockers:
-            raise ValueError("approved=True requires empty still_blocking and findings")
+            raise ValueError("approved=True requires empty still_blocking and blocking_findings")
         if not self.approved and not has_blockers:
             raise ValueError(
-                "approved=False requires at least one item in still_blocking or findings"
+                "approved=False requires at least one item in still_blocking or blocking_findings"
             )
         if self.still_blocking:
             counts = Counter(self.still_blocking)

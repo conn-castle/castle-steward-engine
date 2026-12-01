@@ -19,7 +19,11 @@ CODE_REVIEW_FOCUS = (
     "- security, safety, reliability, concurrency, data-integrity, or rollback hazards\n"
     "- unnecessary complexity, duplication, dead code, or duplicate state\n"
     "- anything that doesn't match the code around it\n"
-    "- missing behavioral tests for key paths and failures, or tautological tests that would pass despite a realistic defect"
+    "- missing behavioral tests for key paths and failures, or tautological tests that would pass despite a realistic defect\n"
+    "\n"
+    "Classify each finding into one of two lists:\n"
+    "- `blocking_findings` — Concrete, actionable in-scope defects that must be fixed before shipping. Leave `blocking_findings` and `still_blocking` empty when `approved=true`.\n"
+    "- `non_blocking_findings` — Minor polish, style preferences, optional simplifications, or low-risk edge cases that do not block approval. You may still approve (`approved=true`) when only non-blocking findings remain."
 )
 
 
@@ -76,7 +80,11 @@ In addition to a general review, pay particular attention to:
 - anything in the plan that doesn't match the code around it
 - verification gaps, or planned tests that are tautological instead of testing real behavior
 
-Report only concrete, actionable problems in `findings` — do not expand the task's scope. Leave `findings` empty when the plan is ready to implement. Do not edit, create, or delete any files in the repository.
+Classify each finding into one of two lists (do not expand the task's scope):
+- `blocking_findings` — Concrete, actionable in-scope problems that must be revised before implementation. Leave `blocking_findings` empty when `approved=true`.
+- `non_blocking_findings` — Minor polish, optional simplifications, or low-risk edge cases that do not block approval. You may still approve (`approved=true`) when only non-blocking findings remain.
+
+Do not edit, create, or delete any files in the repository.
 
 Task:
 {task}
@@ -91,7 +99,7 @@ Call `submit_plan_review`, then confirm with `check_done` before ending your tur
 #   plan_ref = ".agent-layer/cache/steward-engine/<job-id>/plan-v1.md"
 #   reviews  = "- opus_high [CHANGES REQUESTED]: Missing error path\n  * Handle invalid flag combinations"
 REVISE_PLAN = """
-Revise the plan below to address the valid, in-scope review findings.
+Revise the plan below to address the valid, in-scope blocking findings (non-blocking findings are optional context).
 
 Do not edit, create, or delete any files in the repository; using `submit_plan` is all that is required.
 
@@ -156,7 +164,7 @@ Review the changes in `git diff {baseline}..{reviewed_head}` against the task be
 
 {review_focus}
 
-Report only concrete, actionable in-scope defects in `findings`; leave `findings` empty when the changes are ready to ship. Do not edit, create, or delete any files in the repository.
+Do not edit, create, or delete any files in the repository.
 
 Task:
 {task}
@@ -181,7 +189,7 @@ Review the changes in `git diff {baseline}..{reviewed_head}` against the task, t
 
 {review_focus}
 
-Report only concrete, actionable in-scope defects in `findings`; leave `findings` empty when the changes are ready to ship. Do not edit, create, or delete any files in the repository.
+Do not edit, create, or delete any files in the repository.
 
 Task:
 {task}
@@ -201,7 +209,7 @@ Call `submit_code_review`, then confirm with `check_done` before ending your tur
 #   reviews            = "- opus_high [CHANGES REQUESTED] (head f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5): Unvalidated flag\n  * [opus_high-f6e5d4c-1] Reject mutually exclusive flags"
 #   human_instructions = "Human instructions:\nKeep the existing CLI default."  # optional, None when unset
 ADDRESS_REVIEW = """
-Evaluate the code review findings below against the task and current codebase, and fix every valid in-scope problem.
+Evaluate the blocking code review findings below against the task and current codebase, and fix every valid in-scope problem.
 
 - Fix findings that identify a material in-scope correctness, security, safety, reliability, maintainability, verification, or contract-completion defect.
 - You may defer worthwhile new features, pre-existing issues, or unrelated refactors, but never defer a defect introduced by your changes.
@@ -247,9 +255,9 @@ Call `check_done` before ending your turn.
 MERGE_GATE = """
 Decide the next action for PR #{pr_number} at commit `{pr_head_sha}`. Inspect live PR checks and mergeability on GitHub via `gh` (read-only), and read the context file below for local review findings, PR feedback, prior merge gate verdicts, and any human escalation instructions (human instructions outrank earlier verdicts and reviews). Do not edit, create, or delete any files in the repository.
 
-- `merge` — The PR is mergeable at its exact current head, every required check and repository gate is green, any repo-specific PR policy criteria are met, the task and any human instructions are satisfied, and no valid in-scope review finding remains unaddressed.
+- `merge` — The PR is mergeable at its exact current head, every required check and repository gate is green, any repo-specific PR policy criteria are met, the task and any human instructions are satisfied, and no valid in-scope blocking review finding remains unaddressed (non-blocking findings do not block merging).
 - `request_human_approval` — Technically ready to merge, but involves judgment or risk the agent cannot responsibly approve on the user's behalf (such as architectural choices with lasting consequences, subjective end-user changes, security/data/operational risk, or irreversible actions).
-- `request_changes` — A concrete, recoverable defect blocks merging that the coder can fix in a follow-up commit (failing required check, merge conflict, unmet requirement, policy gate violation, or unaddressed valid review finding). Execution difficulty alone is not a reason to escalate.
+- `request_changes` — A concrete, recoverable defect blocks merging that the coder can fix in a follow-up commit (failing required check, merge conflict, unmet requirement, policy gate violation, or unaddressed valid blocking review finding). Execution difficulty alone is not a reason to escalate.
 - `escalate` — Another incremental commit will not resolve the problem or requires human judgment/authority: the approach is unsound, requirements or tradeoffs need human input, an external or human-only gate blocks merging, or repeated repairs are not converging.
 
 Task:
@@ -344,12 +352,13 @@ REVIEW_VERDICT_APPROVED = "APPROVED"
 REVIEW_VERDICT_CHANGES_REQUESTED = "CHANGES REQUESTED"
 REVIEW_LINE_PLAN = "- {reviewer} [{verdict}]: {summary}"
 PLAN_FINDING_LINE = "  * {finding}"
+NON_BLOCKING_FINDING_LINE = "  * Non-blocking: {finding}"
 REVIEW_LINE_CODE = "- {reviewer} [{verdict}] (head {head_sha}): {summary}"
 REVIEW_FINDING_LINE = "  * [{finding_id}] {finding}"
 PRIOR_RESPONSES_SECTION = """
 Coder's responses to your previous blocking findings:
 {entries}
-Put any finding ID above that is still unresolved in `still_blocking` (do not duplicate it in `findings`), and report only brand-new defects in `findings`.
+Put any finding ID above that still blocks shipping in `still_blocking` (do not duplicate it in `blocking_findings`), report only brand-new blocking defects in `blocking_findings`, and put any non-blocking findings in `non_blocking_findings`.
 """
 
 

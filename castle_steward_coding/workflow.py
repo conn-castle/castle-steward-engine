@@ -643,7 +643,9 @@ def _add_code_review_loop[S: models.WorkflowState](
             context={
                 "checkout": str(s.input.checkout),
                 "baseline": s.head,
-                "finding_ids": [f.id for r in s.blocking_code_reviews() for f in r.findings],
+                "finding_ids": [
+                    f.id for r in s.blocking_code_reviews() for f in r.blocking_findings
+                ],
             },
             agent=s.coder_agent(),
             workdir=s.input.checkout,

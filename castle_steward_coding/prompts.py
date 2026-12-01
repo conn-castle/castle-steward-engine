@@ -68,13 +68,21 @@ def _format_plan_reviews(items: Sequence[PlanReview]) -> str:
                 summary=r.summary,
             )
         )
-        lines.extend(tpl.PLAN_FINDING_LINE.format(finding=finding) for finding in r.findings)
+        lines.extend(
+            tpl.PLAN_FINDING_LINE.format(finding=finding) for finding in r.blocking_findings
+        )
+        lines.extend(
+            tpl.NON_BLOCKING_FINDING_LINE.format(finding=finding)
+            for finding in r.non_blocking_findings
+        )
     return "\n".join(lines)
 
 
 def _format_code_reviews(
     items: Sequence[CodeReview],
     responses: Mapping[str, FindingResponse] | None = None,
+    *,
+    include_non_blocking: bool = False,
 ) -> str:
     if not items:
         return tpl.NO_REVIEWS
@@ -88,10 +96,15 @@ def _format_code_reviews(
                 summary=r.summary,
             )
         )
-        for finding in r.findings:
+        for finding in r.blocking_findings:
             resp = responses.get(finding.id) if responses is not None else None
             lines.append(
                 _format_finding_status(FindingStatus.from_finding(r.reviewer, finding, resp))
+            )
+        if include_non_blocking:
+            lines.extend(
+                tpl.NON_BLOCKING_FINDING_LINE.format(finding=finding)
+                for finding in r.non_blocking_findings
             )
     return "\n".join(lines)
 
@@ -194,7 +207,11 @@ def _render_reviews_section(state: ShipStateBase, pr_head_sha: str) -> str:
         else tpl.MERGE_CONTEXT_REVIEWS_HEADING
     )
     reviews = (
-        _format_code_reviews(state.code_reviews_for(*target), state.latest_finding_responses())
+        _format_code_reviews(
+            state.code_reviews_for(*target),
+            state.latest_finding_responses(),
+            include_non_blocking=True,
+        )
         if target is not None
         else tpl.NO_REVIEWS
     )

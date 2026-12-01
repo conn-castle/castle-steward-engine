@@ -78,7 +78,7 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(tmp_path: Path) -
         elif t == "submit_plan":
             ctx.call_tool(t, {"plan": "# Plan\n- add feat\n"})
         elif t in ("submit_plan_review", "submit_code_review"):
-            ctx.call_tool(t, {"approved": True, "summary": "lgtm", "findings": []})
+            ctx.call_tool(t, {"approved": True, "summary": "lgtm", "blocking_findings": []})
         elif chk == "commit":
             _commit(repo, "feat.py", "v = 1\n", "feat")
             assert not ctx.call_tool("check_done", {}).is_error
@@ -170,7 +170,7 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(tmp_path: Path) -
             _commit(repo_pin, "pin.py", "x = 1\n", "pin")
             assert not ctx.call_tool("check_done", {}).is_error
         elif t == "submit_code_review":
-            ctx.call_tool(t, {"approved": True, "summary": "ok", "findings": []})
+            ctx.call_tool(t, {"approved": True, "summary": "ok", "blocking_findings": []})
 
     al_pin = _ShiftingFakeAL(workflows, pin_handler, available_agents={"codex": current_codex})
     with Engine(state_dir=tmp_path / "st-pin", agent_layer=al_pin, workflows=workflows) as eng:
@@ -254,7 +254,9 @@ def test_single_agent_code_exits_at_review_cap_and_stall_without_escalating(
             if t == "submit_assessment":
                 ctx.call_tool(t, {"difficulty": "low", "needs_plan": False, "rationale": "quick"})
             elif t == "submit_code_review":
-                ctx.call_tool(t, {"approved": False, "summary": "bad", "findings": ["fix"]})
+                ctx.call_tool(
+                    t, {"approved": False, "summary": "bad", "blocking_findings": ["fix"]}
+                )
             elif chk == "commit":
                 commits += 1
                 _commit(_repo, "f.py", f"v = {commits}\n", f"c{commits}")
