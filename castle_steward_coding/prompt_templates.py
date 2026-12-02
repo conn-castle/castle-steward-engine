@@ -12,18 +12,21 @@ IMPLEMENT_GUIDANCE = (
     "- Run appropriate checks for your final changes and fix any failures; reuse valid results when the tree has not changed."
 )
 
+REVIEW_CLASSIFICATION = (
+    "Classify each finding into one of two lists (do not expand the task's scope):\n"
+    "- `blocking_findings` — Concrete, actionable in-scope defects that must be fixed or revised (such as unmet requirements, correctness or reliability bugs, flawed design, security or data-integrity hazards, broken contracts, or missing key-path verification).\n"
+    "- `non_blocking_findings` — Minor polish, style preferences, optional simplifications, or low-risk edge cases.\n"
+    "Approve (`approved=true`) only when no blocking findings remain; non-blocking findings may remain."
+)
+
 CODE_REVIEW_FOCUS = (
     "In addition to a general review, pay particular attention to:\n"
     "- unmet requirements, out-of-scope changes, or broken public/internal contracts\n"
-    "- correctness defects, missed edge cases or error paths, and regressions across affected integration paths\n"
+    "- correctness defects, error paths, and regressions across affected integration paths\n"
     "- security, safety, reliability, concurrency, data-integrity, or rollback hazards\n"
     "- unnecessary complexity, duplication, dead code, or duplicate state\n"
     "- anything that doesn't match the code around it\n"
-    "- missing behavioral tests for key paths and failures, or tautological tests that would pass despite a realistic defect\n"
-    "\n"
-    "Classify each finding into one of two lists:\n"
-    "- `blocking_findings` — Concrete, actionable in-scope defects that must be fixed before shipping. Leave `blocking_findings` and `still_blocking` empty when `approved=true`.\n"
-    "- `non_blocking_findings` — Minor polish, style preferences, optional simplifications, or low-risk edge cases that do not block approval. You may still approve (`approved=true`) when only non-blocking findings remain."
+    "- missing behavioral tests for key paths and failures, or tautological tests that would pass despite a realistic defect"
 )
 
 
@@ -42,8 +45,8 @@ You are the workflow orchestrator, the first agent in a multi-step coding workfl
 - `high` — High-risk or subtly coupled work where defects can escape basic tests or cause serious harm: concurrency, ordering, or lifecycle hazards; security, auth, or trust boundaries; persistence invariants, schema migrations, or irreversible external effects; complex state machines or cross-cutting architectural changes; or non-obvious root causes and interactions.
 
 `needs_plan` is independent of `difficulty` and adds a written plan and independent plan review before any code is written. Planning adds extra turns and latency; choose `true` only when the task justifies that cost:
-- `true` — A reviewed design and verification checklist are needed before coding: the task leaves substantive architectural or design tradeoffs open where a wrong direction is costly to undo, or coordinates enough coupled changes that an upfront plan prevents missed requirements or broken invariants.
-- `false` — Implement directly without a separate planning phase. This includes, but is not limited to, tasks where the steps are obvious, already specified, or where the act of planning requires implementing first (such as debugging).
+- `true` — The task leaves open architectural or design tradeoffs where a wrong direction would be costly to undo.
+- `false` — Implement directly without a separate planning phase. Default to `false` when the direction is clear, the steps are straightforward, or planning requires implementing first (such as debugging).
 
 Task:
 {task}
@@ -67,22 +70,21 @@ Call `submit_plan`, then confirm with `check_done` before ending your turn.
 """
 
 # Placeholders:
-#   task     = "Add --dry-run flag to the deploy CLI"
-#   plan_ref = ".agent-layer/cache/steward-engine/<job-id>/plan-v1.md"
+#   review_classification = REVIEW_CLASSIFICATION
+#   task                  = "Add --dry-run flag to the deploy CLI"
+#   plan_ref              = ".agent-layer/cache/steward-engine/<job-id>/plan-v1.md"
 REVIEW_PLAN = """
 Review the implementation plan in the plan file below against the task and the repository's existing code.
 
 In addition to a general review, pay particular attention to:
 - unmet task requirements, out-of-scope additions, or incorrect assumptions about the codebase
 - flawed strategy that treats symptoms instead of root causes or misses existing code and patterns to reuse
-- correctness, edge-case, error-handling, security, reliability, data-safety, or reversibility risks
+- correctness, error-handling, security, reliability, data-safety, or reversibility risks
 - unnecessary complexity, duplication, or premature abstractions
 - anything in the plan that doesn't match the code around it
 - verification gaps, or planned tests that are tautological instead of testing real behavior
 
-Classify each finding into one of two lists (do not expand the task's scope):
-- `blocking_findings` — Concrete, actionable in-scope problems that must be revised before implementation. Leave `blocking_findings` empty when `approved=true`.
-- `non_blocking_findings` — Minor polish, optional simplifications, or low-risk edge cases that do not block approval. You may still approve (`approved=true`) when only non-blocking findings remain.
+{review_classification}
 
 Do not edit, create, or delete any files in the repository.
 
@@ -153,16 +155,19 @@ Commit your changes locally (do not push), then call `check_done` before ending 
 """
 
 # Placeholders:
-#   baseline           = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
-#   reviewed_head      = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
-#   review_focus       = CODE_REVIEW_FOCUS
-#   task               = "Add --dry-run flag to the deploy CLI"
-#   prior_responses    = "Coder's responses to your previous blocking findings:\n  * [grok-a1b2c3d-1] ..."  # optional, None on round 1
-#   human_instructions = "Human instructions:\nIgnore legacy formatting."  # optional, None when unset
+#   baseline              = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
+#   reviewed_head         = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
+#   review_focus          = CODE_REVIEW_FOCUS
+#   review_classification = REVIEW_CLASSIFICATION
+#   task                  = "Add --dry-run flag to the deploy CLI"
+#   prior_responses       = "Coder's responses to your previous blocking findings:\n  * [grok-a1b2c3d-1] ..."  # optional, None on round 1
+#   human_instructions    = "Human instructions:\nIgnore legacy formatting."  # optional, None when unset
 REVIEW_CODE = """
 Review the changes in `git diff {baseline}..{reviewed_head}` against the task below.
 
 {review_focus}
+
+{review_classification}
 
 Do not edit, create, or delete any files in the repository.
 
@@ -177,17 +182,20 @@ Call `submit_code_review`, then confirm with `check_done` before ending your tur
 """
 
 # Placeholders:
-#   baseline           = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
-#   reviewed_head      = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
-#   review_focus       = CODE_REVIEW_FOCUS
-#   task               = "Add --dry-run flag to the deploy CLI"
-#   plan_ref           = ".agent-layer/cache/steward-engine/<job-id>/plan-v2.md"
-#   prior_responses    = "Coder's responses to your previous blocking findings:\n  * [grok-a1b2c3d-1] ..."  # optional, None on round 1
-#   human_instructions = "Human instructions:\nIgnore legacy formatting."  # optional, None when unset
+#   baseline              = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
+#   reviewed_head         = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
+#   review_focus          = CODE_REVIEW_FOCUS
+#   review_classification = REVIEW_CLASSIFICATION
+#   task                  = "Add --dry-run flag to the deploy CLI"
+#   plan_ref              = ".agent-layer/cache/steward-engine/<job-id>/plan-v2.md"
+#   prior_responses       = "Coder's responses to your previous blocking findings:\n  * [grok-a1b2c3d-1] ..."  # optional, None on round 1
+#   human_instructions    = "Human instructions:\nIgnore legacy formatting."  # optional, None when unset
 REVIEW_CODE_WITH_PLAN = """
 Review the changes in `git diff {baseline}..{reviewed_head}` against the task, the plan file below, and the surrounding codebase. Flag unexplained departures from the plan, but don't treat the plan as infallible — call out problems in the code even if the plan called for them.
 
 {review_focus}
+
+{review_classification}
 
 Do not edit, create, or delete any files in the repository.
 
@@ -213,7 +221,7 @@ Evaluate the blocking code review findings below against the task and current co
 
 - Fix findings that identify a material in-scope correctness, security, safety, reliability, maintainability, verification, or contract-completion defect.
 - You may defer worthwhile new features, pre-existing issues, or unrelated refactors, but never defer a defect introduced by your changes.
-- You may disagree with unsupported, harmful, or non-beneficial findings. Check any finding tied to an explicit requirement against the task before rejecting it, and never dismiss a valid finding to avoid work.
+- You may disagree with unsupported, harmful, out-of-scope, or disproportionate findings whose added complexity outweighs their benefit. Check any finding tied to an explicit requirement against the task before rejecting it, and never dismiss a valid finding to avoid work.
 - If you modify any files, run appropriate checks for your final changes and fix any failures before committing; reuse valid results when the tree has not changed.
 
 Finish with a clean working tree (no uncommitted or untracked files), either still at `{head}` (if no changes were needed) or with new commits descending from `{head}`. Do not amend, rebase, or rewind.

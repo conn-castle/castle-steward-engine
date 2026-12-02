@@ -1305,7 +1305,7 @@ def test_prompts_omit_checkout_use_plan_ref_and_isolate_retry_instructions(
     assert all(t in coord for t in ("`low`", "`medium`", "`high`", "submit_assessment"))
     assert "Planning adds extra turns and latency" in coord
     assert "with your `difficulty` and `needs_plan` determination" in coord
-    assert "includes, but is not limited to," in coord
+    assert "Default to `false` when the direction is clear" in coord
     no_edits = (
         "Do not edit, create, or delete any files in the repository; "
         "using `submit_plan` is all that is required."
@@ -1333,7 +1333,10 @@ def test_prompts_omit_checkout_use_plan_ref_and_isolate_retry_instructions(
     assert "  * [grok-0123456-1] check bounds" in ar and "code polish" not in ar
     assert "Review findings:\n" in ar and "reuse valid results when the tree has not changed." in ar
     assert "You may defer worthwhile new features" in ar
-    assert "You may disagree with unsupported, harmful, or non-beneficial findings." in ar
+    assert (
+        "You may disagree with unsupported, harmful, out-of-scope, or disproportionate findings"
+        in ar
+    )
     assert "call `submit_review_response`" in ar and "confirm with `check_done`" in ar
     impl, impl_plan = implement_prompt(state), implement_prompt(with_plan)
     assert impl.startswith("Implement the task below.")
@@ -1352,7 +1355,7 @@ def test_prompts_omit_checkout_use_plan_ref_and_isolate_retry_instructions(
     rc = review_code_prompt(code_item)
     assert f"Plan file:\n{plan_ref}" in rc and focus in rc and "Call `submit_code_review`" in rc
     assert "- anything that doesn't match the code around it" in rc
-    assert "Classify each finding into one of two lists:" in rc
+    assert "Classify each finding into one of two lists" in rc
     no_ref_code = review_code_prompt(code_item.model_copy(update={"plan_ref": None}))
     assert focus in no_ref_code and "Plan file:" not in no_ref_code
     assert "None" not in no_ref_code and "\n\n\n" not in no_ref_code

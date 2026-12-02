@@ -325,6 +325,7 @@ def write_plan_prompt(state: CodeStateBase) -> str:
 def review_plan_prompt(item: PlanReviewItem) -> str:
     return _render(
         tpl.REVIEW_PLAN,
+        review_classification=tpl.REVIEW_CLASSIFICATION,
         task=item.task,
         plan_ref=item.plan_ref,
     )
@@ -367,6 +368,7 @@ def review_code_prompt(item: CodeReviewItem) -> str:
             baseline=item.baseline,
             reviewed_head=item.reviewed_head,
             review_focus=tpl.CODE_REVIEW_FOCUS,
+            review_classification=tpl.REVIEW_CLASSIFICATION,
             task=item.task,
             plan_ref=item.plan_ref,
             prior_responses=prior_responses,
@@ -377,6 +379,7 @@ def review_code_prompt(item: CodeReviewItem) -> str:
         baseline=item.baseline,
         reviewed_head=item.reviewed_head,
         review_focus=tpl.CODE_REVIEW_FOCUS,
+        review_classification=tpl.REVIEW_CLASSIFICATION,
         task=item.task,
         prior_responses=prior_responses,
         human_instructions=human_instructions,
