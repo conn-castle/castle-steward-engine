@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -17,13 +17,12 @@ from langgraph.graph import END as LG_END
 from langgraph.graph import START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.runtime import RunControl, Runtime
-from langgraph.types import Command, Send, interrupt
+from langgraph.types import Command, Interrupt, Send, interrupt
 from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
     JsonValue,
-    StringConstraints,
     TypeAdapter,
     ValidationError,
 )
@@ -47,8 +46,16 @@ from castle_steward_engine.store import (
     TurnRecord,
     TurnStatus,
 )
+from castle_steward_engine.waits import (
+    NonBlankStr,
+    TextReply,
+    TextWait,
+    Wait,
+    WaitReply,
+    is_wait,
+    validate_wait_reply,
+)
 from castle_steward_engine.workflow import (
-    ASK_TOOL_NAME,
     CHECK_DONE_TOOL_NAME,
     END,
     AgentNode,
@@ -62,7 +69,6 @@ from castle_steward_engine.workflow import (
 )
 
 Phase = Literal["pending", "running", "paused", "stopping", "stopped", "completed", "failed"]
-_NonBlankStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 _JSON_ADAPTER: TypeAdapter[Any] = TypeAdapter(Any)
 
 
@@ -86,15 +92,17 @@ class UnknownWaitError(EngineError):
     """Raised when replying to a wait ID that is not currently pending."""
 
 
+class StaleWaitError(EngineError):
+    """Raised when a reply's expected version does not match the current pending wait."""
+
+
 class PendingWait(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
 
     wait_id: str
-    kind: str
-    prompt: str
-    node: str
-    payload: dict[str, JsonValue] = Field(default_factory=dict)
+    node: NonBlankStr
     answered: bool = False
+    wait: Wait
 
 
 class ActiveTurnInfo(BaseModel):
@@ -121,12 +129,6 @@ class JobStatus(BaseModel):
     pending_waits: list[PendingWait] = Field(default_factory=list)
     active_turns: list[ActiveTurnInfo] = Field(default_factory=list)
     state: dict[str, JsonValue] | None = None
-
-
-class _AskReply(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    answer: _NonBlankStr
 
 
 @dataclass(frozen=True)
@@ -165,10 +167,24 @@ def _check_drain(runtime: Runtime[_RunContext]) -> None:
         raise GraphDrained(runtime.drain_reason or "stop_requested")
 
 
-def _validate_ask_reply(value: Any) -> str:
-    if isinstance(value, str):
-        return _AskReply(answer=value).answer
-    return _AskReply.model_validate(value).answer
+class _InterruptPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    node: NonBlankStr
+    wait: Wait
+
+
+def _parse_pending_wait(intr: Interrupt, *, answered: bool) -> PendingWait:
+    try:
+        payload = _InterruptPayload.model_validate(intr.value)
+        return PendingWait(
+            wait_id=intr.id,
+            node=payload.node,
+            answered=answered,
+            wait=payload.wait,
+        )
+    except ValidationError as exc:
+        raise EngineError(f"Malformed interrupt payload for wait {intr.id!r}: {exc}") from exc
 
 
 def _dump_json_state(values: Any) -> dict[str, JsonValue] | None:
@@ -515,15 +531,13 @@ def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[_RunContext]) 
             ) from exc
 
         if kind == "question":
-            raw_answer = interrupt(
-                {
-                    "kind": ASK_TOOL_NAME,
-                    "prompt": payload,
-                    "node": node.name,
-                    "payload": {"session": initial_turn.session},
-                }
+            assert isinstance(payload, str)
+            wait_spec = TextWait(
+                question=payload,
+                context=f"Session: {initial_turn.session}",
             )
-            answer = _validate_ask_reply(raw_answer)
+            raw_answer = interrupt({"node": node.name, "wait": wait_spec.model_dump(mode="json")})
+            answer = TextReply.model_validate(raw_answer).text
             prompt = f"Human reply to your question:\n\n{answer}"
             round_index += 1
             continue
@@ -638,17 +652,14 @@ def _make_wait_runner(
     def _run(state: Any, runtime: Runtime[_RunContext]) -> dict[str, Any]:
         _check_drain(runtime)
         wait_spec = node.ask(state)
-        raw_reply = interrupt(
-            {
-                "kind": wait_spec.kind,
-                "prompt": wait_spec.prompt,
-                "payload": wait_spec.payload,
-                "node": node.name,
-            }
-        )
-        return _validate_state_update(
-            node.name, validators, node.then(state, node.reply.model_validate(raw_reply))
-        )
+        if not is_wait(wait_spec):
+            raise EngineError(
+                f"Wait node {node.name!r} ask() must return a Wait variant, "
+                f"got {type(wait_spec).__name__}"
+            )
+        raw_reply = interrupt({"node": node.name, "wait": wait_spec.model_dump(mode="json")})
+        reply = validate_wait_reply(wait_spec, raw_reply)
+        return _validate_state_update(node.name, validators, node.then(state, reply))
 
     return _run
 
@@ -766,30 +777,48 @@ class Engine:
         )
         return job_id
 
-    def reply(self, job_id: UUID, wait_id: str, value: JsonValue) -> None:
+    def reply(
+        self,
+        job_id: UUID,
+        wait_id: str,
+        value: WaitReply | Mapping[str, Any],
+        *,
+        version: str | None = None,
+    ) -> None:
         """Validate and record a reply for a currently pending wait/ask interrupt."""
         job = self.store.get_job(job_id)
         wf = self._get_workflow(job.workflow)
+        if wf.version != job.workflow_version:
+            raise WorkflowVersionMismatchError(
+                f"Job {job_id} was created with {wf.name}@{job.workflow_version}, "
+                f"cannot reply with {wf.name}@{wf.version}"
+            )
         snap = self._get_compiled(wf).get_state(cast(Any, self._thread_config(job_id)))
 
         target = next((intr for intr in snap.interrupts if intr.id == wait_id), None)
         if target is None:
             raise UnknownWaitError(f"Wait {wait_id!r} is not pending on job {job_id}")
 
-        meta = target.value if isinstance(target.value, dict) else {}
-        node_name = meta.get("node")
-        if not isinstance(node_name, str) or node_name not in wf.graph.nodes:
-            raise EngineError(f"Interrupt {wait_id!r} references unknown node {node_name!r}")
+        pending = _parse_pending_wait(target, answered=False)
+        if pending.node not in wf.graph.nodes:
+            raise EngineError(f"Interrupt {wait_id!r} references unknown node {pending.node!r}")
+        if version is not None and pending.wait.version != version:
+            raise StaleWaitError(
+                f"Wait {wait_id!r} version mismatch: "
+                f"expected {version!r}, current is {pending.wait.version!r}"
+            )
 
-        node = wf.graph.nodes[node_name]
-        if isinstance(node, WaitNode):
-            serialized = node.reply.model_validate(value).model_dump_json()
-        elif isinstance(node, AgentNode):
-            serialized = json.dumps(_validate_ask_reply(value))
-        else:
-            raise EngineError(f"Node {node_name!r} does not accept replies")
+        node = wf.graph.nodes[pending.node]
+        if not isinstance(node, (WaitNode, AgentNode)):
+            raise EngineError(f"Node {pending.node!r} does not accept replies")
+        if isinstance(node, AgentNode) and not isinstance(pending.wait, TextWait):
+            raise EngineError(
+                f"Agent node {pending.node!r} wait {wait_id!r} must be TextWait, "
+                f"got {type(pending.wait).__name__}"
+            )
 
-        self.store.record_reply(job_id, wait_id, serialized)
+        validated = validate_wait_reply(pending.wait, value)
+        self.store.record_reply(job_id, wait_id, validated.model_dump_json())
 
     def stop(self, job_id: UUID) -> None:
         """Request cooperative stop for `job_id`."""
@@ -861,16 +890,7 @@ class Engine:
             self.store.get_replies(job_id, [intr.id for intr in snap.interrupts]).keys()
         )
         pending_waits = [
-            PendingWait(
-                wait_id=intr.id,
-                kind=str(meta.get("kind", "wait")),
-                prompt=str(meta.get("prompt", "")),
-                node=str(meta.get("node", "")),
-                payload=meta["payload"] if isinstance(meta.get("payload"), dict) else {},
-                answered=intr.id in answered_ids,
-            )
-            for intr in snap.interrupts
-            for meta in [intr.value if isinstance(intr.value, dict) else {}]
+            _parse_pending_wait(intr, answered=intr.id in answered_ids) for intr in snap.interrupts
         ]
 
         phase = _derive_phase(

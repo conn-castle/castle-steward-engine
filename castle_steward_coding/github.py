@@ -13,9 +13,10 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StringConstraints
 
+from castle_steward_engine import NonBlankStr
+
 MergeMethod = Literal["squash", "merge", "rebase"]
 PrCommentKind = Literal["thread", "review", "comment"]
-_NonBlankStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 _NonEmptyStr = Annotated[str, StringConstraints(min_length=1)]
 SHORT_SHA_LENGTH = 12
 _REPO_LOCAL_GIT_ENV = frozenset(
@@ -97,8 +98,8 @@ class MergeResult(BaseModel):
 
     status: Literal["merged", "readiness_changed"]
     pr_number: StrictInt = Field(gt=0)
-    head_sha: _NonBlankStr
-    merge_commit_sha: _NonBlankStr | None = None
+    head_sha: NonBlankStr
+    merge_commit_sha: NonBlankStr | None = None
     cleaned_branch: _NonEmptyStr | None = None
     reasons: tuple[str, ...] = ()
 
@@ -110,8 +111,8 @@ class PrComment(BaseModel):
 
     kind: PrCommentKind  # Feedback source: 'thread', 'review', or 'comment'
     github_id: StrictInt = Field(gt=0)  # Thread root ID, review ID, or issue comment ID
-    updated_at: _NonBlankStr  # Latest non-excluded update/submission timestamp
-    author: _NonBlankStr  # GitHub login of the comment or thread-root author
+    updated_at: NonBlankStr  # Latest non-excluded update/submission timestamp
+    author: NonBlankStr  # GitHub login of the comment or thread-root author
     url: str  # GitHub HTML URL for the comment or review
     body: str  # Comment text (threads append non-excluded follow-ups)
     required: bool  # True for unresolved threads and CHANGES_REQUESTED reviews

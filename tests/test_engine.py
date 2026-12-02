@@ -13,7 +13,15 @@ from uuid import uuid4
 import pytest
 from alembic.autogenerate import compare_metadata
 from alembic.runtime.migration import MigrationContext
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, ValidationInfo, model_validator
+from pydantic import (
+    AnyHttpUrl,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    ValidationInfo,
+    model_validator,
+)
 
 from castle_steward_engine import (
     END,
@@ -32,12 +40,13 @@ from castle_steward_engine import (
     QuotaReading,
     QuotaSnapshot,
     Role,
+    StaleWaitError,
     Turn,
     TurnFailed,
     UnknownWaitError,
-    Wait,
     Workflow,
     WorkflowVersionMismatchError,
+    waits,
 )
 from castle_steward_engine.agent_layer import EXIT_QUOTA_NONE, EXIT_QUOTA_PARTIAL
 from castle_steward_engine.cli import main as cli_main
@@ -83,11 +92,6 @@ class WorkResult(BaseModel):
 class FinalReport(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     summary: str
-
-
-class ConfirmReply(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-    ok: bool
 
 
 class DemoState(BaseModel):
@@ -139,11 +143,15 @@ def _make_workflow(
     )
     g.wait(
         "confirm",
-        reply=ConfirmReply,
-        ask=lambda s: Wait(
-            kind="confirm", prompt=f"ok {len(s.results)}?", payload={"n": len(s.results)}
+        ask=lambda s: waits.ChoiceWait(
+            question=f"ok {len(s.results)}?",
+            version=f"iter-{s.iteration}",
+            options=(
+                waits.Option(id="yes", label="Approve"),
+                waits.Option(id="no", label="Reject"),
+            ),
         ),
-        then=lambda _s, r: {"approved": r.ok},
+        then=lambda _s, r: {"approved": r.choice == "yes"},
     )
     g.agent(
         "finish",
@@ -621,24 +629,34 @@ def test_fanout_parallel_ask_partial_reply_exclusivity_and_loop(tmp_path: Path) 
         assert seen_quota == [expected_quota]
         assert st.phase == "paused" and len(st.pending_waits) == 2
         w1, w2 = st.pending_waits
-        assert {str(w.payload["session"]) for w in (w1, w2)} == {"w-x", "w-y"}
-        with pytest.raises(ValueError):
-            eng.reply(jid, w1.wait_id, "   ")
-        eng.reply(jid, w1.wait_id, f"from-{'x' if 'need x' in w1.prompt else 'y'}")
+        assert all(isinstance(w.wait, waits.TextWait) for w in (w1, w2))
+        assert {w.wait.context for w in (w1, w2)} == {"Session: w-x", "Session: w-y"}
+        for bad_reply in ("bare", {"text": "   "}):
+            with pytest.raises(ValidationError):
+                eng.reply(jid, w1.wait_id, bad_reply)  # type: ignore[arg-type]
+        eng.reply(jid, w1.wait_id, {"text": f"from-{'x' if 'need x' in w1.wait.question else 'y'}"})
         st = eng.run(jid)
         assert st.phase == "paused" and len(st.pending_waits) == 1
         rem = st.pending_waits[0]
         assert rem.wait_id == w2.wait_id
-        eng.reply(jid, rem.wait_id, f"from-{'x' if 'need x' in rem.prompt else 'y'}")
+        eng.reply(
+            jid, rem.wait_id, {"text": f"from-{'x' if 'need x' in rem.wait.question else 'y'}"}
+        )
 
         st = eng.run(jid)
-        assert st.phase == "paused" and st.pending_waits[0].kind == "confirm"
-        wid = st.pending_waits[0].wait_id
+        confirm = st.pending_waits[0]
+        assert st.phase == "paused" and confirm.node == "confirm"
+        assert isinstance(confirm.wait, waits.ChoiceWait) and confirm.wait.version == "iter-1"
+        wid = confirm.wait_id
         with pytest.raises(ValidationError):
-            eng.reply(jid, wid, {"ok": True, "extra": 1})
+            eng.reply(jid, wid, {"choice": "yes", "extra": 1})
+        with pytest.raises(ValidationError, match="Unknown choice"):
+            eng.reply(jid, wid, {"choice": "maybe"})
+        with pytest.raises(StaleWaitError):
+            eng.reply(jid, wid, {"choice": "yes"}, version="iter-0")
         with pytest.raises(UnknownWaitError):
-            eng.reply(jid, "missing", {"ok": True})
-        eng.reply(jid, wid, {"ok": True})
+            eng.reply(jid, "missing", {"choice": "yes"})
+        eng.reply(jid, wid, {"choice": "yes"}, version="iter-1")
 
         st = eng.run(jid)
         assert st.phase == "completed" and st.state is not None
@@ -770,7 +788,7 @@ def test_crash_recovery_all_boundaries_and_immutable_session_id(tmp_path: Path) 
 
         st = eng.run(jid)
         assert st.phase == "paused" and counts["decide"] == 2
-        eng.reply(jid, st.pending_waits[0].wait_id, {"ok": True})
+        eng.reply(jid, st.pending_waits[0].wait_id, {"choice": "yes"})
 
         with pytest.raises(TurnFailed, match="provider exploded"):
             eng.run(jid)
@@ -820,15 +838,15 @@ def test_stop_drain_unanswered_pause_nonblocking_inspect_and_version(tmp_path: P
         eng.stop(jid)
         assert eng.run(jid).phase == "stopped"
 
-        eng.reply(jid, st.pending_waits[0].wait_id, {"ok": True})
+        eng.reply(jid, st.pending_waits[0].wait_id, {"choice": "yes"})
         assert eng.run(jid).phase == "completed"
 
     wf_v2 = _make_workflow(version="2.0.0", workdir=tmp_path)
-    with (
-        Engine(state_dir=tmp_path, agent_layer=al, workflows={"demo": wf_v2}) as eng2,
-        pytest.raises(WorkflowVersionMismatchError),
-    ):
-        eng2.run(jid)
+    with Engine(state_dir=tmp_path, agent_layer=al, workflows={"demo": wf_v2}) as eng2:
+        with pytest.raises(WorkflowVersionMismatchError):
+            eng2.run(jid)
+        with pytest.raises(WorkflowVersionMismatchError):
+            eng2.reply(jid, st.pending_waits[0].wait_id, {"choice": "yes"})
 
 
 def test_alembic_metadata_parity_ignores_langgraph_tables(tmp_path: Path) -> None:
@@ -1070,8 +1088,10 @@ def test_check_only_completion_nudge_invalidation_and_inactive_tool(tmp_path: Pa
     with Engine(state_dir=tmp_path / "s3", agent_layer=al3, workflows={"chk": wf}) as eng3:
         j3 = eng3.start("chk", {})
         paused = eng3.run(j3)
-        assert paused.phase == "paused" and paused.pending_waits[0].prompt == "confirm value?"
-        eng3.reply(j3, paused.pending_waits[0].wait_id, "use-human-value")
+        assert (
+            paused.phase == "paused" and paused.pending_waits[0].wait.question == "confirm value?"
+        )
+        eng3.reply(j3, paused.pending_waits[0].wait_id, {"text": "use-human-value"})
         done = eng3.run(j3)
         assert done.phase == "completed" and done.state is not None
         assert done.state["summary"] == "use-human-value"
@@ -1169,7 +1189,9 @@ def test_ask_session_payload_and_cli_inspect_waits(
     wf = _make_workflow(workdir=tmp_path)
 
     def handler(ctx: FakeTurnContext) -> None:
-        if not ctx.is_continue:
+        if ctx.active_turn.expects_tool == "submit_work":
+            assert not ctx.call_tool("submit_work", {"value": "ok"}).is_error
+        elif not ctx.is_continue:
             assert not ctx.call_tool("ask", {"question": "clarify?"}).is_error
         else:
             assert "yes" in ctx.prompt
@@ -1183,6 +1205,233 @@ def test_ask_session_payload_and_cli_inspect_waits(
         assert eng.run(jid).phase == "paused"
         assert cli_main(["--state-dir", str(st_dir), "inspect", str(jid), "--waits"]) == 0
         (w,) = json.loads(capsys.readouterr().out)
-        assert w["payload"] == {"session": "lead"} and w["prompt"] == "clarify?"
-        eng.reply(jid, w["wait_id"], "yes")
-        assert eng.run(jid).phase == "paused"
+        assert w["node"] == "decide" and w["wait"]["type"] == "text"
+        assert w["wait"]["question"] == "clarify?" and w["wait"]["context"] == "Session: lead"
+        stale_rc = cli_main(
+            [
+                "--state-dir",
+                str(st_dir),
+                "reply",
+                str(jid),
+                w["wait_id"],
+                "--value",
+                '{"text": "yes"}',
+                "--wait-version",
+                "stale",
+            ]
+        )
+        assert stale_rc == 1
+        assert json.loads(capsys.readouterr().err)["error"] == "StaleWaitError"
+        assert (
+            cli_main(
+                [
+                    "--state-dir",
+                    str(st_dir),
+                    "reply",
+                    str(jid),
+                    w["wait_id"],
+                    "--value",
+                    '{"text": "yes"}',
+                ]
+            )
+            == 0
+        )
+        capsys.readouterr()
+        paused_confirm = eng.run(jid)
+        assert (
+            paused_confirm.phase == "paused" and paused_confirm.pending_waits[0].node == "confirm"
+        )
+        assert (
+            cli_main(
+                [
+                    "--state-dir",
+                    str(st_dir),
+                    "reply",
+                    str(jid),
+                    paused_confirm.pending_waits[0].wait_id,
+                    "--value",
+                    '{"choice": "yes"}',
+                    "--wait-version",
+                    "iter-1",
+                ]
+            )
+            == 0
+        )
+
+
+def test_four_wait_types_validation_and_subclass_rejection(tmp_path: Path) -> None:
+    class _WaitDemoState(BaseModel):
+        model_config = ConfigDict(extra="forbid", frozen=True)
+        input: DemoInput
+        text: str = ""
+        choice: str = ""
+        note: str | None = None
+        code_approved: bool = False
+        code_comments: int = 0
+        html_approved: bool = False
+        html_comments: int = 0
+
+    g: Graph[_WaitDemoState] = Graph()
+    g.wait(
+        "ask_text",
+        ask=lambda _s: waits.TextWait(
+            question="Summary?", links=(waits.File(path=Path("/tmp/spec.md"), label="Spec"),)
+        ),
+        then=lambda _s, r: {"text": r.text},
+    )
+    g.wait(
+        "ask_choice",
+        ask=lambda _s: waits.ChoiceWait(
+            question="Pick action",
+            is_escalation=True,
+            version="v1",
+            options=(
+                waits.Option(id="stop", label="Stop", note=waits.NotePolicy.NONE),
+                waits.Option(id="retry", label="Retry", note=waits.NotePolicy.OPTIONAL),
+                waits.Option(id="fix", label="Fix", note=waits.NotePolicy.REQUIRED),
+            ),
+        ),
+        then=lambda _s, r: {"choice": r.choice, "note": r.note},
+    )
+    g.wait(
+        "review_code",
+        ask=lambda _s: waits.CodeReviewWait(
+            question="Review diff",
+            diff=waits.CommitDiff(repo=Path("/repo"), base="abc", head="def", merge_base=True),
+        ),
+        then=lambda _s, r: {"code_approved": r.approved, "code_comments": len(r.comments)},
+    )
+    g.wait(
+        "review_html",
+        ask=lambda _s: waits.HtmlReviewWait(
+            question="Review preview",
+            page=waits.Link(url=AnyHttpUrl("https://preview.example/page.html")),
+        ),
+        then=lambda _s, r: {"html_approved": r.approved, "html_comments": len(r.comments)},
+    )
+    g.entry("ask_text").edge("ask_text", "ask_choice").edge("ask_choice", "review_code")
+    g.edge("review_code", "review_html").edge("review_html", END)
+    wf = Workflow("waits-demo", "1.0.0", DemoInput, _WaitDemoState, g)
+
+    # Model-level input & comment invariants
+    wt = waits.WorkingTreeDiff(repo=Path("/repo"))
+    assert wt.type == "working_tree_diff" and wt.base == "HEAD" and wt.repo == Path("/repo")
+    assert waits.PatchFile(path=Path("/tmp/a.patch")).type == "patch"
+    assert waits.Link(url=AnyHttpUrl("http://127.0.0.1:8445/abc")).type == "link"
+    with pytest.raises(ValidationError):
+        waits.Link.model_validate({"url": "not-a-url"})
+    for bad_path in ("", "   "):
+        with pytest.raises(ValidationError):
+            waits.File.model_validate({"path": bad_path})
+    with pytest.raises(ValidationError, match="Duplicate option"):
+        waits.ChoiceWait(
+            question="dup?",
+            options=(waits.Option(id="a", label="A"), waits.Option(id="a", label="B")),
+        )
+    for bad_cc in (
+        {"body": "x", "side": "new"},
+        {"body": "x", "path": "a.py", "end_line": 5},
+        {"body": "x", "path": "a.py", "side": "new", "start_line": 5, "end_line": 4},
+        {"body": "x", "path": "a.py", "start_line": 5},
+        {"body": "x", "path": "a.py", "selected_text": "foo"},
+    ):
+        with pytest.raises(ValidationError):
+            waits.CodeComment.model_validate(bad_cc)
+    with pytest.raises(ValidationError, match="iframe_path"):
+        waits.HtmlComment(body="bad", iframe_path=("iframe#1",))
+
+    al = FakeAgentLayer({"waits-demo": wf}, lambda _c: None)
+    with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows={"waits-demo": wf}) as eng:
+        jid = eng.start("waits-demo", {})
+        st = eng.run(jid)
+        assert isinstance(st.pending_waits[0].wait, waits.TextWait)
+        eng.reply(jid, st.pending_waits[0].wait_id, waits.TextReply(text="hello"))
+
+        st = eng.run(jid)
+        cw = st.pending_waits[0]
+        assert isinstance(cw.wait, waits.ChoiceWait) and cw.wait.is_escalation is True
+        for bad_choice in (
+            {"choice": "stop", "note": "nope"},
+            {"choice": "fix"},
+            {"choice": "fix", "note": "   "},
+        ):
+            with pytest.raises(ValidationError):
+                eng.reply(jid, cw.wait_id, bad_choice)
+        eng.reply(jid, cw.wait_id, {"choice": "fix", "note": "tighten guard"}, version="v1")
+
+        st = eng.run(jid)
+        rw = st.pending_waits[0]
+        assert isinstance(rw.wait, waits.CodeReviewWait)
+        for bad_cr in (
+            {"approved": False},
+            {"approved": "yes"},
+        ):
+            with pytest.raises(ValidationError):
+                eng.reply(jid, rw.wait_id, bad_cr)
+        eng.reply(
+            jid,
+            rw.wait_id,
+            {
+                "approved": False,
+                "comments": [
+                    {"body": "General feedback"},
+                    {"body": "File note", "path": "app.py"},
+                    {
+                        "body": "Inline note",
+                        "path": "app.py",
+                        "side": "new",
+                        "start_line": 10,
+                        "end_line": 12,
+                        "selected_text": "x = 1",
+                    },
+                ],
+            },
+        )
+
+        st = eng.run(jid)
+        hw = st.pending_waits[0]
+        assert isinstance(hw.wait, waits.HtmlReviewWait)
+        with pytest.raises(ValidationError):
+            eng.reply(jid, hw.wait_id, {"approved": False})
+        eng.reply(
+            jid,
+            hw.wait_id,
+            {
+                "approved": True,
+                "summary": "looks great",
+                "comments": [
+                    {"body": "Header tweak", "selector": "h1", "iframe_path": ["iframe#main"]}
+                ],
+            },
+        )
+
+        done = eng.run(jid)
+        assert done.phase == "completed" and done.state == {
+            "input": {"items": ["a", "b"], "loops": 1},
+            "text": "hello",
+            "choice": "fix",
+            "note": "tighten guard",
+            "code_approved": False,
+            "code_comments": 3,
+            "html_approved": True,
+            "html_comments": 1,
+        }
+
+    # Custom Wait subclass is rejected before interrupt
+    class _CustomTextWait(waits.TextWait):
+        pass
+
+    g_bad: Graph[DemoState] = Graph()
+    g_bad.wait(
+        "bad_wait",
+        ask=lambda _s: _CustomTextWait(question="bad?"),
+        then=lambda _s, _r: {},
+    ).entry("bad_wait").edge("bad_wait", END)
+    wf_bad = Workflow("bad-wait", "1.0.0", DemoInput, DemoState, g_bad)
+    al_bad = FakeAgentLayer({"bad-wait": wf_bad}, lambda _c: None)
+    with Engine(
+        state_dir=tmp_path / "st-bad", agent_layer=al_bad, workflows={"bad-wait": wf_bad}
+    ) as eng:
+        jid_bad = eng.start("bad-wait", {})
+        with pytest.raises(EngineError, match="must return a Wait variant"):
+            eng.run(jid_bad)

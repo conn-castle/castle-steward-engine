@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import random
 from collections.abc import Mapping, Sequence
-from typing import Annotated, Literal
+from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field
 
-from castle_steward_engine import AgentSpec, AvailableAgent, QuotaSnapshot
+from castle_steward_engine import AgentSpec, AvailableAgent, NonBlankStr, QuotaSnapshot
 
 Difficulty = Literal["low", "medium", "high"]
-_NonBlankStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 _ROUTING_MODEL_CONFIG = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
 
 
@@ -48,7 +47,7 @@ class AssignedReviewer(BaseModel):
 
     model_config = _ROUTING_MODEL_CONFIG
 
-    profile: _NonBlankStr
+    profile: NonBlankStr
     agent: AgentSpec
 
 
@@ -57,10 +56,10 @@ class _AssignmentBase(BaseModel):
 
     model_config = _ROUTING_MODEL_CONFIG
 
-    coder_profile: _NonBlankStr
+    coder_profile: NonBlankStr
     coder: AgentSpec
     reviewers: tuple[AssignedReviewer, ...]
-    summary: _NonBlankStr
+    summary: NonBlankStr
 
 
 class Assignment(_AssignmentBase):

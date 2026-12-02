@@ -18,8 +18,9 @@ points (`castle_steward_engine.workflows`).
   branch). Consolidates `coordinate`, `triage_repair`, and `merge_gate` under a fresh-session
   `orchestrator` role paired with deterministic, quota-aware coder and cross-family reviewer
   routing. Separates internal state (`models.py`), deterministic routing (`routing.py`),
-  agent-facing MCP tool contracts (`tools.py`), and pure agent-facing prompt templates
-  (`prompt_templates.py`). Imports only top-level `castle_steward_engine` public exports.
+  agent-facing MCP tool contracts (`tools.py`), human wait definitions (`waits.py`), and pure
+  agent-facing prompt templates (`prompt_templates.py`). Imports only top-level
+  `castle_steward_engine` public exports.
 - Every agent turn completes either by submitting a validated Pydantic payload through a
   per-session MCP tool (or `ask`) verified by `check_done`, or via a check-only `check_done`
   callback that verifies live external state (such as Git commits and GitHub PRs); agent text
@@ -28,8 +29,17 @@ points (`castle_steward_engine.workflows`).
 ## Public SDK
 
 Workflows import exclusively from `castle_steward_engine`:
-`Workflow`, `Graph`, `Role`, `Turn`, `Wait`, `JobInfo`, `AgentSpec`, `AvailableAgent`,
-`QuotaReading`, `QuotaSnapshot`, `AppendList`, `END`, `load_workflows`, `load_workflow`.
+`Workflow`, `Graph`, `Role`, `Turn`, `Wait`, `waits`, `NonBlankStr`, `JobInfo`, `AgentSpec`,
+`AvailableAgent`, `QuotaReading`, `QuotaSnapshot`, `AppendList`, `END`,
+`load_workflows`, `load_workflow`.
+
+Human waits use a 4-type Input -> Output contract in `castle_steward_engine.waits`:
+`TextWait -> TextReply`, `ChoiceWait -> ChoiceReply`, `CodeReviewWait -> CodeReviewReply`
+(`CommitDiff | WorkingTreeDiff | PatchFile`), and `HtmlReviewWait -> HtmlReviewReply`
+(`File | Link`). Every wait carries a shared header (`question`, `context`,
+`links`, `is_escalation`, `version`), and `Graph.wait` statically pairs each wait variant with
+its exact reply type. Engine callers can pass an optional `version` consistency guard to
+`Engine.reply()` (raising `StaleWaitError` on mismatch) or `--wait-version` on `stew-engine reply`.
 
 For deterministic in-process workflow tests without real LLMs or `al` subprocesses, import the
 public test harness (`FakeAgentLayer`, `FakeTurnContext`, `FakeTurnOutcome`, `SimulatedCrash`)
@@ -45,7 +55,7 @@ stew-engine start ship --input '{"checkout": "/path/to/repo", "difficulty": "med
 stew-engine run <job_id>
 stew-engine inspect <job_id>
 stew-engine inspect <job_id> --waits
-stew-engine reply <job_id> <wait_id> --value '{"approved": true}'
+stew-engine reply <job_id> <wait_id> --value '{"choice": "approve"}' [--wait-version <version>]
 stew-engine stop <job_id>
 stew-engine mcp --session-dir <session_dir>
 ```
@@ -63,10 +73,11 @@ stew-engine mcp --session-dir <session_dir>
   `address_review` commit. Plan and code reviewers classify issues into `blocking_findings`
   (which gate approval) and optional `non_blocking_findings` (which do not block approval or
   trigger revision/escalation rounds). Reaching the round limit or stalling without a new commit
-  pauses on a `review_escalation` wait (`retry` with optional `instructions`,
-  `proceed_with_instructions` with required `instructions` for one final `address_review` turn
-  without local re-review, `proceed`, or `abort`); `single-agent-code` exits cleanly at the limit
-  or stall without escalating.
+  pauses on `escalate_code_review_stuck` (`ChoiceWait` with `retry` and optional note,
+  `proceed_with_instructions` with required note for one final `address_review` turn without local
+  re-review, `proceed`, or `abort`); `single-agent-code` exits cleanly at the limit or stall
+  without escalating. PR-stage waits pause on `ask_pr_approval` (planned checkpoint) and
+  `escalate_pr_stuck` (`is_escalation=True`).
 - **Standalone `ship` input:** `ShipInput` requires `checkout` and `difficulty` (`low` | `medium` |
   `high`); `pr_number` is optional.
 - **Orchestrator:** Defaults to `antigravity` / `gemini-4-neon-high` on `CodingConfig.orchestrator`;
@@ -99,20 +110,8 @@ stew-engine mcp --session-dir <session_dir>
 - **Deterministic routing:** `RoutingPolicy` and `AgentProfiles` in
   `castle_steward_coding/routing.py` map `(difficulty, needs_plan)` plus host availability and
   quota telemetry to a coder and distinct cross-family reviewers. `AgentLayer.quota()` parses
-  `al -q dispatch quota` (`conn-castle/agent-layer#575`) into `QuotaSnapshot` for burn-rate pace
-  thresholds and lowest-pace reviewer selection; `AgentLayer.start()` caps dispatched sessions at
-  `--max-depth 1` (`#576`). These features are merged on `conn-castle/agent-layer` `main` and will
-  ship in the next `agent-layer` release (expected `v1.5.0`).
-
-## Forthcoming Agent Layer Dependencies
-
-Live execution relies on five features merged on `conn-castle/agent-layer` `main` that will ship in
-the next `agent-layer` release (expected `v1.5.0`):
-- **#563** — Session-scoped MCP configuration passed on `al dispatch start` and reported in `al dispatch options`.
-- **#564** — Continuation reservations (`al dispatch reserve --continue` / `al dispatch continue --reservation`).
-- **#575** — Quota and burn-rate telemetry consumed via `AgentLayer.quota()` / `JobInfo.agent_quota()` for deterministic routing.
-- **#576** — Per-conversation dispatch depth cap (`--max-depth 1` on `al dispatch start`) preventing nested `al dispatch` inside dispatched workflow agent turns.
-- **#579** — Protocol-agnostic session MCP handshake and raw stdio passthrough.
+  `al -q dispatch quota` into `QuotaSnapshot` for burn-rate pace thresholds and lowest-pace
+  reviewer selection; `AgentLayer.start()` caps dispatched sessions at `--max-depth 1`.
 
 ## Development
 

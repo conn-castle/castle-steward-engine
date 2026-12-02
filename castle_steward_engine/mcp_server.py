@@ -26,6 +26,7 @@ from pydantic import (
     model_validator,
 )
 
+from castle_steward_engine.waits import NonBlankStr
 from castle_steward_engine.workflow import (
     ASK_TOOL_NAME,
     CHECK_DONE_TOOL_NAME,
@@ -33,7 +34,6 @@ from castle_steward_engine.workflow import (
     load_workflow,
 )
 
-_NonBlankStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 _NonEmptyStr = Annotated[str, StringConstraints(min_length=1)]
 
 _SESSION_META_FILENAME = "session.json"
@@ -51,17 +51,17 @@ _MCP_SERVER_NAME = "castle-steward"
 class SessionMeta(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    workflow: _NonBlankStr
-    role: _NonBlankStr
+    workflow: NonBlankStr
+    role: NonBlankStr
 
 
 class ActiveTurn(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    turn_key: _NonBlankStr
+    turn_key: NonBlankStr
     attempt: int = Field(ge=1)
-    expects_tool: _NonBlankStr | None = None
-    expects_check: _NonBlankStr | None = None
+    expects_tool: NonBlankStr | None = None
+    expects_check: NonBlankStr | None = None
     context: dict[str, JsonValue]
     turn_dir: _NonEmptyStr
 
@@ -75,7 +75,7 @@ class ActiveTurn(BaseModel):
 class AskQuestion(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    question: _NonBlankStr
+    question: NonBlankStr
 
 
 class _EmptyArgs(BaseModel):

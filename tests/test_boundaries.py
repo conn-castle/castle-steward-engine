@@ -32,13 +32,19 @@ def test_engine_never_imports_coding_or_workflows() -> None:
 
 
 def test_workflow_sdk_only_imports_stdlib_and_pydantic() -> None:
-    wf_path = ENGINE_DIR / "workflow.py"
     forbidden = {"langgraph", "mcp", "sqlite3", "sqlalchemy", "sqlmodel", "alembic", "subprocess"}
-    for level, mod in _imports(wf_path):
-        assert level == 0, f"workflow.py must not use relative imports (level={level}, {mod!r})"
-        top = mod.split(".")[0]
-        assert top not in forbidden, f"workflow.py must not import {mod}"
-        assert top in STDLIB or top == "pydantic", f"workflow.py unexpected import: {mod}"
+    for filename, allowed_mods in (
+        ("waits.py", set[str]()),
+        ("workflow.py", {"castle_steward_engine.waits"}),
+    ):
+        sdk_path = ENGINE_DIR / filename
+        for level, mod in _imports(sdk_path):
+            assert level == 0, f"{filename} must not use relative imports (level={level}, {mod!r})"
+            top = mod.split(".")[0]
+            assert top not in forbidden, f"{filename} must not import {mod}"
+            assert top in STDLIB or top == "pydantic" or mod in allowed_mods, (
+                f"{filename} unexpected import: {mod}"
+            )
 
 
 def test_mcp_server_never_imports_sqlite_or_langgraph() -> None:
@@ -64,6 +70,7 @@ def test_coding_only_imports_public_engine_sdk_stdlib_and_pydantic() -> None:
     assert CODING_DIR / "models.py" in coding_files
     assert CODING_DIR / "routing.py" in coding_files
     assert CODING_DIR / "tools.py" in coding_files
+    assert CODING_DIR / "waits.py" in coding_files
     assert CODING_DIR / "prompt_templates.py" in coding_files
     tpl_tree = ast.parse((CODING_DIR / "prompt_templates.py").read_text(encoding="utf-8"))
     for node in ast.walk(tpl_tree):
@@ -94,6 +101,9 @@ def test_lazy_top_level_and_mcp_never_load_langgraph_sqlite_or_testing() -> None
         "castle_steward_engine.cli; "
         "assert castle_steward_engine.QuotaSnapshot().by_agent == {}; "
         "assert castle_steward_engine.QuotaReading().blocked is False; "
+        "assert castle_steward_engine.waits.TextWait(question='q').type == 'text'; "
+        "assert castle_steward_engine.NonBlankStr is castle_steward_engine.waits.NonBlankStr; "
+        "assert castle_steward_engine.Wait is castle_steward_engine.waits.Wait; "
         "assert [castle_steward_engine.load_workflow(n).name for n in "
         "('code-and-ship', 'code', 'ship', 'single-agent-code')] == "
         "['code-and-ship', 'code', 'ship', 'single-agent-code']; "

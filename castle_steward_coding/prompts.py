@@ -18,7 +18,7 @@ from castle_steward_coding.models import (
     PlanReviewItem,
     PrCommentStatus,
     PullRequest,
-    ReviewEscalationCause,
+    RepairCause,
     ReviewEscalationState,
     ShipStateBase,
     WorkflowState,
@@ -48,7 +48,7 @@ def _verdict_label(approved: bool) -> str:
     return tpl.REVIEW_VERDICT_APPROVED if approved else tpl.REVIEW_VERDICT_CHANGES_REQUESTED
 
 
-def _format_finding_status(item: FindingStatus) -> str:
+def format_finding_status(item: FindingStatus) -> str:
     line = tpl.REVIEW_FINDING_LINE.format(finding_id=item.id, finding=item.text)
     if item.disposition is None:
         return line
@@ -99,7 +99,7 @@ def _format_code_reviews(
         for finding in r.blocking_findings:
             resp = responses.get(finding.id) if responses is not None else None
             lines.append(
-                _format_finding_status(FindingStatus.from_finding(r.reviewer, finding, resp))
+                format_finding_status(FindingStatus.from_finding(r.reviewer, finding, resp))
             )
         if include_non_blocking:
             lines.extend(
@@ -231,7 +231,7 @@ def _render_reviews_section(state: ShipStateBase, pr_head_sha: str) -> str:
 def _render_findings_section(template: str, items: Sequence[FindingStatus]) -> str:
     if not items:
         return ""
-    return _render(template, entries="\n".join(_format_finding_status(item) for item in items))
+    return _render(template, entries="\n".join(format_finding_status(item) for item in items))
 
 
 def _format_pr_comments(items: Sequence[PrComment]) -> str:
@@ -302,7 +302,7 @@ def _format_prior_responses(items: Sequence[FindingStatus]) -> str | None:
         return None
     return _render(
         tpl.PRIOR_RESPONSES_SECTION,
-        entries="\n".join(_format_finding_status(item) for item in items),
+        entries="\n".join(format_finding_status(item) for item in items),
     )
 
 
@@ -396,22 +396,6 @@ def address_review_prompt(state: WorkflowState) -> str:
     )
 
 
-def review_escalation_cause(state: WorkflowState) -> ReviewEscalationCause:
-    rev = state.current_revision
-    assert rev is not None and state.setup is not None
-    if rev.review_rounds >= state.setup.config.max_code_review_rounds:
-        return "round_limit"
-    return "stalled"
-
-
-def review_escalation_reason(state: WorkflowState) -> str:
-    rev = state.current_revision
-    assert rev is not None
-    if review_escalation_cause(state) == "round_limit":
-        return tpl.REVIEW_ESCALATION_LIMIT_REASON.format(rounds=rev.review_rounds)
-    return tpl.REVIEW_ESCALATION_STALLED_REASON
-
-
 def ship_pr_prompt(state: ShipStateBase) -> str:
     pr_number = state.pr.number if state.pr is not None else state.initial_pr_number
     if pr_number is None:
@@ -432,10 +416,7 @@ def merge_gate_prompt(state: ShipStateBase) -> str:
     )
 
 
-def format_repair_reason(state: ShipStateBase, *, default: str = "") -> str:
-    cause = state.repair_cause()
-    if cause is None:
-        return default
+def format_repair_cause(cause: RepairCause) -> str:
     joined = "; ".join(cause.details)
     if cause.kind == "readiness_changed":
         return tpl.REPAIR_CAUSE_READINESS_CHANGED.format(reasons=joined)
@@ -443,11 +424,14 @@ def format_repair_reason(state: ShipStateBase, *, default: str = "") -> str:
         return tpl.REPAIR_CAUSE_PR_NOT_READY.format(reasons=joined)
     if cause.kind == "pr_comments":
         return tpl.REPAIR_CAUSE_PR_COMMENTS.format(reasons=joined)
-    return joined or default
+    return joined
 
 
-def escalation_reason(state: ShipStateBase) -> str:
-    return format_repair_reason(state, default=tpl.DEFAULT_ESCALATION_REASON)
+def format_repair_reason(state: ShipStateBase, *, default: str = "") -> str:
+    cause = state.repair_cause()
+    if cause is None:
+        return default
+    return format_repair_cause(cause) or default
 
 
 def resolve_pr_blockers_prompt(

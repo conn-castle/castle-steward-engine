@@ -1,8 +1,9 @@
-"""Internal config, input, durable state, and human wait-reply models for coding workflows."""
+"""Internal config, input, and durable state models for coding workflows."""
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -39,25 +40,34 @@ from castle_steward_coding.tools import (
     MergeGateOutcome,
     PlanReviewFindings,
 )
-from castle_steward_engine import AgentSpec, AppendList
+from castle_steward_engine import AgentSpec, AppendList, NonBlankStr
 
-WORKFLOW_VERSION = "0.0.6"
-ReviewEscalationCause = Literal["stalled", "round_limit"]
-ReviewEscalationAction = Literal["retry", "proceed", "proceed_with_instructions", "abort"]
-_NonBlankStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+WORKFLOW_VERSION = "0.0.7"
 _NonEmptyStr = Annotated[str, StringConstraints(min_length=1)]
 _STATE_MODEL_CONFIG = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
 
 
-def _validate_review_escalation_instructions(
-    action: ReviewEscalationAction, instructions: str | None
-) -> None:
-    if action == "proceed_with_instructions" and instructions is None:
-        raise ValueError("instructions are required when action is 'proceed_with_instructions'")
-    if instructions is not None and action not in ("retry", "proceed_with_instructions"):
-        raise ValueError(
-            "instructions are only allowed when action is 'retry' or 'proceed_with_instructions'"
-        )
+class ReviewEscalationAction(StrEnum):
+    """Human decision when local code review is stuck."""
+
+    RETRY = "retry"
+    PROCEED = "proceed"
+    PROCEED_WITH_INSTRUCTIONS = "proceed_with_instructions"
+    ABORT = "abort"
+
+
+class PrApprovalAction(StrEnum):
+    """Human decision at the PR merge-approval checkpoint."""
+
+    APPROVE = "approve"
+    DECLINE = "decline"
+
+
+class PrEscalationAction(StrEnum):
+    """Human decision when PR shipping or merging is stuck."""
+
+    RETRY = "retry"
+    ABORT = "abort"
 
 
 def validated_replace[M: BaseModel](model: M, **changes: Any) -> M:
@@ -126,7 +136,7 @@ class _CheckoutInput(BaseModel):
 
 
 class _TaskInput(_CheckoutInput):
-    task: _NonBlankStr
+    task: NonBlankStr
 
 
 class _WorkflowInput(_CheckoutInput):
@@ -164,7 +174,7 @@ class TaskClassification(BaseModel):
 
     difficulty: Difficulty  # Classified task difficulty (low, medium, or high)
     needs_plan: bool  # Whether to run the written plan phase before implementing
-    rationale: _NonBlankStr  # Concise justification for difficulty and planning choices
+    rationale: NonBlankStr  # Concise justification for difficulty and planning choices
 
 
 class PlanVersion(BaseModel):
@@ -172,7 +182,7 @@ class PlanVersion(BaseModel):
 
     model_config = _STATE_MODEL_CONFIG
 
-    text: _NonBlankStr  # Markdown plan text submitted by the coder
+    text: NonBlankStr  # Markdown plan text submitted by the coder
     ref: _NonEmptyStr | None = None  # Mirror path set by save_plan/save_revised_plan
 
 
@@ -181,11 +191,11 @@ class PlanReview(BaseModel):
 
     model_config = _STATE_MODEL_CONFIG
 
-    reviewer: _NonBlankStr  # Assigned reviewer profile name (e.g., opus_high, grok)
+    reviewer: NonBlankStr  # Assigned reviewer profile name (e.g., opus_high, grok)
     approved: bool  # Whether the reviewer approved the plan without blocking concerns
-    summary: _NonBlankStr  # Concise plan review summary
-    blocking_findings: tuple[_NonBlankStr, ...] = ()  # Concrete plan problems to revise
-    non_blocking_findings: tuple[_NonBlankStr, ...] = ()  # Optional non-blocking findings
+    summary: NonBlankStr  # Concise plan review summary
+    blocking_findings: tuple[NonBlankStr, ...] = ()  # Concrete plan problems to revise
+    non_blocking_findings: tuple[NonBlankStr, ...] = ()  # Optional non-blocking findings
 
     @model_validator(mode="after")
     def _validate_approved_matches_blockers(self) -> PlanReview:
@@ -199,8 +209,8 @@ class Finding(BaseModel):
 
     model_config = _STATE_MODEL_CONFIG
 
-    id: _NonBlankStr  # Stable finding ID ({reviewer}-{short_sha(head)}-{i})
-    text: _NonBlankStr  # Concrete problem description reported by the reviewer
+    id: NonBlankStr  # Stable finding ID ({reviewer}-{short_sha(head)}-{i})
+    text: NonBlankStr  # Concrete problem description reported by the reviewer
 
 
 class CodeReview(BaseModel):
@@ -209,12 +219,12 @@ class CodeReview(BaseModel):
     model_config = _STATE_MODEL_CONFIG
 
     revision: int = Field(ge=0)  # Code revision index active during review
-    head_sha: _NonBlankStr  # Reviewed commit SHA
-    reviewer: _NonBlankStr  # Assigned reviewer profile name (e.g., opus_high, grok)
+    head_sha: NonBlankStr  # Reviewed commit SHA
+    reviewer: NonBlankStr  # Assigned reviewer profile name (e.g., opus_high, grok)
     approved: bool  # Whether the reviewer approved without blocking concerns
-    summary: _NonBlankStr  # Concise code review summary
+    summary: NonBlankStr  # Concise code review summary
     blocking_findings: tuple[Finding, ...] = ()  # Carried still-blocking and newly minted findings
-    non_blocking_findings: tuple[_NonBlankStr, ...] = ()  # Optional non-blocking findings
+    non_blocking_findings: tuple[NonBlankStr, ...] = ()  # Optional non-blocking findings
 
     @model_validator(mode="after")
     def _validate_approved_matches_blockers(self) -> CodeReview:
@@ -228,11 +238,11 @@ class FindingStatus(BaseModel):
 
     model_config = _STATE_MODEL_CONFIG
 
-    id: _NonBlankStr  # Stable finding identifier
-    reviewer: _NonBlankStr  # Reviewer profile that raised the finding
-    text: _NonBlankStr  # Original finding description
+    id: NonBlankStr  # Stable finding identifier
+    reviewer: NonBlankStr  # Reviewer profile that raised the finding
+    text: NonBlankStr  # Original finding description
     disposition: Disposition | None = None  # Latest coder disposition, if answered
-    reason: _NonBlankStr | None = None  # Coder's justification, if provided
+    reason: NonBlankStr | None = None  # Coder's justification, if provided
 
     @classmethod
     def from_finding(
@@ -255,9 +265,9 @@ class RepairTriageVerdict(BaseModel):
 
     model_config = _STATE_MODEL_CONFIG
 
-    head_sha: _NonBlankStr  # Exact repair commit SHA that was triaged
+    head_sha: NonBlankStr  # Exact repair commit SHA that was triaged
     needs_code_review: bool  # Whether the repair commit requires another code review pass
-    reason: _NonBlankStr  # Repair triage rationale
+    reason: NonBlankStr  # Repair triage rationale
 
 
 class CodeRevision(BaseModel):
@@ -265,8 +275,8 @@ class CodeRevision(BaseModel):
 
     model_config = _STATE_MODEL_CONFIG
 
-    base_sha: _NonBlankStr  # Pre-revision commit SHA (lineage & diff base for verify/review/triage)
-    head_sha: _NonBlankStr  # Latest verified SHA (== base_sha at baseline before implement)
+    base_sha: NonBlankStr  # Pre-revision commit SHA (lineage & diff base for verify/review/triage)
+    head_sha: NonBlankStr  # Latest verified SHA (== base_sha at baseline before implement)
     review_rounds: int = Field(default=0, ge=0)  # Completed review rounds since start or retry
     triage: RepairTriageVerdict | None = None  # Post-repair triage (populated on revisions >= 1)
 
@@ -277,12 +287,12 @@ class MergeGateVerdict(BaseModel):
     model_config = _STATE_MODEL_CONFIG
 
     decision: MergeGateOutcome  # Gate decision for this shipment
-    head_sha: _NonBlankStr  # Exact PR head commit SHA evaluated by merge_gate
-    reason: _NonBlankStr  # Rationale for the merge-gate decision
+    head_sha: NonBlankStr  # Exact PR head commit SHA evaluated by merge_gate
+    reason: NonBlankStr  # Rationale for the merge-gate decision
 
 
-class MergeApprovalReply(BaseModel):
-    """Human reply to an `ask_approval` wait, persisted on the PR shipment attempt."""
+class MergeApproval(BaseModel):
+    """Human decision on an `ask_pr_approval` wait, persisted on the PR shipment attempt."""
 
     model_config = _STATE_MODEL_CONFIG
 
@@ -296,7 +306,7 @@ class PrCommentStatus(BaseModel):
 
     comment: PrComment  # Exact PR comment snapshot (id + version) that was answered
     disposition: Disposition  # Coder disposition ('fixed', 'deferred', or 'disagreed')
-    reason: _NonBlankStr | None = None  # Justification (required for deferred/disagreed)
+    reason: NonBlankStr | None = None  # Justification (required for deferred/disagreed)
 
     def reply_body(self, head_sha: str) -> str:
         """Render the deterministic GitHub reply text citing `head_sha` for fixes."""
@@ -316,8 +326,8 @@ class PostedPrReply(BaseModel):
 
     model_config = _STATE_MODEL_CONFIG
 
-    comment_id: _NonBlankStr  # Target PrComment.id (e.g., 'thread-123')
-    target_version: _NonBlankStr  # Target PrComment.version answered by this reply
+    comment_id: NonBlankStr  # Target PrComment.id (e.g., 'thread-123')
+    target_version: NonBlankStr  # Target PrComment.version answered by this reply
     kind: PrCommentKind  # Target comment kind (determines GitHub REST namespace)
     reply_id: StrictInt = Field(gt=0)  # GitHub integer ID of the posted reply comment
 
@@ -331,11 +341,11 @@ class PrAttempt(BaseModel):
 
     model_config = _STATE_MODEL_CONFIG
 
-    head_sha: _NonBlankStr  # Exact commit SHA pushed by this ship_pr attempt
+    head_sha: NonBlankStr  # Exact commit SHA pushed by this ship_pr attempt
     readiness: PrReadiness | None = None  # GitHub check/mergeability snapshot for this shipment
     context_ref: _NonEmptyStr | None = None  # Workspace-relative mirror path for merge-gate context
     verdict: MergeGateVerdict | None = None  # merge_gate decision for this shipment
-    approval: MergeApprovalReply | None = None  # Human ask_approval reply for this shipment
+    approval: MergeApproval | None = None  # Human ask_pr_approval decision for this shipment
     merge: MergeResult | None = None  # merge_exact_head / verify_merge / cleanup outcome
 
 
@@ -365,15 +375,21 @@ class PullRequest(BaseModel):
 
 
 class EscalationRecord(BaseModel):
-    """Recorded human escalation pause and reply."""
+    """Recorded human PR escalation pause and reply."""
 
     model_config = _STATE_MODEL_CONFIG
 
     revision: int = Field(ge=0)  # Revision index active when escalation paused
     attempt: int = Field(ge=0)  # PR attempt count active when escalation paused
-    reason: _NonBlankStr  # Failure reason presented to the human
-    action: Literal["retry", "abort"]  # Human escalation decision
-    instructions: _NonBlankStr | None = None  # Optional live human retry instructions
+    reason: NonBlankStr  # Failure reason presented to the human
+    action: PrEscalationAction  # Human escalation decision
+    instructions: NonBlankStr | None = None  # Optional live human retry instructions
+
+    @model_validator(mode="after")
+    def _validate_instructions(self) -> EscalationRecord:
+        if self.action is PrEscalationAction.ABORT and self.instructions is not None:
+            raise ValueError("instructions are only allowed when action is 'retry'")
+        return self
 
 
 class ReviewEscalationRecord(BaseModel):
@@ -382,14 +398,26 @@ class ReviewEscalationRecord(BaseModel):
     model_config = _STATE_MODEL_CONFIG
 
     revision: int = Field(ge=0)
-    head_sha: _NonBlankStr
-    reason: _NonBlankStr
+    head_sha: NonBlankStr
+    reason: NonBlankStr
     action: ReviewEscalationAction
-    instructions: _NonBlankStr | None = None
+    instructions: NonBlankStr | None = None
 
     @model_validator(mode="after")
     def _validate_instructions(self) -> ReviewEscalationRecord:
-        _validate_review_escalation_instructions(self.action, self.instructions)
+        if (
+            self.action is ReviewEscalationAction.PROCEED_WITH_INSTRUCTIONS
+            and self.instructions is None
+        ):
+            raise ValueError("instructions are required when action is 'proceed_with_instructions'")
+        if self.instructions is not None and self.action not in (
+            ReviewEscalationAction.RETRY,
+            ReviewEscalationAction.PROCEED_WITH_INSTRUCTIONS,
+        ):
+            raise ValueError(
+                "instructions are only allowed when action is 'retry' or "
+                "'proceed_with_instructions'"
+            )
         return self
 
 
@@ -417,7 +445,7 @@ class VerifiedCommit(BaseModel):
 
     model_config = _STATE_MODEL_CONFIG
 
-    head_sha: _NonBlankStr
+    head_sha: NonBlankStr
 
 
 class VerifiedPr(BaseModel):
@@ -426,7 +454,7 @@ class VerifiedPr(BaseModel):
     model_config = _STATE_MODEL_CONFIG
 
     pr_number: StrictInt = Field(gt=0)
-    head_sha: _NonBlankStr
+    head_sha: NonBlankStr
 
 
 class WorkflowState(BaseModel, ABC):
@@ -544,7 +572,8 @@ class ReviewEscalationState(WorkflowState):
         last = self.review_escalations[-1] if self.review_escalations else None
         if (
             last
-            and last.action in ("retry", "proceed_with_instructions")
+            and last.action
+            in (ReviewEscalationAction.RETRY, ReviewEscalationAction.PROCEED_WITH_INSTRUCTIONS)
             and last.revision == self.revision
             and last.head_sha == self.head
         ):
@@ -556,7 +585,7 @@ class ReviewEscalationState(WorkflowState):
         last = self.review_escalations[-1] if self.review_escalations else None
         if (
             last
-            and last.action == "proceed_with_instructions"
+            and last.action is ReviewEscalationAction.PROCEED_WITH_INSTRUCTIONS
             and last.revision == self.revision
             and last.head_sha == self.latest_code_review_head()
         ):
@@ -568,7 +597,7 @@ class ReviewEscalationState(WorkflowState):
         notes = [
             e.instructions
             for e in self.review_escalations
-            if e.action == "retry"
+            if e.action is ReviewEscalationAction.RETRY
             and e.revision == self.revision
             and e.head_sha == head
             and e.instructions
@@ -581,7 +610,10 @@ class ReviewEscalationState(WorkflowState):
         seen: set[str] = set()
         unresolved: list[FindingStatus] = []
         for esc in self.review_escalations:
-            if esc.action not in ("proceed", "proceed_with_instructions"):
+            if esc.action not in (
+                ReviewEscalationAction.PROCEED,
+                ReviewEscalationAction.PROCEED_WITH_INSTRUCTIONS,
+            ):
                 continue
             for rec in self.code_reviews_for(esc.revision, esc.head_sha):
                 if rec.approved:
@@ -703,7 +735,7 @@ class ShipStateBase(ReviewEscalationState):
     def _retry_instructions(self, *, for_revision: int) -> str | None:
         if (
             self.escalations
-            and (last := self.escalations[-1]).action == "retry"
+            and (last := self.escalations[-1]).action is PrEscalationAction.RETRY
             and last.revision == for_revision
             and (self.pr is None or last.attempt == len(self.pr.attempts))
         ):
@@ -744,10 +776,10 @@ class PlanReviewItem(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    reviewer: _NonBlankStr  # Assigned reviewer profile name
+    reviewer: NonBlankStr  # Assigned reviewer profile name
     agent: AgentSpec  # Reviewer agent configuration
     checkout: Path  # Repository checkout root
-    task: _NonBlankStr  # Task summary for the reviewer
+    task: NonBlankStr  # Task summary for the reviewer
     plan_ref: _NonEmptyStr  # Workspace-relative mirror path to the plan file
 
     def to_review(self, findings: PlanReviewFindings) -> PlanReview:
@@ -765,15 +797,15 @@ class CodeReviewItem(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    reviewer: _NonBlankStr  # Assigned reviewer profile name
+    reviewer: NonBlankStr  # Assigned reviewer profile name
     agent: AgentSpec  # Reviewer agent configuration
     checkout: Path  # Repository checkout root
-    task: _NonBlankStr  # Task summary for the reviewer
+    task: NonBlankStr  # Task summary for the reviewer
     revision: int = Field(ge=0)  # Active code revision index
-    baseline: _NonBlankStr  # Revision baseline commit SHA (diff start)
-    reviewed_head: _NonBlankStr  # Commit SHA being reviewed (diff end)
+    baseline: NonBlankStr  # Revision baseline commit SHA (diff start)
+    reviewed_head: NonBlankStr  # Commit SHA being reviewed (diff end)
     plan_ref: _NonEmptyStr | None = None  # Optional workspace-relative mirror path to the plan
-    human_instructions: _NonBlankStr | None = None  # Optional human retry instructions
+    human_instructions: NonBlankStr | None = None  # Optional human retry instructions
     prior_findings: tuple[FindingStatus, ...] = ()  # Prior blockers + coder responses (Round 2+)
 
     def to_review(self, findings: CodeReviewFindings) -> CodeReview:
@@ -795,81 +827,3 @@ class CodeReviewItem(BaseModel):
             blocking_findings=(*carried, *new_findings),
             non_blocking_findings=findings.non_blocking_findings,
         )
-
-
-# --- Human wait payload & reply models ---
-
-
-class PrRef(BaseModel):
-    """Pull request identity and branch metadata surfaced in PR-stage wait payloads."""
-
-    model_config = _STATE_MODEL_CONFIG
-
-    number: StrictInt = Field(gt=0)  # GitHub PR number
-    url: str  # Pull request URL from GitHub
-    head_sha: _NonBlankStr  # Exact PR head commit SHA
-    base_branch: str  # Target base branch name
-    head_branch: str  # Source head branch name
-
-
-class ReviewEscalationPayload(BaseModel):
-    """Structured wait payload for `review_escalation` pauses."""
-
-    model_config = _STATE_MODEL_CONFIG
-
-    cause: ReviewEscalationCause  # Why review escalated ('stalled' or 'round_limit')
-    base_sha: _NonBlankStr  # Revision baseline commit SHA (diff start)
-    head_sha: _NonBlankStr  # Latest verified commit SHA (diff end)
-    review_rounds: int = Field(ge=0)  # Completed review rounds since start or last retry
-    max_review_rounds: int = Field(ge=1)  # Configured per-cycle code review round cap
-    blocking_findings: tuple[FindingStatus, ...] = ()  # Unresolved blocking findings + responses
-
-
-class MergeApprovalPayload(BaseModel):
-    """Structured wait payload for `merge_approval` pauses."""
-
-    model_config = _STATE_MODEL_CONFIG
-
-    pr: PrRef  # Target pull request identity and head commit
-    gate: MergeGateVerdict  # Merge-gate decision and rationale for this shipment
-    unresolved_findings: tuple[FindingStatus, ...] = ()  # Human-proceeded unresolved findings
-    deferred_findings: tuple[FindingStatus, ...] = ()  # Reviewer-accepted deferred findings
-    deferred_pr_comments: tuple[PrCommentStatus, ...] = ()  # Coder-deferred PR feedback items
-    disagreed_pr_comments: tuple[PrCommentStatus, ...] = ()  # Coder-disagreed PR feedback items
-    context_ref: _NonEmptyStr | None = None  # Workspace-relative path to merge-gate context
-
-
-class PrEscalationPayload(BaseModel):
-    """Structured wait payload for PR-stage `escalation` pauses."""
-
-    model_config = _STATE_MODEL_CONFIG
-
-    pr: PrRef  # Target pull request identity and head commit
-    cause: RepairCause  # Structured failure cause triggering escalation
-    gate: MergeGateVerdict | None = None  # Latest merge-gate verdict for this attempt, if any
-    context_ref: _NonEmptyStr | None = None  # Workspace-relative path to merge-gate context
-
-
-class EscalationReply(BaseModel):
-    """Human reply to an `escalate` wait pause."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    action: Literal["retry", "abort"]  # Human escalation decision
-    instructions: _NonBlankStr | None = None  # Optional retry instructions for repair and triage
-
-
-class ReviewEscalationReply(BaseModel):
-    """Human reply to an `escalate_review` wait pause."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    action: ReviewEscalationAction  # Human code-review escalation decision
-    instructions: _NonBlankStr | None = (
-        None  # Optional for 'retry'; required for 'proceed_with_instructions'
-    )
-
-    @model_validator(mode="after")
-    def _validate_instructions(self) -> ReviewEscalationReply:
-        _validate_review_escalation_instructions(self.action, self.instructions)
-        return self

@@ -47,22 +47,18 @@ from castle_steward_coding.models import (
     CodeReviewItem,
     CodeRevision,
     EscalationRecord,
-    EscalationReply,
     Finding,
-    MergeApprovalPayload,
-    MergeApprovalReply,
+    MergeApproval,
     MergeGateVerdict,
     PlanReview,
     PlanReviewItem,
     PlanVersion,
     PrAttempt,
     PrCommentStatus,
-    PrEscalationPayload,
+    PrEscalationAction,
     PullRequest,
     RepairTriageVerdict,
-    ReviewEscalationPayload,
     ReviewEscalationRecord,
-    ReviewEscalationReply,
     ReviewEscalationState,
     RunSetup,
     ShipStateBase,
@@ -94,7 +90,14 @@ from castle_steward_coding.tools import (
     TaskAssessment,
     WrittenPlan,
 )
-from castle_steward_engine import AgentSpec, AvailableAgent, Engine, QuotaReading, QuotaSnapshot
+from castle_steward_engine import (
+    AgentSpec,
+    AvailableAgent,
+    Engine,
+    QuotaReading,
+    QuotaSnapshot,
+    waits,
+)
 from castle_steward_engine.mcp_server import SessionToolHost
 from castle_steward_engine.testing import FakeAgentLayer, FakeTurnContext
 from tests.conftest import commit as _commit
@@ -697,13 +700,17 @@ def test_approval_request_human_approval_and_readiness_changed(
                 gate_calls = [c for c in al.calls if c.expects_tool == "submit_gate_decision"]
                 assert len(gate_calls) == 2 and all(not c.is_continue for c in gate_calls)
                 assert len({c.handle for c in gate_calls}) == 2
-                assert st.phase == "paused" and st.pending_waits[0].kind == "escalation"
-                eng.reply(jid, st.pending_waits[0].wait_id, {"action": "abort"})
+                w = st.pending_waits[0]
+                assert st.phase == "paused" and w.node == "escalate_pr_stuck"
+                assert isinstance(w.wait, waits.ChoiceWait) and w.wait.is_escalation is True
+                eng.reply(jid, w.wait_id, {"choice": "abort"})
                 aborted = eng.run(jid)
                 assert aborted.phase == "completed"
                 return st, json.loads(gh_file.read_text())
-            assert st.phase == "paused" and st.pending_waits[0].kind == "merge_approval"
-            eng.reply(jid, st.pending_waits[0].wait_id, {"approved": approve})
+            w = st.pending_waits[0]
+            assert st.phase == "paused" and w.node == "ask_pr_approval"
+            assert isinstance(w.wait, waits.ChoiceWait) and w.wait.is_escalation is False
+            eng.reply(jid, w.wait_id, {"choice": "approve" if approve else "decline"})
             st = eng.run(jid)
             if flip_dirty:
                 # merge_exact_head bounces directly to check_readiness without re-running ship_pr
@@ -711,7 +718,7 @@ def test_approval_request_human_approval_and_readiness_changed(
                 gate_calls = [c for c in al.calls if c.expects_tool == "submit_gate_decision"]
                 assert len(gate_calls) == 2 and all(not c.is_continue for c in gate_calls)
                 assert len({c.handle for c in gate_calls}) == 2
-                eng.reply(jid, st.pending_waits[0].wait_id, {"approved": True})
+                eng.reply(jid, st.pending_waits[0].wait_id, {"choice": "approve"})
                 st = eng.run(jid)
             return st, json.loads(gh_file.read_text())
 
@@ -736,17 +743,22 @@ def test_approval_request_human_approval_and_readiness_changed(
         second_decision="escalate",
     )
     assert gh_esc["state"] == "OPEN"
-    assert st_esc.phase == "paused" and st_esc.pending_waits[0].kind == "escalation"
+    esc_wait = st_esc.pending_waits[0]
+    assert st_esc.phase == "paused" and esc_wait.node == "escalate_pr_stuck"
+    assert isinstance(esc_wait.wait, waits.ChoiceWait) and esc_wait.wait.is_escalation is True
     assert st_esc.state is not None
     esc_data = cast(dict[str, Any], st_esc.state)
     assert esc_data["retries"]["readiness_checks"] == 1
     assert len(esc_data["pr"]["attempts"]) == 2
-    assert "architecture mismatch" in st_esc.pending_waits[0].prompt
-    assert "PR readiness changed" not in st_esc.pending_waits[0].prompt
-    assert st_esc.pending_waits[0].payload["cause"] == {
-        "kind": "gate_verdict",
-        "details": ["architecture mismatch"],
-    }
+    assert esc_wait.wait.context is not None
+    assert "architecture mismatch" in esc_wait.wait.context
+    assert "PR readiness changed" not in esc_wait.wait.context
+    assert esc_wait.wait.version is not None and esc_wait.wait.version.startswith("pr#7@attempt2:")
+    assert any(isinstance(r, waits.Link) and "/pr/7" in str(r.url) for r in esc_wait.wait.links)
+    assert any(
+        isinstance(r, waits.File) and r.path.name == "merge-context-a2.md"
+        for r in esc_wait.wait.links
+    )
 
 
 def test_repair_triage_escalation_retry_and_reviewer_continuity(
@@ -870,14 +882,14 @@ def test_repair_triage_escalation_retry_and_reviewer_continuity(
             _base_input(repo, config={"allow_unattended_merge": True, "max_auto_resolutions": 2}),
         )
         st = eng.run(jid)
-        assert st.phase == "paused" and st.pending_waits[0].kind == "escalation"
+        assert st.phase == "paused" and st.pending_waits[0].node == "escalate_pr_stuck"
         assert st.state is not None and len(cast(dict[str, Any], st.state)["revisions"]) == 2
         assert triages == 1
 
         eng.reply(
             jid,
             st.pending_waits[0].wait_id,
-            {"action": "retry", "instructions": "add boundary guard"},
+            {"choice": "retry", "note": "add boundary guard"},
         )
         st = eng.run(jid)
         assert st.phase == "completed" and st.state is not None
@@ -995,7 +1007,7 @@ def test_settings_env_checkpoint_immunity_max_repairs_zero_and_bounded_readiness
         jid = eng.start("code-and-ship", {"task": "Env test", "checkout": repo})
         st = eng.run(jid)
         # max_auto_resolutions=0 escalates immediately on first request_changes
-        assert st.phase == "paused" and st.pending_waits[0].kind == "escalation"
+        assert st.phase == "paused" and st.pending_waits[0].node == "escalate_pr_stuck"
         assert st.state is not None
         assert cast(dict[str, Any], st.state)["retries"]["auto_resolutions"] == 0
 
@@ -1004,11 +1016,11 @@ def test_settings_env_checkpoint_immunity_max_repairs_zero_and_bounded_readiness
         monkeypatch.setenv("STEW_ENGINE_CODING_MAX_AUTO_RESOLUTIONS", "99")
         monkeypatch.setenv("STEW_ENGINE_CODING_MAX_READINESS_RETRIES", "99")
         monkeypatch.setenv("STEW_ENGINE_CODING_ARTIFACT_MIRROR_DIR", ".other-cache/steward")
-        eng.reply(jid, st.pending_waits[0].wait_id, {"action": "retry", "instructions": "fix"})
+        eng.reply(jid, st.pending_waits[0].wait_id, {"choice": "retry", "note": "fix"})
         st = eng.run(jid)
         # After 1 readiness_changed retry (max_readiness_retries=1), the 2nd escalates
-        assert st.phase == "paused" and st.pending_waits[0].kind == "escalation"
-        assert "PR readiness changed" in st.pending_waits[0].prompt
+        assert st.phase == "paused" and st.pending_waits[0].node == "escalate_pr_stuck"
+        assert "PR readiness changed" in (st.pending_waits[0].wait.context or "")
         assert st.state is not None
         env_data = cast(dict[str, Any], st.state)
         persisted_cfg = env_data["setup"]["config"]
@@ -1023,7 +1035,7 @@ def test_settings_env_checkpoint_immunity_max_repairs_zero_and_bounded_readiness
         assert latest_mirror.is_file() and stat.S_IMODE(latest_mirror.stat().st_mode) == 0o444
         assert not (repo / ".other-cache").exists()
 
-        eng.reply(jid, st.pending_waits[0].wait_id, {"action": "retry", "instructions": "ship"})
+        eng.reply(jid, st.pending_waits[0].wait_id, {"choice": "retry", "note": "ship"})
         done = eng.run(jid)
         assert done.phase == "completed" and json.loads(gh_file.read_text())["state"] == "MERGED"
         assert not (repo / ".custom-cache/steward" / str(jid)).exists()
@@ -1374,7 +1386,7 @@ def test_prompts_omit_checkout_use_plan_ref_and_isolate_retry_instructions(
                 verdict=MergeGateVerdict(
                     decision="request_changes", head_sha=full_sha, reason="fix bug"
                 ),
-                approval=MergeApprovalReply(approved=True),
+                approval=MergeApproval(approved=True),
                 merge=MergeResult(
                     status="readiness_changed", pr_number=5, head_sha=full_sha, reasons=("DIRTY",)
                 ),
@@ -1382,7 +1394,11 @@ def test_prompts_omit_checkout_use_plan_ref_and_isolate_retry_instructions(
         ),
     )
     esc = EscalationRecord(
-        revision=0, attempt=1, reason="fix bug", action="retry", instructions="retry-note"
+        revision=0,
+        attempt=1,
+        reason="fix bug",
+        action=PrEscalationAction.RETRY,
+        instructions="retry-note",
     )
     st_rev0 = CodeAndShipState(
         input=CodeInput(task="Do task", checkout=tmp_path),
@@ -1407,7 +1423,9 @@ def test_prompts_omit_checkout_use_plan_ref_and_isolate_retry_instructions(
     assert "Human Escalation History" not in render_merge_gate_context(
         st_rev0.model_copy(update={"escalations": []}), pr_bounced
     )
-    no_instr = EscalationRecord(revision=0, attempt=1, reason="fix bug", action="retry")
+    no_instr = EscalationRecord(
+        revision=0, attempt=1, reason="fix bug", action=PrEscalationAction.RETRY
+    )
     no_instr_ctx = render_merge_gate_context(
         st_rev0.model_copy(update={"escalations": [no_instr]}), pr_bounced
     )
@@ -1524,12 +1542,19 @@ def test_input_checkout_and_submission_constraints(tmp_path: Path) -> None:
     for bad_mirror in (Path("/tmp/cache"), Path("."), Path("../escape"), Path("a/../b")):
         with pytest.raises(ValidationError, match="artifact_mirror_dir"):
             CodingConfig.model_validate({"artifact_mirror_dir": bad_mirror})
-    assert EscalationReply(action="retry").instructions is None
-    for bad_instr in ("", "   "):
+    assert (
+        EscalationRecord(
+            revision=0, attempt=1, reason="r", action=PrEscalationAction.RETRY
+        ).instructions
+        is None
+    )
+    for bad_esc in (
+        {"action": "retry", "instructions": ""},
+        {"action": "retry", "instructions": "   "},
+        {"action": "abort", "instructions": "nope"},
+    ):
         with pytest.raises(ValidationError):
-            EscalationReply(action="retry", instructions=bad_instr)
-    assert ReviewEscalationReply(action="retry", instructions="focus").instructions == "focus"
-    assert ReviewEscalationReply(action="proceed_with_instructions", instructions="w").instructions
+            EscalationRecord.model_validate({"revision": 0, "attempt": 1, "reason": "r", **bad_esc})
     rec_base: dict[str, Any] = {"revision": 0, "head_sha": "a", "reason": "r"}
     for bad in (
         {"action": "proceed_with_instructions"},
@@ -1538,8 +1563,6 @@ def test_input_checkout_and_submission_constraints(tmp_path: Path) -> None:
         {"action": "proceed", "instructions": "nope"},
         {"action": "abort", "instructions": "nope"},
     ):
-        with pytest.raises(ValidationError):
-            ReviewEscalationReply.model_validate(bad)
         with pytest.raises(ValidationError):
             ReviewEscalationRecord.model_validate({**rec_base, **bad})
     with pytest.raises(ValidationError):
@@ -1716,13 +1739,19 @@ def test_ship_workflow_flows_resume_and_fail_fast_setup(
         "checks": [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
     }
 
-    # 1. No-PR branch -> ship_pr opens PR -> pause at ask_approval -> fresh Engine resume + merge
+    # 1. No-PR branch -> ship_pr opens PR -> pause at ask_pr_approval -> fresh Engine resume + merge
     r_new = _init_repo(tmp_path, "no-pr")
     h_new = _commit(r_new, "a.py", "a = 1\n", "init")
     gh_new = _install_fake_gh(
         tmp_path / "gh-new",
         monkeypatch,
-        {**gh_base, "number": 33, "url": "u/33", "headRefOid": "", "no_pr": True},
+        {
+            **gh_base,
+            "number": 33,
+            "url": "https://example.test/pr/33",
+            "headRefOid": "",
+            "no_pr": True,
+        },
     )
 
     def h_open(ctx: FakeTurnContext) -> None:
@@ -1746,10 +1775,12 @@ def test_ship_workflow_flows_resume_and_fail_fast_setup(
             },
         )
         paused = eng.run(jid)
-        assert paused.phase == "paused" and paused.pending_waits[0].kind == "merge_approval"
-        wait_id = paused.pending_waits[0].wait_id
+        pw = paused.pending_waits[0]
+        assert paused.phase == "paused" and pw.node == "ask_pr_approval"
+        assert isinstance(pw.wait, waits.ChoiceWait) and pw.wait.is_escalation is False
+        wait_id = pw.wait_id
     with Engine(state_dir=st_dir, agent_layer=al_new, workflows=_WORKFLOWS) as eng2:
-        eng2.reply(jid, wait_id, {"approved": True})
+        eng2.reply(jid, wait_id, {"choice": "approve"})
         done = eng2.run(jid)
         assert done.phase == "completed" and done.state is not None
         d1 = cast(dict[str, Any], done.state)
@@ -1759,7 +1790,9 @@ def test_ship_workflow_flows_resume_and_fail_fast_setup(
     r_rep = _init_repo(tmp_path, "unpushed")
     head0 = _commit(r_rep, "auth.py", "ok = 1\n", "Add auth fix")
     gh_rep = _install_fake_gh(
-        tmp_path / "gh-rep", monkeypatch, {**gh_base, "number": 55, "url": "u/55", "headRefOid": ""}
+        tmp_path / "gh-rep",
+        monkeypatch,
+        {**gh_base, "number": 55, "url": "https://example.test/pr/55", "headRefOid": ""},
     )
     ships = gates = rep_commits = 0
 
@@ -1820,7 +1853,7 @@ def test_ship_workflow_flows_resume_and_fail_fast_setup(
     _install_fake_gh(
         tmp_path / "gh-open",
         monkeypatch,
-        {**gh_base, "number": 77, "url": "u/77", "headRefOid": h_open_sha},
+        {**gh_base, "number": 77, "url": "https://example.test/pr/77", "headRefOid": h_open_sha},
     )
 
     def h_skip(ctx: FakeTurnContext) -> None:
@@ -1975,36 +2008,39 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
             ),
         )
         limit_msg = "Reached the limit for code review rounds (1)."
-        pwi = {"action": "proceed_with_instructions", "instructions": "ship tweak"}
-        steps: list[tuple[str, str, dict[str, Any]]] = [
-            ("round_limit", limit_msg, {"action": "retry", "instructions": "note-1"}),
-            ("stalled", "Coder made no changes", {"action": "retry", "instructions": "note-2"}),
-            ("round_limit", limit_msg, {"action": "retry"}),
-            ("round_limit", limit_msg, pwi),
-            ("round_limit", limit_msg, {"action": "retry"}),
-            ("round_limit", limit_msg, {"action": "proceed"}),
+        pwi = {"choice": "proceed_with_instructions", "note": "ship tweak"}
+        steps: list[tuple[str, dict[str, Any]]] = [
+            (limit_msg, {"choice": "retry", "note": "note-1"}),
+            ("Coder made no changes", {"choice": "retry", "note": "note-2"}),
+            (limit_msg, {"choice": "retry"}),
+            (limit_msg, pwi),
+            (limit_msg, {"choice": "retry"}),
+            (limit_msg, {"choice": "proceed"}),
         ]
-        for idx, (exp_cause, expected_reason, reply_val) in enumerate(steps):
+        seen_versions: set[str] = set()
+        for idx, (expected_reason, reply_val) in enumerate(steps):
             p = eng.run(jid)
             w = p.pending_waits[0]
-            assert p.phase == "paused" and w.kind == "review_escalation"
-            assert expected_reason in w.prompt
-            rp = ReviewEscalationPayload.model_validate(w.payload)
-            assert rp.cause == exp_cause and rp.max_review_rounds == 1
+            assert p.phase == "paused" and w.node == "escalate_code_review_stuck"
+            assert isinstance(w.wait, waits.ChoiceWait) and w.wait.is_escalation is True
+            assert w.wait.context is not None and expected_reason in w.wait.context
+            assert w.wait.version is not None and w.wait.version not in seen_versions
+            seen_versions.add(w.wait.version)
+            assert len(w.wait.links) == 1 and isinstance(w.wait.links[0], waits.CommitDiff)
+            assert w.wait.links[0].repo == r_esc
             if idx == 1:
-                assert rp.blocking_findings and all(
-                    b.disposition == "deferred" and b.reason == "follow-up"
-                    for b in rp.blocking_findings
-                )
-            eng.reply(jid, w.wait_id, reply_val)
-        # After repair rev 1, merge_approval carries rev-0 (fixed) + rev-1 unresolved findings
+                assert "deferred: follow-up" in w.wait.context
+            eng.reply(jid, w.wait_id, reply_val, version=w.wait.version)
+        # After repair rev 1, ask_pr_approval carries rev-0 (fixed) + rev-1 unresolved findings
         appr = eng.run(jid)
         aw = appr.pending_waits[0]
-        assert appr.phase == "paused" and aw.kind == "merge_approval"
-        mp = MergeApprovalPayload.model_validate(aw.payload)
-        got = {(f.text, f.disposition) for f in mp.unresolved_findings}
-        assert mp.pr.number == 88 and got == {("x", "fixed"), ("y", None)}
-        eng.reply(jid, aw.wait_id, {"approved": True})
+        assert appr.phase == "paused" and aw.node == "ask_pr_approval"
+        assert isinstance(aw.wait, waits.ChoiceWait) and aw.wait.is_escalation is False
+        assert "#88" in aw.wait.question and aw.wait.context is not None
+        assert "Human-accepted unresolved findings:" in aw.wait.context
+        assert "x — fixed" in aw.wait.context and "] y" in aw.wait.context
+        assert "Deferred findings:" not in aw.wait.context
+        eng.reply(jid, aw.wait_id, {"choice": "approve"}, version=aw.wait.version)
         done = eng.run(jid)
         assert done.phase == "completed" and json.loads(gh_file.read_text())["state"] == "MERGED"
         assert cast(dict[str, Any], done.state)["revisions"][0]["review_rounds"] == 1
@@ -2033,9 +2069,9 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
     with Engine(state_dir=tmp_path / "st-ab", agent_layer=al_ab, workflows=_WORKFLOWS) as eng:
         jid_a = eng.start("code", _base_input(r_ab, config={"max_code_review_rounds": 1}))
         pa = eng.run(jid_a)
-        assert pa.phase == "paused" and pa.pending_waits[0].kind == "review_escalation"
+        assert pa.phase == "paused" and pa.pending_waits[0].node == "escalate_code_review_stuck"
         n_before = len(al_ab.calls)
-        eng.reply(jid_a, pa.pending_waits[0].wait_id, {"action": "abort"})
+        eng.reply(jid_a, pa.pending_waits[0].wait_id, {"choice": "abort"})
         ab = eng.run(jid_a)
         assert ab.phase == "completed" and len(al_ab.calls) == n_before
         assert cast(dict[str, Any], ab.state)["review_escalations"][-1]["action"] == "abort"
@@ -2043,7 +2079,7 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
         jp = eng.start("code", _base_input(r_ab, config={"max_code_review_rounds": 1}))
         wp = eng.run(jp).pending_waits[0].wait_id
         n_before = len(al_ab.calls)
-        eng.reply(jp, wp, {"action": "proceed_with_instructions", "instructions": "final touch"})
+        eng.reply(jp, wp, {"choice": "proceed_with_instructions", "note": "final touch"})
         done_p = eng.run(jp)
         st_p = cast(dict[str, Any], done_p.state)
         assert done_p.phase == "completed" and len(al_ab.calls) == n_before + 1
@@ -2218,18 +2254,22 @@ def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
         jid = eng.start("code-and-ship", _base_input(repo, config={"allow_unattended_merge": True}))
         assert eng.run(jid).phase == "paused"
         w1 = eng.inspect(jid).pending_waits[0]
-        assert w1.kind == "merge_approval"
-        mp = MergeApprovalPayload.model_validate(w1.payload)
-        assert mp.pr.number == 61 and mp.gate.reason == "g1"
-        assert {d.text for d in mp.deferred_findings} == {"acc-defer"}
-        eng.reply(jid, w1.wait_id, {"approved": True})
+        assert w1.node == "ask_pr_approval" and isinstance(w1.wait, waits.ChoiceWait)
+        assert w1.wait.is_escalation is False and "#61" in w1.wait.question
+        assert w1.wait.context is not None
+        assert "g1" in w1.wait.context and "acc-defer" in w1.wait.context
+        assert any(isinstance(r, waits.Link) and "/pr/61" in str(r.url) for r in w1.wait.links)
+        assert any(
+            isinstance(r, waits.File) and r.path.name == "merge-context-a1.md"
+            for r in w1.wait.links
+        )
+        eng.reply(jid, w1.wait_id, {"choice": "approve"})
         assert eng.run(jid).phase == "paused"
         w2 = eng.inspect(jid).pending_waits[0]
-        assert w2.kind == "escalation"
-        ep = PrEscalationPayload.model_validate(w2.payload)
-        assert ep.pr.number == 61 and ep.cause.kind == "gate_verdict"
-        assert ep.gate and ep.gate.decision == "escalate"
-        eng.reply(jid, w2.wait_id, {"action": "abort"})
+        assert w2.node == "escalate_pr_stuck" and isinstance(w2.wait, waits.ChoiceWait)
+        assert w2.wait.is_escalation is True and "#61" in w2.wait.question
+        assert w2.wait.context is not None and "g2" in w2.wait.context
+        eng.reply(jid, w2.wait_id, {"choice": "abort"})
         done = eng.run(jid)
         assert done.phase == "completed" and done.state is not None
         reloaded = CodeAndShipState.model_validate(cast(dict[str, Any], done.state))
@@ -2545,21 +2585,21 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
         jid = eng.start("ship", ship_in)
         p1 = eng.run(jid)
         w1 = p1.pending_waits[0]
-        assert p1.phase == "paused" and w1.kind == "merge_approval"
-        mp1 = MergeApprovalPayload.model_validate(w1.payload)
-        assert [c.comment.id for c in mp1.deferred_pr_comments] == ["thread-101"]
-        assert [c.comment.id for c in mp1.disagreed_pr_comments] == ["review-201"]
+        assert p1.phase == "paused" and w1.node == "ask_pr_approval"
+        assert w1.wait.context is not None
+        assert "Deferred PR comments:\n- [thread-101]" in w1.wait.context
+        assert "Disagreed PR comments:\n- [review-201]" in w1.wait.context
         assert [c.expects_tool or c.expects_check for c in al.calls if c.role == "coder"] == [
             "submit_pr_resolution"
         ]
         assert not [c for c in al.calls if c.expects_tool == "submit_repair_triage"]
 
-        eng.reply(jid, w1.wait_id, {"approved": True})
+        eng.reply(jid, w1.wait_id, {"choice": "approve"})
         p2 = eng.run(jid)
         w2 = p2.pending_waits[0]
-        assert p2.phase == "paused" and w2.kind == "merge_approval"
-        assert MergeApprovalPayload.model_validate(w2.payload).deferred_pr_comments == ()
-        eng.reply(jid, w2.wait_id, {"approved": True})
+        assert p2.phase == "paused" and w2.node == "ask_pr_approval"
+        assert "Deferred PR comments" not in (w2.wait.context or "")
+        eng.reply(jid, w2.wait_id, {"choice": "approve"})
         done = eng.run(jid)
         assert done.phase == "completed" and done.state is not None
         assert (
@@ -2623,10 +2663,10 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
     with _ship_engine(tmp_path, "reply-esc", h_reply_esc) as eng:
         jid = eng.start("ship", ship_esc)
         paused = eng.run(jid)
-        assert paused.phase == "paused" and paused.pending_waits[0].kind == "escalation"
+        assert paused.phase == "paused" and paused.pending_waits[0].node == "escalate_pr_stuck"
         eng.reply(
             jid,
             paused.pending_waits[0].wait_id,
-            {"action": "retry", "instructions": "keep-scope-tight"},
+            {"choice": "retry", "note": "keep-scope-tight"},
         )
         assert eng.run(jid).phase == "completed" and esc_resolves == 2 and esc_gates == 3

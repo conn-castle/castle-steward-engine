@@ -13,6 +13,7 @@ from uuid import UUID
 from pydantic import JsonValue
 
 from castle_steward_coding import github, models, prompts, routing, tools
+from castle_steward_coding import waits as coding_waits
 from castle_steward_engine import (
     END,
     AgentSpec,
@@ -21,7 +22,6 @@ from castle_steward_engine import (
     JobInfo,
     Role,
     Turn,
-    Wait,
     Workflow,
 )
 
@@ -446,77 +446,6 @@ def _code_review_items(state: models.WorkflowState) -> list[models.CodeReviewIte
     ]
 
 
-def _pr_ref(readiness: github.PrReadiness) -> models.PrRef:
-    return models.PrRef(
-        number=readiness.pr_number,
-        url=readiness.url,
-        head_sha=readiness.head_sha,
-        base_branch=readiness.base_branch,
-        head_branch=readiness.head_branch,
-    )
-
-
-def _ask_approval(state: models.ShipStateBase) -> Wait:
-    pr = _pr(state)
-    readiness = _readiness(state)
-    verdict = pr.current.verdict
-    assert verdict is not None
-    payload = models.MergeApprovalPayload(
-        pr=_pr_ref(readiness),
-        gate=verdict,
-        unresolved_findings=state.unresolved_findings(),
-        deferred_findings=state.deferred_findings(),
-        deferred_pr_comments=state.deferred_pr_comments(),
-        disagreed_pr_comments=state.disagreed_pr_comments(),
-        context_ref=pr.current.context_ref,
-    )
-    return Wait(
-        kind="merge_approval",
-        prompt=(
-            f"Approve merging PR #{readiness.pr_number} ({github.short_sha(readiness.head_sha)})?"
-        ),
-        payload=payload.model_dump(mode="json"),
-    )
-
-
-def _ask_review_escalation(state: models.ReviewEscalationState) -> Wait:
-    cause = prompts.review_escalation_cause(state)
-    reason = prompts.review_escalation_reason(state)
-    rev = _revision(state)
-    payload = models.ReviewEscalationPayload(
-        cause=cause,
-        base_sha=rev.base_sha,
-        head_sha=rev.head_sha,
-        review_rounds=rev.review_rounds,
-        max_review_rounds=_setup(state).config.max_code_review_rounds,
-        blocking_findings=state.blocking_findings(),
-    )
-    return Wait(
-        kind="review_escalation",
-        prompt=f"Code review escalated at {github.short_sha(rev.head_sha)}: {reason}",
-        payload=payload.model_dump(mode="json"),
-    )
-
-
-def _ask_escalation(state: models.ShipStateBase) -> Wait:
-    reason = prompts.escalation_reason(state)
-    attempt = _pr(state).current
-    readiness = _readiness(state)
-    cause = state.repair_cause()
-    assert cause is not None
-    payload = models.PrEscalationPayload(
-        pr=_pr_ref(readiness),
-        cause=cause,
-        gate=attempt.verdict,
-        context_ref=attempt.context_ref,
-    )
-    return Wait(
-        kind="escalation",
-        prompt=f"Workflow escalated after revision {state.revision}: {reason}",
-        payload=payload.model_dump(mode="json"),
-    )
-
-
 def _route_coordination(state: models.CodeStateBase) -> str:
     return "plan" if (state.coordination and state.coordination.needs_plan) else "implement"
 
@@ -550,7 +479,7 @@ def _route_address_review(state: models.WorkflowState) -> str:
 
 def _route_review_escalation(state: models.ReviewEscalationState) -> str:
     assert state.review_escalations
-    return state.review_escalations[-1].action
+    return state.review_escalations[-1].action.value
 
 
 def _route_post_pr_replies(state: models.ShipStateBase) -> str:
@@ -590,7 +519,11 @@ def _route_approval(state: models.ShipStateBase) -> str:
 
 
 def _route_escalation(state: models.ShipStateBase) -> str:
-    return "stop" if (state.escalations and state.escalations[-1].action == "abort") else "retry"
+    return (
+        "stop"
+        if (state.escalations and state.escalations[-1].action is models.PrEscalationAction.ABORT)
+        else "retry"
+    )
 
 
 def _route_merge_result(state: models.ShipStateBase) -> str:
@@ -675,30 +608,18 @@ def _add_review_escalation[S: models.ReviewEscalationState](
     g: Graph[S], *, after_review: str
 ) -> None:
     g.wait(
-        "escalate_review",
-        reply=models.ReviewEscalationReply,
-        ask=_ask_review_escalation,
-        then=lambda s, reply: {
-            "review_escalations": [
-                models.ReviewEscalationRecord(
-                    revision=s.revision,
-                    head_sha=_revision(s).head_sha,
-                    reason=prompts.review_escalation_reason(s),
-                    action=reply.action,
-                    instructions=reply.instructions,
-                )
-            ],
-            **(_replace_latest_revision(s, review_rounds=0) if reply.action == "retry" else {}),
-        },
+        "escalate_code_review_stuck",
+        ask=coding_waits.CodeReviewStuckWait.ask,
+        then=coding_waits.CodeReviewStuckWait.apply,
     )
     g.branch(
-        "escalate_review",
+        "escalate_code_review_stuck",
         _route_review_escalation,
         {
-            "retry": "address_review",
-            "proceed": after_review,
-            "proceed_with_instructions": "address_review",
-            "abort": END,
+            models.ReviewEscalationAction.RETRY.value: "address_review",
+            models.ReviewEscalationAction.PROCEED.value: after_review,
+            models.ReviewEscalationAction.PROCEED_WITH_INSTRUCTIONS.value: "address_review",
+            models.ReviewEscalationAction.ABORT.value: END,
         },
     )
 
@@ -917,10 +838,9 @@ def _add_ship_stage[S: models.ShipStateBase](g: Graph[S]) -> None:
         },
     )
     g.wait(
-        "ask_approval",
-        reply=models.MergeApprovalReply,
-        ask=_ask_approval,
-        then=lambda s, reply: {"pr": _pr(s).update_current(approval=reply)},
+        "ask_pr_approval",
+        ask=coding_waits.PrApprovalWait.ask,
+        then=coding_waits.PrApprovalWait.apply,
     )
     g.agent(
         "resolve_pr_blockers",
@@ -930,21 +850,9 @@ def _add_ship_stage[S: models.ShipStateBase](g: Graph[S]) -> None:
         then=_apply_pr_resolution,
     )
     g.wait(
-        "escalate",
-        reply=models.EscalationReply,
-        ask=_ask_escalation,
-        then=lambda s, reply: {
-            "escalations": [
-                models.EscalationRecord(
-                    revision=s.revision,
-                    attempt=len(_pr(s).attempts),
-                    reason=prompts.escalation_reason(s),
-                    action=reply.action,
-                    instructions=reply.instructions,
-                )
-            ],
-            **({"retries": models.RetryCounters()} if reply.action == "retry" else {}),
-        },
+        "escalate_pr_stuck",
+        ask=coding_waits.PrStuckWait.ask,
+        then=coding_waits.PrStuckWait.apply,
     )
     g.step("merge_exact_head", _step_merge_exact_head)
     g.step("verify_merge", _step_verify_merge)
@@ -967,25 +875,25 @@ def _add_ship_stage[S: models.ShipStateBase](g: Graph[S]) -> None:
         _route_merge_gate,
         {
             "merge": "merge_exact_head",
-            "approve": "ask_approval",
+            "approve": "ask_pr_approval",
             "resolve": "resolve_pr_blockers",
-            "escalate": "escalate",
+            "escalate": "escalate_pr_stuck",
         },
     )
-    g.branch("ask_approval", _route_approval, {"merge": "merge_exact_head", "stop": END})
+    g.branch("ask_pr_approval", _route_approval, {"merge": "merge_exact_head", "stop": END})
     g.branch(
         "resolve_pr_blockers",
         _route_resolve_pr_blockers,
         {"post_replies": "post_pr_replies", "triage": "triage_repair"},
     )
-    g.branch("escalate", _route_escalation, {"retry": "resolve_pr_blockers", "stop": END})
+    g.branch("escalate_pr_stuck", _route_escalation, {"retry": "resolve_pr_blockers", "stop": END})
     g.branch(
         "merge_exact_head",
         _route_merge_result,
         {
             "readiness_changed": "check_readiness",
             "merged": "verify_merge",
-            "escalate": "escalate",
+            "escalate": "escalate_pr_stuck",
         },
     )
     g.edge("verify_merge", "cleanup")
@@ -997,7 +905,7 @@ def _build_code_and_ship_graph() -> Graph[models.CodeAndShipState]:
     _add_code_stage(
         g,
         after_review="ship_pr",
-        on_review_limit="escalate_review",
+        on_review_limit="escalate_code_review_stuck",
         resolve_setup=_step_resolve_setup,
         assign_agents=_step_assign_agents,
     )
@@ -1011,7 +919,7 @@ def _build_code_graph() -> Graph[models.CodeState]:
     _add_code_stage(
         g,
         after_review="cleanup_mirror",
-        on_review_limit="escalate_review",
+        on_review_limit="escalate_code_review_stuck",
         resolve_setup=_step_resolve_setup,
         assign_agents=_step_assign_agents,
     )
@@ -1042,7 +950,7 @@ def _build_single_agent_code_graph[S: models.CodeStateBase](
 def _build_ship_graph() -> Graph[models.ShipState]:
     g: Graph[models.ShipState] = Graph()
     g.step("resolve_ship_setup", _step_resolve_ship_setup)
-    _add_code_review_loop(g, after_review="ship_pr", on_limit="escalate_review")
+    _add_code_review_loop(g, after_review="ship_pr", on_limit="escalate_code_review_stuck")
     _add_review_escalation(g, after_review="ship_pr")
     _add_ship_stage(g)
     g.entry("resolve_ship_setup")

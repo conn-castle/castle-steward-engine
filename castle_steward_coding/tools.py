@@ -9,23 +9,16 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Annotated, Any, Literal, Self
+from typing import Any, Literal, Self
 
-from pydantic import (
-    BaseModel,
-    ConfigDict,
-    Field,
-    StringConstraints,
-    ValidationInfo,
-    model_validator,
-)
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
 
 from castle_steward_coding.github import verify_commit_lineage
 from castle_steward_coding.routing import Difficulty
+from castle_steward_engine import NonBlankStr
 
 Disposition = Literal["fixed", "deferred", "disagreed"]
 MergeGateOutcome = Literal["merge", "request_human_approval", "request_changes", "escalate"]
-_NonBlankStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
 def _require_ctx(info: ValidationInfo, key: str) -> Any:
@@ -48,7 +41,7 @@ class TaskAssessment(BaseModel):
 
     difficulty: Difficulty = Field(description="How hard the task is to get right.")
     needs_plan: bool = Field(description="Whether to write and review a plan before writing code.")
-    rationale: _NonBlankStr = Field(
+    rationale: NonBlankStr = Field(
         description="Short explanation for your difficulty and needs_plan choices (1-2 sentences)."
     )
 
@@ -58,7 +51,7 @@ class WrittenPlan(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    plan: _NonBlankStr = Field(
+    plan: NonBlankStr = Field(
         description="The full Markdown text of the plan (pass the text itself, not a file path)."
     )
 
@@ -74,15 +67,15 @@ class PlanReviewFindings(BaseModel):
             "allowed), or false if blocking findings must be revised before coding."
         )
     )
-    summary: _NonBlankStr = Field(description="Short summary of your review (1-2 sentences).")
-    blocking_findings: tuple[_NonBlankStr, ...] = Field(
+    summary: NonBlankStr = Field(description="Short summary of your review (1-2 sentences).")
+    blocking_findings: tuple[NonBlankStr, ...] = Field(
         default=(),
         description=(
             "Concrete in-scope problems that must be revised before coding, one per item. "
             "Leave empty when approved is true."
         ),
     )
-    non_blocking_findings: tuple[_NonBlankStr, ...] = Field(
+    non_blocking_findings: tuple[NonBlankStr, ...] = Field(
         default=(),
         description=(
             "Optional polish, simplifications, or low-risk edge cases that do not block approval. "
@@ -110,22 +103,22 @@ class CodeReviewFindings(BaseModel):
             "still allowed), or false if blocking findings must be fixed before shipping."
         )
     )
-    summary: _NonBlankStr = Field(description="Short summary of your review (1-2 sentences).")
-    still_blocking: tuple[_NonBlankStr, ...] = Field(
+    summary: NonBlankStr = Field(description="Short summary of your review (1-2 sentences).")
+    still_blocking: tuple[NonBlankStr, ...] = Field(
         default=(),
         description=(
             "Prior blocking finding IDs from your previous review that remain unresolved "
             "(do not duplicate them in blocking_findings). Leave empty on round 1 or when approved."
         ),
     )
-    blocking_findings: tuple[_NonBlankStr, ...] = Field(
+    blocking_findings: tuple[NonBlankStr, ...] = Field(
         default=(),
         description=(
             "New concrete in-scope defects that must be fixed before shipping, one per item. "
             "Leave empty when approved is true."
         ),
     )
-    non_blocking_findings: tuple[_NonBlankStr, ...] = Field(
+    non_blocking_findings: tuple[NonBlankStr, ...] = Field(
         default=(),
         description=(
             "Optional polish, style preferences, simplifications, or low-risk edge cases that do "
@@ -174,7 +167,7 @@ class _DispositionResponse(BaseModel):
             "pre-existing work left for later, or 'disagreed' if unsupported/harmful."
         )
     )
-    reason: _NonBlankStr | None = Field(
+    reason: NonBlankStr | None = Field(
         default=None,
         description=(
             "Concrete justification (required for 'deferred' and 'disagreed'; "
@@ -192,7 +185,7 @@ class _DispositionResponse(BaseModel):
 class FindingResponse(_DispositionResponse):
     """Disposition for one blocking code review finding."""
 
-    finding_id: _NonBlankStr = Field(description="Finding ID from the review prompt.")
+    finding_id: NonBlankStr = Field(description="Finding ID from the review prompt.")
 
 
 class ReviewResponseSubmission(BaseModel):
@@ -200,7 +193,7 @@ class ReviewResponseSubmission(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    head_sha: _NonBlankStr = Field(
+    head_sha: NonBlankStr = Field(
         description="Full 40-character Git commit SHA of HEAD after addressing the review findings."
     )
     responses: tuple[FindingResponse, ...] = Field(
@@ -230,9 +223,7 @@ class ReviewResponseSubmission(BaseModel):
 class PrCommentResponse(_DispositionResponse):
     """Disposition for one GitHub PR comment, review, or review thread."""
 
-    comment_id: _NonBlankStr = Field(
-        description="PR comment ID from the prompt (without brackets)."
-    )
+    comment_id: NonBlankStr = Field(description="PR comment ID from the prompt (without brackets).")
 
 
 class PrResolutionSubmission(BaseModel):
@@ -240,7 +231,7 @@ class PrResolutionSubmission(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    head_sha: _NonBlankStr = Field(
+    head_sha: NonBlankStr = Field(
         description="Full 40-character Git commit SHA of HEAD after resolving PR blockers."
     )
     responses: tuple[PrCommentResponse, ...] = Field(
@@ -279,10 +270,10 @@ class MergeGateDecision(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     decision: MergeGateOutcome = Field(description="Next action for the pull request.")
-    head_sha: _NonBlankStr = Field(
+    head_sha: NonBlankStr = Field(
         description="Full 40-character Git commit SHA of the pull request head you evaluated."
     )
-    reason: _NonBlankStr = Field(
+    reason: NonBlankStr = Field(
         description=(
             "Clear explanation of what needs to be fixed, what risk needs human sign-off, "
             "or why human input is needed."
@@ -311,10 +302,10 @@ class RepairTriage(BaseModel):
             "Set to false for safe mechanical fixes like formatting, lint, types, or docs."
         )
     )
-    head_sha: _NonBlankStr = Field(
+    head_sha: NonBlankStr = Field(
         description="Full 40-character Git commit SHA of the repair commit you evaluated."
     )
-    reason: _NonBlankStr = Field(
+    reason: NonBlankStr = Field(
         description="Short explanation for your needs_code_review choice (1-2 sentences)."
     )
 

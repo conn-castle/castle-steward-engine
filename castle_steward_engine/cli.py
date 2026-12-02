@@ -84,6 +84,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_reply = sub.add_parser("reply", help="Record a validated reply to a pending wait")
     p_reply.add_argument("job_id", help="Job UUID")
     p_reply.add_argument("wait_id", help="Pending wait ID from inspect")
+    p_reply.add_argument(
+        "--wait-version",
+        dest="wait_version",
+        default=None,
+        help="Optional caller-side consistency guard matching the pending wait's version",
+    )
     reply_value = p_reply.add_mutually_exclusive_group(required=True)
     reply_value.add_argument("--value", dest="value_json", default=None, help="JSON reply value")
     reply_value.add_argument("--value-file", default=None, help="Path to JSON reply file")
@@ -147,7 +153,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(engine.run(UUID(args.job_id)).model_dump_json(indent=2))
             elif args.command == "reply":
                 val = _load_json_arg(args.value_json, args.value_file)
-                engine.reply(UUID(args.job_id), args.wait_id, val)
+                engine.reply(UUID(args.job_id), args.wait_id, val, version=args.wait_version)
                 print(
                     json.dumps(
                         {"ok": True, "job_id": args.job_id, "wait_id": args.wait_id}, indent=2

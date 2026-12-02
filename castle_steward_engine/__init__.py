@@ -14,6 +14,8 @@ from typing import TYPE_CHECKING, Any
 # Opt into LangGraph's built-in strict msgpack auto-allowlist before langgraph is imported.
 os.environ.setdefault("LANGGRAPH_STRICT_MSGPACK", "true")
 
+from castle_steward_engine import waits
+from castle_steward_engine.waits import NonBlankStr, Wait
 from castle_steward_engine.workflow import (
     END,
     AgentSpec,
@@ -25,7 +27,6 @@ from castle_steward_engine.workflow import (
     QuotaSnapshot,
     Role,
     Turn,
-    Wait,
     Workflow,
     WorkflowNotFoundError,
     load_workflow,
@@ -46,6 +47,7 @@ if TYPE_CHECKING:
         IncompleteWork,
         JobStatus,
         PendingWait,
+        StaleWaitError,
         TurnFailed,
         UnknownWaitError,
         WorkflowVersionMismatchError,
@@ -68,6 +70,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "NoProviderConversationError",
     ),
     "PendingWait": ("castle_steward_engine.engine", "PendingWait"),
+    "StaleWaitError": ("castle_steward_engine.engine", "StaleWaitError"),
     "TurnFailed": ("castle_steward_engine.engine", "TurnFailed"),
     "UnknownWaitError": ("castle_steward_engine.engine", "UnknownWaitError"),
     "WorkflowVersionMismatchError": (
@@ -94,10 +97,12 @@ __all__ = [
     "JobNotFoundError",
     "JobStatus",
     "NoProviderConversationError",
+    "NonBlankStr",
     "PendingWait",
     "QuotaReading",
     "QuotaSnapshot",
     "Role",
+    "StaleWaitError",
     "Turn",
     "TurnFailed",
     "UnknownWaitError",
@@ -107,6 +112,7 @@ __all__ = [
     "WorkflowVersionMismatchError",
     "load_workflow",
     "load_workflows",
+    "waits",
 ]
 
 

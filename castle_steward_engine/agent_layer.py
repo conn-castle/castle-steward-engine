@@ -6,17 +6,17 @@ import json
 import subprocess
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated, Protocol
+from typing import Protocol
 
 from pydantic import (
     AwareDatetime,
     BaseModel,
     ConfigDict,
     Field,
-    StringConstraints,
     ValidationError,
 )
 
+from castle_steward_engine.waits import NonBlankStr
 from castle_steward_engine.workflow import AgentSpec, AvailableAgent, QuotaReading, QuotaSnapshot
 
 DEFAULT_AGENT_LAYER_EXECUTABLE = "al"
@@ -31,7 +31,6 @@ _NO_PROVIDER_CONVERSATION_PATTERNS = (
     "conversation does not exist",
     "never started",
 )
-_NonBlankStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
 class AgentLayerError(RuntimeError):
@@ -64,9 +63,9 @@ class DispatchResult(BaseModel):
 
     model_config = ConfigDict(extra="ignore", frozen=True)
 
-    handle: _NonBlankStr
-    invocation_id: _NonBlankStr
-    state: _NonBlankStr
+    handle: NonBlankStr
+    invocation_id: NonBlankStr
+    state: NonBlankStr
     error: str | None = None
     termination_confirmed: bool = False
     condition_met: bool | None = None
@@ -129,14 +128,14 @@ class _QuotaPool(_WireModel):
 
 
 class _QuotaModel(_WireModel):
-    id: _NonBlankStr
+    id: NonBlankStr
     pools: list[str] | None = None
     blocked: bool | None = None
 
 
 class _QuotaResult(_WireModel):
-    agent: _NonBlankStr
-    status: _NonBlankStr
+    agent: NonBlankStr
+    status: NonBlankStr
     attempted_at: AwareDatetime | None = None
     observed_at: AwareDatetime | None = None
     blocked: bool | None = None

@@ -8,10 +8,23 @@ from dataclasses import dataclass, field
 from importlib.metadata import EntryPoint, entry_points
 from pathlib import Path
 from types import MappingProxyType
-from typing import Annotated, Any, Final, Self, TypeVar
+from typing import Annotated, Any, Final, Self, TypeVar, overload
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
+
+from castle_steward_engine.waits import (
+    ChoiceReply,
+    ChoiceWait,
+    CodeReviewReply,
+    CodeReviewWait,
+    HtmlReviewReply,
+    HtmlReviewWait,
+    NonBlankStr,
+    TextReply,
+    TextWait,
+    Wait,
+)
 
 # --- Constants & reducer alias ---
 
@@ -25,7 +38,6 @@ ASK_TOOL_NAME: Final[str] = "ask"
 CHECK_DONE_TOOL_NAME: Final[str] = "check_done"
 
 AppendList = Annotated[list[T], operator.add]
-_NonBlankStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
 # --- Public author-facing SDK ---
@@ -36,9 +48,9 @@ class AgentSpec(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
 
-    agent: _NonBlankStr
-    model: _NonBlankStr | None = None
-    reasoning_effort: _NonBlankStr | None = None
+    agent: NonBlankStr
+    model: NonBlankStr | None = None
+    reasoning_effort: NonBlankStr | None = None
 
 
 class AvailableAgent(BaseModel):
@@ -46,9 +58,9 @@ class AvailableAgent(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    agent: _NonBlankStr
-    default_model: _NonBlankStr | None = None
-    default_reasoning_effort: _NonBlankStr | None = None
+    agent: NonBlankStr
+    default_model: NonBlankStr | None = None
+    default_reasoning_effort: NonBlankStr | None = None
     session_mcp: bool = False
 
 
@@ -59,7 +71,7 @@ class QuotaReading(BaseModel):
 
     blocked: bool = False
     pace_ratio: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
-    observed_at: _NonBlankStr | None = None
+    observed_at: NonBlankStr | None = None
 
 
 class QuotaSnapshot(BaseModel):
@@ -216,15 +228,6 @@ class Turn:
     workdir: Path | None = None
 
 
-@dataclass(frozen=True)
-class Wait:
-    """Human wait specification returned by a wait node's `ask` callback."""
-
-    kind: str
-    prompt: str
-    payload: dict[str, JsonValue] = field(default_factory=dict)
-
-
 class Graph[S: BaseModel]:
     """Declarative workflow graph compiled privately by the engine."""
 
@@ -261,15 +264,51 @@ class Graph[S: BaseModel]:
         )
         return self
 
-    def wait[ReplyT: BaseModel](
+    @overload
+    def wait(
         self,
         name: str,
         *,
-        reply: type[ReplyT],
+        ask: Callable[[S], TextWait],
+        then: Callable[[S, TextReply], dict[str, Any]],
+    ) -> Self: ...
+
+    @overload
+    def wait(
+        self,
+        name: str,
+        *,
+        ask: Callable[[S], ChoiceWait],
+        then: Callable[[S, ChoiceReply], dict[str, Any]],
+    ) -> Self: ...
+
+    @overload
+    def wait(
+        self,
+        name: str,
+        *,
+        ask: Callable[[S], CodeReviewWait],
+        then: Callable[[S, CodeReviewReply], dict[str, Any]],
+    ) -> Self: ...
+
+    @overload
+    def wait(
+        self,
+        name: str,
+        *,
+        ask: Callable[[S], HtmlReviewWait],
+        then: Callable[[S, HtmlReviewReply], dict[str, Any]],
+    ) -> Self: ...
+
+    def wait(
+        self,
+        name: str,
+        *,
         ask: Callable[[S], Wait],
-        then: Callable[[S, ReplyT], dict[str, Any]],
+        then: Callable[[S, Any], dict[str, Any]],
     ) -> Self:
-        self._register_node(WaitNode(name=name, reply=reply, ask=ask, then=then))
+        """Register a human wait node (`ask` must be a pure function of state, re-run on resume)."""
+        self._register_node(WaitNode(name=name, ask=ask, then=then))
         return self
 
     def entry(self, name: str) -> Self:
@@ -474,7 +513,6 @@ class AgentNode:
 @dataclass(frozen=True)
 class WaitNode:
     name: str
-    reply: type[BaseModel]
     ask: Callable[[Any], Wait]
     then: Callable[[Any, Any], dict[str, Any]]
 
