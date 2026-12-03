@@ -10,14 +10,14 @@ points (`castle_steward_engine.workflows`).
   thin `al -q dispatch` client, per-session stdio MCP server (session files + completion checks;
   never touches SQLite), and `stew-engine` CLI. Never imports workflow packages.
 - `castle_steward_coding`: Declarative coding workflows registered via entry points: combined
-  `code-and-ship` (`resolve_setup -> coordinate -> assign_agents -> plan? -> implement -> parallel
-  review -> ship -> merge gate -> exact-head merge -> verify -> cleanup`) alongside separately
-  runnable `code` (local implementation + bounded code-review loop + mirror cleanup) and `ship` (PR shipment,
-  readiness, merge gate, blocker resolution + repair code-review loop, exact-head merge, and cleanup; `code`
-  and `ship` do not chain statefully, and `ship` reviews repair commits rather than the initial
-  branch). Consolidates `coordinate`, `triage_repair`, and `merge_gate` under a fresh-session
-  `orchestrator` role paired with deterministic, quota-aware coder and cross-family reviewer
-  routing. Separates internal state (`models.py`), deterministic routing (`routing.py`),
+  `code-and-ship` (`resolve_setup -> coordinate -> assign_agents -> record_baseline -> implement ->
+  parallel review -> ship -> merge gate -> exact-head merge -> verify -> cleanup`) alongside
+  separately runnable `code` (local implementation + bounded code-review loop) and `ship` (PR
+  shipment, readiness, merge gate, blocker resolution + repair code-review loop, exact-head merge,
+  and cleanup; `code` and `ship` do not chain statefully, and `ship` reviews repair commits rather
+  than the initial branch). Consolidates `coordinate`, `triage_repair`, and `merge_gate` under a
+  fresh-session `orchestrator` role paired with deterministic, quota-aware coder and cross-family
+  reviewer routing. Separates internal state (`models.py`), deterministic routing (`routing.py`),
   agent-facing MCP tool contracts (`tools.py`), human wait definitions (`waits.py`), and pure
   agent-facing prompt templates (`prompt_templates.py`). Imports only top-level
   `castle_steward_engine` public exports.
@@ -70,9 +70,9 @@ stew-engine mcp --session-dir <session_dir>
   job.
 - **Bounded code-review loop:** Code reviews iterate up to `CodingConfig.max_code_review_rounds`
   (`STEW_ENGINE_CODING_MAX_CODE_REVIEW_ROUNDS`, default `3`) per revision, re-reviewing after each
-  `address_review` commit. Plan and code reviewers classify issues into `blocking_findings`
-  (which gate approval) and optional `non_blocking_findings` (which do not block approval or
-  trigger revision/escalation rounds). Reaching the round limit or stalling without a new commit
+  `address_review` commit. Code reviewers classify issues into `blocking_findings` (which gate
+  approval) and optional `non_blocking_findings` (which do not block approval or trigger
+  revision/escalation rounds). Reaching the round limit or stalling without a new commit
   pauses on `escalate_code_review_stuck` (`ChoiceWait` with `retry` and optional note,
   `proceed_with_instructions` with required note for one final `address_review` turn without local
   re-review, `proceed`, or `abort`); `single-agent-code` exits cleanly at the limit or stall
@@ -95,20 +95,19 @@ stew-engine mcp --session-dir <session_dir>
 - **Check-only coder completion & submission tools:** `implement` and `ship_pr` verify live Git
   lineage and GitHub PR state directly inside `check_done` (no `submit_commit` or `submit_ship` MCP
   tools); `address_review` submits via `submit_review_response` and `resolve_pr_blockers` submits
-  via `submit_pr_resolution`. The `coder` role exposes `submit_plan`, `submit_review_response`,
+  via `submit_pr_resolution`. The `coder` role exposes `submit_review_response`,
   `submit_pr_resolution`, `ask`, and `check_done`.
-- **Immutable artifact mirrors:** Plans (`plan-vN.md`) and merge-gate context files
-  (`merge-context-aN.md`) are written canonically under `<state_dir>/artifacts/<job_id>/` and
-  mirrored read-only (`0o444`) under `CodingConfig.artifact_mirror_dir` (configurable via
-  `STEW_ENGINE_CODING_ARTIFACT_MIRROR_DIR`, default `.agent-layer/cache/steward-engine`) inside
-  `<checkout>/<artifact_mirror_dir>/<job_id>/` so every provider reads workspace-relative paths
-  cleanly. `resolve_setup` / `resolve_ship_setup` requires the configured mirror directory to be
-  gitignored in the target checkout (the default in Agent Layer repositories). Post-merge `cleanup`
-  and local `code` completion (`cleanup_mirror`) remove the job's checkout mirror directory;
-  aborted, declined, or failed runs leave their gitignored cache directory in place, and canonical
-  copies always remain in `state_dir`.
+- **Immutable artifact mirrors:** Merge-gate context files (`merge-context-aN.md`) are written
+  canonically under `<state_dir>/artifacts/<job_id>/` and mirrored read-only (`0o444`) under
+  `CodingConfig.artifact_mirror_dir` (configurable via `STEW_ENGINE_CODING_ARTIFACT_MIRROR_DIR`,
+  default `.agent-layer/cache/steward-engine`) inside `<checkout>/<artifact_mirror_dir>/<job_id>/`
+  so every provider reads workspace-relative paths cleanly. `code-and-ship` and `ship` setup
+  (`resolve_setup` / `resolve_ship_setup`) require the configured mirror directory to be gitignored
+  in the target checkout (the default in Agent Layer repositories). Post-merge `cleanup` removes
+  the job's checkout mirror directory; aborted, declined, or failed runs leave their gitignored
+  cache directory in place, and canonical copies always remain in `state_dir`.
 - **Deterministic routing:** `RoutingPolicy` and `AgentProfiles` in
-  `castle_steward_coding/routing.py` map `(difficulty, needs_plan)` plus host availability and
+  `castle_steward_coding/routing.py` map `difficulty` plus host availability and
   quota telemetry to a coder and distinct cross-family reviewers. `AgentLayer.quota()` parses
   `al -q dispatch quota` into `QuotaSnapshot` for burn-rate pace thresholds and lowest-pace
   reviewer selection; `AgentLayer.start()` caps dispatched sessions at `--max-depth 1`.

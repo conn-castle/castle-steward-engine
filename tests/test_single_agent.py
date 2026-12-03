@@ -74,10 +74,8 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(tmp_path: Path) -
     def handler(ctx: FakeTurnContext) -> None:
         t, chk = ctx.active_turn.expects_tool, ctx.active_turn.expects_check
         if t == "submit_assessment":
-            ctx.call_tool(t, {"difficulty": "medium", "needs_plan": True, "rationale": "plan"})
-        elif t == "submit_plan":
-            ctx.call_tool(t, {"plan": "# Plan\n- add feat\n"})
-        elif t in ("submit_plan_review", "submit_code_review"):
+            ctx.call_tool(t, {"difficulty": "medium", "rationale": "moderate"})
+        elif t == "submit_code_review":
             ctx.call_tool(t, {"approved": True, "summary": "lgtm", "blocking_findings": []})
         elif chk == "commit":
             _commit(repo, "feat.py", "v = 1\n", "feat")
@@ -97,9 +95,7 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(tmp_path: Path) -
         assert reloaded.assignment.coder == expected
         assert [r.profile for r in reloaded.assignment.reviewers] == ["single_reviewer"]
         assert reloaded.assignment.reviewers[0].agent == expected
-        assert [r.reviewer for r in reloaded.plan_reviews] == ["single_reviewer"]
         assert [r.reviewer for r in reloaded.code_reviews] == ["single_reviewer"]
-        assert not (repo / ".agent-layer/cache/steward-engine" / str(jid)).exists()
 
     assert all(c.agent == expected for c in al.calls)
     assert {c.role for c in al.calls} == {"orchestrator", "coder", "reviewer"}
@@ -129,10 +125,7 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(tmp_path: Path) -
     def flip_after_coordinate(ctx: FakeTurnContext) -> None:
         nonlocal current_quota
         assert ctx.active_turn.expects_tool == "submit_assessment"
-        ctx.call_tool(
-            "submit_assessment",
-            {"difficulty": "low", "needs_plan": False, "rationale": "quick"},
-        )
+        ctx.call_tool("submit_assessment", {"difficulty": "low", "rationale": "quick"})
         current_quota = QuotaSnapshot(by_agent={"codex": QuotaReading(blocked=True)})
 
     al_mid = FakeAgentLayer(
@@ -162,7 +155,7 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(tmp_path: Path) -
         nonlocal current_codex
         t, chk = ctx.active_turn.expects_tool, ctx.active_turn.expects_check
         if t == "submit_assessment":
-            ctx.call_tool(t, {"difficulty": "low", "needs_plan": False, "rationale": "quick"})
+            ctx.call_tool(t, {"difficulty": "low", "rationale": "quick"})
             current_codex = AvailableAgent(
                 agent="codex", default_model="later-model", session_mcp=True
             )
@@ -196,13 +189,12 @@ def test_single_agent_entry_point_mcp_discovery_and_boundaries(tmp_path: Path) -
             "check_done",
         },
         "coder": {
-            "submit_plan",
             "submit_review_response",
             "submit_pr_resolution",
             "ask",
             "check_done",
         },
-        "reviewer": {"submit_plan_review", "submit_code_review", "check_done"},
+        "reviewer": {"submit_code_review", "check_done"},
     }
     for role, tools in expected_tools.items():
         sdir = tmp_path / f"session-{role}"
@@ -252,7 +244,7 @@ def test_single_agent_code_exits_at_review_cap_and_stall_without_escalating(
             nonlocal commits
             t, chk = ctx.active_turn.expects_tool, ctx.active_turn.expects_check
             if t == "submit_assessment":
-                ctx.call_tool(t, {"difficulty": "low", "needs_plan": False, "rationale": "quick"})
+                ctx.call_tool(t, {"difficulty": "low", "rationale": "quick"})
             elif t == "submit_code_review":
                 ctx.call_tool(
                     t, {"approved": False, "summary": "bad", "blocking_findings": ["fix"]}

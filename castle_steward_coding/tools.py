@@ -35,61 +35,14 @@ def _require_str_list_ctx(info: ValidationInfo, key: str) -> list[str]:
 
 
 class TaskAssessment(BaseModel):
-    """Submit the task's difficulty and whether it needs a written plan."""
+    """Submit the task's difficulty classification."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     difficulty: Difficulty = Field(description="How hard the task is to get right.")
-    needs_plan: bool = Field(description="Whether to write and review a plan before writing code.")
     rationale: NonBlankStr = Field(
-        description="Short explanation for your difficulty and needs_plan choices (1-2 sentences)."
+        description="Short explanation for your difficulty choice (1-2 sentences)."
     )
-
-
-class WrittenPlan(BaseModel):
-    """Submit the implementation plan as Markdown text."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    plan: NonBlankStr = Field(
-        description="The full Markdown text of the plan (pass the text itself, not a file path)."
-    )
-
-
-class PlanReviewFindings(BaseModel):
-    """Submit your plan review verdict with blocking and optional non-blocking findings."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    approved: bool = Field(
-        description=(
-            "Set to true when no blocking findings remain (non-blocking findings are still "
-            "allowed), or false if blocking findings must be revised before coding."
-        )
-    )
-    summary: NonBlankStr = Field(description="Short summary of your review (1-2 sentences).")
-    blocking_findings: tuple[NonBlankStr, ...] = Field(
-        default=(),
-        description=(
-            "Concrete in-scope problems that must be revised before coding, one per item. "
-            "Leave empty when approved is true."
-        ),
-    )
-    non_blocking_findings: tuple[NonBlankStr, ...] = Field(
-        default=(),
-        description=(
-            "Optional polish, simplifications, or low-risk edge cases that do not block approval. "
-            "Allowed whether approved is true or false."
-        ),
-    )
-
-    @model_validator(mode="after")
-    def _validate_approved_matches_findings(self) -> PlanReviewFindings:
-        if self.approved and self.blocking_findings:
-            raise ValueError("approved=True requires empty blocking_findings")
-        if not self.approved and not self.blocking_findings:
-            raise ValueError("approved=False requires at least one item in blocking_findings")
-        return self
 
 
 class CodeReviewFindings(BaseModel):

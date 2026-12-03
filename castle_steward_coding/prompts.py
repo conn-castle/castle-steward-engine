@@ -14,8 +14,6 @@ from castle_steward_coding.models import (
     CodeReviewItem,
     CodeStateBase,
     FindingStatus,
-    PlanReview,
-    PlanReviewItem,
     PrCommentStatus,
     PullRequest,
     RepairCause,
@@ -54,28 +52,6 @@ def format_finding_status(item: FindingStatus) -> str:
         return line
     suffix = f"{item.disposition}: {item.reason}" if item.reason is not None else item.disposition
     return f"{line} — {suffix}"
-
-
-def _format_plan_reviews(items: Sequence[PlanReview]) -> str:
-    if not items:
-        return tpl.NO_REVIEWS
-    lines: list[str] = []
-    for r in items:
-        lines.append(
-            tpl.REVIEW_LINE_PLAN.format(
-                reviewer=r.reviewer,
-                verdict=_verdict_label(r.approved),
-                summary=r.summary,
-            )
-        )
-        lines.extend(
-            tpl.PLAN_FINDING_LINE.format(finding=finding) for finding in r.blocking_findings
-        )
-        lines.extend(
-            tpl.NON_BLOCKING_FINDING_LINE.format(finding=finding)
-            for finding in r.non_blocking_findings
-        )
-    return "\n".join(lines)
 
 
 def _format_code_reviews(
@@ -318,71 +294,18 @@ def coordinate_prompt(state: CodeStateBase) -> str:
     return _render(tpl.COORDINATE, task=state.task_text)
 
 
-def write_plan_prompt(state: CodeStateBase) -> str:
-    return _render(tpl.WRITE_PLAN, task=state.task_text)
-
-
-def review_plan_prompt(item: PlanReviewItem) -> str:
-    return _render(
-        tpl.REVIEW_PLAN,
-        review_classification=tpl.REVIEW_CLASSIFICATION,
-        task=item.task,
-        plan_ref=item.plan_ref,
-    )
-
-
-def revise_plan_prompt(state: CodeStateBase) -> str:
-    plan = state.latest_plan
-    assert plan is not None and plan.ref is not None
-    return _render(
-        tpl.REVISE_PLAN,
-        plan_ref=plan.ref,
-        reviews=_format_plan_reviews(state.plan_reviews),
-    )
-
-
 def implement_prompt(state: CodeStateBase) -> str:
-    plan_ref = state.latest_plan.ref if state.latest_plan else None
-    if plan_ref:
-        return _render(
-            tpl.IMPLEMENT_WITH_PLAN,
-            plan_ref=plan_ref,
-            implement_guidance=tpl.IMPLEMENT_GUIDANCE,
-            head=state.head,
-            task=state.task_text,
-        )
-    return _render(
-        tpl.IMPLEMENT,
-        implement_guidance=tpl.IMPLEMENT_GUIDANCE,
-        head=state.head,
-        task=state.task_text,
-    )
+    return _render(tpl.IMPLEMENT, head=state.head, task=state.task_text)
 
 
 def review_code_prompt(item: CodeReviewItem) -> str:
-    prior_responses = _format_prior_responses(item.prior_findings)
-    human_instructions = _format_human_instructions(item.human_instructions)
-    if item.plan_ref:
-        return _render(
-            tpl.REVIEW_CODE_WITH_PLAN,
-            baseline=item.baseline,
-            reviewed_head=item.reviewed_head,
-            review_focus=tpl.CODE_REVIEW_FOCUS,
-            review_classification=tpl.REVIEW_CLASSIFICATION,
-            task=item.task,
-            plan_ref=item.plan_ref,
-            prior_responses=prior_responses,
-            human_instructions=human_instructions,
-        )
     return _render(
         tpl.REVIEW_CODE,
         baseline=item.baseline,
         reviewed_head=item.reviewed_head,
-        review_focus=tpl.CODE_REVIEW_FOCUS,
-        review_classification=tpl.REVIEW_CLASSIFICATION,
         task=item.task,
-        prior_responses=prior_responses,
-        human_instructions=human_instructions,
+        prior_responses=_format_prior_responses(item.prior_findings),
+        human_instructions=_format_human_instructions(item.human_instructions),
     )
 
 

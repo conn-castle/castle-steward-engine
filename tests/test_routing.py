@@ -65,9 +65,7 @@ def test_low_difficulty_coder_default_pace_swap_fallback_and_exhaustion() -> Non
     elig = _eligible()
 
     # Default sol_high when ratios unknown
-    default = assign_agents(
-        difficulty="low", needs_plan=False, policy=policy, eligible=elig, quota=_quota()
-    )
+    default = assign_agents(difficulty="low", policy=policy, eligible=elig, quota=_quota())
     assert default.coder_profile == "sol_high"
     assert default.coder == policy.profiles.sol_high
     _assert_assignment_invariants(default, expected_reviewers=2)
@@ -75,7 +73,6 @@ def test_low_difficulty_coder_default_pace_swap_fallback_and_exhaustion() -> Non
     # Pace swap to grok when grok < 0.4 and codex > 1.0
     swapped = assign_agents(
         difficulty="low",
-        needs_plan=False,
         policy=policy,
         eligible=elig,
         quota=_quota({"grok": (False, 0.39), "codex": (False, 1.01)}),
@@ -93,9 +90,7 @@ def test_low_difficulty_coder_default_pace_swap_fallback_and_exhaustion() -> Non
         _quota({"grok": (True, 0.1), "codex": (False, 1.5)}),
     )
     for snap in non_swap_cases:
-        res = assign_agents(
-            difficulty="low", needs_plan=False, policy=policy, eligible=elig, quota=snap
-        )
+        res = assign_agents(difficulty="low", policy=policy, eligible=elig, quota=snap)
         assert res.coder_profile == "sol_high"
 
     # Blocked or unavailable codex falls back to grok regardless of grok pace ratio
@@ -104,9 +99,7 @@ def test_low_difficulty_coder_default_pace_swap_fallback_and_exhaustion() -> Non
         (_eligible("codex"), _quota({"grok": (False, None)})),
         (_eligible(no_mcp=("codex",)), _quota()),
     ):
-        fb = assign_agents(
-            difficulty="low", needs_plan=False, policy=policy, eligible=el, quota=snap
-        )
+        fb = assign_agents(difficulty="low", policy=policy, eligible=el, quota=snap)
         assert fb.coder_profile == "grok"
         _assert_assignment_invariants(fb, expected_reviewers=2)
 
@@ -114,41 +107,25 @@ def test_low_difficulty_coder_default_pace_swap_fallback_and_exhaustion() -> Non
     with pytest.raises(ValueError, match="No usable coder"):
         assign_agents(
             difficulty="low",
-            needs_plan=False,
             policy=policy,
             eligible=elig,
             quota=_quota({"codex": (True, None), "grok": (True, None)}),
         )
 
 
-@pytest.mark.parametrize(
-    ("needs_plan", "chain"),
-    [
-        (False, ("sol_high", "opus_high", "hydrogen_xhigh")),
-        (True, ("opus_high", "neon_high", "sol_high")),
-    ],
-)
-def test_medium_difficulty_primary_fallbacks_and_exhaustion(
-    needs_plan: bool, chain: tuple[str, str, str]
-) -> None:
+def test_medium_difficulty_primary_fallbacks_and_exhaustion() -> None:
     policy = RoutingPolicy()
+    chain = ("sol_high", "opus_high", "hydrogen_xhigh")
     agent_of = {name: getattr(policy.profiles, name).agent for name in chain}
 
     # Primary
-    r0 = assign_agents(
-        difficulty="medium",
-        needs_plan=needs_plan,
-        policy=policy,
-        eligible=_eligible(),
-        quota=_quota(),
-    )
+    r0 = assign_agents(difficulty="medium", policy=policy, eligible=_eligible(), quota=_quota())
     assert r0.coder_profile == chain[0]
     _assert_assignment_invariants(r0, expected_reviewers=2)
 
     # First fallback (via blocked)
     r1 = assign_agents(
         difficulty="medium",
-        needs_plan=needs_plan,
         policy=policy,
         eligible=_eligible(),
         quota=_quota({agent_of[chain[0]]: (True, None)}),
@@ -159,7 +136,6 @@ def test_medium_difficulty_primary_fallbacks_and_exhaustion(
     # Second fallback (mixing host-unavailable and blocked)
     r2 = assign_agents(
         difficulty="medium",
-        needs_plan=needs_plan,
         policy=policy,
         eligible=_eligible(agent_of[chain[0]]),
         quota=_quota({agent_of[chain[1]]: (True, None)}),
@@ -171,7 +147,6 @@ def test_medium_difficulty_primary_fallbacks_and_exhaustion(
     with pytest.raises(ValueError, match="No usable coder"):
         assign_agents(
             difficulty="medium",
-            needs_plan=needs_plan,
             policy=policy,
             eligible=_eligible(agent_of[chain[0]]),
             quota=_quota({agent_of[chain[1]]: (True, None), agent_of[chain[2]]: (True, None)}),
@@ -182,18 +157,16 @@ def test_high_difficulty_fable_gate_fallbacks_and_model_pool_granularity() -> No
     policy = RoutingPolicy()
     elig = _eligible()
 
-    # fable_high chosen when pace < 0.5 (regardless of needs_plan)
-    for needs_plan in (False, True):
-        res = assign_agents(
-            difficulty="high",
-            needs_plan=needs_plan,
-            policy=policy,
-            eligible=elig,
-            quota=_quota(models={"claude": {"fable": (False, 0.49)}}),
-        )
-        assert res.coder_profile == "fable_high"
-        assert res.coder == policy.profiles.fable_high
-        _assert_assignment_invariants(res, expected_reviewers=3)
+    # fable_high chosen when pace < 0.5
+    res = assign_agents(
+        difficulty="high",
+        policy=policy,
+        eligible=elig,
+        quota=_quota(models={"claude": {"fable": (False, 0.49)}}),
+    )
+    assert res.coder_profile == "fable_high"
+    assert res.coder == policy.profiles.fable_high
+    _assert_assignment_invariants(res, expected_reviewers=3)
 
     # fable_high skipped at >= 0.5, unknown, or blocked -> neon_xhigh
     for snap in (
@@ -202,9 +175,7 @@ def test_high_difficulty_fable_gate_fallbacks_and_model_pool_granularity() -> No
         _quota(),
         _quota(models={"claude": {"fable": (True, 0.1)}}),
     ):
-        res = assign_agents(
-            difficulty="high", needs_plan=True, policy=policy, eligible=elig, quota=snap
-        )
+        res = assign_agents(difficulty="high", policy=policy, eligible=elig, quota=snap)
         assert res.coder_profile == "neon_xhigh"
         assert res.coder == policy.profiles.neon_xhigh
         _assert_assignment_invariants(res, expected_reviewers=3)
@@ -212,7 +183,6 @@ def test_high_difficulty_fable_gate_fallbacks_and_model_pool_granularity() -> No
     # Model-level fable block + antigravity block still allows opus_xhigh
     opus_res = assign_agents(
         difficulty="high",
-        needs_plan=True,
         policy=policy,
         eligible=elig,
         quota=_quota(
@@ -226,7 +196,6 @@ def test_high_difficulty_fable_gate_fallbacks_and_model_pool_granularity() -> No
     # Final fallback to sol_xhigh when claude & antigravity are out
     sol_res = assign_agents(
         difficulty="high",
-        needs_plan=False,
         policy=policy,
         eligible=_eligible("antigravity"),
         quota=_quota({"claude": (True, None)}),
@@ -240,7 +209,6 @@ def test_high_difficulty_fable_gate_fallbacks_and_model_pool_granularity() -> No
     with pytest.raises(ValueError, match="No usable coder"):
         assign_agents(
             difficulty="high",
-            needs_plan=True,
             policy=policy,
             eligible=_eligible("antigravity", "claude", "codex"),
             quota=_quota(),

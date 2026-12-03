@@ -38,11 +38,10 @@ from castle_steward_coding.tools import (
     Disposition,
     FindingResponse,
     MergeGateOutcome,
-    PlanReviewFindings,
 )
 from castle_steward_engine import AgentSpec, AppendList, NonBlankStr
 
-WORKFLOW_VERSION = "0.0.7"
+WORKFLOW_VERSION = "0.0.8"
 _NonEmptyStr = Annotated[str, StringConstraints(min_length=1)]
 _STATE_MODEL_CONFIG = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
 
@@ -168,40 +167,12 @@ class RunSetup(BaseModel):
 
 
 class TaskClassification(BaseModel):
-    """Orchestrator classification: difficulty level, plan requirement, and rationale."""
+    """Orchestrator classification: difficulty level and rationale."""
 
     model_config = _STATE_MODEL_CONFIG
 
     difficulty: Difficulty  # Classified task difficulty (low, medium, or high)
-    needs_plan: bool  # Whether to run the written plan phase before implementing
-    rationale: NonBlankStr  # Concise justification for difficulty and planning choices
-
-
-class PlanVersion(BaseModel):
-    """Submitted implementation plan version and its saved artifact path."""
-
-    model_config = _STATE_MODEL_CONFIG
-
-    text: NonBlankStr  # Markdown plan text submitted by the coder
-    ref: _NonEmptyStr | None = None  # Mirror path set by save_plan/save_revised_plan
-
-
-class PlanReview(BaseModel):
-    """Single reviewer verdict for an implementation plan."""
-
-    model_config = _STATE_MODEL_CONFIG
-
-    reviewer: NonBlankStr  # Assigned reviewer profile name (e.g., opus_high, grok)
-    approved: bool  # Whether the reviewer approved the plan without blocking concerns
-    summary: NonBlankStr  # Concise plan review summary
-    blocking_findings: tuple[NonBlankStr, ...] = ()  # Concrete plan problems to revise
-    non_blocking_findings: tuple[NonBlankStr, ...] = ()  # Optional non-blocking findings
-
-    @model_validator(mode="after")
-    def _validate_approved_matches_blockers(self) -> PlanReview:
-        if self.approved == bool(self.blocking_findings):
-            raise ValueError("approved must match whether blocking_findings is empty")
-        return self
+    rationale: NonBlankStr  # Concise justification for difficulty choice
 
 
 class Finding(BaseModel):
@@ -479,10 +450,6 @@ class WorkflowState(BaseModel, ABC):
     def task_text(self) -> str | None: ...
 
     @property
-    def latest_plan(self) -> PlanVersion | None:
-        return None
-
-    @property
     def head(self) -> str | None:
         return self.revisions[-1].head_sha if self.revisions else None
 
@@ -630,28 +597,14 @@ class ReviewEscalationState(WorkflowState):
 
 
 class CodeStateBase(WorkflowState):
-    """Shared coordination and plan channels for code-stage workflows."""
+    """Shared coordination channel for code-stage workflows."""
 
     input: _TaskInput
-    coordination: TaskClassification | None = None  # Task difficulty, needs_plan, and rationale
-    plans: tuple[PlanVersion, ...] = ()  # Plan versions (v1, v2); len(plans) is current version
-    plan_reviews: AppendList[PlanReview] = Field(default_factory=list)  # Parallel plan reviews
+    coordination: TaskClassification | None = None  # Task difficulty and rationale
 
     @property
     def task_text(self) -> str:
         return self.input.task
-
-    @property
-    def latest_plan(self) -> PlanVersion | None:
-        return self.plans[-1] if self.plans else None
-
-    def plan_reviews_clean(self) -> bool:
-        assert self.assignment is not None
-        reviewers = {r.profile for r in self.assignment.reviewers}
-        if not reviewers:
-            return False
-        latest = {r.reviewer: r for r in self.plan_reviews}
-        return reviewers.issubset(latest) and all(latest[name].approved for name in reviewers)
 
 
 class CodeState(CodeStateBase, ReviewEscalationState):
@@ -771,27 +724,6 @@ class CodeAndShipState(CodeState, ShipStateBase):
     input: CodeInput
 
 
-class PlanReviewItem(BaseModel):
-    """Per-reviewer fan-out item passed into `review_plan`."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    reviewer: NonBlankStr  # Assigned reviewer profile name
-    agent: AgentSpec  # Reviewer agent configuration
-    checkout: Path  # Repository checkout root
-    task: NonBlankStr  # Task summary for the reviewer
-    plan_ref: _NonEmptyStr  # Workspace-relative mirror path to the plan file
-
-    def to_review(self, findings: PlanReviewFindings) -> PlanReview:
-        return PlanReview(
-            reviewer=self.reviewer,
-            approved=findings.approved,
-            summary=findings.summary,
-            blocking_findings=findings.blocking_findings,
-            non_blocking_findings=findings.non_blocking_findings,
-        )
-
-
 class CodeReviewItem(BaseModel):
     """Per-reviewer fan-out item passed into `review_code`."""
 
@@ -804,7 +736,6 @@ class CodeReviewItem(BaseModel):
     revision: int = Field(ge=0)  # Active code revision index
     baseline: NonBlankStr  # Revision baseline commit SHA (diff start)
     reviewed_head: NonBlankStr  # Commit SHA being reviewed (diff end)
-    plan_ref: _NonEmptyStr | None = None  # Optional workspace-relative mirror path to the plan
     human_instructions: NonBlankStr | None = None  # Optional human retry instructions
     prior_findings: tuple[FindingStatus, ...] = ()  # Prior blockers + coder responses (Round 2+)
 

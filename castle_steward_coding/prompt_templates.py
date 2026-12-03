@@ -4,32 +4,6 @@ This module contains only string constants (no functions, imports, or control fl
 agent-facing prose can be reviewed in one place.
 """
 
-# --- Shared prompt blocks ---
-
-IMPLEMENT_GUIDANCE = (
-    "Reuse existing code and established patterns where appropriate. Before committing:\n"
-    "- Simplify the changes without altering required behavior or broadening scope: remove unnecessary complexity, duplication, dead code, premature abstractions, and tests that cannot detect a realistic product defect.\n"
-    "- Run appropriate checks for your final changes and fix any failures; reuse valid results when the tree has not changed."
-)
-
-REVIEW_CLASSIFICATION = (
-    "Classify each finding into one of two lists (do not expand the task's scope):\n"
-    "- `blocking_findings` — Concrete, actionable in-scope defects that must be fixed or revised (such as unmet requirements, correctness or reliability bugs, flawed design, security or data-integrity hazards, broken contracts, or missing key-path verification).\n"
-    "- `non_blocking_findings` — Minor polish, style preferences, optional simplifications, or low-risk edge cases.\n"
-    "Approve (`approved=true`) only when no blocking findings remain; non-blocking findings may remain."
-)
-
-CODE_REVIEW_FOCUS = (
-    "In addition to a general review, pay particular attention to:\n"
-    "- unmet requirements, out-of-scope changes, or broken public/internal contracts\n"
-    "- correctness defects, error paths, and regressions across affected integration paths\n"
-    "- security, safety, reliability, concurrency, data-integrity, or rollback hazards\n"
-    "- unnecessary complexity, duplication, dead code, or duplicate state\n"
-    "- anything that doesn't match the code around it\n"
-    "- missing behavioral tests for key paths and failures, or tautological tests that would pass despite a realistic defect"
-)
-
-
 SHIP_DEFAULT_TASK = "Ship the existing branch; judge the PR on its description and diff."
 
 # --- Full prompt templates ---
@@ -37,91 +11,28 @@ SHIP_DEFAULT_TASK = "Ship the existing branch; judge the PR on its description a
 # Placeholders:
 #   task = "Add --dry-run flag to the deploy CLI"
 COORDINATE = """
-You are the workflow orchestrator, the first agent in a multi-step coding workflow. Your sole job is to classify the following task's `difficulty` and decide whether it `needs_plan` before implementation. Do not edit, create, or delete any files in the repository.
+You are the workflow orchestrator, the first agent in a multi-step coding workflow. Your sole job is to classify the following task's `difficulty`. Do not edit, create, or delete any files in the repository.
 
-`difficulty` measures how hard the change is to get right — independent of diff size, file count, or `needs_plan`. It determines coder capability and reviewer count:
+`difficulty` measures how hard the change is to get right — independent of diff size or file count. It determines coder capability and reviewer count:
 - `low` — Unambiguous requirements and an obvious mechanism following established local patterns, with no subtle invariant, public contract, persistence, concurrency, or security impact, and straightforward rollback. Realistic mistakes surface immediately in local checks or basic tests.
 - `medium` — Non-trivial control flow, cross-module coordination, interface updates, or edge cases and failure paths that require deliberate handling and targeted behavioral tests, within well-understood boundaries and straightforward rollback.
 - `high` — High-risk or subtly coupled work where defects can escape basic tests or cause serious harm: concurrency, ordering, or lifecycle hazards; security, auth, or trust boundaries; persistence invariants, schema migrations, or irreversible external effects; complex state machines or cross-cutting architectural changes; or non-obvious root causes and interactions.
 
-`needs_plan` is independent of `difficulty` and adds a written plan and independent plan review before any code is written. Planning adds extra turns and latency; choose `true` only when the task justifies that cost:
-- `true` — The task leaves open architectural or design tradeoffs where a wrong direction would be costly to undo.
-- `false` — Implement directly without a separate planning phase. Default to `false` when the direction is clear, the steps are straightforward, or planning requires implementing first (such as debugging).
-
 Task:
 {task}
 
-Call `submit_assessment` with your `difficulty` and `needs_plan` determination, then confirm with `check_done` before ending your turn.
+Call `submit_assessment` with your `difficulty` determination, then confirm with `check_done` before ending your turn.
 """
 
 # Placeholders:
+#   head = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
 #   task = "Add --dry-run flag to the deploy CLI"
-WRITE_PLAN = """
-Write an implementation plan for the task below. Independent reviewers will check the plan before implementation begins.
-
-Ground the plan in the existing codebase — check how similar features and callers are structured, match established patterns where they fit, and keep the design scoped to what the task requires. Include the codebase context needed to execute the plan, the concrete changes to make, and a verification checklist covering every requirement and the behavioral tests to run.
-
-Do not edit, create, or delete any files in the repository; using `submit_plan` is all that is required.
-
-Task:
-{task}
-
-Call `submit_plan`, then confirm with `check_done` before ending your turn.
-"""
-
-# Placeholders:
-#   review_classification = REVIEW_CLASSIFICATION
-#   task                  = "Add --dry-run flag to the deploy CLI"
-#   plan_ref              = ".agent-layer/cache/steward-engine/<job-id>/plan-v1.md"
-REVIEW_PLAN = """
-Review the implementation plan in the plan file below against the task and the repository's existing code.
-
-In addition to a general review, pay particular attention to:
-- unmet task requirements, out-of-scope additions, or incorrect assumptions about the codebase
-- flawed strategy that treats symptoms instead of root causes or misses existing code and patterns to reuse
-- correctness, error-handling, security, reliability, data-safety, or reversibility risks
-- unnecessary complexity, duplication, or premature abstractions
-- anything in the plan that doesn't match the code around it
-- verification gaps, or planned tests that are tautological instead of testing real behavior
-
-{review_classification}
-
-Do not edit, create, or delete any files in the repository.
-
-Task:
-{task}
-
-Plan file:
-{plan_ref}
-
-Call `submit_plan_review`, then confirm with `check_done` before ending your turn.
-"""
-
-# Placeholders:
-#   plan_ref = ".agent-layer/cache/steward-engine/<job-id>/plan-v1.md"
-#   reviews  = "- opus_high [CHANGES REQUESTED]: Missing error path\n  * Handle invalid flag combinations"
-REVISE_PLAN = """
-Revise the plan below to address the valid, in-scope blocking findings (non-blocking findings are optional context).
-
-Do not edit, create, or delete any files in the repository; using `submit_plan` is all that is required.
-
-Plan file:
-{plan_ref}
-
-Review findings:
-{reviews}
-
-Call `submit_plan` with the full updated plan, then confirm with `check_done` before ending your turn.
-"""
-
-# Placeholders:
-#   implement_guidance = IMPLEMENT_GUIDANCE
-#   head               = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
-#   task               = "Add --dry-run flag to the deploy CLI"
 IMPLEMENT = """
-Implement the task below.
+Implement the task below. If the task leaves a genuine unresolved architectural or product tradeoff where a wrong choice would be costly to undo, use `ask` before editing files; otherwise implement directly.
 
-{implement_guidance}
+Reuse existing code and established patterns where appropriate. Before committing:
+- Simplify the changes without altering required behavior or broadening scope: remove unnecessary complexity, duplication, dead code, premature abstractions, and tests that cannot detect a realistic product defect.
+- Run appropriate checks for your final changes and fix any failures; reuse valid results when the tree has not changed.
 - Check completion against every requirement in the task; passing tests are supporting evidence, not proof of completion.
 
 Finish with a clean working tree (no uncommitted or untracked files) and at least one new commit descending from `{head}`. Do not amend, rebase, or rewind.
@@ -133,77 +44,31 @@ Commit your changes locally (do not push), then call `check_done` before ending 
 """
 
 # Placeholders:
-#   implement_guidance = IMPLEMENT_GUIDANCE
-#   head               = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
+#   baseline           = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
+#   reviewed_head      = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
 #   task               = "Add --dry-run flag to the deploy CLI"
-#   plan_ref           = ".agent-layer/cache/steward-engine/<job-id>/plan-v1.md"
-IMPLEMENT_WITH_PLAN = """
-Implement the task below, following the plan file below.
-
-{implement_guidance}
-- Check completion against both the task and the plan file; passing tests are supporting evidence, not proof of completion.
-
-Finish with a clean working tree (no uncommitted or untracked files) and at least one new commit descending from `{head}`. Do not amend, rebase, or rewind.
-
-Task:
-{task}
-
-Plan file:
-{plan_ref}
-
-Commit your changes locally (do not push), then call `check_done` before ending your turn.
-"""
-
-# Placeholders:
-#   baseline              = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
-#   reviewed_head         = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
-#   review_focus          = CODE_REVIEW_FOCUS
-#   review_classification = REVIEW_CLASSIFICATION
-#   task                  = "Add --dry-run flag to the deploy CLI"
-#   prior_responses       = "Coder's responses to your previous blocking findings:\n  * [grok-a1b2c3d-1] ..."  # optional, None on round 1
-#   human_instructions    = "Human instructions:\nIgnore legacy formatting."  # optional, None when unset
+#   prior_responses    = "Coder's responses to your previous blocking findings:\n  * [grok-a1b2c3d-1] ..."  # optional, None on round 1
+#   human_instructions = "Human instructions:\nIgnore legacy formatting."  # optional, None when unset
 REVIEW_CODE = """
 Review the changes in `git diff {baseline}..{reviewed_head}` against the task below.
 
-{review_focus}
+In addition to a general review, pay particular attention to:
+- unmet requirements, out-of-scope changes, or broken public/internal contracts
+- correctness defects, error paths, and regressions across affected integration paths
+- security, safety, reliability, concurrency, data-integrity, or rollback hazards
+- unnecessary complexity, duplication, dead code, or duplicate state
+- anything that doesn't match the code around it
+- missing behavioral tests for key paths and failures, or tautological tests that would pass despite a realistic defect
 
-{review_classification}
-
-Do not edit, create, or delete any files in the repository.
-
-Task:
-{task}
-
-{prior_responses}
-
-{human_instructions}
-
-Call `submit_code_review`, then confirm with `check_done` before ending your turn.
-"""
-
-# Placeholders:
-#   baseline              = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
-#   reviewed_head         = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
-#   review_focus          = CODE_REVIEW_FOCUS
-#   review_classification = REVIEW_CLASSIFICATION
-#   task                  = "Add --dry-run flag to the deploy CLI"
-#   plan_ref              = ".agent-layer/cache/steward-engine/<job-id>/plan-v2.md"
-#   prior_responses       = "Coder's responses to your previous blocking findings:\n  * [grok-a1b2c3d-1] ..."  # optional, None on round 1
-#   human_instructions    = "Human instructions:\nIgnore legacy formatting."  # optional, None when unset
-REVIEW_CODE_WITH_PLAN = """
-Review the changes in `git diff {baseline}..{reviewed_head}` against the task, the plan file below, and the surrounding codebase. Flag unexplained departures from the plan, but don't treat the plan as infallible — call out problems in the code even if the plan called for them.
-
-{review_focus}
-
-{review_classification}
+Classify each finding into one of two lists (do not expand the task's scope):
+- `blocking_findings` — Concrete, actionable in-scope defects that must be fixed before shipping (such as unmet requirements, correctness or reliability bugs, flawed design, security or data-integrity hazards, broken contracts, or missing key-path verification).
+- `non_blocking_findings` — Minor polish, style preferences, optional simplifications, or low-risk edge cases.
+Approve (`approved=true`) only when no blocking findings remain; non-blocking findings may remain.
 
 Do not edit, create, or delete any files in the repository.
 
 Task:
 {task}
-
-Plan file:
-{plan_ref}
 
 {prior_responses}
 
@@ -355,8 +220,6 @@ EMPTY_REASON = "(none)"
 NO_REVIEWS = "(none)"
 REVIEW_VERDICT_APPROVED = "APPROVED"
 REVIEW_VERDICT_CHANGES_REQUESTED = "CHANGES REQUESTED"
-REVIEW_LINE_PLAN = "- {reviewer} [{verdict}]: {summary}"
-PLAN_FINDING_LINE = "  * {finding}"
 NON_BLOCKING_FINDING_LINE = "  * Non-blocking: {finding}"
 REVIEW_LINE_CODE = "- {reviewer} [{verdict}] (head {head_sha}): {summary}"
 REVIEW_FINDING_LINE = "  * [{finding_id}] {finding}"

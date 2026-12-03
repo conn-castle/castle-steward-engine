@@ -27,7 +27,6 @@ from castle_steward_engine import (
 
 _READ_ONLY_FILE_MODE = 0o444
 _PROBE_ARTIFACT_NAME = "probe.md"
-_PLAN_ARTIFACT_TEMPLATE = "plan-v{version}.md"
 _MERGE_CONTEXT_ARTIFACT_TEMPLATE = "merge-context-a{attempt}.md"
 
 # --- Completion checks ---
@@ -77,7 +76,6 @@ ORCHESTRATOR = Role(
 CODER = Role(
     name="coder",
     tools={
-        "submit_plan": tools.WrittenPlan,
         "submit_review_response": tools.ReviewResponseSubmission,
         "submit_pr_resolution": tools.PrResolutionSubmission,
     },
@@ -86,10 +84,7 @@ CODER = Role(
 )
 REVIEWER = Role(
     name="reviewer",
-    tools={
-        "submit_plan_review": tools.PlanReviewFindings,
-        "submit_code_review": tools.CodeReviewFindings,
-    },
+    tools={"submit_code_review": tools.CodeReviewFindings},
     can_ask_human=False,
 )
 
@@ -159,31 +154,14 @@ def _atomic_write_text(path: Path, content: str, *, read_only: bool = False) -> 
         raise
 
 
-def _mirror_artifact(
-    checkout: Path, mirror_root: Path, job: JobInfo, name: str, content: str
-) -> str:
-    rel_path = _artifact_mirror_rel_path(mirror_root, job.job_id, name)
-    _require_ignored_artifact_path(checkout, mirror_root, rel_path)
-    _atomic_write_text(checkout / rel_path, content, read_only=True)
-    return rel_path.as_posix()
-
-
 def _write_artifact(
     checkout: Path, mirror_root: Path, job: JobInfo, name: str, content: str
 ) -> str:
     _atomic_write_text(job.artifacts_dir / name, content, read_only=False)
-    return _mirror_artifact(checkout, mirror_root, job, name, content)
-
-
-def _sync_latest_plan_mirror(state: models.WorkflowState, job: JobInfo) -> None:
-    if (plan := state.latest_plan) is not None and plan.ref is not None:
-        _mirror_artifact(
-            state.input.checkout,
-            _setup(state).config.artifact_mirror_dir,
-            job,
-            Path(plan.ref).name,
-            plan.text,
-        )
+    rel_path = _artifact_mirror_rel_path(mirror_root, job.job_id, name)
+    _require_ignored_artifact_path(checkout, mirror_root, rel_path)
+    _atomic_write_text(checkout / rel_path, content, read_only=True)
+    return rel_path.as_posix()
 
 
 def _remove_mirror_dir(checkout: Path, mirror_root: Path, job_id: UUID) -> None:
@@ -202,14 +180,15 @@ def _eligible_agents(job: JobInfo, checkout: Path) -> dict[str, AvailableAgent]:
 
 
 def _prepare_checkout_and_eligible(
-    checkout: Path, config: models.CodingConfig, job: JobInfo
+    checkout: Path, config: models.CodingConfig, job: JobInfo, *, require_mirror: bool = False
 ) -> tuple[Path, dict[str, AvailableAgent]]:
     verified_checkout = github.verify_checkout_root(checkout)
-    _require_ignored_artifact_path(
-        verified_checkout,
-        config.artifact_mirror_dir,
-        _artifact_mirror_rel_path(config.artifact_mirror_dir, job.job_id, _PROBE_ARTIFACT_NAME),
-    )
+    if require_mirror:
+        _require_ignored_artifact_path(
+            verified_checkout,
+            config.artifact_mirror_dir,
+            _artifact_mirror_rel_path(config.artifact_mirror_dir, job.job_id, _PROBE_ARTIFACT_NAME),
+        )
     eligible = _eligible_agents(job, verified_checkout)
     if not eligible:
         raise ValueError("No available agents support session-scoped MCP (session_mcp=True)")
@@ -217,26 +196,36 @@ def _prepare_checkout_and_eligible(
 
 
 def _resolve_common_setup(
-    state: models.CodeState | models.ShipStateBase, job: JobInfo
+    state: models.CodeState | models.ShipStateBase, job: JobInfo, *, require_mirror: bool = False
 ) -> tuple[Path, models.CodingConfig, dict[str, AvailableAgent], AgentSpec]:
     config = state.input.config or models.CodingSettings().to_config()
-    checkout, eligible = _prepare_checkout_and_eligible(state.input.checkout, config, job)
+    checkout, eligible = _prepare_checkout_and_eligible(
+        state.input.checkout, config, job, require_mirror=require_mirror
+    )
     orchestrator = routing.resolve_agent(state.input.orchestrator or config.orchestrator, eligible)
     return checkout, config, eligible, orchestrator
 
 
-def _step_resolve_setup(state: models.CodeState, job: JobInfo) -> dict[str, Any]:
+def _step_resolve_code_setup(state: models.CodeState, job: JobInfo) -> dict[str, Any]:
     _checkout, config, _eligible, orchestrator = _resolve_common_setup(state, job)
     return {"setup": models.RunSetup(config=config, orchestrator=orchestrator)}
 
 
+def _step_resolve_code_and_ship_setup(state: models.CodeState, job: JobInfo) -> dict[str, Any]:
+    _checkout, config, _eligible, orchestrator = _resolve_common_setup(
+        state, job, require_mirror=True
+    )
+    return {"setup": models.RunSetup(config=config, orchestrator=orchestrator)}
+
+
 def _step_resolve_ship_setup(state: models.ShipState, job: JobInfo) -> dict[str, Any]:
-    checkout, config, eligible, orchestrator = _resolve_common_setup(state, job)
+    checkout, config, eligible, orchestrator = _resolve_common_setup(
+        state, job, require_mirror=True
+    )
     head = github.head_sha(checkout)
     probed = github.probe_ship_pr(checkout, expected_head=head, expected_pr=state.input.pr_number)
     assignment = routing.assign_agents(
         difficulty=state.input.difficulty,
-        needs_plan=False,
         policy=config.routing,
         eligible=eligible,
         quota=job.agent_quota(checkout),
@@ -260,7 +249,6 @@ def _step_assign_agents(state: models.CodeState, job: JobInfo) -> dict[str, Any]
     quota = job.agent_quota(state.input.checkout)
     assignment = routing.assign_agents(
         difficulty=coord.difficulty,
-        needs_plan=coord.needs_plan,
         policy=setup.config.routing,
         eligible=eligible,
         quota=quota,
@@ -268,33 +256,12 @@ def _step_assign_agents(state: models.CodeState, job: JobInfo) -> dict[str, Any]
     return {"assignment": assignment}
 
 
-def _step_save_plan(state: models.CodeStateBase, job: JobInfo) -> dict[str, Any]:
-    plan = state.latest_plan
-    assert plan is not None
-    ref = _write_artifact(
-        state.input.checkout,
-        _setup(state).config.artifact_mirror_dir,
-        job,
-        _PLAN_ARTIFACT_TEMPLATE.format(version=len(state.plans)),
-        plan.text,
-    )
-    updated = models.validated_replace(plan, ref=ref)
-    return {"plans": (*state.plans[:-1], updated)}
-
-
-def _step_collect_plan_reviews(state: models.CodeStateBase, job: JobInfo) -> dict[str, Any]:
-    _sync_latest_plan_mirror(state, job)
-    return {}
-
-
-def _step_record_baseline(state: models.CodeStateBase, job: JobInfo) -> dict[str, Any]:
-    _sync_latest_plan_mirror(state, job)
+def _step_record_baseline(state: models.CodeStateBase, _job: JobInfo) -> dict[str, Any]:
     sha = github.head_sha(state.input.checkout)
     return {"revisions": (models.CodeRevision(base_sha=sha, head_sha=sha),)}
 
 
-def _step_dispatch_code_review(state: models.WorkflowState, job: JobInfo) -> dict[str, Any]:
-    _sync_latest_plan_mirror(state, job)
+def _step_dispatch_code_review(_state: models.WorkflowState, _job: JobInfo) -> dict[str, Any]:
     return {}
 
 
@@ -398,31 +365,9 @@ def _step_cleanup(state: models.ShipStateBase, job: JobInfo) -> dict[str, Any]:
     return {"pr": pr.update_current(merge=updated_merge)}
 
 
-def _step_cleanup_mirror(state: models.WorkflowState, job: JobInfo) -> dict[str, Any]:
-    _remove_mirror_dir(state.input.checkout, _setup(state).config.artifact_mirror_dir, job.job_id)
-    return {}
-
-
-def _plan_review_items(state: models.CodeStateBase) -> list[models.PlanReviewItem]:
-    assert state.assignment is not None
-    plan = state.latest_plan
-    assert plan is not None and plan.ref is not None
-    return [
-        models.PlanReviewItem(
-            reviewer=r.profile,
-            agent=r.agent,
-            checkout=state.input.checkout,
-            task=prompts.task_summary(state),
-            plan_ref=plan.ref,
-        )
-        for r in state.assignment.reviewers
-    ]
-
-
 def _code_review_items(state: models.WorkflowState) -> list[models.CodeReviewItem]:
     assert state.assignment is not None
     rev = _revision(state)
-    plan = state.latest_plan
     blocking = state.blocking_findings()
     human_instructions = (
         state.review_code_instructions()
@@ -438,20 +383,11 @@ def _code_review_items(state: models.WorkflowState) -> list[models.CodeReviewIte
             revision=state.revision,
             baseline=rev.base_sha,
             reviewed_head=rev.head_sha,
-            plan_ref=plan.ref if plan else None,
             human_instructions=human_instructions,
             prior_findings=tuple(f for f in blocking if f.reviewer == r.profile),
         )
         for r in state.assignment.reviewers
     ]
-
-
-def _route_coordination(state: models.CodeStateBase) -> str:
-    return "plan" if (state.coordination and state.coordination.needs_plan) else "implement"
-
-
-def _route_plan_reviews(state: models.CodeStateBase) -> str:
-    return "skip" if state.plan_reviews_clean() else "revise"
 
 
 def _route_repair_triage(state: models.ShipStateBase) -> str:
@@ -645,50 +581,11 @@ def _add_code_stage[S: models.CodeStateBase](
         ),
         then=lambda _s, r: {
             "coordination": models.TaskClassification(
-                difficulty=r.difficulty, needs_plan=r.needs_plan, rationale=r.rationale
+                difficulty=r.difficulty, rationale=r.rationale
             )
         },
     )
     g.step("assign_agents", assign_agents)
-    g.agent(
-        "write_plan",
-        role=CODER,
-        expects=tools.WrittenPlan,
-        ask=lambda s: Turn(
-            session="coder",
-            prompt=prompts.write_plan_prompt(s),
-            agent=s.coder_agent(),
-            workdir=s.input.checkout,
-        ),
-        then=lambda s, r: {"plans": (*s.plans, models.PlanVersion(text=r.plan))},
-    )
-    g.step("save_plan", _step_save_plan)
-    g.agent(
-        "review_plan",
-        role=REVIEWER,
-        expects=tools.PlanReviewFindings,
-        ask=lambda item: Turn(
-            session=f"reviewer:{item.reviewer}",
-            prompt=prompts.review_plan_prompt(item),
-            agent=item.agent,
-            workdir=item.checkout,
-        ),
-        then=lambda item, r: {"plan_reviews": [item.to_review(r)]},
-    )
-    g.step("collect_plan_reviews", _step_collect_plan_reviews)
-    g.agent(
-        "revise_plan",
-        role=CODER,
-        expects=tools.WrittenPlan,
-        ask=lambda s: Turn(
-            session="coder",
-            prompt=prompts.revise_plan_prompt(s),
-            agent=s.coder_agent(),
-            workdir=s.input.checkout,
-        ),
-        then=lambda s, r: {"plans": (*s.plans, models.PlanVersion(text=r.plan))},
-    )
-    g.step("save_revised_plan", _step_save_plan)
     g.step("record_baseline", _step_record_baseline)
     g.agent(
         "implement",
@@ -713,21 +610,7 @@ def _add_code_stage[S: models.CodeStateBase](
     g.entry("resolve_setup")
     g.edge("resolve_setup", "coordinate")
     g.edge("coordinate", "assign_agents")
-    g.branch(
-        "assign_agents",
-        _route_coordination,
-        {"plan": "write_plan", "implement": "record_baseline"},
-    )
-    g.edge("write_plan", "save_plan")
-    g.fan_out("save_plan", "review_plan", models.PlanReviewItem, _plan_review_items)
-    g.edge("review_plan", "collect_plan_reviews")
-    g.branch(
-        "collect_plan_reviews",
-        _route_plan_reviews,
-        {"skip": "record_baseline", "revise": "revise_plan"},
-    )
-    g.edge("revise_plan", "save_revised_plan")
-    g.edge("save_revised_plan", "record_baseline")
+    g.edge("assign_agents", "record_baseline")
     g.edge("record_baseline", "implement")
     g.edge("implement", "dispatch_code_review")
 
@@ -906,7 +789,7 @@ def _build_code_and_ship_graph() -> Graph[models.CodeAndShipState]:
         g,
         after_review="ship_pr",
         on_review_limit="escalate_code_review_stuck",
-        resolve_setup=_step_resolve_setup,
+        resolve_setup=_step_resolve_code_and_ship_setup,
         assign_agents=_step_assign_agents,
     )
     _add_review_escalation(g, after_review="ship_pr")
@@ -918,14 +801,12 @@ def _build_code_graph() -> Graph[models.CodeState]:
     g: Graph[models.CodeState] = Graph()
     _add_code_stage(
         g,
-        after_review="cleanup_mirror",
+        after_review=END,
         on_review_limit="escalate_code_review_stuck",
-        resolve_setup=_step_resolve_setup,
+        resolve_setup=_step_resolve_code_setup,
         assign_agents=_step_assign_agents,
     )
-    _add_review_escalation(g, after_review="cleanup_mirror")
-    g.step("cleanup_mirror", _step_cleanup_mirror)
-    g.edge("cleanup_mirror", END)
+    _add_review_escalation(g, after_review=END)
     return g
 
 
@@ -937,13 +818,11 @@ def _build_single_agent_code_graph[S: models.CodeStateBase](
     g: Graph[S] = Graph()
     _add_code_stage(
         g,
-        after_review="cleanup_mirror",
-        on_review_limit="cleanup_mirror",
+        after_review=END,
+        on_review_limit=END,
         resolve_setup=resolve_setup,
         assign_agents=assign_agents,
     )
-    g.step("cleanup_mirror", _step_cleanup_mirror)
-    g.edge("cleanup_mirror", END)
     return g
 
 

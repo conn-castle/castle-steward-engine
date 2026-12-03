@@ -50,9 +50,6 @@ from castle_steward_coding.models import (
     Finding,
     MergeApproval,
     MergeGateVerdict,
-    PlanReview,
-    PlanReviewItem,
-    PlanVersion,
     PrAttempt,
     PrCommentStatus,
     PrEscalationAction,
@@ -73,22 +70,17 @@ from castle_steward_coding.prompts import (
     render_merge_gate_context,
     resolve_pr_blockers_prompt,
     review_code_prompt,
-    review_plan_prompt,
-    revise_plan_prompt,
     ship_pr_prompt,
     task_summary,
     triage_repair_prompt,
-    write_plan_prompt,
 )
 from castle_steward_coding.tools import (
     CodeReviewFindings,
     FindingResponse,
-    PlanReviewFindings,
     PrCommentResponse,
     PrResolutionSubmission,
     ReviewResponseSubmission,
     TaskAssessment,
-    WrittenPlan,
 )
 from castle_steward_engine import (
     AgentSpec,
@@ -349,7 +341,7 @@ def test_setup_filters_session_mcp_and_idempotent_already_merged_replay(
     assert json.loads(gh_file.read_text()).get("merges", 0) == 0
 
 
-def test_plan_artifacts_validations_pending_ci_session_continuity_and_merge(
+def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_merge(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo = _init_repo(tmp_path)
@@ -367,16 +359,12 @@ def test_plan_artifacts_validations_pending_ci_session_continuity_and_merge(
         "rewind": False,
         "ship_mismatch": False,
         "gate_mismatch": False,
-        "tampered_restored": False,
     }
     baseline_sha = _git(repo, "rev-parse", "HEAD")
-    sibling_file = repo / ".agent-layer/cache/steward-engine/other-job/plan-v1.md"
+    sibling_file = repo / ".agent-layer/cache/steward-engine/other-job/merge-context-a1.md"
     sibling_file.parent.mkdir(parents=True, exist_ok=True)
     sibling_file.write_text("keep\n", encoding="utf-8")
-    plan_writes = 0
-    plan_reviews_seen = 0
     code_commits = 0
-    review_lock = threading.Lock()
     job_ctx: dict[str, Any] = {}
 
     def _assert_mirror(rel_ref: str, name: str) -> Path:
@@ -390,7 +378,7 @@ def test_plan_artifacts_validations_pending_ci_session_continuity_and_merge(
         return mirror
 
     def handler(ctx: FakeTurnContext) -> None:
-        nonlocal plan_writes, plan_reviews_seen, code_commits
+        nonlocal code_commits
         tool = ctx.active_turn.expects_tool
         check = ctx.active_turn.expects_check
         if tool == "submit_assessment":
@@ -398,52 +386,30 @@ def test_plan_artifacts_validations_pending_ci_session_continuity_and_merge(
             assert ctx.agent == AgentSpec(agent="antigravity", model="gemini-4-neon-high")
             assert ctx.call_tool(
                 "submit_assessment",
-                {"difficulty": "extreme", "needs_plan": True, "rationale": "bad"},
+                {"difficulty": "extreme", "rationale": "bad"},
+            ).is_error
+            assert ctx.call_tool(
+                "submit_assessment",
+                {"difficulty": "medium", "unexpected": True, "rationale": "extra field"},
             ).is_error
             assert not ctx.call_tool(
                 "submit_assessment",
                 {
                     "difficulty": "medium",
-                    "needs_plan": True,
-                    "rationale": "multi-module change benefits from a written plan",
+                    "rationale": "multi-module change with targeted behavioral tests",
                 },
             ).is_error
-        elif tool == "submit_plan":
-            assert ctx.agent == AgentSpec(agent="claude", model="opus", reasoning_effort="high")
-            plan_writes += 1
-            if plan_writes == 2:
-                plan_ref = ctx.prompt.split("Plan file:\n", 1)[1].splitlines()[0]
-                _assert_mirror(plan_ref, "plan-v1.md")
-            plan_body = (
-                "# Plan v1\n- step 1\n"
-                if plan_writes == 1
-                else "# Plan v2\n- step 1\n- tightened\n"
-            )
-            assert not ctx.call_tool("submit_plan", {"plan": plan_body}).is_error
-        elif tool in ("submit_plan_review", "submit_code_review"):
-            plan_ref = ctx.prompt.split("Plan file:\n", 1)[1].splitlines()[0]
-            if tool == "submit_code_review":
-                _assert_mirror(plan_ref, "plan-v2.md")
-                checks_done["tampered_restored"] = True
-                findings = ["tighten check"] if code_commits == 1 else []
-            else:
-                with review_lock:
-                    mirror = _assert_mirror(plan_ref, "plan-v1.md")
-                    plan_reviews_seen += 1
-                    if plan_reviews_seen == 2:
-                        mirror.unlink()
-                findings = ["tighten check"]
+        elif tool == "submit_code_review":
+            findings = ["tighten check"] if code_commits == 1 else []
             assert not ctx.call_tool(
                 tool,
                 {"approved": not findings, "summary": "nit", "blocking_findings": findings},
             ).is_error
         elif check == "commit":
+            assert ctx.agent == AgentSpec(
+                agent="codex", model="gpt-6.2-sol", reasoning_effort="high"
+            )
             checks_done["dirty"] = True
-            plan_ref = ctx.prompt.split("Plan file:\n", 1)[1].splitlines()[0]
-            mirror_plan = _assert_mirror(plan_ref, "plan-v2.md")
-            os.chmod(mirror_plan, 0o644)
-            mirror_plan.write_text("tampered\n", encoding="utf-8")
-            assert _git(repo, "status", "--porcelain") == ""
             (repo / "feature.py").write_text("x = 1\n", encoding="utf-8")
             bad = ctx.call_tool("check_done", {})
             assert bad.is_error and "uncommitted changes" in bad.text.lower()
@@ -486,7 +452,7 @@ def test_plan_artifacts_validations_pending_ci_session_continuity_and_merge(
         handler,
         quota=QuotaSnapshot(
             by_agent={
-                "codex": QuotaReading(pace_ratio=0.3),
+                "claude": QuotaReading(pace_ratio=0.3),
                 "antigravity": QuotaReading(pace_ratio=0.7),
                 "grok": QuotaReading(pace_ratio=0.2),
                 "muse": QuotaReading(pace_ratio=0.6),
@@ -502,18 +468,8 @@ def test_plan_artifacts_validations_pending_ci_session_continuity_and_merge(
         assert all(checks_done.values())
         data = cast(dict[str, Any], st.state)
         assert data["coordination"]["difficulty"] == "medium"
-        assert data["assignment"]["coder_profile"] == "opus_high"
-        assert [r["profile"] for r in data["assignment"]["reviewers"]] == ["sol_high", "grok"]
-        assert [p["ref"] for p in data["plans"]] == [
-            f".agent-layer/cache/steward-engine/{jid}/plan-v1.md",
-            f".agent-layer/cache/steward-engine/{jid}/plan-v2.md",
-        ]
-        assert (eng.store.artifacts_dir(jid) / "plan-v1.md").read_text(
-            encoding="utf-8"
-        ) == "# Plan v1\n- step 1"
-        assert (eng.store.artifacts_dir(jid) / "plan-v2.md").read_text(
-            encoding="utf-8"
-        ) == "# Plan v2\n- step 1\n- tightened"
+        assert data["assignment"]["coder_profile"] == "sol_high"
+        assert [r["profile"] for r in data["assignment"]["reviewers"]] == ["opus_high", "grok"]
         attempt = data["pr"]["attempts"][-1]
         assert attempt["context_ref"] == (
             f".agent-layer/cache/steward-engine/{jid}/merge-context-a1.md"
@@ -528,23 +484,19 @@ def test_plan_artifacts_validations_pending_ci_session_continuity_and_merge(
         assert "feat/task" not in _git(repo, "branch")
         rev0 = data["revisions"][0]
         assert len(data["revisions"]) == 1 and rev0["base_sha"] == baseline_sha
-        assert len(data["plan_reviews"]) == 2
         code_revs = data["code_reviews"]
         assert len(code_revs) == 4 and all(r["head_sha"] == rev0["head_sha"] for r in code_revs[2:])
 
         coder_calls = [c for c in al.calls if c.role == "coder"]
         assert len({c.handle for c in coder_calls}) == 1
-        assert [c.is_continue for c in coder_calls] == [False, True, True, True, True]
+        assert [c.is_continue for c in coder_calls] == [False, True, True]
         rev_calls = [c for c in al.calls if c.role == "reviewer"]
         assert len({c.handle for c in rev_calls}) == 2
         for h in {c.handle for c in rev_calls}:
             handle_calls = [c for c in rev_calls if c.handle == h]
-            assert [c.is_continue for c in handle_calls] == [False, True, True]
-            assert f"Plan file:\n{data['plans'][0]['ref']}" in handle_calls[0].prompt
-            assert f"Plan file:\n{data['plans'][-1]['ref']}" in handle_calls[1].prompt
-            assert "plan-v2.md" in handle_calls[1].prompt
-            assert "Coder's responses" not in handle_calls[1].prompt
-            assert "tighten check — fixed" in handle_calls[2].prompt
+            assert [c.is_continue for c in handle_calls] == [False, True]
+            assert "Coder's responses" not in handle_calls[0].prompt
+            assert "tighten check — fixed" in handle_calls[1].prompt
         orch_calls = [c for c in al.calls if c.role == "orchestrator"]
         assert [c.expects_tool for c in orch_calls] == [
             "submit_assessment",
@@ -554,44 +506,26 @@ def test_plan_artifacts_validations_pending_ci_session_continuity_and_merge(
         assert len({c.handle for c in orch_calls}) == 2
 
 
-def test_clean_plan_and_code_reviews_skip_revise_and_address(
+def test_clean_code_reviews_skip_address_and_preserve_non_blocking(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo = _init_repo(tmp_path, gitignore_path=".agent-layer/.gitignore", gitignore="/cache/\n")
     baseline = _git(repo, "rev-parse", "HEAD")
     gh_file = _install_fake_gh(tmp_path / "gh", monkeypatch, _gh_pr_state(3))
-    deleted_restored = False
 
     def handler(ctx: FakeTurnContext) -> None:
-        nonlocal deleted_restored
         tool = ctx.active_turn.expects_tool
         check = ctx.active_turn.expects_check
         if tool == "submit_assessment":
             ctx.call_tool(
                 "submit_assessment",
-                {"difficulty": "medium", "needs_plan": True, "rationale": "planned work"},
+                {"difficulty": "medium", "rationale": "moderate work"},
             )
-        elif tool == "submit_plan":
-            ctx.call_tool("submit_plan", {"plan": "# Clean Plan\n"})
-        elif tool in ("submit_plan_review", "submit_code_review"):
-            plan_ref = ctx.prompt.split("Plan file:\n", 1)[1].splitlines()[0]
-            if tool == "submit_code_review":
-                mirror = repo / plan_ref
-                assert mirror.read_text(encoding="utf-8") == "# Clean Plan"
-                assert stat.S_IMODE(mirror.stat().st_mode) == 0o444
-                deleted_restored = True
-            else:
-                (repo / plan_ref).unlink(missing_ok=True)
-            note = "code nit" if tool == "submit_code_review" else "plan nit"
+        elif tool == "submit_code_review":
             ctx.call_tool(
-                tool, {"approved": True, "summary": "lgtm", "non_blocking_findings": [note]}
+                tool, {"approved": True, "summary": "lgtm", "non_blocking_findings": ["code nit"]}
             )
         elif check == "commit":
-            plan_ref = ctx.prompt.split("Plan file:\n", 1)[1].splitlines()[0]
-            mirror = repo / plan_ref
-            assert mirror.read_text(encoding="utf-8") == "# Clean Plan"
-            assert stat.S_IMODE(mirror.stat().st_mode) == 0o444
-            mirror.unlink()
             _commit(repo, "clean.py", "ok = True\n", "impl")
             assert not ctx.call_tool("check_done", {}).is_error
         elif check == "pr":
@@ -613,21 +547,15 @@ def test_clean_plan_and_code_reviews_skip_revise_and_address(
         )
         st = eng.run(jid)
         assert st.phase == "completed" and st.state is not None
-        assert deleted_restored is True
         data = cast(dict[str, Any], st.state)
         reloaded = CodeAndShipState.model_validate(data)
-        assert all(r.non_blocking_findings == ("plan nit",) for r in reloaded.plan_reviews)
         assert all(r.non_blocking_findings == ("code nit",) for r in reloaded.code_reviews)
         ctx_path = eng.store.artifacts_dir(jid) / "merge-context-a1.md"
         assert "  * Non-blocking: code nit" in ctx_path.read_text(encoding="utf-8")
-        assert len(data["plans"]) == 1
-        assert (eng.store.artifacts_dir(jid) / "plan-v1.md").is_file()
-        assert not (eng.store.artifacts_dir(jid) / "plan-v2.md").exists()
         assert not (repo / ".agent-layer/cache/steward-engine" / str(jid)).exists()
         assert (repo / ".agent-layer/.gitignore").is_file()
         assert len(data["revisions"]) == 1 and data["revisions"][0]["base_sha"] == baseline
         assert [(c.expects_tool, c.expects_check) for c in al.calls if c.role == "coder"] == [
-            ("submit_plan", None),
             (None, "commit"),
             (None, "pr"),
         ]
@@ -668,7 +596,7 @@ def test_approval_request_human_approval_and_readiness_changed(
             if tool == "submit_assessment":
                 ctx.call_tool(
                     "submit_assessment",
-                    {"difficulty": "low", "needs_plan": False, "rationale": "small change"},
+                    {"difficulty": "low", "rationale": "small change"},
                 )
             elif check == "commit":
                 _commit(repo, "a.txt", "v1\n", "impl")
@@ -782,7 +710,7 @@ def test_repair_triage_escalation_retry_and_reviewer_continuity(
         if tool == "submit_assessment":
             ctx.call_tool(
                 "submit_assessment",
-                {"difficulty": "low", "needs_plan": False, "rationale": "small change"},
+                {"difficulty": "low", "rationale": "small change"},
             )
         elif check == "commit":
             sha = _commit(repo, "f.txt", "v1\n", "commit 1")
@@ -921,7 +849,6 @@ def test_repair_triage_escalation_retry_and_reviewer_continuity(
         for h in {c.handle for c in rev_calls}:
             handle_calls = [c for c in rev_calls if c.handle == h]
             assert [c.is_continue for c in handle_calls] == [False, True, True]
-            assert all("Plan file:" not in c.prompt for c in handle_calls)
         # Orchestrator runs fresh sessions (never continued) with distinct handles across all steps
         orch_calls = [c for c in al.calls if c.role == "orchestrator"]
         assert [c.expects_tool for c in orch_calls] == [
@@ -971,7 +898,7 @@ def test_settings_env_checkpoint_immunity_max_repairs_zero_and_bounded_readiness
         if tool == "submit_assessment":
             ctx.call_tool(
                 "submit_assessment",
-                {"difficulty": "low", "needs_plan": False, "rationale": "small change"},
+                {"difficulty": "low", "rationale": "small change"},
             )
         elif check == "commit":
             commits += 1
@@ -1153,7 +1080,7 @@ def test_repair_rejects_noop_after_address_review_and_stop_interrupts_ci_polling
         if tool == "submit_assessment":
             ctx.call_tool(
                 "submit_assessment",
-                {"difficulty": "low", "needs_plan": False, "rationale": "small change"},
+                {"difficulty": "low", "rationale": "small change"},
             )
         elif check == "commit":
             commit_step += 1
@@ -1250,20 +1177,12 @@ def test_repair_rejects_noop_after_address_review_and_stop_interrupts_ci_polling
         assert final_data["pr"]["attempts"][-1]["merge"]["status"] == "merged"
 
 
-def test_prompts_omit_checkout_use_plan_ref_and_isolate_retry_instructions(
+def test_prompts_omit_checkout_and_isolate_retry_instructions(
     tmp_path: Path,
 ) -> None:
     spec = AgentSpec(agent="codex")
-    plan_ref = ".agent-layer/cache/steward-engine/job-1/plan-v1.md"
     ctx_ref_1 = ".agent-layer/cache/steward-engine/job-1/merge-context-a1.md"
     ctx_ref_2 = ".agent-layer/cache/steward-engine/job-1/merge-context-a2.md"
-    plan_item = PlanReviewItem(
-        reviewer="opus_high",
-        agent=spec,
-        checkout=tmp_path,
-        task="Do task",
-        plan_ref=plan_ref,
-    )
     code_item = CodeReviewItem(
         reviewer="opus_high",
         agent=spec,
@@ -1272,7 +1191,6 @@ def test_prompts_omit_checkout_use_plan_ref_and_isolate_retry_instructions(
         revision=0,
         baseline="aaa",
         reviewed_head="bbb",
-        plan_ref=plan_ref,
     )
 
     full_sha = "0123456789abcdef0123456789abcdef01234567"
@@ -1280,14 +1198,6 @@ def test_prompts_omit_checkout_use_plan_ref_and_isolate_retry_instructions(
         input=CodeInput(task="Do task", checkout=tmp_path),
         setup=RunSetup(config=CodingConfig(), orchestrator=spec),
         revisions=(CodeRevision(base_sha="aaa", head_sha="aaa"),),
-        plan_reviews=[
-            PlanReview(
-                reviewer="opus_high",
-                approved=True,
-                summary="ok",
-                non_blocking_findings=("plan polish",),
-            )
-        ],
         code_reviews=[
             CodeReview(
                 revision=0,
@@ -1303,31 +1213,7 @@ def test_prompts_omit_checkout_use_plan_ref_and_isolate_retry_instructions(
 
     coord = coordinate_prompt(state)
     assert all(t in coord for t in ("`low`", "`medium`", "`high`", "submit_assessment"))
-    assert "Planning adds extra turns and latency" in coord
-    assert "with your `difficulty` and `needs_plan` determination" in coord
-    assert "Default to `false` when the direction is clear" in coord
-    no_edits = (
-        "Do not edit, create, or delete any files in the repository; "
-        "using `submit_plan` is all that is required."
-    )
-    wp = write_plan_prompt(state)
-    assert wp.startswith("Write an implementation plan") and no_edits in wp
-    with_plan = state.model_copy(update={"plans": (PlanVersion(text="# P", ref=plan_ref),)})
-    rp = revise_plan_prompt(with_plan)
-    assert "Revise the plan below to address the valid, in-scope blocking findings" in rp
-    assert "  * Non-blocking: plan polish" in rp
-    assert no_edits in rp and f"Plan file:\n{plan_ref}" in rp and "Review findings:\n" in rp
-    assert "Call `submit_plan` with the full updated plan" in rp and "(head " not in rp
-    plan_p = review_plan_prompt(plan_item)
-    assert "Review the implementation plan in the plan file below" in plan_p
-    assert "- anything in the plan that doesn't match the code around it" in plan_p
-    assert (
-        "Classify each finding into one of two lists" in plan_p
-        and "non_blocking_findings" in plan_p
-    )
-    assert f"Plan file:\n{plan_ref}\n\nCall `submit_plan_review`" in plan_p
-    with pytest.raises(ValidationError):
-        PlanReviewItem.model_validate({**plan_item.model_dump(), "plan_ref": None})
+    assert "with your `difficulty` determination" in coord
     ar = address_review_prompt(state)
     assert f"- grok [CHANGES REQUESTED] (head {full_sha}): fix edge" in ar
     assert "  * [grok-0123456-1] check bounds" in ar and "code polish" not in ar
@@ -1338,33 +1224,27 @@ def test_prompts_omit_checkout_use_plan_ref_and_isolate_retry_instructions(
         in ar
     )
     assert "call `submit_review_response`" in ar and "confirm with `check_done`" in ar
-    impl, impl_plan = implement_prompt(state), implement_prompt(with_plan)
+    impl = implement_prompt(state)
     assert impl.startswith("Implement the task below.")
+    assert "genuine unresolved architectural or product tradeoff" in impl
+    assert "use `ask` before editing files; otherwise implement directly." in impl
     assert "Reuse existing code and established patterns where appropriate." in impl
     assert "Run appropriate checks for your final changes and fix any failures" in impl
     assert "Check completion against every requirement in the task" in impl
     assert "Do not amend, rebase, or rewind." in impl
     assert "Commit your changes locally (do not push), then call `check_done`" in impl
-    assert "Implement the task below, following the plan file below." in impl_plan
-    assert "Reuse existing code and established patterns where appropriate." in impl_plan
-    assert "Check completion against both the task and the plan file" in impl_plan
-    assert (
-        "Do not amend, rebase, or rewind." in impl_plan and f"Plan file:\n{plan_ref}" in impl_plan
-    )
     focus = "In addition to a general review, pay particular attention to:"
     rc = review_code_prompt(code_item)
-    assert f"Plan file:\n{plan_ref}" in rc and focus in rc and "Call `submit_code_review`" in rc
+    assert focus in rc and "Call `submit_code_review`" in rc
     assert "- anything that doesn't match the code around it" in rc
     assert "Classify each finding into one of two lists" in rc
-    no_ref_code = review_code_prompt(code_item.model_copy(update={"plan_ref": None}))
-    assert focus in no_ref_code and "Plan file:" not in no_ref_code
-    assert "None" not in no_ref_code and "\n\n\n" not in no_ref_code
+    assert "None" not in rc and "\n\n\n" not in rc
     ship_init = ship_pr_prompt(state)
     assert (
         "Push `aaa` as-is with a clean working tree. "
         "Do not edit, create, or delete any files in the repository or change `HEAD`." in ship_init
     )
-    all_p = (coord, wp, plan_p, rp, impl, impl_plan, rc, ar, ship_init)
+    all_p = (coord, impl, rc, ar, ship_init)
     assert all(str(tmp_path) not in p and "\n\n\n" not in p for p in all_p)
 
     # Escalation retry instructions flow to repair + triage and expire on subsequent revisions;
@@ -1590,11 +1470,8 @@ def test_input_checkout_and_submission_constraints(tmp_path: Path) -> None:
             MergeResult.model_validate({"status": "merged", "pr_number": bad_pr, "head_sha": "a"})
     with pytest.raises(ValidationError):
         CodeReview(revision=-1, head_sha="a", reviewer="grok", approved=True, summary="ok")
-    with pytest.raises(ValidationError, match="at least 1 character"):
-        WrittenPlan(plan="  \n\t ")
     with pytest.raises(ValidationError):
-        TaskAssessment(difficulty="low", needs_plan=False, rationale="   ")
-    assert WrittenPlan.model_json_schema()["properties"]["plan"]["minLength"] == 1
+        TaskAssessment(difficulty="low", rationale="   ")
     assert set(CODE_AND_SHIP_WORKFLOW.roles) == {"orchestrator", "coder", "reviewer"}
     coder_tools = [
         t.name
@@ -1603,7 +1480,6 @@ def test_input_checkout_and_submission_constraints(tmp_path: Path) -> None:
         ).list_tools()
     ]
     assert coder_tools == [
-        "submit_plan",
         "submit_review_response",
         "submit_pr_resolution",
         "ask",
@@ -1622,7 +1498,7 @@ def test_input_checkout_and_submission_constraints(tmp_path: Path) -> None:
                 isinstance(prop.get("description"), str) and prop["description"].strip()
                 for prop in props.values()
             )
-    assert submission_tools == 8
+    assert submission_tools == 6
     with pytest.raises(ValueError, match="Cannot change PR number"):
         PullRequest.ship(PullRequest.ship(None, number=7, head_sha="a"), number=8, head_sha="b")
 
@@ -1641,8 +1517,6 @@ def test_composable_state_schemas_and_input_invariants(tmp_path: Path) -> None:
         "finding_responses",
         "review_escalations",
         "coordination",
-        "plans",
-        "plan_reviews",
     }
     assert CodeState.model_fields["input"].annotation is CodeInput
     assert set(ShipState.model_fields) == {
@@ -1661,7 +1535,7 @@ def test_composable_state_schemas_and_input_invariants(tmp_path: Path) -> None:
         "retries",
     }
     assert ShipState.model_fields["input"].annotation is ShipInput
-    assert len(CodeAndShipState.model_fields) == 16
+    assert len(CodeAndShipState.model_fields) == 14
     assert CodeAndShipState.model_fields["input"].annotation is CodeInput
     with pytest.raises(ValidationError, match="task"):
         CodeInput.model_validate({"checkout": tmp_path})
@@ -1673,8 +1547,8 @@ def test_composable_state_schemas_and_input_invariants(tmp_path: Path) -> None:
         ShipInput.model_validate({"checkout": tmp_path, "difficulty": "low", "pr_number": True})
 
 
-def test_code_workflow_completes_locally_and_cleans_mirror(tmp_path: Path) -> None:
-    repo = _init_repo(tmp_path, "code")
+def test_code_workflow_completes_locally_without_mirror(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path, "code", gitignore_path=None)
     commits = 0
 
     def handler(ctx: FakeTurnContext) -> None:
@@ -1682,16 +1556,13 @@ def test_code_workflow_completes_locally_and_cleans_mirror(tmp_path: Path) -> No
         t, chk = ctx.active_turn.expects_tool, ctx.active_turn.expects_check
         assert chk != "pr" and t != "submit_gate_decision"
         if t == "submit_assessment":
-            ctx.call_tool(t, {"difficulty": "medium", "needs_plan": True, "rationale": "p"})
-        elif t == "submit_plan":
-            ctx.call_tool(t, {"plan": "# Plan\n- step\n"})
-        elif t in ("submit_plan_review", "submit_code_review"):
+            ctx.call_tool(t, {"difficulty": "medium", "rationale": "moderate"})
+        elif t == "submit_code_review":
             clean = commits >= 2
-            if t == "submit_code_review":
-                if clean:
-                    assert "missing guard — fixed" in ctx.prompt
-                else:
-                    assert "Coder's responses" not in ctx.prompt
+            if clean:
+                assert "missing guard — fixed" in ctx.prompt
+            else:
+                assert "Coder's responses" not in ctx.prompt
             bf = [] if clean else ["missing guard"]
             ctx.call_tool(t, {"approved": clean, "summary": "r", "blocking_findings": bf})
         elif chk == "commit":
@@ -1711,24 +1582,21 @@ def test_code_workflow_completes_locally_and_cleans_mirror(tmp_path: Path) -> No
         assert st.phase == "completed" and st.state is not None
         d = cast(dict[str, Any], st.state)
         assert "pr" not in d and "escalations" not in d and "retries" not in d
-        assert len(d["plans"]) == 2 and len(d["revisions"]) == 1
+        assert len(d["revisions"]) == 1
         assert d["revisions"][0]["review_rounds"] == 2 and d["review_escalations"] == []
-        assert not (repo / ".agent-layer/cache/steward-engine" / str(jid)).exists()
-        assert (eng.store.artifacts_dir(jid) / "plan-v2.md").is_file()
+        assert not (repo / ".agent-layer").exists()
         assert _git(repo, "rev-parse", "HEAD") == d["revisions"][0]["head_sha"]
         assert _git(repo, "rev-parse", "--abbrev-ref", "HEAD") == "feat/task"
         assert [c.expects_tool or c.expects_check for c in al.calls if c.role == "coder"] == [
-            "submit_plan",
-            "submit_plan",
             "commit",
             "submit_review_response",
         ]
         rev_calls = [c for c in al.calls if c.role == "reviewer"]
         assert len({c.handle for c in rev_calls}) == 2
         for h in {c.handle for c in rev_calls}:
-            assert [c.is_continue for c in rev_calls if c.handle == h] == [False, True, True]
+            assert [c.is_continue for c in rev_calls if c.handle == h] == [False, True]
         reloaded = CodeState.model_validate(d)
-        assert reloaded.input.task == "Add feature" and len(reloaded.plans) == 2
+        assert reloaded.input.task == "Add feature"
 
 
 def test_ship_workflow_flows_resume_and_fail_fast_setup(
@@ -1871,7 +1739,7 @@ def test_ship_workflow_flows_resume_and_fail_fast_setup(
         )
         assert st3.phase == "completed" and st3.state is not None
         d3 = cast(dict[str, Any], st3.state)
-        assert "coordination" not in d3 and "plans" not in d3
+        assert "coordination" not in d3
         assert [c.role for c in al_skip.calls] == ["orchestrator"] and d3["pr"]["number"] == 77
         assert d3["pr"]["attempts"][0]["merge"]["status"] == "merged"
         r3 = ShipState.model_validate(d3)
@@ -1942,7 +1810,7 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
         nonlocal turns, gates
         t, chk = ctx.active_turn.expects_tool, ctx.active_turn.expects_check
         if t == "submit_assessment":
-            ctx.call_tool(t, {"difficulty": "low", "needs_plan": False, "rationale": "small"})
+            ctx.call_tool(t, {"difficulty": "low", "rationale": "small"})
         elif chk == "commit":
             turns += 1
             assert "note-1" not in ctx.prompt and "note-2" not in ctx.prompt
@@ -2056,7 +1924,7 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
         nonlocal h1
         t, chk = ctx.active_turn.expects_tool, ctx.active_turn.expects_check
         if t == "submit_assessment":
-            ctx.call_tool(t, {"difficulty": "low", "needs_plan": False, "rationale": "small"})
+            ctx.call_tool(t, {"difficulty": "low", "rationale": "small"})
         elif chk == "commit":
             h1 = _commit(r_ab, "a.py", f"v = {len(al_ab.calls)}\n", "c")
             assert not ctx.call_tool("check_done", {}).is_error
@@ -2091,27 +1959,13 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
 
 
 def test_review_and_response_tool_validation(tmp_path: Path) -> None:
-    assert PlanReviewFindings(
-        approved=True, summary="ok", non_blocking_findings=("polish",)
-    ).approved
-    with pytest.raises(ValidationError, match="blocking_findings"):
-        PlanReviewFindings(approved=False, summary="bad", non_blocking_findings=("polish",))
-    with pytest.raises(ValidationError, match="empty blocking_findings"):
-        PlanReviewFindings(approved=True, summary="ok", blocking_findings=("nit",))
-    for cls, fields, blk in (
-        (PlanReview, {"reviewer": "g", "summary": "x"}, ("b",)),
-        (
-            CodeReview,
-            {"revision": 0, "head_sha": "a", "reviewer": "g", "summary": "x"},
-            (Finding(id="g-a-1", text="b"),),
-        ),
+    fields = {"revision": 0, "head_sha": "a", "reviewer": "g", "summary": "x"}
+    for bad in (
+        {"approved": False, "non_blocking_findings": ("n",)},
+        {"approved": True, "blocking_findings": (Finding(id="g-a-1", text="b"),)},
     ):
-        for bad in (
-            {"approved": False, "non_blocking_findings": ("n",)},
-            {"approved": True, "blocking_findings": blk},
-        ):
-            with pytest.raises(ValidationError, match="approved"):
-                cls.model_validate({**fields, **bad})
+        with pytest.raises(ValidationError, match="approved"):
+            CodeReview.model_validate({**fields, **bad})
     with pytest.raises(ValidationError, match="requires a non-empty reason"):
         FindingResponse(finding_id="r-1", disposition="deferred")
     with pytest.raises(ValidationError, match="requires a non-empty reason"):
@@ -2183,7 +2037,7 @@ def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
         nonlocal gates, addressed
         t, chk = ctx.active_turn.expects_tool, ctx.active_turn.expects_check
         if t == "submit_assessment":
-            ctx.call_tool(t, {"difficulty": "low", "needs_plan": False, "rationale": "small"})
+            ctx.call_tool(t, {"difficulty": "low", "rationale": "small"})
         elif chk == "commit":
             _commit(repo, "f.py", "v = 1\n", "impl")
             assert not ctx.call_tool("check_done", {}).is_error

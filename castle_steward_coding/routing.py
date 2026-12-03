@@ -233,7 +233,6 @@ def _select_high_coder(
 def select_coder(
     *,
     difficulty: Difficulty,
-    needs_plan: bool,
     policy: RoutingPolicy,
     eligible: Mapping[str, AvailableAgent],
     quota: QuotaSnapshot,
@@ -243,15 +242,8 @@ def select_coder(
         return _select_low_coder(policy, eligible, quota)
     if difficulty == "medium":
         p = policy.profiles
-        if needs_plan:
-            return _select_first_usable(
-                "medium/plan",
-                (("opus_high", p.opus_high), ("neon_high", p.neon_high), ("sol_high", p.sol_high)),
-                eligible,
-                quota,
-            )
         return _select_first_usable(
-            "medium/no-plan",
+            "medium",
             (
                 ("sol_high", p.sol_high),
                 ("opus_high", p.opus_high),
@@ -388,7 +380,6 @@ def select_reviewers(
 def assign_agents(
     *,
     difficulty: Difficulty,
-    needs_plan: bool,
     policy: RoutingPolicy,
     eligible: Mapping[str, AvailableAgent],
     quota: QuotaSnapshot,
@@ -397,7 +388,6 @@ def assign_agents(
     """Deterministically assign coder and cross-family reviewers from task classification."""
     coder_profile, coder, coder_summary = select_coder(
         difficulty=difficulty,
-        needs_plan=needs_plan,
         policy=policy,
         eligible=eligible,
         quota=quota,
