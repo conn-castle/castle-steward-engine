@@ -11,7 +11,7 @@ import tempfile
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Final, Literal
 
 from mcp import types as mcp_types
 from mcp.server import Server
@@ -22,13 +22,14 @@ from pydantic import (
     Field,
     JsonValue,
     StringConstraints,
+    TypeAdapter,
     ValidationError,
     model_validator,
 )
 
-from castle_steward_engine.waits import NonBlankStr
+from castle_steward_engine.waits import NonBlankStr, Wait
 from castle_steward_engine.workflow import (
-    ASK_TOOL_NAME,
+    ASK_TOOL_MODELS,
     CHECK_DONE_TOOL_NAME,
     Role,
     load_workflow,
@@ -72,10 +73,17 @@ class ActiveTurn(BaseModel):
         return self
 
 
-class AskQuestion(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+_WAIT_ADAPTER: TypeAdapter[Wait] = TypeAdapter(Wait)
+_AGENT_FORBIDDEN_ASK_FIELDS: Final[frozenset[str]] = frozenset({"is_escalation", "version"})
 
-    question: NonBlankStr
+
+def _ask_tool_schema(model: type[BaseModel]) -> dict[str, Any]:
+    schema = model.model_json_schema()
+    props = schema.get("properties")
+    if isinstance(props, dict):
+        for field in _AGENT_FORBIDDEN_ASK_FIELDS:
+            props.pop(field, None)
+    return schema
 
 
 class _EmptyArgs(BaseModel):
@@ -215,15 +223,15 @@ class SessionDir:
         context: dict[str, JsonValue],
         check_fn: Callable[[dict[str, JsonValue]], BaseModel] | None = None,
     ) -> (
-        tuple[Literal["question"], str]
+        tuple[Literal["question"], Wait]
         | tuple[Literal["submission"], R]
         | tuple[Literal["missing"], None]
     ):
         """Read and validate the outcome artifacts recorded in `turn_dir`."""
         q_path = turn_dir / _QUESTION_FILENAME
         if q_path.exists():
-            asked = AskQuestion.model_validate_json(q_path.read_text(encoding="utf-8"))
-            return ("question", asked.question)
+            asked = _WAIT_ADAPTER.validate_json(q_path.read_text(encoding="utf-8"))
+            return ("question", asked)
         inv_path = turn_dir / INVALID_OUTCOME_FILENAME
         if inv_path.exists():
             raise ValueError(inv_path.read_text(encoding="utf-8"))
@@ -281,16 +289,17 @@ class SessionToolHost:
             for tool_name, model in self._models_by_tool.items()
         ]
         if self.role.can_ask_human:
-            tools.append(
+            tools.extend(
                 mcp_types.Tool(
-                    name=ASK_TOOL_NAME,
+                    name=tool_name,
                     description=(
-                        "Pause the turn and ask the human a clarifying question. The human sees "
-                        "only this question — make it self-contained with all context needed to "
-                        "answer."
+                        f"Pause the turn and request human input "
+                        f"({(model.__doc__ or '').strip()}). "
+                        "The human sees only this request — make it self-contained."
                     ),
-                    input_schema=AskQuestion.model_json_schema(),
+                    input_schema=_ask_tool_schema(model),
                 )
+                for tool_name, model in ASK_TOOL_MODELS.items()
             )
         tools.append(
             mcp_types.Tool(
@@ -327,8 +336,8 @@ class SessionToolHost:
 
         if name == CHECK_DONE_TOOL_NAME:
             return self._handle_check_done(turn, turn_dir, args)
-        if name == ASK_TOOL_NAME:
-            return self._handle_ask(turn_dir, args)
+        if name in ASK_TOOL_MODELS:
+            return self._handle_ask(turn_dir, name, args)
         if name in self._models_by_tool:
             return self._handle_submission(turn, turn_dir, name, args)
         valid = ", ".join(tool.name for tool in self._tools)
@@ -336,32 +345,39 @@ class SessionToolHost:
             turn_dir, tool=name, msg=f"Unknown tool '{name}'. Available tools: {valid}."
         )
 
-    def _handle_ask(self, turn_dir: Path, args: dict[str, Any]) -> ToolCallResult:
+    def _handle_ask(self, turn_dir: Path, name: str, args: dict[str, Any]) -> ToolCallResult:
         if not self.role.can_ask_human:
             return self._fail(
                 turn_dir,
-                tool=ASK_TOOL_NAME,
-                msg=f"Tool '{ASK_TOOL_NAME}' is not enabled for role '{self.role.name}'.",
+                tool=name,
+                msg=f"Tool '{name}' is not enabled for role '{self.role.name}'.",
             )
         if (turn_dir / SUBMISSION_FILENAME).exists():
             return self._fail(
                 turn_dir,
-                tool=ASK_TOOL_NAME,
-                msg=f"This turn is already marked complete; cannot also call '{ASK_TOOL_NAME}'.",
+                tool=name,
+                msg=f"This turn is already marked complete; cannot also call '{name}'.",
             )
+        if forbidden := sorted(_AGENT_FORBIDDEN_ASK_FIELDS & args.keys()):
+            return self._fail(
+                turn_dir,
+                tool=name,
+                msg=f"Invalid '{name}' arguments: disallowed field(s): {', '.join(forbidden)}",
+            )
+        model = ASK_TOOL_MODELS[name]
         try:
-            asked = AskQuestion.model_validate(args)
+            asked = model.model_validate(args)
         except ValidationError as exc:
             return self._fail(
                 turn_dir,
-                tool=ASK_TOOL_NAME,
-                msg=f"Invalid '{ASK_TOOL_NAME}' arguments:\n{format_validation_error(exc)}",
+                tool=name,
+                msg=f"Invalid '{name}' arguments:\n{format_validation_error(exc)}",
             )
         atomic_write_text(turn_dir / _QUESTION_FILENAME, asked.model_dump_json(indent=2))
         return self._ok(
             turn_dir,
-            tool=ASK_TOOL_NAME,
-            detail=asked.question,
+            tool=name,
+            detail=f"{asked.type}: {asked.question}",
             text=(
                 f"Question recorded. Call {CHECK_DONE_TOOL_NAME} and end your turn to wait for a "
                 "reply."
@@ -372,7 +388,7 @@ class SessionToolHost:
         self, turn: ActiveTurn, turn_dir: Path, name: str, args: dict[str, Any]
     ) -> ToolCallResult:
         if name != turn.expects_tool:
-            ask_hint = f" or '{ASK_TOOL_NAME}'" if self.role.can_ask_human else ""
+            ask_hint = " or an ask tool" if self.role.can_ask_human else ""
             if turn.expects_tool is not None:
                 msg = (
                     f"Tool '{name}' is not active for this turn. "
@@ -475,7 +491,7 @@ class SessionToolHost:
                     "You may end your turn now."
                 )
             )
-        ask_hint = f" or '{ASK_TOOL_NAME}'" if self.role.can_ask_human else ""
+        ask_hint = " or an ask tool" if self.role.can_ask_human else ""
         return ToolCallResult(
             text=f"Incomplete: call '{turn.expects_tool}'{ask_hint} before ending your turn."
         )

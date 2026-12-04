@@ -1482,13 +1482,22 @@ def test_input_checkout_and_submission_constraints(tmp_path: Path) -> None:
         "submit_review_response",
         "submit_pr_resolution",
         "ask",
+        "ask_choice",
+        "ask_code_review",
+        "ask_html_review",
         "check_done",
     ]
     submission_tools = 0
     for role in CODE_AND_SHIP_WORKFLOW.roles.values():
         host = SessionToolHost(tmp_path / f"mcp-{role.name}", role)
         for tool in host.list_tools():
-            if tool.name in ("ask", "check_done"):
+            if tool.name in (
+                "ask",
+                "ask_choice",
+                "ask_code_review",
+                "ask_html_review",
+                "check_done",
+            ):
                 continue
             submission_tools += 1
             assert tool.description and tool.description.strip()

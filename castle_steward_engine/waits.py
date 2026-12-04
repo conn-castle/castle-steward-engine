@@ -23,13 +23,15 @@ from pydantic import (
 NonBlankStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
-def _reject_blank_path(value: Any) -> Any:
+def _validate_absolute_path(value: Any) -> Any:
     if isinstance(value, str) and not value.strip():
         raise ValueError("Path must not be empty or blank")
+    if isinstance(value, (str, Path)) and not Path(value).is_absolute():
+        raise ValueError(f"Path must be absolute: {value}")
     return value
 
 
-_NonBlankPath = Annotated[Path, BeforeValidator(_reject_blank_path)]
+_NonBlankPath = Annotated[Path, BeforeValidator(_validate_absolute_path)]
 _WAIT_MODEL_CONFIG = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
 
 

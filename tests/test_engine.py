@@ -176,8 +176,9 @@ def _make_workflow(
 
 
 def test_role_and_graph_validation() -> None:
-    with pytest.raises(ValueError, match="built-in"):
-        Role(name="r", tools={"ask": StepChoice})
+    for built_in in ("ask", "ask_choice", "ask_code_review", "ask_html_review"):
+        with pytest.raises(ValueError, match="built-in"):
+            Role(name="r", tools={built_in: StepChoice})
     with pytest.raises(ValueError, match="multiple tools"):
         Role(name="r", tools={"a": StepChoice, "b": StepChoice})
     with pytest.raises(ValueError, match="Invalid tool name"):
@@ -661,7 +662,15 @@ def test_fanout_parallel_ask_partial_reply_exclusivity_and_loop(tmp_path: Path) 
         st = eng.run(jid)
         assert st.phase == "completed" and st.state is not None
         assert sorted(str(v) for v in st.state["results"]) == ["from-x", "from-y"]  # type: ignore[union-attr]
-        assert lead_tools == ["submit_choice", "submit_report", "ask", "check_done"]
+        assert lead_tools == [
+            "submit_choice",
+            "submit_report",
+            "ask",
+            "ask_choice",
+            "ask_code_review",
+            "ask_html_review",
+            "check_done",
+        ]
 
 
 def test_errors_nudge_empty_fanout_and_missing_workdir(tmp_path: Path) -> None:
@@ -1006,7 +1015,14 @@ def test_check_only_completion_nudge_invalidation_and_inactive_tool(tmp_path: Pa
     def handler_ok(ctx: FakeTurnContext) -> None:
         nonlocal turn_idx
         turn_idx += 1
-        assert ctx.list_tools() == ["submit_work", "ask", "check_done"]
+        assert ctx.list_tools() == [
+            "submit_work",
+            "ask",
+            "ask_choice",
+            "ask_code_review",
+            "ask_html_review",
+            "check_done",
+        ]
         if turn_idx == 1:
             bad_tool = ctx.call_tool("submit_work", {"value": "nope"})
             assert bad_tool.is_error and "check_done" in bad_tool.text
@@ -1320,7 +1336,7 @@ def test_four_wait_types_validation_and_subclass_rejection(tmp_path: Path) -> No
     assert waits.Link(url=AnyHttpUrl("http://127.0.0.1:8445/abc")).type == "link"
     with pytest.raises(ValidationError):
         waits.Link.model_validate({"url": "not-a-url"})
-    for bad_path in ("", "   "):
+    for bad_path in ("", "   ", "relative/spec.md"):
         with pytest.raises(ValidationError):
             waits.File.model_validate({"path": bad_path})
     with pytest.raises(ValidationError, match="Duplicate option"):
@@ -1435,3 +1451,78 @@ def test_four_wait_types_validation_and_subclass_rejection(tmp_path: Path) -> No
         jid_bad = eng.start("bad-wait", {})
         with pytest.raises(EngineError, match="must return a Wait variant"):
             eng.run(jid_bad)
+
+
+def test_agent_ask_all_wait_types(tmp_path: Path) -> None:
+    g: Graph[DemoState] = Graph()
+    g.agent(
+        "work",
+        role=WORKER,
+        expects=WorkResult,
+        ask=lambda _s: Turn(session="w", prompt="go", agent=SPEC, workdir=tmp_path),
+        then=lambda _s, r: {"summary": r.value},
+    ).entry("work").edge("work", END)
+    wf = Workflow("ask-waits", "1.0.0", DemoInput, DemoState, g)
+    opts = [{"id": "a", "label": "A"}, {"id": "b", "label": "B", "note": "required"}]
+    diff = {"type": "working_tree_diff", "repo": str(tmp_path)}
+    page = {"type": "link", "url": "https://preview.example/ui.html"}
+    cases: list[tuple[str, dict[str, Any], type[Any], dict[str, Any]]] = [
+        ("ask", {"question": "DB?", "context": "Ctx"}, waits.TextWait, {"text": "pg"}),
+        (
+            "ask_choice",
+            {"question": "Pick?", "options": opts},
+            waits.ChoiceWait,
+            {"choice": "b", "note": "go"},
+        ),
+        (
+            "ask_code_review",
+            {"question": "Diff?", "diff": diff},
+            waits.CodeReviewWait,
+            {"approved": False, "summary": "Fix"},
+        ),
+        (
+            "ask_html_review",
+            {"question": "UI?", "page": page},
+            waits.HtmlReviewWait,
+            {"approved": True},
+        ),
+    ]
+    prompts: list[str] = []
+
+    def handler(ctx: FakeTurnContext) -> None:
+        idx = len(prompts)
+        prompts.append(ctx.prompt)
+        if idx == 0:
+            for bad in (
+                {"question": "x", "options": opts},
+                {"question": "x", "is_escalation": True},
+                {"question": "x", "version": "v1"},
+            ):
+                assert ctx.call_tool("ask", bad).is_error
+            assert ctx.call_tool("ask_choice", {"question": "x"}).is_error
+            assert ctx.call_tool(
+                "ask_code_review",
+                {"question": "x", "diff": {"type": "working_tree_diff", "repo": "rel"}},
+            ).is_error
+        if idx < len(cases):
+            assert not ctx.call_tool(cases[idx][0], cases[idx][1]).is_error
+            return
+        assert not ctx.call_tool("submit_work", {"value": "done"}).is_error
+
+    al = FakeAgentLayer({"ask-waits": wf}, handler)
+    with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows={"ask-waits": wf}) as eng:
+        jid = eng.start("ask-waits", {})
+        for _tool, _args, wait_cls, good in cases:
+            pw = eng.run(jid).pending_waits[0]
+            assert isinstance(pw.wait, wait_cls)
+            assert pw.wait.context == (
+                "Session: w\n\nCtx" if wait_cls is waits.TextWait else "Session: w"
+            )
+            if wait_cls is waits.ChoiceWait:
+                with pytest.raises(ValidationError):
+                    eng.reply(jid, pw.wait_id, {"choice": "x"})
+            eng.reply(jid, pw.wait_id, good)
+        assert eng.run(jid).phase == "completed"
+    assert prompts[1] == "Human reply to your question:\n\npg"
+    for p, (*_, good) in zip(prompts[2:], cases[1:], strict=True):
+        assert good.items() <= json.loads(p.split("\n\n", 1)[1]).items()

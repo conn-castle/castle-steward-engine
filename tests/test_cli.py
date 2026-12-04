@@ -94,13 +94,19 @@ def test_real_stdio_mcp_server_smoke(tmp_path: Path) -> None:
             ClientSession(read_stream, write_stream) as client,
         ):
             await client.initialize()
-            tools = [t.name for t in (await client.list_tools()).tools]
-            assert tools == [
+            listed = (await client.list_tools()).tools
+            assert [t.name for t in listed] == [
                 "submit_review_response",
                 "submit_pr_resolution",
                 "ask",
+                "ask_choice",
+                "ask_code_review",
+                "ask_html_review",
                 "check_done",
             ]
+            for tool in listed:
+                if tool.name.startswith("ask"):
+                    assert not ({"is_escalation", "version"} & set(tool.input_schema["properties"]))
             before = await client.call_tool("check_done", {})
             assert "Incomplete" in before.content[0].text  # type: ignore[union-attr]
             ok = await client.call_tool(

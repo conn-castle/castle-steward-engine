@@ -49,7 +49,6 @@ from castle_steward_engine.store import (
 from castle_steward_engine.waits import (
     NonBlankStr,
     TextReply,
-    TextWait,
     Wait,
     WaitReply,
     is_wait,
@@ -487,6 +486,21 @@ def _mark_turn_failed(ctx: _RunContext, turn_key: str) -> None:
         ctx.engine.store.update_turn_status(ctx.job_id, turn_key, latest.attempt, "failed")
 
 
+def _attach_session_context(wait: Wait, session: str) -> Wait:
+    session_tag = f"Session: {session}"
+    context = session_tag if wait.context is None else f"{session_tag}\n\n{wait.context}"
+    return wait.model_copy(update={"context": context})
+
+
+def _format_wait_reply_prompt(reply: WaitReply) -> str:
+    body = (
+        reply.text
+        if isinstance(reply, TextReply)
+        else reply.model_dump_json(indent=2, exclude_none=True)
+    )
+    return f"Human reply to your question:\n\n{body}"
+
+
 def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[_RunContext]) -> dict[str, Any]:
     ctx = runtime.context
     assert runtime.execution_info is not None
@@ -531,14 +545,11 @@ def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[_RunContext]) 
             ) from exc
 
         if kind == "question":
-            assert isinstance(payload, str)
-            wait_spec = TextWait(
-                question=payload,
-                context=f"Session: {initial_turn.session}",
-            )
+            assert is_wait(payload)
+            wait_spec = _attach_session_context(payload, initial_turn.session)
             raw_answer = interrupt({"node": node.name, "wait": wait_spec.model_dump(mode="json")})
-            answer = TextReply.model_validate(raw_answer).text
-            prompt = f"Human reply to your question:\n\n{answer}"
+            reply = validate_wait_reply(wait_spec, raw_answer)
+            prompt = _format_wait_reply_prompt(reply)
             round_index += 1
             continue
         if kind == "submission":
@@ -811,11 +822,6 @@ class Engine:
         node = wf.graph.nodes[pending.node]
         if not isinstance(node, (WaitNode, AgentNode)):
             raise EngineError(f"Node {pending.node!r} does not accept replies")
-        if isinstance(node, AgentNode) and not isinstance(pending.wait, TextWait):
-            raise EngineError(
-                f"Agent node {pending.node!r} wait {wait_id!r} must be TextWait, "
-                f"got {type(pending.wait).__name__}"
-            )
 
         validated = validate_wait_reply(pending.wait, value)
         self.store.record_reply(job_id, wait_id, validated.model_dump_json())

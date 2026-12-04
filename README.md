@@ -22,9 +22,9 @@ points (`castle_steward_engine.workflows`).
   agent-facing prompt templates (`prompt_templates.py`). Imports only top-level
   `castle_steward_engine` public exports.
 - Every agent turn completes either by submitting a validated Pydantic payload through a
-  per-session MCP tool (or `ask`) verified by `check_done`, or via a check-only `check_done`
-  callback that verifies live external state (such as Git commits and GitHub PRs); agent text
-  output is never parsed.
+  per-session MCP tool (or `ask` / `ask_choice` / `ask_code_review` / `ask_html_review`)
+  verified by `check_done`, or via a check-only `check_done` callback that verifies live
+  external state (such as Git commits and GitHub PRs); agent text output is never parsed.
 
 ## Public SDK
 
@@ -37,9 +37,11 @@ Human waits use a 4-type Input -> Output contract in `castle_steward_engine.wait
 `TextWait -> TextReply`, `ChoiceWait -> ChoiceReply`, `CodeReviewWait -> CodeReviewReply`
 (`CommitDiff | WorkingTreeDiff | PatchFile`), and `HtmlReviewWait -> HtmlReviewReply`
 (`File | Link`). Every wait carries a shared header (`question`, `context`,
-`links`, `is_escalation`, `version`), and `Graph.wait` statically pairs each wait variant with
-its exact reply type. Engine callers can pass an optional `version` consistency guard to
-`Engine.reply()` (raising `StaleWaitError` on mismatch) or `--wait-version` on `stew-engine reply`.
+`links`, `is_escalation`, `version`); `Graph.wait` statically pairs each wait variant with
+its exact reply type, and roles with `can_ask_human=True` expose four built-in MCP tools
+(`ask`, `ask_choice`, `ask_code_review`, `ask_html_review`). Engine callers can pass an
+optional `version` consistency guard to `Engine.reply()` (raising `StaleWaitError` on mismatch)
+or `--wait-version` on `stew-engine reply`.
 
 For deterministic in-process workflow tests without real LLMs or `al` subprocesses, import the
 public test harness (`FakeAgentLayer`, `FakeTurnContext`, `FakeTurnOutcome`, `SimulatedCrash`)
@@ -96,7 +98,8 @@ stew-engine mcp --session-dir <session_dir>
   lineage and GitHub PR state directly inside `check_done` (no `submit_commit` or `submit_ship` MCP
   tools); `address_review` submits via `submit_review_response` and `resolve_pr_blockers` submits
   via `submit_pr_resolution`. The `coder` role exposes `submit_review_response`,
-  `submit_pr_resolution`, `ask`, and `check_done`.
+  `submit_pr_resolution`, `ask`, `ask_choice`, `ask_code_review`, `ask_html_review`, and
+  `check_done`.
 - **Immutable artifact mirrors:** Merge-gate context files (`merge-context-aN.md`) are written
   canonically under `<state_dir>/artifacts/<job_id>/` and mirrored read-only (`0o444`) under
   `CodingConfig.artifact_mirror_dir` (configurable via `STEW_ENGINE_CODING_ARTIFACT_MIRROR_DIR`,

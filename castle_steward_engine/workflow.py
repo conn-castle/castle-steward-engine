@@ -34,8 +34,18 @@ T = TypeVar("T")
 
 END: Final[str] = "__end__"
 WORKFLOW_ENTRY_POINT_GROUP: Final[str] = "castle_steward_engine.workflows"
-ASK_TOOL_NAME: Final[str] = "ask"
+ASK_TOOL_MODELS: Final[
+    Mapping[str, type[TextWait | ChoiceWait | CodeReviewWait | HtmlReviewWait]]
+] = MappingProxyType(
+    {
+        "ask": TextWait,
+        "ask_choice": ChoiceWait,
+        "ask_code_review": CodeReviewWait,
+        "ask_html_review": HtmlReviewWait,
+    }
+)
 CHECK_DONE_TOOL_NAME: Final[str] = "check_done"
+BUILTIN_TOOL_NAMES: Final[frozenset[str]] = frozenset((*ASK_TOOL_MODELS, CHECK_DONE_TOOL_NAME))
 
 AppendList = Annotated[list[T], operator.add]
 
@@ -155,7 +165,7 @@ class Role:
         for tname, model in self.tools.items():
             if not tname or not tname.strip() or any(ch.isspace() for ch in tname):
                 raise ValueError(f"Invalid tool name {tname!r} in role {self.name!r}")
-            if tname in (ASK_TOOL_NAME, CHECK_DONE_TOOL_NAME):
+            if tname in BUILTIN_TOOL_NAMES:
                 raise ValueError(f"Tool name {tname!r} collides with built-in MCP tool")
             if not (isinstance(model, type) and issubclass(model, BaseModel)):
                 raise TypeError(
@@ -175,7 +185,7 @@ class Role:
         for cname, fn in self.checks.items():
             if not cname or not cname.strip() or any(ch.isspace() for ch in cname):
                 raise ValueError(f"Invalid check name {cname!r} in role {self.name!r}")
-            if cname in (ASK_TOOL_NAME, CHECK_DONE_TOOL_NAME):
+            if cname in BUILTIN_TOOL_NAMES:
                 raise ValueError(f"Check name {cname!r} collides with built-in MCP tool")
             if not callable(fn):
                 raise TypeError(f"Role check {cname!r} must be callable, got {fn!r}")
