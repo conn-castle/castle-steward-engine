@@ -8,10 +8,12 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
     StrictInt,
+    StrictStr,
     StringConstraints,
     field_validator,
     model_validator,
@@ -41,7 +43,13 @@ from castle_steward_coding.tools import (
     MergeGateDecision,
     RepairTriage,
 )
-from castle_steward_engine import AgentSpec, AppendList, NonBlankStr, waits
+from castle_steward_engine import (
+    AgentSpec,
+    AppendList,
+    NonBlankStr,
+    validate_allowed_skills,
+    waits,
+)
 
 WORKFLOW_VERSION = "0.0.10"
 _NonEmptyStr = Annotated[str, StringConstraints(min_length=1)]
@@ -76,7 +84,24 @@ def validated_replace[M: BaseModel](model: M, **changes: Any) -> M:
     return type(model).model_validate({**dict(model), **changes})
 
 
+AllowedSkills = Annotated[tuple[StrictStr, ...] | None, AfterValidator(validate_allowed_skills)]
+
+
 # --- Configuration & Input ---
+
+
+class RoleSkills(BaseModel):
+    """Per-role repository skill allowlists passed through to Agent Layer."""
+
+    model_config = _STATE_MODEL_CONFIG
+
+    orchestrator: AllowedSkills = None
+    coder: AllowedSkills = None
+    reviewer: AllowedSkills = None
+
+    def items(self) -> tuple[tuple[str, tuple[str, ...] | None], ...]:
+        """Return `(role_name, allowed_skills)` pairs for every configured role."""
+        return tuple((name, getattr(self, name)) for name in type(self).model_fields)
 
 
 class CodingConfig(BaseModel):
@@ -86,6 +111,7 @@ class CodingConfig(BaseModel):
 
     orchestrator: AgentSpec = Field(default_factory=lambda: AgentProfiles().neon_high)
     routing: RoutingPolicy = Field(default_factory=RoutingPolicy)
+    allowed_skills: RoleSkills = Field(default_factory=RoleSkills)
     artifact_mirror_dir: Path = Path(".agent-layer/cache/steward-engine")
     allow_unattended_merge: bool = False
     require_human_code_review: bool = False
@@ -746,6 +772,7 @@ class CodeReviewItem(BaseModel):
     reviewed_head: NonBlankStr  # Commit SHA being reviewed (diff end)
     human_instructions: NonBlankStr | None = None  # Optional human retry instructions
     prior_findings: tuple[FindingStatus, ...] = ()  # Prior blockers + coder responses (Round 2+)
+    allowed_skills: AllowedSkills = None  # Optional reviewer skill allowlist pass-through
 
     def to_review(self, findings: CodeReviewFindings) -> CodeReview:
         prior_by_id = {f.id: f for f in self.prior_findings}

@@ -377,6 +377,27 @@ def select_reviewers(
     return reviewers, f"reviewers=[{', '.join(parts)}]{suffix}"
 
 
+def filter_for_skills(
+    role_name: str,
+    eligible: Mapping[str, AvailableAgent],
+    *,
+    required: bool,
+    min_count: int = 1,
+) -> Mapping[str, AvailableAgent]:
+    """Filter eligible agents to `session_skills=True` when `required`, failing fast if short."""
+    if not required:
+        return eligible
+    capable = {name: info for name, info in eligible.items() if info.session_skills}
+    if len(capable) < min_count:
+        need = f"at least {min_count} agents" if min_count > 1 else "an agent"
+        raise ValueError(
+            f"Role {role_name!r} configures allowed_skills, which requires {need} with "
+            f"session_skills=True (found {len(capable)}). Upgrade agent-layer to a version "
+            f"supporting per-session skill scoping or leave allowed_skills unset for this role."
+        )
+    return capable
+
+
 def assign_agents(
     *,
     difficulty: Difficulty,
@@ -384,22 +405,44 @@ def assign_agents(
     eligible: Mapping[str, AvailableAgent],
     quota: QuotaSnapshot,
     rng: random.Random | None = None,
+    require_coder_skills: bool = False,
+    require_reviewer_skills: bool = False,
 ) -> Assignment:
     """Deterministically assign coder and cross-family reviewers from task classification."""
-    coder_profile, coder, coder_summary = select_coder(
-        difficulty=difficulty,
-        policy=policy,
-        eligible=eligible,
-        quota=quota,
+    coder_eligible = filter_for_skills("coder", eligible, required=require_coder_skills)
+    try:
+        coder_profile, coder, coder_summary = select_coder(
+            difficulty=difficulty,
+            policy=policy,
+            eligible=coder_eligible,
+            quota=quota,
+        )
+    except ValueError as exc:
+        if require_coder_skills and len(coder_eligible) < len(eligible):
+            raise ValueError(
+                f"{exc}; role 'coder' configures allowed_skills requiring session_skills=True "
+                "(upgrade agent-layer or leave allowed_skills.coder unset)"
+            ) from exc
+        raise
+    reviewer_eligible = filter_for_skills(
+        "reviewer", eligible, required=require_reviewer_skills, min_count=2
     )
-    reviewers, reviewer_summary = select_reviewers(
-        difficulty=difficulty,
-        coder=coder,
-        policy=policy,
-        eligible=eligible,
-        quota=quota,
-        rng=rng,
-    )
+    try:
+        reviewers, reviewer_summary = select_reviewers(
+            difficulty=difficulty,
+            coder=coder,
+            policy=policy,
+            eligible=reviewer_eligible,
+            quota=quota,
+            rng=rng,
+        )
+    except ValueError as exc:
+        if require_reviewer_skills and len(reviewer_eligible) < len(eligible):
+            raise ValueError(
+                f"{exc}; role 'reviewer' configures allowed_skills requiring session_skills=True "
+                "(upgrade agent-layer or leave allowed_skills.reviewer unset)"
+            ) from exc
+        raise
     return Assignment(
         coder_profile=coder_profile,
         coder=coder,

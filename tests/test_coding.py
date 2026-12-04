@@ -25,6 +25,7 @@ from castle_steward_coding import (
     CodeState,
     CodingConfig,
     CodingSettings,
+    RoleSkills,
     ShipInput,
     ShipState,
     prompt_templates,
@@ -2753,5 +2754,51 @@ def test_human_code_review_request_changes_cap_and_zero_commit_loop(tmp_path: Pa
         assert w2.wait.version != w1.wait.version and w2.wait.context is not None
         assert "No new commits" in w2.wait.context and "Already guarded upstream" in w2.wait.context
         assert all(c.expects_tool != "submit_human_follow_up_triage" for c in al_zero.calls)
+        assert all(c.allowed_skills is None for c in al_zero.calls)
         eng.reply(jid, w2.wait_id, {"approved": True}, version=w2.wait.version)
         assert eng.run(jid).phase == "completed"
+
+
+def test_role_skills_validation_routing_and_fail_fast(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bad_cases = ({"coder": [" s1"]}, {"coder": ["a\x00b"]}, {"coder": ["a", "a"]}, {"x": ["a"]})
+    for bad in bad_cases:
+        with pytest.raises(ValidationError):
+            RoleSkills.model_validate(bad)
+    monkeypatch.setenv("STEW_ENGINE_CODING_ALLOWED_SKILLS", '{"coder": ["s1"], "reviewer": []}')
+    assert CodingSettings().to_config().allowed_skills == RoleSkills(coder=("s1",), reviewer=())
+    monkeypatch.delenv("STEW_ENGINE_CODING_ALLOWED_SKILLS")
+
+    repo = _init_repo(tmp_path, "skills", gitignore_path=None)
+
+    def handler(ctx: FakeTurnContext) -> None:
+        if (t := ctx.active_turn.expects_tool) == "submit_assessment":
+            ctx.call_tool(t, {"difficulty": "low", "rationale": "small"})
+        elif t == "submit_code_review":
+            ctx.call_tool(t, {"approved": True, "summary": "ok"})
+        elif ctx.active_turn.expects_check == "commit":
+            _commit(repo, "f.py", "v = 1\n", "impl")
+            assert not ctx.call_tool("check_done", {}).is_error
+
+    no_sec = {
+        n: i.model_copy(update={"session_skills": n not in {"grok", "muse"}})
+        for n, i in _ALL_AGENTS.items()
+    }
+    al_sc = _fake_al(handler, available_agents=no_sec)
+    cfg = {"allowed_skills": {"orchestrator": ["s0"], "coder": ["s1", "s2"], "reviewer": []}}
+    with Engine(state_dir=tmp_path / "sc", agent_layer=al_sc, workflows=_WORKFLOWS) as eng:
+        assert eng.run(eng.start("code", _base_input(repo, config=cfg))).phase == "completed"
+    starts = [(c.role, c.allowed_skills) for c in al_sc.calls if not c.is_continue]
+    assert all(c.agent.agent not in {"grok", "muse"} for c in al_sc.calls)
+    assert ("orchestrator", ("s0",)) in starts and ("coder", ("s1", "s2")) in starts
+    assert sum(1 for role, sk in starts if role == "reviewer" and sk == ()) == 2
+
+    for role, skills in (("orchestrator", []), ("coder", ["s1"]), ("reviewer", [])):
+        al_f = _fake_al(handler, available_agents=_ALL_AGENTS)
+        with (
+            Engine(state_dir=tmp_path / f"f-{role}", agent_layer=al_f, workflows=_WORKFLOWS) as eng,
+            pytest.raises(ValueError, match=r"session_skills.*agent-layer"),
+        ):
+            eng.run(eng.start("code", _base_input(repo, config={"allowed_skills": {role: skills}})))
+        assert al_f.calls == []

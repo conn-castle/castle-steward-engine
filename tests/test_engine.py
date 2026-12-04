@@ -114,7 +114,11 @@ WORKER = Role(name="worker", tools={"submit_work": WorkResult}, can_ask_human=Tr
 
 
 def _make_workflow(
-    version: str = "1.0.0", on_step: Any = None, workdir: Path | None = None
+    version: str = "1.0.0",
+    on_step: Any = None,
+    workdir: Path | None = None,
+    lead_skills: tuple[str, ...] | None = None,
+    finish_skills: tuple[str, ...] | None = None,
 ) -> Workflow:
     g: Graph[DemoState] = Graph()
 
@@ -129,7 +133,11 @@ def _make_workflow(
         role=LEAD,
         expects=StepChoice,
         ask=lambda s: Turn(
-            session="lead", prompt=f"iter {s.iteration}", agent=SPEC, workdir=workdir
+            session="lead",
+            prompt=f"iter {s.iteration}",
+            agent=SPEC,
+            workdir=workdir,
+            allowed_skills=lead_skills,
         ),
         then=lambda _s, r: {"note": r.note},
     )
@@ -159,7 +167,11 @@ def _make_workflow(
         role=LEAD,
         expects=FinalReport,
         ask=lambda s: Turn(
-            session="lead", prompt=f"finish {s.results}", agent=SPEC, workdir=workdir
+            session="lead",
+            prompt=f"finish {s.results}",
+            agent=SPEC,
+            workdir=workdir,
+            allowed_skills=finish_skills,
         ),
         then=lambda _s, r: {"summary": r.summary},
     )
@@ -316,6 +328,7 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
                         "model": {"configured": "gpt-x"},
                         "reasoning_effort": {"configured": "high"},
                         "session_mcp_servers": {"supported": True},
+                        "session_skills": {"supported": True},
                     },
                     {
                         "agent": "legacy",
@@ -323,7 +336,9 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
                         "model": {"configured": "   "},
                         "reasoning_effort": {"configured": ""},
                         "session_mcp_servers": {"supported": False},
+                        "session_skills": {"supported": False},
                     },
+                    {"agent": "minimal", "available": True},
                 ]
             },
         ),
@@ -338,6 +353,8 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
         ),
         (82, {}),  # start already started -> inspect by invocation_id
         (0, {"handle": "h1", "invocation_id": "inv1", "state": "running"}),
+        (0, {"handle": "h2", "invocation_id": "inv_s0", "state": "running"}),
+        (0, {"handle": "h3", "invocation_id": "inv_s1", "state": "running"}),
         (0, {"handle": "h1", "invocation_id": "inv2", "state": "reserved"}),
         (82, {}),  # continue already started -> inspect by reservation_id
         (0, {"handle": "h1", "invocation_id": "inv2", "state": "running"}),
@@ -416,23 +433,31 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
             )
     opts = al.options(tmp_path)
     assert opts["codex"].session_mcp is True and opts["legacy"].session_mcp is False
+    assert [opts[k].session_skills for k in ("codex", "legacy", "minimal")] == [True, False, False]
     assert opts["legacy"].default_model is None and opts["legacy"].default_reasoning_effort is None
     res = al.reserve_start(tmp_path)
     assert res.handle == "h1" and res.invocation_id == "inv1" and res.state == "reserved"
-    started = al.start(
-        tmp_path,
-        reservation_handle="h1",
-        invocation_id="inv1",
-        agent=SPEC,
-        prompt_file=tmp_path / "p.md",
-        mcp_config=tmp_path / "m.json",
-        role="lead",
-    )
+    start_kw: dict[str, Any] = {
+        "reservation_handle": "h1",
+        "invocation_id": "inv1",
+        "agent": SPEC,
+        "prompt_file": tmp_path / "p.md",
+        "mcp_config": tmp_path / "m.json",
+        "role": "lead",
+    }
+    started = al.start(tmp_path, **start_kw)
     start_cmd = calls[-2]
     assert start_cmd[:4] == ["al", "-q", "dispatch", "start"]
+    assert "--no-skills" not in start_cmd and "--allow-skill" not in start_cmd
     max_depth_idx = start_cmd.index("--max-depth")
     assert start_cmd[max_depth_idx : max_depth_idx + 2] == ["--max-depth", "1"]
     assert started.invocation_id == "inv1" and calls[-1][-2:] == ["inspect", "inv1"]
+    for skills in ((), ("alpha", "beta")):
+        al.start(tmp_path, **start_kw, allowed_skills=skills)
+    assert "--no-skills" in calls[-2] and "--allow-skill" not in calls[-2]
+    idx = calls[-1].index("--allow-skill")
+    expected_flags = ["--allow-skill", "alpha", "--allow-skill", "beta"]
+    assert "--no-skills" not in calls[-1] and calls[-1][idx : idx + 4] == expected_flags
     cres = al.reserve_continue(tmp_path, "h1")
     cont = al.continue_session(
         tmp_path, handle="h1", reservation_id=cres.invocation_id, prompt_file=tmp_path / "p.md"
@@ -719,7 +744,9 @@ def test_errors_nudge_empty_fanout_and_missing_workdir(tmp_path: Path) -> None:
 
 
 def test_crash_recovery_all_boundaries_and_immutable_session_id(tmp_path: Path) -> None:
-    wf = _make_workflow(workdir=tmp_path)
+    wf = _make_workflow(
+        workdir=tmp_path, lead_skills=("alpha", "beta"), finish_skills=("beta", "alpha")
+    )
     counts = {"decide": 0, "finish": 0}
     flags = {"pre": True, "after_start": True, "on_wait": True, "after_cont": True}
 
@@ -806,6 +833,27 @@ def test_crash_recovery_all_boundaries_and_immutable_session_id(tmp_path: Path) 
             eng.run(jid)
         st = eng.run(jid)
         assert st.phase == "completed" and counts["finish"] == 2 and len(al.adopted) == 2
+        lead_calls = [(c.is_continue, c.allowed_skills) for c in al.calls if c.role == "lead"]
+        assert lead_calls[:2] == [(False, ("alpha", "beta")), (False, ("alpha", "beta"))]
+
+    counts["decide"] = 0
+    wf_e = _make_workflow(workdir=tmp_path, lead_skills=(), finish_skills=None)
+    al_e = FakeAgentLayer({"demo": wf_e}, handler)
+    with Engine(state_dir=tmp_path / "e", agent_layer=al_e, workflows={"demo": wf_e}) as e:
+        j_e = e.start("demo", {"items": ["a"]})
+        with pytest.raises(TurnFailed):
+            e.run(j_e)
+        e.reply(j_e, e.run(j_e).pending_waits[0].wait_id, {"choice": "yes"})
+        assert e.run(j_e).phase == "completed"
+    e_calls = [(c.is_continue, c.allowed_skills) for c in al_e.calls if c.role == "lead"]
+    assert e_calls == [(False, ()), (False, ()), (True, None)]
+    wf_d = _make_workflow(workdir=tmp_path, lead_skills=("a",), finish_skills=())
+    al_d = FakeAgentLayer({"demo": wf_d}, handler)
+    with Engine(state_dir=tmp_path / "d", agent_layer=al_d, workflows={"demo": wf_d}) as eng:
+        jid_d = eng.start("demo", {"items": ["a"]})
+        eng.reply(jid_d, eng.run(jid_d).pending_waits[0].wait_id, {"choice": "yes"})
+        with pytest.raises(EngineError, match="allowed_skills"):
+            eng.run(jid_d)
 
 
 def test_stop_drain_unanswered_pause_nonblocking_inspect_and_version(tmp_path: Path) -> None:

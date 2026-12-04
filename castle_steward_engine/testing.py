@@ -55,6 +55,7 @@ class FakeCallRecord:
     is_continue: bool
     prompt: str
     expects_check: str | None = None
+    allowed_skills: tuple[str, ...] | None = None
 
 
 @dataclass
@@ -82,6 +83,7 @@ class _SessionInfo:
     session_dir: Path
     role: str
     agent: AgentSpec
+    allowed_skills: tuple[str, ...] | None = None
     provider_started: bool = False
 
 
@@ -105,9 +107,14 @@ class FakeAgentLayer:
             dict(available_agents)
             if available_agents is not None
             else {
-                "codex": AvailableAgent(agent="codex", default_model="gpt-test", session_mcp=True),
+                "codex": AvailableAgent(
+                    agent="codex", default_model="gpt-test", session_mcp=True, session_skills=True
+                ),
                 "claude": AvailableAgent(
-                    agent="claude", default_model="opus-test", session_mcp=True
+                    agent="claude",
+                    default_model="opus-test",
+                    session_mcp=True,
+                    session_skills=True,
                 ),
             }
         )
@@ -153,6 +160,7 @@ class FakeAgentLayer:
         prompt_file: Path,
         mcp_config: Path,
         role: str,
+        allowed_skills: tuple[str, ...] | None = None,
     ) -> DispatchResult:
         with self._lock:
             if invocation_id in self._launched:
@@ -163,7 +171,12 @@ class FakeAgentLayer:
         ):
             raise SimulatedCrash(f"Simulated crash before launching {invocation_id}")
 
-        info = _SessionInfo(session_dir=mcp_config.parent, role=role, agent=agent)
+        info = _SessionInfo(
+            session_dir=mcp_config.parent,
+            role=role,
+            agent=agent,
+            allowed_skills=allowed_skills,
+        )
         with self._lock:
             self._sessions[reservation_handle] = info
         return self._execute_turn(
@@ -254,6 +267,7 @@ class FakeAgentLayer:
                     attempt=active_turn.attempt,
                     is_continue=is_continue,
                     prompt=prompt,
+                    allowed_skills=None if is_continue else info.allowed_skills,
                 )
             )
 

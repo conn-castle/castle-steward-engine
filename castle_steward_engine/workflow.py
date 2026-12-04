@@ -72,6 +72,7 @@ class AvailableAgent(BaseModel):
     default_model: NonBlankStr | None = None
     default_reasoning_effort: NonBlankStr | None = None
     session_mcp: bool = False
+    session_skills: bool = False
 
 
 class QuotaReading(BaseModel):
@@ -227,15 +228,49 @@ class Role:
         return dict(self.tools)
 
 
+def validate_allowed_skills(skills: Sequence[str] | None) -> tuple[str, ...] | None:
+    """Validate optional repository skill allowlist (tri-state: None, (), or non-empty unique)."""
+    if skills is None:
+        return None
+    if isinstance(skills, (str, bytes)) or not isinstance(skills, Sequence):
+        raise TypeError(
+            f"allowed_skills must be a sequence of skill names or None, got {type(skills).__name__}"
+        )
+    seen: set[str] = set()
+    validated: list[str] = []
+    for raw in skills:
+        if not isinstance(raw, str):
+            raise TypeError(f"Skill name must be a str, got {type(raw).__name__}")
+        if not raw or raw != raw.strip() or "\x00" in raw:
+            raise ValueError(
+                f"Skill name must be non-empty without NUL bytes or leading/trailing whitespace: "
+                f"{raw!r}"
+            )
+        if raw in seen:
+            raise ValueError(f"Duplicate skill name: {raw!r}")
+        seen.add(raw)
+        validated.append(raw)
+    return tuple(validated)
+
+
 @dataclass(frozen=True)
 class Turn:
-    """Prompt and session parameters returned by an agent node's `ask` callback."""
+    """Prompt and session parameters returned by an agent node's `ask` callback.
+
+    `allowed_skills` uses tri-state semantics on new sessions (`None` loads all repository skills,
+    `()` disables all skills via `--no-skills`, and a non-empty tuple scopes via `--allow-skill`).
+    On a continuation turn, `allowed_skills=None` inherits the existing session's skill scope.
+    """
 
     session: str
     prompt: str
     context: dict[str, JsonValue] = field(default_factory=dict)
     agent: AgentSpec | None = None
     workdir: Path | None = None
+    allowed_skills: tuple[str, ...] | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "allowed_skills", validate_allowed_skills(self.allowed_skills))
 
 
 class Graph[S: BaseModel]:

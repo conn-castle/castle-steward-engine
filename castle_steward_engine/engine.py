@@ -226,6 +226,13 @@ def _check_session_match(session: SessionRecord, node: AgentNode, turn: Turn) ->
         raise EngineError(
             f"Session {session.session_name!r} uses {session.agent}, cannot switch to {turn.agent}"
         )
+    if turn.allowed_skills is not None and (
+        session.allowed_skills is None or set(turn.allowed_skills) != set(session.allowed_skills)
+    ):
+        raise EngineError(
+            f"Session {session.session_name!r} uses allowed_skills={session.allowed_skills!r}, "
+            f"cannot switch to {turn.allowed_skills!r}"
+        )
     if session.role_name != node.role.name:
         raise EngineError(
             f"Session {session.session_name!r} has role {session.role_name!r}, "
@@ -326,6 +333,7 @@ def _reserve_new_session(
         al_handle=res.handle,
         agent_json=turn.agent.model_dump_json(),
         workdir=str(turn.workdir),
+        allowed_skills_json=SessionRecord.encode_allowed_skills(turn.allowed_skills),
         created_at=now,
     )
     turn_rec = _prepare_reserved_turn(
@@ -511,6 +519,7 @@ def _execute_turn(
             prompt_file=turn.prompt_file,
             mcp_config=SessionDir(store.session_dir(session.session_id)).mcp_config_path,
             role=node.role.name,
+            allowed_skills=session.allowed_skills,
         )
     else:
         inv = al.continue_session(

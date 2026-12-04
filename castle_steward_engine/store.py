@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import json
 import os
 import time
 from collections.abc import Iterator, Mapping, Sequence
@@ -19,7 +20,7 @@ from sqlalchemy.orm import registry
 from sqlmodel import Field, MetaData, Session, SQLModel, col, create_engine, or_, select, update
 from sqlmodel.sql.sqltypes import AutoString
 
-from castle_steward_engine.workflow import AgentSpec
+from castle_steward_engine.workflow import AgentSpec, validate_allowed_skills
 
 TurnStatus = Literal["reserved", "running", "completed", "failed", "cancelled"]
 
@@ -90,6 +91,7 @@ class SessionRecord(_StoreBase, table=True):
     al_handle: str
     agent_json: str
     workdir: str
+    allowed_skills_json: str | None = None
     created_at: str
 
     @property
@@ -99,6 +101,16 @@ class SessionRecord(_StoreBase, table=True):
     @property
     def workdir_path(self) -> Path:
         return Path(self.workdir)
+
+    @staticmethod
+    def encode_allowed_skills(skills: tuple[str, ...] | None) -> str | None:
+        return json.dumps(list(skills)) if skills is not None else None
+
+    @property
+    def allowed_skills(self) -> tuple[str, ...] | None:
+        if self.allowed_skills_json is None:
+            return None
+        return validate_allowed_skills(json.loads(self.allowed_skills_json))
 
 
 class TurnRecord(_StoreBase, table=True):

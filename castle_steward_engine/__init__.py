@@ -32,6 +32,7 @@ from castle_steward_engine.workflow import (
     WorkflowNotFoundError,
     load_workflow,
     load_workflows,
+    validate_allowed_skills,
 )
 
 if TYPE_CHECKING:
@@ -115,6 +116,7 @@ __all__ = [
     "events",
     "load_workflow",
     "load_workflows",
+    "validate_allowed_skills",
     "waits",
 ]
 

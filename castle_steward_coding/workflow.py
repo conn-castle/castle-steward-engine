@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -181,6 +181,24 @@ def _eligible_agents(job: JobInfo, checkout: Path) -> dict[str, AvailableAgent]:
     return {name: info for name, info in avail.items() if info.session_mcp}
 
 
+def _require_session_skills(
+    role_name: str,
+    spec: AgentSpec,
+    allowed_skills: tuple[str, ...] | None,
+    eligible: Mapping[str, AvailableAgent],
+) -> None:
+    if allowed_skills is None:
+        return
+    avail = eligible.get(spec.agent)
+    if avail is None or not avail.session_skills:
+        raise ValueError(
+            f"Role {role_name!r} configures allowed_skills={allowed_skills!r}, "
+            f"but agent {spec.agent!r} does not report session_skills support "
+            f"(session_skills=False). Upgrade agent-layer to a version supporting "
+            f"per-session skill scoping or leave allowed_skills unset for this role."
+        )
+
+
 def _prepare_checkout_and_eligible(
     checkout: Path, config: models.CodingConfig, job: JobInfo, *, require_mirror: bool = False
 ) -> tuple[Path, dict[str, AvailableAgent]]:
@@ -205,6 +223,15 @@ def _resolve_common_setup(
         state.input.checkout, config, job, require_mirror=require_mirror
     )
     orchestrator = routing.resolve_agent(state.input.orchestrator or config.orchestrator, eligible)
+    _require_session_skills(
+        ORCHESTRATOR.name, orchestrator, config.allowed_skills.orchestrator, eligible
+    )
+    routing.filter_for_skills(
+        CODER.name, eligible, required=config.allowed_skills.coder is not None
+    )
+    routing.filter_for_skills(
+        REVIEWER.name, eligible, required=config.allowed_skills.reviewer is not None, min_count=2
+    )
     return checkout, config, eligible, orchestrator
 
 
@@ -231,6 +258,8 @@ def _step_resolve_ship_setup(state: models.ShipState, job: JobInfo) -> dict[str,
         policy=config.routing,
         eligible=eligible,
         quota=job.agent_quota(checkout),
+        require_coder_skills=config.allowed_skills.coder is not None,
+        require_reviewer_skills=config.allowed_skills.reviewer is not None,
     )
     update: dict[str, Any] = {
         "setup": models.RunSetup(config=config, orchestrator=orchestrator),
@@ -254,6 +283,8 @@ def _step_assign_agents(state: models.CodeState, job: JobInfo) -> dict[str, Any]
         policy=setup.config.routing,
         eligible=eligible,
         quota=quota,
+        require_coder_skills=setup.config.allowed_skills.coder is not None,
+        require_reviewer_skills=setup.config.allowed_skills.reviewer is not None,
     )
     return {"assignment": assignment}
 
@@ -376,6 +407,7 @@ def _code_review_items(state: models.WorkflowState) -> list[models.CodeReviewIte
     rev = _revision(state)
     blocking = state.blocking_findings()
     human_instructions = state.review_code_instructions()
+    reviewer_skills = _setup(state).config.allowed_skills.reviewer
     return [
         models.CodeReviewItem(
             reviewer=r.profile,
@@ -387,6 +419,7 @@ def _code_review_items(state: models.WorkflowState) -> list[models.CodeReviewIte
             reviewed_head=rev.head_sha,
             human_instructions=human_instructions,
             prior_findings=tuple(f for f in blocking if f.reviewer == r.profile),
+            allowed_skills=reviewer_skills,
         )
         for r in state.assignment.reviewers
     ]
@@ -525,6 +558,7 @@ def _add_code_review_loop[S: models.WorkflowState](
             context={"open_finding_ids": [f.id for f in item.prior_findings]},
             agent=item.agent,
             workdir=item.checkout,
+            allowed_skills=item.allowed_skills,
         ),
         then=lambda item, r: {"code_reviews": [item.to_review(r)]},
     )
@@ -545,6 +579,7 @@ def _add_code_review_loop[S: models.WorkflowState](
             },
             agent=s.coder_agent(),
             workdir=s.input.checkout,
+            allowed_skills=_setup(s).config.allowed_skills.coder,
         ),
         then=_on_review_response,
     )
@@ -598,6 +633,7 @@ def _add_code_stage[S: models.CodeStateBase](
             prompt=prompts.coordinate_prompt(s),
             agent=_setup(s).orchestrator,
             workdir=s.input.checkout,
+            allowed_skills=_setup(s).config.allowed_skills.orchestrator,
         ),
         then=lambda _s, r: {
             "coordination": models.TaskClassification(
@@ -622,6 +658,7 @@ def _add_code_stage[S: models.CodeStateBase](
             },
             agent=s.coder_agent(),
             workdir=s.input.checkout,
+            allowed_skills=_setup(s).config.allowed_skills.coder,
         ),
         then=lambda s, r: _replace_latest_revision(s, head_sha=r.head_sha),
     )
@@ -650,6 +687,7 @@ def _resolve_pr_blockers_turn(state: models.ShipStateBase) -> Turn:
         },
         agent=state.coder_agent(),
         workdir=state.input.checkout,
+        allowed_skills=_setup(state).config.allowed_skills.coder,
     )
 
 
@@ -691,6 +729,7 @@ def _add_ship_stage[S: models.ShipStateBase](g: Graph[S]) -> None:
             prompt=prompts.triage_repair_prompt(s),
             agent=_setup(s).orchestrator,
             workdir=s.input.checkout,
+            allowed_skills=_setup(s).config.allowed_skills.orchestrator,
         ),
         then=lambda s, r: _replace_latest_revision(s, triage=r),
     )
@@ -709,6 +748,7 @@ def _add_ship_stage[S: models.ShipStateBase](g: Graph[S]) -> None:
             },
             agent=s.coder_agent(),
             workdir=s.input.checkout,
+            allowed_skills=_setup(s).config.allowed_skills.coder,
         ),
         then=lambda s, r: {
             "pr": models.PullRequest.ship(s.pr, number=r.pr_number, head_sha=r.head_sha)
@@ -725,6 +765,7 @@ def _add_ship_stage[S: models.ShipStateBase](g: Graph[S]) -> None:
             prompt=prompts.merge_gate_prompt(s),
             agent=_setup(s).orchestrator,
             workdir=s.input.checkout,
+            allowed_skills=_setup(s).config.allowed_skills.orchestrator,
         ),
         then=lambda s, r: {"pr": _pr(s).update_current(verdict=r)},
     )
@@ -834,6 +875,7 @@ def _add_human_code_review_stage[S: models.CodeState](
             context={"checkout": str(s.input.checkout), "baseline": s.head},
             agent=s.coder_agent(),
             workdir=s.input.checkout,
+            allowed_skills=_setup(s).config.allowed_skills.coder,
         ),
         then=_on_human_review_response,
     )
@@ -846,6 +888,7 @@ def _add_human_code_review_stage[S: models.CodeState](
             prompt=prompts.triage_human_follow_up_prompt(s),
             agent=_setup(s).orchestrator,
             workdir=s.input.checkout,
+            allowed_skills=_setup(s).config.allowed_skills.orchestrator,
         ),
         then=lambda s, r: _replace_latest_revision(s, human_triage=r),
     )

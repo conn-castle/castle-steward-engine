@@ -66,19 +66,24 @@ def test_assign_single_agent_resolves_defaults_and_rejects_unavailable_or_blocke
             assign_single_agent(AgentSpec(agent="codex"), eligible=eligible, quota=blocked_quota)
 
 
-def test_single_agent_code_workflow_end_to_end_and_quota_gates(tmp_path: Path) -> None:
+def test_single_agent_code_workflow_end_to_end_and_quota_gates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     repo = _init_repo(tmp_path)
     workflows = {"single-agent-code": SINGLE_AGENT_CODE_WORKFLOW}
     expected = AgentSpec(agent="codex", model="gpt-6.2-sol", reasoning_effort="high")
+    commits = 0
 
     def handler(ctx: FakeTurnContext) -> None:
+        nonlocal commits
         t, chk = ctx.active_turn.expects_tool, ctx.active_turn.expects_check
         if t == "submit_assessment":
             ctx.call_tool(t, {"difficulty": "medium", "rationale": "moderate"})
         elif t == "submit_code_review":
             ctx.call_tool(t, {"approved": True, "summary": "lgtm", "blocking_findings": []})
         elif chk == "commit":
-            _commit(repo, "feat.py", "v = 1\n", "feat")
+            commits += 1
+            _commit(repo, "feat.py", f"v = {commits}\n", f"feat-{commits}")
             assert not ctx.call_tool("check_done", {}).is_error
 
     al = FakeAgentLayer(workflows, handler, available_agents=_CODEX_ONLY)
@@ -97,9 +102,26 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(tmp_path: Path) -
         assert reloaded.assignment.reviewers[0].agent == expected
         assert [r.reviewer for r in reloaded.code_reviews] == ["single_reviewer"]
 
-    assert all(c.agent == expected for c in al.calls)
+    assert all(c.agent == expected and c.allowed_skills is None for c in al.calls)
     assert {c.role for c in al.calls} == {"orchestrator", "coder", "reviewer"}
     assert len({c.handle for c in al.calls}) == 3
+
+    job_in = {"task": "Add feature", "checkout": repo, "agent": AgentSpec(agent="codex")}
+    monkeypatch.setenv("STEW_ENGINE_CODING_ALLOWED_SKILLS", '{"coder": ["s1"], "reviewer": []}')
+    al_no = FakeAgentLayer(workflows, handler, available_agents=_CODEX_ONLY)
+    with (
+        Engine(state_dir=tmp_path / "no-sk", agent_layer=al_no, workflows=workflows) as eng,
+        pytest.raises(ValueError, match=r"session_skills.*agent-layer"),
+    ):
+        eng.run(eng.start("single-agent-code", job_in))
+    assert al_no.calls == []
+    codex_sk = {"codex": _CODEX_ONLY["codex"].model_copy(update={"session_skills": True})}
+    al_sk = FakeAgentLayer(workflows, handler, available_agents=codex_sk)
+    with Engine(state_dir=tmp_path / "sk", agent_layer=al_sk, workflows=workflows) as eng:
+        assert eng.run(eng.start("single-agent-code", job_in)).phase == "completed"
+    expected_sk = [("orchestrator", None), ("coder", ("s1",)), ("reviewer", ())]
+    assert [(c.role, c.allowed_skills) for c in al_sk.calls] == expected_sk
+    monkeypatch.delenv("STEW_ENGINE_CODING_ALLOWED_SKILLS")
 
     # Fail-fast quota block in resolve_setup before coordinate runs
     al_blocked = FakeAgentLayer(

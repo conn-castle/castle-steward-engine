@@ -90,6 +90,7 @@ class AgentLayerClient(Protocol):
         prompt_file: Path,
         mcp_config: Path,
         role: str,
+        allowed_skills: tuple[str, ...] | None = None,
     ) -> DispatchResult: ...
 
     def reserve_continue(self, workdir: Path, handle: str) -> DispatchResult: ...
@@ -275,12 +276,15 @@ class AgentLayer:
                 continue
             mcp_cfg = entry.get("session_mcp_servers")
             session_mcp = bool(isinstance(mcp_cfg, dict) and mcp_cfg.get("supported"))
+            skills_cfg = entry.get("session_skills")
+            session_skills = bool(isinstance(skills_cfg, dict) and skills_cfg.get("supported"))
             agent = AvailableAgent.model_validate(
                 {
                     "agent": str(entry["agent"]),
                     "default_model": _configured_opt(entry.get("model")),
                     "default_reasoning_effort": _configured_opt(entry.get("reasoning_effort")),
                     "session_mcp": session_mcp,
+                    "session_skills": session_skills,
                 }
             )
             result[agent.agent] = agent
@@ -317,6 +321,7 @@ class AgentLayer:
         prompt_file: Path,
         mcp_config: Path,
         role: str,
+        allowed_skills: tuple[str, ...] | None = None,
     ) -> DispatchResult:
         args = [
             "start",
@@ -337,6 +342,12 @@ class AgentLayer:
             args.extend(["--model", agent.model])
         if agent.reasoning_effort:
             args.extend(["--reasoning-effort", agent.reasoning_effort])
+        if allowed_skills is not None:
+            if not allowed_skills:
+                args.append("--no-skills")
+            else:
+                for skill in allowed_skills:
+                    args.extend(["--allow-skill", skill])
         proc = self._run(args, workdir=workdir, allow_exit_codes=(ALREADY_STARTED_EXIT_CODE,))
         if proc.returncode == ALREADY_STARTED_EXIT_CODE:
             return self.inspect(workdir, invocation_id)

@@ -95,6 +95,8 @@ def _step_resolve_single_setup(state: SingleAgentCodeState, job: JobInfo) -> dic
     checkout, eligible = workflow._prepare_checkout_and_eligible(state.input.checkout, config, job)
     resolved = routing.resolve_agent(state.input.agent, eligible)
     _check_single_agent(resolved, eligible=eligible, quota=job.agent_quota(checkout))
+    for role_name, skills in config.allowed_skills.items():
+        workflow._require_session_skills(role_name, resolved, skills, eligible)
     return {"setup": models.RunSetup(config=config, orchestrator=resolved)}
 
 
