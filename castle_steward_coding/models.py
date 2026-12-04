@@ -444,6 +444,9 @@ class WorkflowState(BaseModel, ABC):
     finding_responses: AppendList[FindingResponse] = Field(
         default_factory=list
     )  # Coder responses to blocking findings
+    review_escalations: AppendList[ReviewEscalationRecord] = Field(
+        default_factory=list
+    )  # Human escalations in the code-review loop
 
     @property
     @abstractmethod
@@ -529,12 +532,6 @@ class WorkflowState(BaseModel, ABC):
                     deferred.append(FindingStatus.from_finding(rec.reviewer, finding, resp))
         return tuple(deferred)
 
-
-class ReviewEscalationState(WorkflowState):
-    """Shared code-review escalation channel for interactive coding workflows."""
-
-    review_escalations: AppendList[ReviewEscalationRecord] = Field(default_factory=list)
-
     def address_review_instructions(self) -> str | None:
         last = self.review_escalations[-1] if self.review_escalations else None
         if (
@@ -607,14 +604,14 @@ class CodeStateBase(WorkflowState):
         return self.input.task
 
 
-class CodeState(CodeStateBase, ReviewEscalationState):
+class CodeState(CodeStateBase):
     """Durable checkpoint state for `code`."""
 
     input: CodeInput
     assignment: Assignment | None = None
 
 
-class ShipStateBase(ReviewEscalationState):
+class ShipStateBase(WorkflowState):
     """Shared PR, feedback, escalation, and retry channels for `ship` and `code-and-ship`."""
 
     input: _WorkflowInput

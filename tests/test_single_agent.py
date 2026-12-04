@@ -232,7 +232,6 @@ def test_single_agent_entry_point_mcp_discovery_and_boundaries(tmp_path: Path) -
 def test_single_agent_code_exits_at_review_cap_and_stall_without_escalating(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert "review_escalations" not in SingleAgentCodeState.model_fields
     workflows = {"single-agent-code": SINGLE_AGENT_CODE_WORKFLOW}
 
     for name, cap, stall, expected_rounds in (("cap", 2, False, 2), ("stall", 3, True, 1)):

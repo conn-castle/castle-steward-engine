@@ -17,7 +17,6 @@ from castle_steward_coding.models import (
     PrCommentStatus,
     PullRequest,
     RepairCause,
-    ReviewEscalationState,
     ShipStateBase,
     WorkflowState,
 )
@@ -314,11 +313,7 @@ def address_review_prompt(state: WorkflowState) -> str:
         tpl.ADDRESS_REVIEW,
         head=state.head,
         reviews=_format_code_reviews(state.blocking_code_reviews()),
-        human_instructions=_format_human_instructions(
-            state.address_review_instructions()
-            if isinstance(state, ReviewEscalationState)
-            else None
-        ),
+        human_instructions=_format_human_instructions(state.address_review_instructions()),
     )
 
 

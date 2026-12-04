@@ -56,7 +56,6 @@ from castle_steward_coding.models import (
     PullRequest,
     RepairTriageVerdict,
     ReviewEscalationRecord,
-    ReviewEscalationState,
     RunSetup,
     ShipStateBase,
     VerifiedPr,
@@ -1505,7 +1504,7 @@ def test_input_checkout_and_submission_constraints(tmp_path: Path) -> None:
 
 def test_composable_state_schemas_and_input_invariants(tmp_path: Path) -> None:
     inp = CodeInput(task="t", checkout=tmp_path)
-    for abstract_cls in (WorkflowState, ReviewEscalationState, ShipStateBase):
+    for abstract_cls in (WorkflowState, ShipStateBase):
         with pytest.raises(TypeError):
             abstract_cls(input=inp)  # type: ignore[abstract]
     assert set(CodeState.model_fields) == {

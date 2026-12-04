@@ -369,11 +369,7 @@ def _code_review_items(state: models.WorkflowState) -> list[models.CodeReviewIte
     assert state.assignment is not None
     rev = _revision(state)
     blocking = state.blocking_findings()
-    human_instructions = (
-        state.review_code_instructions()
-        if isinstance(state, models.ReviewEscalationState)
-        else None
-    )
+    human_instructions = state.review_code_instructions()
     return [
         models.CodeReviewItem(
             reviewer=r.profile,
@@ -405,15 +401,12 @@ def _route_code_reviews(state: models.WorkflowState) -> str:
 
 
 def _route_address_review(state: models.WorkflowState) -> str:
-    if (
-        isinstance(state, models.ReviewEscalationState)
-        and state.proceed_with_instructions_escalation() is not None
-    ):
+    if state.proceed_with_instructions_escalation() is not None:
         return "proceed"
     return "review" if state.head != state.latest_code_review_head() else "stalled"
 
 
-def _route_review_escalation(state: models.ReviewEscalationState) -> str:
+def _route_review_escalation(state: models.WorkflowState) -> str:
     assert state.review_escalations
     return state.review_escalations[-1].action.value
 
@@ -480,7 +473,7 @@ def _route_ship_entry(state: models.ShipStateBase) -> str:
 # --- Declarative graph ---
 
 
-def _apply_review_response(
+def _on_review_response(
     state: models.WorkflowState, resp: tools.ReviewResponseSubmission
 ) -> dict[str, Any]:
     update: dict[str, Any] = {"finding_responses": list(resp.responses)}
@@ -524,7 +517,7 @@ def _add_code_review_loop[S: models.WorkflowState](
             agent=s.coder_agent(),
             workdir=s.input.checkout,
         ),
-        then=_apply_review_response,
+        then=_on_review_response,
     )
     g.fan_out("dispatch_code_review", "review_code", models.CodeReviewItem, _code_review_items)
     g.edge("review_code", "collect_code_reviews")
@@ -540,13 +533,11 @@ def _add_code_review_loop[S: models.WorkflowState](
     )
 
 
-def _add_review_escalation[S: models.ReviewEscalationState](
-    g: Graph[S], *, after_review: str
-) -> None:
+def _add_review_escalation[S: models.WorkflowState](g: Graph[S], *, after_review: str) -> None:
     g.wait(
         "escalate_code_review_stuck",
-        ask=coding_waits.CodeReviewStuckWait.ask,
-        then=coding_waits.CodeReviewStuckWait.apply,
+        ask=coding_waits.ask_code_review_stuck,
+        then=coding_waits.on_code_review_stuck,
     )
     g.branch(
         "escalate_code_review_stuck",
@@ -633,7 +624,7 @@ def _resolve_pr_blockers_turn(state: models.ShipStateBase) -> Turn:
     )
 
 
-def _apply_pr_resolution(
+def _on_pr_resolution(
     state: models.ShipStateBase, resp: tools.PrResolutionSubmission
 ) -> dict[str, Any]:
     by_id = {c.id: c for c in state.pr_comments}
@@ -722,20 +713,20 @@ def _add_ship_stage[S: models.ShipStateBase](g: Graph[S]) -> None:
     )
     g.wait(
         "ask_pr_approval",
-        ask=coding_waits.PrApprovalWait.ask,
-        then=coding_waits.PrApprovalWait.apply,
+        ask=coding_waits.ask_pr_approval,
+        then=coding_waits.on_pr_approval,
     )
     g.agent(
         "resolve_pr_blockers",
         role=CODER,
         expects=tools.PrResolutionSubmission,
         ask=_resolve_pr_blockers_turn,
-        then=_apply_pr_resolution,
+        then=_on_pr_resolution,
     )
     g.wait(
         "escalate_pr_stuck",
-        ask=coding_waits.PrStuckWait.ask,
-        then=coding_waits.PrStuckWait.apply,
+        ask=coding_waits.ask_pr_stuck,
+        then=coding_waits.on_pr_stuck,
     )
     g.step("merge_exact_head", _step_merge_exact_head)
     g.step("verify_merge", _step_verify_merge)
