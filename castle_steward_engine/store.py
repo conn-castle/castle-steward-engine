@@ -28,6 +28,7 @@ _DB_FILENAME = "engine.db"
 _LOCKS_DIRNAME = "locks"
 _SESSIONS_DIRNAME = "sessions"
 _ARTIFACTS_DIRNAME = "artifacts"
+_EVENTS_DIRNAME = "events"
 SQLITE_BUSY_TIMEOUT_SECONDS = 5.0
 _LOCK_FILE_MODE = 0o600
 _JOB_LOCK_RETRY_ATTEMPTS = 10
@@ -196,6 +197,9 @@ class Store:
         path = self.state_dir / _ARTIFACTS_DIRNAME / str(job_id)
         path.mkdir(parents=True, exist_ok=True)
         return path
+
+    def events_path(self, job_id: UUID) -> Path:
+        return self.state_dir / _EVENTS_DIRNAME / f"{job_id}.jsonl"
 
     def close(self) -> None:
         self._engine.dispose()

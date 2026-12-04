@@ -253,6 +253,7 @@ class TextReply(BaseModel):
 
     model_config = _WAIT_MODEL_CONFIG
 
+    type: Literal["text"] = "text"
     text: NonBlankStr
 
 
@@ -261,6 +262,7 @@ class ChoiceReply(BaseModel):
 
     model_config = _WAIT_MODEL_CONFIG
 
+    type: Literal["choice"] = "choice"
     choice: NonBlankStr
     note: NonBlankStr | None = None
 
@@ -292,6 +294,7 @@ class CodeReviewReply(BaseModel):
 
     model_config = _WAIT_MODEL_CONFIG
 
+    type: Literal["code_review"] = "code_review"
     approved: StrictBool
     summary: NonBlankStr | None = None
     comments: tuple[CodeComment, ...] = ()
@@ -308,6 +311,7 @@ class HtmlReviewReply(BaseModel):
 
     model_config = _WAIT_MODEL_CONFIG
 
+    type: Literal["html_review"] = "html_review"
     approved: StrictBool
     summary: NonBlankStr | None = None
     comments: tuple[HtmlComment, ...] = ()
@@ -319,7 +323,10 @@ class HtmlReviewReply(BaseModel):
         return self
 
 
-WaitReply = TextReply | ChoiceReply | CodeReviewReply | HtmlReviewReply
+WaitReply = Annotated[
+    TextReply | ChoiceReply | CodeReviewReply | HtmlReviewReply,
+    Field(discriminator="type"),
+]
 
 
 def is_wait(value: Any) -> TypeIs[Wait]:

@@ -12,7 +12,7 @@ from typing import Annotated, Any, Literal, cast
 from uuid import UUID, uuid4
 
 from langgraph.checkpoint.sqlite import SqliteSaver
-from langgraph.errors import GraphDrained
+from langgraph.errors import GraphDrained, GraphInterrupt
 from langgraph.graph import END as LG_END
 from langgraph.graph import START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
@@ -31,6 +31,21 @@ from castle_steward_engine.agent_layer import (
     AgentLayer,
     AgentLayerClient,
     NoProviderConversationError,
+)
+from castle_steward_engine.events import (
+    AgentWaitOpenedEvent,
+    JobEvent,
+    JobFailedEvent,
+    ReplyRecordedEvent,
+    RunEvent,
+    StepEvent,
+    TurnCompletedEvent,
+    TurnOutcome,
+    TurnStartedEvent,
+    TurnTerminalStatus,
+    WaitOpenedEvent,
+    append_event,
+    read_events,
 )
 from castle_steward_engine.mcp_server import (
     INVALID_OUTCOME_FILENAME,
@@ -68,6 +83,11 @@ from castle_steward_engine.workflow import (
 )
 
 Phase = Literal["pending", "running", "paused", "stopping", "stopped", "completed", "failed"]
+_END_JOB_EVENT_TYPE: dict[Phase, Literal["job_completed", "job_stopped", "job_paused"]] = {
+    "completed": "job_completed",
+    "stopped": "job_stopped",
+    "paused": "job_paused",
+}
 _JSON_ADAPTER: TypeAdapter[Any] = TypeAdapter(Any)
 
 
@@ -136,6 +156,7 @@ class _RunContext:
     workflow: Workflow
     job_id: UUID
     artifacts_dir: Path
+    existing_wait_ids: frozenset[str] = frozenset()
 
 
 class _StoreRunControl(RunControl):
@@ -390,21 +411,50 @@ def _reserve_turn(
     )
 
 
+def _emit_turn_completed(
+    ctx: _RunContext,
+    node_name: str,
+    executed: tuple[SessionRecord, TurnRecord] | None,
+    *,
+    status: TurnTerminalStatus,
+    outcome: TurnOutcome,
+) -> None:
+    if executed is None:
+        return
+    session, turn = executed
+    ctx.engine._emit(
+        ctx.job_id,
+        TurnCompletedEvent,
+        node=node_name,
+        session_name=turn.session_name,
+        turn_key=turn.turn_key,
+        attempt=turn.attempt,
+        agent=session.agent,
+        prompt_path=turn.prompt_file,
+        status=status,
+        outcome=outcome,
+    )
+
+
 def _wait_and_finalize(
-    store: Store,
-    al: AgentLayerClient,
-    workdir: Path,
+    ctx: _RunContext,
+    session: SessionRecord,
     node_name: str,
     turn: TurnRecord,
 ) -> Path:
-    outcome = al.wait(workdir, turn.al_invocation_id)
-    final_status: TurnStatus = (
+    outcome = ctx.engine.agent_layer.wait(session.workdir_path, turn.al_invocation_id)
+    final_status: TurnTerminalStatus = (
         "completed"
         if outcome.state == "completed"
         else ("cancelled" if outcome.state == "cancelled" else "failed")
     )
-    store.update_turn_status(turn.job_id, turn.turn_key, turn.attempt, final_status, completed=True)
+    ctx.engine.store.update_turn_status(
+        turn.job_id, turn.turn_key, turn.attempt, final_status, completed=True
+    )
     if final_status != "completed":
+        _emit_turn_completed(
+            ctx, node_name, (session, turn), status=final_status, outcome=final_status
+        )
         detail = f": {outcome.error}" if outcome.error else ""
         raise TurnFailed(
             f"Turn {turn.turn_key} on node {node_name!r} ended with status {final_status!r}{detail}"
@@ -419,8 +469,8 @@ def _execute_turn(
     *,
     turn_key: str,
     prompt: str,
-) -> Path:
-    """Drive one `(job_id, turn_key)` to `completed` and return its turn directory."""
+) -> tuple[Path, tuple[SessionRecord, TurnRecord] | None]:
+    """Drive `(job_id, turn_key)` to `completed`; return `(turn_dir, (session, turn) | None)`."""
     store = ctx.engine.store
     al = ctx.engine.agent_layer
     job_id = ctx.job_id
@@ -428,10 +478,10 @@ def _execute_turn(
     prev = store.get_latest_turn(job_id, turn_key)
 
     if prev is not None and prev.status == "completed":
-        return prev.prompt_file.parent
+        return prev.prompt_file.parent, None
     if prev is not None and prev.status == "running":
         session = _require_session(store, job_id, session_name, turn_key)
-        return _wait_and_finalize(store, al, session.workdir_path, node.name, prev)
+        return _wait_and_finalize(ctx, session, node.name, prev), (session, prev)
 
     if prev is not None and prev.status == "reserved":
         session = _require_session(store, job_id, session_name, turn_key)
@@ -477,7 +527,17 @@ def _execute_turn(
         al_handle=inv.handle,
         al_invocation_id=inv.invocation_id,
     )
-    return _wait_and_finalize(store, al, session.workdir_path, node.name, running_turn)
+    ctx.engine._emit(
+        job_id,
+        TurnStartedEvent,
+        node=node.name,
+        session_name=running_turn.session_name,
+        turn_key=running_turn.turn_key,
+        attempt=running_turn.attempt,
+        agent=session.agent,
+        prompt_path=running_turn.prompt_file,
+    )
+    return _wait_and_finalize(ctx, session, node.name, running_turn), (session, running_turn)
 
 
 def _mark_turn_failed(ctx: _RunContext, turn_key: str) -> None:
@@ -499,6 +559,35 @@ def _format_wait_reply_prompt(reply: WaitReply) -> str:
         else reply.model_dump_json(indent=2, exclude_none=True)
     )
     return f"Human reply to your question:\n\n{body}"
+
+
+def _interrupt_wait(
+    ctx: _RunContext,
+    node_name: str,
+    wait_spec: Wait,
+    *,
+    session: SessionRecord | None = None,
+) -> Any:
+    try:
+        return interrupt({"node": node_name, "wait": wait_spec.model_dump(mode="json")})
+    except GraphInterrupt as exc:
+        interrupts: Sequence[Interrupt] = exc.args[0]
+        if interrupts and (wait_id := interrupts[0].id) not in ctx.existing_wait_ids:
+            if session is None:
+                ctx.engine._emit(
+                    ctx.job_id, WaitOpenedEvent, wait_id=wait_id, node=node_name, wait=wait_spec
+                )
+            else:
+                ctx.engine._emit(
+                    ctx.job_id,
+                    AgentWaitOpenedEvent,
+                    wait_id=wait_id,
+                    node=node_name,
+                    session_name=session.session_name,
+                    agent=session.agent,
+                    wait=wait_spec,
+                )
+        raise
 
 
 def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[_RunContext]) -> dict[str, Any]:
@@ -523,7 +612,9 @@ def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[_RunContext]) 
     while True:
         _check_drain(runtime)
         turn_key = f"{task_id}:{round_index}"
-        turn_dir = _execute_turn(ctx, node, initial_turn, turn_key=turn_key, prompt=prompt)
+        turn_dir, executed = _execute_turn(
+            ctx, node, initial_turn, turn_key=turn_key, prompt=prompt
+        )
 
         try:
             kind, payload = SessionDir.read_outcome(
@@ -534,11 +625,15 @@ def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[_RunContext]) 
             atomic_write_text(turn_dir / INVALID_OUTCOME_FILENAME, detail)
             (turn_dir / SUBMISSION_FILENAME).unlink(missing_ok=True)
             if not nudged:
+                _emit_turn_completed(
+                    ctx, node.name, executed, status="completed", outcome="invalid"
+                )
                 nudged = True
                 prompt = _invalid_outcome_nudge(expects_tool, detail)
                 round_index += 1
                 continue
             _mark_turn_failed(ctx, turn_key)
+            _emit_turn_completed(ctx, node.name, executed, status="failed", outcome="invalid")
             target = expects_tool or CHECK_DONE_TOOL_NAME
             raise IncompleteWork(
                 f"Node {node.name!r} ended with invalid state after {target} nudge: {detail}"
@@ -546,21 +641,30 @@ def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[_RunContext]) 
 
         if kind == "question":
             assert is_wait(payload)
+            _emit_turn_completed(ctx, node.name, executed, status="completed", outcome="question")
             wait_spec = _attach_session_context(payload, initial_turn.session)
-            raw_answer = interrupt({"node": node.name, "wait": wait_spec.model_dump(mode="json")})
+            session = (
+                executed[0]
+                if executed is not None
+                else _require_session(ctx.engine.store, ctx.job_id, initial_turn.session, turn_key)
+            )
+            raw_answer = _interrupt_wait(ctx, node.name, wait_spec, session=session)
             reply = validate_wait_reply(wait_spec, raw_answer)
             prompt = _format_wait_reply_prompt(reply)
             round_index += 1
             continue
         if kind == "submission":
+            _emit_turn_completed(ctx, node.name, executed, status="completed", outcome="submission")
             return node.then(state, payload)
 
         if not nudged:
+            _emit_turn_completed(ctx, node.name, executed, status="completed", outcome="missing")
             nudged = True
             prompt = _missing_outcome_nudge(expects_tool)
             round_index += 1
             continue
         _mark_turn_failed(ctx, turn_key)
+        _emit_turn_completed(ctx, node.name, executed, status="failed", outcome="missing")
         target = expects_tool or CHECK_DONE_TOOL_NAME
         raise IncompleteWork(f"Node {node.name!r} ended without calling {target} after nudge.")
 
@@ -645,6 +749,7 @@ def _make_step_runner(
     def _run(state: Any, runtime: Runtime[_RunContext]) -> dict[str, Any]:
         _check_drain(runtime)
         ctx = runtime.context
+        ctx.engine._emit(ctx.job_id, StepEvent, type="step_started", node=node.name)
         job_info = JobInfo(
             job_id=ctx.job_id,
             artifacts_dir=ctx.artifacts_dir,
@@ -652,7 +757,9 @@ def _make_step_runner(
             _quota_fn=ctx.engine.agent_layer.quota,
             _check_stop_fn=lambda: _check_drain(runtime),
         )
-        return _validate_state_update(node.name, validators, node.fn(state, job_info))
+        update = _validate_state_update(node.name, validators, node.fn(state, job_info))
+        ctx.engine._emit(ctx.job_id, StepEvent, type="step_completed", node=node.name)
+        return update
 
     return _run
 
@@ -668,7 +775,7 @@ def _make_wait_runner(
                 f"Wait node {node.name!r} ask() must return a Wait variant, "
                 f"got {type(wait_spec).__name__}"
             )
-        raw_reply = interrupt({"node": node.name, "wait": wait_spec.model_dump(mode="json")})
+        raw_reply = _interrupt_wait(runtime.context, node.name, wait_spec)
         reply = validate_wait_reply(wait_spec, raw_reply)
         return _validate_state_update(node.name, validators, node.then(state, reply))
 
@@ -773,6 +880,43 @@ class Engine:
     def _thread_config(self, job_id: UUID) -> dict[str, dict[str, str]]:
         return {"configurable": {"thread_id": str(job_id)}}
 
+    def _emit(self, job_id: UUID, event_cls: type[Any], **fields: Any) -> None:
+        append_event(self.store.events_path(job_id), event_cls, job_id=job_id, **fields)
+
+    def _snapshot_status(self, job_id: UUID, *, running: bool) -> JobStatus:
+        job = self.store.get_job(job_id)
+        wf = self._get_workflow(job.workflow)
+        snap = self._get_compiled(wf).get_state(cast(Any, self._thread_config(job_id)))
+        active_turns = [
+            ActiveTurnInfo.model_validate(t, from_attributes=True)
+            for t in self.store.list_active_turns(job_id)
+        ]
+        answered_ids = set(
+            self.store.get_replies(job_id, [intr.id for intr in snap.interrupts]).keys()
+        )
+        pending_waits = [
+            _parse_pending_wait(intr, answered=intr.id in answered_ids) for intr in snap.interrupts
+        ]
+        phase = _derive_phase(
+            running=running,
+            stop_pending=job.stop_pending,
+            last_error=job.last_error,
+            has_checkpoint=snap.created_at is not None,
+            has_next=bool(snap.next),
+            has_interrupts=bool(snap.interrupts),
+        )
+        return JobStatus(
+            job_id=job.job_id,
+            workflow=job.workflow,
+            workflow_version=job.workflow_version,
+            phase=phase,
+            last_error=job.last_error,
+            next_nodes=list(snap.next),
+            pending_waits=pending_waits,
+            active_turns=active_turns,
+            state=_dump_json_state(snap.values),
+        )
+
     def start(self, workflow: str, raw_input: BaseModel | dict[str, Any]) -> UUID:
         """Validate input and record a pending job without executing it."""
         wf = self._get_workflow(workflow)
@@ -825,6 +969,7 @@ class Engine:
 
         validated = validate_wait_reply(pending.wait, value)
         self.store.record_reply(job_id, wait_id, validated.model_dump_json())
+        self._emit(job_id, ReplyRecordedEvent, wait_id=wait_id, node=pending.node, reply=validated)
 
     def stop(self, job_id: UUID) -> None:
         """Request cooperative stop for `job_id`."""
@@ -862,11 +1007,13 @@ class Engine:
             if should_invoke:
                 self.store.ack_stop(job_id)
                 self.store.set_last_error(job_id, None)
+                self._emit(job_id, JobEvent, type="job_started")
                 ctx = _RunContext(
                     engine=self,
                     workflow=wf,
                     job_id=job_id,
                     artifacts_dir=self.store.artifacts_dir(job_id),
+                    existing_wait_ids=frozenset(intr.id for intr in snap.interrupts),
                 )
                 control = _StoreRunControl(self.store, job_id)
                 try:
@@ -876,48 +1023,34 @@ class Engine:
                 except GraphDrained:
                     pass
                 except Exception as exc:
-                    self.store.set_last_error(job_id, f"{type(exc).__name__}: {exc}")
+                    err = f"{type(exc).__name__}: {exc}"
+                    self.store.set_last_error(job_id, err)
+                    try:
+                        self._emit(job_id, JobFailedEvent, error=err)
+                    except Exception as emit_exc:
+                        exc.add_note(f"Failed to append JobFailedEvent: {emit_exc}")
                     raise
+                status = self._snapshot_status(job_id, running=False)
+                if (end_type := _END_JOB_EVENT_TYPE.get(status.phase)) is not None:
+                    self._emit(job_id, JobEvent, type=end_type)
+                return status
 
-        return self.inspect(job_id)
+            return self._snapshot_status(job_id, running=False)
+
+    def events(
+        self,
+        job_id: UUID,
+        *,
+        after_seq: int = 0,
+        limit: int | None = None,
+    ) -> list[RunEvent]:
+        """Read validated append-only run events for `job_id` with `seq > after_seq`."""
+        self.store.get_job(job_id)
+        return read_events(self.store.events_path(job_id), after_seq=after_seq, limit=limit)
 
     def inspect(self, job_id: UUID) -> JobStatus:
         """Non-blocking snapshot of job phase, pending waits, active turns, and state."""
-        job = self.store.get_job(job_id)
-        wf = self._get_workflow(job.workflow)
-        running = self.store.is_running(job_id)
-        snap = self._get_compiled(wf).get_state(cast(Any, self._thread_config(job_id)))
-        active_turns = [
-            ActiveTurnInfo.model_validate(t, from_attributes=True)
-            for t in self.store.list_active_turns(job_id)
-        ]
-
-        answered_ids = set(
-            self.store.get_replies(job_id, [intr.id for intr in snap.interrupts]).keys()
-        )
-        pending_waits = [
-            _parse_pending_wait(intr, answered=intr.id in answered_ids) for intr in snap.interrupts
-        ]
-
-        phase = _derive_phase(
-            running=running,
-            stop_pending=job.stop_pending,
-            last_error=job.last_error,
-            has_checkpoint=snap.created_at is not None,
-            has_next=bool(snap.next),
-            has_interrupts=bool(snap.interrupts),
-        )
-        return JobStatus(
-            job_id=job.job_id,
-            workflow=job.workflow,
-            workflow_version=job.workflow_version,
-            phase=phase,
-            last_error=job.last_error,
-            next_nodes=list(snap.next),
-            pending_waits=pending_waits,
-            active_turns=active_turns,
-            state=_dump_json_state(snap.values),
-        )
+        return self._snapshot_status(job_id, running=self.store.is_running(job_id))
 
 
 def _derive_phase(

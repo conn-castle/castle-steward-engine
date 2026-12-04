@@ -46,6 +46,7 @@ from castle_steward_engine import (
     UnknownWaitError,
     Workflow,
     WorkflowVersionMismatchError,
+    events,
     waits,
 )
 from castle_steward_engine.agent_layer import EXIT_QUOTA_NONE, EXIT_QUOTA_PARTIAL
@@ -1523,6 +1524,138 @@ def test_agent_ask_all_wait_types(tmp_path: Path) -> None:
                     eng.reply(jid, pw.wait_id, {"choice": "x"})
             eng.reply(jid, pw.wait_id, good)
         assert eng.run(jid).phase == "completed"
+        reply_types = [
+            type(e.reply) for e in eng.events(jid) if isinstance(e, events.ReplyRecordedEvent)
+        ]
+        assert reply_types == [
+            waits.TextReply,
+            waits.ChoiceReply,
+            waits.CodeReviewReply,
+            waits.HtmlReviewReply,
+        ]
     assert prompts[1] == "Human reply to your question:\n\npg"
     for p, (*_, good) in zip(prompts[2:], cases[1:], strict=True):
         assert good.items() <= json.loads(p.split("\n\n", 1)[1]).items()
+
+
+def test_run_feed_lifecycle_pagination_and_deletion_resilience(tmp_path: Path) -> None:
+    wf = _make_workflow(workdir=tmp_path)
+    asked: set[str] = set()
+
+    def handler(ctx: FakeTurnContext) -> None:
+        tool = ctx.active_turn.expects_tool
+        if tool == "submit_choice":
+            ctx.call_tool("submit_choice", {"go": True, "note": "ok"})
+        elif tool == "submit_work":
+            if ctx.handle not in asked and not ctx.is_continue:
+                asked.add(ctx.handle)
+                ctx.call_tool("ask", {"question": f"need {ctx.prompt}?"})
+                return
+            ctx.call_tool("submit_work", {"value": ctx.prompt.splitlines()[-1]})
+        else:
+            ctx.call_tool("submit_report", {"summary": "done"})
+
+    al = FakeAgentLayer({"demo": wf}, handler)
+    with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows={"demo": wf}) as eng:
+        with pytest.raises(JobNotFoundError):
+            eng.events(uuid4())
+        jid = eng.start("demo", {"items": ["x", "y"]})
+        assert eng.events(jid) == []
+
+        st = eng.run(jid)
+        assert st.phase == "paused" and len(st.pending_waits) == 2
+        feed_path = tmp_path / "st" / "events" / f"{jid}.jsonl"
+        assert feed_path.is_file()
+        evs = eng.events(jid)
+        assert [e.seq for e in evs] == list(range(1, len(evs) + 1))
+        assert isinstance(evs[0], events.JobEvent) and evs[0].type == "job_started"
+        assert [(e.type, e.node) for e in evs if isinstance(e, events.StepEvent)] == [
+            ("step_started", "prep"),
+            ("step_completed", "prep"),
+        ]
+        asks = [e for e in evs if isinstance(e, events.AgentWaitOpenedEvent)]
+        assert {a.session_name for a in asks} == {"w-x", "w-y"}
+        assert {a.wait_id for a in asks} == {w.wait_id for w in st.pending_waits}
+        assert all(a.agent == SPEC and isinstance(a.wait, waits.TextWait) for a in asks)
+        assert isinstance(evs[-1], events.JobEvent) and evs[-1].type == "job_paused"
+
+        # Partial reply + resume does not duplicate the unanswered AgentWaitOpenedEvent.
+        w1, w2 = st.pending_waits
+        eng.reply(jid, w1.wait_id, {"text": "ans-1"})
+        assert eng.run(jid).phase == "paused"
+        assert len([e for e in eng.events(jid) if isinstance(e, events.AgentWaitOpenedEvent)]) == 2
+
+        # Deleting the JSONL file never breaks resume or subsequent event emission.
+        feed_path.unlink()
+        assert eng.events(jid) == []
+        eng.reply(jid, w2.wait_id, {"text": "ans-2"})
+        confirm = eng.run(jid).pending_waits[0]
+        eng.reply(jid, confirm.wait_id, {"choice": "yes"})
+        assert eng.run(jid).phase == "completed"
+
+        after_del = eng.events(jid)
+        assert [e.seq for e in after_del] == list(range(1, len(after_del) + 1))
+        assert any(
+            isinstance(e, events.WaitOpenedEvent)
+            and e.node == "confirm"
+            and isinstance(e.wait, waits.ChoiceWait)
+            for e in after_del
+        )
+        finish_turns = [
+            e for e in after_del if isinstance(e, events.TurnCompletedEvent) and e.node == "finish"
+        ]
+        assert len(finish_turns) == 1
+        assert (
+            finish_turns[0].agent == SPEC
+            and finish_turns[0].status == "completed"
+            and finish_turns[0].outcome == "submission"
+            and finish_turns[0].prompt_path.is_file()
+        )
+        assert isinstance(after_del[-1], events.JobEvent) and after_del[-1].type == "job_completed"
+
+        page1 = eng.events(jid, after_seq=1, limit=2)
+        assert [e.seq for e in page1] == [2, 3]
+        assert eng.events(jid, after_seq=after_del[-1].seq) == []
+        for bad_kwargs in ({"after_seq": -1}, {"limit": 0}):
+            with pytest.raises(ValueError):
+                eng.events(jid, **bad_kwargs)
+
+
+def test_run_feed_live_flush_stop_and_failure(tmp_path: Path) -> None:
+    entered = threading.Event()
+    proceed = threading.Event()
+
+    def on_step(_info: JobInfo) -> None:
+        entered.set()
+        proceed.wait(timeout=5)
+
+    wf = _make_workflow(on_step=on_step, workdir=tmp_path)
+    al = FakeAgentLayer(
+        {"demo": wf},
+        lambda _ctx: FakeTurnOutcome(state="failed", error="boom"),
+    )
+    with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows={"demo": wf}) as eng:
+        jid = eng.start("demo", {"items": ["a"]})
+        t = threading.Thread(target=eng.run, args=(jid,))
+        t.start()
+        assert entered.wait(timeout=5)
+        # Events are flushed in real time before the step completes.
+        assert [e.type for e in eng.events(jid)] == ["job_started", "step_started"]
+        eng.stop(jid)
+        proceed.set()
+        t.join(timeout=5)
+        after_stop = eng.events(jid)
+        assert [e.type for e in after_stop[-2:]] == ["step_completed", "job_stopped"]
+
+        with pytest.raises(TurnFailed):
+            eng.run(jid)
+        tail = eng.events(jid, after_seq=after_stop[-1].seq)
+        assert [e.type for e in tail] == [
+            "job_started",
+            "turn_started",
+            "turn_completed",
+            "job_failed",
+        ]
+        assert isinstance(tail[2], events.TurnCompletedEvent)
+        assert tail[2].status == "failed" and tail[2].outcome == "failed"
+        assert isinstance(tail[3], events.JobFailedEvent) and "boom" in tail[3].error

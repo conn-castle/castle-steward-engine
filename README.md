@@ -43,6 +43,12 @@ its exact reply type, and roles with `can_ask_human=True` expose four built-in M
 optional `version` consistency guard to `Engine.reply()` (raising `StaleWaitError` on mismatch)
 or `--wait-version` on `stew-engine reply`.
 
+For live observability, the engine appends and flushes Pydantic-validated `RunEvent` records
+(job, step, agent turn, wait, and reply lifecycle events) to `<state_dir>/events/<job_id>.jsonl`
+without affecting checkpoint/SQLite resume durability. Read them with
+`Engine.events(job_id, after_seq=..., limit=...)` (`events` and `RunEvent` are re-exported
+from `castle_steward_engine`).
+
 For deterministic in-process workflow tests without real LLMs or `al` subprocesses, import the
 public test harness (`FakeAgentLayer`, `FakeTurnContext`, `FakeTurnOutcome`, `SimulatedCrash`)
 explicitly from `castle_steward_engine.testing`.
@@ -57,6 +63,7 @@ stew-engine start ship --input '{"checkout": "/path/to/repo", "difficulty": "med
 stew-engine run <job_id>
 stew-engine inspect <job_id>
 stew-engine inspect <job_id> --waits
+stew-engine events <job_id> [--after-seq N] [--limit N]
 stew-engine reply <job_id> <wait_id> --value '{"choice": "approve"}' [--wait-version <version>]
 stew-engine stop <job_id>
 stew-engine mcp --session-dir <session_dir>

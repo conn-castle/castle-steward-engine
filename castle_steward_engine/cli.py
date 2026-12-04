@@ -1,4 +1,6 @@
-"""Thin CLI: `stew-engine [--state-dir PATH] {workflows, start, run, reply, stop, inspect, mcp}`.
+"""Thin CLI: `stew-engine [--state-dir PATH] <subcommand>`.
+
+Subcommands: `workflows`, `start`, `run`, `reply`, `stop`, `inspect`, `events`, `mcp`.
 
 Command / execution split:
 - `workflows` lists installed workflow entry points (name + version).
@@ -8,6 +10,8 @@ Command / execution split:
   completion, pause (human wait/ask), cooperative stop, or error.
 - `inspect` returns a non-blocking, read-only snapshot of phase, pending waits, active turns,
   and checkpointed state (safe to run concurrently with `run`).
+- `events` returns validated append-only run events from `<state_dir>/events/<job_id>.jsonl`
+  (non-blocking, supporting `--after-seq` and `--limit`).
 - `mcp` serves the per-session stdio MCP protocol over stdin/stdout (session files and
   completion checks; never imports LangGraph or SQLite).
 
@@ -27,13 +31,16 @@ import json
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from castle_steward_engine.agent_layer import DEFAULT_AGENT_LAYER_EXECUTABLE
 from castle_steward_engine.workflow import load_workflows
+
+if TYPE_CHECKING:
+    from castle_steward_engine.engine import Engine
 
 
 class EngineSettings(BaseSettings):
@@ -60,7 +67,7 @@ def _load_json_arg(raw: str | None, file_path: str | None) -> Any:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    """Construct the `stew-engine` argument parser covering all seven subcommands."""
+    """Construct the `stew-engine` argument parser covering all eight subcommands."""
     parser = argparse.ArgumentParser(prog="stew-engine", description="Castle Steward Engine CLI")
     parser.add_argument(
         "--state-dir",
@@ -105,10 +112,50 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Print only pending waits as a JSON array",
     )
 
+    p_events = sub.add_parser("events", help="Read append-only run events for a job")
+    p_events.add_argument("job_id", help="Job UUID")
+    p_events.add_argument(
+        "--after-seq",
+        type=int,
+        default=0,
+        help="Return only events with seq greater than this value",
+    )
+    p_events.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Maximum number of events to return",
+    )
+
     p_mcp = sub.add_parser("mcp", help="Run the per-session stdio MCP server")
     p_mcp.add_argument("--session-dir", type=Path, required=True, help="Session directory path")
 
     return parser
+
+
+def _dispatch_engine_command(engine: Engine, args: argparse.Namespace) -> str:
+    if args.command == "start":
+        raw_input = _load_json_arg(args.input_json, args.input_file)
+        job_id = engine.start(args.workflow, raw_input)
+        return json.dumps({"job_id": str(job_id)}, indent=2)
+    if args.command == "run":
+        return engine.run(UUID(args.job_id)).model_dump_json(indent=2)
+    if args.command == "reply":
+        val = _load_json_arg(args.value_json, args.value_file)
+        engine.reply(UUID(args.job_id), args.wait_id, val, version=args.wait_version)
+        return json.dumps({"ok": True, "job_id": args.job_id, "wait_id": args.wait_id}, indent=2)
+    if args.command == "stop":
+        engine.stop(UUID(args.job_id))
+        return json.dumps({"ok": True, "job_id": args.job_id}, indent=2)
+    if args.command == "inspect":
+        status = engine.inspect(UUID(args.job_id))
+        if args.waits:
+            return json.dumps(status.model_dump(mode="json")["pending_waits"], indent=2)
+        return status.model_dump_json(indent=2)
+    if args.command == "events":
+        events = engine.events(UUID(args.job_id), after_seq=args.after_seq, limit=args.limit)
+        return json.dumps([ev.model_dump(mode="json") for ev in events], indent=2)
+    raise ValueError(f"Unknown command: {args.command!r}")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -145,29 +192,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             state_dir=state_dir,
             agent_layer=AgentLayer(settings.agent_layer_executable),
         ) as engine:
-            if args.command == "start":
-                raw_input = _load_json_arg(args.input_json, args.input_file)
-                job_id = engine.start(args.workflow, raw_input)
-                print(json.dumps({"job_id": str(job_id)}, indent=2))
-            elif args.command == "run":
-                print(engine.run(UUID(args.job_id)).model_dump_json(indent=2))
-            elif args.command == "reply":
-                val = _load_json_arg(args.value_json, args.value_file)
-                engine.reply(UUID(args.job_id), args.wait_id, val, version=args.wait_version)
-                print(
-                    json.dumps(
-                        {"ok": True, "job_id": args.job_id, "wait_id": args.wait_id}, indent=2
-                    )
-                )
-            elif args.command == "stop":
-                engine.stop(UUID(args.job_id))
-                print(json.dumps({"ok": True, "job_id": args.job_id}, indent=2))
-            elif args.command == "inspect":
-                status = engine.inspect(UUID(args.job_id))
-                if args.waits:
-                    print(json.dumps(status.model_dump(mode="json")["pending_waits"], indent=2))
-                else:
-                    print(status.model_dump_json(indent=2))
+            print(_dispatch_engine_command(engine, args))
         return 0
     except Exception as exc:
         print(json.dumps({"error": type(exc).__name__, "message": str(exc)}), file=sys.stderr)

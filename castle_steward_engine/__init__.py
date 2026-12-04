@@ -14,7 +14,8 @@ from typing import TYPE_CHECKING, Any
 # Opt into LangGraph's built-in strict msgpack auto-allowlist before langgraph is imported.
 os.environ.setdefault("LANGGRAPH_STRICT_MSGPACK", "true")
 
-from castle_steward_engine import waits
+from castle_steward_engine import events, waits
+from castle_steward_engine.events import RunEvent
 from castle_steward_engine.waits import NonBlankStr, Wait
 from castle_steward_engine.workflow import (
     END,
@@ -102,6 +103,7 @@ __all__ = [
     "QuotaReading",
     "QuotaSnapshot",
     "Role",
+    "RunEvent",
     "StaleWaitError",
     "Turn",
     "TurnFailed",
@@ -110,6 +112,7 @@ __all__ = [
     "Workflow",
     "WorkflowNotFoundError",
     "WorkflowVersionMismatchError",
+    "events",
     "load_workflow",
     "load_workflows",
     "waits",

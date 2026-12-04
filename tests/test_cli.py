@@ -10,12 +10,21 @@ from pathlib import Path
 import pytest
 from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
+from pydantic import BaseModel
 
-from castle_steward_engine import EngineSettings
+from castle_steward_engine import END, Engine, EngineSettings, Graph, Workflow
 from castle_steward_engine.cli import main
 from castle_steward_engine.mcp_server import SessionDir
 from tests.conftest import git as _git
 from tests.conftest import init_repo as _init_repo
+
+
+class _TinyInput(BaseModel):
+    pass
+
+
+class _TinyState(BaseModel):
+    input: _TinyInput
 
 
 def test_cli_workflows_settings_start_inspect_and_stop(
@@ -49,6 +58,10 @@ def test_cli_workflows_settings_start_inspect_and_stop(
     assert json.loads(capsys.readouterr().out)["phase"] == "pending"
     assert main(["inspect", job_id, "--waits"]) == 0
     assert json.loads(capsys.readouterr().out) == []
+    assert main(["events", job_id]) == 0
+    assert json.loads(capsys.readouterr().out) == []
+    assert main(["events", "00000000-0000-0000-0000-000000000000"]) == 1
+    assert json.loads(capsys.readouterr().err)["error"] == "JobNotFoundError"
 
     assert main(["stop", job_id]) == 0
     capsys.readouterr()
@@ -59,6 +72,31 @@ def test_cli_workflows_settings_start_inspect_and_stop(
     assert main(["--state-dir", str(cli_state), "start", "code-and-ship", "--input", inp]) == 0
     capsys.readouterr()
     assert (cli_state / "engine.db").is_file()
+
+    # Verify --after-seq and --limit against real Engine-emitted events.
+    g: Graph[_TinyState] = Graph()
+    g.step("prep", lambda _s, _j: {}).entry("prep").edge("prep", END)
+    wf = Workflow(name="tiny", version="1", input=_TinyInput, state=_TinyState, graph=g)
+    with Engine(state_dir=cli_state, workflows={"tiny": wf}) as eng:
+        ev_jid = eng.start("tiny", {})
+        eng.run(ev_jid)
+    assert (
+        main(
+            [
+                "--state-dir",
+                str(cli_state),
+                "events",
+                str(ev_jid),
+                "--after-seq",
+                "1",
+                "--limit",
+                "1",
+            ]
+        )
+        == 0
+    )
+    ev_out = json.loads(capsys.readouterr().out)
+    assert len(ev_out) == 1 and ev_out[0]["seq"] == 2 and ev_out[0]["type"] == "step_started"
 
     for cmd, flag in (
         (["start", "code-and-ship"], "--input"),
