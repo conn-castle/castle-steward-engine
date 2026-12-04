@@ -61,8 +61,9 @@ In addition to a general review, pay particular attention to:
 - missing behavioral tests for key paths and failures, or tautological tests that would pass despite a realistic defect
 
 Classify each finding into one of two lists (do not expand the task's scope):
-- `blocking_findings` — Concrete, actionable in-scope defects that must be fixed before shipping (such as unmet requirements, correctness or reliability bugs, flawed design, security or data-integrity hazards, broken contracts, or missing key-path verification).
-- `non_blocking_findings` — Minor polish, style preferences, optional simplifications, or low-risk edge cases.
+- `blocking_findings` — Concrete, actionable in-scope defects that must be fixed before shipping (such as unmet requirements, correctness or reliability bugs, flawed design, security or data-integrity hazards, broken contracts, missing key-path verification, or material over-engineering).
+- `non_blocking_findings` — Minor polish, style preferences, or low-risk edge cases.
+Do not demand changes whose added complexity outweighs their benefit.
 Approve (`approved=true`) only when no blocking findings remain; non-blocking findings may remain.
 
 Do not edit, create, or delete any files in the repository.
@@ -87,6 +88,7 @@ Evaluate the blocking code review findings below against the task and current co
 - Fix findings that identify a material in-scope correctness, security, safety, reliability, maintainability, verification, or contract-completion defect.
 - You may defer worthwhile new features, pre-existing issues, or unrelated refactors, but never defer a defect introduced by your changes.
 - You may disagree with unsupported, harmful, out-of-scope, or disproportionate findings whose added complexity outweighs their benefit. Check any finding tied to an explicit requirement against the task before rejecting it, and never dismiss a valid finding to avoid work.
+- If an explicit task requirement would force disproportionate complexity, use `ask` before editing to confirm the tradeoff.
 - If you modify any files, run appropriate checks for your final changes and fix any failures before committing; reuse valid results when the tree has not changed.
 
 Finish with a clean working tree (no uncommitted or untracked files), either still at `{head}` (if no changes were needed) or with new commits descending from `{head}`. Do not amend, rebase, or rewind.
