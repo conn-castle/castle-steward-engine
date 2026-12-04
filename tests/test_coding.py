@@ -49,12 +49,10 @@ from castle_steward_coding.models import (
     EscalationRecord,
     Finding,
     MergeApproval,
-    MergeGateVerdict,
     PrAttempt,
     PrCommentStatus,
     PrEscalationAction,
     PullRequest,
-    RepairTriageVerdict,
     ReviewEscalationRecord,
     RunSetup,
     ShipStateBase,
@@ -76,8 +74,10 @@ from castle_steward_coding.prompts import (
 from castle_steward_coding.tools import (
     CodeReviewFindings,
     FindingResponse,
+    MergeGateDecision,
     PrCommentResponse,
     PrResolutionSubmission,
+    RepairTriage,
     ReviewResponseSubmission,
     TaskAssessment,
 )
@@ -278,12 +278,9 @@ def _base_input(
     return {"task": "Add feature", "checkout": repo, "config": cfg, **extra}
 
 
-def _fix_all(ctx: FakeTurnContext, sha: str) -> dict[str, Any]:
+def _fix_all(ctx: FakeTurnContext) -> dict[str, Any]:
     fids = cast(list[str], ctx.active_turn.context["finding_ids"])
-    return {
-        "head_sha": sha,
-        "responses": [{"finding_id": fid, "disposition": "fixed"} for fid in fids],
-    }
+    return {"responses": [{"finding_id": fid, "disposition": "fixed"} for fid in fids]}
 
 
 def _sync_gh_head(gh_file: Path, sha: str, *, merge_state: str | None = None) -> None:
@@ -357,7 +354,6 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
         "dirty": False,
         "rewind": False,
         "ship_mismatch": False,
-        "gate_mismatch": False,
     }
     baseline_sha = _git(repo, "rev-parse", "HEAD")
     sibling_file = repo / ".agent-layer/cache/steward-engine/other-job/merge-context-a1.md"
@@ -419,12 +415,12 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
             sha = _git(repo, "rev-parse", "HEAD")
             checks_done["rewind"] = True
             _git(repo, "reset", "--hard", baseline_sha)
-            rewound = ctx.call_tool(tool, _fix_all(ctx, baseline_sha))
+            rewound = ctx.call_tool(tool, _fix_all(ctx))
             assert rewound.is_error and "not a descendant" in rewound.text.lower()
             _git(repo, "reset", "--hard", sha)
-            new_sha = _commit(repo, "feature.py", "x = 2\n", "address review")
+            _commit(repo, "feature.py", "x = 2\n", "address review")
             code_commits = 2
-            assert not ctx.call_tool(tool, _fix_all(ctx, new_sha)).is_error
+            assert not ctx.call_tool(tool, _fix_all(ctx)).is_error
         elif check == "pr":
             sha = _git(repo, "rev-parse", "HEAD")
             if not checks_done["ship_mismatch"]:
@@ -436,15 +432,8 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
         elif tool == "submit_gate_decision":
             ctx_ref = ctx.prompt.split("Context file:\n", 1)[1].splitlines()[0]
             _assert_mirror(ctx_ref, "merge-context-a1.md")
-            sha = _git(repo, "rev-parse", "HEAD")
-            if not checks_done["gate_mismatch"]:
-                checks_done["gate_mismatch"] = True
-                assert ctx.call_tool(
-                    "submit_gate_decision",
-                    {"decision": "merge", "head_sha": "0" * 40, "reason": "wrong sha"},
-                ).is_error
             assert not ctx.call_tool(
-                "submit_gate_decision", {"decision": "merge", "head_sha": sha, "reason": "ready"}
+                "submit_gate_decision", {"decision": "merge", "reason": "ready"}
             ).is_error
 
     al = _fake_al(
@@ -532,10 +521,7 @@ def test_clean_code_reviews_skip_address_and_preserve_non_blocking(
             _sync_gh_head(gh_file, sha)
             assert not ctx.call_tool("check_done", {}).is_error
         elif tool == "submit_gate_decision":
-            sha = _git(repo, "rev-parse", "HEAD")
-            ctx.call_tool(
-                "submit_gate_decision", {"decision": "merge", "head_sha": sha, "reason": "clean"}
-            )
+            ctx.call_tool("submit_gate_decision", {"decision": "merge", "reason": "clean"})
 
     override_orch = AgentSpec(agent="claude", model="opus", reasoning_effort="high")
     al = _fake_al(handler)
@@ -609,13 +595,9 @@ def test_approval_request_human_approval_and_readiness_changed(
                 assert not ctx.call_tool("check_done", {}).is_error
             elif tool == "submit_gate_decision":
                 gates += 1
-                sha = _git(repo, "rev-parse", "HEAD")
                 use_dec = second_decision if (second_decision and gates >= 2) else decision
                 reason = "architecture mismatch" if use_dec == "escalate" else "gate"
-                ctx.call_tool(
-                    "submit_gate_decision",
-                    {"decision": use_dec, "head_sha": sha, "reason": reason},
-                )
+                ctx.call_tool("submit_gate_decision", {"decision": use_dec, "reason": reason})
 
         al = _fake_al(handler)
         with Engine(state_dir=tmp_path / f"st-{name}", agent_layer=al, workflows=_WORKFLOWS) as eng:
@@ -728,29 +710,24 @@ def test_repair_triage_escalation_retry_and_reviewer_continuity(
                 assert "add boundary guard" not in ctx.prompt and "gate-2" not in ctx.prompt
             sha = _commit(repo, "f.txt", f"v{n}\n", f"commit {n}")
             commits.append(sha)
-            assert not ctx.call_tool(tool, {"head_sha": sha, "responses": []}).is_error
+            assert not ctx.call_tool(tool, {"responses": []}).is_error
         elif tool == "submit_review_response":
             sha = _commit(repo, "f.txt", f"v{len(commits) + 1}\n", f"commit {len(commits) + 1}")
             commits.append(sha)
-            assert not ctx.call_tool(tool, _fix_all(ctx, sha)).is_error
+            assert not ctx.call_tool(tool, _fix_all(ctx)).is_error
         elif tool == "submit_code_review":
             bf = ["tighten"] if triages == 2 and len(commits) == 3 else []
             ctx.call_tool(tool, {"approved": not bf, "summary": "ok", "blocking_findings": bf})
         elif tool == "submit_repair_triage":
             triages += 1
-            sha = _git(repo, "rev-parse", "HEAD")
             assert f"{commits[-2]}..{commits[-1]}" in ctx.prompt
-            assert ctx.call_tool(
-                "submit_repair_triage",
-                {"needs_code_review": False, "head_sha": "0" * 40, "reason": "wrong"},
-            ).is_error
             if triages == 1:
                 # Receives exact non-ready PR repair_reason, not stale gate verdict.reason
                 assert "PR not ready: check 'ci' concluded FAILURE" in ctx.prompt
                 assert "stale-gate-1" not in ctx.prompt
                 assert not ctx.call_tool(
                     "submit_repair_triage",
-                    {"needs_code_review": False, "head_sha": sha, "reason": "tiny fix"},
+                    {"needs_code_review": False, "reason": "tiny fix"},
                 ).is_error
             elif triages == 2:
                 # After escalation retry, receives repair_reason + human_instructions
@@ -758,7 +735,7 @@ def test_repair_triage_escalation_retry_and_reviewer_continuity(
                 assert "PR not ready" not in ctx.prompt
                 assert not ctx.call_tool(
                     "submit_repair_triage",
-                    {"needs_code_review": True, "head_sha": sha, "reason": "substantive"},
+                    {"needs_code_review": True, "reason": "substantive"},
                 ).is_error
             else:
                 # Neither prior repair_reason nor human_instructions leaks into later triage
@@ -767,7 +744,7 @@ def test_repair_triage_escalation_retry_and_reviewer_continuity(
                 assert "PR not ready" not in ctx.prompt
                 assert not ctx.call_tool(
                     "submit_repair_triage",
-                    {"needs_code_review": False, "head_sha": sha, "reason": "followup"},
+                    {"needs_code_review": False, "reason": "followup"},
                 ).is_error
         elif check == "pr":
             sha = _git(repo, "rev-parse", "HEAD")
@@ -779,7 +756,6 @@ def test_repair_triage_escalation_retry_and_reviewer_continuity(
             assert not ctx.call_tool("check_done", {}).is_error
         elif tool == "submit_gate_decision":
             gates += 1
-            sha = _git(repo, "rev-parse", "HEAD")
             ctx_line = ctx.prompt.split("Context file:\n", 1)[1].splitlines()[0]
             assert not Path(ctx_line).is_absolute()
             assert Path(ctx_line).name == f"merge-context-a{gates}.md"
@@ -798,9 +774,7 @@ def test_repair_triage_escalation_retry_and_reviewer_continuity(
                 dec, reason = "request_changes", "gate-3"
             else:
                 dec, reason = "merge", "gate-4"
-            ctx.call_tool(
-                "submit_gate_decision", {"decision": dec, "head_sha": sha, "reason": reason}
-            )
+            ctx.call_tool("submit_gate_decision", {"decision": dec, "reason": reason})
 
     al = _fake_al(handler)
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
@@ -826,7 +800,6 @@ def test_repair_triage_escalation_retry_and_reviewer_continuity(
         # address_review on rev 2 updates head_sha while preserving base_sha and triage
         assert revs[2]["base_sha"] == commits[1] and revs[2]["head_sha"] == commits[3]
         assert revs[2]["triage"] == {
-            "head_sha": commits[2],
             "needs_code_review": True,
             "reason": "substantive",
         }
@@ -905,15 +878,14 @@ def test_settings_env_checkpoint_immunity_max_repairs_zero_and_bounded_readiness
             assert not ctx.call_tool("check_done", {}).is_error
         elif tool == "submit_pr_resolution":
             commits += 1
-            sha = _commit(repo, "e.txt", f"v{commits}\n", f"c{commits}")
-            assert not ctx.call_tool(tool, {"head_sha": sha, "responses": []}).is_error
+            _commit(repo, "e.txt", f"v{commits}\n", f"c{commits}")
+            assert not ctx.call_tool(tool, {"responses": []}).is_error
         elif tool == "submit_code_review":
             ctx.call_tool(tool, {"approved": True, "summary": "ok"})
         elif tool == "submit_repair_triage":
-            sha = _git(repo, "rev-parse", "HEAD")
             ctx.call_tool(
                 "submit_repair_triage",
-                {"needs_code_review": False, "head_sha": sha, "reason": "small"},
+                {"needs_code_review": False, "reason": "small"},
             )
         elif check == "pr":
             sha = _git(repo, "rev-parse", "HEAD")
@@ -921,11 +893,8 @@ def test_settings_env_checkpoint_immunity_max_repairs_zero_and_bounded_readiness
             assert not ctx.call_tool("check_done", {}).is_error
         elif tool == "submit_gate_decision":
             gates += 1
-            sha = _git(repo, "rev-parse", "HEAD")
             dec = "request_changes" if gates == 1 else "merge"
-            ctx.call_tool(
-                "submit_gate_decision", {"decision": dec, "head_sha": sha, "reason": f"g{gates}"}
-            )
+            ctx.call_tool("submit_gate_decision", {"decision": dec, "reason": f"g{gates}"})
 
     al = _fake_al(handler)
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
@@ -1013,7 +982,7 @@ def test_readiness_blocked_pending_transition_and_git_failure_validation(
     non_git = tmp_path / "not-a-repo"
     non_git.mkdir()
     with pytest.raises(ValueError, match="git status"):
-        verify_commit_lineage(non_git, baseline_sha=sha, expected_head=sha)
+        verify_commit_lineage(non_git, baseline_sha=sha)
     with pytest.raises(GitHubError, match="git check-ignore"):
         is_ignored(non_git, ".agent-layer/cache/probe.md")
 
@@ -1088,24 +1057,23 @@ def test_repair_rejects_noop_after_address_review_and_stop_interrupts_ci_polling
         elif tool == "submit_pr_resolution":
             commit_step += 1
             assert addressed_sha in ctx.prompt
-            noop = ctx.call_tool(tool, {"head_sha": addressed_sha, "responses": []})
+            noop = ctx.call_tool(tool, {"responses": []})
             assert noop.is_error and "equals baseline" in noop.text.lower()
             noop_rejected = True
-            sha = _commit(repo, "f.txt", "repaired\n", "repair")
-            assert not ctx.call_tool(tool, {"head_sha": sha, "responses": []}).is_error
+            _commit(repo, "f.txt", "repaired\n", "repair")
+            assert not ctx.call_tool(tool, {"responses": []}).is_error
         elif tool == "submit_review_response":
             commit_step += 1
             addressed_sha = _commit(repo, "f.txt", "addressed\n", "address review")
-            assert not ctx.call_tool(tool, _fix_all(ctx, addressed_sha)).is_error
+            assert not ctx.call_tool(tool, _fix_all(ctx)).is_error
         elif tool == "submit_code_review":
             # Emit a finding on round 1 so address_review executes and advances head
             bf = ["polish"] if commit_step == 1 else []
             ctx.call_tool(tool, {"approved": not bf, "summary": "nit", "blocking_findings": bf})
         elif tool == "submit_repair_triage":
-            sha = _git(repo, "rev-parse", "HEAD")
             ctx.call_tool(
                 "submit_repair_triage",
-                {"needs_code_review": False, "head_sha": sha, "reason": "small"},
+                {"needs_code_review": False, "reason": "small"},
             )
         elif check == "pr":
             sha = _git(repo, "rev-parse", "HEAD")
@@ -1120,12 +1088,8 @@ def test_repair_rejects_noop_after_address_review_and_stop_interrupts_ci_polling
             assert not ctx.call_tool("check_done", {}).is_error
         elif tool == "submit_gate_decision":
             gates += 1
-            sha = _git(repo, "rev-parse", "HEAD")
             dec = "request_changes" if gates == 1 else "merge"
-            ctx.call_tool(
-                "submit_gate_decision",
-                {"decision": dec, "head_sha": sha, "reason": f"gate-{gates}"},
-            )
+            ctx.call_tool("submit_gate_decision", {"decision": dec, "reason": f"gate-{gates}"})
 
     al = _fake_al(handler)
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
@@ -1216,25 +1180,29 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
     ar = address_review_prompt(state)
     assert f"- grok [CHANGES REQUESTED] (head {full_sha}): fix edge" in ar
     assert "  * [grok-0123456-1] check bounds" in ar and "code polish" not in ar
-    assert "Review findings:\n" in ar and "reuse valid results when the tree has not changed." in ar
+    assert "Review findings:\n" in ar and "reuse valid results when the tree has not changed" in ar
     assert "You may defer worthwhile new features" in ar
     assert (
         "You may disagree with unsupported, harmful, out-of-scope, or disproportionate findings"
         in ar
     )
-    assert "call `submit_review_response`" in ar and "confirm with `check_done`" in ar
+    assert "Call `submit_review_response`" in ar and "confirm with `check_done`" in ar
+    assert "head_sha" not in ar
     impl = implement_prompt(state)
     assert impl.startswith("Implement the task below.")
-    assert "genuine unresolved architectural or product tradeoff" in impl
-    assert "use `ask` before editing files; otherwise implement directly." in impl
-    assert "Reuse existing code and established patterns where appropriate." in impl
+    assert "genuine architectural or product tradeoff" in impl
+    assert "15-line type/API skeleton" in impl
+    assert "evolve awkward existing types or boundaries at the source" in impl
     assert "Run appropriate checks for your final changes and fix any failures" in impl
     assert "Check completion against every requirement in the task" in impl
-    assert "Do not amend, rebase, or rewind." in impl
-    assert "Commit your changes locally (do not push), then call `check_done`" in impl
+    assert "do not push, amend, rebase, or rewind" in impl
+    assert "call `check_done`" in impl
     focus = "In addition to a general review, pay particular attention to:"
     rc = review_code_prompt(code_item)
     assert focus in rc and "Call `submit_code_review`" in rc
+    assert "Read modified functions and their callers in full" in rc
+    assert "local workarounds around awkward existing types or methods" in rc
+    assert "boilerplate classes or helpers created only for literal rule compliance" in rc
     assert "- anything that doesn't match the code around it" in rc
     assert "Classify each finding into one of two lists" in rc
     assert "None" not in rc and "\n\n\n" not in rc
@@ -1265,9 +1233,7 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
                 head_sha=full_sha,
                 readiness=readiness_fail,
                 context_ref=ctx_ref_1,
-                verdict=MergeGateVerdict(
-                    decision="request_changes", head_sha=full_sha, reason="fix bug"
-                ),
+                verdict=MergeGateDecision(decision="request_changes", reason="fix bug"),
                 approval=MergeApproval(approved=True),
                 merge=MergeResult(
                     status="readiness_changed", pr_number=5, head_sha=full_sha, reasons=("DIRTY",)
@@ -1293,7 +1259,7 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
     assert f"Context file:\n{ctx_ref_1}" in gate_p
     assert gate_p.count(ctx_ref_1) == 1
     assert "Execution difficulty alone is not a reason to escalate." in gate_p
-    assert f"Call `submit_gate_decision` for commit `{full_sha}`" in gate_p
+    assert "Call `submit_gate_decision`, then confirm with `check_done`" in gate_p
     assert "Human Escalation History" not in gate_p and "Prior Merge Gate Verdicts" not in gate_p
     assert str(tmp_path) not in gate_p and "\n\n\n" not in gate_p
 
@@ -1318,7 +1284,7 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
     assert "Resolve what is blocking PR #5 from merging." in rev0_repair
     assert "retry-note" in rev0_repair and "Blocking issue:\n" in rev0_repair
     assert "no need to re-run checks that already passed on unchanged code" in rev0_repair
-    assert "Do not post PR comments on GitHub" in rev0_repair
+    assert "Do not post PR comments on GitHub" in rev0_repair and "head_sha" not in rev0_repair
     assert "a new commit is required this round" in rev0_repair
     assert "only deferring or disagreeing" in resolve_pr_blockers_prompt(
         st_rev0, require_new_commit=False
@@ -1341,6 +1307,7 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
         ship_pr_prompt(st_rev1),
     )
     assert "Blocking issue:\n" in rev1_triage and "PR readiness changed: DIRTY" in rev1_triage
+    assert "Call `submit_repair_triage`, then confirm with `check_done`" in rev1_triage
     assert "retry-note" in rev1_triage and "retry-note" not in rev1_repair
     assert str(tmp_path) not in rev1_triage
     assert "\n\n\n" not in rev1_repair and "\n\n\n" not in rev1_ship
@@ -1358,7 +1325,7 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
             ),
         ),
     )
-    rev2_triage_v = RepairTriageVerdict(head_sha="h3", needs_code_review=False, reason="lint-only")
+    rev2_triage_v = RepairTriage(needs_code_review=False, reason="lint-only")
     rev0_code_review = CodeReview(
         revision=0,
         head_sha=full_sha,
@@ -1584,8 +1551,8 @@ def test_code_workflow_completes_locally_without_mirror(tmp_path: Path) -> None:
         elif t == "submit_review_response":
             commits += 1
             assert "missing guard" in ctx.prompt
-            sha = _commit(repo, "feat.py", f"v = {commits}\n", f"c{commits}")
-            assert not ctx.call_tool(t, _fix_all(ctx, sha)).is_error
+            _commit(repo, "feat.py", f"v = {commits}\n", f"c{commits}")
+            assert not ctx.call_tool(t, _fix_all(ctx)).is_error
 
     al = _fake_al(handler)
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
@@ -1644,7 +1611,7 @@ def test_ship_workflow_flows_resume_and_fail_fast_setup(
             _sync_gh_head(gh_new, h_new)
             assert not ctx.call_tool("check_done", {}).is_error
         elif t == "submit_gate_decision":
-            ctx.call_tool(t, {"decision": "merge", "head_sha": h_new, "reason": "ok"})
+            ctx.call_tool(t, {"decision": "merge", "reason": "ok"})
 
     st_dir = tmp_path / "st-resume"
     al_new = _fake_al(h_open)
@@ -1693,18 +1660,18 @@ def test_ship_workflow_flows_resume_and_fail_fast_setup(
             gates += 1
             assert prompt_templates.SHIP_DEFAULT_TASK in ctx.prompt
             dec = "request_changes" if gates == 1 else "merge"
-            ctx.call_tool(t, {"decision": dec, "head_sha": sha, "reason": f"g{gates}"})
+            ctx.call_tool(t, {"decision": dec, "reason": f"g{gates}"})
         elif t == "submit_pr_resolution":
             rep_commits += 1
-            new_sha = _commit(r_rep, "auth.py", f"ok = {rep_commits + 1}\n", f"fix {rep_commits}")
-            assert not ctx.call_tool(t, {"head_sha": new_sha, "responses": []}).is_error
+            _commit(r_rep, "auth.py", f"ok = {rep_commits + 1}\n", f"fix {rep_commits}")
+            assert not ctx.call_tool(t, {"responses": []}).is_error
         elif t == "submit_review_response":
             rep_commits += 1
-            new_sha = _commit(r_rep, "auth.py", f"ok = {rep_commits + 1}\n", f"fix {rep_commits}")
-            assert not ctx.call_tool(t, _fix_all(ctx, new_sha)).is_error
+            _commit(r_rep, "auth.py", f"ok = {rep_commits + 1}\n", f"fix {rep_commits}")
+            assert not ctx.call_tool(t, _fix_all(ctx)).is_error
         elif t == "submit_repair_triage":
             assert f"{head0}.." in ctx.prompt
-            ctx.call_tool(t, {"needs_code_review": True, "head_sha": sha, "reason": "logic"})
+            ctx.call_tool(t, {"needs_code_review": True, "reason": "logic"})
         elif t == "submit_code_review":
             bf = ["p"] if rep_commits == 1 else []
             ctx.call_tool(t, {"approved": not bf, "summary": "nit", "blocking_findings": bf})
@@ -1742,7 +1709,7 @@ def test_ship_workflow_flows_resume_and_fail_fast_setup(
     def h_skip(ctx: FakeTurnContext) -> None:
         t = ctx.active_turn.expects_tool
         assert t == "submit_gate_decision" and prompt_templates.SHIP_DEFAULT_TASK in ctx.prompt
-        ctx.call_tool(t, {"decision": "merge", "head_sha": h_open_sha, "reason": "ok"})
+        ctx.call_tool(t, {"decision": "merge", "reason": "ok"})
 
     al_skip = _fake_al(h_skip)
     with Engine(state_dir=tmp_path / "st-open", agent_layer=al_skip, workflows=_WORKFLOWS) as eng:
@@ -1832,14 +1799,13 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
             turns += 1
             assert "note-1" not in ctx.prompt and "note-2" not in ctx.prompt
             heads.append(_commit(r_esc, "f.py", f"v = {turns}\n", f"c{turns}"))
-            assert not ctx.call_tool(t, {"head_sha": heads[-1], "responses": []}).is_error
+            assert not ctx.call_tool(t, {"responses": []}).is_error
         elif t == "submit_review_response":
             turns += 1
             fids = cast(list[str], ctx.active_turn.context["finding_ids"])
             if turns == 2:  # retry #1 -> stalls (no commit; defer finding)
                 assert "note-1" in ctx.prompt
                 payload = {
-                    "head_sha": heads[-1],
                     "responses": [
                         {"finding_id": fid, "disposition": "deferred", "reason": "follow-up"}
                         for fid in fids
@@ -1848,12 +1814,12 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
             elif turns == 3:  # retry #2 after stall -> only note-2, then commits H2
                 assert "note-2" in ctx.prompt and "note-1" not in ctx.prompt
                 heads.append(_commit(r_esc, "f.py", "v = 2\n", "fix-2"))
-                payload = _fix_all(ctx, heads[-1])
+                payload = _fix_all(ctx)
             else:  # retry without instructions (H3, H6) or proceed_with_instructions (H4)
                 assert ("ship tweak" in ctx.prompt) is (turns == 5)
                 assert "note-1" not in ctx.prompt and "note-2" not in ctx.prompt
                 heads.append(_commit(r_esc, "f.py", f"v = {turns}\n", f"c{turns}"))
-                payload = _fix_all(ctx, heads[-1])
+                payload = _fix_all(ctx)
             assert not ctx.call_tool(t, payload).is_error
         elif t == "submit_code_review":
             if len(heads) == 2:
@@ -1878,9 +1844,9 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
                 and "Human instructions: ship tweak" in ctx_doc
             ) is (gates == 1)
             dec = "request_changes" if gates == 1 else "request_human_approval"
-            ctx.call_tool(t, {"decision": dec, "head_sha": sha, "reason": f"g{gates}"})
+            ctx.call_tool(t, {"decision": dec, "reason": f"g{gates}"})
         elif t == "submit_repair_triage":
-            ctx.call_tool(t, {"needs_code_review": True, "head_sha": heads[-1], "reason": "logic"})
+            ctx.call_tool(t, {"needs_code_review": True, "reason": "logic"})
 
     al_esc = _fake_al(h_esc)
     with Engine(state_dir=tmp_path / "st-esc", agent_layer=al_esc, workflows=_WORKFLOWS) as eng:
@@ -1946,7 +1912,7 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
             assert "final touch" in ctx.prompt
             fids = cast(list[str], ctx.active_turn.context["finding_ids"])
             resps = [{"finding_id": f, "disposition": "deferred", "reason": "ok"} for f in fids]
-            assert not ctx.call_tool(t, {"head_sha": h1, "responses": resps}).is_error
+            assert not ctx.call_tool(t, {"responses": resps}).is_error
 
     al_ab = _fake_al(h_ab)
     with Engine(state_dir=tmp_path / "st-ab", agent_layer=al_ab, workflows=_WORKFLOWS) as eng:
@@ -2014,24 +1980,21 @@ def test_review_and_response_tool_validation(tmp_path: Path) -> None:
         return {"finding_id": fid, "disposition": disp, "reason": "r"}
 
     for bad_payload, pat in (
-        ({"head_sha": base, "responses": [_d("r-1")]}, "Missing"),
+        ({"responses": [_d("r-1")]}, "Missing"),
         (
-            {"head_sha": base, "responses": [_d("r-1"), _d("r-1", "disagreed"), _d("r-2")]},
+            {"responses": [_d("r-1"), _d("r-1", "disagreed"), _d("r-2")]},
             "Duplicate",
         ),
-        ({"head_sha": base, "responses": [_d("r-1"), _d("r-2"), _d("r-9")]}, "Unknown"),
+        ({"responses": [_d("r-1"), _d("r-2"), _d("r-9")]}, "Unknown"),
         (
-            {
-                "head_sha": base,
-                "responses": [{"finding_id": "r-1", "disposition": "fixed"}, _d("r-2")],
-            },
+            {"responses": [{"finding_id": "r-1", "disposition": "fixed"}, _d("r-2")]},
             "equals baseline",
         ),
     ):
         with pytest.raises(ValidationError, match=pat):
             ReviewResponseSubmission.model_validate(bad_payload, context=ctx_val)
     ReviewResponseSubmission.model_validate(
-        {"head_sha": base, "responses": [_d("r-1"), _d("r-2", "disagreed")]}, context=ctx_val
+        {"responses": [_d("r-1"), _d("r-2", "disagreed")]}, context=ctx_val
     )
 
 
@@ -2087,7 +2050,7 @@ def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
         elif t == "submit_review_response":
             addressed += 1
             fids = cast(list[str], ctx.active_turn.context["finding_ids"])
-            sha = _commit(repo, "f.py", f"v = {addressed + 1}\n", f"addr {addressed}")
+            _commit(repo, "f.py", f"v = {addressed + 1}\n", f"addr {addressed}")
             if addressed == 1:
                 assert "r1-nit" not in ctx.prompt and len(fids) == 3
                 responses: list[dict[str, str]] = []
@@ -2102,10 +2065,10 @@ def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
                         )
                     else:
                         responses.append({"finding_id": fid, "disposition": "fixed"})
-                assert not ctx.call_tool(t, {"head_sha": sha, "responses": responses}).is_error
+                assert not ctx.call_tool(t, {"responses": responses}).is_error
             else:
                 assert len(fids) == 1 and "rej-defer" in ctx.prompt
-                assert not ctx.call_tool(t, _fix_all(ctx, sha)).is_error
+                assert not ctx.call_tool(t, _fix_all(ctx)).is_error
         elif chk == "pr":
             _sync_gh_head(gh_file, _git(repo, "rev-parse", "HEAD"), merge_state="CLEAN")
             assert not ctx.call_tool("check_done", {}).is_error
@@ -2115,8 +2078,7 @@ def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
             assert "## Deferred Code Review Findings" in ctx_doc
             assert "acc-defer — deferred: follow-up" in ctx_doc and "rej-defer" not in ctx_doc
             dec = "request_human_approval" if gates == 1 else "escalate"
-            sha = _git(repo, "rev-parse", "HEAD")
-            ctx.call_tool(t, {"decision": dec, "head_sha": sha, "reason": f"g{gates}"})
+            ctx.call_tool(t, {"decision": dec, "reason": f"g{gates}"})
 
     al = _fake_al(handler)
     with Engine(state_dir=tmp_path / "st-acct", agent_layer=al, workflows=_WORKFLOWS) as eng:
@@ -2291,10 +2253,8 @@ def test_pr_resolution_submission_validation(tmp_path: Path) -> None:
         ([r1], {"require_new_commit": True}, "equals baseline"),
     ):
         with pytest.raises(ValidationError, match=pat):
-            PrResolutionSubmission.model_validate(
-                {"head_sha": base, "responses": resps}, context={**ctx, **extra}
-            )
-    PrResolutionSubmission.model_validate({"head_sha": base, "responses": [r1]}, context=ctx)
+            PrResolutionSubmission.model_validate({"responses": resps}, context={**ctx, **extra})
+    PrResolutionSubmission.model_validate({"responses": [r1]}, context=ctx)
 
 
 def test_fetch_pr_comments_pagination_grouping_and_filtering(
@@ -2425,7 +2385,7 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
             else:
                 assert "## Deferred Pull Request Comments" not in ctx_doc
                 dec = "request_human_approval"
-            ctx.call_tool(t, {"decision": dec, "head_sha": sha, "reason": f"g{gates}"})
+            ctx.call_tool(t, {"decision": dec, "reason": f"g{gates}"})
         elif t == "submit_pr_resolution":
             resolves += 1
             if resolves == 1:
@@ -2437,14 +2397,14 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
                     _pr_resp("thread-101", "deferred", "later"),
                     _pr_resp("review-201", "disagreed", "clear"),
                 ]
-                payload: dict[str, Any] = {"head_sha": sha, "responses": resps}
+                payload: dict[str, Any] = {"responses": resps}
             else:
                 assert "actually required now" in ctx.prompt and "[review-201]" not in ctx.prompt
                 heads.append(_commit(repo, "app.py", "x = 2\n", "guard zero"))
-                payload = {"head_sha": heads[-1], "responses": [_pr_resp("thread-101")]}
+                payload = {"responses": [_pr_resp("thread-101")]}
             assert not ctx.call_tool(t, payload).is_error
         elif t == "submit_repair_triage":
-            ctx.call_tool(t, {"needs_code_review": False, "head_sha": sha, "reason": "tiny"})
+            ctx.call_tool(t, {"needs_code_review": False, "reason": "tiny"})
         elif chk == "pr":
             _sync_gh_head(gh_file, sha)
             assert not ctx.call_tool("check_done", {}).is_error
@@ -2506,25 +2466,25 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
         if t == "submit_gate_decision":
             esc_gates += 1
             dec = ("escalate", "request_changes", "merge")[esc_gates - 1]
-            ctx.call_tool(t, {"decision": dec, "head_sha": sha, "reason": f"g{esc_gates}"})
+            ctx.call_tool(t, {"decision": dec, "reason": f"g{esc_gates}"})
         elif t == "submit_pr_resolution":
             esc_resolves += 1
             if esc_resolves == 1:
                 assert "keep-scope-tight" in ctx.prompt
                 payload: dict[str, Any] = {
-                    "head_sha": sha,
                     "responses": [_pr_resp("thread-30", "deferred", "later")],
                 }
             else:
                 assert "keep-scope-tight" not in ctx.prompt
                 bypass = ctx.call_tool(
-                    t, {"head_sha": sha, "responses": [_pr_resp("comment-99", "deferred", "skip")]}
+                    t, {"responses": [_pr_resp("comment-99", "deferred", "skip")]}
                 )
                 assert bypass.is_error and "equals baseline" in bypass.text.lower()
-                payload = {"head_sha": _commit(r_esc, "app.py", "a = 2\n", "fix"), "responses": []}
+                _commit(r_esc, "app.py", "a = 2\n", "fix")
+                payload = {"responses": []}
             assert not ctx.call_tool(t, payload).is_error
         elif t == "submit_repair_triage":
-            ctx.call_tool(t, {"needs_code_review": False, "head_sha": sha, "reason": "safe"})
+            ctx.call_tool(t, {"needs_code_review": False, "reason": "safe"})
         elif chk == "pr":
             _sync_gh_head(gh_esc, sha)
             assert not ctx.call_tool("check_done", {}).is_error
@@ -2637,16 +2597,16 @@ def test_human_code_review_skip_approve_and_comments_follow_up(
                 assert not ctx.call_tool("check_done", {}).is_error
             elif t == "submit_pr_resolution":
                 heads.append(_commit(repo, "app.py", "v = 3\n", "pr-repair"))
-                assert not ctx.call_tool(t, {"head_sha": heads[-1], "responses": []}).is_error
+                assert not ctx.call_tool(t, {"responses": []}).is_error
             elif t == "submit_repair_triage":
                 assert not ctx.call_tool(
-                    t, {"needs_code_review": False, "head_sha": heads[-1], "reason": "lint fix"}
+                    t, {"needs_code_review": False, "reason": "lint fix"}
                 ).is_error
             elif t == "submit_gate_decision":
                 ref = ctx.prompt.split("Context file:\n", 1)[1].splitlines()[0]
                 ctx_docs.append((repo / ref).read_text(encoding="utf-8"))
                 dec = "request_changes" if (not needs_hr and len(ctx_docs) == 1) else "merge"
-                ctx.call_tool(t, {"decision": dec, "head_sha": heads[-1], "reason": "gate"})
+                ctx.call_tool(t, {"decision": dec, "reason": "gate"})
 
         al = _fake_al(handler)
         with Engine(state_dir=tmp_path / f"st-{name}", agent_layer=al, workflows=_WORKFLOWS) as eng:
@@ -2716,7 +2676,7 @@ def test_human_code_review_request_changes_cap_and_zero_commit_loop(tmp_path: Pa
             )
         elif t == "submit_review_response":
             heads.append(_commit(r_cap, "f.py", "v = 3\n", "rev1-fix"))
-            assert not ctx.call_tool(t, _fix_all(ctx, heads[-1])).is_error
+            assert not ctx.call_tool(t, _fix_all(ctx)).is_error
         elif t == "submit_human_review_response":
             heads.append(_commit(r_cap, "f.py", "v = 2\n", "human-fix"))
             assert not ctx.call_tool(t, {"summary": "Added guard"}).is_error

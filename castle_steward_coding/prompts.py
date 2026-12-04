@@ -421,7 +421,6 @@ def triage_repair_prompt(state: ShipStateBase) -> str:
         task=task_summary(state),
         reason=format_repair_reason(state, default=tpl.EMPTY_REASON),
         human_instructions=_format_human_instructions(state.triage_instructions()),
-        head=state.head,
     )
 
 

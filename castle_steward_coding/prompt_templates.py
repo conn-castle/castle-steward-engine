@@ -28,19 +28,17 @@ Call `submit_assessment` with your `difficulty` determination, then confirm with
 #   head = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
 #   task = "Add --dry-run flag to the deploy CLI"
 IMPLEMENT = """
-Implement the task below. If the task leaves a genuine unresolved architectural or product tradeoff where a wrong choice would be costly to undo, use `ask` before editing files; otherwise implement directly.
+Implement the task below. Before editing files, use `ask` if the task leaves a genuine architectural or product tradeoff where a wrong choice would be costly to undo, or if it requires an unspecified new public module or contract (include a short ~15-line type/API skeleton to confirm); otherwise implement directly.
 
-Reuse existing code and established patterns where appropriate. Before committing:
+Reuse existing code and established patterns where appropriate, and evolve awkward existing types or boundaries at the source instead of building local workarounds. Before committing:
 - Simplify the changes without altering required behavior or broadening scope: remove unnecessary complexity, duplication, dead code, premature abstractions, and tests that cannot detect a realistic product defect.
 - Run appropriate checks for your final changes and fix any failures; reuse valid results when the tree has not changed.
 - Check completion against every requirement in the task; passing tests are supporting evidence, not proof of completion.
 
-Finish with a clean working tree (no uncommitted or untracked files) and at least one new commit descending from `{head}`. Do not amend, rebase, or rewind.
-
 Task:
 {task}
 
-Commit your changes locally (do not push), then call `check_done` before ending your turn.
+Commit your changes locally on top of `{head}` (do not push, amend, rebase, or rewind), leave the working tree clean, and call `check_done` before ending your turn.
 """
 
 # Placeholders:
@@ -50,13 +48,15 @@ Commit your changes locally (do not push), then call `check_done` before ending 
 #   prior_responses    = "Coder's responses to your previous blocking findings:\n  * [grok-a1b2c3d-1] ..."  # optional, None on round 1
 #   human_instructions = "Human instructions:\nIgnore legacy formatting."  # optional, None when unset
 REVIEW_CODE = """
-Review the changes in `git diff {baseline}..{reviewed_head}` against the task below.
+Review the changes in `git diff {baseline}..{reviewed_head}` against the task below. Read modified functions and their callers in full (not just diff hunks) to catch duplicate work and integration issues.
 
 In addition to a general review, pay particular attention to:
 - unmet requirements, out-of-scope changes, or broken public/internal contracts
 - correctness defects, error paths, and regressions across affected integration paths
 - security, safety, reliability, concurrency, data-integrity, or rollback hazards
 - unnecessary complexity, duplication, dead code, or duplicate state
+- local workarounds around awkward existing types or methods instead of fixing them at the source
+- boilerplate classes or helpers created only for literal rule compliance (empty markers, repeated field blocks, thin wrappers)
 - anything that doesn't match the code around it
 - missing behavioral tests for key paths and failures, or tautological tests that would pass despite a realistic defect
 
@@ -89,16 +89,14 @@ Evaluate the blocking code review findings below against the task and current co
 - You may defer worthwhile new features, pre-existing issues, or unrelated refactors, but never defer a defect introduced by your changes.
 - You may disagree with unsupported, harmful, out-of-scope, or disproportionate findings whose added complexity outweighs their benefit. Check any finding tied to an explicit requirement against the task before rejecting it, and never dismiss a valid finding to avoid work.
 - If an explicit task requirement would force disproportionate complexity, use `ask` before editing to confirm the tradeoff.
-- If you modify any files, run appropriate checks for your final changes and fix any failures before committing; reuse valid results when the tree has not changed.
-
-Finish with a clean working tree (no uncommitted or untracked files), either still at `{head}` (if no changes were needed) or with new commits descending from `{head}`. Do not amend, rebase, or rewind.
+- If you edit files, run appropriate checks and fix failures before committing (reuse valid results when the tree has not changed).
 
 Review findings:
 {reviews}
 
 {human_instructions}
 
-Commit any changes locally (do not push), call `submit_review_response` with `head_sha` and one response (`fixed`, `deferred`, or `disagreed`) per `[finding_id]` listed above, then confirm with `check_done` before ending your turn.
+Commit any changes locally on top of `{head}` (or leave `HEAD` at `{head}` if no changes were needed; do not push, amend, rebase, or rewind) and leave the working tree clean. Call `submit_review_response` with one response (`fixed`, `deferred`, or `disagreed`) per `[finding_id]` listed above, then confirm with `check_done` before ending your turn.
 """
 
 # Placeholders:
@@ -141,7 +139,7 @@ Task:
 Context file:
 {context_ref}
 
-Call `submit_gate_decision` for commit `{pr_head_sha}`, then confirm with `check_done` before ending your turn.
+Call `submit_gate_decision`, then confirm with `check_done` before ending your turn.
 """
 
 # Placeholders:
@@ -161,8 +159,6 @@ Resolve what is blocking PR #{pr_number} from merging.
 - Do not post PR comments on GitHub — your `submit_pr_resolution` responses are posted automatically.
 - Before committing code changes, run relevant checks and fix failures (no need to re-run checks that already passed on unchanged code).
 
-Leave the working tree clean (no uncommitted or untracked files) and do not push, amend, rebase, or rewind `{head}`. {commit_requirement}
-
 Blocking issue:
 {reason}
 
@@ -170,7 +166,7 @@ Blocking issue:
 
 {human_instructions}
 
-Call `submit_pr_resolution` once with the final `head_sha` and one response (`fixed`, `deferred`, or `disagreed`) for every required `[comment_id]` listed above, then call `check_done` before ending your turn.
+{commit_requirement} Do not push, amend, rebase, or rewind `{head}`, and leave the working tree clean. Call `submit_pr_resolution` with one response (`fixed`, `deferred`, or `disagreed`) for every required `[comment_id]` listed above, then call `check_done` before ending your turn.
 """
 
 # Placeholders:
@@ -178,7 +174,6 @@ Call `submit_pr_resolution` once with the final `head_sha` and one response (`fi
 #   task               = "Add --dry-run flag to the deploy CLI"
 #   reason             = "PR not ready: check 'ci' concluded FAILURE"
 #   human_instructions = "Human instructions:\nFix the timeout in test_deploy_cli instead of skipping the test."  # optional, blank when unset
-#   head               = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
 TRIAGE_REPAIR = """
 Decide whether the repair in `git diff {diff_range}` requires another code review pass before shipping. Do not edit, create, or delete any files in the repository.
 
@@ -193,7 +188,7 @@ Blocking issue:
 
 {human_instructions}
 
-Call `submit_repair_triage` for commit `{head}`, then confirm with `check_done` before ending your turn.
+Call `submit_repair_triage`, then confirm with `check_done` before ending your turn.
 """
 
 # Placeholders:

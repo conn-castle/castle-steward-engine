@@ -236,15 +236,12 @@ def verify_commit_lineage(
     checkout: Path,
     *,
     baseline_sha: str,
-    expected_head: str | None = None,
     require_new_commit: bool = True,
 ) -> str:
     """Validate clean checkout and descendant Git lineage from `baseline_sha`."""
     try:
         _require_clean_checkout(checkout)
         head = head_sha(checkout)
-        if expected_head is not None and head != expected_head:
-            raise ValueError(f"Expected HEAD {expected_head!r}, but checkout HEAD is {head!r}.")
         if not is_ancestor(checkout, baseline_sha, head):
             raise ValueError(
                 f"Checkout HEAD {head} is not a descendant of baseline {baseline_sha}."
@@ -301,13 +298,14 @@ def verify_shipped_pr(
     expected_pr: int | None = None,
 ) -> tuple[int, str]:
     """Verify clean checkout at `expected_head` and an open non-draft PR on GitHub at that SHA."""
-    verify_commit_lineage(
-        checkout,
-        baseline_sha=expected_head,
-        expected_head=expected_head,
-        require_new_commit=False,
-    )
-    branch = _require_branch(checkout)
+    try:
+        _require_clean_checkout(checkout)
+        head = head_sha(checkout)
+        if head != expected_head:
+            raise ValueError(f"Expected HEAD {expected_head!r}, but checkout HEAD is {head!r}.")
+        branch = _require_branch(checkout)
+    except GitHubError as exc:
+        raise ValueError(str(exc)) from exc
     try:
         data = _view_pr(checkout, expected_pr)
     except GitHubError as exc:

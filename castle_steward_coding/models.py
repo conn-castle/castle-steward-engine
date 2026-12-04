@@ -38,11 +38,12 @@ from castle_steward_coding.tools import (
     Disposition,
     FindingResponse,
     HumanFollowUpTriage,
-    MergeGateOutcome,
+    MergeGateDecision,
+    RepairTriage,
 )
 from castle_steward_engine import AgentSpec, AppendList, NonBlankStr, waits
 
-WORKFLOW_VERSION = "0.0.9"
+WORKFLOW_VERSION = "0.0.10"
 _NonEmptyStr = Annotated[str, StringConstraints(min_length=1)]
 _STATE_MODEL_CONFIG = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
 
@@ -234,16 +235,6 @@ class FindingStatus(BaseModel):
         )
 
 
-class RepairTriageVerdict(BaseModel):
-    """Post-repair triage verdict for a repair commit."""
-
-    model_config = _STATE_MODEL_CONFIG
-
-    head_sha: NonBlankStr  # Exact repair commit SHA that was triaged
-    needs_code_review: bool  # Whether the repair commit requires another code review pass
-    reason: NonBlankStr  # Repair triage rationale
-
-
 class HumanCodeReview(BaseModel):
     """Recorded human code review reply and optional coder response summary."""
 
@@ -263,18 +254,8 @@ class CodeRevision(BaseModel):
     head_sha: NonBlankStr  # Latest verified SHA (== base_sha at baseline before implement)
     review_rounds: int = Field(default=0, ge=0)  # Completed review rounds since start or retry
     max_review_rounds: int | None = Field(default=None, ge=1)  # Optional per-revision round cap
-    triage: RepairTriageVerdict | None = None  # Post-repair triage (populated on revisions >= 1)
+    triage: RepairTriage | None = None  # Post-repair triage (populated on revisions >= 1)
     human_triage: HumanFollowUpTriage | None = None  # Post-human-review delta triage
-
-
-class MergeGateVerdict(BaseModel):
-    """Merge-gate decision recorded for a PR shipment attempt."""
-
-    model_config = _STATE_MODEL_CONFIG
-
-    decision: MergeGateOutcome  # Gate decision for this shipment
-    head_sha: NonBlankStr  # Exact PR head commit SHA evaluated by merge_gate
-    reason: NonBlankStr  # Rationale for the merge-gate decision
 
 
 class MergeApproval(BaseModel):
@@ -330,7 +311,7 @@ class PrAttempt(BaseModel):
     head_sha: NonBlankStr  # Exact commit SHA pushed by this ship_pr attempt
     readiness: PrReadiness | None = None  # GitHub check/mergeability snapshot for this shipment
     context_ref: _NonEmptyStr | None = None  # Workspace-relative mirror path for merge-gate context
-    verdict: MergeGateVerdict | None = None  # merge_gate decision for this shipment
+    verdict: MergeGateDecision | None = None  # merge_gate decision for this shipment
     approval: MergeApproval | None = None  # Human ask_pr_approval decision for this shipment
     merge: MergeResult | None = None  # merge_exact_head / verify_merge / cleanup outcome
 

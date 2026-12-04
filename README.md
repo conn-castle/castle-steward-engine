@@ -109,7 +109,7 @@ stew-engine mcp --session-dir <session_dir>
   `escalate`).
 - **PR feedback and deterministic replies:** `check_readiness` fetches live PR review threads,
   reviews, and human issue comments via `gh api --paginate --slurp`, excluding workflow-posted
-  replies by GitHub ID. `resolve_pr_blockers` submits verified Git lineage and per-comment
+  replies by GitHub ID. `resolve_pr_blockers` validates Git lineage and submits per-comment
   dispositions (`fixed`, `deferred`, `disagreed`) through `submit_pr_resolution`, and
   `post_pr_replies` posts replies deterministically one per checkpoint (bounding mid-POST crash
   replays to at most one duplicate). `merge_exact_head` verifies PR feedback has not changed before

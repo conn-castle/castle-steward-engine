@@ -50,33 +50,19 @@ class CodeReviewFindings(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    approved: bool = Field(
-        description=(
-            "Set to true when ready to ship with no blocking findings (non-blocking findings are "
-            "still allowed), or false if blocking findings must be fixed before shipping."
-        )
-    )
+    approved: bool = Field(description="True only when no blocking findings remain.")
     summary: NonBlankStr = Field(description="Short summary of your review (1-2 sentences).")
     still_blocking: tuple[NonBlankStr, ...] = Field(
         default=(),
-        description=(
-            "Prior blocking finding IDs from your previous review that remain unresolved "
-            "(do not duplicate them in blocking_findings). Leave empty on round 1 or when approved."
-        ),
+        description="Unresolved prior finding IDs from your previous review (empty if approved).",
     )
     blocking_findings: tuple[NonBlankStr, ...] = Field(
         default=(),
-        description=(
-            "New concrete in-scope defects that must be fixed before shipping, one per item. "
-            "Leave empty when approved is true."
-        ),
+        description="New blocking defects, one per item (empty if approved).",
     )
     non_blocking_findings: tuple[NonBlankStr, ...] = Field(
         default=(),
-        description=(
-            "Optional polish, style preferences, simplifications, or low-risk edge cases that do "
-            "not block shipping. Allowed whether approved is true or false."
-        ),
+        description="Optional non-blocking notes, one per item.",
     )
 
     @model_validator(mode="after")
@@ -115,17 +101,11 @@ class _DispositionResponse(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
 
     disposition: Disposition = Field(
-        description=(
-            "'fixed' if resolved in a new commit, 'deferred' if worthwhile out-of-scope or "
-            "pre-existing work left for later, or 'disagreed' if unsupported/harmful."
-        )
+        description="How you handled this item ('fixed' requires a new commit)."
     )
     reason: NonBlankStr | None = Field(
         default=None,
-        description=(
-            "Concrete justification (required for 'deferred' and 'disagreed'; "
-            "optional for 'fixed')."
-        ),
+        description="Justification (required for 'deferred'/'disagreed'; optional for 'fixed').",
     )
 
     @model_validator(mode="after")
@@ -142,13 +122,10 @@ class FindingResponse(_DispositionResponse):
 
 
 class ReviewResponseSubmission(BaseModel):
-    """Submit per-finding dispositions and the verified HEAD commit after addressing code review."""
+    """Submit per-finding dispositions after addressing code review."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    head_sha: NonBlankStr = Field(
-        description="Full 40-character Git commit SHA of HEAD after addressing the review findings."
-    )
     responses: tuple[FindingResponse, ...] = Field(
         description="Exactly one response per blocking finding ID listed in the review prompt."
     )
@@ -167,7 +144,6 @@ class ReviewResponseSubmission(BaseModel):
         verify_commit_lineage(
             checkout,
             baseline_sha=baseline,
-            expected_head=self.head_sha,
             require_new_commit=any(r.disposition == "fixed" for r in self.responses),
         )
         return self
@@ -180,19 +156,13 @@ class PrCommentResponse(_DispositionResponse):
 
 
 class PrResolutionSubmission(BaseModel):
-    """Submit the verified HEAD commit and responses to PR comments after resolving PR blockers."""
+    """Submit responses to PR comments after resolving PR blockers."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    head_sha: NonBlankStr = Field(
-        description="Full 40-character Git commit SHA of HEAD after resolving PR blockers."
-    )
     responses: tuple[PrCommentResponse, ...] = Field(
         default=(),
-        description=(
-            "Responses for PR comments listed in the prompt (required comments must be "
-            "answered; optional comments may be answered or omitted)."
-        ),
+        description="Responses for listed PR comments (required IDs must be answered).",
     )
 
     @model_validator(mode="after")
@@ -211,7 +181,6 @@ class PrResolutionSubmission(BaseModel):
         verify_commit_lineage(
             checkout,
             baseline_sha=baseline,
-            expected_head=self.head_sha,
             require_new_commit=require_new_commit,
         )
         return self
@@ -223,24 +192,7 @@ class MergeGateDecision(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     decision: MergeGateOutcome = Field(description="Next action for the pull request.")
-    head_sha: NonBlankStr = Field(
-        description="Full 40-character Git commit SHA of the pull request head you evaluated."
-    )
-    reason: NonBlankStr = Field(
-        description=(
-            "Clear explanation of what needs to be fixed, what risk needs human sign-off, "
-            "or why human input is needed."
-        )
-    )
-
-    @model_validator(mode="after")
-    def _check_decision(self, info: ValidationInfo) -> MergeGateDecision:
-        expected_head = str(_require_ctx(info, "expected_head"))
-        if self.head_sha != expected_head:
-            raise ValueError(
-                f"head_sha {self.head_sha!r} must be the pull request head {expected_head!r}"
-            )
-        return self
+    reason: NonBlankStr = Field(description="Concise rationale for the decision.")
 
 
 class RepairTriage(BaseModel):
@@ -249,27 +201,11 @@ class RepairTriage(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     needs_code_review: bool = Field(
-        description=(
-            "Set to true if the repair could change behavior or weaken tests "
-            "(such as logic, interface, dependency, config, or merge-conflict changes). "
-            "Set to false for safe mechanical fixes like formatting, lint, types, or docs."
-        )
-    )
-    head_sha: NonBlankStr = Field(
-        description="Full 40-character Git commit SHA of the repair commit you evaluated."
+        description="True if the repair commit needs another code review pass."
     )
     reason: NonBlankStr = Field(
-        description="Short explanation for your needs_code_review choice (1-2 sentences)."
+        description="Concise rationale for the triage choice (1-2 sentences)."
     )
-
-    @model_validator(mode="after")
-    def _check_triage(self, info: ValidationInfo) -> RepairTriage:
-        expected_head = str(_require_ctx(info, "expected_head"))
-        if self.head_sha != expected_head:
-            raise ValueError(
-                f"head_sha {self.head_sha!r} must be the repair commit {expected_head!r}"
-            )
-        return self
 
 
 class HumanReviewResponse(BaseModel):

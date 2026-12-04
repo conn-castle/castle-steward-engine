@@ -263,9 +263,7 @@ def test_single_agent_code_exits_at_review_cap_and_stall_without_escalating(
             elif t == "submit_review_response":
                 fids = cast(list[str], ctx.active_turn.context["finding_ids"])
                 if _stall:
-                    sha = str(ctx.active_turn.context["baseline"])
                     resp: dict[str, Any] = {
-                        "head_sha": sha,
                         "responses": [
                             {"finding_id": fid, "disposition": "deferred", "reason": "ok"}
                             for fid in fids
@@ -273,9 +271,8 @@ def test_single_agent_code_exits_at_review_cap_and_stall_without_escalating(
                     }
                 else:
                     commits += 1
-                    sha = _commit(_repo, "f.py", f"v = {commits}\n", f"c{commits}")
+                    _commit(_repo, "f.py", f"v = {commits}\n", f"c{commits}")
                     resp = {
-                        "head_sha": sha,
                         "responses": [{"finding_id": fid, "disposition": "fixed"} for fid in fids],
                     }
                 assert not ctx.call_tool(t, resp).is_error

@@ -393,9 +393,9 @@ def _code_review_items(state: models.WorkflowState) -> list[models.CodeReviewIte
 
 
 def _route_repair_triage(state: models.ShipStateBase) -> str:
-    rev = state.current_revision
-    assert rev is not None and rev.triage is not None and rev.triage.head_sha == rev.head_sha
-    return "review" if rev.triage.needs_code_review else "skip"
+    triage = _revision(state).triage
+    assert triage is not None
+    return "review" if triage.needs_code_review else "skip"
 
 
 def _route_code_reviews(state: models.WorkflowState) -> str:
@@ -504,9 +504,10 @@ def _route_ship_entry(state: models.ShipStateBase) -> str:
 def _on_review_response(
     state: models.WorkflowState, resp: tools.ReviewResponseSubmission
 ) -> dict[str, Any]:
+    head = github.head_sha(state.input.checkout)
     update: dict[str, Any] = {"finding_responses": list(resp.responses)}
-    if resp.head_sha != state.head:
-        update.update(_replace_latest_revision(state, head_sha=resp.head_sha))
+    if head != state.head:
+        update.update(_replace_latest_revision(state, head_sha=head))
     return update
 
 
@@ -655,6 +656,7 @@ def _resolve_pr_blockers_turn(state: models.ShipStateBase) -> Turn:
 def _on_pr_resolution(
     state: models.ShipStateBase, resp: tools.PrResolutionSubmission
 ) -> dict[str, Any]:
+    head = github.head_sha(state.input.checkout)
     by_id = {c.id: c for c in state.pr_comments}
     statuses = [
         models.PrCommentStatus(
@@ -671,10 +673,10 @@ def _on_pr_resolution(
     }
     if statuses:
         update["pr_comment_responses"] = statuses
-    if resp.head_sha != state.head:
+    if head != state.head:
         update["revisions"] = (
             *state.revisions,
-            models.CodeRevision(base_sha=_revision(state).head_sha, head_sha=resp.head_sha),
+            models.CodeRevision(base_sha=_revision(state).head_sha, head_sha=head),
         )
     return update
 
@@ -687,16 +689,10 @@ def _add_ship_stage[S: models.ShipStateBase](g: Graph[S]) -> None:
         ask=lambda s: Turn(
             session=f"orchestrator:triage:r{s.revision}",
             prompt=prompts.triage_repair_prompt(s),
-            context={"expected_head": s.head},
             agent=_setup(s).orchestrator,
             workdir=s.input.checkout,
         ),
-        then=lambda s, r: _replace_latest_revision(
-            s,
-            triage=models.RepairTriageVerdict(
-                head_sha=r.head_sha, needs_code_review=r.needs_code_review, reason=r.reason
-            ),
-        ),
+        then=lambda s, r: _replace_latest_revision(s, triage=r),
     )
     g.agent(
         "ship_pr",
@@ -727,17 +723,10 @@ def _add_ship_stage[S: models.ShipStateBase](g: Graph[S]) -> None:
         ask=lambda s: Turn(
             session=f"orchestrator:merge_gate:a{len(_pr(s).attempts)}",
             prompt=prompts.merge_gate_prompt(s),
-            context={"expected_head": _readiness(s).head_sha},
             agent=_setup(s).orchestrator,
             workdir=s.input.checkout,
         ),
-        then=lambda s, r: {
-            "pr": _pr(s).update_current(
-                verdict=models.MergeGateVerdict(
-                    decision=r.decision, head_sha=r.head_sha, reason=r.reason
-                )
-            )
-        },
+        then=lambda s, r: {"pr": _pr(s).update_current(verdict=r)},
     )
     g.wait(
         "ask_pr_approval",
