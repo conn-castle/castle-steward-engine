@@ -1449,6 +1449,8 @@ def test_input_checkout_and_submission_constraints(tmp_path: Path) -> None:
             ReviewEscalationRecord.model_validate({**rec_base, **bad})
     with pytest.raises(ValidationError):
         CodingSettings(max_code_review_rounds=0)
+    with pytest.raises(ValidationError):
+        CodingSettings(max_follow_up_review_rounds=0)
     for bad_pr in (0, True):
         with pytest.raises(ValidationError):
             VerifiedPr.model_validate({"pr_number": bad_pr, "head_sha": "a"})
@@ -1480,6 +1482,7 @@ def test_input_checkout_and_submission_constraints(tmp_path: Path) -> None:
     ]
     assert coder_tools == [
         "submit_review_response",
+        "submit_human_review_response",
         "submit_pr_resolution",
         "ask",
         "ask_choice",
@@ -1506,7 +1509,7 @@ def test_input_checkout_and_submission_constraints(tmp_path: Path) -> None:
                 isinstance(prop.get("description"), str) and prop["description"].strip()
                 for prop in props.values()
             )
-    assert submission_tools == 6
+    assert submission_tools == 8
     with pytest.raises(ValueError, match="Cannot change PR number"):
         PullRequest.ship(PullRequest.ship(None, number=7, head_sha="a"), number=8, head_sha="b")
 
@@ -1525,6 +1528,7 @@ def test_composable_state_schemas_and_input_invariants(tmp_path: Path) -> None:
         "finding_responses",
         "review_escalations",
         "coordination",
+        "human_code_reviews",
     }
     assert CodeState.model_fields["input"].annotation is CodeInput
     assert set(ShipState.model_fields) == {
@@ -1543,7 +1547,7 @@ def test_composable_state_schemas_and_input_invariants(tmp_path: Path) -> None:
         "retries",
     }
     assert ShipState.model_fields["input"].annotation is ShipInput
-    assert len(CodeAndShipState.model_fields) == 14
+    assert len(CodeAndShipState.model_fields) == 15
     assert CodeAndShipState.model_fields["input"].annotation is CodeInput
     with pytest.raises(ValidationError, match="task"):
         CodeInput.model_validate({"checkout": tmp_path})
@@ -2535,3 +2539,259 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
             {"choice": "retry", "note": "keep-scope-tight"},
         )
         assert eng.run(jid).phase == "completed" and esc_resolves == 2 and esc_gates == 3
+
+
+def test_human_code_review_skip_approve_and_comments_follow_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _run_code(
+        name: str, *, require_human: bool = True, reply: dict[str, Any] | None = None
+    ) -> tuple[Any, FakeAgentLayer]:
+        repo = _init_repo(tmp_path, name, gitignore_path=None)
+        base = _git(repo, "rev-parse", "HEAD")
+
+        def handler(ctx: FakeTurnContext) -> None:
+            t, chk = ctx.active_turn.expects_tool, ctx.active_turn.expects_check
+            if t == "submit_assessment":
+                ctx.call_tool(t, {"difficulty": "low", "rationale": "small"})
+            elif chk == "commit":
+                _commit(repo, "f.py", "x = 1\n", "impl")
+                assert not ctx.call_tool("check_done", {}).is_error
+            elif t == "submit_code_review":
+                ctx.call_tool(t, {"approved": True, "summary": "lgtm"})
+            elif t == "submit_human_review_response":
+                assert '"approved": true' in ctx.prompt
+                assert not ctx.call_tool(t, {"summary": "No code change needed"}).is_error
+
+        al = _fake_al(handler)
+        with Engine(state_dir=tmp_path / f"st-{name}", agent_layer=al, workflows=_WORKFLOWS) as eng:
+            jid = eng.start(
+                "code", _base_input(repo, config={"require_human_code_review": require_human})
+            )
+            st = eng.run(jid)
+            if reply is not None:
+                w = st.pending_waits[0]
+                assert st.phase == "paused" and w.node == "human_code_review"
+                assert isinstance(w.wait, waits.CodeReviewWait) and not w.wait.is_escalation
+                assert isinstance(w.wait.diff, waits.CommitDiff)
+                assert (w.wait.diff.base, w.wait.diff.head) == (
+                    base,
+                    _git(repo, "rev-parse", "HEAD"),
+                )
+                eng.reply(jid, w.wait_id, reply, version=w.wait.version)
+                st = eng.run(jid)
+            return st, al
+
+    # 1. Disabled skip, 2. Approve clean, 3. Approve + comments with 0 commits
+    st_off, al_off = _run_code("hcr-off", require_human=False)
+    assert st_off.phase == "completed" and st_off.pending_waits == []
+    assert all(c.expects_tool != "submit_human_review_response" for c in al_off.calls)
+
+    st_clean, al_clean = _run_code("hcr-clean", reply={"approved": True})
+    assert st_clean.phase == "completed"
+    assert all(c.expects_tool != "submit_human_review_response" for c in al_clean.calls)
+
+    st_zero, al_zero = _run_code("hcr-appr-zero", reply={"approved": True, "summary": "nit"})
+    assert st_zero.phase == "completed" and st_zero.pending_waits == []
+    assert any(c.expects_tool == "submit_human_review_response" for c in al_zero.calls)
+    assert all(c.expects_tool != "submit_human_follow_up_triage" for c in al_zero.calls)
+
+    # 4 & 5. Approve + comments with commit: small edit (merge context note) vs big rewrite
+    def _run_ship_comments(name: str, *, needs_cr: bool, needs_hr: bool) -> None:
+        repo = _init_repo(tmp_path, name)
+        gh_file = _install_fake_gh(tmp_path / f"gh-{name}", monkeypatch, _gh_pr_state(55))
+        heads, ctx_docs = [], []
+
+        def handler(ctx: FakeTurnContext) -> None:
+            t, chk = ctx.active_turn.expects_tool, ctx.active_turn.expects_check
+            if t == "submit_assessment":
+                ctx.call_tool(t, {"difficulty": "low", "rationale": "small"})
+            elif chk == "commit":
+                heads.append(_commit(repo, "app.py", "v = 1\n", "impl"))
+                assert not ctx.call_tool("check_done", {}).is_error
+            elif t == "submit_code_review":
+                if len(heads) == 2:
+                    assert f"{heads[0]}..{heads[1]}" in ctx.prompt
+                ctx.call_tool(t, {"approved": True, "summary": "ok"})
+            elif t == "submit_human_review_response":
+                assert '"path": "app.py"' in ctx.prompt and "rename var" in ctx.prompt
+                (repo / "dirty.txt").write_text("x\n", encoding="utf-8")
+                assert ctx.call_tool(t, {"summary": "dirty"}).is_error
+                (repo / "dirty.txt").unlink()
+                heads.append(_commit(repo, "app.py", "v = 2\n", "follow-up"))
+                assert not ctx.call_tool(t, {"summary": "Renamed variable"}).is_error
+            elif t == "submit_human_follow_up_triage":
+                assert f"{heads[0]}..{heads[1]}" in ctx.prompt
+                assert "Renamed variable" in ctx.prompt and "rename var" in ctx.prompt
+                reason = "rewrote core logic" if needs_hr else "local rename only"
+                assert not ctx.call_tool(
+                    t,
+                    {
+                        "needs_code_review": needs_cr,
+                        "needs_human_review": needs_hr,
+                        "reason": reason,
+                    },
+                ).is_error
+            elif chk == "pr":
+                _sync_gh_head(gh_file, _git(repo, "rev-parse", "HEAD"))
+                assert not ctx.call_tool("check_done", {}).is_error
+            elif t == "submit_pr_resolution":
+                heads.append(_commit(repo, "app.py", "v = 3\n", "pr-repair"))
+                assert not ctx.call_tool(t, {"head_sha": heads[-1], "responses": []}).is_error
+            elif t == "submit_repair_triage":
+                assert not ctx.call_tool(
+                    t, {"needs_code_review": False, "head_sha": heads[-1], "reason": "lint fix"}
+                ).is_error
+            elif t == "submit_gate_decision":
+                ref = ctx.prompt.split("Context file:\n", 1)[1].splitlines()[0]
+                ctx_docs.append((repo / ref).read_text(encoding="utf-8"))
+                dec = "request_changes" if (not needs_hr and len(ctx_docs) == 1) else "merge"
+                ctx.call_tool(t, {"decision": dec, "head_sha": heads[-1], "reason": "gate"})
+
+        al = _fake_al(handler)
+        with Engine(state_dir=tmp_path / f"st-{name}", agent_layer=al, workflows=_WORKFLOWS) as eng:
+            jid = eng.start(
+                "code-and-ship",
+                _base_input(
+                    repo,
+                    config={"allow_unattended_merge": True, "require_human_code_review": True},
+                ),
+            )
+            w1 = eng.run(jid).pending_waits[0]
+            assert w1.node == "human_code_review"
+            comment = {"path": "app.py", "side": "new", "start_line": 1, "body": "rename var"}
+            eng.reply(
+                jid, w1.wait_id, {"approved": True, "comments": [comment]}, version=w1.wait.version
+            )
+            p2 = eng.run(jid)
+            if needs_hr:
+                w2 = p2.pending_waits[0]
+                assert p2.phase == "paused" and w2.node == "human_code_review"
+                assert isinstance(w2.wait, waits.CodeReviewWait)
+                assert isinstance(w2.wait.diff, waits.CommitDiff)
+                assert (w2.wait.diff.base, w2.wait.diff.head) == (heads[0], heads[1])
+                assert w2.wait.context is not None
+                assert "Renamed variable" in w2.wait.context
+                assert "rewrote core logic" in w2.wait.context
+                eng.reply(jid, w2.wait_id, {"approved": True}, version=w2.wait.version)
+                p2 = eng.run(jid)
+            assert p2.phase == "completed" and json.loads(gh_file.read_text())["state"] == "MERGED"
+            assert ("## Human Code Review Follow-Up" in ctx_docs[0]) is (not needs_hr)
+            if not needs_hr:
+                assert "follow-up triage skipped automated re-review" in ctx_docs[0]
+                assert len(ctx_docs) == 2
+                for doc in ctx_docs:
+                    assert "## Human Code Review Follow-Up" in doc
+                    assert f"{heads[0]}..{heads[1]}" in doc
+                    assert "without being re-shown to the human" in doc
+            coder_calls = [c for c in al.calls if c.role == "coder"]
+            assert len({c.handle for c in coder_calls}) == 1
+            assert coder_calls[0].is_continue is False and all(
+                c.is_continue for c in coder_calls[1:]
+            )
+            orch_calls = [c for c in al.calls if c.role == "orchestrator"]
+            assert len({c.handle for c in orch_calls}) == len(orch_calls)
+            assert all(not c.is_continue for c in orch_calls)
+
+    _run_ship_comments("hcr-small", needs_cr=False, needs_hr=False)
+    _run_ship_comments("hcr-big", needs_cr=True, needs_hr=True)
+
+
+def test_human_code_review_request_changes_cap_and_zero_commit_loop(tmp_path: Path) -> None:
+    # 1. Request changes + commit: triage cannot waive, delta review capped at 2 passes
+    r_cap = _init_repo(tmp_path, "hcr-cap", gitignore_path=None)
+    heads: list[str] = []
+
+    def h_cap(ctx: FakeTurnContext) -> None:
+        t, chk = ctx.active_turn.expects_tool, ctx.active_turn.expects_check
+        if t == "submit_assessment":
+            ctx.call_tool(t, {"difficulty": "low", "rationale": "small"})
+        elif chk == "commit":
+            heads.append(_commit(r_cap, "f.py", "v = 1\n", "impl"))
+            assert not ctx.call_tool("check_done", {}).is_error
+        elif t == "submit_code_review":
+            clean = len(heads) == 1
+            ctx.call_tool(
+                t, {"approved": clean, "summary": "r", "blocking_findings": [] if clean else ["x"]}
+            )
+        elif t == "submit_review_response":
+            heads.append(_commit(r_cap, "f.py", "v = 3\n", "rev1-fix"))
+            assert not ctx.call_tool(t, _fix_all(ctx, heads[-1])).is_error
+        elif t == "submit_human_review_response":
+            heads.append(_commit(r_cap, "f.py", "v = 2\n", "human-fix"))
+            assert not ctx.call_tool(t, {"summary": "Added guard"}).is_error
+        elif t == "submit_human_follow_up_triage":
+            # Agent says needs_human_review=False, which must NOT waive human Request changes
+            assert not ctx.call_tool(
+                t,
+                {
+                    "needs_code_review": True,
+                    "needs_human_review": False,
+                    "reason": "agent tried to waive",
+                },
+            ).is_error
+
+    with Engine(
+        state_dir=tmp_path / "st-cap", agent_layer=_fake_al(h_cap), workflows=_WORKFLOWS
+    ) as eng:
+        jid = eng.start(
+            "code",
+            _base_input(
+                r_cap,
+                config={
+                    "require_human_code_review": True,
+                    "max_code_review_rounds": 3,
+                    "max_follow_up_review_rounds": 2,
+                },
+            ),
+        )
+        w1 = eng.run(jid).pending_waits[0]
+        assert w1.node == "human_code_review"
+        eng.reply(jid, w1.wait_id, {"approved": False, "summary": "add guard"})
+        ws = eng.run(jid).pending_waits[0]
+        assert ws.node == "escalate_code_review_stuck" and ws.wait.context is not None
+        assert "Reached the limit for code review rounds (2)." in ws.wait.context
+        assert "rounds 2/2" in ws.wait.context
+        eng.reply(jid, ws.wait_id, {"choice": "proceed"})
+        w2 = eng.run(jid).pending_waits[0]
+        assert w2.node == "human_code_review" and isinstance(w2.wait, waits.CodeReviewWait)
+        assert isinstance(w2.wait.diff, waits.CommitDiff)
+        assert (w2.wait.diff.base, w2.wait.diff.head) == (heads[0], heads[-1])
+        assert w2.wait.context is not None and "Added guard" in w2.wait.context
+        assert "agent tried to waive" not in w2.wait.context
+        eng.reply(jid, w2.wait_id, {"approved": True})
+        assert eng.run(jid).phase == "completed"
+
+    # 2. Request changes + 0 commits: returns to human_code_review with base..head + summary
+    r_zero = _init_repo(tmp_path, "hcr-zero", gitignore_path=None)
+    base_zero = _git(r_zero, "rev-parse", "HEAD")
+
+    def h_zero(ctx: FakeTurnContext) -> None:
+        t, chk = ctx.active_turn.expects_tool, ctx.active_turn.expects_check
+        if t == "submit_assessment":
+            ctx.call_tool(t, {"difficulty": "low", "rationale": "small"})
+        elif chk == "commit":
+            _commit(r_zero, "f.py", "v = 1\n", "impl")
+            assert not ctx.call_tool("check_done", {}).is_error
+        elif t == "submit_code_review":
+            ctx.call_tool(t, {"approved": True, "summary": "ok"})
+        elif t == "submit_human_review_response":
+            assert not ctx.call_tool(t, {"summary": "Already guarded upstream"}).is_error
+
+    al_zero = _fake_al(h_zero)
+    with Engine(state_dir=tmp_path / "st-zero", agent_layer=al_zero, workflows=_WORKFLOWS) as eng:
+        jid = eng.start("code", _base_input(r_zero, config={"require_human_code_review": True}))
+        w1 = eng.run(jid).pending_waits[0]
+        eng.reply(jid, w1.wait_id, {"approved": False, "summary": "why no guard?"})
+        w2 = eng.run(jid).pending_waits[0]
+        assert w2.node == "human_code_review" and isinstance(w2.wait, waits.CodeReviewWait)
+        assert isinstance(w2.wait.diff, waits.CommitDiff)
+        assert (w2.wait.diff.base, w2.wait.diff.head) == (
+            base_zero,
+            _git(r_zero, "rev-parse", "HEAD"),
+        )
+        assert w2.wait.version != w1.wait.version and w2.wait.context is not None
+        assert "No new commits" in w2.wait.context and "Already guarded upstream" in w2.wait.context
+        assert all(c.expects_tool != "submit_human_follow_up_triage" for c in al_zero.calls)
+        eng.reply(jid, w2.wait_id, {"approved": True}, version=w2.wait.version)
+        assert eng.run(jid).phase == "completed"

@@ -37,11 +37,12 @@ from castle_steward_coding.tools import (
     CodeReviewFindings,
     Disposition,
     FindingResponse,
+    HumanFollowUpTriage,
     MergeGateOutcome,
 )
-from castle_steward_engine import AgentSpec, AppendList, NonBlankStr
+from castle_steward_engine import AgentSpec, AppendList, NonBlankStr, waits
 
-WORKFLOW_VERSION = "0.0.8"
+WORKFLOW_VERSION = "0.0.9"
 _NonEmptyStr = Annotated[str, StringConstraints(min_length=1)]
 _STATE_MODEL_CONFIG = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
 
@@ -86,7 +87,9 @@ class CodingConfig(BaseModel):
     routing: RoutingPolicy = Field(default_factory=RoutingPolicy)
     artifact_mirror_dir: Path = Path(".agent-layer/cache/steward-engine")
     allow_unattended_merge: bool = False
+    require_human_code_review: bool = False
     max_code_review_rounds: int = Field(default=3, ge=1)
+    max_follow_up_review_rounds: int = Field(default=2, ge=1)
     max_auto_resolutions: int = Field(default=1, ge=0)
     max_readiness_retries: int = Field(default=3, ge=0)
     merge_method: MergeMethod = "squash"
@@ -241,15 +244,27 @@ class RepairTriageVerdict(BaseModel):
     reason: NonBlankStr  # Repair triage rationale
 
 
+class HumanCodeReview(BaseModel):
+    """Recorded human code review reply and optional coder response summary."""
+
+    model_config = _STATE_MODEL_CONFIG
+
+    head_sha: NonBlankStr  # Commit SHA reviewed by the human
+    reply: waits.CodeReviewReply  # Validated human CodeReviewReply payload
+    coder_summary: NonBlankStr | None = None  # Coder summary after address_human_review
+
+
 class CodeRevision(BaseModel):
-    """Git revision lineage (base..head) and optional post-repair triage verdict."""
+    """Git revision lineage (base..head) and optional post-repair or human-follow-up triage."""
 
     model_config = _STATE_MODEL_CONFIG
 
     base_sha: NonBlankStr  # Pre-revision commit SHA (lineage & diff base for verify/review/triage)
     head_sha: NonBlankStr  # Latest verified SHA (== base_sha at baseline before implement)
     review_rounds: int = Field(default=0, ge=0)  # Completed review rounds since start or retry
+    max_review_rounds: int | None = Field(default=None, ge=1)  # Optional per-revision round cap
     triage: RepairTriageVerdict | None = None  # Post-repair triage (populated on revisions >= 1)
+    human_triage: HumanFollowUpTriage | None = None  # Post-human-review delta triage
 
 
 class MergeGateVerdict(BaseModel):
@@ -609,6 +624,21 @@ class CodeState(CodeStateBase):
 
     input: CodeInput
     assignment: Assignment | None = None
+    human_code_reviews: tuple[HumanCodeReview, ...] = ()  # Chronological human code reviews
+
+    def needs_human_code_review(self) -> bool:
+        assert self.setup is not None
+        if not self.setup.config.require_human_code_review:
+            return False
+        if not self.human_code_reviews or not self.human_code_reviews[-1].reply.approved:
+            return True
+        rev = self.current_revision
+        return (
+            rev is not None
+            and rev.human_triage is not None
+            and rev.human_triage.needs_human_review
+            and self.human_code_reviews[-1].head_sha != rev.head_sha
+        )
 
 
 class ShipStateBase(WorkflowState):

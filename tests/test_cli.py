@@ -33,10 +33,10 @@ def test_cli_workflows_settings_start_inspect_and_stop(
     assert main(["workflows"]) == 0
     wfs = json.loads(capsys.readouterr().out)
     assert {(item["name"], item["version"]) for item in wfs} >= {
-        ("code-and-ship", "0.0.8"),
-        ("code", "0.0.8"),
-        ("ship", "0.0.8"),
-        ("single-agent-code", "0.0.8"),
+        ("code-and-ship", "0.0.9"),
+        ("code", "0.0.9"),
+        ("ship", "0.0.9"),
+        ("single-agent-code", "0.0.9"),
     }
 
     env_state = tmp_path / "env-state"
@@ -135,6 +135,7 @@ def test_real_stdio_mcp_server_smoke(tmp_path: Path) -> None:
             listed = (await client.list_tools()).tools
             assert [t.name for t in listed] == [
                 "submit_review_response",
+                "submit_human_review_response",
                 "submit_pr_resolution",
                 "ask",
                 "ask_choice",

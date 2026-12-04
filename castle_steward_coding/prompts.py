@@ -10,8 +10,10 @@ from typing import Any
 from castle_steward_coding import prompt_templates as tpl
 from castle_steward_coding.github import PrComment
 from castle_steward_coding.models import (
+    CodeAndShipState,
     CodeReview,
     CodeReviewItem,
+    CodeState,
     CodeStateBase,
     FindingStatus,
     PrCommentStatus,
@@ -99,6 +101,11 @@ def _format_review_context_note(state: ShipStateBase, pr_head_sha: str) -> str |
         return tpl.MERGE_CONTEXT_TRIAGE_SKIPPED.format(
             pr_head_sha=pr_head_sha,
             reason=rev.triage.reason,
+        )
+    if rev is not None and rev.human_triage is not None and not rev.human_triage.needs_code_review:
+        return tpl.MERGE_CONTEXT_HUMAN_FOLLOW_UP_TRIAGE_SKIPPED.format(
+            pr_head_sha=pr_head_sha,
+            reason=rev.human_triage.reason,
         )
     if (esc := state.proceed_with_instructions_escalation()) is not None:
         return tpl.MERGE_CONTEXT_PROCEED_WITH_INSTRUCTIONS.format(
@@ -249,6 +256,29 @@ def _render_pr_comment_statuses_section(template: str, items: Sequence[PrComment
     return _render(template, entries="\n".join(entries))
 
 
+def _render_human_review_follow_up_section(state: ShipStateBase) -> str:
+    if not isinstance(state, CodeAndShipState) or not state.human_code_reviews:
+        return ""
+    rev = next((r for r in reversed(state.revisions) if r.human_triage is not None), None)
+    last_review = state.human_code_reviews[-1]
+    if (
+        rev is None
+        or rev.human_triage is None
+        or rev.human_triage.needs_human_review
+        or not last_review.reply.approved
+        or last_review.head_sha == rev.head_sha
+        or last_review.coder_summary is None
+    ):
+        return ""
+    return _render(
+        tpl.MERGE_CONTEXT_HUMAN_REVIEW_FOLLOW_UP_SECTION,
+        approved_head=last_review.head_sha,
+        follow_up_head=rev.head_sha,
+        coder_summary=last_review.coder_summary,
+        triage_reason=rev.human_triage.reason,
+    )
+
+
 def render_merge_gate_context(state: ShipStateBase, pr: PullRequest) -> str:
     """Render the per-attempt Markdown context artifact read by `merge_gate`."""
     readiness = pr.current.readiness
@@ -259,6 +289,7 @@ def render_merge_gate_context(state: ShipStateBase, pr: PullRequest) -> str:
         _render_escalations_section(state),
         _render_prior_verdicts_section(pr),
         _render_reviews_section(state, pr_head_sha),
+        _render_human_review_follow_up_section(state),
         _render_findings_section(tpl.MERGE_CONTEXT_UNRESOLVED_SECTION, state.unresolved_findings()),
         _render_findings_section(tpl.MERGE_CONTEXT_DEFERRED_SECTION, state.deferred_findings()),
         _render_open_pr_comments_section(state),
@@ -391,4 +422,26 @@ def triage_repair_prompt(state: ShipStateBase) -> str:
         reason=format_repair_reason(state, default=tpl.EMPTY_REASON),
         human_instructions=_format_human_instructions(state.triage_instructions()),
         head=state.head,
+    )
+
+
+def address_human_review_prompt(state: CodeState) -> str:
+    assert state.human_code_reviews
+    return _render(
+        tpl.ADDRESS_HUMAN_REVIEW,
+        head=state.head,
+        review=state.human_code_reviews[-1].reply.model_dump_json(indent=2, exclude_none=True),
+    )
+
+
+def triage_human_follow_up_prompt(state: CodeState) -> str:
+    assert state.human_code_reviews
+    last_review = state.human_code_reviews[-1]
+    assert last_review.coder_summary is not None
+    return _render(
+        tpl.TRIAGE_HUMAN_FOLLOW_UP,
+        diff_range=f"{state.diff_base}..{state.head}",
+        task=task_summary(state),
+        review=last_review.reply.model_dump_json(indent=2, exclude_none=True),
+        coder_summary=last_review.coder_summary,
     )

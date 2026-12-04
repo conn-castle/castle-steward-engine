@@ -68,6 +68,7 @@ ORCHESTRATOR = Role(
     name="orchestrator",
     tools={
         "submit_assessment": tools.TaskAssessment,
+        "submit_human_follow_up_triage": tools.HumanFollowUpTriage,
         "submit_repair_triage": tools.RepairTriage,
         "submit_gate_decision": tools.MergeGateDecision,
     },
@@ -77,6 +78,7 @@ CODER = Role(
     name="coder",
     tools={
         "submit_review_response": tools.ReviewResponseSubmission,
+        "submit_human_review_response": tools.HumanReviewResponse,
         "submit_pr_resolution": tools.PrResolutionSubmission,
     },
     checks={"commit": _check_commit, "pr": _check_pr},
@@ -265,6 +267,10 @@ def _step_dispatch_code_review(_state: models.WorkflowState, _job: JobInfo) -> d
     return {}
 
 
+def _step_human_review_gate(_state: models.CodeState, _job: JobInfo) -> dict[str, Any]:
+    return {}
+
+
 def _step_post_pr_replies(state: models.ShipStateBase, _job: JobInfo) -> dict[str, Any]:
     pending = state.unposted_pr_replies()
     if not pending:
@@ -395,7 +401,8 @@ def _route_repair_triage(state: models.ShipStateBase) -> str:
 def _route_code_reviews(state: models.WorkflowState) -> str:
     if state.code_reviews_clean(head_sha=state.head):
         return "clean"
-    if _revision(state).review_rounds < _setup(state).config.max_code_review_rounds:
+    rev = _revision(state)
+    if rev.review_rounds < (rev.max_review_rounds or _setup(state).config.max_code_review_rounds):
         return "address"
     return "limit"
 
@@ -409,6 +416,27 @@ def _route_address_review(state: models.WorkflowState) -> str:
 def _route_review_escalation(state: models.WorkflowState) -> str:
     assert state.review_escalations
     return state.review_escalations[-1].action.value
+
+
+def _route_human_review_gate(state: models.CodeState) -> str:
+    return "review" if state.needs_human_code_review() else "proceed"
+
+
+def _route_human_code_review(state: models.CodeState) -> str:
+    assert state.human_code_reviews
+    reply = state.human_code_reviews[-1].reply
+    return "address" if (reply.summary is not None or bool(reply.comments)) else "proceed"
+
+
+def _route_address_human_review(state: models.CodeState) -> str:
+    assert state.human_code_reviews
+    return "triage" if state.head != state.human_code_reviews[-1].head_sha else "gate"
+
+
+def _route_human_follow_up_triage(state: models.CodeState) -> str:
+    triage = _revision(state).human_triage
+    assert triage is not None
+    return "review" if triage.needs_code_review else "gate"
 
 
 def _route_post_pr_replies(state: models.ShipStateBase) -> str:
@@ -774,16 +802,99 @@ def _add_ship_stage[S: models.ShipStateBase](g: Graph[S]) -> None:
     g.edge("cleanup", END)
 
 
+def _on_human_review_response(
+    state: models.CodeState, resp: tools.HumanReviewResponse
+) -> dict[str, Any]:
+    prior_head = _revision(state).head_sha
+    head = github.head_sha(state.input.checkout)
+    updated_review = models.validated_replace(
+        state.human_code_reviews[-1], coder_summary=resp.summary
+    )
+    update: dict[str, Any] = {
+        "human_code_reviews": (*state.human_code_reviews[:-1], updated_review)
+    }
+    if head != prior_head:
+        cfg = _setup(state).config
+        update["revisions"] = (
+            *state.revisions,
+            models.CodeRevision(
+                base_sha=prior_head,
+                head_sha=head,
+                max_review_rounds=min(cfg.max_follow_up_review_rounds, cfg.max_code_review_rounds),
+            ),
+        )
+    return update
+
+
+def _add_human_code_review_stage[S: models.CodeState](
+    g: Graph[S], *, after_human_review: str
+) -> None:
+    g.step("human_review_gate", _step_human_review_gate)
+    g.wait(
+        "human_code_review",
+        ask=coding_waits.ask_human_code_review,
+        then=coding_waits.on_human_code_review,
+    )
+    g.agent(
+        "address_human_review",
+        role=CODER,
+        expects=tools.HumanReviewResponse,
+        ask=lambda s: Turn(
+            session="coder",
+            prompt=prompts.address_human_review_prompt(s),
+            context={"checkout": str(s.input.checkout), "baseline": s.head},
+            agent=s.coder_agent(),
+            workdir=s.input.checkout,
+        ),
+        then=_on_human_review_response,
+    )
+    g.agent(
+        "triage_human_follow_up",
+        role=ORCHESTRATOR,
+        expects=tools.HumanFollowUpTriage,
+        ask=lambda s: Turn(
+            session=f"orchestrator:human_triage:r{s.revision}",
+            prompt=prompts.triage_human_follow_up_prompt(s),
+            agent=_setup(s).orchestrator,
+            workdir=s.input.checkout,
+        ),
+        then=lambda s, r: _replace_latest_revision(s, human_triage=r),
+    )
+    g.branch(
+        "human_review_gate",
+        _route_human_review_gate,
+        {"review": "human_code_review", "proceed": after_human_review},
+    )
+    g.branch(
+        "human_code_review",
+        _route_human_code_review,
+        {"address": "address_human_review", "proceed": after_human_review},
+    )
+    g.branch(
+        "address_human_review",
+        _route_address_human_review,
+        {"triage": "triage_human_follow_up", "gate": "human_review_gate"},
+    )
+    g.branch(
+        "triage_human_follow_up",
+        _route_human_follow_up_triage,
+        {"review": "dispatch_code_review", "gate": "human_review_gate"},
+    )
+
+
 def _build_code_and_ship_graph() -> Graph[models.CodeAndShipState]:
     g: Graph[models.CodeAndShipState] = Graph()
+    # Stage 3 PR-repair reviews also exit through human_review_gate and proceed immediately
+    # once pre-PR human review is settled (no post-approval human-follow-up triage pending).
     _add_code_stage(
         g,
-        after_review="ship_pr",
+        after_review="human_review_gate",
         on_review_limit="escalate_code_review_stuck",
         resolve_setup=_step_resolve_code_and_ship_setup,
         assign_agents=_step_assign_agents,
     )
-    _add_review_escalation(g, after_review="ship_pr")
+    _add_review_escalation(g, after_review="human_review_gate")
+    _add_human_code_review_stage(g, after_human_review="ship_pr")
     _add_ship_stage(g)
     return g
 
@@ -792,12 +903,13 @@ def _build_code_graph() -> Graph[models.CodeState]:
     g: Graph[models.CodeState] = Graph()
     _add_code_stage(
         g,
-        after_review=END,
+        after_review="human_review_gate",
         on_review_limit="escalate_code_review_stuck",
         resolve_setup=_step_resolve_code_setup,
         assign_agents=_step_assign_agents,
     )
-    _add_review_escalation(g, after_review=END)
+    _add_review_escalation(g, after_review="human_review_gate")
+    _add_human_code_review_stage(g, after_human_review=END)
     return g
 
 

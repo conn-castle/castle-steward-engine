@@ -196,6 +196,44 @@ Blocking issue:
 Call `submit_repair_triage` for commit `{head}`, then confirm with `check_done` before ending your turn.
 """
 
+# Placeholders:
+#   head   = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
+#   review = '{"approved": false, "summary": "Simplify helper", "comments": [...]}'
+ADDRESS_HUMAN_REVIEW = """
+Address the human code review feedback below for commit `{head}`.
+
+- Implement valid requested changes and fix defects identified by the human. If you edit files, verify your changes and commit them locally (do not push, amend, rebase, or rewind); otherwise leave `HEAD` at `{head}`. Either way, finish with a clean working tree.
+- Explain what you changed — or why no change was needed — in `summary`.
+
+Human code review (JSON):
+{review}
+
+Call `submit_human_review_response` with `summary`, then confirm with `check_done` before ending your turn.
+"""
+
+# Placeholders:
+#   diff_range    = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2..f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
+#   task          = "Add --dry-run flag to the deploy CLI"
+#   review        = '{"approved": true, "comments": [{"path": "app.py", "body": "Tighten nil check"}]}'
+#   coder_summary = "Added nil guard and unit test."
+TRIAGE_HUMAN_FOLLOW_UP = """
+Review the changes the coder made after human code review (`git diff {diff_range}`), along with the human's feedback and the coder's summary. Decide whether these changes need automated code review and whether the human needs to review them again. Do not edit, create, or delete any files.
+
+- `needs_code_review`: `true` if the changes could alter behavior, introduce bugs, or weaken tests; `false` for safe mechanical edits (comments, docs, formatting, lint, simple renames).
+- `needs_human_review` (only matters when the human approved with comments; if they requested changes, they always review again): `true` only if the changes grew larger than, deviated from, or introduced tradeoffs beyond what the human asked for — not just because a requested change touches logic.
+
+Task:
+{task}
+
+Human code review (JSON):
+{review}
+
+Coder summary:
+{coder_summary}
+
+Call `submit_human_follow_up_triage`, then confirm with `check_done` before ending your turn.
+"""
+
 
 # --- Conditional and formatted text snippets ---
 
@@ -275,11 +313,21 @@ MERGE_CONTEXT_REVIEWS_HEADING_PRIOR_REV = "## Latest Code Reviews (from before t
 MERGE_CONTEXT_TRIAGE_SKIPPED = (
     "Review context: repair triage skipped re-review of commit `{pr_head_sha}`: {reason}"
 )
+MERGE_CONTEXT_HUMAN_FOLLOW_UP_TRIAGE_SKIPPED = (
+    "Review context: follow-up triage skipped automated re-review of commit `{pr_head_sha}`: "
+    "{reason}"
+)
 MERGE_CONTEXT_PROCEED_WITH_INSTRUCTIONS = (
     "After the reviews below escalated, the human directed the coder to apply final "
     "instructions and proceed to commit `{pr_head_sha}` without another local review round. "
     "Human instructions: {instructions}"
 )
+MERGE_CONTEXT_HUMAN_REVIEW_FOLLOW_UP_SECTION = """
+## Human Code Review Follow-Up
+The human approved commit `{approved_head}` with comments, and follow-up commits (`{approved_head}..{follow_up_head}`) were made afterward without being re-shown to the human.
+- Coder summary: {coder_summary}
+- Triage: {triage_reason}
+"""
 MERGE_CONTEXT_UNRESOLVED_SECTION = """
 ## Human-Accepted Unresolved Findings
 The human chose to proceed past these unresolved local code review findings.

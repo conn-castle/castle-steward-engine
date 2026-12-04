@@ -270,3 +270,36 @@ class RepairTriage(BaseModel):
                 f"head_sha {self.head_sha!r} must be the repair commit {expected_head!r}"
             )
         return self
+
+
+class HumanReviewResponse(BaseModel):
+    """Submit your summary after addressing human code review feedback."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    summary: NonBlankStr = Field(
+        description="Concise summary of changes made or why no code changes were needed."
+    )
+
+    @model_validator(mode="after")
+    def _check_lineage(self, info: ValidationInfo) -> HumanReviewResponse:
+        checkout = Path(str(_require_ctx(info, "checkout")))
+        baseline = str(_require_ctx(info, "baseline"))
+        verify_commit_lineage(checkout, baseline_sha=baseline, require_new_commit=False)
+        return self
+
+
+class HumanFollowUpTriage(BaseModel):
+    """Submit automated-review and human-review triage decisions for a follow-up commit."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    needs_code_review: bool = Field(
+        description="True if the delta commit needs automated code review."
+    )
+    needs_human_review: bool = Field(
+        description="True if the delta commit warrants another human look."
+    )
+    reason: NonBlankStr = Field(
+        description="Concise rationale for the triage choices (1-2 sentences)."
+    )

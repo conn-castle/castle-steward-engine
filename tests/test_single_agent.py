@@ -183,6 +183,7 @@ def test_single_agent_entry_point_mcp_discovery_and_boundaries(tmp_path: Path) -
     expected_tools = {
         "orchestrator": {
             "submit_assessment",
+            "submit_human_follow_up_triage",
             "submit_repair_triage",
             "submit_gate_decision",
             "ask",
@@ -193,6 +194,7 @@ def test_single_agent_entry_point_mcp_discovery_and_boundaries(tmp_path: Path) -
         },
         "coder": {
             "submit_review_response",
+            "submit_human_review_response",
             "submit_pr_resolution",
             "ask",
             "ask_choice",

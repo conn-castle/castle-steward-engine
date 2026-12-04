@@ -11,11 +11,12 @@ points (`castle_steward_engine.workflows`).
   never touches SQLite), and `stew-engine` CLI. Never imports workflow packages.
 - `castle_steward_coding`: Declarative coding workflows registered via entry points: combined
   `code-and-ship` (`resolve_setup -> coordinate -> assign_agents -> record_baseline -> implement ->
-  parallel review -> ship -> merge gate -> exact-head merge -> verify -> cleanup`) alongside
-  separately runnable `code` (local implementation + bounded code-review loop) and `ship` (PR
+  parallel review -> optional human code review -> ship -> merge gate -> exact-head merge -> verify -> cleanup`) alongside
+  separately runnable `code` (local implementation, bounded code-review loop, and optional human
+  code review) and `ship` (PR
   shipment, readiness, merge gate, blocker resolution + repair code-review loop, exact-head merge,
   and cleanup; `code` and `ship` do not chain statefully, and `ship` reviews repair commits rather
-  than the initial branch). Consolidates `coordinate`, `triage_repair`, and `merge_gate` under a
+  than the initial branch). Consolidates `coordinate`, `triage_human_follow_up`, `triage_repair`, and `merge_gate` under a
   fresh-session `orchestrator` role paired with deterministic, quota-aware coder and cross-family
   reviewer routing. Separates internal state (`models.py`), deterministic routing (`routing.py`),
   agent-facing MCP tool contracts (`tools.py`), human wait definitions (`waits.py`), and pure
@@ -87,11 +88,23 @@ stew-engine mcp --session-dir <session_dir>
   re-review, `proceed`, or `abort`); `single-agent-code` exits cleanly at the limit or stall
   without escalating. PR-stage waits pause on `ask_pr_approval` (planned checkpoint) and
   `escalate_pr_stuck` (`is_escalation=True`).
+- **Optional pre-PR human code review (`code` & `code-and-ship`):** Set
+  `CodingConfig.require_human_code_review=True` (`STEW_ENGINE_CODING_REQUIRE_HUMAN_CODE_REVIEW`,
+  default `False`) to pause at a `CodeReviewWait` (`human_code_review`) after automated code review
+  (including stuck-review `proceed`). A clean approval proceeds immediately; any feedback routes to
+  `address_human_review` (`submit_human_review_response`, where 0 commits is valid). New follow-up
+  commits append a delta revision triaged by a fresh `orchestrator` (`triage_human_follow_up` /
+  `submit_human_follow_up_triage`) that may run automated delta review capped at
+  `min(max_follow_up_review_rounds, max_code_review_rounds)` (`STEW_ENGINE_CODING_MAX_FOLLOW_UP_REVIEW_ROUNDS`,
+  default `2`) and/or add another human look; an agent can never waive a human `Request changes`.
+  When follow-up commits after `Approve` + comments skip re-showing to the human, `merge-context-aN.md`
+  notes them explicitly.
 - **Standalone `ship` input:** `ShipInput` requires `checkout` and `difficulty` (`low` | `medium` |
   `high`); `pr_number` is optional.
 - **Orchestrator:** Defaults to `antigravity` / `gemini-4-neon-high` on `CodingConfig.orchestrator`;
   per-job `CodeInput.orchestrator` / `ShipInput.orchestrator` overrides `CodingConfig.orchestrator`.
-  Runs fresh sessions for `coordinate` (`submit_assessment`), `triage_repair`
+  Runs fresh sessions for `coordinate` (`submit_assessment`), `triage_human_follow_up`
+  (`submit_human_follow_up_triage`), `triage_repair`
   (`submit_repair_triage`), and each `merge_gate` attempt (`submit_gate_decision`, including
   `escalate`).
 - **PR feedback and deterministic replies:** `check_readiness` fetches live PR review threads,
@@ -103,10 +116,11 @@ stew-engine mcp --session-dir <session_dir>
   merging and bounces directly to `check_readiness` if readiness or comments change.
 - **Check-only coder completion & submission tools:** `implement` and `ship_pr` verify live Git
   lineage and GitHub PR state directly inside `check_done` (no `submit_commit` or `submit_ship` MCP
-  tools); `address_review` submits via `submit_review_response` and `resolve_pr_blockers` submits
+  tools); `address_review` submits via `submit_review_response`, `address_human_review` submits via
+  `submit_human_review_response`, and `resolve_pr_blockers` submits
   via `submit_pr_resolution`. The `coder` role exposes `submit_review_response`,
-  `submit_pr_resolution`, `ask`, `ask_choice`, `ask_code_review`, `ask_html_review`, and
-  `check_done`.
+  `submit_human_review_response`, `submit_pr_resolution`, `ask`, `ask_choice`, `ask_code_review`,
+  `ask_html_review`, and `check_done`.
 - **Immutable artifact mirrors:** Merge-gate context files (`merge-context-aN.md`) are written
   canonically under `<state_dir>/artifacts/<job_id>/` and mirrored read-only (`0o444`) under
   `CodingConfig.artifact_mirror_dir` (configurable via `STEW_ENGINE_CODING_ARTIFACT_MIRROR_DIR`,

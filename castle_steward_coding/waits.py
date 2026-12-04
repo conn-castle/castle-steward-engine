@@ -60,7 +60,7 @@ def _context(summary: str, *sections: tuple[str, Sequence[str]]) -> str:
 def _code_review_stuck_reason(state: models.WorkflowState) -> str:
     rev = state.current_revision
     assert rev is not None and state.setup is not None
-    if rev.review_rounds >= state.setup.config.max_code_review_rounds:
+    if rev.review_rounds >= (rev.max_review_rounds or state.setup.config.max_code_review_rounds):
         return f"Reached the limit for code review rounds ({rev.review_rounds})."
     return "Coder made no changes to address blocking code review findings."
 
@@ -70,7 +70,7 @@ def ask_code_review_stuck(state: models.WorkflowState) -> waits.ChoiceWait:
     rev = state.current_revision
     assert rev is not None and state.setup is not None
     reason = _code_review_stuck_reason(state)
-    max_rounds = state.setup.config.max_code_review_rounds
+    max_rounds = rev.max_review_rounds or state.setup.config.max_code_review_rounds
     base_short, head_short = github.short_sha(rev.base_sha), github.short_sha(rev.head_sha)
     summary = (
         f"Reason: {reason}\n"
@@ -133,6 +133,71 @@ def on_code_review_stuck(state: models.WorkflowState, reply: waits.ChoiceReply) 
         updated_rev = models.validated_replace(rev, review_rounds=0)
         update["revisions"] = (*state.revisions[:-1], updated_rev)
     return update
+
+
+def ask_human_code_review(state: models.CodeState) -> waits.CodeReviewWait:
+    """Request planned pre-PR human code review of the current diff or follow-up delta."""
+    rev = state.current_revision
+    assert rev is not None
+    head = rev.head_sha
+    head_short = github.short_sha(head)
+    last_review = state.human_code_reviews[-1] if state.human_code_reviews else None
+    no_new_commits = last_review is not None and head == last_review.head_sha
+    diff_base = (
+        state.revisions[0].base_sha
+        if last_review is None or no_new_commits
+        else last_review.head_sha
+    )
+    if last_review is None:
+        question = f"Review code changes at {head_short}."
+    elif no_new_commits:
+        question = f"Re-review code changes at {head_short} (no new commits)."
+    else:
+        question = f"Review follow-up changes at {head_short}."
+    lines = [f"Commit: {head} (diff {diff_base}..{head})"]
+    if no_new_commits:
+        lines.append("No new commits since your previous review.")
+    if last_review is not None and last_review.coder_summary is not None:
+        lines.append(f"Coder summary: {last_review.coder_summary}")
+    if (
+        last_review is not None
+        and not no_new_commits
+        and last_review.reply.approved
+        and rev.human_triage is not None
+        and rev.human_triage.needs_human_review
+    ):
+        lines.append(f"Follow-up triage: {rev.human_triage.reason}")
+    diff_base_short = github.short_sha(diff_base)
+    return waits.CodeReviewWait(
+        question=question,
+        context=_context(
+            "\n".join(lines),
+            (
+                "Human-accepted unresolved findings",
+                [prompts.format_finding_status(f) for f in state.unresolved_findings()],
+            ),
+        ),
+        diff=waits.CommitDiff(
+            repo=state.input.checkout,
+            base=diff_base,
+            head=head,
+            label=f"Diff {diff_base_short}..{head_short}",
+        ),
+        is_escalation=False,
+        version=f"human-review:rev{state.revision}#{len(state.human_code_reviews) + 1}@{head}",
+    )
+
+
+def on_human_code_review(state: models.CodeState, reply: waits.CodeReviewReply) -> dict[str, Any]:
+    """Append the human code review reply to workflow state."""
+    rev = state.current_revision
+    assert rev is not None
+    return {
+        "human_code_reviews": (
+            *state.human_code_reviews,
+            models.HumanCodeReview(head_sha=rev.head_sha, reply=reply),
+        )
+    }
 
 
 def ask_pr_approval(state: models.ShipStateBase) -> waits.ChoiceWait:
