@@ -30,7 +30,7 @@ _LOCKS_DIRNAME = "locks"
 _SESSIONS_DIRNAME = "sessions"
 _ARTIFACTS_DIRNAME = "artifacts"
 _EVENTS_DIRNAME = "events"
-SQLITE_BUSY_TIMEOUT_SECONDS = 5.0
+SQLITE_BUSY_TIMEOUT_SECONDS = 30.0
 _LOCK_FILE_MODE = 0o600
 _JOB_LOCK_RETRY_ATTEMPTS = 10
 _JOB_LOCK_RETRY_DELAY_SECONDS = 0.005
@@ -165,6 +165,7 @@ def _create_engine(url: URL) -> Engine:
             dbapi_connection.isolation_level = None
             cursor = dbapi_connection.cursor()
             cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA synchronous=NORMAL")
             cursor.close()
 
         @event.listens_for(engine, "begin")

@@ -51,8 +51,15 @@ from castle_steward_engine import (
 )
 from castle_steward_engine.agent_layer import EXIT_QUOTA_NONE, EXIT_QUOTA_PARTIAL
 from castle_steward_engine.cli import main as cli_main
+from castle_steward_engine.engine import open_checkpointer_conn
 from castle_steward_engine.mcp_server import SessionDir
-from castle_steward_engine.store import METADATA, Store, TurnRecord, include_name
+from castle_steward_engine.store import (
+    METADATA,
+    SQLITE_BUSY_TIMEOUT_SECONDS,
+    Store,
+    TurnRecord,
+    include_name,
+)
 from castle_steward_engine.testing import (
     FakeAgentLayer,
     FakeTurnContext,
@@ -920,6 +927,25 @@ def test_alembic_metadata_parity_ignores_langgraph_tables(tmp_path: Path) -> Non
         with store._read_engine.connect() as conn:
             ctx = MigrationContext.configure(conn, opts={"include_name": include_name})
             assert compare_metadata(ctx, METADATA) == []
+    finally:
+        store.close()
+
+
+def test_sqlite_connections_use_wal_normal_sync_and_busy_timeout(tmp_path: Path) -> None:
+    expected_ms = int(SQLITE_BUSY_TIMEOUT_SECONDS * 1000)
+    store = Store(tmp_path)
+    try:
+        with store._read_engine.connect() as conn:
+            assert conn.exec_driver_sql("PRAGMA journal_mode").scalar_one().lower() == "wal"
+            assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 1
+            assert conn.exec_driver_sql("PRAGMA busy_timeout").scalar_one() == expected_ms
+        cp = open_checkpointer_conn(store.db_path)
+        try:
+            assert cp.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+            assert cp.execute("PRAGMA synchronous").fetchone()[0] == 1
+            assert cp.execute("PRAGMA busy_timeout").fetchone()[0] == expected_ms
+        finally:
+            cp.close()
     finally:
         store.close()
 
