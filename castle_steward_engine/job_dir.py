@@ -16,14 +16,15 @@ from castle_steward_engine.errors import JobBusyError
 from castle_steward_engine.fsutil import LOCK_FILE_MODE, atomic_write_text
 from castle_steward_engine.waits import NonBlankStr
 
-DEFAULT_STATE_DIR_NAME = "castle-steward-engine"
-JOBS_DIRNAME = "jobs"
-JOB_MANIFEST_FILENAME = "job.json"
-DB_FILENAME = "engine.db"
-LOCKS_DIRNAME = "locks"
-SESSIONS_DIRNAME = "sessions"
-ARTIFACTS_DIRNAME = "artifacts"
-EVENTS_DIRNAME = "events"
+# Fixed internal layout names (not configurable; root state_dir comes from EngineSettings).
+_DEFAULT_STATE_DIR_NAME = "castle-steward-engine"
+_JOBS_DIRNAME = "jobs"
+_JOB_MANIFEST_FILENAME = "job.json"
+_DB_FILENAME = "engine.db"
+_LOCKS_DIRNAME = "locks"
+_SESSIONS_DIRNAME = "sessions"
+_ARTIFACTS_DIRNAME = "artifacts"
+_EVENTS_DIRNAME = "events"
 
 # Brief non-blocking flock retries smooth over transient lock handoffs (~50 ms total).
 DEFAULT_JOB_LOCK_RETRY_ATTEMPTS = 10
@@ -48,12 +49,12 @@ def default_state_dir() -> Path:
     """Return default engine state directory (~/.local/state/castle-steward-engine)."""
     xdg = os.environ.get("XDG_STATE_HOME")
     base = Path(xdg) if xdg else Path.home() / ".local" / "state"
-    return base / DEFAULT_STATE_DIR_NAME
+    return base / _DEFAULT_STATE_DIR_NAME
 
 
 def jobs_root(state_dir: Path) -> Path:
     """Return the root directory containing isolated per-job directories."""
-    return state_dir.resolve() / JOBS_DIRNAME
+    return state_dir.resolve() / _JOBS_DIRNAME
 
 
 def read_manifest(path: Path) -> JobManifest:
@@ -79,27 +80,27 @@ class JobDir:
 
     @property
     def db_path(self) -> Path:
-        return self.root / DB_FILENAME
+        return self.root / _DB_FILENAME
 
     @property
     def locks_dir(self) -> Path:
-        return self.root / LOCKS_DIRNAME
+        return self.root / _LOCKS_DIRNAME
 
     @property
     def sessions_dir(self) -> Path:
-        return self.root / SESSIONS_DIRNAME
+        return self.root / _SESSIONS_DIRNAME
 
     @property
     def events_dir(self) -> Path:
-        return self.root / EVENTS_DIRNAME
+        return self.root / _EVENTS_DIRNAME
 
     @property
     def artifacts_root(self) -> Path:
-        return self.root / ARTIFACTS_DIRNAME
+        return self.root / _ARTIFACTS_DIRNAME
 
     @property
     def manifest_path(self) -> Path:
-        return self.root / JOB_MANIFEST_FILENAME
+        return self.root / _JOB_MANIFEST_FILENAME
 
     def lock_path(self, job_id: UUID) -> Path:
         return self.locks_dir / f"{job_id}.lock"

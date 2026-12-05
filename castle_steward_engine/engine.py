@@ -13,12 +13,11 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.errors import GraphDrained
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.runtime import RunControl
-from langgraph.types import Command, Interrupt, StateSnapshot
-from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
+from langgraph.types import Command, StateSnapshot
+from pydantic import BaseModel, JsonValue, TypeAdapter
 
 from castle_steward_engine.agent_layer import AgentLayer, AgentLayerClient
 from castle_steward_engine.errors import (
-    EngineError,
     JobBusyError,
     JobStateError,
     StaleWaitError,
@@ -32,7 +31,6 @@ from castle_steward_engine.events import (
     JobFailedEvent,
     ReplyRecordedEvent,
     RunEvent,
-    WaitOpenedEvent,
     WaitWithdrawnEvent,
     append_event,
     read_events,
@@ -52,7 +50,7 @@ from castle_steward_engine.turns import (
     cancel_active_turns,
     drain_reason_for_desired_state,
 )
-from castle_steward_engine.waits import NonBlankStr, Wait, WaitReply, validate_wait_reply
+from castle_steward_engine.waits import Wait, WaitReply, validate_wait_reply
 from castle_steward_engine.workflow import Workflow, load_workflow
 
 _JSON_ADAPTER: TypeAdapter[Any] = TypeAdapter(Any)
@@ -84,22 +82,6 @@ class _StoreRunControl(RunControl):
         if desired != "active":
             return drain_reason_for_desired_state(desired)
         return super().drain_reason
-
-
-class _InterruptPayload(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    node: NonBlankStr
-    wait: Wait
-
-
-def _parse_interrupt_payload(pending_interrupt: Interrupt) -> _InterruptPayload:
-    try:
-        return _InterruptPayload.model_validate(pending_interrupt.value)
-    except ValidationError as exc:
-        raise EngineError(
-            f"Malformed interrupt payload for wait {pending_interrupt.id!r}: {exc}"
-        ) from exc
 
 
 def _dump_json_state(values: Any) -> dict[str, JsonValue] | None:
@@ -241,40 +223,9 @@ class Engine:
         snapshot = self._get_graph(workflow).get_state(cast(Any, self._thread_config(job_id)))
         return self._status_from_snapshot(job_id, snapshot=snapshot, running=running, job=job)
 
-    def _reconcile_waits(self, job_id: UUID, snapshot: StateSnapshot) -> None:
-        existing = self.store.list_waits(job_id)
-        existing_ids = {row.wait_id for row in existing}
-        next_ordinal_by_task: dict[str, int] = {}
-        for row in existing:
-            next_ordinal_by_task[row.task_id] = max(
-                next_ordinal_by_task.get(row.task_id, 0), row.ordinal + 1
-            )
-        live_ids: set[str] = set()
-        for task in snapshot.tasks:
-            for pending_interrupt in task.interrupts:
-                live_ids.add(pending_interrupt.id)
-                if pending_interrupt.id in existing_ids:
-                    continue
-                payload = _parse_interrupt_payload(pending_interrupt)
-                ordinal = next_ordinal_by_task.get(task.id, 0)
-                next_ordinal_by_task[task.id] = ordinal + 1
-                inserted = self.store.record_wait(
-                    job_id=job_id,
-                    wait_id=pending_interrupt.id,
-                    node=payload.node,
-                    task_id=task.id,
-                    ordinal=ordinal,
-                    wait_json=payload.wait.model_dump_json(),
-                )
-                if inserted:
-                    self._emit(
-                        job_id,
-                        WaitOpenedEvent,
-                        wait_id=pending_interrupt.id,
-                        node=payload.node,
-                        wait=payload.wait,
-                    )
-
+    def _prune_stale_waits(self, job_id: UUID, snapshot: StateSnapshot) -> None:
+        """Withdraw unanswered waits missing from the checkpoint (e.g. a rolled-back superstep)."""
+        live_ids = {pending_interrupt.id for pending_interrupt in snapshot.interrupts}
         for row in self.store.list_unanswered_waits(job_id):
             if row.wait_id not in live_ids and self.store.delete_unanswered_wait(
                 job_id, row.wait_id
@@ -461,7 +412,7 @@ class Engine:
         drain_reason: str | None,
     ) -> JobStatus:
         post_snapshot = graph.get_state(config)
-        self._reconcile_waits(job_id, post_snapshot)
+        self._prune_stale_waits(job_id, post_snapshot)
         if drain_reason == DRAIN_REASON_SHUTDOWN:
             return self._status_from_snapshot(job_id, snapshot=post_snapshot, running=False)
 
@@ -493,9 +444,9 @@ class Engine:
         error_message = f"{type(exc).__name__}: {exc}"
         self.store.set_last_error(job_id, error_message)
         try:
-            self._reconcile_waits(job_id, graph.get_state(config))
-        except Exception as reconcile_exc:
-            exc.add_note(f"Failed to reconcile waits after error: {reconcile_exc}")
+            self._prune_stale_waits(job_id, graph.get_state(config))
+        except Exception as prune_exc:
+            exc.add_note(f"Failed to prune stale waits after error: {prune_exc}")
         try:
             self._emit(job_id, JobFailedEvent, error=error_message)
         except Exception as emit_exc:
@@ -527,7 +478,7 @@ class Engine:
             snapshot = graph.get_state(config)
             should_invoke, graph_input = self._plan_run(job, workflow, snapshot)
             if not should_invoke:
-                self._reconcile_waits(job_id, snapshot)
+                self._prune_stale_waits(job_id, snapshot)
                 if _is_complete(snapshot):
                     return self._mark_completed_locked(job_id, snapshot)
                 return self._status_from_snapshot(job_id, snapshot=snapshot, running=False)
