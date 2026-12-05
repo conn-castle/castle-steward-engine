@@ -1,0 +1,281 @@
+"""Tests for AgentLayer CLI contract and quota parsing."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+from pydantic import ValidationError
+
+from castle_steward_engine import (
+    AgentLayer,
+    AgentLayerError,
+    AgentSpec,
+    QuotaReading,
+    QuotaSnapshot,
+)
+from castle_steward_engine.agent_layer import EXIT_QUOTA_NONE, EXIT_QUOTA_PARTIAL
+from tests.conftest import SPEC
+
+QUOTA_NOW = "2026-11-27T12:00:00Z"
+QUOTA_WEEK_START = "2026-11-24T00:00:00Z"  # 3.5 days (50%) elapsed at QUOTA_NOW
+QUOTA_WEEK_RESET = "2026-12-01T00:00:00Z"
+QUOTA_WEEK_SECONDS = 604800
+QUOTA_SHORT_SECONDS = 18000
+
+
+def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[list[str]] = []
+    responses: list[tuple[int, dict[str, Any]]] = [
+        (
+            0,
+            {
+                "agents": [
+                    {
+                        "agent": "codex",
+                        "available": True,
+                        "model": {"configured": "gpt-x"},
+                        "reasoning_effort": {"configured": "high"},
+                        "session_mcp_servers": {"supported": True},
+                        "session_skills": {"supported": True},
+                    },
+                    {
+                        "agent": "legacy",
+                        "available": True,
+                        "model": {"configured": "   "},
+                        "reasoning_effort": {"configured": ""},
+                        "session_mcp_servers": {"supported": False},
+                        "session_skills": {"supported": False},
+                    },
+                    {"agent": "minimal", "available": True},
+                ]
+            },
+        ),
+        (
+            0,
+            {
+                "handle": "h1",
+                "invocation_id": "inv1",
+                "state": "reserved",
+                "reservation_expires_at": "2026-11-26T00:00:00Z",
+            },
+        ),
+        (82, {}),  # start already started -> inspect by invocation_id
+        (0, {"handle": "h1", "invocation_id": "inv1", "state": "running"}),
+        (0, {"handle": "h2", "invocation_id": "inv_s0", "state": "running"}),
+        (0, {"handle": "h3", "invocation_id": "inv_s1", "state": "running"}),
+        (0, {"handle": "h1", "invocation_id": "inv2", "state": "reserved"}),
+        (82, {}),  # continue already started -> inspect by reservation_id
+        (0, {"handle": "h1", "invocation_id": "inv2", "state": "running"}),
+        (
+            0,
+            {
+                "handle": "h1",
+                "invocation_id": "inv2",
+                "state": "running",
+                "condition_met": False,
+                "last_activity_at": "2026-11-26T00:00:01Z",
+            },
+        ),
+        (
+            0,
+            {
+                "handle": "h1",
+                "invocation_id": "inv2",
+                "state": "running",
+                "result_path": "/tmp/result.json",
+                "error": None,
+                "termination_confirmed": True,
+                "condition_met": True,
+                "future_additive_field": {"nested": True},
+            },
+        ),
+        (0, {"handle": "h1", "invocation_id": "inv2"}),  # missing required `state`
+    ]
+
+    def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        rc, payload = responses.pop(0)
+        return subprocess.CompletedProcess(cmd, rc, stdout=json.dumps(payload), stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    al = AgentLayer("al")
+    opts = al.options(tmp_path)
+    assert opts["codex"].session_mcp is True and opts["legacy"].session_mcp is False
+    assert [opts[k].session_skills for k in ("codex", "legacy", "minimal")] == [True, False, False]
+    assert opts["legacy"].default_model is None and opts["legacy"].default_reasoning_effort is None
+    res = al.reserve_start(tmp_path)
+    assert res.handle == "h1" and res.invocation_id == "inv1" and res.state == "reserved"
+    start_kw: dict[str, Any] = {
+        "reservation_handle": "h1",
+        "invocation_id": "inv1",
+        "agent": SPEC,
+        "prompt_file": tmp_path / "p.md",
+        "mcp_config": tmp_path / "m.json",
+        "role": "lead",
+    }
+    started = al.start(tmp_path, **start_kw)
+    start_cmd = calls[-2]
+    assert start_cmd[:4] == ["al", "-q", "dispatch", "start"]
+    assert "--no-skills" not in start_cmd and "--allow-skill" not in start_cmd
+    max_depth_idx = start_cmd.index("--max-depth")
+    assert start_cmd[max_depth_idx : max_depth_idx + 2] == ["--max-depth", "1"]
+    assert started.invocation_id == "inv1" and calls[-1][-2:] == ["inspect", "inv1"]
+    for skills in ((), ("alpha", "beta")):
+        al.start(tmp_path, **start_kw, allowed_skills=skills)
+    assert "--no-skills" in calls[-2] and "--allow-skill" not in calls[-2]
+    idx = calls[-1].index("--allow-skill")
+    expected_flags = ["--allow-skill", "alpha", "--allow-skill", "beta"]
+    assert "--no-skills" not in calls[-1] and calls[-1][idx : idx + 4] == expected_flags
+    cres = al.reserve_continue(tmp_path, "h1")
+    cont = al.continue_session(
+        tmp_path, handle="h1", reservation_id=cres.invocation_id, prompt_file=tmp_path / "p.md"
+    )
+    assert cont.invocation_id == "inv2" and calls[-1][-2:] == ["inspect", "inv2"]
+    waited = al.wait(tmp_path, "inv2")
+    assert waited.condition_met is True and waited.termination_confirmed is True
+    with pytest.raises(ValidationError):
+        al.inspect(tmp_path, "inv2")
+    assert not responses
+
+
+def _win(used: Any, dur: int = QUOTA_WEEK_SECONDS, **kw: Any) -> dict[str, Any]:
+    return {"used_percent": used, "duration_seconds": dur, "state": "fixed", **kw}
+
+
+def _pool(pid: str, windows: list[dict[str, Any]], scope: str = "models") -> dict[str, Any]:
+    return {"id": pid, "scope": scope, "windows": windows}
+
+
+def test_agent_layer_quota_parsing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    agy_cases = (
+        (
+            "neon",
+            [
+                _win(20, starts_at=QUOTA_WEEK_START),
+                _win(80, QUOTA_SHORT_SECONDS, starts_at="2026-11-27T09:30:00Z"),
+            ],
+            0.4,
+        ),
+        (
+            "zero",
+            [
+                _win(90, starts_at=QUOTA_WEEK_START, state="not_started"),
+                _win(0, QUOTA_SHORT_SECONDS),
+            ],
+            0.0,
+        ),
+        ("rolling", [_win(35, state="rolling", resets_at=QUOTA_WEEK_RESET)], 0.35),
+        ("unk", [_win(40, state="unknown", starts_at=QUOTA_WEEK_START)], None),
+        ("early", [_win(1, starts_at="2026-11-27T11:59:00Z")], 0.07),
+        ("future", [_win(0, starts_at="2026-11-27T12:05:00Z")], None),
+        ("past", [_win(40, resets_at="2026-11-27T11:00:00Z")], 0.4),
+    )
+    payload: dict[str, Any] = {
+        "schema_version": 1,
+        "results": [
+            {
+                "agent": "claude",
+                "status": "ok",
+                "observed_at": QUOTA_NOW,
+                "blocked": False,
+                "pools": [
+                    _pool(
+                        "claude",
+                        [
+                            _win(30, starts_at=QUOTA_WEEK_START, resets_at=QUOTA_WEEK_RESET),
+                            _win(100, starts_at=QUOTA_WEEK_START, disabled=True),
+                        ],
+                        "all",
+                    ),
+                    _pool("fable_wk", [_win(45, resets_at=QUOTA_WEEK_RESET)]),
+                    _pool("web", [_win(100, starts_at=QUOTA_WEEK_START)], "other_surface"),
+                ],
+                "models": [
+                    {"id": "fable", "pools": ["claude", "fable_wk", "web"]},
+                    {"id": "opus", "pools": ["claude"]},
+                ],
+            },
+            {
+                "agent": "antigravity",
+                "status": "ok",
+                "observed_at": QUOTA_NOW,
+                "pools": [_pool(mid, wins) for mid, wins, _ in agy_cases],
+                "models": [{"id": mid, "pools": [mid]} for mid, _, _ in agy_cases],
+            },
+            {
+                "agent": "codex",
+                "status": "ok",
+                "attempted_at": QUOTA_NOW,
+                "blocked": True,
+                "pools": [
+                    _pool(
+                        "codex",
+                        [_win(25, QUOTA_SHORT_SECONDS, starts_at="2026-11-27T09:30:00Z")],
+                        "all",
+                    )
+                ],
+                "models": [{"id": "gpt-credits", "pools": ["codex"], "blocked": False}],
+            },
+            {
+                "agent": "nil",
+                "status": "ok",
+                "observed_at": QUOTA_NOW,
+                "pools": None,
+                "models": None,
+            },
+            {
+                "agent": "muse",
+                "status": "unavailable",
+                "reason": "timeout",
+                "observed_at": QUOTA_NOW,
+            },
+            {"agent": "unblk", "status": "error", "observed_at": QUOTA_NOW, "blocked": False},
+            {"agent": "grok", "status": "error", "observed_at": QUOTA_NOW, "blocked": True},
+        ],
+    }
+    responses = [
+        (EXIT_QUOTA_PARTIAL, json.dumps(payload)),
+        (EXIT_QUOTA_NONE, '{"schema_version": 1, "results": []}'),
+        (1, "{}"),
+        (0, "not-json"),
+        (0, '{"schema_version": 2, "results": []}'),
+    ]
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, *responses.pop(0), stderr=""),
+    )
+    al = AgentLayer("al")
+    snap = al.quota(tmp_path)
+    obs = "2026-11-27T12:00:00+00:00"
+
+    assert snap.for_spec(AgentSpec(agent="claude", model="fable")).pace_ratio == pytest.approx(0.9)
+    assert snap.for_spec(AgentSpec(agent="claude", model="opus")).pace_ratio == pytest.approx(0.6)
+    assert snap.by_agent["antigravity"].pace_ratio is None
+    for mid, _, expected in agy_cases:
+        actual = snap.for_spec(AgentSpec(agent="antigravity", model=mid)).pace_ratio
+        assert actual is None if expected is None else actual == pytest.approx(expected)
+
+    credit_model = snap.for_spec(AgentSpec(agent="codex", model="gpt-credits"))
+    unlisted = snap.for_spec(AgentSpec(agent="codex", model="gpt-6.2-sol"))
+    assert credit_model.status == "ok" and credit_model.blocked is False
+    assert credit_model.pace_ratio == pytest.approx(0.5)
+    assert unlisted.status == "ok" and unlisted.blocked is True
+    assert snap.by_agent["nil"] == QuotaReading(status="ok", blocked=False, observed_at=obs)
+    assert snap.by_agent["muse"] == QuotaReading(
+        status="unavailable", reason="timeout", observed_at=obs
+    )
+    assert snap.by_agent["unblk"] == QuotaReading(status="error", observed_at=obs)
+    assert snap.for_spec(AgentSpec(agent="grok")) == QuotaReading(
+        status="error", blocked=True, observed_at=obs
+    )
+
+    assert al.quota(tmp_path) == QuotaSnapshot()
+    for _ in range(3):
+        with pytest.raises(AgentLayerError):
+            al.quota(tmp_path)
+    assert not responses

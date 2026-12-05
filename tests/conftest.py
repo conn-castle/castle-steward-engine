@@ -8,8 +8,57 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from pydantic import BaseModel, ConfigDict, Field
 
 import castle_steward_engine  # noqa: F401 — set LANGGRAPH_STRICT_MSGPACK before langgraph loads
+from castle_steward_engine import AgentSpec, AppendList, Role
+
+SPEC = AgentSpec(agent="codex", model="gpt-test")
+
+
+class DemoInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    items: list[str] = Field(default_factory=lambda: ["a", "b"])
+    loops: int = 1
+
+
+class StepChoice(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    go: bool
+    note: str
+
+
+class WorkItem(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    label: str
+
+
+class WorkResult(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    value: str
+
+
+class FinalReport(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    summary: str
+
+
+class DemoState(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    input: DemoInput
+    iteration: int = 0
+    note: str = ""
+    results: AppendList[str] = Field(default_factory=list)
+    approved: bool = False
+    summary: str = ""
+
+
+LEAD = Role(
+    name="lead",
+    tools={"submit_choice": StepChoice, "submit_report": FinalReport},
+    can_ask_human=True,
+)
+WORKER = Role(name="worker", tools={"submit_work": WorkResult}, can_ask_human=True)
 
 
 @pytest.fixture(autouse=True)

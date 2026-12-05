@@ -1,18 +1,14 @@
-"""End-to-end tests for AgentLayer, Engine, Store, Graph validation, MCP tools, and recovery."""
+"""End-to-end tests for Engine execution, waits, nudges, crash recovery, and run feeds."""
 
 from __future__ import annotations
 
 import json
-import sqlite3
-import subprocess
 import threading
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
 import pytest
-from alembic.autogenerate import compare_metadata
-from alembic.runtime.migration import MigrationContext
 from pydantic import (
     AnyHttpUrl,
     BaseModel,
@@ -25,16 +21,11 @@ from pydantic import (
 
 from castle_steward_engine import (
     END,
-    AgentLayer,
-    AgentLayerError,
-    AgentSpec,
-    AppendList,
-    AvailableAgent,
     Engine,
     EngineError,
     Graph,
-    IncompleteWork,
-    JobBusy,
+    IncompleteWorkError,
+    JobBusyError,
     JobInfo,
     JobNotFoundError,
     QuotaReading,
@@ -42,82 +33,31 @@ from castle_steward_engine import (
     Role,
     StaleWaitError,
     Turn,
-    TurnFailed,
+    TurnFailedError,
     UnknownWaitError,
     Workflow,
     WorkflowVersionMismatchError,
     events,
     waits,
 )
-from castle_steward_engine.agent_layer import EXIT_QUOTA_NONE, EXIT_QUOTA_PARTIAL
 from castle_steward_engine.cli import main as cli_main
-from castle_steward_engine.engine import open_checkpointer_conn
-from castle_steward_engine.mcp_server import SessionDir
-from castle_steward_engine.store import (
-    METADATA,
-    SQLITE_BUSY_TIMEOUT_SECONDS,
-    Store,
-    TurnRecord,
-    include_name,
-)
 from castle_steward_engine.testing import (
     FakeAgentLayer,
     FakeTurnContext,
     FakeTurnOutcome,
     SimulatedCrash,
 )
-
-SPEC = AgentSpec(agent="codex", model="gpt-test")
-QUOTA_NOW = "2026-11-27T12:00:00Z"
-QUOTA_WEEK_START = "2026-11-24T00:00:00Z"  # 3.5 days (50%) elapsed at QUOTA_NOW
-QUOTA_WEEK_RESET = "2026-12-01T00:00:00Z"
-QUOTA_WEEK_SECONDS = 604800
-QUOTA_SHORT_SECONDS = 18000
-
-
-class DemoInput(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-    items: list[str] = Field(default_factory=lambda: ["a", "b"])
-    loops: int = 1
-
-
-class StepChoice(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-    go: bool
-    note: str
-
-
-class WorkItem(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-    label: str
-
-
-class WorkResult(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-    value: str
-
-
-class FinalReport(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-    summary: str
-
-
-class DemoState(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    input: DemoInput
-    iteration: int = 0
-    note: str = ""
-    results: AppendList[str] = Field(default_factory=list)
-    approved: bool = False
-    summary: str = ""
-
-
-LEAD = Role(
-    name="lead",
-    tools={"submit_choice": StepChoice, "submit_report": FinalReport},
-    can_ask_human=True,
+from tests.conftest import (
+    LEAD,
+    SPEC,
+    WORKER,
+    DemoInput,
+    DemoState,
+    FinalReport,
+    StepChoice,
+    WorkItem,
+    WorkResult,
 )
-WORKER = Role(name="worker", tools={"submit_work": WorkResult}, can_ask_human=True)
 
 
 def _make_workflow(
@@ -193,447 +133,6 @@ def _make_workflow(
     )
     g.edge("finish", END)
     return Workflow(name="demo", version=version, input=DemoInput, state=DemoState, graph=g)
-
-
-def test_role_and_graph_validation() -> None:
-    for built_in in ("ask", "ask_choice", "ask_code_review", "ask_html_review"):
-        with pytest.raises(ValueError, match="built-in"):
-            Role(name="r", tools={built_in: StepChoice})
-    with pytest.raises(ValueError, match="multiple tools"):
-        Role(name="r", tools={"a": StepChoice, "b": StepChoice})
-    with pytest.raises(ValueError, match="Invalid tool name"):
-        Role(name="r", tools={"bad name": StepChoice})
-    with pytest.raises(ValueError, match="built-in"):
-        Role(name="r", checks={"check_done": lambda _c: StepChoice(go=True, note="x")})
-    with pytest.raises(ValueError, match="Invalid check name"):
-        Role(name="r", checks={"bad check": lambda _c: StepChoice(go=True, note="x")})
-    with pytest.raises(TypeError, match="callable"):
-        Role(name="r", checks={"c": "not-callable"})  # type: ignore[dict-item]
-    with pytest.raises(ValueError, match="not registered"):
-        WORKER.tool_name(StepChoice)
-    with pytest.raises(ValueError, match="not registered"):
-        WORKER.check_fn("missing")
-    with pytest.raises(TypeError):
-        LEAD.tools["x"] = WorkResult  # type: ignore[index]
-    lead_copy = Role(
-        name="lead",
-        tools={"submit_report": FinalReport, "submit_choice": StepChoice},
-        can_ask_human=True,
-    )
-    assert lead_copy == LEAD and hash(lead_copy) == hash(LEAD)
-    assert len({LEAD, lead_copy, WORKER}) == 2
-
-    # Branch directly off a fan_out target is rejected
-    g_fo: Graph[DemoState] = Graph()
-    g_fo.step("src", lambda _s, _j: {})
-    g_fo.step("dst", lambda _s, _j: {})
-    g_fo.entry("src")
-    g_fo.fan_out("src", "dst", WorkItem, lambda _s: [WorkItem(label="a")])
-    g_fo.branch("dst", lambda _s: "end", {"end": END})
-    with pytest.raises(ValueError, match="fan-out target"):
-        g_fo.validate()
-
-    # Multiple outgoing routing declarations from one node are rejected
-    for setup in (
-        lambda g: g.edge("a", "b").edge("a", END),
-        lambda g: g.edge("a", "b").branch("a", lambda _s: "x", {"x": END}),
-        lambda g: g.branch("a", lambda _s: "x", {"x": END}).fan_out(
-            "a", "b", WorkItem, lambda _s: []
-        ),
-    ):
-        g_dup: Graph[DemoState] = Graph()
-        g_dup.step("a", lambda _s, _j: {}).step("b", lambda _s, _j: {}).entry("a")
-        setup(g_dup)
-        with pytest.raises(ValueError, match="multiple outgoing"):
-            g_dup.validate()
-
-    # AgentNode.expects must be in role.tools.values()
-    g_bad_exp: Graph[DemoState] = Graph()
-    g_bad_exp.agent(
-        "a",
-        role=WORKER,
-        expects=StepChoice,
-        ask=lambda _s: Turn(session="w", prompt="p"),
-        then=lambda _s, _r: {},
-    ).entry("a").edge("a", END)
-    with pytest.raises(ValueError, match="not in role"):
-        g_bad_exp.validate()
-
-    g_bad_chk: Graph[DemoState] = Graph()
-    g_bad_chk.agent(
-        "a",
-        role=WORKER,
-        expects=WorkResult,
-        check="missing",
-        ask=lambda _s: Turn(session="w", prompt="p"),
-        then=lambda _s, _r: {},
-    ).entry("a").edge("a", END)
-    with pytest.raises(ValueError, match="references check"):
-        g_bad_chk.validate()
-
-    # Dead-end node without outgoing route is rejected
-    g_dead: Graph[DemoState] = Graph()
-    g_dead.step("a", lambda _s, _j: {}).step("b", lambda _s, _j: {}).entry("a").edge("a", "b")
-    with pytest.raises(ValueError, match="no outgoing route"):
-        g_dead.validate()
-
-    # Unreachable node is rejected
-    g_unreach: Graph[DemoState] = Graph()
-    (
-        g_unreach.step("a", lambda _s, _j: {})
-        .step("orphan", lambda _s, _j: {})
-        .entry("a")
-        .edge("a", END)
-        .edge("orphan", END)
-    )
-    with pytest.raises(ValueError, match="unreachable"):
-        g_unreach.validate()
-
-    # Plain edge, branch, or entry targeting a fan_out destination is rejected
-    g_fo_plain: Graph[DemoState] = Graph()
-    (
-        g_fo_plain.step("a", lambda _s, _j: {})
-        .step("b", lambda _s, _j: {})
-        .step("w", lambda _s, _j: {})
-        .entry("a")
-        .edge("a", "w")
-        .fan_out("b", "w", WorkItem, lambda _s: [])
-        .edge("w", END)
-    )
-    with pytest.raises(ValueError, match="edge or branch"):
-        g_fo_plain.validate()
-
-    g_fo_branch: Graph[DemoState] = Graph()
-    (
-        g_fo_branch.step("a", lambda _s, _j: {})
-        .step("b", lambda _s, _j: {})
-        .step("w", lambda _s, _j: {})
-        .entry("a")
-        .branch("a", lambda _s: "x", {"x": "b", "y": "w"})
-        .fan_out("b", "w", WorkItem, lambda _s: [])
-        .edge("w", END)
-    )
-    with pytest.raises(ValueError, match="edge or branch"):
-        g_fo_branch.validate()
-
-    g_fo_entry: Graph[DemoState] = Graph()
-    g_fo_entry.step("a", lambda _s, _j: {}).entry("a").fan_out("a", "a", WorkItem, lambda _s: [])
-    with pytest.raises(ValueError, match="entry node"):
-        g_fo_entry.validate()
-
-
-def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[list[str]] = []
-    responses: list[tuple[int, dict[str, Any]]] = [
-        (
-            0,
-            {
-                "agents": [
-                    {
-                        "agent": "codex",
-                        "available": True,
-                        "model": {"configured": "gpt-x"},
-                        "reasoning_effort": {"configured": "high"},
-                        "session_mcp_servers": {"supported": True},
-                        "session_skills": {"supported": True},
-                    },
-                    {
-                        "agent": "legacy",
-                        "available": True,
-                        "model": {"configured": "   "},
-                        "reasoning_effort": {"configured": ""},
-                        "session_mcp_servers": {"supported": False},
-                        "session_skills": {"supported": False},
-                    },
-                    {"agent": "minimal", "available": True},
-                ]
-            },
-        ),
-        (
-            0,
-            {
-                "handle": "h1",
-                "invocation_id": "inv1",
-                "state": "reserved",
-                "reservation_expires_at": "2026-11-26T00:00:00Z",
-            },
-        ),
-        (82, {}),  # start already started -> inspect by invocation_id
-        (0, {"handle": "h1", "invocation_id": "inv1", "state": "running"}),
-        (0, {"handle": "h2", "invocation_id": "inv_s0", "state": "running"}),
-        (0, {"handle": "h3", "invocation_id": "inv_s1", "state": "running"}),
-        (0, {"handle": "h1", "invocation_id": "inv2", "state": "reserved"}),
-        (82, {}),  # continue already started -> inspect by reservation_id
-        (0, {"handle": "h1", "invocation_id": "inv2", "state": "running"}),
-        (
-            0,
-            {
-                "handle": "h1",
-                "invocation_id": "inv2",
-                "state": "running",
-                "condition_met": False,
-                "last_activity_at": "2026-11-26T00:00:01Z",
-            },
-        ),
-        (
-            0,
-            {
-                "handle": "h1",
-                "invocation_id": "inv2",
-                "state": "running",
-                "result_path": "/tmp/result.json",
-                "error": None,
-                "termination_confirmed": True,
-                "condition_met": True,
-                "future_additive_field": {"nested": True},
-            },
-        ),
-        (0, {"handle": "h1", "invocation_id": "inv2"}),  # missing required `state`
-    ]
-
-    def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
-        calls.append(cmd)
-        rc, payload = responses.pop(0)
-        return subprocess.CompletedProcess(cmd, rc, stdout=json.dumps(payload), stderr="")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    al = AgentLayer("al")
-    snap = QuotaSnapshot(
-        by_agent={"claude": QuotaReading(pace_ratio=0.7, observed_at="2026-11-26T00:00:00Z")},
-        by_model={"claude": {"fable": QuotaReading(blocked=True, pace_ratio=0.2)}},
-    )
-    assert snap.for_spec(AgentSpec(agent="claude", model="fable")) == QuotaReading(
-        blocked=True, pace_ratio=0.2, observed_at="2026-11-26T00:00:00Z"
-    )
-    assert snap.for_spec(AgentSpec(agent="claude", model="opus")).pace_ratio == 0.7
-    assert snap.for_spec(AgentSpec(agent="codex")) == QuotaReading()
-    # Model-level blocked is authoritative (e.g., credit-bypass model stays unblocked);
-    # unlisted models still inherit by_agent.blocked.
-    provider_blocked = QuotaSnapshot(
-        by_agent={
-            "claude": QuotaReading(blocked=True, pace_ratio=0.9, observed_at="2026-11-26T01:00:00Z")
-        },
-        by_model={
-            "claude": {
-                "fable": QuotaReading(blocked=False, pace_ratio=0.1),
-                "opus": QuotaReading(blocked=False, pace_ratio=None),
-            }
-        },
-    )
-    assert provider_blocked.for_spec(AgentSpec(agent="claude", model="fable")) == QuotaReading(
-        blocked=False, pace_ratio=0.1, observed_at="2026-11-26T01:00:00Z"
-    )
-    assert provider_blocked.for_spec(AgentSpec(agent="claude", model="opus")) == QuotaReading(
-        blocked=False, pace_ratio=0.9, observed_at="2026-11-26T01:00:00Z"
-    )
-    assert provider_blocked.for_spec(AgentSpec(agent="claude", model="sonnet")) == QuotaReading(
-        blocked=True, pace_ratio=0.9, observed_at="2026-11-26T01:00:00Z"
-    )
-    with pytest.raises(ValidationError):
-        QuotaReading(pace_ratio=-0.1)
-    for bad_spec in ({"agent": "  "}, {"agent": "codex", "model": ""}):
-        with pytest.raises(ValidationError):
-            AgentSpec.model_validate(bad_spec)
-        with pytest.raises(ValidationError):
-            AvailableAgent.model_validate(
-                {"agent": bad_spec["agent"], "default_model": bad_spec.get("model")}
-            )
-    opts = al.options(tmp_path)
-    assert opts["codex"].session_mcp is True and opts["legacy"].session_mcp is False
-    assert [opts[k].session_skills for k in ("codex", "legacy", "minimal")] == [True, False, False]
-    assert opts["legacy"].default_model is None and opts["legacy"].default_reasoning_effort is None
-    res = al.reserve_start(tmp_path)
-    assert res.handle == "h1" and res.invocation_id == "inv1" and res.state == "reserved"
-    start_kw: dict[str, Any] = {
-        "reservation_handle": "h1",
-        "invocation_id": "inv1",
-        "agent": SPEC,
-        "prompt_file": tmp_path / "p.md",
-        "mcp_config": tmp_path / "m.json",
-        "role": "lead",
-    }
-    started = al.start(tmp_path, **start_kw)
-    start_cmd = calls[-2]
-    assert start_cmd[:4] == ["al", "-q", "dispatch", "start"]
-    assert "--no-skills" not in start_cmd and "--allow-skill" not in start_cmd
-    max_depth_idx = start_cmd.index("--max-depth")
-    assert start_cmd[max_depth_idx : max_depth_idx + 2] == ["--max-depth", "1"]
-    assert started.invocation_id == "inv1" and calls[-1][-2:] == ["inspect", "inv1"]
-    for skills in ((), ("alpha", "beta")):
-        al.start(tmp_path, **start_kw, allowed_skills=skills)
-    assert "--no-skills" in calls[-2] and "--allow-skill" not in calls[-2]
-    idx = calls[-1].index("--allow-skill")
-    expected_flags = ["--allow-skill", "alpha", "--allow-skill", "beta"]
-    assert "--no-skills" not in calls[-1] and calls[-1][idx : idx + 4] == expected_flags
-    cres = al.reserve_continue(tmp_path, "h1")
-    cont = al.continue_session(
-        tmp_path, handle="h1", reservation_id=cres.invocation_id, prompt_file=tmp_path / "p.md"
-    )
-    assert cont.invocation_id == "inv2" and calls[-1][-2:] == ["inspect", "inv2"]
-    waited = al.wait(tmp_path, "inv2")
-    assert waited.condition_met is True and waited.termination_confirmed is True
-    with pytest.raises(ValidationError):
-        al.inspect(tmp_path, "inv2")
-    assert not responses
-
-
-def _win(used: Any, dur: int = QUOTA_WEEK_SECONDS, **kw: Any) -> dict[str, Any]:
-    return {"used_percent": used, "duration_seconds": dur, "state": "fixed", **kw}
-
-
-def _pool(pid: str, windows: list[dict[str, Any]], scope: str = "models") -> dict[str, Any]:
-    return {"id": pid, "scope": scope, "windows": windows}
-
-
-def test_agent_layer_quota_parsing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    agy_cases = (
-        (
-            "neon",
-            [
-                _win(20, starts_at=QUOTA_WEEK_START),
-                _win(80, QUOTA_SHORT_SECONDS, starts_at="2026-11-27T09:30:00Z"),
-            ],
-            0.4,
-        ),
-        (
-            "zero",
-            [
-                _win(90, starts_at=QUOTA_WEEK_START, state="not_started"),
-                _win(0, QUOTA_SHORT_SECONDS),
-            ],
-            0.0,
-        ),
-        ("rolling", [_win(35, state="rolling", resets_at=QUOTA_WEEK_RESET)], 0.35),
-        ("unk", [_win(40, state="unknown", starts_at=QUOTA_WEEK_START)], None),
-        ("early", [_win(1, starts_at="2026-11-27T11:59:00Z")], 0.07),
-        ("future", [_win(0, starts_at="2026-11-27T12:05:00Z")], None),
-        ("past", [_win(40, resets_at="2026-11-27T11:00:00Z")], 0.4),
-    )
-    payload: dict[str, Any] = {
-        "schema_version": 1,
-        "results": [
-            {
-                "agent": "claude",
-                "status": "ok",
-                "observed_at": QUOTA_NOW,
-                "blocked": False,
-                "pools": [
-                    _pool(
-                        "claude",
-                        [
-                            _win(30, starts_at=QUOTA_WEEK_START, resets_at=QUOTA_WEEK_RESET),
-                            _win(100, starts_at=QUOTA_WEEK_START, disabled=True),
-                        ],
-                        "all",
-                    ),
-                    _pool("fable_wk", [_win(45, resets_at=QUOTA_WEEK_RESET)]),
-                    _pool("web", [_win(100, starts_at=QUOTA_WEEK_START)], "other_surface"),
-                ],
-                "models": [
-                    {"id": "fable", "pools": ["claude", "fable_wk", "web"]},
-                    {"id": "opus", "pools": ["claude"]},
-                ],
-            },
-            {
-                "agent": "antigravity",
-                "status": "ok",
-                "observed_at": QUOTA_NOW,
-                "pools": [_pool(mid, wins) for mid, wins, _ in agy_cases],
-                "models": [{"id": mid, "pools": [mid]} for mid, _, _ in agy_cases],
-            },
-            {
-                "agent": "codex",
-                "status": "ok",
-                "attempted_at": QUOTA_NOW,
-                "blocked": True,
-                "pools": [
-                    _pool(
-                        "codex",
-                        [_win(25, QUOTA_SHORT_SECONDS, starts_at="2026-11-27T09:30:00Z")],
-                        "all",
-                    )
-                ],
-                "models": [{"id": "gpt-credits", "pools": ["codex"], "blocked": False}],
-            },
-            {
-                "agent": "nil",
-                "status": "ok",
-                "observed_at": QUOTA_NOW,
-                "pools": None,
-                "models": None,
-            },
-            {
-                "agent": "muse",
-                "status": "unavailable",
-                "reason": "timeout",
-                "observed_at": QUOTA_NOW,
-            },
-            {"agent": "unblk", "status": "error", "observed_at": QUOTA_NOW, "blocked": False},
-            {"agent": "grok", "status": "error", "observed_at": QUOTA_NOW, "blocked": True},
-        ],
-    }
-    responses = [
-        (EXIT_QUOTA_PARTIAL, json.dumps(payload)),
-        (EXIT_QUOTA_NONE, '{"schema_version": 1, "results": []}'),
-        (1, "{}"),
-        (0, "not-json"),
-        (0, '{"schema_version": 2, "results": []}'),
-    ]
-    monkeypatch.setattr(
-        subprocess,
-        "run",
-        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, *responses.pop(0), stderr=""),
-    )
-    al = AgentLayer("al")
-    snap = al.quota(tmp_path)
-    obs = "2026-11-27T12:00:00+00:00"
-
-    assert snap.for_spec(AgentSpec(agent="claude", model="fable")).pace_ratio == pytest.approx(0.9)
-    assert snap.for_spec(AgentSpec(agent="claude", model="opus")).pace_ratio == pytest.approx(0.6)
-    assert snap.by_agent["antigravity"].pace_ratio is None
-    for mid, _, expected in agy_cases:
-        actual = snap.for_spec(AgentSpec(agent="antigravity", model=mid)).pace_ratio
-        assert actual is None if expected is None else actual == pytest.approx(expected)
-
-    credit_model = snap.for_spec(AgentSpec(agent="codex", model="gpt-credits"))
-    unlisted = snap.for_spec(AgentSpec(agent="codex", model="gpt-6.2-sol"))
-    assert credit_model.status == "ok" and credit_model.blocked is False
-    assert credit_model.pace_ratio == pytest.approx(0.5)
-    assert unlisted.status == "ok" and unlisted.blocked is True
-    assert snap.by_agent["nil"] == QuotaReading(status="ok", blocked=False, observed_at=obs)
-    assert snap.by_agent["muse"] == QuotaReading(
-        status="unavailable", reason="timeout", observed_at=obs
-    )
-    assert snap.by_agent["unblk"] == QuotaReading(status="error", observed_at=obs)
-    assert snap.for_spec(AgentSpec(agent="grok")) == QuotaReading(
-        status="error", blocked=True, observed_at=obs
-    )
-
-    assert al.quota(tmp_path) == QuotaSnapshot()
-    for _ in range(3):
-        with pytest.raises(AgentLayerError):
-            al.quota(tmp_path)
-    assert not responses
-
-
-def test_session_dir_forwards_pythonpath_when_set(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.delenv("PYTHONPATH", raising=False)
-    s1 = SessionDir(tmp_path / "s1")
-    s1.init(workflow="demo", role="lead")
-    env1 = json.loads(s1.mcp_config_path.read_text(encoding="utf-8"))["mcpServers"][
-        "castle-steward"
-    ]["env"]
-    assert "PATH" in env1 and "PYTHONPATH" not in env1
-
-    monkeypatch.setenv("PYTHONPATH", "/custom/workflows")
-    s2 = SessionDir(tmp_path / "s2")
-    s2.init(workflow="demo", role="lead")
-    env2 = json.loads(s2.mcp_config_path.read_text(encoding="utf-8"))["mcpServers"][
-        "castle-steward"
-    ]["env"]
-    assert env2["PYTHONPATH"] == "/custom/workflows"
 
 
 def test_fanout_parallel_ask_partial_reply_exclusivity_and_loop(tmp_path: Path) -> None:
@@ -751,7 +250,7 @@ def test_errors_nudge_empty_fanout_and_missing_workdir(tmp_path: Path) -> None:
         mode["nudge_submit"] = False
         calls_before = len(al2.calls)
         j2 = eng.start("demo", {"items": ["a"]})
-        with pytest.raises(IncompleteWork):
+        with pytest.raises(IncompleteWorkError):
             eng.run(j2)
         assert [c.is_continue for c in al2.calls[calls_before:]] == [False, True]
         mode["nudge_submit"] = True
@@ -828,7 +327,7 @@ def test_crash_recovery_all_boundaries_and_immutable_session_id(tmp_path: Path) 
         sess1 = eng.store.get_session(jid, "lead")
         assert sess1 is not None and not al.adopted
 
-        with pytest.raises(TurnFailed):
+        with pytest.raises(TurnFailedError):
             eng.run(jid)
 
         with pytest.raises(SimulatedCrash):
@@ -845,7 +344,7 @@ def test_crash_recovery_all_boundaries_and_immutable_session_id(tmp_path: Path) 
         assert st.phase == "paused" and counts["decide"] == 2
         eng.reply(jid, st.pending_waits[0].wait_id, {"choice": "yes"})
 
-        with pytest.raises(TurnFailed, match="provider exploded"):
+        with pytest.raises(TurnFailedError, match="provider exploded"):
             eng.run(jid)
         with pytest.raises(SimulatedCrash):
             eng.run(jid)
@@ -859,7 +358,7 @@ def test_crash_recovery_all_boundaries_and_immutable_session_id(tmp_path: Path) 
     al_e = FakeAgentLayer({"demo": wf_e}, handler)
     with Engine(state_dir=tmp_path / "e", agent_layer=al_e, workflows={"demo": wf_e}) as e:
         j_e = e.start("demo", {"items": ["a"]})
-        with pytest.raises(TurnFailed):
+        with pytest.raises(TurnFailedError):
             e.run(j_e)
         e.reply(j_e, e.run(j_e).pending_waits[0].wait_id, {"choice": "yes"})
         assert e.run(j_e).phase == "completed"
@@ -901,7 +400,7 @@ def test_stop_drain_unanswered_pause_nonblocking_inspect_and_version(tmp_path: P
         t.start()
         assert entered.wait(timeout=5)
         assert eng.inspect(jid).phase == "running"
-        with pytest.raises(JobBusy):
+        with pytest.raises(JobBusyError):
             eng.run(jid)
         eng.stop(jid)
         assert eng.inspect(jid).phase == "stopping"
@@ -923,87 +422,6 @@ def test_stop_drain_unanswered_pause_nonblocking_inspect_and_version(tmp_path: P
             eng2.run(jid)
         with pytest.raises(WorkflowVersionMismatchError):
             eng2.reply(jid, st.pending_waits[0].wait_id, {"choice": "yes"})
-
-
-def test_alembic_metadata_parity_ignores_langgraph_tables(tmp_path: Path) -> None:
-    store = Store(tmp_path)
-    try:
-        cp_conn = sqlite3.connect(str(store.db_path))
-        try:
-            cp_conn.execute("CREATE TABLE checkpoints (thread_id TEXT PRIMARY KEY)")
-            cp_conn.commit()
-        finally:
-            cp_conn.close()
-
-        with store._read_engine.connect() as conn:
-            ctx = MigrationContext.configure(conn, opts={"include_name": include_name})
-            assert compare_metadata(ctx, METADATA) == []
-    finally:
-        store.close()
-
-
-def test_sqlite_connections_use_wal_normal_sync_and_busy_timeout(tmp_path: Path) -> None:
-    expected_ms = int(SQLITE_BUSY_TIMEOUT_SECONDS * 1000)
-    store = Store(tmp_path)
-    try:
-        with store._read_engine.connect() as conn:
-            assert conn.exec_driver_sql("PRAGMA journal_mode").scalar_one().lower() == "wal"
-            assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 1
-            assert conn.exec_driver_sql("PRAGMA busy_timeout").scalar_one() == expected_ms
-        cp = open_checkpointer_conn(store.db_path)
-        try:
-            assert cp.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
-            assert cp.execute("PRAGMA synchronous").fetchone()[0] == 1
-            assert cp.execute("PRAGMA busy_timeout").fetchone()[0] == expected_ms
-        finally:
-            cp.close()
-    finally:
-        store.close()
-
-
-def test_store_reads_do_not_block_during_write_lock(tmp_path: Path) -> None:
-    store = Store(tmp_path)
-    try:
-        jid = uuid4()
-        store.create_job(jid, workflow="demo", workflow_version="1.0.0", input_json="{}")
-        writer = sqlite3.connect(str(store.db_path), timeout=0.1, isolation_level=None)
-        try:
-            writer.execute("BEGIN IMMEDIATE")
-            assert store.get_job(jid).job_id == jid
-            reader = Store(tmp_path)
-            try:
-                assert reader.get_job(jid).job_id == jid
-            finally:
-                reader.close()
-        finally:
-            writer.execute("ROLLBACK")
-            writer.close()
-
-        # Loud errors on missing rows (and no orphan turn inserted on failed session update)
-        missing = uuid4()
-        orphan_turn = TurnRecord(
-            job_id=missing,
-            turn_key="k:0",
-            attempt=1,
-            node="decide",
-            session_name="lead",
-            al_handle="h1",
-            al_invocation_id="inv1",
-            status="reserved",
-            prompt_path=str(tmp_path / "p.md"),
-            created_at="2026-11-26T00:00:00+00:00",
-        )
-        with pytest.raises(JobNotFoundError):
-            store.request_stop(missing)
-        with pytest.raises(JobNotFoundError):
-            store.set_last_error(missing, "boom")
-        with pytest.raises(LookupError):
-            store.update_session_handle_and_create_turn(missing, "lead", "h2", orphan_turn)
-        assert store.get_latest_turn(missing, "k:0") is None
-        with pytest.raises(LookupError):
-            store.update_turn_status(missing, "k:0", 1, "completed")
-    finally:
-        store.close()
 
 
 class _StrictInner(BaseModel):
@@ -1139,7 +557,7 @@ def test_check_only_completion_nudge_invalidation_and_inactive_tool(tmp_path: Pa
         assert [c.expects_check for c in al.calls] == ["done", "done"]
         assert [c.expects_tool for c in al.calls] == [None, None]
 
-    # Post-check_done live drift triggers nudge; persistent drift raises IncompleteWork & recovers
+    # Post-check_done live drift nudges; persistent drift raises IncompleteWorkError and recovers
     drift_round = 0
 
     def handler_drift(ctx: FakeTurnContext) -> None:
@@ -1159,7 +577,7 @@ def test_check_only_completion_nudge_invalidation_and_inactive_tool(tmp_path: Pa
     al2 = FakeAgentLayer({"chk": wf}, handler_drift)
     with Engine(state_dir=tmp_path / "s2", agent_layer=al2, workflows={"chk": wf}) as eng2:
         j2 = eng2.start("chk", {})
-        with pytest.raises(IncompleteWork, match="invalid state after check_done"):
+        with pytest.raises(IncompleteWorkError, match="invalid state after check_done"):
             eng2.run(j2)
         recovered = eng2.run(j2)
         assert recovered.phase == "completed" and recovered.state is not None
@@ -1732,7 +1150,7 @@ def test_run_feed_live_flush_stop_and_failure(tmp_path: Path) -> None:
         after_stop = eng.events(jid)
         assert [e.type for e in after_stop[-2:]] == ["step_completed", "job_stopped"]
 
-        with pytest.raises(TurnFailed):
+        with pytest.raises(TurnFailedError):
             eng.run(jid)
         tail = eng.events(jid, after_seq=after_stop[-1].seq)
         assert [e.type for e in tail] == [
