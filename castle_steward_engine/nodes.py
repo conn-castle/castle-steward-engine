@@ -165,55 +165,21 @@ def _resolve_initial_turn(context: RunContext, node: AgentNode, state: Any, task
     return replace(raw_turn, workdir=raw_workdir.resolve())
 
 
-def _replay_persisted_agent_wait(
+def _interrupt_agent_wait(
     context: RunContext,
     node_name: str,
-    initial_turn: Turn,
+    wait_spec: Wait,
     *,
-    task_id: str,
-    round_index: int,
-    wait_ordinal: int,
-    turn_dir: Path,
-) -> str | None:
-    """Replay a persisted agent wait from SQLite `waits` without rereading `question.json`."""
-    existing = context.store.get_wait_by_task(context.job_id, task_id, wait_ordinal)
-    if existing is None or any(
-        (turn_dir / marker).exists()
-        for marker in (INVALID_OUTCOME_FILENAME, MISSING_OUTCOME_FILENAME, SUBMISSION_FILENAME)
-    ):
-        return None
-    wait_spec = _WAIT_ADAPTER.validate_json(existing.wait_json)
-    session = require_session(
-        context.store, context.job_id, initial_turn.session, f"{task_id}:{round_index}"
-    )
-    raw_reply = _interrupt_wait(
-        context,
-        node_name,
-        wait_spec,
-        task_id=task_id,
-        ordinal=wait_ordinal,
-        session=session,
-    )
-    return _format_wait_reply_prompt(validate_wait_reply(wait_spec, raw_reply))
-
-
-def _handle_agent_question(
-    context: RunContext,
-    node_name: str,
-    initial_turn: Turn,
-    executed_turn: tuple[SessionRecord, Any] | None,
-    *,
+    session_name: str,
+    session: SessionRecord | None = None,
     task_id: str,
     turn_key: str,
     ordinal: int,
-    payload: Wait,
 ) -> str:
-    emit_turn_completed(context, node_name, executed_turn, status="completed", outcome="question")
-    wait_spec = _attach_session_context(payload, initial_turn.session)
-    session = (
-        executed_turn[0]
-        if executed_turn is not None
-        else require_session(context.store, context.job_id, initial_turn.session, turn_key)
+    resolved_session = (
+        session
+        if session is not None
+        else require_session(context.store, context.job_id, session_name, turn_key)
     )
     raw_reply = _interrupt_wait(
         context,
@@ -221,9 +187,16 @@ def _handle_agent_question(
         wait_spec,
         task_id=task_id,
         ordinal=ordinal,
-        session=session,
+        session=resolved_session,
     )
     return _format_wait_reply_prompt(validate_wait_reply(wait_spec, raw_reply))
+
+
+def _has_non_question_outcome(turn_dir: Path) -> bool:
+    return any(
+        (turn_dir / marker).exists()
+        for marker in (INVALID_OUTCOME_FILENAME, MISSING_OUTCOME_FILENAME, SUBMISSION_FILENAME)
+    )
 
 
 def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[RunContext]) -> dict[str, Any]:
@@ -247,18 +220,18 @@ def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[RunContext]) -
             context, node, initial_turn, turn_key=turn_key, prompt=prompt
         )
 
-        if executed_turn is None:
-            replayed_prompt = _replay_persisted_agent_wait(
-                context,
-                node.name,
-                initial_turn,
-                task_id=task_id,
-                round_index=round_index,
-                wait_ordinal=wait_ordinal,
-                turn_dir=turn_dir,
-            )
-            if replayed_prompt is not None:
-                prompt = replayed_prompt
+        if executed_turn is None and not _has_non_question_outcome(turn_dir):
+            existing = context.store.get_wait_by_task(context.job_id, task_id, wait_ordinal)
+            if existing is not None:
+                prompt = _interrupt_agent_wait(
+                    context,
+                    node.name,
+                    _WAIT_ADAPTER.validate_json(existing.wait_json),
+                    session_name=initial_turn.session,
+                    task_id=task_id,
+                    turn_key=turn_key,
+                    ordinal=wait_ordinal,
+                )
                 wait_ordinal += 1
                 round_index += 1
                 continue
@@ -290,15 +263,18 @@ def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[RunContext]) -
 
         if kind == "question":
             assert is_wait(payload)
-            prompt = _handle_agent_question(
+            emit_turn_completed(
+                context, node.name, executed_turn, status="completed", outcome="question"
+            )
+            prompt = _interrupt_agent_wait(
                 context,
                 node.name,
-                initial_turn,
-                executed_turn,
+                _attach_session_context(payload, initial_turn.session),
+                session_name=initial_turn.session,
+                session=executed_turn[0] if executed_turn is not None else None,
                 task_id=task_id,
                 turn_key=turn_key,
                 ordinal=wait_ordinal,
-                payload=payload,
             )
             wait_ordinal += 1
             round_index += 1

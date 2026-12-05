@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -39,7 +38,7 @@ from castle_steward_engine.status import (
     DrainReason,
     TerminalTurnStatus,
 )
-from castle_steward_engine.store import SessionRecord, Store, TurnRecord
+from castle_steward_engine.store import SessionRecord, Store, TurnRecord, utc_now
 from castle_steward_engine.workflow import AgentNode, Turn, Workflow
 
 
@@ -54,10 +53,6 @@ class RunContext:
 
     def emit(self, event_cls: type[Any], **fields: Any) -> None:
         append_event(self.store.events_path(self.job_id), event_cls, job_id=self.job_id, **fields)
-
-
-def _utc_now() -> str:
-    return datetime.now(UTC).isoformat()
 
 
 def _terminal_status(state: str) -> TerminalTurnStatus | None:
@@ -289,7 +284,7 @@ def _prepare_reserved_turn(
         al_invocation_id=al_invocation_id,
         status="reserved",
         prompt_path=str(prompt_path),
-        created_at=created_at or _utc_now(),
+        created_at=created_at or utc_now(),
     )
 
 
@@ -311,7 +306,7 @@ def _reserve_new_session(
     session_id = str(uuid4())
     session_dir = SessionDir(store.session_dir(session_id))
     session_dir.init(workflow=context.workflow.name, role=node.role.name)
-    now = _utc_now()
+    now = utc_now()
     session = SessionRecord(
         job_id=context.job_id,
         session_name=turn.session,
@@ -464,7 +459,7 @@ def _claim_before_launch(
     turn_record: TurnRecord,
     *,
     newly_reserved: bool,
-) -> bool:
+) -> None:
     if context.agent_layer.is_detaching():
         raise GraphDrained(DRAIN_REASON_SHUTDOWN)
     claim = context.store.claim_turn_for_launch(
@@ -479,7 +474,11 @@ def _claim_before_launch(
         )
     if claim.desired_state != "active":
         raise GraphDrained(drain_reason_for_desired_state(claim.desired_state))
-    return claim.can_launch
+    if not claim.can_launch:
+        raise EngineError(
+            f"Turn {turn_record.turn_key} (attempt {turn_record.attempt}) cannot launch from "
+            f"status {claim.turn.status!r}"
+        )
 
 
 def _launch_turn_invocation(
@@ -582,10 +581,7 @@ def execute_turn(
     else:
         raise EngineError(f"Unexpected turn status {latest_turn.status!r} for {turn_key}")
 
-    if not _claim_before_launch(
-        context, session, node.name, turn_record, newly_reserved=newly_reserved
-    ):
-        return _wait_and_finalize(context, session, node.name, turn_record), (session, turn_record)
+    _claim_before_launch(context, session, node.name, turn_record, newly_reserved=newly_reserved)
 
     invocation = _launch_turn_invocation(context, node, session, turn_record)
     running = store.mark_turn_running(

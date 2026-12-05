@@ -130,26 +130,21 @@ def current_release_id(state_dir: Path) -> str | None:
     return Path(os.readlink(link)).name
 
 
+def _lock_path(state_dir: Path, filename: str) -> Path:
+    return releases_root(state_dir) / _RELEASE_LOCKS_DIRNAME / filename
+
+
 @contextmanager
 def gc_lock(state_dir: Path, mode: int) -> Iterator[None]:
     """Acquire the shared/exclusive release garbage-collection lock."""
-    lock_path = releases_root(state_dir) / _RELEASE_LOCKS_DIRNAME / "gc.lock"
-    with flock(lock_path, mode):
+    with flock(_lock_path(state_dir, "gc.lock"), mode):
         yield
-
-
-def _build_lock_path(state_dir: Path, release_id: str) -> Path:
-    return releases_root(state_dir) / _RELEASE_LOCKS_DIRNAME / f"build-{release_id}.lock"
-
-
-def _current_lock_path(state_dir: Path) -> Path:
-    return releases_root(state_dir) / _RELEASE_LOCKS_DIRNAME / "current.lock"
 
 
 def _set_current_release(state_dir: Path, release_id: str) -> None:
     root = releases_root(state_dir)
     root.mkdir(parents=True, exist_ok=True)
-    with flock(_current_lock_path(state_dir), fcntl.LOCK_EX):
+    with flock(_lock_path(state_dir, "current.lock"), fcntl.LOCK_EX):
         tmp_link = root / f".{_CURRENT_SYMLINK}.{os.getpid()}.tmp"
         if tmp_link.exists() or tmp_link.is_symlink():
             tmp_link.unlink()
@@ -157,58 +152,57 @@ def _set_current_release(state_dir: Path, release_id: str) -> None:
         os.replace(tmp_link, root / _CURRENT_SYMLINK)
 
 
-def _git_stdout(repo: Path, *args: str) -> str:
+def _run_command(
+    cmd: Sequence[str],
+    *,
+    error_context: str,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> str:
     process = subprocess.run(
-        ["git", "-C", str(repo), *args],
+        list(cmd),
+        cwd=str(cwd) if cwd is not None else None,
+        env=env,
         capture_output=True,
         text=True,
         check=False,
     )
     if process.returncode != 0:
         detail = (process.stderr or process.stdout).strip() or f"exit code {process.returncode}"
-        raise ReleaseError(f"git {' '.join(args)} failed in {repo}: {detail}")
+        raise ReleaseError(f"{error_context}: {detail}")
     return process.stdout.strip()
+
+
+def _git_stdout(repo: Path, *args: str) -> str:
+    return _run_command(
+        ["git", "-C", str(repo), *args],
+        error_context=f"git {' '.join(args)} failed in {repo}",
+    )
 
 
 def _resolve_exact_python(python_spec: str | None) -> str:
     if python_spec is None:
         return platform.python_version()
-    process = subprocess.run(
+    found = _run_command(
         ["uv", "python", "find", python_spec],
-        capture_output=True,
-        text=True,
-        check=False,
+        error_context=f"Unable to find Python {python_spec!r} via uv",
     )
-    if process.returncode != 0:
-        detail = (process.stderr or process.stdout).strip() or f"exit code {process.returncode}"
-        raise ReleaseError(f"Unable to find Python {python_spec!r} via uv: {detail}")
-    python_executable = process.stdout.strip().splitlines()[-1]
-    version = subprocess.run(
+    python_executable = found.splitlines()[-1]
+    return _run_command(
         [python_executable, "-c", "import platform; print(platform.python_version())"],
-        capture_output=True,
-        text=True,
-        check=False,
+        error_context=f"Unable to query Python version from {python_executable}",
     )
-    if version.returncode != 0:
-        detail = (version.stderr or version.stdout).strip() or f"exit code {version.returncode}"
-        raise ReleaseError(f"Unable to query Python version from {python_executable}: {detail}")
-    return version.stdout.strip()
 
 
 def _detect_agent_layer_version(executable: str = DEFAULT_AGENT_LAYER_EXECUTABLE) -> str | None:
     try:
-        process = subprocess.run(
+        stdout = _run_command(
             [executable, "-q", "--version"],
-            capture_output=True,
-            text=True,
-            check=False,
+            error_context=f"Failed to read {executable!r} version",
         )
     except FileNotFoundError:
         return None
-    if process.returncode != 0:
-        detail = (process.stderr or process.stdout).strip() or f"exit code {process.returncode}"
-        raise ReleaseError(f"Failed to read {executable!r} version: {detail}")
-    lines = [line.strip() for line in process.stdout.splitlines() if line.strip()]
+    lines = [line.strip() for line in stdout.splitlines() if line.strip()]
     return lines[-1] if lines else None
 
 
@@ -291,7 +285,7 @@ def _build_release_venv(
     env = {**os.environ, "UV_PROJECT_ENVIRONMENT": str(venv_dir)}
     env.pop("VIRTUAL_ENV", None)
     try:
-        process = subprocess.run(
+        _run_command(
             [
                 "uv",
                 "sync",
@@ -304,15 +298,10 @@ def _build_release_venv(
                 "--python",
                 exact_python,
             ],
-            cwd=str(source_dir),
+            error_context=f"uv sync failed for release {release_id}",
+            cwd=source_dir,
             env=env,
-            capture_output=True,
-            text=True,
-            check=False,
         )
-        if process.returncode != 0:
-            detail = (process.stderr or process.stdout).strip() or f"exit code {process.returncode}"
-            raise ReleaseError(f"uv sync failed for release {release_id}: {detail}")
         if not release_python(release_dir).is_file():
             raise ReleaseError(
                 f"Built release {release_id} is missing {release_python(release_dir)}"
@@ -374,7 +363,7 @@ def build_release(
         release_dir = release_dir_for(state_dir, release_id)
         with (
             gc_lock(state_dir, fcntl.LOCK_SH),
-            flock(_build_lock_path(state_dir, release_id), fcntl.LOCK_EX),
+            flock(_lock_path(state_dir, f"build-{release_id}.lock"), fcntl.LOCK_EX),
         ):
             if _is_complete_release_dir(release_dir):
                 record = read_release_record(release_dir)
@@ -394,6 +383,13 @@ def build_release(
     return ReleaseInfo(**record.model_dump(), is_current=is_current)
 
 
+def _iter_release_dirs(root: Path) -> Iterator[Path]:
+    for entry in sorted(root.iterdir()):
+        if entry.name == _CURRENT_SYMLINK or entry.name.startswith(".") or not entry.is_dir():
+            continue
+        yield entry
+
+
 def list_releases(state_dir: Path) -> list[ReleaseInfo]:
     """List all complete releases under `<state_dir>/releases`."""
     root = releases_root(state_dir)
@@ -401,9 +397,7 @@ def list_releases(state_dir: Path) -> list[ReleaseInfo]:
         return []
     current = current_release_id(state_dir)
     items: list[ReleaseInfo] = []
-    for entry in sorted(root.iterdir()):
-        if entry.name == _CURRENT_SYMLINK or entry.name.startswith(".") or not entry.is_dir():
-            continue
+    for entry in _iter_release_dirs(root):
         if not _is_complete_release_dir(entry):
             continue
         record = read_release_record(entry)
@@ -430,9 +424,7 @@ def gc_releases(state_dir: Path) -> GcResult:
         protected = _collect_protected_releases(state_dir)
         deleted: list[str] = []
         kept: list[str] = []
-        for entry in sorted(root.iterdir()):
-            if entry.name == _CURRENT_SYMLINK or entry.name.startswith(".") or not entry.is_dir():
-                continue
+        for entry in _iter_release_dirs(root):
             if entry.name in protected:
                 kept.append(entry.name)
             else:

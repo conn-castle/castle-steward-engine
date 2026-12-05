@@ -347,30 +347,22 @@ class FakeAgentLayer:
                 return override
         with self._lock:
             outcome = self._outcomes.get(invocation_id)
-            if outcome is not None:
-                if outcome.state in ("completed", "failed", "cancelled"):
-                    return outcome
-                cancelled = DispatchResult(
-                    handle=outcome.handle,
-                    invocation_id=invocation_id,
-                    state="cancelled",
-                    termination_confirmed=True,
-                    condition_met=True,
-                )
-                self._outcomes[invocation_id] = cancelled
-                return cancelled
-            handle = self._reservations.get(invocation_id)
-            if handle is not None:
-                cancelled = DispatchResult(
-                    handle=handle,
-                    invocation_id=invocation_id,
-                    state="cancelled",
-                    termination_confirmed=True,
-                    condition_met=True,
-                )
-                self._outcomes[invocation_id] = cancelled
-                return cancelled
-        raise AgentLayerError(f"Unknown invocation: {invocation_id!r}")
+            if outcome is not None and outcome.state in ("completed", "failed", "cancelled"):
+                return outcome
+            handle = (
+                outcome.handle if outcome is not None else self._reservations.get(invocation_id)
+            )
+            if handle is None:
+                raise AgentLayerError(f"Unknown invocation: {invocation_id!r}")
+            cancelled = DispatchResult(
+                handle=handle,
+                invocation_id=invocation_id,
+                state="cancelled",
+                termination_confirmed=True,
+                condition_met=True,
+            )
+            self._outcomes[invocation_id] = cancelled
+            return cancelled
 
     def inspect(self, workdir: Path, invocation_id: str) -> DispatchResult:
         del workdir

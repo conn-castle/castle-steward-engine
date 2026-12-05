@@ -182,7 +182,8 @@ def include_name(name: str | None, type_: str, parent_names: Mapping[Any, str | 
     return type_ != "table" or name in INCLUDE_TABLES
 
 
-def _utc_now() -> str:
+def utc_now() -> str:
+    """Return current UTC timestamp in ISO-8601 format."""
     return datetime.now(UTC).isoformat()
 
 
@@ -207,25 +208,21 @@ def _migration_script_info() -> tuple[str, frozenset[str]]:
 
 def create_sqlite_engine(url: URL) -> Engine:
     """Create a SQLAlchemy engine configured for SQLite WAL, NORMAL sync, and BEGIN IMMEDIATE."""
-    connect_args = (
-        {"timeout": SQLITE_BUSY_TIMEOUT_SECONDS} if url.get_backend_name() == "sqlite" else {}
-    )
-    engine = create_engine(url, connect_args=connect_args)
-    if engine.dialect.name == "sqlite":
+    engine = create_engine(url, connect_args={"timeout": SQLITE_BUSY_TIMEOUT_SECONDS})
 
-        @event.listens_for(engine, "connect")
-        def _on_sqlite_connect(dbapi_connection: Any, _connection_record: Any) -> None:
-            dbapi_connection.isolation_level = None
-            cursor = dbapi_connection.cursor()
-            cursor.execute("PRAGMA journal_mode=WAL")
-            cursor.execute("PRAGMA synchronous=NORMAL")
-            cursor.close()
+    @event.listens_for(engine, "connect")
+    def _on_sqlite_connect(dbapi_connection: Any, _connection_record: Any) -> None:
+        dbapi_connection.isolation_level = None
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA synchronous=NORMAL")
+        cursor.close()
 
-        @event.listens_for(engine, "begin")
-        def _on_sqlite_begin(conn: Connection) -> None:
-            if conn.get_execution_options().get("isolation_level") == "AUTOCOMMIT":
-                return
-            conn.exec_driver_sql("BEGIN IMMEDIATE")
+    @event.listens_for(engine, "begin")
+    def _on_sqlite_begin(conn: Connection) -> None:
+        if conn.get_execution_options().get("isolation_level") == "AUTOCOMMIT":
+            return
+        conn.exec_driver_sql("BEGIN IMMEDIATE")
 
     return engine
 
@@ -319,7 +316,7 @@ class Store:
         return self.job_dir.is_running(job_id)
 
     def create_job(self, job_id: UUID, *, workflow: str, input_json: str) -> JobRecord:
-        now = _utc_now()
+        now = utc_now()
         job = JobRecord(
             job_id=job_id,
             workflow=workflow,
@@ -369,7 +366,7 @@ class Store:
             job.desired_state = desired_state
             if clear_last_error:
                 job.last_error = None
-            job.updated_at = _utc_now()
+            job.updated_at = utc_now()
             session.commit()
             return StateTransition(previous_state=previous_state, had_error=had_error, job=job)
 
@@ -380,7 +377,7 @@ class Store:
         expected_desired_states: tuple[DesiredState, ...] = ("active", "paused"),
     ) -> EndResult:
         """Atomically stamp `ended_at` iff unset and `desired_state` matches expected states."""
-        now = _utc_now()
+        now = utc_now()
         with self._write_session() as session:
             job = session.get(JobRecord, job_id)
             if job is None:
@@ -400,7 +397,7 @@ class Store:
             if job is None:
                 raise JobNotFoundError(f"Unknown job: {job_id}")
             job.last_error = error
-            job.updated_at = _utc_now()
+            job.updated_at = utc_now()
             session.commit()
 
     def record_wait(
@@ -415,8 +412,6 @@ class Store:
     ) -> bool:
         """Insert a wait row with `ON CONFLICT DO NOTHING`; return True iff newly inserted."""
         with self._engine.begin() as conn:
-            if conn.dialect.name != "sqlite":
-                raise NotImplementedError(f"Wait insert unsupported for {conn.dialect.name!r}")
             stmt = (
                 sqlite_insert(WaitRecord)
                 .values(
@@ -426,7 +421,7 @@ class Store:
                     task_id=task_id,
                     ordinal=ordinal,
                     wait_json=wait_json,
-                    opened_at=_utc_now(),
+                    opened_at=utc_now(),
                 )
                 .on_conflict_do_nothing()
             )
@@ -485,7 +480,7 @@ class Store:
                     col(WaitRecord.wait_id) == wait_id,
                     col(WaitRecord.answered_at).is_(None),
                 )
-                .values(reply_json=reply_json, answered_at=_utc_now())
+                .values(reply_json=reply_json, answered_at=utc_now())
             )
             session.commit()
             return bool(result.rowcount)
@@ -613,7 +608,7 @@ class Store:
                     col(TurnRecord.attempt) == attempt,
                     col(TurnRecord.status).in_(("reserved", "running")),
                 )
-                .values(status=status, completed_at=_utc_now())
+                .values(status=status, completed_at=utc_now())
             )
             session.commit()
             return bool(result.rowcount)
@@ -638,7 +633,7 @@ class Store:
                 cancelled_now = False
                 if cancel_if_inactive and turn.status == "reserved":
                     turn.status = "cancelled"
-                    turn.completed_at = _utc_now()
+                    turn.completed_at = utc_now()
                     session.commit()
                     cancelled_now = True
                 return LaunchClaim(
@@ -693,21 +688,11 @@ class Store:
         turn_key: str,
         attempt: int,
         status: TurnStatus,
-        *,
-        al_handle: str | None = None,
-        al_invocation_id: str | None = None,
-        completed: bool = False,
     ) -> TurnRecord:
         with self._write_session() as session:
             turn = session.get(TurnRecord, (job_id, turn_key, attempt))
             if turn is None:
                 raise LookupError(f"Unknown turn {turn_key!r} (attempt {attempt}) for job {job_id}")
             turn.status = status
-            if al_handle is not None:
-                turn.al_handle = al_handle
-            if al_invocation_id is not None:
-                turn.al_invocation_id = al_invocation_id
-            if completed:
-                turn.completed_at = _utc_now()
             session.commit()
             return turn
