@@ -155,7 +155,7 @@ Python 3.14 and 3.15 are supported; local `make install` defaults to `3.15.2` (t
 
 ```bash
 make bootstrap    # create .venv, install editable package + dev deps, install hooks
-make check        # ruff format --check, ruff check, mypy, pytest
+make check        # uv lock --check, ruff format --check, ruff check, mypy, pytest
 make hooks-check  # run pre-commit and pre-push hooks across all project files
 ```
 

@@ -21,7 +21,8 @@ fmt:                       ## auto-fix lint, then format
 	$(BIN)/ruff check --fix .
 	$(BIN)/ruff format .
 
-check:                     ## non-mutating: ruff format --check, ruff check, mypy, pytest
+check:                     ## non-mutating: uv lock --check, ruff format --check, ruff check, mypy, pytest
+	uv lock --check
 	$(BIN)/ruff format --check .
 	$(BIN)/ruff check .
 	$(MAKE) check-python
