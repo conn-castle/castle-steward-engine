@@ -203,14 +203,24 @@ def dirty_status(checkout: Path) -> list[str]:
 
 
 def is_ignored(checkout: Path, rel_path: str | Path) -> bool:
-    """Return True if `rel_path` is ignored by Git inside `checkout`."""
-    proc = run_git(checkout, "check-ignore", "-q", "--", str(rel_path), check=False)
+    """Check Git ignore status, using the first symlink entry along `rel_path`."""
+    pathspec = str(rel_path)
+    path = Path(os.path.normpath(pathspec))
+    if not path.anchor and path.parts[:1] != ("..",):
+        prefix = Path()
+        for part in path.parts:
+            prefix /= part
+            if (checkout / prefix).is_symlink():
+                pathspec = str(prefix)
+                break
+
+    proc = run_git(checkout, "check-ignore", "-q", "--", pathspec, check=False)
     if proc.returncode == 0:
         return True
     if proc.returncode == 1:
         return False
     detail = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
-    raise GitHubError(f"git check-ignore failed for {rel_path!s} in {checkout}: {detail}")
+    raise GitHubError(f"git check-ignore failed for {pathspec} in {checkout}: {detail}")
 
 
 def is_ancestor(checkout: Path, ancestor: str, descendant: str) -> bool:

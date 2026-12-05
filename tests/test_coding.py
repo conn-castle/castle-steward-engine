@@ -939,6 +939,27 @@ def test_settings_env_checkpoint_immunity_max_repairs_zero_and_bounded_readiness
         assert (eng.store.artifacts_dir(jid) / "merge-context-a1.md").is_file()
 
 
+@pytest.mark.parametrize(
+    ("ignore_rule", "expected"),
+    [("/.agent-layer/cache\n", True), ("/.agent-layer/cache/\n", False)],
+    ids=["ignored-symlink", "directory-only-rule"],
+)
+def test_is_ignored_checks_symlink_entry(tmp_path: Path, ignore_rule: str, expected: bool) -> None:
+    repo = _init_repo(tmp_path, gitignore=ignore_rule)
+    target = tmp_path / "shared-cache"
+    target.mkdir()
+    cache = Path(".agent-layer/cache")
+    (repo / cache).parent.mkdir()
+    (repo / cache).symlink_to(target, target_is_directory=True)
+    alias = tmp_path / "alias"
+    alias.symlink_to(tmp_path, target_is_directory=True)
+    checkout = alias / repo.name
+
+    assert is_ignored(checkout, cache / "steward-engine/probe.md") is expected
+    assert is_ignored(checkout, f"./{cache}/") is expected
+    assert is_ignored(checkout, cache) is expected
+
+
 def test_readiness_blocked_pending_transition_and_git_failure_validation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -984,8 +1005,9 @@ def test_readiness_blocked_pending_transition_and_git_failure_validation(
     non_git.mkdir()
     with pytest.raises(ValueError, match="git status"):
         verify_commit_lineage(non_git, baseline_sha=sha)
-    with pytest.raises(GitHubError, match="git check-ignore"):
-        is_ignored(non_git, ".agent-layer/cache/probe.md")
+    (non_git / "cache").symlink_to(repo, target_is_directory=True)
+    with pytest.raises(GitHubError, match=r"git check-ignore.*not a git repository"):
+        is_ignored(non_git, "cache/probe.md")
 
     # verify_shipped_pr validates live GitHub PR state, draft flag, PR number, head SHA, and errors
     from castle_steward_coding import github as coding_github
