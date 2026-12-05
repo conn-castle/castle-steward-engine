@@ -217,18 +217,37 @@ def test_high_difficulty_fable_gate_fallbacks_and_model_pool_granularity() -> No
         )
 
 
-def test_reviewer_selection_pace_ordering_known_beats_unknown_and_seeded_ties() -> None:
+def test_reviewer_selection_pace_tiers_and_seeded_ties() -> None:
     policy = RoutingPolicy()
     elig = _available()
+    pair = [("grok", policy.profiles.grok), ("muse", policy.profiles.muse)]
 
-    # Known ratio beats unknown (even when known ratio is high)
-    known_wins = lowest_ratio(
-        [("grok", policy.profiles.grok), ("muse", policy.profiles.muse)],
-        available=elig,
-        quota=_quota({"grok": (False, None), "muse": (False, 2.5)}),
-        rng=random.Random(0),
+    # Pace ratio 1.0 = exact linear weekly budget pace (<= 1.0 on budget, > 1.0 over budget)
+    under_budget = 0.5  # 50% of weekly budget pace
+    at_budget_limit = 1.0  # exact on-budget boundary
+    over_budget = 1.5  # 50% over weekly budget pace
+    further_over_budget = 2.0  # 100% over weekly budget pace
+
+    # Known on-budget (<= 1.0) beats unknown (None)
+    assert lowest_ratio(pair, available=elig, quota=_quota({"grok": (False, at_budget_limit)})) == (
+        "grok",
+        policy.profiles.grok,
     )
-    assert known_wins is not None and known_wins[0] == "muse"
+    assert lowest_ratio(pair, available=elig, quota=_quota({"muse": (False, under_budget)})) == (
+        "muse",
+        policy.profiles.muse,
+    )
+    # Unknown (None) beats over-budget (> 1.0)
+    assert lowest_ratio(pair, available=elig, quota=_quota({"grok": (False, over_budget)})) == (
+        "muse",
+        policy.profiles.muse,
+    )
+    # When all usable candidates are over budget, lowest over-budget ratio wins
+    assert lowest_ratio(
+        pair,
+        available=elig,
+        quota=_quota({"grok": (False, over_budget), "muse": (False, further_over_budget)}),
+    ) == ("grok", policy.profiles.grok)
 
     # Low/medium reviewer selection picks lowest ratio from each pool for each coder family
     q = _quota(

@@ -118,6 +118,21 @@ def is_usable(
     return avail is not None and avail.session_mcp and not quota.for_spec(spec).blocked
 
 
+_ON_BUDGET_PACE_RATIO = 1.0  # 1.0x = spending at exact linear weekly budget pace
+
+
+def _pick_lowest(
+    entries: Sequence[tuple[str, AgentSpec, float]],
+    rng: random.Random | None,
+) -> tuple[str, AgentSpec]:
+    min_ratio = min(ratio for _, _, ratio in entries)
+    tied = [(name, spec) for name, spec, ratio in entries if ratio == min_ratio]
+    if len(tied) == 1:
+        return tied[0]
+    picker = rng if rng is not None else random.Random()
+    return picker.choice(tied)
+
+
 def lowest_ratio(
     candidates: Sequence[tuple[str, AgentSpec]],
     *,
@@ -125,25 +140,36 @@ def lowest_ratio(
     quota: QuotaSnapshot,
     rng: random.Random | None = None,
 ) -> tuple[str, AgentSpec] | None:
-    """Pick the usable candidate with lowest known pace_ratio (random tie-break).
+    """Pick the best usable candidate by pace tier, breaking ties randomly via `rng`.
 
-    Known pace ratios beat unknown (`None`); if all usable candidates have unknown ratios,
-    choose randomly via `rng`. Returns `None` if no candidate is usable.
+    Priority: known `pace_ratio <= 1.0` (lowest wins), then unknown (`None`), then
+    over-budget `pace_ratio > 1.0` (lowest wins). Returns `None` if no candidate is usable.
     """
-    usable = [(name, spec) for name, spec in candidates if is_usable(spec, available, quota)]
+    usable = [
+        (name, spec, quota.for_spec(spec).pace_ratio)
+        for name, spec in candidates
+        if is_usable(spec, available, quota)
+    ]
     if not usable:
         return None
-    picker = rng if rng is not None else random.Random()
-    known = [
+
+    on_budget = [
         (name, spec, ratio)
-        for name, spec in usable
-        if (ratio := quota.for_spec(spec).pace_ratio) is not None
+        for name, spec, ratio in usable
+        if ratio is not None and ratio <= _ON_BUDGET_PACE_RATIO
     ]
-    if known:
-        min_ratio = min(ratio for _, _, ratio in known)
-        tied = [(name, spec) for name, spec, ratio in known if ratio == min_ratio]
-        return tied[0] if len(tied) == 1 else picker.choice(tied)
-    return usable[0] if len(usable) == 1 else picker.choice(usable)
+    if on_budget:
+        return _pick_lowest(on_budget, rng)
+
+    unknown = [(name, spec) for name, spec, ratio in usable if ratio is None]
+    if unknown:
+        if len(unknown) == 1:
+            return unknown[0]
+        picker = rng if rng is not None else random.Random()
+        return picker.choice(unknown)
+
+    over_budget = [(name, spec, ratio) for name, spec, ratio in usable if ratio is not None]
+    return _pick_lowest(over_budget, rng)
 
 
 def _select_first_usable(
