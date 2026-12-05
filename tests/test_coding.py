@@ -2804,13 +2804,24 @@ def test_role_skills_validation_routing_and_fail_fast(
             assert not ctx.call_tool("check_done", {}).is_error
 
     no_sec = {
-        n: i.model_copy(update={"session_skills": n not in {"grok", "muse"}})
+        n: i.model_copy(
+            update={"session_mcp": n != "grok", "session_skills": n not in {"grok", "muse"}}
+        )
         for n, i in _ALL_AGENTS.items()
     }
-    al_sc = _fake_al(handler, available_agents=no_sec)
+    quota = QuotaSnapshot(
+        by_agent={"muse": QuotaReading(status="unavailable", reason="timeout", blocked=False)}
+    )
+    al_sc = _fake_al(handler, available_agents=no_sec, quota=quota)
     cfg = {"allowed_skills": {"orchestrator": ["s0"], "coder": ["s1", "s2"], "reviewer": []}}
     with Engine(state_dir=tmp_path / "sc", agent_layer=al_sc, workflows=_WORKFLOWS) as eng:
-        assert eng.run(eng.start("code", _base_input(repo, config=cfg))).phase == "completed"
+        jid = eng.start("code", _base_input(repo, config=cfg))
+        assert eng.run(jid).phase == "completed"
+        state = CodeState.model_validate(eng.inspect(jid).state)
+    assert state.assignment is not None
+    cands = {c.profile: c for c in state.assignment.candidates}
+    assert cands["grok"].available == no_sec["grok"]
+    assert cands["muse"].quota == QuotaReading(status="unavailable", reason="timeout")
     starts = [(c.role, c.allowed_skills) for c in al_sc.calls if not c.is_continue]
     assert all(c.agent.agent not in {"grok", "muse"} for c in al_sc.calls)
     assert ("orchestrator", ("s0",)) in starts and ("coder", ("s1", "s2")) in starts

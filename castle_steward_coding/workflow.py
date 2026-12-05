@@ -176,11 +176,6 @@ def _step_collect_code_reviews(state: models.WorkflowState, _job: JobInfo) -> di
     return _replace_latest_revision(state, review_rounds=_revision(state).review_rounds + 1)
 
 
-def _eligible_agents(job: JobInfo, checkout: Path) -> dict[str, AvailableAgent]:
-    avail = job.available_agents(checkout)
-    return {name: info for name, info in avail.items() if info.session_mcp}
-
-
 def _require_session_skills(
     role_name: str,
     spec: AgentSpec,
@@ -209,10 +204,7 @@ def _prepare_checkout_and_eligible(
             config.artifact_mirror_dir,
             _artifact_mirror_rel_path(config.artifact_mirror_dir, job.job_id, _PROBE_ARTIFACT_NAME),
         )
-    eligible = _eligible_agents(job, verified_checkout)
-    if not eligible:
-        raise ValueError("No available agents support session-scoped MCP (session_mcp=True)")
-    return verified_checkout, eligible
+    return verified_checkout, job.available_agents(verified_checkout)
 
 
 def _resolve_common_setup(
@@ -276,12 +268,12 @@ def _step_assign_agents(state: models.CodeState, job: JobInfo) -> dict[str, Any]
     setup = _setup(state)
     coord = state.coordination
     assert coord is not None
-    eligible = _eligible_agents(job, state.input.checkout)
+    available = job.available_agents(state.input.checkout)
     quota = job.agent_quota(state.input.checkout)
     assignment = routing.assign_agents(
         difficulty=coord.difficulty,
         policy=setup.config.routing,
-        eligible=eligible,
+        eligible=available,
         quota=quota,
         require_coder_skills=setup.config.allowed_skills.coder is not None,
         require_reviewer_skills=setup.config.allowed_skills.reviewer is not None,

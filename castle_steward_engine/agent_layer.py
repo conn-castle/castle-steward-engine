@@ -137,6 +137,7 @@ class _QuotaModel(_WireModel):
 class _QuotaResult(_WireModel):
     agent: NonBlankStr
     status: NonBlankStr
+    reason: str = ""
     attempted_at: AwareDatetime | None = None
     observed_at: AwareDatetime | None = None
     blocked: bool | None = None
@@ -206,9 +207,14 @@ def _to_quota_snapshot(response: _QuotaResponse) -> QuotaSnapshot:
     by_model: dict[str, dict[str, QuotaReading]] = {}
     for res in response.results:
         obs = res.observed_at.isoformat() if res.observed_at is not None else None
+        reason = res.reason or None
         if res.status != "ok":
-            if res.blocked is True:
-                by_agent[res.agent] = QuotaReading(blocked=True, observed_at=obs)
+            by_agent[res.agent] = QuotaReading(
+                status=res.status,
+                reason=reason,
+                blocked=res.blocked is True,
+                observed_at=obs,
+            )
             continue
         now = res.observed_at or res.attempted_at
         pools = [p for p in (res.pools or []) if p.scope != "other_surface"]
@@ -217,6 +223,8 @@ def _to_quota_snapshot(response: _QuotaResponse) -> QuotaSnapshot:
         all_paces = [pace for p, pace in paces if p.scope == "all" and pace is not None]
         agent_blocked = bool(res.blocked)
         by_agent[res.agent] = QuotaReading(
+            status=res.status,
+            reason=reason,
             blocked=agent_blocked,
             pace_ratio=max(all_paces) if all_paces else None,
             observed_at=obs,

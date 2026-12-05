@@ -562,7 +562,12 @@ def test_agent_layer_quota_parsing(tmp_path: Path, monkeypatch: pytest.MonkeyPat
                 "pools": None,
                 "models": None,
             },
-            {"agent": "muse", "status": "unavailable", "observed_at": QUOTA_NOW, "blocked": None},
+            {
+                "agent": "muse",
+                "status": "unavailable",
+                "reason": "timeout",
+                "observed_at": QUOTA_NOW,
+            },
             {"agent": "unblk", "status": "error", "observed_at": QUOTA_NOW, "blocked": False},
             {"agent": "grok", "status": "error", "observed_at": QUOTA_NOW, "blocked": True},
         ],
@@ -592,11 +597,17 @@ def test_agent_layer_quota_parsing(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 
     credit_model = snap.for_spec(AgentSpec(agent="codex", model="gpt-credits"))
     unlisted = snap.for_spec(AgentSpec(agent="codex", model="gpt-6.2-sol"))
-    assert credit_model.blocked is False and credit_model.pace_ratio == pytest.approx(0.5)
-    assert unlisted.blocked is True and unlisted.pace_ratio == pytest.approx(0.5)
-    assert snap.by_agent["nil"] == QuotaReading(blocked=False, observed_at=obs)
-    assert "muse" not in snap.by_agent and "unblk" not in snap.by_agent
-    assert snap.for_spec(AgentSpec(agent="grok")) == QuotaReading(blocked=True, observed_at=obs)
+    assert credit_model.status == "ok" and credit_model.blocked is False
+    assert credit_model.pace_ratio == pytest.approx(0.5)
+    assert unlisted.status == "ok" and unlisted.blocked is True
+    assert snap.by_agent["nil"] == QuotaReading(status="ok", blocked=False, observed_at=obs)
+    assert snap.by_agent["muse"] == QuotaReading(
+        status="unavailable", reason="timeout", observed_at=obs
+    )
+    assert snap.by_agent["unblk"] == QuotaReading(status="error", observed_at=obs)
+    assert snap.for_spec(AgentSpec(agent="grok")) == QuotaReading(
+        status="error", blocked=True, observed_at=obs
+    )
 
     assert al.quota(tmp_path) == QuotaSnapshot()
     for _ in range(3):

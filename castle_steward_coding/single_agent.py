@@ -104,7 +104,7 @@ def _step_assign_single_agent(state: SingleAgentCodeState, job: JobInfo) -> dict
     return {
         "assignment": assign_single_agent(
             workflow._setup(state).orchestrator,
-            eligible=workflow._eligible_agents(job, state.input.checkout),
+            eligible=job.available_agents(state.input.checkout),
             quota=job.agent_quota(state.input.checkout),
             resolve_defaults=False,
         )

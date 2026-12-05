@@ -8,7 +8,13 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from castle_steward_engine import AgentSpec, AvailableAgent, NonBlankStr, QuotaSnapshot
+from castle_steward_engine import (
+    AgentSpec,
+    AvailableAgent,
+    NonBlankStr,
+    QuotaReading,
+    QuotaSnapshot,
+)
 
 Difficulty = Literal["low", "medium", "high"]
 _ROUTING_MODEL_CONFIG = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
@@ -51,6 +57,16 @@ class AssignedReviewer(BaseModel):
     agent: AgentSpec
 
 
+class Candidate(BaseModel):
+    """What routing knew about one configured profile when it assigned agents."""
+
+    model_config = _ROUTING_MODEL_CONFIG
+
+    profile: NonBlankStr
+    available: AvailableAgent | None
+    quota: QuotaReading
+
+
 class _AssignmentBase(BaseModel):
     """Shared coder and reviewer assignment fields for coding workflows."""
 
@@ -66,6 +82,7 @@ class Assignment(_AssignmentBase):
     """Deterministic coder and cross-family reviewer assignment for a job."""
 
     reviewers: tuple[AssignedReviewer, ...] = Field(min_length=2)
+    candidates: tuple[Candidate, ...] = ()
 
 
 def _fmt_ratio(ratio: float | None) -> str:
@@ -384,16 +401,19 @@ def filter_for_skills(
     required: bool,
     min_count: int = 1,
 ) -> Mapping[str, AvailableAgent]:
-    """Filter eligible agents to `session_skills=True` when `required`, failing fast if short."""
+    """Filter available agents to `session_mcp=True` and `session_skills=True` when `required`."""
     if not required:
         return eligible
-    capable = {name: info for name, info in eligible.items() if info.session_skills}
+    capable = {
+        name: info for name, info in eligible.items() if info.session_mcp and info.session_skills
+    }
     if len(capable) < min_count:
         need = f"at least {min_count} agents" if min_count > 1 else "an agent"
         raise ValueError(
             f"Role {role_name!r} configures allowed_skills, which requires {need} with "
-            f"session_skills=True (found {len(capable)}). Upgrade agent-layer to a version "
-            f"supporting per-session skill scoping or leave allowed_skills unset for this role."
+            f"session_mcp=True and session_skills=True (found {len(capable)}). Upgrade "
+            f"agent-layer to a version supporting per-session skill scoping or leave "
+            f"allowed_skills unset for this role."
         )
     return capable
 
@@ -409,6 +429,7 @@ def assign_agents(
     require_reviewer_skills: bool = False,
 ) -> Assignment:
     """Deterministically assign coder and cross-family reviewers from task classification."""
+    mcp_count = sum(1 for info in eligible.values() if info.session_mcp)
     coder_eligible = filter_for_skills("coder", eligible, required=require_coder_skills)
     try:
         coder_profile, coder, coder_summary = select_coder(
@@ -418,7 +439,7 @@ def assign_agents(
             quota=quota,
         )
     except ValueError as exc:
-        if require_coder_skills and len(coder_eligible) < len(eligible):
+        if require_coder_skills and len(coder_eligible) < mcp_count:
             raise ValueError(
                 f"{exc}; role 'coder' configures allowed_skills requiring session_skills=True "
                 "(upgrade agent-layer or leave allowed_skills.coder unset)"
@@ -437,7 +458,7 @@ def assign_agents(
             rng=rng,
         )
     except ValueError as exc:
-        if require_reviewer_skills and len(reviewer_eligible) < len(eligible):
+        if require_reviewer_skills and len(reviewer_eligible) < mcp_count:
             raise ValueError(
                 f"{exc}; role 'reviewer' configures allowed_skills requiring session_skills=True "
                 "(upgrade agent-layer or leave allowed_skills.reviewer unset)"
@@ -448,4 +469,8 @@ def assign_agents(
         coder=coder,
         reviewers=reviewers,
         summary=f"{coder_summary}; {reviewer_summary}",
+        candidates=tuple(
+            Candidate(profile=name, available=eligible.get(spec.agent), quota=quota.for_spec(spec))
+            for name, spec in policy.profiles
+        ),
     )

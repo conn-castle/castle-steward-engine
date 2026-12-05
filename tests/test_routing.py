@@ -10,9 +10,11 @@ from pydantic import ValidationError
 from castle_steward_coding.routing import (
     AgentProfiles,
     Assignment,
+    Candidate,
     Difficulty,
     RoutingPolicy,
     assign_agents,
+    filter_for_skills,
     lowest_ratio,
     select_reviewers,
 )
@@ -360,3 +362,36 @@ def test_reviewer_shortfall_substitution_degradation_and_minimum_guarantee() -> 
             RoutingPolicy(low_grok_max_ratio=bad)
     with pytest.raises(ValidationError):
         AgentProfiles.model_validate({"unknown_profile": AgentSpec(agent="codex")})
+
+
+def test_assignment_candidates_and_skill_filter_with_unfiltered_available() -> None:
+    policy = RoutingPolicy()
+    available = {
+        k: v.model_copy(update={"session_skills": k != "muse"})
+        for k, v in _eligible("antigravity", no_mcp=("grok",)).items()
+    }
+    quota = QuotaSnapshot(
+        by_model={"claude": {"fable": QuotaReading(status="ok", blocked=True, pace_ratio=0.9)}}
+    )
+    res = assign_agents(
+        difficulty="low", policy=policy, eligible=available, quota=quota, require_coder_skills=True
+    )
+    by_p = {c.profile: c for c in res.candidates}
+    assert by_p["neon_high"] == Candidate(profile="neon_high", available=None, quota=QuotaReading())
+    assert by_p["fable_high"].quota == QuotaReading(status="ok", blocked=True, pace_ratio=0.9)
+
+    with pytest.raises(ValueError, match=r"session_mcp=True and session_skills=True \(found 0\)"):
+        filter_for_skills("coder", {"grok": available["grok"]}, required=True)
+    only_claude = {
+        "claude": available["claude"],
+        "codex": AvailableAgent(agent="codex", session_mcp=False, session_skills=True),
+    }
+    with pytest.raises(ValueError, match=r"^No usable coder") as exc:
+        assign_agents(
+            difficulty="low",
+            policy=policy,
+            eligible=only_claude,
+            quota=QuotaSnapshot(),
+            require_coder_skills=True,
+        )
+    assert "allowed_skills" not in str(exc.value)
