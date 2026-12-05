@@ -58,10 +58,10 @@ def _agent_label(spec: AgentSpec) -> str:
 def _check_single_agent(
     spec: AgentSpec,
     *,
-    eligible: Mapping[str, AvailableAgent],
+    available: Mapping[str, AvailableAgent],
     quota: QuotaSnapshot,
 ) -> QuotaReading:
-    routing.resolve_agent(spec, eligible)
+    routing.resolve_agent(spec, available)
     reading = quota.for_spec(spec)
     if reading.blocked:
         raise ValueError(f"Single-agent target {_agent_label(spec)!r} is quota-blocked")
@@ -71,13 +71,13 @@ def _check_single_agent(
 def assign_single_agent(
     spec: AgentSpec,
     *,
-    eligible: Mapping[str, AvailableAgent],
+    available: Mapping[str, AvailableAgent],
     quota: QuotaSnapshot,
     resolve_defaults: bool = True,
 ) -> SingleAgentAssignment:
     """Validate `spec` against live availability & quota and assign it to coder and reviewer."""
-    target = routing.resolve_agent(spec, eligible) if resolve_defaults else spec
-    reading = _check_single_agent(target, eligible=eligible, quota=quota)
+    target = routing.resolve_agent(spec, available) if resolve_defaults else spec
+    reading = _check_single_agent(target, available=available, quota=quota)
     return SingleAgentAssignment(
         coder_profile="single_agent",
         coder=target,
@@ -92,11 +92,13 @@ def assign_single_agent(
 
 def _step_resolve_single_setup(state: SingleAgentCodeState, job: JobInfo) -> dict[str, Any]:
     config = models.CodingSettings().to_config()
-    checkout, eligible = workflow._prepare_checkout_and_eligible(state.input.checkout, config, job)
-    resolved = routing.resolve_agent(state.input.agent, eligible)
-    _check_single_agent(resolved, eligible=eligible, quota=job.agent_quota(checkout))
+    checkout, available = workflow._prepare_checkout_and_available(
+        state.input.checkout, config, job
+    )
+    resolved = routing.resolve_agent(state.input.agent, available)
+    _check_single_agent(resolved, available=available, quota=job.agent_quota(checkout))
     for role_name, skills in config.allowed_skills.items():
-        workflow._require_session_skills(role_name, resolved, skills, eligible)
+        workflow._require_session_skills(role_name, resolved, skills, available)
     return {"setup": models.RunSetup(config=config, orchestrator=resolved)}
 
 
@@ -104,7 +106,7 @@ def _step_assign_single_agent(state: SingleAgentCodeState, job: JobInfo) -> dict
     return {
         "assignment": assign_single_agent(
             workflow._setup(state).orchestrator,
-            eligible=job.available_agents(state.input.checkout),
+            available=job.available_agents(state.input.checkout),
             quota=job.agent_quota(state.input.checkout),
             resolve_defaults=False,
         )

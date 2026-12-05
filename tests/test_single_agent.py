@@ -42,13 +42,13 @@ _CODEX_ONLY: dict[str, AvailableAgent] = {
 
 
 def test_assign_single_agent_resolves_defaults_and_rejects_unavailable_or_blocked() -> None:
-    eligible = {
+    available = {
         **_CODEX_ONLY,
         "legacy": AvailableAgent(agent="legacy", session_mcp=False),
     }
     expected = AgentSpec(agent="codex", model="gpt-6.2-sol", reasoning_effort="high")
     assigned = assign_single_agent(
-        AgentSpec(agent="codex"), eligible=eligible, quota=QuotaSnapshot()
+        AgentSpec(agent="codex"), available=available, quota=QuotaSnapshot()
     )
     assert assigned.coder_profile == "single_agent"
     assert assigned.coder == expected
@@ -56,14 +56,14 @@ def test_assign_single_agent_resolves_defaults_and_rejects_unavailable_or_blocke
 
     for bad_spec in (AgentSpec(agent="missing"), AgentSpec(agent="legacy")):
         with pytest.raises(ValueError, match="session_mcp"):
-            assign_single_agent(bad_spec, eligible=eligible, quota=QuotaSnapshot())
+            assign_single_agent(bad_spec, available=available, quota=QuotaSnapshot())
 
     for blocked_quota in (
         QuotaSnapshot(by_agent={"codex": QuotaReading(blocked=True)}),
         QuotaSnapshot(by_model={"codex": {"gpt-6.2-sol": QuotaReading(blocked=True)}}),
     ):
         with pytest.raises(ValueError, match="quota-blocked"):
-            assign_single_agent(AgentSpec(agent="codex"), eligible=eligible, quota=blocked_quota)
+            assign_single_agent(AgentSpec(agent="codex"), available=available, quota=blocked_quota)
 
 
 def test_single_agent_code_workflow_end_to_end_and_quota_gates(

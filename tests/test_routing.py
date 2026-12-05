@@ -21,7 +21,7 @@ from castle_steward_coding.routing import (
 from castle_steward_engine import AgentSpec, AvailableAgent, QuotaReading, QuotaSnapshot
 
 
-def _eligible(*excluded: str, no_mcp: tuple[str, ...] = ()) -> dict[str, AvailableAgent]:
+def _available(*excluded: str, no_mcp: tuple[str, ...] = ()) -> dict[str, AvailableAgent]:
     all_agents = ("antigravity", "claude", "codex", "grok", "muse")
     return {
         name: AvailableAgent(agent=name, session_mcp=name not in no_mcp)
@@ -64,10 +64,10 @@ def _assert_assignment_invariants(assignment: Assignment, *, expected_reviewers:
 
 def test_low_difficulty_coder_default_pace_swap_fallback_and_exhaustion() -> None:
     policy = RoutingPolicy()
-    elig = _eligible()
+    elig = _available()
 
     # Default sol_high when ratios unknown
-    default = assign_agents(difficulty="low", policy=policy, eligible=elig, quota=_quota())
+    default = assign_agents(difficulty="low", policy=policy, available=elig, quota=_quota())
     assert default.coder_profile == "sol_high"
     assert default.coder == policy.profiles.sol_high
     _assert_assignment_invariants(default, expected_reviewers=2)
@@ -76,7 +76,7 @@ def test_low_difficulty_coder_default_pace_swap_fallback_and_exhaustion() -> Non
     swapped = assign_agents(
         difficulty="low",
         policy=policy,
-        eligible=elig,
+        available=elig,
         quota=_quota({"grok": (False, 0.39), "codex": (False, 1.01)}),
     )
     assert swapped.coder_profile == "grok"
@@ -92,16 +92,16 @@ def test_low_difficulty_coder_default_pace_swap_fallback_and_exhaustion() -> Non
         _quota({"grok": (True, 0.1), "codex": (False, 1.5)}),
     )
     for snap in non_swap_cases:
-        res = assign_agents(difficulty="low", policy=policy, eligible=elig, quota=snap)
+        res = assign_agents(difficulty="low", policy=policy, available=elig, quota=snap)
         assert res.coder_profile == "sol_high"
 
     # Blocked or unavailable codex falls back to grok regardless of grok pace ratio
     for el, snap in (
         (elig, _quota({"codex": (True, 0.1), "grok": (False, 1.8)})),
-        (_eligible("codex"), _quota({"grok": (False, None)})),
-        (_eligible(no_mcp=("codex",)), _quota()),
+        (_available("codex"), _quota({"grok": (False, None)})),
+        (_available(no_mcp=("codex",)), _quota()),
     ):
-        fb = assign_agents(difficulty="low", policy=policy, eligible=el, quota=snap)
+        fb = assign_agents(difficulty="low", policy=policy, available=el, quota=snap)
         assert fb.coder_profile == "grok"
         _assert_assignment_invariants(fb, expected_reviewers=2)
 
@@ -110,7 +110,7 @@ def test_low_difficulty_coder_default_pace_swap_fallback_and_exhaustion() -> Non
         assign_agents(
             difficulty="low",
             policy=policy,
-            eligible=elig,
+            available=elig,
             quota=_quota({"codex": (True, None), "grok": (True, None)}),
         )
 
@@ -121,7 +121,7 @@ def test_medium_difficulty_primary_fallbacks_and_exhaustion() -> None:
     agent_of = {name: getattr(policy.profiles, name).agent for name in chain}
 
     # Primary
-    r0 = assign_agents(difficulty="medium", policy=policy, eligible=_eligible(), quota=_quota())
+    r0 = assign_agents(difficulty="medium", policy=policy, available=_available(), quota=_quota())
     assert r0.coder_profile == chain[0]
     _assert_assignment_invariants(r0, expected_reviewers=2)
 
@@ -129,7 +129,7 @@ def test_medium_difficulty_primary_fallbacks_and_exhaustion() -> None:
     r1 = assign_agents(
         difficulty="medium",
         policy=policy,
-        eligible=_eligible(),
+        available=_available(),
         quota=_quota({agent_of[chain[0]]: (True, None)}),
     )
     assert r1.coder_profile == chain[1]
@@ -139,7 +139,7 @@ def test_medium_difficulty_primary_fallbacks_and_exhaustion() -> None:
     r2 = assign_agents(
         difficulty="medium",
         policy=policy,
-        eligible=_eligible(agent_of[chain[0]]),
+        available=_available(agent_of[chain[0]]),
         quota=_quota({agent_of[chain[1]]: (True, None)}),
     )
     assert r2.coder_profile == chain[2]
@@ -150,20 +150,20 @@ def test_medium_difficulty_primary_fallbacks_and_exhaustion() -> None:
         assign_agents(
             difficulty="medium",
             policy=policy,
-            eligible=_eligible(agent_of[chain[0]]),
+            available=_available(agent_of[chain[0]]),
             quota=_quota({agent_of[chain[1]]: (True, None), agent_of[chain[2]]: (True, None)}),
         )
 
 
 def test_high_difficulty_fable_gate_fallbacks_and_model_pool_granularity() -> None:
     policy = RoutingPolicy()
-    elig = _eligible()
+    elig = _available()
 
     # fable_high chosen when pace < 0.5
     res = assign_agents(
         difficulty="high",
         policy=policy,
-        eligible=elig,
+        available=elig,
         quota=_quota(models={"claude": {"fable": (False, 0.49)}}),
     )
     assert res.coder_profile == "fable_high"
@@ -177,7 +177,7 @@ def test_high_difficulty_fable_gate_fallbacks_and_model_pool_granularity() -> No
         _quota(),
         _quota(models={"claude": {"fable": (True, 0.1)}}),
     ):
-        res = assign_agents(difficulty="high", policy=policy, eligible=elig, quota=snap)
+        res = assign_agents(difficulty="high", policy=policy, available=elig, quota=snap)
         assert res.coder_profile == "neon_xhigh"
         assert res.coder == policy.profiles.neon_xhigh
         _assert_assignment_invariants(res, expected_reviewers=3)
@@ -186,7 +186,7 @@ def test_high_difficulty_fable_gate_fallbacks_and_model_pool_granularity() -> No
     opus_res = assign_agents(
         difficulty="high",
         policy=policy,
-        eligible=elig,
+        available=elig,
         quota=_quota(
             {"antigravity": (True, None)},
             models={"claude": {"fable": (True, 0.1), "opus": (False, 0.8)}},
@@ -199,7 +199,7 @@ def test_high_difficulty_fable_gate_fallbacks_and_model_pool_granularity() -> No
     sol_res = assign_agents(
         difficulty="high",
         policy=policy,
-        eligible=_eligible("antigravity"),
+        available=_available("antigravity"),
         quota=_quota({"claude": (True, None)}),
     )
     assert sol_res.coder_profile == "sol_xhigh"
@@ -212,19 +212,19 @@ def test_high_difficulty_fable_gate_fallbacks_and_model_pool_granularity() -> No
         assign_agents(
             difficulty="high",
             policy=policy,
-            eligible=_eligible("antigravity", "claude", "codex"),
+            available=_available("antigravity", "claude", "codex"),
             quota=_quota(),
         )
 
 
 def test_reviewer_selection_pace_ordering_known_beats_unknown_and_seeded_ties() -> None:
     policy = RoutingPolicy()
-    elig = _eligible()
+    elig = _available()
 
     # Known ratio beats unknown (even when known ratio is high)
     known_wins = lowest_ratio(
         [("grok", policy.profiles.grok), ("muse", policy.profiles.muse)],
-        eligible=elig,
+        available=elig,
         quota=_quota({"grok": (False, None), "muse": (False, 2.5)}),
         rng=random.Random(0),
     )
@@ -246,13 +246,13 @@ def test_reviewer_selection_pace_ordering_known_beats_unknown_and_seeded_ties() 
         (policy.profiles.neon_high, "sol_high"),  # codex 0.2 < claude 0.7
     ):
         revs, _ = select_reviewers(
-            difficulty="medium", coder=coder, policy=policy, eligible=elig, quota=q
+            difficulty="medium", coder=coder, policy=policy, available=elig, quota=q
         )
         assert [r.profile for r in revs] == [expected_top, "muse"]
 
     # High difficulty picks BOTH non-coder top-tier families + lowest of {grok, muse}
     high_revs, _ = select_reviewers(
-        difficulty="high", coder=policy.profiles.fable_high, policy=policy, eligible=elig, quota=q
+        difficulty="high", coder=policy.profiles.fable_high, policy=policy, available=elig, quota=q
     )
     assert [r.profile for r in high_revs] == ["sol_high", "neon_high", "muse"]
 
@@ -263,7 +263,7 @@ def test_reviewer_selection_pace_ordering_known_beats_unknown_and_seeded_ties() 
                 difficulty="high",
                 coder=policy.profiles.fable_high,
                 policy=policy,
-                eligible=elig,
+                available=elig,
                 quota=tie_q,
                 rng=random.Random(seed),
             )[0][2].profile
@@ -274,7 +274,7 @@ def test_reviewer_selection_pace_ordering_known_beats_unknown_and_seeded_ties() 
                 difficulty="high",
                 coder=policy.profiles.fable_high,
                 policy=policy,
-                eligible=elig,
+                available=elig,
                 quota=tie_q,
                 rng=random.Random(seed),
             )[0][2].profile
@@ -286,14 +286,14 @@ def test_reviewer_selection_pace_ordering_known_beats_unknown_and_seeded_ties() 
 
 def test_reviewer_shortfall_substitution_degradation_and_minimum_guarantee() -> None:
     policy = RoutingPolicy()
-    elig = _eligible()
+    elig = _available()
 
     # Medium with both grok & muse blocked -> shortfall picks the other top-tier reviewer
     med_revs, med_summary = select_reviewers(
         difficulty="medium",
         coder=policy.profiles.sol_high,
         policy=policy,
-        eligible=elig,
+        available=elig,
         quota=_quota({"grok": (True, None), "muse": (True, None)}),
     )
     assert {r.profile for r in med_revs} == {"opus_high", "neon_high"}
@@ -304,7 +304,7 @@ def test_reviewer_shortfall_substitution_degradation_and_minimum_guarantee() -> 
         difficulty="high",
         coder=policy.profiles.fable_high,
         policy=policy,
-        eligible=elig,
+        available=elig,
         quota=_quota({"codex": (True, None)}),
     )
     assert {r.profile for r in high_sub} == {"neon_high", "grok", "muse"}
@@ -314,7 +314,7 @@ def test_reviewer_shortfall_substitution_degradation_and_minimum_guarantee() -> 
         difficulty="high",
         coder=policy.profiles.neon_xhigh,
         policy=policy,
-        eligible=elig,
+        available=elig,
         quota=_quota({"grok": (True, None), "muse": (True, None)}),
     )
     assert [r.profile for r in high_deg] == ["sol_high", "opus_high"]
@@ -325,7 +325,7 @@ def test_reviewer_shortfall_substitution_degradation_and_minimum_guarantee() -> 
         difficulty="low",
         coder=policy.profiles.grok,
         policy=policy,
-        eligible=elig,
+        available=elig,
         quota=_quota({"codex": (True, None), "antigravity": (False, 0.2), "muse": (False, 0.9)}),
     )
     assert [r.profile for r in grok_sub] == ["opus_high", "neon_high"]
@@ -338,7 +338,7 @@ def test_reviewer_shortfall_substitution_degradation_and_minimum_guarantee() -> 
                 difficulty=d,
                 coder=policy.profiles.sol_high,
                 policy=policy,
-                eligible=_eligible("antigravity", "grok", "muse"),
+                available=_available("antigravity", "grok", "muse"),
                 quota=_quota(),
             )
 
@@ -346,12 +346,12 @@ def test_reviewer_shortfall_substitution_degradation_and_minimum_guarantee() -> 
     custom_policy = RoutingPolicy(
         profiles=AgentProfiles(grok=AgentSpec(agent="xai", model="grok-custom"))
     )
-    custom_elig = {**_eligible(), "xai": AvailableAgent(agent="xai", session_mcp=True)}
+    custom_elig = {**_available(), "xai": AvailableAgent(agent="xai", session_mcp=True)}
     custom_revs, _ = select_reviewers(
         difficulty="low",
         coder=custom_policy.profiles.grok,
         policy=custom_policy,
-        eligible=custom_elig,
+        available=custom_elig,
         quota=_quota(),
     )
     assert [r.profile for r in custom_revs] == ["sol_high", "opus_high"]
@@ -368,13 +368,13 @@ def test_assignment_candidates_and_skill_filter_with_unfiltered_available() -> N
     policy = RoutingPolicy()
     available = {
         k: v.model_copy(update={"session_skills": k != "muse"})
-        for k, v in _eligible("antigravity", no_mcp=("grok",)).items()
+        for k, v in _available("antigravity", no_mcp=("grok",)).items()
     }
     quota = QuotaSnapshot(
         by_model={"claude": {"fable": QuotaReading(status="ok", blocked=True, pace_ratio=0.9)}}
     )
     res = assign_agents(
-        difficulty="low", policy=policy, eligible=available, quota=quota, require_coder_skills=True
+        difficulty="low", policy=policy, available=available, quota=quota, require_coder_skills=True
     )
     by_p = {c.profile: c for c in res.candidates}
     assert by_p["neon_high"] == Candidate(profile="neon_high", available=None, quota=QuotaReading())
@@ -390,7 +390,7 @@ def test_assignment_candidates_and_skill_filter_with_unfiltered_available() -> N
         assign_agents(
             difficulty="low",
             policy=policy,
-            eligible=only_claude,
+            available=only_claude,
             quota=QuotaSnapshot(),
             require_coder_skills=True,
         )

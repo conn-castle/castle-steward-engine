@@ -89,11 +89,11 @@ def _fmt_ratio(ratio: float | None) -> str:
     return "unknown" if ratio is None else f"{ratio:.2f}"
 
 
-def resolve_agent(spec: AgentSpec, eligible: Mapping[str, AvailableAgent]) -> AgentSpec:
-    """Validate `spec.agent` is eligible (`session_mcp=True`) and fill omitted defaults."""
-    avail = eligible.get(spec.agent)
+def resolve_agent(spec: AgentSpec, available: Mapping[str, AvailableAgent]) -> AgentSpec:
+    """Validate `spec.agent` is available with `session_mcp=True` and fill omitted defaults."""
+    avail = available.get(spec.agent)
     if avail is None or not avail.session_mcp:
-        names = ", ".join(sorted(k for k, v in eligible.items() if v.session_mcp)) or "(none)"
+        names = ", ".join(sorted(k for k, v in available.items() if v.session_mcp)) or "(none)"
         raise ValueError(
             f"Agent {spec.agent!r} is unavailable or lacks session_mcp support (eligible: {names})"
         )
@@ -110,18 +110,18 @@ def resolve_agent(spec: AgentSpec, eligible: Mapping[str, AvailableAgent]) -> Ag
 
 def is_usable(
     spec: AgentSpec,
-    eligible: Mapping[str, AvailableAgent],
+    available: Mapping[str, AvailableAgent],
     quota: QuotaSnapshot,
 ) -> bool:
-    """Return True iff `spec.agent` is eligible (`session_mcp=True`) and not quota-blocked."""
-    avail = eligible.get(spec.agent)
+    """Return True iff `spec.agent` is available with `session_mcp=True` and not quota-blocked."""
+    avail = available.get(spec.agent)
     return avail is not None and avail.session_mcp and not quota.for_spec(spec).blocked
 
 
 def lowest_ratio(
     candidates: Sequence[tuple[str, AgentSpec]],
     *,
-    eligible: Mapping[str, AvailableAgent],
+    available: Mapping[str, AvailableAgent],
     quota: QuotaSnapshot,
     rng: random.Random | None = None,
 ) -> tuple[str, AgentSpec] | None:
@@ -130,7 +130,7 @@ def lowest_ratio(
     Known pace ratios beat unknown (`None`); if all usable candidates have unknown ratios,
     choose randomly via `rng`. Returns `None` if no candidate is usable.
     """
-    usable = [(name, spec) for name, spec in candidates if is_usable(spec, eligible, quota)]
+    usable = [(name, spec) for name, spec in candidates if is_usable(spec, available, quota)]
     if not usable:
         return None
     picker = rng if rng is not None else random.Random()
@@ -149,17 +149,17 @@ def lowest_ratio(
 def _select_first_usable(
     label: str,
     candidates: Sequence[tuple[str, AgentSpec]],
-    eligible: Mapping[str, AvailableAgent],
+    available: Mapping[str, AvailableAgent],
     quota: QuotaSnapshot,
 ) -> tuple[str, AgentSpec, str]:
     skipped: list[str] = []
     for name, spec in candidates:
-        if is_usable(spec, eligible, quota):
+        if is_usable(spec, available, quota):
             ratio = _fmt_ratio(quota.for_spec(spec).pace_ratio)
             detail = (
                 f"{label} fallback after {', '.join(skipped)}" if skipped else f"{label} primary"
             )
-            return name, resolve_agent(spec, eligible), f"coder={name} ({detail}; pace={ratio})"
+            return name, resolve_agent(spec, available), f"coder={name} ({detail}; pace={ratio})"
         skipped.append(name)
     tried = ", ".join(name for name, _ in candidates)
     raise ValueError(f"No usable coder available for {label} task (tried {tried})")
@@ -167,12 +167,12 @@ def _select_first_usable(
 
 def _select_low_coder(
     policy: RoutingPolicy,
-    eligible: Mapping[str, AvailableAgent],
+    available: Mapping[str, AvailableAgent],
     quota: QuotaSnapshot,
 ) -> tuple[str, AgentSpec, str]:
     p = policy.profiles
-    sol_ok = is_usable(p.sol_high, eligible, quota)
-    grok_ok = is_usable(p.grok, eligible, quota)
+    sol_ok = is_usable(p.sol_high, available, quota)
+    grok_ok = is_usable(p.grok, available, quota)
     codex_r = quota.for_spec(p.sol_high).pace_ratio
     grok_r = quota.for_spec(p.grok).pace_ratio
     if sol_ok:
@@ -185,19 +185,19 @@ def _select_low_coder(
         ):
             return (
                 "grok",
-                resolve_agent(p.grok, eligible),
+                resolve_agent(p.grok, available),
                 f"coder=grok (low pace swap: grok={grok_r:.2f} < {policy.low_grok_max_ratio:g}, "
                 f"codex={codex_r:.2f} > {policy.low_codex_min_ratio:g})",
             )
         return (
             "sol_high",
-            resolve_agent(p.sol_high, eligible),
+            resolve_agent(p.sol_high, available),
             f"coder=sol_high (low default; codex={_fmt_ratio(codex_r)}, grok={_fmt_ratio(grok_r)})",
         )
     if grok_ok:
         return (
             "grok",
-            resolve_agent(p.grok, eligible),
+            resolve_agent(p.grok, available),
             f"coder=grok (low fallback; sol_high unavailable/blocked; grok={_fmt_ratio(grok_r)})",
         )
     raise ValueError("No usable coder available for low-difficulty task (tried sol_high, grok)")
@@ -205,16 +205,16 @@ def _select_low_coder(
 
 def _select_high_coder(
     policy: RoutingPolicy,
-    eligible: Mapping[str, AvailableAgent],
+    available: Mapping[str, AvailableAgent],
     quota: QuotaSnapshot,
 ) -> tuple[str, AgentSpec, str]:
     p = policy.profiles
-    fable_ok = is_usable(p.fable_high, eligible, quota)
+    fable_ok = is_usable(p.fable_high, available, quota)
     fable_r = quota.for_spec(p.fable_high).pace_ratio
     if fable_ok and fable_r is not None and fable_r < policy.high_fable_max_ratio:
         return (
             "fable_high",
-            resolve_agent(p.fable_high, eligible),
+            resolve_agent(p.fable_high, available),
             f"coder=fable_high (high pace gate: fable={fable_r:.2f} < "
             f"{policy.high_fable_max_ratio:g})",
         )
@@ -232,14 +232,14 @@ def _select_high_coder(
     )
     skipped = ["fable_high"]
     for name, spec in fallbacks:
-        if is_usable(spec, eligible, quota):
+        if is_usable(spec, available, quota):
             ratio = _fmt_ratio(quota.for_spec(spec).pace_ratio)
             detail = (
                 f"high; {fable_note}"
                 if len(skipped) == 1
                 else f"high fallback after {', '.join(skipped)}; {fable_note}"
             )
-            return name, resolve_agent(spec, eligible), f"coder={name} ({detail}; pace={ratio})"
+            return name, resolve_agent(spec, available), f"coder={name} ({detail}; pace={ratio})"
         skipped.append(name)
     raise ValueError(
         "No usable coder available for high-difficulty task "
@@ -251,12 +251,12 @@ def select_coder(
     *,
     difficulty: Difficulty,
     policy: RoutingPolicy,
-    eligible: Mapping[str, AvailableAgent],
+    available: Mapping[str, AvailableAgent],
     quota: QuotaSnapshot,
 ) -> tuple[str, AgentSpec, str]:
     """Select the coder profile and resolved `AgentSpec` with a summary explanation."""
     if difficulty == "low":
-        return _select_low_coder(policy, eligible, quota)
+        return _select_low_coder(policy, available, quota)
     if difficulty == "medium":
         p = policy.profiles
         return _select_first_usable(
@@ -266,10 +266,10 @@ def select_coder(
                 ("opus_high", p.opus_high),
                 ("hydrogen_xhigh", p.hydrogen_xhigh),
             ),
-            eligible,
+            available,
             quota,
         )
-    return _select_high_coder(policy, eligible, quota)
+    return _select_high_coder(policy, available, quota)
 
 
 def _select_primary_reviewers(
@@ -279,7 +279,7 @@ def _select_primary_reviewers(
     grok_agent: str,
     top_tier: Sequence[tuple[str, AgentSpec]],
     secondary_pool: Sequence[tuple[str, AgentSpec]],
-    eligible: Mapping[str, AvailableAgent],
+    available: Mapping[str, AvailableAgent],
     quota: QuotaSnapshot,
     picker: random.Random,
 ) -> tuple[list[tuple[str, AgentSpec]], set[str]]:
@@ -292,20 +292,20 @@ def _select_primary_reviewers(
 
     if coder_agent == grok_agent:
         for entry in top_tier[:2]:
-            if entry[1].agent not in used_agents and is_usable(entry[1], eligible, quota):
+            if entry[1].agent not in used_agents and is_usable(entry[1], available, quota):
                 _add(entry)
         return chosen, used_agents
 
     other_top = [entry for entry in top_tier if entry[1].agent not in used_agents]
     if difficulty == "high":
         for entry in other_top:
-            if entry[1].agent not in used_agents and is_usable(entry[1], eligible, quota):
+            if entry[1].agent not in used_agents and is_usable(entry[1], available, quota):
                 _add(entry)
-    elif pick := lowest_ratio(other_top, eligible=eligible, quota=quota, rng=picker):
+    elif pick := lowest_ratio(other_top, available=available, quota=quota, rng=picker):
         _add(pick)
 
     secondary = [entry for entry in secondary_pool if entry[1].agent not in used_agents]
-    if pick := lowest_ratio(secondary, eligible=eligible, quota=quota, rng=picker):
+    if pick := lowest_ratio(secondary, available=available, quota=quota, rng=picker):
         _add(pick)
     return chosen, used_agents
 
@@ -316,14 +316,14 @@ def _fill_reviewer_shortfall(
     chosen: list[tuple[str, AgentSpec]],
     used_agents: set[str],
     pool: Sequence[tuple[str, AgentSpec]],
-    eligible: Mapping[str, AvailableAgent],
+    available: Mapping[str, AvailableAgent],
     quota: QuotaSnapshot,
     picker: random.Random,
 ) -> list[str]:
     added: list[str] = []
     while len(chosen) < target:
         remaining = [entry for entry in pool if entry[1].agent not in used_agents]
-        pick = lowest_ratio(remaining, eligible=eligible, quota=quota, rng=picker)
+        pick = lowest_ratio(remaining, available=available, quota=quota, rng=picker)
         if pick is None:
             break
         chosen.append(pick)
@@ -337,7 +337,7 @@ def select_reviewers(
     difficulty: Difficulty,
     coder: AgentSpec,
     policy: RoutingPolicy,
-    eligible: Mapping[str, AvailableAgent],
+    available: Mapping[str, AvailableAgent],
     quota: QuotaSnapshot,
     rng: random.Random | None = None,
 ) -> tuple[tuple[AssignedReviewer, ...], str]:
@@ -361,7 +361,7 @@ def select_reviewers(
         grok_agent=p.grok.agent,
         top_tier=top_tier,
         secondary_pool=secondary_pool,
-        eligible=eligible,
+        available=available,
         quota=quota,
         picker=picker,
     )
@@ -370,7 +370,7 @@ def select_reviewers(
         chosen=chosen,
         used_agents=used_agents,
         pool=(*top_tier, *secondary_pool),
-        eligible=eligible,
+        available=available,
         quota=quota,
         picker=picker,
     )
@@ -382,7 +382,8 @@ def select_reviewers(
         )
 
     reviewers = tuple(
-        AssignedReviewer(profile=name, agent=resolve_agent(spec, eligible)) for name, spec in chosen
+        AssignedReviewer(profile=name, agent=resolve_agent(spec, available))
+        for name, spec in chosen
     )
     parts = [f"{name}({_fmt_ratio(quota.for_spec(spec).pace_ratio)})" for name, spec in chosen]
     notes: list[str] = []
@@ -396,16 +397,16 @@ def select_reviewers(
 
 def filter_for_skills(
     role_name: str,
-    eligible: Mapping[str, AvailableAgent],
+    available: Mapping[str, AvailableAgent],
     *,
     required: bool,
     min_count: int = 1,
 ) -> Mapping[str, AvailableAgent]:
     """Filter available agents to `session_mcp=True` and `session_skills=True` when `required`."""
     if not required:
-        return eligible
+        return available
     capable = {
-        name: info for name, info in eligible.items() if info.session_mcp and info.session_skills
+        name: info for name, info in available.items() if info.session_mcp and info.session_skills
     }
     if len(capable) < min_count:
         need = f"at least {min_count} agents" if min_count > 1 else "an agent"
@@ -422,43 +423,43 @@ def assign_agents(
     *,
     difficulty: Difficulty,
     policy: RoutingPolicy,
-    eligible: Mapping[str, AvailableAgent],
+    available: Mapping[str, AvailableAgent],
     quota: QuotaSnapshot,
     rng: random.Random | None = None,
     require_coder_skills: bool = False,
     require_reviewer_skills: bool = False,
 ) -> Assignment:
     """Deterministically assign coder and cross-family reviewers from task classification."""
-    mcp_count = sum(1 for info in eligible.values() if info.session_mcp)
-    coder_eligible = filter_for_skills("coder", eligible, required=require_coder_skills)
+    mcp_count = sum(1 for info in available.values() if info.session_mcp)
+    coder_available = filter_for_skills("coder", available, required=require_coder_skills)
     try:
         coder_profile, coder, coder_summary = select_coder(
             difficulty=difficulty,
             policy=policy,
-            eligible=coder_eligible,
+            available=coder_available,
             quota=quota,
         )
     except ValueError as exc:
-        if require_coder_skills and len(coder_eligible) < mcp_count:
+        if require_coder_skills and len(coder_available) < mcp_count:
             raise ValueError(
                 f"{exc}; role 'coder' configures allowed_skills requiring session_skills=True "
                 "(upgrade agent-layer or leave allowed_skills.coder unset)"
             ) from exc
         raise
-    reviewer_eligible = filter_for_skills(
-        "reviewer", eligible, required=require_reviewer_skills, min_count=2
+    reviewer_available = filter_for_skills(
+        "reviewer", available, required=require_reviewer_skills, min_count=2
     )
     try:
         reviewers, reviewer_summary = select_reviewers(
             difficulty=difficulty,
             coder=coder,
             policy=policy,
-            eligible=reviewer_eligible,
+            available=reviewer_available,
             quota=quota,
             rng=rng,
         )
     except ValueError as exc:
-        if require_reviewer_skills and len(reviewer_eligible) < mcp_count:
+        if require_reviewer_skills and len(reviewer_available) < mcp_count:
             raise ValueError(
                 f"{exc}; role 'reviewer' configures allowed_skills requiring session_skills=True "
                 "(upgrade agent-layer or leave allowed_skills.reviewer unset)"
@@ -470,7 +471,7 @@ def assign_agents(
         reviewers=reviewers,
         summary=f"{coder_summary}; {reviewer_summary}",
         candidates=tuple(
-            Candidate(profile=name, available=eligible.get(spec.agent), quota=quota.for_spec(spec))
+            Candidate(profile=name, available=available.get(spec.agent), quota=quota.for_spec(spec))
             for name, spec in policy.profiles
         ),
     )

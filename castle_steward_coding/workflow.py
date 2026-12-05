@@ -180,11 +180,11 @@ def _require_session_skills(
     role_name: str,
     spec: AgentSpec,
     allowed_skills: tuple[str, ...] | None,
-    eligible: Mapping[str, AvailableAgent],
+    available: Mapping[str, AvailableAgent],
 ) -> None:
     if allowed_skills is None:
         return
-    avail = eligible.get(spec.agent)
+    avail = available.get(spec.agent)
     if avail is None or not avail.session_skills:
         raise ValueError(
             f"Role {role_name!r} configures allowed_skills={allowed_skills!r}, "
@@ -194,7 +194,7 @@ def _require_session_skills(
         )
 
 
-def _prepare_checkout_and_eligible(
+def _prepare_checkout_and_available(
     checkout: Path, config: models.CodingConfig, job: JobInfo, *, require_mirror: bool = False
 ) -> tuple[Path, dict[str, AvailableAgent]]:
     verified_checkout = github.verify_checkout_root(checkout)
@@ -211,36 +211,36 @@ def _resolve_common_setup(
     state: models.CodeState | models.ShipStateBase, job: JobInfo, *, require_mirror: bool = False
 ) -> tuple[Path, models.CodingConfig, dict[str, AvailableAgent], AgentSpec]:
     config = state.input.config or models.CodingSettings().to_config()
-    checkout, eligible = _prepare_checkout_and_eligible(
+    checkout, available = _prepare_checkout_and_available(
         state.input.checkout, config, job, require_mirror=require_mirror
     )
-    orchestrator = routing.resolve_agent(state.input.orchestrator or config.orchestrator, eligible)
+    orchestrator = routing.resolve_agent(state.input.orchestrator or config.orchestrator, available)
     _require_session_skills(
-        ORCHESTRATOR.name, orchestrator, config.allowed_skills.orchestrator, eligible
+        ORCHESTRATOR.name, orchestrator, config.allowed_skills.orchestrator, available
     )
     routing.filter_for_skills(
-        CODER.name, eligible, required=config.allowed_skills.coder is not None
+        CODER.name, available, required=config.allowed_skills.coder is not None
     )
     routing.filter_for_skills(
-        REVIEWER.name, eligible, required=config.allowed_skills.reviewer is not None, min_count=2
+        REVIEWER.name, available, required=config.allowed_skills.reviewer is not None, min_count=2
     )
-    return checkout, config, eligible, orchestrator
+    return checkout, config, available, orchestrator
 
 
 def _step_resolve_code_setup(state: models.CodeState, job: JobInfo) -> dict[str, Any]:
-    _checkout, config, _eligible, orchestrator = _resolve_common_setup(state, job)
+    _checkout, config, _available, orchestrator = _resolve_common_setup(state, job)
     return {"setup": models.RunSetup(config=config, orchestrator=orchestrator)}
 
 
 def _step_resolve_code_and_ship_setup(state: models.CodeState, job: JobInfo) -> dict[str, Any]:
-    _checkout, config, _eligible, orchestrator = _resolve_common_setup(
+    _checkout, config, _available, orchestrator = _resolve_common_setup(
         state, job, require_mirror=True
     )
     return {"setup": models.RunSetup(config=config, orchestrator=orchestrator)}
 
 
 def _step_resolve_ship_setup(state: models.ShipState, job: JobInfo) -> dict[str, Any]:
-    checkout, config, eligible, orchestrator = _resolve_common_setup(
+    checkout, config, available, orchestrator = _resolve_common_setup(
         state, job, require_mirror=True
     )
     head = github.head_sha(checkout)
@@ -248,7 +248,7 @@ def _step_resolve_ship_setup(state: models.ShipState, job: JobInfo) -> dict[str,
     assignment = routing.assign_agents(
         difficulty=state.input.difficulty,
         policy=config.routing,
-        eligible=eligible,
+        available=available,
         quota=job.agent_quota(checkout),
         require_coder_skills=config.allowed_skills.coder is not None,
         require_reviewer_skills=config.allowed_skills.reviewer is not None,
@@ -273,7 +273,7 @@ def _step_assign_agents(state: models.CodeState, job: JobInfo) -> dict[str, Any]
     assignment = routing.assign_agents(
         difficulty=coord.difficulty,
         policy=setup.config.routing,
-        eligible=available,
+        available=available,
         quota=quota,
         require_coder_skills=setup.config.allowed_skills.coder is not None,
         require_reviewer_skills=setup.config.allowed_skills.reviewer is not None,
