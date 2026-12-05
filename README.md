@@ -30,8 +30,8 @@ points (`castle_steward_engine.workflows`).
 ## Public SDK
 
 Workflows import exclusively from `castle_steward_engine`:
-`Workflow`, `Graph`, `Role`, `Turn`, `Wait`, `waits`, `NonBlankStr`, `JobInfo`, `AgentSpec`,
-`AvailableAgent`, `QuotaReading`, `QuotaSnapshot`, `AppendList`, `END`,
+`Workflow`, `Graph`, `Role`, `Turn`, `Wait`, `waits`, `NonBlankStr`, `JobInfo`, `JobLabel`,
+`AgentSpec`, `AvailableAgent`, `QuotaReading`, `QuotaSnapshot`, `AppendList`, `END`,
 `load_workflows`, `load_workflow`.
 
 Human waits use a 4-type Input -> Output contract in `castle_steward_engine.waits`:
@@ -58,15 +58,21 @@ explicitly from `castle_steward_engine.testing`.
 
 ```bash
 stew-engine workflows
-stew-engine start code-and-ship --input '{"task": "...", "checkout": "/path/to/repo"}'
-stew-engine start code --input '{"task": "...", "checkout": "/path/to/repo"}'
-stew-engine start ship --input '{"checkout": "/path/to/repo", "difficulty": "medium"}'
+stew-engine start code-and-ship [--job-id <uuid>] --input '{"task": "...", "checkout": "/path/to/repo"}'
+stew-engine start code [--job-id <uuid>] --input '{"task": "...", "checkout": "/path/to/repo"}'
+stew-engine start ship [--job-id <uuid>] --input '{"checkout": "/path/to/repo", "difficulty": "medium"}'
 stew-engine run <job_id>
 stew-engine inspect <job_id>
 stew-engine inspect <job_id> --waits
 stew-engine events <job_id> [--after-seq N] [--limit N]
 stew-engine reply <job_id> <wait_id> --value '{"choice": "approve"}' [--wait-version <version>]
-stew-engine stop <job_id>
+stew-engine pause <job_id>
+stew-engine resume <job_id>
+stew-engine abandon <job_id>
+stew-engine release build [--repo PATH] [--ref HEAD] [--python X.Y.Z] [--no-activate]
+stew-engine release list
+stew-engine release gc
+stew-engine jobs [--phase PHASE] [--group GROUP] [--workflow NAME]
 stew-engine mcp --session-dir <session_dir>
 ```
 

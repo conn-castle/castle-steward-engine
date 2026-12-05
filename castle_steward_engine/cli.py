@@ -3,6 +3,9 @@
 Cross-version pinned CLI contract (invoked against a per-job `--state-dir <job_dir>`):
 - `workflows`, `start`, `run`, `inspect`, `reply`, `pause`, `resume`, `abandon`, `events`, `mcp`.
 
+Current-code-only root commands (invoked against `<root>`):
+- `release build|list|gc`, `jobs`.
+
 I/O & exit-code contract:
 - All non-`mcp` subcommands print structured JSON to stdout and exit `0` on success.
 - On runtime or validation errors, non-`mcp` subcommands print
@@ -110,6 +113,33 @@ def _add_job_commands(subparsers: Any) -> None:
     )
 
 
+def _add_root_commands(subparsers: Any) -> None:
+    release_parser = subparsers.add_parser(
+        "release", help="Build, list, or garbage-collect pinned releases"
+    )
+    release_subparsers = release_parser.add_subparsers(dest="release_command", required=True)
+    build_parser = release_subparsers.add_parser(
+        "build", help="Build an immutable pinned release from Git"
+    )
+    build_parser.add_argument("--repo", type=Path, default=None, help="Source Git repo path")
+    build_parser.add_argument("--ref", default="HEAD", help="Git commit or ref to archive")
+    build_parser.add_argument(
+        "--python", dest="python_version", default=None, help="Python version"
+    )
+    build_parser.add_argument(
+        "--no-activate",
+        action="store_true",
+        help="Do not point releases/current at the built release",
+    )
+    release_subparsers.add_parser("list", help="List built releases")
+    release_subparsers.add_parser("gc", help="Delete unreferenced releases")
+
+    jobs_parser = subparsers.add_parser("jobs", help="List jobs under state directory")
+    jobs_parser.add_argument("--phase", default=None, help="Filter by job phase")
+    jobs_parser.add_argument("--group", default=None, help="Filter by job group")
+    jobs_parser.add_argument("--workflow", default=None, help="Filter by workflow name")
+
+
 def _build_parser() -> argparse.ArgumentParser:
     """Construct the `stew-engine` argument parser."""
     parser = argparse.ArgumentParser(prog="stew-engine", description="Castle Steward Engine CLI")
@@ -122,6 +152,7 @@ def _build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
     subparsers.add_parser("workflows", help="List installed workflow entry points")
     _add_job_commands(subparsers)
+    _add_root_commands(subparsers)
 
     mcp_parser = subparsers.add_parser("mcp", help="Run the per-session stdio MCP server")
     mcp_parser.add_argument(
@@ -155,6 +186,42 @@ def _dispatch_engine_command(engine: Engine, args: argparse.Namespace) -> str:
     raise ValueError(f"Unknown command: {args.command!r}")
 
 
+def _dispatch_root_command(
+    args: argparse.Namespace, state_dir: Path, settings: EngineSettings
+) -> str:
+    if args.command == "release":
+        from castle_steward_engine.releases import build_release, gc_releases, list_releases
+
+        if args.release_command == "build":
+            built = build_release(
+                state_dir,
+                repo=args.repo,
+                ref=args.ref,
+                python_version=args.python_version,
+                activate=not args.no_activate,
+                agent_layer_executable=settings.agent_layer_executable,
+            )
+            return built.model_dump_json(indent=2)
+        if args.release_command == "list":
+            items = list_releases(state_dir)
+            return json.dumps([item.model_dump(mode="json") for item in items], indent=2)
+        if args.release_command == "gc":
+            return gc_releases(state_dir).model_dump_json(indent=2)
+        raise ValueError(f"Unknown release command: {args.release_command!r}")
+    if args.command == "jobs":
+        from castle_steward_engine.jobs import list_jobs
+
+        jobs = list_jobs(
+            state_dir,
+            phase=args.phase,
+            group=args.group,
+            workflow=args.workflow,
+            agent_layer_executable=settings.agent_layer_executable,
+        )
+        return json.dumps([job.model_dump(mode="json") for job in jobs], indent=2)
+    raise ValueError(f"Unknown root command: {args.command!r}")
+
+
 def _run_command(args: argparse.Namespace) -> str:
     if args.command == "workflows":
         payload = [
@@ -163,12 +230,16 @@ def _run_command(args: argparse.Namespace) -> str:
         ]
         return json.dumps(payload, indent=2)
 
-    from castle_steward_engine.agent_layer import AgentLayer
-    from castle_steward_engine.engine import Engine
     from castle_steward_engine.job_dir import default_state_dir
 
     settings = EngineSettings()
     state_dir = args.state_dir or settings.state_dir or default_state_dir()
+    if args.command in ("release", "jobs"):
+        return _dispatch_root_command(args, state_dir, settings)
+
+    from castle_steward_engine.agent_layer import AgentLayer
+    from castle_steward_engine.engine import Engine
+
     with Engine(
         state_dir=state_dir,
         agent_layer=AgentLayer(settings.agent_layer_executable),

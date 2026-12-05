@@ -62,6 +62,13 @@ if TYPE_CHECKING:
         WaitDetachedError,
     )
     from castle_steward_engine.job_dir import JobDir, JobManifest
+    from castle_steward_engine.jobs import JobSummary
+    from castle_steward_engine.releases import (
+        GcResult,
+        ReleaseInfo,
+        ReleaseRecord,
+        ReleaseSource,
+    )
     from castle_steward_engine.status import (
         ActiveTurnInfo,
         JobStatus,
@@ -77,6 +84,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "Engine": ("castle_steward_engine.engine", "Engine"),
     "EngineError": ("castle_steward_engine.errors", "EngineError"),
     "EngineSettings": ("castle_steward_engine.cli", "EngineSettings"),
+    "GcResult": ("castle_steward_engine.releases", "GcResult"),
     "IncompleteWorkError": ("castle_steward_engine.errors", "IncompleteWorkError"),
     "JobBusyError": ("castle_steward_engine.errors", "JobBusyError"),
     "JobDir": ("castle_steward_engine.job_dir", "JobDir"),
@@ -84,6 +92,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "JobNotFoundError": ("castle_steward_engine.errors", "JobNotFoundError"),
     "JobStateError": ("castle_steward_engine.errors", "JobStateError"),
     "JobStatus": ("castle_steward_engine.status", "JobStatus"),
+    "JobSummary": ("castle_steward_engine.jobs", "JobSummary"),
     "NoProviderConversationError": (
         "castle_steward_engine.errors",
         "NoProviderConversationError",
@@ -91,7 +100,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "PendingWait": ("castle_steward_engine.status", "PendingWait"),
     "ReleaseCommandError": ("castle_steward_engine.errors", "ReleaseCommandError"),
     "ReleaseError": ("castle_steward_engine.errors", "ReleaseError"),
+    "ReleaseInfo": ("castle_steward_engine.releases", "ReleaseInfo"),
     "ReleaseNotFoundError": ("castle_steward_engine.errors", "ReleaseNotFoundError"),
+    "ReleaseRecord": ("castle_steward_engine.releases", "ReleaseRecord"),
+    "ReleaseSource": ("castle_steward_engine.releases", "ReleaseSource"),
     "SchemaVersionError": ("castle_steward_engine.errors", "SchemaVersionError"),
     "StaleWaitError": ("castle_steward_engine.errors", "StaleWaitError"),
     "StartResult": ("castle_steward_engine.status", "StartResult"),
@@ -114,6 +126,7 @@ __all__ = [
     "EngineError",
     "EngineSettings",
     "FanOutDescription",
+    "GcResult",
     "Graph",
     "IncompleteWorkError",
     "JobBusyError",
@@ -124,6 +137,7 @@ __all__ = [
     "JobNotFoundError",
     "JobStateError",
     "JobStatus",
+    "JobSummary",
     "NoProviderConversationError",
     "NodeDescription",
     "NonBlankStr",
@@ -132,7 +146,10 @@ __all__ = [
     "QuotaSnapshot",
     "ReleaseCommandError",
     "ReleaseError",
+    "ReleaseInfo",
     "ReleaseNotFoundError",
+    "ReleaseRecord",
+    "ReleaseSource",
     "Role",
     "RunEvent",
     "SchemaVersionError",
