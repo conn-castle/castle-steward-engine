@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Literal, get_args
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
@@ -21,8 +21,15 @@ Phase = Literal[
     "abandoned",
     "completed",
 ]
+JobSummaryPhase = Phase | Literal["ended", "unknown"]
+JOB_SUMMARY_PHASES: tuple[JobSummaryPhase, ...] = (*get_args(Phase), "ended", "unknown")
 TurnStatus = Literal["reserved", "running", "completed", "failed", "cancelled"]
 TerminalTurnStatus = Literal["completed", "failed", "cancelled"]
+DrainReason = Literal["shutdown", "pause_requested", "abandon_requested"]
+
+DRAIN_REASON_SHUTDOWN: DrainReason = "shutdown"
+DRAIN_REASON_PAUSE: DrainReason = "pause_requested"
+DRAIN_REASON_ABANDON: DrainReason = "abandon_requested"
 
 
 class PendingWait(BaseModel):

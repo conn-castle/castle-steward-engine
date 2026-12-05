@@ -84,20 +84,17 @@ def test_populated_prior_revision_migrates_to_head_and_rejects_unknown_revision(
         assert migrated.desired_state == "active"
         assert migrated.ended_at is None
         assert store.list_waits(job_id) == []
-        with store._read_engine.connect() as conn:
-            tables = {
-                row[0]
-                for row in conn.exec_driver_sql(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
-                ).fetchall()
-            }
-            assert "waits" in tables and "replies" not in tables
     finally:
         store.close()
 
-    # Unknown or newer schema revision must fail loudly with SchemaVersionError.
     raw = sqlite3.connect(str(db_path))
     try:
+        tables = {
+            row[0]
+            for row in raw.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        assert "waits" in tables and "replies" not in tables
+        # Unknown or newer schema revision must fail loudly with SchemaVersionError.
         raw.execute("UPDATE alembic_version SET version_num = ?", (_UNKNOWN_FUTURE_REVISION,))
         raw.commit()
     finally:

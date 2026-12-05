@@ -32,6 +32,7 @@ from castle_steward_engine.releases import (
 from tests.conftest import commit as _commit
 from tests.conftest import init_repo as _init_repo
 
+# Matches the 12-hex-char SHA-256 prefix produced by `releases.compute_release_id`.
 _RELEASE_ID_LENGTH = 12
 
 
@@ -162,9 +163,9 @@ def test_build_list_gc_protection_invoke_and_isolated_jobs(
         )
     )
 
-    gc = gc_releases(state_dir)
-    assert gc.deleted == [rel2.release_id]
-    assert set(gc.kept) == {rel1.release_id, rel3.release_id}
+    gc_result = gc_releases(state_dir)
+    assert gc_result.deleted == [rel2.release_id]
+    assert set(gc_result.kept) == {rel1.release_id, rel3.release_id}
     assert not release_dir_for(state_dir, rel2.release_id).exists()
 
     # invoke_release executes via venv/bin/python -P -m castle_steward_engine and keeps error_type.
@@ -193,9 +194,14 @@ def test_build_list_gc_protection_invoke_and_isolated_jobs(
     assert by_id[ended_id].phase == "ended" and by_id[ended_id].inspect_error is None
     assert [item.job_id for item in list_jobs(state_dir, group=started.group)] == [active_id]
     assert [item.job_id for item in list_jobs(state_dir, phase="ended")] == [ended_id]
+    with pytest.raises(ValueError, match="Unknown job phase filter"):
+        list_jobs(state_dir, phase="bogus")  # type: ignore[arg-type]
 
     assert cli_main(["--state-dir", str(state_dir), "release", "list"]) == 0
     assert len(json.loads(capsys.readouterr().out)) == 2
     assert cli_main(["--state-dir", str(state_dir), "jobs", "--workflow", "code"]) == 0
     cli_jobs = json.loads(capsys.readouterr().out)
     assert [entry["job_id"] for entry in cli_jobs] == [str(active_id)]
+    with pytest.raises(SystemExit) as invalid_phase:
+        cli_main(["--state-dir", str(state_dir), "jobs", "--phase", "bogus"])
+    assert invalid_phase.value.code == 2

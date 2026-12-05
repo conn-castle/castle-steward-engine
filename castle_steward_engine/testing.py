@@ -324,10 +324,7 @@ class FakeAgentLayer:
             raise SimulatedCrash(f"Simulated crash after launching {invocation_id}")
         return launched
 
-    def wait(
-        self, workdir: Path, invocation_id: str, *, condition: str = "termination_confirmed"
-    ) -> DispatchResult:
-        del condition
+    def wait(self, workdir: Path, invocation_id: str) -> DispatchResult:
         if self._detached.is_set():
             raise WaitDetachedError(f"Detached while waiting for {invocation_id}")
         if self._crash_on_wait is not None and self._crash_on_wait(invocation_id):

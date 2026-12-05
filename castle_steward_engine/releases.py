@@ -37,6 +37,7 @@ from castle_steward_engine.waits import NonBlankStr
 BUILDER_FORMAT = 1
 # 12 hex chars (48 bits) of SHA-256 keep release directory names short while avoiding collisions.
 _RELEASE_ID_HEX_LENGTH = 12
+# Immutable release manifests are world-readable with all write bits stripped.
 _MANIFEST_READONLY_MODE = 0o444
 _RELEASES_DIRNAME = "releases"
 _RELEASE_LOCKS_DIRNAME = ".locks"
@@ -113,10 +114,13 @@ def release_python(release_dir: Path) -> Path:
     return release_dir / "venv" / "bin" / "python"
 
 
+def _is_complete_release_dir(release_dir: Path) -> bool:
+    return (release_dir / _RELEASE_MANIFEST).is_file() and release_python(release_dir).is_file()
+
+
 def has_release(state_dir: Path, release_id: str) -> bool:
     """True iff `release_id` has both `release.json` and `venv/bin/python`."""
-    release_dir = release_dir_for(state_dir, release_id)
-    return (release_dir / _RELEASE_MANIFEST).is_file() and release_python(release_dir).is_file()
+    return _is_complete_release_dir(release_dir_for(state_dir, release_id))
 
 
 def current_release_id(state_dir: Path) -> str | None:
@@ -183,8 +187,11 @@ def _resolve_exact_python(python_spec: str | None) -> str:
         [python_executable, "-c", "import platform; print(platform.python_version())"],
         capture_output=True,
         text=True,
-        check=True,
+        check=False,
     )
+    if version.returncode != 0:
+        detail = (version.stderr or version.stdout).strip() or f"exit code {version.returncode}"
+        raise ReleaseError(f"Unable to query Python version from {python_executable}: {detail}")
     return version.stdout.strip()
 
 
@@ -196,10 +203,11 @@ def _detect_agent_layer_version(executable: str = DEFAULT_AGENT_LAYER_EXECUTABLE
             text=True,
             check=False,
         )
-    except OSError:
+    except FileNotFoundError:
         return None
     if process.returncode != 0:
-        return None
+        detail = (process.stderr or process.stdout).strip() or f"exit code {process.returncode}"
+        raise ReleaseError(f"Failed to read {executable!r} version: {detail}")
     lines = [line.strip() for line in process.stdout.splitlines() if line.strip()]
     return lines[-1] if lines else None
 
@@ -260,9 +268,9 @@ def _rmtree_force(root: Path) -> None:
 
 def read_release_record(release_dir: Path) -> ReleaseRecord:
     """Read and validate `release.json` for an installed release directory."""
-    manifest_path = release_dir / _RELEASE_MANIFEST
-    if not manifest_path.is_file() or not release_python(release_dir).is_file():
+    if not _is_complete_release_dir(release_dir):
         raise ReleaseNotFoundError(f"Release not found or incomplete: {release_dir}")
+    manifest_path = release_dir / _RELEASE_MANIFEST
     return ReleaseRecord.model_validate_json(manifest_path.read_text(encoding="utf-8"))
 
 
@@ -368,10 +376,7 @@ def build_release(
             gc_lock(state_dir, fcntl.LOCK_SH),
             flock(_build_lock_path(state_dir, release_id), fcntl.LOCK_EX),
         ):
-            if (release_dir / _RELEASE_MANIFEST).is_file() and release_python(
-                release_dir
-            ).is_file():
-                _chmod_tree_readonly(release_dir)
+            if _is_complete_release_dir(release_dir):
                 record = read_release_record(release_dir)
             else:
                 record = _build_release_venv(
@@ -399,7 +404,7 @@ def list_releases(state_dir: Path) -> list[ReleaseInfo]:
     for entry in sorted(root.iterdir()):
         if entry.name == _CURRENT_SYMLINK or entry.name.startswith(".") or not entry.is_dir():
             continue
-        if not ((entry / _RELEASE_MANIFEST).is_file() and release_python(entry).is_file()):
+        if not _is_complete_release_dir(entry):
             continue
         record = read_release_record(entry)
         items.append(ReleaseInfo(**record.model_dump(), is_current=record.release_id == current))

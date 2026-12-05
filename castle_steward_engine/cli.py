@@ -28,6 +28,7 @@ from uuid import UUID
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from castle_steward_engine.agent_layer import DEFAULT_AGENT_LAYER_EXECUTABLE
+from castle_steward_engine.status import JOB_SUMMARY_PHASES
 from castle_steward_engine.workflow import load_workflows
 
 if TYPE_CHECKING:
@@ -135,7 +136,12 @@ def _add_root_commands(subparsers: Any) -> None:
     release_subparsers.add_parser("gc", help="Delete unreferenced releases")
 
     jobs_parser = subparsers.add_parser("jobs", help="List jobs under state directory")
-    jobs_parser.add_argument("--phase", default=None, help="Filter by job phase")
+    jobs_parser.add_argument(
+        "--phase",
+        choices=JOB_SUMMARY_PHASES,
+        default=None,
+        help="Filter by job phase",
+    )
     jobs_parser.add_argument("--group", default=None, help="Filter by job group")
     jobs_parser.add_argument("--workflow", default=None, help="Filter by workflow name")
 

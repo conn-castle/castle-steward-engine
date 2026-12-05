@@ -39,6 +39,7 @@ from castle_steward_engine.events import (
 )
 from castle_steward_engine.graph_builder import build_state_graph
 from castle_steward_engine.status import (
+    DRAIN_REASON_SHUTDOWN,
     ActiveTurnInfo,
     JobStatus,
     PendingWait,
@@ -78,7 +79,7 @@ class _StoreRunControl(RunControl):
     @property
     def drain_reason(self) -> str | None:
         if self._agent_layer.is_detaching():
-            return "shutdown"
+            return DRAIN_REASON_SHUTDOWN
         desired = self._store.get_job(self._job_id).desired_state
         if desired != "active":
             return drain_reason_for_desired_state(desired)
@@ -182,20 +183,11 @@ class Engine:
     def _emit(self, job_id: UUID, event_cls: type[Any], **fields: Any) -> None:
         append_event(self.store.events_path(job_id), event_cls, job_id=job_id, **fields)
 
-    def _pending_waits(
-        self, job_id: UUID, *, live_interrupt_ids: set[str] | None = None
-    ) -> list[PendingWait]:
+    def _pending_waits(self, job_id: UUID, *, live_interrupt_ids: set[str]) -> list[PendingWait]:
         """Read pending waits canonically from SQLite `waits`."""
-        rows = (
-            self.store.list_waits(job_id)
-            if live_interrupt_ids is not None
-            else self.store.list_unanswered_waits(job_id)
-        )
         pending: list[PendingWait] = []
-        for row in rows:
-            if row.answered_at is not None and (
-                live_interrupt_ids is None or row.wait_id not in live_interrupt_ids
-            ):
+        for row in self.store.list_waits(job_id):
+            if row.answered_at is not None and row.wait_id not in live_interrupt_ids:
                 continue
             pending.append(
                 PendingWait(
@@ -247,12 +239,7 @@ class Engine:
         job = self.store.get_job(job_id)
         workflow = self._get_workflow(job.workflow)
         snapshot = self._get_graph(workflow).get_state(cast(Any, self._thread_config(job_id)))
-        return self._status_from_snapshot(
-            job_id,
-            snapshot=snapshot,
-            running=running,
-            job=self.store.get_job(job_id),
-        )
+        return self._status_from_snapshot(job_id, snapshot=snapshot, running=running, job=job)
 
     def _reconcile_waits(self, job_id: UUID, snapshot: StateSnapshot) -> None:
         existing = self.store.list_waits(job_id)
@@ -475,7 +462,7 @@ class Engine:
     ) -> JobStatus:
         post_snapshot = graph.get_state(config)
         self._reconcile_waits(job_id, post_snapshot)
-        if drain_reason == "shutdown":
+        if drain_reason == DRAIN_REASON_SHUTDOWN:
             return self._status_from_snapshot(job_id, snapshot=post_snapshot, running=False)
 
         post_job = self.store.get_job(job_id)

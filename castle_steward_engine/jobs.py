@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import fcntl
 from pathlib import Path
-from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -13,10 +12,8 @@ from castle_steward_engine.agent_layer import DEFAULT_AGENT_LAYER_EXECUTABLE
 from castle_steward_engine.errors import ReleaseError
 from castle_steward_engine.job_dir import JobDir, JobManifest, iter_manifests
 from castle_steward_engine.releases import gc_lock, has_release, invoke_release, release_dir_for
-from castle_steward_engine.status import JobStatus, Phase
+from castle_steward_engine.status import JOB_SUMMARY_PHASES, JobStatus, JobSummaryPhase
 from castle_steward_engine.waits import NonBlankStr
-
-JobSummaryPhase = Phase | Literal["ended", "unknown"]
 
 
 class JobSummary(BaseModel):
@@ -57,8 +54,7 @@ def _summarize_job(
                 phase = status.phase
                 ended_at = status.ended_at or ended_at
             except (ReleaseError, ValidationError) as exc:
-                if manifest.ended_at is None:
-                    inspect_error = f"release_inspect_failed: {exc}"
+                inspect_error = f"release_inspect_failed: {exc}"
         elif manifest.ended_at is None:
             inspect_error = f"release_missing: {manifest.release_id}"
 
@@ -78,12 +74,16 @@ def _summarize_job(
 def list_jobs(
     state_dir: Path,
     *,
-    phase: str | None = None,
+    phase: JobSummaryPhase | None = None,
     group: str | None = None,
     workflow: str | None = None,
     agent_layer_executable: str = DEFAULT_AGENT_LAYER_EXECUTABLE,
 ) -> list[JobSummary]:
     """List isolated jobs under `<state_dir>/jobs/*/job.json` with optional filters."""
+    if phase is not None and phase not in JOB_SUMMARY_PHASES:
+        raise ValueError(
+            f"Unknown job phase filter {phase!r}; expected one of {JOB_SUMMARY_PHASES}"
+        )
     summaries: list[JobSummary] = []
     for job_dir, manifest in iter_manifests(state_dir):
         if group is not None and manifest.group != group:

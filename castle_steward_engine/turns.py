@@ -31,7 +31,14 @@ from castle_steward_engine.mcp_server import (
     SUBMISSION_FILENAME,
     SessionDir,
 )
-from castle_steward_engine.status import DesiredState, TerminalTurnStatus
+from castle_steward_engine.status import (
+    DRAIN_REASON_ABANDON,
+    DRAIN_REASON_PAUSE,
+    DRAIN_REASON_SHUTDOWN,
+    DesiredState,
+    DrainReason,
+    TerminalTurnStatus,
+)
 from castle_steward_engine.store import SessionRecord, Store, TurnRecord
 from castle_steward_engine.workflow import AgentNode, Turn, Workflow
 
@@ -63,9 +70,9 @@ def _terminal_status(state: str) -> TerminalTurnStatus | None:
     return None
 
 
-def drain_reason_for_desired_state(desired_state: DesiredState) -> str:
+def drain_reason_for_desired_state(desired_state: DesiredState) -> DrainReason:
     """Return the cooperative `GraphDrained` reason for a non-active `desired_state`."""
-    return "abandon_requested" if desired_state == "abandoned" else "pause_requested"
+    return DRAIN_REASON_ABANDON if desired_state == "abandoned" else DRAIN_REASON_PAUSE
 
 
 def require_session(store: Store, job_id: UUID, session_name: str, turn_key: str) -> SessionRecord:
@@ -150,17 +157,13 @@ def _signal_cancel(
     agent_layer: AgentLayerClient,
     workdir: Path,
     invocation_id: str,
-    *,
-    holds_lock: bool,
-) -> DispatchResult | None:
+) -> DispatchResult:
     try:
         return agent_layer.cancel(workdir, invocation_id)
     except AgentLayerError:
         inspected = agent_layer.inspect(workdir, invocation_id)
         if _terminal_status(inspected.state) is not None:
             return inspected
-        if inspected.state == "reserved" and not holds_lock:
-            return None
         raise
 
 
@@ -181,12 +184,10 @@ def cancel_turn(
     *,
     holds_lock: bool = False,
     invocation_id: str | None = None,
-) -> TerminalTurnStatus | None:
+) -> TerminalTurnStatus:
     """Cancel one active turn, confirm termination, finalize SQLite, and emit terminal event."""
     target_id = invocation_id or turn.al_invocation_id
-    signalled = _signal_cancel(agent_layer, session.workdir_path, target_id, holds_lock=holds_lock)
-    if signalled is None:
-        return None
+    signalled = _signal_cancel(agent_layer, session.workdir_path, target_id)
     outcome = (
         signalled
         if signalled.is_confirmed_terminal
@@ -424,7 +425,7 @@ def _wait_and_finalize(
     try:
         outcome = context.agent_layer.wait(session.workdir_path, turn_record.al_invocation_id)
     except WaitDetachedError as exc:
-        raise GraphDrained("shutdown") from exc
+        raise GraphDrained(DRAIN_REASON_SHUTDOWN) from exc
     final_status: TerminalTurnStatus = _terminal_status(outcome.state) or "failed"
     desired_state = context.store.get_job(context.job_id).desired_state
     needs_confirmed = final_status == "cancelled" or desired_state != "active"
@@ -465,7 +466,7 @@ def _claim_before_launch(
     newly_reserved: bool,
 ) -> bool:
     if context.agent_layer.is_detaching():
-        raise GraphDrained("shutdown")
+        raise GraphDrained(DRAIN_REASON_SHUTDOWN)
     claim = context.store.claim_turn_for_launch(
         context.job_id,
         turn_record.turn_key,
@@ -513,7 +514,10 @@ def _launch_turn_invocation(
         desired_state = store.get_job(context.job_id).desired_state
         if desired_state == "active":
             raise
-        cancel_turn(store, agent_layer, context.job_id, turn_record, session, holds_lock=True)
+        try:
+            cancel_turn(store, agent_layer, context.job_id, turn_record, session, holds_lock=True)
+        except WaitDetachedError as exc:
+            raise GraphDrained(DRAIN_REASON_SHUTDOWN) from exc
         raise GraphDrained(drain_reason_for_desired_state(desired_state)) from None
 
 
@@ -534,7 +538,6 @@ def _cancel_if_inactive(
             context.agent_layer,
             session.workdir_path,
             turn_record.al_invocation_id,
-            holds_lock=True,
         )
 
 
@@ -594,15 +597,18 @@ def execute_turn(
     )
     if not running.transitioned:
         if running.desired_state != "active":
-            cancel_turn(
-                store,
-                context.agent_layer,
-                job_id,
-                turn_record,
-                session,
-                holds_lock=True,
-                invocation_id=invocation.invocation_id,
-            )
+            try:
+                cancel_turn(
+                    store,
+                    context.agent_layer,
+                    job_id,
+                    turn_record,
+                    session,
+                    holds_lock=True,
+                    invocation_id=invocation.invocation_id,
+                )
+            except WaitDetachedError as exc:
+                raise GraphDrained(DRAIN_REASON_SHUTDOWN) from exc
             raise GraphDrained(drain_reason_for_desired_state(running.desired_state))
         return _wait_and_finalize(context, session, node.name, running.turn), (
             session,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -15,15 +16,24 @@ from castle_steward_engine import (
     JobStateError,
     NoProviderConversationError,
     Turn,
+    TurnFailedError,
     Workflow,
     events,
     waits,
 )
 from castle_steward_engine.agent_layer import DispatchResult
-from castle_steward_engine.testing import FakeAgentLayer, FakeTurnContext, FakeTurnOutcome
+from castle_steward_engine.testing import (
+    FakeAgentLayer,
+    FakeTurnContext,
+    FakeTurnOutcome,
+    SimulatedCrash,
+)
 from tests.conftest import LEAD, SPEC, DemoInput, DemoState, StepChoice
 
+# Upper bound for background worker threads in in-process lifecycle tests.
 _THREAD_TIMEOUT_SECONDS = 5.0
+# Short poll cadence while waiting for a concurrent thread to publish a phase transition.
+_POLL_INTERVAL_SECONDS = 0.005
 
 
 def _make_single_agent_workflow(workdir: Path) -> Workflow:
@@ -32,13 +42,13 @@ def _make_single_agent_workflow(workdir: Path) -> Workflow:
         "decide",
         role=LEAD,
         expects=StepChoice,
-        ask=lambda _s: Turn(session="lead", prompt="decide once", agent=SPEC, workdir=workdir),
-        then=lambda _s, reply: {"note": reply.note},
+        ask=lambda _state: Turn(session="lead", prompt="decide once", agent=SPEC, workdir=workdir),
+        then=lambda _state, reply: {"note": reply.note},
     ).entry("decide").edge("decide", END)
     return Workflow(name="single", input=DemoInput, state=DemoState, graph=graph)
 
 
-def test_wait_resume_does_not_recall_ask_for_wait_or_agent_nodes(tmp_path: Path) -> None:
+def test_wait_resume_does_not_recall_ask_and_reconciles_stale_waits(tmp_path: Path) -> None:
     wait_ask_calls = 0
     agent_ask_calls = 0
 
@@ -53,16 +63,16 @@ def test_wait_resume_does_not_recall_ask_for_wait_or_agent_nodes(tmp_path: Path)
         return Turn(session="lead", prompt=f"turn #{agent_ask_calls}", agent=SPEC, workdir=tmp_path)
 
     graph: Graph[DemoState] = Graph()
-    graph.wait("confirm", ask=_ask_wait, then=lambda _s, r: {"note": r.text})
+    graph.wait("confirm", ask=_ask_wait, then=lambda _state, reply: {"note": reply.text})
     graph.agent(
         "decide",
         role=LEAD,
         expects=StepChoice,
         ask=_ask_agent,
-        then=lambda _s, r: {"summary": r.note},
+        then=lambda _state, reply: {"summary": reply.note},
     )
     graph.entry("confirm").edge("confirm", "decide").edge("decide", END)
-    wf = Workflow(name="no-recall", input=DemoInput, state=DemoState, graph=graph)
+    workflow = Workflow(name="no-recall", input=DemoInput, state=DemoState, graph=graph)
 
     def handler(ctx: FakeTurnContext) -> None:
         if not ctx.is_continue:
@@ -71,29 +81,47 @@ def test_wait_resume_does_not_recall_ask_for_wait_or_agent_nodes(tmp_path: Path)
         assert "agent-answer" in ctx.prompt
         assert not ctx.call_tool("submit_choice", {"go": True, "note": "done"}).is_error
 
-    al = FakeAgentLayer({"no-recall": wf}, handler)
-    with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows={"no-recall": wf}) as eng:
-        jid = eng.start("no-recall", {}).job_id
+    fake_al = FakeAgentLayer({"no-recall": workflow}, handler)
+    with Engine(
+        state_dir=tmp_path / "state", agent_layer=fake_al, workflows={"no-recall": workflow}
+    ) as engine:
+        job_id = engine.start("no-recall", {}).job_id
 
-        w_status = eng.run(jid)
-        assert w_status.phase == "waiting" and wait_ask_calls == 1
-        eng.reply(jid, w_status.pending_waits[0].wait_id, {"text": "wait-answer"})
+        wait_status = engine.run(job_id)
+        assert wait_status.phase == "waiting" and wait_ask_calls == 1
+        assert wait_status.pending_waits[0].opened_at is not None
+        engine.reply(job_id, wait_status.pending_waits[0].wait_id, {"text": "wait-answer"})
 
-        a_status = eng.run(jid)
-        assert a_status.phase == "waiting"
+        agent_status = engine.run(job_id)
+        assert agent_status.phase == "waiting"
+        assert agent_status.pending_waits[0].opened_at is not None
         assert wait_ask_calls == 1 and agent_ask_calls == 1
-        eng.reply(jid, a_status.pending_waits[0].wait_id, {"text": "agent-answer"})
 
-        done = eng.run(jid)
+        # Seed a stale unanswered wait row to verify reconciliation withdraws it cleanly.
+        engine.store.record_wait(
+            job_id=job_id,
+            wait_id="stale-wait",
+            node="confirm",
+            task_id="stale-task",
+            ordinal=0,
+            wait_json=waits.TextWait(question="obsolete?").model_dump_json(),
+        )
+        engine.reply(job_id, agent_status.pending_waits[0].wait_id, {"text": "agent-answer"})
+
+        done = engine.run(job_id)
         assert done.phase == "completed" and done.state is not None
         assert done.state["note"] == "wait-answer" and done.state["summary"] == "done"
         assert wait_ask_calls == 1 and agent_ask_calls == 1
+        withdrawn = [
+            ev for ev in engine.events(job_id) if isinstance(ev, events.WaitWithdrawnEvent)
+        ]
+        assert [ev.wait_id for ev in withdrawn] == ["stale-wait"]
 
 
 def test_pause_cancels_active_turn_guards_resume_while_pausing_and_retries_attempt_plus_one(
     tmp_path: Path,
 ) -> None:
-    wf = _make_single_agent_workflow(tmp_path)
+    workflow = _make_single_agent_workflow(tmp_path)
     wait_entered = threading.Event()
     allow_cancel_finish = threading.Event()
     cancel_unblocks_wait = threading.Event()
@@ -105,19 +133,19 @@ def test_pause_cancels_active_turn_guards_resume_while_pausing_and_retries_attem
         assert not ctx.call_tool("submit_choice", {"go": True, "note": "retry-ok"}).is_error
         return FakeTurnOutcome()
 
-    def on_wait(inv_id: str) -> DispatchResult | None:
-        if len(al.calls) != 1:
+    def on_wait(_invocation_id: str) -> DispatchResult | None:
+        if len(fake_al.calls) != 1:
             return None
         wait_entered.set()
         assert cancel_unblocks_wait.wait(timeout=_THREAD_TIMEOUT_SECONDS)
         return cancelled_result[0]
 
-    def on_cancel(inv_id: str) -> DispatchResult:
+    def on_cancel(invocation_id: str) -> DispatchResult:
         # Hold cancel briefly so we can verify `resume()` raises while `phase == "pausing"`.
         assert allow_cancel_finish.wait(timeout=_THREAD_TIMEOUT_SECONDS)
         result = DispatchResult(
-            handle=al.calls[0].handle,
-            invocation_id=inv_id,
+            handle=fake_al.calls[0].handle,
+            invocation_id=invocation_id,
             state="cancelled",
             termination_confirmed=True,
             condition_met=True,
@@ -126,47 +154,53 @@ def test_pause_cancels_active_turn_guards_resume_while_pausing_and_retries_attem
         cancel_unblocks_wait.set()
         return result
 
-    al = FakeAgentLayer({"single": wf}, handler, on_wait=on_wait, on_cancel=on_cancel)
-    with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows={"single": wf}) as eng:
-        jid = eng.start("single", {}).job_id
+    fake_al = FakeAgentLayer({"single": workflow}, handler, on_wait=on_wait, on_cancel=on_cancel)
+    with Engine(
+        state_dir=tmp_path / "state", agent_layer=fake_al, workflows={"single": workflow}
+    ) as engine:
+        job_id = engine.start("single", {}).job_id
         run_holder: dict[str, Any] = {}
-        run_thread = threading.Thread(target=lambda: run_holder.setdefault("st", eng.run(jid)))
+        run_thread = threading.Thread(
+            target=lambda: run_holder.setdefault("status", engine.run(job_id))
+        )
         run_thread.start()
         assert wait_entered.wait(timeout=_THREAD_TIMEOUT_SECONDS)
 
         pause_holder: dict[str, Any] = {}
         pause_thread = threading.Thread(
-            target=lambda: pause_holder.setdefault("st", eng.pause(jid))
+            target=lambda: pause_holder.setdefault("status", engine.pause(job_id))
         )
         pause_thread.start()
-        # Wait until pause has written desired_state="paused" while runner still holds the lock.
-        deadline = threading.Event()
-        while eng.inspect(jid).phase != "pausing":
-            deadline.wait(timeout=0.005)
+
+        deadline = time.monotonic() + _THREAD_TIMEOUT_SECONDS
+        while engine.inspect(job_id).phase != "pausing":
+            assert time.monotonic() < deadline, "job did not enter pausing phase before timeout"
+            time.sleep(_POLL_INTERVAL_SECONDS)
 
         with pytest.raises(JobStateError, match="pausing"):
-            eng.resume(jid)
+            engine.resume(job_id)
 
         allow_cancel_finish.set()
         pause_thread.join(timeout=_THREAD_TIMEOUT_SECONDS)
         run_thread.join(timeout=_THREAD_TIMEOUT_SECONDS)
-        assert run_holder["st"].phase == "paused"
-        assert run_holder["st"].last_error is None
-        assert al.cancelled == [al.calls[0].invocation_id]
+        assert not pause_thread.is_alive() and not run_thread.is_alive()
+        assert run_holder["status"].phase == "paused"
+        assert run_holder["status"].last_error is None
+        assert fake_al.cancelled == [fake_al.calls[0].invocation_id]
 
         with pytest.raises(JobStateError, match="resume first"):
-            eng.run(jid)
+            engine.run(job_id)
 
-        resumed = eng.resume(jid)
+        resumed = engine.resume(job_id)
         assert resumed.phase == "queued"
-        done = eng.run(jid)
+        done = engine.run(job_id)
         assert done.phase == "completed" and done.state is not None
         assert done.state["note"] == "retry-ok"
-        assert [c.attempt for c in al.calls] == [1, 2]
+        assert [call.attempt for call in fake_al.calls] == [1, 2]
 
 
 def test_turn_completing_as_cancel_lands_stays_completed_and_emits_event(tmp_path: Path) -> None:
-    wf = _make_single_agent_workflow(tmp_path)
+    workflow = _make_single_agent_workflow(tmp_path)
     wait_entered = threading.Event()
     release_wait = threading.Event()
 
@@ -174,16 +208,16 @@ def test_turn_completing_as_cancel_lands_stays_completed_and_emits_event(tmp_pat
         assert not ctx.call_tool("submit_choice", {"go": True, "note": "raced-ok"}).is_error
         return FakeTurnOutcome(state="completed")
 
-    def on_wait(inv_id: str) -> DispatchResult | None:
+    def on_wait(_invocation_id: str) -> DispatchResult | None:
         wait_entered.set()
         assert release_wait.wait(timeout=_THREAD_TIMEOUT_SECONDS)
         return None
 
-    def on_cancel(inv_id: str) -> DispatchResult:
+    def on_cancel(invocation_id: str) -> DispatchResult:
         # Provider reports turn already completed just as cancel landed.
         result = DispatchResult(
-            handle=al.calls[0].handle,
-            invocation_id=inv_id,
+            handle=fake_al.calls[0].handle,
+            invocation_id=invocation_id,
             state="completed",
             termination_confirmed=True,
             condition_met=True,
@@ -191,21 +225,28 @@ def test_turn_completing_as_cancel_lands_stays_completed_and_emits_event(tmp_pat
         release_wait.set()
         return result
 
-    al = FakeAgentLayer({"single": wf}, handler, on_wait=on_wait, on_cancel=on_cancel)
-    with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows={"single": wf}) as eng:
-        jid = eng.start("single", {}).job_id
+    fake_al = FakeAgentLayer({"single": workflow}, handler, on_wait=on_wait, on_cancel=on_cancel)
+    with Engine(
+        state_dir=tmp_path / "state", agent_layer=fake_al, workflows={"single": workflow}
+    ) as engine:
+        job_id = engine.start("single", {}).job_id
         run_holder: dict[str, Any] = {}
-        t = threading.Thread(target=lambda: run_holder.setdefault("st", eng.run(jid)))
-        t.start()
+        run_thread = threading.Thread(
+            target=lambda: run_holder.setdefault("status", engine.run(job_id))
+        )
+        run_thread.start()
         assert wait_entered.wait(timeout=_THREAD_TIMEOUT_SECONDS)
 
-        eng.pause(jid)
-        t.join(timeout=_THREAD_TIMEOUT_SECONDS)
-        assert run_holder["st"].phase == "completed"
-        assert run_holder["st"].state is not None
-        assert run_holder["st"].state["note"] == "raced-ok"
+        engine.pause(job_id)
+        run_thread.join(timeout=_THREAD_TIMEOUT_SECONDS)
+        assert not run_thread.is_alive()
+        assert run_holder["status"].phase == "completed"
+        assert run_holder["status"].state is not None
+        assert run_holder["status"].state["note"] == "raced-ok"
 
-        turn_events = [ev for ev in eng.events(jid) if isinstance(ev, events.TurnCompletedEvent)]
+        turn_events = [
+            ev for ev in engine.events(job_id) if isinstance(ev, events.TurnCompletedEvent)
+        ]
         assert len(turn_events) == 1
         assert turn_events[0].status == "completed" and turn_events[0].outcome == "submission"
 
@@ -213,30 +254,32 @@ def test_turn_completing_as_cancel_lands_stays_completed_and_emits_event(tmp_pat
 def test_provider_acceptance_unknown_recovers_only_after_cancelled_first_turn(
     tmp_path: Path,
 ) -> None:
-    wf = _make_single_agent_workflow(tmp_path)
+    workflow = _make_single_agent_workflow(tmp_path)
 
     # Case 1: first turn cancelled before provider acceptance -> fresh-start handle succeeds.
     def cancelled_first_handler(ctx: FakeTurnContext) -> FakeTurnOutcome:
-        if len(al_cancel.calls) == 1:
-            eng_cancel.pause(jid_cancel)
+        if len(cancel_al.calls) == 1:
+            cancel_engine.pause(cancel_job_id)
             return FakeTurnOutcome(
                 state="cancelled", provider_started=False, provider_acceptance_unknown=True
             )
         assert not ctx.call_tool("submit_choice", {"go": True, "note": "fresh-ok"}).is_error
         return FakeTurnOutcome()
 
-    al_cancel = FakeAgentLayer({"single": wf}, cancelled_first_handler)
+    cancel_al = FakeAgentLayer({"single": workflow}, cancelled_first_handler)
     with Engine(
-        state_dir=tmp_path / "cancel-recover", agent_layer=al_cancel, workflows={"single": wf}
-    ) as eng_cancel:
-        jid_cancel = eng_cancel.start("single", {}).job_id
-        assert eng_cancel.run(jid_cancel).phase == "paused"
-        eng_cancel.resume(jid_cancel)
-        done = eng_cancel.run(jid_cancel)
+        state_dir=tmp_path / "cancel-recover",
+        agent_layer=cancel_al,
+        workflows={"single": workflow},
+    ) as cancel_engine:
+        cancel_job_id = cancel_engine.start("single", {}).job_id
+        assert cancel_engine.run(cancel_job_id).phase == "paused"
+        cancel_engine.resume(cancel_job_id)
+        done = cancel_engine.run(cancel_job_id)
         assert done.phase == "completed" and done.state is not None
         assert done.state["note"] == "fresh-ok"
-        assert [c.is_continue for c in al_cancel.calls] == [False, False]
-        assert al_cancel.calls[0].handle != al_cancel.calls[1].handle
+        assert [call.is_continue for call in cancel_al.calls] == [False, False]
+        assert cancel_al.calls[0].handle != cancel_al.calls[1].handle
 
     # Case 2: first turn failed/crashed with unknown provider acceptance -> fails loudly.
     def crashed_first_handler(_ctx: FakeTurnContext) -> FakeTurnOutcome:
@@ -247,38 +290,38 @@ def test_provider_acceptance_unknown_recovers_only_after_cancelled_first_turn(
             error="worker died mid-handshake",
         )
 
-    al_crash = FakeAgentLayer({"single": wf}, crashed_first_handler)
+    crash_al = FakeAgentLayer({"single": workflow}, crashed_first_handler)
     with Engine(
-        state_dir=tmp_path / "crash-loud", agent_layer=al_crash, workflows={"single": wf}
-    ) as eng_crash:
-        jid_crash = eng_crash.start("single", {}).job_id
-        with pytest.raises(Exception, match="worker died mid-handshake"):
-            eng_crash.run(jid_crash)
-        eng_crash.resume(jid_crash)
+        state_dir=tmp_path / "crash-loud", agent_layer=crash_al, workflows={"single": workflow}
+    ) as crash_engine:
+        crash_job_id = crash_engine.start("single", {}).job_id
+        with pytest.raises(TurnFailedError, match="worker died mid-handshake"):
+            crash_engine.run(crash_job_id)
+        crash_engine.resume(crash_job_id)
         with pytest.raises(NoProviderConversationError):
-            eng_crash.run(jid_crash)
+            crash_engine.run(crash_job_id)
 
 
-def test_abandon_cancels_active_turn_sets_ended_at_and_preserves_workdir(tmp_path: Path) -> None:
+def test_abandon_cancels_active_and_reserved_turns_and_preserves_workdir(tmp_path: Path) -> None:
     workdir = tmp_path / "repo-worktree"
     workdir.mkdir()
     sentinel = workdir / "keep.txt"
     sentinel.write_text("do not delete", encoding="utf-8")
 
-    wf = _make_single_agent_workflow(workdir)
+    workflow = _make_single_agent_workflow(workdir)
     wait_entered = threading.Event()
     unblock_wait = threading.Event()
     cancelled_result: list[DispatchResult] = []
 
-    def on_wait(_inv_id: str) -> DispatchResult | None:
+    def on_wait(_invocation_id: str) -> DispatchResult | None:
         wait_entered.set()
         assert unblock_wait.wait(timeout=_THREAD_TIMEOUT_SECONDS)
         return cancelled_result[0]
 
-    def on_cancel(inv_id: str) -> DispatchResult:
+    def on_cancel(invocation_id: str) -> DispatchResult:
         result = DispatchResult(
-            handle=al.calls[0].handle,
-            invocation_id=inv_id,
+            handle=fake_al.calls[0].handle,
+            invocation_id=invocation_id,
             state="cancelled",
             termination_confirmed=True,
             condition_met=True,
@@ -287,34 +330,59 @@ def test_abandon_cancels_active_turn_sets_ended_at_and_preserves_workdir(tmp_pat
         unblock_wait.set()
         return result
 
-    al = FakeAgentLayer(
-        {"single": wf},
+    fake_al = FakeAgentLayer(
+        {"single": workflow},
         lambda _ctx: FakeTurnOutcome(state="running"),
         on_wait=on_wait,
         on_cancel=on_cancel,
     )
-    with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows={"single": wf}) as eng:
-        jid = eng.start("single", {}).job_id
+    with Engine(
+        state_dir=tmp_path / "state", agent_layer=fake_al, workflows={"single": workflow}
+    ) as engine:
+        job_id = engine.start("single", {}).job_id
         run_holder: dict[str, Any] = {}
-        t = threading.Thread(target=lambda: run_holder.setdefault("st", eng.run(jid)))
-        t.start()
+        run_thread = threading.Thread(
+            target=lambda: run_holder.setdefault("status", engine.run(job_id))
+        )
+        run_thread.start()
         assert wait_entered.wait(timeout=_THREAD_TIMEOUT_SECONDS)
 
-        abandoned = eng.abandon(jid)
-        t.join(timeout=_THREAD_TIMEOUT_SECONDS)
-        assert abandoned.phase == "abandoned" and abandoned.ended_at is not None
-        assert run_holder["st"].phase == "abandoned"
-        assert al.cancelled == [al.calls[0].invocation_id]
+        abandon_status = engine.abandon(job_id)
+        run_thread.join(timeout=_THREAD_TIMEOUT_SECONDS)
+        assert not run_thread.is_alive()
+        assert abandon_status.phase in ("abandoning", "abandoned")
+        assert run_holder["status"].phase == "abandoned"
+        final_status = engine.inspect(job_id)
+        assert final_status.phase == "abandoned" and final_status.ended_at is not None
+        assert fake_al.cancelled == [fake_al.calls[0].invocation_id]
         assert sentinel.read_text(encoding="utf-8") == "do not delete"
 
         with pytest.raises(JobStateError):
-            eng.resume(jid)
+            engine.resume(job_id)
         with pytest.raises(JobStateError):
-            eng.run(jid)
+            engine.run(job_id)
+
+    # Also verify abandoning a job left with a crashed `reserved` turn cancels cleanly.
+    reserved_al = FakeAgentLayer(
+        {"single": workflow},
+        lambda _ctx: FakeTurnOutcome(),
+        crash_before_launch=lambda _inv_id, _is_cont: True,
+    )
+    with Engine(
+        state_dir=tmp_path / "reserved-state",
+        agent_layer=reserved_al,
+        workflows={"single": workflow},
+    ) as reserved_engine:
+        reserved_job_id = reserved_engine.start("single", {}).job_id
+        with pytest.raises(SimulatedCrash):
+            reserved_engine.run(reserved_job_id)
+        abandoned = reserved_engine.abandon(reserved_job_id)
+        assert abandoned.phase == "abandoned" and abandoned.ended_at is not None
+        assert len(reserved_al.cancelled) == 1
 
 
 def test_detach_during_wait_leaves_turn_running_and_readopts_cleanly(tmp_path: Path) -> None:
-    wf = _make_single_agent_workflow(tmp_path)
+    workflow = _make_single_agent_workflow(tmp_path)
     wait_entered = threading.Event()
     detach_triggered = threading.Event()
 
@@ -322,24 +390,29 @@ def test_detach_during_wait_leaves_turn_running_and_readopts_cleanly(tmp_path: P
         assert not ctx.call_tool("submit_choice", {"go": True, "note": "adopted-ok"}).is_error
         return FakeTurnOutcome(state="completed")
 
-    def on_wait(_inv_id: str) -> DispatchResult | None:
+    def on_wait(_invocation_id: str) -> DispatchResult | None:
         wait_entered.set()
         assert detach_triggered.wait(timeout=_THREAD_TIMEOUT_SECONDS)
         return None
 
-    al = FakeAgentLayer({"single": wf}, handler, on_wait=on_wait)
-    with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows={"single": wf}) as eng:
-        jid = eng.start("single", {}).job_id
+    fake_al = FakeAgentLayer({"single": workflow}, handler, on_wait=on_wait)
+    with Engine(
+        state_dir=tmp_path / "state", agent_layer=fake_al, workflows={"single": workflow}
+    ) as engine:
+        job_id = engine.start("single", {}).job_id
         holder: dict[str, Any] = {}
-        t = threading.Thread(target=lambda: holder.setdefault("st", eng.run(jid)))
-        t.start()
+        run_thread = threading.Thread(
+            target=lambda: holder.setdefault("status", engine.run(job_id))
+        )
+        run_thread.start()
         assert wait_entered.wait(timeout=_THREAD_TIMEOUT_SECONDS)
 
-        eng.detach()
+        engine.detach()
         detach_triggered.set()
-        t.join(timeout=_THREAD_TIMEOUT_SECONDS)
+        run_thread.join(timeout=_THREAD_TIMEOUT_SECONDS)
+        assert not run_thread.is_alive()
 
-        detached_status = holder["st"]
+        detached_status = holder["status"]
         assert detached_status.phase == "queued"
         assert detached_status.last_error is None
         assert len(detached_status.active_turns) == 1
@@ -347,19 +420,23 @@ def test_detach_during_wait_leaves_turn_running_and_readopts_cleanly(tmp_path: P
 
     # Next Engine process re-adopts the already-running turn without launching a second call.
     completed_result = DispatchResult(
-        handle=al.calls[0].handle,
-        invocation_id=al.calls[0].invocation_id,
+        handle=fake_al.calls[0].handle,
+        invocation_id=fake_al.calls[0].invocation_id,
         state="completed",
         termination_confirmed=True,
         condition_met=True,
     )
-    al_readopt = FakeAgentLayer(
-        {"single": wf},
+    readopt_al = FakeAgentLayer(
+        {"single": workflow},
         handler,
-        on_wait=lambda inv_id: completed_result if inv_id == al.calls[0].invocation_id else None,
+        on_wait=lambda inv_id: (
+            completed_result if inv_id == fake_al.calls[0].invocation_id else None
+        ),
     )
-    with Engine(state_dir=tmp_path / "st", agent_layer=al_readopt, workflows={"single": wf}) as e2:
-        done = e2.run(jid)
+    with Engine(
+        state_dir=tmp_path / "state", agent_layer=readopt_al, workflows={"single": workflow}
+    ) as second_engine:
+        done = second_engine.run(job_id)
         assert done.phase == "completed" and done.state is not None
         assert done.state["note"] == "adopted-ok"
-        assert al_readopt.calls == []
+        assert readopt_al.calls == []

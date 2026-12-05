@@ -35,7 +35,11 @@ def test_cli_workflows_settings_start_inspect_pause_resume_and_abandon(
     wfs = json.loads(capsys.readouterr().out)
     by_name = {item["name"]: item for item in wfs}
     assert set(by_name) >= {"code-and-ship", "code", "ship", "single-agent-code"}
-    assert "input_schema" in by_name["code-and-ship"] and by_name["code-and-ship"]["nodes"]
+    code_and_ship = by_name["code-and-ship"]
+    assert code_and_ship["entry_node"] in {node["name"] for node in code_and_ship["nodes"]}
+    assert any(node["kind"] == "agent" and node["role"] for node in code_and_ship["nodes"])
+    assert code_and_ship["edges"] and code_and_ship["branches"] and code_and_ship["fan_outs"]
+    assert "task" in code_and_ship["input_schema"]["properties"]
 
     env_state = tmp_path / "env-state"
     cli_state = tmp_path / "cli-state"

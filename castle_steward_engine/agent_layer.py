@@ -100,9 +100,7 @@ class AgentLayerClient(Protocol):
         prompt_file: Path,
     ) -> DispatchResult: ...
 
-    def wait(
-        self, workdir: Path, invocation_id: str, *, condition: str = "termination_confirmed"
-    ) -> DispatchResult: ...
+    def wait(self, workdir: Path, invocation_id: str) -> DispatchResult: ...
 
     def cancel(self, workdir: Path, invocation_id: str) -> DispatchResult: ...
 
@@ -425,13 +423,7 @@ class AgentLayer:
             return self.inspect(workdir, reservation_id)
         return DispatchResult.model_validate_json(proc.stdout)
 
-    def wait(
-        self,
-        workdir: Path,
-        invocation_id: str,
-        *,
-        condition: str = "termination_confirmed",
-    ) -> DispatchResult:
+    def wait(self, workdir: Path, invocation_id: str) -> DispatchResult:
         cmd = [
             self._executable,
             "-q",
@@ -439,7 +431,7 @@ class AgentLayer:
             "wait",
             invocation_id,
             "--condition",
-            condition,
+            "termination_confirmed",
         ]
         unexpected_deaths = 0
         while True:

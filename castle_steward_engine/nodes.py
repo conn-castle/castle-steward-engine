@@ -22,6 +22,7 @@ from castle_steward_engine.mcp_server import (
     SessionDir,
     format_validation_error,
 )
+from castle_steward_engine.status import DRAIN_REASON_PAUSE
 from castle_steward_engine.store import SessionRecord
 from castle_steward_engine.turns import (
     RunContext,
@@ -46,7 +47,7 @@ _WAIT_ADAPTER: TypeAdapter[Wait] = TypeAdapter(Wait)
 
 def _raise_if_draining(runtime: Runtime[RunContext]) -> None:
     if runtime.drain_requested:
-        raise GraphDrained(runtime.drain_reason or "pause_requested")
+        raise GraphDrained(runtime.drain_reason or DRAIN_REASON_PAUSE)
 
 
 def _missing_outcome_nudge(expects_tool: str | None) -> str:
