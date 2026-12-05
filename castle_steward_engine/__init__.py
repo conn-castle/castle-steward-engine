@@ -42,41 +42,43 @@ if TYPE_CHECKING:
         NoProviderConversationError,
     )
     from castle_steward_engine.cli import EngineSettings
-    from castle_steward_engine.engine import (
-        ActiveTurnInfo,
-        Engine,
+    from castle_steward_engine.engine import Engine
+    from castle_steward_engine.errors import (
         EngineError,
-        IncompleteWork,
-        JobStatus,
-        PendingWait,
+        IncompleteWorkError,
         StaleWaitError,
-        TurnFailed,
+        TurnFailedError,
         UnknownWaitError,
         WorkflowVersionMismatchError,
     )
-    from castle_steward_engine.store import JobBusy, JobNotFoundError
+    from castle_steward_engine.status import (
+        ActiveTurnInfo,
+        JobStatus,
+        PendingWait,
+    )
+    from castle_steward_engine.store import JobBusyError, JobNotFoundError
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
-    "ActiveTurnInfo": ("castle_steward_engine.engine", "ActiveTurnInfo"),
+    "ActiveTurnInfo": ("castle_steward_engine.status", "ActiveTurnInfo"),
     "AgentLayer": ("castle_steward_engine.agent_layer", "AgentLayer"),
     "AgentLayerError": ("castle_steward_engine.agent_layer", "AgentLayerError"),
     "Engine": ("castle_steward_engine.engine", "Engine"),
-    "EngineError": ("castle_steward_engine.engine", "EngineError"),
+    "EngineError": ("castle_steward_engine.errors", "EngineError"),
     "EngineSettings": ("castle_steward_engine.cli", "EngineSettings"),
-    "IncompleteWork": ("castle_steward_engine.engine", "IncompleteWork"),
-    "JobBusy": ("castle_steward_engine.store", "JobBusy"),
+    "IncompleteWorkError": ("castle_steward_engine.errors", "IncompleteWorkError"),
+    "JobBusyError": ("castle_steward_engine.store", "JobBusyError"),
     "JobNotFoundError": ("castle_steward_engine.store", "JobNotFoundError"),
-    "JobStatus": ("castle_steward_engine.engine", "JobStatus"),
+    "JobStatus": ("castle_steward_engine.status", "JobStatus"),
     "NoProviderConversationError": (
         "castle_steward_engine.agent_layer",
         "NoProviderConversationError",
     ),
-    "PendingWait": ("castle_steward_engine.engine", "PendingWait"),
-    "StaleWaitError": ("castle_steward_engine.engine", "StaleWaitError"),
-    "TurnFailed": ("castle_steward_engine.engine", "TurnFailed"),
-    "UnknownWaitError": ("castle_steward_engine.engine", "UnknownWaitError"),
+    "PendingWait": ("castle_steward_engine.status", "PendingWait"),
+    "StaleWaitError": ("castle_steward_engine.errors", "StaleWaitError"),
+    "TurnFailedError": ("castle_steward_engine.errors", "TurnFailedError"),
+    "UnknownWaitError": ("castle_steward_engine.errors", "UnknownWaitError"),
     "WorkflowVersionMismatchError": (
-        "castle_steward_engine.engine",
+        "castle_steward_engine.errors",
         "WorkflowVersionMismatchError",
     ),
 }
@@ -93,8 +95,8 @@ __all__ = [
     "EngineError",
     "EngineSettings",
     "Graph",
-    "IncompleteWork",
-    "JobBusy",
+    "IncompleteWorkError",
+    "JobBusyError",
     "JobInfo",
     "JobNotFoundError",
     "JobStatus",
@@ -107,7 +109,7 @@ __all__ = [
     "RunEvent",
     "StaleWaitError",
     "Turn",
-    "TurnFailed",
+    "TurnFailedError",
     "UnknownWaitError",
     "Wait",
     "Workflow",

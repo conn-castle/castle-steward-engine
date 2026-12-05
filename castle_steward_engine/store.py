@@ -177,7 +177,7 @@ def _create_engine(url: URL) -> Engine:
     return engine
 
 
-class JobBusy(RuntimeError):
+class JobBusyError(RuntimeError):
     """Raised when another runner already holds the exclusive lock for a job."""
 
 
@@ -250,7 +250,7 @@ class Store:
 
     @contextmanager
     def job_lock(self, job_id: UUID) -> Iterator[None]:
-        """Acquire a non-blocking exclusive flock for `job_id`, raising JobBusy if held."""
+        """Acquire a non-blocking exclusive flock for `job_id`, raising JobBusyError if held."""
         fd = os.open(self.locks_dir / f"{job_id}.lock", os.O_CREAT | os.O_RDWR, _LOCK_FILE_MODE)
         try:
             for attempt in range(_JOB_LOCK_RETRY_ATTEMPTS):
@@ -259,7 +259,7 @@ class Store:
                     break
                 except BlockingIOError as exc:
                     if attempt + 1 == _JOB_LOCK_RETRY_ATTEMPTS:
-                        raise JobBusy(f"Job {job_id} is already running") from exc
+                        raise JobBusyError(f"Job {job_id} is already running") from exc
                     time.sleep(_JOB_LOCK_RETRY_DELAY_SECONDS)
             try:
                 yield
