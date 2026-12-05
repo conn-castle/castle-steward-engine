@@ -1,4 +1,4 @@
-"""Job status, pending-wait, and phase derivation models."""
+"""Job status, start result, pending-wait, and canonical phase derivation models."""
 
 from __future__ import annotations
 
@@ -7,10 +7,22 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
-from castle_steward_engine.store import TurnStatus
 from castle_steward_engine.waits import NonBlankStr, Wait
 
-Phase = Literal["pending", "running", "paused", "stopping", "stopped", "completed", "failed"]
+DesiredState = Literal["active", "paused", "abandoned"]
+Phase = Literal[
+    "queued",
+    "running",
+    "pausing",
+    "paused",
+    "waiting",
+    "failed",
+    "abandoning",
+    "abandoned",
+    "completed",
+]
+TurnStatus = Literal["reserved", "running", "completed", "failed", "cancelled"]
+TerminalTurnStatus = Literal["completed", "failed", "cancelled"]
 
 
 class PendingWait(BaseModel):
@@ -19,6 +31,7 @@ class PendingWait(BaseModel):
     wait_id: str
     node: NonBlankStr
     answered: bool = False
+    opened_at: str | None = None
     wait: Wait
 
 
@@ -39,32 +52,46 @@ class JobStatus(BaseModel):
 
     job_id: UUID
     workflow: str
-    workflow_version: str
     phase: Phase
+    desired_state: DesiredState
     last_error: str | None = None
     next_nodes: list[str] = Field(default_factory=list)
     pending_waits: list[PendingWait] = Field(default_factory=list)
     active_turns: list[ActiveTurnInfo] = Field(default_factory=list)
     state: dict[str, JsonValue] | None = None
+    ended_at: str | None = None
+
+
+class StartResult(BaseModel):
+    """Typed return value for `Engine.start()` and the pinned `start` CLI contract."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    job_id: UUID
+    workflow: NonBlankStr
+    group: NonBlankStr
+    title: NonBlankStr | None = None
 
 
 def derive_phase(
     *,
+    ended_at: str | None,
+    desired_state: DesiredState,
     running: bool,
-    stop_pending: bool,
     last_error: str | None,
-    has_checkpoint: bool,
-    has_next: bool,
-    has_interrupts: bool,
+    has_unanswered_waits: bool,
 ) -> Phase:
+    """Derive canonical job phase strictly from persisted SQLite fields and lock state."""
+    if ended_at is not None:
+        return "abandoned" if desired_state == "abandoned" else "completed"
+    if desired_state == "abandoned":
+        return "abandoning"
     if running:
-        return "stopping" if stop_pending else "running"
+        return "pausing" if desired_state == "paused" else "running"
     if last_error is not None:
         return "failed"
-    if has_checkpoint and not has_next and not has_interrupts:
-        return "completed"
-    if stop_pending:
-        return "stopped"
-    if has_interrupts:
+    if desired_state == "paused":
         return "paused"
-    return "pending"
+    if has_unanswered_waits:
+        return "waiting"
+    return "queued"

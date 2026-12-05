@@ -31,11 +31,24 @@ def test_engine_never_imports_coding_or_workflows() -> None:
             assert not mod.startswith("castle_steward_coding"), f"{path} imports {mod}"
 
 
+def test_all_engine_exceptions_live_in_errors_module() -> None:
+    for path in sorted(ENGINE_DIR.rglob("*.py")):
+        if path.name in ("errors.py", "testing.py"):
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef) and node.name.endswith("Error"):
+                raise AssertionError(
+                    f"Exception class {node.name!r} in {path.name} must be defined in errors.py"
+                )
+
+
 def test_workflow_sdk_only_imports_stdlib_and_pydantic() -> None:
     forbidden = {"langgraph", "mcp", "sqlite3", "sqlalchemy", "sqlmodel", "alembic", "subprocess"}
     for filename, allowed_mods in (
+        ("errors.py", set[str]()),
         ("waits.py", set[str]()),
-        ("workflow.py", {"castle_steward_engine.waits"}),
+        ("workflow.py", {"castle_steward_engine.errors", "castle_steward_engine.waits"}),
         ("events.py", {"castle_steward_engine.waits", "castle_steward_engine.workflow"}),
     ):
         sdk_path = ENGINE_DIR / filename

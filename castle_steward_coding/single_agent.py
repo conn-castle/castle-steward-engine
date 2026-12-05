@@ -115,11 +115,11 @@ def _step_assign_single_agent(state: SingleAgentCodeState, job: JobInfo) -> dict
 
 SINGLE_AGENT_CODE_WORKFLOW = Workflow(
     name="single-agent-code",
-    version=models.WORKFLOW_VERSION,
     input=SingleAgentCodeInput,
     state=SingleAgentCodeState,
     graph=workflow._build_single_agent_code_graph(
         resolve_setup=_step_resolve_single_setup,
         assign_agents=_step_assign_single_agent,
     ),
+    label=workflow.coding_label,
 )

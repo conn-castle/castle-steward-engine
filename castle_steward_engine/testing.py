@@ -18,10 +18,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from castle_steward_engine.agent_layer import (
+from castle_steward_engine.agent_layer import DispatchResult
+from castle_steward_engine.errors import (
     AgentLayerError,
-    DispatchResult,
     NoProviderConversationError,
+    WaitDetachedError,
 )
 from castle_steward_engine.mcp_server import (
     ActiveTurn,
@@ -40,6 +41,7 @@ class SimulatedCrash(RuntimeError):
 class FakeTurnOutcome:
     state: str = "completed"
     provider_started: bool = True
+    provider_acceptance_unknown: bool = False
     error: str | None = None
 
 
@@ -85,6 +87,7 @@ class _SessionInfo:
     agent: AgentSpec
     allowed_skills: tuple[str, ...] | None = None
     provider_started: bool = False
+    provider_acceptance_unknown: bool = False
 
 
 class FakeAgentLayer:
@@ -100,6 +103,8 @@ class FakeAgentLayer:
         crash_before_launch: Callable[[str, bool], bool] | None = None,
         crash_after_launch: Callable[[FakeTurnContext], bool] | None = None,
         crash_on_wait: Callable[[str], bool] | None = None,
+        on_wait: Callable[[str], DispatchResult | None] | None = None,
+        on_cancel: Callable[[str], DispatchResult | None] | None = None,
     ) -> None:
         self._workflows = workflows
         self._handler = handler
@@ -122,13 +127,24 @@ class FakeAgentLayer:
         self._crash_before_launch = crash_before_launch
         self._crash_after_launch = crash_after_launch
         self._crash_on_wait = crash_on_wait
+        self._on_wait = on_wait
+        self._on_cancel = on_cancel
         self._lock = threading.Lock()
+        self._detached = threading.Event()
         self._counter = 0
         self._sessions: dict[str, _SessionInfo] = {}
+        self._reservations: dict[str, str] = {}
         self._outcomes: dict[str, DispatchResult] = {}
         self._launched: dict[str, DispatchResult] = {}
         self.calls: list[FakeCallRecord] = []
         self.adopted: list[str] = []
+        self.cancelled: list[str] = []
+
+    def detach(self) -> None:
+        self._detached.set()
+
+    def is_detaching(self) -> bool:
+        return self._detached.is_set()
 
     def _next_id(self, prefix: str) -> str:
         with self._lock:
@@ -146,9 +162,11 @@ class FakeAgentLayer:
         return self._quota
 
     def reserve_start(self, workdir: Path) -> DispatchResult:
-        return DispatchResult(
-            handle=self._next_id("h"), invocation_id=self._next_id("inv"), state="reserved"
-        )
+        handle = self._next_id("h")
+        invocation_id = self._next_id("inv")
+        with self._lock:
+            self._reservations[invocation_id] = handle
+        return DispatchResult(handle=handle, invocation_id=invocation_id, state="reserved")
 
     def start(
         self,
@@ -192,10 +210,20 @@ class FakeAgentLayer:
         with self._lock:
             info = self._sessions.get(handle)
         if info is None or not info.provider_started:
-            raise NoProviderConversationError(
-                f"Handle {handle!r} has no provider conversation to continue"
+            acceptance_unknown = info is not None and info.provider_acceptance_unknown
+            message = (
+                f"Handle {handle!r}: provider acceptance is unknown and no provider session ID "
+                "was recorded"
+                if acceptance_unknown
+                else f"Handle {handle!r} has no provider conversation to continue"
             )
-        return DispatchResult(handle=handle, invocation_id=self._next_id("inv"), state="reserved")
+            raise NoProviderConversationError(
+                message, provider_acceptance_unknown=acceptance_unknown
+            )
+        invocation_id = self._next_id("inv")
+        with self._lock:
+            self._reservations[invocation_id] = handle
+        return DispatchResult(handle=handle, invocation_id=invocation_id, state="reserved")
 
     def continue_session(
         self,
@@ -235,12 +263,12 @@ class FakeAgentLayer:
         prompt_file: Path,
         is_continue: bool,
     ) -> DispatchResult:
-        sdir = SessionDir(info.session_dir)
-        meta = sdir.read_meta()
+        session_dir = SessionDir(info.session_dir)
+        meta = session_dir.read_meta()
         host = SessionToolHost(info.session_dir, self._workflows[meta.workflow].roles[meta.role])
-        active_turn = sdir.read_active_turn()
+        active_turn = session_dir.read_active_turn()
         prompt = prompt_file.read_text(encoding="utf-8")
-        ctx = FakeTurnContext(
+        turn_context = FakeTurnContext(
             handle=handle,
             invocation_id=invocation_id,
             role=info.role,
@@ -252,9 +280,9 @@ class FakeAgentLayer:
             is_continue=is_continue,
             _host=host,
         )
-        inv = DispatchResult(handle=handle, invocation_id=invocation_id, state="running")
+        launched = DispatchResult(handle=handle, invocation_id=invocation_id, state="running")
         with self._lock:
-            self._launched[invocation_id] = inv
+            self._launched[invocation_id] = launched
             self.calls.append(
                 FakeCallRecord(
                     handle=handle,
@@ -271,7 +299,7 @@ class FakeAgentLayer:
                 )
             )
 
-        raw = self._handler(ctx)
+        raw = self._handler(turn_context)
         spec = (
             FakeTurnOutcome()
             if raw is None
@@ -280,6 +308,9 @@ class FakeAgentLayer:
         with self._lock:
             if spec.provider_started:
                 info.provider_started = True
+                info.provider_acceptance_unknown = False
+            elif spec.provider_acceptance_unknown:
+                info.provider_acceptance_unknown = True
             self._outcomes[invocation_id] = DispatchResult(
                 handle=handle,
                 invocation_id=invocation_id,
@@ -289,18 +320,68 @@ class FakeAgentLayer:
                 error=spec.error,
             )
 
-        if self._crash_after_launch is not None and self._crash_after_launch(ctx):
+        if self._crash_after_launch is not None and self._crash_after_launch(turn_context):
             raise SimulatedCrash(f"Simulated crash after launching {invocation_id}")
-        return inv
+        return launched
 
-    def wait(self, workdir: Path, invocation_id: str) -> DispatchResult:
+    def wait(
+        self, workdir: Path, invocation_id: str, *, condition: str = "termination_confirmed"
+    ) -> DispatchResult:
+        del condition
+        if self._detached.is_set():
+            raise WaitDetachedError(f"Detached while waiting for {invocation_id}")
         if self._crash_on_wait is not None and self._crash_on_wait(invocation_id):
             raise SimulatedCrash(f"Simulated crash while waiting on {invocation_id}")
+        if self._on_wait is not None:
+            override = self._on_wait(invocation_id)
+            if self._detached.is_set():
+                raise WaitDetachedError(f"Detached while waiting for {invocation_id}")
+            if override is not None:
+                return override
         return self.inspect(workdir, invocation_id)
 
-    def inspect(self, workdir: Path, invocation_id: str) -> DispatchResult:
+    def cancel(self, workdir: Path, invocation_id: str) -> DispatchResult:
+        del workdir
+        with self._lock:
+            self.cancelled.append(invocation_id)
+        if self._on_cancel is not None:
+            override = self._on_cancel(invocation_id)
+            if override is not None:
+                return override
         with self._lock:
             outcome = self._outcomes.get(invocation_id)
-        if outcome is None:
-            raise AgentLayerError(f"Unknown invocation: {invocation_id!r}")
-        return outcome
+            if outcome is not None:
+                if outcome.state in ("completed", "failed", "cancelled"):
+                    return outcome
+                cancelled = DispatchResult(
+                    handle=outcome.handle,
+                    invocation_id=invocation_id,
+                    state="cancelled",
+                    termination_confirmed=True,
+                    condition_met=True,
+                )
+                self._outcomes[invocation_id] = cancelled
+                return cancelled
+            handle = self._reservations.get(invocation_id)
+            if handle is not None:
+                cancelled = DispatchResult(
+                    handle=handle,
+                    invocation_id=invocation_id,
+                    state="cancelled",
+                    termination_confirmed=True,
+                    condition_met=True,
+                )
+                self._outcomes[invocation_id] = cancelled
+                return cancelled
+        raise AgentLayerError(f"Unknown invocation: {invocation_id!r}")
+
+    def inspect(self, workdir: Path, invocation_id: str) -> DispatchResult:
+        del workdir
+        with self._lock:
+            outcome = self._outcomes.get(invocation_id)
+            if outcome is not None:
+                return outcome
+            handle = self._reservations.get(invocation_id)
+            if handle is not None:
+                return DispatchResult(handle=handle, invocation_id=invocation_id, state="reserved")
+        raise AgentLayerError(f"Unknown invocation: {invocation_id!r}")

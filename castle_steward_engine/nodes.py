@@ -1,9 +1,10 @@
-"""Step, wait, and agent node runners plus state-update validation."""
+"""Step, wait, and agent node runners plus state-update validation and canonical wait replay."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import replace
+from pathlib import Path
 from typing import Annotated, Any, cast
 
 from langgraph.errors import GraphDrained, GraphInterrupt
@@ -13,11 +14,12 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from castle_steward_engine.errors import EngineError, IncompleteWorkError
 from castle_steward_engine.events import AgentWaitOpenedEvent, StepEvent, WaitOpenedEvent
+from castle_steward_engine.fsutil import atomic_write_text
 from castle_steward_engine.mcp_server import (
     INVALID_OUTCOME_FILENAME,
+    MISSING_OUTCOME_FILENAME,
     SUBMISSION_FILENAME,
     SessionDir,
-    atomic_write_text,
     format_validation_error,
 )
 from castle_steward_engine.store import SessionRecord
@@ -35,13 +37,16 @@ from castle_steward_engine.workflow import (
     AgentNode,
     JobInfo,
     StepNode,
+    Turn,
     WaitNode,
 )
+
+_WAIT_ADAPTER: TypeAdapter[Wait] = TypeAdapter(Wait)
 
 
 def _raise_if_draining(runtime: Runtime[RunContext]) -> None:
     if runtime.drain_requested:
-        raise GraphDrained(runtime.drain_reason or "stop_requested")
+        raise GraphDrained(runtime.drain_reason or "pause_requested")
 
 
 def _missing_outcome_nudge(expects_tool: str | None) -> str:
@@ -83,30 +88,141 @@ def _format_wait_reply_prompt(reply: WaitReply) -> str:
     return f"Human reply to your question:\n\n{body}"
 
 
+def _emit_wait_opened(
+    context: RunContext,
+    *,
+    wait_id: str,
+    node_name: str,
+    wait: Wait,
+    session: SessionRecord | None = None,
+) -> None:
+    if session is None:
+        context.emit(WaitOpenedEvent, wait_id=wait_id, node=node_name, wait=wait)
+        return
+    context.emit(
+        AgentWaitOpenedEvent,
+        wait_id=wait_id,
+        node=node_name,
+        session_name=session.session_name,
+        agent=session.agent,
+        wait=wait,
+    )
+
+
 def _interrupt_wait(
     context: RunContext,
     node_name: str,
     wait: Wait,
     *,
+    task_id: str,
+    ordinal: int,
     session: SessionRecord | None = None,
 ) -> Any:
     try:
         return interrupt({"node": node_name, "wait": wait.model_dump(mode="json")})
     except GraphInterrupt as exc:
         interrupts: Sequence[Interrupt] = exc.args[0]
-        if interrupts and (wait_id := interrupts[0].id) not in context.existing_wait_ids:
-            if session is None:
-                context.emit(WaitOpenedEvent, wait_id=wait_id, node=node_name, wait=wait)
-            else:
-                context.emit(
-                    AgentWaitOpenedEvent,
-                    wait_id=wait_id,
-                    node=node_name,
-                    session_name=session.session_name,
-                    agent=session.agent,
-                    wait=wait,
+        if interrupts:
+            wait_id = interrupts[0].id
+            inserted = context.store.record_wait(
+                job_id=context.job_id,
+                wait_id=wait_id,
+                node=node_name,
+                task_id=task_id,
+                ordinal=ordinal,
+                wait_json=wait.model_dump_json(),
+            )
+            if inserted:
+                _emit_wait_opened(
+                    context, wait_id=wait_id, node_name=node_name, wait=wait, session=session
                 )
         raise
+
+
+def _resolve_initial_turn(context: RunContext, node: AgentNode, state: Any, task_id: str) -> Turn:
+    """Resolve persisted turn/session context on resume; call `node.ask(state)` only once."""
+    first_turn = context.store.get_latest_turn(context.job_id, f"{task_id}:0")
+    if first_turn is not None:
+        session = require_session(
+            context.store, context.job_id, first_turn.session_name, first_turn.turn_key
+        )
+        return Turn(
+            session=session.session_name,
+            prompt=first_turn.prompt_file.read_text(encoding="utf-8"),
+            context=SessionDir.read_turn_context(first_turn.prompt_file.parent),
+            agent=session.agent,
+            workdir=session.workdir_path,
+            allowed_skills=session.allowed_skills,
+        )
+
+    raw_turn = node.ask(state)
+    raw_workdir = raw_turn.workdir or context.default_workdir
+    if raw_workdir is None:
+        raise EngineError(
+            f"Node {node.name!r} requires Turn.workdir or Engine(default_workdir=...)"
+        )
+    return replace(raw_turn, workdir=raw_workdir.resolve())
+
+
+def _replay_persisted_agent_wait(
+    context: RunContext,
+    node_name: str,
+    initial_turn: Turn,
+    *,
+    task_id: str,
+    round_index: int,
+    wait_ordinal: int,
+    turn_dir: Path,
+) -> str | None:
+    """Replay a persisted agent wait from SQLite `waits` without rereading `question.json`."""
+    existing = context.store.get_wait_by_task(context.job_id, task_id, wait_ordinal)
+    if existing is None or any(
+        (turn_dir / marker).exists()
+        for marker in (INVALID_OUTCOME_FILENAME, MISSING_OUTCOME_FILENAME, SUBMISSION_FILENAME)
+    ):
+        return None
+    wait_spec = _WAIT_ADAPTER.validate_json(existing.wait_json)
+    session = require_session(
+        context.store, context.job_id, initial_turn.session, f"{task_id}:{round_index}"
+    )
+    raw_reply = _interrupt_wait(
+        context,
+        node_name,
+        wait_spec,
+        task_id=task_id,
+        ordinal=wait_ordinal,
+        session=session,
+    )
+    return _format_wait_reply_prompt(validate_wait_reply(wait_spec, raw_reply))
+
+
+def _handle_agent_question(
+    context: RunContext,
+    node_name: str,
+    initial_turn: Turn,
+    executed_turn: tuple[SessionRecord, Any] | None,
+    *,
+    task_id: str,
+    turn_key: str,
+    ordinal: int,
+    payload: Wait,
+) -> str:
+    emit_turn_completed(context, node_name, executed_turn, status="completed", outcome="question")
+    wait_spec = _attach_session_context(payload, initial_turn.session)
+    session = (
+        executed_turn[0]
+        if executed_turn is not None
+        else require_session(context.store, context.job_id, initial_turn.session, turn_key)
+    )
+    raw_reply = _interrupt_wait(
+        context,
+        node_name,
+        wait_spec,
+        task_id=task_id,
+        ordinal=ordinal,
+        session=session,
+    )
+    return _format_wait_reply_prompt(validate_wait_reply(wait_spec, raw_reply))
 
 
 def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[RunContext]) -> dict[str, Any]:
@@ -114,30 +230,41 @@ def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[RunContext]) -
     assert runtime.execution_info is not None
     task_id = runtime.execution_info.task_id
 
-    turn = node.ask(state)
-    workdir = turn.workdir or context.default_workdir
-    if workdir is None:
-        raise EngineError(
-            f"Node {node.name!r} requires Turn.workdir or Engine(default_workdir=...)"
-        )
-    resolved_turn = replace(turn, workdir=workdir.resolve())
+    initial_turn = _resolve_initial_turn(context, node, state, task_id)
     expects_tool, expects_check = expected_turn_outcome(node)
     check_fn = node.role.check_fn(expects_check) if expects_check is not None else None
 
     round_index = 0
-    prompt = resolved_turn.prompt
+    wait_ordinal = 0
+    prompt = initial_turn.prompt
     nudged = False
 
     while True:
         _raise_if_draining(runtime)
         turn_key = f"{task_id}:{round_index}"
         turn_dir, executed_turn = execute_turn(
-            context, node, resolved_turn, turn_key=turn_key, prompt=prompt
+            context, node, initial_turn, turn_key=turn_key, prompt=prompt
         )
+
+        if executed_turn is None:
+            replayed_prompt = _replay_persisted_agent_wait(
+                context,
+                node.name,
+                initial_turn,
+                task_id=task_id,
+                round_index=round_index,
+                wait_ordinal=wait_ordinal,
+                turn_dir=turn_dir,
+            )
+            if replayed_prompt is not None:
+                prompt = replayed_prompt
+                wait_ordinal += 1
+                round_index += 1
+                continue
 
         try:
             kind, payload = SessionDir.read_outcome(
-                turn_dir, expects=node.expects, context=resolved_turn.context, check_fn=check_fn
+                turn_dir, expects=node.expects, context=initial_turn.context, check_fn=check_fn
             )
         except (ValueError, ValidationError) as exc:
             detail = format_validation_error(exc) if isinstance(exc, ValidationError) else str(exc)
@@ -162,18 +289,17 @@ def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[RunContext]) -
 
         if kind == "question":
             assert is_wait(payload)
-            emit_turn_completed(
-                context, node.name, executed_turn, status="completed", outcome="question"
+            prompt = _handle_agent_question(
+                context,
+                node.name,
+                initial_turn,
+                executed_turn,
+                task_id=task_id,
+                turn_key=turn_key,
+                ordinal=wait_ordinal,
+                payload=payload,
             )
-            wait = _attach_session_context(payload, resolved_turn.session)
-            session = (
-                executed_turn[0]
-                if executed_turn is not None
-                else require_session(context.store, context.job_id, resolved_turn.session, turn_key)
-            )
-            raw_reply = _interrupt_wait(context, node.name, wait, session=session)
-            reply = validate_wait_reply(wait, raw_reply)
-            prompt = _format_wait_reply_prompt(reply)
+            wait_ordinal += 1
             round_index += 1
             continue
         if kind == "submission":
@@ -183,6 +309,7 @@ def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[RunContext]) -
             return node.then(state, payload)
 
         if not nudged:
+            atomic_write_text(turn_dir / MISSING_OUTCOME_FILENAME, "")
             emit_turn_completed(
                 context, node.name, executed_turn, status="completed", outcome="missing"
             )
@@ -206,15 +333,12 @@ def build_field_validators(state_cls: type[BaseModel]) -> dict[str, TypeAdapter[
 def _validate_state_update(
     node_name: str, validators: dict[str, TypeAdapter[Any]], update: Any
 ) -> dict[str, Any]:
-    """Validate each returned field against its `FieldInfo`.
-
-    Nested models that configure `revalidate_instances="always"` are also revalidated.
-    """
+    """Validate each returned field against its `FieldInfo`."""
     if not isinstance(update, dict):
         raise EngineError(
             f"Node {node_name!r} must return a dict state update, got {type(update).__name__}"
         )
-    if unknown := sorted(str(k) for k in set(update) - set(validators)):
+    if unknown := sorted(str(key) for key in set(update) - set(validators)):
         raise EngineError(f"Node {node_name!r} returned unknown state key(s): {', '.join(unknown)}")
     validated: dict[str, Any] = {}
     for key, value in update.items():
@@ -253,13 +377,20 @@ def make_wait_runner(
 ) -> Callable[[Any, Runtime[RunContext]], dict[str, Any]]:
     def _run(state: Any, runtime: Runtime[RunContext]) -> dict[str, Any]:
         _raise_if_draining(runtime)
-        wait = node.ask(state)
-        if not is_wait(wait):
-            raise EngineError(
-                f"Wait node {node.name!r} ask() must return a Wait variant, "
-                f"got {type(wait).__name__}"
-            )
-        raw_reply = _interrupt_wait(runtime.context, node.name, wait)
+        context = runtime.context
+        assert runtime.execution_info is not None
+        task_id = runtime.execution_info.task_id
+        existing = context.store.get_wait_by_task(context.job_id, task_id, 0)
+        if existing is not None:
+            wait = _WAIT_ADAPTER.validate_json(existing.wait_json)
+        else:
+            wait = node.ask(state)
+            if not is_wait(wait):
+                raise EngineError(
+                    f"Wait node {node.name!r} ask() must return a Wait variant, "
+                    f"got {type(wait).__name__}"
+                )
+        raw_reply = _interrupt_wait(context, node.name, wait, task_id=task_id, ordinal=0)
         reply = validate_wait_reply(wait, raw_reply)
         return _validate_state_update(node.name, validators, node.then(state, reply))
 

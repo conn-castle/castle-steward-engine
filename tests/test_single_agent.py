@@ -91,7 +91,7 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
         jid = eng.start(
             "single-agent-code",
             {"task": "Add feature", "checkout": repo, "agent": AgentSpec(agent="codex")},
-        )
+        ).job_id
         st = eng.run(jid)
         assert st.phase == "completed" and st.state is not None
         reloaded = SingleAgentCodeState.model_validate(cast(dict[str, Any], st.state))
@@ -113,12 +113,12 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
         Engine(state_dir=tmp_path / "no-sk", agent_layer=al_no, workflows=workflows) as eng,
         pytest.raises(ValueError, match=r"session_skills.*agent-layer"),
     ):
-        eng.run(eng.start("single-agent-code", job_in))
+        eng.run(eng.start("single-agent-code", job_in).job_id)
     assert al_no.calls == []
     codex_sk = {"codex": _CODEX_ONLY["codex"].model_copy(update={"session_skills": True})}
     al_sk = FakeAgentLayer(workflows, handler, available_agents=codex_sk)
     with Engine(state_dir=tmp_path / "sk", agent_layer=al_sk, workflows=workflows) as eng:
-        assert eng.run(eng.start("single-agent-code", job_in)).phase == "completed"
+        assert eng.run(eng.start("single-agent-code", job_in).job_id).phase == "completed"
     expected_sk = [("orchestrator", None), ("coder", ("s1",)), ("reviewer", ())]
     assert [(c.role, c.allowed_skills) for c in al_sk.calls] == expected_sk
     monkeypatch.delenv("STEW_ENGINE_CODING_ALLOWED_SKILLS")
@@ -136,7 +136,7 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
         jid_b = eng.start(
             "single-agent-code",
             {"task": "Add feature", "checkout": repo, "agent": AgentSpec(agent="codex")},
-        )
+        ).job_id
         with pytest.raises(ValueError, match="quota-blocked"):
             eng.run(jid_b)
     assert al_blocked.calls == []
@@ -160,7 +160,7 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
         jid_m = eng.start(
             "single-agent-code",
             {"task": "Add feature", "checkout": repo, "agent": AgentSpec(agent="codex")},
-        )
+        ).job_id
         with pytest.raises(ValueError, match="quota-blocked"):
             eng.run(jid_m)
     assert [c.expects_tool for c in al_mid.calls] == ["submit_assessment"]
@@ -192,7 +192,7 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
         jid_p = eng.start(
             "single-agent-code",
             {"task": "Quick fix", "checkout": repo_pin, "agent": AgentSpec(agent="codex")},
-        )
+        ).job_id
         st_p = eng.run(jid_p)
         assert st_p.phase == "completed"
     pinned = AgentSpec(agent="codex")
@@ -304,7 +304,7 @@ def test_single_agent_code_exits_at_review_cap_and_stall_without_escalating(
             jid = eng.start(
                 "single-agent-code",
                 {"task": "Do work", "checkout": repo, "agent": AgentSpec(agent="codex")},
-            )
+            ).job_id
             st = eng.run(jid)
             assert st.phase == "completed" and st.pending_waits == [] and st.state is not None
             reloaded = SingleAgentCodeState.model_validate(cast(dict[str, Any], st.state))

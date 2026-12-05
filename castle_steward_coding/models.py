@@ -51,7 +51,6 @@ from castle_steward_engine import (
     waits,
 )
 
-WORKFLOW_VERSION = "0.0.10"
 _NonEmptyStr = Annotated[str, StringConstraints(min_length=1)]
 _STATE_MODEL_CONFIG = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
 

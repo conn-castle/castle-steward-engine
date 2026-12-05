@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -14,8 +17,11 @@ from castle_steward_engine import (
     AgentLayer,
     AgentLayerError,
     AgentSpec,
+    NoProviderConversationError,
     QuotaReading,
     QuotaSnapshot,
+    WaitDetachedError,
+    WaiterGroup,
 )
 from castle_steward_engine.agent_layer import EXIT_QUOTA_NONE, EXIT_QUOTA_PARTIAL
 from tests.conftest import SPEC
@@ -25,6 +31,9 @@ QUOTA_WEEK_START = "2026-11-24T00:00:00Z"  # 3.5 days (50%) elapsed at QUOTA_NOW
 QUOTA_WEEK_RESET = "2026-12-01T00:00:00Z"
 QUOTA_WEEK_SECONDS = 604800
 QUOTA_SHORT_SECONDS = 18000
+_WAITER_POLL_TIMEOUT_SECONDS = 5.0
+_WAITER_POLL_INTERVAL_SECONDS = 0.01
+_SLEEPING_WAITER_SECONDS = 30
 
 
 def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -75,6 +84,18 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
             {
                 "handle": "h1",
                 "invocation_id": "inv2",
+                "state": "cancelled",
+                "termination_confirmed": True,
+            },
+        ),
+        (0, {"handle": "h1", "invocation_id": "inv2"}),  # missing required `state`
+    ]
+    wait_responses: list[tuple[int, dict[str, Any]]] = [
+        (
+            0,
+            {
+                "handle": "h1",
+                "invocation_id": "inv2",
                 "state": "running",
                 "condition_met": False,
                 "last_activity_at": "2026-11-26T00:00:01Z",
@@ -85,7 +106,7 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
             {
                 "handle": "h1",
                 "invocation_id": "inv2",
-                "state": "running",
+                "state": "completed",
                 "result_path": "/tmp/result.json",
                 "error": None,
                 "termination_confirmed": True,
@@ -93,7 +114,6 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
                 "future_additive_field": {"nested": True},
             },
         ),
-        (0, {"handle": "h1", "invocation_id": "inv2"}),  # missing required `state`
     ]
 
     def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
@@ -101,8 +121,15 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
         rc, payload = responses.pop(0)
         return subprocess.CompletedProcess(cmd, rc, stdout=json.dumps(payload), stderr="")
 
+    class _FakeWaiters(WaiterGroup):
+        def run_waiter(self, cmd: Any, *, cwd: Path, label: str) -> tuple[int, str, str]:
+            del cwd, label
+            calls.append(list(cmd))
+            rc, payload = wait_responses.pop(0)
+            return rc, json.dumps(payload), ""
+
     monkeypatch.setattr(subprocess, "run", fake_run)
-    al = AgentLayer("al")
+    al = AgentLayer("al", waiters=_FakeWaiters())
     opts = al.options(tmp_path)
     assert opts["codex"].session_mcp is True and opts["legacy"].session_mcp is False
     assert [opts[k].session_skills for k in ("codex", "legacy", "minimal")] == [True, False, False]
@@ -137,9 +164,62 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
     assert cont.invocation_id == "inv2" and calls[-1][-2:] == ["inspect", "inv2"]
     waited = al.wait(tmp_path, "inv2")
     assert waited.condition_met is True and waited.termination_confirmed is True
+    cancelled = al.cancel(tmp_path, "inv2")
+    assert cancelled.state == "cancelled" and cancelled.termination_confirmed is True
+    assert calls[-1] == ["al", "-q", "dispatch", "cancel", "inv2"]
     with pytest.raises(ValidationError):
         al.inspect(tmp_path, "inv2")
-    assert not responses
+    assert not responses and not wait_responses
+
+
+def test_reserve_continue_classifies_provider_acceptance_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            cmd,
+            1,
+            stdout="",
+            stderr="provider acceptance is unknown; no provider session ID was recorded",
+        )
+
+    monkeypatch.setattr(subprocess, "run", fail_run)
+    al = AgentLayer("al")
+    with pytest.raises(NoProviderConversationError) as exc_info:
+        al.reserve_continue(tmp_path, "h1")
+    assert exc_info.value.provider_acceptance_unknown is True
+
+
+def test_waiter_group_detach_terminates_live_subprocess_only(tmp_path: Path) -> None:
+    marker = tmp_path / "started"
+    waiters = WaiterGroup()
+    errors: list[BaseException] = []
+
+    def _run_waiter() -> None:
+        script = (
+            f"from pathlib import Path; import time; "
+            f"Path({str(marker)!r}).write_text('ok'); time.sleep({_SLEEPING_WAITER_SECONDS})"
+        )
+        try:
+            waiters.run_waiter([sys.executable, "-c", script], cwd=tmp_path, label="inv-live")
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=_run_waiter)
+    thread.start()
+    deadline = time.monotonic() + _WAITER_POLL_TIMEOUT_SECONDS
+    while not marker.is_file() and time.monotonic() < deadline:
+        time.sleep(_WAITER_POLL_INTERVAL_SECONDS)
+    assert marker.is_file()
+
+    waiters.detach()
+    thread.join(timeout=_WAITER_POLL_TIMEOUT_SECONDS)
+    assert not thread.is_alive()
+    assert len(errors) == 1 and isinstance(errors[0], WaitDetachedError)
+
+    # Subsequent waiters on a detached group fail immediately without spawning.
+    with pytest.raises(WaitDetachedError):
+        waiters.run_waiter([sys.executable, "-c", "pass"], cwd=tmp_path, label="inv-after")
 
 
 def _win(used: Any, dur: int = QUOTA_WEEK_SECONDS, **kw: Any) -> dict[str, Any]:

@@ -1,4 +1,4 @@
-"""Durable workflow runner facade backed by SQLite + LangGraph checkpointing."""
+"""Durable workflow runner facade backed by SQLite + LangGraph public checkpointing."""
 
 from __future__ import annotations
 
@@ -6,28 +6,34 @@ import json
 import sqlite3
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.errors import GraphDrained
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.runtime import RunControl
-from langgraph.types import Command, Interrupt
+from langgraph.types import Command, Interrupt, StateSnapshot
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
 
 from castle_steward_engine.agent_layer import AgentLayer, AgentLayerClient
 from castle_steward_engine.errors import (
     EngineError,
+    JobBusyError,
+    JobStateError,
     StaleWaitError,
     UnknownWaitError,
-    WorkflowVersionMismatchError,
+    WaitDetachedError,
+    WorkflowNotFoundError,
 )
 from castle_steward_engine.events import (
+    JobCreatedEvent,
     JobEvent,
     JobFailedEvent,
     ReplyRecordedEvent,
     RunEvent,
+    WaitOpenedEvent,
+    WaitWithdrawnEvent,
     append_event,
     read_events,
 )
@@ -36,38 +42,46 @@ from castle_steward_engine.status import (
     ActiveTurnInfo,
     JobStatus,
     PendingWait,
-    Phase,
+    StartResult,
     derive_phase,
 )
-from castle_steward_engine.store import SQLITE_BUSY_TIMEOUT_SECONDS, Store
-from castle_steward_engine.turns import RunContext
+from castle_steward_engine.store import SQLITE_BUSY_TIMEOUT_SECONDS, JobRecord, Store
+from castle_steward_engine.turns import (
+    RunContext,
+    cancel_active_turns,
+    drain_reason_for_desired_state,
+)
 from castle_steward_engine.waits import NonBlankStr, Wait, WaitReply, validate_wait_reply
-from castle_steward_engine.workflow import AgentNode, WaitNode, Workflow, load_workflow
+from castle_steward_engine.workflow import Workflow, load_workflow
 
-_RUN_END_EVENTS: dict[Phase, Literal["job_completed", "job_stopped", "job_paused"]] = {
-    "completed": "job_completed",
-    "stopped": "job_stopped",
-    "paused": "job_paused",
-}
 _JSON_ADAPTER: TypeAdapter[Any] = TypeAdapter(Any)
+_WAIT_ADAPTER: TypeAdapter[Wait] = TypeAdapter(Wait)
 
 
 class _StoreRunControl(RunControl):
-    """Cooperative drain signal backed by `jobs.stop_seq > jobs.ack_seq` in SQLite."""
+    """Cooperative drain signal backed by `jobs.desired_state != 'active'` and client detach."""
 
-    def __init__(self, store: Store, job_id: UUID) -> None:
+    def __init__(self, store: Store, job_id: UUID, agent_layer: AgentLayerClient) -> None:
         super().__init__()
         self._store = store
         self._job_id = job_id
+        self._agent_layer = agent_layer
 
     @property
     def drain_requested(self) -> bool:
-        return super().drain_requested or self._store.is_stop_pending(self._job_id)
+        if self._agent_layer.is_detaching():
+            return True
+        if super().drain_requested:
+            return True
+        return self._store.get_job(self._job_id).desired_state != "active"
 
     @property
     def drain_reason(self) -> str | None:
-        if self._store.is_stop_pending(self._job_id):
-            return "stop_requested"
+        if self._agent_layer.is_detaching():
+            return "shutdown"
+        desired = self._store.get_job(self._job_id).desired_state
+        if desired != "active":
+            return drain_reason_for_desired_state(desired)
         return super().drain_reason
 
 
@@ -78,15 +92,9 @@ class _InterruptPayload(BaseModel):
     wait: Wait
 
 
-def _parse_pending_wait(pending_interrupt: Interrupt, *, answered: bool) -> PendingWait:
+def _parse_interrupt_payload(pending_interrupt: Interrupt) -> _InterruptPayload:
     try:
-        payload = _InterruptPayload.model_validate(pending_interrupt.value)
-        return PendingWait(
-            wait_id=pending_interrupt.id,
-            node=payload.node,
-            answered=answered,
-            wait=payload.wait,
-        )
+        return _InterruptPayload.model_validate(pending_interrupt.value)
     except ValidationError as exc:
         raise EngineError(
             f"Malformed interrupt payload for wait {pending_interrupt.id!r}: {exc}"
@@ -98,6 +106,10 @@ def _dump_json_state(values: Any) -> dict[str, JsonValue] | None:
         return None
     dumped = _JSON_ADAPTER.dump_python(values, mode="json")
     return dumped if isinstance(dumped, dict) else None
+
+
+def _is_complete(snapshot: StateSnapshot) -> bool:
+    return snapshot.created_at is not None and not snapshot.next and not snapshot.interrupts
 
 
 def open_checkpointer_conn(db_path: Path) -> sqlite3.Connection:
@@ -134,8 +146,13 @@ class Engine:
         self._graphs: dict[str, CompiledStateGraph[Any, RunContext, Any, Any]] = {}
 
     def close(self) -> None:
-        self._checkpointer_conn.close()
+        with self._checkpointer.lock:
+            self._checkpointer_conn.close()
         self.store.close()
+
+    def detach(self) -> None:
+        """Terminate only local wait subprocesses so an in-flight `run()` drains cleanly."""
+        self.agent_layer.detach()
 
     def __enter__(self) -> Engine:
         return self
@@ -147,7 +164,7 @@ class Engine:
         workflow = self._workflows.get(name)
         if workflow is None:
             if not self._allow_entry_points:
-                raise KeyError(f"Unknown workflow: {name!r}")
+                raise WorkflowNotFoundError(f"Unknown workflow: {name!r}")
             workflow = load_workflow(name)
             self._workflows[name] = workflow
         return workflow
@@ -165,59 +182,152 @@ class Engine:
     def _emit(self, job_id: UUID, event_cls: type[Any], **fields: Any) -> None:
         append_event(self.store.events_path(job_id), event_cls, job_id=job_id, **fields)
 
-    def _snapshot_status(self, job_id: UUID, *, running: bool) -> JobStatus:
-        job = self.store.get_job(job_id)
-        workflow = self._get_workflow(job.workflow)
-        snapshot = self._get_graph(workflow).get_state(cast(Any, self._thread_config(job_id)))
+    def _pending_waits(
+        self, job_id: UUID, *, live_interrupt_ids: set[str] | None = None
+    ) -> list[PendingWait]:
+        """Read pending waits canonically from SQLite `waits`."""
+        rows = (
+            self.store.list_waits(job_id)
+            if live_interrupt_ids is not None
+            else self.store.list_unanswered_waits(job_id)
+        )
+        pending: list[PendingWait] = []
+        for row in rows:
+            if row.answered_at is not None and (
+                live_interrupt_ids is None or row.wait_id not in live_interrupt_ids
+            ):
+                continue
+            pending.append(
+                PendingWait(
+                    wait_id=row.wait_id,
+                    node=row.node,
+                    answered=row.answered_at is not None,
+                    opened_at=row.opened_at,
+                    wait=_WAIT_ADAPTER.validate_json(row.wait_json),
+                )
+            )
+        return pending
+
+    def _status_from_snapshot(
+        self,
+        job_id: UUID,
+        *,
+        snapshot: StateSnapshot,
+        running: bool,
+        job: JobRecord | None = None,
+    ) -> JobStatus:
+        resolved_job = job if job is not None else self.store.get_job(job_id)
         active_turns = [
             ActiveTurnInfo.model_validate(turn, from_attributes=True)
             for turn in self.store.list_active_turns(job_id)
         ]
-        answered_ids = set(
-            self.store.get_replies(
-                job_id, [pending_interrupt.id for pending_interrupt in snapshot.interrupts]
-            ).keys()
-        )
-        pending_waits = [
-            _parse_pending_wait(pending_interrupt, answered=pending_interrupt.id in answered_ids)
-            for pending_interrupt in snapshot.interrupts
-        ]
+        live_interrupt_ids = {pending_interrupt.id for pending_interrupt in snapshot.interrupts}
+        pending_waits = self._pending_waits(job_id, live_interrupt_ids=live_interrupt_ids)
         phase = derive_phase(
+            ended_at=resolved_job.ended_at,
+            desired_state=resolved_job.desired_state,
             running=running,
-            stop_pending=job.stop_pending,
-            last_error=job.last_error,
-            has_checkpoint=snapshot.created_at is not None,
-            has_next=bool(snapshot.next),
-            has_interrupts=bool(snapshot.interrupts),
+            last_error=resolved_job.last_error,
+            has_unanswered_waits=any(not wait.answered for wait in pending_waits),
         )
         return JobStatus(
-            job_id=job.job_id,
-            workflow=job.workflow,
-            workflow_version=job.workflow_version,
+            job_id=resolved_job.job_id,
+            workflow=resolved_job.workflow,
             phase=phase,
-            last_error=job.last_error,
+            desired_state=resolved_job.desired_state,
+            last_error=resolved_job.last_error,
             next_nodes=list(snapshot.next),
             pending_waits=pending_waits,
             active_turns=active_turns,
             state=_dump_json_state(snapshot.values),
+            ended_at=resolved_job.ended_at,
         )
 
-    def start(self, workflow: str, raw_input: BaseModel | dict[str, Any]) -> UUID:
-        """Validate input and record a pending job without executing it."""
+    def _snapshot_status(self, job_id: UUID, *, running: bool) -> JobStatus:
+        job = self.store.get_job(job_id)
+        workflow = self._get_workflow(job.workflow)
+        snapshot = self._get_graph(workflow).get_state(cast(Any, self._thread_config(job_id)))
+        return self._status_from_snapshot(
+            job_id,
+            snapshot=snapshot,
+            running=running,
+            job=self.store.get_job(job_id),
+        )
+
+    def _reconcile_waits(self, job_id: UUID, snapshot: StateSnapshot) -> None:
+        existing = self.store.list_waits(job_id)
+        existing_ids = {row.wait_id for row in existing}
+        next_ordinal_by_task: dict[str, int] = {}
+        for row in existing:
+            next_ordinal_by_task[row.task_id] = max(
+                next_ordinal_by_task.get(row.task_id, 0), row.ordinal + 1
+            )
+        live_ids: set[str] = set()
+        for task in snapshot.tasks:
+            for pending_interrupt in task.interrupts:
+                live_ids.add(pending_interrupt.id)
+                if pending_interrupt.id in existing_ids:
+                    continue
+                payload = _parse_interrupt_payload(pending_interrupt)
+                ordinal = next_ordinal_by_task.get(task.id, 0)
+                next_ordinal_by_task[task.id] = ordinal + 1
+                inserted = self.store.record_wait(
+                    job_id=job_id,
+                    wait_id=pending_interrupt.id,
+                    node=payload.node,
+                    task_id=task.id,
+                    ordinal=ordinal,
+                    wait_json=payload.wait.model_dump_json(),
+                )
+                if inserted:
+                    self._emit(
+                        job_id,
+                        WaitOpenedEvent,
+                        wait_id=pending_interrupt.id,
+                        node=payload.node,
+                        wait=payload.wait,
+                    )
+
+        for row in self.store.list_unanswered_waits(job_id):
+            if row.wait_id not in live_ids and self.store.delete_unanswered_wait(
+                job_id, row.wait_id
+            ):
+                self._emit(job_id, WaitWithdrawnEvent, wait_id=row.wait_id, node=row.node)
+
+    def start(
+        self,
+        workflow: str,
+        raw_input: BaseModel | dict[str, Any],
+        *,
+        job_id: UUID | None = None,
+    ) -> StartResult:
+        """Validate input, record a queued job in SQLite, and emit `job_created`."""
         workflow_def = self._get_workflow(workflow)
         validated = (
             raw_input
             if isinstance(raw_input, workflow_def.input)
             else workflow_def.input.model_validate(raw_input)
         )
-        job_id = uuid4()
+        label = workflow_def.resolve_label(validated)
+        resolved_id = job_id if job_id is not None else uuid4()
         self.store.create_job(
-            job_id,
+            resolved_id,
             workflow=workflow_def.name,
-            workflow_version=workflow_def.version,
             input_json=validated.model_dump_json(),
         )
-        return job_id
+        self._emit(
+            resolved_id,
+            JobCreatedEvent,
+            workflow=workflow_def.name,
+            group=label.group,
+            title=label.title,
+        )
+        return StartResult(
+            job_id=resolved_id,
+            workflow=workflow_def.name,
+            group=label.group,
+            title=label.title,
+        )
 
     def reply(
         self,
@@ -227,115 +337,236 @@ class Engine:
         *,
         version: str | None = None,
     ) -> None:
-        """Validate and record a reply for a currently pending wait/ask interrupt."""
+        """Validate and record a reply strictly against the persisted `waits` row."""
         job = self.store.get_job(job_id)
-        workflow = self._get_workflow(job.workflow)
-        if workflow.version != job.workflow_version:
-            raise WorkflowVersionMismatchError(
-                f"Job {job_id} was created with {workflow.name}@{job.workflow_version}, "
-                f"cannot reply with {workflow.name}@{workflow.version}"
-            )
-        snapshot = self._get_graph(workflow).get_state(cast(Any, self._thread_config(job_id)))
-
-        target = next(
-            (
-                pending_interrupt
-                for pending_interrupt in snapshot.interrupts
-                if pending_interrupt.id == wait_id
-            ),
-            None,
-        )
-        if target is None:
+        if job.ended_at is not None:
+            raise JobStateError(f"Cannot reply to ended job {job_id}")
+        wait_row = self.store.get_wait(job_id, wait_id)
+        if wait_row is None or wait_row.answered_at is not None:
             raise UnknownWaitError(f"Wait {wait_id!r} is not pending on job {job_id}")
-
-        pending = _parse_pending_wait(target, answered=False)
-        if pending.node not in workflow.graph.nodes:
-            raise EngineError(f"Interrupt {wait_id!r} references unknown node {pending.node!r}")
-        if version is not None and pending.wait.version != version:
+        wait_spec = _WAIT_ADAPTER.validate_json(wait_row.wait_json)
+        if version is not None and wait_spec.version != version:
             raise StaleWaitError(
                 f"Wait {wait_id!r} version mismatch: "
-                f"expected {version!r}, current is {pending.wait.version!r}"
+                f"expected {version!r}, current is {wait_spec.version!r}"
             )
+        validated = validate_wait_reply(wait_spec, value)
+        updated = self.store.record_reply(job_id, wait_id, validated.model_dump_json())
+        if not updated:
+            raise UnknownWaitError(f"Wait {wait_id!r} is no longer pending on job {job_id}")
+        self._emit(job_id, ReplyRecordedEvent, wait_id=wait_id, node=wait_row.node, reply=validated)
 
-        node = workflow.graph.nodes[pending.node]
-        if not isinstance(node, (WaitNode, AgentNode)):
-            raise EngineError(f"Node {pending.node!r} does not accept replies")
+    def pause(self, job_id: UUID) -> JobStatus:
+        """Immediately pause `job_id`, cancelling active turns until termination is confirmed."""
+        transition = self.store.transition_desired_state(
+            job_id, "paused", allowed_from=("active", "paused")
+        )
+        was_paused = transition.previous_state == "paused"
+        try:
+            with self.store.job_lock(job_id, retry_attempts=1):
+                current = self.store.get_job(job_id)
+                if current.ended_at is not None or current.desired_state != "paused":
+                    return self._snapshot_status(job_id, running=False)
+                has_active = bool(self.store.list_active_turns(job_id))
+                if has_active:
+                    self._emit(job_id, JobEvent, type="job_pausing")
+                    cancel_active_turns(self.store, self.agent_layer, job_id, holds_lock=True)
+                current = self.store.get_job(job_id)
+                if (
+                    current.ended_at is None
+                    and current.desired_state == "paused"
+                    and (not was_paused or has_active)
+                ):
+                    self._emit(job_id, JobEvent, type="job_paused")
+                return self._snapshot_status(job_id, running=False)
+        except JobBusyError:
+            current = self.store.get_job(job_id)
+            if not was_paused and current.ended_at is None and current.desired_state == "paused":
+                self._emit(job_id, JobEvent, type="job_pausing")
+            cancel_active_turns(self.store, self.agent_layer, job_id, holds_lock=False)
+            return self.inspect(job_id)
 
-        validated = validate_wait_reply(pending.wait, value)
-        self.store.record_reply(job_id, wait_id, validated.model_dump_json())
-        self._emit(job_id, ReplyRecordedEvent, wait_id=wait_id, node=pending.node, reply=validated)
+    def resume(self, job_id: UUID) -> JobStatus:
+        """Mark a paused or failed job active again, clear `last_error`, and emit `job_resumed`."""
+        try:
+            with self.store.job_lock(job_id, retry_attempts=1):
+                transition = self.store.transition_desired_state(
+                    job_id, "active", allowed_from=("active", "paused"), clear_last_error=True
+                )
+                if transition.previous_state == "paused" or transition.had_error:
+                    self._emit(job_id, JobEvent, type="job_resumed")
+                return self._snapshot_status(job_id, running=False)
+        except JobBusyError:
+            current = self.store.get_job(job_id)
+            if current.ended_at is not None:
+                raise JobStateError(f"Job {job_id} has already ended") from None
+            if current.desired_state == "paused":
+                raise JobStateError(f"Cannot resume job {job_id} while it is pausing") from None
+            if current.desired_state == "abandoned":
+                raise JobStateError(f"Cannot resume abandoned job {job_id}") from None
+            return self.inspect(job_id)
 
-    def stop(self, job_id: UUID) -> None:
-        """Request cooperative stop for `job_id`."""
-        self.store.request_stop(job_id)
+    def abandon(self, job_id: UUID) -> JobStatus:
+        """Terminally abandon `job_id`, cancelling active turns without deleting worktrees."""
+        transition = self.store.transition_desired_state(
+            job_id, "abandoned", allowed_from=("active", "paused", "abandoned")
+        )
+        if transition.previous_state != "abandoned":
+            self._emit(job_id, JobEvent, type="job_abandon_requested")
+        try:
+            with self.store.job_lock(job_id, retry_attempts=1):
+                return self._finalize_abandon_locked(job_id)
+        except JobBusyError:
+            cancel_active_turns(self.store, self.agent_layer, job_id, holds_lock=False)
+            try:
+                with self.store.job_lock(job_id):
+                    return self._finalize_abandon_locked(job_id)
+            except JobBusyError:
+                return self.inspect(job_id)
+
+    def _finalize_abandon_locked(
+        self, job_id: UUID, *, snapshot: StateSnapshot | None = None
+    ) -> JobStatus:
+        cancel_active_turns(self.store, self.agent_layer, job_id, holds_lock=True)
+        end_result = self.store.mark_ended(job_id, expected_desired_states=("abandoned",))
+        if end_result.newly_ended:
+            self._emit(job_id, JobEvent, type="job_abandoned")
+        if snapshot is not None:
+            return self._status_from_snapshot(job_id, snapshot=snapshot, running=False)
+        return self._snapshot_status(job_id, running=False)
+
+    def _mark_completed_locked(self, job_id: UUID, snapshot: StateSnapshot) -> JobStatus:
+        end_result = self.store.mark_ended(job_id, expected_desired_states=("active", "paused"))
+        if end_result.newly_ended:
+            self._emit(job_id, JobEvent, type="job_completed")
+        elif (
+            end_result.ended_at is None and self.store.get_job(job_id).desired_state == "abandoned"
+        ):
+            return self._finalize_abandon_locked(job_id, snapshot=snapshot)
+        return self._status_from_snapshot(job_id, snapshot=snapshot, running=False)
+
+    def _plan_run(
+        self, job: JobRecord, workflow: Workflow, snapshot: StateSnapshot
+    ) -> tuple[bool, Any]:
+        if snapshot.created_at is None:
+            return True, workflow.initial_state(json.loads(job.input_json))
+        if snapshot.interrupts:
+            answered = self.store.get_replies(
+                job.job_id, [pending_interrupt.id for pending_interrupt in snapshot.interrupts]
+            )
+            if answered:
+                return True, Command(
+                    resume={wait_id: json.loads(raw) for wait_id, raw in answered.items()}
+                )
+            if self.store.list_active_turns(job.job_id):
+                return True, None
+            return False, None
+        if not snapshot.next:
+            return False, None
+        return True, None
+
+    def _finish_run_locked(
+        self,
+        job_id: UUID,
+        graph: CompiledStateGraph[Any, RunContext, Any, Any],
+        config: Any,
+        *,
+        drain_reason: str | None,
+    ) -> JobStatus:
+        post_snapshot = graph.get_state(config)
+        self._reconcile_waits(job_id, post_snapshot)
+        if drain_reason == "shutdown":
+            return self._status_from_snapshot(job_id, snapshot=post_snapshot, running=False)
+
+        post_job = self.store.get_job(job_id)
+        try:
+            if post_job.desired_state == "abandoned":
+                return self._finalize_abandon_locked(job_id, snapshot=post_snapshot)
+            if post_job.desired_state == "paused":
+                cancel_active_turns(self.store, self.agent_layer, job_id, holds_lock=True)
+            if _is_complete(post_snapshot):
+                return self._mark_completed_locked(job_id, post_snapshot)
+        except WaitDetachedError:
+            return self._status_from_snapshot(job_id, snapshot=post_snapshot, running=False)
+
+        status = self._status_from_snapshot(job_id, snapshot=post_snapshot, running=False)
+        if status.phase == "paused":
+            self._emit(job_id, JobEvent, type="job_paused")
+        elif status.phase == "waiting":
+            self._emit(job_id, JobEvent, type="job_waiting")
+        return status
+
+    def _record_run_failure(
+        self,
+        job_id: UUID,
+        graph: CompiledStateGraph[Any, RunContext, Any, Any],
+        config: Any,
+        exc: Exception,
+    ) -> None:
+        error_message = f"{type(exc).__name__}: {exc}"
+        self.store.set_last_error(job_id, error_message)
+        try:
+            self._reconcile_waits(job_id, graph.get_state(config))
+        except Exception as reconcile_exc:
+            exc.add_note(f"Failed to reconcile waits after error: {reconcile_exc}")
+        try:
+            self._emit(job_id, JobFailedEvent, error=error_message)
+        except Exception as emit_exc:
+            exc.add_note(f"Failed to append JobFailedEvent: {emit_exc}")
+
+    def _require_runnable(self, job_id: UUID) -> JobRecord:
+        job = self.store.get_job(job_id)
+        if job.desired_state != "active":
+            raise JobStateError(
+                f"Cannot run job {job_id}: desired_state is {job.desired_state!r} "
+                "(call resume first)"
+            )
+        return job
 
     def run(self, job_id: UUID) -> JobStatus:
-        """Start or resume a job until completion, pause, cooperative stop, or error."""
-        job = self.store.get_job(job_id)
+        """Start or resume an active job until completion, wait, pause, detach, or error."""
+        job = self._require_runnable(job_id)
+        if job.ended_at is not None:
+            return self._snapshot_status(job_id, running=False)
         workflow = self._get_workflow(job.workflow)
-        if workflow.version != job.workflow_version:
-            raise WorkflowVersionMismatchError(
-                f"Job {job_id} was created with {workflow.name}@{job.workflow_version}, "
-                f"cannot run with {workflow.name}@{workflow.version}"
-            )
         graph = self._get_graph(workflow)
         config = cast(Any, self._thread_config(job_id))
 
         with self.store.job_lock(job_id):
+            job = self._require_runnable(job_id)
+            if job.ended_at is not None:
+                return self._snapshot_status(job_id, running=False)
+
             snapshot = graph.get_state(config)
-            graph_input: Any = None
-            should_invoke = True
-            if snapshot.created_at is None:
-                graph_input = workflow.initial_state(json.loads(job.input_json))
-            elif snapshot.interrupts:
-                answered = self.store.get_replies(
-                    job_id, [pending_interrupt.id for pending_interrupt in snapshot.interrupts]
-                )
-                if not answered:
-                    should_invoke = False
-                else:
-                    graph_input = Command(
-                        resume={wait_id: json.loads(raw) for wait_id, raw in answered.items()}
-                    )
-            elif not snapshot.next:
-                should_invoke = False
+            should_invoke, graph_input = self._plan_run(job, workflow, snapshot)
+            if not should_invoke:
+                self._reconcile_waits(job_id, snapshot)
+                if _is_complete(snapshot):
+                    return self._mark_completed_locked(job_id, snapshot)
+                return self._status_from_snapshot(job_id, snapshot=snapshot, running=False)
 
-            if should_invoke:
-                self.store.ack_stop(job_id)
-                self.store.set_last_error(job_id, None)
-                self._emit(job_id, JobEvent, type="job_started")
-                context = RunContext(
-                    store=self.store,
-                    agent_layer=self.agent_layer,
-                    default_workdir=self.default_workdir,
-                    workflow=workflow,
-                    job_id=job_id,
-                    artifacts_dir=self.store.artifacts_dir(job_id),
-                    existing_wait_ids=frozenset(
-                        pending_interrupt.id for pending_interrupt in snapshot.interrupts
-                    ),
+            self.store.set_last_error(job_id, None)
+            self._emit(job_id, JobEvent, type="job_started")
+            context = RunContext(
+                store=self.store,
+                agent_layer=self.agent_layer,
+                default_workdir=self.default_workdir,
+                workflow=workflow,
+                job_id=job_id,
+                artifacts_dir=self.store.artifacts_dir(job_id),
+            )
+            control = _StoreRunControl(self.store, job_id, self.agent_layer)
+            drain_reason: str | None = None
+            try:
+                graph.invoke(
+                    graph_input, config, context=context, durability="sync", control=control
                 )
-                control = _StoreRunControl(self.store, job_id)
-                try:
-                    graph.invoke(
-                        graph_input, config, context=context, durability="sync", control=control
-                    )
-                except GraphDrained:
-                    pass
-                except Exception as exc:
-                    error_message = f"{type(exc).__name__}: {exc}"
-                    self.store.set_last_error(job_id, error_message)
-                    try:
-                        self._emit(job_id, JobFailedEvent, error=error_message)
-                    except Exception as emit_exc:
-                        exc.add_note(f"Failed to append JobFailedEvent: {emit_exc}")
-                    raise
-                status = self._snapshot_status(job_id, running=False)
-                if (end_type := _RUN_END_EVENTS.get(status.phase)) is not None:
-                    self._emit(job_id, JobEvent, type=end_type)
-                return status
-
-            return self._snapshot_status(job_id, running=False)
+            except GraphDrained as exc:
+                drain_reason = exc.reason
+            except Exception as exc:
+                self._record_run_failure(job_id, graph, config, exc)
+                raise
+            return self._finish_run_locked(job_id, graph, config, drain_reason=drain_reason)
 
     def events(
         self,

@@ -1,4 +1,4 @@
-"""Tests for SQLite Store, Alembic schema parity, and concurrency behavior."""
+"""Tests for SQLite Store, Alembic migrations, schema parity, and concurrency behavior."""
 
 from __future__ import annotations
 
@@ -7,18 +7,25 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from alembic import command
 from alembic.autogenerate import compare_metadata
+from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
+from sqlalchemy.engine import URL
 
-from castle_steward_engine import JobNotFoundError
+from castle_steward_engine import JobNotFoundError, JobStateError, SchemaVersionError
 from castle_steward_engine.engine import open_checkpointer_conn
 from castle_steward_engine.store import (
     METADATA,
     SQLITE_BUSY_TIMEOUT_SECONDS,
     Store,
     TurnRecord,
+    create_sqlite_engine,
     include_name,
 )
+
+_PRIOR_REVISION = "49ded16b5c4b"
+_UNKNOWN_FUTURE_REVISION = "ffffffffffff"
 
 
 def test_alembic_metadata_parity_ignores_langgraph_tables(tmp_path: Path) -> None:
@@ -36,6 +43,67 @@ def test_alembic_metadata_parity_ignores_langgraph_tables(tmp_path: Path) -> Non
             assert compare_metadata(ctx, METADATA) == []
     finally:
         store.close()
+
+
+def test_populated_prior_revision_migrates_to_head_and_rejects_unknown_revision(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "engine.db"
+    migrations_dir = Path(__file__).resolve().parent.parent / "castle_steward_engine" / "migrations"
+    cfg = Config()
+    cfg.set_main_option("script_location", str(migrations_dir))
+
+    # Build a populated DB at the prior revision (`49ded16b5c4b`) before Job 2a.
+    engine = create_sqlite_engine(URL.create("sqlite", database=str(db_path)))
+    job_id = uuid4()
+    try:
+        with engine.begin() as conn:
+            cfg.attributes["connection"] = conn
+            command.upgrade(cfg, _PRIOR_REVISION)
+            conn.exec_driver_sql(
+                "INSERT INTO jobs "
+                "(job_id, workflow, workflow_version, input_json, last_error, stop_seq, ack_seq, "
+                "created_at, updated_at) "
+                "VALUES (?, 'demo', '0.0.10', '{}', NULL, 1, 0, '2026-12-01T00:00:00+00:00', "
+                "'2026-12-01T00:00:00+00:00')",
+                (job_id.hex,),
+            )
+            conn.exec_driver_sql(
+                "INSERT INTO replies (job_id, wait_id, reply_json, answered_at) "
+                "VALUES (?, 'w-old', '{\"text\": \"hi\"}', '2026-12-01T00:01:00+00:00')",
+                (job_id.hex,),
+            )
+    finally:
+        engine.dispose()
+
+    # Opening Store upgrades cleanly to head, preserving jobs and replacing `replies` with `waits`.
+    store = Store(tmp_path)
+    try:
+        migrated = store.get_job(job_id)
+        assert migrated.workflow == "demo"
+        assert migrated.desired_state == "active"
+        assert migrated.ended_at is None
+        assert store.list_waits(job_id) == []
+        with store._read_engine.connect() as conn:
+            tables = {
+                row[0]
+                for row in conn.exec_driver_sql(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            assert "waits" in tables and "replies" not in tables
+    finally:
+        store.close()
+
+    # Unknown or newer schema revision must fail loudly with SchemaVersionError.
+    raw = sqlite3.connect(str(db_path))
+    try:
+        raw.execute("UPDATE alembic_version SET version_num = ?", (_UNKNOWN_FUTURE_REVISION,))
+        raw.commit()
+    finally:
+        raw.close()
+    with pytest.raises(SchemaVersionError, match=_UNKNOWN_FUTURE_REVISION):
+        Store(tmp_path)
 
 
 def test_sqlite_connections_use_wal_normal_sync_and_busy_timeout(tmp_path: Path) -> None:
@@ -57,11 +125,14 @@ def test_sqlite_connections_use_wal_normal_sync_and_busy_timeout(tmp_path: Path)
         store.close()
 
 
-def test_store_reads_do_not_block_during_write_lock(tmp_path: Path) -> None:
+def test_store_reads_do_not_block_and_errors_are_typed(tmp_path: Path) -> None:
     store = Store(tmp_path)
     try:
         jid = uuid4()
-        store.create_job(jid, workflow="demo", workflow_version="1.0.0", input_json="{}")
+        store.create_job(jid, workflow="demo", input_json="{}")
+        with pytest.raises(JobStateError, match="already exists"):
+            store.create_job(jid, workflow="demo", input_json="{}")
+
         writer = sqlite3.connect(str(store.db_path), timeout=0.1, isolation_level=None)
         try:
             writer.execute("BEGIN IMMEDIATE")
@@ -90,7 +161,7 @@ def test_store_reads_do_not_block_during_write_lock(tmp_path: Path) -> None:
             created_at="2026-11-26T00:00:00+00:00",
         )
         with pytest.raises(JobNotFoundError):
-            store.request_stop(missing)
+            store.transition_desired_state(missing, "paused", allowed_from=("active",))
         with pytest.raises(JobNotFoundError):
             store.set_last_error(missing, "boom")
         with pytest.raises(LookupError):

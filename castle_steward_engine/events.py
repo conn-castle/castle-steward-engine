@@ -37,10 +37,26 @@ class _EventBase(BaseModel):
     job_id: UUID
 
 
-class JobEvent(_EventBase):
-    """Lifecycle milestone emitted by `Engine.run()` (including `job_started` on resumes)."""
+class JobCreatedEvent(_EventBase):
+    type: Literal["job_created"] = "job_created"
+    workflow: NonBlankStr
+    group: NonBlankStr
+    title: NonBlankStr | None = None
 
-    type: Literal["job_started", "job_paused", "job_stopped", "job_completed"]
+
+class JobEvent(_EventBase):
+    """Lifecycle milestone emitted by `Engine` (including `job_started` on resumes)."""
+
+    type: Literal[
+        "job_started",
+        "job_waiting",
+        "job_pausing",
+        "job_paused",
+        "job_resumed",
+        "job_abandon_requested",
+        "job_abandoned",
+        "job_completed",
+    ]
 
 
 class JobFailedEvent(_EventBase):
@@ -59,7 +75,6 @@ class _TurnEvent(_EventBase):
     turn_key: NonBlankStr
     attempt: StrictInt = Field(ge=1)
     agent: AgentSpec
-    prompt_path: Path
 
 
 class TurnStartedEvent(_TurnEvent):
@@ -88,6 +103,12 @@ class AgentWaitOpenedEvent(_WaitOpenedBase):
     agent: AgentSpec
 
 
+class WaitWithdrawnEvent(_EventBase):
+    type: Literal["wait_withdrawn"] = "wait_withdrawn"
+    wait_id: NonBlankStr
+    node: NonBlankStr
+
+
 class ReplyRecordedEvent(_EventBase):
     type: Literal["reply_recorded"] = "reply_recorded"
     wait_id: NonBlankStr
@@ -96,13 +117,15 @@ class ReplyRecordedEvent(_EventBase):
 
 
 RunEvent = Annotated[
-    JobEvent
+    JobCreatedEvent
+    | JobEvent
     | JobFailedEvent
     | StepEvent
     | TurnStartedEvent
     | TurnCompletedEvent
     | WaitOpenedEvent
     | AgentWaitOpenedEvent
+    | WaitWithdrawnEvent
     | ReplyRecordedEvent,
     Field(discriminator="type"),
 ]
@@ -204,6 +227,7 @@ def read_events(
 
 __all__ = [
     "AgentWaitOpenedEvent",
+    "JobCreatedEvent",
     "JobEvent",
     "JobFailedEvent",
     "ReplyRecordedEvent",
@@ -214,4 +238,5 @@ __all__ = [
     "TurnStartedEvent",
     "TurnTerminalStatus",
     "WaitOpenedEvent",
+    "WaitWithdrawnEvent",
 ]

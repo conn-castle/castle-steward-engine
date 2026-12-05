@@ -28,6 +28,7 @@ from castle_steward_engine import (
     JobBusyError,
     JobInfo,
     JobNotFoundError,
+    JobStateError,
     QuotaReading,
     QuotaSnapshot,
     Role,
@@ -36,7 +37,6 @@ from castle_steward_engine import (
     TurnFailedError,
     UnknownWaitError,
     Workflow,
-    WorkflowVersionMismatchError,
     events,
     waits,
 )
@@ -61,7 +61,6 @@ from tests.conftest import (
 
 
 def _make_workflow(
-    version: str = "1.0.0",
     on_step: Any = None,
     workdir: Path | None = None,
     lead_skills: tuple[str, ...] | None = None,
@@ -132,7 +131,7 @@ def _make_workflow(
         {"loop": "prep", "done": "finish"},
     )
     g.edge("finish", END)
-    return Workflow(name="demo", version=version, input=DemoInput, state=DemoState, graph=g)
+    return Workflow(name="demo", input=DemoInput, state=DemoState, graph=g)
 
 
 def test_fanout_parallel_ask_partial_reply_exclusivity_and_loop(tmp_path: Path) -> None:
@@ -168,10 +167,10 @@ def test_fanout_parallel_ask_partial_reply_exclusivity_and_loop(tmp_path: Path) 
     expected_quota = QuotaSnapshot(by_agent={"codex": QuotaReading(pace_ratio=0.4)})
     al = FakeAgentLayer({"demo": wf}, handler, quota=lambda _wd: expected_quota)
     with Engine(state_dir=tmp_path, agent_layer=al, workflows={"demo": wf}) as eng:
-        jid = eng.start("demo", {"items": ["x", "y"], "loops": 1})
+        jid = eng.start("demo", {"items": ["x", "y"], "loops": 1}).job_id
         st = eng.run(jid)
         assert seen_quota == [expected_quota]
-        assert st.phase == "paused" and len(st.pending_waits) == 2
+        assert st.phase == "waiting" and len(st.pending_waits) == 2
         w1, w2 = st.pending_waits
         assert all(isinstance(w.wait, waits.TextWait) for w in (w1, w2))
         assert {w.wait.context for w in (w1, w2)} == {"Session: w-x", "Session: w-y"}
@@ -180,7 +179,7 @@ def test_fanout_parallel_ask_partial_reply_exclusivity_and_loop(tmp_path: Path) 
                 eng.reply(jid, w1.wait_id, bad_reply)  # type: ignore[arg-type]
         eng.reply(jid, w1.wait_id, {"text": f"from-{'x' if 'need x' in w1.wait.question else 'y'}"})
         st = eng.run(jid)
-        assert st.phase == "paused" and len(st.pending_waits) == 1
+        assert st.phase == "waiting" and len(st.pending_waits) == 1
         rem = st.pending_waits[0]
         assert rem.wait_id == w2.wait_id
         eng.reply(
@@ -189,7 +188,7 @@ def test_fanout_parallel_ask_partial_reply_exclusivity_and_loop(tmp_path: Path) 
 
         st = eng.run(jid)
         confirm = st.pending_waits[0]
-        assert st.phase == "paused" and confirm.node == "confirm"
+        assert st.phase == "waiting" and confirm.node == "confirm"
         assert isinstance(confirm.wait, waits.ChoiceWait) and confirm.wait.version == "iter-1"
         wid = confirm.wait_id
         with pytest.raises(ValidationError):
@@ -220,7 +219,7 @@ def test_errors_nudge_empty_fanout_and_missing_workdir(tmp_path: Path) -> None:
     wf_no_wd = _make_workflow(workdir=None)
     al = FakeAgentLayer({"demo": wf_no_wd}, lambda _c: None)
     with Engine(state_dir=tmp_path / "s1", agent_layer=al, workflows={"demo": wf_no_wd}) as eng:
-        jid = eng.start("demo", {"items": ["a"]})
+        jid = eng.start("demo", {"items": ["a"]}).job_id
         with pytest.raises(EngineError, match="workdir"):
             eng.run(jid)
 
@@ -239,23 +238,23 @@ def test_errors_nudge_empty_fanout_and_missing_workdir(tmp_path: Path) -> None:
     wf = _make_workflow(workdir=tmp_path)
     al2 = FakeAgentLayer({"demo": wf}, handler)
     with Engine(state_dir=tmp_path / "s2", agent_layer=al2, workflows={"demo": wf}) as eng:
-        j1 = eng.start("demo", {"items": ["a"]})
+        j1 = eng.start("demo", {"items": ["a"]}).job_id
         st = eng.run(j1)
-        assert st.phase == "paused" and st.state is not None and st.state["note"] == "nudged"
+        assert st.phase == "waiting" and st.state is not None and st.state["note"] == "nudged"
 
-        j_empty = eng.start("demo", {"items": []})
+        j_empty = eng.start("demo", {"items": []}).job_id
         with pytest.raises(EngineError, match="no items"):
             eng.run(j_empty)
 
         mode["nudge_submit"] = False
         calls_before = len(al2.calls)
-        j2 = eng.start("demo", {"items": ["a"]})
+        j2 = eng.start("demo", {"items": ["a"]}).job_id
         with pytest.raises(IncompleteWorkError):
             eng.run(j2)
         assert [c.is_continue for c in al2.calls[calls_before:]] == [False, True]
         mode["nudge_submit"] = True
         st2 = eng.run(j2)
-        assert st2.phase == "paused" and st2.state is not None and st2.state["note"] == "nudged"
+        assert st2.phase == "waiting" and st2.state is not None and st2.state["note"] == "nudged"
         decide_calls = [c for c in al2.calls[calls_before:] if c.expects_tool == "submit_choice"]
         assert [c.is_continue for c in decide_calls] == [False, True, True]
 
@@ -321,7 +320,7 @@ def test_crash_recovery_all_boundaries_and_immutable_session_id(tmp_path: Path) 
         crash_on_wait=crash_wait,
     )
     with Engine(state_dir=tmp_path, agent_layer=al, workflows={"demo": wf}) as eng:
-        jid = eng.start("demo", {"items": ["a"]})
+        jid = eng.start("demo", {"items": ["a"]}).job_id
         with pytest.raises(SimulatedCrash):
             eng.run(jid)
         sess1 = eng.store.get_session(jid, "lead")
@@ -341,7 +340,7 @@ def test_crash_recovery_all_boundaries_and_immutable_session_id(tmp_path: Path) 
         assert len(al.adopted) == 1
 
         st = eng.run(jid)
-        assert st.phase == "paused" and counts["decide"] == 2
+        assert st.phase == "waiting" and counts["decide"] == 2
         eng.reply(jid, st.pending_waits[0].wait_id, {"choice": "yes"})
 
         with pytest.raises(TurnFailedError, match="provider exploded"):
@@ -357,7 +356,7 @@ def test_crash_recovery_all_boundaries_and_immutable_session_id(tmp_path: Path) 
     wf_e = _make_workflow(workdir=tmp_path, lead_skills=(), finish_skills=None)
     al_e = FakeAgentLayer({"demo": wf_e}, handler)
     with Engine(state_dir=tmp_path / "e", agent_layer=al_e, workflows={"demo": wf_e}) as e:
-        j_e = e.start("demo", {"items": ["a"]})
+        j_e = e.start("demo", {"items": ["a"]}).job_id
         with pytest.raises(TurnFailedError):
             e.run(j_e)
         e.reply(j_e, e.run(j_e).pending_waits[0].wait_id, {"choice": "yes"})
@@ -367,13 +366,13 @@ def test_crash_recovery_all_boundaries_and_immutable_session_id(tmp_path: Path) 
     wf_d = _make_workflow(workdir=tmp_path, lead_skills=("a",), finish_skills=())
     al_d = FakeAgentLayer({"demo": wf_d}, handler)
     with Engine(state_dir=tmp_path / "d", agent_layer=al_d, workflows={"demo": wf_d}) as eng:
-        jid_d = eng.start("demo", {"items": ["a"]})
+        jid_d = eng.start("demo", {"items": ["a"]}).job_id
         eng.reply(jid_d, eng.run(jid_d).pending_waits[0].wait_id, {"choice": "yes"})
         with pytest.raises(EngineError, match="allowed_skills"):
             eng.run(jid_d)
 
 
-def test_stop_drain_unanswered_pause_nonblocking_inspect_and_version(tmp_path: Path) -> None:
+def test_pause_drain_unanswered_wait_and_nonblocking_inspect(tmp_path: Path) -> None:
     entered = threading.Event()
     proceed = threading.Event()
 
@@ -381,7 +380,7 @@ def test_stop_drain_unanswered_pause_nonblocking_inspect_and_version(tmp_path: P
         entered.set()
         proceed.wait(timeout=5)
 
-    wf_v1 = _make_workflow(version="1.0.0", on_step=on_step, workdir=tmp_path)
+    wf = _make_workflow(on_step=on_step, workdir=tmp_path)
 
     def handler(ctx: FakeTurnContext) -> None:
         tool = ctx.active_turn.expects_tool
@@ -392,9 +391,9 @@ def test_stop_drain_unanswered_pause_nonblocking_inspect_and_version(tmp_path: P
         else:
             ctx.call_tool("submit_report", {"summary": "done"})
 
-    al = FakeAgentLayer({"demo": wf_v1}, handler)
-    with Engine(state_dir=tmp_path, agent_layer=al, workflows={"demo": wf_v1}) as eng:
-        jid = eng.start("demo", {"items": ["a"]})
+    al = FakeAgentLayer({"demo": wf}, handler)
+    with Engine(state_dir=tmp_path, agent_layer=al, workflows={"demo": wf}) as eng:
+        jid = eng.start("demo", {"items": ["a"]}).job_id
         holder: dict[str, Any] = {}
         t = threading.Thread(target=lambda: holder.setdefault("st", eng.run(jid)))
         t.start()
@@ -402,26 +401,23 @@ def test_stop_drain_unanswered_pause_nonblocking_inspect_and_version(tmp_path: P
         assert eng.inspect(jid).phase == "running"
         with pytest.raises(JobBusyError):
             eng.run(jid)
-        eng.stop(jid)
-        assert eng.inspect(jid).phase == "stopping"
+        eng.pause(jid)
+        assert eng.inspect(jid).phase == "pausing"
         proceed.set()
         t.join(timeout=5)
-        assert holder["st"].phase == "stopped"
+        assert holder["st"].phase == "paused"
+
+        with pytest.raises(JobStateError):
+            eng.run(jid)
+        assert eng.resume(jid).phase == "queued"
 
         st = eng.run(jid)
-        assert st.phase == "paused"
-        eng.stop(jid)
-        assert eng.run(jid).phase == "stopped"
+        assert st.phase == "waiting"
+        assert eng.pause(jid).phase == "paused"
+        assert eng.resume(jid).phase == "waiting"
 
         eng.reply(jid, st.pending_waits[0].wait_id, {"choice": "yes"})
         assert eng.run(jid).phase == "completed"
-
-    wf_v2 = _make_workflow(version="2.0.0", workdir=tmp_path)
-    with Engine(state_dir=tmp_path, agent_layer=al, workflows={"demo": wf_v2}) as eng2:
-        with pytest.raises(WorkflowVersionMismatchError):
-            eng2.run(jid)
-        with pytest.raises(WorkflowVersionMismatchError):
-            eng2.reply(jid, st.pending_waits[0].wait_id, {"choice": "yes"})
 
 
 class _StrictInner(BaseModel):
@@ -467,10 +463,10 @@ def test_node_state_update_validation_rejects_unknown_keys_and_invalid_values(
             return p
 
         g.step("ok", _ok).step("bad", _bad).entry("ok").edge("ok", "bad").edge("bad", END)
-        wf = Workflow(name=f"bad{i}", version="1.0.0", input=DemoInput, state=_StrictState, graph=g)
+        wf = Workflow(name=f"bad{i}", input=DemoInput, state=_StrictState, graph=g)
         al = FakeAgentLayer({wf.name: wf}, lambda _c: None)
         with Engine(state_dir=tmp_path / f"s{i}", agent_layer=al, workflows={wf.name: wf}) as eng:
-            jid = eng.start(wf.name, {})
+            jid = eng.start(wf.name, {}).job_id
             with pytest.raises(EngineError, match=pattern):
                 eng.run(jid)
             st = eng.inspect(jid)
@@ -511,7 +507,7 @@ def test_check_only_completion_nudge_invalidation_and_inactive_tool(tmp_path: Pa
         ),
         then=lambda _s, r: {"summary": r.value},
     ).entry("do_work").edge("do_work", END)
-    wf = Workflow(name="chk", version="1.0.0", input=DemoInput, state=DemoState, graph=g)
+    wf = Workflow(name="chk", input=DemoInput, state=DemoState, graph=g)
 
     # Inactive tool error, check failure clears stale submission.json, missing check_done nudges
     turn_idx = 0
@@ -551,7 +547,7 @@ def test_check_only_completion_nudge_invalidation_and_inactive_tool(tmp_path: Pa
 
     al = FakeAgentLayer({"chk": wf}, handler_ok)
     with Engine(state_dir=tmp_path / "s1", agent_layer=al, workflows={"chk": wf}) as eng:
-        jid = eng.start("chk", {})
+        jid = eng.start("chk", {}).job_id
         st = eng.run(jid)
         assert st.phase == "completed" and st.state is not None and st.state["summary"] == "final"
         assert [c.expects_check for c in al.calls] == ["done", "done"]
@@ -576,7 +572,7 @@ def test_check_only_completion_nudge_invalidation_and_inactive_tool(tmp_path: Pa
 
     al2 = FakeAgentLayer({"chk": wf}, handler_drift)
     with Engine(state_dir=tmp_path / "s2", agent_layer=al2, workflows={"chk": wf}) as eng2:
-        j2 = eng2.start("chk", {})
+        j2 = eng2.start("chk", {}).job_id
         with pytest.raises(IncompleteWorkError, match="invalid state after check_done"):
             eng2.run(j2)
         recovered = eng2.run(j2)
@@ -606,10 +602,10 @@ def test_check_only_completion_nudge_invalidation_and_inactive_tool(tmp_path: Pa
 
     al3 = FakeAgentLayer({"chk": wf}, handler_drift_then_ask)
     with Engine(state_dir=tmp_path / "s3", agent_layer=al3, workflows={"chk": wf}) as eng3:
-        j3 = eng3.start("chk", {})
+        j3 = eng3.start("chk", {}).job_id
         paused = eng3.run(j3)
         assert (
-            paused.phase == "paused" and paused.pending_waits[0].wait.question == "confirm value?"
+            paused.phase == "waiting" and paused.pending_waits[0].wait.question == "confirm value?"
         )
         eng3.reply(j3, paused.pending_waits[0].wait_id, {"text": "use-human-value"})
         done = eng3.run(j3)
@@ -648,10 +644,10 @@ def test_branch_router_preserves_subclass_state(tmp_path: Path) -> None:
     g.entry("init")
     g.branch("init", route, {"go": "init", "done": "finish"})
     g.edge("finish", END)
-    wf = Workflow(name="sub", version="1.0.0", input=_BranchIn, state=_BranchSubState, graph=g)
+    wf = Workflow(name="sub", input=_BranchIn, state=_BranchSubState, graph=g)
     al = FakeAgentLayer({"sub": wf}, lambda _c: None)
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows={"sub": wf}) as eng:
-        st = eng.run(eng.start("sub", {}))
+        st = eng.run(eng.start("sub", {}).job_id)
         assert st.phase == "completed" and st.state == {
             "input": {},
             "flag": True,
@@ -660,7 +656,7 @@ def test_branch_router_preserves_subclass_state(tmp_path: Path) -> None:
         assert seen == [(_BranchSubState, "updated")]
         bad = True
         with pytest.raises(EngineError, match=r"'init'.*'bogus'.*done, go"):
-            eng.run(eng.start("sub", {}))
+            eng.run(eng.start("sub", {}).job_id)
 
 
 class _MarkerWork(WorkResult):
@@ -681,7 +677,9 @@ def test_tool_validation_nudge_and_crash_replay(tmp_path: Path) -> None:
         ask=lambda _s: Turn("s", "go", {"m": str(marker)}, SPEC, tmp_path),
         then=lambda _s, r: {"summary": r.value},
     ).entry("work").edge("work", END)
-    wf = Workflow("val", "1.0.0", DemoInput, DemoState, g)
+    wf = Workflow("val", DemoInput, DemoState, g)
+
+    crashed_before_nudge = False
 
     def handler(ctx: FakeTurnContext) -> None:
         if len(al.calls) == 1:
@@ -689,15 +687,22 @@ def test_tool_validation_nudge_and_crash_replay(tmp_path: Path) -> None:
             assert not ctx.call_tool("submit_res", {"value": "bad"}).is_error
             marker.unlink()
             assert ctx.call_tool("check_done", {}).is_error
-            eng.stop(jid)
         else:
             assert all(t in ctx.prompt for t in ("marker missing", "submit_res", "check_done"))
             assert not ctx.call_tool("submit_res", {"value": "recovered"}).is_error
 
-    al = FakeAgentLayer({"val": wf}, handler)
+    def crash_before_nudge(_inv: str, is_continue: bool) -> bool:
+        nonlocal crashed_before_nudge
+        if is_continue and not crashed_before_nudge:
+            crashed_before_nudge = True
+            return True
+        return False
+
+    al = FakeAgentLayer({"val": wf}, handler, crash_before_launch=crash_before_nudge)
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows={"val": wf}) as eng:
-        jid = eng.start("val", {})
-        assert eng.run(jid).phase == "stopped"
+        jid = eng.start("val", {}).job_id
+        with pytest.raises(SimulatedCrash):
+            eng.run(jid)
         marker.touch()
         done = eng.run(jid)
         assert done.phase == "completed" and done.state and done.state["summary"] == "recovered"
@@ -721,8 +726,8 @@ def test_ask_session_payload_and_cli_inspect_waits(
     monkeypatch.setattr("castle_steward_engine.engine.load_workflow", lambda _n: wf)
     st_dir = tmp_path / "st"
     with Engine(state_dir=st_dir, agent_layer=al, workflows={"demo": wf}) as eng:
-        jid = eng.start("demo", {"items": ["a"]})
-        assert eng.run(jid).phase == "paused"
+        jid = eng.start("demo", {"items": ["a"]}).job_id
+        assert eng.run(jid).phase == "waiting"
         assert cli_main(["--state-dir", str(st_dir), "inspect", str(jid), "--waits"]) == 0
         (w,) = json.loads(capsys.readouterr().out)
         assert w["node"] == "decide" and w["wait"]["type"] == "text"
@@ -759,7 +764,7 @@ def test_ask_session_payload_and_cli_inspect_waits(
         capsys.readouterr()
         paused_confirm = eng.run(jid)
         assert (
-            paused_confirm.phase == "paused" and paused_confirm.pending_waits[0].node == "confirm"
+            paused_confirm.phase == "waiting" and paused_confirm.pending_waits[0].node == "confirm"
         )
         assert (
             cli_main(
@@ -831,7 +836,7 @@ def test_four_wait_types_validation_and_subclass_rejection(tmp_path: Path) -> No
     )
     g.entry("ask_text").edge("ask_text", "ask_choice").edge("ask_choice", "review_code")
     g.edge("review_code", "review_html").edge("review_html", END)
-    wf = Workflow("waits-demo", "1.0.0", DemoInput, _WaitDemoState, g)
+    wf = Workflow("waits-demo", DemoInput, _WaitDemoState, g)
 
     # Model-level input & comment invariants
     wt = waits.WorkingTreeDiff(repo=Path("/repo"))
@@ -862,7 +867,7 @@ def test_four_wait_types_validation_and_subclass_rejection(tmp_path: Path) -> No
 
     al = FakeAgentLayer({"waits-demo": wf}, lambda _c: None)
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows={"waits-demo": wf}) as eng:
-        jid = eng.start("waits-demo", {})
+        jid = eng.start("waits-demo", {}).job_id
         st = eng.run(jid)
         assert isinstance(st.pending_waits[0].wait, waits.TextWait)
         eng.reply(jid, st.pending_waits[0].wait_id, waits.TextReply(text="hello"))
@@ -947,12 +952,12 @@ def test_four_wait_types_validation_and_subclass_rejection(tmp_path: Path) -> No
         ask=lambda _s: _CustomTextWait(question="bad?"),
         then=lambda _s, _r: {},
     ).entry("bad_wait").edge("bad_wait", END)
-    wf_bad = Workflow("bad-wait", "1.0.0", DemoInput, DemoState, g_bad)
+    wf_bad = Workflow("bad-wait", DemoInput, DemoState, g_bad)
     al_bad = FakeAgentLayer({"bad-wait": wf_bad}, lambda _c: None)
     with Engine(
         state_dir=tmp_path / "st-bad", agent_layer=al_bad, workflows={"bad-wait": wf_bad}
     ) as eng:
-        jid_bad = eng.start("bad-wait", {})
+        jid_bad = eng.start("bad-wait", {}).job_id
         with pytest.raises(EngineError, match="must return a Wait variant"):
             eng.run(jid_bad)
 
@@ -966,7 +971,7 @@ def test_agent_ask_all_wait_types(tmp_path: Path) -> None:
         ask=lambda _s: Turn(session="w", prompt="go", agent=SPEC, workdir=tmp_path),
         then=lambda _s, r: {"summary": r.value},
     ).entry("work").edge("work", END)
-    wf = Workflow("ask-waits", "1.0.0", DemoInput, DemoState, g)
+    wf = Workflow("ask-waits", DemoInput, DemoState, g)
     opts = [{"id": "a", "label": "A"}, {"id": "b", "label": "B", "note": "required"}]
     diff = {"type": "working_tree_diff", "repo": str(tmp_path)}
     page = {"type": "link", "url": "https://preview.example/ui.html"}
@@ -1015,7 +1020,7 @@ def test_agent_ask_all_wait_types(tmp_path: Path) -> None:
 
     al = FakeAgentLayer({"ask-waits": wf}, handler)
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows={"ask-waits": wf}) as eng:
-        jid = eng.start("ask-waits", {})
+        jid = eng.start("ask-waits", {}).job_id
         for _tool, _args, wait_cls, good in cases:
             pw = eng.run(jid).pending_waits[0]
             assert isinstance(pw.wait, wait_cls)
@@ -1062,16 +1067,17 @@ def test_run_feed_lifecycle_pagination_and_deletion_resilience(tmp_path: Path) -
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows={"demo": wf}) as eng:
         with pytest.raises(JobNotFoundError):
             eng.events(uuid4())
-        jid = eng.start("demo", {"items": ["x", "y"]})
-        assert eng.events(jid) == []
+        jid = eng.start("demo", {"items": ["x", "y"]}).job_id
+        assert [e.type for e in eng.events(jid)] == ["job_created"]
 
         st = eng.run(jid)
-        assert st.phase == "paused" and len(st.pending_waits) == 2
+        assert st.phase == "waiting" and len(st.pending_waits) == 2
         feed_path = tmp_path / "st" / "events" / f"{jid}.jsonl"
         assert feed_path.is_file()
         evs = eng.events(jid)
         assert [e.seq for e in evs] == list(range(1, len(evs) + 1))
-        assert isinstance(evs[0], events.JobEvent) and evs[0].type == "job_started"
+        assert isinstance(evs[0], events.JobCreatedEvent) and evs[0].workflow == "demo"
+        assert isinstance(evs[1], events.JobEvent) and evs[1].type == "job_started"
         assert [(e.type, e.node) for e in evs if isinstance(e, events.StepEvent)] == [
             ("step_started", "prep"),
             ("step_completed", "prep"),
@@ -1080,12 +1086,12 @@ def test_run_feed_lifecycle_pagination_and_deletion_resilience(tmp_path: Path) -
         assert {a.session_name for a in asks} == {"w-x", "w-y"}
         assert {a.wait_id for a in asks} == {w.wait_id for w in st.pending_waits}
         assert all(a.agent == SPEC and isinstance(a.wait, waits.TextWait) for a in asks)
-        assert isinstance(evs[-1], events.JobEvent) and evs[-1].type == "job_paused"
+        assert isinstance(evs[-1], events.JobEvent) and evs[-1].type == "job_waiting"
 
         # Partial reply + resume does not duplicate the unanswered AgentWaitOpenedEvent.
         w1, w2 = st.pending_waits
         eng.reply(jid, w1.wait_id, {"text": "ans-1"})
-        assert eng.run(jid).phase == "paused"
+        assert eng.run(jid).phase == "waiting"
         assert len([e for e in eng.events(jid) if isinstance(e, events.AgentWaitOpenedEvent)]) == 2
 
         # Deleting the JSONL file never breaks resume or subsequent event emission.
@@ -1112,7 +1118,6 @@ def test_run_feed_lifecycle_pagination_and_deletion_resilience(tmp_path: Path) -
             finish_turns[0].agent == SPEC
             and finish_turns[0].status == "completed"
             and finish_turns[0].outcome == "submission"
-            and finish_turns[0].prompt_path.is_file()
         )
         assert isinstance(after_del[-1], events.JobEvent) and after_del[-1].type == "job_completed"
 
@@ -1124,7 +1129,7 @@ def test_run_feed_lifecycle_pagination_and_deletion_resilience(tmp_path: Path) -
                 eng.events(jid, **bad_kwargs)
 
 
-def test_run_feed_live_flush_stop_and_failure(tmp_path: Path) -> None:
+def test_run_feed_live_flush_pause_and_failure(tmp_path: Path) -> None:
     entered = threading.Event()
     proceed = threading.Event()
 
@@ -1138,27 +1143,33 @@ def test_run_feed_live_flush_stop_and_failure(tmp_path: Path) -> None:
         lambda _ctx: FakeTurnOutcome(state="failed", error="boom"),
     )
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows={"demo": wf}) as eng:
-        jid = eng.start("demo", {"items": ["a"]})
+        jid = eng.start("demo", {"items": ["a"]}).job_id
         t = threading.Thread(target=eng.run, args=(jid,))
         t.start()
         assert entered.wait(timeout=5)
         # Events are flushed in real time before the step completes.
-        assert [e.type for e in eng.events(jid)] == ["job_started", "step_started"]
-        eng.stop(jid)
+        assert [e.type for e in eng.events(jid)] == ["job_created", "job_started", "step_started"]
+        eng.pause(jid)
         proceed.set()
         t.join(timeout=5)
-        after_stop = eng.events(jid)
-        assert [e.type for e in after_stop[-2:]] == ["step_completed", "job_stopped"]
+        after_pause = eng.events(jid)
+        assert [e.type for e in after_pause[-3:]] == [
+            "job_pausing",
+            "step_completed",
+            "job_paused",
+        ]
 
+        eng.resume(jid)
         with pytest.raises(TurnFailedError):
             eng.run(jid)
-        tail = eng.events(jid, after_seq=after_stop[-1].seq)
+        tail = eng.events(jid, after_seq=after_pause[-1].seq)
         assert [e.type for e in tail] == [
+            "job_resumed",
             "job_started",
             "turn_started",
             "turn_completed",
             "job_failed",
         ]
-        assert isinstance(tail[2], events.TurnCompletedEvent)
-        assert tail[2].status == "failed" and tail[2].outcome == "failed"
-        assert isinstance(tail[3], events.JobFailedEvent) and "boom" in tail[3].error
+        assert isinstance(tail[3], events.TurnCompletedEvent)
+        assert tail[3].status == "failed" and tail[3].outcome == "failed"
+        assert isinstance(tail[4], events.JobFailedEvent) and "boom" in tail[4].error

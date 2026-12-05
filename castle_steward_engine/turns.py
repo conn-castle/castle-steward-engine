@@ -1,18 +1,24 @@
-"""Turn lifecycle, session reservation, and Agent Layer invocation helpers."""
+"""Turn lifecycle, launch fence, cancellation, and Agent Layer invocation helpers."""
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
-from castle_steward_engine.agent_layer import (
-    AgentLayerClient,
+from langgraph.errors import GraphDrained
+
+from castle_steward_engine.agent_layer import AgentLayerClient, DispatchResult
+from castle_steward_engine.errors import (
+    AgentLayerError,
+    EngineError,
     NoProviderConversationError,
+    TurnFailedError,
+    WaitDetachedError,
 )
-from castle_steward_engine.errors import EngineError, TurnFailedError
 from castle_steward_engine.events import (
     TurnCompletedEvent,
     TurnOutcome,
@@ -20,7 +26,12 @@ from castle_steward_engine.events import (
     TurnTerminalStatus,
     append_event,
 )
-from castle_steward_engine.mcp_server import SessionDir
+from castle_steward_engine.mcp_server import (
+    QUESTION_FILENAME,
+    SUBMISSION_FILENAME,
+    SessionDir,
+)
+from castle_steward_engine.status import DesiredState, TerminalTurnStatus
 from castle_steward_engine.store import SessionRecord, Store, TurnRecord
 from castle_steward_engine.workflow import AgentNode, Turn, Workflow
 
@@ -33,7 +44,6 @@ class RunContext:
     workflow: Workflow
     job_id: UUID
     artifacts_dir: Path
-    existing_wait_ids: frozenset[str] = frozenset()
 
     def emit(self, event_cls: type[Any], **fields: Any) -> None:
         append_event(self.store.events_path(self.job_id), event_cls, job_id=self.job_id, **fields)
@@ -41,6 +51,21 @@ class RunContext:
 
 def _utc_now() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def _terminal_status(state: str) -> TerminalTurnStatus | None:
+    if state == "completed":
+        return "completed"
+    if state == "failed":
+        return "failed"
+    if state == "cancelled":
+        return "cancelled"
+    return None
+
+
+def drain_reason_for_desired_state(desired_state: DesiredState) -> str:
+    """Return the cooperative `GraphDrained` reason for a non-active `desired_state`."""
+    return "abandon_requested" if desired_state == "abandoned" else "pause_requested"
 
 
 def require_session(store: Store, job_id: UUID, session_name: str, turn_key: str) -> SessionRecord:
@@ -73,6 +98,162 @@ def expected_turn_outcome(node: AgentNode) -> tuple[str | None, str | None]:
     if node.check is not None:
         return None, node.check
     return node.role.tool_name(node.expects), None
+
+
+def _emit_turn_event(
+    store: Store,
+    job_id: UUID,
+    session: SessionRecord,
+    turn: TurnRecord,
+    *,
+    node_name: str,
+    status: TurnTerminalStatus,
+    outcome: TurnOutcome,
+) -> None:
+    append_event(
+        store.events_path(job_id),
+        TurnCompletedEvent,
+        job_id=job_id,
+        node=node_name,
+        session_name=turn.session_name,
+        turn_key=turn.turn_key,
+        attempt=turn.attempt,
+        agent=session.agent,
+        status=status,
+        outcome=outcome,
+    )
+
+
+def emit_turn_completed(
+    context: RunContext,
+    node_name: str,
+    executed_turn: tuple[SessionRecord, TurnRecord] | None,
+    *,
+    status: TurnTerminalStatus,
+    outcome: TurnOutcome,
+) -> None:
+    if executed_turn is None:
+        return
+    session, turn_record = executed_turn
+    _emit_turn_event(
+        context.store,
+        context.job_id,
+        session,
+        turn_record,
+        node_name=node_name,
+        status=status,
+        outcome=outcome,
+    )
+
+
+def _signal_cancel(
+    agent_layer: AgentLayerClient,
+    workdir: Path,
+    invocation_id: str,
+    *,
+    holds_lock: bool,
+) -> DispatchResult | None:
+    try:
+        return agent_layer.cancel(workdir, invocation_id)
+    except AgentLayerError:
+        inspected = agent_layer.inspect(workdir, invocation_id)
+        if _terminal_status(inspected.state) is not None:
+            return inspected
+        if inspected.state == "reserved" and not holds_lock:
+            return None
+        raise
+
+
+def _completed_turn_outcome(turn_dir: Path) -> TurnOutcome:
+    if (turn_dir / QUESTION_FILENAME).exists():
+        return "question"
+    if (turn_dir / SUBMISSION_FILENAME).exists():
+        return "submission"
+    return "missing"
+
+
+def cancel_turn(
+    store: Store,
+    agent_layer: AgentLayerClient,
+    job_id: UUID,
+    turn: TurnRecord,
+    session: SessionRecord,
+    *,
+    holds_lock: bool = False,
+    invocation_id: str | None = None,
+) -> TerminalTurnStatus | None:
+    """Cancel one active turn, confirm termination, finalize SQLite, and emit terminal event."""
+    target_id = invocation_id or turn.al_invocation_id
+    signalled = _signal_cancel(agent_layer, session.workdir_path, target_id, holds_lock=holds_lock)
+    if signalled is None:
+        return None
+    outcome = (
+        signalled
+        if signalled.is_confirmed_terminal
+        else agent_layer.wait(session.workdir_path, target_id)
+    )
+    final_status = _terminal_status(outcome.state)
+    if final_status is None or not outcome.termination_confirmed:
+        raise EngineError(f"Turn {turn.turn_key} ({target_id}) did not confirm termination")
+    transitioned = store.finalize_turn(job_id, turn.turn_key, turn.attempt, final_status)
+    if transitioned and (final_status != "completed" or holds_lock):
+        turn_outcome: TurnOutcome = (
+            _completed_turn_outcome(turn.prompt_file.parent)
+            if final_status == "completed"
+            else final_status
+        )
+        _emit_turn_event(
+            store,
+            job_id,
+            session,
+            turn,
+            node_name=turn.node,
+            status=final_status,
+            outcome=turn_outcome,
+        )
+    return final_status
+
+
+def cancel_active_turns(
+    store: Store,
+    agent_layer: AgentLayerClient,
+    job_id: UUID,
+    *,
+    holds_lock: bool = False,
+) -> None:
+    """Cancel and confirm termination for every active turn on `job_id` in parallel."""
+    targets = [
+        (turn, require_session(store, job_id, turn.session_name, turn.turn_key))
+        for turn in store.list_active_turns(job_id)
+    ]
+    if not targets:
+        return
+    if len(targets) == 1:
+        turn, session = targets[0]
+        cancel_turn(store, agent_layer, job_id, turn, session, holds_lock=holds_lock)
+        return
+    first_error: Exception | None = None
+    with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+        futures = [
+            pool.submit(
+                cancel_turn,
+                store,
+                agent_layer,
+                job_id,
+                turn,
+                session,
+                holds_lock=holds_lock,
+            )
+            for turn, session in targets
+        ]
+        for future in futures:
+            try:
+                future.result()
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+    if first_error is not None:
+        raise first_error
 
 
 def _prepare_reserved_turn(
@@ -178,12 +359,14 @@ def _reserve_existing_session(
     replaced_handle = False
     try:
         reservation = agent_layer.reserve_continue(session.workdir_path, session.al_handle)
-    except NoProviderConversationError:
-        if latest_turn is None or not store.is_first_turn_of_session(
-            context.job_id, turn.session, turn_key
-        ):
+    except NoProviderConversationError as exc:
+        can_fresh_start = (
+            latest_turn is not None
+            and store.is_first_turn_of_session(context.job_id, turn.session, turn_key)
+            and (not exc.provider_acceptance_unknown or latest_turn.status == "cancelled")
+        )
+        if not can_fresh_start:
             raise
-        # Keep immutable session_id/session.json/mcp-config.json; replace only al_handle.
         reservation = agent_layer.reserve_start(session.workdir_path)
         replaced_handle = True
     session_dir = SessionDir(store.session_dir(session.session_id))
@@ -216,7 +399,6 @@ def _reserve_turn(
     prompt: str,
     latest_turn: TurnRecord | None,
 ) -> tuple[SessionRecord, TurnRecord]:
-    """Reserve a new, continued, or retried turn and persist its files + SQLite row."""
     existing_session = context.store.get_session(context.job_id, turn.session)
     if existing_session is None:
         if latest_turn is not None:
@@ -233,55 +415,127 @@ def _reserve_turn(
     )
 
 
-def emit_turn_completed(
-    context: RunContext,
-    node_name: str,
-    executed_turn: tuple[SessionRecord, TurnRecord] | None,
-    *,
-    status: TurnTerminalStatus,
-    outcome: TurnOutcome,
-) -> None:
-    if executed_turn is None:
-        return
-    session, turn_record = executed_turn
-    context.emit(
-        TurnCompletedEvent,
-        node=node_name,
-        session_name=turn_record.session_name,
-        turn_key=turn_record.turn_key,
-        attempt=turn_record.attempt,
-        agent=session.agent,
-        prompt_path=turn_record.prompt_file,
-        status=status,
-        outcome=outcome,
-    )
-
-
 def _wait_and_finalize(
     context: RunContext,
     session: SessionRecord,
     node_name: str,
     turn_record: TurnRecord,
 ) -> Path:
-    outcome = context.agent_layer.wait(session.workdir_path, turn_record.al_invocation_id)
-    final_status: TurnTerminalStatus = (
-        "completed"
-        if outcome.state == "completed"
-        else ("cancelled" if outcome.state == "cancelled" else "failed")
-    )
-    context.store.update_turn_status(
-        turn_record.job_id, turn_record.turn_key, turn_record.attempt, final_status, completed=True
+    try:
+        outcome = context.agent_layer.wait(session.workdir_path, turn_record.al_invocation_id)
+    except WaitDetachedError as exc:
+        raise GraphDrained("shutdown") from exc
+    final_status: TerminalTurnStatus = _terminal_status(outcome.state) or "failed"
+    desired_state = context.store.get_job(context.job_id).desired_state
+    needs_confirmed = final_status == "cancelled" or desired_state != "active"
+    if needs_confirmed and not outcome.is_confirmed_terminal:
+        raise EngineError(
+            f"Turn {turn_record.turn_key} ({turn_record.al_invocation_id}) "
+            "did not confirm termination"
+        )
+    transitioned = context.store.finalize_turn(
+        turn_record.job_id, turn_record.turn_key, turn_record.attempt, final_status
     )
     if final_status != "completed":
-        emit_turn_completed(
-            context, node_name, (session, turn_record), status=final_status, outcome=final_status
-        )
+        if transitioned:
+            emit_turn_completed(
+                context,
+                node_name,
+                (session, turn_record),
+                status=final_status,
+                outcome=final_status,
+            )
+        desired_state = context.store.get_job(context.job_id).desired_state
+        if desired_state != "active":
+            raise GraphDrained(drain_reason_for_desired_state(desired_state))
         detail = f": {outcome.error}" if outcome.error else ""
         raise TurnFailedError(
             f"Turn {turn_record.turn_key} on node {node_name!r} ended with status "
             f"{final_status!r}{detail}"
         )
     return turn_record.prompt_file.parent
+
+
+def _claim_before_launch(
+    context: RunContext,
+    session: SessionRecord,
+    node_name: str,
+    turn_record: TurnRecord,
+    *,
+    newly_reserved: bool,
+) -> bool:
+    if context.agent_layer.is_detaching():
+        raise GraphDrained("shutdown")
+    claim = context.store.claim_turn_for_launch(
+        context.job_id,
+        turn_record.turn_key,
+        turn_record.attempt,
+        cancel_if_inactive=newly_reserved,
+    )
+    if claim.cancelled_now:
+        emit_turn_completed(
+            context, node_name, (session, claim.turn), status="cancelled", outcome="cancelled"
+        )
+    if claim.desired_state != "active":
+        raise GraphDrained(drain_reason_for_desired_state(claim.desired_state))
+    return claim.can_launch
+
+
+def _launch_turn_invocation(
+    context: RunContext,
+    node: AgentNode,
+    session: SessionRecord,
+    turn_record: TurnRecord,
+) -> DispatchResult:
+    store = context.store
+    agent_layer = context.agent_layer
+    try:
+        if store.is_initial_session_turn(
+            context.job_id, turn_record.al_handle, turn_record.turn_key, turn_record.attempt
+        ):
+            return agent_layer.start(
+                session.workdir_path,
+                reservation_handle=turn_record.al_handle,
+                invocation_id=turn_record.al_invocation_id,
+                agent=session.agent,
+                prompt_file=turn_record.prompt_file,
+                mcp_config=SessionDir(store.session_dir(session.session_id)).mcp_config_path,
+                role=node.role.name,
+                allowed_skills=session.allowed_skills,
+            )
+        return agent_layer.continue_session(
+            session.workdir_path,
+            handle=turn_record.al_handle,
+            reservation_id=turn_record.al_invocation_id,
+            prompt_file=turn_record.prompt_file,
+        )
+    except AgentLayerError:
+        desired_state = store.get_job(context.job_id).desired_state
+        if desired_state == "active":
+            raise
+        cancel_turn(store, agent_layer, context.job_id, turn_record, session, holds_lock=True)
+        raise GraphDrained(drain_reason_for_desired_state(desired_state)) from None
+
+
+def _cancel_if_inactive(
+    context: RunContext,
+    session: SessionRecord,
+    turn_record: TurnRecord,
+    *,
+    desired_state: DesiredState | None = None,
+) -> None:
+    resolved = (
+        desired_state
+        if desired_state is not None
+        else context.store.get_job(context.job_id).desired_state
+    )
+    if resolved != "active":
+        _signal_cancel(
+            context.agent_layer,
+            session.workdir_path,
+            turn_record.al_invocation_id,
+            holds_lock=True,
+        )
 
 
 def execute_turn(
@@ -294,19 +548,19 @@ def execute_turn(
 ) -> tuple[Path, tuple[SessionRecord, TurnRecord] | None]:
     """Drive `(job_id, turn_key)` to `completed`; return `(turn_dir, (session, turn) | None)`."""
     store = context.store
-    agent_layer = context.agent_layer
     job_id = context.job_id
-    session_name = turn.session
     latest_turn = store.get_latest_turn(job_id, turn_key)
 
     if latest_turn is not None and latest_turn.status == "completed":
         return latest_turn.prompt_file.parent, None
     if latest_turn is not None and latest_turn.status == "running":
-        session = require_session(store, job_id, session_name, turn_key)
+        session = require_session(store, job_id, turn.session, turn_key)
+        _cancel_if_inactive(context, session, latest_turn)
         return _wait_and_finalize(context, session, node.name, latest_turn), (session, latest_turn)
 
+    newly_reserved = False
     if latest_turn is not None and latest_turn.status == "reserved":
-        session = require_session(store, job_id, session_name, turn_key)
+        session = require_session(store, job_id, turn.session, turn_key)
         turn_record = latest_turn
         expects_tool, expects_check = expected_turn_outcome(node)
         SessionDir(store.session_dir(session.session_id)).activate_turn(
@@ -321,47 +575,50 @@ def execute_turn(
         session, turn_record = _reserve_turn(
             context, node, turn, turn_key=turn_key, prompt=prompt, latest_turn=latest_turn
         )
+        newly_reserved = True
     else:
         raise EngineError(f"Unexpected turn status {latest_turn.status!r} for {turn_key}")
 
-    if store.is_initial_session_turn(
-        job_id, turn_record.al_handle, turn_record.turn_key, turn_record.attempt
+    if not _claim_before_launch(
+        context, session, node.name, turn_record, newly_reserved=newly_reserved
     ):
-        invocation = agent_layer.start(
-            session.workdir_path,
-            reservation_handle=turn_record.al_handle,
-            invocation_id=turn_record.al_invocation_id,
-            agent=session.agent,
-            prompt_file=turn_record.prompt_file,
-            mcp_config=SessionDir(store.session_dir(session.session_id)).mcp_config_path,
-            role=node.role.name,
-            allowed_skills=session.allowed_skills,
-        )
-    else:
-        invocation = agent_layer.continue_session(
-            session.workdir_path,
-            handle=turn_record.al_handle,
-            reservation_id=turn_record.al_invocation_id,
-            prompt_file=turn_record.prompt_file,
-        )
-    running_turn = store.update_turn_status(
+        return _wait_and_finalize(context, session, node.name, turn_record), (session, turn_record)
+
+    invocation = _launch_turn_invocation(context, node, session, turn_record)
+    running = store.mark_turn_running(
         job_id,
         turn_record.turn_key,
         turn_record.attempt,
-        "running",
         al_handle=invocation.handle,
         al_invocation_id=invocation.invocation_id,
     )
+    if not running.transitioned:
+        if running.desired_state != "active":
+            cancel_turn(
+                store,
+                context.agent_layer,
+                job_id,
+                turn_record,
+                session,
+                holds_lock=True,
+                invocation_id=invocation.invocation_id,
+            )
+            raise GraphDrained(drain_reason_for_desired_state(running.desired_state))
+        return _wait_and_finalize(context, session, node.name, running.turn), (
+            session,
+            running.turn,
+        )
+
     context.emit(
         TurnStartedEvent,
         node=node.name,
-        session_name=running_turn.session_name,
-        turn_key=running_turn.turn_key,
-        attempt=running_turn.attempt,
+        session_name=running.turn.session_name,
+        turn_key=running.turn.turn_key,
+        attempt=running.turn.attempt,
         agent=session.agent,
-        prompt_path=running_turn.prompt_file,
     )
-    return _wait_and_finalize(context, session, node.name, running_turn), (session, running_turn)
+    _cancel_if_inactive(context, session, running.turn, desired_state=running.desired_state)
+    return _wait_and_finalize(context, session, node.name, running.turn), (session, running.turn)
 
 
 def mark_turn_failed(context: RunContext, turn_key: str) -> None:

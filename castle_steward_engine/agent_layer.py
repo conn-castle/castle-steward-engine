@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 import subprocess
+import time
 from datetime import datetime
 from pathlib import Path
-from typing import Protocol
+from typing import Final, Protocol
 
 from pydantic import (
     AwareDatetime,
@@ -16,6 +17,8 @@ from pydantic import (
     ValidationError,
 )
 
+from castle_steward_engine.errors import AgentLayerError, NoProviderConversationError
+from castle_steward_engine.waiters import WaiterGroup
 from castle_steward_engine.waits import NonBlankStr
 from castle_steward_engine.workflow import AgentSpec, AvailableAgent, QuotaReading, QuotaSnapshot
 
@@ -24,6 +27,7 @@ DEFAULT_DISPATCH_MAX_DEPTH = 1
 ALREADY_STARTED_EXIT_CODE = 82
 EXIT_QUOTA_PARTIAL = 84
 EXIT_QUOTA_NONE = 85
+TERMINAL_DISPATCH_STATES: Final[frozenset[str]] = frozenset({"completed", "failed", "cancelled"})
 _NO_PROVIDER_CONVERSATION_PATTERNS = (
     "no provider conversation",
     "no conversation to continue",
@@ -31,27 +35,14 @@ _NO_PROVIDER_CONVERSATION_PATTERNS = (
     "conversation does not exist",
     "never started",
 )
-
-
-class AgentLayerError(RuntimeError):
-    """Raised when an `al dispatch` subprocess fails."""
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        returncode: int | None = None,
-        stdout: str = "",
-        stderr: str = "",
-    ) -> None:
-        super().__init__(message)
-        self.returncode = returncode
-        self.stdout = stdout
-        self.stderr = stderr
-
-
-class NoProviderConversationError(AgentLayerError):
-    """Raised when `reserve_continue` fails because no provider conversation exists."""
+_PROVIDER_ACCEPTANCE_UNKNOWN_PATTERNS = (
+    "no provider session id was recorded",
+    "provider acceptance is unknown",
+)
+# Retry transient local `al dispatch wait` crashes (e.g., brief CLI glitch) before failing;
+# each retry inspects the remote dispatch first so already-terminated runs return immediately.
+_MAX_UNEXPECTED_WAITER_DEATHS = 10
+_UNEXPECTED_WAITER_BACKOFF_SECONDS = 0.05
 
 
 class DispatchResult(BaseModel):
@@ -69,6 +60,11 @@ class DispatchResult(BaseModel):
     error: str | None = None
     termination_confirmed: bool = False
     condition_met: bool | None = None
+
+    @property
+    def is_confirmed_terminal(self) -> bool:
+        """True iff this dispatch reached a terminal state with confirmed termination."""
+        return self.state in TERMINAL_DISPATCH_STATES and self.termination_confirmed
 
 
 class AgentLayerClient(Protocol):
@@ -104,9 +100,17 @@ class AgentLayerClient(Protocol):
         prompt_file: Path,
     ) -> DispatchResult: ...
 
-    def wait(self, workdir: Path, invocation_id: str) -> DispatchResult: ...
+    def wait(
+        self, workdir: Path, invocation_id: str, *, condition: str = "termination_confirmed"
+    ) -> DispatchResult: ...
+
+    def cancel(self, workdir: Path, invocation_id: str) -> DispatchResult: ...
 
     def inspect(self, workdir: Path, invocation_id: str) -> DispatchResult: ...
+
+    def detach(self) -> None: ...
+
+    def is_detaching(self) -> bool: ...
 
 
 class _WireModel(BaseModel):
@@ -160,6 +164,11 @@ def _configured_opt(cfg: object) -> object:
 def _looks_like_no_provider_conversation(text: str) -> bool:
     lower = text.lower()
     return any(needle in lower for needle in _NO_PROVIDER_CONVERSATION_PATTERNS)
+
+
+def _looks_like_provider_acceptance_unknown(text: str) -> bool:
+    lower = text.lower()
+    return any(needle in lower for needle in _PROVIDER_ACCEPTANCE_UNKNOWN_PATTERNS)
 
 
 def _window_pace(w: _QuotaWindow, now: datetime | None) -> float | None:
@@ -243,10 +252,24 @@ def _to_quota_snapshot(response: _QuotaResponse) -> QuotaSnapshot:
 
 
 class AgentLayer:
-    """Thin `al -q dispatch` wrapper."""
+    """Thin `al -q dispatch` wrapper with instance-scoped waiter tracking."""
 
-    def __init__(self, executable: str = DEFAULT_AGENT_LAYER_EXECUTABLE) -> None:
+    def __init__(
+        self,
+        executable: str = DEFAULT_AGENT_LAYER_EXECUTABLE,
+        *,
+        waiters: WaiterGroup | None = None,
+    ) -> None:
         self._executable = executable
+        self._waiters = waiters if waiters is not None else WaiterGroup()
+
+    def detach(self) -> None:
+        """Terminate only tracked local wait subprocesses (leaving remote workers untouched)."""
+        self._waiters.detach()
+
+    def is_detaching(self) -> bool:
+        """True once `detach()` has been called on this client's waiter group."""
+        return self._waiters.is_detaching
 
     def _run(
         self,
@@ -365,7 +388,16 @@ class AgentLayer:
         try:
             proc = self._run(["reserve", "--continue", handle], workdir=workdir)
         except AgentLayerError as exc:
-            if _looks_like_no_provider_conversation(f"{exc} {exc.stderr} {exc.stdout}"):
+            combined = f"{exc} {exc.stderr} {exc.stdout}"
+            if _looks_like_provider_acceptance_unknown(combined):
+                raise NoProviderConversationError(
+                    str(exc),
+                    returncode=exc.returncode,
+                    stdout=exc.stdout,
+                    stderr=exc.stderr,
+                    provider_acceptance_unknown=True,
+                ) from exc
+            if _looks_like_no_provider_conversation(combined):
                 raise NoProviderConversationError(
                     str(exc), returncode=exc.returncode, stdout=exc.stdout, stderr=exc.stderr
                 ) from exc
@@ -393,15 +425,52 @@ class AgentLayer:
             return self.inspect(workdir, reservation_id)
         return DispatchResult.model_validate_json(proc.stdout)
 
-    def wait(self, workdir: Path, invocation_id: str) -> DispatchResult:
+    def wait(
+        self,
+        workdir: Path,
+        invocation_id: str,
+        *,
+        condition: str = "termination_confirmed",
+    ) -> DispatchResult:
+        cmd = [
+            self._executable,
+            "-q",
+            "dispatch",
+            "wait",
+            invocation_id,
+            "--condition",
+            condition,
+        ]
+        unexpected_deaths = 0
         while True:
-            proc = self._run(
-                ["wait", invocation_id, "--condition", "termination_confirmed"],
-                workdir=workdir,
+            returncode, stdout, stderr = self._waiters.run_waiter(
+                cmd, cwd=workdir, label=invocation_id
             )
-            outcome = DispatchResult.model_validate_json(proc.stdout)
-            if outcome.condition_met is not False:
-                return outcome
+            if returncode == 0:
+                unexpected_deaths = 0
+                outcome = DispatchResult.model_validate_json(stdout)
+                if outcome.condition_met is not False:
+                    return outcome
+                continue
+
+            inspected = self.inspect(workdir, invocation_id)
+            if inspected.is_confirmed_terminal:
+                return inspected
+            unexpected_deaths += 1
+            if unexpected_deaths <= _MAX_UNEXPECTED_WAITER_DEATHS:
+                time.sleep(_UNEXPECTED_WAITER_BACKOFF_SECONDS)
+                continue
+            detail = (stderr or stdout).strip() or f"exit code {returncode}"
+            raise AgentLayerError(
+                f"`{' '.join(cmd)}` failed: {detail}",
+                returncode=returncode,
+                stdout=stdout,
+                stderr=stderr,
+            )
+
+    def cancel(self, workdir: Path, invocation_id: str) -> DispatchResult:
+        proc = self._run(["cancel", invocation_id], workdir=workdir)
+        return DispatchResult.model_validate_json(proc.stdout)
 
     def inspect(self, workdir: Path, invocation_id: str) -> DispatchResult:
         proc = self._run(["inspect", invocation_id], workdir=workdir)

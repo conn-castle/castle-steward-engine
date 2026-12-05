@@ -1,39 +1,40 @@
-"""SQLModel job/session/turn/reply store and per-job flock coordination."""
+"""SQLModel job/session/turn/wait store delegating per-job paths and locks to `JobDir`."""
 
 from __future__ import annotations
 
-import fcntl
 import json
-import os
-import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 from uuid import UUID
 
-from sqlalchemy import Connection, Engine, event
+from sqlalchemy import Connection, Engine, UniqueConstraint, delete, event
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import URL
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import registry
 from sqlmodel import Field, MetaData, Session, SQLModel, col, create_engine, or_, select, update
 from sqlmodel.sql.sqltypes import AutoString
 
+from castle_steward_engine.errors import (
+    JobNotFoundError,
+    JobStateError,
+    SchemaVersionError,
+)
+from castle_steward_engine.job_dir import (
+    DEFAULT_JOB_LOCK_RETRY_ATTEMPTS,
+    JobDir,
+    default_state_dir,
+)
+from castle_steward_engine.status import DesiredState, TerminalTurnStatus, TurnStatus
 from castle_steward_engine.workflow import AgentSpec, validate_allowed_skills
 
-TurnStatus = Literal["reserved", "running", "completed", "failed", "cancelled"]
-
-_DEFAULT_STATE_DIR_NAME = "castle-steward-engine"
-_DB_FILENAME = "engine.db"
-_LOCKS_DIRNAME = "locks"
-_SESSIONS_DIRNAME = "sessions"
-_ARTIFACTS_DIRNAME = "artifacts"
-_EVENTS_DIRNAME = "events"
+# Allow concurrent readers/writers to wait up to 30s on SQLite WAL busy contention.
 SQLITE_BUSY_TIMEOUT_SECONDS = 30.0
-_LOCK_FILE_MODE = 0o600
-_JOB_LOCK_RETRY_ATTEMPTS = 10
-_JOB_LOCK_RETRY_DELAY_SECONDS = 0.005
 
 _NAMING_CONVENTION: dict[str, str] = {
     "ix": "ix_%(column_0_label)s",
@@ -59,26 +60,29 @@ class JobRecord(_StoreBase, table=True):
 
     job_id: UUID = Field(primary_key=True)
     workflow: str
-    workflow_version: str
     input_json: str
+    desired_state: DesiredState = Field(default="active", sa_type=AutoString)
     last_error: str | None = None
-    stop_seq: int = 0
-    ack_seq: int = 0
     created_at: str
     updated_at: str
-
-    @property
-    def stop_pending(self) -> bool:
-        return self.stop_seq > self.ack_seq
+    ended_at: str | None = None
 
 
-class ReplyRecord(_StoreBase, table=True):
-    __tablename__ = "replies"
+class WaitRecord(_StoreBase, table=True):
+    __tablename__ = "waits"
+    __table_args__ = (
+        UniqueConstraint("job_id", "task_id", "ordinal", name="uq_waits_job_task_ordinal"),
+    )
 
     job_id: UUID = Field(primary_key=True)
     wait_id: str = Field(primary_key=True)
-    reply_json: str
-    answered_at: str
+    node: str
+    task_id: str
+    ordinal: int
+    wait_json: str
+    opened_at: str
+    reply_json: str | None = None
+    answered_at: str | None = None
 
 
 class SessionRecord(_StoreBase, table=True):
@@ -133,6 +137,42 @@ class TurnRecord(_StoreBase, table=True):
         return Path(self.prompt_path)
 
 
+@dataclass(frozen=True)
+class StateTransition:
+    """Result of an atomic `jobs.desired_state` update."""
+
+    previous_state: DesiredState
+    had_error: bool
+    job: JobRecord
+
+
+@dataclass(frozen=True)
+class EndResult:
+    """Result of an atomic `jobs.ended_at` stamp."""
+
+    newly_ended: bool
+    ended_at: str | None
+
+
+@dataclass(frozen=True)
+class LaunchClaim:
+    """Result of atomically fencing a reserved turn before launch."""
+
+    can_launch: bool
+    turn: TurnRecord
+    desired_state: DesiredState
+    cancelled_now: bool
+
+
+@dataclass(frozen=True)
+class RunningTransition:
+    """Result of atomically promoting a reserved turn to running."""
+
+    transitioned: bool
+    turn: TurnRecord
+    desired_state: DesiredState
+
+
 INCLUDE_TABLES: frozenset[str] = frozenset(METADATA.tables)
 
 
@@ -142,18 +182,31 @@ def include_name(name: str | None, type_: str, parent_names: Mapping[Any, str | 
     return type_ != "table" or name in INCLUDE_TABLES
 
 
-def default_state_dir() -> Path:
-    """Return default engine state directory (~/.local/state/castle-steward-engine)."""
-    xdg = os.environ.get("XDG_STATE_HOME")
-    base = Path(xdg) if xdg else Path.home() / ".local" / "state"
-    return base / _DEFAULT_STATE_DIR_NAME
-
-
 def _utc_now() -> str:
     return datetime.now(UTC).isoformat()
 
 
-def _create_engine(url: URL) -> Engine:
+def _migrations_dir() -> Path:
+    return Path(__file__).resolve().parent / "migrations"
+
+
+@lru_cache(maxsize=1)
+def _migration_script_info() -> tuple[str, frozenset[str]]:
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    config = Config()
+    config.set_main_option("script_location", str(_migrations_dir()))
+    script = ScriptDirectory.from_config(config)
+    head = script.get_current_head()
+    if head is None:
+        raise RuntimeError("Alembic migrations directory has no head revision")
+    known = frozenset(revision.revision for revision in script.walk_revisions())
+    return head, known
+
+
+def create_sqlite_engine(url: URL) -> Engine:
+    """Create a SQLAlchemy engine configured for SQLite WAL, NORMAL sync, and BEGIN IMMEDIATE."""
     connect_args = (
         {"timeout": SQLITE_BUSY_TIMEOUT_SECONDS} if url.get_backend_name() == "sqlite" else {}
     )
@@ -177,25 +230,17 @@ def _create_engine(url: URL) -> Engine:
     return engine
 
 
-class JobBusyError(RuntimeError):
-    """Raised when another runner already holds the exclusive lock for a job."""
-
-
-class JobNotFoundError(KeyError):
-    """Raised when a job ID does not exist in the store."""
-
-
 class Store:
-    """Owns SQLModel engine metadata (separate from SqliteSaver) and per-job flock locks."""
+    """Owns SQLModel engine metadata (separate from SqliteSaver) and delegates layout to JobDir."""
 
     def __init__(self, state_dir: Path | None = None) -> None:
-        self.state_dir = (state_dir or default_state_dir()).resolve()
-        self.db_path = self.state_dir / _DB_FILENAME
-        self.locks_dir = self.state_dir / _LOCKS_DIRNAME
-        self.sessions_dir = self.state_dir / _SESSIONS_DIRNAME
-        self.locks_dir.mkdir(parents=True, exist_ok=True)
-        self.sessions_dir.mkdir(parents=True, exist_ok=True)
-        self._engine = _create_engine(URL.create("sqlite", database=str(self.db_path)))
+        self.job_dir = JobDir(state_dir or default_state_dir())
+        self.state_dir = self.job_dir.root
+        self.db_path = self.job_dir.db_path
+        self.locks_dir = self.job_dir.locks_dir
+        self.sessions_dir = self.job_dir.sessions_dir
+        self.job_dir.ensure_runtime_dirs()
+        self._engine = create_sqlite_engine(URL.create("sqlite", database=str(self.db_path)))
         self._read_engine = self._engine.execution_options(isolation_level="AUTOCOMMIT")
         try:
             self._migrate()
@@ -204,15 +249,13 @@ class Store:
             raise
 
     def session_dir(self, session_id: str) -> Path:
-        return self.sessions_dir / session_id
+        return self.job_dir.session_dir(session_id)
 
     def artifacts_dir(self, job_id: UUID) -> Path:
-        path = self.state_dir / _ARTIFACTS_DIRNAME / str(job_id)
-        path.mkdir(parents=True, exist_ok=True)
-        return path
+        return self.job_dir.artifacts_dir(job_id)
 
     def events_path(self, job_id: UUID) -> Path:
-        return self.state_dir / _EVENTS_DIRNAME / f"{job_id}.jsonl"
+        return self.job_dir.events_path(job_id)
 
     def close(self) -> None:
         self._engine.dispose()
@@ -223,82 +266,75 @@ class Store:
     def _read_session(self) -> Session:
         return Session(self._read_engine)
 
+    def _check_revision_supported(
+        self, current: str | None, script_head: str, known_revisions: frozenset[str]
+    ) -> None:
+        if current is not None and current not in known_revisions:
+            raise SchemaVersionError(
+                f"Database schema revision {current!r} is unknown or newer than installed code "
+                f"(head {script_head!r}). Use a matching or newer engine release."
+            )
+
     def _migrate(self) -> None:
         from alembic import command
         from alembic.config import Config
         from alembic.runtime.migration import MigrationContext
-        from alembic.script import ScriptDirectory
 
-        cfg = Config()
-        cfg.set_main_option("script_location", str(Path(__file__).resolve().parent / "migrations"))
-        script_head = ScriptDirectory.from_config(cfg).get_current_head()
-        if script_head is None:
-            raise RuntimeError("Alembic migrations directory has no head revision")
+        script_head, known_revisions = _migration_script_info()
 
         with self._read_engine.connect() as read_conn:
-            if MigrationContext.configure(read_conn).get_current_revision() == script_head:
-                return
+            current = MigrationContext.configure(read_conn).get_current_revision()
+        if current == script_head:
+            return
+        self._check_revision_supported(current, script_head, known_revisions)
 
         with self._engine.begin() as conn:
-            cfg.attributes["connection"] = conn
-            command.upgrade(cfg, "head")
             current = MigrationContext.configure(conn).get_current_revision()
-            if current != script_head:
+            if current == script_head:
+                return
+            self._check_revision_supported(current, script_head, known_revisions)
+            config = Config()
+            config.set_main_option("script_location", str(_migrations_dir()))
+            config.attributes["connection"] = conn
+            command.upgrade(config, "head")
+            after = MigrationContext.configure(conn).get_current_revision()
+            if after != script_head:
                 raise RuntimeError(
-                    f"Database migration left revision at {current!r}, expected {script_head!r}"
+                    f"Database migration left revision at {after!r}, expected {script_head!r}"
                 )
 
     @contextmanager
-    def job_lock(self, job_id: UUID) -> Iterator[None]:
+    def job_lock(
+        self,
+        job_id: UUID,
+        *,
+        retry_attempts: int = DEFAULT_JOB_LOCK_RETRY_ATTEMPTS,
+    ) -> Iterator[None]:
         """Acquire a non-blocking exclusive flock for `job_id`, raising JobBusyError if held."""
-        fd = os.open(self.locks_dir / f"{job_id}.lock", os.O_CREAT | os.O_RDWR, _LOCK_FILE_MODE)
-        try:
-            for attempt in range(_JOB_LOCK_RETRY_ATTEMPTS):
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError as exc:
-                    if attempt + 1 == _JOB_LOCK_RETRY_ATTEMPTS:
-                        raise JobBusyError(f"Job {job_id} is already running") from exc
-                    time.sleep(_JOB_LOCK_RETRY_DELAY_SECONDS)
-            try:
-                yield
-            finally:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
+        with self.job_dir.job_lock(job_id, retry_attempts=retry_attempts):
+            yield
 
     def is_running(self, job_id: UUID) -> bool:
-        """Non-blocking probe via LOCK_SH | LOCK_NB to check if a job is currently running."""
-        path = self.locks_dir / f"{job_id}.lock"
-        if not path.exists():
-            return False
-        fd = os.open(path, os.O_RDONLY)
-        try:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return True
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            return False
-        finally:
-            os.close(fd)
+        """Non-blocking probe to check if a runner currently holds the exclusive lock."""
+        return self.job_dir.is_running(job_id)
 
-    def create_job(
-        self, job_id: UUID, *, workflow: str, workflow_version: str, input_json: str
-    ) -> JobRecord:
+    def create_job(self, job_id: UUID, *, workflow: str, input_json: str) -> JobRecord:
         now = _utc_now()
         job = JobRecord(
             job_id=job_id,
             workflow=workflow,
-            workflow_version=workflow_version,
             input_json=input_json,
+            desired_state="active",
             created_at=now,
             updated_at=now,
         )
         with self._write_session() as session:
             session.add(job)
-            session.commit()
+            try:
+                session.commit()
+            except IntegrityError as exc:
+                session.rollback()
+                raise JobStateError(f"Job {job_id} already exists") from exc
         return job
 
     def get_job(self, job_id: UUID) -> JobRecord:
@@ -308,31 +344,55 @@ class Store:
             raise JobNotFoundError(f"Unknown job: {job_id}")
         return job
 
-    def request_stop(self, job_id: UUID) -> None:
+    def transition_desired_state(
+        self,
+        job_id: UUID,
+        desired_state: DesiredState,
+        *,
+        allowed_from: tuple[DesiredState, ...],
+        clear_last_error: bool = False,
+    ) -> StateTransition:
+        """Atomically validate and update `desired_state` inside a single write transaction."""
         with self._write_session() as session:
-            result = session.exec(
-                update(JobRecord)
-                .where(col(JobRecord.job_id) == job_id)
-                .values(stop_seq=col(JobRecord.stop_seq) + 1, updated_at=_utc_now())
-            )
-            if result.rowcount == 0:
+            job = session.get(JobRecord, job_id)
+            if job is None:
                 raise JobNotFoundError(f"Unknown job: {job_id}")
-            session.commit()
-
-    def is_stop_pending(self, job_id: UUID) -> bool:
-        return self.get_job(job_id).stop_pending
-
-    def ack_stop(self, job_id: UUID) -> None:
-        with self._write_session() as session:
-            session.exec(
-                update(JobRecord)
-                .where(
-                    col(JobRecord.job_id) == job_id,
-                    col(JobRecord.stop_seq) > col(JobRecord.ack_seq),
+            if job.ended_at is not None:
+                raise JobStateError(f"Job {job_id} has already ended")
+            if job.desired_state not in allowed_from:
+                raise JobStateError(
+                    f"Cannot transition job {job_id} from {job.desired_state!r} "
+                    f"to {desired_state!r}"
                 )
-                .values(ack_seq=col(JobRecord.stop_seq), updated_at=_utc_now())
-            )
+            previous_state = job.desired_state
+            had_error = job.last_error is not None
+            job.desired_state = desired_state
+            if clear_last_error:
+                job.last_error = None
+            job.updated_at = _utc_now()
             session.commit()
+            return StateTransition(previous_state=previous_state, had_error=had_error, job=job)
+
+    def mark_ended(
+        self,
+        job_id: UUID,
+        *,
+        expected_desired_states: tuple[DesiredState, ...] = ("active", "paused"),
+    ) -> EndResult:
+        """Atomically stamp `ended_at` iff unset and `desired_state` matches expected states."""
+        now = _utc_now()
+        with self._write_session() as session:
+            job = session.get(JobRecord, job_id)
+            if job is None:
+                raise JobNotFoundError(f"Unknown job: {job_id}")
+            if job.ended_at is not None:
+                return EndResult(newly_ended=False, ended_at=job.ended_at)
+            if job.desired_state not in expected_desired_states:
+                return EndResult(newly_ended=False, ended_at=None)
+            job.ended_at = now
+            job.updated_at = now
+            session.commit()
+            return EndResult(newly_ended=True, ended_at=now)
 
     def set_last_error(self, job_id: UUID, error: str | None) -> None:
         with self._write_session() as session:
@@ -343,34 +403,118 @@ class Store:
             job.updated_at = _utc_now()
             session.commit()
 
-    def record_reply(self, job_id: UUID, wait_id: str, reply_json: str) -> None:
+    def record_wait(
+        self,
+        *,
+        job_id: UUID,
+        wait_id: str,
+        node: str,
+        task_id: str,
+        ordinal: int,
+        wait_json: str,
+    ) -> bool:
+        """Insert a wait row with `ON CONFLICT DO NOTHING`; return True iff newly inserted."""
         with self._engine.begin() as conn:
             if conn.dialect.name != "sqlite":
-                raise NotImplementedError(f"Reply upsert unsupported for {conn.dialect.name!r}")
-            stmt = sqlite_insert(ReplyRecord).values(
-                job_id=job_id, wait_id=wait_id, reply_json=reply_json, answered_at=_utc_now()
+                raise NotImplementedError(f"Wait insert unsupported for {conn.dialect.name!r}")
+            stmt = (
+                sqlite_insert(WaitRecord)
+                .values(
+                    job_id=job_id,
+                    wait_id=wait_id,
+                    node=node,
+                    task_id=task_id,
+                    ordinal=ordinal,
+                    wait_json=wait_json,
+                    opened_at=_utc_now(),
+                )
+                .on_conflict_do_nothing()
             )
-            conn.execute(
-                stmt.on_conflict_do_update(
-                    index_elements=["job_id", "wait_id"],
-                    set_={
-                        "reply_json": stmt.excluded.reply_json,
-                        "answered_at": stmt.excluded.answered_at,
-                    },
+            result = conn.execute(stmt)
+            return bool(result.rowcount)
+
+    def get_wait(self, job_id: UUID, wait_id: str) -> WaitRecord | None:
+        with self._read_session() as session:
+            return session.get(WaitRecord, (job_id, wait_id))
+
+    def get_wait_by_task(self, job_id: UUID, task_id: str, ordinal: int) -> WaitRecord | None:
+        with self._read_session() as session:
+            return session.exec(
+                select(WaitRecord).where(
+                    col(WaitRecord.job_id) == job_id,
+                    col(WaitRecord.task_id) == task_id,
+                    col(WaitRecord.ordinal) == ordinal,
+                )
+            ).one_or_none()
+
+    def list_waits(self, job_id: UUID) -> list[WaitRecord]:
+        with self._read_session() as session:
+            return list(
+                session.exec(
+                    select(WaitRecord)
+                    .where(col(WaitRecord.job_id) == job_id)
+                    .order_by(col(WaitRecord.opened_at).asc(), col(WaitRecord.ordinal).asc())
+                ).all()
+            )
+
+    def list_unanswered_waits(self, job_id: UUID) -> list[WaitRecord]:
+        with self._read_session() as session:
+            return list(
+                session.exec(
+                    select(WaitRecord)
+                    .where(
+                        col(WaitRecord.job_id) == job_id,
+                        col(WaitRecord.answered_at).is_(None),
+                    )
+                    .order_by(col(WaitRecord.opened_at).asc(), col(WaitRecord.ordinal).asc())
+                ).all()
+            )
+
+    def record_reply(self, job_id: UUID, wait_id: str, reply_json: str) -> bool:
+        """Atomically answer an unanswered wait row for a non-ended job; return True iff updated."""
+        with self._write_session() as session:
+            job = session.get(JobRecord, job_id)
+            if job is None:
+                raise JobNotFoundError(f"Unknown job: {job_id}")
+            if job.ended_at is not None:
+                raise JobStateError(f"Cannot reply to ended job {job_id}")
+            result = session.exec(
+                update(WaitRecord)
+                .where(
+                    col(WaitRecord.job_id) == job_id,
+                    col(WaitRecord.wait_id) == wait_id,
+                    col(WaitRecord.answered_at).is_(None),
+                )
+                .values(reply_json=reply_json, answered_at=_utc_now())
+            )
+            session.commit()
+            return bool(result.rowcount)
+
+    def delete_unanswered_wait(self, job_id: UUID, wait_id: str) -> bool:
+        """Delete a stale unanswered wait row; return True iff deleted."""
+        with self._write_session() as session:
+            result = session.exec(
+                delete(WaitRecord).where(
+                    col(WaitRecord.job_id) == job_id,
+                    col(WaitRecord.wait_id) == wait_id,
+                    col(WaitRecord.answered_at).is_(None),
                 )
             )
+            session.commit()
+            return bool(result.rowcount)
 
     def get_replies(self, job_id: UUID, wait_ids: Sequence[str]) -> dict[str, str]:
         if not wait_ids:
             return {}
         with self._read_session() as session:
             rows = session.exec(
-                select(ReplyRecord.wait_id, ReplyRecord.reply_json).where(
-                    col(ReplyRecord.job_id) == job_id,
-                    col(ReplyRecord.wait_id).in_(wait_ids),
+                select(WaitRecord.wait_id, WaitRecord.reply_json).where(
+                    col(WaitRecord.job_id) == job_id,
+                    col(WaitRecord.wait_id).in_(wait_ids),
+                    col(WaitRecord.reply_json).is_not(None),
                 )
             ).all()
-        return dict(rows)
+        return {wait_id: raw for wait_id, raw in rows if raw is not None}
 
     def get_session(self, job_id: UUID, session_name: str) -> SessionRecord | None:
         with self._read_session() as session:
@@ -428,29 +572,120 @@ class Store:
         with self._read_session() as session:
             return session.exec(stmt).first() is None
 
-    def create_session_and_turn(self, session: SessionRecord, turn: TurnRecord) -> None:
+    def create_session_and_turn(self, session_record: SessionRecord, turn: TurnRecord) -> None:
         """Atomically record a newly reserved session and its first turn."""
-        with self._write_session() as db:
-            db.add_all((session, turn))
-            db.commit()
+        with self._write_session() as session:
+            session.add_all((session_record, turn))
+            session.commit()
 
     def update_session_handle_and_create_turn(
         self, job_id: UUID, session_name: str, al_handle: str, turn: TurnRecord
     ) -> SessionRecord:
         """Atomically replace a dead initial handle (keeping session_id immutable) and add turn."""
-        with self._write_session() as db:
-            rec = db.get(SessionRecord, (job_id, session_name))
-            if rec is None:
+        with self._write_session() as session:
+            record = session.get(SessionRecord, (job_id, session_name))
+            if record is None:
                 raise LookupError(f"Unknown session {session_name!r} for job {job_id}")
-            rec.al_handle = al_handle
-            db.add(turn)
-            db.commit()
-            return rec
+            record.al_handle = al_handle
+            session.add(turn)
+            session.commit()
+            return record
 
     def create_turn(self, turn: TurnRecord) -> None:
-        with self._write_session() as db:
-            db.add(turn)
-            db.commit()
+        with self._write_session() as session:
+            session.add(turn)
+            session.commit()
+
+    def finalize_turn(
+        self,
+        job_id: UUID,
+        turn_key: str,
+        attempt: int,
+        status: TerminalTurnStatus,
+    ) -> bool:
+        """Atomically transition an active (`reserved`/`running`) turn to a terminal status."""
+        with self._write_session() as session:
+            result = session.exec(
+                update(TurnRecord)
+                .where(
+                    col(TurnRecord.job_id) == job_id,
+                    col(TurnRecord.turn_key) == turn_key,
+                    col(TurnRecord.attempt) == attempt,
+                    col(TurnRecord.status).in_(("reserved", "running")),
+                )
+                .values(status=status, completed_at=_utc_now())
+            )
+            session.commit()
+            return bool(result.rowcount)
+
+    def claim_turn_for_launch(
+        self,
+        job_id: UUID,
+        turn_key: str,
+        attempt: int,
+        *,
+        cancel_if_inactive: bool,
+    ) -> LaunchClaim:
+        """Atomically verify job is active and turn is `reserved` before launching."""
+        with self._write_session() as session:
+            job = session.get(JobRecord, job_id)
+            if job is None:
+                raise JobNotFoundError(f"Unknown job: {job_id}")
+            turn = session.get(TurnRecord, (job_id, turn_key, attempt))
+            if turn is None:
+                raise LookupError(f"Unknown turn {turn_key!r} (attempt {attempt}) for job {job_id}")
+            if job.ended_at is not None or job.desired_state != "active":
+                cancelled_now = False
+                if cancel_if_inactive and turn.status == "reserved":
+                    turn.status = "cancelled"
+                    turn.completed_at = _utc_now()
+                    session.commit()
+                    cancelled_now = True
+                return LaunchClaim(
+                    can_launch=False,
+                    turn=turn,
+                    desired_state=job.desired_state,
+                    cancelled_now=cancelled_now,
+                )
+            return LaunchClaim(
+                can_launch=turn.status == "reserved",
+                turn=turn,
+                desired_state=job.desired_state,
+                cancelled_now=False,
+            )
+
+    def mark_turn_running(
+        self,
+        job_id: UUID,
+        turn_key: str,
+        attempt: int,
+        *,
+        al_handle: str,
+        al_invocation_id: str,
+    ) -> RunningTransition:
+        """Atomically promote a `reserved` turn to `running` without overwriting terminal states."""
+        with self._write_session() as session:
+            job = session.get(JobRecord, job_id)
+            if job is None:
+                raise JobNotFoundError(f"Unknown job: {job_id}")
+            turn = session.get(TurnRecord, (job_id, turn_key, attempt))
+            if turn is None:
+                raise LookupError(f"Unknown turn {turn_key!r} (attempt {attempt}) for job {job_id}")
+            if turn.status != "reserved":
+                return RunningTransition(
+                    transitioned=False,
+                    turn=turn,
+                    desired_state=job.desired_state,
+                )
+            turn.status = "running"
+            turn.al_handle = al_handle
+            turn.al_invocation_id = al_invocation_id
+            session.commit()
+            return RunningTransition(
+                transitioned=True,
+                turn=turn,
+                desired_state=job.desired_state,
+            )
 
     def update_turn_status(
         self,
@@ -463,8 +698,8 @@ class Store:
         al_invocation_id: str | None = None,
         completed: bool = False,
     ) -> TurnRecord:
-        with self._write_session() as db:
-            turn = db.get(TurnRecord, (job_id, turn_key, attempt))
+        with self._write_session() as session:
+            turn = session.get(TurnRecord, (job_id, turn_key, attempt))
             if turn is None:
                 raise LookupError(f"Unknown turn {turn_key!r} (attempt {attempt}) for job {job_id}")
             turn.status = status
@@ -474,5 +709,5 @@ class Store:
                 turn.al_invocation_id = al_invocation_id
             if completed:
                 turn.completed_at = _utc_now()
-            db.commit()
+            session.commit()
             return turn

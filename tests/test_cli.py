@@ -6,6 +6,7 @@ import asyncio
 import json
 import sys
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 from mcp.client.session import ClientSession
@@ -27,17 +28,14 @@ class _TinyState(BaseModel):
     input: _TinyInput
 
 
-def test_cli_workflows_settings_start_inspect_and_stop(
+def test_cli_workflows_settings_start_inspect_pause_resume_and_abandon(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     assert main(["workflows"]) == 0
     wfs = json.loads(capsys.readouterr().out)
-    assert {(item["name"], item["version"]) for item in wfs} >= {
-        ("code-and-ship", "0.0.10"),
-        ("code", "0.0.10"),
-        ("ship", "0.0.10"),
-        ("single-agent-code", "0.0.10"),
-    }
+    by_name = {item["name"]: item for item in wfs}
+    assert set(by_name) >= {"code-and-ship", "code", "ship", "single-agent-code"}
+    assert "input_schema" in by_name["code-and-ship"] and by_name["code-and-ship"]["nodes"]
 
     env_state = tmp_path / "env-state"
     cli_state = tmp_path / "cli-state"
@@ -48,25 +46,36 @@ def test_cli_workflows_settings_start_inspect_and_stop(
     settings = EngineSettings()
     assert settings.state_dir == env_state and settings.agent_layer_executable == "custom-al"
 
-    inp = json.dumps({"task": "demo", "checkout": str(tmp_path)})
+    inp = json.dumps({"task": "demo task\nsecond line", "checkout": str(tmp_path)})
+    explicit_id = str(uuid4())
     # Uses STEW_ENGINE_STATE_DIR when --state-dir is omitted
-    assert main(["start", "code-and-ship", "--input", inp]) == 0
-    job_id = json.loads(capsys.readouterr().out)["job_id"]
+    assert main(["start", "code-and-ship", "--job-id", explicit_id, "--input", inp]) == 0
+    started = json.loads(capsys.readouterr().out)
+    assert started == {
+        "job_id": explicit_id,
+        "workflow": "code-and-ship",
+        "group": tmp_path.name,
+        "title": "demo task",
+    }
     assert (env_state / "engine.db").is_file()
 
-    assert main(["inspect", job_id]) == 0
-    assert json.loads(capsys.readouterr().out)["phase"] == "pending"
-    assert main(["inspect", job_id, "--waits"]) == 0
+    assert main(["inspect", explicit_id]) == 0
+    assert json.loads(capsys.readouterr().out)["phase"] == "queued"
+    assert main(["inspect", explicit_id, "--waits"]) == 0
     assert json.loads(capsys.readouterr().out) == []
-    assert main(["events", job_id]) == 0
-    assert json.loads(capsys.readouterr().out) == []
+    assert main(["events", explicit_id]) == 0
+    created_events = json.loads(capsys.readouterr().out)
+    assert [ev["type"] for ev in created_events] == ["job_created"]
     assert main(["events", "00000000-0000-0000-0000-000000000000"]) == 1
     assert json.loads(capsys.readouterr().err)["error"] == "JobNotFoundError"
 
-    assert main(["stop", job_id]) == 0
-    capsys.readouterr()
-    assert main(["inspect", job_id]) == 0
-    assert json.loads(capsys.readouterr().out)["phase"] == "stopped"
+    assert main(["pause", explicit_id]) == 0
+    assert json.loads(capsys.readouterr().out)["phase"] == "paused"
+    assert main(["resume", explicit_id]) == 0
+    assert json.loads(capsys.readouterr().out)["phase"] == "queued"
+    assert main(["abandon", explicit_id]) == 0
+    abandoned = json.loads(capsys.readouterr().out)
+    assert abandoned["phase"] == "abandoned" and abandoned["ended_at"] is not None
 
     # Explicit --state-dir overrides STEW_ENGINE_STATE_DIR
     assert main(["--state-dir", str(cli_state), "start", "code-and-ship", "--input", inp]) == 0
@@ -76,9 +85,9 @@ def test_cli_workflows_settings_start_inspect_and_stop(
     # Verify --after-seq and --limit against real Engine-emitted events.
     g: Graph[_TinyState] = Graph()
     g.step("prep", lambda _s, _j: {}).entry("prep").edge("prep", END)
-    wf = Workflow(name="tiny", version="1", input=_TinyInput, state=_TinyState, graph=g)
+    wf = Workflow(name="tiny", input=_TinyInput, state=_TinyState, graph=g)
     with Engine(state_dir=cli_state, workflows={"tiny": wf}) as eng:
-        ev_jid = eng.start("tiny", {})
+        ev_jid = eng.start("tiny", {}).job_id
         eng.run(ev_jid)
     assert (
         main(
@@ -88,7 +97,7 @@ def test_cli_workflows_settings_start_inspect_and_stop(
                 "events",
                 str(ev_jid),
                 "--after-seq",
-                "1",
+                "2",
                 "--limit",
                 "1",
             ]
@@ -96,11 +105,11 @@ def test_cli_workflows_settings_start_inspect_and_stop(
         == 0
     )
     ev_out = json.loads(capsys.readouterr().out)
-    assert len(ev_out) == 1 and ev_out[0]["seq"] == 2 and ev_out[0]["type"] == "step_started"
+    assert len(ev_out) == 1 and ev_out[0]["seq"] == 3 and ev_out[0]["type"] == "step_started"
 
     for cmd, flag in (
         (["start", "code-and-ship"], "--input"),
-        (["reply", job_id, "w"], "--value"),
+        (["reply", explicit_id, "w"], "--value"),
     ):
         for extra in ([], [flag, "{}", f"{flag}-file", "f"]):
             with pytest.raises(SystemExit) as exc:

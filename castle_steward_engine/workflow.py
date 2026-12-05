@@ -8,11 +8,12 @@ from dataclasses import dataclass, field
 from importlib.metadata import EntryPoint, entry_points
 from pathlib import Path
 from types import MappingProxyType
-from typing import Annotated, Any, Final, Self, TypeVar, overload
+from typing import Annotated, Any, Final, Literal, Self, TypeVar, overload
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
+from castle_steward_engine.errors import WorkflowNotFoundError
 from castle_steward_engine.waits import (
     ChoiceReply,
     ChoiceWait,
@@ -51,6 +52,60 @@ AppendList = Annotated[list[T], operator.add]
 
 
 # --- Public author-facing SDK ---
+
+
+class JobLabel(BaseModel):
+    """Display grouping and optional title derived from validated workflow input."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
+
+    group: NonBlankStr
+    title: NonBlankStr | None = None
+
+
+NodeKind = Literal["step", "agent", "wait"]
+
+
+class NodeDescription(BaseModel):
+    """Static metadata for one workflow graph node."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: NonBlankStr
+    kind: NodeKind
+    role: NonBlankStr | None = None
+
+
+class BranchDescription(BaseModel):
+    """Static outgoing conditional branch targets from one node."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    src: NonBlankStr
+    targets: dict[str, str]
+
+
+class FanOutDescription(BaseModel):
+    """Static fan-out edge from a dispatcher node to its target node."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    src: NonBlankStr
+    dst: NonBlankStr
+
+
+class WorkflowDescription(BaseModel):
+    """Static workflow topology and JSON schema for UI/CLI discovery."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: NonBlankStr
+    entry_node: NonBlankStr
+    nodes: list[NodeDescription]
+    edges: list[tuple[str, str]]
+    branches: list[BranchDescription]
+    fan_outs: list[FanOutDescription]
+    input_schema: dict[str, Any]
 
 
 class AgentSpec(BaseModel):
@@ -356,7 +411,7 @@ class Graph[S: BaseModel]:
         ask: Callable[[S], Wait],
         then: Callable[[S, Any], dict[str, Any]],
     ) -> Self:
-        """Register a human wait node (`ask` must be a pure function of state, re-run on resume)."""
+        """Register a human wait node (persisted on first interrupt; not re-called on resume)."""
         self._register_node(WaitNode(name=name, ask=ask, then=then))
         return self
 
@@ -476,16 +531,14 @@ class Workflow:
     """Registered workflow definition."""
 
     name: str
-    version: str
     input: type[BaseModel]
     state: type[BaseModel]
     graph: Graph[Any]
+    label: Callable[[Any], JobLabel] | None = None
 
     def __post_init__(self) -> None:
         if not self.name or not self.name.strip():
             raise ValueError("Workflow name must be non-empty")
-        if not self.version or not self.version.strip():
-            raise ValueError("Workflow version must be non-empty")
         if "input" not in self.state.model_fields:
             raise ValueError(f"Workflow state {self.state.__name__} must declare an 'input' field")
         self.graph.validate()
@@ -506,12 +559,47 @@ class Workflow:
         )
         return self.state.model_validate({"input": validated})
 
+    def resolve_label(self, validated_input: BaseModel) -> JobLabel:
+        """Derive a validated `JobLabel` for `validated_input`."""
+        if self.label is None:
+            return JobLabel(group=self.name, title=None)
+        derived = self.label(validated_input)
+        if not isinstance(derived, JobLabel):
+            raise TypeError(
+                f"Workflow {self.name!r} label callback must return JobLabel, "
+                f"got {type(derived).__name__}"
+            )
+        return derived
+
+    def describe(self) -> WorkflowDescription:
+        """Return static graph topology and input JSON schema for this workflow."""
+        assert self.graph.entry_node is not None
+        nodes: list[NodeDescription] = []
+        for node in self.graph.nodes.values():
+            if isinstance(node, StepNode):
+                nodes.append(NodeDescription(name=node.name, kind="step"))
+            elif isinstance(node, WaitNode):
+                nodes.append(NodeDescription(name=node.name, kind="wait"))
+            else:
+                nodes.append(NodeDescription(name=node.name, kind="agent", role=node.role.name))
+        return WorkflowDescription(
+            name=self.name,
+            entry_node=self.graph.entry_node,
+            nodes=nodes,
+            edges=list(self.graph.edges),
+            branches=[
+                BranchDescription(src=branch.src, targets=dict(branch.targets))
+                for branch in self.graph.branches
+            ],
+            fan_outs=[
+                FanOutDescription(src=fan_out.src, dst=fan_out.dst)
+                for fan_out in self.graph.fan_outs
+            ],
+            input_schema=self.input.model_json_schema(),
+        )
+
 
 # --- Workflow entry-point discovery ---
-
-
-class WorkflowNotFoundError(KeyError):
-    """Raised when a requested workflow entry point is not installed."""
 
 
 def _load_entry_point(ep: EntryPoint) -> Workflow:

@@ -307,7 +307,9 @@ def test_setup_filters_session_mcp_and_idempotent_already_merged_replay(
         },
     )
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
-        jid = eng.start("code-and-ship", _base_input(repo, orchestrator=AgentSpec(agent="legacy")))
+        jid = eng.start(
+            "code-and-ship", _base_input(repo, orchestrator=AgentSpec(agent="legacy"))
+        ).job_id
         with pytest.raises(ValueError, match="session_mcp"):
             eng.run(jid)
 
@@ -320,7 +322,7 @@ def test_setup_filters_session_mcp_and_idempotent_already_merged_replay(
         agent_layer=al_unignored,
         workflows=_WORKFLOWS,
     ) as eng:
-        jid_unignored = eng.start("code-and-ship", _base_input(unignored))
+        jid_unignored = eng.start("code-and-ship", _base_input(unignored)).job_id
         with pytest.raises(ValueError, match=r"not gitignored.*\.agent-layer/cache/"):
             eng.run(jid_unignored)
     assert not (unignored / ".agent-layer").exists()
@@ -449,7 +451,9 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
         ),
     )
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
-        jid = eng.start("code-and-ship", _base_input(repo, config={"allow_unattended_merge": True}))
+        jid = eng.start(
+            "code-and-ship", _base_input(repo, config={"allow_unattended_merge": True})
+        ).job_id
         job_ctx["jid"] = jid
         job_ctx["artifacts_dir"] = eng.store.artifacts_dir(jid)
         st = eng.run(jid)
@@ -530,7 +534,7 @@ def test_clean_code_reviews_skip_address_and_preserve_non_blocking(
         jid = eng.start(
             "code-and-ship",
             _base_input(repo, orchestrator=override_orch, config={"allow_unattended_merge": True}),
-        )
+        ).job_id
         st = eng.run(jid)
         assert st.phase == "completed" and st.state is not None
         data = cast(dict[str, Any], st.state)
@@ -604,27 +608,27 @@ def test_approval_request_human_approval_and_readiness_changed(
         with Engine(state_dir=tmp_path / f"st-{name}", agent_layer=al, workflows=_WORKFLOWS) as eng:
             jid = eng.start(
                 "code-and-ship", _base_input(repo, config={"allow_unattended_merge": unattended})
-            )
+            ).job_id
             st = eng.run(jid)
             if second_decision == "escalate":
                 gate_calls = [c for c in al.calls if c.expects_tool == "submit_gate_decision"]
                 assert len(gate_calls) == 2 and all(not c.is_continue for c in gate_calls)
                 assert len({c.handle for c in gate_calls}) == 2
                 w = st.pending_waits[0]
-                assert st.phase == "paused" and w.node == "escalate_pr_stuck"
+                assert st.phase == "waiting" and w.node == "escalate_pr_stuck"
                 assert isinstance(w.wait, waits.ChoiceWait) and w.wait.is_escalation is True
                 eng.reply(jid, w.wait_id, {"choice": "abort"})
                 aborted = eng.run(jid)
                 assert aborted.phase == "completed"
                 return st, json.loads(gh_file.read_text())
             w = st.pending_waits[0]
-            assert st.phase == "paused" and w.node == "ask_pr_approval"
+            assert st.phase == "waiting" and w.node == "ask_pr_approval"
             assert isinstance(w.wait, waits.ChoiceWait) and w.wait.is_escalation is False
             eng.reply(jid, w.wait_id, {"choice": "approve" if approve else "decline"})
             st = eng.run(jid)
             if flip_dirty:
                 # merge_exact_head bounces directly to check_readiness without re-running ship_pr
-                assert st.phase == "paused" and ships == 1 and gates == 2
+                assert st.phase == "waiting" and ships == 1 and gates == 2
                 gate_calls = [c for c in al.calls if c.expects_tool == "submit_gate_decision"]
                 assert len(gate_calls) == 2 and all(not c.is_continue for c in gate_calls)
                 assert len({c.handle for c in gate_calls}) == 2
@@ -654,7 +658,7 @@ def test_approval_request_human_approval_and_readiness_changed(
     )
     assert gh_esc["state"] == "OPEN"
     esc_wait = st_esc.pending_waits[0]
-    assert st_esc.phase == "paused" and esc_wait.node == "escalate_pr_stuck"
+    assert st_esc.phase == "waiting" and esc_wait.node == "escalate_pr_stuck"
     assert isinstance(esc_wait.wait, waits.ChoiceWait) and esc_wait.wait.is_escalation is True
     assert st_esc.state is not None
     esc_data = cast(dict[str, Any], st_esc.state)
@@ -782,9 +786,9 @@ def test_repair_triage_escalation_retry_and_reviewer_continuity(
         jid = eng.start(
             "code-and-ship",
             _base_input(repo, config={"allow_unattended_merge": True, "max_auto_resolutions": 2}),
-        )
+        ).job_id
         st = eng.run(jid)
-        assert st.phase == "paused" and st.pending_waits[0].node == "escalate_pr_stuck"
+        assert st.phase == "waiting" and st.pending_waits[0].node == "escalate_pr_stuck"
         assert st.state is not None and len(cast(dict[str, Any], st.state)["revisions"]) == 2
         assert triages == 1
 
@@ -900,10 +904,10 @@ def test_settings_env_checkpoint_immunity_max_repairs_zero_and_bounded_readiness
     al = _fake_al(handler)
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
         # Omit explicit `config` so resolve_setup loads CodingSettings().to_config()
-        jid = eng.start("code-and-ship", {"task": "Env test", "checkout": repo})
+        jid = eng.start("code-and-ship", {"task": "Env test", "checkout": repo}).job_id
         st = eng.run(jid)
         # max_auto_resolutions=0 escalates immediately on first request_changes
-        assert st.phase == "paused" and st.pending_waits[0].node == "escalate_pr_stuck"
+        assert st.phase == "waiting" and st.pending_waits[0].node == "escalate_pr_stuck"
         assert st.state is not None
         assert cast(dict[str, Any], st.state)["retries"]["auto_resolutions"] == 0
 
@@ -915,7 +919,7 @@ def test_settings_env_checkpoint_immunity_max_repairs_zero_and_bounded_readiness
         eng.reply(jid, st.pending_waits[0].wait_id, {"choice": "retry", "note": "fix"})
         st = eng.run(jid)
         # After 1 readiness_changed retry (max_readiness_retries=1), the 2nd escalates
-        assert st.phase == "paused" and st.pending_waits[0].node == "escalate_pr_stuck"
+        assert st.phase == "waiting" and st.pending_waits[0].node == "escalate_pr_stuck"
         assert "PR readiness changed" in (st.pending_waits[0].wait.context or "")
         assert st.state is not None
         env_data = cast(dict[str, Any], st.state)
@@ -1127,7 +1131,7 @@ def test_repair_rejects_noop_after_address_review_and_stop_interrupts_ci_polling
                     "readiness_timeout_seconds": 60.0,
                 },
             },
-        )
+        ).job_id
         holder: dict[str, Any] = {}
         t = threading.Thread(target=lambda: holder.setdefault("st", eng.run(jid)))
         t.start()
@@ -1142,18 +1146,19 @@ def test_repair_rejects_noop_after_address_review_and_stop_interrupts_ci_polling
                 break
             time.sleep(0.02)
         if not entered_polling:
-            eng.stop(jid)
+            eng.pause(jid)
             t.join(timeout=6.0)
             pytest.fail("check_readiness never entered pending CI polling")
 
-        stop_started = time.monotonic()
-        eng.stop(jid)
+        pause_started = time.monotonic()
+        eng.pause(jid)
         t.join(timeout=6.0)
         assert not t.is_alive()
-        assert time.monotonic() - stop_started < 5.0
-        assert holder["st"].phase == "stopped"
+        assert time.monotonic() - pause_started < 5.0
+        assert holder["st"].phase == "paused"
         assert noop_rejected is True
 
+        eng.resume(jid)
         st_data = json.loads(gh_file.read_text())
         st_data["pending_views"] = 0
         gh_file.write_text(json.dumps(st_data))
@@ -1579,7 +1584,7 @@ def test_code_workflow_completes_locally_without_mirror(tmp_path: Path) -> None:
 
     al = _fake_al(handler)
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
-        jid = eng.start("code", _base_input(repo))
+        jid = eng.start("code", _base_input(repo)).job_id
         st = eng.run(jid)
         assert st.phase == "completed" and st.state is not None
         d = cast(dict[str, Any], st.state)
@@ -1646,10 +1651,10 @@ def test_ship_workflow_flows_resume_and_fail_fast_setup(
                 "difficulty": "low",
                 "config": {**cfg, "allow_unattended_merge": False},
             },
-        )
+        ).job_id
         paused = eng.run(jid)
         pw = paused.pending_waits[0]
-        assert paused.phase == "paused" and pw.node == "ask_pr_approval"
+        assert paused.phase == "waiting" and pw.node == "ask_pr_approval"
         assert isinstance(pw.wait, waits.ChoiceWait) and pw.wait.is_escalation is False
         wait_id = pw.wait_id
     with Engine(state_dir=st_dir, agent_layer=al_new, workflows=_WORKFLOWS) as eng2:
@@ -1702,7 +1707,7 @@ def test_ship_workflow_flows_resume_and_fail_fast_setup(
     al_rep = _fake_al(h_rep)
     ship_in = {"checkout": r_rep, "difficulty": "low", "pr_number": 55, "config": cfg}
     with Engine(state_dir=tmp_path / "st-rep", agent_layer=al_rep, workflows=_WORKFLOWS) as eng:
-        jid2 = eng.start("ship", ship_in)
+        jid2 = eng.start("ship", ship_in).job_id
         st2 = eng.run(jid2)
         assert st2.phase == "completed" and st2.state is not None
         d2 = cast(dict[str, Any], st2.state)
@@ -1737,7 +1742,7 @@ def test_ship_workflow_flows_resume_and_fail_fast_setup(
     al_skip = _fake_al(h_skip)
     with Engine(state_dir=tmp_path / "st-open", agent_layer=al_skip, workflows=_WORKFLOWS) as eng:
         st3 = eng.run(
-            eng.start("ship", {"checkout": r_open, "difficulty": "medium", "config": cfg})
+            eng.start("ship", {"checkout": r_open, "difficulty": "medium", "config": cfg}).job_id
         )
         assert st3.phase == "completed" and st3.state is not None
         d3 = cast(dict[str, Any], st3.state)
@@ -1785,13 +1790,13 @@ def test_ship_workflow_flows_resume_and_fail_fast_setup(
             ) as eng,
             pytest.raises(exc_cls, match=pat),
         ):
-            eng.run(eng.start("ship", raw))
+            eng.run(eng.start("ship", raw).job_id)
     _git(r_fail, "checkout", "--detach", "HEAD")
     with (
         Engine(state_dir=tmp_path / "st-detach", agent_layer=al_none, workflows=_WORKFLOWS) as eng,
         pytest.raises(ValueError, match="detached HEAD"),
     ):
-        eng.run(eng.start("ship", {"checkout": r_fail, "difficulty": "low", "config": cfg}))
+        eng.run(eng.start("ship", {"checkout": r_fail, "difficulty": "low", "config": cfg}).job_id)
     assert al_none.calls == []
 
 
@@ -1878,7 +1883,7 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
             _base_input(
                 r_esc, config={"allow_unattended_merge": True, "max_code_review_rounds": 1}
             ),
-        )
+        ).job_id
         limit_msg = "Reached the limit for code review rounds (1)."
         pwi = {"choice": "proceed_with_instructions", "note": "ship tweak"}
         steps: list[tuple[str, dict[str, Any]]] = [
@@ -1893,7 +1898,7 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
         for idx, (expected_reason, reply_val) in enumerate(steps):
             p = eng.run(jid)
             w = p.pending_waits[0]
-            assert p.phase == "paused" and w.node == "escalate_code_review_stuck"
+            assert p.phase == "waiting" and w.node == "escalate_code_review_stuck"
             assert isinstance(w.wait, waits.ChoiceWait) and w.wait.is_escalation is True
             assert w.wait.context is not None and expected_reason in w.wait.context
             assert w.wait.version is not None and w.wait.version not in seen_versions
@@ -1906,7 +1911,7 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
         # After repair rev 1, ask_pr_approval carries rev-0 (fixed) + rev-1 unresolved findings
         appr = eng.run(jid)
         aw = appr.pending_waits[0]
-        assert appr.phase == "paused" and aw.node == "ask_pr_approval"
+        assert appr.phase == "waiting" and aw.node == "ask_pr_approval"
         assert isinstance(aw.wait, waits.ChoiceWait) and aw.wait.is_escalation is False
         assert "#88" in aw.wait.question and aw.wait.context is not None
         assert "Human-accepted unresolved findings:" in aw.wait.context
@@ -1939,16 +1944,16 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
 
     al_ab = _fake_al(h_ab)
     with Engine(state_dir=tmp_path / "st-ab", agent_layer=al_ab, workflows=_WORKFLOWS) as eng:
-        jid_a = eng.start("code", _base_input(r_ab, config={"max_code_review_rounds": 1}))
+        jid_a = eng.start("code", _base_input(r_ab, config={"max_code_review_rounds": 1})).job_id
         pa = eng.run(jid_a)
-        assert pa.phase == "paused" and pa.pending_waits[0].node == "escalate_code_review_stuck"
+        assert pa.phase == "waiting" and pa.pending_waits[0].node == "escalate_code_review_stuck"
         n_before = len(al_ab.calls)
         eng.reply(jid_a, pa.pending_waits[0].wait_id, {"choice": "abort"})
         ab = eng.run(jid_a)
         assert ab.phase == "completed" and len(al_ab.calls) == n_before
         assert cast(dict[str, Any], ab.state)["review_escalations"][-1]["action"] == "abort"
 
-        jp = eng.start("code", _base_input(r_ab, config={"max_code_review_rounds": 1}))
+        jp = eng.start("code", _base_input(r_ab, config={"max_code_review_rounds": 1})).job_id
         wp = eng.run(jp).pending_waits[0].wait_id
         n_before = len(al_ab.calls)
         eng.reply(jp, wp, {"choice": "proceed_with_instructions", "note": "final touch"})
@@ -2105,8 +2110,10 @@ def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
 
     al = _fake_al(handler)
     with Engine(state_dir=tmp_path / "st-acct", agent_layer=al, workflows=_WORKFLOWS) as eng:
-        jid = eng.start("code-and-ship", _base_input(repo, config={"allow_unattended_merge": True}))
-        assert eng.run(jid).phase == "paused"
+        jid = eng.start(
+            "code-and-ship", _base_input(repo, config={"allow_unattended_merge": True})
+        ).job_id
+        assert eng.run(jid).phase == "waiting"
         w1 = eng.inspect(jid).pending_waits[0]
         assert w1.node == "ask_pr_approval" and isinstance(w1.wait, waits.ChoiceWait)
         assert w1.wait.is_escalation is False and "#61" in w1.wait.question
@@ -2118,7 +2125,7 @@ def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
             for r in w1.wait.links
         )
         eng.reply(jid, w1.wait_id, {"choice": "approve"})
-        assert eng.run(jid).phase == "paused"
+        assert eng.run(jid).phase == "waiting"
         w2 = eng.inspect(jid).pending_waits[0]
         assert w2.node == "escalate_pr_stuck" and isinstance(w2.wait, waits.ChoiceWait)
         assert w2.wait.is_escalation is True and "#61" in w2.wait.question
@@ -2434,10 +2441,10 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
 
     al = _fake_al(handler)
     with Engine(state_dir=tmp_path / "st-e2e", agent_layer=al, workflows=_WORKFLOWS) as eng:
-        jid = eng.start("ship", ship_in)
+        jid = eng.start("ship", ship_in).job_id
         p1 = eng.run(jid)
         w1 = p1.pending_waits[0]
-        assert p1.phase == "paused" and w1.node == "ask_pr_approval"
+        assert p1.phase == "waiting" and w1.node == "ask_pr_approval"
         assert w1.wait.context is not None
         assert "Deferred PR comments:\n- [thread-101]" in w1.wait.context
         assert "Disagreed PR comments:\n- [review-201]" in w1.wait.context
@@ -2449,7 +2456,7 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
         eng.reply(jid, w1.wait_id, {"choice": "approve"})
         p2 = eng.run(jid)
         w2 = p2.pending_waits[0]
-        assert p2.phase == "paused" and w2.node == "ask_pr_approval"
+        assert p2.phase == "waiting" and w2.node == "ask_pr_approval"
         assert "Deferred PR comments" not in (w2.wait.context or "")
         eng.reply(jid, w2.wait_id, {"choice": "approve"})
         done = eng.run(jid)
@@ -2513,9 +2520,9 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
             assert not ctx.call_tool("check_done", {}).is_error
 
     with _ship_engine(tmp_path, "reply-esc", h_reply_esc) as eng:
-        jid = eng.start("ship", ship_esc)
+        jid = eng.start("ship", ship_esc).job_id
         paused = eng.run(jid)
-        assert paused.phase == "paused" and paused.pending_waits[0].node == "escalate_pr_stuck"
+        assert paused.phase == "waiting" and paused.pending_waits[0].node == "escalate_pr_stuck"
         eng.reply(
             jid,
             paused.pending_waits[0].wait_id,
@@ -2550,11 +2557,11 @@ def test_human_code_review_skip_approve_and_comments_follow_up(
         with Engine(state_dir=tmp_path / f"st-{name}", agent_layer=al, workflows=_WORKFLOWS) as eng:
             jid = eng.start(
                 "code", _base_input(repo, config={"require_human_code_review": require_human})
-            )
+            ).job_id
             st = eng.run(jid)
             if reply is not None:
                 w = st.pending_waits[0]
-                assert st.phase == "paused" and w.node == "human_code_review"
+                assert st.phase == "waiting" and w.node == "human_code_review"
                 assert isinstance(w.wait, waits.CodeReviewWait) and not w.wait.is_escalation
                 assert isinstance(w.wait.diff, waits.CommitDiff)
                 assert (w.wait.diff.base, w.wait.diff.head) == (
@@ -2639,7 +2646,7 @@ def test_human_code_review_skip_approve_and_comments_follow_up(
                     repo,
                     config={"allow_unattended_merge": True, "require_human_code_review": True},
                 ),
-            )
+            ).job_id
             w1 = eng.run(jid).pending_waits[0]
             assert w1.node == "human_code_review"
             comment = {"path": "app.py", "side": "new", "start_line": 1, "body": "rename var"}
@@ -2649,7 +2656,7 @@ def test_human_code_review_skip_approve_and_comments_follow_up(
             p2 = eng.run(jid)
             if needs_hr:
                 w2 = p2.pending_waits[0]
-                assert p2.phase == "paused" and w2.node == "human_code_review"
+                assert p2.phase == "waiting" and w2.node == "human_code_review"
                 assert isinstance(w2.wait, waits.CodeReviewWait)
                 assert isinstance(w2.wait.diff, waits.CommitDiff)
                 assert (w2.wait.diff.base, w2.wait.diff.head) == (heads[0], heads[1])
@@ -2727,7 +2734,7 @@ def test_human_code_review_request_changes_cap_and_zero_commit_loop(tmp_path: Pa
                     "max_follow_up_review_rounds": 2,
                 },
             ),
-        )
+        ).job_id
         w1 = eng.run(jid).pending_waits[0]
         assert w1.node == "human_code_review"
         eng.reply(jid, w1.wait_id, {"approved": False, "summary": "add guard"})
@@ -2763,7 +2770,9 @@ def test_human_code_review_request_changes_cap_and_zero_commit_loop(tmp_path: Pa
 
     al_zero = _fake_al(h_zero)
     with Engine(state_dir=tmp_path / "st-zero", agent_layer=al_zero, workflows=_WORKFLOWS) as eng:
-        jid = eng.start("code", _base_input(r_zero, config={"require_human_code_review": True}))
+        jid = eng.start(
+            "code", _base_input(r_zero, config={"require_human_code_review": True})
+        ).job_id
         w1 = eng.run(jid).pending_waits[0]
         eng.reply(jid, w1.wait_id, {"approved": False, "summary": "why no guard?"})
         w2 = eng.run(jid).pending_waits[0]
@@ -2815,7 +2824,7 @@ def test_role_skills_validation_routing_and_fail_fast(
     al_sc = _fake_al(handler, available_agents=no_sec, quota=quota)
     cfg = {"allowed_skills": {"orchestrator": ["s0"], "coder": ["s1", "s2"], "reviewer": []}}
     with Engine(state_dir=tmp_path / "sc", agent_layer=al_sc, workflows=_WORKFLOWS) as eng:
-        jid = eng.start("code", _base_input(repo, config=cfg))
+        jid = eng.start("code", _base_input(repo, config=cfg)).job_id
         assert eng.run(jid).phase == "completed"
         state = CodeState.model_validate(eng.inspect(jid).state)
     assert state.assignment is not None
@@ -2833,5 +2842,36 @@ def test_role_skills_validation_routing_and_fail_fast(
             Engine(state_dir=tmp_path / f"f-{role}", agent_layer=al_f, workflows=_WORKFLOWS) as eng,
             pytest.raises(ValueError, match=r"session_skills.*agent-layer"),
         ):
-            eng.run(eng.start("code", _base_input(repo, config={"allowed_skills": {role: skills}})))
+            eng.run(
+                eng.start(
+                    "code", _base_input(repo, config={"allowed_skills": {role: skills}})
+                ).job_id
+            )
         assert al_f.calls == []
+
+
+@pytest.mark.usefixtures("isolate_git_env")
+def test_coding_label_handles_repos_worktrees_and_untruncated_titles(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path, "alpha-repo")
+    worktree = tmp_path / "external-wt" / "feature-branch"
+    worktree.parent.mkdir(parents=True)
+    _git(repo, "worktree", "add", "-b", "feat/wt-label", str(worktree))
+
+    long_title = "Implement " + ("x" * 160)
+    code_label = CODE_WORKFLOW.resolve_label(
+        CodeInput(task=f"\n  {long_title}  \nSecond line details", checkout=worktree)
+    )
+    assert code_label.group == "alpha-repo"
+    assert code_label.title == long_title
+
+    ship_pr = SHIP_WORKFLOW.resolve_label(
+        ShipInput.model_validate({"checkout": repo, "difficulty": "low", "pr_number": 42})
+    )
+    assert ship_pr.group == "alpha-repo" and ship_pr.title == "PR #42"
+
+    non_git = tmp_path / "plain-dir"
+    non_git.mkdir()
+    fallback = SHIP_WORKFLOW.resolve_label(
+        ShipInput.model_validate({"checkout": non_git, "difficulty": "low"})
+    )
+    assert fallback.group == "plain-dir" and fallback.title is None

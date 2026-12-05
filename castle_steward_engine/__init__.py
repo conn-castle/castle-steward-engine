@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 os.environ.setdefault("LANGGRAPH_STRICT_MSGPACK", "true")
 
 from castle_steward_engine import events, waits
+from castle_steward_engine.errors import WorkflowNotFoundError
 from castle_steward_engine.events import RunEvent
 from castle_steward_engine.waits import NonBlankStr, Wait
 from castle_steward_engine.workflow import (
@@ -22,65 +23,82 @@ from castle_steward_engine.workflow import (
     AgentSpec,
     AppendList,
     AvailableAgent,
+    BranchDescription,
+    FanOutDescription,
     Graph,
     JobInfo,
+    JobLabel,
+    NodeDescription,
     QuotaReading,
     QuotaSnapshot,
     Role,
     Turn,
     Workflow,
-    WorkflowNotFoundError,
+    WorkflowDescription,
     load_workflow,
     load_workflows,
     validate_allowed_skills,
 )
 
 if TYPE_CHECKING:
-    from castle_steward_engine.agent_layer import (
-        AgentLayer,
-        AgentLayerError,
-        NoProviderConversationError,
-    )
+    from castle_steward_engine.agent_layer import AgentLayer
     from castle_steward_engine.cli import EngineSettings
     from castle_steward_engine.engine import Engine
     from castle_steward_engine.errors import (
+        AgentLayerError,
         EngineError,
         IncompleteWorkError,
+        JobBusyError,
+        JobNotFoundError,
+        JobStateError,
+        NoProviderConversationError,
+        ReleaseCommandError,
+        ReleaseError,
+        ReleaseNotFoundError,
+        SchemaVersionError,
         StaleWaitError,
         TurnFailedError,
         UnknownWaitError,
-        WorkflowVersionMismatchError,
+        WaitDetachedError,
     )
+    from castle_steward_engine.job_dir import JobDir, JobManifest
     from castle_steward_engine.status import (
         ActiveTurnInfo,
         JobStatus,
         PendingWait,
+        StartResult,
     )
-    from castle_steward_engine.store import JobBusyError, JobNotFoundError
+    from castle_steward_engine.waiters import WaiterGroup
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "ActiveTurnInfo": ("castle_steward_engine.status", "ActiveTurnInfo"),
     "AgentLayer": ("castle_steward_engine.agent_layer", "AgentLayer"),
-    "AgentLayerError": ("castle_steward_engine.agent_layer", "AgentLayerError"),
+    "AgentLayerError": ("castle_steward_engine.errors", "AgentLayerError"),
     "Engine": ("castle_steward_engine.engine", "Engine"),
     "EngineError": ("castle_steward_engine.errors", "EngineError"),
     "EngineSettings": ("castle_steward_engine.cli", "EngineSettings"),
     "IncompleteWorkError": ("castle_steward_engine.errors", "IncompleteWorkError"),
-    "JobBusyError": ("castle_steward_engine.store", "JobBusyError"),
-    "JobNotFoundError": ("castle_steward_engine.store", "JobNotFoundError"),
+    "JobBusyError": ("castle_steward_engine.errors", "JobBusyError"),
+    "JobDir": ("castle_steward_engine.job_dir", "JobDir"),
+    "JobManifest": ("castle_steward_engine.job_dir", "JobManifest"),
+    "JobNotFoundError": ("castle_steward_engine.errors", "JobNotFoundError"),
+    "JobStateError": ("castle_steward_engine.errors", "JobStateError"),
     "JobStatus": ("castle_steward_engine.status", "JobStatus"),
     "NoProviderConversationError": (
-        "castle_steward_engine.agent_layer",
+        "castle_steward_engine.errors",
         "NoProviderConversationError",
     ),
     "PendingWait": ("castle_steward_engine.status", "PendingWait"),
+    "ReleaseCommandError": ("castle_steward_engine.errors", "ReleaseCommandError"),
+    "ReleaseError": ("castle_steward_engine.errors", "ReleaseError"),
+    "ReleaseNotFoundError": ("castle_steward_engine.errors", "ReleaseNotFoundError"),
+    "SchemaVersionError": ("castle_steward_engine.errors", "SchemaVersionError"),
     "StaleWaitError": ("castle_steward_engine.errors", "StaleWaitError"),
+    "StartResult": ("castle_steward_engine.status", "StartResult"),
     "TurnFailedError": ("castle_steward_engine.errors", "TurnFailedError"),
     "UnknownWaitError": ("castle_steward_engine.errors", "UnknownWaitError"),
-    "WorkflowVersionMismatchError": (
-        "castle_steward_engine.errors",
-        "WorkflowVersionMismatchError",
-    ),
+    "WaitDetachedError": ("castle_steward_engine.errors", "WaitDetachedError"),
+    "WaiterGroup": ("castle_steward_engine.waiters", "WaiterGroup"),
 }
 
 __all__ = [
@@ -91,30 +109,44 @@ __all__ = [
     "AgentSpec",
     "AppendList",
     "AvailableAgent",
+    "BranchDescription",
     "Engine",
     "EngineError",
     "EngineSettings",
+    "FanOutDescription",
     "Graph",
     "IncompleteWorkError",
     "JobBusyError",
+    "JobDir",
     "JobInfo",
+    "JobLabel",
+    "JobManifest",
     "JobNotFoundError",
+    "JobStateError",
     "JobStatus",
     "NoProviderConversationError",
+    "NodeDescription",
     "NonBlankStr",
     "PendingWait",
     "QuotaReading",
     "QuotaSnapshot",
+    "ReleaseCommandError",
+    "ReleaseError",
+    "ReleaseNotFoundError",
     "Role",
     "RunEvent",
+    "SchemaVersionError",
     "StaleWaitError",
+    "StartResult",
     "Turn",
     "TurnFailedError",
     "UnknownWaitError",
     "Wait",
+    "WaitDetachedError",
+    "WaiterGroup",
     "Workflow",
+    "WorkflowDescription",
     "WorkflowNotFoundError",
-    "WorkflowVersionMismatchError",
     "events",
     "load_workflow",
     "load_workflows",

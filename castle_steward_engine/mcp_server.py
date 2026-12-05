@@ -7,7 +7,6 @@ import json
 import os
 import re
 import sys
-import tempfile
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -27,6 +26,7 @@ from pydantic import (
     model_validator,
 )
 
+from castle_steward_engine.fsutil import atomic_write_text
 from castle_steward_engine.waits import NonBlankStr, Wait
 from castle_steward_engine.workflow import (
     ASK_TOOL_MODELS,
@@ -42,10 +42,12 @@ _MCP_CONFIG_FILENAME = "mcp-config.json"
 _ACTIVE_TURN_FILENAME = "active_turn.json"
 _TURNS_DIRNAME = "turns"
 _PROMPT_FILENAME = "prompt.md"
-_QUESTION_FILENAME = "question.json"
+_CONTEXT_FILENAME = "context.json"
+QUESTION_FILENAME = "question.json"
 _HISTORY_FILENAME = "history.jsonl"
 SUBMISSION_FILENAME = "submission.json"
 INVALID_OUTCOME_FILENAME = "invalid_outcome.txt"
+MISSING_OUTCOME_FILENAME = "missing_outcome.txt"
 _MCP_SERVER_NAME = "castle-steward"
 
 
@@ -74,6 +76,7 @@ class ActiveTurn(BaseModel):
 
 
 _WAIT_ADAPTER: TypeAdapter[Wait] = TypeAdapter(Wait)
+_CONTEXT_ADAPTER: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue])
 _AGENT_FORBIDDEN_ASK_FIELDS: Final[frozenset[str]] = frozenset({"is_escalation", "version"})
 
 
@@ -95,22 +98,6 @@ class ToolCallResult(BaseModel):
 
     text: str
     is_error: bool = False
-
-
-def atomic_write_text(path: Path, text: str) -> None:
-    """Atomically write UTF-8 text to `path` via a sibling temp file."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_name, path)
-    except BaseException:
-        if os.path.exists(tmp_name):
-            os.unlink(tmp_name)
-        raise
 
 
 def _safe_turn_dirname(turn_key: str, attempt: int) -> str:
@@ -171,11 +158,15 @@ class SessionDir:
         context: dict[str, JsonValue],
         prompt: str,
     ) -> tuple[Path, Path]:
-        """Create turn directory, write `prompt.md`, and atomically update `active_turn.json`."""
+        """Create turn directory, write `prompt.md` + `context.json`, and activate turn."""
         turn_dir = self.path / _TURNS_DIRNAME / _safe_turn_dirname(turn_key, attempt)
         turn_dir.mkdir(parents=True, exist_ok=True)
         prompt_path = turn_dir / _PROMPT_FILENAME
         atomic_write_text(prompt_path, prompt)
+        atomic_write_text(
+            turn_dir / _CONTEXT_FILENAME,
+            _CONTEXT_ADAPTER.dump_json(context).decode("utf-8"),
+        )
         self.activate_turn(
             turn_key=turn_key,
             attempt=attempt,
@@ -216,6 +207,13 @@ class SessionDir:
         return ActiveTurn.model_validate_json(self.active_turn_path.read_text(encoding="utf-8"))
 
     @staticmethod
+    def read_turn_context(turn_dir: Path) -> dict[str, JsonValue]:
+        """Read and validate the immutable `context.json` written for `turn_dir`."""
+        return _CONTEXT_ADAPTER.validate_json(
+            (turn_dir / _CONTEXT_FILENAME).read_text(encoding="utf-8")
+        )
+
+    @staticmethod
     def read_outcome[R: BaseModel](
         turn_dir: Path,
         *,
@@ -228,7 +226,7 @@ class SessionDir:
         | tuple[Literal["missing"], None]
     ):
         """Read and validate the outcome artifacts recorded in `turn_dir`."""
-        q_path = turn_dir / _QUESTION_FILENAME
+        q_path = turn_dir / QUESTION_FILENAME
         if q_path.exists():
             asked = _WAIT_ADAPTER.validate_json(q_path.read_text(encoding="utf-8"))
             return ("question", asked)
@@ -373,7 +371,7 @@ class SessionToolHost:
                 tool=name,
                 msg=f"Invalid '{name}' arguments:\n{format_validation_error(exc)}",
             )
-        atomic_write_text(turn_dir / _QUESTION_FILENAME, asked.model_dump_json(indent=2))
+        atomic_write_text(turn_dir / QUESTION_FILENAME, asked.model_dump_json(indent=2))
         return self._ok(
             turn_dir,
             tool=name,
@@ -400,7 +398,7 @@ class SessionToolHost:
                     f"Call '{CHECK_DONE_TOOL_NAME}'{ask_hint} when finished."
                 )
             return self._fail(turn_dir, tool=name, msg=msg)
-        if (turn_dir / _QUESTION_FILENAME).exists():
+        if (turn_dir / QUESTION_FILENAME).exists():
             return self._fail(
                 turn_dir,
                 tool=name,
@@ -428,7 +426,7 @@ class SessionToolHost:
 
     def _handle_check_only_done(self, turn: ActiveTurn, turn_dir: Path) -> ToolCallResult:
         assert turn.expects_check is not None
-        if (turn_dir / _QUESTION_FILENAME).exists():
+        if (turn_dir / QUESTION_FILENAME).exists():
             return ToolCallResult(
                 text="Waiting for human input (question recorded). You may end your turn now."
             )
