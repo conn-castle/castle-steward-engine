@@ -564,8 +564,8 @@ class Engine:
                     if _WAIT_ADAPTER.validate_json(wait_row.wait_json)
                     and wait_row.node not in workflow.graph.nodes
                 }
-                checkpointer = graph._state_checkpointer(config)
-                saved = checkpointer.get_tuple(config)
+                # Use the graph's allowlisted checkpointer so strict msgpack deserializes cleanly.
+                saved = graph._state_checkpointer(config).get_tuple(config)
                 stale_fields: list[str] = []
                 if saved is not None:
                     snapshot = graph.get_state(config)

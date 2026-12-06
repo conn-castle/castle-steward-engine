@@ -183,7 +183,7 @@ def test_store_reads_do_not_block_and_errors_are_typed(tmp_path: Path) -> None:
         store.close()
 
 
-def test_store_lists_jobs_open_waits_and_global_events(tmp_path: Path) -> None:
+def test_store_lists_jobs_and_sequences_events(tmp_path: Path) -> None:
     store = Store(tmp_path)
     try:
         j1, j2 = uuid4(), uuid4()
@@ -202,20 +202,12 @@ def test_store_lists_jobs_open_waits_and_global_events(tmp_path: Path) -> None:
         assert [(j.job_id, j.phase) for j in store.list_jobs(phase=Phase.WAITING)] == [
             (j1, Phase.WAITING)
         ]
-        assert len(store.list_jobs(limit=1, offset=1)) == 1
         assert [j.job_id for j in store.list_jobs(group="repo-b", workflow="beta")] == [j2]
-        assert [(w.job_id, w.wait_id, w.group) for w in store.list_open_waits(group="repo-a")] == [
-            (j1, "w1", "repo-a")
-        ]
 
         e1 = store.append_event(j1, JobEvent, type="job_started")
         e2 = store.append_event(j2, JobEvent, type="job_completed")
         e3 = store.append_event(j1, JobEvent, type="job_waiting")
         assert (e1.seq, e2.seq, e3.seq) == (1, 1, 2)
-        assert store.latest_event_id() == 3
-        assert [(row.id, row.job_id, row.seq) for row in store.list_events_after(after_id=1)] == [
-            (2, j2, 1),
-            (3, j1, 2),
-        ]
+        assert [row.seq for row in store.list_job_events(j1, after_seq=1)] == [2]
     finally:
         store.close()

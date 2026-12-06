@@ -1,15 +1,6 @@
 {
   "code": {
-    "input_fields": {
-      "checkout": "fa915300b25af06c",
-      "config": "bee164c1d2ee718f",
-      "orchestrator": "400c63bd7f724539",
-      "task": "f4d715ec32c873d9"
-    },
-    "input_required": [
-      "checkout",
-      "task"
-    ],
+    "input_schema_sha256": "d1ad390f2569f8ae",
     "nodes": [
       "address_human_review",
       "address_review",
@@ -26,32 +17,10 @@
       "review_code",
       "triage_human_follow_up"
     ],
-    "state_fields": {
-      "assignment": "2469db6f217ccdb1",
-      "code_reviews": "91315014ae646e1e",
-      "coordination": "77b8e13b570fdc15",
-      "finding_responses": "6daaed60dae2cdb5",
-      "human_code_reviews": "d48d6c672196ce19",
-      "input": "20b729df16760845",
-      "review_escalations": "700aa63a4275a13a",
-      "revisions": "9fd0479a6de7102e",
-      "setup": "9abceb7116c67fce"
-    },
-    "state_required": [
-      "input"
-    ]
+    "state_schema_sha256": "d56b1e29332e962c"
   },
   "code-and-ship": {
-    "input_fields": {
-      "checkout": "fa915300b25af06c",
-      "config": "bee164c1d2ee718f",
-      "orchestrator": "400c63bd7f724539",
-      "task": "f4d715ec32c873d9"
-    },
-    "input_required": [
-      "checkout",
-      "task"
-    ],
+    "input_schema_sha256": "d1ad390f2569f8ae",
     "nodes": [
       "address_human_review",
       "address_review",
@@ -79,39 +48,10 @@
       "triage_repair",
       "verify_merge"
     ],
-    "state_fields": {
-      "assignment": "2469db6f217ccdb1",
-      "code_reviews": "91315014ae646e1e",
-      "coordination": "77b8e13b570fdc15",
-      "escalations": "097621abec3f09e5",
-      "finding_responses": "6daaed60dae2cdb5",
-      "human_code_reviews": "d48d6c672196ce19",
-      "input": "20b729df16760845",
-      "posted_pr_replies": "fda7755bc6c12b58",
-      "pr": "0e6f7359f4cf815e",
-      "pr_comment_responses": "b2ef070876dfd46b",
-      "pr_comments": "34dd6e1ed5f6ca61",
-      "retries": "f6adab9eb8c2754c",
-      "review_escalations": "700aa63a4275a13a",
-      "revisions": "9fd0479a6de7102e",
-      "setup": "9abceb7116c67fce"
-    },
-    "state_required": [
-      "input"
-    ]
+    "state_schema_sha256": "f6a5c2472a7c7b11"
   },
   "ship": {
-    "input_fields": {
-      "checkout": "fa915300b25af06c",
-      "config": "bee164c1d2ee718f",
-      "difficulty": "857c785446ca4a74",
-      "orchestrator": "400c63bd7f724539",
-      "pr_number": "4d9286cbab376ca2"
-    },
-    "input_required": [
-      "checkout",
-      "difficulty"
-    ],
+    "input_schema_sha256": "c29f6b8e2beb44d1",
     "nodes": [
       "address_review",
       "ask_pr_approval",
@@ -131,36 +71,10 @@
       "triage_repair",
       "verify_merge"
     ],
-    "state_fields": {
-      "assignment": "2469db6f217ccdb1",
-      "code_reviews": "91315014ae646e1e",
-      "escalations": "097621abec3f09e5",
-      "finding_responses": "6daaed60dae2cdb5",
-      "input": "f91b5eeaf7266ed5",
-      "posted_pr_replies": "fda7755bc6c12b58",
-      "pr": "0e6f7359f4cf815e",
-      "pr_comment_responses": "b2ef070876dfd46b",
-      "pr_comments": "34dd6e1ed5f6ca61",
-      "retries": "f6adab9eb8c2754c",
-      "review_escalations": "700aa63a4275a13a",
-      "revisions": "9fd0479a6de7102e",
-      "setup": "9abceb7116c67fce"
-    },
-    "state_required": [
-      "input"
-    ]
+    "state_schema_sha256": "89db4c8e3b498af7"
   },
   "single-agent-code": {
-    "input_fields": {
-      "agent": "9849d3f2e6a7d040",
-      "checkout": "fa915300b25af06c",
-      "task": "f4d715ec32c873d9"
-    },
-    "input_required": [
-      "agent",
-      "checkout",
-      "task"
-    ],
+    "input_schema_sha256": "cc3eb9821e8eaf0f",
     "nodes": [
       "address_review",
       "assign_agents",
@@ -172,18 +86,6 @@
       "resolve_setup",
       "review_code"
     ],
-    "state_fields": {
-      "assignment": "ca1c565a84a10283",
-      "code_reviews": "91315014ae646e1e",
-      "coordination": "77b8e13b570fdc15",
-      "finding_responses": "6daaed60dae2cdb5",
-      "input": "64b979513a0d32bb",
-      "review_escalations": "700aa63a4275a13a",
-      "revisions": "9fd0479a6de7102e",
-      "setup": "9abceb7116c67fce"
-    },
-    "state_required": [
-      "input"
-    ]
+    "state_schema_sha256": "5f3aca01d1d3f88a"
   }
 }

@@ -52,21 +52,6 @@ class PendingWait(BaseModel):
     wait: Wait
 
 
-class OpenWait(BaseModel):
-    """Unanswered human wait joined with its owning job metadata."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
-
-    job_id: UUID
-    workflow: str
-    group: str
-    title: str | None = None
-    wait_id: str
-    node: NonBlankStr
-    opened_at: str
-    wait: Wait
-
-
 class ActiveTurnInfo(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
