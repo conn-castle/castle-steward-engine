@@ -1173,18 +1173,23 @@ def test_run_feed_live_flush_pause_and_failure(tmp_path: Path) -> None:
         assert isinstance(tail[4], events.JobFailedEvent) and "boom" in tail[4].error
 
 
-def test_check_active_jobs_flags_renamed_node_and_breaking_state_change(tmp_path: Path) -> None:
+def test_check_active_jobs_flags_breaking_changes_without_false_alarms(tmp_path: Path) -> None:
     class _V1State(BaseModel):
         model_config = ConfigDict(extra="forbid", frozen=True)
         input: DemoInput
-        tag: str = "v1"
+        note: str = "v1"
 
-    class _V2State(BaseModel):
+    class _RenamedFieldState(BaseModel):
         model_config = ConfigDict(extra="forbid", frozen=True)
         input: DemoInput
-        tag: int
+        remark: str = "v1"
 
-    def _wf(node_name: str, state_cls: type[BaseModel]) -> Workflow:
+    class _RetypedFieldState(BaseModel):
+        model_config = ConfigDict(extra="forbid", frozen=True)
+        input: DemoInput
+        note: int
+
+    def _wait_wf(node_name: str, state_cls: type[BaseModel]) -> Workflow:
         g: Graph[Any] = Graph()
         g.wait(
             node_name,
@@ -1194,19 +1199,65 @@ def test_check_active_jobs_flags_renamed_node_and_breaking_state_change(tmp_path
         return Workflow(name="evol", input=DemoInput, state=state_cls, graph=g)
 
     st_dir = tmp_path / "st"
-    with Engine(state_dir=st_dir, workflows={"evol": _wf("gate_v1", _V1State)}) as eng:
+    with Engine(state_dir=st_dir, workflows={"evol": _wait_wf("gate_v1", _V1State)}) as eng:
         jid = eng.start("evol", {"items": ["a"]}).job_id
         assert eng.run(jid).phase == "waiting"
         assert eng.check_active_jobs().ok is True
 
+    # Renamed wait node names the missing node.
     with Engine(
-        state_dir=st_dir, workflows={"evol": _wf("gate_v2", _V1State)}, create=False
+        state_dir=st_dir, workflows={"evol": _wait_wf("gate_v2", _V1State)}, create=False
     ) as eng:
         res = eng.check_active_jobs()
         assert not res.ok and res.issues[0].job_id == jid and "gate_v1" in res.issues[0].reason
 
+    # Renamed/removed state field names the stale field.
     with Engine(
-        state_dir=st_dir, workflows={"evol": _wf("gate_v1", _V2State)}, create=False
+        state_dir=st_dir, workflows={"evol": _wait_wf("gate_v1", _RenamedFieldState)}, create=False
     ) as eng:
         res = eng.check_active_jobs()
-        assert not res.ok and res.issues[0].job_id == jid and "tag" in res.issues[0].reason
+        assert not res.ok and res.issues[0].job_id == jid and "note" in res.issues[0].reason
+
+    # Changed field type fails validation and names the field.
+    with Engine(
+        state_dir=st_dir, workflows={"evol": _wait_wf("gate_v1", _RetypedFieldState)}, create=False
+    ) as eng:
+        res = eng.check_active_jobs()
+        assert not res.ok and res.issues[0].job_id == jid and "note" in res.issues[0].reason
+
+    # Renamed step node (paused before step runs) names the missing step, while a finished-but-
+    # unstamped job passes cleanly because `run()` recovers it to `completed`.
+    def _step_wf(step_name: str, *, fail_step: bool = False) -> Workflow:
+        g: Graph[Any] = Graph()
+        g.step("first", lambda _s, _j: {})
+        g.step(
+            step_name,
+            lambda _s, _j: (_ for _ in ()).throw(RuntimeError("boom")) if fail_step else {},
+        )
+        g.entry("first").edge("first", step_name).edge(step_name, END)
+        return Workflow(name="steps", input=DemoInput, state=_V1State, graph=g)
+
+    step_dir = tmp_path / "steps"
+    with Engine(
+        state_dir=step_dir, workflows={"steps": _step_wf("step_v1", fail_step=True)}
+    ) as eng:
+        sjid = eng.start("steps", {"items": ["a"]}).job_id
+        with pytest.raises(RuntimeError, match="boom"):
+            eng.run(sjid)
+    with Engine(state_dir=step_dir, workflows={"steps": _step_wf("step_v2")}, create=False) as eng:
+        res = eng.check_active_jobs()
+        assert not res.ok and res.issues[0].job_id == sjid and "step_v1" in res.issues[0].reason
+
+    done_dir = tmp_path / "done"
+    with Engine(state_dir=done_dir, workflows={"steps": _step_wf("step_v1")}) as eng:
+        djid = eng.start("steps", {"items": ["a"]}).job_id
+        assert eng.run(djid).phase == "completed"
+        # Simulate crash right after final checkpoint before `ended_at` was stamped.
+        from castle_steward_engine.store import JobRecord
+
+        with eng.store._write_session() as session:
+            row = session.get(JobRecord, djid)
+            assert row is not None
+            row.ended_at = None
+            session.commit()
+        assert eng.check_active_jobs().ok is True

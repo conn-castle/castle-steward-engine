@@ -37,22 +37,23 @@ class TurnOutcome(StrEnum):
     CANCELLED = "cancelled"
 
 
-class _EventBase(BaseModel):
+class EventBase(BaseModel):
     model_config = _EVENT_MODEL_CONFIG
 
     seq: StrictInt = Field(ge=1)
     ts: AwareDatetime
     job_id: UUID
+    type: str
 
 
-class JobCreatedEvent(_EventBase):
+class JobCreatedEvent(EventBase):
     type: Literal["job_created"] = "job_created"
     workflow: NonBlankStr
     group: NonBlankStr
     title: NonBlankStr | None = None
 
 
-class JobEvent(_EventBase):
+class JobEvent(EventBase):
     """Lifecycle milestone emitted by `Engine` (including `job_started` on resumes)."""
 
     type: Literal[
@@ -67,17 +68,17 @@ class JobEvent(_EventBase):
     ]
 
 
-class JobFailedEvent(_EventBase):
+class JobFailedEvent(EventBase):
     type: Literal["job_failed"] = "job_failed"
     error: NonBlankStr
 
 
-class StepEvent(_EventBase):
+class StepEvent(EventBase):
     type: Literal["step_started", "step_completed"]
     node: NonBlankStr
 
 
-class _TurnEvent(_EventBase):
+class _TurnEvent(EventBase):
     node: NonBlankStr
     session_name: NonBlankStr
     turn_key: NonBlankStr
@@ -95,7 +96,7 @@ class TurnCompletedEvent(_TurnEvent):
     outcome: TurnOutcome
 
 
-class _WaitOpenedBase(_EventBase):
+class _WaitOpenedBase(EventBase):
     wait_id: NonBlankStr
     node: NonBlankStr
     wait: Wait
@@ -111,13 +112,13 @@ class AgentWaitOpenedEvent(_WaitOpenedBase):
     agent: AgentSpec
 
 
-class WaitWithdrawnEvent(_EventBase):
+class WaitWithdrawnEvent(EventBase):
     type: Literal["wait_withdrawn"] = "wait_withdrawn"
     wait_id: NonBlankStr
     node: NonBlankStr
 
 
-class ReplyRecordedEvent(_EventBase):
+class ReplyRecordedEvent(EventBase):
     type: Literal["reply_recorded"] = "reply_recorded"
     wait_id: NonBlankStr
     node: NonBlankStr
@@ -151,6 +152,7 @@ def parse_run_event(payload_json: str) -> RunEvent:
 
 __all__ = [
     "AgentWaitOpenedEvent",
+    "EventBase",
     "JobCreatedEvent",
     "JobEvent",
     "JobFailedEvent",

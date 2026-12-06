@@ -86,13 +86,13 @@ class JobSummary(BaseModel):
 
     job_id: UUID
     workflow: str
-    group: str = ""
+    group: str
     title: str | None = None
     phase: Phase
     desired_state: DesiredState
     last_error: str | None = None
-    created_at: str = ""
-    updated_at: str = ""
+    created_at: str
+    updated_at: str
     ended_at: str | None = None
 
 

@@ -202,6 +202,7 @@ def test_store_lists_jobs_open_waits_and_global_events(tmp_path: Path) -> None:
         assert [(j.job_id, j.phase) for j in store.list_jobs(phase=Phase.WAITING)] == [
             (j1, Phase.WAITING)
         ]
+        assert len(store.list_jobs(limit=1, offset=1)) == 1
         assert [j.job_id for j in store.list_jobs(group="repo-b", workflow="beta")] == [j2]
         assert [(w.job_id, w.wait_id, w.group) for w in store.list_open_waits(group="repo-a")] == [
             (j1, "w1", "repo-a")

@@ -556,35 +556,50 @@ class Engine:
             try:
                 workflow = self._get_workflow(job.workflow)
                 workflow.input.model_validate_json(job.input_json)
-                snapshot = self._get_graph(workflow).get_state(
-                    cast(Any, self._thread_config(job.job_id))
-                )
+                graph = self._get_graph(workflow)
+                config = cast(Any, self._thread_config(job.job_id))
                 missing_nodes = {
                     wait_row.node
                     for wait_row in self.store.list_unanswered_waits(job.job_id)
                     if _WAIT_ADAPTER.validate_json(wait_row.wait_json)
                     and wait_row.node not in workflow.graph.nodes
                 }
-                if snapshot.created_at is not None:
+                checkpointer = graph._state_checkpointer(config)
+                saved = checkpointer.get_tuple(config)
+                stale_fields: list[str] = []
+                if saved is not None:
+                    snapshot = graph.get_state(config)
                     workflow.state.model_validate(snapshot.values)
-                    missing_nodes.update(
-                        node for node in snapshot.next if node not in workflow.graph.nodes
+                    values = saved.checkpoint.get("channel_values", {})
+                    pending = {
+                        key.removeprefix("branch:to:")
+                        for key in values
+                        if key.startswith("branch:to:")
+                    }
+                    pending |= {
+                        node
+                        for send in values.get("__pregel_tasks", ())
+                        if isinstance(node := getattr(send, "node", None), str)
+                    }
+                    missing_nodes |= pending - set(workflow.graph.nodes)
+                    stale_fields = sorted(
+                        {key for key in values if not key.startswith(("__", "branch:"))}
+                        - set(workflow.state.model_fields)
                     )
-                    if not missing_nodes and not snapshot.next and not snapshot.interrupts:
-                        issues.append(
-                            CompatibilityIssue(
-                                job_id=job.job_id,
-                                workflow=job.workflow,
-                                reason="Active checkpoint has no matching next nodes in graph",
-                            )
-                        )
-                        continue
                 if missing_nodes:
                     issues.append(
                         CompatibilityIssue(
                             job_id=job.job_id,
                             workflow=job.workflow,
                             reason=f"Missing node(s) in workflow graph: {sorted(missing_nodes)}",
+                        )
+                    )
+                if stale_fields:
+                    issues.append(
+                        CompatibilityIssue(
+                            job_id=job.job_id,
+                            workflow=job.workflow,
+                            reason=f"Stale state field(s) missing from model: {stale_fields}",
                         )
                     )
             except Exception as exc:

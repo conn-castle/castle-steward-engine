@@ -26,7 +26,7 @@ from castle_steward_engine.errors import (
     JobStateError,
     SchemaVersionError,
 )
-from castle_steward_engine.events import TurnTerminalStatus, _EventBase
+from castle_steward_engine.events import EventBase, TurnTerminalStatus
 from castle_steward_engine.job_dir import (
     DEFAULT_JOB_LOCK_RETRY_ATTEMPTS,
     JobDir,
@@ -498,7 +498,7 @@ class Store:
             for wait, job in rows
         ]
 
-    def append_event[E: _EventBase](self, job_id: UUID, event_cls: type[E], **fields: Any) -> E:
+    def append_event[E: EventBase](self, job_id: UUID, event_cls: type[E], **fields: Any) -> E:
         """Atomically allocate the next per-job `seq` and insert a validated event record."""
         with self._write_session() as session:
             latest = session.exec(
@@ -506,13 +506,12 @@ class Store:
             ).one()
             seq = int(latest or 0) + 1
             event = event_cls(seq=seq, ts=datetime.now(UTC), job_id=job_id, **fields)
-            event_type = getattr(event, "type", "")
             session.add(
                 EventRecord(
                     job_id=job_id,
                     seq=seq,
                     ts=event.ts.isoformat(),
-                    type=str(event_type),
+                    type=event.type,
                     payload_json=event.model_dump_json(),
                 )
             )
