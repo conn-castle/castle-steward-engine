@@ -7,10 +7,11 @@ import ipaddress
 import json
 import signal
 from collections.abc import AsyncIterator, Sequence
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from functools import partial
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import UUID
 
 import uvicorn
@@ -30,6 +31,7 @@ from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from castle_steward_engine.errors import (
+    EngineError,
     JobBusyError,
     JobNotFoundError,
     JobStateError,
@@ -37,6 +39,7 @@ from castle_steward_engine.errors import (
     UnknownWaitError,
     WorkflowNotFoundError,
 )
+from castle_steward_engine.review_bridge import ReviewBridge
 from castle_steward_engine.status import Phase
 from castle_steward_engine.supervisor import Supervisor
 from castle_steward_engine.waits import NonBlankStr
@@ -59,6 +62,7 @@ class ServeSettings(BaseSettings):
     poll_interval_seconds: float = Field(default=0.25, gt=0)
     allowed_hosts: tuple[str, ...] = ()
     allow_non_loopback: bool = False
+    skills_dir: Path | None = None
 
 
 class CreateJobRequest(BaseModel):
@@ -226,8 +230,9 @@ def _initial_sse_frame(latest: int, last_event_id: str | None) -> tuple[int, dic
 class _ApiHandlers:
     """HTTP and wake-only SSE handlers reading directly from `engine.db`."""
 
-    def __init__(self, supervisor: Supervisor, *, batch_size: int) -> None:
+    def __init__(self, supervisor: Supervisor, bridge: ReviewBridge, *, batch_size: int) -> None:
         self._supervisor = supervisor
+        self._bridge = bridge
         self._batch_size = batch_size
 
     async def get_health(self, _request: Request) -> Response:
@@ -303,6 +308,35 @@ class _ApiHandlers:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return JSONResponse(updated.model_dump(mode="json"))
 
+    async def post_open_review(self, request: Request) -> Response:
+        job_id: UUID = request.path_params["job_id"]
+        wait_id: str = request.path_params["wait_id"]
+        origin = request.headers.get("origin")
+        return_url: str | None = None
+        if origin:
+            parsed = urlsplit(origin)
+            if parsed.scheme in ("http", "https") and parsed.netloc:
+                return_url = f"{parsed.scheme}://{parsed.netloc}/#job={job_id}"
+        host_only = request.url.hostname or "127.0.0.1"
+        use_tailscale = not is_loopback_host(host_only)
+        try:
+            url = await run_in_threadpool(
+                self._bridge.open_review,
+                job_id,
+                wait_id,
+                return_url=return_url,
+                tailscale=use_tailscale,
+            )
+        except EngineError:
+            raise
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        return JSONResponse({"url": url})
+
     async def post_control(self, request: Request, *, action: str) -> Response:
         job_id: UUID = request.path_params["job_id"]
         updated = await run_in_threadpool(getattr(self._supervisor, action), job_id)
@@ -357,7 +391,8 @@ def create_app(
     sse_replay_batch_size: int = _SSE_REPLAY_BATCH_SIZE,
 ) -> Starlette:
     """Construct the Starlette ASGI app backed by a running `Supervisor`."""
-    handlers = _ApiHandlers(supervisor, batch_size=sse_replay_batch_size)
+    bridge = ReviewBridge(supervisor, skills_dir=settings.skills_dir)
+    handlers = _ApiHandlers(supervisor, bridge, batch_size=sse_replay_batch_size)
     routes = [
         Route("/api/health", handlers.get_health, methods=["GET"]),
         Route("/api/workflows", handlers.get_workflows, methods=["GET"]),
@@ -367,6 +402,11 @@ def create_app(
         Route("/api/jobs/{job_id:uuid}/events", handlers.get_job_events, methods=["GET"]),
         Route(
             "/api/jobs/{job_id:uuid}/waits/{wait_id}/reply", handlers.post_reply, methods=["POST"]
+        ),
+        Route(
+            "/api/jobs/{job_id:uuid}/waits/{wait_id}/open-review",
+            handlers.post_open_review,
+            methods=["POST"],
         ),
         *(
             Route(
@@ -380,8 +420,17 @@ def create_app(
         Route("/api/events", handlers.get_events, methods=["GET"]),
         Mount("/", app=StaticFiles(directory=_UI_DIR, html=True)),
     ]
+
+    @asynccontextmanager
+    async def _lifespan(_app: Starlette) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            bridge.close()
+
     return Starlette(
         routes=routes,
+        lifespan=_lifespan,
         middleware=[
             Middleware(
                 TrustedHostMiddleware,

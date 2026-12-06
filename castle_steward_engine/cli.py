@@ -170,6 +170,12 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Allow binding to a non-loopback host address",
     )
+    serve_parser.add_argument(
+        "--skills-dir",
+        type=Path,
+        default=None,
+        help="Override directory containing request-human-code-review / request-human-html-review",
+    )
 
     mcp_parser = subparsers.add_parser("mcp", help="Run the per-session stdio MCP server")
     mcp_parser.add_argument(
@@ -250,6 +256,24 @@ def _run_command(args: argparse.Namespace) -> tuple[str, int]:
         return _dispatch_engine_command(engine, args)
 
 
+def _serve_overrides(args: argparse.Namespace) -> dict[str, Any]:
+    mapping = (
+        ("host", "host"),
+        ("port", "port"),
+        ("max_runners", "max_runners"),
+        ("poll_interval", "poll_interval_seconds"),
+        ("skills_dir", "skills_dir"),
+    )
+    overrides: dict[str, Any] = {
+        dest: val for src, dest in mapping if (val := getattr(args, src)) is not None
+    }
+    if args.allowed_hosts is not None:
+        overrides["allowed_hosts"] = tuple(args.allowed_hosts)
+    if args.allow_non_loopback:
+        overrides["allow_non_loopback"] = True
+    return overrides
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Dispatch a `stew-engine` CLI invocation and return its process exit code (`0` or `1`).
 
@@ -272,22 +296,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             engine_settings = EngineSettings()
             state_dir = args.state_dir or engine_settings.state_dir or default_state_dir()
-            overrides: dict[str, Any] = {}
-            if args.host is not None:
-                overrides["host"] = args.host
-            if args.port is not None:
-                overrides["port"] = args.port
-            if args.max_runners is not None:
-                overrides["max_runners"] = args.max_runners
-            if args.poll_interval is not None:
-                overrides["poll_interval_seconds"] = args.poll_interval
-            if args.allowed_hosts is not None:
-                overrides["allowed_hosts"] = tuple(args.allowed_hosts)
-            if args.allow_non_loopback:
-                overrides["allow_non_loopback"] = True
             serve(
                 state_dir,
-                settings=ServeSettings(**overrides),
+                settings=ServeSettings(**_serve_overrides(args)),
                 agent_layer_executable=engine_settings.agent_layer_executable,
             )
             return 0

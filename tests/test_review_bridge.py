@@ -1,0 +1,226 @@
+"""Behavioral tests for `ReviewBridge` and `POST /api/jobs/{id}/waits/{wait_id}/open-review`."""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+from typing import Any
+from uuid import UUID
+
+from pydantic import AnyHttpUrl, BaseModel, ConfigDict
+from starlette.testclient import TestClient
+
+from castle_steward_engine import (
+    END,
+    Graph,
+    JobLabel,
+    Phase,
+    ServeSettings,
+    Supervisor,
+    Workflow,
+    waits,
+)
+from castle_steward_engine.serve import create_app
+
+
+class _Input(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    target: str
+
+
+class _State(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    input: _Input
+    approved: bool = False
+    comments: int = 0
+
+
+class _DoneHandle:
+    def poll(self) -> int:
+        return 0
+
+
+def _wait_for_completed(client: TestClient, job_id: str, timeout: float = 5.0) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        data = client.get(f"/api/jobs/{job_id}").json()
+        if data["phase"] == Phase.COMPLETED:
+            return data
+        time.sleep(0.05)
+    raise AssertionError(f"Job {job_id} did not reach COMPLETED within {timeout}s")
+
+
+def test_open_review_bridges_code_html_external_link_and_errors(tmp_path: Path) -> None:
+    patch_file = tmp_path / "demo.patch"
+    patch_file.write_text("--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-1\n+2\n", encoding="utf-8")
+    html_file = tmp_path / "page.html"
+    html_file.write_text("<h1>Hello</h1>", encoding="utf-8")
+    gate_file = tmp_path / "release.gate"
+
+    fake_code = tmp_path / "request-human-code-review/scripts/code_review.py"
+    fake_code.parent.mkdir(parents=True)
+    fake_code.write_text(
+        "import json, sys, time\n"
+        "from pathlib import Path\n"
+        f"gate = Path({str(gate_file)!r})\n"
+        "if 'start' in sys.argv:\n"
+        "    assert '--return-url=http://127.0.0.1:8420/#job=' in ' '.join(sys.argv)\n"
+        "    print(json.dumps({'url': 'http://127.0.0.1:19991/sess1/', "
+        "'session': 'sess1', 'files': 1}))\n"
+        "elif 'result' in sys.argv and '--wait' in sys.argv:\n"
+        "    while not gate.exists(): time.sleep(0.02)\n"
+        "    print(json.dumps({\n"
+        "        'status': 'submitted', 'approved': True, 'summary': 'Clean',\n"
+        "        'comments': [\n"
+        "            {'scope': 'general', 'path': None, 'body': 'Nice'},\n"
+        "            {'scope': 'inline', 'path': 'a.py', 'side': 'new', "
+        "'start_line': 1, 'body': 'LGTM'},\n"
+        "        ],\n"
+        "    }))\n",
+        encoding="utf-8",
+    )
+
+    fake_html = tmp_path / "request-human-html-review/scripts/html_review.mjs"
+    fake_html.parent.mkdir(parents=True)
+    fake_html.write_text(
+        "import { writeFileSync } from 'node:fs';\n"
+        "const args = process.argv.slice(2);\n"
+        "const out = args[args.indexOf('--output') + 1];\n"
+        "if (!args.includes('--verdict') || !args.includes('--no-open')) process.exit(9);\n"
+        "console.log('Review URL: http://127.0.0.1:19992/page.html');\n"
+        "setTimeout(() => {\n"
+        "  writeFileSync(out, JSON.stringify({\n"
+        "    approved: false, summary: 'Fix title',\n"
+        "    comments: [{\n"
+        "      comment: 'Too small', page_url: '/page.html',\n"
+        "      element: { css_selector: 'h1' },\n"
+        "      iframe_path: [{ css_selector: 'iframe#child' }],\n"
+        "      selection: { selected_text: 'Hello' },\n"
+        "    }],\n"
+        "  }));\n"
+        "  process.exit(0);\n"
+        "}, 40);\n",
+        encoding="utf-8",
+    )
+
+    code_g: Graph[_State] = Graph()
+    code_g.wait(
+        "cr",
+        ask=lambda s: waits.CodeReviewWait(
+            question="Review patch", diff=waits.PatchFile(path=Path(s.input.target)), version="v1"
+        ),
+        then=lambda _s, r: {"approved": r.approved, "comments": len(r.comments)},
+    ).entry("cr").edge("cr", END)
+
+    html_g: Graph[_State] = Graph()
+    html_g.wait(
+        "hr",
+        ask=lambda s: waits.HtmlReviewWait(
+            question="Review html",
+            page=waits.Link(url=AnyHttpUrl(s.input.target))
+            if s.input.target.startswith("http")
+            else waits.File(path=Path(s.input.target)),
+            version="v1",
+        ),
+        then=lambda _s, r: {"approved": r.approved, "comments": len(r.comments)},
+    ).entry("hr").edge("hr", END)
+
+    text_g: Graph[_State] = Graph()
+    text_g.wait(
+        "tx",
+        ask=lambda _s: waits.TextWait(question="Say hi"),
+        then=lambda _s, _r: {},
+    ).entry("tx").edge("tx", END)
+
+    workflows = {
+        "cr": Workflow(
+            name="cr", input=_Input, state=_State, graph=code_g, label=lambda _: JobLabel(group="g")
+        ),
+        "hr": Workflow(
+            name="hr", input=_Input, state=_State, graph=html_g, label=lambda _: JobLabel(group="g")
+        ),
+        "tx": Workflow(
+            name="tx", input=_Input, state=_State, graph=text_g, label=lambda _: JobLabel(group="g")
+        ),
+    }
+    sup_box: list[Supervisor] = []
+
+    def _spawner(job_id: UUID) -> _DoneHandle:
+        sup_box[0].engine.run(job_id)
+        return _DoneHandle()
+
+    settings = ServeSettings(skills_dir=tmp_path)
+    with Supervisor(
+        tmp_path / "state",
+        max_runners=4,
+        workflows=workflows,
+        poll_interval_seconds=60.0,
+        spawner=_spawner,
+    ) as sup:
+        sup_box.append(sup)
+        with TestClient(
+            create_app(sup, settings=settings), base_url="http://127.0.0.1:8420"
+        ) as client:
+            headers = {"Origin": "http://127.0.0.1:8420"}
+
+            # 1. CodeReviewWait: idempotent open + auto-reply after watcher completes
+            cj = client.post(
+                "/api/jobs", json={"workflow": "cr", "input": {"target": str(patch_file)}}
+            ).json()
+            cwid = cj["pending_waits"][0]["wait_id"]
+            r1 = client.post(
+                f"/api/jobs/{cj['job_id']}/waits/{cwid}/open-review", json={}, headers=headers
+            )
+            r2 = client.post(
+                f"/api/jobs/{cj['job_id']}/waits/{cwid}/open-review", json={}, headers=headers
+            )
+            assert r1.status_code == 200 and r1.json() == r2.json() == {
+                "url": "http://127.0.0.1:19991/sess1/"
+            }
+            gate_file.write_text("go", encoding="utf-8")
+            done_c = _wait_for_completed(client, cj["job_id"])
+            assert done_c["state"]["approved"] is True and done_c["state"]["comments"] == 2
+
+            # 2. HtmlReviewWait (File): launches html_review.mjs and submits mapped HtmlReviewReply
+            hj = client.post(
+                "/api/jobs", json={"workflow": "hr", "input": {"target": str(html_file)}}
+            ).json()
+            hwid = hj["pending_waits"][0]["wait_id"]
+            hr = client.post(
+                f"/api/jobs/{hj['job_id']}/waits/{hwid}/open-review", json={}, headers=headers
+            )
+            assert hr.status_code == 200 and hr.json()["url"] == "http://127.0.0.1:19992/page.html"
+            done_h = _wait_for_completed(client, hj["job_id"])
+            assert done_h["state"]["approved"] is False and done_h["state"]["comments"] == 1
+
+            # 3. External non-loopback Link returns URL directly; TextWait returns 400
+            lj = client.post(
+                "/api/jobs",
+                json={"workflow": "hr", "input": {"target": "https://example.com/demo"}},
+            ).json()
+            lwid = lj["pending_waits"][0]["wait_id"]
+            lr = client.post(
+                f"/api/jobs/{lj['job_id']}/waits/{lwid}/open-review", json={}, headers=headers
+            )
+            assert lr.status_code == 200 and lr.json() == {"url": "https://example.com/demo"}
+
+            tj = client.post("/api/jobs", json={"workflow": "tx", "input": {"target": "x"}}).json()
+            twid = tj["pending_waits"][0]["wait_id"]
+            assert (
+                client.post(
+                    f"/api/jobs/{tj['job_id']}/waits/{twid}/open-review", json={}
+                ).status_code
+                == 400
+            )
+            assert (
+                client.post(
+                    f"/api/jobs/{tj['job_id']}/waits/missing/open-review", json={}
+                ).status_code
+                == 404
+            )
+            assert (
+                client.post(
+                    f"/api/jobs/{cj['job_id']}/waits/{cwid}/open-review", json={}
+                ).status_code
+                == 409
+            )

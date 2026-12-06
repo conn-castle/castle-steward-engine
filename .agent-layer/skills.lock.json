@@ -26,6 +26,30 @@
       "tree_hash": "sha256:245b096f5ecd5e9e124a4e085e2562f848e5dc7d5227cd0e849eae070cd82abd"
     },
     {
+      "name": "request-human-code-review",
+      "repository": "https://github.com/nicholasjconn/skills.git",
+      "selector": "skills/development/request-human-code-review",
+      "selected_path": "skills/development/request-human-code-review",
+      "configured_ref": "",
+      "resolved_ref": "main",
+      "ref_kind": "branch",
+      "tracking": "tracked",
+      "commit": "731f71b3b470f7d327933a6c7ed202f393b2da72",
+      "tree_hash": "sha256:2516fe8165ed03653c1b40ec670798d1ba2b97cac4f8aede0cb1670be2c01b7c"
+    },
+    {
+      "name": "request-human-html-review",
+      "repository": "https://github.com/nicholasjconn/skills.git",
+      "selector": "skills/tools/request-human-html-review",
+      "selected_path": "skills/tools/request-human-html-review",
+      "configured_ref": "",
+      "resolved_ref": "main",
+      "ref_kind": "branch",
+      "tracking": "tracked",
+      "commit": "731f71b3b470f7d327933a6c7ed202f393b2da72",
+      "tree_hash": "sha256:a4f3c48058d4e190d7538c23ad1f09913a95c85c6071a3bde444df3d663fa05f"
+    },
+    {
       "name": "tavily-web",
       "repository": "https://github.com/nicholasjconn/skills.git",
       "selector": "skills/tools/tavily-web",

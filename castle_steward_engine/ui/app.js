@@ -528,14 +528,17 @@ function buildWaitDock(job) {
       </form>`;
   } else if (w.type === "code_review" || w.type === "html_review") {
     const targetRef = w.type === "code_review" ? w.diff : w.page;
+    const label = w.type === "code_review" ? "Open Code Review \u2197" : "Open HTML Review \u2197";
     composer = `
-      <div class="wait-dock-ctx">Target: ${renderRef(targetRef)}<br/>Full inline ${w.type === "code_review" ? "diff" : "HTML"} review UI lands in PR 3b; you can approve or request changes with a summary here.</div>
+      <div class="wait-dock-ctx">Target: ${renderRef(targetRef)}</div>
       <form id="waitReplyForm" class="wait-form-col" data-wait-id="${escHtml(active.wait_id)}">
-        <textarea id="waitSummaryInput" rows="2" placeholder="Optional summary for approval, required when requesting changes...">${escHtml(draft.summary)}</textarea>
         <div class="compose-row">
-          <button type="button" class="primary" data-review-approve="true">Approve</button>
+          <button type="button" class="primary" data-open-review="${escHtml(active.wait_id)}">${label}</button>
+          <button type="button" class="secondary" data-review-approve="true">Quick Approve</button>
           <button type="button" class="secondary" data-review-approve="false">Request Changes</button>
+          <span class="wait-links" id="openReviewLink"></span>
         </div>
+        <textarea id="waitSummaryInput" rows="2" placeholder="Optional summary for quick approve/request changes, or click Open Review above for inline comments...">${escHtml(draft.summary)}</textarea>
       </form>`;
   }
 
@@ -863,6 +866,30 @@ function wireEvents() {
     if (ctrl) { runControlAction(ctrl.dataset.control); return; }
     const waitTab = e.target.closest("[data-wait-tab]");
     if (waitTab) { state.selectedWaitId = waitTab.dataset.waitTab; renderDetail(true); return; }
+    const openReviewBtn = e.target.closest("[data-open-review]");
+    if (openReviewBtn && state.selectedJob) {
+      const waitId = openReviewBtn.dataset.openReview;
+      const jobId = state.selectedJob.job_id;
+      openReviewBtn.disabled = true;
+      if ($("dockError")) $("dockError").textContent = "";
+      const popup = window.open("", "_blank");
+      if (popup) popup.opener = null;
+      api("POST", `/api/jobs/${jobId}/waits/${encodeURIComponent(waitId)}/open-review`)
+        .then((res) => {
+          const href = safeHref(res.url);
+          if (!href) throw new Error("Review launcher returned an invalid URL");
+          if (popup && !popup.closed) popup.location.href = href;
+          if (state.selectedJobId === jobId && $("openReviewLink")) {
+            $("openReviewLink").innerHTML = `<a href="${escHtml(href)}" target="_blank" rel="noopener noreferrer">Open active review \u2197</a>`;
+          }
+        })
+        .catch((err) => {
+          if (popup && !popup.closed) popup.close();
+          if (state.selectedJobId === jobId && $("dockError")) $("dockError").textContent = err.message;
+        })
+        .finally(() => { openReviewBtn.disabled = false; });
+      return;
+    }
     const reviewBtn = e.target.closest("[data-review-approve]");
     if (reviewBtn) {
       const form = $("waitReplyForm");

@@ -114,3 +114,12 @@ selectors = [
   "skills/tools/playwright",
   "skills/tools/find-docs",
 ]
+
+[[skills.imports]]
+repository = 'https://github.com/nicholasjconn/skills.git'
+selectors = [
+  'skills/development/request-human-code-review',
+  'skills/tools/request-human-html-review',
+]
+write_policy = 'branch'
+push_branch = 'sync/castle-steward-engine'

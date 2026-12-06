@@ -55,6 +55,8 @@ testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 100
+extend-exclude = [".agent-layer"]
+force-exclude = true
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "SIM", "A", "C90", "RUF", "PIE"]
