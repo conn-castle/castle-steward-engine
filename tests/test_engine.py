@@ -1128,18 +1128,25 @@ def test_run_feed_lifecycle_pagination_and_deletion_resilience(tmp_path: Path) -
             with pytest.raises(ValueError):
                 eng.events(jid, **bad_kwargs)
 
-        # A torn final JSONL line is tolerated on read and truncated cleanly on the next append,
-        # while corruption in the middle of the feed still fails loudly.
+        # An unterminated torn final JSONL line (including after a >4 KB event) is tolerated on
+        # read and truncated cleanly on append; newline-terminated corruption always raises.
         feed_path = eng.store.events_path(jid)
-        last_seq = after_del[-1].seq
+        # Exceed events._TAIL_CHUNK_BYTES (4096) so backward multi-chunk tail recovery is exercised.
+        big_event = events.append_event(
+            feed_path, events.JobFailedEvent, job_id=jid, error="x" * 5000
+        )
         with feed_path.open("ab") as fh:
             fh.write(b'{"seq": 999, "type": "job_start')
-        assert [e.seq for e in eng.events(jid)] == list(range(1, last_seq + 1))
+        assert eng.events(jid)[-1].seq == big_event.seq
         events.append_event(feed_path, events.JobEvent, job_id=jid, type="job_paused")
         recovered = eng.events(jid)
-        assert recovered[-1].seq == last_seq + 1 and recovered[-1].type == "job_paused"
+        assert recovered[-1].seq == big_event.seq + 1 and recovered[-1].type == "job_paused"
+        with feed_path.open("ab") as fh:
+            fh.write(b'{"seq": 999, "type": "unknown_future_event"}\n')
+        with pytest.raises(ValueError, match="Invalid event record"):
+            eng.events(jid)
         lines = feed_path.read_bytes().splitlines(keepends=True)
-        feed_path.write_bytes(lines[0] + b"{corrupt-middle}\n" + lines[-1])
+        feed_path.write_bytes(lines[0] + b"{corrupt-middle}\n" + lines[-2])
         with pytest.raises(ValueError, match="Invalid event record"):
             eng.events(jid)
 

@@ -147,26 +147,19 @@ _RUN_EVENT_ADAPTER: TypeAdapter[RunEvent] = TypeAdapter(RunEvent)
 _TAIL_CHUNK_BYTES = 4096
 
 
-def _try_parse_seq(line: bytes) -> int | None:
+def _parse_seq(line: bytes, path: Path) -> int:
     try:
         raw = json.loads(line)
-    except json.JSONDecodeError:
-        return None
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Malformed JSON in event feed {path}: {exc}") from exc
     seq = raw.get("seq") if isinstance(raw, dict) else None
     if not isinstance(seq, int) or isinstance(seq, bool):
-        return None
-    return seq
-
-
-def _parse_seq(line: bytes, path: Path) -> int:
-    seq = _try_parse_seq(line)
-    if seq is None:
-        raise ValueError(f"Malformed event record in {path}: expected JSON object with integer seq")
+        raise ValueError(f"Event record in {path} is missing integer 'seq'")
     return seq
 
 
 def _recover_tail_seq(fh: BinaryIO, path: Path) -> int:
-    """Return last valid `seq`, truncating a torn final line left by a mid-write crash."""
+    """Return last valid `seq`, truncating an unterminated torn final line left by a crash."""
     size = fh.seek(0, os.SEEK_END)
     if size == 0:
         return 0
@@ -185,9 +178,11 @@ def _recover_tail_seq(fh: BinaryIO, path: Path) -> int:
             continue
         last_idx = non_empty[-1]
         last_line = raw_lines[last_idx]
-        if last_line.endswith(b"\n") and (seq := _try_parse_seq(last_line)) is not None:
-            return seq
-        # Torn final line: ensure we have the preceding complete line (if any) before truncating.
+        if last_line.endswith(b"\n"):
+            if last_idx == 0 and pos > 0:
+                continue
+            return _parse_seq(last_line, path)
+        # Unterminated final line (missing '\n'): find the preceding complete line, then truncate.
         if len(non_empty) >= 2:
             prev_idx = non_empty[-2]
             if prev_idx > 0 or pos == 0:
@@ -263,22 +258,26 @@ def read_events(
     with fh:
         fcntl.flock(fh.fileno(), fcntl.LOCK_SH)
         try:
-            pending_line: bytes | None = None
+            pending_line: tuple[bytes, bytes] | None = None
             for raw_line in fh:
                 line = raw_line.strip()
                 if not line:
                     continue
                 if pending_line is not None:
                     _append_validated_event(
-                        events, pending_line, path, after_seq=after_seq, allow_torn=False
+                        events, pending_line[1], path, after_seq=after_seq, allow_torn=False
                     )
                     if limit is not None and len(events) >= limit:
                         pending_line = None
                         break
-                pending_line = line
+                pending_line = (raw_line, line)
             if pending_line is not None and (limit is None or len(events) < limit):
                 _append_validated_event(
-                    events, pending_line, path, after_seq=after_seq, allow_torn=True
+                    events,
+                    pending_line[1],
+                    path,
+                    after_seq=after_seq,
+                    allow_torn=not pending_line[0].endswith(b"\n"),
                 )
         finally:
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)

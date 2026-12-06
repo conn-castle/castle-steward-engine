@@ -282,9 +282,10 @@ class Store:
     def _verify_schema_at_head(self) -> None:
         from alembic.runtime.migration import MigrationContext
 
-        script_head, _known = _migration_script_info()
+        script_head, known_revisions = _migration_script_info()
         with self._read_engine.connect() as read_conn:
             current = MigrationContext.configure(read_conn).get_current_revision()
+        self._check_revision_supported(current, script_head, known_revisions)
         if current != script_head:
             raise SchemaVersionError(
                 f"Database schema revision {current!r} does not match installed code "

@@ -471,8 +471,9 @@ def invoke_release(
     args: Sequence[str],
     *,
     agent_layer_executable: str | None = None,
+    timeout: float | None = _RELEASE_COMMAND_TIMEOUT_SECONDS,
 ) -> Any:
-    """Invoke a pinned release via `venv/bin/python -P -m castle_steward_engine` and parse JSON."""
+    """Invoke a short pinned JSON CLI command (`inspect`, `workflows`, etc.) and parse stdout."""
     read_release_record(release_dir)
     python_executable = release_python(release_dir)
     env = dict(os.environ)
@@ -487,12 +488,11 @@ def invoke_release(
             capture_output=True,
             text=True,
             check=False,
-            timeout=_RELEASE_COMMAND_TIMEOUT_SECONDS,
+            timeout=timeout,
         )
     except subprocess.TimeoutExpired as exc:
         raise ReleaseCommandError(
-            f"Release {release_dir.name} command {list(args)} timed out after "
-            f"{_RELEASE_COMMAND_TIMEOUT_SECONDS:.0f}s"
+            f"Release {release_dir.name} command {list(args)} timed out after {timeout}s"
         ) from exc
     if process.returncode != 0:
         error_type, detail = _parse_release_error(

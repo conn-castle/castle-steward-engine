@@ -1435,7 +1435,14 @@ def test_input_checkout_and_submission_constraints(tmp_path: Path) -> None:
         CodeReview(revision=-1, head_sha="a", reviewer="grok", approved=True, summary="ok")
     with pytest.raises(ValidationError):
         TaskAssessment(difficulty="low", rationale="   ")
-    # Every custom submission tool exposes non-empty tool and property descriptions.
+    # Every custom submission tool exposes non-empty descriptions; reviewer has no ask*/gate tools.
+    reviewer_tools = {
+        t.name
+        for t in SessionToolHost(
+            tmp_path / "mcp-reviewer-scope", CODE_AND_SHIP_WORKFLOW.roles["reviewer"]
+        ).list_tools()
+    }
+    assert reviewer_tools == {"submit_code_review", "check_done"}
     for role in CODE_AND_SHIP_WORKFLOW.roles.values():
         host = SessionToolHost(tmp_path / f"mcp-{role.name}", role)
         for tool in host.list_tools():

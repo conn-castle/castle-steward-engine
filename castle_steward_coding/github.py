@@ -750,16 +750,21 @@ def merge_pr_exact_head(
             comments,
         )
 
-    proc = _run_gh(
-        checkout,
-        "pr",
-        "merge",
-        str(pr),
-        f"--{merge_method}",
-        "--match-head-commit",
-        head,
-        check=False,
-    )
+    try:
+        proc = _run_gh(
+            checkout,
+            "pr",
+            "merge",
+            str(pr),
+            f"--{merge_method}",
+            "--match-head-commit",
+            head,
+            check=False,
+        )
+    except GitHubError:
+        if result := _reconcile_pr_view(_view_pr(checkout, pr), pr, head):
+            return result, None
+        raise
     if proc.returncode != 0:
         if result := _reconcile_pr_view(_view_pr(checkout, pr), pr, head):
             return result, None
