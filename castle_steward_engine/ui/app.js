@@ -18,7 +18,6 @@ const state = {
   scope: "waiting",
   groupTab: "active",
   sortBy: "updated",
-  workflows: [],
   workflowMap: new Map(),
   jobs: [],
   openWaits: [],
@@ -688,126 +687,6 @@ function closeModal() {
   $("modalBody").innerHTML = "";
 }
 
-function resolveSchemaProp(prop, defs) {
-  if (!prop || typeof prop !== "object") return { type: "string" };
-  if (prop.$ref) return resolveSchemaProp(defs[prop.$ref.replace(/^#\/\$defs\//, "")], defs);
-  if (Array.isArray(prop.anyOf)) {
-    const inner = prop.anyOf.find((x) => x && x.type !== "null");
-    if (inner) return { ...prop, ...resolveSchemaProp(inner, defs) };
-  }
-  return prop;
-}
-
-function schemaSkeleton(schema) {
-  const defs = schema?.$defs || {};
-  const required = new Set(schema?.required || []);
-  const out = {};
-  for (const [key, raw] of Object.entries(schema?.properties || {})) {
-    if (!required.has(key)) continue;
-    const p = resolveSchemaProp(raw, defs);
-    if (p.default !== undefined) out[key] = p.default;
-    else if (p.enum?.length) out[key] = p.enum[0];
-    else if (p.type === "boolean") out[key] = false;
-    else if (p.type === "integer" || p.type === "number") out[key] = 1;
-    else if (p.type === "array") out[key] = [];
-    else if (p.type === "object") out[key] = schemaSkeleton({ ...p, $defs: defs });
-    else out[key] = "";
-  }
-  return out;
-}
-
-function renderNewJobModal() {
-  const m = state.modal;
-  const wf = state.workflowMap.get(m.workflow) || state.workflows[0];
-  const schema = wf.input_schema || {};
-  const defs = schema.$defs || {};
-  const required = new Set(schema.required || []);
-  const wfDropdown = `
-    <div class="custom-select" id="modalWfSelect">
-      <button type="button" class="custom-select-btn" id="modalWfBtn" style="width:100%;justify-content:space-between">
-        <span>${escHtml(wf.name)}</span><span class="custom-select-caret">\u25BE</span>
-      </button>
-      <div class="custom-select-menu" style="left:0;right:0">
-        ${state.workflows.map((it) => `<button type="button" class="custom-select-opt ${it.name === wf.name ? "active" : ""}" data-modal-wf="${escHtml(it.name)}">${escHtml(it.name)}</button>`).join("")}
-      </div>
-    </div>`;
-
-  let fields = "";
-  if (m.mode === "json") {
-    fields = `<div class="form-field"><label for="newJobRawJson">Input JSON</label><textarea id="newJobRawJson" rows="10">${escHtml(m.rawJson)}</textarea></div>`;
-  } else {
-    const entries = Object.entries(schema.properties || {});
-    fields = entries.length === 0 ? `<p>This workflow requires no input fields.</p>` : entries.map(([key, raw]) => {
-      const p = resolveSchemaProp(raw, defs);
-      const isReq = required.has(key);
-      const label = `${key}${isReq ? " *" : ""}`;
-      const desc = raw.description || p.description || "";
-      if (Array.isArray(p.enum)) {
-        const defVal = raw.default ?? p.enum[0] ?? "";
-        return `<div class="form-field"><label>${escHtml(label)}</label><div class="compose-row">${p.enum.map((v) => `<label class="opt-label"><input type="radio" name="field_${escHtml(key)}" value="${escHtml(v)}" ${v === defVal ? "checked" : ""} /><span>${escHtml(v)}</span></label>`).join("")}</div></div>`;
-      }
-      if (p.type === "boolean") {
-        return `<div class="form-field"><label class="opt-label"><input type="checkbox" data-field="${escHtml(key)}" data-ftype="boolean" ${raw.default === true ? "checked" : ""} /><span>${escHtml(label)}</span></label></div>`;
-      }
-      if (p.type === "object" || p.type === "array") {
-        const pre = isReq ? JSON.stringify(p.type === "array" ? [] : schemaSkeleton({ ...p, $defs: defs }), null, 2) : "";
-        return `<div class="form-field"><label for="f_${escHtml(key)}">${escHtml(label)} (JSON${isReq ? "" : ", optional"})</label><textarea id="f_${escHtml(key)}" rows="3" data-field="${escHtml(key)}" data-ftype="json" placeholder="${escHtml(desc || "{}")}">${escHtml(pre)}</textarea></div>`;
-      }
-      const ftype = p.type === "integer" || p.type === "number" ? p.type : "string";
-      return `<div class="form-field"><label for="f_${escHtml(key)}">${escHtml(label)}</label><input class="field-input" id="f_${escHtml(key)}" type="text" data-field="${escHtml(key)}" data-ftype="${ftype}" value="${escHtml(raw.default != null ? String(raw.default) : "")}" placeholder="${escHtml(desc || (isReq ? "Required" : "Optional"))}" /></div>`;
-    }).join("");
-  }
-
-  $("modalBody").innerHTML = `
-    <div class="modal-head">
-      <h3>New Job</h3>
-      <div class="seg-tabs">
-        <button type="button" class="${m.mode === "form" ? "active" : ""}" data-modal-mode="form">Form</button>
-        <button type="button" class="${m.mode === "json" ? "active" : ""}" data-modal-mode="json">Raw JSON</button>
-      </div>
-    </div>
-    <form id="newJobForm">
-      <div class="form-field"><label>Workflow</label>${wfDropdown}</div>
-      ${fields}
-      <div class="dock-error" id="modalError" role="alert"></div>
-      <div class="modal-foot">
-        <button type="button" class="secondary" id="modalCancelBtn">Cancel</button>
-        <button type="submit" class="primary">Start Job</button>
-      </div>
-    </form>`;
-}
-
-function collectNewJobInput() {
-  if (state.modal.mode === "json") {
-    const parsed = JSON.parse($("newJobRawJson").value);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Input JSON must be an object");
-    return parsed;
-  }
-  const input = {};
-  const schema = state.workflowMap.get(state.modal.workflow)?.input_schema || {};
-  const required = new Set(schema.required || []);
-  for (const key of Object.keys(schema.properties || {})) {
-    const radio = $("modalBody").querySelector(`input[type="radio"][name="field_${CSS.escape(key)}"]:checked`);
-    if (radio) { input[key] = radio.value; continue; }
-    const el = $("modalBody").querySelector(`[data-field="${CSS.escape(key)}"]`);
-    if (!el) continue;
-    if (el.dataset.ftype === "boolean") { input[key] = el.checked; continue; }
-    const raw = el.value.trim();
-    if (!raw) { if (required.has(key)) throw new Error(`Field "${key}" is required`); continue; }
-    if (el.dataset.ftype === "integer") {
-      if (!/^-?\d+$/.test(raw)) throw new Error(`Field "${key}" must be an integer`);
-      input[key] = Number.parseInt(raw, 10);
-    } else if (el.dataset.ftype === "number") {
-      const n = Number(raw);
-      if (Number.isNaN(n)) throw new Error(`Field "${key}" must be a number`);
-      input[key] = n;
-    } else {
-      input[key] = el.dataset.ftype === "json" ? JSON.parse(raw) : raw;
-    }
-  }
-  return input;
-}
-
 // --- Event Wiring & Boot ---
 
 function closeDropdowns() {
@@ -823,14 +702,6 @@ function wireEvents() {
   $("modeLight").addEventListener("click", () => { state.mode = "light"; applyTheme(); });
   $("modeDark").addEventListener("click", () => { state.mode = "dark"; applyTheme(); });
   $("mobileMenuBtn").addEventListener("click", () => $("shell").classList.toggle("rail-open"));
-  $("newJobBtn").addEventListener("click", () => {
-    if (state.workflows.length === 0) return;
-    const wf = state.workflows[0];
-    state.modal = { kind: "new_job", workflow: wf.name, mode: "form", rawJson: JSON.stringify(schemaSkeleton(wf.input_schema), null, 2) };
-    renderNewJobModal();
-    $("modalBg").classList.add("open");
-    $("modalBg").setAttribute("aria-hidden", "false");
-  });
 
   $("rail").addEventListener("click", (e) => {
     const btn = e.target.closest("[data-scope]");
@@ -968,45 +839,6 @@ function wireEvents() {
         state.submittingModal = false;
         if (btn) btn.disabled = false;
       }
-      return;
-    }
-    if (e.target.closest("#modalWfBtn")) { e.stopPropagation(); $("modalWfSelect").classList.toggle("open"); return; }
-    const wfOpt = e.target.closest("[data-modal-wf]");
-    if (wfOpt && state.modal?.kind === "new_job") {
-      state.modal.workflow = wfOpt.dataset.modalWf;
-      state.modal.rawJson = JSON.stringify(schemaSkeleton(state.workflowMap.get(state.modal.workflow)?.input_schema), null, 2);
-      renderNewJobModal();
-      return;
-    }
-    const modeBtn = e.target.closest("[data-modal-mode]");
-    if (modeBtn && state.modal?.kind === "new_job" && modeBtn.dataset.modalMode !== state.modal.mode) {
-      if (modeBtn.dataset.modalMode === "json") {
-        try { state.modal.rawJson = JSON.stringify(collectNewJobInput(), null, 2); }
-        catch { state.modal.rawJson = JSON.stringify(schemaSkeleton(state.workflowMap.get(state.modal.workflow)?.input_schema), null, 2); }
-      }
-      state.modal.mode = modeBtn.dataset.modalMode;
-      renderNewJobModal();
-    }
-  });
-
-  $("modalBg").addEventListener("submit", async (e) => {
-    if (e.target.id !== "newJobForm" || state.modal?.kind !== "new_job" || state.submittingModal) return;
-    e.preventDefault();
-    $("modalError").textContent = "";
-    state.submittingModal = true;
-    const submitBtn = e.target.querySelector('button[type="submit"]');
-    if (submitBtn) submitBtn.disabled = true;
-    try {
-      const created = await api("POST", "/api/jobs", { workflow: state.modal.workflow, input: collectNewJobInput() });
-      closeModal();
-      if (state.scope === "history") state.scope = "active";
-      await refreshOverview();
-      await selectJob(created.job_id, { openMobileDetail: true });
-    } catch (err) {
-      if ($("modalError")) $("modalError").textContent = err.message;
-    } finally {
-      state.submittingModal = false;
-      if (submitBtn) submitBtn.disabled = false;
     }
   });
 
@@ -1019,8 +851,7 @@ async function boot() {
   wireEvents();
   try {
     const res = await api("GET", "/api/workflows");
-    state.workflows = (res.workflows || []).slice().sort((a, b) => a.name.localeCompare(b.name));
-    state.workflowMap = new Map(state.workflows.map((wf) => [wf.name, wf]));
+    state.workflowMap = new Map((res.workflows || []).map((wf) => [wf.name, wf]));
     await refreshOverview();
     renderDetail(true);
     connectSse();
