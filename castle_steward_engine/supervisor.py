@@ -311,15 +311,15 @@ class Supervisor:
             with self._cond:
                 if job_id in self._active and self._active[job_id] is handle:
                     del self._active[job_id]
+                    if rc not in (None, 0):
+                        try:
+                            self._record_runner_crash(job_id, f"Runner exited with code {rc}")
+                        except Exception:
+                            logger.exception("Failed to record crash for job %s", job_id)
                     finished.append((job_id, rc))
 
-        for job_id, rc in finished:
-            try:
-                if rc not in (None, 0):
-                    self._record_runner_crash(job_id, f"Runner exited with code {rc}")
-                self._finalize_if_abandoning(job_id)
-            except Exception:
-                logger.exception("Failed to process finished runner for job %s", job_id)
+        for job_id, _rc in finished:
+            self._finalize_if_abandoning(job_id)
 
         if finished:
             self._schedule_runnable()
@@ -372,11 +372,11 @@ class Supervisor:
             self._sync_events_and_notify()
 
     def resume(self, job_id: UUID) -> JobStatus:
-        status = self.engine.resume(job_id)
-        # If resume acquired the job lock (not RUNNING), retire any stale handle so its exit code
-        # cannot overwrite the freshly resumed job and a fresh runner can spawn immediately.
-        if status.phase != Phase.RUNNING:
-            with self._cond:
+        with self._cond:
+            status = self.engine.resume(job_id)
+            # If resume acquired the job lock (not RUNNING), retire any stale handle so its exit
+            # code cannot overwrite the freshly resumed job and a fresh runner spawns immediately.
+            if status.phase != Phase.RUNNING:
                 old = self._active.pop(job_id, None)
                 if old is not None and old.poll() is None:
                     self._retired.append(old)
