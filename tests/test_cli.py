@@ -89,10 +89,21 @@ def test_cli_workflows_settings_start_inspect_pause_resume_and_abandon(
     abandoned = json.loads(capsys.readouterr().out)
     assert abandoned["phase"] == "abandoned" and abandoned["ended_at"] is not None
 
+    # `jobs` and `check` work cleanly against both empty and populated state dirs.
+    assert main(["--state-dir", str(empty_state), "jobs"]) == 0
+    assert json.loads(capsys.readouterr().out) == []
+    assert main(["--state-dir", str(empty_state), "check"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"ok": True, "checked": 0, "issues": []}
+    assert main(["jobs", "--phase", "abandoned", "--group", tmp_path.name]) == 0
+    listed = json.loads(capsys.readouterr().out)
+    assert [row["job_id"] for row in listed] == [explicit_id]
+
     # Explicit --state-dir overrides STEW_ENGINE_STATE_DIR
     assert main(["--state-dir", str(cli_state), "start", "code-and-ship", "--input", inp]) == 0
     capsys.readouterr()
     assert (cli_state / "engine.db").is_file()
+    assert main(["--state-dir", str(cli_state), "check"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"ok": True, "checked": 1, "issues": []}
 
     # Verify --after-seq and --limit against real Engine-emitted events.
     g: Graph[_TinyState] = Graph()
@@ -101,6 +112,11 @@ def test_cli_workflows_settings_start_inspect_pause_resume_and_abandon(
     with Engine(state_dir=cli_state, workflows={"tiny": wf}) as eng:
         ev_jid = eng.start("tiny", {}).job_id
         eng.run(ev_jid)
+        # An active job whose workflow is no longer installed fails `check` loudly.
+        orphan_jid = eng.start("tiny", {}).job_id
+    assert main(["--state-dir", str(cli_state), "check"]) == 1
+    check_fail = json.loads(capsys.readouterr().out)
+    assert check_fail["ok"] is False and check_fail["issues"][0]["job_id"] == str(orphan_jid)
     assert (
         main(
             [

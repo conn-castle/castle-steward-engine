@@ -23,7 +23,6 @@ from castle_steward_engine.events import (
     TurnOutcome,
     TurnStartedEvent,
     TurnTerminalStatus,
-    append_event,
 )
 from castle_steward_engine.mcp_server import (
     QUESTION_FILENAME,
@@ -49,7 +48,7 @@ class RunContext:
     artifacts_dir: Path
 
     def emit(self, event_cls: type[Any], **fields: Any) -> None:
-        append_event(self.store.events_path(self.job_id), event_cls, job_id=self.job_id, **fields)
+        self.store.append_event(self.job_id, event_cls, **fields)
 
 
 def _terminal_status(state: str) -> TurnTerminalStatus | None:
@@ -110,10 +109,9 @@ def _emit_turn_event(
     status: TurnTerminalStatus,
     outcome: TurnOutcome,
 ) -> None:
-    append_event(
-        store.events_path(job_id),
+    store.append_event(
+        job_id,
         TurnCompletedEvent,
-        job_id=job_id,
         node=node_name,
         session_name=turn.session_name,
         turn_key=turn.turn_key,

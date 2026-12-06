@@ -1046,7 +1046,7 @@ def test_agent_ask_all_wait_types(tmp_path: Path) -> None:
         assert good.items() <= json.loads(p.split("\n\n", 1)[1]).items()
 
 
-def test_run_feed_lifecycle_pagination_and_deletion_resilience(tmp_path: Path) -> None:
+def test_run_feed_lifecycle_and_pagination(tmp_path: Path) -> None:
     wf = _make_workflow(workdir=tmp_path)
     asked: set[str] = set()
 
@@ -1072,8 +1072,7 @@ def test_run_feed_lifecycle_pagination_and_deletion_resilience(tmp_path: Path) -
 
         st = eng.run(jid)
         assert st.phase == "waiting" and len(st.pending_waits) == 2
-        feed_path = tmp_path / "st" / "events" / f"{jid}.jsonl"
-        assert feed_path.is_file()
+        assert not (tmp_path / "st" / "events").exists()
         evs = eng.events(jid)
         assert [e.seq for e in evs] == list(range(1, len(evs) + 1))
         assert isinstance(evs[0], events.JobCreatedEvent) and evs[0].workflow == "demo"
@@ -1094,24 +1093,21 @@ def test_run_feed_lifecycle_pagination_and_deletion_resilience(tmp_path: Path) -
         assert eng.run(jid).phase == "waiting"
         assert len([e for e in eng.events(jid) if isinstance(e, events.AgentWaitOpenedEvent)]) == 2
 
-        # Deleting the JSONL file never breaks resume or subsequent event emission.
-        feed_path.unlink()
-        assert eng.events(jid) == []
         eng.reply(jid, w2.wait_id, {"text": "ans-2"})
         confirm = eng.run(jid).pending_waits[0]
         eng.reply(jid, confirm.wait_id, {"choice": "yes"})
         assert eng.run(jid).phase == "completed"
 
-        after_del = eng.events(jid)
-        assert [e.seq for e in after_del] == list(range(1, len(after_del) + 1))
+        all_events = eng.events(jid)
+        assert [e.seq for e in all_events] == list(range(1, len(all_events) + 1))
         assert any(
             isinstance(e, events.WaitOpenedEvent)
             and e.node == "confirm"
             and isinstance(e.wait, waits.ChoiceWait)
-            for e in after_del
+            for e in all_events
         )
         finish_turns = [
-            e for e in after_del if isinstance(e, events.TurnCompletedEvent) and e.node == "finish"
+            e for e in all_events if isinstance(e, events.TurnCompletedEvent) and e.node == "finish"
         ]
         assert len(finish_turns) == 1
         assert (
@@ -1119,46 +1115,16 @@ def test_run_feed_lifecycle_pagination_and_deletion_resilience(tmp_path: Path) -
             and finish_turns[0].status == "completed"
             and finish_turns[0].outcome == "submission"
         )
-        assert isinstance(after_del[-1], events.JobEvent) and after_del[-1].type == "job_completed"
+        assert (
+            isinstance(all_events[-1], events.JobEvent) and all_events[-1].type == "job_completed"
+        )
 
         page1 = eng.events(jid, after_seq=1, limit=2)
         assert [e.seq for e in page1] == [2, 3]
-        assert eng.events(jid, after_seq=after_del[-1].seq) == []
+        assert eng.events(jid, after_seq=all_events[-1].seq) == []
         for bad_kwargs in ({"after_seq": -1}, {"limit": 0}):
             with pytest.raises(ValueError):
                 eng.events(jid, **bad_kwargs)
-
-        # An unterminated torn final JSONL line (including after a >4 KB event) is tolerated on
-        # read and truncated cleanly on append; newline-terminated corruption always raises.
-        feed_path = eng.store.events_path(jid)
-        # Exceed events._TAIL_CHUNK_BYTES (4096) so backward multi-chunk tail recovery is exercised.
-        big_event = events.append_event(
-            feed_path, events.JobFailedEvent, job_id=jid, error="x" * 5000
-        )
-        with feed_path.open("ab") as fh:
-            fh.write(b'{"seq": 999, "type": "job_start')
-        assert eng.events(jid)[-1].seq == big_event.seq
-        events.append_event(feed_path, events.JobEvent, job_id=jid, type="job_paused")
-        recovered = eng.events(jid)
-        assert recovered[-1].seq == big_event.seq + 1 and recovered[-1].type == "job_paused"
-        # Even a syntactically valid record missing its trailing '\n' is treated as uncommitted by
-        # both read_events and append_event so readers never see a seq that gets overwritten.
-        unterminated = recovered[-1].model_copy(update={"seq": recovered[-1].seq + 1})
-        with feed_path.open("ab") as fh:
-            fh.write(unterminated.model_dump_json().encode("utf-8"))
-        assert eng.events(jid)[-1].seq == recovered[-1].seq
-        events.append_event(feed_path, events.JobEvent, job_id=jid, type="job_resumed")
-        assert eng.events(jid)[-1].seq == recovered[-1].seq + 1
-        assert eng.events(jid)[-1].type == "job_resumed"
-
-        with feed_path.open("ab") as fh:
-            fh.write(b'{"seq": 999, "type": "unknown_future_event"}\n')
-        with pytest.raises(ValueError, match="Invalid event record"):
-            eng.events(jid)
-        lines = feed_path.read_bytes().splitlines(keepends=True)
-        feed_path.write_bytes(lines[0] + b"{corrupt-middle}\n" + lines[-2])
-        with pytest.raises(ValueError, match="Invalid event record"):
-            eng.events(jid)
 
 
 def test_run_feed_live_flush_pause_and_failure(tmp_path: Path) -> None:
@@ -1205,3 +1171,42 @@ def test_run_feed_live_flush_pause_and_failure(tmp_path: Path) -> None:
         assert isinstance(tail[3], events.TurnCompletedEvent)
         assert tail[3].status == "failed" and tail[3].outcome == "failed"
         assert isinstance(tail[4], events.JobFailedEvent) and "boom" in tail[4].error
+
+
+def test_check_active_jobs_flags_renamed_node_and_breaking_state_change(tmp_path: Path) -> None:
+    class _V1State(BaseModel):
+        model_config = ConfigDict(extra="forbid", frozen=True)
+        input: DemoInput
+        tag: str = "v1"
+
+    class _V2State(BaseModel):
+        model_config = ConfigDict(extra="forbid", frozen=True)
+        input: DemoInput
+        tag: int
+
+    def _wf(node_name: str, state_cls: type[BaseModel]) -> Workflow:
+        g: Graph[Any] = Graph()
+        g.wait(
+            node_name,
+            ask=lambda _s: waits.TextWait(question="ok?"),
+            then=lambda _s, _r: {},
+        ).entry(node_name).edge(node_name, END)
+        return Workflow(name="evol", input=DemoInput, state=state_cls, graph=g)
+
+    st_dir = tmp_path / "st"
+    with Engine(state_dir=st_dir, workflows={"evol": _wf("gate_v1", _V1State)}) as eng:
+        jid = eng.start("evol", {"items": ["a"]}).job_id
+        assert eng.run(jid).phase == "waiting"
+        assert eng.check_active_jobs().ok is True
+
+    with Engine(
+        state_dir=st_dir, workflows={"evol": _wf("gate_v2", _V1State)}, create=False
+    ) as eng:
+        res = eng.check_active_jobs()
+        assert not res.ok and res.issues[0].job_id == jid and "gate_v1" in res.issues[0].reason
+
+    with Engine(
+        state_dir=st_dir, workflows={"evol": _wf("gate_v1", _V2State)}, create=False
+    ) as eng:
+        res = eng.check_active_jobs()
+        assert not res.ok and res.issues[0].job_id == jid and "tag" in res.issues[0].reason

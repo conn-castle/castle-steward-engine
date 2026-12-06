@@ -12,7 +12,8 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import Connection, Engine, UniqueConstraint, delete, event
+from pydantic import TypeAdapter
+from sqlalchemy import Connection, Engine, UniqueConstraint, delete, event, func
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import URL
 from sqlalchemy.exc import IntegrityError
@@ -25,14 +26,24 @@ from castle_steward_engine.errors import (
     JobStateError,
     SchemaVersionError,
 )
-from castle_steward_engine.events import TurnTerminalStatus
+from castle_steward_engine.events import TurnTerminalStatus, _EventBase
 from castle_steward_engine.job_dir import (
     DEFAULT_JOB_LOCK_RETRY_ATTEMPTS,
     JobDir,
     default_state_dir,
 )
-from castle_steward_engine.status import DesiredState, TurnStatus
+from castle_steward_engine.status import (
+    DesiredState,
+    JobSummary,
+    OpenWait,
+    Phase,
+    TurnStatus,
+    derive_phase,
+)
+from castle_steward_engine.waits import Wait
 from castle_steward_engine.workflow import AgentSpec, validate_allowed_skills
+
+_WAIT_ADAPTER: TypeAdapter[Wait] = TypeAdapter(Wait)
 
 # Allow concurrent readers/writers to wait up to 30s on SQLite WAL busy contention.
 SQLITE_BUSY_TIMEOUT_SECONDS = 30.0
@@ -61,12 +72,29 @@ class JobRecord(_StoreBase, table=True):
 
     job_id: UUID = Field(primary_key=True)
     workflow: str
+    group_name: str = ""
+    title: str | None = None
     input_json: str
     desired_state: DesiredState = Field(default=DesiredState.ACTIVE, sa_type=AutoString)
     last_error: str | None = None
     created_at: str
     updated_at: str
     ended_at: str | None = None
+
+
+class EventRecord(_StoreBase, table=True):
+    __tablename__ = "events"
+    __table_args__ = (
+        UniqueConstraint("job_id", "seq", name="uq_events_job_seq"),
+        {"sqlite_autoincrement": True},
+    )
+
+    id: int | None = Field(default=None, primary_key=True)
+    job_id: UUID
+    seq: int
+    ts: str
+    type: str
+    payload_json: str
 
 
 class WaitRecord(_StoreBase, table=True):
@@ -258,9 +286,6 @@ class Store:
     def artifacts_dir(self, job_id: UUID) -> Path:
         return self.job_dir.artifacts_dir(job_id)
 
-    def events_path(self, job_id: UUID) -> Path:
-        return self.job_dir.events_path(job_id)
-
     def close(self) -> None:
         self._engine.dispose()
 
@@ -335,11 +360,21 @@ class Store:
         """Non-blocking probe to check if a runner currently holds the exclusive lock."""
         return self.job_dir.is_running(job_id)
 
-    def create_job(self, job_id: UUID, *, workflow: str, input_json: str) -> JobRecord:
+    def create_job(
+        self,
+        job_id: UUID,
+        *,
+        workflow: str,
+        input_json: str,
+        group: str = "",
+        title: str | None = None,
+    ) -> JobRecord:
         now = utc_now()
         job = JobRecord(
             job_id=job_id,
             workflow=workflow,
+            group_name=group,
+            title=title,
             input_json=input_json,
             desired_state=DesiredState.ACTIVE,
             created_at=now,
@@ -360,6 +395,168 @@ class Store:
         if job is None:
             raise JobNotFoundError(f"Unknown job: {job_id}")
         return job
+
+    def list_active_jobs(self) -> list[JobRecord]:
+        """Return all non-ended jobs ordered FIFO by `(created_at, job_id)`."""
+        with self._read_session() as session:
+            return list(
+                session.exec(
+                    select(JobRecord)
+                    .where(col(JobRecord.ended_at).is_(None))
+                    .order_by(col(JobRecord.created_at).asc(), col(JobRecord.job_id).asc())
+                ).all()
+            )
+
+    def list_jobs(
+        self,
+        *,
+        phase: Phase | None = None,
+        group: str | None = None,
+        workflow: str | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[JobSummary]:
+        """List jobs with canonical phases derived directly from SQLite and per-job locks."""
+        if offset < 0:
+            raise ValueError(f"offset must be >= 0, got {offset}")
+        if limit is not None and limit < 1:
+            raise ValueError(f"limit must be >= 1, got {limit}")
+        stmt = select(JobRecord)
+        if group is not None:
+            stmt = stmt.where(col(JobRecord.group_name) == group)
+        if workflow is not None:
+            stmt = stmt.where(col(JobRecord.workflow) == workflow)
+        stmt = stmt.order_by(col(JobRecord.created_at).desc(), col(JobRecord.job_id).desc())
+        with self._read_session() as session:
+            rows = list(session.exec(stmt).all())
+            unanswered_ids = set(
+                session.exec(
+                    select(WaitRecord.job_id)
+                    .where(col(WaitRecord.answered_at).is_(None))
+                    .distinct()
+                ).all()
+            )
+        summaries: list[JobSummary] = []
+        for row in rows:
+            derived = derive_phase(
+                ended_at=row.ended_at,
+                desired_state=row.desired_state,
+                running=False if row.ended_at is not None else self.is_running(row.job_id),
+                last_error=row.last_error,
+                has_unanswered_waits=row.job_id in unanswered_ids,
+            )
+            if phase is not None and derived != phase:
+                continue
+            summaries.append(
+                JobSummary(
+                    job_id=row.job_id,
+                    workflow=row.workflow,
+                    group=row.group_name,
+                    title=row.title,
+                    phase=derived,
+                    desired_state=row.desired_state,
+                    last_error=row.last_error,
+                    created_at=row.created_at,
+                    updated_at=row.updated_at,
+                    ended_at=row.ended_at,
+                )
+            )
+        sliced = summaries[offset:]
+        return sliced[:limit] if limit is not None else sliced
+
+    def list_open_waits(
+        self, *, group: str | None = None, workflow: str | None = None
+    ) -> list[OpenWait]:
+        """Return all unanswered waits across non-ended jobs."""
+        stmt = (
+            select(WaitRecord, JobRecord)
+            .join(JobRecord, col(JobRecord.job_id) == col(WaitRecord.job_id))
+            .where(col(WaitRecord.answered_at).is_(None), col(JobRecord.ended_at).is_(None))
+        )
+        if group is not None:
+            stmt = stmt.where(col(JobRecord.group_name) == group)
+        if workflow is not None:
+            stmt = stmt.where(col(JobRecord.workflow) == workflow)
+        stmt = stmt.order_by(
+            col(WaitRecord.opened_at).asc(),
+            col(WaitRecord.job_id).asc(),
+            col(WaitRecord.wait_id).asc(),
+        )
+        with self._read_session() as session:
+            rows = session.exec(stmt).all()
+        return [
+            OpenWait(
+                job_id=job.job_id,
+                workflow=job.workflow,
+                group=job.group_name,
+                title=job.title,
+                wait_id=wait.wait_id,
+                node=wait.node,
+                opened_at=wait.opened_at,
+                wait=_WAIT_ADAPTER.validate_json(wait.wait_json),
+            )
+            for wait, job in rows
+        ]
+
+    def append_event[E: _EventBase](self, job_id: UUID, event_cls: type[E], **fields: Any) -> E:
+        """Atomically allocate the next per-job `seq` and insert a validated event record."""
+        with self._write_session() as session:
+            latest = session.exec(
+                select(func.max(EventRecord.seq)).where(col(EventRecord.job_id) == job_id)
+            ).one()
+            seq = int(latest or 0) + 1
+            event = event_cls(seq=seq, ts=datetime.now(UTC), job_id=job_id, **fields)
+            event_type = getattr(event, "type", "")
+            session.add(
+                EventRecord(
+                    job_id=job_id,
+                    seq=seq,
+                    ts=event.ts.isoformat(),
+                    type=str(event_type),
+                    payload_json=event.model_dump_json(),
+                )
+            )
+            session.commit()
+        return event
+
+    def list_job_events(
+        self, job_id: UUID, *, after_seq: int = 0, limit: int | None = None
+    ) -> list[EventRecord]:
+        """Return persisted event rows for `job_id` with `seq > after_seq`."""
+        if after_seq < 0:
+            raise ValueError(f"after_seq must be >= 0, got {after_seq}")
+        if limit is not None and limit < 1:
+            raise ValueError(f"limit must be >= 1, got {limit}")
+        stmt = (
+            select(EventRecord)
+            .where(col(EventRecord.job_id) == job_id, col(EventRecord.seq) > after_seq)
+            .order_by(col(EventRecord.seq).asc())
+        )
+        if limit is not None:
+            stmt = stmt.limit(limit)
+        with self._read_session() as session:
+            return list(session.exec(stmt).all())
+
+    def list_events_after(self, *, after_id: int = 0, limit: int = 500) -> list[EventRecord]:
+        """Return persisted event rows across all jobs with `id > after_id`."""
+        if after_id < 0:
+            raise ValueError(f"after_id must be >= 0, got {after_id}")
+        if limit < 1:
+            raise ValueError(f"limit must be >= 1, got {limit}")
+        stmt = (
+            select(EventRecord)
+            .where(col(EventRecord.id) > after_id)
+            .order_by(col(EventRecord.id).asc())
+            .limit(limit)
+        )
+        with self._read_session() as session:
+            return list(session.exec(stmt).all())
+
+    def latest_event_id(self) -> int:
+        """Return the highest global `events.id` persisted in `engine.db` (or `0`)."""
+        with self._read_session() as session:
+            latest = session.exec(select(func.max(EventRecord.id))).one()
+            return int(latest or 0)
 
     def transition_desired_state(
         self,

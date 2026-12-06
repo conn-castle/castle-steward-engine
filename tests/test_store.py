@@ -13,8 +13,9 @@ from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
 from sqlalchemy.engine import URL
 
-from castle_steward_engine import JobNotFoundError, JobStateError, SchemaVersionError
+from castle_steward_engine import JobNotFoundError, JobStateError, Phase, SchemaVersionError
 from castle_steward_engine.engine import open_checkpointer_conn
+from castle_steward_engine.events import JobEvent
 from castle_steward_engine.status import DesiredState, TurnStatus
 from castle_steward_engine.store import (
     METADATA,
@@ -24,6 +25,7 @@ from castle_steward_engine.store import (
     create_sqlite_engine,
     include_name,
 )
+from castle_steward_engine.waits import TextWait
 
 _PRIOR_REVISION = "49ded16b5c4b"
 _UNKNOWN_FUTURE_REVISION = "ffffffffffff"
@@ -102,7 +104,7 @@ def test_populated_prior_revision_migrates_to_head_and_rejects_unknown_revision(
             row[0]
             for row in raw.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
         }
-        assert "waits" in tables and "replies" not in tables
+        assert "waits" in tables and "events" in tables and "replies" not in tables
         # Unknown or newer schema revision must fail loudly with SchemaVersionError.
         raw.execute("UPDATE alembic_version SET version_num = ?", (_UNKNOWN_FUTURE_REVISION,))
         raw.commit()
@@ -177,5 +179,42 @@ def test_store_reads_do_not_block_and_errors_are_typed(tmp_path: Path) -> None:
         assert store.get_latest_turn(missing, "k:0") is None
         with pytest.raises(LookupError):
             store.update_turn_status(missing, "k:0", 1, TurnStatus.COMPLETED)
+    finally:
+        store.close()
+
+
+def test_store_lists_jobs_open_waits_and_global_events(tmp_path: Path) -> None:
+    store = Store(tmp_path)
+    try:
+        j1, j2 = uuid4(), uuid4()
+        store.create_job(j1, workflow="alpha", input_json="{}", group="repo-a", title="first")
+        store.create_job(j2, workflow="beta", input_json="{}", group="repo-b", title="second")
+        store.record_wait(
+            job_id=j1,
+            wait_id="w1",
+            node="ask",
+            task_id="t1",
+            ordinal=0,
+            wait_json=TextWait(question="Proceed?").model_dump_json(),
+        )
+        store.mark_ended(j2)
+
+        assert [(j.job_id, j.phase) for j in store.list_jobs(phase=Phase.WAITING)] == [
+            (j1, Phase.WAITING)
+        ]
+        assert [j.job_id for j in store.list_jobs(group="repo-b", workflow="beta")] == [j2]
+        assert [(w.job_id, w.wait_id, w.group) for w in store.list_open_waits(group="repo-a")] == [
+            (j1, "w1", "repo-a")
+        ]
+
+        e1 = store.append_event(j1, JobEvent, type="job_started")
+        e2 = store.append_event(j2, JobEvent, type="job_completed")
+        e3 = store.append_event(j1, JobEvent, type="job_waiting")
+        assert (e1.seq, e2.seq, e3.seq) == (1, 1, 2)
+        assert store.latest_event_id() == 3
+        assert [(row.id, row.job_id, row.seq) for row in store.list_events_after(after_id=1)] == [
+            (2, j2, 1),
+            (3, j1, 2),
+        ]
     finally:
         store.close()

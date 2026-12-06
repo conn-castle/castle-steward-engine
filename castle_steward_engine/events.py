@@ -1,14 +1,9 @@
-"""Append-only, Pydantic-validated per-job JSONL run feed (stdlib + pydantic; POSIX fcntl)."""
+"""Pydantic run-event schemas persisted canonically in SQLite `events` (stdlib + pydantic)."""
 
 from __future__ import annotations
 
-import fcntl
-import json
-import os
-from datetime import UTC, datetime
 from enum import StrEnum
-from pathlib import Path
-from typing import Annotated, Any, BinaryIO, Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import (
@@ -144,122 +139,14 @@ RunEvent = Annotated[
 ]
 
 _RUN_EVENT_ADAPTER: TypeAdapter[RunEvent] = TypeAdapter(RunEvent)
-_TAIL_CHUNK_BYTES = 4096
 
 
-def _parse_seq(line: bytes, path: Path) -> int:
+def parse_run_event(payload_json: str) -> RunEvent:
+    """Validate and deserialize a JSON-encoded `RunEvent` record."""
     try:
-        raw = json.loads(line)
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"Malformed JSON in event feed {path}: {exc}") from exc
-    seq = raw.get("seq") if isinstance(raw, dict) else None
-    if not isinstance(seq, int) or isinstance(seq, bool):
-        raise ValueError(f"Event record in {path} is missing integer 'seq'")
-    return seq
-
-
-def _recover_tail_seq(fh: BinaryIO, path: Path) -> int:
-    """Return last valid `seq`, truncating an unterminated torn final line left by a crash."""
-    size = fh.seek(0, os.SEEK_END)
-    if size == 0:
-        return 0
-    pos = size
-    buf = b""
-    while True:
-        step = min(_TAIL_CHUNK_BYTES, pos)
-        pos -= step
-        fh.seek(pos)
-        buf = fh.read(step) + buf
-        raw_lines = buf.splitlines(keepends=True)
-        non_empty = [idx for idx, line in enumerate(raw_lines) if line.strip()]
-        if not non_empty:
-            if pos == 0:
-                return 0
-            continue
-        last_idx = non_empty[-1]
-        last_line = raw_lines[last_idx]
-        if last_line.endswith(b"\n"):
-            if last_idx == 0 and pos > 0:
-                continue
-            return _parse_seq(last_line, path)
-        # Unterminated final line (missing '\n'): find the preceding complete line, then truncate.
-        if len(non_empty) >= 2:
-            prev_idx = non_empty[-2]
-            if prev_idx > 0 or pos == 0:
-                prev_seq = _parse_seq(raw_lines[prev_idx], path)
-                truncate_at = pos + sum(len(line) for line in raw_lines[:last_idx])
-                fh.truncate(truncate_at)
-                return prev_seq
-        if pos == 0:
-            fh.truncate(0)
-            return 0
-
-
-def append_event[E: _EventBase](
-    path: Path,
-    event_cls: type[E],
-    *,
-    job_id: UUID,
-    **fields: Any,
-) -> E:
-    """Validate and atomically append a single event line to `path`, flushing immediately."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_APPEND, 0o644)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        try:
-            with os.fdopen(fd, "r+b", closefd=False) as fh:
-                seq = _recover_tail_seq(fh, path) + 1
-                event = event_cls(seq=seq, ts=datetime.now(UTC), job_id=job_id, **fields)
-                fh.seek(0, os.SEEK_END)
-                fh.write((event.model_dump_json() + "\n").encode("utf-8"))
-                fh.flush()
-                return event
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        os.close(fd)
-
-
-def read_events(
-    path: Path,
-    *,
-    after_seq: int = 0,
-    limit: int | None = None,
-) -> list[RunEvent]:
-    """Read and validate events from `path` with `seq > after_seq` (empty if file is absent)."""
-    if after_seq < 0:
-        raise ValueError(f"after_seq must be >= 0, got {after_seq}")
-    if limit is not None and limit < 1:
-        raise ValueError(f"limit must be >= 1, got {limit}")
-    try:
-        fh = path.open("rb")
-    except FileNotFoundError:
-        return []
-    events: list[RunEvent] = []
-    with fh:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_SH)
-        try:
-            for raw_line in fh:
-                if not raw_line.endswith(b"\n"):
-                    # An unterminated final line is an uncommitted/torn write; `_recover_tail_seq`
-                    # truncates it on the next append, so never expose it to readers.
-                    break
-                line = raw_line.strip()
-                if not line:
-                    continue
-                try:
-                    event = _RUN_EVENT_ADAPTER.validate_json(line)
-                except ValidationError as exc:
-                    raise ValueError(f"Invalid event record in {path}: {exc}") from exc
-                if event.seq <= after_seq:
-                    continue
-                events.append(event)
-                if limit is not None and len(events) >= limit:
-                    break
-        finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-    return events
+        return _RUN_EVENT_ADAPTER.validate_json(payload_json)
+    except ValidationError as exc:
+        raise ValueError(f"Invalid event record: {exc}") from exc
 
 
 __all__ = [
@@ -276,4 +163,5 @@ __all__ = [
     "TurnTerminalStatus",
     "WaitOpenedEvent",
     "WaitWithdrawnEvent",
+    "parse_run_event",
 ]

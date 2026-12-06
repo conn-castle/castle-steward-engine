@@ -1,4 +1,4 @@
-"""Canonical per-job directory layout, manifest I/O, and per-job flock coordination."""
+"""Canonical single-root state directory layout and per-job POSIX flock coordination."""
 
 from __future__ import annotations
 
@@ -10,39 +10,19 @@ from contextlib import contextmanager
 from pathlib import Path
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict
-
 from castle_steward_engine.errors import JobBusyError
-from castle_steward_engine.fsutil import LOCK_FILE_MODE, atomic_write_text
-from castle_steward_engine.waits import NonBlankStr
+from castle_steward_engine.fsutil import LOCK_FILE_MODE
 
 # Fixed internal layout names (not configurable; root state_dir comes from EngineSettings).
 _DEFAULT_STATE_DIR_NAME = "castle-steward-engine"
-_JOBS_DIRNAME = "jobs"
-_JOB_MANIFEST_FILENAME = "job.json"
 _DB_FILENAME = "engine.db"
 _LOCKS_DIRNAME = "locks"
 _SESSIONS_DIRNAME = "sessions"
 _ARTIFACTS_DIRNAME = "artifacts"
-_EVENTS_DIRNAME = "events"
 
 # Brief non-blocking flock retries smooth over transient lock handoffs (~50 ms total).
 DEFAULT_JOB_LOCK_RETRY_ATTEMPTS = 10
 _JOB_LOCK_RETRY_DELAY_SECONDS = 0.005
-
-
-class JobManifest(BaseModel):
-    """Supervisor-owned per-job manifest stored at `<root>/jobs/<job_id>/job.json`."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    job_id: UUID
-    workflow: NonBlankStr
-    release_id: NonBlankStr
-    group: NonBlankStr
-    title: NonBlankStr | None = None
-    created_at: NonBlankStr
-    ended_at: str | None = None
 
 
 def default_state_dir() -> Path:
@@ -52,31 +32,11 @@ def default_state_dir() -> Path:
     return base / _DEFAULT_STATE_DIR_NAME
 
 
-def jobs_root(state_dir: Path) -> Path:
-    """Return the root directory containing isolated per-job directories."""
-    return state_dir.resolve() / _JOBS_DIRNAME
-
-
-def read_manifest(path: Path) -> JobManifest:
-    """Read and validate a `job.json` manifest from `path`."""
-    return JobManifest.model_validate_json(path.read_text(encoding="utf-8"))
-
-
-def write_manifest(path: Path, manifest: JobManifest) -> None:
-    """Atomically write a validated `job.json` manifest to `path`."""
-    atomic_write_text(path, manifest.model_dump_json(indent=2))
-
-
 class JobDir:
-    """Canonical path layout and lock manager for one job state directory."""
+    """Canonical path layout and per-job flock manager for one engine state directory."""
 
     def __init__(self, root: Path) -> None:
         self.root = root.resolve()
-
-    @classmethod
-    def for_job(cls, state_dir: Path, job_id: UUID) -> JobDir:
-        """Return the isolated `<state_dir>/jobs/<job_id>` directory."""
-        return cls(jobs_root(state_dir) / str(job_id))
 
     @property
     def db_path(self) -> Path:
@@ -91,16 +51,8 @@ class JobDir:
         return self.root / _SESSIONS_DIRNAME
 
     @property
-    def events_dir(self) -> Path:
-        return self.root / _EVENTS_DIRNAME
-
-    @property
     def artifacts_root(self) -> Path:
         return self.root / _ARTIFACTS_DIRNAME
-
-    @property
-    def manifest_path(self) -> Path:
-        return self.root / _JOB_MANIFEST_FILENAME
 
     def lock_path(self, job_id: UUID) -> Path:
         return self.locks_dir / f"{job_id}.lock"
@@ -113,18 +65,9 @@ class JobDir:
         path.mkdir(parents=True, exist_ok=True)
         return path
 
-    def events_path(self, job_id: UUID) -> Path:
-        return self.events_dir / f"{job_id}.jsonl"
-
     def ensure_runtime_dirs(self) -> None:
         self.locks_dir.mkdir(parents=True, exist_ok=True)
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
-
-    def read_manifest(self) -> JobManifest:
-        return read_manifest(self.manifest_path)
-
-    def write_manifest(self, manifest: JobManifest) -> None:
-        write_manifest(self.manifest_path, manifest)
 
     @contextmanager
     def job_lock(
@@ -167,16 +110,3 @@ class JobDir:
             return False
         finally:
             os.close(fd)
-
-
-def iter_manifests(state_dir: Path) -> Iterator[tuple[JobDir, JobManifest]]:
-    """Yield `(JobDir, JobManifest)` for every isolated job directory under `state_dir`."""
-    root = jobs_root(state_dir)
-    if not root.is_dir():
-        return
-    for entry in sorted(root.iterdir()):
-        if not entry.is_dir():
-            continue
-        job_dir = JobDir(entry)
-        if job_dir.manifest_path.is_file():
-            yield job_dir, job_dir.read_manifest()

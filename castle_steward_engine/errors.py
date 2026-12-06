@@ -78,19 +78,3 @@ class NoProviderConversationError(AgentLayerError):
 
 class WaitDetachedError(EngineError):
     """Raised when `detach()` terminates local wait subprocesses during shutdown."""
-
-
-class ReleaseError(EngineError):
-    """Base error for immutable release build, lookup, GC, or invocation failures."""
-
-
-class ReleaseNotFoundError(ReleaseError):
-    """Raised when a requested release directory or manifest does not exist."""
-
-
-class ReleaseCommandError(ReleaseError):
-    """Raised when a pinned release subprocess returns an error or malformed output."""
-
-    def __init__(self, message: str, *, error_type: str | None = None) -> None:
-        super().__init__(message)
-        self.error_type = error_type

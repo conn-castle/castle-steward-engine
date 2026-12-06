@@ -1,12 +1,9 @@
-"""Small filesystem primitives: atomic UTF-8 writes and POSIX flock locking."""
+"""Small filesystem primitives: atomic UTF-8 writes and lock file mode."""
 
 from __future__ import annotations
 
-import fcntl
 import os
 import tempfile
-from collections.abc import Iterator
-from contextlib import contextmanager
 from pathlib import Path
 
 # Restrict lock files to owner read/write so sibling users cannot lock or overwrite them.
@@ -38,18 +35,3 @@ def atomic_write_text(path: Path, text: str, *, mode: int | None = None) -> None
         if os.path.exists(temp_name):
             os.unlink(temp_name)
         raise
-
-
-@contextmanager
-def flock(lock_path: Path, mode: int) -> Iterator[None]:
-    """Acquire a blocking POSIX `flock` on `lock_path` for the duration of the block."""
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, LOCK_FILE_MODE)
-    try:
-        fcntl.flock(fd, mode)
-        try:
-            yield
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        os.close(fd)

@@ -1,13 +1,12 @@
 """Thin CLI: `stew-engine [--state-dir PATH] <subcommand>`.
 
-Cross-version pinned CLI contract (invoked against a per-job `--state-dir <job_dir>`):
-- `workflows`, `start`, `run`, `inspect`, `reply`, `pause`, `resume`, `abandon`, `events`, `mcp`.
-
-Current-code-only root commands (invoked against `<root>`):
-- `release build|list|gc`, `jobs`.
+Subcommands:
+- `workflows`, `start`, `run`, `inspect`, `events`, `reply`, `pause`, `resume`, `abandon`,
+  `jobs`, `check`, `mcp`.
 
 I/O & exit-code contract:
-- All non-`mcp` subcommands print structured JSON to stdout and exit `0` on success.
+- All non-`mcp` subcommands print structured JSON to stdout and exit `0` on success (`check`
+  prints its JSON report to stdout and exits `1` when incompatible active jobs are found).
 - On runtime or validation errors, non-`mcp` subcommands print
   `{"error": "<ExceptionType>", "message": "..."}` JSON to stderr and exit `1`
   (argparse argument errors exit `2`).
@@ -28,7 +27,7 @@ from uuid import UUID
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from castle_steward_engine.agent_layer import DEFAULT_AGENT_LAYER_EXECUTABLE
-from castle_steward_engine.status import JOB_SUMMARY_PHASES
+from castle_steward_engine.status import CheckResult, Phase
 from castle_steward_engine.workflow import load_workflows
 
 if TYPE_CHECKING:
@@ -114,38 +113,6 @@ def _add_job_commands(subparsers: Any) -> None:
     )
 
 
-def _add_root_commands(subparsers: Any) -> None:
-    release_parser = subparsers.add_parser(
-        "release", help="Build, list, or garbage-collect pinned releases"
-    )
-    release_subparsers = release_parser.add_subparsers(dest="release_command", required=True)
-    build_parser = release_subparsers.add_parser(
-        "build", help="Build an immutable pinned release from Git"
-    )
-    build_parser.add_argument("--repo", type=Path, default=None, help="Source Git repo path")
-    build_parser.add_argument("--ref", default="HEAD", help="Git commit or ref to archive")
-    build_parser.add_argument(
-        "--python", dest="python_version", default=None, help="Python version"
-    )
-    build_parser.add_argument(
-        "--no-activate",
-        action="store_true",
-        help="Do not point releases/current at the built release",
-    )
-    release_subparsers.add_parser("list", help="List built releases")
-    release_subparsers.add_parser("gc", help="Delete unreferenced releases")
-
-    jobs_parser = subparsers.add_parser("jobs", help="List jobs under state directory")
-    jobs_parser.add_argument(
-        "--phase",
-        choices=JOB_SUMMARY_PHASES,
-        default=None,
-        help="Filter by job phase",
-    )
-    jobs_parser.add_argument("--group", default=None, help="Filter by job group")
-    jobs_parser.add_argument("--workflow", default=None, help="Filter by workflow name")
-
-
 def _build_parser() -> argparse.ArgumentParser:
     """Construct the `stew-engine` argument parser."""
     parser = argparse.ArgumentParser(prog="stew-engine", description="Castle Steward Engine CLI")
@@ -158,7 +125,20 @@ def _build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
     subparsers.add_parser("workflows", help="List installed workflow entry points")
     _add_job_commands(subparsers)
-    _add_root_commands(subparsers)
+
+    jobs_parser = subparsers.add_parser("jobs", help="List jobs stored in engine.db")
+    jobs_parser.add_argument(
+        "--phase",
+        choices=tuple(Phase),
+        default=None,
+        help="Filter by job phase",
+    )
+    jobs_parser.add_argument("--group", default=None, help="Filter by job group")
+    jobs_parser.add_argument("--workflow", default=None, help="Filter by workflow name")
+
+    subparsers.add_parser(
+        "check", help="Verify active job checkpoints load cleanly against current workflow code"
+    )
 
     mcp_parser = subparsers.add_parser("mcp", help="Run the per-session stdio MCP server")
     mcp_parser.add_argument(
@@ -167,81 +147,66 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _dispatch_engine_command(engine: Engine, args: argparse.Namespace) -> str:
+def _dispatch_engine_command(engine: Engine, args: argparse.Namespace) -> tuple[str, int]:
     if args.command == "start":
         raw_input = _load_json_arg(args.input_json, args.input_file)
         job_id = UUID(args.job_id) if args.job_id is not None else None
-        return engine.start(args.workflow, raw_input, job_id=job_id).model_dump_json(indent=2)
+        return engine.start(args.workflow, raw_input, job_id=job_id).model_dump_json(indent=2), 0
     if args.command == "run":
-        return engine.run(UUID(args.job_id)).model_dump_json(indent=2)
+        return engine.run(UUID(args.job_id)).model_dump_json(indent=2), 0
     if args.command == "reply":
         value = _load_json_arg(args.value_json, args.value_file)
         engine.reply(UUID(args.job_id), args.wait_id, value, version=args.wait_version)
-        return json.dumps({"ok": True, "job_id": args.job_id, "wait_id": args.wait_id}, indent=2)
+        return json.dumps({"ok": True, "job_id": args.job_id, "wait_id": args.wait_id}, indent=2), 0
     if args.command in ("pause", "resume", "abandon"):
         method = getattr(engine, args.command)
-        return method(UUID(args.job_id)).model_dump_json(indent=2)
+        return method(UUID(args.job_id)).model_dump_json(indent=2), 0
     if args.command == "inspect":
         status = engine.inspect(UUID(args.job_id))
         if args.waits:
-            return json.dumps(status.model_dump(mode="json")["pending_waits"], indent=2)
-        return status.model_dump_json(indent=2)
+            return json.dumps(status.model_dump(mode="json")["pending_waits"], indent=2), 0
+        return status.model_dump_json(indent=2), 0
     if args.command == "events":
         events = engine.events(UUID(args.job_id), after_seq=args.after_seq, limit=args.limit)
-        return json.dumps([event.model_dump(mode="json") for event in events], indent=2)
+        return json.dumps([event.model_dump(mode="json") for event in events], indent=2), 0
+    if args.command == "check":
+        result = engine.check_active_jobs()
+        return result.model_dump_json(indent=2), 0 if result.ok else 1
     raise ValueError(f"Unknown command: {args.command!r}")
 
 
-def _dispatch_root_command(
-    args: argparse.Namespace, state_dir: Path, settings: EngineSettings
-) -> str:
-    if args.command == "release":
-        from castle_steward_engine.releases import build_release, gc_releases, list_releases
-
-        if args.release_command == "build":
-            built = build_release(
-                state_dir,
-                repo=args.repo,
-                ref=args.ref,
-                python_version=args.python_version,
-                activate=not args.no_activate,
-                agent_layer_executable=settings.agent_layer_executable,
-            )
-            return built.model_dump_json(indent=2)
-        if args.release_command == "list":
-            items = list_releases(state_dir)
-            return json.dumps([item.model_dump(mode="json") for item in items], indent=2)
-        if args.release_command == "gc":
-            return gc_releases(state_dir).model_dump_json(indent=2)
-        raise ValueError(f"Unknown release command: {args.release_command!r}")
-    if args.command == "jobs":
-        from castle_steward_engine.jobs import list_jobs
-
-        jobs = list_jobs(
-            state_dir,
-            phase=args.phase,
-            group=args.group,
-            workflow=args.workflow,
-            agent_layer_executable=settings.agent_layer_executable,
-        )
-        return json.dumps([job.model_dump(mode="json") for job in jobs], indent=2)
-    raise ValueError(f"Unknown root command: {args.command!r}")
-
-
-def _run_command(args: argparse.Namespace) -> str:
+def _run_command(args: argparse.Namespace) -> tuple[str, int]:
     if args.command == "workflows":
         payload = [
             workflow.describe().model_dump(mode="json")
             for _, workflow in sorted(load_workflows().items())
         ]
-        return json.dumps(payload, indent=2)
+        return json.dumps(payload, indent=2), 0
 
-    from castle_steward_engine.job_dir import default_state_dir
+    from castle_steward_engine.job_dir import JobDir, default_state_dir
 
     settings = EngineSettings()
     state_dir = args.state_dir or settings.state_dir or default_state_dir()
-    if args.command in ("release", "jobs"):
-        return _dispatch_root_command(args, state_dir, settings)
+    db_exists = JobDir(state_dir).db_path.is_file()
+
+    if args.command == "jobs":
+        if not db_exists:
+            return "[]", 0
+        from castle_steward_engine.store import Store
+
+        store = Store(state_dir, create=False)
+        try:
+            jobs = store.list_jobs(
+                phase=Phase(args.phase) if args.phase is not None else None,
+                group=args.group,
+                workflow=args.workflow,
+            )
+            return json.dumps([job.model_dump(mode="json") for job in jobs], indent=2), 0
+        finally:
+            store.close()
+
+    if args.command == "check" and not db_exists:
+        return CheckResult(ok=True, checked=0, issues=[]).model_dump_json(indent=2), 0
 
     from castle_steward_engine.agent_layer import AgentLayer
     from castle_steward_engine.engine import Engine
@@ -270,8 +235,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     try:
-        print(_run_command(args))
-        return 0
+        output, exit_code = _run_command(args)
+        print(output)
+        return exit_code
     except Exception as exc:
         print(json.dumps({"error": type(exc).__name__, "message": str(exc)}), file=sys.stderr)
         return 1

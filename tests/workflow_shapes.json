@@ -1,0 +1,91 @@
+{
+  "code": {
+    "input_schema_sha256": "d1ad390f2569f8ae",
+    "nodes": [
+      "address_human_review",
+      "address_review",
+      "assign_agents",
+      "collect_code_reviews",
+      "coordinate",
+      "dispatch_code_review",
+      "escalate_code_review_stuck",
+      "human_code_review",
+      "human_review_gate",
+      "implement",
+      "record_baseline",
+      "resolve_setup",
+      "review_code",
+      "triage_human_follow_up"
+    ],
+    "state_schema_sha256": "d56b1e29332e962c"
+  },
+  "code-and-ship": {
+    "input_schema_sha256": "d1ad390f2569f8ae",
+    "nodes": [
+      "address_human_review",
+      "address_review",
+      "ask_pr_approval",
+      "assign_agents",
+      "check_readiness",
+      "cleanup",
+      "collect_code_reviews",
+      "coordinate",
+      "dispatch_code_review",
+      "escalate_code_review_stuck",
+      "escalate_pr_stuck",
+      "human_code_review",
+      "human_review_gate",
+      "implement",
+      "merge_exact_head",
+      "merge_gate",
+      "post_pr_replies",
+      "record_baseline",
+      "resolve_pr_blockers",
+      "resolve_setup",
+      "review_code",
+      "ship_pr",
+      "triage_human_follow_up",
+      "triage_repair",
+      "verify_merge"
+    ],
+    "state_schema_sha256": "f6a5c2472a7c7b11"
+  },
+  "ship": {
+    "input_schema_sha256": "c29f6b8e2beb44d1",
+    "nodes": [
+      "address_review",
+      "ask_pr_approval",
+      "check_readiness",
+      "cleanup",
+      "collect_code_reviews",
+      "dispatch_code_review",
+      "escalate_code_review_stuck",
+      "escalate_pr_stuck",
+      "merge_exact_head",
+      "merge_gate",
+      "post_pr_replies",
+      "resolve_pr_blockers",
+      "resolve_ship_setup",
+      "review_code",
+      "ship_pr",
+      "triage_repair",
+      "verify_merge"
+    ],
+    "state_schema_sha256": "89db4c8e3b498af7"
+  },
+  "single-agent-code": {
+    "input_schema_sha256": "cc3eb9821e8eaf0f",
+    "nodes": [
+      "address_review",
+      "assign_agents",
+      "collect_code_reviews",
+      "coordinate",
+      "dispatch_code_review",
+      "implement",
+      "record_baseline",
+      "resolve_setup",
+      "review_code"
+    ],
+    "state_schema_sha256": "5f3aca01d1d3f88a"
+  }
+}

@@ -44,9 +44,9 @@ its exact reply type, and roles with `can_ask_human=True` expose four built-in M
 optional `version` consistency guard to `Engine.reply()` (raising `StaleWaitError` on mismatch)
 or `--wait-version` on `stew-engine reply`.
 
-For live observability, the engine appends and flushes Pydantic-validated `RunEvent` records
-(job, step, agent turn, wait, and reply lifecycle events) to `<state_dir>/events/<job_id>.jsonl`
-without affecting checkpoint/SQLite resume durability. Read them with
+For live observability, the engine appends Pydantic-validated `RunEvent` records
+(job, step, agent turn, wait, and reply lifecycle events) to the canonical `events` table in
+`<state_dir>/engine.db` without affecting checkpoint resume durability. Read them with
 `Engine.events(job_id, after_seq=..., limit=...)` (`events` and `RunEvent` are re-exported
 from `castle_steward_engine`).
 
@@ -69,10 +69,8 @@ stew-engine reply <job_id> <wait_id> --value '{"choice": "approve"}' [--wait-ver
 stew-engine pause <job_id>
 stew-engine resume <job_id>
 stew-engine abandon <job_id>
-stew-engine release build [--repo PATH] [--ref HEAD] [--python X.Y.Z] [--no-activate]
-stew-engine release list
-stew-engine release gc
 stew-engine jobs [--phase PHASE] [--group GROUP] [--workflow NAME]
+stew-engine check
 stew-engine mcp --session-dir <session_dir>
 ```
 

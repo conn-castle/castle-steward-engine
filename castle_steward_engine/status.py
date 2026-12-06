@@ -1,9 +1,8 @@
-"""Job status, start result, pending-wait, and canonical phase derivation models."""
+"""Job status, summary, wait, compatibility-check, and canonical phase derivation models."""
 
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
@@ -27,10 +26,6 @@ class Phase(StrEnum):
     ABANDONING = "abandoning"
     ABANDONED = "abandoned"
     COMPLETED = "completed"
-
-
-JobSummaryPhase = Phase | Literal["ended", "unknown"]
-JOB_SUMMARY_PHASES: tuple[JobSummaryPhase, ...] = (*Phase, "ended", "unknown")
 
 
 class TurnStatus(StrEnum):
@@ -57,6 +52,21 @@ class PendingWait(BaseModel):
     wait: Wait
 
 
+class OpenWait(BaseModel):
+    """Unanswered human wait joined with its owning job metadata."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
+
+    job_id: UUID
+    workflow: str
+    group: str
+    title: str | None = None
+    wait_id: str
+    node: NonBlankStr
+    opened_at: str
+    wait: Wait
+
+
 class ActiveTurnInfo(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -69,23 +79,32 @@ class ActiveTurnInfo(BaseModel):
     status: TurnStatus
 
 
-class JobStatus(BaseModel):
+class JobSummary(BaseModel):
+    """Canonical job summary derived directly from `engine.db` and per-job lock state."""
+
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     job_id: UUID
     workflow: str
+    group: str = ""
+    title: str | None = None
     phase: Phase
     desired_state: DesiredState
     last_error: str | None = None
+    created_at: str = ""
+    updated_at: str = ""
+    ended_at: str | None = None
+
+
+class JobStatus(JobSummary):
     next_nodes: list[str] = Field(default_factory=list)
     pending_waits: list[PendingWait] = Field(default_factory=list)
     active_turns: list[ActiveTurnInfo] = Field(default_factory=list)
     state: dict[str, JsonValue] | None = None
-    ended_at: str | None = None
 
 
 class StartResult(BaseModel):
-    """Typed return value for `Engine.start()` and the pinned `start` CLI contract."""
+    """Typed return value for `Engine.start()`."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -93,6 +112,26 @@ class StartResult(BaseModel):
     workflow: NonBlankStr
     group: NonBlankStr
     title: NonBlankStr | None = None
+
+
+class CompatibilityIssue(BaseModel):
+    """Incompatible active job detected by `Engine.check_active_jobs()`."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    job_id: UUID
+    workflow: str
+    reason: str
+
+
+class CheckResult(BaseModel):
+    """Read-only compatibility check report across active jobs in `engine.db`."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    ok: bool
+    checked: int
+    issues: list[CompatibilityIssue] = Field(default_factory=list)
 
 
 def derive_phase(

@@ -32,12 +32,13 @@ from castle_steward_engine.events import (
     ReplyRecordedEvent,
     RunEvent,
     WaitWithdrawnEvent,
-    append_event,
-    read_events,
+    parse_run_event,
 )
 from castle_steward_engine.graph_builder import build_state_graph
 from castle_steward_engine.status import (
     ActiveTurnInfo,
+    CheckResult,
+    CompatibilityIssue,
     DesiredState,
     DrainReason,
     JobStatus,
@@ -166,7 +167,7 @@ class Engine:
         return {"configurable": {"thread_id": str(job_id)}}
 
     def _emit(self, job_id: UUID, event_cls: type[Any], **fields: Any) -> None:
-        append_event(self.store.events_path(job_id), event_cls, job_id=job_id, **fields)
+        self.store.append_event(job_id, event_cls, **fields)
 
     def _pending_waits(self, job_id: UUID, *, live_interrupt_ids: set[str]) -> list[PendingWait]:
         """Read pending waits canonically from SQLite `waits`."""
@@ -210,6 +211,8 @@ class Engine:
         return JobStatus(
             job_id=resolved_job.job_id,
             workflow=resolved_job.workflow,
+            group=resolved_job.group_name,
+            title=resolved_job.title,
             phase=phase,
             desired_state=resolved_job.desired_state,
             last_error=resolved_job.last_error,
@@ -217,6 +220,8 @@ class Engine:
             pending_waits=pending_waits,
             active_turns=active_turns,
             state=_dump_json_state(snapshot.values),
+            created_at=resolved_job.created_at,
+            updated_at=resolved_job.updated_at,
             ended_at=resolved_job.ended_at,
         )
 
@@ -255,6 +260,8 @@ class Engine:
             resolved_id,
             workflow=workflow_def.name,
             input_json=validated.model_dump_json(),
+            group=label.group,
+            title=label.title,
         )
         self._emit(
             resolved_id,
@@ -534,8 +541,58 @@ class Engine:
     ) -> list[RunEvent]:
         """Read validated append-only run events for `job_id` with `seq > after_seq`."""
         self.store.get_job(job_id)
-        return read_events(self.store.events_path(job_id), after_seq=after_seq, limit=limit)
+        rows = self.store.list_job_events(job_id, after_seq=after_seq, limit=limit)
+        return [parse_run_event(row.payload_json) for row in rows]
 
     def inspect(self, job_id: UUID) -> JobStatus:
         """Non-blocking snapshot of job phase, pending waits, active turns, and state."""
         return self._snapshot_status(job_id, running=self.store.is_running(job_id))
+
+    def check_active_jobs(self) -> CheckResult:
+        """Verify every active job's checkpoint loads cleanly against the current workflow code."""
+        active_jobs = self.store.list_active_jobs()
+        issues: list[CompatibilityIssue] = []
+        for job in active_jobs:
+            try:
+                workflow = self._get_workflow(job.workflow)
+                workflow.input.model_validate_json(job.input_json)
+                snapshot = self._get_graph(workflow).get_state(
+                    cast(Any, self._thread_config(job.job_id))
+                )
+                missing_nodes = {
+                    wait_row.node
+                    for wait_row in self.store.list_unanswered_waits(job.job_id)
+                    if _WAIT_ADAPTER.validate_json(wait_row.wait_json)
+                    and wait_row.node not in workflow.graph.nodes
+                }
+                if snapshot.created_at is not None:
+                    workflow.state.model_validate(snapshot.values)
+                    missing_nodes.update(
+                        node for node in snapshot.next if node not in workflow.graph.nodes
+                    )
+                    if not missing_nodes and not snapshot.next and not snapshot.interrupts:
+                        issues.append(
+                            CompatibilityIssue(
+                                job_id=job.job_id,
+                                workflow=job.workflow,
+                                reason="Active checkpoint has no matching next nodes in graph",
+                            )
+                        )
+                        continue
+                if missing_nodes:
+                    issues.append(
+                        CompatibilityIssue(
+                            job_id=job.job_id,
+                            workflow=job.workflow,
+                            reason=f"Missing node(s) in workflow graph: {sorted(missing_nodes)}",
+                        )
+                    )
+            except Exception as exc:
+                issues.append(
+                    CompatibilityIssue(
+                        job_id=job.job_id,
+                        workflow=job.workflow,
+                        reason=f"{type(exc).__name__}: {exc}",
+                    )
+                )
+        return CheckResult(ok=not issues, checked=len(active_jobs), issues=issues)
