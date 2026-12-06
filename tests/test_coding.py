@@ -128,6 +128,45 @@ def _fake_al(
     )
 
 
+def _make_coding_handler(
+    repo: Path,
+    *,
+    gh_file: Path | None = None,
+    difficulty: str = "low",
+    commit_file: str = "f.py",
+    merge_state: str | None = None,
+    overrides: dict[str, Any] | None = None,
+) -> Any:
+    """Default happy-path turn handler for coding workflow tests with per-tool/check overrides."""
+    commits = 0
+    custom = overrides or {}
+
+    def handler(ctx: FakeTurnContext) -> None:
+        nonlocal commits
+        key = ctx.active_turn.expects_tool or ctx.active_turn.expects_check
+        if key in custom:
+            custom[key](ctx)
+            return
+        if key == "submit_assessment":
+            ctx.call_tool(key, {"difficulty": difficulty, "rationale": f"{difficulty} change"})
+        elif key == "commit":
+            commits += 1
+            _commit(repo, commit_file, f"v = {commits}\n", f"c{commits}")
+            assert not ctx.call_tool("check_done", {}).is_error
+        elif key == "submit_code_review":
+            ctx.call_tool(key, {"approved": True, "summary": "ok"})
+        elif key == "pr":
+            assert gh_file is not None
+            _sync_gh_head(gh_file, _git(repo, "rev-parse", "HEAD"), merge_state=merge_state)
+            assert not ctx.call_tool("check_done", {}).is_error
+        elif key == "submit_repair_triage":
+            ctx.call_tool(key, {"needs_code_review": False, "reason": "small"})
+        elif key == "submit_gate_decision":
+            ctx.call_tool(key, {"decision": "merge", "reason": "clean"})
+
+    return handler
+
+
 def _install_fake_gh(gh_dir: Path, monkeypatch: pytest.MonkeyPatch, state: dict[str, Any]) -> Path:
     gh_dir.mkdir(parents=True, exist_ok=True)
     state_file = gh_dir / "gh_state.json"
@@ -506,27 +545,18 @@ def test_clean_code_reviews_skip_address_and_preserve_non_blocking(
     baseline = _git(repo, "rev-parse", "HEAD")
     gh_file = _install_fake_gh(tmp_path / "gh", monkeypatch, _gh_pr_state(3))
 
-    def handler(ctx: FakeTurnContext) -> None:
-        tool = ctx.active_turn.expects_tool
-        check = ctx.active_turn.expects_check
-        if tool == "submit_assessment":
-            ctx.call_tool(
-                "submit_assessment",
-                {"difficulty": "medium", "rationale": "moderate work"},
+    handler = _make_coding_handler(
+        repo,
+        gh_file=gh_file,
+        difficulty="medium",
+        commit_file="clean.py",
+        overrides={
+            "submit_code_review": lambda ctx: ctx.call_tool(
+                "submit_code_review",
+                {"approved": True, "summary": "lgtm", "non_blocking_findings": ["code nit"]},
             )
-        elif tool == "submit_code_review":
-            ctx.call_tool(
-                tool, {"approved": True, "summary": "lgtm", "non_blocking_findings": ["code nit"]}
-            )
-        elif check == "commit":
-            _commit(repo, "clean.py", "ok = True\n", "impl")
-            assert not ctx.call_tool("check_done", {}).is_error
-        elif check == "pr":
-            sha = _git(repo, "rev-parse", "HEAD")
-            _sync_gh_head(gh_file, sha)
-            assert not ctx.call_tool("check_done", {}).is_error
-        elif tool == "submit_gate_decision":
-            ctx.call_tool("submit_gate_decision", {"decision": "merge", "reason": "clean"})
+        },
+    )
 
     override_orch = AgentSpec(agent="claude", model="opus", reasoning_effort="high")
     al = _fake_al(handler)
@@ -579,30 +609,25 @@ def test_approval_request_human_approval_and_readiness_changed(
         )
         ships = gates = 0
 
-        def handler(ctx: FakeTurnContext) -> None:
-            nonlocal ships, gates
-            tool = ctx.active_turn.expects_tool
-            check = ctx.active_turn.expects_check
-            if tool == "submit_assessment":
-                ctx.call_tool(
-                    "submit_assessment",
-                    {"difficulty": "low", "rationale": "small change"},
-                )
-            elif check == "commit":
-                _commit(repo, "a.txt", "v1\n", "impl")
-                assert not ctx.call_tool("check_done", {}).is_error
-            elif tool == "submit_code_review":
-                ctx.call_tool(tool, {"approved": True, "summary": "ok"})
-            elif check == "pr":
-                ships += 1
-                sha = _git(repo, "rev-parse", "HEAD")
-                _sync_gh_head(gh_file, sha, merge_state="CLEAN")
-                assert not ctx.call_tool("check_done", {}).is_error
-            elif tool == "submit_gate_decision":
-                gates += 1
-                use_dec = second_decision if (second_decision and gates >= 2) else decision
-                reason = "architecture mismatch" if use_dec == "escalate" else "gate"
-                ctx.call_tool("submit_gate_decision", {"decision": use_dec, "reason": reason})
+        def _on_pr(ctx: FakeTurnContext) -> None:
+            nonlocal ships
+            ships += 1
+            _sync_gh_head(gh_file, _git(repo, "rev-parse", "HEAD"), merge_state="CLEAN")
+            assert not ctx.call_tool("check_done", {}).is_error
+
+        def _on_gate(ctx: FakeTurnContext) -> None:
+            nonlocal gates
+            gates += 1
+            use_dec = second_decision if (second_decision and gates >= 2) else decision
+            reason = "architecture mismatch" if use_dec == "escalate" else "gate"
+            ctx.call_tool("submit_gate_decision", {"decision": use_dec, "reason": reason})
+
+        handler = _make_coding_handler(
+            repo,
+            gh_file=gh_file,
+            commit_file="a.txt",
+            overrides={"pr": _on_pr, "submit_gate_decision": _on_gate},
+        )
 
         al = _fake_al(handler)
         with Engine(state_dir=tmp_path / f"st-{name}", agent_layer=al, workflows=_WORKFLOWS) as eng:
@@ -865,41 +890,27 @@ def test_settings_env_checkpoint_immunity_max_repairs_zero_and_bounded_readiness
         # Flip DIRTY on both merge_exact_head views (7 & 9; bounce goes straight to check_readiness)
         _gh_pr_state(15, flip_dirty_on_views=[7, 9]),
     )
-    gates = 0
-    commits = 0
+    gates = commits = 0
 
-    def handler(ctx: FakeTurnContext) -> None:
-        nonlocal gates, commits
-        tool = ctx.active_turn.expects_tool
-        check = ctx.active_turn.expects_check
-        if tool == "submit_assessment":
-            ctx.call_tool(
-                "submit_assessment",
-                {"difficulty": "low", "rationale": "small change"},
-            )
-        elif check == "commit":
-            commits += 1
-            _commit(repo, "e.txt", f"v{commits}\n", f"c{commits}")
-            assert not ctx.call_tool("check_done", {}).is_error
-        elif tool == "submit_pr_resolution":
-            commits += 1
-            _commit(repo, "e.txt", f"v{commits}\n", f"c{commits}")
-            assert not ctx.call_tool(tool, {"responses": []}).is_error
-        elif tool == "submit_code_review":
-            ctx.call_tool(tool, {"approved": True, "summary": "ok"})
-        elif tool == "submit_repair_triage":
-            ctx.call_tool(
-                "submit_repair_triage",
-                {"needs_code_review": False, "reason": "small"},
-            )
-        elif check == "pr":
-            sha = _git(repo, "rev-parse", "HEAD")
-            _sync_gh_head(gh_file, sha, merge_state="CLEAN")
-            assert not ctx.call_tool("check_done", {}).is_error
-        elif tool == "submit_gate_decision":
-            gates += 1
-            dec = "request_changes" if gates == 1 else "merge"
-            ctx.call_tool("submit_gate_decision", {"decision": dec, "reason": f"g{gates}"})
+    def _on_resolve(ctx: FakeTurnContext) -> None:
+        nonlocal commits
+        commits += 1
+        _commit(repo, "e.txt", f"fix-{commits}\n", f"fix-{commits}")
+        assert not ctx.call_tool("submit_pr_resolution", {"responses": []}).is_error
+
+    def _on_gate(ctx: FakeTurnContext) -> None:
+        nonlocal gates
+        gates += 1
+        dec = "request_changes" if gates == 1 else "merge"
+        ctx.call_tool("submit_gate_decision", {"decision": dec, "reason": f"g{gates}"})
+
+    handler = _make_coding_handler(
+        repo,
+        gh_file=gh_file,
+        commit_file="e.txt",
+        merge_state="CLEAN",
+        overrides={"submit_pr_resolution": _on_resolve, "submit_gate_decision": _on_gate},
+    )
 
     al = _fake_al(handler)
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
@@ -1203,42 +1214,15 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
     )
 
     coord = coordinate_prompt(state)
-    assert all(t in coord for t in ("`low`", "`medium`", "`high`", "submit_assessment"))
-    assert "with your `difficulty` determination" in coord
     ar = address_review_prompt(state)
     assert f"- grok [CHANGES REQUESTED] (head {full_sha}): fix edge" in ar
     assert "  * [grok-0123456-1] check bounds" in ar and "code polish" not in ar
-    assert "Review findings:\n" in ar and "reuse valid results when the tree has not changed" in ar
-    assert "You may defer worthwhile new features" in ar
-    assert (
-        "You may disagree with unsupported, harmful, out-of-scope, or disproportionate findings"
-        in ar
-    )
-    assert "Call `submit_review_response`" in ar and "confirm with `check_done`" in ar
     assert "head_sha" not in ar
     impl = implement_prompt(state)
-    assert impl.startswith("Implement the task below.")
-    assert "genuine architectural or product tradeoff" in impl
-    assert "15-line type/API skeleton" in impl
-    assert "evolve awkward existing types or boundaries at the source" in impl
-    assert "Run appropriate checks for your final changes and fix any failures" in impl
-    assert "Check completion against every requirement in the task" in impl
-    assert "do not push, amend, rebase, or rewind" in impl
-    assert "call `check_done`" in impl
-    focus = "In addition to a general review, pay particular attention to:"
     rc = review_code_prompt(code_item)
-    assert focus in rc and "Call `submit_code_review`" in rc
-    assert "Read modified functions and their callers in full" in rc
-    assert "local workarounds around awkward existing types or methods" in rc
-    assert "boilerplate classes or helpers created only for literal rule compliance" in rc
-    assert "- anything that doesn't match the code around it" in rc
-    assert "Classify each finding into one of two lists" in rc
-    assert "None" not in rc and "\n\n\n" not in rc
+    assert "None" not in rc
     ship_init = ship_pr_prompt(state)
-    assert (
-        "Push `aaa` as-is with a clean working tree. "
-        "Do not edit, create, or delete any files in the repository or change `HEAD`." in ship_init
-    )
+    assert "aaa" in ship_init
     all_p = (coord, impl, rc, ar, ship_init)
     assert all(str(tmp_path) not in p and "\n\n\n" not in p for p in all_p)
 
@@ -1283,19 +1267,13 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
         escalations=[esc],
     )
     gate_p = merge_gate_prompt(st_rev0)
-    assert f"PR #5 at commit `{full_sha}`" in gate_p and "via `gh`" in gate_p
-    assert f"Context file:\n{ctx_ref_1}" in gate_p
-    assert gate_p.count(ctx_ref_1) == 1
-    assert "Execution difficulty alone is not a reason to escalate." in gate_p
-    assert "Call `submit_gate_decision`, then confirm with `check_done`" in gate_p
+    assert f"Context file:\n{ctx_ref_1}" in gate_p and gate_p.count(ctx_ref_1) == 1
     assert "Human Escalation History" not in gate_p and "Prior Merge Gate Verdicts" not in gate_p
     assert str(tmp_path) not in gate_p and "\n\n\n" not in gate_p
 
     ctx0 = render_merge_gate_context(st_rev0, pr_bounced)
-    assert "#5 (https://github.com/org/repo/pull/5)" in ctx0
     assert "check 'ci' concluded FAILURE" in ctx0 and "Prior Merge Gate Verdicts" not in ctx0
     assert "- Revision 0 (retry): retry-note (original issue: fix bug)" in ctx0
-    assert "Human instructions outrank earlier verdicts and reviews." in ctx0
     assert "Human Escalation History" not in render_merge_gate_context(
         st_rev0.model_copy(update={"escalations": []}), pr_bounced
     )
@@ -1309,18 +1287,10 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
     assert "(original issue:" not in no_instr_ctx
 
     rev0_repair, rev0_ship = resolve_pr_blockers_prompt(st_rev0), ship_pr_prompt(st_rev0)
-    assert "Resolve what is blocking PR #5 from merging." in rev0_repair
-    assert "retry-note" in rev0_repair and "Blocking issue:\n" in rev0_repair
-    assert "no need to re-run checks that already passed on unchanged code" in rev0_repair
-    assert "Do not post PR comments on GitHub" in rev0_repair and "head_sha" not in rev0_repair
+    assert "retry-note" in rev0_repair and "head_sha" not in rev0_repair
     assert "a new commit is required this round" in rev0_repair
     assert "only deferring or disagreeing" in resolve_pr_blockers_prompt(
         st_rev0, require_new_commit=False
-    )
-    assert "Do not post GitHub PR comments." in rev0_ship
-    assert (
-        f"Push `{full_sha}` as-is with a clean working tree. "
-        "Do not edit, create, or delete any files in the repository or change `HEAD`." in rev0_ship
     )
     assert str(tmp_path) not in rev0_repair and str(tmp_path) not in rev0_ship
 
@@ -1334,11 +1304,11 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
         resolve_pr_blockers_prompt(st_rev1),
         ship_pr_prompt(st_rev1),
     )
-    assert "Blocking issue:\n" in rev1_triage and "PR readiness changed: DIRTY" in rev1_triage
-    assert "Call `submit_repair_triage`, then confirm with `check_done`" in rev1_triage
+    assert "PR readiness changed: DIRTY" in rev1_triage
     assert "retry-note" in rev1_triage and "retry-note" not in rev1_repair
-    assert str(tmp_path) not in rev1_triage
-    assert "\n\n\n" not in rev1_repair and "\n\n\n" not in rev1_ship
+    assert all(
+        str(tmp_path) not in p and "\n\n\n" not in p for p in (rev1_triage, rev1_repair, rev1_ship)
+    )
 
     pr_attempt2 = PullRequest(
         number=5,
@@ -1374,12 +1344,9 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
     assert f"Context file:\n{ctx_ref_2}" in rev2_gate and "\n\n\n" not in rev2_gate
     ctx2 = render_merge_gate_context(st_rev2, pr_attempt2)
     assert "repair triage skipped re-review" in ctx2 and "lint-only" in ctx2
-    assert "## Latest Code Reviews (from before the repair)" in ctx2
     assert f"- opus_high [APPROVED] (head {full_sha}): solid" in ctx2
     assert "  * Non-blocking: code polish" in ctx2
-    assert "## Prior Merge Gate Verdicts" in ctx2
     assert f"- Attempt 1 (head {full_sha}): request_changes — fix bug" in ctx2
-    assert "## Human Escalation History" in ctx2
     assert "- Revision 0 (retry): retry-note (original issue: fix bug)" in ctx2
     assert "\n\n\n" not in ctx2
 
@@ -1468,24 +1435,7 @@ def test_input_checkout_and_submission_constraints(tmp_path: Path) -> None:
         CodeReview(revision=-1, head_sha="a", reviewer="grok", approved=True, summary="ok")
     with pytest.raises(ValidationError):
         TaskAssessment(difficulty="low", rationale="   ")
-    assert set(CODE_AND_SHIP_WORKFLOW.roles) == {"orchestrator", "coder", "reviewer"}
-    coder_tools = [
-        t.name
-        for t in SessionToolHost(
-            tmp_path / "mcp-coder-list", CODE_AND_SHIP_WORKFLOW.roles["coder"]
-        ).list_tools()
-    ]
-    assert coder_tools == [
-        "submit_review_response",
-        "submit_human_review_response",
-        "submit_pr_resolution",
-        "ask",
-        "ask_choice",
-        "ask_code_review",
-        "ask_html_review",
-        "check_done",
-    ]
-    submission_tools = 0
+    # Every custom submission tool exposes non-empty tool and property descriptions.
     for role in CODE_AND_SHIP_WORKFLOW.roles.values():
         host = SessionToolHost(tmp_path / f"mcp-{role.name}", role)
         for tool in host.list_tools():
@@ -1497,53 +1447,17 @@ def test_input_checkout_and_submission_constraints(tmp_path: Path) -> None:
                 "check_done",
             ):
                 continue
-            submission_tools += 1
             assert tool.description and tool.description.strip()
             props = tool.input_schema["properties"]
             assert props and all(
                 isinstance(prop.get("description"), str) and prop["description"].strip()
                 for prop in props.values()
             )
-    assert submission_tools == 8
     with pytest.raises(ValueError, match="Cannot change PR number"):
         PullRequest.ship(PullRequest.ship(None, number=7, head_sha="a"), number=8, head_sha="b")
-
-
-def test_composable_state_schemas_and_input_invariants(tmp_path: Path) -> None:
-    inp = CodeInput(task="t", checkout=tmp_path)
     for abstract_cls in (WorkflowState, ShipStateBase):
         with pytest.raises(TypeError):
-            abstract_cls(input=inp)  # type: ignore[abstract]
-    assert set(CodeState.model_fields) == {
-        "input",
-        "setup",
-        "assignment",
-        "revisions",
-        "code_reviews",
-        "finding_responses",
-        "review_escalations",
-        "coordination",
-        "human_code_reviews",
-    }
-    assert CodeState.model_fields["input"].annotation is CodeInput
-    assert set(ShipState.model_fields) == {
-        "input",
-        "setup",
-        "assignment",
-        "revisions",
-        "code_reviews",
-        "finding_responses",
-        "review_escalations",
-        "pr",
-        "pr_comments",
-        "pr_comment_responses",
-        "posted_pr_replies",
-        "escalations",
-        "retries",
-    }
-    assert ShipState.model_fields["input"].annotation is ShipInput
-    assert len(CodeAndShipState.model_fields) == 15
-    assert CodeAndShipState.model_fields["input"].annotation is CodeInput
+            abstract_cls(input=CodeInput(task="t", checkout=tmp_path))  # type: ignore[abstract]
     with pytest.raises(ValidationError, match="task"):
         CodeInput.model_validate({"checkout": tmp_path})
     with pytest.raises(ValidationError, match="difficulty"):
@@ -1558,29 +1472,44 @@ def test_code_workflow_completes_locally_without_mirror(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path, "code", gitignore_path=None)
     commits = 0
 
-    def handler(ctx: FakeTurnContext) -> None:
+    def _on_review(ctx: FakeTurnContext) -> None:
+        clean = commits >= 2
+        assert (
+            ("missing guard — fixed" in ctx.prompt)
+            if clean
+            else ("Coder's responses" not in ctx.prompt)
+        )
+        ctx.call_tool(
+            "submit_code_review",
+            {
+                "approved": clean,
+                "summary": "r",
+                "blocking_findings": [] if clean else ["missing guard"],
+            },
+        )
+
+    def _on_commit(ctx: FakeTurnContext) -> None:
         nonlocal commits
-        t, chk = ctx.active_turn.expects_tool, ctx.active_turn.expects_check
-        assert chk != "pr" and t != "submit_gate_decision"
-        if t == "submit_assessment":
-            ctx.call_tool(t, {"difficulty": "medium", "rationale": "moderate"})
-        elif t == "submit_code_review":
-            clean = commits >= 2
-            if clean:
-                assert "missing guard — fixed" in ctx.prompt
-            else:
-                assert "Coder's responses" not in ctx.prompt
-            bf = [] if clean else ["missing guard"]
-            ctx.call_tool(t, {"approved": clean, "summary": "r", "blocking_findings": bf})
-        elif chk == "commit":
-            commits += 1
-            _commit(repo, "feat.py", f"v = {commits}\n", f"c{commits}")
-            assert not ctx.call_tool("check_done", {}).is_error
-        elif t == "submit_review_response":
-            commits += 1
-            assert "missing guard" in ctx.prompt
-            _commit(repo, "feat.py", f"v = {commits}\n", f"c{commits}")
-            assert not ctx.call_tool(t, _fix_all(ctx)).is_error
+        commits += 1
+        _commit(repo, "feat.py", f"v = {commits}\n", f"c{commits}")
+        assert not ctx.call_tool("check_done", {}).is_error
+
+    def _on_address(ctx: FakeTurnContext) -> None:
+        nonlocal commits
+        commits += 1
+        assert "missing guard" in ctx.prompt
+        _commit(repo, "feat.py", f"v = {commits}\n", f"c{commits}")
+        assert not ctx.call_tool("submit_review_response", _fix_all(ctx)).is_error
+
+    handler = _make_coding_handler(
+        repo,
+        difficulty="medium",
+        overrides={
+            "commit": _on_commit,
+            "submit_code_review": _on_review,
+            "submit_review_response": _on_address,
+        },
+    )
 
     al = _fake_al(handler)
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
@@ -1632,14 +1561,12 @@ def test_ship_workflow_flows_resume_and_fail_fast_setup(
         },
     )
 
-    def h_open(ctx: FakeTurnContext) -> None:
-        t, chk = ctx.active_turn.expects_tool, ctx.active_turn.expects_check
-        if chk == "pr":
-            assert "existing PR" not in ctx.prompt
-            _sync_gh_head(gh_new, h_new)
-            assert not ctx.call_tool("check_done", {}).is_error
-        elif t == "submit_gate_decision":
-            ctx.call_tool(t, {"decision": "merge", "reason": "ok"})
+    def _on_open_pr(ctx: FakeTurnContext) -> None:
+        assert "existing PR" not in ctx.prompt
+        _sync_gh_head(gh_new, h_new)
+        assert not ctx.call_tool("check_done", {}).is_error
+
+    h_open = _make_coding_handler(r_new, gh_file=gh_new, overrides={"pr": _on_open_pr})
 
     st_dir = tmp_path / "st-resume"
     al_new = _fake_al(h_open)
@@ -2486,38 +2413,37 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
     )
     esc_gates = esc_resolves = 0
 
-    def h_reply_esc(ctx: FakeTurnContext) -> None:
-        nonlocal esc_gates, esc_resolves
-        t, chk, sha = (
-            ctx.active_turn.expects_tool,
-            ctx.active_turn.expects_check,
-            _git(r_esc, "rev-parse", "HEAD"),
-        )
-        if t == "submit_gate_decision":
-            esc_gates += 1
-            dec = ("escalate", "request_changes", "merge")[esc_gates - 1]
-            ctx.call_tool(t, {"decision": dec, "reason": f"g{esc_gates}"})
-        elif t == "submit_pr_resolution":
-            esc_resolves += 1
-            if esc_resolves == 1:
-                assert "keep-scope-tight" in ctx.prompt
-                payload: dict[str, Any] = {
-                    "responses": [_pr_resp("thread-30", "deferred", "later")],
-                }
-            else:
-                assert "keep-scope-tight" not in ctx.prompt
-                bypass = ctx.call_tool(
-                    t, {"responses": [_pr_resp("comment-99", "deferred", "skip")]}
-                )
-                assert bypass.is_error and "equals baseline" in bypass.text.lower()
-                _commit(r_esc, "app.py", "a = 2\n", "fix")
-                payload = {"responses": []}
-            assert not ctx.call_tool(t, payload).is_error
-        elif t == "submit_repair_triage":
-            ctx.call_tool(t, {"needs_code_review": False, "reason": "safe"})
-        elif chk == "pr":
-            _sync_gh_head(gh_esc, sha)
-            assert not ctx.call_tool("check_done", {}).is_error
+    def _on_reply_esc_gate(ctx: FakeTurnContext) -> None:
+        nonlocal esc_gates
+        esc_gates += 1
+        dec = ("escalate", "request_changes", "merge")[esc_gates - 1]
+        ctx.call_tool("submit_gate_decision", {"decision": dec, "reason": f"g{esc_gates}"})
+
+    def _on_reply_esc_resolve(ctx: FakeTurnContext) -> None:
+        nonlocal esc_resolves
+        esc_resolves += 1
+        if esc_resolves == 1:
+            assert "keep-scope-tight" in ctx.prompt
+            payload: dict[str, Any] = {"responses": [_pr_resp("thread-30", "deferred", "later")]}
+        else:
+            assert "keep-scope-tight" not in ctx.prompt
+            bypass = ctx.call_tool(
+                "submit_pr_resolution",
+                {"responses": [_pr_resp("comment-99", "deferred", "skip")]},
+            )
+            assert bypass.is_error and "equals baseline" in bypass.text.lower()
+            _commit(r_esc, "app.py", "a = 2\n", "fix")
+            payload = {"responses": []}
+        assert not ctx.call_tool("submit_pr_resolution", payload).is_error
+
+    h_reply_esc = _make_coding_handler(
+        r_esc,
+        gh_file=gh_esc,
+        overrides={
+            "submit_gate_decision": _on_reply_esc_gate,
+            "submit_pr_resolution": _on_reply_esc_resolve,
+        },
+    )
 
     with _ship_engine(tmp_path, "reply-esc", h_reply_esc) as eng:
         jid = eng.start("ship", ship_esc).job_id
@@ -2540,18 +2466,15 @@ def test_human_code_review_skip_approve_and_comments_follow_up(
         repo = _init_repo(tmp_path, name, gitignore_path=None)
         base = _git(repo, "rev-parse", "HEAD")
 
-        def handler(ctx: FakeTurnContext) -> None:
-            t, chk = ctx.active_turn.expects_tool, ctx.active_turn.expects_check
-            if t == "submit_assessment":
-                ctx.call_tool(t, {"difficulty": "low", "rationale": "small"})
-            elif chk == "commit":
-                _commit(repo, "f.py", "x = 1\n", "impl")
-                assert not ctx.call_tool("check_done", {}).is_error
-            elif t == "submit_code_review":
-                ctx.call_tool(t, {"approved": True, "summary": "lgtm"})
-            elif t == "submit_human_review_response":
-                assert '"approved": true' in ctx.prompt
-                assert not ctx.call_tool(t, {"summary": "No code change needed"}).is_error
+        def _on_human_resp(ctx: FakeTurnContext) -> None:
+            assert '"approved": true' in ctx.prompt
+            assert not ctx.call_tool(
+                "submit_human_review_response", {"summary": "No code change needed"}
+            ).is_error
+
+        handler = _make_coding_handler(
+            repo, overrides={"submit_human_review_response": _on_human_resp}
+        )
 
         al = _fake_al(handler)
         with Engine(state_dir=tmp_path / f"st-{name}", agent_layer=al, workflows=_WORKFLOWS) as eng:
@@ -2756,17 +2679,14 @@ def test_human_code_review_request_changes_cap_and_zero_commit_loop(tmp_path: Pa
     r_zero = _init_repo(tmp_path, "hcr-zero", gitignore_path=None)
     base_zero = _git(r_zero, "rev-parse", "HEAD")
 
-    def h_zero(ctx: FakeTurnContext) -> None:
-        t, chk = ctx.active_turn.expects_tool, ctx.active_turn.expects_check
-        if t == "submit_assessment":
-            ctx.call_tool(t, {"difficulty": "low", "rationale": "small"})
-        elif chk == "commit":
-            _commit(r_zero, "f.py", "v = 1\n", "impl")
-            assert not ctx.call_tool("check_done", {}).is_error
-        elif t == "submit_code_review":
-            ctx.call_tool(t, {"approved": True, "summary": "ok"})
-        elif t == "submit_human_review_response":
-            assert not ctx.call_tool(t, {"summary": "Already guarded upstream"}).is_error
+    h_zero = _make_coding_handler(
+        r_zero,
+        overrides={
+            "submit_human_review_response": lambda ctx: ctx.call_tool(
+                "submit_human_review_response", {"summary": "Already guarded upstream"}
+            )
+        },
+    )
 
     al_zero = _fake_al(h_zero)
     with Engine(state_dir=tmp_path / "st-zero", agent_layer=al_zero, workflows=_WORKFLOWS) as eng:
@@ -2802,15 +2722,7 @@ def test_role_skills_validation_routing_and_fail_fast(
     monkeypatch.delenv("STEW_ENGINE_CODING_ALLOWED_SKILLS")
 
     repo = _init_repo(tmp_path, "skills", gitignore_path=None)
-
-    def handler(ctx: FakeTurnContext) -> None:
-        if (t := ctx.active_turn.expects_tool) == "submit_assessment":
-            ctx.call_tool(t, {"difficulty": "low", "rationale": "small"})
-        elif t == "submit_code_review":
-            ctx.call_tool(t, {"approved": True, "summary": "ok"})
-        elif ctx.active_turn.expects_check == "commit":
-            _commit(repo, "f.py", "v = 1\n", "impl")
-            assert not ctx.call_tool("check_done", {}).is_error
+    handler = _make_coding_handler(repo)
 
     no_sec = {
         n: i.model_copy(

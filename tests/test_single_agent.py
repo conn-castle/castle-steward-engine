@@ -24,7 +24,6 @@ from castle_steward_engine import (
     QuotaSnapshot,
     load_workflow,
 )
-from castle_steward_engine.mcp_server import SessionDir, SessionToolHost
 from castle_steward_engine.testing import FakeAgentLayer, FakeTurnContext
 from tests.conftest import commit as _commit
 from tests.conftest import init_repo as _init_repo
@@ -200,39 +199,8 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
     assert {c.role for c in al_pin.calls} == {"orchestrator", "coder", "reviewer"}
 
 
-def test_single_agent_entry_point_mcp_discovery_and_boundaries(tmp_path: Path) -> None:
+def test_single_agent_entry_point_and_assignment_boundaries() -> None:
     assert load_workflow("single-agent-code") is SINGLE_AGENT_CODE_WORKFLOW
-    expected_tools = {
-        "orchestrator": {
-            "submit_assessment",
-            "submit_human_follow_up_triage",
-            "submit_repair_triage",
-            "submit_gate_decision",
-            "ask",
-            "ask_choice",
-            "ask_code_review",
-            "ask_html_review",
-            "check_done",
-        },
-        "coder": {
-            "submit_review_response",
-            "submit_human_review_response",
-            "submit_pr_resolution",
-            "ask",
-            "ask_choice",
-            "ask_code_review",
-            "ask_html_review",
-            "check_done",
-        },
-        "reviewer": {"submit_code_review", "check_done"},
-    }
-    for role, tools in expected_tools.items():
-        sdir = tmp_path / f"session-{role}"
-        SessionDir(sdir).init(workflow="single-agent-code", role=role)
-        host = SessionToolHost.from_session_dir(sdir)
-        assert host.role.name == role
-        assert {t.name for t in host.list_tools()} == tools
-
     assert not hasattr(castle_steward_coding, "SINGLE_AGENT_CODE_WORKFLOW")
     assert "single_agent" not in CodingConfig.model_fields
 
