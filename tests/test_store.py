@@ -15,6 +15,7 @@ from sqlalchemy.engine import URL
 
 from castle_steward_engine import JobNotFoundError, JobStateError, SchemaVersionError
 from castle_steward_engine.engine import open_checkpointer_conn
+from castle_steward_engine.status import DesiredState, TurnStatus
 from castle_steward_engine.store import (
     METADATA,
     SQLITE_BUSY_TIMEOUT_SECONDS,
@@ -153,18 +154,20 @@ def test_store_reads_do_not_block_and_errors_are_typed(tmp_path: Path) -> None:
             session_name="lead",
             al_handle="h1",
             al_invocation_id="inv1",
-            status="reserved",
+            status=TurnStatus.RESERVED,
             prompt_path=str(tmp_path / "p.md"),
             created_at="2026-11-26T00:00:00+00:00",
         )
         with pytest.raises(JobNotFoundError):
-            store.transition_desired_state(missing, "paused", allowed_from=("active",))
+            store.transition_desired_state(
+                missing, DesiredState.PAUSED, allowed_from=(DesiredState.ACTIVE,)
+            )
         with pytest.raises(JobNotFoundError):
             store.set_last_error(missing, "boom")
         with pytest.raises(LookupError):
             store.update_session_handle_and_create_turn(missing, "lead", "h2", orphan_turn)
         assert store.get_latest_turn(missing, "k:0") is None
         with pytest.raises(LookupError):
-            store.update_turn_status(missing, "k:0", 1, "completed")
+            store.update_turn_status(missing, "k:0", 1, TurnStatus.COMPLETED)
     finally:
         store.close()

@@ -13,7 +13,13 @@ from langgraph.types import Interrupt, interrupt
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from castle_steward_engine.errors import EngineError, IncompleteWorkError
-from castle_steward_engine.events import AgentWaitOpenedEvent, StepEvent, WaitOpenedEvent
+from castle_steward_engine.events import (
+    AgentWaitOpenedEvent,
+    StepEvent,
+    TurnOutcome,
+    TurnTerminalStatus,
+    WaitOpenedEvent,
+)
 from castle_steward_engine.fsutil import atomic_write_text
 from castle_steward_engine.mcp_server import (
     INVALID_OUTCOME_FILENAME,
@@ -22,7 +28,7 @@ from castle_steward_engine.mcp_server import (
     SessionDir,
     format_validation_error,
 )
-from castle_steward_engine.status import DRAIN_REASON_PAUSE
+from castle_steward_engine.status import DrainReason
 from castle_steward_engine.store import SessionRecord
 from castle_steward_engine.turns import (
     RunContext,
@@ -47,7 +53,7 @@ _WAIT_ADAPTER: TypeAdapter[Wait] = TypeAdapter(Wait)
 
 def _raise_if_draining(runtime: Runtime[RunContext]) -> None:
     if runtime.drain_requested:
-        raise GraphDrained(runtime.drain_reason or DRAIN_REASON_PAUSE)
+        raise GraphDrained(runtime.drain_reason or DrainReason.PAUSE_REQUESTED)
 
 
 def _missing_outcome_nudge(expects_tool: str | None) -> str:
@@ -246,7 +252,11 @@ def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[RunContext]) -
             (turn_dir / SUBMISSION_FILENAME).unlink(missing_ok=True)
             if not nudged:
                 emit_turn_completed(
-                    context, node.name, executed_turn, status="completed", outcome="invalid"
+                    context,
+                    node.name,
+                    executed_turn,
+                    status=TurnTerminalStatus.COMPLETED,
+                    outcome=TurnOutcome.INVALID,
                 )
                 nudged = True
                 prompt = _invalid_outcome_nudge(expects_tool, detail)
@@ -254,7 +264,11 @@ def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[RunContext]) -
                 continue
             mark_turn_failed(context, turn_key)
             emit_turn_completed(
-                context, node.name, executed_turn, status="failed", outcome="invalid"
+                context,
+                node.name,
+                executed_turn,
+                status=TurnTerminalStatus.FAILED,
+                outcome=TurnOutcome.INVALID,
             )
             target = expects_tool or CHECK_DONE_TOOL_NAME
             raise IncompleteWorkError(
@@ -264,7 +278,11 @@ def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[RunContext]) -
         if kind == "question":
             assert is_wait(payload)
             emit_turn_completed(
-                context, node.name, executed_turn, status="completed", outcome="question"
+                context,
+                node.name,
+                executed_turn,
+                status=TurnTerminalStatus.COMPLETED,
+                outcome=TurnOutcome.QUESTION,
             )
             prompt = _interrupt_agent_wait(
                 context,
@@ -281,21 +299,35 @@ def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[RunContext]) -
             continue
         if kind == "submission":
             emit_turn_completed(
-                context, node.name, executed_turn, status="completed", outcome="submission"
+                context,
+                node.name,
+                executed_turn,
+                status=TurnTerminalStatus.COMPLETED,
+                outcome=TurnOutcome.SUBMISSION,
             )
             return node.then(state, payload)
 
         if not nudged:
             atomic_write_text(turn_dir / MISSING_OUTCOME_FILENAME, "")
             emit_turn_completed(
-                context, node.name, executed_turn, status="completed", outcome="missing"
+                context,
+                node.name,
+                executed_turn,
+                status=TurnTerminalStatus.COMPLETED,
+                outcome=TurnOutcome.MISSING,
             )
             nudged = True
             prompt = _missing_outcome_nudge(expects_tool)
             round_index += 1
             continue
         mark_turn_failed(context, turn_key)
-        emit_turn_completed(context, node.name, executed_turn, status="failed", outcome="missing")
+        emit_turn_completed(
+            context,
+            node.name,
+            executed_turn,
+            status=TurnTerminalStatus.FAILED,
+            outcome=TurnOutcome.MISSING,
+        )
         target = expects_tool or CHECK_DONE_TOOL_NAME
         raise IncompleteWorkError(f"Node {node.name!r} ended without calling {target} after nudge.")
 

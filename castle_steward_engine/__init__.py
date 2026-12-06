@@ -75,7 +75,6 @@ if TYPE_CHECKING:
         PendingWait,
         StartResult,
     )
-    from castle_steward_engine.waiters import WaiterGroup
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "ActiveTurnInfo": ("castle_steward_engine.status", "ActiveTurnInfo"),
@@ -110,7 +109,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "TurnFailedError": ("castle_steward_engine.errors", "TurnFailedError"),
     "UnknownWaitError": ("castle_steward_engine.errors", "UnknownWaitError"),
     "WaitDetachedError": ("castle_steward_engine.errors", "WaitDetachedError"),
-    "WaiterGroup": ("castle_steward_engine.waiters", "WaiterGroup"),
 }
 
 __all__ = [
@@ -160,7 +158,6 @@ __all__ = [
     "UnknownWaitError",
     "Wait",
     "WaitDetachedError",
-    "WaiterGroup",
     "Workflow",
     "WorkflowDescription",
     "WorkflowNotFoundError",

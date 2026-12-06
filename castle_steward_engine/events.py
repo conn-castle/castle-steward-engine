@@ -6,6 +6,7 @@ import fcntl
 import json
 import os
 from datetime import UTC, datetime
+from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Any, BinaryIO, Literal
 from uuid import UUID
@@ -25,8 +26,20 @@ from castle_steward_engine.workflow import AgentSpec
 
 _EVENT_MODEL_CONFIG = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
 
-TurnTerminalStatus = Literal["completed", "failed", "cancelled"]
-TurnOutcome = Literal["submission", "question", "missing", "invalid", "failed", "cancelled"]
+
+class TurnTerminalStatus(StrEnum):
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+class TurnOutcome(StrEnum):
+    SUBMISSION = "submission"
+    QUESTION = "question"
+    MISSING = "missing"
+    INVALID = "invalid"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
 
 
 class _EventBase(BaseModel):

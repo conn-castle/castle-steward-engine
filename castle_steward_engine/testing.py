@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from castle_steward_engine.agent_layer import DispatchResult
+from castle_steward_engine.agent_layer import TERMINAL_DISPATCH_STATES, DispatchResult
 from castle_steward_engine.errors import (
     AgentLayerError,
     NoProviderConversationError,
@@ -347,7 +347,7 @@ class FakeAgentLayer:
                 return override
         with self._lock:
             outcome = self._outcomes.get(invocation_id)
-            if outcome is not None and outcome.state in ("completed", "failed", "cancelled"):
+            if outcome is not None and outcome.state in TERMINAL_DISPATCH_STATES:
                 return outcome
             handle = (
                 outcome.handle if outcome is not None else self._reservations.get(invocation_id)

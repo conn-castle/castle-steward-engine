@@ -2,34 +2,49 @@
 
 from __future__ import annotations
 
-from typing import Literal, get_args
+from enum import StrEnum
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from castle_steward_engine.waits import NonBlankStr, Wait
 
-DesiredState = Literal["active", "paused", "abandoned"]
-Phase = Literal[
-    "queued",
-    "running",
-    "pausing",
-    "paused",
-    "waiting",
-    "failed",
-    "abandoning",
-    "abandoned",
-    "completed",
-]
-JobSummaryPhase = Phase | Literal["ended", "unknown"]
-JOB_SUMMARY_PHASES: tuple[JobSummaryPhase, ...] = (*get_args(Phase), "ended", "unknown")
-TurnStatus = Literal["reserved", "running", "completed", "failed", "cancelled"]
-TerminalTurnStatus = Literal["completed", "failed", "cancelled"]
-DrainReason = Literal["shutdown", "pause_requested", "abandon_requested"]
 
-DRAIN_REASON_SHUTDOWN: DrainReason = "shutdown"
-DRAIN_REASON_PAUSE: DrainReason = "pause_requested"
-DRAIN_REASON_ABANDON: DrainReason = "abandon_requested"
+class DesiredState(StrEnum):
+    ACTIVE = "active"
+    PAUSED = "paused"
+    ABANDONED = "abandoned"
+
+
+class Phase(StrEnum):
+    QUEUED = "queued"
+    RUNNING = "running"
+    PAUSING = "pausing"
+    PAUSED = "paused"
+    WAITING = "waiting"
+    FAILED = "failed"
+    ABANDONING = "abandoning"
+    ABANDONED = "abandoned"
+    COMPLETED = "completed"
+
+
+JobSummaryPhase = Phase | Literal["ended", "unknown"]
+JOB_SUMMARY_PHASES: tuple[JobSummaryPhase, ...] = (*Phase, "ended", "unknown")
+
+
+class TurnStatus(StrEnum):
+    RESERVED = "reserved"
+    RUNNING = "running"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+class DrainReason(StrEnum):
+    SHUTDOWN = "shutdown"
+    PAUSE_REQUESTED = "pause_requested"
+    ABANDON_REQUESTED = "abandon_requested"
 
 
 class PendingWait(BaseModel):
@@ -90,15 +105,15 @@ def derive_phase(
 ) -> Phase:
     """Derive canonical job phase strictly from persisted SQLite fields and lock state."""
     if ended_at is not None:
-        return "abandoned" if desired_state == "abandoned" else "completed"
-    if desired_state == "abandoned":
-        return "abandoning"
+        return Phase.ABANDONED if desired_state == DesiredState.ABANDONED else Phase.COMPLETED
+    if desired_state == DesiredState.ABANDONED:
+        return Phase.ABANDONING
     if running:
-        return "pausing" if desired_state == "paused" else "running"
+        return Phase.PAUSING if desired_state == DesiredState.PAUSED else Phase.RUNNING
     if last_error is not None:
-        return "failed"
-    if desired_state == "paused":
-        return "paused"
+        return Phase.FAILED
+    if desired_state == DesiredState.PAUSED:
+        return Phase.PAUSED
     if has_unanswered_waits:
-        return "waiting"
-    return "queued"
+        return Phase.WAITING
+    return Phase.QUEUED

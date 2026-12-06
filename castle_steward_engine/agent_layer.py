@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import subprocess
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -17,8 +19,11 @@ from pydantic import (
     ValidationError,
 )
 
-from castle_steward_engine.errors import AgentLayerError, NoProviderConversationError
-from castle_steward_engine.waiters import WaiterGroup
+from castle_steward_engine.errors import (
+    AgentLayerError,
+    NoProviderConversationError,
+    WaitDetachedError,
+)
 from castle_steward_engine.waits import NonBlankStr
 from castle_steward_engine.workflow import AgentSpec, AvailableAgent, QuotaReading, QuotaSnapshot
 
@@ -43,6 +48,8 @@ _PROVIDER_ACCEPTANCE_UNKNOWN_PATTERNS = (
 # each retry inspects the remote dispatch first so already-terminated runs return immediately.
 _MAX_UNEXPECTED_WAITER_DEATHS = 10
 _UNEXPECTED_WAITER_BACKOFF_SECONDS = 0.05
+# Grace period after SIGTERM before escalating to SIGKILL on local `al dispatch wait` subprocesses.
+_DETACH_TERMINATE_GRACE_SECONDS = 1.0
 
 
 class DispatchResult(BaseModel):
@@ -250,24 +257,60 @@ def _to_quota_snapshot(response: _QuotaResponse) -> QuotaSnapshot:
 
 
 class AgentLayer:
-    """Thin `al -q dispatch` wrapper with instance-scoped waiter tracking."""
+    """Thin `al -q dispatch` wrapper with instance-scoped tracking for local wait subprocesses."""
 
-    def __init__(
-        self,
-        executable: str = DEFAULT_AGENT_LAYER_EXECUTABLE,
-        *,
-        waiters: WaiterGroup | None = None,
-    ) -> None:
+    def __init__(self, executable: str = DEFAULT_AGENT_LAYER_EXECUTABLE) -> None:
         self._executable = executable
-        self._waiters = waiters if waiters is not None else WaiterGroup()
+        self._wait_lock = threading.Lock()
+        self._detaching = False
+        self._active_waits: set[subprocess.Popen[str]] = set()
 
     def detach(self) -> None:
         """Terminate only tracked local wait subprocesses (leaving remote workers untouched)."""
-        self._waiters.detach()
+        with self._wait_lock:
+            self._detaching = True
+            processes = list(self._active_waits)
+        for process in processes:
+            with contextlib.suppress(OSError):
+                process.terminate()
+        for process in processes:
+            try:
+                process.wait(timeout=_DETACH_TERMINATE_GRACE_SECONDS)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(OSError):
+                    process.kill()
+                    process.wait()
+            except OSError:
+                pass
 
     def is_detaching(self) -> bool:
-        """True once `detach()` has been called on this client's waiter group."""
-        return self._waiters.is_detaching
+        """True once `detach()` has been called on this client instance."""
+        with self._wait_lock:
+            return self._detaching
+
+    def _run_wait_subprocess(
+        self, cmd: list[str], *, cwd: Path, invocation_id: str
+    ) -> tuple[int, str, str]:
+        with self._wait_lock:
+            if self._detaching:
+                raise WaitDetachedError(f"Detached while waiting for {invocation_id}")
+            process = subprocess.Popen(
+                cmd,
+                cwd=str(cwd),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            self._active_waits.add(process)
+        try:
+            stdout, stderr = process.communicate()
+        finally:
+            with self._wait_lock:
+                self._active_waits.discard(process)
+        if self.is_detaching():
+            raise WaitDetachedError(f"Detached while waiting for {invocation_id}")
+        return process.returncode, stdout, stderr
 
     def _run(
         self,
@@ -435,8 +478,8 @@ class AgentLayer:
         ]
         unexpected_deaths = 0
         while True:
-            returncode, stdout, stderr = self._waiters.run_waiter(
-                cmd, cwd=workdir, label=invocation_id
+            returncode, stdout, stderr = self._run_wait_subprocess(
+                cmd, cwd=workdir, invocation_id=invocation_id
             )
             if returncode == 0:
                 unexpected_deaths = 0

@@ -37,10 +37,12 @@ from castle_steward_engine.events import (
 )
 from castle_steward_engine.graph_builder import build_state_graph
 from castle_steward_engine.status import (
-    DRAIN_REASON_SHUTDOWN,
     ActiveTurnInfo,
+    DesiredState,
+    DrainReason,
     JobStatus,
     PendingWait,
+    Phase,
     StartResult,
     derive_phase,
 )
@@ -72,14 +74,14 @@ class _StoreRunControl(RunControl):
             return True
         if super().drain_requested:
             return True
-        return self._store.get_job(self._job_id).desired_state != "active"
+        return self._store.get_job(self._job_id).desired_state != DesiredState.ACTIVE
 
     @property
     def drain_reason(self) -> str | None:
         if self._agent_layer.is_detaching():
-            return DRAIN_REASON_SHUTDOWN
+            return DrainReason.SHUTDOWN
         desired = self._store.get_job(self._job_id).desired_state
-        if desired != "active":
+        if desired != DesiredState.ACTIVE:
             return drain_reason_for_desired_state(desired)
         return super().drain_reason
 
@@ -297,13 +299,15 @@ class Engine:
     def pause(self, job_id: UUID) -> JobStatus:
         """Immediately pause `job_id`, cancelling active turns until termination is confirmed."""
         transition = self.store.transition_desired_state(
-            job_id, "paused", allowed_from=("active", "paused")
+            job_id,
+            DesiredState.PAUSED,
+            allowed_from=(DesiredState.ACTIVE, DesiredState.PAUSED),
         )
-        was_paused = transition.previous_state == "paused"
+        was_paused = transition.previous_state == DesiredState.PAUSED
         try:
             with self.store.job_lock(job_id, retry_attempts=1):
                 current = self.store.get_job(job_id)
-                if current.ended_at is not None or current.desired_state != "paused":
+                if current.ended_at is not None or current.desired_state != DesiredState.PAUSED:
                     return self._snapshot_status(job_id, running=False)
                 has_active = bool(self.store.list_active_turns(job_id))
                 if has_active:
@@ -312,14 +316,18 @@ class Engine:
                 current = self.store.get_job(job_id)
                 if (
                     current.ended_at is None
-                    and current.desired_state == "paused"
+                    and current.desired_state == DesiredState.PAUSED
                     and (not was_paused or has_active)
                 ):
                     self._emit(job_id, JobEvent, type="job_paused")
                 return self._snapshot_status(job_id, running=False)
         except JobBusyError:
             current = self.store.get_job(job_id)
-            if not was_paused and current.ended_at is None and current.desired_state == "paused":
+            if (
+                not was_paused
+                and current.ended_at is None
+                and current.desired_state == DesiredState.PAUSED
+            ):
                 self._emit(job_id, JobEvent, type="job_pausing")
             cancel_active_turns(self.store, self.agent_layer, job_id, holds_lock=False)
             return self.inspect(job_id)
@@ -329,27 +337,32 @@ class Engine:
         try:
             with self.store.job_lock(job_id, retry_attempts=1):
                 transition = self.store.transition_desired_state(
-                    job_id, "active", allowed_from=("active", "paused"), clear_last_error=True
+                    job_id,
+                    DesiredState.ACTIVE,
+                    allowed_from=(DesiredState.ACTIVE, DesiredState.PAUSED),
+                    clear_last_error=True,
                 )
-                if transition.previous_state == "paused" or transition.had_error:
+                if transition.previous_state == DesiredState.PAUSED or transition.had_error:
                     self._emit(job_id, JobEvent, type="job_resumed")
                 return self._snapshot_status(job_id, running=False)
         except JobBusyError:
             current = self.store.get_job(job_id)
             if current.ended_at is not None:
                 raise JobStateError(f"Job {job_id} has already ended") from None
-            if current.desired_state == "paused":
+            if current.desired_state == DesiredState.PAUSED:
                 raise JobStateError(f"Cannot resume job {job_id} while it is pausing") from None
-            if current.desired_state == "abandoned":
+            if current.desired_state == DesiredState.ABANDONED:
                 raise JobStateError(f"Cannot resume abandoned job {job_id}") from None
             return self.inspect(job_id)
 
     def abandon(self, job_id: UUID) -> JobStatus:
         """Terminally abandon `job_id`, cancelling active turns without deleting worktrees."""
         transition = self.store.transition_desired_state(
-            job_id, "abandoned", allowed_from=("active", "paused", "abandoned")
+            job_id,
+            DesiredState.ABANDONED,
+            allowed_from=(DesiredState.ACTIVE, DesiredState.PAUSED, DesiredState.ABANDONED),
         )
-        if transition.previous_state != "abandoned":
+        if transition.previous_state != DesiredState.ABANDONED:
             self._emit(job_id, JobEvent, type="job_abandon_requested")
         try:
             with self.store.job_lock(job_id, retry_attempts=1):
@@ -366,7 +379,9 @@ class Engine:
         self, job_id: UUID, *, snapshot: StateSnapshot | None = None
     ) -> JobStatus:
         cancel_active_turns(self.store, self.agent_layer, job_id, holds_lock=True)
-        end_result = self.store.mark_ended(job_id, expected_desired_states=("abandoned",))
+        end_result = self.store.mark_ended(
+            job_id, expected_desired_states=(DesiredState.ABANDONED,)
+        )
         if end_result.newly_ended:
             self._emit(job_id, JobEvent, type="job_abandoned")
         if snapshot is not None:
@@ -374,11 +389,14 @@ class Engine:
         return self._snapshot_status(job_id, running=False)
 
     def _mark_completed_locked(self, job_id: UUID, snapshot: StateSnapshot) -> JobStatus:
-        end_result = self.store.mark_ended(job_id, expected_desired_states=("active", "paused"))
+        end_result = self.store.mark_ended(
+            job_id, expected_desired_states=(DesiredState.ACTIVE, DesiredState.PAUSED)
+        )
         if end_result.newly_ended:
             self._emit(job_id, JobEvent, type="job_completed")
         elif (
-            end_result.ended_at is None and self.store.get_job(job_id).desired_state == "abandoned"
+            end_result.ended_at is None
+            and self.store.get_job(job_id).desired_state == DesiredState.ABANDONED
         ):
             return self._finalize_abandon_locked(job_id, snapshot=snapshot)
         return self._status_from_snapshot(job_id, snapshot=snapshot, running=False)
@@ -413,14 +431,14 @@ class Engine:
     ) -> JobStatus:
         post_snapshot = graph.get_state(config)
         self._prune_stale_waits(job_id, post_snapshot)
-        if drain_reason == DRAIN_REASON_SHUTDOWN:
+        if drain_reason == DrainReason.SHUTDOWN:
             return self._status_from_snapshot(job_id, snapshot=post_snapshot, running=False)
 
         post_job = self.store.get_job(job_id)
         try:
-            if post_job.desired_state == "abandoned":
+            if post_job.desired_state == DesiredState.ABANDONED:
                 return self._finalize_abandon_locked(job_id, snapshot=post_snapshot)
-            if post_job.desired_state == "paused":
+            if post_job.desired_state == DesiredState.PAUSED:
                 cancel_active_turns(self.store, self.agent_layer, job_id, holds_lock=True)
             if _is_complete(post_snapshot):
                 return self._mark_completed_locked(job_id, post_snapshot)
@@ -428,9 +446,9 @@ class Engine:
             return self._status_from_snapshot(job_id, snapshot=post_snapshot, running=False)
 
         status = self._status_from_snapshot(job_id, snapshot=post_snapshot, running=False)
-        if status.phase == "paused":
+        if status.phase == Phase.PAUSED:
             self._emit(job_id, JobEvent, type="job_paused")
-        elif status.phase == "waiting":
+        elif status.phase == Phase.WAITING:
             self._emit(job_id, JobEvent, type="job_waiting")
         return status
 
@@ -454,7 +472,7 @@ class Engine:
 
     def _require_runnable(self, job_id: UUID) -> JobRecord:
         job = self.store.get_job(job_id)
-        if job.desired_state != "active":
+        if job.desired_state != DesiredState.ACTIVE:
             raise JobStateError(
                 f"Cannot run job {job_id}: desired_state is {job.desired_state!r} "
                 "(call resume first)"

@@ -21,7 +21,6 @@ from castle_steward_engine import (
     QuotaReading,
     QuotaSnapshot,
     WaitDetachedError,
-    WaiterGroup,
 )
 from castle_steward_engine.agent_layer import EXIT_QUOTA_NONE, EXIT_QUOTA_PARTIAL
 from tests.conftest import SPEC
@@ -121,15 +120,18 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
         rc, payload = responses.pop(0)
         return subprocess.CompletedProcess(cmd, rc, stdout=json.dumps(payload), stderr="")
 
-    class _FakeWaiters(WaiterGroup):
-        def run_waiter(self, cmd: Any, *, cwd: Path, label: str) -> tuple[int, str, str]:
-            del cwd, label
+    class _FakePopen:
+        def __init__(self, cmd: list[str], **_kw: Any) -> None:
             calls.append(list(cmd))
-            rc, payload = wait_responses.pop(0)
-            return rc, json.dumps(payload), ""
+            self.returncode, payload = wait_responses.pop(0)
+            self._stdout = json.dumps(payload)
+
+        def communicate(self) -> tuple[str, str]:
+            return self._stdout, ""
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    al = AgentLayer("al", waiters=_FakeWaiters())
+    monkeypatch.setattr(subprocess, "Popen", _FakePopen)
+    al = AgentLayer("al")
     opts = al.options(tmp_path)
     assert opts["codex"].session_mcp is True and opts["legacy"].session_mcp is False
     assert [opts[k].session_skills for k in ("codex", "legacy", "minimal")] == [True, False, False]
@@ -190,36 +192,42 @@ def test_reserve_continue_classifies_provider_acceptance_unknown(
     assert exc_info.value.provider_acceptance_unknown is True
 
 
-def test_waiter_group_detach_terminates_live_subprocess_only(tmp_path: Path) -> None:
+def test_agent_layer_detach_terminates_live_wait_subprocess(tmp_path: Path) -> None:
     marker = tmp_path / "started"
-    waiters = WaiterGroup()
+    fake_al = tmp_path / "fake-al"
+    fake_al.write_text(
+        f"#!{sys.executable}\n"
+        "from pathlib import Path\n"
+        "import time\n"
+        f"Path({str(marker)!r}).write_text('ok', encoding='utf-8')\n"
+        f"time.sleep({_SLEEPING_WAITER_SECONDS})\n",
+        encoding="utf-8",
+    )
+    fake_al.chmod(0o755)
+    client = AgentLayer(str(fake_al))
     errors: list[BaseException] = []
 
-    def _run_waiter() -> None:
-        script = (
-            f"from pathlib import Path; import time; "
-            f"Path({str(marker)!r}).write_text('ok'); time.sleep({_SLEEPING_WAITER_SECONDS})"
-        )
+    def _run_wait() -> None:
         try:
-            waiters.run_waiter([sys.executable, "-c", script], cwd=tmp_path, label="inv-live")
+            client.wait(tmp_path, "inv-live")
         except BaseException as exc:
             errors.append(exc)
 
-    thread = threading.Thread(target=_run_waiter)
+    thread = threading.Thread(target=_run_wait)
     thread.start()
     deadline = time.monotonic() + _WAITER_POLL_TIMEOUT_SECONDS
     while not marker.is_file() and time.monotonic() < deadline:
         time.sleep(_WAITER_POLL_INTERVAL_SECONDS)
     assert marker.is_file()
 
-    waiters.detach()
+    client.detach()
     thread.join(timeout=_WAITER_POLL_TIMEOUT_SECONDS)
     assert not thread.is_alive()
     assert len(errors) == 1 and isinstance(errors[0], WaitDetachedError)
 
-    # Subsequent waiters on a detached group fail immediately without spawning.
+    # Subsequent waits on a detached client fail immediately without spawning.
     with pytest.raises(WaitDetachedError):
-        waiters.run_waiter([sys.executable, "-c", "pass"], cwd=tmp_path, label="inv-after")
+        client.wait(tmp_path, "inv-after")
 
 
 def _win(used: Any, dur: int = QUOTA_WEEK_SECONDS, **kw: Any) -> dict[str, Any]:

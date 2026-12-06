@@ -25,12 +25,13 @@ from castle_steward_engine.errors import (
     JobStateError,
     SchemaVersionError,
 )
+from castle_steward_engine.events import TurnTerminalStatus
 from castle_steward_engine.job_dir import (
     DEFAULT_JOB_LOCK_RETRY_ATTEMPTS,
     JobDir,
     default_state_dir,
 )
-from castle_steward_engine.status import DesiredState, TerminalTurnStatus, TurnStatus
+from castle_steward_engine.status import DesiredState, TurnStatus
 from castle_steward_engine.workflow import AgentSpec, validate_allowed_skills
 
 # Allow concurrent readers/writers to wait up to 30s on SQLite WAL busy contention.
@@ -61,7 +62,7 @@ class JobRecord(_StoreBase, table=True):
     job_id: UUID = Field(primary_key=True)
     workflow: str
     input_json: str
-    desired_state: DesiredState = Field(default="active", sa_type=AutoString)
+    desired_state: DesiredState = Field(default=DesiredState.ACTIVE, sa_type=AutoString)
     last_error: str | None = None
     created_at: str
     updated_at: str
@@ -321,7 +322,7 @@ class Store:
             job_id=job_id,
             workflow=workflow,
             input_json=input_json,
-            desired_state="active",
+            desired_state=DesiredState.ACTIVE,
             created_at=now,
             updated_at=now,
         )
@@ -374,7 +375,10 @@ class Store:
         self,
         job_id: UUID,
         *,
-        expected_desired_states: tuple[DesiredState, ...] = ("active", "paused"),
+        expected_desired_states: tuple[DesiredState, ...] = (
+            DesiredState.ACTIVE,
+            DesiredState.PAUSED,
+        ),
     ) -> EndResult:
         """Atomically stamp `ended_at` iff unset and `desired_state` matches expected states."""
         now = utc_now()
@@ -531,7 +535,7 @@ class Store:
                     select(TurnRecord)
                     .where(
                         col(TurnRecord.job_id) == job_id,
-                        col(TurnRecord.status).in_(("reserved", "running")),
+                        col(TurnRecord.status).in_((TurnStatus.RESERVED, TurnStatus.RUNNING)),
                     )
                     .order_by(col(TurnRecord.created_at).asc(), col(TurnRecord.attempt).asc())
                 ).all()
@@ -560,7 +564,10 @@ class Store:
             .where(
                 col(TurnRecord.job_id) == job_id,
                 col(TurnRecord.session_name) == session_name,
-                or_(col(TurnRecord.turn_key) != turn_key, col(TurnRecord.status) == "completed"),
+                or_(
+                    col(TurnRecord.turn_key) != turn_key,
+                    col(TurnRecord.status) == TurnStatus.COMPLETED,
+                ),
             )
             .limit(1)
         )
@@ -596,7 +603,7 @@ class Store:
         job_id: UUID,
         turn_key: str,
         attempt: int,
-        status: TerminalTurnStatus,
+        status: TurnTerminalStatus,
     ) -> bool:
         """Atomically transition an active (`reserved`/`running`) turn to a terminal status."""
         with self._write_session() as session:
@@ -606,7 +613,7 @@ class Store:
                     col(TurnRecord.job_id) == job_id,
                     col(TurnRecord.turn_key) == turn_key,
                     col(TurnRecord.attempt) == attempt,
-                    col(TurnRecord.status).in_(("reserved", "running")),
+                    col(TurnRecord.status).in_((TurnStatus.RESERVED, TurnStatus.RUNNING)),
                 )
                 .values(status=status, completed_at=utc_now())
             )
@@ -629,10 +636,10 @@ class Store:
             turn = session.get(TurnRecord, (job_id, turn_key, attempt))
             if turn is None:
                 raise LookupError(f"Unknown turn {turn_key!r} (attempt {attempt}) for job {job_id}")
-            if job.ended_at is not None or job.desired_state != "active":
+            if job.ended_at is not None or job.desired_state != DesiredState.ACTIVE:
                 cancelled_now = False
-                if cancel_if_inactive and turn.status == "reserved":
-                    turn.status = "cancelled"
+                if cancel_if_inactive and turn.status == TurnStatus.RESERVED:
+                    turn.status = TurnStatus.CANCELLED
                     turn.completed_at = utc_now()
                     session.commit()
                     cancelled_now = True
@@ -643,7 +650,7 @@ class Store:
                     cancelled_now=cancelled_now,
                 )
             return LaunchClaim(
-                can_launch=turn.status == "reserved",
+                can_launch=turn.status == TurnStatus.RESERVED,
                 turn=turn,
                 desired_state=job.desired_state,
                 cancelled_now=False,
@@ -666,13 +673,13 @@ class Store:
             turn = session.get(TurnRecord, (job_id, turn_key, attempt))
             if turn is None:
                 raise LookupError(f"Unknown turn {turn_key!r} (attempt {attempt}) for job {job_id}")
-            if turn.status != "reserved":
+            if turn.status != TurnStatus.RESERVED:
                 return RunningTransition(
                     transitioned=False,
                     turn=turn,
                     desired_state=job.desired_state,
                 )
-            turn.status = "running"
+            turn.status = TurnStatus.RUNNING
             turn.al_handle = al_handle
             turn.al_invocation_id = al_invocation_id
             session.commit()
