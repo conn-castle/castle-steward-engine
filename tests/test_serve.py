@@ -364,6 +364,8 @@ def test_live_sse_wake_real_spawned_runner_and_sigterm_survival(tmp_path: Path) 
             time.sleep(0.05)
         assert "job_created" in sse_events
         assert stub_pid_file.is_file() and JobDir(state_dir).is_running(job_id)
+        stub_pgid = os.getpgid(int(stub_pid_file.read_text().strip()))
+        assert stub_pgid != os.getpgrp()
 
         # SIGTERM exits serve cleanly (rc=0, <3s), closes SSE, and leaves spawned runner alive.
         t0 = time.monotonic()
@@ -379,5 +381,7 @@ def test_live_sse_wake_real_spawned_runner_and_sigterm_survival(tmp_path: Path) 
             server.wait(timeout=5.0)
         if stub_pid_file.is_file():
             with suppress(OSError):
-                os.killpg(os.getpgid(int(stub_pid_file.read_text().strip())), signal.SIGKILL)
+                pgid = os.getpgid(int(stub_pid_file.read_text().strip()))
+                if pgid != os.getpgrp():
+                    os.killpg(pgid, signal.SIGKILL)
         sse_thread.join(timeout=2.0)

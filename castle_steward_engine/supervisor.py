@@ -140,7 +140,11 @@ class Supervisor:
         self._stopped = False
 
     def __enter__(self) -> Supervisor:
-        self.start()
+        try:
+            self.start()
+        except BaseException:
+            self.stop()
+            raise
         return self
 
     def __exit__(self, *_exc: object) -> None:
@@ -283,17 +287,18 @@ class Supervisor:
         with self._cond:
             snapshot = list(self._active.items())
         for job_id, handle in snapshot:
-            rc = (
-                handle.poll()
-                if handle is not None
-                else (None if not self.store.is_running(job_id) else -1)
-            )
-            done = (handle is not None and rc is not None) or (handle is None and rc is None)
-            if done:
-                with self._cond:
-                    if job_id in self._active and self._active[job_id] is handle:
-                        del self._active[job_id]
-                finished.append((job_id, rc))
+            if handle is not None:
+                rc = handle.poll()
+                if rc is None:
+                    continue
+            elif self.store.is_running(job_id):
+                continue
+            else:
+                rc = None
+            with self._cond:
+                if job_id in self._active and self._active[job_id] is handle:
+                    del self._active[job_id]
+            finished.append((job_id, rc))
 
         for job_id, rc in finished:
             try:
@@ -352,5 +357,9 @@ class Supervisor:
 
     def abandon(self, job_id: UUID) -> JobStatus:
         status = self.engine.abandon(job_id)
+        if status.phase == Phase.ABANDONING:
+            with self._cond:
+                self._active.setdefault(job_id, None)
+                self._cond.notify_all()
         self._sync_events_and_notify()
         return status
