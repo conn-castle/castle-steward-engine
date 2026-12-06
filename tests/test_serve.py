@@ -410,3 +410,34 @@ def test_live_sse_wake_real_spawned_runner_and_sigterm_survival(tmp_path: Path) 
                 if pgid != os.getpgrp():
                     os.killpg(pgid, signal.SIGKILL)
         sse_thread.join(timeout=2.0)
+
+
+def test_dashboard_static_ui_and_api_404(tmp_path: Path) -> None:
+    with Supervisor(
+        tmp_path / "state",
+        max_runners=4,
+        workflows={"demo": _wait_workflow()},
+        poll_interval_seconds=60.0,
+        spawner=lambda _job_id: _FakeHandle(rc=0),
+    ) as sup:
+        client = TestClient(
+            create_app(sup, settings=ServeSettings()), base_url="http://127.0.0.1:8420"
+        )
+        root = client.get("/")
+        assert root.status_code == 200
+        assert "text/html" in root.headers["content-type"]
+        assert root.headers["x-frame-options"] == "DENY"
+        assert "frame-ancestors 'none'" in root.headers["content-security-policy"]
+        assert "/app.js" in root.text
+        assert "/styles.css" in root.text
+
+        css = client.get("/styles.css")
+        assert css.status_code == 200 and "text/css" in css.headers["content-type"]
+
+        for js_path in ("/app.js", "/dag.js"):
+            js = client.get(js_path)
+            assert js.status_code == 200 and "javascript" in js.headers["content-type"]
+
+        missing = client.get("/api/nonexistent")
+        assert missing.status_code == 404
+        assert missing.json()["error"] == "HTTPException"

@@ -19,13 +19,14 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from sse_starlette.sse import EventSourceResponse
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
-from starlette.datastructures import Headers
+from starlette.datastructures import Headers, MutableHeaders
 from starlette.exceptions import HTTPException
 from starlette.middleware import Middleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
-from starlette.routing import Route
+from starlette.routing import Mount, Route
+from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from castle_steward_engine.errors import (
@@ -44,6 +45,7 @@ _SSE_REPLAY_BATCH_SIZE = 500
 _SSE_PING_INTERVAL_SECONDS = 15
 _GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS = 1
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_UI_DIR = Path(__file__).resolve().parent / "ui"
 
 
 class ServeSettings(BaseSettings):
@@ -170,23 +172,34 @@ async def _http_exception_handler(_request: Request, exc: Exception) -> Response
     return JSONResponse({"error": error_name, "message": exc.detail}, status_code=exc.status_code)
 
 
-class _JsonContentTypeMiddleware:
-    """Reject non-JSON mutating requests with HTTP 415 as CSRF protection."""
+class _HttpSecurityMiddleware:
+    """Enforce JSON-only mutations (CSRF) and frame-denial headers (clickjacking)."""
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "http" and scope.get("method", "").upper() in _MUTATING_METHODS:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def _send_with_headers(message: Any) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers.setdefault("x-frame-options", "DENY")
+                headers.setdefault("content-security-policy", "frame-ancestors 'none'")
+            await send(message)
+
+        if scope.get("method", "").upper() in _MUTATING_METHODS:
             media = Headers(scope=scope).get("content-type", "").split(";", 1)[0].strip()
             if media.lower() != "application/json":
                 payload = {
                     "error": "UnsupportedMediaType",
                     "message": "Mutating requests require Content-Type: application/json",
                 }
-                await JSONResponse(payload, status_code=415)(scope, receive, send)
+                await JSONResponse(payload, status_code=415)(scope, receive, _send_with_headers)
                 return
-        await self.app(scope, receive, send)
+        await self.app(scope, receive, _send_with_headers)
 
 
 def _initial_sse_frame(latest: int, last_event_id: str | None) -> tuple[int, dict[str, str] | None]:
@@ -365,6 +378,7 @@ def create_app(
         ),
         Route("/api/waits", handlers.get_waits, methods=["GET"]),
         Route("/api/events", handlers.get_events, methods=["GET"]),
+        Mount("/", app=StaticFiles(directory=_UI_DIR, html=True)),
     ]
     return Starlette(
         routes=routes,
@@ -374,7 +388,7 @@ def create_app(
                 allowed_hosts=build_allowed_hosts(settings.host, settings.allowed_hosts),
                 www_redirect=False,
             ),
-            Middleware(_JsonContentTypeMiddleware),
+            Middleware(_HttpSecurityMiddleware),
         ],
         exception_handlers={
             HTTPException: _http_exception_handler,
