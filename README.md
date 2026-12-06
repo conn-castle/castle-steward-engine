@@ -71,6 +71,7 @@ stew-engine resume <job_id>
 stew-engine abandon <job_id>
 stew-engine jobs [--phase PHASE] [--group GROUP] [--workflow NAME]
 stew-engine check
+stew-engine serve [--host 127.0.0.1] [--port 8420] [--max-runners 16] [--allow-host HOST] [--allow-non-loopback]
 stew-engine mcp --session-dir <session_dir>
 ```
 

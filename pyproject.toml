@@ -17,6 +17,9 @@ dependencies = [
     "pydantic-settings>=2.0",
     "sqlalchemy>=2.1",
     "sqlmodel>=0.0.50",
+    "sse-starlette>=3.0",
+    "starlette>=1.0",
+    "uvicorn>=0.40",
 ]
 
 [project.scripts]
@@ -31,6 +34,7 @@ single-agent-code = "castle_steward_coding.single_agent:SINGLE_AGENT_CODE_WORKFL
 [dependency-groups]
 # Pin dev tools so local checks and CI use the same versions.
 dev = [
+    "httpx==0.29.0",
     "ruff==0.17.0",
     "mypy==2.4.1",
     "pre-commit==4.7.0",

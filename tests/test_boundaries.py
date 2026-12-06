@@ -130,9 +130,26 @@ def test_lazy_top_level_and_mcp_never_load_langgraph_sqlite_or_testing() -> None
         "('code-and-ship', 'code', 'ship', 'single-agent-code')] == "
         "['code-and-ship', 'code', 'ship', 'single-agent-code']; "
         "bad = [m for m in ('langgraph', 'sqlite3', 'sqlalchemy', 'sqlmodel', 'alembic', "
+        "'castle_steward_engine.serve', 'castle_steward_engine.supervisor', "
         "'castle_steward_engine.testing') "
         "if m in sys.modules]; "
         "assert not bad, f'unexpectedly imported: {bad}'"
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
+
+
+def test_serve_settings_only_constructed_in_cli() -> None:
+    for path in sorted(ENGINE_DIR.rglob("*.py")):
+        if path.name == "cli.py":
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id in ("EngineSettings", "ServeSettings")
+            ):
+                raise AssertionError(
+                    f"{node.func.id}() must only be constructed in cli.py, not {path.name}"
+                )

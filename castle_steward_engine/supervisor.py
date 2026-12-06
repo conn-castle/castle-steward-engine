@@ -1,0 +1,366 @@
+"""Slim single-DB job supervisor managing detached `run` subprocesses and SSE wakeups."""
+
+from __future__ import annotations
+
+import fcntl
+import logging
+import os
+import subprocess
+import sys
+import threading
+from collections.abc import Callable, Mapping
+from contextlib import suppress
+from pathlib import Path
+from typing import Any, Protocol
+from uuid import UUID
+
+from castle_steward_engine.agent_layer import AgentLayer, AgentLayerClient
+from castle_steward_engine.engine import Engine
+from castle_steward_engine.errors import SupervisorBusyError
+from castle_steward_engine.events import JobFailedEvent
+from castle_steward_engine.fsutil import LOCK_FILE_MODE
+from castle_steward_engine.status import DesiredState, JobStatus, Phase
+from castle_steward_engine.store import Store
+from castle_steward_engine.workflow import Workflow
+
+logger = logging.getLogger(__name__)
+
+_SUPERVISOR_LOCK_FILENAME = "supervisor.lock"
+_WATCHER_JOIN_TIMEOUT_SECONDS = 5.0
+
+
+class RunHandle(Protocol):
+    """Minimal handle for a detached `stew-engine run` subprocess."""
+
+    def poll(self) -> int | None: ...
+
+
+RunSpawner = Callable[[UUID], RunHandle]
+
+
+def _is_runnable(status: JobStatus) -> bool:
+    if (
+        status.ended_at is not None
+        or status.desired_state != DesiredState.ACTIVE
+        or status.last_error is not None
+    ):
+        return False
+    if status.phase == Phase.QUEUED:
+        return True
+    return status.phase == Phase.WAITING and (
+        any(wait.answered for wait in status.pending_waits) or bool(status.active_turns)
+    )
+
+
+def spawn_job_runner(
+    state_dir: Path,
+    store: Store,
+    job_id: UUID,
+    *,
+    agent_layer_executable: str | None = None,
+) -> subprocess.Popen[bytes]:
+    """Spawn a detached `stew-engine run <job_id>` subprocess that survives daemon restarts."""
+    cmd = [
+        sys.executable,
+        "-P",
+        "-m",
+        "castle_steward_engine",
+        "--state-dir",
+        str(state_dir),
+        "run",
+        str(job_id),
+    ]
+    env = os.environ.copy()
+    if agent_layer_executable is not None:
+        env["STEW_ENGINE_AGENT_LAYER_EXECUTABLE"] = agent_layer_executable
+    stderr_path = store.artifacts_dir(job_id) / "runner.stderr.log"
+    with stderr_path.open("ab") as stderr_fh:
+        return subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=stderr_fh,
+            start_new_session=True,
+            close_fds=True,
+            env=env,
+        )
+
+
+class Supervisor:
+    """Single-instance supervisor backed directly by `engine.db` with zero idle polling."""
+
+    def __init__(
+        self,
+        state_dir: Path,
+        *,
+        max_runners: int,
+        poll_interval_seconds: float,
+        agent_layer_executable: str | None = None,
+        agent_layer: AgentLayerClient | None = None,
+        workflows: dict[str, Workflow] | None = None,
+        spawner: RunSpawner | None = None,
+    ) -> None:
+        if max_runners < 1 or poll_interval_seconds <= 0:
+            raise ValueError("max_runners must be >= 1 and poll_interval_seconds must be > 0")
+        self.state_dir = state_dir.resolve()
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self._max_runners = max_runners
+        self._poll_interval_seconds = poll_interval_seconds
+        self._lock_fd: int | None = self._acquire_lock()
+        try:
+            al = agent_layer or (
+                AgentLayer(agent_layer_executable)
+                if agent_layer_executable is not None
+                else AgentLayer()
+            )
+            self.engine = Engine(
+                state_dir=self.state_dir, agent_layer=al, workflows=workflows, create=True
+            )
+        except BaseException:
+            self._release_lock()
+            raise
+        self.store = self.engine.store
+        self._spawner: RunSpawner = spawner or (
+            lambda job_id: spawn_job_runner(
+                self.state_dir,
+                self.store,
+                job_id,
+                agent_layer_executable=agent_layer_executable,
+            )
+        )
+
+        self._cond = threading.Condition(threading.Lock())
+        # Active runners: `RunHandle` for spawned children, `None` for adopted pre-existing locks.
+        self._active: dict[UUID, RunHandle | None] = {}
+        self._subscribers: set[Callable[[], None]] = set()
+        self._last_event_id = self.store.latest_event_id()
+        self._thread: threading.Thread | None = None
+        self._started = False
+        self._stopped = False
+
+    def __enter__(self) -> Supervisor:
+        self.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.stop()
+
+    def _acquire_lock(self) -> int:
+        lock_path = self.state_dir / _SUPERVISOR_LOCK_FILENAME
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, LOCK_FILE_MODE)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            os.close(lock_fd)
+            raise SupervisorBusyError(f"Another supervisor already holds {lock_path}") from exc
+        except BaseException:
+            os.close(lock_fd)
+            raise
+        return lock_fd
+
+    def _release_lock(self) -> None:
+        if self._lock_fd is not None:
+            try:
+                fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(self._lock_fd)
+                self._lock_fd = None
+
+    def subscribe(self, callback: Callable[[], None]) -> Callable[[], None]:
+        """Register an SSE wakeup callback invoked whenever new events are persisted."""
+        with self._cond:
+            self._subscribers.add(callback)
+
+        def _unsubscribe() -> None:
+            with self._cond:
+                self._subscribers.discard(callback)
+
+        return _unsubscribe
+
+    def notify_subscribers(self) -> None:
+        """Invoke all registered SSE wakeup callbacks."""
+        with self._cond:
+            callbacks = tuple(self._subscribers)
+        for callback in callbacks:
+            with suppress(Exception):
+                callback()
+
+    def _sync_events_and_notify(self) -> None:
+        latest = self.store.latest_event_id()
+        with self._cond:
+            if latest <= self._last_event_id:
+                return
+            self._last_event_id = latest
+        self.notify_subscribers()
+
+    def _record_runner_crash(self, job_id: UUID, message: str) -> None:
+        job = self.store.get_job(job_id)
+        if job.ended_at is None and job.desired_state == DesiredState.ACTIVE and not job.last_error:
+            self.store.set_last_error(job_id, message)
+            self.store.append_event(job_id, JobFailedEvent, error=message)
+
+    def _try_spawn(self, job_id: UUID) -> bool:
+        with self._cond:
+            if self._stopped or job_id in self._active or len(self._active) >= self._max_runners:
+                return False
+            if self.store.is_running(job_id):
+                self._active[job_id] = None
+                self._cond.notify_all()
+                return False
+            try:
+                status = self.engine.inspect(job_id)
+            except Exception:
+                logger.exception("Skipping spawn for uninspectable job %s", job_id)
+                return False
+            if not _is_runnable(status):
+                return False
+            try:
+                self._active[job_id] = self._spawner(job_id)
+            except OSError as exc:
+                self._record_runner_crash(job_id, f"Failed to spawn runner: {exc}")
+                return False
+            self._cond.notify_all()
+            return True
+
+    def _schedule_runnable(self) -> None:
+        for job in self.store.list_active_jobs():
+            if job.desired_state != DesiredState.ACTIVE or job.last_error is not None:
+                continue
+            with self._cond:
+                if len(self._active) >= self._max_runners:
+                    return
+            self._try_spawn(job.job_id)
+
+    def start(self) -> None:
+        """Reconcile active jobs on startup and launch the watcher thread (single-use)."""
+        with self._cond:
+            if self._started or self._stopped:
+                raise RuntimeError("Supervisor is single-use and cannot be restarted")
+            self._started = True
+        check = self.engine.check_active_jobs()
+        for issue in check.issues:
+            logger.warning(
+                "Active job %s (%s) incompatible with current code: %s",
+                issue.job_id,
+                issue.workflow,
+                issue.reason,
+            )
+        for job in self.store.list_active_jobs():
+            if self.store.is_running(job.job_id):
+                with self._cond:
+                    self._active[job.job_id] = None
+            elif job.desired_state == DesiredState.ABANDONED:
+                with suppress(Exception):
+                    self.engine.abandon(job.job_id)
+        self._schedule_runnable()
+        self._sync_events_and_notify()
+        self._thread = threading.Thread(
+            target=self._watch_loop, name="stew-engine-supervisor", daemon=True
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        """Stop the watcher promptly without interrupting detached job runners."""
+        with self._cond:
+            if self._stopped:
+                return
+            self._stopped = True
+            thread = self._thread
+            self._thread = None
+            self._cond.notify_all()
+        loop_alive = False
+        if thread is not None:
+            thread.join(timeout=_WATCHER_JOIN_TIMEOUT_SECONDS)
+            loop_alive = thread.is_alive()
+        with self._cond:
+            self._active.clear()
+        if loop_alive:
+            logger.warning(
+                "Supervisor watcher did not exit within %.1fs; leaving engine open",
+                _WATCHER_JOIN_TIMEOUT_SECONDS,
+            )
+        else:
+            self.engine.close()
+        self._release_lock()
+
+    def poll_once(self) -> None:
+        """Reap exited/adopted runners, finalize dead abandons, wake SSE, and fill open slots."""
+        finished: list[tuple[UUID, int | None]] = []
+        with self._cond:
+            snapshot = list(self._active.items())
+        for job_id, handle in snapshot:
+            if handle is not None:
+                rc = handle.poll()
+                if rc is not None:
+                    with self._cond:
+                        if self._active.get(job_id) is handle:
+                            del self._active[job_id]
+                    finished.append((job_id, rc))
+            elif not self.store.is_running(job_id):
+                with self._cond:
+                    if self._active.get(job_id) is None and job_id in self._active:
+                        del self._active[job_id]
+                finished.append((job_id, None))
+
+        for job_id, rc in finished:
+            if rc not in (None, 0):
+                self._record_runner_crash(job_id, f"Runner exited with code {rc}")
+            job = self.store.get_job(job_id)
+            if job.ended_at is None and job.desired_state == DesiredState.ABANDONED:
+                with suppress(Exception):
+                    self.engine.abandon(job_id)
+
+        self._sync_events_and_notify()
+        if finished:
+            self._schedule_runnable()
+            self._sync_events_and_notify()
+
+    def _wait_for_cycle(self) -> bool:
+        with self._cond:
+            if self._stopped:
+                return False
+            timeout = self._poll_interval_seconds if self._active else None
+            self._cond.wait(timeout=timeout)
+        with self._cond:
+            return not self._stopped
+
+    def _watch_loop(self) -> None:
+        while self._wait_for_cycle():
+            try:
+                self.poll_once()
+            except Exception:
+                logger.exception("Supervisor watcher cycle failed")
+
+    def _spawn_and_inspect(self, job_id: UUID) -> JobStatus:
+        self._sync_events_and_notify()
+        self._try_spawn(job_id)
+        self._sync_events_and_notify()
+        return self.engine.inspect(job_id)
+
+    def create_job(
+        self, workflow: str, raw_input: Mapping[str, Any], *, job_id: UUID | None = None
+    ) -> JobStatus:
+        """Record a new job in `engine.db`, notify SSE, and spawn a detached runner."""
+        started = self.engine.start(workflow, dict(raw_input), job_id=job_id)
+        return self._spawn_and_inspect(started.job_id)
+
+    def reply(
+        self, job_id: UUID, wait_id: str, value: Mapping[str, Any], *, version: str | None = None
+    ) -> JobStatus:
+        """Record a wait reply, notify SSE, and schedule the job to resume."""
+        self.engine.reply(job_id, wait_id, value, version=version)
+        return self._spawn_and_inspect(job_id)
+
+    def pause(self, job_id: UUID) -> JobStatus:
+        status = self.engine.pause(job_id)
+        self._sync_events_and_notify()
+        return status
+
+    def resume(self, job_id: UUID) -> JobStatus:
+        self.engine.resume(job_id)
+        return self._spawn_and_inspect(job_id)
+
+    def abandon(self, job_id: UUID) -> JobStatus:
+        status = self.engine.abandon(job_id)
+        self._sync_events_and_notify()
+        return status

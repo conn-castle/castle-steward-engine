@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, cast
@@ -131,6 +132,7 @@ class Engine:
         self._checkpointer_conn = open_checkpointer_conn(self.store.db_path)
         self._checkpointer = SqliteSaver(self._checkpointer_conn)
         self._graphs: dict[str, CompiledStateGraph[Any, RunContext, Any, Any]] = {}
+        self._graph_lock = threading.Lock()
 
     def close(self) -> None:
         with self._checkpointer.lock:
@@ -148,20 +150,22 @@ class Engine:
         self.close()
 
     def _get_workflow(self, name: str) -> Workflow:
-        workflow = self._workflows.get(name)
-        if workflow is None:
-            if not self._allow_entry_points:
-                raise WorkflowNotFoundError(f"Unknown workflow: {name!r}")
-            workflow = load_workflow(name)
-            self._workflows[name] = workflow
-        return workflow
+        with self._graph_lock:
+            workflow = self._workflows.get(name)
+            if workflow is None:
+                if not self._allow_entry_points:
+                    raise WorkflowNotFoundError(f"Unknown workflow: {name!r}")
+                workflow = load_workflow(name)
+                self._workflows[name] = workflow
+            return workflow
 
     def _get_graph(self, workflow: Workflow) -> CompiledStateGraph[Any, RunContext, Any, Any]:
-        graph = self._graphs.get(workflow.name)
-        if graph is None:
-            graph = build_state_graph(workflow, self._checkpointer)
-            self._graphs[workflow.name] = graph
-        return graph
+        with self._graph_lock:
+            graph = self._graphs.get(workflow.name)
+            if graph is None:
+                graph = build_state_graph(workflow, self._checkpointer)
+                self._graphs[workflow.name] = graph
+            return graph
 
     def _thread_config(self, job_id: UUID) -> dict[str, dict[str, str]]:
         return {"configurable": {"thread_id": str(job_id)}}

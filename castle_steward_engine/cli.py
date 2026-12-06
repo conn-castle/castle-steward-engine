@@ -2,7 +2,7 @@
 
 Subcommands:
 - `workflows`, `start`, `run`, `inspect`, `events`, `reply`, `pause`, `resume`, `abandon`,
-  `jobs`, `check`, `mcp`.
+  `jobs`, `check`, `serve`, `mcp`.
 
 I/O & exit-code contract:
 - All non-`mcp` subcommands print structured JSON to stdout and exit `0` on success (`check`
@@ -140,6 +140,37 @@ def _build_parser() -> argparse.ArgumentParser:
         "check", help="Verify active job checkpoints load cleanly against current workflow code"
     )
 
+    serve_parser = subparsers.add_parser(
+        "serve", help="Run the HTTP/SSE daemon and detached-runner supervisor"
+    )
+    serve_parser.add_argument("--host", default=None, help="Bind host (default: 127.0.0.1)")
+    serve_parser.add_argument("--port", type=int, default=None, help="Bind port (default: 8420)")
+    serve_parser.add_argument(
+        "--max-runners",
+        type=int,
+        default=None,
+        help="Maximum concurrent detached `run` subprocesses (default: 16)",
+    )
+    serve_parser.add_argument(
+        "--poll-interval",
+        type=float,
+        default=None,
+        help="Active-runner poll interval in seconds (default: 0.25)",
+    )
+    serve_parser.add_argument(
+        "--allow-host",
+        dest="allowed_hosts",
+        action="append",
+        default=None,
+        help="Additional TrustedHost header allowlist entry (repeatable)",
+    )
+    serve_parser.add_argument(
+        "--allow-non-loopback",
+        action="store_true",
+        default=None,
+        help="Allow binding to a non-loopback host address",
+    )
+
     mcp_parser = subparsers.add_parser("mcp", help="Run the per-session stdio MCP server")
     mcp_parser.add_argument(
         "--session-dir", type=Path, required=True, help="Session directory path"
@@ -233,6 +264,36 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         serve_stdio(args.session_dir)
         return 0
+
+    if args.command == "serve":
+        try:
+            from castle_steward_engine.job_dir import default_state_dir
+            from castle_steward_engine.serve import ServeSettings, serve
+
+            engine_settings = EngineSettings()
+            state_dir = args.state_dir or engine_settings.state_dir or default_state_dir()
+            overrides: dict[str, Any] = {}
+            if args.host is not None:
+                overrides["host"] = args.host
+            if args.port is not None:
+                overrides["port"] = args.port
+            if args.max_runners is not None:
+                overrides["max_runners"] = args.max_runners
+            if args.poll_interval is not None:
+                overrides["poll_interval_seconds"] = args.poll_interval
+            if args.allowed_hosts is not None:
+                overrides["allowed_hosts"] = tuple(args.allowed_hosts)
+            if args.allow_non_loopback:
+                overrides["allow_non_loopback"] = True
+            serve(
+                state_dir,
+                settings=ServeSettings(**overrides),
+                agent_layer_executable=engine_settings.agent_layer_executable,
+            )
+            return 0
+        except Exception as exc:
+            print(json.dumps({"error": type(exc).__name__, "message": str(exc)}), file=sys.stderr)
+            return 1
 
     try:
         output, exit_code = _run_command(args)

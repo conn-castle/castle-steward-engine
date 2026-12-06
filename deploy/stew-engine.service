@@ -1,0 +1,18 @@
+[Unit]
+Description=Castle Steward Engine HTTP/SSE Supervisor Daemon
+After=network-online.target
+
+[Service]
+Type=simple
+# Invoke the engine virtualenv via `python -P -m` (never `bin/stew-engine`).
+Environment=STEW_ENGINE_STATE_DIR=%h/.local/state/castle-steward-engine
+ExecStart=%h/git-repos/conn-castle/castle-steward-engine/.venv/bin/python -P -m castle_steward_engine serve --host 127.0.0.1 --port 8420
+Restart=on-failure
+RestartSec=2
+# Send SIGTERM only to `stew-engine serve`; detached `stew-engine run` children keep running
+# uninterrupted across daemon restarts and are re-adopted automatically on startup.
+KillMode=process
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target

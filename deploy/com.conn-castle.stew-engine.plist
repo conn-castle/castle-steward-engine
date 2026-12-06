@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.conn-castle.stew-engine</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/REPLACE_USER/git-repos/conn-castle/castle-steward-engine/.venv/bin/python</string>
+        <string>-P</string>
+        <string>-m</string>
+        <string>castle_steward_engine</string>
+        <string>serve</string>
+        <string>--host</string>
+        <string>127.0.0.1</string>
+        <string>--port</string>
+        <string>8420</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>STEW_ENGINE_STATE_DIR</key>
+        <string>/Users/REPLACE_USER/.local/state/castle-steward-engine</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <!-- Leave detached `stew-engine run` children running across daemon restarts. -->
+    <key>AbandonProcessGroup</key>
+    <true/>
+    <key>ExitTimeOut</key>
+    <integer>15</integer>
+</dict>
+</plist>

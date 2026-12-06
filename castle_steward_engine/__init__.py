@@ -54,21 +54,25 @@ if TYPE_CHECKING:
         NoProviderConversationError,
         SchemaVersionError,
         StaleWaitError,
+        SupervisorBusyError,
         TurnFailedError,
         UnknownWaitError,
         WaitDetachedError,
     )
     from castle_steward_engine.job_dir import JobDir
+    from castle_steward_engine.serve import ServeSettings
     from castle_steward_engine.status import (
         ActiveTurnInfo,
         CheckResult,
         CompatibilityIssue,
         JobStatus,
         JobSummary,
+        OpenWait,
         PendingWait,
         Phase,
         StartResult,
     )
+    from castle_steward_engine.supervisor import Supervisor
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "ActiveTurnInfo": ("castle_steward_engine.status", "ActiveTurnInfo"),
@@ -90,11 +94,15 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "castle_steward_engine.errors",
         "NoProviderConversationError",
     ),
+    "OpenWait": ("castle_steward_engine.status", "OpenWait"),
     "PendingWait": ("castle_steward_engine.status", "PendingWait"),
     "Phase": ("castle_steward_engine.status", "Phase"),
     "SchemaVersionError": ("castle_steward_engine.errors", "SchemaVersionError"),
+    "ServeSettings": ("castle_steward_engine.serve", "ServeSettings"),
     "StaleWaitError": ("castle_steward_engine.errors", "StaleWaitError"),
     "StartResult": ("castle_steward_engine.status", "StartResult"),
+    "Supervisor": ("castle_steward_engine.supervisor", "Supervisor"),
+    "SupervisorBusyError": ("castle_steward_engine.errors", "SupervisorBusyError"),
     "TurnFailedError": ("castle_steward_engine.errors", "TurnFailedError"),
     "UnknownWaitError": ("castle_steward_engine.errors", "UnknownWaitError"),
     "WaitDetachedError": ("castle_steward_engine.errors", "WaitDetachedError"),
@@ -128,6 +136,7 @@ __all__ = [
     "NoProviderConversationError",
     "NodeDescription",
     "NonBlankStr",
+    "OpenWait",
     "PendingWait",
     "Phase",
     "QuotaReading",
@@ -135,8 +144,11 @@ __all__ = [
     "Role",
     "RunEvent",
     "SchemaVersionError",
+    "ServeSettings",
     "StaleWaitError",
     "StartResult",
+    "Supervisor",
+    "SupervisorBusyError",
     "Turn",
     "TurnFailedError",
     "UnknownWaitError",

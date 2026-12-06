@@ -78,3 +78,7 @@ class NoProviderConversationError(AgentLayerError):
 
 class WaitDetachedError(EngineError):
     """Raised when `detach()` terminates local wait subprocesses during shutdown."""
+
+
+class SupervisorBusyError(EngineError):
+    """Raised when another `stew-engine serve` supervisor already holds `supervisor.lock`."""

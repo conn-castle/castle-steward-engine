@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
+from pydantic import TypeAdapter
 from sqlalchemy import Connection, Engine, UniqueConstraint, delete, event, func
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import URL
@@ -34,11 +35,15 @@ from castle_steward_engine.job_dir import (
 from castle_steward_engine.status import (
     DesiredState,
     JobSummary,
+    OpenWait,
     Phase,
     TurnStatus,
     derive_phase,
 )
+from castle_steward_engine.waits import Wait
 from castle_steward_engine.workflow import AgentSpec, validate_allowed_skills
+
+_WAIT_ADAPTER: TypeAdapter[Wait] = TypeAdapter(Wait)
 
 # Allow concurrent readers/writers to wait up to 30s on SQLite WAL busy contention.
 SQLITE_BUSY_TIMEOUT_SECONDS = 30.0
@@ -408,8 +413,14 @@ class Store:
         phase: Phase | None = None,
         group: str | None = None,
         workflow: str | None = None,
+        limit: int | None = None,
+        offset: int = 0,
     ) -> list[JobSummary]:
         """List jobs with canonical phases derived directly from SQLite and per-job locks."""
+        if offset < 0:
+            raise ValueError(f"offset must be >= 0, got {offset}")
+        if limit is not None and limit < 1:
+            raise ValueError(f"limit must be >= 1, got {limit}")
         stmt = select(JobRecord)
         if group is not None:
             stmt = stmt.where(col(JobRecord.group_name) == group)
@@ -450,7 +461,42 @@ class Store:
                     ended_at=row.ended_at,
                 )
             )
-        return summaries
+        sliced = summaries[offset:]
+        return sliced[:limit] if limit is not None else sliced
+
+    def list_open_waits(
+        self, *, group: str | None = None, workflow: str | None = None
+    ) -> list[OpenWait]:
+        """Return all unanswered waits across non-ended jobs."""
+        stmt = (
+            select(WaitRecord, JobRecord)
+            .join(JobRecord, col(JobRecord.job_id) == col(WaitRecord.job_id))
+            .where(col(WaitRecord.answered_at).is_(None), col(JobRecord.ended_at).is_(None))
+        )
+        if group is not None:
+            stmt = stmt.where(col(JobRecord.group_name) == group)
+        if workflow is not None:
+            stmt = stmt.where(col(JobRecord.workflow) == workflow)
+        stmt = stmt.order_by(
+            col(WaitRecord.opened_at).asc(),
+            col(WaitRecord.job_id).asc(),
+            col(WaitRecord.wait_id).asc(),
+        )
+        with self._read_session() as session:
+            rows = session.exec(stmt).all()
+        return [
+            OpenWait(
+                job_id=job.job_id,
+                workflow=job.workflow,
+                group=job.group_name,
+                title=job.title,
+                wait_id=wait.wait_id,
+                node=wait.node,
+                opened_at=wait.opened_at,
+                wait=_WAIT_ADAPTER.validate_json(wait.wait_json),
+            )
+            for wait, job in rows
+        ]
 
     def append_event[E: EventBase](self, job_id: UUID, event_cls: type[E], **fields: Any) -> E:
         """Atomically allocate the next per-job `seq` and insert a validated event record."""
@@ -489,6 +535,27 @@ class Store:
             stmt = stmt.limit(limit)
         with self._read_session() as session:
             return list(session.exec(stmt).all())
+
+    def list_events_after(self, *, after_id: int = 0, limit: int = 500) -> list[EventRecord]:
+        """Return persisted event rows across all jobs with `id > after_id`."""
+        if after_id < 0:
+            raise ValueError(f"after_id must be >= 0, got {after_id}")
+        if limit < 1:
+            raise ValueError(f"limit must be >= 1, got {limit}")
+        stmt = (
+            select(EventRecord)
+            .where(col(EventRecord.id) > after_id)
+            .order_by(col(EventRecord.id).asc())
+            .limit(limit)
+        )
+        with self._read_session() as session:
+            return list(session.exec(stmt).all())
+
+    def latest_event_id(self) -> int:
+        """Return the highest global `events.id` persisted in `engine.db` (or `0`)."""
+        with self._read_session() as session:
+            latest = session.exec(select(func.max(EventRecord.id))).one()
+            return int(latest or 0)
 
     def transition_desired_state(
         self,
