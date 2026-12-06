@@ -37,6 +37,9 @@ _REPO_LOCAL_GIT_ENV = frozenset(
 _PENDING_STATUSES = frozenset({"IN_PROGRESS", "QUEUED", "PENDING", "WAITING", "REQUESTED"})
 _PENDING_MERGE_STATES = frozenset({"BLOCKED", "UNSTABLE", "UNKNOWN"})
 _STOP_CHECK_INTERVAL = 0.2
+# Bounded timeouts so hung git/gh calls fail loudly instead of pinning daemon workers.
+_GIT_COMMAND_TIMEOUT_SECONDS = 60.0
+_GH_COMMAND_TIMEOUT_SECONDS = 60.0
 _PR_VIEW_FIELDS = (
     "number,url,state,isDraft,mergeStateStatus,headRefOid,headRefName,"
     "baseRefName,statusCheckRollup,mergeCommit"
@@ -145,9 +148,15 @@ def run_git(checkout: Path, *args: str, check: bool = True) -> subprocess.Comple
             capture_output=True,
             text=True,
             check=False,
+            timeout=_GIT_COMMAND_TIMEOUT_SECONDS,
         )
     except FileNotFoundError as exc:
         raise GitHubError(f"git executable not found while running `git {' '.join(args)}`") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise GitHubError(
+            f"git {' '.join(args)} timed out in {checkout} after "
+            f"{_GIT_COMMAND_TIMEOUT_SECONDS:.0f}s"
+        ) from exc
     if check and proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
         raise GitHubError(f"git {' '.join(args)} failed in {checkout}: {detail}")
@@ -163,9 +172,14 @@ def _run_gh(checkout: Path, *args: str, check: bool = True) -> subprocess.Comple
             capture_output=True,
             text=True,
             check=False,
+            timeout=_GH_COMMAND_TIMEOUT_SECONDS,
         )
     except FileNotFoundError as exc:
         raise GitHubError(f"gh executable not found while running `gh {' '.join(args)}`") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise GitHubError(
+            f"gh {' '.join(args)} timed out in {checkout} after {_GH_COMMAND_TIMEOUT_SECONDS:.0f}s"
+        ) from exc
     if check and proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
         raise GitHubError(f"gh {' '.join(args)} failed in {checkout}: {detail}")

@@ -77,7 +77,15 @@ def test_populated_prior_revision_migrates_to_head_and_rejects_unknown_revision(
     finally:
         engine.dispose()
 
-    # Opening Store upgrades cleanly to head, preserving jobs and replacing `replies` with `waits`.
+    # Non-create open must fail without migrating an older DB or creating an empty one.
+    empty_dir = tmp_path / "empty"
+    with pytest.raises(JobNotFoundError):
+        Store(empty_dir, create=False)
+    assert not empty_dir.exists()
+    with pytest.raises(SchemaVersionError, match=_PRIOR_REVISION):
+        Store(tmp_path, create=False)
+
+    # Opening Store with create=True upgrades cleanly to head, replacing `replies` with `waits`.
     store = Store(tmp_path)
     try:
         migrated = store.get_job(job_id)

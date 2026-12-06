@@ -231,17 +231,23 @@ def create_sqlite_engine(url: URL) -> Engine:
 class Store:
     """Owns SQLModel engine metadata (separate from SqliteSaver) and delegates layout to JobDir."""
 
-    def __init__(self, state_dir: Path | None = None) -> None:
+    def __init__(self, state_dir: Path | None = None, *, create: bool = True) -> None:
         self.job_dir = JobDir(state_dir or default_state_dir())
         self.state_dir = self.job_dir.root
         self.db_path = self.job_dir.db_path
         self.locks_dir = self.job_dir.locks_dir
         self.sessions_dir = self.job_dir.sessions_dir
-        self.job_dir.ensure_runtime_dirs()
+        if not create and not self.db_path.is_file():
+            raise JobNotFoundError(f"Engine database not found at {self.db_path}")
+        if create:
+            self.job_dir.ensure_runtime_dirs()
         self._engine = create_sqlite_engine(URL.create("sqlite", database=str(self.db_path)))
         self._read_engine = self._engine.execution_options(isolation_level="AUTOCOMMIT")
         try:
-            self._migrate()
+            if create:
+                self._migrate()
+            else:
+                self._verify_schema_at_head()
         except BaseException:
             self._engine.dispose()
             raise
@@ -271,6 +277,18 @@ class Store:
             raise SchemaVersionError(
                 f"Database schema revision {current!r} is unknown or newer than installed code "
                 f"(head {script_head!r}). Use a matching or newer engine release."
+            )
+
+    def _verify_schema_at_head(self) -> None:
+        from alembic.runtime.migration import MigrationContext
+
+        script_head, _known = _migration_script_info()
+        with self._read_engine.connect() as read_conn:
+            current = MigrationContext.configure(read_conn).get_current_revision()
+        if current != script_head:
+            raise SchemaVersionError(
+                f"Database schema revision {current!r} does not match installed code "
+                f"(head {script_head!r}); refusing to migrate on a non-create open."
             )
 
     def _migrate(self) -> None:

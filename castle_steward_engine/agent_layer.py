@@ -33,17 +33,17 @@ ALREADY_STARTED_EXIT_CODE = 82
 EXIT_QUOTA_PARTIAL = 84
 EXIT_QUOTA_NONE = 85
 TERMINAL_DISPATCH_STATES: Final[frozenset[str]] = frozenset({"completed", "failed", "cancelled"})
-_NO_PROVIDER_CONVERSATION_PATTERNS = (
-    "no provider conversation",
-    "no conversation to continue",
-    "no resumable conversation",
-    "conversation does not exist",
-    "never started",
-)
+# Matches `agent-layer` `checkContinuationEligible` messages (`reservation.go`) until dedicated
+# exit codes exist: a reservation that never launched can always be fresh-started, while an
+# interrupted or acceptance-unknown launch recovers only after a cancelled first turn.
+_NO_PROVIDER_CONVERSATION_PATTERNS = ("is a reservation that never started",)
 _PROVIDER_ACCEPTANCE_UNKNOWN_PATTERNS = (
     "no provider session id was recorded",
     "provider acceptance is unknown",
+    "was interrupted before the conversation was recorded",
 )
+# Bounded timeout for short `al dispatch` control commands (never applied to blocking `wait`).
+_DISPATCH_COMMAND_TIMEOUT_SECONDS = 60.0
 # Retry transient local `al dispatch wait` crashes (e.g., brief CLI glitch) before failing;
 # each retry inspects the remote dispatch first so already-terminated runs return immediately.
 _MAX_UNEXPECTED_WAITER_DEATHS = 10
@@ -320,13 +320,19 @@ class AgentLayer:
         allow_exit_codes: tuple[int, ...] = (),
     ) -> subprocess.CompletedProcess[str]:
         cmd = [self._executable, "-q", "dispatch", *args]
-        proc = subprocess.run(
-            cmd,
-            cwd=str(workdir) if workdir is not None else None,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(workdir) if workdir is not None else None,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=_DISPATCH_COMMAND_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise AgentLayerError(
+                f"`{' '.join(cmd)}` timed out after {_DISPATCH_COMMAND_TIMEOUT_SECONDS:.0f}s"
+            ) from exc
         if proc.returncode != 0 and proc.returncode not in allow_exit_codes:
             detail = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
             raise AgentLayerError(

@@ -71,7 +71,15 @@ def test_cli_workflows_settings_start_inspect_pause_resume_and_abandon(
     created_events = json.loads(capsys.readouterr().out)
     assert [ev["type"] for ev in created_events] == ["job_created"]
     assert main(["events", "00000000-0000-0000-0000-000000000000"]) == 1
+    missing_err = json.loads(capsys.readouterr().err)
+    assert missing_err["error"] == "JobNotFoundError"
+    assert not missing_err["message"].startswith("'")
+
+    # Read verbs on an empty state dir fail without creating engine.db or runtime directories.
+    empty_state = tmp_path / "empty-state"
+    assert main(["--state-dir", str(empty_state), "inspect", explicit_id]) == 1
     assert json.loads(capsys.readouterr().err)["error"] == "JobNotFoundError"
+    assert not empty_state.exists()
 
     assert main(["pause", explicit_id]) == 0
     assert json.loads(capsys.readouterr().out)["phase"] == "paused"

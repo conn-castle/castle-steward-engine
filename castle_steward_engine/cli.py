@@ -249,6 +249,7 @@ def _run_command(args: argparse.Namespace) -> str:
     with Engine(
         state_dir=state_dir,
         agent_layer=AgentLayer(settings.agent_layer_executable),
+        create=args.command == "start",
     ) as engine:
         return _dispatch_engine_command(engine, args)
 

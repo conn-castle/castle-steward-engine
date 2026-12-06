@@ -44,6 +44,10 @@ _RELEASE_LOCKS_DIRNAME = ".locks"
 _CURRENT_SYMLINK = "current"
 _RELEASE_MANIFEST = "release.json"
 _WRITE_BITS = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
+# Bounded timeouts so hung subprocesses cannot pin daemon threads in Job 2b.
+_SHORT_COMMAND_TIMEOUT_SECONDS = 60.0
+_BUILD_SYNC_TIMEOUT_SECONDS = 300.0
+_RELEASE_COMMAND_TIMEOUT_SECONDS = 60.0
 
 
 class ReleaseSource(BaseModel):
@@ -158,15 +162,20 @@ def _run_command(
     error_context: str,
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
+    timeout: float = _SHORT_COMMAND_TIMEOUT_SECONDS,
 ) -> str:
-    process = subprocess.run(
-        list(cmd),
-        cwd=str(cwd) if cwd is not None else None,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        process = subprocess.run(
+            list(cmd),
+            cwd=str(cwd) if cwd is not None else None,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ReleaseError(f"{error_context}: timed out after {timeout:.0f}s") from exc
     if process.returncode != 0:
         detail = (process.stderr or process.stdout).strip() or f"exit code {process.returncode}"
         raise ReleaseError(f"{error_context}: {detail}")
@@ -207,11 +216,17 @@ def _detect_agent_layer_version(executable: str = DEFAULT_AGENT_LAYER_EXECUTABLE
 
 
 def _archive_commit(repo: Path, commit: str, destination: Path) -> None:
-    process = subprocess.run(
-        ["git", "-C", str(repo), "archive", "--format=tar", commit],
-        capture_output=True,
-        check=False,
-    )
+    try:
+        process = subprocess.run(
+            ["git", "-C", str(repo), "archive", "--format=tar", commit],
+            capture_output=True,
+            check=False,
+            timeout=_SHORT_COMMAND_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ReleaseError(
+            f"git archive {commit} timed out in {repo} after {_SHORT_COMMAND_TIMEOUT_SECONDS:.0f}s"
+        ) from exc
     if process.returncode != 0:
         detail = process.stderr.decode("utf-8", errors="replace").strip()
         raise ReleaseError(f"git archive {commit} failed in {repo}: {detail}")
@@ -301,6 +316,7 @@ def _build_release_venv(
             error_context=f"uv sync failed for release {release_id}",
             cwd=source_dir,
             env=env,
+            timeout=_BUILD_SYNC_TIMEOUT_SECONDS,
         )
         if not release_python(release_dir).is_file():
             raise ReleaseError(
@@ -464,13 +480,20 @@ def invoke_release(
     env.pop("PYTHONPATH", None)
     if agent_layer_executable is not None:
         env["STEW_ENGINE_AGENT_LAYER_EXECUTABLE"] = agent_layer_executable
-    process = subprocess.run(
-        [str(python_executable), "-P", "-m", "castle_steward_engine", *args],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        process = subprocess.run(
+            [str(python_executable), "-P", "-m", "castle_steward_engine", *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=_RELEASE_COMMAND_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ReleaseCommandError(
+            f"Release {release_dir.name} command {list(args)} timed out after "
+            f"{_RELEASE_COMMAND_TIMEOUT_SECONDS:.0f}s"
+        ) from exc
     if process.returncode != 0:
         error_type, detail = _parse_release_error(
             process.stderr, process.stdout, process.returncode

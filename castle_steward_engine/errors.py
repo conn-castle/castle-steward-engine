@@ -27,7 +27,7 @@ class JobBusyError(EngineError):
     """Raised when another runner already holds the exclusive lock for a job."""
 
 
-class JobNotFoundError(KeyError):
+class JobNotFoundError(EngineError):
     """Raised when a job ID does not exist in the store."""
 
 
@@ -39,11 +39,11 @@ class SchemaVersionError(EngineError):
     """Raised when an engine DB has an unknown or newer Alembic schema revision."""
 
 
-class WorkflowNotFoundError(KeyError):
+class WorkflowNotFoundError(EngineError):
     """Raised when a requested workflow entry point is not installed."""
 
 
-class AgentLayerError(RuntimeError):
+class AgentLayerError(EngineError):
     """Raised when an `al dispatch` subprocess fails."""
 
     def __init__(
@@ -76,7 +76,7 @@ class NoProviderConversationError(AgentLayerError):
         self.provider_acceptance_unknown = provider_acceptance_unknown
 
 
-class WaitDetachedError(RuntimeError):
+class WaitDetachedError(EngineError):
     """Raised when `detach()` terminates local wait subprocesses during shutdown."""
 
 

@@ -1128,6 +1128,21 @@ def test_run_feed_lifecycle_pagination_and_deletion_resilience(tmp_path: Path) -
             with pytest.raises(ValueError):
                 eng.events(jid, **bad_kwargs)
 
+        # A torn final JSONL line is tolerated on read and truncated cleanly on the next append,
+        # while corruption in the middle of the feed still fails loudly.
+        feed_path = eng.store.events_path(jid)
+        last_seq = after_del[-1].seq
+        with feed_path.open("ab") as fh:
+            fh.write(b'{"seq": 999, "type": "job_start')
+        assert [e.seq for e in eng.events(jid)] == list(range(1, last_seq + 1))
+        events.append_event(feed_path, events.JobEvent, job_id=jid, type="job_paused")
+        recovered = eng.events(jid)
+        assert recovered[-1].seq == last_seq + 1 and recovered[-1].type == "job_paused"
+        lines = feed_path.read_bytes().splitlines(keepends=True)
+        feed_path.write_bytes(lines[0] + b"{corrupt-middle}\n" + lines[-1])
+        with pytest.raises(ValueError, match="Invalid event record"):
+            eng.events(jid)
+
 
 def test_run_feed_live_flush_pause_and_failure(tmp_path: Path) -> None:
     entered = threading.Event()

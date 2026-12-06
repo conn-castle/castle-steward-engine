@@ -32,6 +32,10 @@ def test_engine_never_imports_coding_or_workflows() -> None:
 
 
 def test_all_engine_exceptions_live_in_errors_module() -> None:
+    import inspect
+
+    from castle_steward_engine import errors
+
     for path in sorted(ENGINE_DIR.rglob("*.py")):
         if path.name in ("errors.py", "testing.py"):
             continue
@@ -41,6 +45,9 @@ def test_all_engine_exceptions_live_in_errors_module() -> None:
                 raise AssertionError(
                     f"Exception class {node.name!r} in {path.name} must be defined in errors.py"
                 )
+    for name, obj in inspect.getmembers(errors, inspect.isclass):
+        if obj.__module__ == errors.__name__ and name.endswith("Error"):
+            assert issubclass(obj, errors.EngineError), f"{name} must inherit from EngineError"
 
 
 def test_workflow_sdk_only_imports_stdlib_and_pydantic() -> None:

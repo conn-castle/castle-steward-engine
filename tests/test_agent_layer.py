@@ -174,22 +174,36 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
     assert not responses and not wait_responses
 
 
-def test_reserve_continue_classifies_provider_acceptance_unknown(
+def test_reserve_continue_classifications_and_command_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def fail_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(
-            cmd,
-            1,
-            stdout="",
-            stderr="provider acceptance is unknown; no provider session ID was recorded",
+    cases = (
+        ("provider acceptance is unknown; no provider session ID was recorded", True),
+        (
+            "its reserved start of invocation inv-1 was interrupted "
+            "before the conversation was recorded",
+            True,
+        ),
+        ("dispatch conversation 'h1' is a reservation that never started", False),
+    )
+    for stderr_text, expect_unknown in cases:
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda cmd, _msg=stderr_text, **_kw: subprocess.CompletedProcess(
+                cmd, 1, stdout="", stderr=_msg
+            ),
         )
+        with pytest.raises(NoProviderConversationError) as exc_info:
+            AgentLayer("al").reserve_continue(tmp_path, "h1")
+        assert exc_info.value.provider_acceptance_unknown is expect_unknown
 
-    monkeypatch.setattr(subprocess, "run", fail_run)
-    al = AgentLayer("al")
-    with pytest.raises(NoProviderConversationError) as exc_info:
-        al.reserve_continue(tmp_path, "h1")
-    assert exc_info.value.provider_acceptance_unknown is True
+    def _timeout_run(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=kw["timeout"])
+
+    monkeypatch.setattr(subprocess, "run", _timeout_run)
+    with pytest.raises(AgentLayerError, match="timed out"):
+        AgentLayer("al").inspect(tmp_path, "inv-1")
 
 
 def test_agent_layer_detach_terminates_live_wait_subprocess(tmp_path: Path) -> None:

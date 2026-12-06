@@ -120,8 +120,9 @@ class Engine:
         agent_layer: AgentLayerClient | None = None,
         workflows: dict[str, Workflow] | None = None,
         default_workdir: Path | None = None,
+        create: bool = True,
     ) -> None:
-        self.store = Store(state_dir)
+        self.store = Store(state_dir, create=create)
         self.agent_layer: AgentLayerClient = agent_layer or AgentLayer()
         self.default_workdir = default_workdir.resolve() if default_workdir is not None else None
         self._workflows: dict[str, Workflow] = dict(workflows) if workflows is not None else {}
@@ -502,7 +503,6 @@ class Engine:
                 return self._status_from_snapshot(job_id, snapshot=snapshot, running=False)
 
             self.store.set_last_error(job_id, None)
-            self._emit(job_id, JobEvent, type="job_started")
             context = RunContext(
                 store=self.store,
                 agent_layer=self.agent_layer,
@@ -514,6 +514,7 @@ class Engine:
             control = _StoreRunControl(self.store, job_id, self.agent_layer)
             drain_reason: str | None = None
             try:
+                self._emit(job_id, JobEvent, type="job_started")
                 graph.invoke(
                     graph_input, config, context=context, durability="sync", control=control
                 )
