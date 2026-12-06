@@ -33,7 +33,7 @@ from castle_steward_engine import (
     Workflow,
     waits,
 )
-from castle_steward_engine.serve import create_app, validate_bind_host
+from castle_steward_engine.serve import build_allowed_hosts, create_app, validate_bind_host
 from castle_steward_engine.status import DesiredState
 from tests.conftest import init_repo
 
@@ -166,6 +166,12 @@ def test_http_api_lifecycle_security_and_sse_replay(tmp_path: Path) -> None:
             )
             assert client.get("/api/waits").status_code == 500
             assert client.get(f"/api/jobs/{j3_id}").status_code == 500
+            assert (
+                client.post(
+                    f"/api/jobs/{j3_id}/waits/w-bad/reply", json={"value": {"text": "x"}}
+                ).status_code
+                == 500
+            )
 
             # SSE: Last-Event-ID replay (paged across batch_size=2) and reset on invalid ID.
             seen_events: list[str] = []
@@ -221,17 +227,34 @@ def test_supervisor_max_runners_crash_recording_and_startup_reconcile(tmp_path: 
         sup.resume(j1)
         assert handles[j1].rc is None
 
-        # Seed a dead abandoning job (desired_state=abandoned, ended_at=None, unlocked).
+        # Resuming before a failed handle is reaped must not let the stale exit code re-fail it.
+        sup.store.set_last_error(j1, "boom")
+        handles[j1].rc = 1
+        sup.resume(j1)
+        sup.poll_once()
+        assert sup.engine.inspect(j1).phase != Phase.FAILED and handles[j1].rc is None
+
+        # Seed a dead abandoning job + a stale pre-checkpoint wait (crash before interrupt commit).
         j3 = sup.engine.start("demo", {"name": "three"}).job_id
         sup.store.transition_desired_state(
             j3, DesiredState.ABANDONED, allowed_from=(DesiredState.ACTIVE,)
         )
+        j4 = sup.engine.start("demo", {"name": "four"}).job_id
+        sup.store.record_wait(
+            job_id=j4,
+            wait_id="w-stale",
+            node="ask",
+            task_id="t1",
+            ordinal=0,
+            wait_json=waits.TextWait(question="stale?").model_dump_json(),
+        )
 
-    # Restart finalizes the dead abandoning job cleanly.
+    # Restart finalizes the dead abandoning job and prunes stale waits so j4 can schedule.
     with Supervisor(
-        st, max_runners=1, poll_interval_seconds=60.0, workflows={"demo": wf}, spawner=_spawner
+        st, max_runners=2, poll_interval_seconds=60.0, workflows={"demo": wf}, spawner=_spawner
     ) as sup:
         assert sup.engine.inspect(j3).phase == Phase.ABANDONED
+        assert sup.store.list_unanswered_waits(j4) == [] and j4 in handles
         # Incompatible active job (workflow removed) makes startup fail loudly.
         sup.engine.start("demo", {"name": "active"})
     with (
@@ -248,6 +271,8 @@ def test_bind_host_guard_and_settings_precedence(monkeypatch: pytest.MonkeyPatch
     with pytest.raises(ValueError, match="allow-non-loopback"):
         validate_bind_host("0.0.0.0", allow_non_loopback=False)
     validate_bind_host("0.0.0.0", allow_non_loopback=True)
+    hosts = build_allowed_hosts("0.0.0.0", ("fd7a:115c:a1e0::1",))
+    assert "0.0.0.0" not in hosts and "[fd7a:115c:a1e0::1]" in hosts
 
     monkeypatch.setenv("STEW_ENGINE_SERVE_PORT", "9001")
     monkeypatch.setenv("STEW_ENGINE_SERVE_MAX_RUNNERS", "4")

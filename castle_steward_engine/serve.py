@@ -19,6 +19,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from sse_starlette.sse import EventSourceResponse
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException
 from starlette.middleware import Middleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -115,11 +116,28 @@ def validate_bind_host(host: str, *, allow_non_loopback: bool) -> None:
         )
 
 
+def _normalize_host_entry(raw: str, *, skip_unspecified: bool = False) -> str | None:
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    unbracketed = cleaned.strip("[]")
+    with suppress(ValueError):
+        addr = ipaddress.ip_address(unbracketed)
+        if skip_unspecified and addr.is_unspecified:
+            return None
+        return f"[{addr}]" if addr.version == 6 else str(addr)
+    return cleaned
+
+
 def build_allowed_hosts(host: str, extra_hosts: Sequence[str] = ()) -> list[str]:
     """Build deduplicated TrustedHost allowlist containing loopback entries and explicit hosts."""
-    cleaned = host.strip()
-    bound = f"[{cleaned}]" if ":" in cleaned and not cleaned.startswith("[") else cleaned
-    candidates = ["127.0.0.1", "localhost", "[::1]", bound, *(item.strip() for item in extra_hosts)]
+    candidates = [
+        "127.0.0.1",
+        "localhost",
+        "[::1]",
+        _normalize_host_entry(host, skip_unspecified=True),
+        *(_normalize_host_entry(item) for item in extra_hosts),
+    ]
     return list(dict.fromkeys(item for item in candidates if item))
 
 
@@ -160,8 +178,7 @@ class _JsonContentTypeMiddleware:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http" and scope.get("method", "").upper() in _MUTATING_METHODS:
-            headers = {key.lower(): value for key, value in scope.get("headers", ())}
-            media = headers.get(b"content-type", b"").decode("latin-1").split(";", 1)[0].strip()
+            media = Headers(scope=scope).get("content-type", "").split(";", 1)[0].strip()
             if media.lower() != "application/json":
                 payload = {
                     "error": "UnsupportedMediaType",

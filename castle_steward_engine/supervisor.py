@@ -16,7 +16,7 @@ from uuid import UUID
 
 from castle_steward_engine.agent_layer import AgentLayer, AgentLayerClient
 from castle_steward_engine.engine import Engine
-from castle_steward_engine.errors import EngineError, SupervisorBusyError
+from castle_steward_engine.errors import EngineError, JobBusyError, SupervisorBusyError
 from castle_steward_engine.events import JobFailedEvent
 from castle_steward_engine.fsutil import LOCK_FILE_MODE
 from castle_steward_engine.status import DesiredState, JobStatus, Phase
@@ -109,9 +109,7 @@ class Supervisor:
         self._lock_fd: int | None = self._acquire_lock()
         try:
             al = agent_layer or (
-                AgentLayer(agent_layer_executable)
-                if agent_layer_executable is not None
-                else AgentLayer()
+                AgentLayer(agent_layer_executable) if agent_layer_executable is not None else None
             )
             self.engine = Engine(
                 state_dir=self.state_dir, agent_layer=al, workflows=workflows, create=True
@@ -133,6 +131,8 @@ class Supervisor:
         self._sub_lock = threading.Lock()
         # Active runners: `RunHandle` for spawned children, `None` for adopted pre-existing locks.
         self._active: dict[UUID, RunHandle | None] = {}
+        # Superseded handles reaped silently so stale exit codes never fail a resumed run.
+        self._retired: list[RunHandle] = []
         self._subscribers: set[Callable[[], None]] = set()
         self._last_event_id = self.store.latest_event_id()
         self._thread: threading.Thread | None = None
@@ -194,10 +194,18 @@ class Supervisor:
                 callback()
 
     def _record_runner_crash(self, job_id: UUID, message: str) -> None:
-        job = self.store.get_job(job_id)
-        if job.ended_at is None and job.desired_state == DesiredState.ACTIVE and not job.last_error:
-            self.store.set_last_error(job_id, message)
-            self.store.append_event(job_id, JobFailedEvent, error=message)
+        try:
+            with self.store.job_lock(job_id, retry_attempts=1):
+                job = self.store.get_job(job_id)
+                if (
+                    job.ended_at is None
+                    and job.desired_state == DesiredState.ACTIVE
+                    and not job.last_error
+                ):
+                    self.store.set_last_error(job_id, message)
+                    self.store.append_event(job_id, JobFailedEvent, error=message)
+        except JobBusyError:
+            return
 
     def _finalize_if_abandoning(self, job_id: UUID) -> None:
         try:
@@ -207,32 +215,32 @@ class Supervisor:
         except Exception:
             logger.exception("Failed to finalize abandoning job %s", job_id)
 
-    def _try_spawn(self, job_id: UUID) -> JobStatus | None:
+    def _try_spawn(self, job_id: UUID) -> None:
         with self._cond:
             if self._stopped or job_id in self._active or len(self._active) >= self._max_runners:
-                return None
+                return
             if self.store.is_running(job_id):
                 self._active[job_id] = None
                 self._cond.notify_all()
-                return None
+                return
             try:
                 status = self.engine.inspect(job_id)
             except Exception:
                 logger.exception("Skipping spawn for uninspectable job %s", job_id)
-                return None
+                return
             if not _is_runnable(status):
-                return status
+                return
             try:
                 self._active[job_id] = self._spawner(job_id)
             except OSError as exc:
                 self._record_runner_crash(job_id, f"Failed to spawn runner: {exc}")
-                return None
+                return
             self._cond.notify_all()
-            return None
 
     def _schedule_runnable(self) -> None:
         for job in self.store.list_active_jobs():
-            self._try_spawn(job.job_id)
+            if job.desired_state == DesiredState.ACTIVE and job.last_error is None:
+                self._try_spawn(job.job_id)
 
     def start(self) -> None:
         """Verify active jobs, reconcile locks/abandons, and launch the watcher (single-use)."""
@@ -249,6 +257,7 @@ class Supervisor:
                 with self._cond:
                     self._active[job.job_id] = None
             else:
+                self.engine.reconcile_stale_waits(job.job_id)
                 self._finalize_if_abandoning(job.job_id)
         self._schedule_runnable()
         self._sync_events_and_notify()
@@ -266,12 +275,15 @@ class Supervisor:
             thread = self._thread
             self._thread = None
             self._cond.notify_all()
+        # Cancel only local `al dispatch wait` helpers owned by this daemon's Engine instance.
+        self.engine.detach()
         loop_alive = False
         if thread is not None:
             thread.join(timeout=_WATCHER_JOIN_TIMEOUT_SECONDS)
             loop_alive = thread.is_alive()
         with self._cond:
             self._active.clear()
+            self._retired.clear()
         if loop_alive:
             logger.warning(
                 "Supervisor watcher did not exit within %.1fs; leaving engine open",
@@ -286,6 +298,7 @@ class Supervisor:
         finished: list[tuple[UUID, int | None]] = []
         with self._cond:
             snapshot = list(self._active.items())
+            self._retired = [handle for handle in self._retired if handle.poll() is None]
         for job_id, handle in snapshot:
             if handle is not None:
                 rc = handle.poll()
@@ -298,7 +311,7 @@ class Supervisor:
             with self._cond:
                 if job_id in self._active and self._active[job_id] is handle:
                     del self._active[job_id]
-            finished.append((job_id, rc))
+                    finished.append((job_id, rc))
 
         for job_id, rc in finished:
             try:
@@ -316,7 +329,7 @@ class Supervisor:
         with self._cond:
             if self._stopped:
                 return False
-            timeout = self._poll_interval_seconds if self._active else None
+            timeout = self._poll_interval_seconds if (self._active or self._retired) else None
             self._cond.wait(timeout=timeout)
             return not self._stopped
 
@@ -328,9 +341,9 @@ class Supervisor:
                 logger.exception("Supervisor watcher cycle failed")
 
     def _spawn_and_inspect(self, job_id: UUID) -> JobStatus:
-        status = self._try_spawn(job_id)
+        self._try_spawn(job_id)
         self._sync_events_and_notify()
-        return status if status is not None else self.engine.inspect(job_id)
+        return self.engine.inspect(job_id)
 
     def create_job(
         self, workflow: str, raw_input: Mapping[str, Any], *, job_id: UUID | None = None
@@ -347,19 +360,37 @@ class Supervisor:
         return self._spawn_and_inspect(job_id)
 
     def pause(self, job_id: UUID) -> JobStatus:
-        status = self.engine.pause(job_id)
-        self._sync_events_and_notify()
-        return status
+        try:
+            status = self.engine.pause(job_id)
+            if status.phase == Phase.PAUSING:
+                with self._cond:
+                    if not self._stopped:
+                        self._active.setdefault(job_id, None)
+                        self._cond.notify_all()
+            return status
+        finally:
+            self._sync_events_and_notify()
 
     def resume(self, job_id: UUID) -> JobStatus:
-        self.engine.resume(job_id)
+        status = self.engine.resume(job_id)
+        # If resume acquired the job lock (not RUNNING), retire any stale handle so its exit code
+        # cannot overwrite the freshly resumed job and a fresh runner can spawn immediately.
+        if status.phase != Phase.RUNNING:
+            with self._cond:
+                old = self._active.pop(job_id, None)
+                if old is not None and old.poll() is None:
+                    self._retired.append(old)
+                    self._cond.notify_all()
         return self._spawn_and_inspect(job_id)
 
     def abandon(self, job_id: UUID) -> JobStatus:
-        status = self.engine.abandon(job_id)
-        if status.phase == Phase.ABANDONING:
-            with self._cond:
-                self._active.setdefault(job_id, None)
-                self._cond.notify_all()
-        self._sync_events_and_notify()
-        return status
+        try:
+            status = self.engine.abandon(job_id)
+            if status.phase == Phase.ABANDONING:
+                with self._cond:
+                    if not self._stopped:
+                        self._active.setdefault(job_id, None)
+                        self._cond.notify_all()
+            return status
+        finally:
+            self._sync_events_and_notify()

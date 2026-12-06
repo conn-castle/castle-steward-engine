@@ -19,7 +19,7 @@
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key>
-        <string>/Users/REPLACE_USER/.local/bin:/usr/local/bin:/usr/bin:/bin</string>
+        <string>/Users/REPLACE_USER/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
         <key>STEW_ENGINE_STATE_DIR</key>
         <string>/Users/REPLACE_USER/.local/state/castle-steward-engine</string>
     </dict>

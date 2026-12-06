@@ -15,10 +15,11 @@ from langgraph.errors import GraphDrained
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.runtime import RunControl
 from langgraph.types import Command, StateSnapshot
-from pydantic import BaseModel, JsonValue, TypeAdapter
+from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 
 from castle_steward_engine.agent_layer import AgentLayer, AgentLayerClient
 from castle_steward_engine.errors import (
+    EngineError,
     JobBusyError,
     JobStateError,
     StaleWaitError,
@@ -86,6 +87,13 @@ class _StoreRunControl(RunControl):
         if desired != DesiredState.ACTIVE:
             return drain_reason_for_desired_state(desired)
         return super().drain_reason
+
+
+def _decode_stored_wait(job_id: UUID, wait_id: str, raw_json: str) -> Wait:
+    try:
+        return _WAIT_ADAPTER.validate_json(raw_json)
+    except ValidationError as exc:
+        raise EngineError(f"Corrupt stored wait {wait_id!r} on job {job_id}: {exc}") from exc
 
 
 def _dump_json_state(values: Any) -> dict[str, JsonValue] | None:
@@ -190,7 +198,7 @@ class Engine:
                     node=row.node,
                     answered=row.answered_at is not None,
                     opened_at=row.opened_at,
-                    wait=_WAIT_ADAPTER.validate_json(row.wait_json),
+                    wait=_decode_stored_wait(job_id, row.wait_id, row.wait_json),
                 )
             )
         return pending
@@ -249,6 +257,21 @@ class Engine:
             ):
                 self._emit(job_id, WaitWithdrawnEvent, wait_id=row.wait_id, node=row.node)
 
+    def reconcile_stale_waits(self, job_id: UUID) -> None:
+        """Prune stale unanswered waits for an unlocked active job after a mid-step crash."""
+        try:
+            with self.store.job_lock(job_id, retry_attempts=1):
+                job = self.store.get_job(job_id)
+                if job.ended_at is not None or not self.store.list_unanswered_waits(job_id):
+                    return
+                workflow = self._get_workflow(job.workflow)
+                snapshot = self._get_graph(workflow).get_state(
+                    cast(Any, self._thread_config(job_id))
+                )
+                self._prune_stale_waits(job_id, snapshot)
+        except JobBusyError:
+            return
+
     def start(
         self,
         workflow: str,
@@ -301,7 +324,7 @@ class Engine:
         wait_row = self.store.get_wait(job_id, wait_id)
         if wait_row is None or wait_row.answered_at is not None:
             raise UnknownWaitError(f"Wait {wait_id!r} is not pending on job {job_id}")
-        wait_spec = _WAIT_ADAPTER.validate_json(wait_row.wait_json)
+        wait_spec = _decode_stored_wait(job_id, wait_id, wait_row.wait_json)
         if version is not None and wait_spec.version != version:
             raise StaleWaitError(
                 f"Wait {wait_id!r} version mismatch: "
