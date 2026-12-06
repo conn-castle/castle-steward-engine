@@ -6,20 +6,20 @@ import asyncio
 import ipaddress
 import json
 import signal
-import threading
-from collections.abc import AsyncIterator, Callable, Sequence
-from contextlib import asynccontextmanager, suppress
+from collections.abc import AsyncIterator, Sequence
+from contextlib import suppress
 from functools import partial
 from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-import anyio
 import uvicorn
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sse_starlette.sse import EventSourceResponse
 from starlette.applications import Starlette
+from starlette.concurrency import run_in_threadpool
+from starlette.exceptions import HTTPException
 from starlette.middleware import Middleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import Request
@@ -27,30 +27,22 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from castle_steward_engine.errors import EngineError
+from castle_steward_engine.errors import (
+    JobBusyError,
+    JobNotFoundError,
+    JobStateError,
+    StaleWaitError,
+    UnknownWaitError,
+    WorkflowNotFoundError,
+)
 from castle_steward_engine.status import Phase
 from castle_steward_engine.supervisor import Supervisor
 from castle_steward_engine.waits import NonBlankStr
-from castle_steward_engine.workflow import load_workflows
 
 _SSE_REPLAY_BATCH_SIZE = 500
 _SSE_PING_INTERVAL_SECONDS = 15
 _GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS = 1
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
-
-_ERROR_NAME_TO_STATUS: dict[str, int] = {
-    "JobNotFoundError": 404,
-    "WorkflowNotFoundError": 404,
-    "UnknownWaitError": 404,
-    "JobStateError": 409,
-    "JobBusyError": 409,
-    "StaleWaitError": 409,
-    "SupervisorBusyError": 409,
-    "ValidationError": 422,
-    "ValueError": 422,
-    "JSONDecodeError": 422,
-    "UnicodeDecodeError": 422,
-}
 
 
 class ServeSettings(BaseSettings):
@@ -105,10 +97,6 @@ class _JobEventsQuery(BaseModel):
     limit: int = Field(default=500, ge=1, le=2000)
 
 
-async def _run_blocking[T](func: Callable[..., T], *args: Any, **kwargs: Any) -> T:
-    return await anyio.to_thread.run_sync(partial(func, *args, **kwargs))
-
-
 def is_loopback_host(host: str) -> bool:
     """Return True iff `host` is `localhost` or a loopback IPv4/IPv6 literal."""
     cleaned = host.strip().lower().strip("[]")
@@ -135,16 +123,33 @@ def build_allowed_hosts(host: str, extra_hosts: Sequence[str] = ()) -> list[str]
     return list(dict.fromkeys(item for item in candidates if item))
 
 
-def _status_for_exception(exc: Exception) -> tuple[int, str]:
-    for cls in type(exc).__mro__:
-        if cls.__name__ in _ERROR_NAME_TO_STATUS:
-            return _ERROR_NAME_TO_STATUS[cls.__name__], type(exc).__name__
-    return 500, type(exc).__name__
+def _validate_query[M: BaseModel](model_cls: type[M], request: Request) -> M:
+    try:
+        return model_cls.model_validate(dict(request.query_params))
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
-async def _handle_error(_request: Request, exc: Exception) -> Response:
-    status_code, error_name = _status_for_exception(exc)
-    return JSONResponse({"error": error_name, "message": str(exc)}, status_code=status_code)
+async def _validate_body[M: BaseModel](model_cls: type[M], request: Request) -> M:
+    try:
+        return model_cls.model_validate_json(await request.body())
+    except (ValidationError, UnicodeDecodeError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+def _json_error_handler(status_code: int) -> Any:
+    async def _handler(_request: Request, exc: Exception) -> Response:
+        return JSONResponse(
+            {"error": type(exc).__name__, "message": str(exc)}, status_code=status_code
+        )
+
+    return _handler
+
+
+async def _http_exception_handler(_request: Request, exc: Exception) -> Response:
+    assert isinstance(exc, HTTPException)
+    error_name = "ValidationError" if exc.status_code == 422 else "HTTPException"
+    return JSONResponse({"error": error_name, "message": exc.detail}, status_code=exc.status_code)
 
 
 class _JsonContentTypeMiddleware:
@@ -194,26 +199,20 @@ class _ApiHandlers:
     def __init__(self, supervisor: Supervisor, *, batch_size: int) -> None:
         self._supervisor = supervisor
         self._batch_size = batch_size
-        self._shutdown = threading.Event()
-
-    def shutdown_sse(self) -> None:
-        self._shutdown.set()
-        self._supervisor.notify_subscribers()
 
     async def get_health(self, _request: Request) -> Response:
-        latest = await _run_blocking(self._supervisor.store.latest_event_id)
+        latest = await run_in_threadpool(self._supervisor.store.latest_event_id)
         return JSONResponse({"status": "ok", "latest_event_id": latest})
 
     async def get_workflows(self, _request: Request) -> Response:
         workflows = [
-            workflow.describe().model_dump(mode="json")
-            for _, workflow in sorted(load_workflows().items())
+            wf.describe().model_dump(mode="json") for wf in self._supervisor.engine.list_workflows()
         ]
         return JSONResponse({"workflows": workflows})
 
     async def get_jobs(self, request: Request) -> Response:
-        query = _JobsQuery.model_validate(dict(request.query_params))
-        jobs = await _run_blocking(
+        query = _validate_query(_JobsQuery, request)
+        jobs = await run_in_threadpool(
             self._supervisor.store.list_jobs,
             phase=query.phase,
             group=query.group,
@@ -230,22 +229,25 @@ class _ApiHandlers:
         )
 
     async def post_jobs(self, request: Request) -> Response:
-        payload = CreateJobRequest.model_validate_json(await request.body())
-        created = await _run_blocking(
-            self._supervisor.create_job, payload.workflow, payload.input, job_id=payload.job_id
-        )
+        payload = await _validate_body(CreateJobRequest, request)
+        try:
+            created = await run_in_threadpool(
+                self._supervisor.create_job, payload.workflow, payload.input, job_id=payload.job_id
+            )
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         return JSONResponse(created.model_dump(mode="json"), status_code=201)
 
     async def get_job(self, request: Request) -> Response:
-        job_id = UUID(request.path_params["job_id"])
-        status = await _run_blocking(self._supervisor.engine.inspect, job_id)
+        job_id: UUID = request.path_params["job_id"]
+        status = await run_in_threadpool(self._supervisor.engine.inspect, job_id)
         return JSONResponse(status.model_dump(mode="json"))
 
     async def get_job_events(self, request: Request) -> Response:
-        job_id = UUID(request.path_params["job_id"])
-        query = _JobEventsQuery.model_validate(dict(request.query_params))
-        await _run_blocking(self._supervisor.store.get_job, job_id)
-        rows = await _run_blocking(
+        job_id: UUID = request.path_params["job_id"]
+        query = _validate_query(_JobEventsQuery, request)
+        await run_in_threadpool(self._supervisor.store.get_job, job_id)
+        rows = await run_in_threadpool(
             self._supervisor.store.list_job_events,
             job_id,
             after_seq=query.after_seq,
@@ -260,24 +262,26 @@ class _ApiHandlers:
         )
 
     async def post_reply(self, request: Request) -> Response:
-        job_id, wait_id = UUID(request.path_params["job_id"]), request.path_params["wait_id"]
-        payload = ReplyRequest.model_validate_json(await request.body())
-        updated = await _run_blocking(
-            self._supervisor.reply, job_id, wait_id, payload.value, version=payload.version
-        )
+        job_id: UUID = request.path_params["job_id"]
+        wait_id: str = request.path_params["wait_id"]
+        payload = await _validate_body(ReplyRequest, request)
+        try:
+            updated = await run_in_threadpool(
+                self._supervisor.reply, job_id, wait_id, payload.value, version=payload.version
+            )
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         return JSONResponse(updated.model_dump(mode="json"))
 
     async def post_control(self, request: Request, *, action: str) -> Response:
-        job_id = UUID(request.path_params["job_id"])
-        updated = await _run_blocking(getattr(self._supervisor, action), job_id)
+        job_id: UUID = request.path_params["job_id"]
+        updated = await run_in_threadpool(getattr(self._supervisor, action), job_id)
         return JSONResponse(updated.model_dump(mode="json"))
 
     async def get_waits(self, request: Request) -> Response:
-        query = _WaitsQuery.model_validate(dict(request.query_params))
-        waits = await _run_blocking(
-            self._supervisor.store.list_open_waits,
-            group=query.group,
-            workflow=query.workflow,
+        query = _validate_query(_WaitsQuery, request)
+        waits = await run_in_threadpool(
+            self._supervisor.store.list_open_waits, group=query.group, workflow=query.workflow
         )
         return JSONResponse({"waits": [wait.model_dump(mode="json") for wait in waits]})
 
@@ -290,34 +294,27 @@ class _ApiHandlers:
 
         unsubscribe = self._supervisor.subscribe(_wake)
         try:
-            latest = await _run_blocking(self._supervisor.store.latest_event_id)
+            latest = await run_in_threadpool(self._supervisor.store.latest_event_id)
             cursor, initial = _initial_sse_frame(latest, request.headers.get("last-event-id"))
             if initial is not None:
                 yield initial
-            while not self._shutdown.is_set():
+            while True:
                 wake_event.clear()
-                async for frame, next_cursor in self._drain_batches(cursor):
-                    yield frame
-                    cursor = next_cursor
-                if self._shutdown.is_set():
-                    break
+                while True:
+                    batch = await run_in_threadpool(
+                        self._supervisor.store.list_events_after,
+                        after_id=cursor,
+                        limit=self._batch_size,
+                    )
+                    for row in batch:
+                        assert row.id is not None
+                        cursor = row.id
+                        yield {"event": row.type, "id": str(row.id), "data": row.payload_json}
+                    if len(batch) < self._batch_size:
+                        break
                 await wake_event.wait()
         finally:
             unsubscribe()
-
-    async def _drain_batches(self, cursor: int) -> AsyncIterator[tuple[dict[str, str], int]]:
-        while not self._shutdown.is_set():
-            batch = await _run_blocking(
-                self._supervisor.store.list_events_after,
-                after_id=cursor,
-                limit=self._batch_size,
-            )
-            for row in batch:
-                assert row.id is not None
-                cursor = row.id
-                yield ({"event": row.type, "id": str(row.id), "data": row.payload_json}, cursor)
-            if len(batch) < self._batch_size:
-                return
 
     async def get_events(self, request: Request) -> Response:
         return EventSourceResponse(self._stream_events(request), ping=_SSE_PING_INTERVAL_SECONDS)
@@ -327,34 +324,23 @@ def create_app(
     supervisor: Supervisor,
     *,
     settings: ServeSettings,
-    manage_supervisor: bool = False,
     sse_replay_batch_size: int = _SSE_REPLAY_BATCH_SIZE,
-) -> tuple[Starlette, Callable[[], None]]:
-    """Construct the Starlette ASGI app and a thread-safe SSE shutdown trigger."""
+) -> Starlette:
+    """Construct the Starlette ASGI app backed by a running `Supervisor`."""
     handlers = _ApiHandlers(supervisor, batch_size=sse_replay_batch_size)
-
-    @asynccontextmanager
-    async def lifespan(_app: Starlette) -> AsyncIterator[None]:
-        if manage_supervisor:
-            supervisor.start()
-        try:
-            yield
-        finally:
-            handlers.shutdown_sse()
-            if manage_supervisor:
-                supervisor.stop()
-
     routes = [
         Route("/api/health", handlers.get_health, methods=["GET"]),
         Route("/api/workflows", handlers.get_workflows, methods=["GET"]),
         Route("/api/jobs", handlers.get_jobs, methods=["GET"]),
         Route("/api/jobs", handlers.post_jobs, methods=["POST"]),
-        Route("/api/jobs/{job_id}", handlers.get_job, methods=["GET"]),
-        Route("/api/jobs/{job_id}/events", handlers.get_job_events, methods=["GET"]),
-        Route("/api/jobs/{job_id}/waits/{wait_id}/reply", handlers.post_reply, methods=["POST"]),
+        Route("/api/jobs/{job_id:uuid}", handlers.get_job, methods=["GET"]),
+        Route("/api/jobs/{job_id:uuid}/events", handlers.get_job_events, methods=["GET"]),
+        Route(
+            "/api/jobs/{job_id:uuid}/waits/{wait_id}/reply", handlers.post_reply, methods=["POST"]
+        ),
         *(
             Route(
-                f"/api/jobs/{{job_id}}/{action}",
+                f"/api/jobs/{{job_id:uuid}}/{action}",
                 partial(handlers.post_control, action=action),
                 methods=["POST"],
             )
@@ -363,7 +349,7 @@ def create_app(
         Route("/api/waits", handlers.get_waits, methods=["GET"]),
         Route("/api/events", handlers.get_events, methods=["GET"]),
     ]
-    app = Starlette(
+    return Starlette(
         routes=routes,
         middleware=[
             Middleware(
@@ -374,29 +360,21 @@ def create_app(
             Middleware(_JsonContentTypeMiddleware),
         ],
         exception_handlers={
-            exc_type: _handle_error
-            for exc_type in (
-                EngineError,
-                ValidationError,
-                ValueError,
-                UnicodeDecodeError,
-                Exception,
-            )
+            HTTPException: _http_exception_handler,
+            JobNotFoundError: _json_error_handler(404),
+            WorkflowNotFoundError: _json_error_handler(404),
+            UnknownWaitError: _json_error_handler(404),
+            JobStateError: _json_error_handler(409),
+            JobBusyError: _json_error_handler(409),
+            StaleWaitError: _json_error_handler(409),
         },
-        lifespan=lifespan,
     )
-    return app, handlers.shutdown_sse
 
 
 class _GracefulServer(uvicorn.Server):
-    """Uvicorn server that closes open SSE streams immediately and exits 0 on SIGTERM/SIGINT."""
-
-    def __init__(self, config: uvicorn.Config, shutdown_sse: Callable[[], None]) -> None:
-        super().__init__(config)
-        self._shutdown_sse = shutdown_sse
+    """Uvicorn server that exits cleanly (code 0) on SIGTERM without touching detached runners."""
 
     def handle_exit(self, sig: int, frame: Any) -> None:
-        self._shutdown_sse()
         if sig == signal.SIGTERM:
             self.should_exit = True
             return
@@ -409,16 +387,15 @@ def serve(
     settings: ServeSettings,
     agent_layer_executable: str | None = None,
 ) -> None:
-    """Start the HTTP/SSE daemon and supervisor until SIGTERM/SIGINT."""
+    """Start the supervisor and HTTP/SSE daemon until SIGTERM/SIGINT."""
     validate_bind_host(settings.host, allow_non_loopback=settings.allow_non_loopback)
-    supervisor = Supervisor(
+    with Supervisor(
         state_dir,
         max_runners=settings.max_runners,
         poll_interval_seconds=settings.poll_interval_seconds,
         agent_layer_executable=agent_layer_executable,
-    )
-    try:
-        app, shutdown_sse = create_app(supervisor, settings=settings, manage_supervisor=True)
+    ) as supervisor:
+        app = create_app(supervisor, settings=settings)
         config = uvicorn.Config(
             app,
             host=settings.host,
@@ -426,6 +403,4 @@ def serve(
             timeout_graceful_shutdown=_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS,
             log_level="warning",
         )
-        _GracefulServer(config, shutdown_sse).run()
-    finally:
-        supervisor.stop()
+        _GracefulServer(config).run()

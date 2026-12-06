@@ -55,7 +55,7 @@ from castle_steward_engine.turns import (
     drain_reason_for_desired_state,
 )
 from castle_steward_engine.waits import Wait, WaitReply, validate_wait_reply
-from castle_steward_engine.workflow import Workflow, load_workflow
+from castle_steward_engine.workflow import Workflow, load_workflow, load_workflows
 
 _JSON_ADAPTER: TypeAdapter[Any] = TypeAdapter(Any)
 _WAIT_ADAPTER: TypeAdapter[Wait] = TypeAdapter(Wait)
@@ -158,6 +158,11 @@ class Engine:
                 workflow = load_workflow(name)
                 self._workflows[name] = workflow
             return workflow
+
+    def list_workflows(self) -> list[Workflow]:
+        """Return installed or explicitly registered workflows sorted by name."""
+        source = load_workflows() if self._allow_entry_points else self._workflows
+        return [workflow for _, workflow in sorted(source.items())]
 
     def _get_graph(self, workflow: Workflow) -> CompiledStateGraph[Any, RunContext, Any, Any]:
         with self._graph_lock:

@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import json
+import os
 import signal
 import socket
+import stat
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
+from contextlib import suppress
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -17,6 +22,7 @@ from starlette.testclient import TestClient
 
 from castle_steward_engine import (
     END,
+    EngineError,
     Graph,
     JobDir,
     JobLabel,
@@ -28,6 +34,8 @@ from castle_steward_engine import (
     waits,
 )
 from castle_steward_engine.serve import create_app, validate_bind_host
+from castle_steward_engine.status import DesiredState
+from tests.conftest import init_repo
 
 
 class _DemoInput(BaseModel):
@@ -73,101 +81,112 @@ def _free_port() -> int:
 
 def test_http_api_lifecycle_security_and_sse_replay(tmp_path: Path) -> None:
     wf = _wait_workflow()
-    spawned: list[UUID] = []
+    settings = ServeSettings(poll_interval_seconds=60.0)
 
     def _inline_spawner(job_id: UUID) -> _FakeHandle:
-        spawned.append(job_id)
         sup.engine.run(job_id)
         return _FakeHandle(rc=0)
 
-    settings = ServeSettings(poll_interval_seconds=0.05)
-    sup = Supervisor(
+    with Supervisor(
         tmp_path / "st",
         max_runners=4,
-        poll_interval_seconds=0.05,
+        poll_interval_seconds=60.0,
         workflows={"demo": wf},
         spawner=_inline_spawner,
-    )
-    app, _shutdown_sse = create_app(
-        sup, settings=settings, manage_supervisor=True, sse_replay_batch_size=2
-    )
-    with TestClient(app, base_url="http://127.0.0.1") as client:
-        # Single-instance supervisor lock rejects a second daemon on the same state_dir.
-        with pytest.raises(SupervisorBusyError):
-            Supervisor(tmp_path / "st", max_runners=1, poll_interval_seconds=0.1)
+    ) as sup:
+        app = create_app(sup, settings=settings, sse_replay_batch_size=2)
+        with TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
+            with pytest.raises(SupervisorBusyError):
+                Supervisor(tmp_path / "st", max_runners=1, poll_interval_seconds=1.0)
 
-        assert client.get("/api/health").json()["status"] == "ok"
-        assert "code-and-ship" in {
-            w["name"] for w in client.get("/api/workflows").json()["workflows"]
-        }
+            assert client.get("/api/health").json()["status"] == "ok"
+            assert [w["name"] for w in client.get("/api/workflows").json()["workflows"]] == ["demo"]
 
-        # Security guards: TrustedHost (400), non-JSON POST (415), extra query params (422).
-        assert client.get("/api/health", headers={"host": "evil.example"}).status_code == 400
-        assert (
-            client.post(
-                "/api/jobs", content="{}", headers={"content-type": "text/plain"}
-            ).status_code
-            == 415
-        )
-        assert client.get("/api/jobs?bogus=1").status_code == 422
+            # Security guards: TrustedHost (400), non-JSON POST (415), invalid query/body (422).
+            assert client.get("/api/health", headers={"host": "evil.example"}).status_code == 400
+            assert (
+                client.post(
+                    "/api/jobs", content="{}", headers={"content-type": "text/plain"}
+                ).status_code
+                == 415
+            )
+            assert client.get("/api/jobs?bogus=1").status_code == 422
+            assert (
+                client.post("/api/jobs", json={"workflow": "demo", "input": {}}).status_code == 422
+            )
 
-        # Create job -> spawns immediately -> pauses at wait -> visible in /api/jobs & /api/waits.
-        resp = client.post("/api/jobs", json={"workflow": "demo", "input": {"name": "alpha"}})
-        assert resp.status_code == 201
-        job_id = resp.json()["job_id"]
-        assert resp.json()["phase"] == "waiting" and resp.json()["title"] == "alpha"
-        assert [
-            j["job_id"] for j in client.get("/api/jobs?phase=waiting&group=grp").json()["jobs"]
-        ] == [job_id]
+            # Create job -> spawns immediately -> pauses at wait -> visible in jobs & waits.
+            resp = client.post("/api/jobs", json={"workflow": "demo", "input": {"name": "alpha"}})
+            assert resp.status_code == 201
+            job_id = resp.json()["job_id"]
+            assert resp.json()["phase"] == "waiting" and resp.json()["title"] == "alpha"
+            assert [
+                j["job_id"] for j in client.get("/api/jobs?phase=waiting&group=grp").json()["jobs"]
+            ] == [job_id]
 
-        waits_out = client.get("/api/waits?group=grp").json()["waits"]
-        assert len(waits_out) == 1 and waits_out[0]["job_id"] == job_id
-        wait_id = waits_out[0]["wait_id"]
+            waits_out = client.get("/api/waits?group=grp").json()["waits"]
+            assert len(waits_out) == 1 and waits_out[0]["job_id"] == job_id
+            wait_id = waits_out[0]["wait_id"]
 
-        # Stale wait version -> 409; valid reply -> completes job cleanly.
-        stale = client.post(
-            f"/api/jobs/{job_id}/waits/{wait_id}/reply",
-            json={"value": {"text": "go"}, "version": "wrong"},
-        )
-        assert stale.status_code == 409
-        replied = client.post(
-            f"/api/jobs/{job_id}/waits/{wait_id}/reply",
-            json={"value": {"text": "go"}, "version": "v1"},
-        )
-        assert replied.status_code == 200 and replied.json()["phase"] == "completed"
-        assert replied.json()["state"]["answer"] == "go"
-        assert client.get("/api/waits").json()["waits"] == []
+            # Stale wait version -> 409; valid reply -> completes job cleanly.
+            stale = client.post(
+                f"/api/jobs/{job_id}/waits/{wait_id}/reply",
+                json={"value": {"text": "go"}, "version": "wrong"},
+            )
+            assert stale.status_code == 409
+            replied = client.post(
+                f"/api/jobs/{job_id}/waits/{wait_id}/reply",
+                json={"value": {"text": "go"}, "version": "v1"},
+            )
+            assert replied.status_code == 200 and replied.json()["phase"] == "completed"
+            assert replied.json()["state"]["answer"] == "go"
+            assert client.get("/api/waits").json()["waits"] == []
 
-        # Per-job events pagination and unknown job 404.
-        ev_all = client.get(f"/api/jobs/{job_id}/events").json()["events"]
-        assert ev_all[0]["type"] == "job_created" and ev_all[-1]["type"] == "job_completed"
-        ev_page = client.get(f"/api/jobs/{job_id}/events?after_seq=1&limit=2").json()["events"]
-        assert [e["seq"] for e in ev_page] == [2, 3]
-        assert client.get(f"/api/jobs/{uuid4()}").status_code == 404
+            # Per-job events pagination and unknown job 404.
+            ev_all = client.get(f"/api/jobs/{job_id}/events").json()["events"]
+            assert ev_all[0]["type"] == "job_created" and ev_all[-1]["type"] == "job_completed"
+            ev_page = client.get(f"/api/jobs/{job_id}/events?after_seq=1&limit=2").json()["events"]
+            assert [e["seq"] for e in ev_page] == [2, 3]
+            assert client.get(f"/api/jobs/{uuid4()}").status_code == 404
 
-        # Control endpoints on a paused job (pause / resume / abandon).
-        j2_id = sup.engine.start("demo", {"name": "beta"}).job_id
-        assert client.post(f"/api/jobs/{j2_id}/pause", json={}).json()["phase"] == "paused"
-        assert client.post(f"/api/jobs/{j2_id}/abandon", json={}).json()["phase"] == "abandoned"
+            # Control endpoints on a paused job (pause / abandon).
+            j2_id = sup.engine.start("demo", {"name": "beta"}).job_id
+            assert client.post(f"/api/jobs/{j2_id}/pause", json={}).json()["phase"] == "paused"
+            assert client.post(f"/api/jobs/{j2_id}/abandon", json={}).json()["phase"] == "abandoned"
 
-        # SSE: Last-Event-ID replay (paged across batch_size=2) and reset on invalid ID.
-        seen_events: list[str] = []
-        with client.stream("GET", "/api/events", headers={"Last-Event-ID": "0"}) as stream:
-            for line in stream.iter_lines():
-                if line.startswith("event: "):
-                    seen_events.append(line.removeprefix("event: "))
-                    if seen_events[-1] == "job_abandoned":
+            # Corrupted persisted wait JSON must surface as 500 (server fault), never 422.
+            j3_id = sup.engine.start("demo", {"name": "corrupt"}).job_id
+            sup.store.record_wait(
+                job_id=j3_id,
+                wait_id="w-bad",
+                node="ask",
+                task_id="t1",
+                ordinal=0,
+                wait_json='{"type": "removed_wait"}',
+            )
+            assert client.get("/api/waits").status_code == 500
+            assert client.get(f"/api/jobs/{j3_id}").status_code == 500
+
+            # SSE: Last-Event-ID replay (paged across batch_size=2) and reset on invalid ID.
+            seen_events: list[str] = []
+            with client.stream("GET", "/api/events", headers={"Last-Event-ID": "0"}) as stream:
+                for line in stream.iter_lines():
+                    if line.startswith("event: "):
+                        seen_events.append(line.removeprefix("event: "))
+                        if seen_events[-1] == "job_abandoned":
+                            break
+            assert "job_created" in seen_events and "job_completed" in seen_events
+
+            reset_lines: list[str] = []
+            with client.stream(
+                "GET", "/api/events", headers={"Last-Event-ID": "not-an-int"}
+            ) as stream:
+                for line in stream.iter_lines():
+                    reset_lines.append(line)
+                    if line.startswith("data: "):
                         break
-        assert "job_created" in seen_events and "job_completed" in seen_events
-
-        reset_lines: list[str] = []
-        with client.stream("GET", "/api/events", headers={"Last-Event-ID": "not-an-int"}) as stream:
-            for line in stream.iter_lines():
-                reset_lines.append(line)
-                if line.startswith("data: "):
-                    break
-        reset_body = "\n".join(reset_lines)
-        assert "event: reset" in reset_body and "malformed_last_event_id" in reset_body
+            reset_body = "\n".join(reset_lines)
+            assert "event: reset" in reset_body and "malformed_last_event_id" in reset_body
 
 
 def test_supervisor_max_runners_crash_recording_and_startup_reconcile(tmp_path: Path) -> None:
@@ -180,43 +199,46 @@ def test_supervisor_max_runners_crash_recording_and_startup_reconcile(tmp_path: 
         return h
 
     st = tmp_path / "st"
+    # Long poll interval keeps manual `poll_once()` deterministic with zero watcher races.
     with Supervisor(
-        st, max_runners=1, poll_interval_seconds=0.05, workflows={"demo": wf}, spawner=_spawner
+        st, max_runners=1, poll_interval_seconds=60.0, workflows={"demo": wf}, spawner=_spawner
     ) as sup:
-        j1 = UUID(sup.create_job("demo", {"name": "one"}).job_id.hex)
-        j2 = UUID(sup.create_job("demo", {"name": "two"}).job_id.hex)
-        # Respects max_runners=1: j1 spawned, j2 waits for slot.
+        j1 = sup.create_job("demo", {"name": "one"}).job_id
+        j2 = sup.create_job("demo", {"name": "two"}).job_id
         assert list(handles) == [j1]
 
-        # Non-zero runner exit records FAILED + JobFailedEvent and does NOT spin-retry j1;
-        # freeing the slot schedules j2 FIFO.
+        # Non-zero exit marks FAILED + JobFailedEvent (no spin-retry) and schedules j2 FIFO.
         handles[j1].rc = 137
         sup.poll_once()
         st1 = sup.engine.inspect(j1)
         assert st1.phase == Phase.FAILED and "137" in (st1.last_error or "")
         assert list(handles) == [j1, j2]
 
-        # Abandon j2 and reap it to free the slot, then resume j1 -> j1 spawns cleanly.
+        # Abandon + reap j2 frees the slot; resuming j1 spawns it again.
         sup.abandon(j2)
         handles[j2].rc = 0
         sup.poll_once()
         sup.resume(j1)
         assert handles[j1].rc is None
 
-    # Dead abandoning runner (desired_state=abandoned, ended_at=None, unlocked) finalizes on start.
-    with Supervisor(
-        st, max_runners=1, poll_interval_seconds=0.05, workflows={"demo": wf}, spawner=_spawner
-    ) as sup:
+        # Seed a dead abandoning job (desired_state=abandoned, ended_at=None, unlocked).
         j3 = sup.engine.start("demo", {"name": "three"}).job_id
         sup.store.transition_desired_state(
-            j3,
-            sup.engine.inspect(j3).desired_state.ABANDONED,
-            allowed_from=(sup.engine.inspect(j3).desired_state,),
+            j3, DesiredState.ABANDONED, allowed_from=(DesiredState.ACTIVE,)
         )
+
+    # Restart finalizes the dead abandoning job cleanly.
     with Supervisor(
-        st, max_runners=1, poll_interval_seconds=0.05, workflows={"demo": wf}, spawner=_spawner
+        st, max_runners=1, poll_interval_seconds=60.0, workflows={"demo": wf}, spawner=_spawner
     ) as sup:
         assert sup.engine.inspect(j3).phase == Phase.ABANDONED
+        # Incompatible active job (workflow removed) makes startup fail loudly.
+        sup.engine.start("demo", {"name": "active"})
+    with (
+        pytest.raises(EngineError, match="Incompatible active job"),
+        Supervisor(st, max_runners=1, poll_interval_seconds=60.0, workflows={}, spawner=_spawner),
+    ):
+        pass
 
 
 def test_bind_host_guard_and_settings_precedence(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -233,70 +255,129 @@ def test_bind_host_guard_and_settings_precedence(monkeypatch: pytest.MonkeyPatch
     assert ServeSettings(port=9002).port == 9002 and ServeSettings(port=9002).max_runners == 4
 
 
-def test_serve_sigterm_exits_promptly_while_detached_runner_survives(tmp_path: Path) -> None:
+@pytest.mark.usefixtures("isolate_git_env")
+def test_live_sse_wake_real_spawned_runner_and_sigterm_survival(tmp_path: Path) -> None:
     state_dir = tmp_path / "st"
+    repo = init_repo(tmp_path)
     port = _free_port()
-    job_id = uuid4()
 
-    # Hold a real per-job flock in a separate detached process (simulating an active `run` child).
-    holder_code = (
-        "import sys, time\n"
-        "from pathlib import Path\n"
-        "from uuid import UUID\n"
-        "from castle_steward_engine import JobDir\n"
-        "d = JobDir(Path(sys.argv[1]))\n"
-        "with d.job_lock(UUID(sys.argv[2])):\n"
-        "    print('LOCKED', flush=True)\n"
-        "    time.sleep(30)\n"
+    # Minimal stub `al` executable: returns availability on `options`, sleeps on `start` so the
+    # real detached `stew-engine run` child stays live holding the job lock across SIGTERM.
+    stub_al = tmp_path / "fake-al"
+    stub_pid_file = tmp_path / "stub-al.pid"
+    stub_al.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys, time\n"
+        "args = sys.argv[1:]\n"
+        "if 'options' in args:\n"
+        "    print(json.dumps({'agents': [{'agent': 'antigravity', 'available': True, "
+        "'model': {'suggestions': ['gemini-4-neon-high']}, "
+        "'session_mcp_servers': {'supported': True}}]}))\n"
+        "    sys.exit(0)\n"
+        "if 'quota' in args:\n"
+        "    print(json.dumps({'agents': []}))\n"
+        "    sys.exit(0)\n"
+        f"open({str(stub_pid_file)!r}, 'w').write(str(os.getpid()))\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
     )
-    holder = subprocess.Popen(
-        [sys.executable, "-c", holder_code, str(state_dir), str(job_id)],
-        stdout=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
+    stub_al.chmod(stub_al.stat().st_mode | stat.S_IXUSR)
+
+    env = os.environ.copy()
+    env["STEW_ENGINE_AGENT_LAYER_EXECUTABLE"] = str(stub_al)
+    server = subprocess.Popen(
+        [
+            sys.executable,
+            "-P",
+            "-m",
+            "castle_steward_engine",
+            "--state-dir",
+            str(state_dir),
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--poll-interval",
+            "0.05",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        env=env,
     )
-    server: subprocess.Popen[bytes] | None = None
+    sse_events: list[str] = []
+    sse_ready = threading.Event()
+    sse_closed = threading.Event()
+
+    def _read_sse() -> None:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/events", timeout=15) as resp:
+                for raw in resp:
+                    line = raw.decode("utf-8").strip()
+                    if line.startswith("event: "):
+                        name = line.removeprefix("event: ")
+                        sse_events.append(name)
+                        if name == "ready":
+                            sse_ready.set()
+        except OSError:
+            pass
+        finally:
+            sse_closed.set()
+
+    sse_thread = threading.Thread(target=_read_sse, daemon=True)
     try:
-        assert holder.stdout is not None and holder.stdout.readline().strip() == "LOCKED"
-        server = subprocess.Popen(
-            [
-                sys.executable,
-                "-P",
-                "-m",
-                "castle_steward_engine",
-                "--state-dir",
-                str(state_dir),
-                "serve",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(port),
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
-        url = f"http://127.0.0.1:{port}/api/health"
         deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
             try:
-                with urllib.request.urlopen(url, timeout=1.0) as resp:
-                    if resp.status == 200:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=1) as r:
+                    if r.status == 200:
                         break
             except OSError:
                 time.sleep(0.05)
         else:
             raise AssertionError("serve did not become healthy in time")
 
+        sse_thread.start()
+        assert sse_ready.wait(timeout=5.0), "SSE stream did not emit ready"
+
+        # POST /api/jobs triggers live SSE wake AND spawns a real detached `stew-engine run` child.
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/jobs",
+            data=json.dumps(
+                {
+                    "workflow": "code",
+                    "input": {"task": "smoke", "checkout": str(repo)},
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as r:
+            assert r.status == 201
+            job_id = UUID(json.loads(r.read())["job_id"])
+
+        # Verify live SSE push arrived on the open stream and real runner reached `fake-al`.
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if "job_created" in sse_events and stub_pid_file.is_file():
+                break
+            time.sleep(0.05)
+        assert "job_created" in sse_events
+        assert stub_pid_file.is_file() and JobDir(state_dir).is_running(job_id)
+
+        # SIGTERM exits serve cleanly (rc=0, <3s), closes SSE, and leaves spawned runner alive.
         t0 = time.monotonic()
         server.send_signal(signal.SIGTERM)
         rc = server.wait(timeout=5.0)
         elapsed = time.monotonic() - t0
         assert rc == 0 and elapsed < 3.0
-        # Detached runner survived SIGTERM untouched.
-        assert holder.poll() is None and JobDir(state_dir).is_running(job_id)
+        assert sse_closed.wait(timeout=3.0)
+        assert JobDir(state_dir).is_running(job_id)
     finally:
-        if server is not None and server.poll() is None:
+        if server.poll() is None:
             server.kill()
             server.wait(timeout=5.0)
-        holder.terminate()
-        holder.wait(timeout=5.0)
+        if stub_pid_file.is_file():
+            with suppress(OSError):
+                os.killpg(os.getpgid(int(stub_pid_file.read_text().strip())), signal.SIGKILL)
+        sse_thread.join(timeout=2.0)
