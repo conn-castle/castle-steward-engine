@@ -221,24 +221,6 @@ def append_event[E: _EventBase](
         os.close(fd)
 
 
-def _append_validated_event(
-    events: list[RunEvent],
-    line: bytes,
-    path: Path,
-    *,
-    after_seq: int,
-    allow_torn: bool,
-) -> None:
-    try:
-        event = _RUN_EVENT_ADAPTER.validate_json(line)
-    except ValidationError as exc:
-        if allow_torn:
-            return
-        raise ValueError(f"Invalid event record in {path}: {exc}") from exc
-    if event.seq > after_seq:
-        events.append(event)
-
-
 def read_events(
     path: Path,
     *,
@@ -258,27 +240,23 @@ def read_events(
     with fh:
         fcntl.flock(fh.fileno(), fcntl.LOCK_SH)
         try:
-            pending_line: tuple[bytes, bytes] | None = None
             for raw_line in fh:
+                if not raw_line.endswith(b"\n"):
+                    # An unterminated final line is an uncommitted/torn write; `_recover_tail_seq`
+                    # truncates it on the next append, so never expose it to readers.
+                    break
                 line = raw_line.strip()
                 if not line:
                     continue
-                if pending_line is not None:
-                    _append_validated_event(
-                        events, pending_line[1], path, after_seq=after_seq, allow_torn=False
-                    )
-                    if limit is not None and len(events) >= limit:
-                        pending_line = None
-                        break
-                pending_line = (raw_line, line)
-            if pending_line is not None and (limit is None or len(events) < limit):
-                _append_validated_event(
-                    events,
-                    pending_line[1],
-                    path,
-                    after_seq=after_seq,
-                    allow_torn=not pending_line[0].endswith(b"\n"),
-                )
+                try:
+                    event = _RUN_EVENT_ADAPTER.validate_json(line)
+                except ValidationError as exc:
+                    raise ValueError(f"Invalid event record in {path}: {exc}") from exc
+                if event.seq <= after_seq:
+                    continue
+                events.append(event)
+                if limit is not None and len(events) >= limit:
+                    break
         finally:
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
     return events

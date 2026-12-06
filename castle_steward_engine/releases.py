@@ -491,8 +491,9 @@ def invoke_release(
             timeout=timeout,
         )
     except subprocess.TimeoutExpired as exc:
+        timeout_label = f"{timeout:.0f}s" if timeout is not None else "timeout"
         raise ReleaseCommandError(
-            f"Release {release_dir.name} command {list(args)} timed out after {timeout}s"
+            f"Release {release_dir.name} command {list(args)} timed out after {timeout_label}"
         ) from exc
     if process.returncode != 0:
         error_type, detail = _parse_release_error(

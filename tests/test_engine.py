@@ -1141,6 +1141,16 @@ def test_run_feed_lifecycle_pagination_and_deletion_resilience(tmp_path: Path) -
         events.append_event(feed_path, events.JobEvent, job_id=jid, type="job_paused")
         recovered = eng.events(jid)
         assert recovered[-1].seq == big_event.seq + 1 and recovered[-1].type == "job_paused"
+        # Even a syntactically valid record missing its trailing '\n' is treated as uncommitted by
+        # both read_events and append_event so readers never see a seq that gets overwritten.
+        unterminated = recovered[-1].model_copy(update={"seq": recovered[-1].seq + 1})
+        with feed_path.open("ab") as fh:
+            fh.write(unterminated.model_dump_json().encode("utf-8"))
+        assert eng.events(jid)[-1].seq == recovered[-1].seq
+        events.append_event(feed_path, events.JobEvent, job_id=jid, type="job_resumed")
+        assert eng.events(jid)[-1].seq == recovered[-1].seq + 1
+        assert eng.events(jid)[-1].type == "job_resumed"
+
         with feed_path.open("ab") as fh:
             fh.write(b'{"seq": 999, "type": "unknown_future_event"}\n')
         with pytest.raises(ValueError, match="Invalid event record"):
