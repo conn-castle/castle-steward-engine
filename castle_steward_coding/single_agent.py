@@ -13,7 +13,7 @@ from typing import Any
 
 from pydantic import Field, model_validator
 
-from castle_steward_coding import models, routing, workflow
+from castle_steward_coding import code, models, roles, routing, workflows
 from castle_steward_coding.models import CodeStateBase, _TaskInput
 from castle_steward_coding.routing import AssignedReviewer, _AssignmentBase
 from castle_steward_engine import (
@@ -92,20 +92,18 @@ def assign_single_agent(
 
 def _step_resolve_single_setup(state: SingleAgentCodeState, job: JobInfo) -> dict[str, Any]:
     config = models.CodingSettings().to_config()
-    checkout, available = workflow._prepare_checkout_and_available(
-        state.input.checkout, config, job
-    )
+    checkout, available = code.prepare_checkout_and_available(state.input.checkout, config, job)
     resolved = routing.resolve_agent(state.input.agent, available)
     _check_single_agent(resolved, available=available, quota=job.agent_quota(checkout))
     for role_name, skills in config.allowed_skills.items():
-        workflow._require_session_skills(role_name, resolved, skills, available)
+        code.require_session_skills(role_name, resolved, skills, available)
     return {"setup": models.RunSetup(config=config, orchestrator=resolved)}
 
 
 def _step_assign_single_agent(state: SingleAgentCodeState, job: JobInfo) -> dict[str, Any]:
     return {
         "assignment": assign_single_agent(
-            workflow._setup(state).orchestrator,
+            roles.setup_of(state).orchestrator,
             available=job.available_agents(state.input.checkout),
             quota=job.agent_quota(state.input.checkout),
             resolve_defaults=False,
@@ -117,9 +115,9 @@ SINGLE_AGENT_CODE_WORKFLOW = Workflow(
     name="single-agent-code",
     input=SingleAgentCodeInput,
     state=SingleAgentCodeState,
-    graph=workflow._build_single_agent_code_graph(
+    graph=workflows.build_single_agent_code_graph(
         resolve_setup=_step_resolve_single_setup,
         assign_agents=_step_assign_single_agent,
     ),
-    label=workflow.coding_label,
+    label=workflows.coding_label,
 )
