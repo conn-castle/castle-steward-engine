@@ -26,7 +26,7 @@ const state = {
   selectedEvents: [],
   selectedWaitId: null,
   dagOpen: window.innerWidth > 860,
-  warningsOpen: true,
+  warningsOpen: false,
   nodeFilter: null,
   drafts: new Map(),
   dockSignature: "",

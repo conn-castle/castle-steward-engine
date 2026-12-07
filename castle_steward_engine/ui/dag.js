@@ -231,8 +231,8 @@ export function renderDagSvg(workflow, job, events, selectedNode) {
       // Back-edge or self-loop: route cleanly under the graph in staggered lanes.
       classes.push("back");
       const lane = backCount++;
-      const arcY = height - 8 + lane * 14;
-      extraBottom = Math.max(extraBottom, (lane + 1) * 14 + 10);
+      const arcY = height - 8 + lane * 10;
+      extraBottom = Math.max(extraBottom, (lane + 1) * 10 + 8);
       const x1 = a.x + NODE_W * 0.65;
       const y1 = a.y + NODE_H;
       const x2 = b.x + NODE_W * 0.35;
@@ -263,15 +263,15 @@ export function renderDagSvg(workflow, job, events, selectedNode) {
     const badgeMarkup =
       rounds > 1
         ? `<g class="dag-loop-badge">` +
-          `<rect x="${x + NODE_W - badgeW - 4}" y="${y - 8}" width="${badgeW}" height="16" rx="8" ry="8" />` +
-          `<text x="${x + NODE_W - badgeW / 2 - 4}" y="${y + 3}" text-anchor="middle">${escHtml(badgeLabel)}</text>` +
+          `<rect x="${x + NODE_W - badgeW - 4}" y="${y - 10}" width="${badgeW}" height="15" rx="7.5" ry="7.5" />` +
+          `<text x="${x + NODE_W - badgeW / 2 - 4}" y="${y + 1}" text-anchor="middle">${escHtml(badgeLabel)}</text>` +
           `</g>`
         : "";
     nodeMarkup.push(
       `<g class="${classes.join(" ")}" data-node="${escHtml(node.name)}" role="button" tabindex="0" aria-label="${escHtml(titleText)}">` +
         `<title>${escHtml(titleText)}</title>` +
         `<rect x="${x}" y="${y}" width="${NODE_W}" height="${NODE_H}" rx="2" ry="2" />` +
-        `<text class="dag-name" x="${x + 10}" y="${y + 18}">${escHtml(truncateLabel(node.name))}</text>` +
+        `<text class="dag-name" x="${x + 10}" y="${y + 18}">${escHtml(truncateLabel(node.name, rounds > 1 ? 15 : 19))}</text>` +
         `<text class="dag-kind" x="${x + 10}" y="${y + 33}">${escHtml(truncateLabel(kindText, 22))}</text>` +
         badgeMarkup +
         `</g>`,
