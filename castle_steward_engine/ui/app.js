@@ -12,6 +12,7 @@ const SSE_TYPES = [
 ];
 const SORT_LABELS = { updated: "Recently updated", created: "Newest first", wait_age: "Longest waiting" };
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const JOB_LOOKUP_TIMEOUT_MS = 5000;
 const MOBILE_BACK = '<button type="button" class="text-btn mobile-back" id="mobileBackBtn">← Jobs</button>';
 
 const state = {
@@ -27,6 +28,7 @@ const state = {
   selectedJobId: null,
   selectedJob: null,
   jobNotFound: false,
+  jobLookupFailures: [],
   selectedEvents: [],
   selectedWaitId: null,
   dagOpen: window.innerWidth > 860,
@@ -46,11 +48,12 @@ const $ = (id) => document.getElementById(id);
 let deviceListLoaded = false;
 let deviceDiscoveryError = null;
 let detailLoadSeq = 0;
+let pendingJobLookup = null;
 
 // --- API & formatting ---
 
-async function api(method, path, body, baseUrl = "") {
-  const opts = { method, headers: {} };
+async function api(method, path, body, baseUrl = "", signal) {
+  const opts = { method, headers: {}, signal };
   if (method !== "GET" && method !== "HEAD") {
     opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body === undefined ? {} : body);
@@ -167,6 +170,7 @@ function createDeviceEntry({ id, isLocal, name, baseUrl }) {
     name,
     baseUrl,
     status: "connecting",
+    refreshError: null,
     loaded: false,
     jobs: [],
     openWaits: [],
@@ -245,22 +249,44 @@ function devicesLoaded() {
   return deviceListLoaded && state.devices.every((dev) => dev.loaded);
 }
 
+function jobLinkDevices({ deviceId }) {
+  if (deviceId === null) return deviceListLoaded ? state.devices : null;
+  const devices = state.devices.filter((dev) => dev.id.toLowerCase() === deviceId.toLowerCase());
+  return deviceListLoaded || devices.length > 0 ? devices : null;
+}
+
 async function resolveUnlistedJob(devices, jobId) {
   const loadId = detailLoadSeq;
+  if (pendingJobLookup?.loadId === loadId) return false;
   const hash = window.location.hash;
-  const result = await Promise.any(devices.map(async (dev) => ({
+  const lookup = Promise.any(devices.map(async (dev) => ({
     dev,
-    job: await fetchJob(dev, jobId),
-  }))).catch((err) => ({ error: err.errors.find((reason) => reason.status !== 404) }));
+    job: await fetchJob(dev, jobId, AbortSignal.timeout(JOB_LOOKUP_TIMEOUT_MS)),
+  }))).catch(({ errors }) => ({
+    failures: devices.filter((_, index) => errors[index].status !== 404),
+  }));
+  pendingJobLookup = { loadId, lookup };
+  const result = await lookup;
+  if (pendingJobLookup?.lookup === lookup) pendingJobLookup = null;
   if (detailLoadSeq !== loadId || window.location.hash !== hash) return false;
   if (result.dev) {
     await selectJob(result.dev.id, jobId, result.job);
     return true;
   }
-  state.jobNotFound = !result.error;
-  state.errorBanner = result.error ? `Failed to load job: ${result.error.message}` : null;
+  state.jobNotFound = true;
+  state.jobLookupFailures = result.failures;
   renderDetail(true);
   return false;
+}
+
+async function retryJobLink(dev) {
+  const hash = parseHashSelection();
+  if (!hash || state.selectedJobId || !jobLinkDevices(hash)?.includes(dev)) return;
+  const loadId = detailLoadSeq;
+  if (pendingJobLookup?.loadId === loadId) await pendingJobLookup.lookup;
+  if (detailLoadSeq === loadId && state.jobLookupFailures.includes(dev)) {
+    await maybeAutoSelect({ lookupJob: true });
+  }
 }
 
 async function maybeAutoSelect({ lookupJob = false } = {}) {
@@ -269,16 +295,16 @@ async function maybeAutoSelect({ lookupJob = false } = {}) {
   if (state.selectedJobId) return false;
   const hash = parseHashSelection();
   if (hash) {
-    if (!deviceListLoaded) return false;
+    const devices = jobLinkDevices(hash);
+    if (devices === null) return false;
     if (!UUID.test(hash.jobId)) {
-      state.jobNotFound = true;
-      renderDetail(true);
+      if (!state.jobNotFound) {
+        state.jobNotFound = true;
+        renderDetail(true);
+      }
       return false;
     }
     const jobId = hash.jobId.toLowerCase();
-    const devices = hash.deviceId === null
-      ? state.devices
-      : state.devices.filter((dev) => dev.id.toLowerCase() === hash.deviceId.toLowerCase());
     const match = devices.find((dev) => dev.jobs.some((job) => job.job_id === jobId));
     if (match) {
       await selectJob(match.id, jobId);
@@ -321,8 +347,8 @@ function parseHashSelection() {
   return jobId === null ? null : { jobId, deviceId: params.get("device") };
 }
 
-function fetchJob(dev, jobId) {
-  return api("GET", `/api/jobs/${jobId}`, undefined, dev.baseUrl);
+function fetchJob(dev, jobId, signal) {
+  return api("GET", `/api/jobs/${jobId}`, undefined, dev.baseUrl, signal);
 }
 
 async function fetchAllJobEvents(dev, jobId) {
@@ -356,6 +382,7 @@ function clearJobSelection() {
   state.selectedJobId = null;
   state.selectedJob = null;
   state.jobNotFound = false;
+  state.jobLookupFailures = [];
   state.selectedEvents = [];
   state.eventsTruncated = false;
   state.nodeFilter = null;
@@ -403,9 +430,13 @@ async function refreshSelectedJob(reloadEvents = false, job = null) {
   }
   if (jobResult.status === "rejected") {
     const err = jobResult.reason;
-    state.jobNotFound = err.status === 404;
-    if (state.jobNotFound) state.selectedJob = null;
-    state.errorBanner = state.jobNotFound ? null : `Job refresh failed: ${err.message}`;
+    if (err.status === 404) {
+      state.jobNotFound = true;
+      state.selectedJob = null;
+      state.errorBanner = null;
+    } else {
+      state.errorBanner = `Job refresh failed: ${err.message}`;
+    }
     renderDetail(true);
     return;
   }
@@ -414,8 +445,6 @@ async function refreshSelectedJob(reloadEvents = false, job = null) {
   if (eventsResult.status === "rejected") {
     state.errorBanner = `Job events refresh failed: ${eventsResult.reason.message}`;
   } else if (
-    state.errorBanner?.startsWith("Refresh failed:") ||
-    state.errorBanner?.startsWith("Stream resync failed:") ||
     state.errorBanner?.startsWith("Job refresh failed:") ||
     (events && state.errorBanner?.startsWith("Job events refresh failed:"))
   ) {
@@ -426,6 +455,12 @@ async function refreshSelectedJob(reloadEvents = false, job = null) {
     ? state.selectedWaitId
     : (waits[0]?.wait_id ?? null);
   renderDetail(reloadEvents);
+}
+
+function setDeviceRefreshError(dev, error) {
+  if (dev.refreshError === error) return;
+  dev.refreshError = error;
+  if (dev.isLocal || selectedDevice() === dev) renderDetail(false);
 }
 
 function scheduleDeviceRefresh(dev, includeSelectedJob, reloadEvents = false) {
@@ -440,20 +475,12 @@ function scheduleDeviceRefresh(dev, includeSelectedJob, reloadEvents = false) {
     dev.eventsReloadPending = false;
     try {
       await refreshDevice(dev, { autoSelect: true });
+      setDeviceRefreshError(dev, null);
       if (refreshJob && state.selectedDeviceId === dev.id && state.selectedJobId) {
         await refreshSelectedJob(reloadEv);
-      } else if (
-        state.selectedDeviceId === dev.id &&
-        (state.errorBanner?.startsWith("Refresh failed:") || state.errorBanner?.startsWith("Stream resync failed:"))
-      ) {
-        state.errorBanner = null;
-        renderDetail(false);
       }
     } catch (err) {
-      if (dev.isLocal || state.selectedDeviceId === dev.id) {
-        state.errorBanner = `Refresh failed: ${err.message}`;
-        renderDetail(false);
-      }
+      setDeviceRefreshError(dev, `Refresh failed: ${err.message}`);
     }
   }, 120);
 }
@@ -498,17 +525,16 @@ function connectDeviceSse(dev) {
   es.addEventListener("ready", () => {
     setStatus("live");
     scheduleDeviceRefresh(dev, state.selectedDeviceId === dev.id, true);
+    retryJobLink(dev);
   });
   es.addEventListener("reset", async () => {
     setStatus("live");
     try {
       await refreshDevice(dev, { autoSelect: true });
+      setDeviceRefreshError(dev, null);
       if (state.selectedDeviceId === dev.id && state.selectedJobId) await refreshSelectedJob(true);
     } catch (err) {
-      if (state.selectedDeviceId === dev.id) {
-        state.errorBanner = `Stream resync failed: ${err.message}`;
-        renderDetail(false);
-      }
+      setDeviceRefreshError(dev, `Stream resync failed: ${err.message}`);
     }
   });
   for (const type of SSE_TYPES) {
@@ -1043,25 +1069,38 @@ function renderDetail(forceDock = false) {
   const pane = $("detailPane");
   const dev = selectedDevice();
   const job = state.selectedJob;
-  const error = deviceDiscoveryError || state.errorBanner;
   const hash = parseHashSelection();
+  const discoveryError = hash && jobLinkDevices(hash) !== null ? null : deviceDiscoveryError;
+  const error = state.errorBanner || dev?.refreshError || getDevice("local")?.refreshError;
   if (!dev || !job) state.dockSignature = "";
-  if (state.jobNotFound && !error) {
-    const jobId = hash?.jobId ?? state.selectedJobId;
-    const deviceId = hash?.deviceId ?? (dev && !dev.isLocal ? dev.id : null);
-    pane.innerHTML = `
-      <div class="detail-message">
-        ${MOBILE_BACK}
-        <section class="missing-job" aria-labelledby="missingJobTitle">
-          <div role="alert">
-            <h2 class="detail-title" id="missingJobTitle">Job not found</h2>
-            <p>Job ID <code>${escHtml(jobId || "(empty)")}</code></p>
-            ${deviceId !== null ? `<p>Device ID <code>${escHtml(deviceId || "(empty)")}</code></p>` : ""}
-            <p>The job may not exist on the connected devices, or its host may be offline.</p>
-          </div>
-          <button type="button" class="primary" id="missingJobHome">Back to dashboard</button>
-        </section>
-      </div>`;
+  if (state.jobNotFound && !discoveryError) {
+    if (!$("missingJobHome")) {
+      const jobId = hash?.jobId ?? state.selectedJobId;
+      const deviceId = hash?.deviceId ?? (dev && !dev.isLocal ? dev.id : null);
+      pane.innerHTML = `
+        <div class="detail-message">
+          ${MOBILE_BACK}
+          <section class="missing-job" aria-labelledby="missingJobTitle">
+            <div role="alert">
+              <h2 class="detail-title" id="missingJobTitle">Job not found</h2>
+              <p>Job ID <code>${escHtml(jobId || "(empty)")}</code></p>
+              ${deviceId !== null ? `<p>Device ID <code>${escHtml(deviceId || "(empty)")}</code></p>` : ""}
+              <p>The job may not exist on the connected devices, or its host may be offline.</p>
+            </div>
+            <p id="jobLookupNote" role="status" hidden></p>
+            <div class="error-banner" id="missingJobError" role="alert" hidden></div>
+            <button type="button" class="primary" id="missingJobHome">Back to dashboard</button>
+          </section>
+        </div>`;
+    }
+    const names = state.jobLookupFailures.map((device) => device.name).join(", ");
+    const note = names ? `Could not check these devices: ${names}.` : "";
+    const noteElement = $("jobLookupNote");
+    if (noteElement.textContent !== note) noteElement.textContent = note;
+    noteElement.hidden = !note;
+    const banner = $("missingJobError");
+    if (banner.textContent !== (error || "")) banner.textContent = error || "";
+    banner.hidden = !error;
     return;
   }
   if (!dev || !job) {
@@ -1069,8 +1108,8 @@ function renderDetail(forceDock = false) {
     pane.innerHTML = `
       <div class="detail-message">
         ${MOBILE_BACK}
-        ${error
-          ? `<div class="error-banner" role="alert">${escHtml(error)}</div>`
+        ${discoveryError || error
+          ? `<div class="error-banner" role="alert">${escHtml(discoveryError || error)}</div>`
           : `<p class="empty-detail">${loading ? "Loading job…" : "Select a job to inspect its graph, live event thread, and open waits."}</p>`}
       </div>`;
     return;
@@ -1124,7 +1163,7 @@ function renderDetail(forceDock = false) {
       <button type="button" class="text-btn" id="clearNodeFilterBtn">Show All</button>
     </div>` : "";
 
-  const errText = state.errorBanner || job.last_error;
+  const errText = error || job.last_error;
   $("detailError").innerHTML = errText ? `<div class="error-banner" role="alert">${escHtml(errText)}</div>` : "";
   $("detailWarnings").innerHTML = renderWarningsPanel(warnings);
 
@@ -1347,15 +1386,15 @@ function setMobileDetail(open) {
 }
 
 function jobHash(deviceId, jobId) {
-  const device = deviceId === "local" ? "" : `device=${encodeURIComponent(deviceId)}&`;
-  return `#${device}job=${encodeURIComponent(jobId)}`;
+  return `#device=${encodeURIComponent(deviceId)}&job=${encodeURIComponent(jobId)}`;
 }
 
 function setHash(hash, { replace = false, autoSelectedJob = false } = {}) {
-  if (window.location.hash === hash) return;
   const url = hash || window.location.pathname + window.location.search;
   if (replace) history.replaceState({ autoSelectedJob }, "", url);
-  else history.pushState(null, "", url);
+  else if (window.location.hash !== hash) {
+    history.pushState({ fromOverview: Boolean(hash) && !parseHashSelection() }, "", url);
+  }
 }
 
 function syncHashSelection() {
@@ -1369,8 +1408,12 @@ function syncHashSelection() {
   if (hash) maybeAutoSelect({ lookupJob: true });
 }
 
-function showJobs() {
-  setHash("");
+function dismissJob() {
+  if (history.state?.fromOverview) {
+    history.back();
+    return;
+  }
+  setHash("", { replace: true });
   syncHashSelection();
 }
 
@@ -1378,7 +1421,8 @@ function returnHome() {
   state.deviceFilter = null;
   state.scope = devicesLoaded() ? defaultScope() : null;
   state.groupTab = "active";
-  showJobs();
+  setHash("");
+  syncHashSelection();
 }
 
 function closeDropdowns() {
@@ -1409,7 +1453,7 @@ function wireEvents() {
     } else {
       return;
     }
-    if (onMobile() && $("shell").classList.contains("show-detail")) showJobs();
+    if (onMobile() && $("shell").classList.contains("show-detail")) dismissJob();
     else {
       $("shell").classList.remove("rail-open");
       renderRail();
@@ -1438,7 +1482,7 @@ function wireEvents() {
   });
 
   $("detailPane").addEventListener("click", (e) => {
-    if (e.target.closest("#mobileBackBtn")) { showJobs(); return; }
+    if (e.target.closest("#mobileBackBtn")) { dismissJob(); return; }
     if (e.target.closest("#missingJobHome")) { returnHome(); return; }
     if (e.target.closest("#toggleDagBtn")) { state.dagOpen = !state.dagOpen; renderDetail(false); return; }
     if (e.target.closest("#toggleWarningsBtn") || e.target.closest("[data-toggle-warnings]")) {

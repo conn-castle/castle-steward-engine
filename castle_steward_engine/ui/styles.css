@@ -154,6 +154,7 @@ section.detail-pane { display: flex; flex-direction: column; min-height: 0; min-
 .empty-detail { color: var(--text-3); font-size: 13px; }
 .missing-job { max-width: 480px; padding: 16px; border: 1px solid var(--line); border-left: 3px solid var(--danger); border-radius: var(--radius); background: var(--elev); }
 .missing-job p { margin: 8px 0 0; color: var(--text-2); line-height: 1.45; }
+.missing-job .error-banner { margin-top: 8px; }
 .missing-job code { color: var(--text); overflow-wrap: anywhere; }
 .missing-job .primary { margin-top: 14px; }
 [data-family="swiss"] .missing-job .primary, [data-family="classic"][data-mode="dark"] .missing-job .primary { color: #141414; }
@@ -316,5 +317,5 @@ button.secondary { background: var(--canvas); color: var(--text); border: 1px so
   .live-caret, .live-separator { display: none; }
   #liveText { display: block; }
   .theme-controls { flex-direction: column; align-items: stretch; gap: 2px; }
-  .theme-controls .seg button { flex: 1; padding: 2px 3px; }
+  .theme-controls .seg button { flex: 1; padding: 2px 3px; line-height: 1.1; }
 }
