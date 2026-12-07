@@ -4,11 +4,13 @@ const TERMINAL = new Set(["completed", "abandoned"]);
 const PAUSABLE = new Set(["queued", "running", "waiting"]);
 const RESUMABLE = new Set(["paused", "failed"]);
 const NON_ABANDONABLE = new Set(["completed", "abandoned", "abandoning"]);
+const WAIT_OPENED_TYPES = new Set(["wait_opened", "agent_wait_opened"]);
+const WAIT_CLOSED_TYPES = new Set(["wait_withdrawn", "reply_recorded"]);
 const SSE_TYPES = [
   "job_created", "job_started", "job_waiting", "job_pausing", "job_paused", "job_resumed",
   "job_abandon_requested", "job_abandoned", "job_completed", "job_failed", "job_warning",
   "step_started", "step_completed", "turn_started", "turn_completed",
-  "wait_opened", "agent_wait_opened", "wait_withdrawn", "reply_recorded",
+  ...WAIT_OPENED_TYPES, ...WAIT_CLOSED_TYPES,
 ];
 const SORT_LABELS = { updated: "Recently updated", created: "Newest first", wait_age: "Longest waiting" };
 
@@ -25,6 +27,7 @@ const state = {
   selectedJob: null,
   selectedEvents: [],
   selectedWaitId: null,
+  waitOpeningsAwaitingStatus: new Set(),
   dagOpen: window.innerWidth > 860,
   warningsOpen: false,
   nodeFilter: null,
@@ -339,6 +342,7 @@ async function selectJob(deviceId, jobId, { openMobileDetail = true } = {}) {
     state.eventsTruncated = false;
     state.nodeFilter = null;
     state.selectedWaitId = null;
+    state.waitOpeningsAwaitingStatus.clear();
     state.dockSignature = "";
     state.errorBanner = null;
   }
@@ -352,10 +356,17 @@ async function selectJob(deviceId, jobId, { openMobileDetail = true } = {}) {
   await refreshSelectedJob(true);
 }
 
+function releaseWaitOpenings(throughSeq) {
+  for (const seq of state.waitOpeningsAwaitingStatus) {
+    if (seq <= throughSeq) state.waitOpeningsAwaitingStatus.delete(seq);
+  }
+}
+
 async function refreshSelectedJob(reloadEvents = false) {
   const dev = selectedDevice();
   const jobId = state.selectedJobId;
   const loadId = ++detailLoadSeq;
+  const eventSeqAtRequest = state.selectedEvents.at(-1)?.seq || 0;
   if (!dev || !jobId) {
     state.selectedJob = null;
     state.selectedEvents = [];
@@ -378,6 +389,7 @@ async function refreshSelectedJob(reloadEvents = false) {
       return;
     }
     state.selectedJob = job;
+    releaseWaitOpenings(eventSeqAtRequest);
     if (state.errorBanner?.startsWith("Refresh failed:") || state.errorBanner?.startsWith("Stream resync failed:")) {
       state.errorBanner = null;
     }
@@ -388,6 +400,7 @@ async function refreshSelectedJob(reloadEvents = false) {
     renderDetail(reloadEvents);
   } catch (err) {
     if (state.selectedDeviceId === dev.id && state.selectedJobId === jobId && detailLoadSeq === loadId) {
+      releaseWaitOpenings(eventSeqAtRequest);
       state.errorBanner = err.message;
       renderDetail(true);
     }
@@ -416,6 +429,7 @@ function scheduleDeviceRefresh(dev, includeSelectedJob, reloadEvents = false) {
         renderDetail(false);
       }
     } catch (err) {
+      if (state.selectedDeviceId === dev.id) state.waitOpeningsAwaitingStatus.clear();
       if (dev.isLocal || state.selectedDeviceId === dev.id) {
         state.errorBanner = `Refresh failed: ${err.message}`;
         renderDetail(false);
@@ -485,8 +499,10 @@ function connectDeviceSse(dev) {
         if (isSelected && !state.selectedEvents.some((x) => x.seq === ev.seq)) {
           state.selectedEvents.push(ev);
           state.selectedEvents.sort((a, b) => a.seq - b.seq);
+          // Let the job status confirm a new wait before displaying its prompt.
+          if (WAIT_OPENED_TYPES.has(ev.type)) state.waitOpeningsAwaitingStatus.add(ev.seq);
           if (ev.type === "job_warning") renderDetail(false);
-          else renderThreadOnly(false);
+          else renderThreadAndDock(false);
         }
         scheduleDeviceRefresh(dev, isSelected);
       } catch {
@@ -662,6 +678,13 @@ function renderRef(ref) {
   if (ref.type === "commit_diff") return `<code>${escHtml(ref.label ? `${ref.label}: ` : "")}${escHtml(ref.repo)} (${escHtml(ref.base)}${ref.merge_base ? "..." : ".."}${escHtml(ref.head)})</code>`;
   if (ref.type === "working_tree_diff") return `<code>${escHtml(ref.label ? `${ref.label}: ` : "")}${escHtml(ref.repo)} (vs ${escHtml(ref.base)})</code>`;
   return "";
+}
+
+function formatWaitSource(node, opening) {
+  const parts = [humanizeNode(node)];
+  if (opening?.nodeTotal > 1) parts.push(`Round ${opening.round}`);
+  if (opening?.ev.agent) parts.push(formatAgentModel(opening.ev.agent));
+  return parts.join(" · ");
 }
 
 function buildTimelineItems(events) {
@@ -853,10 +876,9 @@ function renderTimelineItem(item) {
   }
   if (ev.type.startsWith("job_")) return `<div class="stage-line">${escHtml(ev.type.replaceAll("_", " "))} · ${escHtml(time)}</div>`;
   if (ev.type === "wait_withdrawn") return `<div class="sys-note"${nodeAttr}>Wait withdrawn on ${escHtml(humanizeNode(ev.node))} · ${escHtml(time)}</div>`;
-  if (ev.type === "wait_opened" || ev.type === "agent_wait_opened") {
+  if (WAIT_OPENED_TYPES.has(ev.type)) {
     const w = ev.wait || {};
-    const nodeLabel = humanizeNode(ev.node) + (item.nodeTotal > 1 ? ` · Round ${item.round}` : "");
-    const who = ev.type === "agent_wait_opened" && ev.agent ? `${nodeLabel} · ${formatAgentModel(ev.agent)}` : nodeLabel;
+    const who = formatWaitSource(ev.node, item);
     const targetRef = w.diff || w.page || null;
     const links = (w.links || []).map(renderRef).filter(Boolean).join(" · ");
     return `
@@ -911,32 +933,69 @@ function renderWarningsPanel(warnings) {
     </div>`;
 }
 
-function renderThreadOnly(forceScrollBottom = false) {
+function waitEventPredatesOpening(ev, wait) {
+  // The store uses +00:00 and the event JSON uses Z. Retain microsecond precision
+  // because a withdrawal and reopening can happen within the same millisecond.
+  return wait.opened_at && ev.ts.replace(/Z$/, "") < wait.opened_at.replace(/\+00:00$/, "");
+}
+
+function renderThreadAndDock(forceDock) {
   const thread = $("detailThread");
-  if (!thread) return;
-  const nearBottom = forceScrollBottom || thread.scrollHeight - thread.scrollTop - thread.clientHeight < 64;
-  const waits = unansweredWaits();
-  const dockedOpenings = new Map(waits.map((w) => [w.wait_id, null]));
-  // A withdrawn wait can reopen with the same ID. Hide only its latest opening.
-  for (const ev of state.selectedEvents) {
-    if (dockedOpenings.has(ev.wait_id) && (ev.type === "wait_opened" || ev.type === "agent_wait_opened")) {
-      dockedOpenings.set(ev.wait_id, ev);
+  const dev = selectedDevice();
+  const job = state.selectedJob;
+  if (!thread || !dev || !job) return;
+  const nearBottom = forceDock || thread.scrollHeight - thread.scrollTop - thread.clientHeight < 64;
+  const items = buildTimelineItems(state.selectedEvents);
+  const openItems = new Map();
+  const lastClosures = new Map();
+  for (const item of items) {
+    const { ev } = item;
+    if (!ev) continue;
+    if (WAIT_OPENED_TYPES.has(ev.type)) openItems.set(ev.wait_id, item);
+    if (WAIT_CLOSED_TYPES.has(ev.type)) {
+      openItems.delete(ev.wait_id);
+      lastClosures.set(ev.wait_id, ev);
     }
   }
+
+  const hiddenOpenings = new Set();
+  for (const { ev } of openItems.values()) {
+    if (state.waitOpeningsAwaitingStatus.has(ev.seq)) hiddenOpenings.add(ev.seq);
+  }
+  const waits = [];
+  for (const wait of unansweredWaits()) {
+    const latest = openItems.get(wait.wait_id);
+    const closed = lastClosures.get(wait.wait_id);
+    if (closed && (wait.opened_at ? !waitEventPredatesOpening(closed, wait) : !latest)) continue;
+    const opening = latest && !waitEventPredatesOpening(latest.ev, wait) ? latest : null;
+    if (opening) hiddenOpenings.add(opening.ev.seq);
+    const source = formatWaitSource(wait.node, opening);
+    const session = formatSessionLabel(opening?.ev.session_name);
+    waits.push({ ...wait, label: session ? `${source} · ${session}` : source });
+  }
+
+  const active = waits.find((wait) => wait.wait_id === state.selectedWaitId) || waits[0];
+  const sig = JSON.stringify([dev.id, job.job_id, active?.wait_id,
+    waits.map((wait) => [wait.wait_id, wait.opened_at, wait.wait.version, wait.label])]);
+  if (forceDock || sig !== state.dockSignature) {
+    state.dockSignature = sig;
+    $("detailDock").innerHTML = active ? buildWaitDock(dev, job, waits, active) : "";
+  }
+
   const { nodeFilter } = state;
-  const filtered = buildTimelineItems(state.selectedEvents).filter((it) => {
-    if (nodeFilter && it.node !== nodeFilter) return false;
-    return !it.ev || dockedOpenings.get(it.ev.wait_id) !== it.ev;
-  });
+  const filtered = items.filter((it) => (!nodeFilter || it.node === nodeFilter) && !hiddenOpenings.has(it.ev?.seq));
+  let body = filtered.map(renderTimelineItem).join("");
   if (filtered.length === 0) {
     const hasDockedWait = waits.some((w) => !nodeFilter || w.node === nodeFilter);
-    const message = hasDockedWait ? "See the reply dock below for open prompts."
-      : nodeFilter ? `No events recorded for "${escHtml(humanizeNode(nodeFilter))}" yet.`
+    const nodeLabel = humanizeNode(nodeFilter);
+    const message = hasDockedWait && nodeFilter && active.node !== nodeFilter ? `Select a tab for ${nodeLabel} in the reply dock below.`
+      : hasDockedWait ? "See the reply dock below for open prompts."
+      : nodeFilter ? `No events recorded for "${nodeLabel}" yet.`
       : "No events recorded yet.";
-    thread.innerHTML = `<div class="sys-note">${message}</div>`;
-  } else {
-    thread.innerHTML = filtered.map(renderTimelineItem).join("") + (state.eventsTruncated ? `<div class="sys-note">Event history truncated at ${state.selectedEvents.length} events.</div>` : "");
+    body = `<div class="sys-note">${escHtml(message)}</div>`;
   }
+  const truncation = state.eventsTruncated ? `<div class="sys-note">Event history truncated at ${state.selectedEvents.length} events.</div>` : "";
+  thread.innerHTML = body + truncation;
   if (nearBottom) thread.scrollTop = thread.scrollHeight;
 }
 
@@ -946,14 +1005,11 @@ function getDraft(deviceId, jobId, waitId) {
   return state.drafts.get(key);
 }
 
-function buildWaitDock(dev, job) {
-  const waits = unansweredWaits();
-  if (waits.length === 0) return "";
-  const active = waits.find((w) => w.wait_id === state.selectedWaitId) || waits[0];
+function buildWaitDock(dev, job, waits, active) {
   const w = active.wait;
   const draft = getDraft(dev.id, job.job_id, active.wait_id);
   const tabs = waits.length > 1
-    ? `<div class="wait-tabs">${waits.map((it, i) => `<button type="button" class="wait-tab ${it.wait_id === active.wait_id ? "active" : ""}" data-wait-tab="${escHtml(it.wait_id)}">${i + 1}. ${escHtml(it.node)}</button>`).join("")}</div>`
+    ? `<div class="wait-tabs">${waits.map((it, i) => `<button type="button" class="wait-tab ${it.wait_id === active.wait_id ? "active" : ""}" data-wait-tab="${escHtml(it.wait_id)}">${i + 1}. ${escHtml(it.label)}</button>`).join("")}</div>`
     : "";
   const links = w.links?.length ? `<div class="wait-links">${w.links.map(renderRef).filter(Boolean).join(" · ")}</div>` : "";
 
@@ -999,7 +1055,7 @@ function buildWaitDock(dev, job) {
     <div class="wait-dock">
       ${tabs}
       <div class="wait-dock-head">
-        <span>${w.is_escalation ? "Escalation · " : ""}${escHtml(active.node)} · ${escHtml(w.type)}</span>
+        <span>${w.is_escalation ? "Escalation · " : ""}${escHtml(active.label)} · ${escHtml(w.type)}</span>
         <span>${escHtml(formatAge(active.opened_at))}</span>
       </div>
       <p class="wait-dock-prompt">${escHtml(w.question)}</p>
@@ -1072,12 +1128,7 @@ function renderDetail(forceDock = false) {
   $("detailError").innerHTML = errText ? `<div class="error-banner" role="alert">${escHtml(errText)}</div>` : "";
   $("detailWarnings").innerHTML = renderWarningsPanel(warnings);
 
-  const sig = `${dev.id}|${job.job_id}|${state.selectedWaitId || ""}|${unansweredWaits().map((w) => `${w.wait_id}:${w.wait.version || ""}`).join(",")}`;
-  if (forceDock || sig !== state.dockSignature) {
-    state.dockSignature = sig;
-    $("detailDock").innerHTML = buildWaitDock(dev, job);
-  }
-  renderThreadOnly(forceDock);
+  renderThreadAndDock(forceDock);
 }
 
 // --- Actions & Modals ---
