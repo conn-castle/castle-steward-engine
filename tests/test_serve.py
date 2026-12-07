@@ -130,14 +130,18 @@ def test_http_api_lifecycle_security_and_sse_replay(tmp_path: Path) -> None:
                 (b'"\xff"', "invalid Unicode"),
                 (rb'{"workflow":"demo","input":{"name":"\ud800"}}', "valid Unicode"),
                 (b"9" * 5000, "error parsing the body"),
-                (b"[" * 100_000 + b"]" * 100_000, "error parsing the body"),
+                # Decoders with a higher nesting limit reach request model validation.
+                (b"[" * 100_000 + b"]" * 100_000, None),
             ):
                 invalid_body = client.post(
                     "/api/jobs", content=body, headers={"content-type": "application/json"}
                 )
-                assert invalid_body.status_code == 422, message
-                assert invalid_body.json()["error"] == "ValidationError"
-                assert message in invalid_body.json()["message"]
+                error = invalid_body.json()
+                assert invalid_body.status_code == 422, error
+                assert error["error"] == "ValidationError"
+                assert isinstance(error["message"], str) and error["message"]
+                if message is not None:
+                    assert message in error["message"]
             assert (
                 client.post("/api/jobs", json={"workflow": "demo", "input": {}}).status_code == 422
             )
