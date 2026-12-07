@@ -1011,10 +1011,11 @@ function renderDetail(forceDock = false) {
   const warnCount = Math.max(warnings.length, job.warning_count || 0);
   const devDotClass = dev.status === "live" ? "live" : (dev.status === "offline" ? "offline" : "reconnecting");
   const checkout = job.state?.input?.checkout;
-  const checkoutName = typeof checkout === "string"
-    ? checkout.split(checkout.startsWith("/") ? "/" : "\\").filter(Boolean).at(-1) || checkout
-    : "";
+  const trimmedCheckout = typeof checkout === "string" ? checkout.trim() : "";
+  const parts = trimmedCheckout.split(/[\\/]/).filter(Boolean);
+  const checkoutName = parts[parts.length - 1] || trimmedCheckout;
   const copyIdLabel = escHtml(`Copy job ID: ${job.job_id}`);
+  const previousCopyStatus = $("copyIdStatus");
   $("detailHeader").innerHTML = `
     <div class="detail-header">
       <div class="detail-heading">
@@ -1041,9 +1042,13 @@ function renderDetail(forceDock = false) {
             <rect x="6" y="1.5" width="4" height="3" rx="1" />
           </svg>
         </button>
-        <span class="copy-id-status" id="copyIdStatus" role="status"></span>
+        <span class="copy-id-status" id="copyIdStatus" role="status" data-device-id="${escHtml(dev.id)}" data-job-id="${escHtml(job.job_id)}"></span>
       </div>
     </div>`;
+  // Keep the live region and its pending clipboard write through same-job refreshes.
+  if (previousCopyStatus?.dataset.deviceId === dev.id && previousCopyStatus.dataset.jobId === job.job_id) {
+    $("copyIdStatus").replaceWith(previousCopyStatus);
+  }
 
   $("detailDag").innerHTML = wf && state.dagOpen ? `
     <div class="dag-panel">
@@ -1335,11 +1340,11 @@ function wireEvents() {
     if (e.target.closest("#clearNodeFilterBtn")) { state.nodeFilter = null; renderDetail(false); return; }
     const copyBtn = e.target.closest("[data-copy-id]");
     if (copyBtn) {
+      const status = $("copyIdStatus");
       copyToClipboard(copyBtn.dataset.copyId)
         .then(() => "Copied", () => "Couldn’t copy job ID")
         .then((message) => {
-          if (!copyBtn.isConnected) return;
-          const status = $("copyIdStatus");
+          if (!status?.isConnected || status.dataset.deviceId !== state.selectedDeviceId || status.dataset.jobId !== state.selectedJobId) return;
           window.clearTimeout(copyIdStatusTimer);
           status.textContent = message;
           copyIdStatusTimer = window.setTimeout(() => { status.textContent = ""; }, 1500);
