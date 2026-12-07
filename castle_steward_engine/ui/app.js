@@ -117,7 +117,9 @@ function formatAgentModel(agent) {
 
 function formatOutcomeLabel(status, outcome, errorKind) {
   if (status === "running") return "running";
-  if (status === "failed") return errorKind ? `failed · ${errorKind.replaceAll("_", " ")}` : "failed";
+  if (status === "failed") {
+    return errorKind && errorKind !== "turn_failed" ? `failed · ${errorKind.replaceAll("_", " ")}` : "failed";
+  }
   if (status === "cancelled") return "cancelled";
   const labels = {
     submission: "submitted",
