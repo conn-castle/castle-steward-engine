@@ -22,8 +22,7 @@ from uuid import UUID
 import uvicorn
 from fastapi import APIRouter, Depends, FastAPI, Header, Query
 from fastapi.exceptions import RequestValidationError
-from fastapi.routing import APIRoute
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sse_starlette.sse import EventSourceResponse
 from starlette.concurrency import run_in_threadpool
@@ -84,18 +83,39 @@ class _ApiModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
-class AddDeviceRequest(_ApiModel):
+class _RequestBody(_ApiModel):
+    @model_validator(mode="before")
+    @classmethod
+    def _validate_json_unicode(cls, body: object) -> object:
+        # The JSON decoder can return unpaired surrogates that cannot be stored as UTF-8.
+        pending = [body]
+        while pending:
+            value = pending.pop()
+            if isinstance(value, str):
+                try:
+                    value.encode("utf-8")
+                except UnicodeEncodeError as exc:
+                    raise ValueError("JSON strings must contain valid Unicode") from exc
+            elif isinstance(value, dict):
+                pending.extend(value)
+                pending.extend(value.values())
+            elif isinstance(value, list):
+                pending.extend(value)
+        return body
+
+
+class AddDeviceRequest(_RequestBody):
     name: NonBlankStr
     url: NonBlankStr
 
 
-class CreateJobRequest(_ApiModel):
+class CreateJobRequest(_RequestBody):
     workflow: NonBlankStr
     input: dict[str, JsonValue]
     job_id: UUID | None = None
 
 
-class ReplyRequest(_ApiModel):
+class ReplyRequest(_RequestBody):
     value: dict[str, JsonValue]
     version: str | None = None
 
@@ -118,16 +138,16 @@ class _JobEventsQuery(_ApiModel):
     limit: int = Field(default=500, ge=1, le=2000)
 
 
-class _HealthResponse(_ApiModel):
+class HealthResponse(_ApiModel):
     status: Literal["ok"]
     latest_event_id: int
 
 
-class _LocalDevice(_ApiModel):
+class LocalDevice(_ApiModel):
     name: str
 
 
-class _Device(_ApiModel):
+class Device(_ApiModel):
     model_config = ConfigDict(from_attributes=True)
 
     device_id: UUID
@@ -137,52 +157,52 @@ class _Device(_ApiModel):
     updated_at: str
 
 
-class _DevicesResponse(_ApiModel):
-    self: _LocalDevice
-    devices: list[_Device]
+class DevicesResponse(_ApiModel):
+    self: LocalDevice
+    devices: list[Device]
 
 
-class _DeletedDeviceResponse(_ApiModel):
+class DeletedDeviceResponse(_ApiModel):
     deleted: Literal[True]
     device_id: UUID
 
 
-class _DiscoveredPeer(_ApiModel):
+class DiscoveredPeer(_ApiModel):
     name: str
     url: str
     online: bool
 
 
-class _DiscoveryResponse(_ApiModel):
-    peers: list[_DiscoveredPeer]
+class DiscoveryResponse(_ApiModel):
+    peers: list[DiscoveredPeer]
 
 
-class _WorkflowsResponse(_ApiModel):
+class WorkflowsResponse(_ApiModel):
     workflows: list[WorkflowDescription]
 
 
-class _JobsResponse(_ApiModel):
+class JobsResponse(_ApiModel):
     jobs: list[JobSummary]
     limit: int
     offset: int
 
 
-class _JobEventsResponse(_ApiModel):
+class JobEventsResponse(_ApiModel):
     # Event history is returned as recorded, across persisted event schema revisions.
     events: list[dict[str, JsonValue]]
     after_seq: int
     limit: int
 
 
-class _WaitsResponse(_ApiModel):
+class WaitsResponse(_ApiModel):
     waits: list[OpenWait]
 
 
-class _OpenReviewResponse(_ApiModel):
+class OpenReviewResponse(_ApiModel):
     url: str
 
 
-class _ErrorResponse(_ApiModel):
+class ErrorResponse(_ApiModel):
     error: str
     message: str
 
@@ -230,53 +250,13 @@ def build_allowed_hosts(host: str, extra_hosts: Sequence[str] = ()) -> list[str]
     return list(dict.fromkeys(item for item in candidates if item))
 
 
-_JSON = TypeAdapter[Any](Any)
-
-
-class _JsonRequest(Request):
-    async def json(self) -> Any:
-        # Keep Pydantic's JSON decoding rules before FastAPI validates the body model.
-        return _JSON.validate_json(await self.body())
-
-
-class _ApiRoute(APIRoute):
-    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
-        handle = super().get_route_handler()
-        body_field = self.body_field
-
-        async def _handle(request: Request) -> Response:
-            if body_field is not None:
-                request = _JsonRequest(request.scope, request.receive)
-            try:
-                return await handle(request)
-            except (RequestValidationError, HTTPException) as exc:
-                if isinstance(exc, HTTPException) and not (
-                    exc.status_code == 400 and isinstance(exc.__cause__, ValidationError)
-                ):
-                    raise
-                # Reproduce the original Pydantic diagnostic only for rejected requests.
-                try:
-                    if body_field is not None:
-                        model = cast(type[BaseModel], body_field.field_info.annotation)
-                        model.model_validate_json(await request.body())
-                    elif self.dependant.query_params:
-                        field = self.dependant.query_params[0]
-                        model = cast(type[BaseModel], field.field_info.annotation)
-                        model.model_validate(dict(request.query_params))
-                except ValidationError as detail:
-                    return _error_response(422, "ValidationError", str(detail))
-                return _error_response(422, "ValidationError", str(exc))
-
-        return _handle
-
-
 def _error_response(status_code: int, error: str, message: str) -> JSONResponse:
-    payload = _ErrorResponse(error=error, message=message)
+    payload = ErrorResponse(error=error, message=message)
     return JSONResponse(payload.model_dump(mode="json"), status_code=status_code)
 
 
 def _error_responses(*codes: int) -> dict[int | str, dict[str, Any]]:
-    return {code: {"model": _ErrorResponse} for code in codes}
+    return {code: {"model": ErrorResponse} for code in codes}
 
 
 def _json_error_handler(
@@ -290,8 +270,18 @@ def _json_error_handler(
 
 async def _http_exception_handler(_request: Request, exc: Exception) -> Response:
     assert isinstance(exc, HTTPException)
+    if exc.status_code == 400 and isinstance(exc.__cause__, UnicodeDecodeError):
+        return _error_response(422, "ValidationError", "Request body contains invalid Unicode")
     error_name = "ValidationError" if exc.status_code == 422 else "HTTPException"
     return _error_response(exc.status_code, error_name, exc.detail)
+
+
+async def _request_validation_handler(_request: Request, exc: Exception) -> Response:
+    assert isinstance(exc, RequestValidationError)
+    message = "\n".join(
+        f"{'.'.join(map(str, error['loc']))}: {error['msg']}" for error in exc.errors()
+    )
+    return _error_response(422, "ValidationError", message)
 
 
 class _HttpSecurityMiddleware:
@@ -346,7 +336,7 @@ def _initial_sse_frame(latest: int, last_event_id: str | None) -> tuple[int, dic
     }
 
 
-def _parse_tailscale_peer(peer: Any, existing_urls: set[str]) -> _DiscoveredPeer | None:
+def _parse_tailscale_peer(peer: Any, existing_urls: set[str]) -> DiscoveredPeer | None:
     if not isinstance(peer, dict) or str(peer.get("OS") or "").lower() in ("ios", "android"):
         return None
     dns = str(peer.get("DNSName") or "").rstrip(".").lower()
@@ -356,10 +346,10 @@ def _parse_tailscale_peer(peer: Any, existing_urls: set[str]) -> _DiscoveredPeer
     if url in existing_urls:
         return None
     name = str(peer.get("HostName") or dns.split(".", 1)[0]).strip() or dns
-    return _DiscoveredPeer(name=name, url=url, online=bool(peer.get("Online")))
+    return DiscoveredPeer(name=name, url=url, online=bool(peer.get("Online")))
 
 
-def _discover_tailscale_peers(existing_urls: set[str]) -> list[_DiscoveredPeer]:
+def _discover_tailscale_peers(existing_urls: set[str]) -> list[DiscoveredPeer]:
     """Best-effort Tailscale peer discovery via `tailscale status --json`."""
     ts = shutil.which("tailscale")
     if ts is None:
@@ -423,62 +413,62 @@ def _get_api_context(request: Request) -> _ApiContext:
 
 
 _Context = Annotated[_ApiContext, Depends(_get_api_context)]
-_router = APIRouter(prefix="/api", route_class=_ApiRoute)
+_router = APIRouter(prefix="/api")
 
 
 @_router.get("/health")
 @_router.head("/health", include_in_schema=False)
-async def get_health(api: _Context) -> _HealthResponse:
+async def get_health(api: _Context) -> HealthResponse:
     latest = await run_in_threadpool(api.supervisor.store.latest_event_id)
-    return _HealthResponse(status="ok", latest_event_id=latest)
+    return HealthResponse(status="ok", latest_event_id=latest)
 
 
 @_router.get("/devices")
 @_router.head("/devices", include_in_schema=False)
-async def get_devices(api: _Context) -> _DevicesResponse:
+async def get_devices(api: _Context) -> DevicesResponse:
     rows = await run_in_threadpool(api.supervisor.store.list_devices)
-    return _DevicesResponse(
-        self=_LocalDevice(name=api.device_name),
-        devices=[_Device.model_validate(row) for row in rows],
+    return DevicesResponse(
+        self=LocalDevice(name=api.device_name),
+        devices=[Device.model_validate(row) for row in rows],
     )
 
 
 @_router.post("/devices", status_code=201, responses=_error_responses(409, 415, 422))
-async def post_devices(payload: AddDeviceRequest, api: _Context) -> _Device:
+async def post_devices(payload: AddDeviceRequest, api: _Context) -> Device:
     try:
         row = await run_in_threadpool(api.supervisor.store.add_device, payload.name, payload.url)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return _Device.model_validate(row)
+    return Device.model_validate(row)
 
 
 @_router.delete("/devices/{device_id:uuid}", responses=_error_responses(404, 415, 422))
-async def delete_device(device_id: UUID, api: _Context) -> _DeletedDeviceResponse:
+async def delete_device(device_id: UUID, api: _Context) -> DeletedDeviceResponse:
     removed = await run_in_threadpool(api.supervisor.store.remove_device, device_id)
     if not removed:
         raise HTTPException(status_code=404, detail=f"Unknown device: {device_id}")
-    return _DeletedDeviceResponse(deleted=True, device_id=device_id)
+    return DeletedDeviceResponse(deleted=True, device_id=device_id)
 
 
 @_router.get("/devices/discover")
 @_router.head("/devices/discover", include_in_schema=False)
-async def get_discover_devices(api: _Context) -> _DiscoveryResponse:
+async def get_discover_devices(api: _Context) -> DiscoveryResponse:
     existing = {row.url for row in await run_in_threadpool(api.supervisor.store.list_devices)}
     peers = await run_in_threadpool(_discover_tailscale_peers, existing)
-    return _DiscoveryResponse(peers=peers)
+    return DiscoveryResponse(peers=peers)
 
 
 @_router.get("/workflows")
 @_router.head("/workflows", include_in_schema=False)
-async def get_workflows(api: _Context) -> _WorkflowsResponse:
-    return _WorkflowsResponse(
+async def get_workflows(api: _Context) -> WorkflowsResponse:
+    return WorkflowsResponse(
         workflows=[wf.describe() for wf in api.supervisor.engine.list_workflows()]
     )
 
 
 @_router.get("/jobs", responses=_error_responses(422))
 @_router.head("/jobs", include_in_schema=False)
-async def get_jobs(query: Annotated[_JobsQuery, Query()], api: _Context) -> _JobsResponse:
+async def get_jobs(query: Annotated[_JobsQuery, Query()], api: _Context) -> JobsResponse:
     jobs = await run_in_threadpool(
         api.supervisor.store.list_jobs,
         phase=query.phase,
@@ -487,7 +477,7 @@ async def get_jobs(query: Annotated[_JobsQuery, Query()], api: _Context) -> _Job
         limit=query.limit,
         offset=query.offset,
     )
-    return _JobsResponse(jobs=jobs, limit=query.limit, offset=query.offset)
+    return JobsResponse(jobs=jobs, limit=query.limit, offset=query.offset)
 
 
 @_router.post("/jobs", status_code=201, responses=_error_responses(404, 409, 415, 422))
@@ -510,7 +500,7 @@ async def get_job(job_id: UUID, api: _Context) -> JobStatus:
 @_router.head("/jobs/{job_id:uuid}/events", include_in_schema=False)
 async def get_job_events(
     job_id: UUID, query: Annotated[_JobEventsQuery, Query()], api: _Context
-) -> _JobEventsResponse:
+) -> JobEventsResponse:
     await run_in_threadpool(api.supervisor.store.get_job, job_id)
     rows = await run_in_threadpool(
         api.supervisor.store.list_job_events,
@@ -518,7 +508,7 @@ async def get_job_events(
         after_seq=query.after_seq,
         limit=query.limit,
     )
-    return _JobEventsResponse(
+    return JobEventsResponse(
         events=[json.loads(row.payload_json) for row in rows],
         after_seq=query.after_seq,
         limit=query.limit,
@@ -544,7 +534,7 @@ async def post_reply(job_id: UUID, wait_id: str, payload: ReplyRequest, api: _Co
 )
 async def post_open_review(
     job_id: UUID, wait_id: str, request: Request, api: _Context
-) -> _OpenReviewResponse:
+) -> OpenReviewResponse:
     origin = request.headers.get("origin")
     return_url: str | None = None
     if origin:
@@ -569,7 +559,7 @@ async def post_open_review(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
-    return _OpenReviewResponse(url=url)
+    return OpenReviewResponse(url=url)
 
 
 @_router.post("/jobs/{job_id:uuid}/pause", responses=_error_responses(404, 409, 415, 422))
@@ -589,11 +579,11 @@ async def post_abandon(job_id: UUID, api: _Context) -> JobStatus:
 
 @_router.get("/waits", responses=_error_responses(422))
 @_router.head("/waits", include_in_schema=False)
-async def get_waits(query: Annotated[_WaitsQuery, Query()], api: _Context) -> _WaitsResponse:
+async def get_waits(query: Annotated[_WaitsQuery, Query()], api: _Context) -> WaitsResponse:
     waits = await run_in_threadpool(
         api.supervisor.store.list_open_waits, group=query.group, workflow=query.workflow
     )
-    return _WaitsResponse(waits=waits)
+    return WaitsResponse(waits=waits)
 
 
 async def _stream_events(
@@ -695,6 +685,7 @@ def create_app(
         middleware=middlewares,
         exception_handlers={
             HTTPException: _http_exception_handler,
+            RequestValidationError: _request_validation_handler,
             JobNotFoundError: _json_error_handler(404),
             WorkflowNotFoundError: _json_error_handler(404),
             UnknownWaitError: _json_error_handler(404),

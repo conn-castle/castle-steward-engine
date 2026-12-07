@@ -121,15 +121,21 @@ def test_http_api_lifecycle_security_and_sse_replay(tmp_path: Path) -> None:
             )
             bad_query = client.get("/api/jobs?bogus=1&bogus=2")
             assert bad_query.status_code == 422
-            assert bad_query.json()["error"] == "ValidationError"
-            assert "bogus\n  Extra inputs are not permitted" in bad_query.json()["message"]
-            assert "input_value='2'" in bad_query.json()["message"]
-            broken_json = client.post(
-                "/api/jobs", content=b"{", headers={"content-type": "application/json"}
-            )
-            assert broken_json.status_code == 422
-            assert broken_json.json()["error"] == "ValidationError"
-            assert "Invalid JSON: EOF while parsing an object" in broken_json.json()["message"]
+            assert bad_query.json() == {
+                "error": "ValidationError",
+                "message": "query.bogus: Extra inputs are not permitted",
+            }
+            for body, message in (
+                (b"{", "JSON decode error"),
+                (b'"\xff"', "invalid Unicode"),
+                (rb'{"workflow":"demo","input":{"name":"\ud800"}}', "valid Unicode"),
+            ):
+                invalid_body = client.post(
+                    "/api/jobs", content=body, headers={"content-type": "application/json"}
+                )
+                assert invalid_body.status_code == 422
+                assert invalid_body.json()["error"] == "ValidationError"
+                assert message in invalid_body.json()["message"]
             assert (
                 client.post("/api/jobs", json={"workflow": "demo", "input": {}}).status_code == 422
             )
@@ -486,7 +492,9 @@ def test_dashboard_static_ui_api_404_and_openapi(tmp_path: Path) -> None:
         assert schemas["CreateJobRequest"]["additionalProperties"] is False
         assert "201" in jobs["post"]["responses"]
         error_ref = jobs["post"]["responses"]["422"]["content"]["application/json"]["schema"]
-        assert set(schemas[error_ref["$ref"].split("/")[-1]]["required"]) == {"error", "message"}
+        assert error_ref["$ref"] == "#/components/schemas/ErrorResponse"
+        assert set(schemas["ErrorResponse"]["required"]) == {"error", "message"}
+        assert all(name[0].isupper() for name in schemas)
         history = paths["/api/jobs/{job_id}/events"]["get"]["responses"]["200"]["content"]
         assert set(history) == {"application/json"}
         stream = paths["/api/events"]["get"]["responses"]["200"]["content"]
