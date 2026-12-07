@@ -318,6 +318,28 @@ def test_reviewer_shortfall_substitution_degradation_and_minimum_guarantee() -> 
     assert {r.profile for r in med_revs} == {"opus_high", "neon_high"}
     assert "shortfall" in med_summary
 
+    # Over-budget secondary defers to shortfall; on-budget (<= 1.0) still wins primary slot
+    for claude_r, grok_q, muse_r, expected in (
+        (0.9, (False, 2.0), 6.9, ["neon_high", "opus_high"]),  # on-budget top beats over-budget sec
+        (1.4, (True, None), 2.5, ["neon_high", "opus_high"]),  # less-over-budget top wins shortfall
+        (0.5, (True, None), 1.0, ["neon_high", "muse"]),  # 1.0 boundary stays in primary slot
+    ):
+        revs, _ = select_reviewers(
+            difficulty="medium",
+            coder=policy.profiles.sol_high,
+            policy=policy,
+            available=elig,
+            quota=_quota(
+                {
+                    "antigravity": (False, 0.4),
+                    "claude": (False, claude_r),
+                    "grok": grok_q,
+                    "muse": (False, muse_r),
+                }
+            ),
+        )
+        assert [r.profile for r in revs] == expected
+
     # High with one top-tier blocked -> shortfall picks BOTH grok and muse (still 3 reviewers)
     high_sub, _ = select_reviewers(
         difficulty="high",

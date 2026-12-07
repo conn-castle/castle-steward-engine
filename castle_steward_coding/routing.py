@@ -339,7 +339,11 @@ def _select_primary_reviewers(
 
     secondary = [entry for entry in secondary_pool if entry[1].agent not in used_agents]
     if pick := lowest_ratio(secondary, available=available, quota=quota, rng=picker):
-        _add(pick)
+        ratio = quota.for_spec(pick[1]).pace_ratio
+        # Defer over-budget secondary picks to shortfall so lowest_ratio compares them
+        # against remaining top-tier candidates (on-budget, unknown, or less over-budget).
+        if ratio is None or ratio <= _ON_BUDGET_PACE_RATIO:
+            _add(pick)
     return chosen, used_agents
 
 
