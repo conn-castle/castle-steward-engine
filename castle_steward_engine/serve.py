@@ -120,6 +120,13 @@ class ReplyRequest(_RequestBody):
     version: str | None = None
 
 
+class EmptyRequest(_RequestBody):
+    """JSON body for mutations whose arguments are in the URL."""
+
+
+_EMPTY_REQUEST = EmptyRequest()
+
+
 class _JobsQuery(_ApiModel):
     phase: Phase | None = None
     group: str | None = None
@@ -270,8 +277,19 @@ def _json_error_handler(
 
 async def _http_exception_handler(_request: Request, exc: Exception) -> Response:
     assert isinstance(exc, HTTPException)
-    if exc.status_code == 400 and isinstance(exc.__cause__, UnicodeDecodeError):
-        return _error_response(422, "ValidationError", "Request body contains invalid Unicode")
+    cause = exc.__cause__
+    # FastAPI uses this detail when it wraps errors from request body parsing.
+    if (
+        exc.status_code == 400
+        and exc.detail == "There was an error parsing the body"
+        and isinstance(cause, (ValueError, RecursionError))
+    ):
+        message = (
+            "Request body contains invalid Unicode"
+            if isinstance(cause, UnicodeDecodeError)
+            else exc.detail
+        )
+        return _error_response(422, "ValidationError", message)
     error_name = "ValidationError" if exc.status_code == 422 else "HTTPException"
     return _error_response(exc.status_code, error_name, exc.detail)
 
@@ -443,7 +461,9 @@ async def post_devices(payload: AddDeviceRequest, api: _Context) -> Device:
 
 
 @_router.delete("/devices/{device_id:uuid}", responses=_error_responses(404, 415, 422))
-async def delete_device(device_id: UUID, api: _Context) -> DeletedDeviceResponse:
+async def delete_device(
+    device_id: UUID, api: _Context, _body: EmptyRequest = _EMPTY_REQUEST
+) -> DeletedDeviceResponse:
     removed = await run_in_threadpool(api.supervisor.store.remove_device, device_id)
     if not removed:
         raise HTTPException(status_code=404, detail=f"Unknown device: {device_id}")
@@ -533,7 +553,11 @@ async def post_reply(job_id: UUID, wait_id: str, payload: ReplyRequest, api: _Co
     responses=_error_responses(400, 404, 409, 415, 422, 502, 503),
 )
 async def post_open_review(
-    job_id: UUID, wait_id: str, request: Request, api: _Context
+    job_id: UUID,
+    wait_id: str,
+    request: Request,
+    api: _Context,
+    _body: EmptyRequest = _EMPTY_REQUEST,
 ) -> OpenReviewResponse:
     origin = request.headers.get("origin")
     return_url: str | None = None
@@ -563,17 +587,23 @@ async def post_open_review(
 
 
 @_router.post("/jobs/{job_id:uuid}/pause", responses=_error_responses(404, 409, 415, 422))
-async def post_pause(job_id: UUID, api: _Context) -> JobStatus:
+async def post_pause(
+    job_id: UUID, api: _Context, _body: EmptyRequest = _EMPTY_REQUEST
+) -> JobStatus:
     return await run_in_threadpool(api.supervisor.pause, job_id)
 
 
 @_router.post("/jobs/{job_id:uuid}/resume", responses=_error_responses(404, 409, 415, 422))
-async def post_resume(job_id: UUID, api: _Context) -> JobStatus:
+async def post_resume(
+    job_id: UUID, api: _Context, _body: EmptyRequest = _EMPTY_REQUEST
+) -> JobStatus:
     return await run_in_threadpool(api.supervisor.resume, job_id)
 
 
 @_router.post("/jobs/{job_id:uuid}/abandon", responses=_error_responses(404, 409, 415, 422))
-async def post_abandon(job_id: UUID, api: _Context) -> JobStatus:
+async def post_abandon(
+    job_id: UUID, api: _Context, _body: EmptyRequest = _EMPTY_REQUEST
+) -> JobStatus:
     return await run_in_threadpool(api.supervisor.abandon, job_id)
 
 

@@ -129,11 +129,13 @@ def test_http_api_lifecycle_security_and_sse_replay(tmp_path: Path) -> None:
                 (b"{", "JSON decode error"),
                 (b'"\xff"', "invalid Unicode"),
                 (rb'{"workflow":"demo","input":{"name":"\ud800"}}', "valid Unicode"),
+                (b"9" * 5000, "error parsing the body"),
+                (b"[" * 100_000 + b"]" * 100_000, "error parsing the body"),
             ):
                 invalid_body = client.post(
                     "/api/jobs", content=body, headers={"content-type": "application/json"}
                 )
-                assert invalid_body.status_code == 422
+                assert invalid_body.status_code == 422, message
                 assert invalid_body.json()["error"] == "ValidationError"
                 assert message in invalid_body.json()["message"]
             assert (
@@ -183,7 +185,11 @@ def test_http_api_lifecycle_security_and_sse_replay(tmp_path: Path) -> None:
 
             # Control endpoints on a paused job (pause / abandon).
             j2_id = sup.engine.start("demo", {"name": "beta"}).job_id
-            assert client.post(f"/api/jobs/{j2_id}/pause", json={}).json()["phase"] == "paused"
+            pause_url = f"/api/jobs/{j2_id}/pause"
+            assert client.post(pause_url).status_code == 415
+            assert client.post(pause_url, json={"unexpected": True}).status_code == 422
+            paused = client.post(pause_url, headers={"content-type": "application/json"})
+            assert paused.status_code == 200 and paused.json()["phase"] == "paused"
             assert client.post(f"/api/jobs/{j2_id}/resume", json={}).json()["phase"] == "waiting"
             assert client.post(f"/api/jobs/{j2_id}/abandon", json={}).json()["phase"] == "abandoned"
 
@@ -495,6 +501,19 @@ def test_dashboard_static_ui_api_404_and_openapi(tmp_path: Path) -> None:
         assert error_ref["$ref"] == "#/components/schemas/ErrorResponse"
         assert set(schemas["ErrorResponse"]["required"]) == {"error", "message"}
         assert all(name[0].isupper() for name in schemas)
+        for method, path in (
+            ("delete", "/api/devices/{device_id}"),
+            ("post", "/api/jobs/{job_id}/pause"),
+            ("post", "/api/jobs/{job_id}/resume"),
+            ("post", "/api/jobs/{job_id}/abandon"),
+            ("post", "/api/jobs/{job_id}/waits/{wait_id}/open-review"),
+        ):
+            request_body = paths[path][method]["requestBody"]
+            assert not request_body.get("required", False)
+            schema = request_body["content"]["application/json"]["schema"]
+            assert schema["default"] == {}
+            body_schema = schemas[schema["$ref"].split("/")[-1]]
+            assert body_schema["properties"] == {} and body_schema["additionalProperties"] is False
         history = paths["/api/jobs/{job_id}/events"]["get"]["responses"]["200"]["content"]
         assert set(history) == {"application/json"}
         stream = paths["/api/events"]["get"]["responses"]["200"]["content"]

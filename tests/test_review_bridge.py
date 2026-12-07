@@ -172,7 +172,8 @@ def test_open_review_bridges_code_html_external_link_and_errors(tmp_path: Path) 
                 f"/api/jobs/{cj['job_id']}/waits/{cwid}/open-review", json={}, headers=headers
             )
             r2 = client.post(
-                f"/api/jobs/{cj['job_id']}/waits/{cwid}/open-review", json={}, headers=headers
+                f"/api/jobs/{cj['job_id']}/waits/{cwid}/open-review",
+                headers={**headers, "content-type": "application/json"},
             )
             assert r1.status_code == 200 and r1.json() == r2.json() == {
                 "url": "http://127.0.0.1:19991/sess1/"
@@ -206,12 +207,11 @@ def test_open_review_bridges_code_html_external_link_and_errors(tmp_path: Path) 
 
             tj = client.post("/api/jobs", json={"workflow": "tx", "input": {"target": "x"}}).json()
             twid = tj["pending_waits"][0]["wait_id"]
-            assert (
-                client.post(
-                    f"/api/jobs/{tj['job_id']}/waits/{twid}/open-review", json={}
-                ).status_code
-                == 400
+            invalid_review = client.post(
+                f"/api/jobs/{tj['job_id']}/waits/{twid}/open-review", json={}
             )
+            assert invalid_review.status_code == 400
+            assert invalid_review.json()["error"] == "HTTPException"
             assert (
                 client.post(
                     f"/api/jobs/{tj['job_id']}/waits/missing/open-review", json={}
