@@ -1,4 +1,4 @@
-"""Behavioral tests for `Supervisor`, Starlette HTTP/SSE API, security guards, and SIGTERM."""
+"""Behavioral tests for `Supervisor`, the HTTP/SSE API, security guards, and SIGTERM."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ import time
 import urllib.request
 from contextlib import suppress
 from pathlib import Path
+from typing import Literal
 from uuid import UUID, uuid4
 
 import pytest
@@ -33,6 +34,7 @@ from castle_steward_engine import (
     Workflow,
     waits,
 )
+from castle_steward_engine.events import EventBase
 from castle_steward_engine.serve import build_allowed_hosts, create_app, validate_bind_host
 from castle_steward_engine.status import DesiredState
 from tests.conftest import init_repo
@@ -47,6 +49,13 @@ class _DemoState(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     input: _DemoInput
     answer: str = ""
+
+
+class _RecordedFailure(EventBase):
+    type: Literal["job_failed"] = "job_failed"
+    error: str
+    error_kind: Literal["rate_limit"] = "rate_limit"
+    retry_after: str
 
 
 def _wait_workflow() -> Workflow:
@@ -110,7 +119,17 @@ def test_http_api_lifecycle_security_and_sse_replay(tmp_path: Path) -> None:
                 ).status_code
                 == 415
             )
-            assert client.get("/api/jobs?bogus=1").status_code == 422
+            bad_query = client.get("/api/jobs?bogus=1&bogus=2")
+            assert bad_query.status_code == 422
+            assert bad_query.json()["error"] == "ValidationError"
+            assert "bogus\n  Extra inputs are not permitted" in bad_query.json()["message"]
+            assert "input_value='2'" in bad_query.json()["message"]
+            broken_json = client.post(
+                "/api/jobs", content=b"{", headers={"content-type": "application/json"}
+            )
+            assert broken_json.status_code == 422
+            assert broken_json.json()["error"] == "ValidationError"
+            assert "Invalid JSON: EOF while parsing an object" in broken_json.json()["message"]
             assert (
                 client.post("/api/jobs", json={"workflow": "demo", "input": {}}).status_code == 422
             )
@@ -147,11 +166,19 @@ def test_http_api_lifecycle_security_and_sse_replay(tmp_path: Path) -> None:
             assert ev_all[0]["type"] == "job_created" and ev_all[-1]["type"] == "job_completed"
             ev_page = client.get(f"/api/jobs/{job_id}/events?after_seq=1&limit=2").json()["events"]
             assert [e["seq"] for e in ev_page] == [2, 3]
+            assert client.get("/api/jobs/not-a-uuid").status_code == 404
             assert client.get(f"/api/jobs/{uuid4()}").status_code == 404
+
+            recorded = sup.store.append_event(
+                UUID(job_id), _RecordedFailure, error="Rate limited", retry_after="tomorrow"
+            )
+            events = client.get(f"/api/jobs/{job_id}/events").json()["events"]
+            assert events[-1] == recorded.model_dump(mode="json")
 
             # Control endpoints on a paused job (pause / abandon).
             j2_id = sup.engine.start("demo", {"name": "beta"}).job_id
             assert client.post(f"/api/jobs/{j2_id}/pause", json={}).json()["phase"] == "paused"
+            assert client.post(f"/api/jobs/{j2_id}/resume", json={}).json()["phase"] == "waiting"
             assert client.post(f"/api/jobs/{j2_id}/abandon", json={}).json()["phase"] == "abandoned"
 
             # Corrupted persisted wait JSON must surface as 500 (server fault), never 422.
@@ -412,7 +439,7 @@ def test_live_sse_wake_real_spawned_runner_and_sigterm_survival(tmp_path: Path) 
         sse_thread.join(timeout=2.0)
 
 
-def test_dashboard_static_ui_and_api_404(tmp_path: Path) -> None:
+def test_dashboard_static_ui_api_404_and_openapi(tmp_path: Path) -> None:
     with Supervisor(
         tmp_path / "state",
         max_runners=4,
@@ -441,6 +468,30 @@ def test_dashboard_static_ui_and_api_404(tmp_path: Path) -> None:
         missing = client.get("/api/nonexistent")
         assert missing.status_code == 404
         assert missing.json()["error"] == "HTTPException"
+        assert client.head("/api/health").status_code == 200
+
+        response = client.get("/openapi.json")
+        assert response.status_code == 200
+        paths = response.json()["paths"]
+        schemas = response.json()["components"]["schemas"]
+        jobs = paths["/api/jobs"]
+        assert {p["name"] for p in jobs["get"]["parameters"]} == {
+            "phase",
+            "group",
+            "workflow",
+            "limit",
+            "offset",
+        }
+        assert jobs["post"]["requestBody"]["required"]
+        assert schemas["CreateJobRequest"]["additionalProperties"] is False
+        assert "201" in jobs["post"]["responses"]
+        error_ref = jobs["post"]["responses"]["422"]["content"]["application/json"]["schema"]
+        assert set(schemas[error_ref["$ref"].split("/")[-1]]["required"]) == {"error", "message"}
+        history = paths["/api/jobs/{job_id}/events"]["get"]["responses"]["200"]["content"]
+        assert set(history) == {"application/json"}
+        stream = paths["/api/events"]["get"]["responses"]["200"]["content"]
+        assert set(stream) == {"text/event-stream"}
+        assert "HTTPValidationError" not in schemas
 
 
 def test_devices_crud_cors_and_tailscale_discovery(

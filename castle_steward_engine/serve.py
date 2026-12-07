@@ -1,4 +1,4 @@
-"""Starlette HTTP/SSE daemon (`stew-engine serve`) backed directly by `engine.db`."""
+"""FastAPI HTTP/SSE daemon (`stew-engine serve`) backed directly by `engine.db`."""
 
 from __future__ import annotations
 
@@ -11,19 +11,21 @@ import shutil
 import signal
 import socket
 import subprocess
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Coroutine, Sequence
 from contextlib import asynccontextmanager, suppress
-from functools import partial
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any, Literal, cast
 from urllib.parse import urlsplit
 from uuid import UUID
 
 import uvicorn
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from fastapi import APIRouter, Depends, FastAPI, Header, Query
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sse_starlette.sse import EventSourceResponse
-from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.exceptions import HTTPException
@@ -32,7 +34,6 @@ from starlette.middleware.cors import CORSMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
-from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -47,10 +48,11 @@ from castle_steward_engine.errors import (
     WorkflowNotFoundError,
 )
 from castle_steward_engine.review_bridge import ReviewBridge
-from castle_steward_engine.status import Phase
+from castle_steward_engine.status import JobStatus, JobSummary, OpenWait, Phase
 from castle_steward_engine.store import normalize_device_url
 from castle_steward_engine.supervisor import Supervisor
 from castle_steward_engine.waits import NonBlankStr
+from castle_steward_engine.workflow import WorkflowDescription
 
 logger = logging.getLogger(__name__)
 
@@ -78,31 +80,27 @@ class ServeSettings(BaseSettings):
     allowed_origin_regex: str | None = None
 
 
-class AddDeviceRequest(BaseModel):
+class _ApiModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+
+class AddDeviceRequest(_ApiModel):
     name: NonBlankStr
     url: NonBlankStr
 
 
-class CreateJobRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class CreateJobRequest(_ApiModel):
     workflow: NonBlankStr
-    input: dict[str, Any]
+    input: dict[str, JsonValue]
     job_id: UUID | None = None
 
 
-class ReplyRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    value: dict[str, Any]
+class ReplyRequest(_ApiModel):
+    value: dict[str, JsonValue]
     version: str | None = None
 
 
-class _JobsQuery(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class _JobsQuery(_ApiModel):
     phase: Phase | None = None
     group: str | None = None
     workflow: str | None = None
@@ -110,18 +108,83 @@ class _JobsQuery(BaseModel):
     offset: int = Field(default=0, ge=0)
 
 
-class _WaitsQuery(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class _WaitsQuery(_ApiModel):
     group: str | None = None
     workflow: str | None = None
 
 
-class _JobEventsQuery(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class _JobEventsQuery(_ApiModel):
     after_seq: int = Field(default=0, ge=0)
     limit: int = Field(default=500, ge=1, le=2000)
+
+
+class _HealthResponse(_ApiModel):
+    status: Literal["ok"]
+    latest_event_id: int
+
+
+class _LocalDevice(_ApiModel):
+    name: str
+
+
+class _Device(_ApiModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    device_id: UUID
+    name: str
+    url: str
+    created_at: str
+    updated_at: str
+
+
+class _DevicesResponse(_ApiModel):
+    self: _LocalDevice
+    devices: list[_Device]
+
+
+class _DeletedDeviceResponse(_ApiModel):
+    deleted: Literal[True]
+    device_id: UUID
+
+
+class _DiscoveredPeer(_ApiModel):
+    name: str
+    url: str
+    online: bool
+
+
+class _DiscoveryResponse(_ApiModel):
+    peers: list[_DiscoveredPeer]
+
+
+class _WorkflowsResponse(_ApiModel):
+    workflows: list[WorkflowDescription]
+
+
+class _JobsResponse(_ApiModel):
+    jobs: list[JobSummary]
+    limit: int
+    offset: int
+
+
+class _JobEventsResponse(_ApiModel):
+    # Event history is returned as recorded, across persisted event schema revisions.
+    events: list[dict[str, JsonValue]]
+    after_seq: int
+    limit: int
+
+
+class _WaitsResponse(_ApiModel):
+    waits: list[OpenWait]
+
+
+class _OpenReviewResponse(_ApiModel):
+    url: str
+
+
+class _ErrorResponse(_ApiModel):
+    error: str
+    message: str
 
 
 def is_loopback_host(host: str) -> bool:
@@ -167,25 +230,60 @@ def build_allowed_hosts(host: str, extra_hosts: Sequence[str] = ()) -> list[str]
     return list(dict.fromkeys(item for item in candidates if item))
 
 
-def _validate_query[M: BaseModel](model_cls: type[M], request: Request) -> M:
-    try:
-        return model_cls.model_validate(dict(request.query_params))
-    except ValidationError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+_JSON = TypeAdapter[Any](Any)
 
 
-async def _validate_body[M: BaseModel](model_cls: type[M], request: Request) -> M:
-    try:
-        return model_cls.model_validate_json(await request.body())
-    except (ValidationError, UnicodeDecodeError) as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+class _JsonRequest(Request):
+    async def json(self) -> Any:
+        # Keep Pydantic's JSON decoding rules before FastAPI validates the body model.
+        return _JSON.validate_json(await self.body())
 
 
-def _json_error_handler(status_code: int) -> Any:
+class _ApiRoute(APIRoute):
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        handle = super().get_route_handler()
+        body_field = self.body_field
+
+        async def _handle(request: Request) -> Response:
+            if body_field is not None:
+                request = _JsonRequest(request.scope, request.receive)
+            try:
+                return await handle(request)
+            except (RequestValidationError, HTTPException) as exc:
+                if isinstance(exc, HTTPException) and not (
+                    exc.status_code == 400 and isinstance(exc.__cause__, ValidationError)
+                ):
+                    raise
+                # Reproduce the original Pydantic diagnostic only for rejected requests.
+                try:
+                    if body_field is not None:
+                        model = cast(type[BaseModel], body_field.field_info.annotation)
+                        model.model_validate_json(await request.body())
+                    elif self.dependant.query_params:
+                        field = self.dependant.query_params[0]
+                        model = cast(type[BaseModel], field.field_info.annotation)
+                        model.model_validate(dict(request.query_params))
+                except ValidationError as detail:
+                    return _error_response(422, "ValidationError", str(detail))
+                return _error_response(422, "ValidationError", str(exc))
+
+        return _handle
+
+
+def _error_response(status_code: int, error: str, message: str) -> JSONResponse:
+    payload = _ErrorResponse(error=error, message=message)
+    return JSONResponse(payload.model_dump(mode="json"), status_code=status_code)
+
+
+def _error_responses(*codes: int) -> dict[int | str, dict[str, Any]]:
+    return {code: {"model": _ErrorResponse} for code in codes}
+
+
+def _json_error_handler(
+    status_code: int,
+) -> Callable[[Request, Exception], Coroutine[Any, Any, Response]]:
     async def _handler(_request: Request, exc: Exception) -> Response:
-        return JSONResponse(
-            {"error": type(exc).__name__, "message": str(exc)}, status_code=status_code
-        )
+        return _error_response(status_code, type(exc).__name__, str(exc))
 
     return _handler
 
@@ -193,7 +291,7 @@ def _json_error_handler(status_code: int) -> Any:
 async def _http_exception_handler(_request: Request, exc: Exception) -> Response:
     assert isinstance(exc, HTTPException)
     error_name = "ValidationError" if exc.status_code == 422 else "HTTPException"
-    return JSONResponse({"error": error_name, "message": exc.detail}, status_code=exc.status_code)
+    return _error_response(exc.status_code, error_name, exc.detail)
 
 
 class _HttpSecurityMiddleware:
@@ -217,11 +315,12 @@ class _HttpSecurityMiddleware:
         if scope.get("method", "").upper() in _MUTATING_METHODS:
             media = Headers(scope=scope).get("content-type", "").split(";", 1)[0].strip()
             if media.lower() != "application/json":
-                payload = {
-                    "error": "UnsupportedMediaType",
-                    "message": "Mutating requests require Content-Type: application/json",
-                }
-                await JSONResponse(payload, status_code=415)(scope, receive, _send_with_headers)
+                response = _error_response(
+                    415,
+                    "UnsupportedMediaType",
+                    "Mutating requests require Content-Type: application/json",
+                )
+                await response(scope, receive, _send_with_headers)
                 return
         await self.app(scope, receive, _send_with_headers)
 
@@ -247,7 +346,7 @@ def _initial_sse_frame(latest: int, last_event_id: str | None) -> tuple[int, dic
     }
 
 
-def _parse_tailscale_peer(peer: Any, existing_urls: set[str]) -> dict[str, Any] | None:
+def _parse_tailscale_peer(peer: Any, existing_urls: set[str]) -> _DiscoveredPeer | None:
     if not isinstance(peer, dict) or str(peer.get("OS") or "").lower() in ("ios", "android"):
         return None
     dns = str(peer.get("DNSName") or "").rstrip(".").lower()
@@ -257,10 +356,10 @@ def _parse_tailscale_peer(peer: Any, existing_urls: set[str]) -> dict[str, Any] 
     if url in existing_urls:
         return None
     name = str(peer.get("HostName") or dns.split(".", 1)[0]).strip() or dns
-    return {"name": name, "url": url, "online": bool(peer.get("Online"))}
+    return _DiscoveredPeer(name=name, url=url, online=bool(peer.get("Online")))
 
 
-def _discover_tailscale_peers(existing_urls: set[str]) -> list[dict[str, Any]]:
+def _discover_tailscale_peers(existing_urls: set[str]) -> list[_DiscoveredPeer]:
     """Best-effort Tailscale peer discovery via `tailscale status --json`."""
     ts = shutil.which("tailscale")
     if ts is None:
@@ -288,7 +387,7 @@ def _discover_tailscale_peers(existing_urls: set[str]) -> list[dict[str, Any]]:
         for peer in raw_peers.values()
         if (entry := _parse_tailscale_peer(peer, existing_urls)) is not None
     ]
-    return sorted(peers, key=lambda item: (not item["online"], item["name"].lower()))
+    return sorted(peers, key=lambda item: (not item.online, item.name.lower()))
 
 
 def _validate_cors_settings(settings: ServeSettings) -> tuple[list[str], str | None]:
@@ -311,213 +410,243 @@ def _validate_cors_settings(settings: ServeSettings) -> tuple[list[str], str | N
     return normalized, regex
 
 
-class _ApiHandlers:
-    """HTTP and wake-only SSE handlers reading directly from `engine.db`."""
+@dataclass(frozen=True)
+class _ApiContext:
+    supervisor: Supervisor
+    bridge: ReviewBridge
+    batch_size: int
+    device_name: str
 
-    def __init__(
-        self, supervisor: Supervisor, bridge: ReviewBridge, *, batch_size: int, device_name: str
-    ) -> None:
-        self._supervisor = supervisor
-        self._bridge = bridge
-        self._batch_size = batch_size
-        self._device_name = device_name
 
-    async def get_health(self, _request: Request) -> Response:
-        latest = await run_in_threadpool(self._supervisor.store.latest_event_id)
-        return JSONResponse({"status": "ok", "latest_event_id": latest})
+def _get_api_context(request: Request) -> _ApiContext:
+    return cast(_ApiContext, request.app.state.api_context)
 
-    async def get_devices(self, _request: Request) -> Response:
-        rows = await run_in_threadpool(self._supervisor.store.list_devices)
-        return JSONResponse(
-            {
-                "self": {"name": self._device_name},
-                "devices": [
-                    {
-                        "device_id": str(r.device_id),
-                        "name": r.name,
-                        "url": r.url,
-                        "created_at": r.created_at,
-                        "updated_at": r.updated_at,
-                    }
-                    for r in rows
-                ],
-            }
+
+_Context = Annotated[_ApiContext, Depends(_get_api_context)]
+_router = APIRouter(prefix="/api", route_class=_ApiRoute)
+
+
+@_router.get("/health")
+@_router.head("/health", include_in_schema=False)
+async def get_health(api: _Context) -> _HealthResponse:
+    latest = await run_in_threadpool(api.supervisor.store.latest_event_id)
+    return _HealthResponse(status="ok", latest_event_id=latest)
+
+
+@_router.get("/devices")
+@_router.head("/devices", include_in_schema=False)
+async def get_devices(api: _Context) -> _DevicesResponse:
+    rows = await run_in_threadpool(api.supervisor.store.list_devices)
+    return _DevicesResponse(
+        self=_LocalDevice(name=api.device_name),
+        devices=[_Device.model_validate(row) for row in rows],
+    )
+
+
+@_router.post("/devices", status_code=201, responses=_error_responses(409, 415, 422))
+async def post_devices(payload: AddDeviceRequest, api: _Context) -> _Device:
+    try:
+        row = await run_in_threadpool(api.supervisor.store.add_device, payload.name, payload.url)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return _Device.model_validate(row)
+
+
+@_router.delete("/devices/{device_id:uuid}", responses=_error_responses(404, 415, 422))
+async def delete_device(device_id: UUID, api: _Context) -> _DeletedDeviceResponse:
+    removed = await run_in_threadpool(api.supervisor.store.remove_device, device_id)
+    if not removed:
+        raise HTTPException(status_code=404, detail=f"Unknown device: {device_id}")
+    return _DeletedDeviceResponse(deleted=True, device_id=device_id)
+
+
+@_router.get("/devices/discover")
+@_router.head("/devices/discover", include_in_schema=False)
+async def get_discover_devices(api: _Context) -> _DiscoveryResponse:
+    existing = {row.url for row in await run_in_threadpool(api.supervisor.store.list_devices)}
+    peers = await run_in_threadpool(_discover_tailscale_peers, existing)
+    return _DiscoveryResponse(peers=peers)
+
+
+@_router.get("/workflows")
+@_router.head("/workflows", include_in_schema=False)
+async def get_workflows(api: _Context) -> _WorkflowsResponse:
+    return _WorkflowsResponse(
+        workflows=[wf.describe() for wf in api.supervisor.engine.list_workflows()]
+    )
+
+
+@_router.get("/jobs", responses=_error_responses(422))
+@_router.head("/jobs", include_in_schema=False)
+async def get_jobs(query: Annotated[_JobsQuery, Query()], api: _Context) -> _JobsResponse:
+    jobs = await run_in_threadpool(
+        api.supervisor.store.list_jobs,
+        phase=query.phase,
+        group=query.group,
+        workflow=query.workflow,
+        limit=query.limit,
+        offset=query.offset,
+    )
+    return _JobsResponse(jobs=jobs, limit=query.limit, offset=query.offset)
+
+
+@_router.post("/jobs", status_code=201, responses=_error_responses(404, 409, 415, 422))
+async def post_jobs(payload: CreateJobRequest, api: _Context) -> JobStatus:
+    try:
+        return await run_in_threadpool(
+            api.supervisor.create_job, payload.workflow, payload.input, job_id=payload.job_id
         )
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    async def post_devices(self, request: Request) -> Response:
-        payload = await _validate_body(AddDeviceRequest, request)
-        try:
-            row = await run_in_threadpool(
-                self._supervisor.store.add_device, payload.name, payload.url
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        return JSONResponse(
-            {
-                "device_id": str(row.device_id),
-                "name": row.name,
-                "url": row.url,
-                "created_at": row.created_at,
-                "updated_at": row.updated_at,
-            },
-            status_code=201,
+
+@_router.get("/jobs/{job_id:uuid}", responses=_error_responses(404, 422))
+@_router.head("/jobs/{job_id:uuid}", include_in_schema=False)
+async def get_job(job_id: UUID, api: _Context) -> JobStatus:
+    return await run_in_threadpool(api.supervisor.engine.inspect, job_id)
+
+
+@_router.get("/jobs/{job_id:uuid}/events", responses=_error_responses(404, 422))
+@_router.head("/jobs/{job_id:uuid}/events", include_in_schema=False)
+async def get_job_events(
+    job_id: UUID, query: Annotated[_JobEventsQuery, Query()], api: _Context
+) -> _JobEventsResponse:
+    await run_in_threadpool(api.supervisor.store.get_job, job_id)
+    rows = await run_in_threadpool(
+        api.supervisor.store.list_job_events,
+        job_id,
+        after_seq=query.after_seq,
+        limit=query.limit,
+    )
+    return _JobEventsResponse(
+        events=[json.loads(row.payload_json) for row in rows],
+        after_seq=query.after_seq,
+        limit=query.limit,
+    )
+
+
+@_router.post(
+    "/jobs/{job_id:uuid}/waits/{wait_id}/reply",
+    responses=_error_responses(404, 409, 415, 422),
+)
+async def post_reply(job_id: UUID, wait_id: str, payload: ReplyRequest, api: _Context) -> JobStatus:
+    try:
+        return await run_in_threadpool(
+            api.supervisor.reply, job_id, wait_id, payload.value, version=payload.version
         )
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    async def delete_device(self, request: Request) -> Response:
-        device_id: UUID = request.path_params["device_id"]
-        removed = await run_in_threadpool(self._supervisor.store.remove_device, device_id)
-        if not removed:
-            raise HTTPException(status_code=404, detail=f"Unknown device: {device_id}")
-        return JSONResponse({"deleted": True, "device_id": str(device_id)})
 
-    async def get_discover_devices(self, _request: Request) -> Response:
-        existing = {row.url for row in await run_in_threadpool(self._supervisor.store.list_devices)}
-        peers = await run_in_threadpool(_discover_tailscale_peers, existing)
-        return JSONResponse({"peers": peers})
-
-    async def get_workflows(self, _request: Request) -> Response:
-        workflows = [
-            wf.describe().model_dump(mode="json") for wf in self._supervisor.engine.list_workflows()
-        ]
-        return JSONResponse({"workflows": workflows})
-
-    async def get_jobs(self, request: Request) -> Response:
-        query = _validate_query(_JobsQuery, request)
-        jobs = await run_in_threadpool(
-            self._supervisor.store.list_jobs,
-            phase=query.phase,
-            group=query.group,
-            workflow=query.workflow,
-            limit=query.limit,
-            offset=query.offset,
-        )
-        return JSONResponse(
-            {
-                "jobs": [job.model_dump(mode="json") for job in jobs],
-                "limit": query.limit,
-                "offset": query.offset,
-            }
-        )
-
-    async def post_jobs(self, request: Request) -> Response:
-        payload = await _validate_body(CreateJobRequest, request)
-        try:
-            created = await run_in_threadpool(
-                self._supervisor.create_job, payload.workflow, payload.input, job_id=payload.job_id
-            )
-        except ValidationError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        return JSONResponse(created.model_dump(mode="json"), status_code=201)
-
-    async def get_job(self, request: Request) -> Response:
-        job_id: UUID = request.path_params["job_id"]
-        status = await run_in_threadpool(self._supervisor.engine.inspect, job_id)
-        return JSONResponse(status.model_dump(mode="json"))
-
-    async def get_job_events(self, request: Request) -> Response:
-        job_id: UUID = request.path_params["job_id"]
-        query = _validate_query(_JobEventsQuery, request)
-        await run_in_threadpool(self._supervisor.store.get_job, job_id)
-        rows = await run_in_threadpool(
-            self._supervisor.store.list_job_events,
+@_router.post(
+    "/jobs/{job_id:uuid}/waits/{wait_id}/open-review",
+    responses=_error_responses(400, 404, 409, 415, 422, 502, 503),
+)
+async def post_open_review(
+    job_id: UUID, wait_id: str, request: Request, api: _Context
+) -> _OpenReviewResponse:
+    origin = request.headers.get("origin")
+    return_url: str | None = None
+    if origin:
+        parsed = urlsplit(origin)
+        if parsed.scheme in ("http", "https") and parsed.netloc:
+            return_url = f"{parsed.scheme}://{parsed.netloc}/#job={job_id}"
+    host_only = request.url.hostname or "127.0.0.1"
+    use_tailscale = not is_loopback_host(host_only)
+    try:
+        url = await run_in_threadpool(
+            api.bridge.open_review,
             job_id,
-            after_seq=query.after_seq,
-            limit=query.limit,
+            wait_id,
+            return_url=return_url,
+            tailscale=use_tailscale,
         )
-        return JSONResponse(
-            {
-                "events": [json.loads(row.payload_json) for row in rows],
-                "after_seq": query.after_seq,
-                "limit": query.limit,
-            }
-        )
+    except EngineError:
+        raise
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return _OpenReviewResponse(url=url)
 
-    async def post_reply(self, request: Request) -> Response:
-        job_id: UUID = request.path_params["job_id"]
-        wait_id: str = request.path_params["wait_id"]
-        payload = await _validate_body(ReplyRequest, request)
-        try:
-            updated = await run_in_threadpool(
-                self._supervisor.reply, job_id, wait_id, payload.value, version=payload.version
-            )
-        except ValidationError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        return JSONResponse(updated.model_dump(mode="json"))
 
-    async def post_open_review(self, request: Request) -> Response:
-        job_id: UUID = request.path_params["job_id"]
-        wait_id: str = request.path_params["wait_id"]
-        origin = request.headers.get("origin")
-        return_url: str | None = None
-        if origin:
-            parsed = urlsplit(origin)
-            if parsed.scheme in ("http", "https") and parsed.netloc:
-                return_url = f"{parsed.scheme}://{parsed.netloc}/#job={job_id}"
-        host_only = request.url.hostname or "127.0.0.1"
-        use_tailscale = not is_loopback_host(host_only)
-        try:
-            url = await run_in_threadpool(
-                self._bridge.open_review,
-                job_id,
-                wait_id,
-                return_url=return_url,
-                tailscale=use_tailscale,
-            )
-        except EngineError:
-            raise
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except RuntimeError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-        return JSONResponse({"url": url})
+@_router.post("/jobs/{job_id:uuid}/pause", responses=_error_responses(404, 409, 415, 422))
+async def post_pause(job_id: UUID, api: _Context) -> JobStatus:
+    return await run_in_threadpool(api.supervisor.pause, job_id)
 
-    async def post_control(self, request: Request, *, action: str) -> Response:
-        job_id: UUID = request.path_params["job_id"]
-        updated = await run_in_threadpool(getattr(self._supervisor, action), job_id)
-        return JSONResponse(updated.model_dump(mode="json"))
 
-    async def get_waits(self, request: Request) -> Response:
-        query = _validate_query(_WaitsQuery, request)
-        waits = await run_in_threadpool(
-            self._supervisor.store.list_open_waits, group=query.group, workflow=query.workflow
-        )
-        return JSONResponse({"waits": [wait.model_dump(mode="json") for wait in waits]})
+@_router.post("/jobs/{job_id:uuid}/resume", responses=_error_responses(404, 409, 415, 422))
+async def post_resume(job_id: UUID, api: _Context) -> JobStatus:
+    return await run_in_threadpool(api.supervisor.resume, job_id)
 
-    async def _stream_events(self, request: Request) -> AsyncIterator[dict[str, str]]:
-        loop, wake_event = asyncio.get_running_loop(), asyncio.Event()
 
-        def _wake() -> None:
-            with suppress(RuntimeError):
-                loop.call_soon_threadsafe(wake_event.set)
+@_router.post("/jobs/{job_id:uuid}/abandon", responses=_error_responses(404, 409, 415, 422))
+async def post_abandon(job_id: UUID, api: _Context) -> JobStatus:
+    return await run_in_threadpool(api.supervisor.abandon, job_id)
 
-        unsubscribe = self._supervisor.subscribe(_wake)
-        try:
-            latest = await run_in_threadpool(self._supervisor.store.latest_event_id)
-            cursor, initial = _initial_sse_frame(latest, request.headers.get("last-event-id"))
-            if initial is not None:
-                yield initial
+
+@_router.get("/waits", responses=_error_responses(422))
+@_router.head("/waits", include_in_schema=False)
+async def get_waits(query: Annotated[_WaitsQuery, Query()], api: _Context) -> _WaitsResponse:
+    waits = await run_in_threadpool(
+        api.supervisor.store.list_open_waits, group=query.group, workflow=query.workflow
+    )
+    return _WaitsResponse(waits=waits)
+
+
+async def _stream_events(
+    supervisor: Supervisor, batch_size: int, last_event_id: str | None
+) -> AsyncIterator[dict[str, str]]:
+    loop, wake_event = asyncio.get_running_loop(), asyncio.Event()
+
+    def _wake() -> None:
+        with suppress(RuntimeError):
+            loop.call_soon_threadsafe(wake_event.set)
+
+    unsubscribe = supervisor.subscribe(_wake)
+    try:
+        latest = await run_in_threadpool(supervisor.store.latest_event_id)
+        cursor, initial = _initial_sse_frame(latest, last_event_id)
+        if initial is not None:
+            yield initial
+        while True:
+            wake_event.clear()
             while True:
-                wake_event.clear()
-                while True:
-                    batch = await run_in_threadpool(
-                        self._supervisor.store.list_events_after,
-                        after_id=cursor,
-                        limit=self._batch_size,
-                    )
-                    for row in batch:
-                        assert row.id is not None
-                        cursor = row.id
-                        yield {"event": row.type, "id": str(row.id), "data": row.payload_json}
-                    if len(batch) < self._batch_size:
-                        break
-                await wake_event.wait()
-        finally:
-            unsubscribe()
+                batch = await run_in_threadpool(
+                    supervisor.store.list_events_after,
+                    after_id=cursor,
+                    limit=batch_size,
+                )
+                for row in batch:
+                    assert row.id is not None
+                    cursor = row.id
+                    yield {"event": row.type, "id": str(row.id), "data": row.payload_json}
+                if len(batch) < batch_size:
+                    break
+            await wake_event.wait()
+    finally:
+        unsubscribe()
 
-    async def get_events(self, request: Request) -> Response:
-        return EventSourceResponse(self._stream_events(request), ping=_SSE_PING_INTERVAL_SECONDS)
+
+@_router.get(
+    "/events",
+    response_class=EventSourceResponse,
+    responses={
+        200: {"content": {"text/event-stream": {"schema": {"type": "string"}}}},
+        **_error_responses(422),
+    },
+)
+@_router.head("/events", include_in_schema=False, response_class=EventSourceResponse)
+async def get_events(
+    api: _Context,
+    last_event_id: Annotated[str | None, Header()] = None,
+) -> EventSourceResponse:
+    return EventSourceResponse(
+        _stream_events(api.supervisor, api.batch_size, last_event_id),
+        ping=_SSE_PING_INTERVAL_SECONDS,
+    )
 
 
 def create_app(
@@ -525,47 +654,13 @@ def create_app(
     *,
     settings: ServeSettings,
     sse_replay_batch_size: int = _SSE_REPLAY_BATCH_SIZE,
-) -> Starlette:
-    """Construct the Starlette ASGI app backed by a running `Supervisor`."""
+) -> FastAPI:
+    """Construct the FastAPI ASGI app backed by a running `Supervisor`."""
     bridge = ReviewBridge(supervisor, skills_dir=settings.skills_dir)
     device_name = (settings.device_name or "").strip() or socket.gethostname().split(".", 1)[0]
-    handlers = _ApiHandlers(
-        supervisor, bridge, batch_size=sse_replay_batch_size, device_name=device_name
-    )
-    routes = [
-        Route("/api/health", handlers.get_health, methods=["GET"]),
-        Route("/api/devices", handlers.get_devices, methods=["GET"]),
-        Route("/api/devices", handlers.post_devices, methods=["POST"]),
-        Route("/api/devices/discover", handlers.get_discover_devices, methods=["GET"]),
-        Route("/api/devices/{device_id:uuid}", handlers.delete_device, methods=["DELETE"]),
-        Route("/api/workflows", handlers.get_workflows, methods=["GET"]),
-        Route("/api/jobs", handlers.get_jobs, methods=["GET"]),
-        Route("/api/jobs", handlers.post_jobs, methods=["POST"]),
-        Route("/api/jobs/{job_id:uuid}", handlers.get_job, methods=["GET"]),
-        Route("/api/jobs/{job_id:uuid}/events", handlers.get_job_events, methods=["GET"]),
-        Route(
-            "/api/jobs/{job_id:uuid}/waits/{wait_id}/reply", handlers.post_reply, methods=["POST"]
-        ),
-        Route(
-            "/api/jobs/{job_id:uuid}/waits/{wait_id}/open-review",
-            handlers.post_open_review,
-            methods=["POST"],
-        ),
-        *(
-            Route(
-                f"/api/jobs/{{job_id:uuid}}/{action}",
-                partial(handlers.post_control, action=action),
-                methods=["POST"],
-            )
-            for action in ("pause", "resume", "abandon")
-        ),
-        Route("/api/waits", handlers.get_waits, methods=["GET"]),
-        Route("/api/events", handlers.get_events, methods=["GET"]),
-        Mount("/", app=StaticFiles(directory=_UI_DIR, html=True)),
-    ]
 
     @asynccontextmanager
-    async def _lifespan(_app: Starlette) -> AsyncIterator[None]:
+    async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
         try:
             yield
         finally:
@@ -592,8 +687,10 @@ def create_app(
         )
     middlewares.append(Middleware(_HttpSecurityMiddleware))
 
-    return Starlette(
-        routes=routes,
+    app = FastAPI(
+        title="Castle Steward Engine",
+        docs_url=None,
+        redoc_url=None,
         lifespan=_lifespan,
         middleware=middlewares,
         exception_handlers={
@@ -607,6 +704,15 @@ def create_app(
             StaleWaitError: _json_error_handler(409),
         },
     )
+    app.state.api_context = _ApiContext(
+        supervisor=supervisor,
+        bridge=bridge,
+        batch_size=sse_replay_batch_size,
+        device_name=device_name,
+    )
+    app.include_router(_router)
+    app.mount("/", StaticFiles(directory=_UI_DIR, html=True))
+    return app
 
 
 class _GracefulServer(uvicorn.Server):

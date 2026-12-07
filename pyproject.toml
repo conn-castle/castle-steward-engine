@@ -10,6 +10,7 @@ readme = "README.md"
 requires-python = ">=3.14,<3.16"
 dependencies = [
     "alembic>=1.16",
+    "fastapi>=0.165.2",
     "langgraph>=1.2.24",
     "langgraph-checkpoint-sqlite>=2",
     "mcp>=2.3,<3",  # stdio server and client APIs from MCP SDK 2.x
