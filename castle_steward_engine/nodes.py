@@ -107,7 +107,10 @@ def _emit_quota_warnings(context: RunContext, node_name: str, snapshot: QuotaSna
             _emit_job_warning(
                 context,
                 code="quota_blocked",
-                message=f"{agent} subscription quota is currently blocked — skipped during routing",
+                message=(
+                    f"{agent} subscription quota reports blocked "
+                    "(model-specific overrides may still be eligible)"
+                ),
                 node=node_name,
                 provider=agent,
                 details={"blocked": True},
@@ -323,16 +326,18 @@ def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[RunContext]) -
                     error=detail,
                     error_kind=ErrorKind.INCOMPLETE,
                 )
-                _emit_job_warning(
-                    context,
-                    code="turn_nudge",
-                    message=(
-                        f"Agent submission on {node.name} was invalid; nudging to retry ({detail})"
-                    ),
-                    node=node.name,
-                    provider=executed_turn[0].agent.agent if executed_turn else None,
-                    details={"outcome": "invalid"},
-                )
+                if executed_turn is not None:
+                    _emit_job_warning(
+                        context,
+                        code="turn_nudge",
+                        message=(
+                            f"Agent submission on {node.name} was invalid; "
+                            f"nudging to retry ({detail})"
+                        ),
+                        node=node.name,
+                        provider=executed_turn[0].agent.agent,
+                        details={"outcome": "invalid"},
+                    )
                 nudged = True
                 prompt = _invalid_outcome_nudge(expects_tool, detail)
                 round_index += 1
@@ -395,17 +400,18 @@ def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[RunContext]) -
                 error=f"Turn ended without calling {expects_tool or CHECK_DONE_TOOL_NAME}",
                 error_kind=ErrorKind.INCOMPLETE,
             )
-            _emit_job_warning(
-                context,
-                code="turn_nudge",
-                message=(
-                    f"Agent finished {node.name} without calling "
-                    f"{expects_tool or CHECK_DONE_TOOL_NAME}; nudging to complete"
-                ),
-                node=node.name,
-                provider=executed_turn[0].agent.agent if executed_turn else None,
-                details={"outcome": "missing"},
-            )
+            if executed_turn is not None:
+                _emit_job_warning(
+                    context,
+                    code="turn_nudge",
+                    message=(
+                        f"Agent finished {node.name} without calling "
+                        f"{expects_tool or CHECK_DONE_TOOL_NAME}; nudging to complete"
+                    ),
+                    node=node.name,
+                    provider=executed_turn[0].agent.agent,
+                    details={"outcome": "missing"},
+                )
             nudged = True
             prompt = _missing_outcome_nudge(expects_tool)
             round_index += 1

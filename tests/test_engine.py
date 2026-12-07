@@ -1269,8 +1269,8 @@ def test_structured_warnings_and_turn_errors(tmp_path: Path) -> None:
         JobFailedEvent,
         JobWarningEvent,
         TurnCompletedEvent,
-        classify_error,
     )
+    from castle_steward_engine.turns import classify_error
     from castle_steward_engine.workflow import QuotaReading, QuotaSnapshot
 
     kind, retry = classify_error(
@@ -1279,9 +1279,12 @@ def test_structured_warnings_and_turn_errors(tmp_path: Path) -> None:
     )
     assert kind == ErrorKind.RATE_LIMIT and retry == "2026-12-07T05:00:23Z"
     assert classify_error("credentials_unavailable (missing_credentials)")[0] == ErrorKind.AUTH
+    # Word boundaries prevent UUIDs containing '429' from misclassifying as rate_limit.
+    assert classify_error("Turn 7c1e4296-0000 failed")[0] == ErrorKind.WORKFLOW_ERROR
 
     def on_step(info: JobInfo) -> None:
         info.agent_quota(tmp_path)
+        info.warn("custom_note", "custom step warning")
 
     wf = _make_workflow(on_step=on_step, workdir=tmp_path)
     calls = {"decide": 0}
@@ -1291,6 +1294,9 @@ def test_structured_warnings_and_turn_errors(tmp_path: Path) -> None:
             calls["decide"] += 1
             if calls["decide"] == 1:
                 return FakeTurnOutcome()  # trigger missing-submission nudge warning
+            if calls["decide"] == 2:
+                ctx.call_tool("ask", {"question": "continue?"})
+                return FakeTurnOutcome()
             return FakeTurnOutcome(
                 state="failed",
                 provider_started=True,
@@ -1310,16 +1316,26 @@ def test_structured_warnings_and_turn_errors(tmp_path: Path) -> None:
     al = FakeAgentLayer({"demo": wf}, handler, quota=quota)
     with Engine(state_dir=tmp_path, agent_layer=al, workflows={"demo": wf}) as eng:
         jid = eng.start("demo", {"items": ["a"]}).job_id
+        st_wait = eng.run(jid)
+        assert st_wait.phase == "waiting" and st_wait.warning_count == 4
+
+        # Replying replays the agent node; nudge warning must NOT duplicate on replay.
+        eng.reply(jid, st_wait.pending_waits[0].wait_id, {"text": "go"})
         with pytest.raises(TurnFailedError, match="429"):
             eng.run(jid)
 
         st = eng.inspect(jid)
-        assert st.phase == "failed" and st.warning_count == 3
-        assert eng.store.list_jobs()[0].warning_count == 3
+        assert st.phase == "failed" and st.warning_count == 4
+        assert eng.store.list_jobs()[0].warning_count == 4
 
         evs = eng.events(jid)
         warnings = [e for e in evs if isinstance(e, JobWarningEvent)]
-        assert [w.code for w in warnings] == ["quota_unavailable", "quota_blocked", "turn_nudge"]
+        assert [w.code for w in warnings] == [
+            "quota_unavailable",
+            "quota_blocked",
+            "custom_note",
+            "turn_nudge",
+        ]
         assert warnings[0].provider == "claude" and "re-authenticate" in warnings[0].message
 
         failed_turns = [

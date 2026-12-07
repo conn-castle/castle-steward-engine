@@ -86,6 +86,19 @@ function formatClock(iso) {
   return Number.isNaN(d.getTime()) ? "" : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
+function formatResetTime(iso) {
+  const d = new Date(iso || "");
+  if (Number.isNaN(d.getTime())) return "";
+  const now = new Date();
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  return sameDay
+    ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+    : d.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+
 function formatDuration(startIso, endIso) {
   const a = Date.parse(startIso || "");
   const b = Date.parse(endIso || "");
@@ -640,7 +653,7 @@ function renderList() {
               <span class="row-age ${waitTs !== undefined ? "urgent" : ""}">${escHtml(formatAge(ageIso))}</span>
             </div>
             <div class="row-title">${escHtml(jobTitle(job))}</div>
-            <div class="row-meta">${phasePill(job.phase)}${job.warning_count > 0 ? `<span class="warn-pill" title="${job.warning_count} warning${job.warning_count === 1 ? "" : "s"}">\u26A0 ${job.warning_count}</span>` : ""}<span>${escHtml(job.workflow)} · ${escHtml(shortId(job.job_id))}</span></div>
+            <div class="row-meta">${phasePill(job.phase)}${job.warning_count > 0 ? `<span class="warn-pill" title="${escHtml(job.warning_count)} warning${job.warning_count === 1 ? "" : "s"}">\u26A0 ${escHtml(job.warning_count)}</span>` : ""}<span>${escHtml(job.workflow)} · ${escHtml(shortId(job.job_id))}</span></div>
           </button>`;
       }).join("");
   $("listPane").innerHTML = `
@@ -677,6 +690,11 @@ function buildTimelineItems(events) {
     const nodeTotal = ev.node ? (totalRounds.get(ev.node) || 1) : 1;
 
     if (ev.type === "step_started") {
+      const prev = openSteps.get(ev.node);
+      if (prev) {
+        prev.status = "interrupted";
+        prev.endedAt = ev.ts;
+      }
       const item = { kind: "step", node: ev.node, round, nodeTotal, startedAt: ev.ts, endedAt: null, status: "running" };
       items.push(item);
       openSteps.set(ev.node, item);
@@ -693,14 +711,24 @@ function buildTimelineItems(events) {
       }
       continue;
     }
+    if (ev.type === "job_failed" || ev.type === "job_paused" || ev.type === "job_abandoned") {
+      const nextStatus = ev.type === "job_failed" ? "failed" : "interrupted";
+      for (const open of openSteps.values()) {
+        open.status = nextStatus;
+        open.endedAt = ev.ts;
+      }
+      openSteps.clear();
+    }
     if (ev.type === "turn_started") {
       const key = `${ev.turn_key}:${ev.attempt}`;
+      const isFollowUp = Boolean(ev.turn_key && !String(ev.turn_key).endsWith(":0"));
       const item = {
         kind: "turn",
         node: ev.node,
         round,
         nodeTotal,
         attempt: ev.attempt || 1,
+        isFollowUp,
         sessionName: ev.session_name,
         agent: ev.agent,
         startedAt: ev.ts,
@@ -727,12 +755,14 @@ function buildTimelineItems(events) {
         open.retryAfter = ev.retry_after || null;
         openTurns.delete(key);
       } else {
+        const isFollowUp = Boolean(ev.turn_key && !String(ev.turn_key).endsWith(":0"));
         items.push({
           kind: "turn",
           node: ev.node,
           round,
           nodeTotal,
           attempt: ev.attempt || 1,
+          isFollowUp,
           sessionName: ev.session_name,
           agent: ev.agent,
           startedAt: ev.ts,
@@ -753,16 +783,22 @@ function buildTimelineItems(events) {
 
 function renderTimelineItem(item) {
   if (item.kind === "step") {
-    const done = item.status === "completed";
-    const dur = done ? formatDuration(item.startedAt, item.endedAt) : "running";
+    const tone =
+      item.status === "completed" ? "done"
+      : item.status === "failed" ? "failed"
+      : item.status === "interrupted" ? "cancelled"
+      : "running";
+    const icon = { done: "\u2713", running: "\u25CF", failed: "\u2715", cancelled: "\u25CB" }[tone];
+    const dur = item.endedAt ? formatDuration(item.startedAt, item.endedAt) : "running";
+    const statusLabel = item.status === "failed" ? "failed" : (item.status === "interrupted" ? "stopped" : dur);
     const roundTag = item.nodeTotal > 1 ? `<span class="tl-chip round">Round ${item.round}</span>` : "";
     return `
-      <div class="tl-step ${done ? "done" : "running"}" data-event-node="${escHtml(item.node)}" title="${escHtml(item.node)}">
-        <span class="tl-icon">${done ? "\u2713" : "\u25CF"}</span>
+      <div class="tl-step ${tone}" data-event-node="${escHtml(item.node)}" title="${escHtml(item.node)}">
+        <span class="tl-icon">${icon}</span>
         <span class="tl-step-name">${escHtml(humanizeNode(item.node))}</span>
         ${roundTag}
         <span class="tl-spacer"></span>
-        ${dur ? `<span class="tl-dur">${escHtml(dur)}</span>` : ""}
+        ${statusLabel ? `<span class="tl-dur">${escHtml(statusLabel)}</span>` : ""}
         <span class="tl-time">${escHtml(formatClock(item.startedAt))}</span>
       </div>`;
   }
@@ -777,12 +813,14 @@ function renderTimelineItem(item) {
     const icon = { done: "\u2713", running: "\u25CF", warn: "\u26A0", failed: "\u2715", cancelled: "\u25CB" }[tone];
     const dur = item.endedAt ? formatDuration(item.startedAt, item.endedAt) : "running\u2026";
     const roundTag = item.nodeTotal > 1 ? `<span class="tl-chip round">Round ${item.round}</span>` : "";
+    const followTag = item.isFollowUp ? `<span class="tl-chip">Follow-up</span>` : "";
     const retryTag = item.attempt > 1 ? `<span class="tl-chip warn">Retry #${item.attempt}</span>` : "";
     const outcomeText = formatOutcomeLabel(item.status, item.outcome, item.errorKind);
-    const errBox = item.error ? `
+    const showErr = item.error && item.status !== "cancelled";
+    const errBox = showErr ? `
       <div class="tl-err ${tone === "warn" ? "warn" : ""}">
         ${item.errorKind ? `<strong>${escHtml(item.errorKind.replaceAll("_", " "))}:</strong> ` : ""}${escHtml(item.error)}
-        ${item.retryAfter ? `<span class="tl-retry"> · resets ${escHtml(formatClock(item.retryAfter))}</span>` : ""}
+        ${item.retryAfter ? `<span class="tl-retry"> · resets ${escHtml(formatResetTime(item.retryAfter))}</span>` : ""}
       </div>` : "";
     return `
       <div class="tl-card ${tone}" data-event-node="${escHtml(item.node)}" title="${escHtml(item.node)}">
@@ -790,7 +828,7 @@ function renderTimelineItem(item) {
           <div class="tl-card-title">
             <span class="tl-icon ${tone}">${icon}</span>
             <strong>${escHtml(humanizeNode(item.node))}</strong>
-            ${roundTag}${retryTag}
+            ${roundTag}${followTag}${retryTag}
           </div>
           <div class="tl-card-right">
             <span class="tl-dur">${escHtml(dur)}</span>
@@ -820,7 +858,7 @@ function renderTimelineItem(item) {
       </div>`;
   }
   if (ev.type === "job_failed") {
-    const meta = [ev.error_kind?.replaceAll("_", " "), ev.provider, ev.retry_after ? `resets ${formatClock(ev.retry_after)}` : null].filter(Boolean);
+    const meta = [ev.error_kind?.replaceAll("_", " "), ev.provider, ev.retry_after ? `resets ${formatResetTime(ev.retry_after)}` : null].filter(Boolean);
     return `
       <div class="error-banner" style="margin:0">
         <div class="tl-fail-head">

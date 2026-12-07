@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,6 +15,7 @@ from castle_steward_engine.agent_layer import AgentLayerClient, DispatchResult
 from castle_steward_engine.errors import (
     AgentLayerError,
     EngineError,
+    IncompleteWorkError,
     NoProviderConversationError,
     TurnFailedError,
     WaitDetachedError,
@@ -24,7 +26,6 @@ from castle_steward_engine.events import (
     TurnOutcome,
     TurnStartedEvent,
     TurnTerminalStatus,
-    classify_error,
 )
 from castle_steward_engine.mcp_server import (
     QUESTION_FILENAME,
@@ -38,6 +39,43 @@ from castle_steward_engine.status import (
 )
 from castle_steward_engine.store import SessionRecord, Store, TurnRecord, utc_now
 from castle_steward_engine.workflow import AgentNode, Turn, Workflow
+
+_RESETS_AT_RE = re.compile(
+    r"resets?\s+at\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))",
+    re.IGNORECASE,
+)
+_RATE_LIMIT_RE = re.compile(
+    r"\b(?:429|rate[_ ]limit(?:_error)?|quota exhausted|too many requests)\b", re.IGNORECASE
+)
+_AUTH_RE = re.compile(
+    r"\b(?:credentials_unavailable|missing_credentials|reauth_required|unauthorized|"
+    r"authentication failed|invalid api key|api error 40[13])\b",
+    re.IGNORECASE,
+)
+_TIMEOUT_RE = re.compile(r"\b(?:timed out|timeout(?:error)?)\b", re.IGNORECASE)
+_CANCELLED_RE = re.compile(r"\b(?:cancelled|canceled)\b", re.IGNORECASE)
+
+
+def classify_error(
+    message: str, *, exc: BaseException | None = None
+) -> tuple[ErrorKind, str | None]:
+    """Classify a failure into a structured `ErrorKind` and optional `retry_after` timestamp."""
+    retry_match = _RESETS_AT_RE.search(message)
+    retry_after = retry_match.group(1) if retry_match else None
+
+    if _RATE_LIMIT_RE.search(message):
+        return ErrorKind.RATE_LIMIT, retry_after
+    if _AUTH_RE.search(message):
+        return ErrorKind.AUTH, retry_after
+    if isinstance(exc, IncompleteWorkError):
+        return ErrorKind.INCOMPLETE, retry_after
+    if _TIMEOUT_RE.search(message):
+        return ErrorKind.TIMEOUT, retry_after
+    if _CANCELLED_RE.search(message):
+        return ErrorKind.CANCELLED, retry_after
+    if isinstance(exc, (TurnFailedError, AgentLayerError)):
+        return ErrorKind.AGENT_ERROR, retry_after
+    return ErrorKind.WORKFLOW_ERROR, retry_after
 
 
 @dataclass(frozen=True)

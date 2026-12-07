@@ -124,7 +124,11 @@ export function computeNodeRounds(events) {
     if (!node) continue;
 
     if (ev.type === "turn_started") {
-      if ((ev.attempt || 1) === 1) {
+      // Only a task's initial turn (`:0`, attempt 1) can start a new round; follow-ups
+      // (`:1`, `:2` from nudges or agent questions) and retries stay in the same visit.
+      const isInitialTaskTurn =
+        (ev.attempt || 1) === 1 && (!ev.turn_key || String(ev.turn_key).endsWith(":0"));
+      if (isInitialTaskTurn) {
         const key = ev.session_name || ev.turn_key || String(ev.seq);
         if (activeTurnNode !== node || waveSessions.has(key)) {
           counts.set(node, (counts.get(node) || 0) + 1);
@@ -138,7 +142,12 @@ export function computeNodeRounds(events) {
       continue;
     }
 
-    if (ev.type === "turn_completed") {
+    if (ev.type === "turn_completed" || ev.type === "agent_wait_opened") {
+      roundBySeq.set(ev.seq, counts.get(node) || 1);
+      continue;
+    }
+
+    if (ev.type === "reply_recorded" && activeTurnNode === node) {
       roundBySeq.set(ev.seq, counts.get(node) || 1);
       continue;
     }
@@ -148,7 +157,7 @@ export function computeNodeRounds(events) {
       waveSessions = new Set();
     }
 
-    if (ev.type === "step_started" || ev.type === "wait_opened" || ev.type === "agent_wait_opened") {
+    if (ev.type === "step_started" || ev.type === "wait_opened") {
       const next = (counts.get(node) || 0) + 1;
       counts.set(node, next);
       roundBySeq.set(ev.seq, next);

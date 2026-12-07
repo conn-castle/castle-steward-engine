@@ -22,16 +22,18 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
-    """Add nullable `error` and `error_kind` columns to `turns`."""
+    """Add nullable `error` and `error_kind` columns to `turns` and events warning index."""
     with op.batch_alter_table("turns") as batch_op:
         batch_op.add_column(sa.Column("error", sqlmodel.sql.sqltypes.AutoString(), nullable=True))
         batch_op.add_column(
             sa.Column("error_kind", sqlmodel.sql.sqltypes.AutoString(), nullable=True)
         )
+    op.create_index("ix_events_type_job_id", "events", ["type", "job_id"], unique=False)
 
 
 def downgrade() -> None:
-    """Drop `error` and `error_kind` columns from `turns`."""
+    """Drop events warning index and `error`/`error_kind` columns from `turns`."""
+    op.drop_index("ix_events_type_job_id", table_name="events")
     with op.batch_alter_table("turns") as batch_op:
         batch_op.drop_column("error_kind")
         batch_op.drop_column("error")

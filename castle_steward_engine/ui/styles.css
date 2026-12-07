@@ -205,6 +205,9 @@ section.detail-pane { display: flex; flex-direction: column; min-height: 0; min-
 .tl-step { display: flex; align-items: center; gap: 8px; padding: 3px 10px; font-size: 12px; color: var(--text-2); border-left: 2px solid var(--line-soft); }
 .tl-step.done .tl-icon { color: var(--ok); background: transparent; width: auto; height: auto; font-size: 11px; }
 .tl-step.running .tl-icon { color: var(--accent); background: transparent; width: auto; height: auto; }
+.tl-step.failed { border-left-color: var(--danger); color: var(--danger); }
+.tl-step.failed .tl-icon { color: var(--danger); background: transparent; width: auto; height: auto; }
+.tl-step.cancelled .tl-icon { color: var(--text-3); background: transparent; width: auto; height: auto; }
 .tl-step-name { font-weight: 500; }
 
 .tl-card { background: var(--elev); border: 1px solid var(--line-soft); border-left: 3px solid var(--line); border-radius: var(--radius-ctl); padding: 9px 12px; display: flex; flex-direction: column; gap: 6px; }

@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 from pydantic import TypeAdapter
-from sqlalchemy import Connection, Engine, UniqueConstraint, delete, event, func
+from sqlalchemy import Connection, Engine, Index, UniqueConstraint, delete, event, func
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import URL
 from sqlalchemy.exc import IntegrityError
@@ -148,6 +148,7 @@ class EventRecord(_StoreBase, table=True):
     __tablename__ = "events"
     __table_args__ = (
         UniqueConstraint("job_id", "seq", name="uq_events_job_seq"),
+        Index("ix_events_type_job_id", "type", "job_id"),
         {"sqlite_autoincrement": True},
     )
 

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from enum import StrEnum
 from typing import Annotated, Literal
 from uuid import UUID
@@ -32,50 +31,6 @@ class ErrorKind(StrEnum):
     TIMEOUT = "timeout"
     AGENT_ERROR = "agent_error"
     WORKFLOW_ERROR = "workflow_error"
-
-
-_RESETS_AT_RE = re.compile(
-    r"resets?\s+at\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))",
-    re.IGNORECASE,
-)
-
-
-def classify_error(
-    message: str, *, exc: BaseException | None = None
-) -> tuple[ErrorKind, str | None]:
-    """Classify a failure into a structured `ErrorKind` and optional `retry_after` timestamp."""
-    lower = message.lower()
-    retry_match = _RESETS_AT_RE.search(message)
-    retry_after = retry_match.group(1) if retry_match else None
-
-    if (
-        "429" in lower
-        or "rate_limit" in lower
-        or "rate limit" in lower
-        or "quota exhausted" in lower
-        or "too many requests" in lower
-    ):
-        return ErrorKind.RATE_LIMIT, retry_after
-    if (
-        "credentials_unavailable" in lower
-        or "missing_credentials" in lower
-        or "reauth_required" in lower
-        or "unauthorized" in lower
-        or "authentication" in lower
-        or "api error 401" in lower
-        or "api error 403" in lower
-    ):
-        return ErrorKind.AUTH, retry_after
-    exc_name = type(exc).__name__ if exc is not None else ""
-    if exc_name == "IncompleteWorkError":
-        return ErrorKind.INCOMPLETE, retry_after
-    if "timed out" in lower or "timeout" in lower:
-        return ErrorKind.TIMEOUT, retry_after
-    if "cancelled" in lower or "canceled" in lower:
-        return ErrorKind.CANCELLED, retry_after
-    if exc_name in ("TurnFailedError", "AgentLayerError", "NoProviderConversationError"):
-        return ErrorKind.AGENT_ERROR, retry_after
-    return ErrorKind.WORKFLOW_ERROR, retry_after
 
 
 class TurnTerminalStatus(StrEnum):
@@ -241,6 +196,5 @@ __all__ = [
     "TurnTerminalStatus",
     "WaitOpenedEvent",
     "WaitWithdrawnEvent",
-    "classify_error",
     "parse_run_event",
 ]

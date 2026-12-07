@@ -17,10 +17,11 @@ from uuid import UUID
 from castle_steward_engine.agent_layer import AgentLayer, AgentLayerClient
 from castle_steward_engine.engine import Engine
 from castle_steward_engine.errors import EngineError, JobBusyError, SupervisorBusyError
-from castle_steward_engine.events import JobFailedEvent, classify_error
+from castle_steward_engine.events import JobFailedEvent
 from castle_steward_engine.fsutil import LOCK_FILE_MODE
 from castle_steward_engine.status import DesiredState, JobStatus, Phase
 from castle_steward_engine.store import Store
+from castle_steward_engine.turns import classify_error
 from castle_steward_engine.workflow import Workflow
 
 logger = logging.getLogger(__name__)

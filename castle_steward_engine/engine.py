@@ -37,7 +37,6 @@ from castle_steward_engine.events import (
     ReplyRecordedEvent,
     RunEvent,
     WaitWithdrawnEvent,
-    classify_error,
     parse_run_event,
 )
 from castle_steward_engine.graph_builder import build_state_graph
@@ -57,6 +56,7 @@ from castle_steward_engine.store import SQLITE_BUSY_TIMEOUT_SECONDS, JobRecord, 
 from castle_steward_engine.turns import (
     RunContext,
     cancel_active_turns,
+    classify_error,
     drain_reason_for_desired_state,
 )
 from castle_steward_engine.waits import Wait, WaitReply, validate_wait_reply
