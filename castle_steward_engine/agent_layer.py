@@ -129,11 +129,13 @@ class _QuotaWindow(_WireModel):
     resets_at: AwareDatetime | None = None
     state: str = ""
     disabled: bool | None = None
+    blocked: bool | None = None
 
 
 class _QuotaPool(_WireModel):
     id: str = ""
     scope: str = ""
+    blocked: bool | None = None
     windows: list[_QuotaWindow] | None = None
 
 
@@ -216,6 +218,20 @@ def _pool_pace(pool: _QuotaPool, now: datetime | None) -> float | None:
     )[1]
 
 
+def _window_blocked(w: _QuotaWindow) -> bool:
+    if w.disabled is True or w.state == "not_started":
+        return False
+    if w.blocked is not None:
+        return w.blocked
+    return w.used_percent is not None and w.used_percent >= 100.0
+
+
+def _pool_blocked(pool: _QuotaPool) -> bool:
+    if pool.blocked is not None:
+        return pool.blocked
+    return any(_window_blocked(w) for w in (pool.windows or []))
+
+
 def _to_quota_snapshot(response: _QuotaResponse) -> QuotaSnapshot:
     by_agent: dict[str, QuotaReading] = {}
     by_model: dict[str, dict[str, QuotaReading]] = {}
@@ -234,8 +250,13 @@ def _to_quota_snapshot(response: _QuotaResponse) -> QuotaSnapshot:
         pools = [p for p in (res.pools or []) if p.scope != "other_surface"]
         paces = [(p, _pool_pace(p, now)) for p in pools]
         by_id = {p.id: pace for p, pace in paces if p.id and pace is not None}
+        blocked_by_id = {p.id: _pool_blocked(p) for p in pools if p.id}
         all_paces = [pace for p, pace in paces if p.scope == "all" and pace is not None]
-        agent_blocked = bool(res.blocked)
+        agent_blocked = (
+            res.blocked
+            if res.blocked is not None
+            else any(_pool_blocked(p) for p in pools if p.scope == "all")
+        )
         by_agent[res.agent] = QuotaReading(
             status=res.status,
             reason=reason,
@@ -246,8 +267,13 @@ def _to_quota_snapshot(response: _QuotaResponse) -> QuotaSnapshot:
         models: dict[str, QuotaReading] = {}
         for m in res.models or []:
             m_paces = [by_id[pid] for pid in (m.pools or []) if pid in by_id]
+            m_blocked = (
+                m.blocked
+                if m.blocked is not None
+                else agent_blocked or any(blocked_by_id.get(pid, False) for pid in (m.pools or []))
+            )
             models[m.id] = QuotaReading(
-                blocked=m.blocked if m.blocked is not None else agent_blocked,
+                blocked=m_blocked,
                 pace_ratio=max(m_paces) if m_paces else None,
                 observed_at=obs,
             )

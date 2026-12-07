@@ -337,6 +337,28 @@ def test_agent_layer_quota_parsing(tmp_path: Path, monkeypatch: pytest.MonkeyPat
             },
             {"agent": "unblk", "status": "error", "observed_at": QUOTA_NOW, "blocked": False},
             {"agent": "grok", "status": "error", "observed_at": QUOTA_NOW, "blocked": True},
+            {
+                "agent": "exhausted",
+                "status": "ok",
+                "observed_at": QUOTA_NOW,
+                "blocked": None,
+                "pools": [_pool("inc", [_win(100, starts_at=QUOTA_WEEK_START)], "all")],
+                "models": [{"id": "m1", "pools": ["inc"], "blocked": None}],
+            },
+            {
+                "agent": "prepaid",
+                "status": "ok",
+                "observed_at": QUOTA_NOW,
+                "blocked": False,
+                "pools": [
+                    _pool("inc", [_win(100, starts_at=QUOTA_WEEK_START, blocked=False)], "all"),
+                    _pool("capped", [_win(100, starts_at=QUOTA_WEEK_START)], "models"),
+                ],
+                "models": [
+                    {"id": "ok-model", "pools": ["inc"], "blocked": None},
+                    {"id": "capped-model", "pools": ["capped"], "blocked": None},
+                ],
+            },
         ],
     }
     responses = [
@@ -375,6 +397,11 @@ def test_agent_layer_quota_parsing(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert snap.for_spec(AgentSpec(agent="grok")) == QuotaReading(
         status="error", blocked=True, observed_at=obs
     )
+    assert snap.by_agent["exhausted"].blocked is True
+    assert snap.for_spec(AgentSpec(agent="exhausted", model="m1")).blocked is True
+    assert snap.by_agent["prepaid"].blocked is False
+    assert snap.for_spec(AgentSpec(agent="prepaid", model="ok-model")).blocked is False
+    assert snap.for_spec(AgentSpec(agent="prepaid", model="capped-model")).blocked is True
 
     assert al.quota(tmp_path) == QuotaSnapshot()
     for _ in range(3):
