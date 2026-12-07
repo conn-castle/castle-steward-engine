@@ -538,6 +538,7 @@ def test_devices_crud_cors_and_tailscale_discovery(
         assert created.headers.get("access-control-allow-origin") == "https://hub.example.ts.net"
         dev = created.json()
         assert dev["url"] == "https://laptop.example.ts.net"
+        assert dev["updated_at"] == dev["created_at"]
         assert (
             client.post(
                 "/api/devices", json={"name": "Dup", "url": "https://laptop.example.ts.net"}

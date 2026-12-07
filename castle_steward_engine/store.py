@@ -79,6 +79,7 @@ class DeviceRecord(_StoreBase, table=True):
     name: str
     url: str
     created_at: str
+    updated_at: str
 
 
 _DNS_HOST_RE = re.compile(
@@ -994,8 +995,9 @@ class Store:
         if not clean_name:
             raise ValueError("Device name cannot be blank")
         clean_url = normalize_device_url(url)
+        now = utc_now()
         record = DeviceRecord(
-            device_id=uuid4(), name=clean_name, url=clean_url, created_at=utc_now()
+            device_id=uuid4(), name=clean_name, url=clean_url, created_at=now, updated_at=now
         )
         with self._write_session() as session:
             session.add(record)

@@ -337,6 +337,7 @@ class _ApiHandlers:
                         "name": r.name,
                         "url": r.url,
                         "created_at": r.created_at,
+                        "updated_at": r.updated_at,
                     }
                     for r in rows
                 ],
@@ -357,6 +358,7 @@ class _ApiHandlers:
                 "name": row.name,
                 "url": row.url,
                 "created_at": row.created_at,
+                "updated_at": row.updated_at,
             },
             status_code=201,
         )
