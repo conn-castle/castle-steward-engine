@@ -2791,7 +2791,12 @@ def test_coding_label_handles_repos_worktrees_and_untruncated_titles(tmp_path: P
     ship_pr = SHIP_WORKFLOW.resolve_label(
         ShipInput.model_validate({"checkout": repo, "difficulty": "low", "pr_number": 42})
     )
-    assert ship_pr.group == "alpha-repo" and ship_pr.title == "PR #42"
+    assert ship_pr.group == "alpha-repo" and ship_pr.title == "PR #42 (feat/task)"
+
+    ship_wt = SHIP_WORKFLOW.resolve_label(
+        ShipInput.model_validate({"checkout": worktree, "difficulty": "low"})
+    )
+    assert ship_wt.group == "alpha-repo" and ship_wt.title == "feat/wt-label"
 
     non_git = tmp_path / "plain-dir"
     non_git.mkdir()
@@ -2799,6 +2804,10 @@ def test_coding_label_handles_repos_worktrees_and_untruncated_titles(tmp_path: P
         ShipInput.model_validate({"checkout": non_git, "difficulty": "low"})
     )
     assert fallback.group == "plain-dir" and fallback.title is None
+    pr_only = SHIP_WORKFLOW.resolve_label(
+        ShipInput.model_validate({"checkout": non_git, "difficulty": "low", "pr_number": 7})
+    )
+    assert pr_only.group == "plain-dir" and pr_only.title == "PR #7"
 
 
 def _quota_snap(**entries: tuple[bool, float | None]) -> QuotaSnapshot:

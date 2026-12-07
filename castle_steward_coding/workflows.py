@@ -96,8 +96,16 @@ def coding_label(job_input: models._CheckoutInput) -> JobLabel:
     title: str | None = None
     if isinstance(job_input, models._TaskInput):
         title = next((line.strip() for line in job_input.task.splitlines() if line.strip()), None)
-    elif isinstance(job_input, models.ShipInput) and job_input.pr_number is not None:
-        title = f"PR #{job_input.pr_number}"
+    elif isinstance(job_input, models.ShipInput):
+        branch: str | None = None
+        if job_input.checkout.is_dir():
+            proc = github.run_git(
+                job_input.checkout, "rev-parse", "--abbrev-ref", "HEAD", check=False
+            )
+            if proc.returncode == 0 and (name := proc.stdout.strip()) and name != "HEAD":
+                branch = name
+        pr = f"PR #{job_input.pr_number}" if job_input.pr_number is not None else None
+        title = f"{pr} ({branch})" if pr and branch else pr or branch
     return JobLabel(group=group, title=title)
 
 
