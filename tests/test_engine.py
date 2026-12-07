@@ -1261,3 +1261,83 @@ def test_check_active_jobs_flags_breaking_changes_without_false_alarms(tmp_path:
             row.ended_at = None
             session.commit()
         assert eng.check_active_jobs().ok is True
+
+
+def test_structured_warnings_and_turn_errors(tmp_path: Path) -> None:
+    from castle_steward_engine.events import (
+        ErrorKind,
+        JobFailedEvent,
+        JobWarningEvent,
+        TurnCompletedEvent,
+        classify_error,
+    )
+    from castle_steward_engine.workflow import QuotaReading, QuotaSnapshot
+
+    kind, retry = classify_error(
+        "API error 429: Subscription quota exhausted. "
+        "Your usage window resets at 2026-12-07T05:00:23Z."
+    )
+    assert kind == ErrorKind.RATE_LIMIT and retry == "2026-12-07T05:00:23Z"
+    assert classify_error("credentials_unavailable (missing_credentials)")[0] == ErrorKind.AUTH
+
+    def on_step(info: JobInfo) -> None:
+        info.agent_quota(tmp_path)
+
+    wf = _make_workflow(on_step=on_step, workdir=tmp_path)
+    calls = {"decide": 0}
+
+    def handler(ctx: FakeTurnContext) -> FakeTurnOutcome:
+        if ctx.active_turn.expects_tool == "submit_choice":
+            calls["decide"] += 1
+            if calls["decide"] == 1:
+                return FakeTurnOutcome()  # trigger missing-submission nudge warning
+            return FakeTurnOutcome(
+                state="failed",
+                provider_started=True,
+                error=(
+                    "API error 429: Subscription quota exhausted. "
+                    "Your usage window resets at 2026-12-07T05:00:23Z. (rate_limit_error)"
+                ),
+            )
+        return FakeTurnOutcome()
+
+    quota = QuotaSnapshot(
+        by_agent={
+            "claude": QuotaReading(status="credentials_unavailable", reason="missing_credentials"),
+            "grok": QuotaReading(status="ok", blocked=True),
+        }
+    )
+    al = FakeAgentLayer({"demo": wf}, handler, quota=quota)
+    with Engine(state_dir=tmp_path, agent_layer=al, workflows={"demo": wf}) as eng:
+        jid = eng.start("demo", {"items": ["a"]}).job_id
+        with pytest.raises(TurnFailedError, match="429"):
+            eng.run(jid)
+
+        st = eng.inspect(jid)
+        assert st.phase == "failed" and st.warning_count == 3
+        assert eng.store.list_jobs()[0].warning_count == 3
+
+        evs = eng.events(jid)
+        warnings = [e for e in evs if isinstance(e, JobWarningEvent)]
+        assert [w.code for w in warnings] == ["quota_unavailable", "quota_blocked", "turn_nudge"]
+        assert warnings[0].provider == "claude" and "re-authenticate" in warnings[0].message
+
+        failed_turns = [
+            e for e in evs if isinstance(e, TurnCompletedEvent) and e.status == "failed"
+        ]
+        assert len(failed_turns) == 1
+        assert failed_turns[0].error_kind == ErrorKind.RATE_LIMIT
+        assert failed_turns[0].retry_after == "2026-12-07T05:00:23Z"
+        assert failed_turns[0].error is not None and "429" in failed_turns[0].error
+        assert failed_turns[0].al_invocation_id is not None
+
+        db_turn = eng.store.get_latest_turn(jid, failed_turns[0].turn_key)
+        assert db_turn is not None and db_turn.error_kind == "rate_limit"
+        assert db_turn.error is not None and "429" in db_turn.error
+
+        job_failed = [e for e in evs if isinstance(e, JobFailedEvent)]
+        assert len(job_failed) == 1
+        assert job_failed[0].error_kind == ErrorKind.RATE_LIMIT
+        assert job_failed[0].provider == "codex"
+        assert job_failed[0].retry_after == "2026-12-07T05:00:23Z"
+        assert job_failed[0].al_invocation_id == failed_turns[0].al_invocation_id

@@ -626,6 +626,13 @@ def serve(
     agent_layer_executable: str | None = None,
 ) -> None:
     """Start the supervisor and HTTP/SSE daemon until SIGTERM/SIGINT."""
+    pkg_logger = logging.getLogger("castle_steward_engine")
+    if not pkg_logger.handlers and not logging.getLogger().handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+        pkg_logger.addHandler(handler)
+        pkg_logger.setLevel(logging.INFO)
+        pkg_logger.propagate = False
     validate_bind_host(settings.host, allow_non_loopback=settings.allow_non_loopback)
     with Supervisor(
         state_dir,

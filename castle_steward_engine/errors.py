@@ -10,6 +10,21 @@ class EngineError(RuntimeError):
 class TurnFailedError(EngineError):
     """Raised when an agent turn terminates with status other than 'completed'."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        provider: str | None = None,
+        al_invocation_id: str | None = None,
+        error_kind: str | None = None,
+        retry_after: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.provider = provider
+        self.al_invocation_id = al_invocation_id
+        self.error_kind = error_kind
+        self.retry_after = retry_after
+
 
 class IncompleteWorkError(EngineError):
     """Raised when an agent finishes without calling its expected submission tool after a nudge."""

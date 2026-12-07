@@ -91,6 +91,7 @@ class JobSummary(BaseModel):
     phase: Phase
     desired_state: DesiredState
     last_error: str | None = None
+    warning_count: int = 0
     created_at: str
     updated_at: str
     ended_at: str | None = None

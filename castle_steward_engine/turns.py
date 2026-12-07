@@ -19,10 +19,12 @@ from castle_steward_engine.errors import (
     WaitDetachedError,
 )
 from castle_steward_engine.events import (
+    ErrorKind,
     TurnCompletedEvent,
     TurnOutcome,
     TurnStartedEvent,
     TurnTerminalStatus,
+    classify_error,
 )
 from castle_steward_engine.mcp_server import (
     QUESTION_FILENAME,
@@ -108,6 +110,9 @@ def _emit_turn_event(
     node_name: str,
     status: TurnTerminalStatus,
     outcome: TurnOutcome,
+    error: str | None = None,
+    error_kind: ErrorKind | None = None,
+    retry_after: str | None = None,
 ) -> None:
     store.append_event(
         job_id,
@@ -119,6 +124,10 @@ def _emit_turn_event(
         agent=session.agent,
         status=status,
         outcome=outcome,
+        error=error or None,
+        error_kind=error_kind,
+        retry_after=retry_after,
+        al_invocation_id=turn.al_invocation_id or None,
     )
 
 
@@ -129,6 +138,9 @@ def emit_turn_completed(
     *,
     status: TurnTerminalStatus,
     outcome: TurnOutcome,
+    error: str | None = None,
+    error_kind: ErrorKind | None = None,
+    retry_after: str | None = None,
 ) -> None:
     if executed_turn is None:
         return
@@ -141,6 +153,9 @@ def emit_turn_completed(
         node_name=node_name,
         status=status,
         outcome=outcome,
+        error=error,
+        error_kind=error_kind,
+        retry_after=retry_after,
     )
 
 
@@ -427,8 +442,24 @@ def _wait_and_finalize(
             f"Turn {turn_record.turn_key} ({turn_record.al_invocation_id}) "
             "did not confirm termination"
         )
+    turn_error: str | None = None
+    error_kind: ErrorKind | None = None
+    retry_after: str | None = None
+    if final_status != TurnTerminalStatus.COMPLETED:
+        turn_error = (outcome.error or "").strip() or f"Turn ended with status {final_status.value}"
+        if final_status == TurnTerminalStatus.CANCELLED:
+            error_kind = ErrorKind.CANCELLED
+        else:
+            error_kind, retry_after = classify_error(turn_error)
+            if error_kind == ErrorKind.WORKFLOW_ERROR:
+                error_kind = ErrorKind.AGENT_ERROR
     transitioned = context.store.finalize_turn(
-        turn_record.job_id, turn_record.turn_key, turn_record.attempt, final_status
+        turn_record.job_id,
+        turn_record.turn_key,
+        turn_record.attempt,
+        final_status,
+        error=turn_error,
+        error_kind=error_kind.value if error_kind is not None else None,
     )
     if final_status != TurnTerminalStatus.COMPLETED:
         if transitioned:
@@ -438,6 +469,9 @@ def _wait_and_finalize(
                 (session, turn_record),
                 status=final_status,
                 outcome=TurnOutcome(final_status),
+                error=turn_error,
+                error_kind=error_kind,
+                retry_after=retry_after,
             )
         desired_state = context.store.get_job(context.job_id).desired_state
         if desired_state != DesiredState.ACTIVE:
@@ -445,7 +479,11 @@ def _wait_and_finalize(
         detail = f": {outcome.error}" if outcome.error else ""
         raise TurnFailedError(
             f"Turn {turn_record.turn_key} on node {node_name!r} ended with status "
-            f"{final_status!r}{detail}"
+            f"{final_status!r}{detail}",
+            provider=session.agent.agent,
+            al_invocation_id=turn_record.al_invocation_id,
+            error_kind=error_kind.value if error_kind is not None else None,
+            retry_after=retry_after,
         )
     return turn_record.prompt_file.parent
 
@@ -625,9 +663,20 @@ def execute_turn(
     return _wait_and_finalize(context, session, node.name, running.turn), (session, running.turn)
 
 
-def mark_turn_failed(context: RunContext, turn_key: str) -> None:
+def mark_turn_failed(
+    context: RunContext,
+    turn_key: str,
+    *,
+    error: str | None = None,
+    error_kind: str | None = None,
+) -> None:
     latest_turn = context.store.get_latest_turn(context.job_id, turn_key)
     if latest_turn is not None:
         context.store.update_turn_status(
-            context.job_id, turn_key, latest_turn.attempt, TurnStatus.FAILED
+            context.job_id,
+            turn_key,
+            latest_turn.attempt,
+            TurnStatus.FAILED,
+            error=error,
+            error_kind=error_kind,
         )

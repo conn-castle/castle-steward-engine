@@ -1,4 +1,4 @@
-import { escHtml, renderDagSvg } from "/dag.js";
+import { computeNodeRounds, escHtml, humanizeNode, renderDagSvg } from "/dag.js";
 
 const TERMINAL = new Set(["completed", "abandoned"]);
 const PAUSABLE = new Set(["queued", "running", "waiting"]);
@@ -6,7 +6,7 @@ const RESUMABLE = new Set(["paused", "failed"]);
 const NON_ABANDONABLE = new Set(["completed", "abandoned", "abandoning"]);
 const SSE_TYPES = [
   "job_created", "job_started", "job_waiting", "job_pausing", "job_paused", "job_resumed",
-  "job_abandon_requested", "job_abandoned", "job_completed", "job_failed",
+  "job_abandon_requested", "job_abandoned", "job_completed", "job_failed", "job_warning",
   "step_started", "step_completed", "turn_started", "turn_completed",
   "wait_opened", "agent_wait_opened", "wait_withdrawn", "reply_recorded",
 ];
@@ -26,6 +26,7 @@ const state = {
   selectedEvents: [],
   selectedWaitId: null,
   dagOpen: window.innerWidth > 860,
+  warningsOpen: true,
   nodeFilter: null,
   drafts: new Map(),
   dockSignature: "",
@@ -83,6 +84,50 @@ function formatAge(iso) {
 function formatClock(iso) {
   const d = new Date(iso || "");
   return Number.isNaN(d.getTime()) ? "" : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+
+function formatDuration(startIso, endIso) {
+  const a = Date.parse(startIso || "");
+  const b = Date.parse(endIso || "");
+  if (Number.isNaN(a) || Number.isNaN(b) || b < a) return "";
+  const secs = Math.round((b - a) / 1000);
+  if (secs < 1) return "<1s";
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.floor(secs / 60);
+  const rem = secs % 60;
+  if (mins < 60) return rem ? `${mins}m ${rem}s` : `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  const remM = mins % 60;
+  return remM ? `${hrs}h ${remM}m` : `${hrs}h`;
+}
+
+function formatSessionLabel(sessionName) {
+  if (!sessionName) return "";
+  const parts = String(sessionName).split(":").filter(Boolean);
+  if (parts.length <= 1) return parts[0] || "";
+  if (parts[0] === "orchestrator" && parts[1]) return `orchestrator · ${parts[1].replaceAll("_", " ")}`;
+  return parts.join(" · ").replaceAll("_", " ");
+}
+
+function formatAgentModel(agent) {
+  if (!agent) return "agent";
+  const model = agent.model || agent.agent;
+  return agent.reasoning_effort ? `${model} · ${agent.reasoning_effort}` : model;
+}
+
+function formatOutcomeLabel(status, outcome, errorKind) {
+  if (status === "running") return "running";
+  if (status === "failed") return errorKind ? `failed · ${errorKind.replaceAll("_", " ")}` : "failed";
+  if (status === "cancelled") return "cancelled";
+  const labels = {
+    submission: "submitted",
+    question: "asked human",
+    missing: "nudge needed",
+    invalid: "invalid output",
+    failed: "failed",
+    cancelled: "cancelled",
+  };
+  return labels[outcome] || outcome || status;
 }
 
 async function copyToClipboard(text) {
@@ -432,7 +477,8 @@ function connectDeviceSse(dev) {
         if (isSelected && !state.selectedEvents.some((x) => x.seq === ev.seq)) {
           state.selectedEvents.push(ev);
           state.selectedEvents.sort((a, b) => a.seq - b.seq);
-          renderThreadOnly(false);
+          if (ev.type === "job_warning") renderDetail(false);
+          else renderThreadOnly(false);
         }
         scheduleDeviceRefresh(dev, isSelected);
       } catch {
@@ -594,7 +640,7 @@ function renderList() {
               <span class="row-age ${waitTs !== undefined ? "urgent" : ""}">${escHtml(formatAge(ageIso))}</span>
             </div>
             <div class="row-title">${escHtml(jobTitle(job))}</div>
-            <div class="row-meta">${phasePill(job.phase)}<span>${escHtml(job.workflow)} · ${escHtml(shortId(job.job_id))}</span></div>
+            <div class="row-meta">${phasePill(job.phase)}${job.warning_count > 0 ? `<span class="warn-pill" title="${job.warning_count} warning${job.warning_count === 1 ? "" : "s"}">\u26A0 ${job.warning_count}</span>` : ""}<span>${escHtml(job.workflow)} · ${escHtml(shortId(job.job_id))}</span></div>
           </button>`;
       }).join("");
   $("listPane").innerHTML = `
@@ -620,29 +666,183 @@ function renderRef(ref) {
   return "";
 }
 
-function renderEventItem(ev) {
+function buildTimelineItems(events) {
+  const { counts: totalRounds, roundBySeq } = computeNodeRounds(events);
+  const items = [];
+  const openSteps = new Map();
+  const openTurns = new Map();
+
+  for (const ev of events || []) {
+    const round = roundBySeq.get(ev.seq) || 1;
+    const nodeTotal = ev.node ? (totalRounds.get(ev.node) || 1) : 1;
+
+    if (ev.type === "step_started") {
+      const item = { kind: "step", node: ev.node, round, nodeTotal, startedAt: ev.ts, endedAt: null, status: "running" };
+      items.push(item);
+      openSteps.set(ev.node, item);
+      continue;
+    }
+    if (ev.type === "step_completed") {
+      const open = openSteps.get(ev.node);
+      if (open) {
+        open.endedAt = ev.ts;
+        open.status = "completed";
+        openSteps.delete(ev.node);
+      } else {
+        items.push({ kind: "step", node: ev.node, round, nodeTotal, startedAt: ev.ts, endedAt: ev.ts, status: "completed" });
+      }
+      continue;
+    }
+    if (ev.type === "turn_started") {
+      const key = `${ev.turn_key}:${ev.attempt}`;
+      const item = {
+        kind: "turn",
+        node: ev.node,
+        round,
+        nodeTotal,
+        attempt: ev.attempt || 1,
+        sessionName: ev.session_name,
+        agent: ev.agent,
+        startedAt: ev.ts,
+        endedAt: null,
+        status: "running",
+        outcome: null,
+        error: null,
+        errorKind: null,
+        retryAfter: null,
+      };
+      items.push(item);
+      openTurns.set(key, item);
+      continue;
+    }
+    if (ev.type === "turn_completed") {
+      const key = `${ev.turn_key}:${ev.attempt}`;
+      const open = openTurns.get(key);
+      if (open) {
+        open.endedAt = ev.ts;
+        open.status = ev.status;
+        open.outcome = ev.outcome;
+        open.error = ev.error || null;
+        open.errorKind = ev.error_kind || null;
+        open.retryAfter = ev.retry_after || null;
+        openTurns.delete(key);
+      } else {
+        items.push({
+          kind: "turn",
+          node: ev.node,
+          round,
+          nodeTotal,
+          attempt: ev.attempt || 1,
+          sessionName: ev.session_name,
+          agent: ev.agent,
+          startedAt: ev.ts,
+          endedAt: ev.ts,
+          status: ev.status,
+          outcome: ev.outcome,
+          error: ev.error || null,
+          errorKind: ev.error_kind || null,
+          retryAfter: ev.retry_after || null,
+        });
+      }
+      continue;
+    }
+    items.push({ kind: "raw", node: ev.node || null, round, nodeTotal, ev });
+  }
+  return items;
+}
+
+function renderTimelineItem(item) {
+  if (item.kind === "step") {
+    const done = item.status === "completed";
+    const dur = done ? formatDuration(item.startedAt, item.endedAt) : "running";
+    const roundTag = item.nodeTotal > 1 ? `<span class="tl-chip round">Round ${item.round}</span>` : "";
+    return `
+      <div class="tl-step ${done ? "done" : "running"}" data-event-node="${escHtml(item.node)}" title="${escHtml(item.node)}">
+        <span class="tl-icon">${done ? "\u2713" : "\u25CF"}</span>
+        <span class="tl-step-name">${escHtml(humanizeNode(item.node))}</span>
+        ${roundTag}
+        <span class="tl-spacer"></span>
+        ${dur ? `<span class="tl-dur">${escHtml(dur)}</span>` : ""}
+        <span class="tl-time">${escHtml(formatClock(item.startedAt))}</span>
+      </div>`;
+  }
+
+  if (item.kind === "turn") {
+    const tone =
+      item.status === "failed" ? "failed"
+      : item.status === "cancelled" ? "cancelled"
+      : item.status === "running" ? "running"
+      : (item.outcome === "missing" || item.outcome === "invalid") ? "warn"
+      : "done";
+    const icon = { done: "\u2713", running: "\u25CF", warn: "\u26A0", failed: "\u2715", cancelled: "\u25CB" }[tone];
+    const dur = item.endedAt ? formatDuration(item.startedAt, item.endedAt) : "running\u2026";
+    const roundTag = item.nodeTotal > 1 ? `<span class="tl-chip round">Round ${item.round}</span>` : "";
+    const retryTag = item.attempt > 1 ? `<span class="tl-chip warn">Retry #${item.attempt}</span>` : "";
+    const outcomeText = formatOutcomeLabel(item.status, item.outcome, item.errorKind);
+    const errBox = item.error ? `
+      <div class="tl-err ${tone === "warn" ? "warn" : ""}">
+        ${item.errorKind ? `<strong>${escHtml(item.errorKind.replaceAll("_", " "))}:</strong> ` : ""}${escHtml(item.error)}
+        ${item.retryAfter ? `<span class="tl-retry"> · resets ${escHtml(formatClock(item.retryAfter))}</span>` : ""}
+      </div>` : "";
+    return `
+      <div class="tl-card ${tone}" data-event-node="${escHtml(item.node)}" title="${escHtml(item.node)}">
+        <div class="tl-card-head">
+          <div class="tl-card-title">
+            <span class="tl-icon ${tone}">${icon}</span>
+            <strong>${escHtml(humanizeNode(item.node))}</strong>
+            ${roundTag}${retryTag}
+          </div>
+          <div class="tl-card-right">
+            <span class="tl-dur">${escHtml(dur)}</span>
+            <span class="tl-time">${escHtml(formatClock(item.startedAt))}</span>
+          </div>
+        </div>
+        <div class="tl-card-meta">
+          ${item.sessionName ? `<span class="tl-chip">${escHtml(formatSessionLabel(item.sessionName))}</span>` : ""}
+          <span class="tl-chip model">${escHtml(formatAgentModel(item.agent))}</span>
+          <span class="tl-chip outcome ${tone}">${escHtml(outcomeText)}</span>
+        </div>
+        ${errBox}
+      </div>`;
+  }
+
+  const ev = item.ev;
   const time = formatClock(ev.ts);
   const nodeAttr = ev.node ? ` data-event-node="${escHtml(ev.node)}"` : "";
   if (ev.type === "job_created") return `<div class="sys-note">Job created · ${escHtml(ev.workflow)} · ${escHtml(ev.group)} · ${escHtml(time)}</div>`;
-  if (ev.type === "job_failed") return `<div class="error-banner" style="margin:0">Job failed (${escHtml(time)}): ${escHtml(ev.error)}</div>`;
+  if (ev.type === "job_warning") {
+    return `
+      <div class="tl-warn-row"${nodeAttr}>
+        <span class="tl-icon warn">\u26A0</span>
+        <span class="tl-warn-msg">${escHtml(ev.message)}</span>
+        ${ev.provider ? `<span class="tl-chip warn">${escHtml(ev.provider)}</span>` : ""}
+        <span class="tl-time">${escHtml(time)}</span>
+      </div>`;
+  }
+  if (ev.type === "job_failed") {
+    const meta = [ev.error_kind?.replaceAll("_", " "), ev.provider, ev.retry_after ? `resets ${formatClock(ev.retry_after)}` : null].filter(Boolean);
+    return `
+      <div class="error-banner" style="margin:0">
+        <div class="tl-fail-head">
+          <strong>Job failed</strong>
+          ${meta.map((m) => `<span class="tl-chip danger">${escHtml(m)}</span>`).join("")}
+          <span class="tl-spacer"></span>
+          <span class="tl-time">${escHtml(time)}</span>
+        </div>
+        <div class="tl-fail-body">${escHtml(ev.error)}</div>
+      </div>`;
+  }
   if (ev.type.startsWith("job_")) return `<div class="stage-line">${escHtml(ev.type.replaceAll("_", " "))} · ${escHtml(time)}</div>`;
-  if (ev.type === "step_started" || ev.type === "step_completed") {
-    return `<div class="step-row"${nodeAttr}>${ev.type === "step_started" ? "Started" : "Completed"} step <strong>${escHtml(ev.node)}</strong> · ${escHtml(time)}</div>`;
-  }
-  if (ev.type === "turn_started" || ev.type === "turn_completed") {
-    const spec = ev.agent ? [ev.agent.agent, ev.agent.model, ev.agent.reasoning_effort].filter(Boolean).join(" / ") : "agent";
-    const tail = ev.type === "turn_completed" ? ` -> ${ev.status} (${ev.outcome})` : " (running)";
-    return `<div class="step-row"${nodeAttr}>Turn #${escHtml(ev.attempt)} · <strong>${escHtml(ev.node)}</strong> [${escHtml(ev.session_name)}] · ${escHtml(spec)}${escHtml(tail)} · ${escHtml(time)}</div>`;
-  }
-  if (ev.type === "wait_withdrawn") return `<div class="sys-note"${nodeAttr}>Wait withdrawn on ${escHtml(ev.node)} · ${escHtml(time)}</div>`;
+  if (ev.type === "wait_withdrawn") return `<div class="sys-note"${nodeAttr}>Wait withdrawn on ${escHtml(humanizeNode(ev.node))} · ${escHtml(time)}</div>`;
   if (ev.type === "wait_opened" || ev.type === "agent_wait_opened") {
     const w = ev.wait || {};
-    const who = ev.type === "agent_wait_opened" && ev.agent ? `${ev.node} · ${ev.agent.agent}${ev.agent.model ? `/${ev.agent.model}` : ""}` : ev.node;
+    const nodeLabel = humanizeNode(ev.node) + (item.nodeTotal > 1 ? ` · Round ${item.round}` : "");
+    const who = ev.type === "agent_wait_opened" && ev.agent ? `${nodeLabel} · ${formatAgentModel(ev.agent)}` : nodeLabel;
     const targetRef = w.diff || w.page || null;
     const links = (w.links || []).map(renderRef).filter(Boolean).join(" · ");
     return `
       <div class="msg agent"${nodeAttr}>
-        <div class="msg-by">${escHtml(who)} · ${escHtml(w.type || "wait")} · ${escHtml(time)}</div>
+        <div class="msg-by">${escHtml(who)} · ${escHtml((w.type || "wait").replaceAll("_", " "))} · ${escHtml(time)}</div>
         <div class="bubble">
           <div>${escHtml(w.question || "")}</div>
           ${w.context ? `<div class="bubble-detail">${escHtml(w.context)}</div>` : ""}
@@ -660,19 +860,47 @@ function renderEventItem(ev) {
       const n = Array.isArray(r.comments) ? r.comments.length : 0;
       body = `<strong>${r.approved ? "Approved" : "Changes requested"}</strong>${n ? ` · ${n} comment${n === 1 ? "" : "s"}` : ""}${r.summary ? `<div class="bubble-detail">${escHtml(r.summary)}</div>` : ""}`;
     }
-    return `<div class="msg human"${nodeAttr}><div class="msg-by">You · ${escHtml(ev.node)} · ${escHtml(time)}</div><div class="bubble">${body}</div></div>`;
+    return `<div class="msg human"${nodeAttr}><div class="msg-by">You · ${escHtml(humanizeNode(ev.node))} · ${escHtml(time)}</div><div class="bubble">${body}</div></div>`;
   }
   return `<div class="sys-note">${escHtml(ev.type)} · ${escHtml(time)}</div>`;
+}
+
+function renderWarningsPanel(warnings) {
+  if (!warnings.length) return "";
+  const body = state.warningsOpen
+    ? `<div class="warnings-list">${warnings.map((w) => `
+        <div class="warning-item">
+          <span class="tl-icon warn">\u26A0</span>
+          <div class="warning-item-body">
+            <div>${escHtml(w.message)}</div>
+            <div class="warning-item-meta">
+              ${w.provider ? `<span class="tl-chip warn">${escHtml(w.provider)}</span>` : ""}
+              ${w.node ? `<span class="tl-chip">${escHtml(humanizeNode(w.node))}</span>` : ""}
+              <span class="tl-chip">${escHtml(w.code)}</span>
+              <span class="tl-time">${escHtml(formatClock(w.ts))}</span>
+            </div>
+          </div>
+        </div>`).join("")}</div>`
+    : "";
+  return `
+    <div class="warnings-panel">
+      <button type="button" class="warnings-head" id="toggleWarningsBtn" aria-expanded="${state.warningsOpen}">
+        <span>\u26A0 ${warnings.length} warning${warnings.length === 1 ? "" : "s"} (non-fatal)</span>
+        <span>${state.warningsOpen ? "Hide" : "Show"}</span>
+      </button>
+      ${body}
+    </div>`;
 }
 
 function renderThreadOnly(forceScrollBottom = false) {
   const thread = $("detailThread");
   if (!thread) return;
   const nearBottom = forceScrollBottom || thread.scrollHeight - thread.scrollTop - thread.clientHeight < 64;
-  const events = state.nodeFilter ? state.selectedEvents.filter((ev) => ev.node === state.nodeFilter) : state.selectedEvents;
-  thread.innerHTML = events.length === 0
-    ? `<div class="sys-note">${state.nodeFilter ? `No events recorded for node "${escHtml(state.nodeFilter)}" yet.` : "No events recorded yet."}</div>`
-    : events.map(renderEventItem).join("") + (state.eventsTruncated ? `<div class="sys-note">Event history truncated at ${state.selectedEvents.length} events.</div>` : "");
+  const items = buildTimelineItems(state.selectedEvents);
+  const filtered = state.nodeFilter ? items.filter((it) => it.node === state.nodeFilter) : items;
+  thread.innerHTML = filtered.length === 0
+    ? `<div class="sys-note">${state.nodeFilter ? `No events recorded for "${escHtml(humanizeNode(state.nodeFilter))}" yet.` : "No events recorded yet."}</div>`
+    : filtered.map(renderTimelineItem).join("") + (state.eventsTruncated ? `<div class="sys-note">Event history truncated at ${state.selectedEvents.length} events.</div>` : "");
   if (nearBottom) thread.scrollTop = thread.scrollHeight;
 }
 
@@ -756,10 +984,12 @@ function renderDetail(forceDock = false) {
     return;
   }
   if (!$("detailHeader")) {
-    pane.innerHTML = `<div id="detailHeader"></div><div id="detailDag"></div><div id="detailFilter"></div><div id="detailError"></div><div class="thread" id="detailThread"></div><div id="detailDock"></div>`;
+    pane.innerHTML = `<div id="detailHeader"></div><div id="detailDag"></div><div id="detailFilter"></div><div id="detailError"></div><div id="detailWarnings"></div><div class="thread" id="detailThread"></div><div id="detailDock"></div>`;
   }
   const wf = dev.workflowMap.get(job.workflow);
   const dis = state.busyAction ? "disabled" : "";
+  const warnings = state.selectedEvents.filter((ev) => ev.type === "job_warning");
+  const warnCount = Math.max(warnings.length, job.warning_count || 0);
   $("detailHeader").innerHTML = `
     <div class="detail-header">
       <div>
@@ -770,6 +1000,7 @@ function renderDetail(forceDock = false) {
           ${state.devices.length > 1 ? `<span class="device-tag">${escHtml(dev.name)}</span>` : ""}
           <span>${escHtml(job.workflow)}</span>
           <button type="button" class="copy-id-btn" data-copy-id="${escHtml(job.job_id)}" title="Copy full job ID: ${escHtml(job.job_id)}">${escHtml(shortId(job.job_id))} · Copy</button>
+          ${warnCount > 0 ? `<button type="button" class="warn-chip" data-toggle-warnings title="Toggle non-fatal warnings">\u26A0 ${warnCount} warning${warnCount === 1 ? "" : "s"}</button>` : ""}
           <span>updated ${escHtml(formatAge(job.updated_at))}</span>
         </div>
       </div>
@@ -796,12 +1027,13 @@ function renderDetail(forceDock = false) {
 
   $("detailFilter").innerHTML = state.nodeFilter ? `
     <div class="filter-banner">
-      <span>Filtered to node: <strong>${escHtml(state.nodeFilter)}</strong></span>
+      <span>Filtered to step: <strong>${escHtml(humanizeNode(state.nodeFilter))}</strong> <code>${escHtml(state.nodeFilter)}</code></span>
       <button type="button" class="text-btn" id="clearNodeFilterBtn">Show All</button>
     </div>` : "";
 
   const errText = state.errorBanner || job.last_error;
   $("detailError").innerHTML = errText ? `<div class="error-banner" role="alert">${escHtml(errText)}</div>` : "";
+  $("detailWarnings").innerHTML = renderWarningsPanel(warnings);
 
   const sig = `${dev.id}|${job.job_id}|${state.selectedWaitId || ""}|${unansweredWaits().map((w) => `${w.wait_id}:${w.wait.version || ""}`).join(",")}`;
   if (forceDock || sig !== state.dockSignature) {
@@ -1026,6 +1258,11 @@ function wireEvents() {
   $("detailPane").addEventListener("click", (e) => {
     if (e.target.closest("#mobileBackBtn")) { $("shell").classList.remove("show-detail"); return; }
     if (e.target.closest("#toggleDagBtn")) { state.dagOpen = !state.dagOpen; renderDetail(false); return; }
+    if (e.target.closest("#toggleWarningsBtn") || e.target.closest("[data-toggle-warnings]")) {
+      state.warningsOpen = !state.warningsOpen;
+      renderDetail(false);
+      return;
+    }
     if (e.target.closest("#clearNodeFilterBtn")) { state.nodeFilter = null; renderDetail(false); return; }
     const copyBtn = e.target.closest("[data-copy-id]");
     if (copyBtn) {

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+import logging
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Annotated, Any, cast
@@ -10,11 +11,13 @@ from typing import Annotated, Any, cast
 from langgraph.errors import GraphDrained, GraphInterrupt
 from langgraph.runtime import Runtime
 from langgraph.types import Interrupt, interrupt
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 
 from castle_steward_engine.errors import EngineError, IncompleteWorkError
 from castle_steward_engine.events import (
     AgentWaitOpenedEvent,
+    ErrorKind,
+    JobWarningEvent,
     StepEvent,
     TurnOutcome,
     TurnTerminalStatus,
@@ -43,12 +46,72 @@ from castle_steward_engine.workflow import (
     CHECK_DONE_TOOL_NAME,
     AgentNode,
     JobInfo,
+    QuotaSnapshot,
     StepNode,
     Turn,
     WaitNode,
 )
 
+logger = logging.getLogger(__name__)
 _WAIT_ADAPTER: TypeAdapter[Wait] = TypeAdapter(Wait)
+
+
+def _emit_job_warning(
+    context: RunContext,
+    *,
+    code: str,
+    message: str,
+    node: str | None = None,
+    provider: str | None = None,
+    details: Mapping[str, JsonValue] | None = None,
+) -> None:
+    context.emit(
+        JobWarningEvent,
+        code=code,
+        message=message,
+        node=node,
+        provider=provider,
+        details=dict(details) if details else {},
+    )
+    logger.warning(
+        "Job %s warning [%s] node=%s provider=%s: %s",
+        context.job_id,
+        code,
+        node or "-",
+        provider or "-",
+        message,
+    )
+
+
+def _emit_quota_warnings(context: RunContext, node_name: str, snapshot: QuotaSnapshot) -> None:
+    for agent, reading in sorted(snapshot.by_agent.items()):
+        if reading.status is not None and reading.status != "ok":
+            reason = f" ({reading.reason})" if reading.reason else ""
+            hint = (
+                f" — re-authenticate {agent} in this repository"
+                if reading.status == "credentials_unavailable"
+                else ""
+            )
+            _emit_job_warning(
+                context,
+                code="quota_unavailable",
+                message=f"{agent} quota {reading.status}{reason}{hint}",
+                node=node_name,
+                provider=agent,
+                details={
+                    "status": reading.status,
+                    **({"reason": reading.reason} if reading.reason else {}),
+                },
+            )
+        elif reading.blocked:
+            _emit_job_warning(
+                context,
+                code="quota_blocked",
+                message=f"{agent} subscription quota is currently blocked — skipped during routing",
+                node=node_name,
+                provider=agent,
+                details={"blocked": True},
+            )
 
 
 def _raise_if_draining(runtime: Runtime[RunContext]) -> None:
@@ -257,18 +320,32 @@ def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[RunContext]) -
                     executed_turn,
                     status=TurnTerminalStatus.COMPLETED,
                     outcome=TurnOutcome.INVALID,
+                    error=detail,
+                    error_kind=ErrorKind.INCOMPLETE,
+                )
+                _emit_job_warning(
+                    context,
+                    code="turn_nudge",
+                    message=(
+                        f"Agent submission on {node.name} was invalid; nudging to retry ({detail})"
+                    ),
+                    node=node.name,
+                    provider=executed_turn[0].agent.agent if executed_turn else None,
+                    details={"outcome": "invalid"},
                 )
                 nudged = True
                 prompt = _invalid_outcome_nudge(expects_tool, detail)
                 round_index += 1
                 continue
-            mark_turn_failed(context, turn_key)
+            mark_turn_failed(context, turn_key, error=detail, error_kind=ErrorKind.INCOMPLETE.value)
             emit_turn_completed(
                 context,
                 node.name,
                 executed_turn,
                 status=TurnTerminalStatus.FAILED,
                 outcome=TurnOutcome.INVALID,
+                error=detail,
+                error_kind=ErrorKind.INCOMPLETE,
             )
             target = expects_tool or CHECK_DONE_TOOL_NAME
             raise IncompleteWorkError(
@@ -315,21 +392,39 @@ def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[RunContext]) -
                 executed_turn,
                 status=TurnTerminalStatus.COMPLETED,
                 outcome=TurnOutcome.MISSING,
+                error=f"Turn ended without calling {expects_tool or CHECK_DONE_TOOL_NAME}",
+                error_kind=ErrorKind.INCOMPLETE,
+            )
+            _emit_job_warning(
+                context,
+                code="turn_nudge",
+                message=(
+                    f"Agent finished {node.name} without calling "
+                    f"{expects_tool or CHECK_DONE_TOOL_NAME}; nudging to complete"
+                ),
+                node=node.name,
+                provider=executed_turn[0].agent.agent if executed_turn else None,
+                details={"outcome": "missing"},
             )
             nudged = True
             prompt = _missing_outcome_nudge(expects_tool)
             round_index += 1
             continue
-        mark_turn_failed(context, turn_key)
+        target = expects_tool or CHECK_DONE_TOOL_NAME
+        missing_err = f"Node {node.name!r} ended without calling {target} after nudge."
+        mark_turn_failed(
+            context, turn_key, error=missing_err, error_kind=ErrorKind.INCOMPLETE.value
+        )
         emit_turn_completed(
             context,
             node.name,
             executed_turn,
             status=TurnTerminalStatus.FAILED,
             outcome=TurnOutcome.MISSING,
+            error=missing_err,
+            error_kind=ErrorKind.INCOMPLETE,
         )
-        target = expects_tool or CHECK_DONE_TOOL_NAME
-        raise IncompleteWorkError(f"Node {node.name!r} ended without calling {target} after nudge.")
+        raise IncompleteWorkError(missing_err)
 
 
 def build_field_validators(state_cls: type[BaseModel]) -> dict[str, TypeAdapter[Any]]:
@@ -367,12 +462,26 @@ def make_step_runner(
         _raise_if_draining(runtime)
         context = runtime.context
         context.emit(StepEvent, type="step_started", node=node.name)
+
+        def _quota_with_warnings(workdir: Path | None) -> QuotaSnapshot:
+            snapshot = context.agent_layer.quota(workdir)
+            _emit_quota_warnings(context, node.name, snapshot)
+            return snapshot
+
         job_info = JobInfo(
             job_id=context.job_id,
             artifacts_dir=context.artifacts_dir,
             _options_fn=context.agent_layer.options,
-            _quota_fn=context.agent_layer.quota,
+            _quota_fn=_quota_with_warnings,
             _check_stop_fn=lambda: _raise_if_draining(runtime),
+            _warn_fn=lambda code, message, provider, details: _emit_job_warning(
+                context,
+                code=code,
+                message=message,
+                node=node.name,
+                provider=provider,
+                details=details,
+            ),
         )
         update = _validate_state_update(node.name, validators, node.fn(state, job_info))
         context.emit(StepEvent, type="step_completed", node=node.name)

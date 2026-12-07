@@ -99,6 +99,66 @@ function computeLayout(workflow, edges) {
   return { pos, width, height };
 }
 
+export function humanizeNode(name) {
+  if (!name) return "";
+  const acronyms = { pr: "PR", html: "HTML", ci: "CI", mcp: "MCP", api: "API" };
+  return String(name)
+    .split("_")
+    .filter(Boolean)
+    .map((word, idx) => {
+      const lower = word.toLowerCase();
+      if (acronyms[lower]) return acronyms[lower];
+      return idx === 0 ? lower[0].toUpperCase() + lower.slice(1) : lower;
+    })
+    .join(" ");
+}
+
+export function computeNodeRounds(events) {
+  const counts = new Map();
+  const roundBySeq = new Map();
+  let activeTurnNode = null;
+  let waveSessions = new Set();
+
+  for (const ev of events || []) {
+    const node = ev.node;
+    if (!node) continue;
+
+    if (ev.type === "turn_started") {
+      if ((ev.attempt || 1) === 1) {
+        const key = ev.session_name || ev.turn_key || String(ev.seq);
+        if (activeTurnNode !== node || waveSessions.has(key)) {
+          counts.set(node, (counts.get(node) || 0) + 1);
+          activeTurnNode = node;
+          waveSessions = new Set([key]);
+        } else {
+          waveSessions.add(key);
+        }
+      }
+      roundBySeq.set(ev.seq, counts.get(node) || 1);
+      continue;
+    }
+
+    if (ev.type === "turn_completed") {
+      roundBySeq.set(ev.seq, counts.get(node) || 1);
+      continue;
+    }
+
+    if (activeTurnNode !== null && node !== activeTurnNode) {
+      activeTurnNode = null;
+      waveSessions = new Set();
+    }
+
+    if (ev.type === "step_started" || ev.type === "wait_opened" || ev.type === "agent_wait_opened") {
+      const next = (counts.get(node) || 0) + 1;
+      counts.set(node, next);
+      roundBySeq.set(ev.seq, next);
+    } else {
+      roundBySeq.set(ev.seq, counts.get(node) || 1);
+    }
+  }
+  return { counts, roundBySeq };
+}
+
 function deriveNodeStates(job, events) {
   const waitNodes = new Set(
     (job.pending_waits || []).filter((w) => !w.answered).map((w) => w.node),
@@ -128,6 +188,7 @@ export function renderDagSvg(workflow, job, events, selectedNode) {
   const edges = collectEdges(workflow);
   const { pos, width, height } = computeLayout(workflow, edges);
   const { waitNodes, currentNodes, doneNodes } = deriveNodeStates(job, events);
+  const { counts: nodeCounts } = computeNodeRounds(events);
 
   let backCount = 0;
   let extraBottom = 0;
@@ -185,13 +246,25 @@ export function renderDagSvg(workflow, job, events, selectedNode) {
     const classes = ["dag-node", state];
     if (selectedNode === node.name) classes.push("selected");
     const kindText = node.role ? `${node.kind} · ${node.role}` : node.kind;
-    const titleText = `${node.name} (${kindText}) — ${state}`;
+    const rounds = nodeCounts.get(node.name) || 0;
+    const roundSuffix = rounds > 1 ? ` · ${rounds} rounds` : "";
+    const titleText = `${humanizeNode(node.name)} (${kindText}) — ${state}${roundSuffix}`;
+    const badgeLabel = `\u00D7${rounds}`;
+    const badgeW = Math.max(22, badgeLabel.length * 6.5 + 10);
+    const badgeMarkup =
+      rounds > 1
+        ? `<g class="dag-loop-badge">` +
+          `<rect x="${x + NODE_W - badgeW - 4}" y="${y - 8}" width="${badgeW}" height="16" rx="8" ry="8" />` +
+          `<text x="${x + NODE_W - badgeW / 2 - 4}" y="${y + 3}" text-anchor="middle">${escHtml(badgeLabel)}</text>` +
+          `</g>`
+        : "";
     nodeMarkup.push(
       `<g class="${classes.join(" ")}" data-node="${escHtml(node.name)}" role="button" tabindex="0" aria-label="${escHtml(titleText)}">` +
         `<title>${escHtml(titleText)}</title>` +
         `<rect x="${x}" y="${y}" width="${NODE_W}" height="${NODE_H}" rx="2" ry="2" />` +
         `<text class="dag-name" x="${x + 10}" y="${y + 18}">${escHtml(truncateLabel(node.name))}</text>` +
         `<text class="dag-kind" x="${x + 10}" y="${y + 33}">${escHtml(truncateLabel(kindText, 22))}</text>` +
+        badgeMarkup +
         `</g>`,
     );
   }

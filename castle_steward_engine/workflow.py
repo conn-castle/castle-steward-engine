@@ -196,6 +196,9 @@ class JobInfo:
     )
     _quota_fn: Callable[[Path | None], QuotaSnapshot] = field(repr=False, compare=False)
     _check_stop_fn: Callable[[], None] = field(repr=False, compare=False)
+    _warn_fn: Callable[[str, str, str | None, Mapping[str, JsonValue] | None], None] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     def available_agents(self, workdir: Path | None = None) -> dict[str, AvailableAgent]:
         """Return available agents reported by Agent Layer for `workdir`."""
@@ -208,6 +211,18 @@ class JobInfo:
     def check_stop(self) -> None:
         """Raise cooperatively to stop the step if a stop has been requested."""
         self._check_stop_fn()
+
+    def warn(
+        self,
+        code: str,
+        message: str,
+        *,
+        provider: str | None = None,
+        details: Mapping[str, JsonValue] | None = None,
+    ) -> None:
+        """Record a non-fatal structured warning event for this job."""
+        if self._warn_fn is not None:
+            self._warn_fn(code, message, provider, details)
 
 
 @dataclass(frozen=True)

@@ -17,7 +17,7 @@ from uuid import UUID
 from castle_steward_engine.agent_layer import AgentLayer, AgentLayerClient
 from castle_steward_engine.engine import Engine
 from castle_steward_engine.errors import EngineError, JobBusyError, SupervisorBusyError
-from castle_steward_engine.events import JobFailedEvent
+from castle_steward_engine.events import JobFailedEvent, classify_error
 from castle_steward_engine.fsutil import LOCK_FILE_MODE
 from castle_steward_engine.status import DesiredState, JobStatus, Phase
 from castle_steward_engine.store import Store
@@ -203,7 +203,15 @@ class Supervisor:
                     and not job.last_error
                 ):
                     self.store.set_last_error(job_id, message)
-                    self.store.append_event(job_id, JobFailedEvent, error=message)
+                    error_kind, retry_after = classify_error(message)
+                    self.store.append_event(
+                        job_id,
+                        JobFailedEvent,
+                        error=message,
+                        error_kind=error_kind,
+                        retry_after=retry_after,
+                    )
+                    logger.error("Job %s runner crash [%s]: %s", job_id, error_kind.value, message)
         except JobBusyError:
             return
 
@@ -312,6 +320,7 @@ class Supervisor:
                 if job_id in self._active and self._active[job_id] is handle:
                     del self._active[job_id]
                     if rc not in (None, 0):
+                        logger.warning("Job %s detached runner exited with code %s", job_id, rc)
                         try:
                             self._record_runner_crash(job_id, f"Runner exited with code {rc}")
                         except Exception:

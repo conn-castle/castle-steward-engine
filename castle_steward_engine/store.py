@@ -222,6 +222,8 @@ class TurnRecord(_StoreBase, table=True):
     prompt_path: str
     created_at: str
     completed_at: str | None = None
+    error: str | None = None
+    error_kind: str | None = None
 
     @property
     def prompt_file(self) -> Path:
@@ -498,6 +500,13 @@ class Store:
                     .distinct()
                 ).all()
             )
+            warning_counts = dict(
+                session.exec(
+                    select(EventRecord.job_id, func.count())
+                    .where(col(EventRecord.type) == "job_warning")
+                    .group_by(col(EventRecord.job_id))
+                ).all()
+            )
         summaries: list[JobSummary] = []
         for row in rows:
             derived = derive_phase(
@@ -518,6 +527,7 @@ class Store:
                     phase=derived,
                     desired_state=row.desired_state,
                     last_error=row.last_error,
+                    warning_count=int(warning_counts.get(row.job_id, 0)),
                     created_at=row.created_at,
                     updated_at=row.updated_at,
                     ended_at=row.ended_at,
@@ -612,6 +622,17 @@ class Store:
         )
         with self._read_session() as session:
             return list(session.exec(stmt).all())
+
+    def count_job_warnings(self, job_id: UUID) -> int:
+        """Return total `job_warning` events persisted for `job_id`."""
+        with self._read_session() as session:
+            total = session.exec(
+                select(func.count()).where(
+                    col(EventRecord.job_id) == job_id,
+                    col(EventRecord.type) == "job_warning",
+                )
+            ).one()
+            return int(total or 0)
 
     def latest_event_id(self) -> int:
         """Return the highest global `events.id` persisted in `engine.db` (or `0`)."""
@@ -881,8 +902,16 @@ class Store:
         turn_key: str,
         attempt: int,
         status: TurnTerminalStatus,
+        *,
+        error: str | None = None,
+        error_kind: str | None = None,
     ) -> bool:
         """Atomically transition an active (`reserved`/`running`) turn to a terminal status."""
+        values: dict[str, Any] = {"status": status, "completed_at": utc_now()}
+        if error is not None:
+            values["error"] = error
+        if error_kind is not None:
+            values["error_kind"] = error_kind
         with self._write_session() as session:
             result = session.exec(
                 update(TurnRecord)
@@ -892,7 +921,7 @@ class Store:
                     col(TurnRecord.attempt) == attempt,
                     col(TurnRecord.status).in_((TurnStatus.RESERVED, TurnStatus.RUNNING)),
                 )
-                .values(status=status, completed_at=utc_now())
+                .values(**values)
             )
             session.commit()
             return bool(result.rowcount)
@@ -972,12 +1001,19 @@ class Store:
         turn_key: str,
         attempt: int,
         status: TurnStatus,
+        *,
+        error: str | None = None,
+        error_kind: str | None = None,
     ) -> TurnRecord:
         with self._write_session() as session:
             turn = session.get(TurnRecord, (job_id, turn_key, attempt))
             if turn is None:
                 raise LookupError(f"Unknown turn {turn_key!r} (attempt {attempt}) for job {job_id}")
             turn.status = status
+            if error is not None:
+                turn.error = error
+            if error_kind is not None:
+                turn.error_kind = error_kind
             session.commit()
             return turn
 

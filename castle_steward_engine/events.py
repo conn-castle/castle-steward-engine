@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from enum import StrEnum
 from typing import Annotated, Literal
 from uuid import UUID
@@ -11,6 +12,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    JsonValue,
     StrictInt,
     TypeAdapter,
     ValidationError,
@@ -20,6 +22,60 @@ from castle_steward_engine.waits import NonBlankStr, Wait, WaitReply
 from castle_steward_engine.workflow import AgentSpec
 
 _EVENT_MODEL_CONFIG = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
+
+
+class ErrorKind(StrEnum):
+    RATE_LIMIT = "rate_limit"
+    AUTH = "auth"
+    INCOMPLETE = "incomplete"
+    CANCELLED = "cancelled"
+    TIMEOUT = "timeout"
+    AGENT_ERROR = "agent_error"
+    WORKFLOW_ERROR = "workflow_error"
+
+
+_RESETS_AT_RE = re.compile(
+    r"resets?\s+at\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))",
+    re.IGNORECASE,
+)
+
+
+def classify_error(
+    message: str, *, exc: BaseException | None = None
+) -> tuple[ErrorKind, str | None]:
+    """Classify a failure into a structured `ErrorKind` and optional `retry_after` timestamp."""
+    lower = message.lower()
+    retry_match = _RESETS_AT_RE.search(message)
+    retry_after = retry_match.group(1) if retry_match else None
+
+    if (
+        "429" in lower
+        or "rate_limit" in lower
+        or "rate limit" in lower
+        or "quota exhausted" in lower
+        or "too many requests" in lower
+    ):
+        return ErrorKind.RATE_LIMIT, retry_after
+    if (
+        "credentials_unavailable" in lower
+        or "missing_credentials" in lower
+        or "reauth_required" in lower
+        or "unauthorized" in lower
+        or "authentication" in lower
+        or "api error 401" in lower
+        or "api error 403" in lower
+    ):
+        return ErrorKind.AUTH, retry_after
+    exc_name = type(exc).__name__ if exc is not None else ""
+    if exc_name == "IncompleteWorkError":
+        return ErrorKind.INCOMPLETE, retry_after
+    if "timed out" in lower or "timeout" in lower:
+        return ErrorKind.TIMEOUT, retry_after
+    if "cancelled" in lower or "canceled" in lower:
+        return ErrorKind.CANCELLED, retry_after
+    if exc_name in ("TurnFailedError", "AgentLayerError", "NoProviderConversationError"):
+        return ErrorKind.AGENT_ERROR, retry_after
+    return ErrorKind.WORKFLOW_ERROR, retry_after
 
 
 class TurnTerminalStatus(StrEnum):
@@ -71,6 +127,19 @@ class JobEvent(EventBase):
 class JobFailedEvent(EventBase):
     type: Literal["job_failed"] = "job_failed"
     error: NonBlankStr
+    error_kind: ErrorKind | None = None
+    provider: NonBlankStr | None = None
+    retry_after: NonBlankStr | None = None
+    al_invocation_id: NonBlankStr | None = None
+
+
+class JobWarningEvent(EventBase):
+    type: Literal["job_warning"] = "job_warning"
+    code: NonBlankStr
+    message: NonBlankStr
+    node: NonBlankStr | None = None
+    provider: NonBlankStr | None = None
+    details: dict[str, JsonValue] = Field(default_factory=dict)
 
 
 class StepEvent(EventBase):
@@ -94,6 +163,10 @@ class TurnCompletedEvent(_TurnEvent):
     type: Literal["turn_completed"] = "turn_completed"
     status: TurnTerminalStatus
     outcome: TurnOutcome
+    error: NonBlankStr | None = None
+    error_kind: ErrorKind | None = None
+    retry_after: NonBlankStr | None = None
+    al_invocation_id: NonBlankStr | None = None
 
 
 class _WaitOpenedBase(EventBase):
@@ -129,6 +202,7 @@ RunEvent = Annotated[
     JobCreatedEvent
     | JobEvent
     | JobFailedEvent
+    | JobWarningEvent
     | StepEvent
     | TurnStartedEvent
     | TurnCompletedEvent
@@ -152,10 +226,12 @@ def parse_run_event(payload_json: str) -> RunEvent:
 
 __all__ = [
     "AgentWaitOpenedEvent",
+    "ErrorKind",
     "EventBase",
     "JobCreatedEvent",
     "JobEvent",
     "JobFailedEvent",
+    "JobWarningEvent",
     "ReplyRecordedEvent",
     "RunEvent",
     "StepEvent",
@@ -165,5 +241,6 @@ __all__ = [
     "TurnTerminalStatus",
     "WaitOpenedEvent",
     "WaitWithdrawnEvent",
+    "classify_error",
     "parse_run_event",
 ]

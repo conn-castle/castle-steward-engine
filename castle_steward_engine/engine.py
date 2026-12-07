@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
 from collections.abc import Mapping
@@ -23,17 +24,20 @@ from castle_steward_engine.errors import (
     JobBusyError,
     JobStateError,
     StaleWaitError,
+    TurnFailedError,
     UnknownWaitError,
     WaitDetachedError,
     WorkflowNotFoundError,
 )
 from castle_steward_engine.events import (
+    ErrorKind,
     JobCreatedEvent,
     JobEvent,
     JobFailedEvent,
     ReplyRecordedEvent,
     RunEvent,
     WaitWithdrawnEvent,
+    classify_error,
     parse_run_event,
 )
 from castle_steward_engine.graph_builder import build_state_graph
@@ -60,6 +64,7 @@ from castle_steward_engine.workflow import Workflow, load_workflow, load_workflo
 
 _JSON_ADAPTER: TypeAdapter[Any] = TypeAdapter(Any)
 _WAIT_ADAPTER: TypeAdapter[Wait] = TypeAdapter(Wait)
+logger = logging.getLogger(__name__)
 
 
 class _StoreRunControl(RunControl):
@@ -233,6 +238,7 @@ class Engine:
             phase=phase,
             desired_state=resolved_job.desired_state,
             last_error=resolved_job.last_error,
+            warning_count=self.store.count_job_warnings(job_id),
             next_nodes=list(snapshot.next),
             pending_waits=pending_waits,
             active_turns=active_turns,
@@ -500,13 +506,39 @@ class Engine:
         exc: Exception,
     ) -> None:
         error_message = f"{type(exc).__name__}: {exc}"
+        error_kind, retry_after = classify_error(error_message, exc=exc)
+        provider: str | None = None
+        al_invocation_id: str | None = None
+        if isinstance(exc, TurnFailedError):
+            provider = exc.provider
+            al_invocation_id = exc.al_invocation_id
+            if exc.error_kind is not None:
+                error_kind = ErrorKind(exc.error_kind)
+            if exc.retry_after is not None:
+                retry_after = exc.retry_after
+        logger.error(
+            "Job %s failed [%s] provider=%s invocation=%s: %s",
+            job_id,
+            error_kind.value,
+            provider or "-",
+            al_invocation_id or "-",
+            error_message,
+        )
         self.store.set_last_error(job_id, error_message)
         try:
             self._prune_stale_waits(job_id, graph.get_state(config))
         except Exception as prune_exc:
             exc.add_note(f"Failed to prune stale waits after error: {prune_exc}")
         try:
-            self._emit(job_id, JobFailedEvent, error=error_message)
+            self._emit(
+                job_id,
+                JobFailedEvent,
+                error=error_message,
+                error_kind=error_kind,
+                provider=provider,
+                retry_after=retry_after,
+                al_invocation_id=al_invocation_id,
+            )
         except Exception as emit_exc:
             exc.add_note(f"Failed to append JobFailedEvent: {emit_exc}")
 
