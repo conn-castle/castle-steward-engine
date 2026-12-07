@@ -443,6 +443,31 @@ def test_dashboard_static_ui_and_api_404(tmp_path: Path) -> None:
         assert missing.json()["error"] == "HTTPException"
 
 
+def test_dashboard_markdown() -> None:
+    root = Path(__file__).resolve().parents[1]
+    for filename in ("app.js", "markdown.js"):
+        path = root / "castle_steward_engine" / "ui" / filename
+        result = subprocess.run(
+            ["node", "--input-type=module", "--check"],
+            input=path.read_text(encoding="utf-8"),
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert result.returncode == 0, f"{path}:\n{result.stderr}"
+
+    result = subprocess.run(
+        ["node", "--experimental-vm-modules", "--test", "tests/test_markdown.mjs"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_devices_crud_cors_and_tailscale_discovery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
