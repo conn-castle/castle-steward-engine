@@ -88,8 +88,6 @@ aside.rail { background: var(--rail); border-right: 1px solid var(--pane-border)
 .dev-dot.reconnecting { background: var(--wait); }
 .dev-dot.offline { background: var(--text-3); opacity: 0.55; }
 .device-tag { display: inline-flex; align-items: center; gap: 5px; font-family: var(--mono); font-size: 10px; padding: 1px 6px; border: 1px solid var(--line-soft); border-radius: var(--radius-ctl); color: var(--text-2); background: var(--canvas); }
-.copy-id-btn { border: 1px solid var(--line-soft); background: var(--canvas); color: var(--text-2); border-radius: var(--radius-ctl); padding: 1px 6px; font-family: var(--mono); font-size: 11px; cursor: pointer; }
-.copy-id-btn:hover { background: var(--hover); color: var(--text); border-color: var(--line); }
 .manage-dev-list { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
 .manage-dev-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 10px; border: 1px solid var(--line-soft); border-radius: var(--radius-ctl); background: var(--elev); }
 .manage-dev-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
@@ -146,16 +144,22 @@ section.list-pane { background: var(--list); border-right: 1px solid var(--pane-
 section.detail-pane { display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; background: var(--canvas); }
 #detailHeader, #detailDag, #detailFilter, #detailError, #detailWarnings, #detailDock { flex-shrink: 0; }
 .detail-header { padding: 14px 22px; border-bottom: 1px solid var(--pane-border); display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.detail-heading { min-width: 0; max-width: 100%; }
 .detail-title { font-size: 15.5px; font-weight: 700; margin: 0 0 5px; letter-spacing: -0.01em; }
 [data-family="classic"] .detail-title { font-weight: 600; }
 .detail-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-family: var(--mono); font-size: 11px; color: var(--text-3); text-transform: var(--caps); }
-.detail-actions { display: flex; gap: 8px; flex-shrink: 0; align-items: center; }
+.detail-checkout, .detail-id { text-transform: none; }
+.detail-checkout { max-width: min(32ch, 100%); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); }
+.detail-actions { position: relative; display: flex; gap: 8px; flex-shrink: 0; align-items: center; }
 .text-btn { border: 1px solid var(--line); border-radius: var(--radius-ctl); background: var(--canvas); padding: 4px 9px; font-family: var(--mono); font-size: 11px; text-transform: var(--caps); cursor: pointer; color: var(--text); font-weight: 600; }
 [data-family="classic"] .text-btn { border-color: var(--line-soft); padding: 4px 10px; font-family: var(--font); font-size: 12px; color: var(--text-2); }
 .text-btn:hover { background: var(--hover); color: var(--text); }
 .text-btn.active { background: var(--nav-active-bg); color: var(--nav-active-text); border-color: var(--nav-active-bg); }
 .text-btn.danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, var(--line-soft)); }
 .text-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.text-btn.copy-id-btn { display: grid; place-items: center; width: 26px; min-height: 24px; padding: 0; }
+.copy-id-status { position: absolute; top: calc(100% + 4px); right: 0; z-index: 1; white-space: nowrap; }
+.copy-id-status:not(:empty) { padding: 3px 6px; border: 1px solid var(--line-soft); border-radius: var(--radius-ctl); background: var(--elev); color: var(--text); font-size: 11px; }
 
 .dag-panel { border-bottom: 1px solid var(--line-soft); background: var(--list); padding: 10px 22px 12px; }
 .dag-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 8px; font-family: var(--mono); font-size: 10.5px; color: var(--text-3); text-transform: var(--caps); }
@@ -297,6 +301,7 @@ button.secondary { background: var(--canvas); color: var(--text); border: 1px so
   .shell:not(.show-detail) section.detail-pane { display: none; }
   section.detail-pane { overflow-y: auto; }
   .detail-header { flex-direction: column; gap: 8px; }
+  .detail-actions { align-self: flex-end; }
   .mobile-back { display: inline-block; margin-bottom: 6px; }
   .detail-header, .thread, .wait-dock, .dag-panel, .filter-banner { padding-left: 14px; padding-right: 14px; }
   .error-banner, .warnings-panel { margin-left: 14px; margin-right: 14px; }

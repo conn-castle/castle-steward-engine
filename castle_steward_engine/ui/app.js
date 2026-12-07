@@ -1010,16 +1010,22 @@ function renderDetail(forceDock = false) {
   const warnings = state.selectedEvents.filter((ev) => ev.type === "job_warning");
   const warnCount = Math.max(warnings.length, job.warning_count || 0);
   const devDotClass = dev.status === "live" ? "live" : (dev.status === "offline" ? "offline" : "reconnecting");
+  const checkout = job.state?.input?.checkout;
+  const checkoutName = typeof checkout === "string"
+    ? checkout.split(checkout.startsWith("/") ? "/" : "\\").filter(Boolean).at(-1) || checkout
+    : "";
+  const copyIdLabel = escHtml(`Copy job ID: ${job.job_id}`);
   $("detailHeader").innerHTML = `
     <div class="detail-header">
-      <div>
+      <div class="detail-heading">
         <button type="button" class="text-btn mobile-back" id="mobileBackBtn">\u2190 Jobs</button>
         <h2 class="detail-title">${escHtml(jobTitle(job))}</h2>
         <div class="detail-meta">
           ${phasePill(job.phase)}<span>${escHtml(job.group)}</span>
           <span class="device-tag" title="Running on ${escHtml(dev.name)} (${escHtml(dev.status)})"><span class="dev-dot ${devDotClass}"></span>${escHtml(dev.name)}</span>
           <span>${escHtml(job.workflow)}</span>
-          <button type="button" class="copy-id-btn" data-copy-id="${escHtml(job.job_id)}" title="Copy full job ID: ${escHtml(job.job_id)}">${escHtml(shortId(job.job_id))} · Copy</button>
+          ${checkoutName ? `<span class="detail-checkout" title="${escHtml(checkout)}">${escHtml(checkoutName)}</span>` : ""}
+          <span class="detail-id">${escHtml(shortId(job.job_id))}</span>
           ${warnCount > 0 ? `<button type="button" class="warn-chip" data-toggle-warnings title="Toggle non-fatal warnings">\u26A0 ${warnCount} warning${warnCount === 1 ? "" : "s"}</button>` : ""}
           <span>updated ${escHtml(formatAge(job.updated_at))}</span>
         </div>
@@ -1029,6 +1035,13 @@ function renderDetail(forceDock = false) {
         ${PAUSABLE.has(job.phase) ? `<button type="button" class="text-btn" data-control="pause" ${dis}>Pause</button>` : ""}
         ${RESUMABLE.has(job.phase) ? `<button type="button" class="text-btn" data-control="resume" ${dis}>Resume</button>` : ""}
         ${!NON_ABANDONABLE.has(job.phase) ? `<button type="button" class="text-btn danger" data-control="abandon" ${dis}>Abandon</button>` : ""}
+        <button type="button" class="text-btn copy-id-btn" data-copy-id="${escHtml(job.job_id)}" aria-label="${copyIdLabel}" title="${copyIdLabel}">
+          <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round">
+            <path d="M6 3H4a1 1 0 0 0-1 1v10h10V4a1 1 0 0 0-1-1h-2" />
+            <rect x="6" y="1.5" width="4" height="3" rx="1" />
+          </svg>
+        </button>
+        <span class="copy-id-status" id="copyIdStatus" role="status"></span>
       </div>
     </div>`;
 
@@ -1270,6 +1283,7 @@ function closeDropdowns() {
 }
 
 function wireEvents() {
+  let copyIdStatusTimer;
   $("famSwiss").addEventListener("click", () => { state.family = "swiss"; applyTheme(); });
   $("famClassic").addEventListener("click", () => { state.family = "classic"; applyTheme(); });
   $("modeLight").addEventListener("click", () => { state.mode = "light"; applyTheme(); });
@@ -1321,13 +1335,15 @@ function wireEvents() {
     if (e.target.closest("#clearNodeFilterBtn")) { state.nodeFilter = null; renderDetail(false); return; }
     const copyBtn = e.target.closest("[data-copy-id]");
     if (copyBtn) {
-      const fullId = copyBtn.dataset.copyId;
-      copyToClipboard(fullId).then(() => {
-        copyBtn.textContent = `${shortId(fullId)} · Copied`;
-        window.setTimeout(() => {
-          if (copyBtn.isConnected) copyBtn.textContent = `${shortId(fullId)} · Copy`;
-        }, 1200);
-      }).catch(() => {});
+      copyToClipboard(copyBtn.dataset.copyId)
+        .then(() => "Copied", () => "Couldn’t copy job ID")
+        .then((message) => {
+          if (!copyBtn.isConnected) return;
+          const status = $("copyIdStatus");
+          window.clearTimeout(copyIdStatusTimer);
+          status.textContent = message;
+          copyIdStatusTimer = window.setTimeout(() => { status.textContent = ""; }, 1500);
+        });
       return;
     }
     const dagNode = e.target.closest(".dag-node[data-node]");
