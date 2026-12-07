@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 
 _SUPERVISOR_LOCK_FILENAME = "supervisor.lock"
 _WATCHER_JOIN_TIMEOUT_SECONDS = 5.0
+_IDLE_POLL_INTERVAL_SECONDS = 1.0
 
 
 class RunHandle(Protocol):
@@ -87,7 +88,7 @@ def spawn_job_runner(
 
 
 class Supervisor:
-    """Single-instance supervisor backed directly by `engine.db` with zero idle polling."""
+    """Single-instance supervisor backed directly by `engine.db`."""
 
     def __init__(
         self,
@@ -135,6 +136,7 @@ class Supervisor:
         self._retired: list[RunHandle] = []
         self._subscribers: set[Callable[[], None]] = set()
         self._last_event_id = self.store.latest_event_id()
+        self._scheduled_event_id = self._last_event_id
         self._thread: threading.Thread | None = None
         self._started = False
         self._stopped = False
@@ -333,7 +335,9 @@ class Supervisor:
         for job_id, _rc in finished:
             self._finalize_if_abandoning(job_id)
 
-        if finished:
+        latest_event = self.store.latest_event_id()
+        if finished or latest_event > self._scheduled_event_id:
+            self._scheduled_event_id = latest_event
             self._schedule_runnable()
         self._sync_events_and_notify()
 
@@ -341,7 +345,11 @@ class Supervisor:
         with self._cond:
             if self._stopped:
                 return False
-            timeout = self._poll_interval_seconds if (self._active or self._retired) else None
+            timeout = (
+                self._poll_interval_seconds
+                if (self._active or self._retired)
+                else max(self._poll_interval_seconds, _IDLE_POLL_INTERVAL_SECONDS)
+            )
             self._cond.wait(timeout=timeout)
             return not self._stopped
 

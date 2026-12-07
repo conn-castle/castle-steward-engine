@@ -812,15 +812,20 @@ def cleanup_merged_branch(checkout: Path, pr: int) -> str | None:
         )
 
     if current_branch(checkout) == head_branch:
+        git_dir, common_dir = run_git(
+            checkout, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"
+        ).stdout.splitlines()
         base_ref = f"refs/heads/{base_branch}"
-        has_base = (
-            bool(base_branch)
+        try_base = (
+            git_dir == common_dir
+            and bool(base_branch)
             and run_git(
                 checkout, "show-ref", "--verify", "--quiet", base_ref, check=False
             ).returncode
             == 0
         )
-        run_git(checkout, "checkout", *(base_branch,) if has_base else ("--detach", "HEAD"))
+        if not try_base or run_git(checkout, "checkout", base_branch, check=False).returncode != 0:
+            run_git(checkout, "checkout", "--detach", "HEAD")
 
     if run_git(checkout, "branch", "-d", head_branch, check=False).returncode != 0:
         # Safe for squash-merged branches: PR is verified MERGED and local tip matches.

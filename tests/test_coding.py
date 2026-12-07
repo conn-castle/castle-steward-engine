@@ -2929,3 +2929,22 @@ def test_mid_run_reviewer_fallback_finding_handoff_drop_and_floor(tmp_path: Path
         pytest.raises(TurnFailedError, match="API error 429"),
     ):
         eng.run(eng.start("code", _base_input(repo_c)).job_id)
+
+
+def test_cleanup_merged_branch_detaches_in_linked_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from castle_steward_coding import github
+
+    repo = _init_repo(tmp_path, "wt-clean")
+    _git(repo, "checkout", "main")
+    wt = tmp_path / "linked-wt"
+    _git(repo, "worktree", "add", "-b", "feat/clean-me", str(wt))
+    head = _commit(wt, "x.py", "x = 1\n", "feat")
+    pr_state = {**_gh_pr_state(9, head, state="MERGED"), "headRefName": "feat/clean-me"}
+    _install_fake_gh(tmp_path / "gh-wt", monkeypatch, pr_state)
+
+    assert github.cleanup_merged_branch(wt, 9) == "feat/clean-me"
+    assert github.current_branch(wt) == "HEAD"
+    assert github.current_branch(repo) == "main"
+    assert _git(repo, "branch", "--list", "feat/clean-me") == ""

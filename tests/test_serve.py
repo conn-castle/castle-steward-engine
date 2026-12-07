@@ -251,12 +251,17 @@ def test_supervisor_max_runners_crash_recording_and_startup_reconcile(tmp_path: 
 
     # Restart finalizes the dead abandoning job and prunes stale waits so j4 can schedule.
     with Supervisor(
-        st, max_runners=2, poll_interval_seconds=60.0, workflows={"demo": wf}, spawner=_spawner
+        st, max_runners=3, poll_interval_seconds=60.0, workflows={"demo": wf}, spawner=_spawner
     ) as sup:
         assert sup.engine.inspect(j3).phase == Phase.ABANDONED
         assert sup.store.list_unanswered_waits(j4) == [] and j4 in handles
-        # Incompatible active job (workflow removed) makes startup fail loudly.
-        sup.engine.start("demo", {"name": "active"})
+        # External CLI write (even interleaved with an HTTP call) is scheduled on poll;
+        # leaving an active job also seeds the incompatible-workflow startup check below.
+        j5 = sup.engine.start("demo", {"name": "active"}).job_id
+        sup._sync_events_and_notify()
+        assert j5 not in handles
+        sup.poll_once()
+        assert j5 in handles
     with (
         pytest.raises(EngineError, match="Incompatible active job"),
         Supervisor(st, max_runners=1, poll_interval_seconds=60.0, workflows={}, spawner=_spawner),
