@@ -121,7 +121,10 @@ class ReplyRequest(_RequestBody):
 
 
 class EmptyRequest(_RequestBody):
-    """JSON body for mutations whose arguments are in the URL."""
+    """Send an empty object or omit the body. Both require Content-Type application/json.
+
+    Fields supplied in the body fail validation.
+    """
 
 
 _EMPTY_REQUEST = EmptyRequest()

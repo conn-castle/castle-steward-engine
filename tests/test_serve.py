@@ -125,23 +125,36 @@ def test_http_api_lifecycle_security_and_sse_replay(tmp_path: Path) -> None:
                 "error": "ValidationError",
                 "message": "query.bogus: Extra inputs are not permitted",
             }
+            json_headers = {"content-type": "application/json"}
             for body, message in (
                 (b"{", "JSON decode error"),
                 (b'"\xff"', "invalid Unicode"),
                 (rb'{"workflow":"demo","input":{"name":"\ud800"}}', "valid Unicode"),
-                (b"9" * 5000, "error parsing the body"),
                 # Decoders with a higher nesting limit reach request model validation.
                 (b"[" * 100_000 + b"]" * 100_000, None),
             ):
-                invalid_body = client.post(
-                    "/api/jobs", content=body, headers={"content-type": "application/json"}
-                )
+                invalid_body = client.post("/api/jobs", content=body, headers=json_headers)
                 error = invalid_body.json()
                 assert invalid_body.status_code == 422, error
                 assert error["error"] == "ValidationError"
                 assert isinstance(error["message"], str) and error["message"]
                 if message is not None:
                     assert message in error["message"]
+
+            previous_limit = sys.get_int_max_str_digits()
+            digit_limit = sys.int_info.default_max_str_digits
+            sys.set_int_max_str_digits(digit_limit)
+            try:
+                oversized = client.post(
+                    "/api/jobs", content=b"9" * (digit_limit + 1), headers=json_headers
+                )
+            finally:
+                sys.set_int_max_str_digits(previous_limit)
+            assert oversized.status_code == 422
+            assert oversized.json() == {
+                "error": "ValidationError",
+                "message": "There was an error parsing the body",
+            }
             assert (
                 client.post("/api/jobs", json={"workflow": "demo", "input": {}}).status_code == 422
             )
