@@ -261,6 +261,7 @@ section.detail-pane { display: flex; flex-direction: column; min-height: 0; min-
 .markdown-actions button:hover, .markdown-actions button:focus-visible { background: color-mix(in srgb, currentColor 12%, transparent); }
 .markdown-content > * { margin: 0 0 0.65em; }
 .markdown-content > :last-child, .markdown-content blockquote > :last-child { margin-bottom: 0; }
+.markdown-content p { white-space: pre-wrap; }
 .markdown-content :is(h1, h2, h3, h4, h5, h6) { line-height: 1.25; font-weight: 700; }
 .markdown-content h1 { font-size: 1.45em; }
 .markdown-content h2 { font-size: 1.3em; }

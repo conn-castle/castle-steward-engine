@@ -24,7 +24,9 @@ async function loadUi(entry, globals = {}) {
   return module.namespace;
 }
 
-const { renderMarkdown } = await loadUi("markdown.js");
+const { renderMarkdown } = await loadUi("markdown.js", {
+  URL: function URLConstructor(value) { return new URL(value); },
+});
 
 test("formats wait prose, lists, quotes, and code", () => {
   const source = [
@@ -43,11 +45,40 @@ test("formats wait prose, lists, quotes, and code", () => {
   ].join(""));
 });
 
+test("matches inline backtick runs without parsing the code as Markdown", () => {
+  assert.equal(
+    renderMarkdown("Use ``a`b```c**`` and `` ` ``; keep an unmatched ``` marker."),
+    "<p>Use <code>a`b```c**</code> and <code>`</code>; keep an unmatched ``` marker.</p>",
+  );
+});
+
+test("preserves shorter fences as code and accepts longer closing fences", () => {
+  const source = ["````md", "```txt", "**example**", "```", "````", "Still prose.",
+    "```txt", "More code", "`````", "Also prose."].join("\n");
+  assert.equal(renderMarkdown(source),
+    "<pre><code>```txt\n**example**\n```</code></pre><p>Still prose.</p>"
+    + "<pre><code>More code</code></pre><p>Also prose.</p>");
+});
+
+test("keeps nested list items inside their parent and restores the outer list on dedent", () => {
+  assert.equal(
+    renderMarkdown("- First\n\n  * Substep\n    5. Check\n  * Another substep\n- Second"),
+    '<ul><li>First<ul><li>Substep<ol start="5"><li>Check</li></ol></li>'
+    + "<li>Another substep</li></ul></li><li>Second</li></ul>",
+  );
+});
+
+test("partially closes combined emphasis delimiters", () => {
+  assert.equal(renderMarkdown("***a* b** and **a *b** c*"),
+    "<p><strong><em>a</em> b</strong> and <em><em>a <em>b</em></em> c</em></p>");
+});
+
 test("escapes HTML and limits links to explicit HTTP(S) destinations", () => {
   const source = [
     '<img src="example"> &lt;b&gt;',
     '[**Link**](https://example.test/?a="x"&b=y)',
     '[HTTP](http://example.test/a(b))',
+    "[Apostrophe](https://example.test/it's)", "[Invalid host](https://exa<mple.test)",
     '[Script](javascript:example)', '[Encoded](https&#58;//example.test)', '[Relative](//example.test)',
     '![Image](https://example.test/image.png)',
   ].join("\n\n");
@@ -55,6 +86,8 @@ test("escapes HTML and limits links to explicit HTTP(S) destinations", () => {
     "<p>&lt;img src=&quot;example&quot;&gt; &amp;lt;b&amp;gt;</p>",
     '<p><a href="https://example.test/?a=&quot;x&quot;&amp;b=y" target="_blank" rel="noopener noreferrer"><strong>Link</strong></a></p>',
     '<p><a href="http://example.test/a(b)" target="_blank" rel="noopener noreferrer">HTTP</a></p>',
+    '<p><a href="https://example.test/it&#39;s" target="_blank" rel="noopener noreferrer">Apostrophe</a></p>',
+    "<p>[Invalid host](https://exa&lt;mple.test)</p>",
     "<p>[Script](javascript:example)</p>", "<p>[Encoded](https&amp;#58;//example.test)</p>",
     "<p>[Relative](//example.test)</p>", "<p>![Image](https://example.test/image.png)</p>",
   ].join(""));
@@ -65,7 +98,7 @@ function readMarkdownBlock(html) {
   const [, source] = html.match(/data-markdown-source="([^"]*)"/);
   const entities = { amp: "&", lt: "<", gt: ">", quot: '"', "#39": "'" };
   const content = {};
-  const copy = { hidden: html.includes("data-copy-markdown hidden") };
+  const copy = { hidden: html.includes("data-copy-markdown hidden"), isConnected: true };
   const toggle = {};
   const children = { ".markdown-content": content, "[data-copy-markdown]": copy };
   const block = {
@@ -116,9 +149,16 @@ test("dashboard Markdown toggles preserve raw state and the reply draft through 
   });
   const sse = {};
   const clipboard = [];
+  const timers = new Map();
+  let nextTimer = 0;
   await loadUi("app.js", {
     document: { getElementById: element, documentElement: element("html"), addEventListener() {} },
-    window: { innerWidth: 1200, location: { hash: `#job=${id}` }, setTimeout: () => 1 },
+    window: {
+      innerWidth: 1200,
+      location: { hash: `#job=${id}` },
+      setTimeout(fn) { timers.set(++nextTimer, fn); return nextTimer; },
+      clearTimeout(timer) { timers.delete(timer); },
+    },
     localStorage: { getItem: () => null, setItem() {} },
     navigator: { clipboard: { writeText: (text) => clipboard.push(text) } },
     EventSource: class { addEventListener(type, fn) { sse[type] = fn; } },
@@ -150,6 +190,13 @@ test("dashboard Markdown toggles preserve raw state and the reply draft through 
   await setImmediate();
   assert.deepEqual(clipboard, [source]);
   assert.equal(dockBlock.copy.textContent, "Copied");
+  click(dockBlock.copy);
+  await setImmediate();
+  assert.deepEqual(clipboard, [source, source]);
+  assert.deepEqual([...timers.keys()], [2], "A repeat copy replaces the first reset timer");
+  dockBlock.copy.isConnected = false;
+  timers.get(2)();
+  assert.equal(dockBlock.copy.textContent, "Copied", "The reset leaves detached buttons alone");
 
   click(readMarkdownBlock(thread.innerHTML).toggle);
   sse.job_waiting({ data: JSON.stringify({ type: "job_waiting", seq: 2, job_id: id, ts: date }) });
@@ -166,4 +213,10 @@ test("dashboard Markdown toggles preserve raw state and the reply draft through 
   assert.equal(rebuilt.toggle.textContent, "Raw");
   assert.equal(rebuilt.content.innerHTML, `<p>${formatted}</p>`);
   assert.equal(rebuilt.copy.hidden, true);
+
+  delete wait.question;
+  await sse.reset();
+  const empty = readMarkdownBlock(dock.innerHTML);
+  click(empty.toggle);
+  assert.equal(empty.content.innerHTML, '<pre class="markdown-raw"><code></code></pre>');
 });

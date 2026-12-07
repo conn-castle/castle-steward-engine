@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 import socket
 import stat
@@ -444,11 +445,13 @@ def test_dashboard_static_ui_and_api_404(tmp_path: Path) -> None:
 
 
 def test_dashboard_markdown() -> None:
+    node = shutil.which("node")
+    assert node is not None, "Install Node.js and add node to PATH to run the dashboard tests."
     root = Path(__file__).resolve().parents[1]
-    for filename in ("app.js", "markdown.js"):
+    for filename in ("app.js", "dag.js", "markdown.js"):
         path = root / "castle_steward_engine" / "ui" / filename
         result = subprocess.run(
-            ["node", "--input-type=module", "--check"],
+            [node, "--input-type=module", "--check"],
             input=path.read_text(encoding="utf-8"),
             capture_output=True,
             text=True,
@@ -458,7 +461,7 @@ def test_dashboard_markdown() -> None:
         assert result.returncode == 0, f"{path}:\n{result.stderr}"
 
     result = subprocess.run(
-        ["node", "--experimental-vm-modules", "--test", "tests/test_markdown.mjs"],
+        [node, "--experimental-vm-modules", "--test", "tests/test_markdown.mjs"],
         cwd=root,
         capture_output=True,
         text=True,

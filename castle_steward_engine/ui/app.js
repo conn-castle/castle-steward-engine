@@ -1,5 +1,5 @@
 import { computeNodeRounds, escHtml, humanizeNode, renderDagSvg } from "/dag.js";
-import { renderMarkdown } from "/markdown.js";
+import { renderMarkdown, safeHref } from "/markdown.js";
 
 const TERMINAL = new Set(["completed", "abandoned"]);
 const PAUSABLE = new Set(["queued", "running", "waiting"]);
@@ -41,6 +41,7 @@ const state = {
 };
 
 const $ = (id) => document.getElementById(id);
+const markdownCopyTimers = new WeakMap();
 let detailLoadSeq = 0;
 
 // --- API & formatting ---
@@ -63,13 +64,6 @@ async function api(method, path, body, baseUrl = "") {
     throw err;
   }
   return data;
-}
-
-function safeHref(raw) {
-  try {
-    const u = new URL(String(raw));
-    return u.protocol === "http:" || u.protocol === "https:" ? u.href : null;
-  } catch { return null; }
 }
 
 function formatAge(iso) {
@@ -772,14 +766,15 @@ function markdownBody(source, raw) {
 }
 
 function markdownBlock(source, id, className = "") {
+  const text = String(source ?? "");
   const key = `${state.selectedDeviceId}:${state.selectedJobId}:${id}`;
   const raw = state.rawMarkdown.has(key);
-  return `<div class="markdown-block ${className}" data-markdown-key="${escHtml(key)}" data-markdown-source="${escHtml(JSON.stringify(source))}">
+  return `<div class="markdown-block ${className}" data-markdown-key="${escHtml(key)}" data-markdown-source="${escHtml(JSON.stringify(text))}">
     <div class="markdown-actions">
       <button type="button" data-copy-markdown${raw ? "" : " hidden"}>Copy</button>
       <button type="button" data-toggle-markdown>${raw ? "Formatted" : "Raw"}</button>
     </div>
-    <div class="markdown-content">${markdownBody(source, raw)}</div>
+    <div class="markdown-content">${markdownBody(text, raw)}</div>
   </div>`;
 }
 
@@ -894,7 +889,7 @@ function renderTimelineItem(item) {
       <div class="msg agent"${nodeAttr}>
         <div class="msg-by">${escHtml(who)} · ${escHtml((w.type || "wait").replaceAll("_", " "))} · ${escHtml(time)}</div>
         <div class="bubble">
-          ${markdownBlock(w.question || "", `event:${ev.seq}:prompt`)}
+          ${markdownBlock(w.question, `event:${ev.seq}:prompt`)}
           ${w.context ? markdownBlock(w.context, `event:${ev.seq}:context`, "bubble-detail") : ""}
           ${targetRef ? `<div class="bubble-detail">${renderRef(targetRef)}</div>` : ""}
           ${links ? `<div class="bubble-foot">${links}</div>` : ""}
@@ -905,7 +900,7 @@ function renderTimelineItem(item) {
     const r = ev.reply || {};
     const id = `event:${ev.seq}:reply`;
     let body = "";
-    if (r.type === "text") body = markdownBlock(r.text || "", id);
+    if (r.type === "text") body = markdownBlock(r.text, id);
     else if (r.type === "choice") body = `<strong>${escHtml(r.choice)}</strong>${r.note ? markdownBlock(r.note, id, "bubble-detail") : ""}`;
     else if (r.type === "code_review" || r.type === "html_review") {
       const n = Array.isArray(r.comments) ? r.comments.length : 0;
@@ -1349,8 +1344,13 @@ function wireEvents() {
     if (markdownCopy) {
       const source = JSON.parse(markdownCopy.closest(".markdown-block").dataset.markdownSource);
       const showResult = (label) => {
+        if (!markdownCopy.isConnected) return;
         markdownCopy.textContent = label;
-        window.setTimeout(() => { markdownCopy.textContent = "Copy"; }, 1200);
+        window.clearTimeout(markdownCopyTimers.get(markdownCopy));
+        markdownCopyTimers.set(markdownCopy, window.setTimeout(() => {
+          if (markdownCopy.isConnected) markdownCopy.textContent = "Copy";
+          markdownCopyTimers.delete(markdownCopy);
+        }, 1200));
       };
       copyToClipboard(source).then(() => showResult("Copied"), () => showResult("Copy failed"));
       return;
