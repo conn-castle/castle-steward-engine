@@ -915,11 +915,28 @@ function renderThreadOnly(forceScrollBottom = false) {
   const thread = $("detailThread");
   if (!thread) return;
   const nearBottom = forceScrollBottom || thread.scrollHeight - thread.scrollTop - thread.clientHeight < 64;
-  const items = buildTimelineItems(state.selectedEvents);
-  const filtered = state.nodeFilter ? items.filter((it) => it.node === state.nodeFilter) : items;
-  thread.innerHTML = filtered.length === 0
-    ? `<div class="sys-note">${state.nodeFilter ? `No events recorded for "${escHtml(humanizeNode(state.nodeFilter))}" yet.` : "No events recorded yet."}</div>`
-    : filtered.map(renderTimelineItem).join("") + (state.eventsTruncated ? `<div class="sys-note">Event history truncated at ${state.selectedEvents.length} events.</div>` : "");
+  const waits = unansweredWaits();
+  const dockedOpenings = new Map(waits.map((w) => [w.wait_id, null]));
+  // A withdrawn wait can reopen with the same ID. Hide only its latest opening.
+  for (const ev of state.selectedEvents) {
+    if (dockedOpenings.has(ev.wait_id) && (ev.type === "wait_opened" || ev.type === "agent_wait_opened")) {
+      dockedOpenings.set(ev.wait_id, ev);
+    }
+  }
+  const { nodeFilter } = state;
+  const filtered = buildTimelineItems(state.selectedEvents).filter((it) => {
+    if (nodeFilter && it.node !== nodeFilter) return false;
+    return !it.ev || dockedOpenings.get(it.ev.wait_id) !== it.ev;
+  });
+  if (filtered.length === 0) {
+    const hasDockedWait = waits.some((w) => !nodeFilter || w.node === nodeFilter);
+    const message = hasDockedWait ? "See the reply dock below for open prompts."
+      : nodeFilter ? `No events recorded for "${escHtml(humanizeNode(nodeFilter))}" yet.`
+      : "No events recorded yet.";
+    thread.innerHTML = `<div class="sys-note">${message}</div>`;
+  } else {
+    thread.innerHTML = filtered.map(renderTimelineItem).join("") + (state.eventsTruncated ? `<div class="sys-note">Event history truncated at ${state.selectedEvents.length} events.</div>` : "");
+  }
   if (nearBottom) thread.scrollTop = thread.scrollHeight;
 }
 
