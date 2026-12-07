@@ -187,6 +187,7 @@ def add_code_stage[S: models.CodeStateBase](
     on_review_limit: str,
     resolve_setup: Callable[[S, JobInfo], dict[str, Any]],
     assign_agents: Callable[[S, JobInfo], dict[str, Any]],
+    allow_reviewer_fallback: bool = True,
 ) -> None:
     g.step("resolve_setup", resolve_setup)
     g.agent(
@@ -227,7 +228,12 @@ def add_code_stage[S: models.CodeStateBase](
         ),
         then=lambda s, r: replace_latest_revision(s, head_sha=r.head_sha),
     )
-    review.add_code_review_loop(g, after_review=after_review, on_limit=on_review_limit)
+    review.add_code_review_loop(
+        g,
+        after_review=after_review,
+        on_limit=on_review_limit,
+        allow_reviewer_fallback=allow_reviewer_fallback,
+    )
 
     g.entry("resolve_setup")
     g.edge("resolve_setup", "coordinate")

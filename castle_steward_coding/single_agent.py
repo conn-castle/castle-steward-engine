@@ -51,10 +51,6 @@ class SingleAgentCodeState(CodeStateBase):
     assignment: SingleAgentAssignment | None = None
 
 
-def _agent_label(spec: AgentSpec) -> str:
-    return f"{spec.agent}/{spec.model}" if spec.model else spec.agent
-
-
 def _check_single_agent(
     spec: AgentSpec,
     *,
@@ -64,7 +60,7 @@ def _check_single_agent(
     routing.resolve_agent(spec, available)
     reading = quota.for_spec(spec)
     if reading.blocked:
-        raise ValueError(f"Single-agent target {_agent_label(spec)!r} is quota-blocked")
+        raise ValueError(f"Single-agent target {routing.agent_label(spec)!r} is quota-blocked")
     return reading
 
 
@@ -83,7 +79,7 @@ def assign_single_agent(
         coder=target,
         reviewers=(AssignedReviewer(profile="single_reviewer", agent=target),),
         summary=(
-            f"coder=single_agent ({_agent_label(target)}; "
+            f"coder=single_agent ({routing.agent_label(target)}; "
             f"pace={routing._fmt_ratio(reading.pace_ratio)}); "
             "reviewers=[single_reviewer]"
         ),
