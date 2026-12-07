@@ -176,6 +176,24 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Override directory containing request-human-code-review / request-human-html-review",
     )
+    serve_parser.add_argument(
+        "--device-name",
+        default=None,
+        help="Display name for this engine host in the dashboard (defaults to hostname)",
+    )
+    serve_parser.add_argument(
+        "--allow-origin",
+        dest="allowed_origins",
+        action="append",
+        default=None,
+        help="Allowed CORS origin for cross-device dashboards (repeatable)",
+    )
+    serve_parser.add_argument(
+        "--allow-origin-regex",
+        dest="allowed_origin_regex",
+        default=None,
+        help="Allowed CORS origin regex for cross-device dashboards (e.g. tailnet suffix)",
+    )
 
     mcp_parser = subparsers.add_parser("mcp", help="Run the per-session stdio MCP server")
     mcp_parser.add_argument(
@@ -263,12 +281,16 @@ def _serve_overrides(args: argparse.Namespace) -> dict[str, Any]:
         ("max_runners", "max_runners"),
         ("poll_interval", "poll_interval_seconds"),
         ("skills_dir", "skills_dir"),
+        ("device_name", "device_name"),
+        ("allowed_origin_regex", "allowed_origin_regex"),
     )
     overrides: dict[str, Any] = {
         dest: val for src, dest in mapping if (val := getattr(args, src)) is not None
     }
     if args.allowed_hosts is not None:
         overrides["allowed_hosts"] = tuple(args.allowed_hosts)
+    if args.allowed_origins is not None:
+        overrides["allowed_origins"] = tuple(args.allowed_origins)
     if args.allow_non_loopback:
         overrides["allow_non_loopback"] = True
     return overrides

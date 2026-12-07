@@ -10,7 +10,8 @@ from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
-from uuid import UUID
+from urllib.parse import urlsplit
+from uuid import UUID, uuid4
 
 from pydantic import TypeAdapter
 from sqlalchemy import Connection, Engine, UniqueConstraint, delete, event, func
@@ -65,6 +66,45 @@ class _StoreBase(
 
 
 METADATA = _StoreBase.metadata
+
+
+class DeviceRecord(_StoreBase, table=True):
+    __tablename__ = "devices"
+    __table_args__ = (UniqueConstraint("url", name="uq_devices_url"),)
+
+    device_id: UUID = Field(primary_key=True)
+    name: str
+    url: str
+    created_at: str
+
+
+def normalize_device_url(raw: str) -> str:
+    """Validate and normalize a remote engine base URL (`http(s)://host[:port]`)."""
+    cleaned = raw.strip()
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise ValueError("Device URL must be a valid http:// or https:// origin")
+    try:
+        parts = urlsplit(cleaned)
+        _ = parts.port
+    except ValueError as exc:
+        raise ValueError("Device URL must be a valid http:// or https:// origin") from exc
+    if (
+        parts.scheme not in ("http", "https")
+        or not parts.hostname
+        or parts.username is not None
+        or parts.password is not None
+        or parts.query
+        or parts.fragment
+        or parts.path not in ("", "/")
+    ):
+        raise ValueError("Device URL must be a plain http:// or https:// origin (no path/query)")
+    host = parts.hostname.lower().rstrip(".")
+    if not host:
+        raise ValueError("Device URL must be a plain http:// or https:// origin (no path/query)")
+    netloc = f"[{host}]" if ":" in host else host
+    if parts.port is not None:
+        netloc = f"{netloc}:{parts.port}"
+    return f"{parts.scheme}://{netloc}"
 
 
 class JobRecord(_StoreBase, table=True):
@@ -918,3 +958,40 @@ class Store:
             turn.status = status
             session.commit()
             return turn
+
+    def list_devices(self) -> list[DeviceRecord]:
+        """Return configured remote devices ordered by display name."""
+        with self._read_session() as session:
+            stmt = select(DeviceRecord).order_by(
+                col(DeviceRecord.name).asc(), col(DeviceRecord.created_at).asc()
+            )
+            return list(session.exec(stmt).all())
+
+    def add_device(self, name: str, url: str) -> DeviceRecord:
+        """Persist a new remote device origin (`FileExistsError` on duplicate URL)."""
+        clean_name = name.strip()
+        if not clean_name:
+            raise ValueError("Device name cannot be blank")
+        clean_url = normalize_device_url(url)
+        record = DeviceRecord(
+            device_id=uuid4(), name=clean_name, url=clean_url, created_at=utc_now()
+        )
+        with self._write_session() as session:
+            session.add(record)
+            try:
+                session.commit()
+            except IntegrityError as exc:
+                session.rollback()
+                raise FileExistsError(f"Device URL {clean_url!r} is already registered") from exc
+            session.refresh(record)
+            return record
+
+    def remove_device(self, device_id: UUID) -> bool:
+        """Delete a remote device by ID, returning True iff a row was removed."""
+        with self._write_session() as session:
+            record = session.get(DeviceRecord, device_id)
+            if record is None:
+                return False
+            session.delete(record)
+            session.commit()
+            return True

@@ -93,9 +93,16 @@ def resolve_agent(spec: AgentSpec, available: Mapping[str, AvailableAgent]) -> A
     """Validate `spec.agent` is available with `session_mcp=True` and fill omitted defaults."""
     avail = available.get(spec.agent)
     if avail is None or not avail.session_mcp:
-        names = ", ".join(sorted(k for k, v in available.items() if v.session_mcp)) or "(none)"
+        eligible = sorted(k for k, v in available.items() if v.session_mcp)
+        names = ", ".join(eligible) or "(none)"
+        hint = (
+            " — if this repository pins an older Agent Layer (< 1.6.0), run `al upgrade`"
+            if not eligible and available
+            else ""
+        )
         raise ValueError(
-            f"Agent {spec.agent!r} is unavailable or lacks session_mcp support (eligible: {names})"
+            f"Agent {spec.agent!r} is unavailable or lacks session_mcp support "
+            f"(eligible: {names}){hint}"
         )
     return AgentSpec(
         agent=avail.agent,

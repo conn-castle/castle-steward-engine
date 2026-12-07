@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import json
+import shutil
 import signal
+import socket
+import subprocess
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager, suppress
 from functools import partial
@@ -23,6 +26,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.exceptions import HTTPException
 from starlette.middleware import Middleware
+from starlette.middleware.cors import CORSMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -63,6 +67,16 @@ class ServeSettings(BaseSettings):
     allowed_hosts: tuple[str, ...] = ()
     allow_non_loopback: bool = False
     skills_dir: Path | None = None
+    device_name: str | None = None
+    allowed_origins: tuple[str, ...] = ()
+    allowed_origin_regex: str | None = None
+
+
+class AddDeviceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: NonBlankStr
+    url: NonBlankStr
 
 
 class CreateJobRequest(BaseModel):
@@ -227,17 +241,105 @@ def _initial_sse_frame(latest: int, last_event_id: str | None) -> tuple[int, dic
     }
 
 
+def _discover_tailscale_peers(existing_urls: set[str]) -> list[dict[str, Any]]:
+    """Best-effort Tailscale peer discovery via `tailscale status --json`."""
+    ts = shutil.which("tailscale")
+    if ts is None:
+        return []
+    try:
+        proc = subprocess.run(
+            [ts, "status", "--json"], capture_output=True, text=True, timeout=3.0, check=False
+        )
+    except OSError, subprocess.TimeoutExpired:
+        return []
+    if proc.returncode != 0:
+        return []
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return []
+    peers: list[dict[str, Any]] = []
+    for peer in (data.get("Peer") or {}).values():
+        if not isinstance(peer, dict):
+            continue
+        if str(peer.get("OS") or "").lower() in ("ios", "android"):
+            continue
+        dns = str(peer.get("DNSName") or "").rstrip(".").lower()
+        if not dns:
+            continue
+        url = f"https://{dns}"
+        if url in existing_urls:
+            continue
+        name = str(peer.get("HostName") or dns.split(".", 1)[0]).strip() or dns
+        peers.append({"name": name, "url": url, "online": bool(peer.get("Online"))})
+    return sorted(peers, key=lambda item: (not item["online"], item["name"].lower()))
+
+
 class _ApiHandlers:
     """HTTP and wake-only SSE handlers reading directly from `engine.db`."""
 
-    def __init__(self, supervisor: Supervisor, bridge: ReviewBridge, *, batch_size: int) -> None:
+    def __init__(
+        self, supervisor: Supervisor, bridge: ReviewBridge, *, batch_size: int, device_name: str
+    ) -> None:
         self._supervisor = supervisor
         self._bridge = bridge
         self._batch_size = batch_size
+        self._device_name = device_name
 
     async def get_health(self, _request: Request) -> Response:
         latest = await run_in_threadpool(self._supervisor.store.latest_event_id)
-        return JSONResponse({"status": "ok", "latest_event_id": latest})
+        return JSONResponse(
+            {"status": "ok", "latest_event_id": latest, "device_name": self._device_name}
+        )
+
+    async def get_devices(self, _request: Request) -> Response:
+        rows = await run_in_threadpool(self._supervisor.store.list_devices)
+        return JSONResponse(
+            {
+                "self": {"name": self._device_name},
+                "devices": [
+                    {
+                        "device_id": str(r.device_id),
+                        "name": r.name,
+                        "url": r.url,
+                        "created_at": r.created_at,
+                    }
+                    for r in rows
+                ],
+            }
+        )
+
+    async def post_devices(self, request: Request) -> Response:
+        payload = await _validate_body(AddDeviceRequest, request)
+        try:
+            row = await run_in_threadpool(
+                self._supervisor.store.add_device, payload.name, payload.url
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except FileExistsError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return JSONResponse(
+            {
+                "device_id": str(row.device_id),
+                "name": row.name,
+                "url": row.url,
+                "created_at": row.created_at,
+            },
+            status_code=201,
+        )
+
+    async def delete_device(self, request: Request) -> Response:
+        device_id: UUID = request.path_params["device_id"]
+        removed = await run_in_threadpool(self._supervisor.store.remove_device, device_id)
+        if not removed:
+            raise HTTPException(status_code=404, detail=f"Unknown device: {device_id}")
+        return JSONResponse({"deleted": True, "device_id": str(device_id)})
+
+    async def get_discover_devices(self, _request: Request) -> Response:
+        existing = {row.url for row in await run_in_threadpool(self._supervisor.store.list_devices)}
+        peers = await run_in_threadpool(_discover_tailscale_peers, existing)
+        return JSONResponse({"peers": peers})
 
     async def get_workflows(self, _request: Request) -> Response:
         workflows = [
@@ -392,9 +494,16 @@ def create_app(
 ) -> Starlette:
     """Construct the Starlette ASGI app backed by a running `Supervisor`."""
     bridge = ReviewBridge(supervisor, skills_dir=settings.skills_dir)
-    handlers = _ApiHandlers(supervisor, bridge, batch_size=sse_replay_batch_size)
+    device_name = (settings.device_name or "").strip() or socket.gethostname().split(".", 1)[0]
+    handlers = _ApiHandlers(
+        supervisor, bridge, batch_size=sse_replay_batch_size, device_name=device_name
+    )
     routes = [
         Route("/api/health", handlers.get_health, methods=["GET"]),
+        Route("/api/devices", handlers.get_devices, methods=["GET"]),
+        Route("/api/devices", handlers.post_devices, methods=["POST"]),
+        Route("/api/devices/discover", handlers.get_discover_devices, methods=["GET"]),
+        Route("/api/devices/{device_id:uuid}", handlers.delete_device, methods=["DELETE"]),
         Route("/api/workflows", handlers.get_workflows, methods=["GET"]),
         Route("/api/jobs", handlers.get_jobs, methods=["GET"]),
         Route("/api/jobs", handlers.post_jobs, methods=["POST"]),
@@ -428,17 +537,30 @@ def create_app(
         finally:
             bridge.close()
 
+    middlewares = [
+        Middleware(
+            TrustedHostMiddleware,
+            allowed_hosts=build_allowed_hosts(settings.host, settings.allowed_hosts),
+            www_redirect=False,
+        ),
+    ]
+    if settings.allowed_origins or settings.allowed_origin_regex:
+        middlewares.append(
+            Middleware(
+                CORSMiddleware,
+                allow_origins=list(settings.allowed_origins),
+                allow_origin_regex=settings.allowed_origin_regex,
+                allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+                allow_headers=["Content-Type", "Last-Event-ID"],
+                allow_credentials=False,
+            )
+        )
+    middlewares.append(Middleware(_HttpSecurityMiddleware))
+
     return Starlette(
         routes=routes,
         lifespan=_lifespan,
-        middleware=[
-            Middleware(
-                TrustedHostMiddleware,
-                allowed_hosts=build_allowed_hosts(settings.host, settings.allowed_hosts),
-                www_redirect=False,
-            ),
-            Middleware(_HttpSecurityMiddleware),
-        ],
+        middleware=middlewares,
         exception_handlers={
             HTTPException: _http_exception_handler,
             JobNotFoundError: _json_error_handler(404),

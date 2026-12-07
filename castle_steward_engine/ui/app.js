@@ -18,9 +18,9 @@ const state = {
   scope: "waiting",
   groupTab: "active",
   sortBy: "updated",
-  workflowMap: new Map(),
-  jobs: [],
-  openWaits: [],
+  devices: [],
+  deviceFilter: null,
+  selectedDeviceId: null,
   selectedJobId: null,
   selectedJob: null,
   selectedEvents: [],
@@ -32,28 +32,23 @@ const state = {
   busyAction: false,
   submittingWait: false,
   submittingModal: false,
-  jobsTruncated: false,
   eventsTruncated: false,
   errorBanner: null,
   modal: null,
 };
 
 const $ = (id) => document.getElementById(id);
-let refreshTimer = null;
-let jobRefreshPending = false;
-let eventsReloadPending = false;
 let detailLoadSeq = 0;
-let eventSource = null;
 
 // --- API & formatting ---
 
-async function api(method, path, body) {
+async function api(method, path, body, baseUrl = "") {
   const opts = { method, headers: {} };
   if (method !== "GET" && method !== "HEAD") {
     opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body === undefined ? {} : body);
   }
-  const res = await fetch(path, opts);
+  const res = await fetch(`${baseUrl}${path}`, opts);
   const text = await res.text();
   let data = null;
   if (text) {
@@ -90,10 +85,56 @@ function formatClock(iso) {
   return Number.isNaN(d.getTime()) ? "" : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
+async function copyToClipboard(text) {
+  if (navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.style.cssText = "position:fixed;opacity:0";
+  document.body.append(ta);
+  ta.select();
+  document.execCommand("copy");
+  ta.remove();
+}
+
 const shortId = (id) => String(id || "").slice(0, 8);
 const jobTitle = (job) => job.title || `${job.workflow} · ${shortId(job.job_id)}`;
 const phasePill = (phase) => `<span class="phase-pill ${escHtml(phase)}"><span class="phase-dot"></span>${escHtml(phase)}</span>`;
 const unansweredWaits = () => (state.selectedJob?.pending_waits || []).filter((w) => !w.answered);
+const getDevice = (id) => state.devices.find((d) => d.id === id) || null;
+const selectedDevice = () => getDevice(state.selectedDeviceId);
+
+function createDeviceEntry({ id, isLocal, name, baseUrl }) {
+  return {
+    id,
+    isLocal,
+    name,
+    baseUrl,
+    status: "connecting",
+    jobs: [],
+    openWaits: [],
+    workflowMap: new Map(),
+    jobsTruncated: false,
+    es: null,
+    refreshTimer: null,
+    jobRefreshPending: false,
+    eventsReloadPending: false,
+  };
+}
+
+function activeDevices() {
+  return state.deviceFilter ? state.devices.filter((d) => d.id === state.deviceFilter) : state.devices;
+}
+
+function visibleJobsPool() {
+  const out = [];
+  for (const dev of activeDevices()) {
+    for (const job of dev.jobs) out.push({ ...job, _device: dev });
+  }
+  return out;
+}
 
 function applyTheme() {
   document.documentElement.dataset.family = state.family;
@@ -106,20 +147,31 @@ function applyTheme() {
   localStorage.setItem("stew.mode", state.mode);
 }
 
-function setSseStatus(status, label) {
+function updateLivePill() {
   const pill = $("livePill");
   pill.classList.remove("live", "reconnecting", "offline");
-  if (status !== "connecting") pill.classList.add(status);
-  $("liveText").textContent = label;
+  if (state.devices.length <= 1) {
+    const dev = state.devices[0];
+    const status = dev?.status || "connecting";
+    const labels = { live: "SSE live", reconnecting: "Reconnecting", offline: "Offline", connecting: "Connecting" };
+    if (status !== "connecting") pill.classList.add(status);
+    $("liveText").textContent = labels[status] || "Connecting";
+    return;
+  }
+  const liveCount = state.devices.filter((d) => d.status === "live").length;
+  if (liveCount === state.devices.length) pill.classList.add("live");
+  else if (liveCount > 0) pill.classList.add("reconnecting");
+  else pill.classList.add("offline");
+  $("liveText").textContent = `${liveCount}/${state.devices.length} live`;
 }
 
-// --- Data loading & SSE ---
+// --- Data loading & per-device SSE ---
 
-async function fetchAllJobs() {
+async function fetchAllJobs(dev) {
   const byId = new Map();
   let truncated = false;
   for (let page = 0; page < 20; page++) {
-    const batch = (await api("GET", `/api/jobs?limit=500&offset=${page * 500}`)).jobs || [];
+    const batch = (await api("GET", `/api/jobs?limit=500&offset=${page * 500}`, undefined, dev.baseUrl)).jobs || [];
     for (const job of batch) byId.set(job.job_id, job);
     if (batch.length < 500) return { jobs: [...byId.values()], truncated: false };
     truncated = true;
@@ -127,26 +179,39 @@ async function fetchAllJobs() {
   return { jobs: [...byId.values()], truncated };
 }
 
-async function refreshOverview() {
-  const [{ jobs, truncated }, waitsRes] = await Promise.all([fetchAllJobs(), api("GET", "/api/waits")]);
-  state.jobs = jobs;
-  state.jobsTruncated = truncated;
-  state.openWaits = waitsRes.waits || [];
+async function loadDeviceWorkflows(dev) {
+  const res = await api("GET", "/api/workflows", undefined, dev.baseUrl);
+  dev.workflowMap = new Map((res.workflows || []).map((wf) => [wf.name, wf]));
+}
 
-  if (!state.selectedJobId) {
-    const hashMatch = /^#job=([0-9a-f-]{36})$/i.exec(window.location.hash);
-    const hashId = hashMatch?.[1];
-    if (hashId && state.jobs.some((j) => j.job_id === hashId)) {
-      await selectJob(hashId, { openMobileDetail: false });
-      return;
+async function refreshDevice(dev, { autoSelect = false } = {}) {
+  const [{ jobs, truncated }, waitsRes] = await Promise.all([
+    fetchAllJobs(dev),
+    api("GET", "/api/waits", undefined, dev.baseUrl),
+  ]);
+  dev.jobs = jobs;
+  dev.jobsTruncated = truncated;
+  dev.openWaits = waitsRes.waits || [];
+  if (dev.workflowMap.size === 0) {
+    try { await loadDeviceWorkflows(dev); } catch { /* best effort */ }
+  }
+
+  if (autoSelect && !state.selectedJobId) {
+    const hash = parseHashSelection();
+    if (hash.jobId) {
+      const match = findJobByHash(hash);
+      if (match) {
+        await selectJob(match.device.id, match.jobId, { openMobileDetail: false });
+        return;
+      }
     }
     let visible = filteredJobs();
-    if (visible.length === 0 && state.scope === "waiting" && state.jobs.length > 0) {
-      state.scope = state.jobs.some((j) => !TERMINAL.has(j.phase)) ? "active" : "history";
+    if (visible.length === 0 && state.scope === "waiting" && visibleJobsPool().length > 0) {
+      state.scope = visibleJobsPool().some((j) => !TERMINAL.has(j.phase)) ? "active" : "history";
       visible = filteredJobs();
     }
     if (visible.length > 0) {
-      await selectJob(visible[0].job_id, { openMobileDetail: false });
+      await selectJob(visible[0]._device.id, visible[0].job_id, { openMobileDetail: false });
       return;
     }
   }
@@ -154,12 +219,35 @@ async function refreshOverview() {
   renderList();
 }
 
-async function fetchAllJobEvents(jobId) {
+function parseHashSelection() {
+  const raw = window.location.hash.replace(/^#/, "");
+  const params = new URLSearchParams(raw);
+  const jobId = params.get("job");
+  const deviceId = params.get("device");
+  return {
+    jobId: jobId && /^[0-9a-f-]{36}$/i.test(jobId) ? jobId : null,
+    deviceId: deviceId || null,
+  };
+}
+
+function findJobByHash({ deviceId, jobId }) {
+  if (!jobId) return null;
+  if (deviceId) {
+    const dev = getDevice(deviceId);
+    if (dev?.jobs.some((j) => j.job_id === jobId)) return { device: dev, jobId };
+  }
+  for (const dev of state.devices) {
+    if (dev.jobs.some((j) => j.job_id === jobId)) return { device: dev, jobId };
+  }
+  return null;
+}
+
+async function fetchAllJobEvents(dev, jobId) {
   const all = [];
   let afterSeq = 0;
   let truncated = false;
   for (let page = 0; page < 20; page++) {
-    const batch = (await api("GET", `/api/jobs/${jobId}/events?after_seq=${afterSeq}&limit=2000`)).events || [];
+    const batch = (await api("GET", `/api/jobs/${jobId}/events?after_seq=${afterSeq}&limit=2000`, undefined, dev.baseUrl)).events || [];
     all.push(...batch);
     if (batch.length < 2000) return { events: all, truncated: false };
     afterSeq = batch[batch.length - 1].seq;
@@ -179,8 +267,9 @@ function mergeEvents(existing, incoming, jobId) {
   return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
 }
 
-async function selectJob(jobId, { openMobileDetail = true } = {}) {
-  if (state.selectedJobId !== jobId) {
+async function selectJob(deviceId, jobId, { openMobileDetail = true } = {}) {
+  if (state.selectedDeviceId !== deviceId || state.selectedJobId !== jobId) {
+    state.selectedDeviceId = deviceId;
     state.selectedJobId = jobId;
     state.selectedJob = null;
     state.selectedEvents = [];
@@ -190,8 +279,9 @@ async function selectJob(jobId, { openMobileDetail = true } = {}) {
     state.dockSignature = "";
     state.errorBanner = null;
   }
-  const hash = jobId ? `#job=${jobId}` : window.location.pathname + window.location.search;
-  if (window.location.hash !== (jobId ? `#job=${jobId}` : "")) history.replaceState(null, "", hash);
+  const hash = !jobId ? "" : (deviceId === "local" ? `#job=${jobId}` : `#device=${encodeURIComponent(deviceId)}&job=${jobId}`);
+  const target = hash || window.location.pathname + window.location.search;
+  if (window.location.hash !== hash) history.replaceState(null, "", target);
   if (openMobileDetail && window.innerWidth <= 860) $("shell").classList.add("show-detail");
   $("shell").classList.remove("rail-open");
   renderRail();
@@ -200,9 +290,10 @@ async function selectJob(jobId, { openMobileDetail = true } = {}) {
 }
 
 async function refreshSelectedJob(reloadEvents = false) {
+  const dev = selectedDevice();
   const jobId = state.selectedJobId;
   const loadId = ++detailLoadSeq;
-  if (!jobId) {
+  if (!dev || !jobId) {
     state.selectedJob = null;
     state.selectedEvents = [];
     state.eventsTruncated = false;
@@ -211,10 +302,10 @@ async function refreshSelectedJob(reloadEvents = false) {
   }
   try {
     const [job, evRes] = await Promise.all([
-      api("GET", `/api/jobs/${jobId}`),
-      reloadEvents ? fetchAllJobEvents(jobId) : Promise.resolve(null),
+      api("GET", `/api/jobs/${jobId}`, undefined, dev.baseUrl),
+      reloadEvents ? fetchAllJobEvents(dev, jobId) : Promise.resolve(null),
     ]);
-    if (state.selectedJobId !== jobId) return;
+    if (state.selectedDeviceId !== dev.id || state.selectedJobId !== jobId) return;
     if (evRes !== null) {
       state.selectedEvents = mergeEvents(state.selectedEvents, evRes.events, jobId);
       state.eventsTruncated = evRes.truncated;
@@ -233,91 +324,127 @@ async function refreshSelectedJob(reloadEvents = false) {
       : (waits[0]?.wait_id ?? null);
     renderDetail(reloadEvents);
   } catch (err) {
-    if (state.selectedJobId === jobId && detailLoadSeq === loadId) {
+    if (state.selectedDeviceId === dev.id && state.selectedJobId === jobId && detailLoadSeq === loadId) {
       state.errorBanner = err.message;
       renderDetail(true);
     }
   }
 }
 
-function scheduleRefresh(includeSelectedJob, reloadEvents = false) {
-  if (includeSelectedJob) jobRefreshPending = true;
-  if (reloadEvents) eventsReloadPending = true;
-  if (refreshTimer !== null) return;
-  refreshTimer = window.setTimeout(async () => {
-    refreshTimer = null;
-    const refreshJob = jobRefreshPending;
-    const reloadEv = eventsReloadPending;
-    jobRefreshPending = false;
-    eventsReloadPending = false;
+function scheduleDeviceRefresh(dev, includeSelectedJob, reloadEvents = false) {
+  if (includeSelectedJob) dev.jobRefreshPending = true;
+  if (reloadEvents) dev.eventsReloadPending = true;
+  if (dev.refreshTimer !== null) return;
+  dev.refreshTimer = window.setTimeout(async () => {
+    dev.refreshTimer = null;
+    const refreshJob = dev.jobRefreshPending;
+    const reloadEv = dev.eventsReloadPending;
+    dev.jobRefreshPending = false;
+    dev.eventsReloadPending = false;
     try {
-      await refreshOverview();
-      if (refreshJob && state.selectedJobId) await refreshSelectedJob(reloadEv);
-      else if (state.errorBanner?.startsWith("Refresh failed:") || state.errorBanner?.startsWith("Stream resync failed:")) {
+      await refreshDevice(dev, { autoSelect: true });
+      if (refreshJob && state.selectedDeviceId === dev.id && state.selectedJobId) {
+        await refreshSelectedJob(reloadEv);
+      } else if (
+        state.selectedDeviceId === dev.id &&
+        (state.errorBanner?.startsWith("Refresh failed:") || state.errorBanner?.startsWith("Stream resync failed:"))
+      ) {
         state.errorBanner = null;
         renderDetail(false);
       }
     } catch (err) {
-      state.errorBanner = `Refresh failed: ${err.message}`;
-      renderDetail(false);
+      if (dev.isLocal || state.selectedDeviceId === dev.id) {
+        state.errorBanner = `Refresh failed: ${err.message}`;
+        renderDetail(false);
+      }
     }
   }, 120);
 }
 
-function connectSse() {
-  if (eventSource) eventSource.close();
-  setSseStatus("connecting", "Connecting");
-  const es = new EventSource("/api/events");
-  eventSource = es;
-  es.onopen = () => setSseStatus("live", "SSE live");
-  es.onerror = () => setSseStatus(es.readyState === EventSource.CLOSED ? "offline" : "reconnecting", es.readyState === EventSource.CLOSED ? "Offline" : "Reconnecting");
+function disconnectDevice(dev) {
+  if (dev.es) { dev.es.close(); dev.es = null; }
+  if (dev.refreshTimer !== null) { window.clearTimeout(dev.refreshTimer); dev.refreshTimer = null; }
+}
+
+function connectDeviceSse(dev) {
+  if (dev.es) dev.es.close();
+  dev.status = "connecting";
+  updateLivePill();
+  const es = new EventSource(`${dev.baseUrl}/api/events`);
+  dev.es = es;
+  const setStatus = (next) => {
+    if (dev.es !== es) return;
+    dev.status = next;
+    updateLivePill();
+    renderRail();
+  };
+  es.onopen = () => setStatus("live");
+  es.onerror = () => {
+    setStatus(es.readyState === EventSource.CLOSED ? "offline" : (dev.isLocal ? "reconnecting" : "offline"));
+  };
   es.addEventListener("ready", () => {
-    setSseStatus("live", "SSE live");
-    // Re-sync after SSE subscribes (covers startup gap between REST boot and stream open, plus reconnects).
-    scheduleRefresh(true, true);
+    setStatus("live");
+    scheduleDeviceRefresh(dev, state.selectedDeviceId === dev.id, true);
   });
   es.addEventListener("reset", async () => {
-    setSseStatus("live", "SSE live");
+    setStatus("live");
     try {
-      await refreshOverview();
-      if (state.selectedJobId) await refreshSelectedJob(true);
+      await refreshDevice(dev, { autoSelect: true });
+      if (state.selectedDeviceId === dev.id && state.selectedJobId) await refreshSelectedJob(true);
     } catch (err) {
-      state.errorBanner = `Stream resync failed: ${err.message}`;
-      renderDetail(false);
+      if (state.selectedDeviceId === dev.id) {
+        state.errorBanner = `Stream resync failed: ${err.message}`;
+        renderDetail(false);
+      }
     }
   });
   for (const type of SSE_TYPES) {
     es.addEventListener(type, (msg) => {
       try {
         const ev = JSON.parse(msg.data);
-        const isSelected = ev.job_id === state.selectedJobId;
+        const isSelected = state.selectedDeviceId === dev.id && ev.job_id === state.selectedJobId;
         if (isSelected && !state.selectedEvents.some((x) => x.seq === ev.seq)) {
           state.selectedEvents.push(ev);
           state.selectedEvents.sort((a, b) => a.seq - b.seq);
           renderThreadOnly(false);
         }
-        scheduleRefresh(isSelected);
+        scheduleDeviceRefresh(dev, isSelected);
       } catch {
-        scheduleRefresh(true, true);
+        scheduleDeviceRefresh(dev, state.selectedDeviceId === dev.id, true);
       }
     });
   }
 }
 
+async function startDevice(dev) {
+  connectDeviceSse(dev);
+  try {
+    await loadDeviceWorkflows(dev);
+    await refreshDevice(dev, { autoSelect: true });
+  } catch {
+    if (dev.status === "connecting") dev.status = "offline";
+    updateLivePill();
+    renderRail();
+  }
+}
+
 // --- Filtering & sorting ---
 
-function oldestWaitByJob() {
+function oldestWaitByJobKey() {
   const map = new Map();
-  for (const w of state.openWaits) {
-    const ts = Date.parse(w.opened_at);
-    if (!Number.isNaN(ts) && (map.get(w.job_id) ?? Infinity) > ts) map.set(w.job_id, ts);
+  for (const dev of activeDevices()) {
+    for (const w of dev.openWaits) {
+      const key = `${dev.id}:${w.job_id}`;
+      const ts = Date.parse(w.opened_at);
+      if (!Number.isNaN(ts) && (map.get(key) ?? Infinity) > ts) map.set(key, ts);
+    }
   }
   return map;
 }
 
 function filteredJobs() {
-  const waitMap = oldestWaitByJob();
-  let list = state.jobs.filter((j) => {
+  const waitMap = oldestWaitByJobKey();
+  const list = visibleJobsPool().filter((j) => {
     if (state.scope === "waiting") return j.phase === "waiting";
     if (state.scope === "active") return !TERMINAL.has(j.phase);
     if (state.scope === "history") return TERMINAL.has(j.phase);
@@ -329,8 +456,8 @@ function filteredJobs() {
   return list.sort((a, b) => {
     if (state.sortBy === "created") return Date.parse(b.created_at) - Date.parse(a.created_at);
     if (state.sortBy === "wait_age") {
-      const wa = waitMap.get(a.job_id) ?? Infinity;
-      const wb = waitMap.get(b.job_id) ?? Infinity;
+      const wa = waitMap.get(`${a._device.id}:${a.job_id}`) ?? Infinity;
+      const wb = waitMap.get(`${b._device.id}:${b.job_id}`) ?? Infinity;
       if (wa !== wb) return wa - wb;
     }
     return Date.parse(b.updated_at) - Date.parse(a.updated_at);
@@ -340,10 +467,11 @@ function filteredJobs() {
 // --- Render: Rail & List ---
 
 function renderRail() {
-  const waitingCount = state.jobs.filter((j) => j.phase === "waiting").length;
-  const activeCount = state.jobs.filter((j) => !TERMINAL.has(j.phase)).length;
+  const pool = visibleJobsPool();
+  const waitingCount = pool.filter((j) => j.phase === "waiting").length;
+  const activeCount = pool.filter((j) => !TERMINAL.has(j.phase)).length;
   const groups = new Map();
-  for (const job of state.jobs) {
+  for (const job of pool) {
     const g = groups.get(job.group) || { active: 0, total: 0, waiting: false };
     g.total += 1;
     if (!TERMINAL.has(job.phase)) g.active += 1;
@@ -359,24 +487,54 @@ function renderRail() {
     ? `<div class="empty-list" style="padding:4px 8px">No groups yet</div>`
     : [...groups.entries()].sort(([a], [b]) => a.localeCompare(b))
         .map(([name, info]) => navBtn(`group:${name}`, name, info.active || info.total, info.waiting)).join("");
+
+  const devicesHtml = state.devices.map((dev) => {
+    const devWaiting = dev.jobs.filter((j) => j.phase === "waiting").length;
+    const devActive = dev.jobs.filter((j) => !TERMINAL.has(j.phase)).length;
+    const countLabel = dev.status === "offline" ? "off" : (devWaiting || devActive || dev.jobs.length);
+    const active = state.deviceFilter === dev.id;
+    const dotClass = dev.status === "live" ? "live" : (dev.status === "offline" ? "offline" : "reconnecting");
+    return `
+      <div class="device-row ${active ? "active" : ""}">
+        <button type="button" class="nav-item ${active ? "active" : ""}" data-device-filter="${escHtml(dev.id)}" title="${escHtml(dev.baseUrl || "This host")} (${escHtml(dev.status)})">
+          <span class="nav-label"><span class="dev-dot ${dotClass}"></span>${escHtml(dev.name)}</span>
+          <span class="nav-count">${countLabel}</span>
+        </button>
+        ${dev.isLocal ? "" : `<button type="button" class="dev-del-btn" data-remove-device="${escHtml(dev.id)}" title="Remove ${escHtml(dev.name)}" aria-label="Remove ${escHtml(dev.name)}">\u00D7</button>`}
+      </div>`;
+  }).join("");
+
   $("rail").innerHTML = `
     <div>
       <div class="rail-section-title">Overview</div>
       ${navBtn("waiting", "Waiting on You", waitingCount, waitingCount > 0)}
       ${navBtn("active", "All Active Jobs", activeCount)}
-      ${navBtn("history", "History", state.jobs.length - activeCount)}
+      ${navBtn("history", "History", pool.length - activeCount)}
     </div>
     <div>
       <div class="rail-section-title">Groups</div>
       ${groupHtml}
+    </div>
+    <div>
+      <div class="rail-section-head">
+        <span class="rail-section-title" style="padding:0">Devices</span>
+        <div class="rail-section-actions">
+          ${state.deviceFilter ? `<button type="button" class="rail-mini-btn" id="clearDeviceFilterBtn" title="Show all devices">All</button>` : ""}
+          <button type="button" class="rail-mini-btn" id="addDeviceBtn" title="Add device" aria-label="Add device">+</button>
+        </div>
+      </div>
+      ${devicesHtml}
     </div>`;
 }
 
 function renderList() {
   const jobs = filteredJobs();
-  const waitMap = oldestWaitByJob();
+  const waitMap = oldestWaitByJobKey();
   const isGroup = state.scope.startsWith("group:");
-  const heading = { waiting: "Waiting on You", active: "All Active Jobs", history: "History" }[state.scope] || state.scope.slice(6);
+  const baseHeading = { waiting: "Waiting on You", active: "All Active Jobs", history: "History" }[state.scope] || state.scope.slice(6);
+  const filteredDev = state.deviceFilter ? getDevice(state.deviceFilter) : null;
+  const heading = filteredDev ? `${baseHeading} · ${filteredDev.name}` : baseHeading;
+  const showDeviceChip = state.devices.length > 1 && !state.deviceFilter;
   const groupTabs = isGroup ? `
     <div class="seg-tabs" role="tablist">
       <button type="button" class="${state.groupTab === "active" ? "active" : ""}" data-group-tab="active">Active</button>
@@ -392,15 +550,18 @@ function renderList() {
           <button type="button" class="custom-select-opt ${state.sortBy === k ? "active" : ""}" data-sort="${escHtml(k)}" role="option" aria-selected="${state.sortBy === k}">${escHtml(lbl)}</button>`).join("")}
       </div>
     </div>`;
+  const anyTruncated = activeDevices().some((d) => d.jobsTruncated);
   const rows = jobs.length === 0
     ? `<div class="empty-list">No jobs in this view.</div>`
     : jobs.map((job) => {
-        const waitTs = waitMap.get(job.job_id);
+        const key = `${job._device.id}:${job.job_id}`;
+        const waitTs = waitMap.get(key);
         const ageIso = waitTs ? new Date(waitTs).toISOString() : job.updated_at;
+        const selected = job._device.id === state.selectedDeviceId && job.job_id === state.selectedJobId;
         return `
-          <button type="button" class="row-item ${job.job_id === state.selectedJobId ? "selected" : ""}" data-job-id="${escHtml(job.job_id)}">
+          <button type="button" class="row-item ${selected ? "selected" : ""}" data-job-id="${escHtml(job.job_id)}" data-job-device="${escHtml(job._device.id)}">
             <div class="row-top">
-              <span class="row-group">${escHtml(job.group)}</span>
+              <span class="row-group">${escHtml(job.group)}${showDeviceChip ? ` <span class="device-tag">${escHtml(job._device.name)}</span>` : ""}</span>
               <span class="row-age ${waitTs !== undefined ? "urgent" : ""}">${escHtml(formatAge(ageIso))}</span>
             </div>
             <div class="row-title">${escHtml(jobTitle(job))}</div>
@@ -412,7 +573,7 @@ function renderList() {
       <div class="list-heading" title="${escHtml(heading)}">${escHtml(heading)}</div>
       <div class="list-subcontrols">${groupTabs}${sortMenu}</div>
     </div>
-    <div class="list-scroll">${rows}${state.jobsTruncated ? `<div class="empty-list">Showing first ${state.jobs.length} jobs (list truncated).</div>` : ""}</div>`;
+    <div class="list-scroll">${rows}${anyTruncated ? `<div class="empty-list">Some device job lists were truncated.</div>` : ""}</div>`;
 }
 
 // --- Render: Detail, Thread & Wait Dock ---
@@ -486,18 +647,18 @@ function renderThreadOnly(forceScrollBottom = false) {
   if (nearBottom) thread.scrollTop = thread.scrollHeight;
 }
 
-function getDraft(jobId, waitId) {
-  const key = `${jobId}:${waitId}`;
+function getDraft(deviceId, jobId, waitId) {
+  const key = `${deviceId}:${jobId}:${waitId}`;
   if (!state.drafts.has(key)) state.drafts.set(key, { text: "", choice: "", note: "", summary: "" });
   return state.drafts.get(key);
 }
 
-function buildWaitDock(job) {
+function buildWaitDock(dev, job) {
   const waits = unansweredWaits();
   if (waits.length === 0) return "";
   const active = waits.find((w) => w.wait_id === state.selectedWaitId) || waits[0];
   const w = active.wait;
-  const draft = getDraft(job.job_id, active.wait_id);
+  const draft = getDraft(dev.id, job.job_id, active.wait_id);
   const tabs = waits.length > 1
     ? `<div class="wait-tabs">${waits.map((it, i) => `<button type="button" class="wait-tab ${it.wait_id === active.wait_id ? "active" : ""}" data-wait-tab="${escHtml(it.wait_id)}">${i + 1}. ${escHtml(it.node)}</button>`).join("")}</div>`
     : "";
@@ -558,8 +719,9 @@ function buildWaitDock(job) {
 
 function renderDetail(forceDock = false) {
   const pane = $("detailPane");
+  const dev = selectedDevice();
   const job = state.selectedJob;
-  if (!job) {
+  if (!dev || !job) {
     state.dockSignature = "";
     pane.innerHTML = `<div class="empty-detail">Select a job to inspect its graph, live event thread, and open waits.</div>`;
     return;
@@ -567,7 +729,7 @@ function renderDetail(forceDock = false) {
   if (!$("detailHeader")) {
     pane.innerHTML = `<div id="detailHeader"></div><div id="detailDag"></div><div id="detailFilter"></div><div id="detailError"></div><div class="thread" id="detailThread"></div><div id="detailDock"></div>`;
   }
-  const wf = state.workflowMap.get(job.workflow);
+  const wf = dev.workflowMap.get(job.workflow);
   const dis = state.busyAction ? "disabled" : "";
   $("detailHeader").innerHTML = `
     <div class="detail-header">
@@ -575,8 +737,10 @@ function renderDetail(forceDock = false) {
         <button type="button" class="text-btn mobile-back" id="mobileBackBtn">\u2190 Jobs</button>
         <h2 class="detail-title">${escHtml(jobTitle(job))}</h2>
         <div class="detail-meta">
-          ${phasePill(job.phase)}<span>${escHtml(job.group)}</span><span>${escHtml(job.workflow)}</span>
-          <span title="${escHtml(job.job_id)}">${escHtml(shortId(job.job_id))}</span>
+          ${phasePill(job.phase)}<span>${escHtml(job.group)}</span>
+          ${state.devices.length > 1 ? `<span class="device-tag">${escHtml(dev.name)}</span>` : ""}
+          <span>${escHtml(job.workflow)}</span>
+          <button type="button" class="copy-id-btn" data-copy-id="${escHtml(job.job_id)}" title="Copy full job ID: ${escHtml(job.job_id)}">${escHtml(shortId(job.job_id))} · Copy</button>
           <span>updated ${escHtml(formatAge(job.updated_at))}</span>
         </div>
       </div>
@@ -610,74 +774,20 @@ function renderDetail(forceDock = false) {
   const errText = state.errorBanner || job.last_error;
   $("detailError").innerHTML = errText ? `<div class="error-banner" role="alert">${escHtml(errText)}</div>` : "";
 
-  const sig = `${job.job_id}|${state.selectedWaitId || ""}|${unansweredWaits().map((w) => `${w.wait_id}:${w.wait.version || ""}`).join(",")}`;
+  const sig = `${dev.id}|${job.job_id}|${state.selectedWaitId || ""}|${unansweredWaits().map((w) => `${w.wait_id}:${w.wait.version || ""}`).join(",")}`;
   if (forceDock || sig !== state.dockSignature) {
     state.dockSignature = sig;
-    $("detailDock").innerHTML = buildWaitDock(job);
+    $("detailDock").innerHTML = buildWaitDock(dev, job);
   }
   renderThreadOnly(forceDock);
 }
 
 // --- Actions & Modals ---
 
-async function runControlAction(action) {
-  const job = state.selectedJob;
-  if (!job || state.busyAction) return;
-  if (action === "abandon") {
-    state.modal = { kind: "abandon", job };
-    $("modalBody").innerHTML = `
-      <h3>Abandon job?</h3>
-      <p>This requests terminal abandonment for <strong>${escHtml(jobTitle(job))}</strong> (${escHtml(shortId(job.job_id))}). Active turns will be cancelled and the job cannot be resumed.</p>
-      <div class="dock-error" id="modalError" role="alert"></div>
-      <div class="modal-foot">
-        <button type="button" class="secondary" id="modalCancelBtn">Cancel</button>
-        <button type="button" class="primary danger-fill" id="confirmAbandonBtn">Abandon Job</button>
-      </div>`;
-    $("modalBg").classList.add("open");
-    $("modalBg").setAttribute("aria-hidden", "false");
-    return;
-  }
-  const jobId = job.job_id;
-  state.busyAction = true;
-  state.errorBanner = null;
-  renderDetail(false);
-  try {
-    const updated = await api("POST", `/api/jobs/${jobId}/${action}`);
-    if (state.selectedJobId === jobId) state.selectedJob = updated;
-    await refreshOverview();
-  } catch (err) {
-    if (state.selectedJobId === jobId) state.errorBanner = err.message;
-  } finally {
-    state.busyAction = false;
-    renderDetail(state.selectedJobId === jobId);
-  }
-}
-
-async function submitWaitReply(waitId, value) {
-  const job = state.selectedJob;
-  const pending = job?.pending_waits?.find((w) => w.wait_id === waitId);
-  if (!job || !pending || state.submittingWait) return;
-  const jobId = job.job_id;
-  state.submittingWait = true;
-  const btns = [...document.querySelectorAll("#waitReplyForm button")];
-  btns.forEach((b) => { b.disabled = true; });
-  if ($("dockError")) $("dockError").textContent = "";
-  try {
-    const payload = pending.wait.version ? { value, version: pending.wait.version } : { value };
-    const updated = await api("POST", `/api/jobs/${jobId}/waits/${encodeURIComponent(waitId)}/reply`, payload);
-    state.drafts.delete(`${jobId}:${waitId}`);
-    if (state.selectedJobId === jobId) state.selectedJob = updated;
-    await refreshOverview();
-    if (state.selectedJobId === jobId) await refreshSelectedJob(true);
-  } catch (err) {
-    if (state.selectedJobId === jobId) {
-      if ($("dockError")) $("dockError").textContent = err.message;
-      if (err.status === 409) await refreshSelectedJob(true);
-    }
-  } finally {
-    state.submittingWait = false;
-    btns.forEach((b) => { b.disabled = false; });
-  }
+function openModal(html) {
+  $("modalBody").innerHTML = html;
+  $("modalBg").classList.add("open");
+  $("modalBg").setAttribute("aria-hidden", "false");
 }
 
 function closeModal() {
@@ -685,6 +795,145 @@ function closeModal() {
   $("modalBg").classList.remove("open");
   $("modalBg").setAttribute("aria-hidden", "true");
   $("modalBody").innerHTML = "";
+}
+
+async function openAddDeviceModal() {
+  state.modal = { kind: "add_device" };
+  openModal(`
+    <h3>Add Device</h3>
+    <p>Connect another <code>stew-engine serve</code> host over Tailscale HTTPS. Your browser streams events directly from each device.</p>
+    <div id="discoverPeers" class="discover-list"><span class="sys-note">Checking Tailscale peers...</span></div>
+    <form id="addDeviceForm" class="wait-form-col" style="margin-top:10px">
+      <input type="text" id="deviceNameInput" placeholder="Display name (e.g. MacBook)" autocomplete="off" required />
+      <input type="text" id="deviceUrlInput" placeholder="Origin URL (e.g. https://laptop.example.ts.net)" autocomplete="off" required />
+      <div class="dock-error" id="modalError" role="alert"></div>
+      <div class="modal-foot">
+        <button type="button" class="secondary" id="modalCancelBtn">Cancel</button>
+        <button type="submit" class="primary">Add Device</button>
+      </div>
+    </form>`);
+  try {
+    const res = await api("GET", "/api/devices/discover");
+    if (state.modal?.kind !== "add_device" || !$("discoverPeers")) return;
+    const peers = (res.peers || []).filter((p) => p.url !== window.location.origin);
+    $("discoverPeers").innerHTML = peers.length === 0
+      ? ""
+      : `<div class="rail-section-title" style="padding:0 0 4px">Tailscale Peers (1-tap add)</div>` +
+        peers.map((p) => `
+          <button type="button" class="discover-btn" data-add-peer-name="${escHtml(p.name)}" data-add-peer-url="${escHtml(p.url)}">
+            <span class="nav-label"><span class="dev-dot ${p.online ? "live" : "offline"}"></span><strong>${escHtml(p.name)}</strong></span>
+            <span class="discover-url">${escHtml(p.url)}</span>
+          </button>`).join("");
+  } catch {
+    if ($("discoverPeers")) $("discoverPeers").innerHTML = "";
+  }
+}
+
+async function submitAddDevice(name, url) {
+  if (state.submittingModal) return;
+  if (url.replace(/\/+$/, "") === window.location.origin) {
+    if ($("modalError")) $("modalError").textContent = "This host is already connected locally.";
+    return;
+  }
+  state.submittingModal = true;
+  if ($("modalError")) $("modalError").textContent = "";
+  try {
+    const created = await api("POST", "/api/devices", { name, url });
+    const dev = createDeviceEntry({ id: created.device_id, isLocal: false, name: created.name, baseUrl: created.url });
+    state.devices.push(dev);
+    closeModal();
+    renderRail();
+    renderList();
+    await startDevice(dev);
+  } catch (err) {
+    if ($("modalError")) $("modalError").textContent = err.message;
+  } finally {
+    state.submittingModal = false;
+  }
+}
+
+async function removeRemoteDevice(deviceId) {
+  const dev = getDevice(deviceId);
+  if (!dev || dev.isLocal) return;
+  try {
+    await api("DELETE", `/api/devices/${encodeURIComponent(deviceId)}`);
+    disconnectDevice(dev);
+    state.devices = state.devices.filter((d) => d.id !== deviceId);
+    if (state.deviceFilter === deviceId) state.deviceFilter = null;
+    if (state.selectedDeviceId === deviceId) {
+      state.selectedDeviceId = null;
+      state.selectedJobId = null;
+      state.selectedJob = null;
+      state.selectedEvents = [];
+      renderDetail(true);
+    }
+    updateLivePill();
+    renderRail();
+    renderList();
+  } catch (err) {
+    state.errorBanner = `Failed to remove device: ${err.message}`;
+    renderDetail(false);
+  }
+}
+
+async function runControlAction(action) {
+  const dev = selectedDevice();
+  const job = state.selectedJob;
+  if (!dev || !job || state.busyAction) return;
+  if (action === "abandon") {
+    state.modal = { kind: "abandon", deviceId: dev.id, job };
+    openModal(`
+      <h3>Abandon job?</h3>
+      <p>This requests terminal abandonment for <strong>${escHtml(jobTitle(job))}</strong> (${escHtml(shortId(job.job_id))}). Active turns will be cancelled and the job cannot be resumed.</p>
+      <div class="dock-error" id="modalError" role="alert"></div>
+      <div class="modal-foot">
+        <button type="button" class="secondary" id="modalCancelBtn">Cancel</button>
+        <button type="button" class="primary danger-fill" id="confirmAbandonBtn">Abandon Job</button>
+      </div>`);
+    return;
+  }
+  const jobId = job.job_id;
+  state.busyAction = true;
+  state.errorBanner = null;
+  renderDetail(false);
+  try {
+    const updated = await api("POST", `/api/jobs/${jobId}/${action}`, undefined, dev.baseUrl);
+    if (state.selectedDeviceId === dev.id && state.selectedJobId === jobId) state.selectedJob = updated;
+    await refreshDevice(dev);
+  } catch (err) {
+    if (state.selectedDeviceId === dev.id && state.selectedJobId === jobId) state.errorBanner = err.message;
+  } finally {
+    state.busyAction = false;
+    renderDetail(state.selectedDeviceId === dev.id && state.selectedJobId === jobId);
+  }
+}
+
+async function submitWaitReply(waitId, value) {
+  const dev = selectedDevice();
+  const job = state.selectedJob;
+  const pending = job?.pending_waits?.find((w) => w.wait_id === waitId);
+  if (!dev || !job || !pending || state.submittingWait) return;
+  const jobId = job.job_id;
+  state.submittingWait = true;
+  const btns = [...document.querySelectorAll("#waitReplyForm button")];
+  btns.forEach((b) => { b.disabled = true; });
+  if ($("dockError")) $("dockError").textContent = "";
+  try {
+    const payload = pending.wait.version ? { value, version: pending.wait.version } : { value };
+    const updated = await api("POST", `/api/jobs/${jobId}/waits/${encodeURIComponent(waitId)}/reply`, payload, dev.baseUrl);
+    state.drafts.delete(`${dev.id}:${jobId}:${waitId}`);
+    if (state.selectedDeviceId === dev.id && state.selectedJobId === jobId) state.selectedJob = updated;
+    await refreshDevice(dev);
+    if (state.selectedDeviceId === dev.id && state.selectedJobId === jobId) await refreshSelectedJob(true);
+  } catch (err) {
+    if (state.selectedDeviceId === dev.id && state.selectedJobId === jobId) {
+      if ($("dockError")) $("dockError").textContent = err.message;
+      if (err.status === 409) await refreshSelectedJob(true);
+    }
+  } finally {
+    state.submittingWait = false;
+    btns.forEach((b) => { b.disabled = false; });
+  }
 }
 
 // --- Event Wiring & Boot ---
@@ -704,6 +953,24 @@ function wireEvents() {
   $("mobileMenuBtn").addEventListener("click", () => $("shell").classList.toggle("rail-open"));
 
   $("rail").addEventListener("click", (e) => {
+    if (e.target.closest("#addDeviceBtn")) { openAddDeviceModal(); return; }
+    if (e.target.closest("#clearDeviceFilterBtn")) {
+      state.deviceFilter = null;
+      renderRail();
+      renderList();
+      return;
+    }
+    const delBtn = e.target.closest("[data-remove-device]");
+    if (delBtn) { removeRemoteDevice(delBtn.dataset.removeDevice); return; }
+    const devBtn = e.target.closest("[data-device-filter]");
+    if (devBtn) {
+      const id = devBtn.dataset.deviceFilter;
+      state.deviceFilter = state.deviceFilter === id ? null : id;
+      $("shell").classList.remove("rail-open", "show-detail");
+      renderRail();
+      renderList();
+      return;
+    }
     const btn = e.target.closest("[data-scope]");
     if (!btn) return;
     state.scope = btn.dataset.scope;
@@ -724,13 +991,24 @@ function wireEvents() {
     const opt = e.target.closest("[data-sort]");
     if (opt) { state.sortBy = opt.dataset.sort; closeDropdowns(); renderList(); return; }
     const row = e.target.closest("[data-job-id]");
-    if (row) selectJob(row.dataset.jobId, { openMobileDetail: true });
+    if (row) selectJob(row.dataset.jobDevice || "local", row.dataset.jobId, { openMobileDetail: true });
   });
 
   $("detailPane").addEventListener("click", (e) => {
     if (e.target.closest("#mobileBackBtn")) { $("shell").classList.remove("show-detail"); return; }
     if (e.target.closest("#toggleDagBtn")) { state.dagOpen = !state.dagOpen; renderDetail(false); return; }
     if (e.target.closest("#clearNodeFilterBtn")) { state.nodeFilter = null; renderDetail(false); return; }
+    const copyBtn = e.target.closest("[data-copy-id]");
+    if (copyBtn) {
+      const fullId = copyBtn.dataset.copyId;
+      copyToClipboard(fullId).then(() => {
+        copyBtn.textContent = `${shortId(fullId)} · Copied`;
+        window.setTimeout(() => {
+          if (copyBtn.isConnected) copyBtn.textContent = `${shortId(fullId)} · Copy`;
+        }, 1200);
+      }).catch(() => {});
+      return;
+    }
     const dagNode = e.target.closest(".dag-node[data-node]");
     if (dagNode) { state.nodeFilter = state.nodeFilter === dagNode.dataset.node ? null : dagNode.dataset.node; renderDetail(false); return; }
     const ctrl = e.target.closest("[data-control]");
@@ -738,25 +1016,28 @@ function wireEvents() {
     const waitTab = e.target.closest("[data-wait-tab]");
     if (waitTab) { state.selectedWaitId = waitTab.dataset.waitTab; renderDetail(true); return; }
     const openReviewBtn = e.target.closest("[data-open-review]");
-    if (openReviewBtn && state.selectedJob) {
+    const dev = selectedDevice();
+    if (openReviewBtn && dev && state.selectedJob) {
       const waitId = openReviewBtn.dataset.openReview;
       const jobId = state.selectedJob.job_id;
       openReviewBtn.disabled = true;
       if ($("dockError")) $("dockError").textContent = "";
       const popup = window.open("", "_blank");
       if (popup) popup.opener = null;
-      api("POST", `/api/jobs/${jobId}/waits/${encodeURIComponent(waitId)}/open-review`)
+      api("POST", `/api/jobs/${jobId}/waits/${encodeURIComponent(waitId)}/open-review`, undefined, dev.baseUrl)
         .then((res) => {
           const href = safeHref(res.url);
           if (!href) throw new Error("Review launcher returned an invalid URL");
           if (popup && !popup.closed) popup.location.href = href;
-          if (state.selectedJobId === jobId && $("openReviewLink")) {
+          if (state.selectedDeviceId === dev.id && state.selectedJobId === jobId && $("openReviewLink")) {
             $("openReviewLink").innerHTML = `<a href="${escHtml(href)}" target="_blank" rel="noopener noreferrer">Open active review \u2197</a>`;
           }
         })
         .catch((err) => {
           if (popup && !popup.closed) popup.close();
-          if (state.selectedJobId === jobId && $("dockError")) $("dockError").textContent = err.message;
+          if (state.selectedDeviceId === dev.id && state.selectedJobId === jobId && $("dockError")) {
+            $("dockError").textContent = err.message;
+          }
         })
         .finally(() => { openReviewBtn.disabled = false; });
       return;
@@ -784,8 +1065,8 @@ function wireEvents() {
 
   $("detailPane").addEventListener("input", (e) => {
     const form = $("waitReplyForm");
-    if (!form || !state.selectedJob) return;
-    const draft = getDraft(state.selectedJob.job_id, form.dataset.waitId);
+    if (!form || !state.selectedJob || !state.selectedDeviceId) return;
+    const draft = getDraft(state.selectedDeviceId, state.selectedJob.job_id, form.dataset.waitId);
     if (e.target.id === "waitTextInput") draft.text = e.target.value;
     if (e.target.id === "waitNoteInput") draft.note = e.target.value;
     if (e.target.id === "waitSummaryInput") draft.summary = e.target.value;
@@ -793,8 +1074,8 @@ function wireEvents() {
 
   $("detailPane").addEventListener("change", (e) => {
     const form = $("waitReplyForm");
-    if (e.target.name === "waitChoice" && form && state.selectedJob) {
-      getDraft(state.selectedJob.job_id, form.dataset.waitId).choice = e.target.value;
+    if (e.target.name === "waitChoice" && form && state.selectedJob && state.selectedDeviceId) {
+      getDraft(state.selectedDeviceId, state.selectedJob.job_id, form.dataset.waitId).choice = e.target.value;
       renderDetail(true);
     }
   });
@@ -821,18 +1102,25 @@ function wireEvents() {
 
   $("modalBg").addEventListener("click", async (e) => {
     if (e.target === $("modalBg") || e.target.closest("#modalCancelBtn")) { closeModal(); return; }
+    const peerBtn = e.target.closest("[data-add-peer-url]");
+    if (peerBtn && state.modal?.kind === "add_device") {
+      await submitAddDevice(peerBtn.dataset.addPeerName, peerBtn.dataset.addPeerUrl);
+      return;
+    }
     if (e.target.closest("#confirmAbandonBtn") && state.modal?.kind === "abandon") {
       if (state.submittingModal) return;
+      const dev = getDevice(state.modal.deviceId);
       const jobId = state.modal.job.job_id;
+      if (!dev) return;
       state.submittingModal = true;
       const btn = $("confirmAbandonBtn");
       if (btn) btn.disabled = true;
       try {
-        const updated = await api("POST", `/api/jobs/${jobId}/abandon`);
+        const updated = await api("POST", `/api/jobs/${jobId}/abandon`, undefined, dev.baseUrl);
         closeModal();
-        if (state.selectedJobId === jobId) state.selectedJob = updated;
-        await refreshOverview();
-        if (state.selectedJobId === jobId) await refreshSelectedJob(true);
+        if (state.selectedDeviceId === dev.id && state.selectedJobId === jobId) state.selectedJob = updated;
+        await refreshDevice(dev);
+        if (state.selectedDeviceId === dev.id && state.selectedJobId === jobId) await refreshSelectedJob(true);
       } catch (err) {
         if ($("modalError")) $("modalError").textContent = err.message;
       } finally {
@@ -840,6 +1128,15 @@ function wireEvents() {
         if (btn) btn.disabled = false;
       }
     }
+  });
+
+  $("modalBg").addEventListener("submit", async (e) => {
+    if (e.target.id !== "addDeviceForm" || state.modal?.kind !== "add_device") return;
+    e.preventDefault();
+    const name = ($("deviceNameInput")?.value || "").trim();
+    const url = ($("deviceUrlInput")?.value || "").trim();
+    if (!name || !url) return;
+    await submitAddDevice(name, url);
   });
 
   document.addEventListener("click", (e) => { if (!e.target.closest(".custom-select")) closeDropdowns(); });
@@ -850,13 +1147,21 @@ async function boot() {
   applyTheme();
   wireEvents();
   try {
-    const res = await api("GET", "/api/workflows");
-    state.workflowMap = new Map((res.workflows || []).map((wf) => [wf.name, wf]));
-    await refreshOverview();
+    const devRes = await api("GET", "/api/devices");
+    const localName = devRes.self?.name || "This device";
+    state.devices = [
+      createDeviceEntry({ id: "local", isLocal: true, name: localName, baseUrl: "" }),
+      ...(devRes.devices || []).map((d) =>
+        createDeviceEntry({ id: d.device_id, isLocal: false, name: d.name, baseUrl: d.url })
+      ),
+    ];
+    renderRail();
+    renderList();
     renderDetail(true);
-    connectSse();
+    await Promise.all(state.devices.map((dev) => startDevice(dev)));
   } catch (err) {
-    setSseStatus("offline", "Error");
+    $("livePill").classList.add("offline");
+    $("liveText").textContent = "Error";
     $("detailPane").innerHTML = `<div class="error-banner">Failed to connect to Steward Engine: ${escHtml(err.message)}</div>`;
   }
 }

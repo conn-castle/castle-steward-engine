@@ -441,3 +441,130 @@ def test_dashboard_static_ui_and_api_404(tmp_path: Path) -> None:
         missing = client.get("/api/nonexistent")
         assert missing.status_code == 404
         assert missing.json()["error"] == "HTTPException"
+
+
+def test_devices_crud_cors_and_tailscale_discovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from castle_steward_coding.routing import resolve_agent
+    from castle_steward_engine import AgentSpec, AvailableAgent
+    from castle_steward_engine.cli import _build_parser, _serve_overrides
+
+    parsed = _build_parser().parse_args(
+        [
+            "serve",
+            "--device-name",
+            "workstation",
+            "--allow-origin",
+            "https://laptop.example.ts.net",
+            "--allow-origin-regex",
+            r"^https://[a-z0-9-]+\.example\.ts\.net$",
+        ]
+    )
+    assert _serve_overrides(parsed) == {
+        "device_name": "workstation",
+        "allowed_origins": ("https://laptop.example.ts.net",),
+        "allowed_origin_regex": r"^https://[a-z0-9-]+\.example\.ts\.net$",
+    }
+
+    with pytest.raises(ValueError, match="al upgrade"):
+        resolve_agent(
+            AgentSpec(agent="codex"),
+            {"codex": AvailableAgent(agent="codex", session_mcp=False)},
+        )
+
+    fake_ts = tmp_path / "tailscale"
+    fake_ts.write_text(
+        "#!/bin/sh\n"
+        'cat <<"EOF"\n'
+        '{"Peer":{"1":{"HostName":"laptop","DNSName":"laptop.example.ts.net.","OS":"macOS","Online":true},'
+        '"2":{"HostName":"phone","DNSName":"phone.example.ts.net.","OS":"iOS","Online":true},'
+        '"3":{"HostName":"desktop","DNSName":"desktop.example.ts.net.","OS":"macOS","Online":false}}}\n'
+        "EOF\n",
+        encoding="utf-8",
+    )
+    fake_ts.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    with Supervisor(
+        tmp_path / "state",
+        max_runners=4,
+        workflows={"demo": _wait_workflow()},
+        poll_interval_seconds=60.0,
+        spawner=lambda _job_id: _FakeHandle(rc=0),
+    ) as sup:
+        # Default settings keep CORS disabled.
+        no_cors = TestClient(
+            create_app(sup, settings=ServeSettings()), base_url="http://127.0.0.1:8420"
+        )
+        assert (
+            "access-control-allow-origin"
+            not in no_cors.get(
+                "/api/health", headers={"Origin": "https://hub.example.ts.net"}
+            ).headers
+        )
+
+        # Opt-in CORS + devices CRUD + Tailscale discovery.
+        settings = ServeSettings(
+            device_name="workstation",
+            allowed_origin_regex=r"^https://[a-z0-9-]+\.example\.ts\.net$",
+        )
+        client = TestClient(create_app(sup, settings=settings), base_url="http://127.0.0.1:8420")
+        ok_cors = client.get("/api/health", headers={"Origin": "https://hub.example.ts.net"})
+        assert ok_cors.headers.get("access-control-allow-origin") == "https://hub.example.ts.net"
+        assert ok_cors.json()["device_name"] == "workstation"
+        bad_cors = client.get("/api/health", headers={"Origin": "https://evil.example.com"})
+        assert "access-control-allow-origin" not in bad_cors.headers
+
+        listed = client.get("/api/devices").json()
+        assert listed == {"self": {"name": "workstation"}, "devices": []}
+
+        peers = client.get("/api/devices/discover").json()["peers"]
+        assert peers == [
+            {"name": "laptop", "url": "https://laptop.example.ts.net", "online": True},
+            {"name": "desktop", "url": "https://desktop.example.ts.net", "online": False},
+        ]
+
+        assert (
+            client.post(
+                "/api/devices", json={"name": "Bad", "url": "https://x.ts.net/sub"}
+            ).status_code
+            == 422
+        )
+        created = client.post(
+            "/api/devices", json={"name": "Laptop", "url": "https://laptop.example.ts.net/"}
+        )
+        assert created.status_code == 201
+        dev = created.json()
+        assert dev["url"] == "https://laptop.example.ts.net"
+        assert (
+            client.post(
+                "/api/devices", json={"name": "Dup", "url": "https://laptop.example.ts.net"}
+            ).status_code
+            == 409
+        )
+
+        # Registered peer disappears from discovery.
+        peers_after = client.get("/api/devices/discover").json()["peers"]
+        assert [p["name"] for p in peers_after] == ["desktop"]
+
+        # DELETE requires JSON Content-Type (CSRF middleware) and removes cleanly.
+        assert (
+            client.request(
+                "DELETE",
+                f"/api/devices/{dev['device_id']}",
+                content=b"{}",
+                headers={"Content-Type": "application/json"},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.request(
+                "DELETE",
+                f"/api/devices/{dev['device_id']}",
+                content=b"{}",
+                headers={"Content-Type": "application/json"},
+            ).status_code
+            == 404
+        )
+        assert client.get("/api/devices").json()["devices"] == []
