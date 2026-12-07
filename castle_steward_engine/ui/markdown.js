@@ -26,6 +26,20 @@ function indexBackticks(text) {
   return runs;
 }
 
+function emphasisFlanks(text, start, end) {
+  // Two code units include a neighboring Unicode symbol even if it is a surrogate pair.
+  const before = text.slice(Math.max(0, start - 2), start);
+  const after = text.slice(end, end + 2);
+  const beforeSpace = !before || /\s$/.test(before);
+  const afterSpace = !after || /^\s/.test(after);
+  const beforePunctuation = /[\p{P}\p{S}]$/u.test(before);
+  const afterPunctuation = /^[\p{P}\p{S}]/u.test(after);
+  return {
+    canOpen: !afterSpace && (!afterPunctuation || beforeSpace || beforePunctuation),
+    canClose: !beforeSpace && (!beforePunctuation || afterSpace || afterPunctuation),
+  };
+}
+
 function renderInline(text) {
   const html = [];
   const emphasis = [];
@@ -55,22 +69,36 @@ function renderInline(text) {
         ? `<a href="${href}" target="_blank" rel="noopener noreferrer">${renderInline(label)}</a>`
         : token);
     } else if (token.length <= 3) {
-      let marks = token.length;
-      if (/\S/.test(text[match.index - 1] || "")) {
-        while (marks > 0 && emphasis.length) {
-          const opener = emphasis.at(-1);
-          const used = Math.min(marks, opener.marks, 2);
-          const tag = used === 2 ? "strong" : "em";
-          marks -= used;
-          opener.marks -= used;
-          opener.tags = `<${tag}>${opener.tags}`;
-          html[opener.index] = "*".repeat(opener.marks) + opener.tags;
-          html.push(`</${tag}>`);
-          if (!opener.marks) emphasis.pop();
+      const { canOpen, canClose } = emphasisFlanks(text, match.index, end);
+      const length = token.length;
+      const closerType = `${length}:${canOpen}`;
+      let marks = length;
+      let i = emphasis.length - 1;
+      while (canClose && marks > 0 && i >= 0) {
+        const opener = emphasis[i];
+        if (opener.failedClosers?.has(closerType)) break;
+        // Use original run lengths even after a match consumes some of the marks.
+        if ((opener.canClose || canOpen) && (opener.length + length) % 3 === 0
+            && (opener.length % 3 !== 0 || length % 3 !== 0)) {
+          i--;
+          continue;
         }
+        const used = Math.min(marks, opener.marks, 2);
+        const tag = used === 2 ? "strong" : "em";
+        marks -= used;
+        opener.marks -= used;
+        opener.tags = `<${tag}>${opener.tags}`;
+        html[opener.index] = "*".repeat(opener.marks) + opener.tags;
+        html.push(`</${tag}>`);
+        if (!opener.marks) i--;
+        emphasis.length = i + 1;
       }
-      if (marks > 0 && /\S/.test(text[end] || "")) {
-        emphasis.push({ marks, index: html.length, tags: "" });
+      if (canClose && marks > 0 && emphasis.length) {
+        // A failed search rules out this prefix for later closers of the same type.
+        (emphasis.at(-1).failedClosers ??= new Set()).add(closerType);
+      }
+      if (marks > 0 && canOpen) {
+        emphasis.push({ length, marks, canClose, index: html.length, tags: "" });
       }
       html.push("*".repeat(marks));
     } else {
@@ -83,31 +111,43 @@ function renderInline(text) {
 
 const FENCE_END = /^ {0,3}(`{3,})[ \t]*$/;
 
+function advanceIndent(whitespace, column = 0) {
+  for (const char of whitespace) column += char === "\t" ? 4 - column % 4 : 1;
+  return column;
+}
+
 function listItem(line) {
-  const match = /^([ \t]*)([-*]|\d{1,9}\.)[ \t]+(.*)$/s.exec(line);
+  const match = /^([ \t]*)([-*]|\d{1,9}\.)([ \t]+)(.*)$/s.exec(line);
   if (!match) return null;
-  const [, whitespace, marker, content] = match;
-  let indent = 0;
-  for (const char of whitespace) indent += char === "\t" ? 4 - indent % 4 : 1;
+  const [, whitespace, marker, padding, content] = match;
+  const indent = advanceIndent(whitespace);
   const ordered = marker.endsWith(".");
-  return { tag: ordered ? "ol" : "ul", indent, content, start: ordered ? Number(marker.slice(0, -1)) : 1 };
+  return {
+    tag: ordered ? "ol" : "ul", indent, content,
+    contentIndent: advanceIndent(padding, indent + marker.length),
+    start: ordered ? Number(marker.slice(0, -1)) : 1,
+  };
 }
 
 function renderList(lines, i, first, html) {
   const lists = [];
   for (let item = first; item; item = listItem(lines[i] ?? "")) {
-    const { tag, indent, content, start } = item;
-    while (lists.length) {
-      const parent = lists.at(-1);
-      if (parent.indent < indent || (parent.indent === indent && parent.tag === tag)) break;
+    const { tag, indent, content, contentIndent, start } = item;
+    while (lists.length && indent < lists.at(-1).minIndent) {
       html.push(`</li></${lists.pop().tag}>`);
     }
-    if (lists.at(-1)?.indent === indent) {
+    let list = lists.at(-1);
+    const nested = list && indent >= list.contentIndent;
+    if (list && !nested && list.tag === tag) {
       html.push("</li>");
     } else {
+      const minIndent = nested ? list.contentIndent : (list?.minIndent ?? 0);
+      if (list && !nested) html.push(`</li></${lists.pop().tag}>`);
       html.push(start === 1 ? `<${tag}>` : `<ol start="${start}">`);
-      lists.push({ tag, indent });
+      list = { tag, minIndent };
+      lists.push(list);
     }
+    list.contentIndent = contentIndent;
     html.push(`<li>${renderInline(content)}`);
     i++;
     while (i < lines.length && !lines[i].trim()) i++;

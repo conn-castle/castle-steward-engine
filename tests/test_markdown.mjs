@@ -68,9 +68,24 @@ test("keeps nested list items inside their parent and restores the outer list on
   );
 });
 
+test("uses the parent item's content offset to group list siblings", () => {
+  assert.equal(renderMarkdown("- a\n - b"), "<ul><li>a</li><li>b</li></ul>");
+  assert.equal(renderMarkdown("- a\n    - b\n  - c"), "<ul><li>a<ul><li>b</li><li>c</li></ul></li></ul>");
+  assert.equal(renderMarkdown("10.  Parent\n    11. Sibling"), '<ol start="10"><li>Parent</li><li>Sibling</li></ol>');
+  assert.equal(renderMarkdown("10.  Parent\n     - Child"), '<ol start="10"><li>Parent<ul><li>Child</li></ul></li></ol>');
+});
+
 test("partially closes combined emphasis delimiters", () => {
   assert.equal(renderMarkdown("***a* b** and **a *b** c*"),
     "<p><strong><em>a</em> b</strong> and <em><em>a <em>b</em></em> c</em></p>");
+});
+
+test("keeps incompatible asterisks literal within emphasis", () => {
+  assert.equal(renderMarkdown("foo**bar* baz**"), "<p>foo<strong>bar* baz</strong></p>");
+  assert.equal(renderMarkdown("**ui/*.js**"), "<p><strong>ui/*.js</strong></p>");
+  assert.equal(renderMarkdown("*foo**bar*"), "<p><em>foo**bar</em></p>");
+  assert.equal(renderMarkdown("foo***bar***baz"), "<p>foo<em><strong>bar</strong></em>baz</p>");
+  assert.equal(renderMarkdown('a**"b"**'), "<p>a**&quot;b&quot;**</p>");
 });
 
 test("escapes HTML and limits links to explicit HTTP(S) destinations", () => {
