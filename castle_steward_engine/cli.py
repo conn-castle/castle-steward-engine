@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import logging
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -212,15 +211,9 @@ def _dispatch_engine_command(engine: Engine, args: argparse.Namespace) -> tuple[
         job_id = UUID(args.job_id) if args.job_id is not None else None
         return engine.start(args.workflow, raw_input, job_id=job_id).model_dump_json(indent=2), 0
     if args.command == "run":
-        pkg_logger = logging.getLogger("castle_steward_engine")
-        if not pkg_logger.handlers and not logging.getLogger().handlers:
-            handler = logging.StreamHandler()
-            handler.setFormatter(
-                logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
-            )
-            pkg_logger.addHandler(handler)
-            pkg_logger.setLevel(logging.INFO)
-            pkg_logger.propagate = False
+        from castle_steward_engine.engine import configure_engine_logging
+
+        configure_engine_logging()
         return engine.run(UUID(args.job_id)).model_dump_json(indent=2), 0
     if args.command == "reply":
         value = _load_json_arg(args.value_json, args.value_file)

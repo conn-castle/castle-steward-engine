@@ -86,19 +86,6 @@ function formatClock(iso) {
   return Number.isNaN(d.getTime()) ? "" : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
-function formatResetTime(iso) {
-  const d = new Date(iso || "");
-  if (Number.isNaN(d.getTime())) return "";
-  const now = new Date();
-  const sameDay =
-    d.getFullYear() === now.getFullYear() &&
-    d.getMonth() === now.getMonth() &&
-    d.getDate() === now.getDate();
-  return sameDay
-    ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
-    : d.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
-}
-
 function formatDuration(startIso, endIso) {
   const a = Date.parse(startIso || "");
   const b = Date.parse(endIso || "");
@@ -737,7 +724,6 @@ function buildTimelineItems(events) {
         outcome: null,
         error: null,
         errorKind: null,
-        retryAfter: null,
       };
       items.push(item);
       openTurns.set(key, item);
@@ -752,7 +738,6 @@ function buildTimelineItems(events) {
         open.outcome = ev.outcome;
         open.error = ev.error || null;
         open.errorKind = ev.error_kind || null;
-        open.retryAfter = ev.retry_after || null;
         openTurns.delete(key);
       } else {
         const isFollowUp = Boolean(ev.turn_key && !String(ev.turn_key).endsWith(":0"));
@@ -771,7 +756,6 @@ function buildTimelineItems(events) {
           outcome: ev.outcome,
           error: ev.error || null,
           errorKind: ev.error_kind || null,
-          retryAfter: ev.retry_after || null,
         });
       }
       continue;
@@ -820,7 +804,6 @@ function renderTimelineItem(item) {
     const errBox = showErr ? `
       <div class="tl-err ${tone === "warn" ? "warn" : ""}">
         ${item.errorKind ? `<strong>${escHtml(item.errorKind.replaceAll("_", " "))}:</strong> ` : ""}${escHtml(item.error)}
-        ${item.retryAfter ? `<span class="tl-retry"> · resets ${escHtml(formatResetTime(item.retryAfter))}</span>` : ""}
       </div>` : "";
     return `
       <div class="tl-card ${tone}" data-event-node="${escHtml(item.node)}" title="${escHtml(item.node)}">
@@ -858,7 +841,7 @@ function renderTimelineItem(item) {
       </div>`;
   }
   if (ev.type === "job_failed") {
-    const meta = [ev.error_kind?.replaceAll("_", " "), ev.provider, ev.retry_after ? `resets ${formatResetTime(ev.retry_after)}` : null].filter(Boolean);
+    const meta = [ev.error_kind?.replaceAll("_", " "), ev.provider].filter(Boolean);
     return `
       <div class="error-banner" style="margin:0">
         <div class="tl-fail-head">

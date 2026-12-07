@@ -17,13 +17,11 @@ class TurnFailedError(EngineError):
         provider: str | None = None,
         al_invocation_id: str | None = None,
         error_kind: str | None = None,
-        retry_after: str | None = None,
     ) -> None:
         super().__init__(message)
         self.provider = provider
         self.al_invocation_id = al_invocation_id
         self.error_kind = error_kind
-        self.retry_after = retry_after
 
 
 class IncompleteWorkError(EngineError):

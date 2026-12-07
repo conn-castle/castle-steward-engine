@@ -17,11 +17,10 @@ from uuid import UUID
 from castle_steward_engine.agent_layer import AgentLayer, AgentLayerClient
 from castle_steward_engine.engine import Engine
 from castle_steward_engine.errors import EngineError, JobBusyError, SupervisorBusyError
-from castle_steward_engine.events import JobFailedEvent
+from castle_steward_engine.events import ErrorKind, JobFailedEvent
 from castle_steward_engine.fsutil import LOCK_FILE_MODE
 from castle_steward_engine.status import DesiredState, JobStatus, Phase
 from castle_steward_engine.store import Store
-from castle_steward_engine.turns import classify_error
 from castle_steward_engine.workflow import Workflow
 
 logger = logging.getLogger(__name__)
@@ -204,15 +203,18 @@ class Supervisor:
                     and not job.last_error
                 ):
                     self.store.set_last_error(job_id, message)
-                    error_kind, retry_after = classify_error(message)
                     self.store.append_event(
                         job_id,
                         JobFailedEvent,
                         error=message,
-                        error_kind=error_kind,
-                        retry_after=retry_after,
+                        error_kind=ErrorKind.WORKFLOW_ERROR,
                     )
-                    logger.error("Job %s runner crash [%s]: %s", job_id, error_kind.value, message)
+                    logger.error(
+                        "Job %s runner crash [%s]: %s",
+                        job_id,
+                        ErrorKind.WORKFLOW_ERROR.value,
+                        message,
+                    )
         except JobBusyError:
             return
 

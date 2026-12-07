@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,42 +39,14 @@ from castle_steward_engine.status import (
 from castle_steward_engine.store import SessionRecord, Store, TurnRecord, utc_now
 from castle_steward_engine.workflow import AgentNode, Turn, Workflow
 
-_RESETS_AT_RE = re.compile(
-    r"resets?\s+at\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))",
-    re.IGNORECASE,
-)
-_RATE_LIMIT_RE = re.compile(
-    r"\b(?:429|rate[_ ]limit(?:_error)?|quota exhausted|too many requests)\b", re.IGNORECASE
-)
-_AUTH_RE = re.compile(
-    r"\b(?:credentials_unavailable|missing_credentials|reauth_required|unauthorized|"
-    r"authentication failed|invalid api key|api error 40[13])\b",
-    re.IGNORECASE,
-)
-_TIMEOUT_RE = re.compile(r"\b(?:timed out|timeout(?:error)?)\b", re.IGNORECASE)
-_CANCELLED_RE = re.compile(r"\b(?:cancelled|canceled)\b", re.IGNORECASE)
 
-
-def classify_error(
-    message: str, *, exc: BaseException | None = None
-) -> tuple[ErrorKind, str | None]:
-    """Classify a failure into a structured `ErrorKind` and optional `retry_after` timestamp."""
-    retry_match = _RESETS_AT_RE.search(message)
-    retry_after = retry_match.group(1) if retry_match else None
-
-    if _RATE_LIMIT_RE.search(message):
-        return ErrorKind.RATE_LIMIT, retry_after
-    if _AUTH_RE.search(message):
-        return ErrorKind.AUTH, retry_after
+def error_kind_for(exc: BaseException) -> ErrorKind:
+    """Map an engine or workflow exception directly to its canonical `ErrorKind`."""
     if isinstance(exc, IncompleteWorkError):
-        return ErrorKind.INCOMPLETE, retry_after
-    if _TIMEOUT_RE.search(message):
-        return ErrorKind.TIMEOUT, retry_after
-    if _CANCELLED_RE.search(message):
-        return ErrorKind.CANCELLED, retry_after
+        return ErrorKind.INCOMPLETE
     if isinstance(exc, (TurnFailedError, AgentLayerError)):
-        return ErrorKind.AGENT_ERROR, retry_after
-    return ErrorKind.WORKFLOW_ERROR, retry_after
+        return ErrorKind.TURN_FAILED
+    return ErrorKind.WORKFLOW_ERROR
 
 
 @dataclass(frozen=True)
@@ -150,7 +121,6 @@ def _emit_turn_event(
     outcome: TurnOutcome,
     error: str | None = None,
     error_kind: ErrorKind | None = None,
-    retry_after: str | None = None,
 ) -> None:
     store.append_event(
         job_id,
@@ -164,7 +134,6 @@ def _emit_turn_event(
         outcome=outcome,
         error=error or None,
         error_kind=error_kind,
-        retry_after=retry_after,
         al_invocation_id=turn.al_invocation_id or None,
     )
 
@@ -178,7 +147,6 @@ def emit_turn_completed(
     outcome: TurnOutcome,
     error: str | None = None,
     error_kind: ErrorKind | None = None,
-    retry_after: str | None = None,
 ) -> None:
     if executed_turn is None:
         return
@@ -193,7 +161,6 @@ def emit_turn_completed(
         outcome=outcome,
         error=error,
         error_kind=error_kind,
-        retry_after=retry_after,
     )
 
 
@@ -482,15 +449,13 @@ def _wait_and_finalize(
         )
     turn_error: str | None = None
     error_kind: ErrorKind | None = None
-    retry_after: str | None = None
     if final_status != TurnTerminalStatus.COMPLETED:
         turn_error = (outcome.error or "").strip() or f"Turn ended with status {final_status.value}"
-        if final_status == TurnTerminalStatus.CANCELLED:
-            error_kind = ErrorKind.CANCELLED
-        else:
-            error_kind, retry_after = classify_error(turn_error)
-            if error_kind == ErrorKind.WORKFLOW_ERROR:
-                error_kind = ErrorKind.AGENT_ERROR
+        error_kind = (
+            ErrorKind.CANCELLED
+            if final_status == TurnTerminalStatus.CANCELLED
+            else ErrorKind.TURN_FAILED
+        )
     transitioned = context.store.finalize_turn(
         turn_record.job_id,
         turn_record.turn_key,
@@ -509,7 +474,6 @@ def _wait_and_finalize(
                 outcome=TurnOutcome(final_status),
                 error=turn_error,
                 error_kind=error_kind,
-                retry_after=retry_after,
             )
         desired_state = context.store.get_job(context.job_id).desired_state
         if desired_state != DesiredState.ACTIVE:
@@ -521,7 +485,6 @@ def _wait_and_finalize(
             provider=session.agent.agent,
             al_invocation_id=turn_record.al_invocation_id,
             error_kind=error_kind.value if error_kind is not None else None,
-            retry_after=retry_after,
         )
     return turn_record.prompt_file.parent
 

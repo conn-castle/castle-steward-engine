@@ -83,15 +83,18 @@ def _emit_job_warning(
     )
 
 
-def _emit_quota_warnings(context: RunContext, node_name: str, snapshot: QuotaSnapshot) -> None:
+def _emit_quota_warnings(
+    context: RunContext, node_name: str, workdir: Path | None, snapshot: QuotaSnapshot
+) -> None:
+    target_dir = workdir or context.default_workdir
     for agent, reading in sorted(snapshot.by_agent.items()):
         if reading.status is not None and reading.status != "ok":
             reason = f" ({reading.reason})" if reading.reason else ""
-            hint = (
-                f" — re-authenticate {agent} in this repository"
-                if reading.status == "credentials_unavailable"
-                else ""
-            )
+            if reading.status == "credentials_unavailable":
+                where = f"in {target_dir}" if target_dir is not None else "in this repository"
+                hint = f" — run `al {agent}` {where} to sign in"
+            else:
+                hint = ""
             _emit_job_warning(
                 context,
                 code="quota_unavailable",
@@ -101,6 +104,7 @@ def _emit_quota_warnings(context: RunContext, node_name: str, snapshot: QuotaSna
                 details={
                     "status": reading.status,
                     **({"reason": reading.reason} if reading.reason else {}),
+                    **({"workdir": str(target_dir)} if target_dir is not None else {}),
                 },
             )
         elif reading.blocked:
@@ -471,7 +475,7 @@ def make_step_runner(
 
         def _quota_with_warnings(workdir: Path | None) -> QuotaSnapshot:
             snapshot = context.agent_layer.quota(workdir)
-            _emit_quota_warnings(context, node.name, snapshot)
+            _emit_quota_warnings(context, node.name, workdir, snapshot)
             return snapshot
 
         job_info = JobInfo(

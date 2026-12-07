@@ -56,8 +56,8 @@ from castle_steward_engine.store import SQLITE_BUSY_TIMEOUT_SECONDS, JobRecord, 
 from castle_steward_engine.turns import (
     RunContext,
     cancel_active_turns,
-    classify_error,
     drain_reason_for_desired_state,
+    error_kind_for,
 )
 from castle_steward_engine.waits import Wait, WaitReply, validate_wait_reply
 from castle_steward_engine.workflow import Workflow, load_workflow, load_workflows
@@ -65,6 +65,17 @@ from castle_steward_engine.workflow import Workflow, load_workflow, load_workflo
 _JSON_ADAPTER: TypeAdapter[Any] = TypeAdapter(Any)
 _WAIT_ADAPTER: TypeAdapter[Wait] = TypeAdapter(Wait)
 logger = logging.getLogger(__name__)
+
+
+def configure_engine_logging() -> None:
+    """Attach a formatted stderr handler to `castle_steward_engine` once (no Alembic INFO noise)."""
+    pkg_logger = logging.getLogger("castle_steward_engine")
+    if not pkg_logger.handlers and not logging.getLogger().handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+        pkg_logger.addHandler(handler)
+        pkg_logger.setLevel(logging.INFO)
+        pkg_logger.propagate = False
 
 
 class _StoreRunControl(RunControl):
@@ -506,7 +517,7 @@ class Engine:
         exc: Exception,
     ) -> None:
         error_message = f"{type(exc).__name__}: {exc}"
-        error_kind, retry_after = classify_error(error_message, exc=exc)
+        error_kind = error_kind_for(exc)
         provider: str | None = None
         al_invocation_id: str | None = None
         if isinstance(exc, TurnFailedError):
@@ -514,8 +525,6 @@ class Engine:
             al_invocation_id = exc.al_invocation_id
             if exc.error_kind is not None:
                 error_kind = ErrorKind(exc.error_kind)
-            if exc.retry_after is not None:
-                retry_after = exc.retry_after
         logger.error(
             "Job %s failed [%s] provider=%s invocation=%s: %s",
             job_id,
@@ -536,7 +545,6 @@ class Engine:
                 error=error_message,
                 error_kind=error_kind,
                 provider=provider,
-                retry_after=retry_after,
                 al_invocation_id=al_invocation_id,
             )
         except Exception as emit_exc:

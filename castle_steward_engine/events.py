@@ -24,12 +24,9 @@ _EVENT_MODEL_CONFIG = ConfigDict(extra="forbid", frozen=True, revalidate_instanc
 
 
 class ErrorKind(StrEnum):
-    RATE_LIMIT = "rate_limit"
-    AUTH = "auth"
+    TURN_FAILED = "turn_failed"
     INCOMPLETE = "incomplete"
     CANCELLED = "cancelled"
-    TIMEOUT = "timeout"
-    AGENT_ERROR = "agent_error"
     WORKFLOW_ERROR = "workflow_error"
 
 
@@ -84,7 +81,6 @@ class JobFailedEvent(EventBase):
     error: NonBlankStr
     error_kind: ErrorKind | None = None
     provider: NonBlankStr | None = None
-    retry_after: NonBlankStr | None = None
     al_invocation_id: NonBlankStr | None = None
 
 
@@ -120,7 +116,6 @@ class TurnCompletedEvent(_TurnEvent):
     outcome: TurnOutcome
     error: NonBlankStr | None = None
     error_kind: ErrorKind | None = None
-    retry_after: NonBlankStr | None = None
     al_invocation_id: NonBlankStr | None = None
 
 
