@@ -413,4 +413,11 @@ def test_assignment_candidates_and_skill_filter_with_unfiltered_available() -> N
             quota=QuotaSnapshot(),
             require_coder_skills=True,
         )
+    from castle_steward_coding.routing import resolve_agent
+
     assert "allowed_skills" not in str(exc.value)
+    with pytest.raises(ValueError, match="al upgrade"):
+        resolve_agent(
+            AgentSpec(agent="codex"),
+            {"codex": AvailableAgent(agent="codex", session_mcp=False)},
+        )

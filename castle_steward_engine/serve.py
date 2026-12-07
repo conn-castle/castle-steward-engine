@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import json
+import logging
+import re
 import shutil
 import signal
 import socket
@@ -35,6 +37,7 @@ from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from castle_steward_engine.errors import (
+    DuplicateDeviceError,
     EngineError,
     JobBusyError,
     JobNotFoundError,
@@ -45,8 +48,11 @@ from castle_steward_engine.errors import (
 )
 from castle_steward_engine.review_bridge import ReviewBridge
 from castle_steward_engine.status import Phase
+from castle_steward_engine.store import normalize_device_url
 from castle_steward_engine.supervisor import Supervisor
 from castle_steward_engine.waits import NonBlankStr
+
+logger = logging.getLogger(__name__)
 
 _SSE_REPLAY_BATCH_SIZE = 500
 _SSE_PING_INTERVAL_SECONDS = 15
@@ -241,6 +247,19 @@ def _initial_sse_frame(latest: int, last_event_id: str | None) -> tuple[int, dic
     }
 
 
+def _parse_tailscale_peer(peer: Any, existing_urls: set[str]) -> dict[str, Any] | None:
+    if not isinstance(peer, dict) or str(peer.get("OS") or "").lower() in ("ios", "android"):
+        return None
+    dns = str(peer.get("DNSName") or "").rstrip(".").lower()
+    if not dns:
+        return None
+    url = f"https://{dns}"
+    if url in existing_urls:
+        return None
+    name = str(peer.get("HostName") or dns.split(".", 1)[0]).strip() or dns
+    return {"name": name, "url": url, "online": bool(peer.get("Online"))}
+
+
 def _discover_tailscale_peers(existing_urls: set[str]) -> list[dict[str, Any]]:
     """Best-effort Tailscale peer discovery via `tailscale status --json`."""
     ts = shutil.which("tailscale")
@@ -250,29 +269,46 @@ def _discover_tailscale_peers(existing_urls: set[str]) -> list[dict[str, Any]]:
         proc = subprocess.run(
             [ts, "status", "--json"], capture_output=True, text=True, timeout=3.0, check=False
         )
-    except OSError, subprocess.TimeoutExpired:
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.warning("Tailscale peer discovery failed: %s", exc)
         return []
     if proc.returncode != 0:
+        logger.warning("tailscale status exited with code %s", proc.returncode)
         return []
     try:
         data = json.loads(proc.stdout)
-    except json.JSONDecodeError:
+    except json.JSONDecodeError as exc:
+        logger.warning("Invalid JSON from tailscale status: %s", exc)
         return []
-    peers: list[dict[str, Any]] = []
-    for peer in (data.get("Peer") or {}).values():
-        if not isinstance(peer, dict):
-            continue
-        if str(peer.get("OS") or "").lower() in ("ios", "android"):
-            continue
-        dns = str(peer.get("DNSName") or "").rstrip(".").lower()
-        if not dns:
-            continue
-        url = f"https://{dns}"
-        if url in existing_urls:
-            continue
-        name = str(peer.get("HostName") or dns.split(".", 1)[0]).strip() or dns
-        peers.append({"name": name, "url": url, "online": bool(peer.get("Online"))})
+    raw_peers = data.get("Peer") if isinstance(data, dict) else None
+    if not isinstance(raw_peers, dict):
+        return []
+    peers = [
+        entry
+        for peer in raw_peers.values()
+        if (entry := _parse_tailscale_peer(peer, existing_urls)) is not None
+    ]
     return sorted(peers, key=lambda item: (not item["online"], item["name"].lower()))
+
+
+def _validate_cors_settings(settings: ServeSettings) -> tuple[list[str], str | None]:
+    """Validate and normalize opt-in CORS origins and regex; reject wildcard origins."""
+    normalized: list[str] = []
+    for raw in settings.allowed_origins:
+        stripped = raw.strip()
+        if stripped == "*":
+            raise EngineError("Wildcard '*' is not allowed in --allow-origin")
+        try:
+            normalized.append(normalize_device_url(stripped))
+        except ValueError as exc:
+            raise EngineError(f"Invalid --allow-origin {raw!r}: {exc}") from exc
+    regex = settings.allowed_origin_regex
+    if regex is not None:
+        try:
+            re.compile(regex)
+        except re.error as exc:
+            raise EngineError(f"Invalid --allow-origin-regex {regex!r}: {exc}") from exc
+    return normalized, regex
 
 
 class _ApiHandlers:
@@ -288,9 +324,7 @@ class _ApiHandlers:
 
     async def get_health(self, _request: Request) -> Response:
         latest = await run_in_threadpool(self._supervisor.store.latest_event_id)
-        return JSONResponse(
-            {"status": "ok", "latest_event_id": latest, "device_name": self._device_name}
-        )
+        return JSONResponse({"status": "ok", "latest_event_id": latest})
 
     async def get_devices(self, _request: Request) -> Response:
         rows = await run_in_threadpool(self._supervisor.store.list_devices)
@@ -317,8 +351,6 @@ class _ApiHandlers:
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        except FileExistsError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
         return JSONResponse(
             {
                 "device_id": str(row.device_id),
@@ -544,13 +576,14 @@ def create_app(
             www_redirect=False,
         ),
     ]
-    if settings.allowed_origins or settings.allowed_origin_regex:
+    allowed_origins, allowed_origin_regex = _validate_cors_settings(settings)
+    if allowed_origins or allowed_origin_regex:
         middlewares.append(
             Middleware(
                 CORSMiddleware,
-                allow_origins=list(settings.allowed_origins),
-                allow_origin_regex=settings.allowed_origin_regex,
-                allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+                allow_origins=allowed_origins,
+                allow_origin_regex=allowed_origin_regex,
+                allow_methods=["GET", "POST", "DELETE"],
                 allow_headers=["Content-Type", "Last-Event-ID"],
                 allow_credentials=False,
             )
@@ -566,6 +599,7 @@ def create_app(
             JobNotFoundError: _json_error_handler(404),
             WorkflowNotFoundError: _json_error_handler(404),
             UnknownWaitError: _json_error_handler(404),
+            DuplicateDeviceError: _json_error_handler(409),
             JobStateError: _json_error_handler(409),
             JobBusyError: _json_error_handler(409),
             StaleWaitError: _json_error_handler(409),

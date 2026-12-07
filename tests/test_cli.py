@@ -216,3 +216,24 @@ def test_real_stdio_mcp_server_smoke(tmp_path: Path) -> None:
             assert "check_done" in inactive.content[0].text  # type: ignore[union-attr]
 
     asyncio.run(_exercise())
+
+
+def test_serve_cross_device_cli_overrides() -> None:
+    from castle_steward_engine.cli import _build_parser, _serve_overrides
+
+    parsed = _build_parser().parse_args(
+        [
+            "serve",
+            "--device-name",
+            "workstation",
+            "--allow-origin",
+            "https://laptop.example.ts.net",
+            "--allow-origin-regex",
+            r"^https://[a-z0-9-]+\.example\.ts\.net$",
+        ]
+    )
+    assert _serve_overrides(parsed) == {
+        "device_name": "workstation",
+        "allowed_origins": ("https://laptop.example.ts.net",),
+        "allowed_origin_regex": r"^https://[a-z0-9-]+\.example\.ts\.net$",
+    }

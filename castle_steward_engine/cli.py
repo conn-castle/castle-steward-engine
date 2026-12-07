@@ -192,7 +192,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "--allow-origin-regex",
         dest="allowed_origin_regex",
         default=None,
-        help="Allowed CORS origin regex for cross-device dashboards (e.g. tailnet suffix)",
+        help=(
+            "Allowed CORS origin regex pinned to your tailnet "
+            "(e.g. '^https://[a-z0-9-]+\\.your-tailnet\\.ts\\.net$')"
+        ),
     )
 
     mcp_parser = subparsers.add_parser("mcp", help="Run the per-session stdio MCP server")

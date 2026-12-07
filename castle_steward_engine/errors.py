@@ -82,3 +82,7 @@ class WaitDetachedError(EngineError):
 
 class SupervisorBusyError(EngineError):
     """Raised when another `stew-engine serve` supervisor already holds `supervisor.lock`."""
+
+
+class DuplicateDeviceError(EngineError):
+    """Raised when adding a remote device whose normalized URL is already registered."""

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import re
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -23,6 +25,7 @@ from sqlmodel import Field, MetaData, Session, SQLModel, col, create_engine, or_
 from sqlmodel.sql.sqltypes import AutoString
 
 from castle_steward_engine.errors import (
+    DuplicateDeviceError,
     JobNotFoundError,
     JobStateError,
     SchemaVersionError,
@@ -78,14 +81,31 @@ class DeviceRecord(_StoreBase, table=True):
     created_at: str
 
 
+_DNS_HOST_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"
+)
+
+
+def _is_valid_host(host: str) -> bool:
+    if not host or len(host) > 253:
+        return False
+    if _DNS_HOST_RE.fullmatch(host) is not None:
+        return True
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return True
+
+
 def normalize_device_url(raw: str) -> str:
-    """Validate and normalize a remote engine base URL (`http(s)://host[:port]`)."""
+    """Validate and normalize a remote engine origin (`http(s)://host[:port]`)."""
     cleaned = raw.strip()
-    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in cleaned):
+    if "\\" in cleaned or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in cleaned):
         raise ValueError("Device URL must be a valid http:// or https:// origin")
     try:
         parts = urlsplit(cleaned)
-        _ = parts.port
+        port = parts.port
     except ValueError as exc:
         raise ValueError("Device URL must be a valid http:// or https:// origin") from exc
     if (
@@ -99,11 +119,12 @@ def normalize_device_url(raw: str) -> str:
     ):
         raise ValueError("Device URL must be a plain http:// or https:// origin (no path/query)")
     host = parts.hostname.lower().rstrip(".")
-    if not host:
-        raise ValueError("Device URL must be a plain http:// or https:// origin (no path/query)")
+    if not _is_valid_host(host):
+        raise ValueError("Device URL must have a valid hostname or IP address")
     netloc = f"[{host}]" if ":" in host else host
-    if parts.port is not None:
-        netloc = f"{netloc}:{parts.port}"
+    default_port = 443 if parts.scheme == "https" else 80
+    if port is not None and port != default_port:
+        netloc = f"{netloc}:{port}"
     return f"{parts.scheme}://{netloc}"
 
 
@@ -968,7 +989,7 @@ class Store:
             return list(session.exec(stmt).all())
 
     def add_device(self, name: str, url: str) -> DeviceRecord:
-        """Persist a new remote device origin (`FileExistsError` on duplicate URL)."""
+        """Persist a new remote device origin (`DuplicateDeviceError` on duplicate URL)."""
         clean_name = name.strip()
         if not clean_name:
             raise ValueError("Device name cannot be blank")
@@ -982,7 +1003,9 @@ class Store:
                 session.commit()
             except IntegrityError as exc:
                 session.rollback()
-                raise FileExistsError(f"Device URL {clean_url!r} is already registered") from exc
+                raise DuplicateDeviceError(
+                    f"Device URL {clean_url!r} is already registered"
+                ) from exc
             session.refresh(record)
             return record
 

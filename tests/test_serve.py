@@ -446,32 +446,19 @@ def test_dashboard_static_ui_and_api_404(tmp_path: Path) -> None:
 def test_devices_crud_cors_and_tailscale_discovery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from castle_steward_coding.routing import resolve_agent
-    from castle_steward_engine import AgentSpec, AvailableAgent
-    from castle_steward_engine.cli import _build_parser, _serve_overrides
+    from castle_steward_engine.errors import EngineError
+    from castle_steward_engine.store import normalize_device_url
 
-    parsed = _build_parser().parse_args(
-        [
-            "serve",
-            "--device-name",
-            "workstation",
-            "--allow-origin",
-            "https://laptop.example.ts.net",
-            "--allow-origin-regex",
-            r"^https://[a-z0-9-]+\.example\.ts\.net$",
-        ]
+    # URL normalization: lowercase host, strip default ports, reject invalid hosts/backslashes.
+    assert (
+        normalize_device_url("HTTPS://Laptop.Example.TS.NET:443/")
+        == "https://laptop.example.ts.net"
     )
-    assert _serve_overrides(parsed) == {
-        "device_name": "workstation",
-        "allowed_origins": ("https://laptop.example.ts.net",),
-        "allowed_origin_regex": r"^https://[a-z0-9-]+\.example\.ts\.net$",
-    }
-
-    with pytest.raises(ValueError, match="al upgrade"):
-        resolve_agent(
-            AgentSpec(agent="codex"),
-            {"codex": AvailableAgent(agent="codex", session_mcp=False)},
-        )
+    assert normalize_device_url("http://127.0.0.1:80/") == "http://127.0.0.1"
+    assert normalize_device_url("http://127.0.0.1:8420/") == "http://127.0.0.1:8420"
+    for bad in ("https://exa<mple.com", r"https://host\evil", "https://x.ts.net/sub", "*"):
+        with pytest.raises(ValueError):
+            normalize_device_url(bad)
 
     fake_ts = tmp_path / "tailscale"
     fake_ts.write_text(
@@ -493,6 +480,12 @@ def test_devices_crud_cors_and_tailscale_discovery(
         poll_interval_seconds=60.0,
         spawner=lambda _job_id: _FakeHandle(rc=0),
     ) as sup:
+        # Startup rejects wildcard origins and invalid regexes.
+        with pytest.raises(EngineError, match="Wildcard"):
+            create_app(sup, settings=ServeSettings(allowed_origins=("*",)))
+        with pytest.raises(EngineError, match="Invalid --allow-origin-regex"):
+            create_app(sup, settings=ServeSettings(allowed_origin_regex="[unclosed"))
+
         # Default settings keep CORS disabled.
         no_cors = TestClient(
             create_app(sup, settings=ServeSettings()), base_url="http://127.0.0.1:8420"
@@ -504,23 +497,28 @@ def test_devices_crud_cors_and_tailscale_discovery(
             ).headers
         )
 
-        # Opt-in CORS + devices CRUD + Tailscale discovery.
+        # Opt-in CORS (normalizing trailing slash) + preflight + cross-origin POST + CRUD.
         settings = ServeSettings(
             device_name="workstation",
+            allowed_origins=("https://hub.example.ts.net/",),
             allowed_origin_regex=r"^https://[a-z0-9-]+\.example\.ts\.net$",
         )
         client = TestClient(create_app(sup, settings=settings), base_url="http://127.0.0.1:8420")
-        ok_cors = client.get("/api/health", headers={"Origin": "https://hub.example.ts.net"})
-        assert ok_cors.headers.get("access-control-allow-origin") == "https://hub.example.ts.net"
-        assert ok_cors.json()["device_name"] == "workstation"
+        preflight = client.options(
+            "/api/devices",
+            headers={
+                "Origin": "https://hub.example.ts.net",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "content-type",
+            },
+        )
+        assert preflight.status_code == 200
+        assert preflight.headers.get("access-control-allow-origin") == "https://hub.example.ts.net"
         bad_cors = client.get("/api/health", headers={"Origin": "https://evil.example.com"})
         assert "access-control-allow-origin" not in bad_cors.headers
 
-        listed = client.get("/api/devices").json()
-        assert listed == {"self": {"name": "workstation"}, "devices": []}
-
-        peers = client.get("/api/devices/discover").json()["peers"]
-        assert peers == [
+        assert client.get("/api/devices").json() == {"self": {"name": "workstation"}, "devices": []}
+        assert client.get("/api/devices/discover").json()["peers"] == [
             {"name": "laptop", "url": "https://laptop.example.ts.net", "online": True},
             {"name": "desktop", "url": "https://desktop.example.ts.net", "online": False},
         ]
@@ -532,9 +530,12 @@ def test_devices_crud_cors_and_tailscale_discovery(
             == 422
         )
         created = client.post(
-            "/api/devices", json={"name": "Laptop", "url": "https://laptop.example.ts.net/"}
+            "/api/devices",
+            json={"name": "Laptop", "url": "https://laptop.example.ts.net:443/"},
+            headers={"Origin": "https://hub.example.ts.net"},
         )
         assert created.status_code == 201
+        assert created.headers.get("access-control-allow-origin") == "https://hub.example.ts.net"
         dev = created.json()
         assert dev["url"] == "https://laptop.example.ts.net"
         assert (
@@ -545,8 +546,13 @@ def test_devices_crud_cors_and_tailscale_discovery(
         )
 
         # Registered peer disappears from discovery.
-        peers_after = client.get("/api/devices/discover").json()["peers"]
-        assert [p["name"] for p in peers_after] == ["desktop"]
+        assert [p["name"] for p in client.get("/api/devices/discover").json()["peers"]] == [
+            "desktop"
+        ]
+
+        # Non-dict JSON from tailscale degrades cleanly instead of raising 500.
+        fake_ts.write_text("#!/bin/sh\necho '[]'\n", encoding="utf-8")
+        assert client.get("/api/devices/discover").json() == {"peers": []}
 
         # DELETE requires JSON Content-Type (CSRF middleware) and removes cleanly.
         assert (

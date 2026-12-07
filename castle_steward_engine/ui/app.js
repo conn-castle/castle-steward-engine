@@ -95,8 +95,9 @@ async function copyToClipboard(text) {
   ta.style.cssText = "position:fixed;opacity:0";
   document.body.append(ta);
   ta.select();
-  document.execCommand("copy");
+  const ok = document.execCommand("copy");
   ta.remove();
+  if (!ok) throw new Error("Clipboard copy failed");
 }
 
 const shortId = (id) => String(id || "").slice(0, 8);
@@ -113,12 +114,14 @@ function createDeviceEntry({ id, isLocal, name, baseUrl }) {
     name,
     baseUrl,
     status: "connecting",
+    loaded: false,
     jobs: [],
     openWaits: [],
     workflowMap: new Map(),
     jobsTruncated: false,
     es: null,
     refreshTimer: null,
+    reconnectTimer: null,
     jobRefreshPending: false,
     eventsReloadPending: false,
   };
@@ -184,6 +187,31 @@ async function loadDeviceWorkflows(dev) {
   dev.workflowMap = new Map((res.workflows || []).map((wf) => [wf.name, wf]));
 }
 
+async function maybeAutoSelect() {
+  if (state.selectedJobId) return false;
+  const hash = parseHashSelection();
+  if (hash.jobId) {
+    const match = findJobByHash(hash);
+    if (match) {
+      await selectJob(match.device.id, match.jobId, { openMobileDetail: false });
+      return true;
+    }
+    // Wait until every configured device settles before falling back and rewriting the hash.
+    if (state.devices.some((d) => !d.loaded)) return false;
+  }
+  const allLoaded = state.devices.every((d) => d.loaded);
+  let visible = filteredJobs();
+  if (visible.length === 0 && state.scope === "waiting" && allLoaded && visibleJobsPool().length > 0) {
+    state.scope = visibleJobsPool().some((j) => !TERMINAL.has(j.phase)) ? "active" : "history";
+    visible = filteredJobs();
+  }
+  if (visible.length > 0 && (allLoaded || state.scope === "waiting")) {
+    await selectJob(visible[0]._device.id, visible[0].job_id, { openMobileDetail: false });
+    return true;
+  }
+  return false;
+}
+
 async function refreshDevice(dev, { autoSelect = false } = {}) {
   const [{ jobs, truncated }, waitsRes] = await Promise.all([
     fetchAllJobs(dev),
@@ -192,29 +220,11 @@ async function refreshDevice(dev, { autoSelect = false } = {}) {
   dev.jobs = jobs;
   dev.jobsTruncated = truncated;
   dev.openWaits = waitsRes.waits || [];
+  dev.loaded = true;
   if (dev.workflowMap.size === 0) {
     try { await loadDeviceWorkflows(dev); } catch { /* best effort */ }
   }
-
-  if (autoSelect && !state.selectedJobId) {
-    const hash = parseHashSelection();
-    if (hash.jobId) {
-      const match = findJobByHash(hash);
-      if (match) {
-        await selectJob(match.device.id, match.jobId, { openMobileDetail: false });
-        return;
-      }
-    }
-    let visible = filteredJobs();
-    if (visible.length === 0 && state.scope === "waiting" && visibleJobsPool().length > 0) {
-      state.scope = visibleJobsPool().some((j) => !TERMINAL.has(j.phase)) ? "active" : "history";
-      visible = filteredJobs();
-    }
-    if (visible.length > 0) {
-      await selectJob(visible[0]._device.id, visible[0].job_id, { openMobileDetail: false });
-      return;
-    }
-  }
+  if (autoSelect && await maybeAutoSelect()) return;
   renderRail();
   renderList();
 }
@@ -364,10 +374,20 @@ function scheduleDeviceRefresh(dev, includeSelectedJob, reloadEvents = false) {
 function disconnectDevice(dev) {
   if (dev.es) { dev.es.close(); dev.es = null; }
   if (dev.refreshTimer !== null) { window.clearTimeout(dev.refreshTimer); dev.refreshTimer = null; }
+  if (dev.reconnectTimer !== null) { window.clearTimeout(dev.reconnectTimer); dev.reconnectTimer = null; }
+}
+
+function scheduleDeviceReconnect(dev) {
+  if (dev.reconnectTimer !== null || !state.devices.includes(dev)) return;
+  dev.reconnectTimer = window.setTimeout(() => {
+    dev.reconnectTimer = null;
+    if (state.devices.includes(dev)) connectDeviceSse(dev);
+  }, 5000);
 }
 
 function connectDeviceSse(dev) {
   if (dev.es) dev.es.close();
+  if (dev.reconnectTimer !== null) { window.clearTimeout(dev.reconnectTimer); dev.reconnectTimer = null; }
   dev.status = "connecting";
   updateLivePill();
   const es = new EventSource(`${dev.baseUrl}/api/events`);
@@ -380,7 +400,13 @@ function connectDeviceSse(dev) {
   };
   es.onopen = () => setStatus("live");
   es.onerror = () => {
-    setStatus(es.readyState === EventSource.CLOSED ? "offline" : (dev.isLocal ? "reconnecting" : "offline"));
+    if (dev.es !== es) return;
+    const closed = es.readyState === EventSource.CLOSED;
+    setStatus(closed ? "offline" : (dev.isLocal ? "reconnecting" : "offline"));
+    if (closed) {
+      dev.es = null;
+      scheduleDeviceReconnect(dev);
+    }
   };
   es.addEventListener("ready", () => {
     setStatus("live");
@@ -417,14 +443,17 @@ function connectDeviceSse(dev) {
 }
 
 async function startDevice(dev) {
-  connectDeviceSse(dev);
   try {
+    connectDeviceSse(dev);
     await loadDeviceWorkflows(dev);
     await refreshDevice(dev, { autoSelect: true });
   } catch {
+    dev.loaded = true;
     if (dev.status === "connecting") dev.status = "offline";
     updateLivePill();
+    await maybeAutoSelect();
     renderRail();
+    renderList();
   }
 }
 
@@ -723,7 +752,7 @@ function renderDetail(forceDock = false) {
   const job = state.selectedJob;
   if (!dev || !job) {
     state.dockSignature = "";
-    pane.innerHTML = `<div class="empty-detail">Select a job to inspect its graph, live event thread, and open waits.</div>`;
+    pane.innerHTML = `${state.errorBanner ? `<div class="error-banner" role="alert">${escHtml(state.errorBanner)}</div>` : ""}<div class="empty-detail">Select a job to inspect its graph, live event thread, and open waits.</div>`;
     return;
   }
   if (!$("detailHeader")) {
@@ -815,7 +844,7 @@ async function openAddDeviceModal() {
   try {
     const res = await api("GET", "/api/devices/discover");
     if (state.modal?.kind !== "add_device" || !$("discoverPeers")) return;
-    const peers = (res.peers || []).filter((p) => p.url !== window.location.origin);
+    const peers = res.peers || [];
     $("discoverPeers").innerHTML = peers.length === 0
       ? ""
       : `<div class="rail-section-title" style="padding:0 0 4px">Tailscale Peers (1-tap add)</div>` +
@@ -841,7 +870,7 @@ async function submitAddDevice(name, url) {
     const created = await api("POST", "/api/devices", { name, url });
     const dev = createDeviceEntry({ id: created.device_id, isLocal: false, name: created.name, baseUrl: created.url });
     state.devices.push(dev);
-    closeModal();
+    if (state.modal?.kind === "add_device") closeModal();
     renderRail();
     renderList();
     await startDevice(dev);
