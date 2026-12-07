@@ -589,18 +589,18 @@ function renderRail() {
       ${navBtn("history", "History", pool.length - activeCount)}
     </div>
     <div>
-      <div class="rail-section-title">Groups</div>
-      ${groupHtml}
-    </div>
-    <div>
       <div class="rail-section-head">
         <span class="rail-section-title" style="padding:0">Devices</span>
         <div class="rail-section-actions">
           ${state.deviceFilter ? `<button type="button" class="rail-mini-btn" id="clearDeviceFilterBtn" title="Show all devices">All</button>` : ""}
-          <button type="button" class="rail-mini-btn" id="addDeviceBtn" title="Add device" aria-label="Add device">+</button>
+          <button type="button" class="rail-mini-btn icon-plus" id="addDeviceBtn" title="Add device" aria-label="Add device">+</button>
         </div>
       </div>
       ${devicesHtml}
+    </div>
+    <div>
+      <div class="rail-section-title">Groups</div>
+      ${groupHtml}
     </div>`;
 }
 
