@@ -247,12 +247,35 @@ section.detail-pane { display: flex; flex-direction: column; min-height: 0; min-
 .msg-by { font-family: var(--mono); font-size: 10.5px; text-transform: var(--caps); color: var(--text-3); padding: 0 2px; }
 .bubble { background: var(--elev); border: 1px solid var(--line-soft); border-left: 3px solid var(--line); border-radius: var(--radius-bubble); padding: 10px 14px; line-height: 1.48; color: var(--text); word-break: break-word; }
 [data-family="classic"] .bubble { border-left: 1px solid var(--line-soft); border-top-left-radius: 4px; }
-.msg.human .bubble { background: var(--human-bg); border-color: var(--human-border); border-left: 3px solid var(--human-accent); color: var(--human-text); }
+.msg.human .bubble { max-width: 100%; background: var(--human-bg); border-color: var(--human-border); border-left: 3px solid var(--human-accent); color: var(--human-text); }
 [data-family="classic"] .msg.human .bubble { border-left: 1px solid var(--human-border); border-top-left-radius: 12px; border-top-right-radius: 4px; }
 .bubble-detail { margin-top: 7px; padding: 6px 9px; border-radius: var(--radius-ctl); background: var(--list); border: 1px solid var(--line-soft); font-family: var(--mono); font-size: 11px; color: var(--text-2); white-space: pre-wrap; }
 .msg.human .bubble-detail { background: rgba(255, 255, 255, 0.12); border-color: rgba(255, 255, 255, 0.24); color: inherit; }
 .bubble-foot { margin-top: 6px; font-family: var(--mono); font-size: 10.5px; text-transform: var(--caps); color: var(--text-3); }
 .bubble-foot a, .wait-links a { color: var(--accent); }
+
+.markdown-block { min-width: 0; overflow-wrap: anywhere; word-break: normal; }
+.markdown-block:is(.bubble-detail, .wait-dock-ctx) { font-family: var(--font); font-size: 12px; white-space: normal; }
+.markdown-actions { display: flex; justify-content: flex-end; gap: 4px; margin-bottom: 3px; }
+.markdown-actions button { border: 0; border-radius: var(--radius-ctl); background: transparent; color: inherit; padding: 2px 5px; font: 11px/1.35 var(--mono); cursor: pointer; }
+.markdown-actions button:hover, .markdown-actions button:focus-visible { background: color-mix(in srgb, currentColor 12%, transparent); }
+.markdown-content > * { margin: 0 0 0.65em; }
+.markdown-content > :last-child, .markdown-content blockquote > :last-child { margin-bottom: 0; }
+.markdown-content :is(h1, h2, h3, h4, h5, h6) { line-height: 1.25; font-weight: 700; }
+.markdown-content h1 { font-size: 1.45em; }
+.markdown-content h2 { font-size: 1.3em; }
+.markdown-content h3 { font-size: 1.15em; }
+.markdown-content :is(h4, h5, h6) { font-size: 1em; }
+.markdown-content :is(ol, ul) { padding-inline-start: 1.65em; }
+.markdown-content li + li { margin-top: 0.2em; }
+.markdown-content blockquote { padding-inline-start: 0.75em; border-inline-start: 2px solid color-mix(in srgb, currentColor 35%, transparent); }
+.markdown-content blockquote > p { margin-top: 0; }
+.markdown-content a { color: inherit; text-underline-offset: 0.18em; }
+.markdown-content code { font: 0.93em/1.5 var(--mono); }
+.markdown-content :not(pre) > code, .markdown-content pre { border-radius: var(--radius-ctl); background: color-mix(in srgb, currentColor 7%, transparent); }
+.markdown-content :not(pre) > code { padding: 0.08em 0.25em; }
+.markdown-content pre { max-width: 100%; padding: 0.65em 0.8em; overflow-x: auto; font: inherit; }
+.markdown-content .markdown-raw { white-space: pre-wrap; }
 
 /* ========= DOCKED WAIT COMPOSER & FORMS ========= */
 .wait-dock { border-top: 2px solid var(--wait-border); background: var(--wait-bg); padding: 14px 22px 16px; display: flex; flex-direction: column; gap: 9px; max-height: 42vh; overflow-y: auto; }
@@ -262,6 +285,7 @@ section.detail-pane { display: flex; flex-direction: column; min-height: 0; min-
 .wait-dock-head { display: flex; justify-content: space-between; align-items: center; font-family: var(--mono); font-size: 11.5px; font-weight: 700; text-transform: var(--caps); color: var(--wait); }
 .wait-dock-prompt { margin: 0; font-size: 13.5px; color: var(--text); line-height: 1.45; }
 .wait-dock-ctx { margin: 0; font-size: 12px; color: var(--text-2); white-space: pre-wrap; background: var(--canvas); border: 1px solid var(--line-soft); border-radius: var(--radius-ctl); padding: 7px 10px; }
+.wait-dock .markdown-block { flex-shrink: 0; }
 .wait-links { display: flex; flex-wrap: wrap; gap: 8px; font-family: var(--mono); font-size: 11px; }
 .opt-row, .wait-form-col { display: flex; flex-direction: column; gap: 6px; }
 .opt-label { display: flex; align-items: center; gap: 8px; cursor: pointer; font-size: 13px; }

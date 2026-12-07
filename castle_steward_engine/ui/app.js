@@ -1,4 +1,5 @@
 import { computeNodeRounds, escHtml, humanizeNode, renderDagSvg } from "/dag.js";
+import { renderMarkdown } from "/markdown.js";
 
 const TERMINAL = new Set(["completed", "abandoned"]);
 const PAUSABLE = new Set(["queued", "running", "waiting"]);
@@ -29,6 +30,7 @@ const state = {
   warningsOpen: false,
   nodeFilter: null,
   drafts: new Map(),
+  rawMarkdown: new Set(),
   dockSignature: "",
   busyAction: false,
   submittingWait: false,
@@ -763,6 +765,35 @@ function buildTimelineItems(events) {
   return items;
 }
 
+function markdownBody(source, raw) {
+  return raw
+    ? `<pre class="markdown-raw"><code>${escHtml(source).replaceAll("\r", "&#13;")}</code></pre>`
+    : renderMarkdown(source);
+}
+
+function markdownBlock(source, id, className = "") {
+  const key = `${state.selectedDeviceId}:${state.selectedJobId}:${id}`;
+  const raw = state.rawMarkdown.has(key);
+  return `<div class="markdown-block ${className}" data-markdown-key="${escHtml(key)}" data-markdown-source="${escHtml(JSON.stringify(source))}">
+    <div class="markdown-actions">
+      <button type="button" data-copy-markdown${raw ? "" : " hidden"}>Copy</button>
+      <button type="button" data-toggle-markdown>${raw ? "Formatted" : "Raw"}</button>
+    </div>
+    <div class="markdown-content">${markdownBody(source, raw)}</div>
+  </div>`;
+}
+
+function toggleMarkdown(button) {
+  const block = button.closest(".markdown-block");
+  const key = block.dataset.markdownKey;
+  const raw = !state.rawMarkdown.has(key);
+  if (raw) state.rawMarkdown.add(key);
+  else state.rawMarkdown.delete(key);
+  button.textContent = raw ? "Formatted" : "Raw";
+  block.querySelector("[data-copy-markdown]").hidden = !raw;
+  block.querySelector(".markdown-content").innerHTML = markdownBody(JSON.parse(block.dataset.markdownSource), raw);
+}
+
 function renderTimelineItem(item) {
   if (item.kind === "step") {
     const tone =
@@ -863,8 +894,8 @@ function renderTimelineItem(item) {
       <div class="msg agent"${nodeAttr}>
         <div class="msg-by">${escHtml(who)} · ${escHtml((w.type || "wait").replaceAll("_", " "))} · ${escHtml(time)}</div>
         <div class="bubble">
-          <div>${escHtml(w.question || "")}</div>
-          ${w.context ? `<div class="bubble-detail">${escHtml(w.context)}</div>` : ""}
+          ${markdownBlock(w.question || "", `event:${ev.seq}:prompt`)}
+          ${w.context ? markdownBlock(w.context, `event:${ev.seq}:context`, "bubble-detail") : ""}
           ${targetRef ? `<div class="bubble-detail">${renderRef(targetRef)}</div>` : ""}
           ${links ? `<div class="bubble-foot">${links}</div>` : ""}
         </div>
@@ -872,12 +903,13 @@ function renderTimelineItem(item) {
   }
   if (ev.type === "reply_recorded") {
     const r = ev.reply || {};
+    const id = `event:${ev.seq}:reply`;
     let body = "";
-    if (r.type === "text") body = escHtml(r.text || "");
-    else if (r.type === "choice") body = `<strong>${escHtml(r.choice)}</strong>${r.note ? `<div class="bubble-detail">${escHtml(r.note)}</div>` : ""}`;
+    if (r.type === "text") body = markdownBlock(r.text || "", id);
+    else if (r.type === "choice") body = `<strong>${escHtml(r.choice)}</strong>${r.note ? markdownBlock(r.note, id, "bubble-detail") : ""}`;
     else if (r.type === "code_review" || r.type === "html_review") {
       const n = Array.isArray(r.comments) ? r.comments.length : 0;
-      body = `<strong>${r.approved ? "Approved" : "Changes requested"}</strong>${n ? ` · ${n} comment${n === 1 ? "" : "s"}` : ""}${r.summary ? `<div class="bubble-detail">${escHtml(r.summary)}</div>` : ""}`;
+      body = `<strong>${r.approved ? "Approved" : "Changes requested"}</strong>${n ? ` · ${n} comment${n === 1 ? "" : "s"}` : ""}${r.summary ? markdownBlock(r.summary, id, "bubble-detail") : ""}`;
     }
     return `<div class="msg human"${nodeAttr}><div class="msg-by">You · ${escHtml(humanizeNode(ev.node))} · ${escHtml(time)}</div><div class="bubble">${body}</div></div>`;
   }
@@ -985,8 +1017,8 @@ function buildWaitDock(dev, job) {
         <span>${w.is_escalation ? "Escalation · " : ""}${escHtml(active.node)} · ${escHtml(w.type)}</span>
         <span>${escHtml(formatAge(active.opened_at))}</span>
       </div>
-      <p class="wait-dock-prompt">${escHtml(w.question)}</p>
-      ${w.context ? `<pre class="wait-dock-ctx">${escHtml(w.context)}</pre>` : ""}
+      ${markdownBlock(w.question, `dock:prompt:${active.wait_id}`, "wait-dock-prompt")}
+      ${w.context ? markdownBlock(w.context, `dock:context:${active.wait_id}`, "wait-dock-ctx") : ""}
       ${links}
       ${composer}
       <div class="dock-error" id="dockError" role="alert"></div>
@@ -1311,6 +1343,18 @@ function wireEvents() {
   });
 
   $("detailPane").addEventListener("click", (e) => {
+    const markdownToggle = e.target.closest("[data-toggle-markdown]");
+    if (markdownToggle) { toggleMarkdown(markdownToggle); return; }
+    const markdownCopy = e.target.closest("[data-copy-markdown]");
+    if (markdownCopy) {
+      const source = JSON.parse(markdownCopy.closest(".markdown-block").dataset.markdownSource);
+      const showResult = (label) => {
+        markdownCopy.textContent = label;
+        window.setTimeout(() => { markdownCopy.textContent = "Copy"; }, 1200);
+      };
+      copyToClipboard(source).then(() => showResult("Copied"), () => showResult("Copy failed"));
+      return;
+    }
     if (e.target.closest("#mobileBackBtn")) { $("shell").classList.remove("show-detail"); return; }
     if (e.target.closest("#toggleDagBtn")) { state.dagOpen = !state.dagOpen; renderDetail(false); return; }
     if (e.target.closest("#toggleWarningsBtn") || e.target.closest("[data-toggle-warnings]")) {

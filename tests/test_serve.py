@@ -434,7 +434,7 @@ def test_dashboard_static_ui_and_api_404(tmp_path: Path) -> None:
         css = client.get("/styles.css")
         assert css.status_code == 200 and "text/css" in css.headers["content-type"]
 
-        for js_path in ("/app.js", "/dag.js"):
+        for js_path in ("/app.js", "/dag.js", "/markdown.js"):
             js = client.get(js_path)
             assert js.status_code == 200 and "javascript" in js.headers["content-type"]
 
