@@ -203,16 +203,22 @@ function updateLivePill() {
   if (state.devices.length <= 1) {
     const dev = state.devices[0];
     const status = dev?.status || "connecting";
-    const labels = { live: "SSE live", reconnecting: "Reconnecting", offline: "Offline", connecting: "Connecting" };
+    const labels = {
+      live: "Devices · live",
+      reconnecting: "Devices · reconnecting",
+      offline: "Devices · offline",
+      connecting: "Devices · connecting",
+    };
     if (status !== "connecting") pill.classList.add(status);
-    $("liveText").textContent = labels[status] || "Connecting";
-    return;
+    $("liveText").textContent = labels[status] || "Devices · connecting";
+  } else {
+    const liveCount = state.devices.filter((d) => d.status === "live").length;
+    if (liveCount === state.devices.length) pill.classList.add("live");
+    else if (liveCount > 0) pill.classList.add("reconnecting");
+    else pill.classList.add("offline");
+    $("liveText").textContent = `Devices · ${liveCount}/${state.devices.length} live`;
   }
-  const liveCount = state.devices.filter((d) => d.status === "live").length;
-  if (liveCount === state.devices.length) pill.classList.add("live");
-  else if (liveCount > 0) pill.classList.add("reconnecting");
-  else pill.classList.add("offline");
-  $("liveText").textContent = `${liveCount}/${state.devices.length} live`;
+  if (state.modal?.kind === "manage_devices") renderConnectedDevicesList();
 }
 
 // --- Data loading & per-device SSE ---
@@ -572,13 +578,10 @@ function renderRail() {
     const active = state.deviceFilter === dev.id;
     const dotClass = dev.status === "live" ? "live" : (dev.status === "offline" ? "offline" : "reconnecting");
     return `
-      <div class="device-row ${active ? "active" : ""}">
-        <button type="button" class="nav-item ${active ? "active" : ""}" data-device-filter="${escHtml(dev.id)}" title="${escHtml(dev.baseUrl || "This host")} (${escHtml(dev.status)})">
-          <span class="nav-label"><span class="dev-dot ${dotClass}"></span>${escHtml(dev.name)}</span>
-          <span class="nav-count">${countLabel}</span>
-        </button>
-        ${dev.isLocal ? "" : `<button type="button" class="dev-del-btn" data-remove-device="${escHtml(dev.id)}" title="Remove ${escHtml(dev.name)}" aria-label="Remove ${escHtml(dev.name)}">\u00D7</button>`}
-      </div>`;
+      <button type="button" class="nav-item ${active ? "active" : ""}" data-device-filter="${escHtml(dev.id)}" title="${escHtml(dev.baseUrl || "This host")} (${escHtml(dev.status)}) · click to filter">
+        <span class="nav-label"><span class="dev-dot ${dotClass}"></span>${escHtml(dev.name)}</span>
+        <span class="nav-count">${countLabel}</span>
+      </button>`;
   }).join("");
 
   $("rail").innerHTML = `
@@ -589,13 +592,7 @@ function renderRail() {
       ${navBtn("history", "History", pool.length - activeCount)}
     </div>
     <div>
-      <div class="rail-section-head">
-        <span class="rail-section-title" style="padding:0">Devices</span>
-        <div class="rail-section-actions">
-          ${state.deviceFilter ? `<button type="button" class="rail-mini-btn" id="clearDeviceFilterBtn" title="Show all devices">All</button>` : ""}
-          <button type="button" class="rail-mini-btn icon-plus" id="addDeviceBtn" title="Add device" aria-label="Add device">+</button>
-        </div>
-      </div>
+      <div class="rail-section-title">Devices</div>
       ${devicesHtml}
     </div>
     <div>
@@ -611,7 +608,6 @@ function renderList() {
   const baseHeading = { waiting: "Waiting on You", active: "All Active Jobs", history: "History" }[state.scope] || state.scope.slice(6);
   const filteredDev = state.deviceFilter ? getDevice(state.deviceFilter) : null;
   const heading = filteredDev ? `${baseHeading} · ${filteredDev.name}` : baseHeading;
-  const showDeviceChip = state.devices.length > 1 && !state.deviceFilter;
   const groupTabs = isGroup ? `
     <div class="seg-tabs" role="tablist">
       <button type="button" class="${state.groupTab === "active" ? "active" : ""}" data-group-tab="active">Active</button>
@@ -638,7 +634,7 @@ function renderList() {
         return `
           <button type="button" class="row-item ${selected ? "selected" : ""}" data-job-id="${escHtml(job.job_id)}" data-job-device="${escHtml(job._device.id)}">
             <div class="row-top">
-              <span class="row-group">${escHtml(job.group)}${showDeviceChip ? ` <span class="device-tag">${escHtml(job._device.name)}</span>` : ""}</span>
+              <span class="row-group">${escHtml(job.group)}</span>
               <span class="row-age ${waitTs !== undefined ? "urgent" : ""}">${escHtml(formatAge(ageIso))}</span>
             </div>
             <div class="row-title">${escHtml(jobTitle(job))}</div>
@@ -1013,6 +1009,7 @@ function renderDetail(forceDock = false) {
   const dis = state.busyAction ? "disabled" : "";
   const warnings = state.selectedEvents.filter((ev) => ev.type === "job_warning");
   const warnCount = Math.max(warnings.length, job.warning_count || 0);
+  const devDotClass = dev.status === "live" ? "live" : (dev.status === "offline" ? "offline" : "reconnecting");
   $("detailHeader").innerHTML = `
     <div class="detail-header">
       <div>
@@ -1020,7 +1017,7 @@ function renderDetail(forceDock = false) {
         <h2 class="detail-title">${escHtml(jobTitle(job))}</h2>
         <div class="detail-meta">
           ${phasePill(job.phase)}<span>${escHtml(job.group)}</span>
-          ${state.devices.length > 1 ? `<span class="device-tag">${escHtml(dev.name)}</span>` : ""}
+          <span class="device-tag" title="Running on ${escHtml(dev.name)} (${escHtml(dev.status)})"><span class="dev-dot ${devDotClass}"></span>${escHtml(dev.name)}</span>
           <span>${escHtml(job.workflow)}</span>
           <button type="button" class="copy-id-btn" data-copy-id="${escHtml(job.job_id)}" title="Copy full job ID: ${escHtml(job.job_id)}">${escHtml(shortId(job.job_id))} · Copy</button>
           ${warnCount > 0 ? `<button type="button" class="warn-chip" data-toggle-warnings title="Toggle non-fatal warnings">\u26A0 ${warnCount} warning${warnCount === 1 ? "" : "s"}</button>` : ""}
@@ -1081,24 +1078,30 @@ function closeModal() {
   $("modalBody").innerHTML = "";
 }
 
-async function openAddDeviceModal() {
-  state.modal = { kind: "add_device" };
-  openModal(`
-    <h3>Add Device</h3>
-    <p>Connect another <code>stew-engine serve</code> host over Tailscale HTTPS. Your browser streams events directly from each device.</p>
-    <div id="discoverPeers" class="discover-list"><span class="sys-note">Checking Tailscale peers...</span></div>
-    <form id="addDeviceForm" class="wait-form-col" style="margin-top:10px">
-      <input type="text" id="deviceNameInput" placeholder="Display name (e.g. MacBook)" autocomplete="off" required />
-      <input type="text" id="deviceUrlInput" placeholder="Origin URL (e.g. https://laptop.example.ts.net)" autocomplete="off" required />
-      <div class="dock-error" id="modalError" role="alert"></div>
-      <div class="modal-foot">
-        <button type="button" class="secondary" id="modalCancelBtn">Cancel</button>
-        <button type="submit" class="primary">Add Device</button>
-      </div>
-    </form>`);
+function renderConnectedDevicesList() {
+  const el = $("manageDevicesList");
+  if (!el) return;
+  el.innerHTML = state.devices.map((dev) => {
+    const dotClass = dev.status === "live" ? "live" : (dev.status === "offline" ? "offline" : "reconnecting");
+    return `
+      <div class="manage-dev-row">
+        <div class="manage-dev-info">
+          <span class="manage-dev-name"><span class="dev-dot ${dotClass}"></span>${escHtml(dev.name)}</span>
+          <span class="manage-dev-url">${escHtml(dev.isLocal ? window.location.origin : dev.baseUrl)} · ${escHtml(dev.status)}</span>
+        </div>
+        ${dev.isLocal
+          ? `<span class="manage-dev-badge">This host</span>`
+          : `<button type="button" class="text-btn danger" data-remove-device="${escHtml(dev.id)}" aria-label="Remove ${escHtml(dev.name)}">Remove</button>`}
+      </div>`;
+  }).join("");
+}
+
+async function loadDiscoverPeers() {
+  const el = $("discoverPeers");
+  if (!el) return;
   try {
     const res = await api("GET", "/api/devices/discover");
-    if (state.modal?.kind !== "add_device" || !$("discoverPeers")) return;
+    if (state.modal?.kind !== "manage_devices" || !$("discoverPeers")) return;
     const peers = res.peers || [];
     $("discoverPeers").innerHTML = peers.length === 0
       ? ""
@@ -1113,6 +1116,28 @@ async function openAddDeviceModal() {
   }
 }
 
+async function openManageDevicesModal() {
+  state.modal = { kind: "manage_devices" };
+  openModal(`
+    <h3>Manage Devices</h3>
+    <p>Stream jobs directly from multiple <code>stew-engine serve</code> hosts over Tailscale HTTPS.</p>
+    <div class="rail-section-title" style="padding:0 0 6px">Connected Devices</div>
+    <div id="manageDevicesList" class="manage-dev-list"></div>
+    <div id="discoverPeers" class="discover-list"><span class="sys-note">Checking Tailscale peers...</span></div>
+    <div class="rail-section-title" style="padding:0 0 6px">Add Device</div>
+    <form id="addDeviceForm" class="wait-form-col">
+      <input type="text" id="deviceNameInput" placeholder="Display name (e.g. MacBook)" autocomplete="off" required />
+      <input type="text" id="deviceUrlInput" placeholder="Origin URL (e.g. https://laptop.example.ts.net)" autocomplete="off" required />
+      <div class="dock-error" id="modalError" role="alert"></div>
+      <div class="modal-foot">
+        <button type="button" class="secondary" id="modalCancelBtn">Done</button>
+        <button type="submit" class="primary">Add Device</button>
+      </div>
+    </form>`);
+  renderConnectedDevicesList();
+  await loadDiscoverPeers();
+}
+
 async function submitAddDevice(name, url) {
   if (state.submittingModal) return;
   if (url.replace(/\/+$/, "") === window.location.origin) {
@@ -1125,9 +1150,15 @@ async function submitAddDevice(name, url) {
     const created = await api("POST", "/api/devices", { name, url });
     const dev = createDeviceEntry({ id: created.device_id, isLocal: false, name: created.name, baseUrl: created.url });
     state.devices.push(dev);
-    if (state.modal?.kind === "add_device") closeModal();
+    if ($("deviceNameInput")) $("deviceNameInput").value = "";
+    if ($("deviceUrlInput")) $("deviceUrlInput").value = "";
+    updateLivePill();
     renderRail();
     renderList();
+    if (state.modal?.kind === "manage_devices") {
+      renderConnectedDevicesList();
+      loadDiscoverPeers();
+    }
     await startDevice(dev);
   } catch (err) {
     if ($("modalError")) $("modalError").textContent = err.message;
@@ -1139,6 +1170,7 @@ async function submitAddDevice(name, url) {
 async function removeRemoteDevice(deviceId) {
   const dev = getDevice(deviceId);
   if (!dev || dev.isLocal) return;
+  if ($("modalError")) $("modalError").textContent = "";
   try {
     await api("DELETE", `/api/devices/${encodeURIComponent(deviceId)}`);
     disconnectDevice(dev);
@@ -1154,9 +1186,17 @@ async function removeRemoteDevice(deviceId) {
     updateLivePill();
     renderRail();
     renderList();
+    if (state.modal?.kind === "manage_devices") {
+      renderConnectedDevicesList();
+      loadDiscoverPeers();
+    }
   } catch (err) {
-    state.errorBanner = `Failed to remove device: ${err.message}`;
-    renderDetail(false);
+    if ($("modalError")) {
+      $("modalError").textContent = `Failed to remove device: ${err.message}`;
+    } else {
+      state.errorBanner = `Failed to remove device: ${err.message}`;
+      renderDetail(false);
+    }
   }
 }
 
@@ -1235,17 +1275,9 @@ function wireEvents() {
   $("modeLight").addEventListener("click", () => { state.mode = "light"; applyTheme(); });
   $("modeDark").addEventListener("click", () => { state.mode = "dark"; applyTheme(); });
   $("mobileMenuBtn").addEventListener("click", () => $("shell").classList.toggle("rail-open"));
+  $("livePill").addEventListener("click", () => openManageDevicesModal());
 
   $("rail").addEventListener("click", (e) => {
-    if (e.target.closest("#addDeviceBtn")) { openAddDeviceModal(); return; }
-    if (e.target.closest("#clearDeviceFilterBtn")) {
-      state.deviceFilter = null;
-      renderRail();
-      renderList();
-      return;
-    }
-    const delBtn = e.target.closest("[data-remove-device]");
-    if (delBtn) { removeRemoteDevice(delBtn.dataset.removeDevice); return; }
     const devBtn = e.target.closest("[data-device-filter]");
     if (devBtn) {
       const id = devBtn.dataset.deviceFilter;
@@ -1391,8 +1423,13 @@ function wireEvents() {
 
   $("modalBg").addEventListener("click", async (e) => {
     if (e.target === $("modalBg") || e.target.closest("#modalCancelBtn")) { closeModal(); return; }
+    const delBtn = e.target.closest("[data-remove-device]");
+    if (delBtn && state.modal?.kind === "manage_devices") {
+      await removeRemoteDevice(delBtn.dataset.removeDevice);
+      return;
+    }
     const peerBtn = e.target.closest("[data-add-peer-url]");
-    if (peerBtn && state.modal?.kind === "add_device") {
+    if (peerBtn && state.modal?.kind === "manage_devices") {
       await submitAddDevice(peerBtn.dataset.addPeerName, peerBtn.dataset.addPeerUrl);
       return;
     }
@@ -1420,7 +1457,7 @@ function wireEvents() {
   });
 
   $("modalBg").addEventListener("submit", async (e) => {
-    if (e.target.id !== "addDeviceForm" || state.modal?.kind !== "add_device") return;
+    if (e.target.id !== "addDeviceForm" || state.modal?.kind !== "manage_devices") return;
     e.preventDefault();
     const name = ($("deviceNameInput")?.value || "").trim();
     const url = ($("deviceUrlInput")?.value || "").trim();
