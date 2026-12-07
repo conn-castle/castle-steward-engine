@@ -512,7 +512,11 @@ function connectDeviceSse(dev) {
     updateLivePill();
     renderRail();
   };
-  es.onopen = () => setStatus("live");
+  es.onopen = () => {
+    if (dev.es !== es) return;
+    setStatus("live");
+    retryJobLink(dev);
+  };
   es.onerror = () => {
     if (dev.es !== es) return;
     const closed = es.readyState === EventSource.CLOSED;
@@ -525,7 +529,6 @@ function connectDeviceSse(dev) {
   es.addEventListener("ready", () => {
     setStatus("live");
     scheduleDeviceRefresh(dev, state.selectedDeviceId === dev.id, true);
-    retryJobLink(dev);
   });
   es.addEventListener("reset", async () => {
     setStatus("live");
