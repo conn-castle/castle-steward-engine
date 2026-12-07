@@ -40,6 +40,7 @@ const state = {
 
 const $ = (id) => document.getElementById(id);
 let detailLoadSeq = 0;
+let copyIdFeedback = null;
 
 // --- API & formatting ---
 
@@ -335,6 +336,7 @@ async function selectJob(deviceId, jobId, { openMobileDetail = true } = {}) {
     state.selectedDeviceId = deviceId;
     state.selectedJobId = jobId;
     state.selectedJob = null;
+    renderCopyIdStatus();
     state.selectedEvents = [];
     state.eventsTruncated = false;
     state.nodeFilter = null;
@@ -993,6 +995,14 @@ function buildWaitDock(dev, job) {
     </div>`;
 }
 
+function renderCopyIdStatus() {
+  const status = $("copyIdStatus");
+  if (!status) return;
+  const message = copyIdFeedback && copyIdFeedback.deviceId === state.selectedDeviceId &&
+    copyIdFeedback.jobId === state.selectedJob?.job_id ? copyIdFeedback.message : "";
+  if (status.textContent !== message) status.textContent = message;
+}
+
 function renderDetail(forceDock = false) {
   const pane = $("detailPane");
   const dev = selectedDevice();
@@ -1003,24 +1013,25 @@ function renderDetail(forceDock = false) {
     return;
   }
   if (!$("detailHeader")) {
-    pane.innerHTML = `<div id="detailHeader"></div><div id="detailDag"></div><div id="detailFilter"></div><div id="detailError"></div><div id="detailWarnings"></div><div class="thread" id="detailThread"></div><div id="detailDock"></div>`;
+    pane.innerHTML = `<div id="detailHeader" class="detail-header">
+      <div id="detailHeaderMain" class="detail-header-main"></div>
+      <div id="copyIdStatus" class="copy-id-status" role="status"></div>
+    </div><div id="detailDag"></div><div id="detailFilter"></div><div id="detailError"></div><div id="detailWarnings"></div><div class="thread" id="detailThread"></div><div id="detailDock"></div>`;
   }
   const wf = dev.workflowMap.get(job.workflow);
   const dis = state.busyAction ? "disabled" : "";
   const warnings = state.selectedEvents.filter((ev) => ev.type === "job_warning");
   const warnCount = Math.max(warnings.length, job.warning_count || 0);
   const devDotClass = dev.status === "live" ? "live" : (dev.status === "offline" ? "offline" : "reconnecting");
-  const checkout = job.state?.input?.checkout;
-  const trimmedCheckout = typeof checkout === "string" ? checkout.trim() : "";
-  const parts = trimmedCheckout.split(/[\\/]/).filter(Boolean);
-  const checkoutName = parts[parts.length - 1] || trimmedCheckout;
+  const checkout = typeof job.checkout === "string" ? job.checkout.trim() : "";
+  const parts = checkout.split(checkout.startsWith("/") ? "/" : /[\\/]/).filter(Boolean);
+  const checkoutName = parts[parts.length - 1] || checkout;
+  const title = escHtml(jobTitle(job));
   const copyIdLabel = escHtml(`Copy job ID: ${job.job_id}`);
-  const previousCopyStatus = $("copyIdStatus");
-  $("detailHeader").innerHTML = `
-    <div class="detail-header">
+  $("detailHeaderMain").innerHTML = `
       <div class="detail-heading">
         <button type="button" class="text-btn mobile-back" id="mobileBackBtn">\u2190 Jobs</button>
-        <h2 class="detail-title">${escHtml(jobTitle(job))}</h2>
+        <h2 class="detail-title" title="${title}">${title}</h2>
         <div class="detail-meta">
           ${phasePill(job.phase)}<span>${escHtml(job.group)}</span>
           <span class="device-tag" title="Running on ${escHtml(dev.name)} (${escHtml(dev.status)})"><span class="dev-dot ${devDotClass}"></span>${escHtml(dev.name)}</span>
@@ -1042,13 +1053,8 @@ function renderDetail(forceDock = false) {
             <rect x="6" y="1.5" width="4" height="3" rx="1" />
           </svg>
         </button>
-        <span class="copy-id-status" id="copyIdStatus" role="status" data-device-id="${escHtml(dev.id)}" data-job-id="${escHtml(job.job_id)}"></span>
-      </div>
-    </div>`;
-  // Keep the live region and its pending clipboard write through same-job refreshes.
-  if (previousCopyStatus?.dataset.deviceId === dev.id && previousCopyStatus.dataset.jobId === job.job_id) {
-    $("copyIdStatus").replaceWith(previousCopyStatus);
-  }
+      </div>`;
+  renderCopyIdStatus();
 
   $("detailDag").innerHTML = wf && state.dagOpen ? `
     <div class="dag-panel">
@@ -1288,7 +1294,6 @@ function closeDropdowns() {
 }
 
 function wireEvents() {
-  let copyIdStatusTimer;
   $("famSwiss").addEventListener("click", () => { state.family = "swiss"; applyTheme(); });
   $("famClassic").addEventListener("click", () => { state.family = "classic"; applyTheme(); });
   $("modeLight").addEventListener("click", () => { state.mode = "light"; applyTheme(); });
@@ -1340,14 +1345,22 @@ function wireEvents() {
     if (e.target.closest("#clearNodeFilterBtn")) { state.nodeFilter = null; renderDetail(false); return; }
     const copyBtn = e.target.closest("[data-copy-id]");
     if (copyBtn) {
-      const status = $("copyIdStatus");
-      copyToClipboard(copyBtn.dataset.copyId)
+      const jobId = copyBtn.dataset.copyId;
+      if (jobId !== state.selectedJob?.job_id) return;
+      const feedback = { deviceId: state.selectedDeviceId, jobId, message: "" };
+      copyIdFeedback = feedback;
+      renderCopyIdStatus();
+      copyToClipboard(jobId)
         .then(() => "Copied", () => "Couldn’t copy job ID")
         .then((message) => {
-          if (!status?.isConnected || status.dataset.deviceId !== state.selectedDeviceId || status.dataset.jobId !== state.selectedJobId) return;
-          window.clearTimeout(copyIdStatusTimer);
-          status.textContent = message;
-          copyIdStatusTimer = window.setTimeout(() => { status.textContent = ""; }, 1500);
+          if (copyIdFeedback !== feedback) return;
+          feedback.message = message;
+          renderCopyIdStatus();
+          window.setTimeout(() => {
+            if (copyIdFeedback !== feedback) return;
+            copyIdFeedback = null;
+            renderCopyIdStatus();
+          }, 1500);
         });
       return;
     }

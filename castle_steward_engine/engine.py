@@ -241,11 +241,14 @@ class Engine:
             last_error=resolved_job.last_error,
             has_unanswered_waits=any(not wait.answered for wait in pending_waits),
         )
+        persisted_input = json.loads(resolved_job.input_json)
+        checkout = persisted_input.get("checkout") if isinstance(persisted_input, dict) else None
         return JobStatus(
             job_id=resolved_job.job_id,
             workflow=resolved_job.workflow,
             group=resolved_job.group_name,
             title=resolved_job.title,
+            checkout=checkout if isinstance(checkout, str) else None,
             phase=phase,
             desired_state=resolved_job.desired_state,
             last_error=resolved_job.last_error,

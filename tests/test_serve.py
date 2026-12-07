@@ -20,6 +20,7 @@ import pytest
 from pydantic import BaseModel, ConfigDict
 from starlette.testclient import TestClient
 
+from castle_steward_coding import CODE_WORKFLOW
 from castle_steward_engine import (
     END,
     EngineError,
@@ -140,6 +141,7 @@ def test_http_api_lifecycle_security_and_sse_replay(tmp_path: Path) -> None:
             )
             assert replied.status_code == 200 and replied.json()["phase"] == "completed"
             assert replied.json()["state"]["answer"] == "go"
+            assert replied.json()["checkout"] is None
             assert client.get("/api/waits").json()["waits"] == []
 
             # Per-job events pagination and unknown job 404.
@@ -193,6 +195,35 @@ def test_http_api_lifecycle_security_and_sse_replay(tmp_path: Path) -> None:
                         break
             reset_body = "\n".join(reset_lines)
             assert "event: reset" in reset_body and "malformed_last_event_id" in reset_body
+
+
+def test_job_detail_shows_persisted_checkout_before_first_checkpoint(tmp_path: Path) -> None:
+    checkout = tmp_path / "worktree"
+    checkout.mkdir()
+    settings = ServeSettings(poll_interval_seconds=60.0)
+    with Supervisor(
+        tmp_path / "st",
+        max_runners=1,
+        poll_interval_seconds=60.0,
+        workflows={"code": CODE_WORKFLOW},
+    ) as sup:
+        job_id = sup.engine.start(
+            "code", {"task": "Review the header", "checkout": checkout}
+        ).job_id
+        app = create_app(sup, settings=settings)
+        with TestClient(app, base_url="http://127.0.0.1") as client:
+            job_url = f"/api/jobs/{job_id}"
+            queued = client.get(job_url)
+            assert queued.status_code == 200
+            assert queued.json()["phase"] == "queued"
+            assert not queued.json()["state"]
+            assert queued.json()["checkout"] == str(checkout.resolve())
+
+            assert client.post(f"{job_url}/pause", json={}).status_code == 200
+            paused = client.get(job_url)
+            assert paused.status_code == 200
+            assert paused.json()["phase"] == "paused"
+            assert paused.json()["checkout"] == str(checkout.resolve())
 
 
 def test_supervisor_max_runners_crash_recording_and_startup_reconcile(tmp_path: Path) -> None:
