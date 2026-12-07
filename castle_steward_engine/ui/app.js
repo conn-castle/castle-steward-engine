@@ -238,6 +238,7 @@ async function fetchAllJobs(dev) {
 async function loadDeviceWorkflows(dev) {
   const res = await api("GET", "/api/workflows", undefined, dev.baseUrl);
   dev.workflowMap = new Map((res.workflows || []).map((wf) => [wf.name, wf]));
+  if (selectedDevice() === dev && state.selectedJob) renderDetail(false);
 }
 
 function devicesLoaded() {
