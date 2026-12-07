@@ -994,7 +994,7 @@ def coding_label(job_input: models._CheckoutInput) -> JobLabel:
         title = next((line.strip() for line in job_input.task.splitlines() if line.strip()), None)
     elif isinstance(job_input, models.ShipInput) and job_input.pr_number is not None:
         title = f"PR #{job_input.pr_number}"
-    return JobLabel(group=group, title=title)
+    return JobLabel(group=group, title=title, location=str(job_input.checkout))
 
 
 CODE_AND_SHIP_WORKFLOW = Workflow(

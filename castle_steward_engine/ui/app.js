@@ -1023,7 +1023,7 @@ function renderDetail(forceDock = false) {
   const warnings = state.selectedEvents.filter((ev) => ev.type === "job_warning");
   const warnCount = Math.max(warnings.length, job.warning_count || 0);
   const devDotClass = dev.status === "live" ? "live" : (dev.status === "offline" ? "offline" : "reconnecting");
-  const checkout = typeof job.checkout === "string" ? job.checkout.trim() : "";
+  const checkout = job.location?.trim() || "";
   const parts = checkout.split(checkout.startsWith("/") ? "/" : /[\\/]/).filter(Boolean);
   const checkoutName = parts[parts.length - 1] || checkout;
   const title = escHtml(jobTitle(job));

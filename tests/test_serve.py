@@ -42,6 +42,7 @@ from tests.conftest import init_repo
 class _DemoInput(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     name: str
+    checkout: str | None = None
 
 
 class _DemoState(BaseModel):
@@ -117,7 +118,10 @@ def test_http_api_lifecycle_security_and_sse_replay(tmp_path: Path) -> None:
             )
 
             # Create job -> spawns immediately -> pauses at wait -> visible in jobs & waits.
-            resp = client.post("/api/jobs", json={"workflow": "demo", "input": {"name": "alpha"}})
+            resp = client.post(
+                "/api/jobs",
+                json={"workflow": "demo", "input": {"name": "alpha", "checkout": "/private"}},
+            )
             assert resp.status_code == 201
             job_id = resp.json()["job_id"]
             assert resp.json()["phase"] == "waiting" and resp.json()["title"] == "alpha"
@@ -141,7 +145,7 @@ def test_http_api_lifecycle_security_and_sse_replay(tmp_path: Path) -> None:
             )
             assert replied.status_code == 200 and replied.json()["phase"] == "completed"
             assert replied.json()["state"]["answer"] == "go"
-            assert replied.json()["checkout"] is None
+            assert replied.json()["location"] is None
             assert client.get("/api/waits").json()["waits"] == []
 
             # Per-job events pagination and unknown job 404.
@@ -217,13 +221,13 @@ def test_job_detail_shows_persisted_checkout_before_first_checkpoint(tmp_path: P
             assert queued.status_code == 200
             assert queued.json()["phase"] == "queued"
             assert not queued.json()["state"]
-            assert queued.json()["checkout"] == str(checkout.resolve())
+            assert queued.json()["location"] == str(checkout.resolve())
 
             assert client.post(f"{job_url}/pause", json={}).status_code == 200
             paused = client.get(job_url)
             assert paused.status_code == 200
             assert paused.json()["phase"] == "paused"
-            assert paused.json()["checkout"] == str(checkout.resolve())
+            assert paused.json()["location"] == str(checkout.resolve())
 
 
 def test_supervisor_max_runners_crash_recording_and_startup_reconcile(tmp_path: Path) -> None:

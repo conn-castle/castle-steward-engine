@@ -59,6 +59,7 @@ def test_populated_prior_revision_migrates_to_head_and_rejects_unknown_revision(
     # Build a populated DB at the prior revision (`49ded16b5c4b`) before Job 2a.
     engine = create_sqlite_engine(URL.create("sqlite", database=str(db_path)))
     job_id = uuid4()
+    coding_job_id = uuid4()
     try:
         with engine.begin() as conn:
             cfg.attributes["connection"] = conn
@@ -67,9 +68,12 @@ def test_populated_prior_revision_migrates_to_head_and_rejects_unknown_revision(
                 "INSERT INTO jobs "
                 "(job_id, workflow, workflow_version, input_json, last_error, stop_seq, ack_seq, "
                 "created_at, updated_at) "
-                "VALUES (?, 'demo', '0.0.10', '{}', NULL, 1, 0, '2026-12-01T00:00:00+00:00', "
+                "VALUES (?, ?, '0.0.10', ?, NULL, 1, 0, '2026-12-01T00:00:00+00:00', "
                 "'2026-12-01T00:00:00+00:00')",
-                (job_id.hex,),
+                [
+                    (job_id.hex, "demo", '{"checkout":"/private"}'),
+                    (coding_job_id.hex, "code", '{"checkout":"/work/repo","task":"review"}'),
+                ],
             )
             conn.exec_driver_sql(
                 "INSERT INTO replies (job_id, wait_id, reply_json, answered_at) "
@@ -94,6 +98,8 @@ def test_populated_prior_revision_migrates_to_head_and_rejects_unknown_revision(
         assert migrated.workflow == "demo"
         assert migrated.desired_state == "active"
         assert migrated.ended_at is None
+        assert migrated.location is None
+        assert store.get_job(coding_job_id).location == "/work/repo"
         assert store.list_waits(job_id) == []
     finally:
         store.close()

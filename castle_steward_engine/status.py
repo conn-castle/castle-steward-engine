@@ -98,7 +98,7 @@ class JobSummary(BaseModel):
 
 
 class JobStatus(JobSummary):
-    checkout: str | None = None
+    location: str | None = None
     next_nodes: list[str] = Field(default_factory=list)
     pending_waits: list[PendingWait] = Field(default_factory=list)
     active_turns: list[ActiveTurnInfo] = Field(default_factory=list)

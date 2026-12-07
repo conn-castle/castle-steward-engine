@@ -55,12 +55,13 @@ AppendList = Annotated[list[T], operator.add]
 
 
 class JobLabel(BaseModel):
-    """Display grouping and optional title derived from validated workflow input."""
+    """Display grouping, title, and location derived from validated workflow input."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
 
     group: NonBlankStr
     title: NonBlankStr | None = None
+    location: str | None = None
 
 
 NodeKind = Literal["step", "agent", "wait"]
