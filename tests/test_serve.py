@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import socket
 import stat
@@ -434,14 +435,16 @@ def test_dashboard_static_ui_and_api_404(tmp_path: Path) -> None:
         assert root.headers["cache-control"] == "no-cache"
         assert root.headers["x-frame-options"] == "DENY"
         assert "frame-ancestors 'none'" in root.headers["content-security-policy"]
-        assert "/app.js" in root.text
-        assert "/styles.css" in root.text
 
-        css = client.get("/styles.css")
+        css_paths = re.findall(r'href="(/assets/[^"]+\.css)"', root.text)
+        js_paths = re.findall(r'src="(/assets/[^"]+\.js)"', root.text)
+        assert css_paths and js_paths
+
+        css = client.get(css_paths[0])
         assert css.status_code == 200 and "text/css" in css.headers["content-type"]
         assert css.headers["cache-control"] == "no-cache"
 
-        for js_path in ("/app.js", "/dag.js"):
+        for js_path in js_paths:
             js = client.get(js_path)
             assert js.status_code == 200 and "javascript" in js.headers["content-type"]
             assert js.headers["cache-control"] == "no-cache" and js.headers.get("etag")
@@ -452,6 +455,30 @@ def test_dashboard_static_ui_and_api_404(tmp_path: Path) -> None:
         missing = client.get("/api/nonexistent")
         assert missing.status_code == 404
         assert missing.json()["error"] == "HTTPException"
+
+
+def test_serve_and_create_app_require_built_ui(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import castle_steward_engine.serve as serve_mod
+
+    monkeypatch.setattr(serve_mod, "_UI_DIR", tmp_path / "missing-ui")
+    # serve() must fail before opening a Supervisor/lock in state_dir.
+    with pytest.raises(EngineError, match="make ui-build"):
+        serve_mod.serve(tmp_path / "unused-state", settings=ServeSettings())
+    assert not (tmp_path / "unused-state").exists()
+
+    with (
+        Supervisor(
+            tmp_path / "state",
+            max_runners=1,
+            workflows={"demo": _wait_workflow()},
+            poll_interval_seconds=60.0,
+            spawner=lambda _job_id: _FakeHandle(rc=0),
+        ) as sup,
+        pytest.raises(EngineError, match="make ui-build"),
+    ):
+        create_app(sup, settings=ServeSettings())
 
 
 def test_devices_crud_cors_and_tailscale_discovery(

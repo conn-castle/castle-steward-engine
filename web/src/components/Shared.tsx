@@ -1,0 +1,148 @@
+import { Fragment } from "react";
+import { safeHref } from "../api";
+import { relativeDisplayPath } from "../format";
+import type { JobDetail, WaitRef } from "../types";
+
+export function ExtLinkIcon() {
+  return (
+    <svg
+      className="ext-link-icon"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.6}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M6.5 3H3a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1V9.5" />
+      <path d="M9.5 2H14v4.5" />
+      <path d="M14 2L7.5 8.5" />
+    </svg>
+  );
+}
+
+export function DocIcon() {
+  return (
+    <svg
+      className="ref-link-icon"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.5}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M9.5 2H4a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V5.5L9.5 2z" />
+      <path d="M9.5 2v3.5H13" />
+      <path d="M5.5 8.5h5M5.5 11h3.5" />
+    </svg>
+  );
+}
+
+export function PhasePill({ phase }: { phase: string }) {
+  return (
+    <span className={`phase-pill ${phase}`}>
+      <span className="phase-dot" />
+      {phase}
+    </span>
+  );
+}
+
+export function RefItem({
+  refObj,
+  job,
+  onViewArtifact,
+}: {
+  refObj: WaitRef | null | undefined;
+  job: JobDetail | null;
+  onViewArtifact: (name: string, label: string) => void;
+}) {
+  if (!refObj || typeof refObj !== "object") return null;
+  const checkout = job?.state?.input?.checkout || "";
+
+  if (refObj.type === "link") {
+    const href = safeHref(refObj.url);
+    const label = refObj.label || refObj.url;
+    return href ? (
+      <a className="ext-link" href={href} target="_blank" rel="noopener noreferrer">
+        <span>{label}</span>
+        <ExtLinkIcon />
+      </a>
+    ) : (
+      <span>{label}</span>
+    );
+  }
+  if (refObj.type === "artifact") {
+    const label = refObj.label || refObj.name;
+    if (job?.job_id) {
+      return (
+        <button
+          type="button"
+          className="ref-link"
+          title={refObj.name}
+          onClick={() => onViewArtifact(refObj.name, label)}
+        >
+          <DocIcon />
+          <span>{label}</span>
+        </button>
+      );
+    }
+    return <code>{label}</code>;
+  }
+  if (refObj.type === "file" || refObj.type === "patch") {
+    const rel = relativeDisplayPath(refObj.path, checkout);
+    return <code title={rel}>{refObj.label ? `${refObj.label}: ${rel}` : rel}</code>;
+  }
+  if (refObj.type === "commit_diff") {
+    const range = `${refObj.base}${refObj.merge_base ? "..." : ".."}${refObj.head}`;
+    const repo = relativeDisplayPath(refObj.repo, "");
+    return <code>{refObj.label || `${repo} (${range})`}</code>;
+  }
+  if (refObj.type === "working_tree_diff") {
+    const repo = relativeDisplayPath(refObj.repo, "");
+    return <code>{refObj.label || `${repo} (vs ${refObj.base})`}</code>;
+  }
+  return null;
+}
+
+function isRenderableRef(refObj: WaitRef | null | undefined): refObj is WaitRef {
+  return Boolean(
+    refObj &&
+      typeof refObj === "object" &&
+      (refObj.type === "link" ||
+        refObj.type === "artifact" ||
+        refObj.type === "file" ||
+        refObj.type === "patch" ||
+        refObj.type === "commit_diff" ||
+        refObj.type === "working_tree_diff"),
+  );
+}
+
+export function RefList({
+  refs,
+  job,
+  onViewArtifact,
+}: {
+  refs: WaitRef[] | undefined;
+  job: JobDetail | null;
+  onViewArtifact: (name: string, label: string) => void;
+}) {
+  const valid = (refs || []).filter(isRenderableRef);
+  if (valid.length === 0) return null;
+  return (
+    <>
+      {valid.map((r, idx) => (
+        <Fragment key={idx}>
+          {idx > 0 && (
+            <span className="ref-sep" aria-hidden="true">
+              ·
+            </span>
+          )}
+          <RefItem refObj={r} job={job} onViewArtifact={onViewArtifact} />
+        </Fragment>
+      ))}
+    </>
+  );
+}

@@ -560,6 +560,14 @@ class _RevalidatingStaticFiles(StaticFiles):
         return response
 
 
+def _require_built_ui() -> None:
+    if not (_UI_DIR / "index.html").is_file():
+        raise EngineError(
+            f"Dashboard UI assets not built in {_UI_DIR}; run 'make ui-build' "
+            "(or 'pnpm --dir web build')"
+        )
+
+
 def create_app(
     supervisor: Supervisor,
     *,
@@ -567,6 +575,7 @@ def create_app(
     sse_replay_batch_size: int = _SSE_REPLAY_BATCH_SIZE,
 ) -> Starlette:
     """Construct the Starlette ASGI app backed by a running `Supervisor`."""
+    _require_built_ui()
     bridge = ReviewBridge(supervisor, skills_dir=settings.skills_dir)
     device_name = (settings.device_name or "").strip() or socket.gethostname().split(".", 1)[0]
     handlers = _ApiHandlers(
@@ -673,6 +682,7 @@ def serve(
 
     configure_engine_logging()
     validate_bind_host(settings.host, allow_non_loopback=settings.allow_non_loopback)
+    _require_built_ui()
     with Supervisor(
         state_dir,
         max_runners=settings.max_runners,

@@ -57,3 +57,7 @@ __pycache__/
 /.venv/
 /build/
 /dist/
+
+# Web dashboard (built into castle_steward_engine/ui/ by `make ui-build`)
+/castle_steward_engine/ui/
+/web/node_modules/

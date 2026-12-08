@@ -45,7 +45,7 @@ dev = [
 include = ["castle_steward_engine*", "castle_steward_coding*"]
 
 [tool.setuptools.package-data]
-castle_steward_engine = ["ui/*"]
+castle_steward_engine = ["ui/**/*"]
 
 [tool.alembic]
 script_location = "%(here)s/castle_steward_engine/migrations"

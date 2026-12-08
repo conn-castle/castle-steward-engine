@@ -1,0 +1,351 @@
+import { useLayoutEffect, useMemo, useRef } from "react";
+import {
+  buildTimelineItems,
+  formatAgentModel,
+  formatClock,
+  formatDuration,
+  formatOutcomeLabel,
+  formatSessionLabel,
+  humanizeNode,
+  type TimelineItem,
+  waitStepLabel,
+} from "../format";
+import type { JobDetail, RunEvent } from "../types";
+import { RefItem, RefList } from "./Shared";
+
+const STEP_ICONS: Record<string, string> = {
+  done: "\u2713",
+  running: "\u25CF",
+  failed: "\u2715",
+  cancelled: "\u25CB",
+};
+
+const TURN_ICONS: Record<string, string> = {
+  done: "\u2713",
+  running: "\u25CF",
+  warn: "\u26A0",
+  failed: "\u2715",
+  cancelled: "\u25CB",
+};
+
+export function WarningsPanel({
+  warnings,
+  open,
+  onToggle,
+}: {
+  warnings: RunEvent[];
+  open: boolean;
+  onToggle: () => void;
+}) {
+  if (!warnings.length) return null;
+  return (
+    <div className="warnings-panel">
+      <button
+        type="button"
+        className="warnings-head"
+        id="toggleWarningsBtn"
+        aria-expanded={open}
+        onClick={onToggle}
+      >
+        <span>
+          {"\u26A0"} {warnings.length} warning{warnings.length === 1 ? "" : "s"} (non-fatal)
+        </span>
+        <span>{open ? "Hide" : "Show"}</span>
+      </button>
+      {open && (
+        <div className="warnings-list">
+          {warnings.map((w) => (
+            <div key={w.seq} className="warning-item">
+              <span className="tl-icon warn">{"\u26A0"}</span>
+              <div className="warning-item-body">
+                <div>{w.message}</div>
+                <div className="warning-item-meta">
+                  {w.provider && <span className="tl-chip warn">{w.provider}</span>}
+                  {w.node && <span className="tl-chip">{humanizeNode(w.node)}</span>}
+                  <span className="tl-chip">{w.code}</span>
+                  <span className="tl-time">{formatClock(w.ts)}</span>
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function TimelineRow({
+  item,
+  job,
+  onViewArtifact,
+}: {
+  item: TimelineItem;
+  job: JobDetail | null;
+  onViewArtifact: (name: string, label: string) => void;
+}) {
+  if (item.kind === "step") {
+    const tone =
+      item.status === "completed"
+        ? "done"
+        : item.status === "failed"
+          ? "failed"
+          : item.status === "interrupted"
+            ? "cancelled"
+            : "running";
+    const dur = item.endedAt ? formatDuration(item.startedAt, item.endedAt) : "running";
+    const statusLabel =
+      item.status === "failed" ? "failed" : item.status === "interrupted" ? "stopped" : dur;
+    return (
+      <div className={`tl-step ${tone}`} data-event-node={item.node} title={item.node}>
+        <span className="tl-icon">{STEP_ICONS[tone]}</span>
+        <span className="tl-step-name">{humanizeNode(item.node)}</span>
+        {item.nodeTotal > 1 && <span className="tl-chip round">Round {item.round}</span>}
+        <span className="tl-spacer" />
+        {statusLabel && <span className="tl-dur">{statusLabel}</span>}
+        <span className="tl-time">{formatClock(item.startedAt)}</span>
+      </div>
+    );
+  }
+
+  if (item.kind === "turn") {
+    const tone =
+      item.status === "failed"
+        ? "failed"
+        : item.status === "cancelled"
+          ? "cancelled"
+          : item.status === "running"
+            ? "running"
+            : item.outcome === "missing" || item.outcome === "invalid"
+              ? "warn"
+              : "done";
+    const dur = item.endedAt ? formatDuration(item.startedAt, item.endedAt) : "running\u2026";
+    const outcomeText = formatOutcomeLabel(item.status, item.outcome, item.errorKind);
+    const showErr = Boolean(item.error && item.status !== "cancelled");
+    return (
+      <div className={`tl-card ${tone}`} data-event-node={item.node} title={item.node}>
+        <div className="tl-card-head">
+          <div className="tl-card-title">
+            <span className={`tl-icon ${tone}`}>{TURN_ICONS[tone]}</span>
+            <strong>{humanizeNode(item.node)}</strong>
+            {item.nodeTotal > 1 && <span className="tl-chip round">Round {item.round}</span>}
+            {item.isFollowUp && <span className="tl-chip">Follow-up</span>}
+            {item.attempt > 1 && <span className="tl-chip warn">Retry #{item.attempt}</span>}
+          </div>
+          <div className="tl-card-right">
+            <span className="tl-dur">{dur}</span>
+            <span className="tl-time">{formatClock(item.startedAt)}</span>
+          </div>
+        </div>
+        <div className="tl-card-meta">
+          {item.sessionName && (
+            <span className="tl-chip">{formatSessionLabel(item.sessionName)}</span>
+          )}
+          <span className="tl-chip model">{formatAgentModel(item.agent)}</span>
+          <span className={`tl-chip outcome ${tone}`}>{outcomeText}</span>
+        </div>
+        {showErr && (
+          <div className={`tl-err ${tone === "warn" ? "warn" : ""}`}>
+            {item.errorKind && (
+              <>
+                <strong>{item.errorKind.replaceAll("_", " ")}:</strong>{" "}
+              </>
+            )}
+            {item.error}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  const ev = item.ev;
+  const time = formatClock(ev.ts);
+  const nodeAttr = ev.node || undefined;
+
+  if (ev.type === "job_created") {
+    return (
+      <div className="sys-note">
+        Job created · {ev.workflow} · {ev.group} · {time}
+      </div>
+    );
+  }
+  if (ev.type === "job_warning") {
+    return (
+      <div className="tl-warn-row" data-event-node={nodeAttr}>
+        <span className="tl-icon warn">{"\u26A0"}</span>
+        <span className="tl-warn-msg">{ev.message}</span>
+        {ev.provider && <span className="tl-chip warn">{ev.provider}</span>}
+        <span className="tl-time">{time}</span>
+      </div>
+    );
+  }
+  if (ev.type === "job_failed") {
+    const meta = [ev.error_kind?.replaceAll("_", " "), ev.provider].filter(Boolean) as string[];
+    return (
+      <div className="error-banner" style={{ margin: 0 }}>
+        <div className="tl-fail-head">
+          <strong>Job failed</strong>
+          {meta.map((m, idx) => (
+            <span key={idx} className="tl-chip danger">
+              {m}
+            </span>
+          ))}
+          <span className="tl-spacer" />
+          <span className="tl-time">{time}</span>
+        </div>
+        <div className="tl-fail-body">{ev.error}</div>
+      </div>
+    );
+  }
+  if (ev.type.startsWith("job_")) {
+    return (
+      <div className="stage-line">
+        {ev.type.replaceAll("_", " ")} · {time}
+      </div>
+    );
+  }
+  if (ev.type === "wait_withdrawn") {
+    return (
+      <div className="sys-note" data-event-node={nodeAttr}>
+        Wait withdrawn on {waitStepLabel(ev.node)} · {time}
+      </div>
+    );
+  }
+  if (ev.type === "wait_opened" || ev.type === "agent_wait_opened") {
+    const w = ev.wait;
+    const stepName = waitStepLabel(ev.node);
+    const nodeLabel = stepName + (item.nodeTotal > 1 ? ` · Round ${item.round}` : "");
+    const who =
+      ev.type === "agent_wait_opened" && ev.agent
+        ? `${nodeLabel} · ${formatAgentModel(ev.agent)}`
+        : nodeLabel;
+    const targetRef =
+      w && w.type === "code_review"
+        ? w.diff
+        : w && w.type === "html_review"
+          ? w.page
+          : null;
+    const hasLinks = Boolean(w?.links && w.links.length > 0);
+    return (
+      <div className="msg agent" data-event-node={nodeAttr}>
+        <div className="msg-by">
+          {w?.is_escalation ? "Escalation · " : ""}
+          {who} · {time}
+        </div>
+        <div className="bubble">
+          <div>{w?.question || ""}</div>
+          {w?.context && <div className="bubble-detail">{w.context}</div>}
+          {targetRef && (
+            <div className="bubble-detail">
+              <RefItem refObj={targetRef} job={job} onViewArtifact={onViewArtifact} />
+            </div>
+          )}
+          {hasLinks && (
+            <div className="bubble-foot">
+              <RefList refs={w?.links} job={job} onViewArtifact={onViewArtifact} />
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+  if (ev.type === "reply_recorded") {
+    const r = ev.reply || {};
+    const commentCount = Array.isArray(r.comments) ? r.comments.length : 0;
+    return (
+      <div className="msg human" data-event-node={nodeAttr}>
+        <div className="msg-by">
+          You · {waitStepLabel(ev.node)} · {time}
+        </div>
+        <div className="bubble">
+          {r.type === "text" && (r.text || "")}
+          {r.type === "choice" && (
+            <>
+              <strong>{r.choice}</strong>
+              {r.note && <div className="bubble-detail">{r.note}</div>}
+            </>
+          )}
+          {(r.type === "code_review" || r.type === "html_review") && (
+            <>
+              <strong>{r.approved ? "Approved" : "Changes requested"}</strong>
+              {commentCount > 0 && ` · ${commentCount} comment${commentCount === 1 ? "" : "s"}`}
+              {r.summary && <div className="bubble-detail">{r.summary}</div>}
+            </>
+          )}
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="sys-note">
+      {ev.type} · {time}
+    </div>
+  );
+}
+
+export function TimelineThread({
+  events,
+  job,
+  nodeFilter,
+  eventsTruncated,
+  scrollForceSeq,
+  onViewArtifact,
+}: {
+  events: RunEvent[];
+  job: JobDetail | null;
+  nodeFilter: string | null;
+  eventsTruncated: boolean;
+  scrollForceSeq: number;
+  onViewArtifact: (name: string, label: string) => void;
+}) {
+  const threadRef = useRef<HTMLDivElement>(null);
+  const nearBottomRef = useRef(true);
+  const lastForceSeqRef = useRef(scrollForceSeq);
+
+  const items = useMemo(() => buildTimelineItems(events), [events]);
+  const filtered = useMemo(
+    () => (nodeFilter ? items.filter((it) => it.node === nodeFilter) : items),
+    [items, nodeFilter],
+  );
+
+  useLayoutEffect(() => {
+    const el = threadRef.current;
+    if (!el) return;
+    const forced = scrollForceSeq !== lastForceSeqRef.current;
+    lastForceSeqRef.current = scrollForceSeq;
+    if (forced || nearBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
+      nearBottomRef.current = true;
+    }
+  }, [filtered, scrollForceSeq]);
+
+  return (
+    <div
+      className="thread"
+      id="detailThread"
+      ref={threadRef}
+      onScroll={() => {
+        const el = threadRef.current;
+        if (el) {
+          nearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
+        }
+      }}
+    >
+      {filtered.length === 0 ? (
+        <div className="sys-note">
+          {nodeFilter
+            ? `No events recorded for "${humanizeNode(nodeFilter)}" yet.`
+            : "No events recorded yet."}
+        </div>
+      ) : (
+        <>
+          {filtered.map((item) => (
+            <TimelineRow key={item.key} item={item} job={job} onViewArtifact={onViewArtifact} />
+          ))}
+          {eventsTruncated && (
+            <div className="sys-note">Event history truncated at {events.length} events.</div>
+          )}
+        </>
+      )}
+    </div>
+  );
+}

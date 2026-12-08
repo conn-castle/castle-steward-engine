@@ -1,0 +1,262 @@
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { App } from "./App";
+import { WaitDock } from "./components/WaitDock";
+import { computeDagLayout } from "./dag";
+import {
+  buildTimelineItems,
+  computeNodeRounds,
+  humanizeNode,
+  waitStepLabel,
+} from "./format";
+import type { DeviceInfo, JobDetail, RunEvent, WorkflowDescription } from "./types";
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  window.history.replaceState(null, "", "/");
+});
+
+describe("format and DAG helpers", () => {
+  it("humanizes acronyms and strips wait step prefixes", () => {
+    expect(humanizeNode("check_pr_ci")).toBe("Check PR CI");
+    expect(waitStepLabel("escalate_pr_stuck")).toBe("PR stuck");
+    expect(waitStepLabel("ask_html_review")).toBe("HTML review");
+  });
+
+  it("groups parallel wave turns into one round and counts revisits", () => {
+    const events: RunEvent[] = [
+      { seq: 1, job_id: "j1", ts: "2026-01-01T00:00:00Z", type: "turn_started", node: "review", turn_key: "t1:0", attempt: 1, session_name: "r1" },
+      { seq: 2, job_id: "j1", ts: "2026-01-01T00:00:01Z", type: "turn_started", node: "review", turn_key: "t2:0", attempt: 1, session_name: "r2" },
+      { seq: 3, job_id: "j1", ts: "2026-01-01T00:00:02Z", type: "turn_started", node: "review", turn_key: "t1:1", attempt: 1, session_name: "r1" },
+      { seq: 4, job_id: "j1", ts: "2026-01-01T00:00:03Z", type: "turn_started", node: "review", turn_key: "t3:0", attempt: 1, session_name: "r1" },
+    ];
+    const { counts, roundBySeq } = computeNodeRounds(events);
+    expect(counts.get("review")).toBe(2);
+    expect(roundBySeq.get(2)).toBe(1);
+    expect(roundBySeq.get(3)).toBe(1);
+    expect(roundBySeq.get(4)).toBe(2);
+  });
+
+  it("computes DAG node states, back-edge lanes, and timeline pairings", () => {
+    const wf: WorkflowDescription = {
+      name: "ship",
+      entry_node: "check",
+      nodes: [
+        { name: "check", kind: "step" },
+        { name: "escalate_pr_stuck", kind: "wait" },
+      ],
+      edges: [["check", "escalate_pr_stuck"], ["escalate_pr_stuck", "check"]],
+    };
+    const job: JobDetail = {
+      job_id: "j1",
+      workflow: "ship",
+      group: "repo",
+      phase: "waiting",
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:05Z",
+      warning_count: 0,
+      pending_waits: [
+        {
+          wait_id: "w1",
+          node: "escalate_pr_stuck",
+          opened_at: "2026-01-01T00:00:05Z",
+          wait: { type: "text", question: "Continue?" },
+        },
+      ],
+    };
+    const events: RunEvent[] = [
+      { seq: 1, job_id: "j1", ts: "2026-01-01T00:00:00Z", type: "step_started", node: "check" },
+      { seq: 2, job_id: "j1", ts: "2026-01-01T00:00:02Z", type: "step_completed", node: "check" },
+      { seq: 3, job_id: "j1", ts: "2026-01-01T00:00:03Z", type: "step_started", node: "check" },
+      { seq: 4, job_id: "j1", ts: "2026-01-01T00:00:04Z", type: "step_completed", node: "check" },
+    ];
+    const layout = computeDagLayout(wf, job, events, "check");
+    expect(layout).not.toBeNull();
+    expect(layout!.edges.some((e) => e.className.includes("back"))).toBe(true);
+    const checkNode = layout!.nodes.find((n) => n.name === "check")!;
+    expect(checkNode.className).toContain("done");
+    expect(checkNode.className).toContain("selected");
+    expect(checkNode.rounds).toBe(2);
+    expect(layout!.nodes.find((n) => n.name === "escalate_pr_stuck")!.className).toContain("wait");
+    expect(buildTimelineItems(events)).toHaveLength(2);
+  });
+});
+
+describe("WaitDock", () => {
+  it("renders escalation badge, artifact ref button, and validates required choice note", () => {
+    const onViewArtifact = vi.fn();
+    const onSetDockError = vi.fn();
+    const onSubmitReply = vi.fn().mockResolvedValue(undefined);
+    const device: DeviceInfo = {
+      id: "local",
+      isLocal: true,
+      name: "host",
+      baseUrl: "",
+      status: "live",
+      loaded: true,
+      jobs: [],
+      openWaits: [],
+      workflowMap: new Map(),
+      jobsTruncated: false,
+    };
+    const job: JobDetail = {
+      job_id: "11111111-1111-4111-8111-111111111111",
+      workflow: "ship",
+      group: "repo",
+      phase: "waiting",
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+      warning_count: 0,
+      pending_waits: [
+        {
+          wait_id: "w1",
+          node: "escalate_pr_stuck",
+          opened_at: "2026-01-01T00:00:00Z",
+          wait: {
+            type: "choice",
+            is_escalation: true,
+            question: "PR #4 is stuck",
+            links: [{ type: "artifact", name: "merge-context-a3.md", label: "Merge context" }],
+            options: [{ id: "guide", label: "Retry with guidance", note: "required" }],
+          },
+        },
+      ],
+    };
+
+    render(
+      <WaitDock
+        device={device}
+        job={job}
+        events={[]}
+        waits={job.pending_waits!}
+        selectedWaitId="w1"
+        draft={{ text: "", choice: "guide", note: "", summary: "" }}
+        submittingWait={false}
+        dockError=""
+        onSelectWait={vi.fn()}
+        onUpdateDraft={vi.fn()}
+        onSetDockError={onSetDockError}
+        onSubmitReply={onSubmitReply}
+        onViewArtifact={onViewArtifact}
+      />,
+    );
+
+    expect(screen.getByText("Escalation")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Merge context" }));
+    expect(onViewArtifact).toHaveBeenCalledWith("merge-context-a3.md", "Merge context");
+
+    fireEvent.click(screen.getByRole("button", { name: "Submit Choice" }));
+    expect(onSetDockError).toHaveBeenCalledWith("Selected option requires a note.");
+    expect(onSubmitReply).not.toHaveBeenCalled();
+  });
+});
+
+function installMockEventSource() {
+  const openedUrls: string[] = [];
+  class FakeEventSource {
+    static CLOSED = 2;
+    readyState = 1;
+    url: string;
+    onopen: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    constructor(url: string) {
+      this.url = url;
+      openedUrls.push(url);
+    }
+    addEventListener() {}
+    close() {
+      this.readyState = FakeEventSource.CLOSED;
+    }
+  }
+  vi.stubGlobal("EventSource", FakeEventSource);
+  return openedUrls;
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+describe("App lifecycle", () => {
+  it("opens SSE and fetches jobs immediately after adding a remote device", async () => {
+    const openedSse = installMockEventSource();
+    const remoteUrl = "https://laptop.example.ts.net";
+    const fetchedUrls: string[] = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        fetchedUrls.push(`${init?.method || "GET"} ${url}`);
+        if (url === "/api/devices" && init?.method === "POST") {
+          return jsonResponse({ device_id: "dev-2", name: "Laptop", url: remoteUrl }, 201);
+        }
+        if (url === "/api/devices") return jsonResponse({ self: { name: "Local" }, devices: [] });
+        if (url === "/api/devices/discover") return jsonResponse({ peers: [] });
+        if (url.endsWith("/api/workflows")) return jsonResponse({ workflows: [] });
+        if (url.includes("/api/jobs?")) return jsonResponse({ jobs: [] });
+        if (url.endsWith("/api/waits")) return jsonResponse({ waits: [] });
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    render(<App />);
+    await waitFor(() => expect(openedSse).toContain("/api/events"));
+
+    fireEvent.click(screen.getByTitle("Manage devices"));
+    fireEvent.change(screen.getByPlaceholderText(/Display name/i), { target: { value: "Laptop" } });
+    fireEvent.change(screen.getByPlaceholderText(/Origin URL/i), { target: { value: remoteUrl } });
+    fireEvent.click(screen.getByRole("button", { name: "Add Device" }));
+
+    await waitFor(() => expect(openedSse).toContain(`${remoteUrl}/api/events`));
+    await waitFor(() =>
+      expect(fetchedUrls.some((u) => u.startsWith(`GET ${remoteUrl}/api/jobs?`))).toBe(true),
+    );
+  });
+
+  it("falls back to Active and auto-selects when a remote device is offline", async () => {
+    installMockEventSource();
+    const jobId = "44444444-4444-4444-8444-444444444444";
+    const job = {
+      job_id: jobId,
+      workflow: "code",
+      group: "repo",
+      title: "Build dashboard",
+      phase: "running",
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+      warning_count: 0,
+      pending_waits: [],
+    };
+    const remoteUrl = "https://offline.example.ts.net";
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.startsWith(remoteUrl)) throw new Error("network down");
+        if (url === "/api/devices") {
+          return jsonResponse({
+            self: { name: "Local" },
+            devices: [{ device_id: "rem-1", name: "Offline", url: remoteUrl }],
+          });
+        }
+        if (url === "/api/workflows") return jsonResponse({ workflows: [] });
+        if (url.startsWith("/api/jobs?")) return jsonResponse({ jobs: [job] });
+        if (url === "/api/waits") return jsonResponse({ waits: [] });
+        if (url === `/api/jobs/${jobId}`) return jsonResponse(job);
+        if (url.startsWith(`/api/jobs/${jobId}/events`)) return jsonResponse({ events: [] });
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    render(<App />);
+    await waitFor(() =>
+      expect(screen.getByRole("heading", { name: "Build dashboard" })).toBeTruthy(),
+    );
+    expect(screen.getByText("All Active Jobs", { selector: ".list-heading" })).toBeTruthy();
+  });
+});
