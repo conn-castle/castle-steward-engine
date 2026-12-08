@@ -13,7 +13,7 @@ from typing import Any
 
 from pydantic import Field, model_validator
 
-from castle_steward_coding import models, routing, workflow
+from castle_steward_coding import code, models, roles, routing, workflows
 from castle_steward_coding.models import CodeStateBase, _TaskInput
 from castle_steward_coding.routing import AssignedReviewer, _AssignmentBase
 from castle_steward_engine import (
@@ -51,10 +51,6 @@ class SingleAgentCodeState(CodeStateBase):
     assignment: SingleAgentAssignment | None = None
 
 
-def _agent_label(spec: AgentSpec) -> str:
-    return f"{spec.agent}/{spec.model}" if spec.model else spec.agent
-
-
 def _check_single_agent(
     spec: AgentSpec,
     *,
@@ -64,7 +60,7 @@ def _check_single_agent(
     routing.resolve_agent(spec, available)
     reading = quota.for_spec(spec)
     if reading.blocked:
-        raise ValueError(f"Single-agent target {_agent_label(spec)!r} is quota-blocked")
+        raise ValueError(f"Single-agent target {routing.agent_label(spec)!r} is quota-blocked")
     return reading
 
 
@@ -83,7 +79,7 @@ def assign_single_agent(
         coder=target,
         reviewers=(AssignedReviewer(profile="single_reviewer", agent=target),),
         summary=(
-            f"coder=single_agent ({_agent_label(target)}; "
+            f"coder=single_agent ({routing.agent_label(target)}; "
             f"pace={routing._fmt_ratio(reading.pace_ratio)}); "
             "reviewers=[single_reviewer]"
         ),
@@ -92,20 +88,18 @@ def assign_single_agent(
 
 def _step_resolve_single_setup(state: SingleAgentCodeState, job: JobInfo) -> dict[str, Any]:
     config = models.CodingSettings().to_config()
-    checkout, available = workflow._prepare_checkout_and_available(
-        state.input.checkout, config, job
-    )
+    checkout, available = code.prepare_checkout_and_available(state.input.checkout, config, job)
     resolved = routing.resolve_agent(state.input.agent, available)
     _check_single_agent(resolved, available=available, quota=job.agent_quota(checkout))
     for role_name, skills in config.allowed_skills.items():
-        workflow._require_session_skills(role_name, resolved, skills, available)
+        code.require_session_skills(role_name, resolved, skills, available)
     return {"setup": models.RunSetup(config=config, orchestrator=resolved)}
 
 
 def _step_assign_single_agent(state: SingleAgentCodeState, job: JobInfo) -> dict[str, Any]:
     return {
         "assignment": assign_single_agent(
-            workflow._setup(state).orchestrator,
+            roles.setup_of(state).orchestrator,
             available=job.available_agents(state.input.checkout),
             quota=job.agent_quota(state.input.checkout),
             resolve_defaults=False,
@@ -117,9 +111,9 @@ SINGLE_AGENT_CODE_WORKFLOW = Workflow(
     name="single-agent-code",
     input=SingleAgentCodeInput,
     state=SingleAgentCodeState,
-    graph=workflow._build_single_agent_code_graph(
+    graph=workflows.build_single_agent_code_graph(
         resolve_setup=_step_resolve_single_setup,
         assign_agents=_step_assign_single_agent,
     ),
-    label=workflow.coding_label,
+    label=workflows.coding_label,
 )

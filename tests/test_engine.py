@@ -842,6 +842,9 @@ def test_four_wait_types_validation_and_subclass_rejection(tmp_path: Path) -> No
     wt = waits.WorkingTreeDiff(repo=Path("/repo"))
     assert wt.type == "working_tree_diff" and wt.base == "HEAD" and wt.repo == Path("/repo")
     assert waits.PatchFile(path=Path("/tmp/a.patch")).type == "patch"
+    assert waits.Artifact(name="merge-context-a1.md").type == "artifact"
+    with pytest.raises(ValidationError):
+        waits.Artifact(name="../escape.md")
     assert waits.Link(url=AnyHttpUrl("http://127.0.0.1:8445/abc")).type == "link"
     with pytest.raises(ValidationError):
         waits.Link.model_validate({"url": "not-a-url"})
@@ -1343,3 +1346,22 @@ def test_structured_warnings_and_turn_errors(tmp_path: Path) -> None:
         assert job_failed[0].error_kind == ErrorKind.TURN_FAILED
         assert job_failed[0].provider == "codex"
         assert job_failed[0].al_invocation_id == failed_turns[0].al_invocation_id
+
+
+def test_agent_on_failed_commits_validated_recovery_update(tmp_path: Path) -> None:
+    g: Graph[DemoState] = Graph()
+    g.agent(
+        "decide",
+        role=LEAD,
+        expects=StepChoice,
+        ask=lambda _s: Turn(session="lead", prompt="go", agent=SPEC, workdir=tmp_path),
+        then=lambda _s, r: {"note": r.note},
+        on_failed=lambda _s, exc: {"note": f"recovered:{exc.provider}"},
+    )
+    g.entry("decide").edge("decide", END)
+    wf = Workflow(name="recover", input=DemoInput, state=DemoState, graph=g)
+    al = FakeAgentLayer({"recover": wf}, lambda _c: FakeTurnOutcome(state="failed", error="429"))
+    with Engine(state_dir=tmp_path, agent_layer=al, workflows={"recover": wf}) as eng:
+        st = eng.run(eng.start("recover", {"items": ["a"]}).job_id)
+        assert st.phase == "completed" and st.state is not None
+        assert st.state["note"] == "recovered:codex"

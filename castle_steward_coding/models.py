@@ -30,6 +30,7 @@ from castle_steward_coding.github import (
 )
 from castle_steward_coding.routing import (
     AgentProfiles,
+    AssignedReviewer,
     Assignment,
     Difficulty,
     RoutingPolicy,
@@ -74,6 +75,7 @@ class PrApprovalAction(StrEnum):
 class PrEscalationAction(StrEnum):
     """Human decision when PR shipping or merging is stuck."""
 
+    RECHECK = "recheck"
     RETRY = "retry"
     ABORT = "abort"
 
@@ -116,7 +118,7 @@ class CodingConfig(BaseModel):
     require_human_code_review: bool = False
     max_code_review_rounds: int = Field(default=3, ge=1)
     max_follow_up_review_rounds: int = Field(default=2, ge=1)
-    max_auto_resolutions: int = Field(default=1, ge=0)
+    max_auto_resolutions: int = Field(default=3, ge=0)
     max_readiness_retries: int = Field(default=3, ge=0)
     merge_method: MergeMethod = "squash"
     readiness_poll_seconds: float = Field(default=5.0, ge=0.0)
@@ -231,6 +233,18 @@ class CodeReview(BaseModel):
         if self.approved == bool(self.blocking_findings):
             raise ValueError("approved must match whether blocking_findings is empty")
         return self
+
+
+class ReviewerFailure(BaseModel):
+    """Recorded runtime failure for one reviewer turn (burns its agent family for this job)."""
+
+    model_config = _STATE_MODEL_CONFIG
+
+    revision: int = Field(ge=0)
+    head_sha: NonBlankStr
+    reviewer: NonBlankStr
+    agent: AgentSpec
+    error: NonBlankStr
 
 
 class FindingStatus(BaseModel):
@@ -375,12 +389,12 @@ class EscalationRecord(BaseModel):
     attempt: int = Field(ge=0)  # PR attempt count active when escalation paused
     reason: NonBlankStr  # Failure reason presented to the human
     action: PrEscalationAction  # Human escalation decision
-    instructions: NonBlankStr | None = None  # Optional live human retry instructions
+    instructions: NonBlankStr | None = None  # Optional live human escalation note/instructions
 
     @model_validator(mode="after")
     def _validate_instructions(self) -> EscalationRecord:
         if self.action is PrEscalationAction.ABORT and self.instructions is not None:
-            raise ValueError("instructions are only allowed when action is 'retry'")
+            raise ValueError("instructions are not allowed when action is 'abort'")
         return self
 
 
@@ -462,6 +476,9 @@ class WorkflowState(BaseModel, ABC):
     # --- Append-only revision & review records ---
     revisions: tuple[CodeRevision, ...] = ()  # Git revisions (base..head + optional triage)
     code_reviews: AppendList[CodeReview] = Field(default_factory=list)  # Parallel code reviews
+    review_failures: AppendList[ReviewerFailure] = Field(
+        default_factory=list
+    )  # Runtime reviewer turn failures (burns agent families for this job)
     finding_responses: AppendList[FindingResponse] = Field(
         default_factory=list
     )  # Coder responses to blocking findings
@@ -508,14 +525,25 @@ class WorkflowState(BaseModel, ABC):
     def code_reviews_for(self, revision: int, head_sha: str) -> list[CodeReview]:
         return [r for r in self.code_reviews if r.revision == revision and r.head_sha == head_sha]
 
-    def latest_code_review_head(self) -> str | None:
+    def burned_reviewer_agents(self) -> frozenset[str]:
+        return frozenset(f.agent.agent for f in self.review_failures)
+
+    def completed_reviewer_profiles(self, revision: int, head_sha: str) -> frozenset[str]:
+        return frozenset(r.reviewer for r in self.code_reviews_for(revision, head_sha))
+
+    def missing_reviewers_for(self, revision: int, head_sha: str) -> tuple[AssignedReviewer, ...]:
+        assert self.assignment is not None
+        completed = self.completed_reviewer_profiles(revision, head_sha)
+        return tuple(r for r in self.assignment.reviewers if r.profile not in completed)
+
+    def latest_code_review_head(self, *, exclude_head: str | None = None) -> str | None:
         for r in reversed(self.code_reviews):
-            if r.revision == self.revision:
+            if r.revision == self.revision and r.head_sha != exclude_head:
                 return r.head_sha
         return None
 
-    def blocking_code_reviews(self) -> list[CodeReview]:
-        head = self.latest_code_review_head()
+    def blocking_code_reviews(self, *, exclude_head: str | None = None) -> list[CodeReview]:
+        head = self.latest_code_review_head(exclude_head=exclude_head)
         return (
             [r for r in self.code_reviews_for(self.revision, head) if not r.approved]
             if head
@@ -525,25 +553,28 @@ class WorkflowState(BaseModel, ABC):
     def latest_finding_responses(self) -> dict[str, FindingResponse]:
         return {resp.finding_id: resp for resp in self.finding_responses}
 
-    def blocking_findings(self) -> tuple[FindingStatus, ...]:
+    def blocking_findings(self, *, exclude_head: str | None = None) -> tuple[FindingStatus, ...]:
         responses = self.latest_finding_responses()
         return tuple(
             FindingStatus.from_finding(r.reviewer, f, responses.get(f.id))
-            for r in self.blocking_code_reviews()
+            for r in self.blocking_code_reviews(exclude_head=exclude_head)
             for f in r.blocking_findings
         )
 
     def deferred_findings(self) -> tuple[FindingStatus, ...]:
         """Return reviewer-accepted code review findings whose latest disposition is `deferred`."""
         responses = self.latest_finding_responses()
-        latest_by_key = {(r.revision, r.reviewer): r for r in self.code_reviews}
-        open_by_key = {
-            key: {f.id for f in rec.blocking_findings} for key, rec in latest_by_key.items()
-        }
+        latest_head_by_rev = {r.revision: r.head_sha for r in self.code_reviews}
+        open_by_rev: dict[int, set[str]] = {}
+        for rec in self.code_reviews:
+            if rec.head_sha == latest_head_by_rev[rec.revision]:
+                open_by_rev.setdefault(rec.revision, set()).update(
+                    f.id for f in rec.blocking_findings
+                )
         seen: set[str] = set()
         deferred: list[FindingStatus] = []
         for rec in self.code_reviews:
-            still_open = open_by_key[(rec.revision, rec.reviewer)]
+            still_open = open_by_rev.get(rec.revision, set())
             for finding in rec.blocking_findings:
                 if finding.id in seen or finding.id in still_open:
                     continue
@@ -578,7 +609,7 @@ class WorkflowState(BaseModel, ABC):
         return None
 
     def review_code_instructions(self) -> str | None:
-        head = self.latest_code_review_head()
+        head = self.latest_code_review_head(exclude_head=self.head)
         notes = [
             e.instructions
             for e in self.review_escalations
