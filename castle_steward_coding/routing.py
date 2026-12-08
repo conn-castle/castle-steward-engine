@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import random
 from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -45,6 +46,7 @@ class RoutingPolicy(BaseModel):
     profiles: AgentProfiles = Field(default_factory=AgentProfiles)
     low_grok_max_ratio: float = Field(default=0.4, gt=0.0, allow_inf_nan=False)
     low_codex_min_ratio: float = Field(default=1.0, gt=0.0, allow_inf_nan=False)
+    medium_codex_max_ratio: float = Field(default=1.2, gt=0.0, allow_inf_nan=False)
     high_fable_max_ratio: float = Field(default=0.5, gt=0.0, allow_inf_nan=False)
 
 
@@ -195,105 +197,111 @@ def lowest_ratio(
     return _pick_lowest(over_budget, rng)
 
 
-def _select_first_usable(
-    label: str,
-    candidates: Sequence[tuple[str, AgentSpec]],
+@dataclass(frozen=True, slots=True)
+class _CoderStep:
+    profile: str
+    spec: AgentSpec
+    max_ratio: float | None = None
+    strict: bool = False
+    allow_unknown: bool = True
+
+
+def _coder_steps(difficulty: Difficulty, policy: RoutingPolicy) -> tuple[_CoderStep, ...]:
+    p = policy.profiles
+    if difficulty == "low":
+        return (
+            _CoderStep("sol_high", p.sol_high, max_ratio=policy.low_codex_min_ratio),
+            _CoderStep(
+                "grok",
+                p.grok,
+                max_ratio=policy.low_grok_max_ratio,
+                strict=True,
+                allow_unknown=False,
+            ),
+            _CoderStep("sol_high", p.sol_high),
+            _CoderStep("grok", p.grok),
+            _CoderStep("opus_high", p.opus_high),
+            _CoderStep("neon_high", p.neon_high),
+        )
+    if difficulty == "medium":
+        return (
+            _CoderStep("sol_high", p.sol_high, max_ratio=policy.medium_codex_max_ratio),
+            _CoderStep(
+                "opus_high",
+                p.opus_high,
+                max_ratio=_ON_BUDGET_PACE_RATIO,
+                allow_unknown=False,
+            ),
+            _CoderStep(
+                "hydrogen_xhigh",
+                p.hydrogen_xhigh,
+                max_ratio=_ON_BUDGET_PACE_RATIO,
+                allow_unknown=False,
+            ),
+            _CoderStep("sol_high", p.sol_high),
+            _CoderStep("opus_high", p.opus_high),
+            _CoderStep("hydrogen_xhigh", p.hydrogen_xhigh),
+        )
+    return (
+        _CoderStep(
+            "fable_high",
+            p.fable_high,
+            max_ratio=policy.high_fable_max_ratio,
+            strict=True,
+            allow_unknown=False,
+        ),
+        _CoderStep("neon_xhigh", p.neon_xhigh),
+        _CoderStep("opus_xhigh", p.opus_xhigh),
+        _CoderStep("sol_xhigh", p.sol_xhigh),
+    )
+
+
+def _step_skip_reason(
+    step: _CoderStep,
+    available: Mapping[str, AvailableAgent],
+    quota: QuotaSnapshot,
+) -> str | None:
+    avail = available.get(step.spec.agent)
+    if avail is None or not avail.session_mcp:
+        return f"{step.profile} unavailable"
+    reading = quota.for_spec(step.spec)
+    if reading.blocked:
+        return f"{step.profile} blocked"
+    if step.max_ratio is None:
+        return None
+    ratio = reading.pace_ratio
+    if ratio is None:
+        return None if step.allow_unknown else f"{step.profile} pace unknown"
+    if step.strict:
+        if ratio >= step.max_ratio:
+            return f"{step.profile}={ratio:.2f} >= {step.max_ratio:g}"
+        return None
+    if ratio > step.max_ratio:
+        return f"{step.profile}={ratio:.2f} > {step.max_ratio:g}"
+    return None
+
+
+def _select_coder(
+    difficulty: Difficulty,
+    steps: Sequence[_CoderStep],
     available: Mapping[str, AvailableAgent],
     quota: QuotaSnapshot,
 ) -> tuple[str, AgentSpec, str]:
     skipped: list[str] = []
-    for name, spec in candidates:
-        if is_usable(spec, available, quota):
-            ratio = _fmt_ratio(quota.for_spec(spec).pace_ratio)
-            detail = (
-                f"{label} fallback after {', '.join(skipped)}" if skipped else f"{label} primary"
-            )
-            return name, resolve_agent(spec, available), f"coder={name} ({detail}; pace={ratio})"
-        skipped.append(name)
-    tried = ", ".join(name for name, _ in candidates)
-    raise ValueError(f"No usable coder available for {label} task (tried {tried})")
-
-
-def _select_low_coder(
-    policy: RoutingPolicy,
-    available: Mapping[str, AvailableAgent],
-    quota: QuotaSnapshot,
-) -> tuple[str, AgentSpec, str]:
-    p = policy.profiles
-    sol_ok = is_usable(p.sol_high, available, quota)
-    grok_ok = is_usable(p.grok, available, quota)
-    codex_r = quota.for_spec(p.sol_high).pace_ratio
-    grok_r = quota.for_spec(p.grok).pace_ratio
-    if sol_ok:
-        if (
-            grok_ok
-            and grok_r is not None
-            and codex_r is not None
-            and grok_r < policy.low_grok_max_ratio
-            and codex_r > policy.low_codex_min_ratio
-        ):
+    for step in steps:
+        reason = _step_skip_reason(step, available, quota)
+        if reason is None:
+            ratio = _fmt_ratio(quota.for_spec(step.spec).pace_ratio)
+            skip_note = f"; skipped: {', '.join(skipped)}" if skipped else ""
             return (
-                "grok",
-                resolve_agent(p.grok, available),
-                f"coder=grok (low pace swap: grok={grok_r:.2f} < {policy.low_grok_max_ratio:g}, "
-                f"codex={codex_r:.2f} > {policy.low_codex_min_ratio:g})",
+                step.profile,
+                resolve_agent(step.spec, available),
+                f"coder={step.profile} ({difficulty}; pace={ratio}{skip_note})",
             )
-        return (
-            "sol_high",
-            resolve_agent(p.sol_high, available),
-            f"coder=sol_high (low default; codex={_fmt_ratio(codex_r)}, grok={_fmt_ratio(grok_r)})",
-        )
-    if grok_ok:
-        return (
-            "grok",
-            resolve_agent(p.grok, available),
-            f"coder=grok (low fallback; sol_high unavailable/blocked; grok={_fmt_ratio(grok_r)})",
-        )
-    raise ValueError("No usable coder available for low-difficulty task (tried sol_high, grok)")
-
-
-def _select_high_coder(
-    policy: RoutingPolicy,
-    available: Mapping[str, AvailableAgent],
-    quota: QuotaSnapshot,
-) -> tuple[str, AgentSpec, str]:
-    p = policy.profiles
-    fable_ok = is_usable(p.fable_high, available, quota)
-    fable_r = quota.for_spec(p.fable_high).pace_ratio
-    if fable_ok and fable_r is not None and fable_r < policy.high_fable_max_ratio:
-        return (
-            "fable_high",
-            resolve_agent(p.fable_high, available),
-            f"coder=fable_high (high pace gate: fable={fable_r:.2f} < "
-            f"{policy.high_fable_max_ratio:g})",
-        )
-    if not fable_ok:
-        fable_note = "fable unavailable/blocked"
-    elif fable_r is None:
-        fable_note = "fable pace unknown"
-    else:
-        fable_note = f"fable={fable_r:.2f} >= {policy.high_fable_max_ratio:g}"
-
-    fallbacks = (
-        ("neon_xhigh", p.neon_xhigh),
-        ("opus_xhigh", p.opus_xhigh),
-        ("sol_xhigh", p.sol_xhigh),
-    )
-    skipped = ["fable_high"]
-    for name, spec in fallbacks:
-        if is_usable(spec, available, quota):
-            ratio = _fmt_ratio(quota.for_spec(spec).pace_ratio)
-            detail = (
-                f"high; {fable_note}"
-                if len(skipped) == 1
-                else f"high fallback after {', '.join(skipped)}; {fable_note}"
-            )
-            return name, resolve_agent(spec, available), f"coder={name} ({detail}; pace={ratio})"
-        skipped.append(name)
-    raise ValueError(
-        "No usable coder available for high-difficulty task "
-        "(tried fable_high, neon_xhigh, opus_xhigh, sol_xhigh)"
-    )
+        if reason not in skipped:
+            skipped.append(reason)
+    tried = ", ".join(dict.fromkeys(step.profile for step in steps))
+    raise ValueError(f"No usable coder available for {difficulty} task (tried {tried})")
 
 
 def select_coder(
@@ -304,21 +312,7 @@ def select_coder(
     quota: QuotaSnapshot,
 ) -> tuple[str, AgentSpec, str]:
     """Select the coder profile and resolved `AgentSpec` with a summary explanation."""
-    if difficulty == "low":
-        return _select_low_coder(policy, available, quota)
-    if difficulty == "medium":
-        p = policy.profiles
-        return _select_first_usable(
-            "medium",
-            (
-                ("sol_high", p.sol_high),
-                ("opus_high", p.opus_high),
-                ("hydrogen_xhigh", p.hydrogen_xhigh),
-            ),
-            available,
-            quota,
-        )
-    return _select_high_coder(policy, available, quota)
+    return _select_coder(difficulty, _coder_steps(difficulty, policy), available, quota)
 
 
 def _select_primary_reviewers(

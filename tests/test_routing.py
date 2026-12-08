@@ -16,6 +16,7 @@ from castle_steward_coding.routing import (
     assign_agents,
     filter_for_skills,
     lowest_ratio,
+    select_coder,
     select_reviewers,
 )
 from castle_steward_engine import AgentSpec, AvailableAgent, QuotaReading, QuotaSnapshot
@@ -105,13 +106,35 @@ def test_low_difficulty_coder_default_pace_swap_fallback_and_exhaustion() -> Non
         assert fb.coder_profile == "grok"
         _assert_assignment_invariants(fb, expected_reviewers=2)
 
-    # Total exhaustion fails loudly
+    # Blocked codex & grok falls back to opus_high, then neon_high, before total exhaustion
+    opus_fb = assign_agents(
+        difficulty="low",
+        policy=policy,
+        available=elig,
+        quota=_quota({"codex": (True, None), "grok": (True, None)}),
+    )
+    assert opus_fb.coder_profile == "opus_high"
+    _assert_assignment_invariants(opus_fb, expected_reviewers=2)
+    neon_profile, _, _ = select_coder(
+        difficulty="low",
+        policy=policy,
+        available=elig,
+        quota=_quota({"codex": (True, None), "grok": (True, None), "claude": (True, None)}),
+    )
+    assert neon_profile == "neon_high"
     with pytest.raises(ValueError, match="No usable coder"):
         assign_agents(
             difficulty="low",
             policy=policy,
             available=elig,
-            quota=_quota({"codex": (True, None), "grok": (True, None)}),
+            quota=_quota(
+                {
+                    "codex": (True, None),
+                    "grok": (True, None),
+                    "claude": (True, None),
+                    "antigravity": (True, None),
+                }
+            ),
         )
 
 
@@ -144,6 +167,25 @@ def test_medium_difficulty_primary_fallbacks_and_exhaustion() -> None:
     )
     assert r2.coder_profile == chain[2]
     _assert_assignment_invariants(r2, expected_reviewers=2)
+
+    # Pace-aware routing: <= 1.2 keeps sol_high; > 1.2 spills to known <= 1.0 opus/hydrogen,
+    # else falls back to sol_high.
+    for snap, expected in (
+        (_quota({"codex": (False, 1.2), "claude": (False, 0.5)}), "sol_high"),
+        (_quota({"codex": (False, 1.21), "claude": (False, 0.8)}), "opus_high"),
+        (
+            _quota({"codex": (False, 1.21), "claude": (False, 1.2), "antigravity": (False, 0.7)}),
+            "hydrogen_xhigh",
+        ),
+        (_quota({"codex": (False, 1.21)}), "sol_high"),
+        (
+            _quota({"codex": (False, 1.21), "claude": (False, 1.2), "antigravity": (False, 1.3)}),
+            "sol_high",
+        ),
+    ):
+        res = assign_agents(difficulty="medium", policy=policy, available=_available(), quota=snap)
+        assert res.coder_profile == expected
+        _assert_assignment_invariants(res, expected_reviewers=2)
 
     # Total exhaustion fails loudly
     with pytest.raises(ValueError, match="No usable coder"):
@@ -401,6 +443,8 @@ def test_reviewer_shortfall_substitution_degradation_and_minimum_guarantee() -> 
     for bad in (0.0, float("nan"), float("inf")):
         with pytest.raises(ValidationError):
             RoutingPolicy(low_grok_max_ratio=bad)
+        with pytest.raises(ValidationError):
+            RoutingPolicy(medium_codex_max_ratio=bad)
     with pytest.raises(ValidationError):
         AgentProfiles.model_validate({"unknown_profile": AgentSpec(agent="codex")})
 
@@ -423,15 +467,15 @@ def test_assignment_candidates_and_skill_filter_with_unfiltered_available() -> N
 
     with pytest.raises(ValueError, match=r"session_mcp=True and session_skills=True \(found 0\)"):
         filter_for_skills("coder", {"grok": available["grok"]}, required=True)
-    only_claude = {
-        "claude": available["claude"],
+    only_muse = {
+        "muse": AvailableAgent(agent="muse", session_mcp=True, session_skills=True),
         "codex": AvailableAgent(agent="codex", session_mcp=False, session_skills=True),
     }
     with pytest.raises(ValueError, match=r"^No usable coder") as exc:
         assign_agents(
             difficulty="low",
             policy=policy,
-            available=only_claude,
+            available=only_muse,
             quota=QuotaSnapshot(),
             require_coder_skills=True,
         )
