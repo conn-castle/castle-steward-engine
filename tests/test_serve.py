@@ -431,6 +431,7 @@ def test_dashboard_static_ui_and_api_404(tmp_path: Path) -> None:
         root = client.get("/")
         assert root.status_code == 200
         assert "text/html" in root.headers["content-type"]
+        assert root.headers["cache-control"] == "no-cache"
         assert root.headers["x-frame-options"] == "DENY"
         assert "frame-ancestors 'none'" in root.headers["content-security-policy"]
         assert "/app.js" in root.text
@@ -438,10 +439,15 @@ def test_dashboard_static_ui_and_api_404(tmp_path: Path) -> None:
 
         css = client.get("/styles.css")
         assert css.status_code == 200 and "text/css" in css.headers["content-type"]
+        assert css.headers["cache-control"] == "no-cache"
 
         for js_path in ("/app.js", "/dag.js"):
             js = client.get(js_path)
             assert js.status_code == 200 and "javascript" in js.headers["content-type"]
+            assert js.headers["cache-control"] == "no-cache" and js.headers.get("etag")
+            revalidated = client.get(js_path, headers={"If-None-Match": js.headers["etag"]})
+            assert revalidated.status_code == 304
+            assert revalidated.headers["cache-control"] == "no-cache"
 
         missing = client.get("/api/nonexistent")
         assert missing.status_code == 404

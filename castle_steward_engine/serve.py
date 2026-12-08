@@ -550,6 +550,16 @@ class _ApiHandlers:
         return EventSourceResponse(self._stream_events(request), ping=_SSE_PING_INTERVAL_SECONDS)
 
 
+class _RevalidatingStaticFiles(StaticFiles):
+    """Serve UI assets with `Cache-Control: no-cache` so deploys revalidate via ETag."""
+
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        response = await super().get_response(path, scope)
+        if response.status_code in (200, 304):
+            response.headers["cache-control"] = "no-cache"
+        return response
+
+
 def create_app(
     supervisor: Supervisor,
     *,
@@ -594,7 +604,7 @@ def create_app(
         ),
         Route("/api/waits", handlers.get_waits, methods=["GET"]),
         Route("/api/events", handlers.get_events, methods=["GET"]),
-        Mount("/", app=StaticFiles(directory=_UI_DIR, html=True)),
+        Mount("/", app=_RevalidatingStaticFiles(directory=_UI_DIR, html=True)),
     ]
 
     @asynccontextmanager
