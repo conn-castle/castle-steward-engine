@@ -2982,3 +2982,53 @@ def test_ask_pr_approval_plain_english_summary_and_title(
     assert w.question == "Merge PR #42: Fix timeout?" and w.context is not None
     assert "Needs your judgment before merging" in w.context and "Touches auth." in w.context
     assert head not in w.context and head[:12] in w.context
+
+
+def test_pr_escalation_recheck_skips_coder_and_merges_when_green(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_repo(tmp_path, "recheck")
+    head = _git(repo, "rev-parse", "HEAD")
+    bad = [{"name": "mar", "status": "COMPLETED", "conclusion": "FAILURE"}]
+    gh_file = _install_fake_gh(
+        tmp_path / "gh-recheck",
+        monkeypatch,
+        {**_gh_pr_state(55, head, checks=bad), "title": "Fix header"},
+    )
+    gates = 0
+
+    def handler(ctx: FakeTurnContext) -> None:
+        nonlocal gates
+        assert ctx.active_turn.expects_tool == "submit_gate_decision"
+        gates += 1
+        decision = "request_changes" if gates < 3 else "merge"
+        ctx.call_tool("submit_gate_decision", {"decision": decision, "reason": f"gate-{gates}"})
+        assert not ctx.call_tool("check_done", {}).is_error
+
+    with Engine(
+        state_dir=tmp_path / "st-recheck", agent_layer=_fake_al(handler), workflows=_WORKFLOWS
+    ) as eng:
+        cfg = {
+            "allow_unattended_merge": True,
+            "max_auto_resolutions": 0,
+            "readiness_poll_seconds": 0.01,
+        }
+        jid = eng.start(
+            "ship", {"checkout": repo, "difficulty": "low", "pr_number": 55, "config": cfg}
+        ).job_id
+        w1 = eng.run(jid).pending_waits[0]
+        assert w1.node == "escalate_pr_stuck" and isinstance(w1.wait, waits.ChoiceWait)
+        assert w1.wait.question == "PR #55 is stuck: Fix header"
+        assert [o.id for o in w1.wait.options] == ["recheck", "retry", "abort"]
+
+        # Still-failing recheck returns straight to escalation without launching the coder.
+        eng.reply(jid, w1.wait_id, {"choice": "recheck", "note": "Still checking"})
+        w2 = eng.run(jid).pending_waits[0]
+        assert w2.node == "escalate_pr_stuck" and gates == 2
+
+        gh_data = json.loads(gh_file.read_text(encoding="utf-8"))
+        gh_data["checks"] = [{"name": "mar", "status": "COMPLETED", "conclusion": "SUCCESS"}]
+        gh_file.write_text(json.dumps(gh_data), encoding="utf-8")
+        eng.reply(jid, w2.wait_id, {"choice": "recheck", "note": "Re-ran MAR"})
+        assert eng.run(jid).phase == "completed" and gates == 3
+        assert json.loads(gh_file.read_text(encoding="utf-8"))["state"] == "MERGED"

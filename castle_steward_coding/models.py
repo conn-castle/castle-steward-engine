@@ -75,6 +75,7 @@ class PrApprovalAction(StrEnum):
 class PrEscalationAction(StrEnum):
     """Human decision when PR shipping or merging is stuck."""
 
+    RECHECK = "recheck"
     RETRY = "retry"
     ABORT = "abort"
 
@@ -117,7 +118,7 @@ class CodingConfig(BaseModel):
     require_human_code_review: bool = False
     max_code_review_rounds: int = Field(default=3, ge=1)
     max_follow_up_review_rounds: int = Field(default=2, ge=1)
-    max_auto_resolutions: int = Field(default=1, ge=0)
+    max_auto_resolutions: int = Field(default=3, ge=0)
     max_readiness_retries: int = Field(default=3, ge=0)
     merge_method: MergeMethod = "squash"
     readiness_poll_seconds: float = Field(default=5.0, ge=0.0)
@@ -388,12 +389,12 @@ class EscalationRecord(BaseModel):
     attempt: int = Field(ge=0)  # PR attempt count active when escalation paused
     reason: NonBlankStr  # Failure reason presented to the human
     action: PrEscalationAction  # Human escalation decision
-    instructions: NonBlankStr | None = None  # Optional live human retry instructions
+    instructions: NonBlankStr | None = None  # Optional live human escalation note/instructions
 
     @model_validator(mode="after")
     def _validate_instructions(self) -> EscalationRecord:
         if self.action is PrEscalationAction.ABORT and self.instructions is not None:
-            raise ValueError("instructions are only allowed when action is 'retry'")
+            raise ValueError("instructions are not allowed when action is 'abort'")
         return self
 
 

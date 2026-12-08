@@ -230,11 +230,12 @@ def _route_approval(state: models.ShipStateBase) -> str:
 
 
 def _route_escalation(state: models.ShipStateBase) -> str:
-    return (
-        "stop"
-        if (state.escalations and state.escalations[-1].action is models.PrEscalationAction.ABORT)
-        else "retry"
-    )
+    action = state.escalations[-1].action if state.escalations else models.PrEscalationAction.RETRY
+    if action is models.PrEscalationAction.ABORT:
+        return "stop"
+    if action is models.PrEscalationAction.RECHECK:
+        return "recheck"
+    return "retry"
 
 
 def _route_merge_result(state: models.ShipStateBase) -> str:
@@ -398,7 +399,11 @@ def add_ship_stage[S: models.ShipStateBase](g: Graph[S]) -> None:
         _route_resolve_pr_blockers,
         {"post_replies": "post_pr_replies", "triage": "triage_repair"},
     )
-    g.branch("escalate_pr_stuck", _route_escalation, {"retry": "resolve_pr_blockers", "stop": END})
+    g.branch(
+        "escalate_pr_stuck",
+        _route_escalation,
+        {"retry": "resolve_pr_blockers", "recheck": "check_readiness", "stop": END},
+    )
     g.branch(
         "merge_exact_head",
         _route_merge_result,
