@@ -94,6 +94,7 @@ def test_populated_prior_revision_migrates_to_head_and_rejects_unknown_revision(
         assert migrated.workflow == "demo"
         assert migrated.desired_state == "active"
         assert migrated.ended_at is None
+        assert migrated.target_path is None
         assert store.list_waits(job_id) == []
     finally:
         store.close()

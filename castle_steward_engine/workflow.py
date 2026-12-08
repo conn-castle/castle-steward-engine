@@ -11,7 +11,7 @@ from types import MappingProxyType
 from typing import Annotated, Any, Final, Literal, Self, TypeVar, overload
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 
 from castle_steward_engine.errors import TurnFailedError, WorkflowNotFoundError
 from castle_steward_engine.waits import (
@@ -55,12 +55,18 @@ AppendList = Annotated[list[T], operator.add]
 
 
 class JobLabel(BaseModel):
-    """Display grouping and optional title derived from validated workflow input."""
+    """Display grouping, optional title, and optional target path derived from workflow input."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
 
     group: NonBlankStr
     title: NonBlankStr | None = None
+    target_path: NonBlankStr | None = None
+
+    @field_validator("target_path", mode="before")
+    @classmethod
+    def _coerce_target_path(cls, value: object) -> object:
+        return str(value) if isinstance(value, Path) else value
 
 
 NodeKind = Literal["step", "agent", "wait"]

@@ -11,6 +11,7 @@ import {
   waitStepLabel,
 } from "../format";
 import type { JobDetail, RunEvent } from "../types";
+import { Markdown } from "./Markdown";
 import { RefItem, RefList } from "./Shared";
 
 const STEP_ICONS: Record<string, string> = {
@@ -232,8 +233,8 @@ function TimelineRow({
           {who} · {time}
         </div>
         <div className="bubble">
-          <div>{w?.question || ""}</div>
-          {w?.context && <div className="bubble-detail">{w.context}</div>}
+          <Markdown text={w?.question || ""} />
+          {w?.context && <Markdown text={w.context} className="bubble-detail" />}
           {targetRef && (
             <div className="bubble-detail">
               <RefItem refObj={targetRef} job={job} onViewArtifact={onViewArtifact} />
@@ -257,18 +258,18 @@ function TimelineRow({
           You · {waitStepLabel(ev.node)} · {time}
         </div>
         <div className="bubble">
-          {r.type === "text" && (r.text || "")}
+          {r.type === "text" && <Markdown text={r.text || ""} />}
           {r.type === "choice" && (
             <>
               <strong>{r.choice}</strong>
-              {r.note && <div className="bubble-detail">{r.note}</div>}
+              {r.note && <Markdown text={r.note} className="bubble-detail" />}
             </>
           )}
           {(r.type === "code_review" || r.type === "html_review") && (
             <>
               <strong>{r.approved ? "Approved" : "Changes requested"}</strong>
               {commentCount > 0 && ` · ${commentCount} comment${commentCount === 1 ? "" : "s"}`}
-              {r.summary && <div className="bubble-detail">{r.summary}</div>}
+              {r.summary && <Markdown text={r.summary} className="bubble-detail" />}
             </>
           )}
         </div>
@@ -301,7 +302,29 @@ export function TimelineThread({
   const nearBottomRef = useRef(true);
   const lastForceSeqRef = useRef(scrollForceSeq);
 
-  const items = useMemo(() => buildTimelineItems(events), [events]);
+  const unansweredWaits = (job?.pending_waits || []).filter((w) => !w.answered);
+  const activeWaitsKey = unansweredWaits.map((w) => `${w.wait_id}:${w.node}`).join(",");
+  const activeWaitIds = useMemo(
+    () => new Set(activeWaitsKey ? activeWaitsKey.split(",").map((p) => p.split(":")[0]) : []),
+    [activeWaitsKey],
+  );
+  const activeWaitNodes = useMemo(
+    () => new Set(activeWaitsKey ? activeWaitsKey.split(",").map((p) => p.split(":")[1]) : []),
+    [activeWaitsKey],
+  );
+  const items = useMemo(() => {
+    const built = buildTimelineItems(events);
+    if (activeWaitIds.size === 0) return built;
+    return built.filter(
+      (it) =>
+        !(
+          it.kind === "raw" &&
+          (it.ev.type === "wait_opened" || it.ev.type === "agent_wait_opened") &&
+          it.ev.wait_id &&
+          activeWaitIds.has(it.ev.wait_id)
+        ),
+    );
+  }, [events, activeWaitIds]);
   const filtered = useMemo(
     () => (nodeFilter ? items.filter((it) => it.node === nodeFilter) : items),
     [items, nodeFilter],
@@ -333,7 +356,9 @@ export function TimelineThread({
       {filtered.length === 0 ? (
         <div className="sys-note">
           {nodeFilter
-            ? `No events recorded for "${humanizeNode(nodeFilter)}" yet.`
+            ? activeWaitNodes.has(nodeFilter)
+              ? `Active wait for "${humanizeNode(nodeFilter)}" is shown in the reply dock below.`
+              : `No events recorded for "${humanizeNode(nodeFilter)}" yet.`
             : "No events recorded yet."}
         </div>
       ) : (

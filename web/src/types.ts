@@ -123,6 +123,7 @@ export interface JobSummary {
 }
 
 export interface JobDetail extends JobSummary {
+  target_path?: string | null;
   pending_waits?: PendingWait[];
   next_nodes?: string[];
   active_turns?: ActiveTurn[];

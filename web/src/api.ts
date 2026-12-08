@@ -16,9 +16,10 @@ export async function api<T = unknown>(
   path: string,
   body?: unknown,
   baseUrl = "",
+  signal?: AbortSignal,
 ): Promise<T> {
   const headers: Record<string, string> = {};
-  const opts: RequestInit = { method, headers };
+  const opts: RequestInit = { method, headers, ...(signal ? { signal } : {}) };
   if (method !== "GET" && method !== "HEAD") {
     headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body === undefined ? {} : body);
@@ -129,8 +130,12 @@ export async function fetchAllJobEvents(
   return { events: all, truncated };
 }
 
-export async function fetchJobDetail(baseUrl: string, jobId: string): Promise<JobDetail> {
-  return api<JobDetail>("GET", `/api/jobs/${jobId}`, undefined, baseUrl);
+export async function fetchJobDetail(
+  baseUrl: string,
+  jobId: string,
+  signal?: AbortSignal,
+): Promise<JobDetail> {
+  return api<JobDetail>("GET", `/api/jobs/${jobId}`, undefined, baseUrl, signal);
 }
 
 export async function fetchDiscoverPeers(): Promise<DiscoveredPeer[]> {

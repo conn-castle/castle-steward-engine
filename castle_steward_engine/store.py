@@ -136,6 +136,7 @@ class JobRecord(_StoreBase, table=True):
     workflow: str
     group_name: str = ""
     title: str | None = None
+    target_path: str | None = None
     input_json: str
     desired_state: DesiredState = Field(default=DesiredState.ACTIVE, sa_type=AutoString)
     last_error: str | None = None
@@ -433,6 +434,7 @@ class Store:
         input_json: str,
         group: str = "",
         title: str | None = None,
+        target_path: str | None = None,
     ) -> JobRecord:
         now = utc_now()
         job = JobRecord(
@@ -440,6 +442,7 @@ class Store:
             workflow=workflow,
             group_name=group,
             title=title,
+            target_path=target_path,
             input_json=input_json,
             desired_state=DesiredState.ACTIVE,
             created_at=now,

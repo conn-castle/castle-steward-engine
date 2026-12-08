@@ -1,6 +1,8 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
+import { Markdown } from "./components/Markdown";
+import { TimelineThread } from "./components/Timeline";
 import { WaitDock } from "./components/WaitDock";
 import { computeDagLayout } from "./dag";
 import {
@@ -258,5 +260,128 @@ describe("App lifecycle", () => {
       expect(screen.getByRole("heading", { name: "Build dashboard" })).toBeTruthy(),
     );
     expect(screen.getByText("All Active Jobs", { selector: ".list-heading" })).toBeTruthy();
+  });
+
+  it("shows Job not found for invalid/missing hash and recovers via Back to dashboard", async () => {
+    installMockEventSource();
+    const missingId = "99999999-9999-4999-8999-999999999999";
+    const liveId = "55555555-5555-4555-8555-555555555555";
+    const liveJob = {
+      job_id: liveId,
+      workflow: "code",
+      group: "repo",
+      title: "Fix header",
+      target_path: "/tmp/worktrees/feat-header",
+      phase: "running",
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+      warning_count: 0,
+      pending_waits: [],
+    };
+    window.history.replaceState(null, "", `/#job=${missingId}`);
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/api/devices") return jsonResponse({ self: { name: "Local" }, devices: [] });
+        if (url === "/api/workflows") return jsonResponse({ workflows: [] });
+        if (url.startsWith("/api/jobs?")) return jsonResponse({ jobs: [liveJob] });
+        if (url === "/api/waits") return jsonResponse({ waits: [] });
+        if (url === `/api/jobs/${missingId}`) return jsonResponse({ message: "Not found" }, 404);
+        if (url === `/api/jobs/${liveId}`) return jsonResponse(liveJob);
+        if (url.startsWith(`/api/jobs/${liveId}/events`)) return jsonResponse({ events: [] });
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByText("Job not found")).toBeTruthy());
+    expect(screen.getByText(missingId)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Back to dashboard" }));
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Fix header" })).toBeTruthy());
+    expect(screen.getByText("feat-header")).toBeTruthy();
+  });
+});
+
+describe("Markdown and active-wait thread filtering", () => {
+  it("renders Markdown safely, preserves angle-bracket prose, and opens links in new tabs", () => {
+    const { container } = render(
+      <Markdown text="**Bold** `code` git checkout <branch> [ok](https://example.com) [bad](javascript:alert(1)) <script>evil()</script> ![alt text](https://example.com/x.png)" />,
+    );
+    expect(container.querySelector("strong")?.textContent).toBe("Bold");
+    expect(container.querySelector("code")?.textContent).toBe("code");
+    expect(container.textContent).toContain("git checkout <branch>");
+    expect(container.textContent).toContain("alt text");
+    const link = container.querySelector("a");
+    expect(link?.getAttribute("href")).toBe("https://example.com/");
+    expect(link?.getAttribute("target")).toBe("_blank");
+    expect(link?.getAttribute("rel")).toBe("noopener noreferrer");
+    expect(container.querySelectorAll("a")).toHaveLength(1);
+    expect(container.querySelector("script")).toBeNull();
+    expect(container.querySelector("img")).toBeNull();
+  });
+
+  it("hides currently unanswered waits in the thread while keeping answered waits visible", () => {
+    const job: JobDetail = {
+      job_id: "11111111-1111-4111-8111-111111111111",
+      workflow: "ship",
+      group: "repo",
+      phase: "waiting",
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+      warning_count: 0,
+      pending_waits: [
+        {
+          wait_id: "w-live",
+          node: "escalate_pr_stuck",
+          opened_at: "2026-01-01T00:01:00Z",
+          answered: false,
+          wait: { type: "text", question: "Live wait question" },
+        },
+      ],
+    };
+    const events: RunEvent[] = [
+      {
+        seq: 1,
+        job_id: job.job_id,
+        ts: "2026-01-01T00:00:10Z",
+        type: "wait_opened",
+        node: "ask_pr_approval",
+        wait_id: "w-old",
+        wait: { type: "text", question: "Answered wait question" },
+      },
+      {
+        seq: 2,
+        job_id: job.job_id,
+        ts: "2026-01-01T00:00:20Z",
+        type: "reply_recorded",
+        node: "ask_pr_approval",
+        wait_id: "w-old",
+        reply: { type: "text", text: "Looks good" },
+      },
+      {
+        seq: 3,
+        job_id: job.job_id,
+        ts: "2026-01-01T00:01:00Z",
+        type: "wait_opened",
+        node: "escalate_pr_stuck",
+        wait_id: "w-live",
+        wait: { type: "text", question: "Live wait question" },
+      },
+    ];
+    render(
+      <TimelineThread
+        events={events}
+        job={job}
+        nodeFilter={null}
+        eventsTruncated={false}
+        scrollForceSeq={0}
+        onViewArtifact={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("Answered wait question")).toBeTruthy();
+    expect(screen.queryByText("Live wait question")).toBeNull();
   });
 });

@@ -98,6 +98,7 @@ class JobSummary(BaseModel):
 
 
 class JobStatus(JobSummary):
+    target_path: str | None = None
     next_nodes: list[str] = Field(default_factory=list)
     pending_waits: list[PendingWait] = Field(default_factory=list)
     active_turns: list[ActiveTurnInfo] = Field(default_factory=list)

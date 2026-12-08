@@ -3,6 +3,7 @@ import { api, safeHref } from "../api";
 import { findWaitAgentLabel, formatAge, waitStepLabel } from "../format";
 import type { DeviceInfo, JobDetail, PendingWait, RunEvent, WaitDraft } from "../types";
 import { ExtLinkIcon, RefItem, RefList } from "./Shared";
+import { Markdown } from "./Markdown";
 
 export function WaitDock({
   device,
@@ -159,8 +160,8 @@ export function WaitDock({
         </span>
         <span className="wait-age">{formatAge(active.opened_at)}</span>
       </div>
-      <p className="wait-dock-prompt">{w.question}</p>
-      {w.context && <pre className="wait-dock-ctx">{w.context}</pre>}
+      <Markdown text={w.question} className="wait-dock-prompt" />
+      {w.context && <Markdown text={w.context} className="wait-dock-ctx" />}
       {w.links && w.links.length > 0 && (
         <div className="wait-links">
           <RefList refs={w.links} job={job} onViewArtifact={onViewArtifact} />

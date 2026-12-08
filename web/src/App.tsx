@@ -14,7 +14,7 @@ import { DagSvg } from "./components/DagSvg";
 import { JobList } from "./components/JobList";
 import { ModalHost } from "./components/Modals";
 import { Rail } from "./components/Rail";
-import { PhasePill } from "./components/Shared";
+import { CopyIcon, PhasePill } from "./components/Shared";
 import { TimelineThread, WarningsPanel } from "./components/Timeline";
 import { WaitDock } from "./components/WaitDock";
 import {
@@ -72,15 +72,37 @@ function createDeviceInfo(opts: {
   };
 }
 
-function parseHashSelection(): { jobId: string | null; deviceId: string | null } {
+interface NotFoundState {
+  jobId: string;
+  deviceId: string | null;
+  heading: string;
+  detail: string;
+  retryable: boolean;
+}
+
+interface HashSelection {
+  jobId: string | null;
+  invalidJobId: string | null;
+  deviceId: string | null;
+}
+
+function parseHashSelection(): HashSelection {
   const raw = window.location.hash.replace(/^#/, "");
   const params = new URLSearchParams(raw);
-  const jobId = params.get("job");
+  const rawJob = params.get("job");
   const deviceId = params.get("device");
-  return {
-    jobId: jobId && /^[0-9a-f-]{36}$/i.test(jobId) ? jobId : null,
-    deviceId: deviceId || null,
-  };
+  if (!rawJob) return { jobId: null, invalidJobId: null, deviceId: deviceId || null };
+  if (/^[0-9a-f-]{36}$/i.test(rawJob)) {
+    return { jobId: rawJob, invalidJobId: null, deviceId: deviceId || null };
+  }
+  return { jobId: null, invalidJobId: rawJob, deviceId: deviceId || null };
+}
+
+function formatCheckoutName(location: string): string {
+  const trimmed = location.trim();
+  if (!trimmed) return "";
+  const parts = trimmed.split(trimmed.startsWith("/") ? "/" : /[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || trimmed;
 }
 
 function getActiveDevices(devices: DeviceInfo[], deviceFilter: string | null): DeviceInfo[] {
@@ -181,14 +203,19 @@ export function App() {
   const [dockError, setDockError] = useState("");
   const [modalError, setModalError] = useState("");
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [notFound, setNotFound] = useState<NotFoundState | null>(null);
   const [modal, setModal] = useState<ModalState | null>(null);
-  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [copyFeedback, setCopyFeedback] = useState<{ jobId: string; message: string } | null>(null);
 
   const runtimesRef = useRef<Map<string, DeviceRuntime>>(new Map());
   const disposedRef = useRef(false);
   const detailLoadSeqRef = useRef(0);
+  const unlistedSeqRef = useRef(0);
+  const unlistedInFlightRef = useRef<{ key: string; controller: AbortController } | null>(null);
   const artifactReqRef = useRef<symbol | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const notFoundRef = useRef<NotFoundState | null>(null);
+  notFoundRef.current = notFound;
 
   const devicesRef = useRef<DeviceInfo[]>([]);
   const selectedDeviceIdRef = useRef<string | null>(selectedDeviceId);
@@ -324,8 +351,26 @@ export function App() {
     }
   }, []);
 
+  const cancelUnlistedLookup = useCallback(() => {
+    unlistedSeqRef.current += 1;
+    if (unlistedInFlightRef.current) {
+      unlistedInFlightRef.current.controller.abort();
+      unlistedInFlightRef.current = null;
+    }
+  }, []);
+
   const selectJob = useCallback(
-    async (deviceId: string, jobId: string, { openMobileDetail = true } = {}) => {
+    async (
+      deviceId: string,
+      jobId: string,
+      {
+        openMobileDetail = true,
+        historyMode = "replace",
+      }: { openMobileDetail?: boolean; historyMode?: "push" | "replace" | "none" } = {},
+    ) => {
+      cancelUnlistedLookup();
+      notFoundRef.current = null;
+      setNotFound(null);
       if (selectedDeviceIdRef.current !== deviceId || selectedJobIdRef.current !== jobId) {
         selectedDeviceIdRef.current = deviceId;
         selectedJobIdRef.current = jobId;
@@ -339,30 +384,129 @@ export function App() {
         setSelectedWaitId(null);
         setErrorBanner(null);
         setDockError("");
+        setCopyFeedback(null);
       }
-      const hash = !jobId
-        ? ""
-        : deviceId === "local"
-          ? `#job=${jobId}`
-          : `#device=${encodeURIComponent(deviceId)}&job=${jobId}`;
-      const target = hash || window.location.pathname + window.location.search;
-      if (window.location.hash !== hash) history.replaceState(null, "", target);
+      if (historyMode !== "none") {
+        const hash = !jobId
+          ? ""
+          : deviceId === "local"
+            ? `#job=${jobId}`
+            : `#device=${encodeURIComponent(deviceId)}&job=${jobId}`;
+        const target = hash || window.location.pathname + window.location.search;
+        if (window.location.hash !== hash) {
+          if (historyMode === "push") history.pushState(null, "", target);
+          else history.replaceState(null, "", target);
+        }
+      }
       if (openMobileDetail && window.innerWidth <= 860) setShowMobileDetail(true);
       setRailOpen(false);
       await refreshSelectedJob(true);
     },
-    [refreshSelectedJob],
+    [cancelUnlistedLookup, refreshSelectedJob],
+  );
+
+  const resolveUnlistedJob = useCallback(
+    async (
+      hash: { deviceId: string | null; jobId: string },
+      { openMobileDetail = false } = {},
+    ): Promise<boolean> => {
+      const lookupKey = `${hash.deviceId || ""}:${hash.jobId}`;
+      if (unlistedInFlightRef.current?.key === lookupKey) return false;
+      cancelUnlistedLookup();
+      const seq = unlistedSeqRef.current;
+      const controller = new AbortController();
+      unlistedInFlightRef.current = { key: lookupKey, controller };
+      const allDevices = devicesRef.current;
+      const preferred = hash.deviceId ? allDevices.find((d) => d.id === hash.deviceId) : null;
+      const candidates = preferred
+        ? [preferred, ...allDevices.filter((d) => d.id !== preferred.id)]
+        : allDevices;
+      const results = await Promise.all(
+        candidates.map(async (dev) => {
+          const timeoutId = window.setTimeout(() => controller.abort(), 5000);
+          try {
+            await fetchJobDetail(dev.baseUrl, hash.jobId, controller.signal);
+            return { dev, found: true as const, status: 200 };
+          } catch (err) {
+            return { dev, found: false as const, status: (err as ApiError).status ?? 0 };
+          } finally {
+            window.clearTimeout(timeoutId);
+          }
+        }),
+      );
+      if (unlistedInFlightRef.current?.controller === controller) {
+        unlistedInFlightRef.current = null;
+      }
+      if (disposedRef.current || unlistedSeqRef.current !== seq) return false;
+      const hit = results.find((r) => r.found);
+      if (hit) {
+        await selectJob(hit.dev.id, hash.jobId, { openMobileDetail, historyMode: "none" });
+        return true;
+      }
+      const failed = results.filter((r) => r.status !== 404).map((r) => r.dev.name);
+      const any404 = results.some((r) => r.status === 404);
+      const nextNotFound: NotFoundState = any404
+        ? {
+            jobId: hash.jobId,
+            deviceId: hash.deviceId,
+            heading: "Job not found",
+            detail:
+              failed.length > 0
+                ? `No responding device has this job. Devices that did not respond cleanly: ${failed.join(", ")}.`
+                : "No connected device has a job with this ID.",
+            retryable: failed.length > 0,
+          }
+        : {
+            jobId: hash.jobId,
+            deviceId: hash.deviceId,
+            heading: "Could not load job",
+            detail:
+              failed.length > 0
+                ? `Could not check ${failed.join(", ")} for this job.`
+                : "Could not reach any device to check for this job.",
+            retryable: true,
+          };
+      selectedDeviceIdRef.current = null;
+      selectedJobIdRef.current = null;
+      setSelectedDeviceId(null);
+      setSelectedJobId(null);
+      setSelectedJob(null);
+      setSelectedEvents([]);
+      setErrorBanner(null);
+      notFoundRef.current = nextNotFound;
+      setNotFound(nextNotFound);
+      if (window.innerWidth <= 860) setShowMobileDetail(true);
+      return false;
+    },
+    [cancelUnlistedLookup, selectJob],
   );
 
   const maybeAutoSelect = useCallback(async (): Promise<boolean> => {
-    if (selectedJobIdRef.current) return false;
+    if (selectedJobIdRef.current || notFoundRef.current) return false;
     const currentDevices = devicesRef.current;
     const hash = parseHashSelection();
+    if (hash.invalidJobId) {
+      cancelUnlistedLookup();
+      const nextNotFound: NotFoundState = {
+        jobId: hash.invalidJobId,
+        deviceId: hash.deviceId,
+        heading: "Job not found",
+        detail: "The job ID in the URL is not a valid UUID.",
+        retryable: false,
+      };
+      setErrorBanner(null);
+      notFoundRef.current = nextNotFound;
+      setNotFound(nextNotFound);
+      if (window.innerWidth <= 860) setShowMobileDetail(true);
+      return false;
+    }
     if (hash.jobId) {
       let match: { device: DeviceInfo; jobId: string } | null = null;
       if (hash.deviceId) {
         const dev = currentDevices.find((d) => d.id === hash.deviceId);
-        if (dev?.jobs.some((j) => j.job_id === hash.jobId)) match = { device: dev, jobId: hash.jobId };
+        if (dev?.jobs.some((j) => j.job_id === hash.jobId)) {
+          match = { device: dev, jobId: hash.jobId };
+        }
       }
       if (!match) {
         for (const dev of currentDevices) {
@@ -373,29 +517,149 @@ export function App() {
         }
       }
       if (match) {
-        await selectJob(match.device.id, match.jobId, { openMobileDetail: false });
+        await selectJob(match.device.id, match.jobId, {
+          openMobileDetail: window.innerWidth <= 860,
+          historyMode: "none",
+        });
         return true;
       }
       if (currentDevices.some((d) => !d.loaded)) return false;
+      return resolveUnlistedJob(
+        { deviceId: hash.deviceId, jobId: hash.jobId },
+        { openMobileDetail: window.innerWidth <= 860 },
+      );
     }
 
     const allLoaded = currentDevices.every((d) => d.loaded);
     const pool = buildVisiblePool(currentDevices, deviceFilterRef.current);
     const waitMap = buildOldestWaitMap(currentDevices, deviceFilterRef.current);
     let currentScope = scopeRef.current;
-    let visible = filterAndSortJobs(pool, waitMap, currentScope, groupTabRef.current, sortByRef.current);
+    let visible = filterAndSortJobs(
+      pool,
+      waitMap,
+      currentScope,
+      groupTabRef.current,
+      sortByRef.current,
+    );
     if (visible.length === 0 && currentScope === "waiting" && allLoaded && pool.length > 0) {
       currentScope = pool.some((j) => !TERMINAL.has(j.phase)) ? "active" : "history";
       scopeRef.current = currentScope;
       setScope(currentScope);
-      visible = filterAndSortJobs(pool, waitMap, currentScope, groupTabRef.current, sortByRef.current);
+      visible = filterAndSortJobs(
+        pool,
+        waitMap,
+        currentScope,
+        groupTabRef.current,
+        sortByRef.current,
+      );
     }
     if (visible.length > 0 && (allLoaded || currentScope === "waiting")) {
-      await selectJob(visible[0]._device.id, visible[0].job_id, { openMobileDetail: false });
+      await selectJob(visible[0]._device.id, visible[0].job_id, {
+        openMobileDetail: false,
+        historyMode: window.innerWidth <= 860 ? "none" : "replace",
+      });
       return true;
     }
     return false;
-  }, [selectJob]);
+  }, [cancelUnlistedLookup, resolveUnlistedJob, selectJob]);
+
+  const handleBackToDashboard = useCallback(() => {
+    cancelUnlistedLookup();
+    notFoundRef.current = null;
+    setNotFound(null);
+    selectedDeviceIdRef.current = null;
+    selectedJobIdRef.current = null;
+    setSelectedDeviceId(null);
+    setSelectedJobId(null);
+    setSelectedJob(null);
+    setSelectedEvents([]);
+    setShowMobileDetail(false);
+    const cleanUrl = window.location.pathname + window.location.search;
+    if (window.location.hash) history.replaceState(null, "", cleanUrl);
+    void maybeAutoSelect();
+  }, [cancelUnlistedLookup, maybeAutoSelect]);
+
+  const handleRetryUnlisted = useCallback(() => {
+    const curr = notFoundRef.current;
+    if (!curr || !curr.retryable) return;
+    notFoundRef.current = null;
+    setNotFound(null);
+    void resolveUnlistedJob(
+      { deviceId: curr.deviceId, jobId: curr.jobId },
+      { openMobileDetail: window.innerWidth <= 860 },
+    );
+  }, [resolveUnlistedJob]);
+
+  useEffect(() => {
+    const onHashChange = () => {
+      cancelUnlistedLookup();
+      const hash = parseHashSelection();
+      if (hash.invalidJobId) {
+        selectedDeviceIdRef.current = null;
+        selectedJobIdRef.current = null;
+        setSelectedDeviceId(null);
+        setSelectedJobId(null);
+        setSelectedJob(null);
+        setSelectedEvents([]);
+        setErrorBanner(null);
+        const nextNotFound: NotFoundState = {
+          jobId: hash.invalidJobId,
+          deviceId: hash.deviceId,
+          heading: "Job not found",
+          detail: "The job ID in the URL is not a valid UUID.",
+          retryable: false,
+        };
+        notFoundRef.current = nextNotFound;
+        setNotFound(nextNotFound);
+        if (window.innerWidth <= 860) setShowMobileDetail(true);
+        return;
+      }
+      if (!hash.jobId) {
+        notFoundRef.current = null;
+        setNotFound(null);
+        setShowMobileDetail(false);
+        return;
+      }
+      if (devicesRef.current.length === 0) return;
+      const targetDeviceId = hash.deviceId || "local";
+      if (
+        selectedJobIdRef.current === hash.jobId &&
+        (!hash.deviceId || selectedDeviceIdRef.current === targetDeviceId)
+      ) {
+        if (window.innerWidth <= 860) setShowMobileDetail(true);
+        return;
+      }
+      const currentDevices = devicesRef.current;
+      let match: { device: DeviceInfo; jobId: string } | null = null;
+      if (hash.deviceId) {
+        const dev = currentDevices.find((d) => d.id === hash.deviceId);
+        if (dev?.jobs.some((j) => j.job_id === hash.jobId)) {
+          match = { device: dev, jobId: hash.jobId };
+        }
+      }
+      if (!match) {
+        for (const dev of currentDevices) {
+          if (dev.jobs.some((j) => j.job_id === hash.jobId)) {
+            match = { device: dev, jobId: hash.jobId };
+            break;
+          }
+        }
+      }
+      if (match) {
+        void selectJob(match.device.id, match.jobId, {
+          openMobileDetail: window.innerWidth <= 860,
+          historyMode: "none",
+        });
+      } else {
+        void resolveUnlistedJob(
+          { deviceId: hash.deviceId, jobId: hash.jobId },
+          { openMobileDetail: window.innerWidth <= 860 },
+        );
+      }
+    };
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, [cancelUnlistedLookup, resolveUnlistedJob, selectJob]);
 
   const refreshDevice = useCallback(
     async (deviceId: string, { autoSelect = false } = {}) => {
@@ -500,6 +764,10 @@ export function App() {
 
       es.addEventListener("ready", () => {
         setStatus("live");
+        if (notFoundRef.current?.retryable) {
+          notFoundRef.current = null;
+          setNotFound(null);
+        }
         scheduleDeviceRefresh(deviceId, selectedDeviceIdRef.current === deviceId, true);
       });
 
@@ -597,12 +865,13 @@ export function App() {
     return () => {
       cancelled = true;
       disposedRef.current = true;
+      cancelUnlistedLookup();
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
       for (const id of [...runtimes.keys()]) {
         disconnectDevice(id);
       }
     };
-  }, [commitDevices, disconnectDevice, startDevice]);
+  }, [cancelUnlistedLookup, commitDevices, disconnectDevice, startDevice]);
 
   // Derived data
   const activeDevices = useMemo(
@@ -765,6 +1034,8 @@ export function App() {
           setSelectedJobId(null);
           setSelectedJob(null);
           setSelectedEvents([]);
+          const cleanUrl = window.location.pathname + window.location.search;
+          if (window.location.hash) history.replaceState(null, "", cleanUrl);
         }
       } catch (err) {
         const msg = `Failed to remove device: ${err instanceof Error ? err.message : String(err)}`;
@@ -1006,12 +1277,49 @@ export function App() {
           onToggleSortOpen={() => setSortOpen((v) => !v)}
           onCloseSort={() => setSortOpen(false)}
           onSelectSort={setSortBy}
-          onSelectJob={(devId, jobId) => void selectJob(devId, jobId, { openMobileDetail: true })}
+          onSelectJob={(devId, jobId) =>
+            void selectJob(devId, jobId, { openMobileDetail: true, historyMode: "push" })
+          }
         />
 
         <section className="detail-pane" id="detailPane" aria-label="Job detail">
           {bootError ? (
             <div className="error-banner">Failed to connect to Steward Engine: {bootError}</div>
+          ) : notFound ? (
+            <>
+              {errorBanner && (
+                <div className="error-banner" role="alert">
+                  {errorBanner}
+                </div>
+              )}
+              <div className="not-found-panel">
+                <h3>{notFound.heading}</h3>
+                <p>{notFound.detail}</p>
+                <div className="not-found-id">
+                  <code>{notFound.jobId}</code>
+                </div>
+                <div className="not-found-actions">
+                  {notFound.retryable && (
+                    <button
+                      type="button"
+                      className="primary"
+                      id="retryNotFoundBtn"
+                      onClick={handleRetryUnlisted}
+                    >
+                      Retry
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="secondary"
+                    id="backToDashboardBtn"
+                    onClick={handleBackToDashboard}
+                  >
+                    Back to dashboard
+                  </button>
+                </div>
+              </div>
+            </>
           ) : !selectedDevice || !selectedJob ? (
             <>
               {errorBanner && (
@@ -1024,114 +1332,141 @@ export function App() {
               </div>
             </>
           ) : (
-            <>
-              <div id="detailHeader">
-                <div className="detail-header">
-                  <div>
-                    <button
-                      type="button"
-                      className="text-btn mobile-back"
-                      id="mobileBackBtn"
-                      onClick={() => setShowMobileDetail(false)}
-                    >
-                      {"\u2190"} Jobs
-                    </button>
-                    <h2 className="detail-title">{jobTitle(selectedJob)}</h2>
-                    <div className="detail-meta">
-                      <PhasePill phase={selectedJob.phase} />
-                      <span>{selectedJob.group}</span>
-                      <span
-                        className="device-tag"
-                        title={`Running on ${selectedDevice.name} (${selectedDevice.status})`}
-                      >
-                        <span className={`dev-dot ${devDotClass}`} />
-                        {selectedDevice.name}
-                      </span>
-                      <span>{selectedJob.workflow}</span>
-                      <button
-                        type="button"
-                        className="copy-id-btn"
-                        data-copy-id={selectedJob.job_id}
-                        title={`Copy full job ID: ${selectedJob.job_id}`}
-                        onClick={() => {
-                          const id = selectedJob.job_id;
-                          void copyToClipboard(id)
-                            .then(() => {
-                              setCopiedId(id);
+            (() => {
+              const titleText = jobTitle(selectedJob);
+              const checkoutPath =
+                typeof selectedJob.target_path === "string" ? selectedJob.target_path.trim() : "";
+              const checkoutName = formatCheckoutName(checkoutPath);
+              const copyLabel = `Copy job ID: ${selectedJob.job_id}`;
+              const statusMsg =
+                copyFeedback && copyFeedback.jobId === selectedJob.job_id
+                  ? copyFeedback.message
+                  : "";
+              return (
+                <>
+                  <div id="detailHeader" className="detail-header">
+                    <div className="detail-header-main">
+                      <div className="detail-heading">
+                        <button
+                          type="button"
+                          className="text-btn mobile-back"
+                          id="mobileBackBtn"
+                          onClick={() => {
+                            setShowMobileDetail(false);
+                            const cleanUrl = window.location.pathname + window.location.search;
+                            if (window.location.hash) history.replaceState(null, "", cleanUrl);
+                          }}
+                        >
+                          {"\u2190"} Jobs
+                        </button>
+                        <h2 className="detail-title" title={titleText}>
+                          {titleText}
+                        </h2>
+                        <div className="detail-meta">
+                          <PhasePill phase={selectedJob.phase} />
+                          <span>{selectedJob.group}</span>
+                          <span
+                            className="device-tag"
+                            title={`Running on ${selectedDevice.name} (${selectedDevice.status})`}
+                          >
+                            <span className={`dev-dot ${devDotClass}`} />
+                            {selectedDevice.name}
+                          </span>
+                          <span>{selectedJob.workflow}</span>
+                          {checkoutName && (
+                            <span className="detail-checkout" title={checkoutPath}>
+                              {checkoutName}
+                            </span>
+                          )}
+                          <span className="detail-id">{shortId(selectedJob.job_id)}</span>
+                          {warnCount > 0 && (
+                            <button
+                              type="button"
+                              className="warn-chip"
+                              data-toggle-warnings=""
+                              title="Toggle non-fatal warnings"
+                              onClick={() => setWarningsOpen((v) => !v)}
+                            >
+                              {"\u26A0"} {warnCount} warning{warnCount === 1 ? "" : "s"}
+                            </button>
+                          )}
+                          <span>updated {formatAge(selectedJob.updated_at)}</span>
+                        </div>
+                      </div>
+                      <div className="detail-actions">
+                        {wf && (
+                          <button
+                            type="button"
+                            className={`text-btn ${dagOpen ? "active" : ""}`}
+                            id="toggleDagBtn"
+                            onClick={() => setDagOpen((v) => !v)}
+                          >
+                            DAG
+                          </button>
+                        )}
+                        {PAUSABLE.has(selectedJob.phase) && (
+                          <button
+                            type="button"
+                            className="text-btn"
+                            data-control="pause"
+                            disabled={busyAction}
+                            onClick={() => void handleControlAction("pause")}
+                          >
+                            Pause
+                          </button>
+                        )}
+                        {RESUMABLE.has(selectedJob.phase) && (
+                          <button
+                            type="button"
+                            className="text-btn"
+                            data-control="resume"
+                            disabled={busyAction}
+                            onClick={() => void handleControlAction("resume")}
+                          >
+                            Resume
+                          </button>
+                        )}
+                        {!NON_ABANDONABLE.has(selectedJob.phase) && (
+                          <button
+                            type="button"
+                            className="text-btn danger"
+                            data-control="abandon"
+                            disabled={busyAction}
+                            onClick={() => void handleControlAction("abandon")}
+                          >
+                            Abandon
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="text-btn copy-id-btn"
+                          data-copy-id={selectedJob.job_id}
+                          aria-label={copyLabel}
+                          title={copyLabel}
+                          onClick={() => {
+                            const id = selectedJob.job_id;
+                            const showFeedback = (message: string) => {
+                              setCopyFeedback({ jobId: id, message });
                               if (copyTimerRef.current !== null) {
                                 window.clearTimeout(copyTimerRef.current);
                               }
                               copyTimerRef.current = window.setTimeout(() => {
-                                setCopiedId((curr) => (curr === id ? null : curr));
-                              }, 1200);
-                            })
-                            .catch(() => {});
-                        }}
-                      >
-                        {shortId(selectedJob.job_id)} ·{" "}
-                        {copiedId === selectedJob.job_id ? "Copied" : "Copy"}
-                      </button>
-                      {warnCount > 0 && (
-                        <button
-                          type="button"
-                          className="warn-chip"
-                          data-toggle-warnings=""
-                          title="Toggle non-fatal warnings"
-                          onClick={() => setWarningsOpen((v) => !v)}
+                                setCopyFeedback((curr) => (curr?.jobId === id ? null : curr));
+                              }, 1400);
+                            };
+                            void copyToClipboard(id)
+                              .then(() => showFeedback("Copied job ID"))
+                              .catch(() => showFeedback("Copy failed"));
+                          }}
                         >
-                          {"\u26A0"} {warnCount} warning{warnCount === 1 ? "" : "s"}
+                          <CopyIcon />
                         </button>
-                      )}
-                      <span>updated {formatAge(selectedJob.updated_at)}</span>
+                      </div>
+                    </div>
+                    <div id="copyIdStatus" className="copy-id-status" role="status">
+                      {statusMsg}
                     </div>
                   </div>
-                  <div className="detail-actions">
-                    {wf && (
-                      <button
-                        type="button"
-                        className={`text-btn ${dagOpen ? "active" : ""}`}
-                        id="toggleDagBtn"
-                        onClick={() => setDagOpen((v) => !v)}
-                      >
-                        DAG
-                      </button>
-                    )}
-                    {PAUSABLE.has(selectedJob.phase) && (
-                      <button
-                        type="button"
-                        className="text-btn"
-                        data-control="pause"
-                        disabled={busyAction}
-                        onClick={() => void handleControlAction("pause")}
-                      >
-                        Pause
-                      </button>
-                    )}
-                    {RESUMABLE.has(selectedJob.phase) && (
-                      <button
-                        type="button"
-                        className="text-btn"
-                        data-control="resume"
-                        disabled={busyAction}
-                        onClick={() => void handleControlAction("resume")}
-                      >
-                        Resume
-                      </button>
-                    )}
-                    {!NON_ABANDONABLE.has(selectedJob.phase) && (
-                      <button
-                        type="button"
-                        className="text-btn danger"
-                        data-control="abandon"
-                        disabled={busyAction}
-                        onClick={() => void handleControlAction("abandon")}
-                      >
-                        Abandon
-                      </button>
-                    )}
-                  </div>
-                </div>
-              </div>
 
               <div id="detailDag">
                 {wf && dagOpen && (
@@ -1239,7 +1574,9 @@ export function App() {
                   onViewArtifact={(name, label) => void handleViewArtifact(name, label)}
                 />
               </div>
-            </>
+                </>
+              );
+            })()
           )}
         </section>
       </div>

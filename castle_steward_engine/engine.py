@@ -246,6 +246,7 @@ class Engine:
             workflow=resolved_job.workflow,
             group=resolved_job.group_name,
             title=resolved_job.title,
+            target_path=resolved_job.target_path,
             phase=phase,
             desired_state=resolved_job.desired_state,
             last_error=resolved_job.last_error,
@@ -311,6 +312,7 @@ class Engine:
             input_json=validated.model_dump_json(),
             group=label.group,
             title=label.title,
+            target_path=label.target_path,
         )
         self._emit(
             resolved_id,

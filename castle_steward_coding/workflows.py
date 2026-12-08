@@ -106,7 +106,7 @@ def coding_label(job_input: models._CheckoutInput) -> JobLabel:
                 branch = name
         pr = f"PR #{job_input.pr_number}" if job_input.pr_number is not None else None
         title = f"{pr} ({branch})" if pr and branch else pr or branch
-    return JobLabel(group=group, title=title)
+    return JobLabel(group=group, title=title, target_path=str(job_input.checkout))
 
 
 CODE_AND_SHIP_WORKFLOW = Workflow(
