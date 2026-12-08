@@ -701,7 +701,7 @@ def test_approval_request_human_approval_and_readiness_changed(
     assert esc_wait.wait.version is not None and esc_wait.wait.version.startswith("pr#7@attempt2:")
     assert any(isinstance(r, waits.Link) and "/pr/7" in str(r.url) for r in esc_wait.wait.links)
     assert any(
-        isinstance(r, waits.File) and r.path.name == "merge-context-a2.md"
+        isinstance(r, waits.Artifact) and r.name == "merge-context-a2.md"
         for r in esc_wait.wait.links
     )
 
@@ -2061,8 +2061,7 @@ def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
         assert "g1" in w1.wait.context and "acc-defer" in w1.wait.context
         assert any(isinstance(r, waits.Link) and "/pr/61" in str(r.url) for r in w1.wait.links)
         assert any(
-            isinstance(r, waits.File) and r.path.name == "merge-context-a1.md"
-            for r in w1.wait.links
+            isinstance(r, waits.Artifact) and r.name == "merge-context-a1.md" for r in w1.wait.links
         )
         eng.reply(jid, w1.wait_id, {"choice": "approve"})
         assert eng.run(jid).phase == "waiting"

@@ -58,6 +58,34 @@ class File(BaseModel):
     label: NonBlankStr | None = None
 
 
+def is_safe_artifact_name(name: str) -> bool:
+    """Return True iff `name` is a single plain filename without path separators or NUL bytes."""
+    return (
+        bool(name)
+        and "\x00" not in name
+        and "/" not in name
+        and "\\" not in name
+        and name not in (".", "..")
+        and Path(name).name == name
+    )
+
+
+class Artifact(BaseModel):
+    """Job-scoped artifact file stored under the job's artifacts directory."""
+
+    model_config = _WAIT_MODEL_CONFIG
+
+    type: Literal["artifact"] = "artifact"
+    name: NonBlankStr = Field(description="Plain filename within the job's artifacts directory.")
+    label: NonBlankStr | None = None
+
+    @model_validator(mode="after")
+    def _validate_filename(self) -> Artifact:
+        if not is_safe_artifact_name(self.name):
+            raise ValueError(f"Artifact name must be a plain filename, got {self.name!r}")
+        return self
+
+
 class CommitDiff(BaseModel):
     """Git commit-range comparison between `base` and `head`."""
 
@@ -99,7 +127,8 @@ class PatchFile(BaseModel):
 
 
 Reference = Annotated[
-    Link | File | CommitDiff | WorkingTreeDiff | PatchFile, Field(discriminator="type")
+    Link | File | Artifact | CommitDiff | WorkingTreeDiff | PatchFile,
+    Field(discriminator="type"),
 ]
 CodeDiff = Annotated[CommitDiff | WorkingTreeDiff | PatchFile, Field(discriminator="type")]
 HtmlTarget = Annotated[File | Link, Field(discriminator="type")]
@@ -370,6 +399,7 @@ def validate_wait_reply(wait: Wait, value: Any) -> WaitReply:
 
 
 __all__ = [
+    "Artifact",
     "ChoiceReply",
     "ChoiceWait",
     "CodeComment",

@@ -580,3 +580,26 @@ def test_devices_crud_cors_and_tailscale_discovery(
             == 404
         )
         assert client.get("/api/devices").json()["devices"] == []
+
+
+def test_get_job_artifact_serves_canonical_and_rejects_unsafe(tmp_path: Path) -> None:
+    secret = tmp_path / "secret.txt"
+    secret.write_text("do not leak", encoding="utf-8")
+
+    with Supervisor(tmp_path / "st", max_runners=1, poll_interval_seconds=60.0) as sup:
+        job_id = sup.store.create_job(
+            UUID("00000000-0000-4000-8000-000000000042"),
+            workflow="ship",
+            input_json="{}",
+        ).job_id
+        art_dir = sup.store.artifacts_dir(job_id)
+        (art_dir / "merge-context-a1.md").write_text("# Context\nok", encoding="utf-8")
+        (art_dir / "link.md").symlink_to(secret)
+        app = create_app(sup, settings=ServeSettings())
+        with TestClient(app, base_url="http://127.0.0.1") as client:
+            ok = client.get(f"/api/jobs/{job_id}/artifacts/merge-context-a1.md")
+            assert ok.status_code == 200 and ok.text == "# Context\nok"
+            assert client.get(f"/api/jobs/{job_id}/artifacts/link.md").status_code == 404
+            assert client.get(f"/api/jobs/{job_id}/artifacts/missing.md").status_code == 404
+            assert client.get(f"/api/jobs/{job_id}/artifacts/..%5Csecret.txt").status_code == 400
+            assert client.get(f"/api/jobs/{job_id}/artifacts/..%2Fsecret.txt").status_code == 404

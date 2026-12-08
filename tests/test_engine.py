@@ -842,6 +842,9 @@ def test_four_wait_types_validation_and_subclass_rejection(tmp_path: Path) -> No
     wt = waits.WorkingTreeDiff(repo=Path("/repo"))
     assert wt.type == "working_tree_diff" and wt.base == "HEAD" and wt.repo == Path("/repo")
     assert waits.PatchFile(path=Path("/tmp/a.patch")).type == "patch"
+    assert waits.Artifact(name="merge-context-a1.md").type == "artifact"
+    with pytest.raises(ValidationError):
+        waits.Artifact(name="../escape.md")
     assert waits.Link(url=AnyHttpUrl("http://127.0.0.1:8445/abc")).type == "link"
     with pytest.raises(ValidationError):
         waits.Link.model_validate({"url": "not-a-url"})

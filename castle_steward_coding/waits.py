@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 from pydantic import AnyHttpUrl
@@ -40,8 +41,8 @@ def _pr_links(
         )
     if attempt.context_ref is not None:
         refs.append(
-            waits.File(
-                path=state.input.checkout / attempt.context_ref,
+            waits.Artifact(
+                name=Path(attempt.context_ref).name,
                 label="Merge gate context",
             )
         )
