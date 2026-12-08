@@ -33,6 +33,7 @@ from castle_steward_coding import (
 )
 from castle_steward_coding.github import (
     GitHubError,
+    MergeMethodPreference,
     MergeResult,
     PrComment,
     PrReadiness,
@@ -229,6 +230,36 @@ if args[:2] == ["pr", "view"]:
         "baseRefName": st["baseRefName"],
         "statusCheckRollup": checks,
         "mergeCommit": {{"oid": st.get("mergeCommit", "deadbeef")}},
+    }}))
+elif args[:2] == ["pr", "list"]:
+    if st.get("gh_error"):
+        sys.stderr.write(f"{{st['gh_error']}}\\n")
+        sys.exit(1)
+    head_arg = args[args.index("--head") + 1] if "--head" in args else None
+    mismatch = head_arg is not None and head_arg != st.get("headRefName")
+    if st.get("no_pr") or st.get("state") != "OPEN" or mismatch:
+        print("[]")
+    else:
+        print(json.dumps([{{
+            "number": st["number"],
+            "title": st.get("title", ""),
+            "url": st["url"],
+            "state": st["state"],
+            "isDraft": st.get("isDraft", False),
+            "mergeStateStatus": st.get("mergeStateStatus", "CLEAN"),
+            "headRefOid": st["headRefOid"],
+            "headRefName": st["headRefName"],
+            "baseRefName": st["baseRefName"],
+            "statusCheckRollup": st.get("checks", []),
+            "mergeCommit": {{"oid": st.get("mergeCommit", "deadbeef")}},
+        }}]))
+elif args[:2] == ["repo", "view"]:
+    st["repo_views"] = st.get("repo_views", 0) + 1
+    save(st)
+    print(json.dumps({{
+        "squashMergeAllowed": st.get("squashMergeAllowed", True),
+        "mergeCommitAllowed": st.get("mergeCommitAllowed", True),
+        "rebaseMergeAllowed": st.get("rebaseMergeAllowed", True),
     }}))
 elif args[:2] == ["pr", "merge"]:
     methods = [m for m in ("--squash", "--merge", "--rebase") if m in args]
@@ -2277,12 +2308,13 @@ def test_fetch_pr_comments_pagination_grouping_and_filtering(
     gh_file = _install_fake_gh(tmp_path / "gh-fb", monkeypatch, gh_st)
     comments = fetch_pr_comments(repo, 19, excluded_reply_ids={"thread": {11}, "comment": {41}})
     assert [(c.id, c.required) for c in comments] == [
+        ("comment-40", False),
         ("comment-42", False),
         ("review-32", True),
         ("review-34", False),  # superseded by rev3's later empty-body APPROVED review
         (f"thread-{big_id}", True),
     ]
-    thread = comments[3]
+    thread = comments[4]
     assert (
         thread.location == "a.py:7"
         and thread.outdated is True
@@ -2300,7 +2332,7 @@ def test_fetch_pr_comments_pagination_grouping_and_filtering(
         excluded_reply_ids={"thread": {11}, "comment": {41}},
     )
     assert res.status == "readiness_changed" and updated is not None
-    assert updated[1].key != comments[1].key
+    assert updated[2].key != comments[2].key
     # Fail loudly if a review thread exceeds 100 replies rather than truncating silently
     gh_st["graphql_pages"] = [_gql_page(_gh_thread(_gh_tcomment(10, "huge"), has_next=True))]
     gh_file.write_text(json.dumps(gh_st), encoding="utf-8")
@@ -3031,3 +3063,53 @@ def test_pr_escalation_recheck_skips_coder_and_merges_when_green(
         eng.reply(jid, w2.wait_id, {"choice": "recheck", "note": "Re-ran MAR"})
         assert eng.run(jid).phase == "completed" and gates == 3
         assert json.loads(gh_file.read_text(encoding="utf-8"))["state"] == "MERGED"
+
+
+def test_merge_pr_exact_head_auto_detects_allowed_merge_methods(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_repo(tmp_path)
+    sha = _git(repo, "rev-parse", "HEAD")
+    cases: tuple[tuple[MergeMethodPreference, int], ...] = (("auto", 1), ("merge", 0))
+    for method, views in cases:
+        state = {**_gh_pr_state(7, sha), "squashMergeAllowed": False, "rebaseMergeAllowed": False}
+        gh = _install_fake_gh(tmp_path / f"gh-{method}", monkeypatch, state)
+        res, _ = merge_pr_exact_head(
+            repo,
+            7,
+            sha,
+            merge_method=method,
+            expected_comment_keys=frozenset(),
+            excluded_reply_ids={},
+        )
+        saved = json.loads(gh.read_text(encoding="utf-8"))
+        assert res.status == "merged" and saved["merge_method"] == "--merge"
+        assert saved.get("repo_views", 0) == views
+
+
+def test_pr_stuck_open_comments_render_structured_links(tmp_path: Path) -> None:
+    from castle_steward_coding.waits import ask_pr_stuck
+
+    c = PrComment(
+        kind="thread",
+        github_id=1,
+        updated_at="2026T00Z",
+        author="bot",
+        url="https://example.test/t/1",
+        body="**Codex (primary)**\n\n### Title",
+        required=True,
+        location="a.py:9",
+    )
+    r = PrReadiness(
+        pr_number=9,
+        title="Fix",
+        url="https://x/9",
+        head_sha="a" * 40,
+        head_branch="f",
+        base_branch="main",
+        ready=True,
+    )
+    pr = PullRequest(number=9, attempts=(PrAttempt(head_sha="a" * 40, readiness=r),))
+    state = ShipState(input=ShipInput(checkout=tmp_path, difficulty="low"), pr=pr, pr_comments=(c,))
+    ctx = ask_pr_stuck(state).context or ""
+    assert "- [thread-1](https://example.test/t/1) (bot, a.py:9)" in ctx and "Codex" not in ctx

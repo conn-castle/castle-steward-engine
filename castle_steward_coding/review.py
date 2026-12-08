@@ -32,7 +32,7 @@ def _reconcile_reviewers(state: models.WorkflowState, job: JobInfo) -> dict[str,
         return {}
     setup = setup_of(state)
     try:
-        updated, notes = routing.reassign_reviewers(
+        reassigned = routing.reassign_reviewers(
             assignment,
             policy=setup.config.routing,
             available=job.available_agents(state.input.checkout),
@@ -52,9 +52,9 @@ def _reconcile_reviewers(state: models.WorkflowState, job: JobInfo) -> dict[str,
                 f"{recent[-1].error} ({exc})", provider=recent[-1].agent.agent
             ) from exc
         raise
-    job.warn("reviewer_reassigned", f"Updated reviewers: {', '.join(notes)}")
-    if not any(r.profile not in completed for r in updated.reviewers):
-        dropped = {note.removeprefix("dropped ") for note in notes if note.startswith("dropped ")}
+    job.warn("reviewer_reassigned", f"Updated reviewers: {', '.join(reassigned.notes)}")
+    if not any(r.profile not in completed for r in reassigned.assignment.reviewers):
+        dropped = set(reassigned.dropped_profiles)
         if dropped and any(
             f.reviewer in dropped for f in state.blocking_findings(exclude_head=rev.head_sha)
         ):
@@ -62,7 +62,7 @@ def _reconcile_reviewers(state: models.WorkflowState, job: JobInfo) -> dict[str,
                 "reviewer_dropped_blockers",
                 "Dropped reviewer had prior blocking findings not reviewed by remaining reviewers",
             )
-    return {"assignment": updated}
+    return {"assignment": reassigned.assignment}
 
 
 def _step_dispatch_code_review(state: models.WorkflowState, job: JobInfo) -> dict[str, Any]:

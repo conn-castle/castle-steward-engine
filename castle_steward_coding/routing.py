@@ -82,7 +82,18 @@ class Assignment(_AssignmentBase):
     """Deterministic coder and cross-family reviewer assignment for a job."""
 
     reviewers: tuple[AssignedReviewer, ...] = Field(min_length=2)
+    coder_summary: NonBlankStr | None = None
     candidates: tuple[Candidate, ...] = ()
+
+
+class ReassignmentResult(BaseModel):
+    """Structured outcome of mid-run reviewer reassignment."""
+
+    model_config = _ROUTING_MODEL_CONFIG
+
+    assignment: Assignment
+    notes: tuple[NonBlankStr, ...] = ()
+    dropped_profiles: tuple[NonBlankStr, ...] = ()
 
 
 def agent_label(spec: AgentSpec) -> str:
@@ -512,6 +523,7 @@ def assign_agents(
         coder_profile=coder_profile,
         coder=coder,
         reviewers=reviewers,
+        coder_summary=coder_summary,
         summary=f"{coder_summary}; {reviewer_summary}",
         candidates=tuple(
             Candidate(profile=name, available=available.get(spec.agent), quota=quota.for_spec(spec))
@@ -530,7 +542,7 @@ def reassign_reviewers(
     completed_profiles: Collection[str] = (),
     require_reviewer_skills: bool = False,
     rng: random.Random | None = None,
-) -> tuple[Assignment, tuple[str, ...]]:
+) -> ReassignmentResult:
     """Replace blocked or burned reviewer slots via `_fill_reviewer_shortfall` (>= 2 guarantee)."""
     burned = set(burned_agents)
     done = set(completed_profiles)
@@ -544,7 +556,7 @@ def reassign_reviewers(
         else:
             surviving.append(rev)
     if not removed:
-        return assignment, ()
+        return ReassignmentResult(assignment=assignment)
 
     reviewer_available = filter_for_skills(
         "reviewer", available, required=require_reviewer_skills, min_count=0
@@ -585,16 +597,18 @@ def reassign_reviewers(
         f"replaced {prev.profile}->{added[i]}" if i < len(added) else f"dropped {prev.profile}"
         for i, prev in enumerate(removed)
     )
-    coder_part = assignment.summary.split("; reviewers=[", 1)[0]
+    dropped = tuple(prev.profile for i, prev in enumerate(removed) if i >= len(added))
+    coder_part = assignment.coder_summary or f"coder={assignment.coder_profile}"
     parts = [f"{r.profile}({_fmt_ratio(quota.for_spec(r.agent).pace_ratio)})" for r in reviewers]
     updated = Assignment(
         coder_profile=assignment.coder_profile,
         coder=assignment.coder,
         reviewers=reviewers,
+        coder_summary=assignment.coder_summary,
         summary=f"{coder_part}; reviewers=[{', '.join(parts)}] ({'; '.join(notes)})",
         candidates=tuple(
             Candidate(profile=name, available=available.get(spec.agent), quota=quota.for_spec(spec))
             for name, spec in policy.profiles
         ),
     )
-    return updated, notes
+    return ReassignmentResult(assignment=updated, notes=notes, dropped_profiles=dropped)

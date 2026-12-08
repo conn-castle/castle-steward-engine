@@ -21,7 +21,7 @@ from pydantic import (
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from castle_steward_coding.github import (
-    MergeMethod,
+    MergeMethodPreference,
     MergeResult,
     PrComment,
     PrCommentKind,
@@ -120,7 +120,7 @@ class CodingConfig(BaseModel):
     max_follow_up_review_rounds: int = Field(default=2, ge=1)
     max_auto_resolutions: int = Field(default=3, ge=0)
     max_readiness_retries: int = Field(default=3, ge=0)
-    merge_method: MergeMethod = "squash"
+    merge_method: MergeMethodPreference = "auto"
     readiness_poll_seconds: float = Field(default=5.0, ge=0.0)
     readiness_timeout_seconds: float = Field(default=1800.0, ge=0.0)
 

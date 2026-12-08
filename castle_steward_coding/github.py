@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt, StringConstraints
 from castle_steward_engine import NonBlankStr
 
 MergeMethod = Literal["squash", "merge", "rebase"]
+MergeMethodPreference = Literal["auto", "squash", "merge", "rebase"]
 PrCommentKind = Literal["thread", "review", "comment"]
 _NonEmptyStr = Annotated[str, StringConstraints(min_length=1)]
 SHORT_SHA_LENGTH = 12
@@ -44,6 +45,12 @@ _PR_VIEW_FIELDS = (
     "number,title,url,state,isDraft,mergeStateStatus,headRefOid,headRefName,"
     "baseRefName,statusCheckRollup,mergeCommit"
 )
+_MERGE_METHOD_FIELDS: tuple[tuple[MergeMethod, str], ...] = (
+    ("squash", "squashMergeAllowed"),
+    ("merge", "mergeCommitAllowed"),
+    ("rebase", "rebaseMergeAllowed"),
+)
+_REPO_MERGE_FIELDS = ",".join(field for _, field in _MERGE_METHOD_FIELDS)
 # GitHub's REST API and gh pr view do not expose thread resolution or outdated status.
 _PR_THREADS_QUERY = """query($owner: String!, $repo: String!, $pr: Int!, $endCursor: String) {
   repository(owner: $owner, name: $repo) {
@@ -358,17 +365,39 @@ def probe_ship_pr(
     """Validate branch cleanliness and probe GitHub for an existing ready PR at `expected_head`."""
     _require_clean_checkout(checkout)
     branch = _require_branch(checkout)
-    args = ["pr", "view"]
     if expected_pr is not None:
-        args.append(str(expected_pr))
-    args.extend(["--json", _PR_VIEW_FIELDS])
-    proc = _run_gh(checkout, *args, check=False)
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
-        if expected_pr is None and "no pull requests found for branch" in detail.lower():
+        data = _view_pr(checkout, expected_pr)
+    else:
+        args = (
+            "pr",
+            "list",
+            "--head",
+            branch,
+            "--state",
+            "open",
+            "--limit",
+            "2",
+            "--json",
+            _PR_VIEW_FIELDS,
+        )
+        stdout = _run_gh(checkout, *args).stdout
+        try:
+            items = json.loads(stdout)
+        except json.JSONDecodeError as exc:
+            raise GitHubError(
+                f"Invalid JSON from gh {' '.join(args)} in {checkout}: {exc}"
+            ) from exc
+        if not isinstance(items, list):
+            raise GitHubError(f"Expected JSON list from gh pr list, got {type(items).__name__}")
+        if not items:
             return None
-        raise GitHubError(f"gh {' '.join(args)} failed in {checkout}: {detail}")
-    data = _parse_pr_json(proc.stdout, args, checkout)
+        if len(items) > 1:
+            raise GitHubError(
+                f"Expected at most one open PR for branch {branch!r}, found {len(items)}"
+            )
+        if not isinstance(items[0], dict):
+            raise GitHubError(f"Expected JSON object in gh pr list, got {type(items[0]).__name__}")
+        data = items[0]
 
     pr_number = _validate_open_branch_pr(data, branch=branch, expected_pr=expected_pr)
     remote_head = str(data.get("headRefOid") or "")
@@ -638,17 +667,12 @@ def _parse_reviews(raw: list[dict[str, Any]]) -> list[PrComment]:
 
 
 def _parse_issue_comments(raw: list[dict[str, Any]], excluded_ids: set[int]) -> list[PrComment]:
-    """Normalize non-bot, non-excluded PR issue comments from REST payloads into PrComment items."""
+    """Normalize non-excluded PR issue comments from REST payloads into PrComment items."""
     out: list[PrComment] = []
     for item in raw:
         cid = _positive_int(item.get("id"), "issue comment id")
-        user = item.get("user")
         body = str(item.get("body") or "").strip()
-        if (
-            cid in excluded_ids
-            or (isinstance(user, dict) and user.get("type") == "Bot")
-            or not body
-        ):
+        if cid in excluded_ids or not body:
             continue
         out.append(
             PrComment(
@@ -728,12 +752,30 @@ def _reconcile_pr_view(data: dict[str, Any], pr: int, head: str) -> MergeResult 
     return None
 
 
+def _resolve_merge_method(checkout: Path, preferred: MergeMethodPreference) -> MergeMethod:
+    """Resolve `"auto"` to the first repository-allowed merge method, or return an explicit one."""
+    if preferred != "auto":
+        return preferred
+    args = ("repo", "view", "--json", _REPO_MERGE_FIELDS)
+    data = _parse_pr_json(_run_gh(checkout, *args).stdout, args, checkout)
+    chosen: MergeMethod | None = None
+    for method, field in _MERGE_METHOD_FIELDS:
+        val = data.get(field)
+        if type(val) is not bool:
+            raise GitHubError(f"Expected boolean {field!r} from gh repo view, got {val!r}")
+        if val and chosen is None:
+            chosen = method
+    if chosen is not None:
+        return chosen
+    raise GitHubError(f"Repository in {checkout} does not allow squash, merge, or rebase merges")
+
+
 def merge_pr_exact_head(
     checkout: Path,
     pr: int,
     head: str,
     *,
-    merge_method: MergeMethod = "squash",
+    merge_method: MergeMethodPreference = "auto",
     expected_comment_keys: frozenset[tuple[str, str]],
     excluded_reply_ids: Mapping[PrCommentKind, Collection[int]],
 ) -> tuple[MergeResult, tuple[PrComment, ...] | None]:
@@ -752,13 +794,14 @@ def merge_pr_exact_head(
             comments,
         )
 
+    resolved_method = _resolve_merge_method(checkout, merge_method)
     try:
         proc = _run_gh(
             checkout,
             "pr",
             "merge",
             str(pr),
-            f"--{merge_method}",
+            f"--{resolved_method}",
             "--match-head-commit",
             head,
             check=False,

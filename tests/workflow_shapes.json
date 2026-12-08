@@ -1,6 +1,6 @@
 {
   "code": {
-    "input_schema_sha256": "f2f8023c485e9b91",
+    "input_schema_sha256": "0ce99ee1f65c9e7d",
     "nodes": [
       "address_human_review",
       "address_review",
@@ -17,10 +17,10 @@
       "review_code",
       "triage_human_follow_up"
     ],
-    "state_schema_sha256": "b107861103ad8727"
+    "state_schema_sha256": "9f57b1f7ed444695"
   },
   "code-and-ship": {
-    "input_schema_sha256": "f2f8023c485e9b91",
+    "input_schema_sha256": "0ce99ee1f65c9e7d",
     "nodes": [
       "address_human_review",
       "address_review",
@@ -48,10 +48,10 @@
       "triage_repair",
       "verify_merge"
     ],
-    "state_schema_sha256": "4ca097080c33ea9f"
+    "state_schema_sha256": "5f9159f29b9d4679"
   },
   "ship": {
-    "input_schema_sha256": "d742b5fa9c068792",
+    "input_schema_sha256": "c11e9f137fd63e46",
     "nodes": [
       "address_review",
       "ask_pr_approval",
@@ -71,7 +71,7 @@
       "triage_repair",
       "verify_merge"
     ],
-    "state_schema_sha256": "131827a2c63cf32f"
+    "state_schema_sha256": "51610eb2cb150160"
   },
   "single-agent-code": {
     "input_schema_sha256": "cc3eb9821e8eaf0f",
@@ -86,6 +86,6 @@
       "resolve_setup",
       "review_code"
     ],
-    "state_schema_sha256": "39afe3930893caa4"
+    "state_schema_sha256": "4c4664b74b22d84f"
   }
 }

@@ -2,6 +2,7 @@
 
 - Every agent result must be submitted through a tool that validates it.
 - Never parse agent messages or logs for results.
+- Do not parse human-readable text or add special handling for specific bots, reviewers, or CLI output; use structured APIs instead. If a tool does not return structured data, ask before adding text matching.
 - Define application data with Pydantic models.
 - Reject unknown input fields. Keep identifiers immutable.
 - Never maintain legacy code.

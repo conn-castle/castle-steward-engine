@@ -274,22 +274,11 @@ def _pr_stuck_reason(state: models.ShipStateBase) -> str:
     return prompts.format_repair_cause(cause)
 
 
-_BOT_WRAPPER_PREFIXES = ("<!--", "<details", "</details", "<summary", "</summary", "---")
-
-
 def _format_open_pr_comment(comment: github.PrComment) -> str:
     loc = f", {comment.location}" if comment.location else ""
-    first_line = next(
-        (
-            s
-            for line in comment.body.splitlines()
-            if (s := line.strip()) and not s.startswith(_BOT_WRAPPER_PREFIXES)
-        ),
-        "",
-    )
-    preview = f"{first_line[:137]}..." if len(first_line) > 140 else first_line
-    suffix = f": {preview}" if preview else ""
-    return f"- [{comment.id}] ({comment.author}{loc}){suffix}"
+    url = comment.url.strip()
+    label = f"[{comment.id}]({url})" if url else f"[{comment.id}]"
+    return f"- {label} ({comment.author}{loc})"
 
 
 def ask_pr_stuck(state: models.ShipStateBase) -> waits.ChoiceWait:
