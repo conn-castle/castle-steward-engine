@@ -1,0 +1,301 @@
+"""Setup, implementation, and pre-PR human code-review stages."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import Any
+
+from castle_steward_coding import github, models, prompts, review, routing, ship, tools
+from castle_steward_coding import waits as coding_waits
+from castle_steward_coding.roles import (
+    CODER,
+    ORCHESTRATOR,
+    REVIEWER,
+    replace_latest_revision,
+    revision_of,
+    setup_of,
+)
+from castle_steward_engine import AgentSpec, AvailableAgent, Graph, JobInfo, Turn
+
+
+def require_session_skills(
+    role_name: str,
+    spec: AgentSpec,
+    allowed_skills: tuple[str, ...] | None,
+    available: Mapping[str, AvailableAgent],
+) -> None:
+    if allowed_skills is None:
+        return
+    avail = available.get(spec.agent)
+    if avail is None or not avail.session_skills:
+        raise ValueError(
+            f"Role {role_name!r} configures allowed_skills={allowed_skills!r}, "
+            f"but agent {spec.agent!r} does not report session_skills support "
+            f"(session_skills=False). Upgrade agent-layer to a version supporting "
+            f"per-session skill scoping or leave allowed_skills unset for this role."
+        )
+
+
+def prepare_checkout_and_available(
+    checkout: Path, config: models.CodingConfig, job: JobInfo, *, require_mirror: bool = False
+) -> tuple[Path, dict[str, AvailableAgent]]:
+    verified_checkout = github.verify_checkout_root(checkout)
+    if require_mirror:
+        ship.require_ignored_artifact_path(
+            verified_checkout,
+            config.artifact_mirror_dir,
+            ship.artifact_mirror_rel_path(
+                config.artifact_mirror_dir, job.job_id, ship.PROBE_ARTIFACT_NAME
+            ),
+        )
+    return verified_checkout, job.available_agents(verified_checkout)
+
+
+def _resolve_common_setup(
+    state: models.CodeState | models.ShipStateBase, job: JobInfo, *, require_mirror: bool = False
+) -> tuple[Path, models.CodingConfig, dict[str, AvailableAgent], AgentSpec]:
+    config = state.input.config or models.CodingSettings().to_config()
+    checkout, available = prepare_checkout_and_available(
+        state.input.checkout, config, job, require_mirror=require_mirror
+    )
+    orchestrator = routing.resolve_agent(state.input.orchestrator or config.orchestrator, available)
+    require_session_skills(
+        ORCHESTRATOR.name, orchestrator, config.allowed_skills.orchestrator, available
+    )
+    routing.filter_for_skills(
+        CODER.name, available, required=config.allowed_skills.coder is not None
+    )
+    routing.filter_for_skills(
+        REVIEWER.name, available, required=config.allowed_skills.reviewer is not None, min_count=2
+    )
+    return checkout, config, available, orchestrator
+
+
+def step_resolve_code_setup(state: models.CodeState, job: JobInfo) -> dict[str, Any]:
+    _checkout, config, _available, orchestrator = _resolve_common_setup(state, job)
+    return {"setup": models.RunSetup(config=config, orchestrator=orchestrator)}
+
+
+def step_resolve_code_and_ship_setup(state: models.CodeState, job: JobInfo) -> dict[str, Any]:
+    _checkout, config, _available, orchestrator = _resolve_common_setup(
+        state, job, require_mirror=True
+    )
+    return {"setup": models.RunSetup(config=config, orchestrator=orchestrator)}
+
+
+def step_resolve_ship_setup(state: models.ShipState, job: JobInfo) -> dict[str, Any]:
+    checkout, config, available, orchestrator = _resolve_common_setup(
+        state, job, require_mirror=True
+    )
+    head = github.head_sha(checkout)
+    probed = github.probe_ship_pr(checkout, expected_head=head, expected_pr=state.input.pr_number)
+    assignment = routing.assign_agents(
+        difficulty=state.input.difficulty,
+        policy=config.routing,
+        available=available,
+        quota=job.agent_quota(checkout),
+        require_coder_skills=config.allowed_skills.coder is not None,
+        require_reviewer_skills=config.allowed_skills.reviewer is not None,
+    )
+    update: dict[str, Any] = {
+        "setup": models.RunSetup(config=config, orchestrator=orchestrator),
+        "assignment": assignment,
+        "revisions": (models.CodeRevision(base_sha=head, head_sha=head),),
+    }
+    if probed is not None:
+        pr_num, pr_head = probed
+        update["pr"] = models.PullRequest.ship(None, number=pr_num, head_sha=pr_head)
+    return update
+
+
+def step_assign_agents(state: models.CodeState, job: JobInfo) -> dict[str, Any]:
+    setup = setup_of(state)
+    coord = state.coordination
+    assert coord is not None
+    available = job.available_agents(state.input.checkout)
+    quota = job.agent_quota(state.input.checkout)
+    assignment = routing.assign_agents(
+        difficulty=coord.difficulty,
+        policy=setup.config.routing,
+        available=available,
+        quota=quota,
+        require_coder_skills=setup.config.allowed_skills.coder is not None,
+        require_reviewer_skills=setup.config.allowed_skills.reviewer is not None,
+    )
+    return {"assignment": assignment}
+
+
+def _step_record_baseline(state: models.CodeStateBase, _job: JobInfo) -> dict[str, Any]:
+    sha = github.head_sha(state.input.checkout)
+    return {"revisions": (models.CodeRevision(base_sha=sha, head_sha=sha),)}
+
+
+def _step_human_review_gate(_state: models.CodeState, _job: JobInfo) -> dict[str, Any]:
+    return {}
+
+
+def _route_human_review_gate(state: models.CodeState) -> str:
+    return "review" if state.needs_human_code_review() else "proceed"
+
+
+def _route_human_code_review(state: models.CodeState) -> str:
+    assert state.human_code_reviews
+    reply = state.human_code_reviews[-1].reply
+    return "address" if (reply.summary is not None or bool(reply.comments)) else "proceed"
+
+
+def _route_address_human_review(state: models.CodeState) -> str:
+    assert state.human_code_reviews
+    return "triage" if state.head != state.human_code_reviews[-1].head_sha else "gate"
+
+
+def _route_human_follow_up_triage(state: models.CodeState) -> str:
+    triage = revision_of(state).human_triage
+    assert triage is not None
+    return "review" if triage.needs_code_review else "gate"
+
+
+def _on_human_review_response(
+    state: models.CodeState, resp: tools.HumanReviewResponse
+) -> dict[str, Any]:
+    prior_head = revision_of(state).head_sha
+    head = github.head_sha(state.input.checkout)
+    updated_review = models.validated_replace(
+        state.human_code_reviews[-1], coder_summary=resp.summary
+    )
+    update: dict[str, Any] = {
+        "human_code_reviews": (*state.human_code_reviews[:-1], updated_review)
+    }
+    if head != prior_head:
+        cfg = setup_of(state).config
+        update["revisions"] = (
+            *state.revisions,
+            models.CodeRevision(
+                base_sha=prior_head,
+                head_sha=head,
+                max_review_rounds=min(cfg.max_follow_up_review_rounds, cfg.max_code_review_rounds),
+            ),
+        )
+    return update
+
+
+def add_code_stage[S: models.CodeStateBase](
+    g: Graph[S],
+    *,
+    after_review: str,
+    on_review_limit: str,
+    resolve_setup: Callable[[S, JobInfo], dict[str, Any]],
+    assign_agents: Callable[[S, JobInfo], dict[str, Any]],
+    allow_reviewer_fallback: bool = True,
+) -> None:
+    g.step("resolve_setup", resolve_setup)
+    g.agent(
+        "coordinate",
+        role=ORCHESTRATOR,
+        expects=tools.TaskAssessment,
+        ask=lambda s: Turn(
+            session="orchestrator:coordinate",
+            prompt=prompts.coordinate_prompt(s),
+            agent=setup_of(s).orchestrator,
+            workdir=s.input.checkout,
+            allowed_skills=setup_of(s).config.allowed_skills.orchestrator,
+        ),
+        then=lambda _s, r: {
+            "coordination": models.TaskClassification(
+                difficulty=r.difficulty, rationale=r.rationale
+            )
+        },
+    )
+    g.step("assign_agents", assign_agents)
+    g.step("record_baseline", _step_record_baseline)
+    g.agent(
+        "implement",
+        role=CODER,
+        expects=models.VerifiedCommit,
+        check="commit",
+        ask=lambda s: Turn(
+            session="coder",
+            prompt=prompts.implement_prompt(s),
+            context={
+                "checkout": str(s.input.checkout),
+                "baseline": s.head,
+                "require_new_commit": True,
+            },
+            agent=s.coder_agent(),
+            workdir=s.input.checkout,
+            allowed_skills=setup_of(s).config.allowed_skills.coder,
+        ),
+        then=lambda s, r: replace_latest_revision(s, head_sha=r.head_sha),
+    )
+    review.add_code_review_loop(
+        g,
+        after_review=after_review,
+        on_limit=on_review_limit,
+        allow_reviewer_fallback=allow_reviewer_fallback,
+    )
+
+    g.entry("resolve_setup")
+    g.edge("resolve_setup", "coordinate")
+    g.edge("coordinate", "assign_agents")
+    g.edge("assign_agents", "record_baseline")
+    g.edge("record_baseline", "implement")
+    g.edge("implement", "dispatch_code_review")
+
+
+def add_human_code_review_stage[S: models.CodeState](
+    g: Graph[S], *, after_human_review: str
+) -> None:
+    g.step("human_review_gate", _step_human_review_gate)
+    g.wait(
+        "human_code_review",
+        ask=coding_waits.ask_human_code_review,
+        then=coding_waits.on_human_code_review,
+    )
+    g.agent(
+        "address_human_review",
+        role=CODER,
+        expects=tools.HumanReviewResponse,
+        ask=lambda s: Turn(
+            session="coder",
+            prompt=prompts.address_human_review_prompt(s),
+            context={"checkout": str(s.input.checkout), "baseline": s.head},
+            agent=s.coder_agent(),
+            workdir=s.input.checkout,
+            allowed_skills=setup_of(s).config.allowed_skills.coder,
+        ),
+        then=_on_human_review_response,
+    )
+    g.agent(
+        "triage_human_follow_up",
+        role=ORCHESTRATOR,
+        expects=tools.HumanFollowUpTriage,
+        ask=lambda s: Turn(
+            session=f"orchestrator:human_triage:r{s.revision}",
+            prompt=prompts.triage_human_follow_up_prompt(s),
+            agent=setup_of(s).orchestrator,
+            workdir=s.input.checkout,
+            allowed_skills=setup_of(s).config.allowed_skills.orchestrator,
+        ),
+        then=lambda s, r: replace_latest_revision(s, human_triage=r),
+    )
+    g.branch(
+        "human_review_gate",
+        _route_human_review_gate,
+        {"review": "human_code_review", "proceed": after_human_review},
+    )
+    g.branch(
+        "human_code_review",
+        _route_human_code_review,
+        {"address": "address_human_review", "proceed": after_human_review},
+    )
+    g.branch(
+        "address_human_review",
+        _route_address_human_review,
+        {"triage": "triage_human_follow_up", "gate": "human_review_gate"},
+    )
+    g.branch(
+        "triage_human_follow_up",
+        _route_human_follow_up_triage,
+        {"review": "dispatch_code_review", "gate": "human_review_gate"},
+    )

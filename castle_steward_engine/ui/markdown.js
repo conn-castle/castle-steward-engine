@@ -66,7 +66,7 @@ function renderInline(text) {
       }
     } else if (href !== undefined) {
       html.push(!image && isMarkdownLink(href)
-        ? `<a href="${href}" target="_blank" rel="noopener noreferrer">${renderInline(label)}</a>`
+        ? `<a class="ext-link" href="${href}" target="_blank" rel="noopener noreferrer">${renderInline(label)}</a>`
         : token);
     } else if (token.length <= 3) {
       const { canOpen, canClose } = emphasisFlanks(text, match.index, end);

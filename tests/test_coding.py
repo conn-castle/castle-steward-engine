@@ -10,6 +10,7 @@ import string
 import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
@@ -88,10 +89,12 @@ from castle_steward_engine import (
     Engine,
     QuotaReading,
     QuotaSnapshot,
+    TurnFailedError,
+    events,
     waits,
 )
 from castle_steward_engine.mcp_server import SessionToolHost
-from castle_steward_engine.testing import FakeAgentLayer, FakeTurnContext
+from castle_steward_engine.testing import FakeAgentLayer, FakeTurnContext, FakeTurnOutcome
 from tests.conftest import commit as _commit
 from tests.conftest import git as _git
 from tests.conftest import init_repo as _init_repo
@@ -118,7 +121,7 @@ def _fake_al(
     handler: Any,
     *,
     available_agents: dict[str, AvailableAgent] | None = None,
-    quota: QuotaSnapshot | None = None,
+    quota: QuotaSnapshot | Callable[[Path | None], QuotaSnapshot] | None = None,
 ) -> FakeAgentLayer:
     return FakeAgentLayer(
         _WORKFLOWS,
@@ -141,12 +144,12 @@ def _make_coding_handler(
     commits = 0
     custom = overrides or {}
 
-    def handler(ctx: FakeTurnContext) -> None:
+    def handler(ctx: FakeTurnContext) -> FakeTurnOutcome | str | None:
         nonlocal commits
         key = ctx.active_turn.expects_tool or ctx.active_turn.expects_check
         if key in custom:
-            custom[key](ctx)
-            return
+            res = custom[key](ctx)
+            return res if isinstance(res, (FakeTurnOutcome, str)) else None
         if key == "submit_assessment":
             ctx.call_tool(key, {"difficulty": difficulty, "rationale": f"{difficulty} change"})
         elif key == "commit":
@@ -163,6 +166,7 @@ def _make_coding_handler(
             ctx.call_tool(key, {"needs_code_review": False, "reason": "small"})
         elif key == "submit_gate_decision":
             ctx.call_tool(key, {"decision": "merge", "reason": "clean"})
+        return None
 
     return handler
 
@@ -177,6 +181,7 @@ def _install_fake_gh(gh_dir: Path, monkeypatch: pytest.MonkeyPatch, state: dict[
     gh.write_text(
         f"""#!{sys.executable}
 import json, sys
+from collections.abc import Callable
 from pathlib import Path
 
 sf = Path({str(state_file)!r})
@@ -214,6 +219,7 @@ if args[:2] == ["pr", "view"]:
     save(st)
     print(json.dumps({{
         "number": st["number"],
+        "title": st.get("title", ""),
         "url": st["url"],
         "state": st["state"],
         "isDraft": st.get("isDraft", False),
@@ -695,7 +701,7 @@ def test_approval_request_human_approval_and_readiness_changed(
     assert esc_wait.wait.version is not None and esc_wait.wait.version.startswith("pr#7@attempt2:")
     assert any(isinstance(r, waits.Link) and "/pr/7" in str(r.url) for r in esc_wait.wait.links)
     assert any(
-        isinstance(r, waits.File) and r.path.name == "merge-context-a2.md"
+        isinstance(r, waits.Artifact) and r.name == "merge-context-a2.md"
         for r in esc_wait.wait.links
     )
 
@@ -2055,8 +2061,7 @@ def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
         assert "g1" in w1.wait.context and "acc-defer" in w1.wait.context
         assert any(isinstance(r, waits.Link) and "/pr/61" in str(r.url) for r in w1.wait.links)
         assert any(
-            isinstance(r, waits.File) and r.path.name == "merge-context-a1.md"
-            for r in w1.wait.links
+            isinstance(r, waits.Artifact) and r.name == "merge-context-a1.md" for r in w1.wait.links
         )
         eng.reply(jid, w1.wait_id, {"choice": "approve"})
         assert eng.run(jid).phase == "waiting"
@@ -2786,7 +2791,12 @@ def test_coding_label_handles_repos_worktrees_and_untruncated_titles(tmp_path: P
     ship_pr = SHIP_WORKFLOW.resolve_label(
         ShipInput.model_validate({"checkout": repo, "difficulty": "low", "pr_number": 42})
     )
-    assert ship_pr.group == "alpha-repo" and ship_pr.title == "PR #42"
+    assert ship_pr.group == "alpha-repo" and ship_pr.title == "PR #42 (feat/task)"
+
+    ship_wt = SHIP_WORKFLOW.resolve_label(
+        ShipInput.model_validate({"checkout": worktree, "difficulty": "low"})
+    )
+    assert ship_wt.group == "alpha-repo" and ship_wt.title == "feat/wt-label"
 
     non_git = tmp_path / "plain-dir"
     non_git.mkdir()
@@ -2794,3 +2804,230 @@ def test_coding_label_handles_repos_worktrees_and_untruncated_titles(tmp_path: P
         ShipInput.model_validate({"checkout": non_git, "difficulty": "low"})
     )
     assert fallback.group == "plain-dir" and fallback.title is None
+    pr_only = SHIP_WORKFLOW.resolve_label(
+        ShipInput.model_validate({"checkout": non_git, "difficulty": "low", "pr_number": 7})
+    )
+    assert pr_only.group == "plain-dir" and pr_only.title == "PR #7"
+
+
+def _quota_snap(**entries: tuple[bool, float | None]) -> QuotaSnapshot:
+    return QuotaSnapshot(
+        by_agent={
+            agent: QuotaReading(status="ok", blocked=blocked, pace_ratio=ratio)
+            for agent, (blocked, ratio) in entries.items()
+        }
+    )
+
+
+def test_mid_run_reviewer_fallback_finding_handoff_drop_and_floor(tmp_path: Path) -> None:
+    # 1) Runtime failure swaps immediately (preserving sibling & burning failed family), and a
+    #    proactive round-2 quota block swaps again while handing off orphaned blocking findings.
+    repo = _init_repo(tmp_path, "fallback")
+    commits = 0
+    seen_prior: list[tuple[str, list[str]]] = []
+    quota = _quota_snap(
+        claude=(False, 0.2), antigravity=(False, 0.3), grok=(False, 0.2), muse=(False, 0.8)
+    )
+
+    def on_commit(ctx: FakeTurnContext) -> None:
+        nonlocal commits
+        commits += 1
+        _commit(repo, "a.py", f"v = {commits}\n", f"a{commits}")
+        assert not ctx.call_tool("check_done", {}).is_error
+
+    def on_review(ctx: FakeTurnContext) -> FakeTurnOutcome | None:
+        if ctx.agent.agent == "claude":
+            return FakeTurnOutcome(state="failed", error="API error 429")
+        pids = list(cast(list[str], ctx.active_turn.context.get("open_finding_ids", [])))
+        seen_prior.append((ctx.agent.agent, pids))
+        findings = ["fix edge"] if commits == 1 and ctx.agent.agent == "grok" else []
+        assert not ctx.call_tool(
+            "submit_code_review",
+            {"approved": not findings, "summary": "ok", "blocking_findings": findings},
+        ).is_error
+        return None
+
+    def on_response(ctx: FakeTurnContext) -> None:
+        nonlocal commits, quota
+        commits += 1
+        _commit(repo, "a.py", f"v = {commits}\n", f"a{commits}")
+        fids = cast(list[str], ctx.active_turn.context["finding_ids"])
+        assert not ctx.call_tool(
+            "submit_review_response",
+            {
+                "responses": [
+                    {"finding_id": f, "disposition": "deferred", "reason": "later"} for f in fids
+                ]
+            },
+        ).is_error
+        quota = _quota_snap(
+            claude=(False, 0.1), antigravity=(False, 0.3), grok=(True, None), muse=(False, 0.9)
+        )
+
+    al = _fake_al(
+        _make_coding_handler(
+            repo,
+            difficulty="medium",
+            overrides={
+                "commit": on_commit,
+                "submit_code_review": on_review,
+                "submit_review_response": on_response,
+            },
+        ),
+        quota=lambda _wd: quota,
+    )
+    with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
+        jid = eng.start("code", _base_input(repo)).job_id
+        st = eng.run(jid)
+        assert st.phase == "completed" and st.state is not None
+        reloaded = CodeState.model_validate(cast(dict[str, Any], st.state))
+        assert reloaded.assignment is not None
+        assert [r.profile for r in reloaded.assignment.reviewers] == ["neon_high", "muse"]
+        assert reloaded.burned_reviewer_agents() == frozenset({"claude"})
+        assert any(agent == "muse" and pids for agent, pids in seen_prior)
+        assert [f.disposition for f in reloaded.deferred_findings()] == ["deferred"]
+        assert any(
+            isinstance(e, events.JobWarningEvent) and e.code == "reviewer_reassigned"
+            for e in eng.events(jid)
+        )
+    assert [c.agent.agent for c in al.calls if c.role == "reviewer"].count("grok") == 1
+
+    # 2) High difficulty (3 reviewers) degrades 3 -> 2 when no 4th family is usable.
+    repo_b = _init_repo(tmp_path, "drop")
+    al_b = _fake_al(
+        _make_coding_handler(
+            repo_b,
+            difficulty="high",
+            overrides={
+                "submit_code_review": lambda ctx: (
+                    FakeTurnOutcome(state="failed", error="timeout")
+                    if ctx.agent.agent == "grok"
+                    else ctx.call_tool("submit_code_review", {"approved": True, "summary": "ok"})
+                )
+            },
+        ),
+        quota=_quota_snap(claude=(False, 0.6), grok=(False, 0.2), muse=(True, None)),
+    )
+    with Engine(state_dir=tmp_path / "st-b", agent_layer=al_b, workflows=_WORKFLOWS) as eng:
+        st_b = eng.run(eng.start("code", _base_input(repo_b)).job_id)
+        assert st_b.phase == "completed" and st_b.state is not None
+        state_b = CodeState.model_validate(cast(dict[str, Any], st_b.state))
+        assert state_b.assignment is not None
+        assert [r.profile for r in state_b.assignment.reviewers] == ["sol_high", "opus_high"]
+
+    # 3) < 2 surviving reviewers fails cleanly with the provider error.
+    repo_c = _init_repo(tmp_path, "floor")
+    al_c = _fake_al(
+        _make_coding_handler(
+            repo_c,
+            difficulty="medium",
+            overrides={
+                "submit_code_review": lambda ctx: (
+                    FakeTurnOutcome(state="failed", error="API error 429")
+                    if ctx.agent.agent == "claude"
+                    else ctx.call_tool("submit_code_review", {"approved": True, "summary": "ok"})
+                )
+            },
+        ),
+        quota=_quota_snap(
+            claude=(False, 0.2), grok=(False, 0.3), antigravity=(True, None), muse=(True, None)
+        ),
+    )
+    with (
+        Engine(state_dir=tmp_path / "st-c", agent_layer=al_c, workflows=_WORKFLOWS) as eng,
+        pytest.raises(TurnFailedError, match="API error 429"),
+    ):
+        eng.run(eng.start("code", _base_input(repo_c)).job_id)
+
+
+def test_cleanup_merged_branch_detaches_in_linked_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from castle_steward_coding import github
+
+    repo = _init_repo(tmp_path, "wt-clean")
+    _git(repo, "checkout", "main")
+    wt = tmp_path / "linked-wt"
+    _git(repo, "worktree", "add", "-b", "feat/clean-me", str(wt))
+    head = _commit(wt, "x.py", "x = 1\n", "feat")
+    pr_state = {**_gh_pr_state(9, head, state="MERGED"), "headRefName": "feat/clean-me"}
+    _install_fake_gh(tmp_path / "gh-wt", monkeypatch, pr_state)
+
+    assert github.cleanup_merged_branch(wt, 9) == "feat/clean-me"
+    assert github.current_branch(wt) == "HEAD"
+    assert github.current_branch(repo) == "main"
+    assert _git(repo, "branch", "--list", "feat/clean-me") == ""
+
+
+def test_ask_pr_approval_plain_english_summary_and_title(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from castle_steward_coding import github
+    from castle_steward_coding import waits as coding_waits
+
+    repo = _init_repo(tmp_path, "appr-copy")
+    head = _git(repo, "rev-parse", "HEAD")
+    _install_fake_gh(
+        tmp_path / "gh-title", monkeypatch, {**_gh_pr_state(42, head), "title": "Fix timeout"}
+    )
+    readiness = github.pr_readiness(repo, head, pr_number=42)
+    pr = PullRequest.ship(None, number=42, head_sha=head).update_current(
+        readiness=readiness,
+        verdict=MergeGateDecision(decision="request_human_approval", reason="Touches auth."),
+    )
+    w = coding_waits.ask_pr_approval(
+        ShipState(input=ShipInput(checkout=repo, difficulty="low", pr_number=42), pr=pr)
+    )
+    assert w.question == "Merge PR #42: Fix timeout?" and w.context is not None
+    assert "Needs your judgment before merging" in w.context and "Touches auth." in w.context
+    assert head not in w.context and head[:12] in w.context
+
+
+def test_pr_escalation_recheck_skips_coder_and_merges_when_green(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_repo(tmp_path, "recheck")
+    head = _git(repo, "rev-parse", "HEAD")
+    bad = [{"name": "mar", "status": "COMPLETED", "conclusion": "FAILURE"}]
+    gh_file = _install_fake_gh(
+        tmp_path / "gh-recheck",
+        monkeypatch,
+        {**_gh_pr_state(55, head, checks=bad), "title": "Fix header"},
+    )
+    gates = 0
+
+    def handler(ctx: FakeTurnContext) -> None:
+        nonlocal gates
+        assert ctx.active_turn.expects_tool == "submit_gate_decision"
+        gates += 1
+        decision = "request_changes" if gates < 3 else "merge"
+        ctx.call_tool("submit_gate_decision", {"decision": decision, "reason": f"gate-{gates}"})
+        assert not ctx.call_tool("check_done", {}).is_error
+
+    with Engine(
+        state_dir=tmp_path / "st-recheck", agent_layer=_fake_al(handler), workflows=_WORKFLOWS
+    ) as eng:
+        cfg = {
+            "allow_unattended_merge": True,
+            "max_auto_resolutions": 0,
+            "readiness_poll_seconds": 0.01,
+        }
+        jid = eng.start(
+            "ship", {"checkout": repo, "difficulty": "low", "pr_number": 55, "config": cfg}
+        ).job_id
+        w1 = eng.run(jid).pending_waits[0]
+        assert w1.node == "escalate_pr_stuck" and isinstance(w1.wait, waits.ChoiceWait)
+        assert w1.wait.question == "PR #55 is stuck: Fix header"
+        assert [o.id for o in w1.wait.options] == ["recheck", "retry", "abort"]
+
+        # Still-failing recheck returns straight to escalation without launching the coder.
+        eng.reply(jid, w1.wait_id, {"choice": "recheck", "note": "Still checking"})
+        w2 = eng.run(jid).pending_waits[0]
+        assert w2.node == "escalate_pr_stuck" and gates == 2
+
+        gh_data = json.loads(gh_file.read_text(encoding="utf-8"))
+        gh_data["checks"] = [{"name": "mar", "status": "COMPLETED", "conclusion": "SUCCESS"}]
+        gh_file.write_text(json.dumps(gh_data), encoding="utf-8")
+        eng.reply(jid, w2.wait_id, {"choice": "recheck", "note": "Re-ran MAR"})
+        assert eng.run(jid).phase == "completed" and gates == 3
+        assert json.loads(gh_file.read_text(encoding="utf-8"))["state"] == "MERGED"

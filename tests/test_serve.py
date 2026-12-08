@@ -252,12 +252,17 @@ def test_supervisor_max_runners_crash_recording_and_startup_reconcile(tmp_path: 
 
     # Restart finalizes the dead abandoning job and prunes stale waits so j4 can schedule.
     with Supervisor(
-        st, max_runners=2, poll_interval_seconds=60.0, workflows={"demo": wf}, spawner=_spawner
+        st, max_runners=3, poll_interval_seconds=60.0, workflows={"demo": wf}, spawner=_spawner
     ) as sup:
         assert sup.engine.inspect(j3).phase == Phase.ABANDONED
         assert sup.store.list_unanswered_waits(j4) == [] and j4 in handles
-        # Incompatible active job (workflow removed) makes startup fail loudly.
-        sup.engine.start("demo", {"name": "active"})
+        # External CLI write (even interleaved with an HTTP call) is scheduled on poll;
+        # leaving an active job also seeds the incompatible-workflow startup check below.
+        j5 = sup.engine.start("demo", {"name": "active"}).job_id
+        sup._sync_events_and_notify()
+        assert j5 not in handles
+        sup.poll_once()
+        assert j5 in handles
     with (
         pytest.raises(EngineError, match="Incompatible active job"),
         Supervisor(st, max_runners=1, poll_interval_seconds=60.0, workflows={}, spawner=_spawner),
@@ -603,3 +608,26 @@ def test_devices_crud_cors_and_tailscale_discovery(
             == 404
         )
         assert client.get("/api/devices").json()["devices"] == []
+
+
+def test_get_job_artifact_serves_canonical_and_rejects_unsafe(tmp_path: Path) -> None:
+    secret = tmp_path / "secret.txt"
+    secret.write_text("do not leak", encoding="utf-8")
+
+    with Supervisor(tmp_path / "st", max_runners=1, poll_interval_seconds=60.0) as sup:
+        job_id = sup.store.create_job(
+            UUID("00000000-0000-4000-8000-000000000042"),
+            workflow="ship",
+            input_json="{}",
+        ).job_id
+        art_dir = sup.store.artifacts_dir(job_id)
+        (art_dir / "merge-context-a1.md").write_text("# Context\nok", encoding="utf-8")
+        (art_dir / "link.md").symlink_to(secret)
+        app = create_app(sup, settings=ServeSettings())
+        with TestClient(app, base_url="http://127.0.0.1") as client:
+            ok = client.get(f"/api/jobs/{job_id}/artifacts/merge-context-a1.md")
+            assert ok.status_code == 200 and ok.text == "# Context\nok"
+            assert client.get(f"/api/jobs/{job_id}/artifacts/link.md").status_code == 404
+            assert client.get(f"/api/jobs/{job_id}/artifacts/missing.md").status_code == 404
+            assert client.get(f"/api/jobs/{job_id}/artifacts/..%5Csecret.txt").status_code == 400
+            assert client.get(f"/api/jobs/{job_id}/artifacts/..%2Fsecret.txt").status_code == 404

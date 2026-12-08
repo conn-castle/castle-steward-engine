@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import random
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -83,6 +83,11 @@ class Assignment(_AssignmentBase):
 
     reviewers: tuple[AssignedReviewer, ...] = Field(min_length=2)
     candidates: tuple[Candidate, ...] = ()
+
+
+def agent_label(spec: AgentSpec) -> str:
+    """Return a concise `agent/model` (or `agent`) display label."""
+    return f"{spec.agent}/{spec.model}" if spec.model else spec.agent
 
 
 def _fmt_ratio(ratio: float | None) -> str:
@@ -339,7 +344,11 @@ def _select_primary_reviewers(
 
     secondary = [entry for entry in secondary_pool if entry[1].agent not in used_agents]
     if pick := lowest_ratio(secondary, available=available, quota=quota, rng=picker):
-        _add(pick)
+        ratio = quota.for_spec(pick[1]).pace_ratio
+        # Defer over-budget secondary picks to shortfall so lowest_ratio compares them
+        # against remaining top-tier candidates (on-budget, unknown, or less over-budget).
+        if ratio is None or ratio <= _ON_BUDGET_PACE_RATIO:
+            _add(pick)
     return chosen, used_agents
 
 
@@ -365,6 +374,16 @@ def _fill_reviewer_shortfall(
     return added
 
 
+def _reviewer_pools(
+    policy: RoutingPolicy,
+) -> tuple[tuple[tuple[str, AgentSpec], ...], tuple[tuple[str, AgentSpec], ...]]:
+    p = policy.profiles
+    return (
+        (("sol_high", p.sol_high), ("opus_high", p.opus_high), ("neon_high", p.neon_high)),
+        (("grok", p.grok), ("muse", p.muse)),
+    )
+
+
 def select_reviewers(
     *,
     difficulty: Difficulty,
@@ -375,23 +394,14 @@ def select_reviewers(
     rng: random.Random | None = None,
 ) -> tuple[tuple[AssignedReviewer, ...], str]:
     """Select distinct cross-family reviewers with shortfall substitution and >= 2 guarantee."""
-    p = policy.profiles
-    top_tier: tuple[tuple[str, AgentSpec], ...] = (
-        ("sol_high", p.sol_high),
-        ("opus_high", p.opus_high),
-        ("neon_high", p.neon_high),
-    )
-    secondary_pool: tuple[tuple[str, AgentSpec], ...] = (
-        ("grok", p.grok),
-        ("muse", p.muse),
-    )
+    top_tier, secondary_pool = _reviewer_pools(policy)
     picker = rng if rng is not None else random.Random()
     target = 3 if difficulty == "high" else 2
 
     chosen, used_agents = _select_primary_reviewers(
         difficulty=difficulty,
         coder_agent=coder.agent,
-        grok_agent=p.grok.agent,
+        grok_agent=policy.profiles.grok.agent,
         top_tier=top_tier,
         secondary_pool=secondary_pool,
         available=available,
@@ -508,3 +518,83 @@ def assign_agents(
             for name, spec in policy.profiles
         ),
     )
+
+
+def reassign_reviewers(
+    assignment: Assignment,
+    *,
+    policy: RoutingPolicy,
+    available: Mapping[str, AvailableAgent],
+    quota: QuotaSnapshot,
+    burned_agents: Collection[str] = (),
+    completed_profiles: Collection[str] = (),
+    require_reviewer_skills: bool = False,
+    rng: random.Random | None = None,
+) -> tuple[Assignment, tuple[str, ...]]:
+    """Replace blocked or burned reviewer slots via `_fill_reviewer_shortfall` (>= 2 guarantee)."""
+    burned = set(burned_agents)
+    done = set(completed_profiles)
+    surviving: list[AssignedReviewer] = []
+    removed: list[AssignedReviewer] = []
+    for rev in assignment.reviewers:
+        if rev.profile not in done and (
+            rev.agent.agent in burned or quota.for_spec(rev.agent).blocked
+        ):
+            removed.append(rev)
+        else:
+            surviving.append(rev)
+    if not removed:
+        return assignment, ()
+
+    reviewer_available = filter_for_skills(
+        "reviewer", available, required=require_reviewer_skills, min_count=0
+    )
+    top_tier, secondary_pool = _reviewer_pools(policy)
+    used_agents = {
+        assignment.coder.agent,
+        *(r.agent.agent for r in surviving),
+        *(r.agent.agent for r in removed),
+        *burned,
+    }
+    chosen = [(r.profile, r.agent) for r in surviving]
+    added = _fill_reviewer_shortfall(
+        target=len(assignment.reviewers),
+        chosen=chosen,
+        used_agents=used_agents,
+        pool=(*top_tier, *secondary_pool),
+        available=reviewer_available,
+        quota=quota,
+        picker=rng if rng is not None else random.Random(),
+    )
+    if len(chosen) < 2:
+        rem = ", ".join(r.profile for r in removed)
+        left = ", ".join(name for name, _ in chosen) or "none"
+        burned_note = f"; burned={', '.join(sorted(burned))}" if burned else ""
+        raise ValueError(
+            f"Need at least 2 distinct cross-family reviewers for coder {assignment.coder.agent!r} "
+            f"after removing {rem}; found {len(chosen)} ({left}){burned_note} "
+            "(resume once another family is usable, or abandon and run ship)"
+        )
+
+    replacements = [
+        AssignedReviewer(profile=name, agent=resolve_agent(spec, reviewer_available))
+        for name, spec in chosen[len(surviving) :]
+    ]
+    reviewers = (*surviving, *replacements)
+    notes = tuple(
+        f"replaced {prev.profile}->{added[i]}" if i < len(added) else f"dropped {prev.profile}"
+        for i, prev in enumerate(removed)
+    )
+    coder_part = assignment.summary.split("; reviewers=[", 1)[0]
+    parts = [f"{r.profile}({_fmt_ratio(quota.for_spec(r.agent).pace_ratio)})" for r in reviewers]
+    updated = Assignment(
+        coder_profile=assignment.coder_profile,
+        coder=assignment.coder,
+        reviewers=reviewers,
+        summary=f"{coder_part}; reviewers=[{', '.join(parts)}] ({'; '.join(notes)})",
+        candidates=tuple(
+            Candidate(profile=name, available=available.get(spec.agent), quota=quota.for_spec(spec))
+            for name, spec in policy.profiles
+        ),
+    )
+    return updated, notes

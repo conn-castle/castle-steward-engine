@@ -26,7 +26,7 @@ from castle_steward_coding.routing import (
     Difficulty,
     RoutingPolicy,
 )
-from castle_steward_coding.workflow import (
+from castle_steward_coding.workflows import (
     CODE_AND_SHIP_WORKFLOW,
     CODE_WORKFLOW,
     SHIP_WORKFLOW,

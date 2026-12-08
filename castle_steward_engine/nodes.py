@@ -13,7 +13,7 @@ from langgraph.runtime import Runtime
 from langgraph.types import Interrupt, interrupt
 from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 
-from castle_steward_engine.errors import EngineError, IncompleteWorkError
+from castle_steward_engine.errors import EngineError, IncompleteWorkError, TurnFailedError
 from castle_steward_engine.events import (
     AgentWaitOpenedEvent,
     ErrorKind,
@@ -530,6 +530,12 @@ def make_agent_runner(
 ) -> Callable[[Any, Runtime[RunContext]], dict[str, Any]]:
     def _run(state: Any, runtime: Runtime[RunContext]) -> dict[str, Any]:
         _raise_if_draining(runtime)
-        return _validate_state_update(node.name, validators, _run_agent_node(node, state, runtime))
+        try:
+            update = _run_agent_node(node, state, runtime)
+        except TurnFailedError as exc:
+            if node.on_failed is None:
+                raise
+            update = node.on_failed(state, exc)
+        return _validate_state_update(node.name, validators, update)
 
     return _run

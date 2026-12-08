@@ -7,7 +7,16 @@ from pathlib import Path
 
 import pytest
 
-from castle_steward_engine.mcp_server import SessionDir
+from castle_steward_engine.mcp_server import SessionDir, _ask_tool_schema
+from castle_steward_engine.workflow import ASK_TOOL_MODELS
+
+
+def test_ask_tool_schemas_include_field_guidance() -> None:
+    for tool_name, model in ASK_TOOL_MODELS.items():
+        props = _ask_tool_schema(model)["properties"]
+        assert props["question"].get("description"), f"{tool_name} missing question guidance"
+        assert props["context"].get("description"), f"{tool_name} missing context guidance"
+        assert "is_escalation" not in props and "version" not in props
 
 
 def test_session_dir_forwards_pythonpath_when_set(

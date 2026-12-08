@@ -31,7 +31,7 @@ from starlette.middleware import Middleware
 from starlette.middleware.cors import CORSMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
+from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -50,7 +50,7 @@ from castle_steward_engine.review_bridge import ReviewBridge
 from castle_steward_engine.status import Phase
 from castle_steward_engine.store import normalize_device_url
 from castle_steward_engine.supervisor import Supervisor
-from castle_steward_engine.waits import NonBlankStr
+from castle_steward_engine.waits import NonBlankStr, is_safe_artifact_name
 
 logger = logging.getLogger(__name__)
 
@@ -179,6 +179,30 @@ async def _validate_body[M: BaseModel](model_cls: type[M], request: Request) -> 
         return model_cls.model_validate_json(await request.body())
     except (ValidationError, UnicodeDecodeError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+_MAX_ARTIFACT_VIEW_BYTES = 512 * 1024
+
+
+def _read_job_artifact(store: Any, job_id: UUID, name: str) -> str:
+    """Read a plain non-symlink file from `job_id`'s canonical artifacts directory."""
+    store.get_job(job_id)
+    if not is_safe_artifact_name(name):
+        raise HTTPException(status_code=400, detail="Invalid artifact filename")
+    artifacts_dir = store.job_dir.artifacts_root / str(job_id)
+    target = artifacts_dir / name
+    if (
+        not artifacts_dir.is_dir()
+        or target.is_symlink()
+        or target.resolve().parent != artifacts_dir.resolve()
+        or not target.is_file()
+    ):
+        raise HTTPException(status_code=404, detail=f"Artifact not found: {name}")
+    with target.open("rb") as fh:
+        raw = fh.read(_MAX_ARTIFACT_VIEW_BYTES + 1)
+    truncated = len(raw) > _MAX_ARTIFACT_VIEW_BYTES
+    text = raw[:_MAX_ARTIFACT_VIEW_BYTES].decode("utf-8", errors="replace")
+    return f"{text}\n\n[Truncated at {_MAX_ARTIFACT_VIEW_BYTES // 1024} KiB]" if truncated else text
 
 
 def _json_error_handler(status_code: int) -> Any:
@@ -432,6 +456,12 @@ class _ApiHandlers:
             }
         )
 
+    async def get_job_artifact(self, request: Request) -> Response:
+        job_id: UUID = request.path_params["job_id"]
+        name: str = request.path_params["name"]
+        text = await run_in_threadpool(_read_job_artifact, self._supervisor.store, job_id, name)
+        return PlainTextResponse(text, media_type="text/plain; charset=utf-8")
+
     async def post_reply(self, request: Request) -> Response:
         job_id: UUID = request.path_params["job_id"]
         wait_id: str = request.path_params["wait_id"]
@@ -543,6 +573,9 @@ def create_app(
         Route("/api/jobs", handlers.post_jobs, methods=["POST"]),
         Route("/api/jobs/{job_id:uuid}", handlers.get_job, methods=["GET"]),
         Route("/api/jobs/{job_id:uuid}/events", handlers.get_job_events, methods=["GET"]),
+        Route(
+            "/api/jobs/{job_id:uuid}/artifacts/{name}", handlers.get_job_artifact, methods=["GET"]
+        ),
         Route(
             "/api/jobs/{job_id:uuid}/waits/{wait_id}/reply", handlers.post_reply, methods=["POST"]
         ),

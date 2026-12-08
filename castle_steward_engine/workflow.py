@@ -13,7 +13,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
-from castle_steward_engine.errors import WorkflowNotFoundError
+from castle_steward_engine.errors import TurnFailedError, WorkflowNotFoundError
 from castle_steward_engine.waits import (
     ChoiceReply,
     ChoiceWait,
@@ -377,9 +377,18 @@ class Graph[S: BaseModel]:
         ask: Callable[[Any], Turn],
         then: Callable[[Any, R], dict[str, Any]],
         check: str | None = None,
+        on_failed: Callable[[Any, TurnFailedError], dict[str, Any]] | None = None,
     ) -> Self:
         self._register_node(
-            AgentNode(name=name, role=role, expects=expects, ask=ask, then=then, check=check)
+            AgentNode(
+                name=name,
+                role=role,
+                expects=expects,
+                ask=ask,
+                then=then,
+                check=check,
+                on_failed=on_failed,
+            )
         )
         return self
 
@@ -660,6 +669,7 @@ class AgentNode:
     ask: Callable[[Any], Turn]
     then: Callable[[Any, Any], dict[str, Any]]
     check: str | None = None
+    on_failed: Callable[[Any, TurnFailedError], dict[str, Any]] | None = None
 
 
 @dataclass(frozen=True)

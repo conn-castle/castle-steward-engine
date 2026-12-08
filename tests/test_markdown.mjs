@@ -99,9 +99,9 @@ test("escapes HTML and limits links to explicit HTTP(S) destinations", () => {
   ].join("\n\n");
   assert.equal(renderMarkdown(source), [
     "<p>&lt;img src=&quot;example&quot;&gt; &amp;lt;b&amp;gt;</p>",
-    '<p><a href="https://example.test/?a=&quot;x&quot;&amp;b=y" target="_blank" rel="noopener noreferrer"><strong>Link</strong></a></p>',
-    '<p><a href="http://example.test/a(b)" target="_blank" rel="noopener noreferrer">HTTP</a></p>',
-    '<p><a href="https://example.test/it&#39;s" target="_blank" rel="noopener noreferrer">Apostrophe</a></p>',
+    '<p><a class="ext-link" href="https://example.test/?a=&quot;x&quot;&amp;b=y" target="_blank" rel="noopener noreferrer"><strong>Link</strong></a></p>',
+    '<p><a class="ext-link" href="http://example.test/a(b)" target="_blank" rel="noopener noreferrer">HTTP</a></p>',
+    '<p><a class="ext-link" href="https://example.test/it&#39;s" target="_blank" rel="noopener noreferrer">Apostrophe</a></p>',
     "<p>[Invalid host](https://exa&lt;mple.test)</p>",
     "<p>[Script](javascript:example)</p>", "<p>[Encoded](https&amp;#58;//example.test)</p>",
     "<p>[Relative](//example.test)</p>", "<p>![Image](https://example.test/image.png)</p>",

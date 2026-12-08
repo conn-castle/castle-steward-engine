@@ -647,17 +647,72 @@ function renderList() {
 
 // --- Render: Detail, Thread & Wait Dock ---
 
-function renderRef(ref) {
+const EXT_LINK_ICON = `<svg class="ext-link-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.5 3H3a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1V9.5"/><path d="M9.5 2H14v4.5"/><path d="M14 2L7.5 8.5"/></svg>`;
+const DOC_ICON = `<svg class="ref-link-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 2H4a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V5.5L9.5 2z"/><path d="M9.5 2v3.5H13"/><path d="M5.5 8.5h5M5.5 11h3.5"/></svg>`;
+
+function waitStepLabel(node) {
+  let raw = String(node || "");
+  if (raw.startsWith("escalate_")) raw = raw.slice("escalate_".length);
+  else if (raw.startsWith("ask_")) raw = raw.slice("ask_".length);
+  return humanizeNode(raw);
+}
+
+function relativeDisplayPath(rawPath, checkout) {
+  const path = String(rawPath || "");
+  const root = String(checkout || "").replace(/\/+$/, "");
+  if (root && path.startsWith(`${root}/`)) return path.slice(root.length + 1);
+  const marker = "/.agent-layer/";
+  const idx = path.lastIndexOf(marker);
+  if (idx !== -1) return path.slice(idx + 1);
+  const parts = path.split("/").filter(Boolean);
+  return parts.length > 2 ? `…/${parts.slice(-2).join("/")}` : path;
+}
+
+function waitAgentLabel(waitId) {
+  for (let i = state.selectedEvents.length - 1; i >= 0; i -= 1) {
+    const ev = state.selectedEvents[i];
+    if (ev.type === "agent_wait_opened" && ev.wait_id === waitId && ev.agent) {
+      return formatAgentModel(ev.agent);
+    }
+  }
+  return null;
+}
+
+function renderRef(ref, job = state.selectedJob) {
   if (!ref || typeof ref !== "object") return "";
+  const checkout = job?.state?.input?.checkout || "";
   if (ref.type === "link") {
     const href = safeHref(ref.url);
     const label = ref.label || ref.url;
-    return href ? `<a href="${escHtml(href)}" target="_blank" rel="noopener noreferrer">${escHtml(label)}</a>` : `<span>${escHtml(label)}</span>`;
+    return href
+      ? `<a class="ext-link" href="${escHtml(href)}" target="_blank" rel="noopener noreferrer"><span>${escHtml(label)}</span>${EXT_LINK_ICON}</a>`
+      : `<span>${escHtml(label)}</span>`;
   }
-  if (ref.type === "file" || ref.type === "patch") return `<code>${escHtml(ref.label ? `${ref.label}: ${ref.path}` : ref.path)}</code>`;
-  if (ref.type === "commit_diff") return `<code>${escHtml(ref.label ? `${ref.label}: ` : "")}${escHtml(ref.repo)} (${escHtml(ref.base)}${ref.merge_base ? "..." : ".."}${escHtml(ref.head)})</code>`;
-  if (ref.type === "working_tree_diff") return `<code>${escHtml(ref.label ? `${ref.label}: ` : "")}${escHtml(ref.repo)} (vs ${escHtml(ref.base)})</code>`;
+  if (ref.type === "artifact") {
+    const label = ref.label || ref.name;
+    if (job?.job_id) {
+      return `<button type="button" class="ref-link" data-view-artifact="${escHtml(ref.name)}" data-view-label="${escHtml(label)}" title="${escHtml(ref.name)}">${DOC_ICON}<span>${escHtml(label)}</span></button>`;
+    }
+    return `<code>${escHtml(label)}</code>`;
+  }
+  if (ref.type === "file" || ref.type === "patch") {
+    const rel = relativeDisplayPath(ref.path, checkout);
+    return `<code title="${escHtml(rel)}">${escHtml(ref.label ? `${ref.label}: ${rel}` : rel)}</code>`;
+  }
+  if (ref.type === "commit_diff") {
+    const range = `${ref.base}${ref.merge_base ? "..." : ".."}${ref.head}`;
+    const repo = relativeDisplayPath(ref.repo, "");
+    return `<code>${escHtml(ref.label || `${repo} (${range})`)}</code>`;
+  }
+  if (ref.type === "working_tree_diff") {
+    const repo = relativeDisplayPath(ref.repo, "");
+    return `<code>${escHtml(ref.label || `${repo} (vs ${ref.base})`)}</code>`;
+  }
   return "";
+}
+
+function joinRefs(refs, job = state.selectedJob) {
+  return (refs || []).map((r) => renderRef(r, job)).filter(Boolean).join(`<span class="ref-sep" aria-hidden="true">·</span>`);
 }
 
 function buildTimelineItems(events) {
@@ -878,16 +933,17 @@ function renderTimelineItem(item) {
       </div>`;
   }
   if (ev.type.startsWith("job_")) return `<div class="stage-line">${escHtml(ev.type.replaceAll("_", " "))} · ${escHtml(time)}</div>`;
-  if (ev.type === "wait_withdrawn") return `<div class="sys-note"${nodeAttr}>Wait withdrawn on ${escHtml(humanizeNode(ev.node))} · ${escHtml(time)}</div>`;
+  if (ev.type === "wait_withdrawn") return `<div class="sys-note"${nodeAttr}>Wait withdrawn on ${escHtml(waitStepLabel(ev.node))} · ${escHtml(time)}</div>`;
   if (ev.type === "wait_opened" || ev.type === "agent_wait_opened") {
     const w = ev.wait || {};
-    const nodeLabel = humanizeNode(ev.node) + (item.nodeTotal > 1 ? ` · Round ${item.round}` : "");
+    const stepName = waitStepLabel(ev.node);
+    const nodeLabel = stepName + (item.nodeTotal > 1 ? ` · Round ${item.round}` : "");
     const who = ev.type === "agent_wait_opened" && ev.agent ? `${nodeLabel} · ${formatAgentModel(ev.agent)}` : nodeLabel;
     const targetRef = w.diff || w.page || null;
-    const links = (w.links || []).map(renderRef).filter(Boolean).join(" · ");
+    const links = joinRefs(w.links);
     return `
       <div class="msg agent"${nodeAttr}>
-        <div class="msg-by">${escHtml(who)} · ${escHtml((w.type || "wait").replaceAll("_", " "))} · ${escHtml(time)}</div>
+        <div class="msg-by">${w.is_escalation ? "Escalation · " : ""}${escHtml(who)} · ${escHtml(time)}</div>
         <div class="bubble">
           ${markdownBlock(w.question, `event:${ev.seq}:prompt`)}
           ${w.context ? markdownBlock(w.context, `event:${ev.seq}:context`, "bubble-detail") : ""}
@@ -906,7 +962,7 @@ function renderTimelineItem(item) {
       const n = Array.isArray(r.comments) ? r.comments.length : 0;
       body = `<strong>${r.approved ? "Approved" : "Changes requested"}</strong>${n ? ` · ${n} comment${n === 1 ? "" : "s"}` : ""}${r.summary ? markdownBlock(r.summary, id, "bubble-detail") : ""}`;
     }
-    return `<div class="msg human"${nodeAttr}><div class="msg-by">You · ${escHtml(humanizeNode(ev.node))} · ${escHtml(time)}</div><div class="bubble">${body}</div></div>`;
+    return `<div class="msg human"${nodeAttr}><div class="msg-by">You · ${escHtml(waitStepLabel(ev.node))} · ${escHtml(time)}</div><div class="bubble">${body}</div></div>`;
   }
   return `<div class="sys-note">${escHtml(ev.type)} · ${escHtml(time)}</div>`;
 }
@@ -963,9 +1019,10 @@ function buildWaitDock(dev, job) {
   const w = active.wait;
   const draft = getDraft(dev.id, job.job_id, active.wait_id);
   const tabs = waits.length > 1
-    ? `<div class="wait-tabs">${waits.map((it, i) => `<button type="button" class="wait-tab ${it.wait_id === active.wait_id ? "active" : ""}" data-wait-tab="${escHtml(it.wait_id)}">${i + 1}. ${escHtml(it.node)}</button>`).join("")}</div>`
+    ? `<div class="wait-tabs">${waits.map((it, i) => `<button type="button" class="wait-tab ${it.wait_id === active.wait_id ? "active" : ""}" data-wait-tab="${escHtml(it.wait_id)}">${i + 1}. ${escHtml(waitStepLabel(it.node))}</button>`).join("")}</div>`
     : "";
-  const links = w.links?.length ? `<div class="wait-links">${w.links.map(renderRef).filter(Boolean).join(" · ")}</div>` : "";
+  const renderedLinks = joinRefs(w.links, job);
+  const links = renderedLinks ? `<div class="wait-links">${renderedLinks}</div>` : "";
 
   let composer = "";
   if (w.type === "text") {
@@ -991,12 +1048,12 @@ function buildWaitDock(dev, job) {
       </form>`;
   } else if (w.type === "code_review" || w.type === "html_review") {
     const targetRef = w.type === "code_review" ? w.diff : w.page;
-    const label = w.type === "code_review" ? "Open Code Review \u2197" : "Open HTML Review \u2197";
+    const label = w.type === "code_review" ? "Open Code Review" : "Open HTML Review";
     composer = `
-      <div class="wait-dock-ctx">Target: ${renderRef(targetRef)}</div>
+      <div class="wait-dock-ctx">Target: ${renderRef(targetRef, job)}</div>
       <form id="waitReplyForm" class="wait-form-col" data-wait-id="${escHtml(active.wait_id)}">
         <div class="compose-row">
-          <button type="button" class="primary" data-open-review="${escHtml(active.wait_id)}">${label}</button>
+          <button type="button" class="primary ext-link" data-open-review="${escHtml(active.wait_id)}"><span>${label}</span>${EXT_LINK_ICON}</button>
           <button type="button" class="secondary" data-review-approve="true">Quick Approve</button>
           <button type="button" class="secondary" data-review-approve="false">Request Changes</button>
           <span class="wait-links" id="openReviewLink"></span>
@@ -1005,12 +1062,24 @@ function buildWaitDock(dev, job) {
       </form>`;
   }
 
+  const stepLabel = waitStepLabel(active.node);
+  const agentLabel = waitAgentLabel(active.wait_id);
+  const badgeHtml = w.is_escalation
+    ? `<span class="wait-badge">Escalation</span>`
+    : agentLabel
+      ? `<span class="wait-badge agent-ask">Question</span>`
+      : "";
+  const headingText = agentLabel ? `${agentLabel} · ${stepLabel}` : stepLabel;
+
   return `
     <div class="wait-dock">
       ${tabs}
       <div class="wait-dock-head">
-        <span>${w.is_escalation ? "Escalation · " : ""}${escHtml(active.node)} · ${escHtml(w.type)}</span>
-        <span>${escHtml(formatAge(active.opened_at))}</span>
+        <span class="wait-dock-title">
+          ${badgeHtml}
+          <span class="wait-step-label">${escHtml(headingText)}</span>
+        </span>
+        <span class="wait-age">${escHtml(formatAge(active.opened_at))}</span>
       </div>
       ${markdownBlock(w.question, `dock:prompt:${active.wait_id}`, "wait-dock-prompt")}
       ${w.context ? markdownBlock(w.context, `dock:context:${active.wait_id}`, "wait-dock-ctx") : ""}
@@ -1082,7 +1151,7 @@ function renderDetail(forceDock = false) {
   $("detailError").innerHTML = errText ? `<div class="error-banner" role="alert">${escHtml(errText)}</div>` : "";
   $("detailWarnings").innerHTML = renderWarningsPanel(warnings);
 
-  const sig = `${dev.id}|${job.job_id}|${state.selectedWaitId || ""}|${unansweredWaits().map((w) => `${w.wait_id}:${w.wait.version || ""}`).join(",")}`;
+  const sig = `${dev.id}|${job.job_id}|${state.selectedWaitId || ""}|${unansweredWaits().map((w) => `${w.wait_id}:${w.wait.version || ""}:${waitAgentLabel(w.wait_id) || ""}`).join(",")}`;
   if (forceDock || sig !== state.dockSignature) {
     state.dockSignature = sig;
     $("detailDock").innerHTML = buildWaitDock(dev, job);
@@ -1092,7 +1161,8 @@ function renderDetail(forceDock = false) {
 
 // --- Actions & Modals ---
 
-function openModal(html) {
+function openModal(html, { wide = false } = {}) {
+  $("modalBody").classList.toggle("wide", wide);
   $("modalBody").innerHTML = html;
   $("modalBg").classList.add("open");
   $("modalBg").setAttribute("aria-hidden", "false");
@@ -1102,7 +1172,40 @@ function closeModal() {
   state.modal = null;
   $("modalBg").classList.remove("open");
   $("modalBg").setAttribute("aria-hidden", "true");
+  $("modalBody").classList.remove("wide");
   $("modalBody").innerHTML = "";
+}
+
+async function openArtifactViewer(name, label) {
+  const dev = selectedDevice();
+  const job = state.selectedJob;
+  if (!dev || !job) return;
+  const reqId = Symbol("artifact");
+  state.modal = { kind: "view_artifact", reqId };
+  openModal(
+    `<h3>${escHtml(label || name)}</h3>
+     <div class="file-modal-path">${escHtml(name)}</div>
+     <pre class="file-modal-body" id="fileModalBody">Loading...</pre>
+     <div class="modal-foot"><button type="button" class="secondary" id="modalCancelBtn">Close</button></div>`,
+    { wide: true },
+  );
+  try {
+    const res = await fetch(`${dev.baseUrl}/api/jobs/${job.job_id}/artifacts/${encodeURIComponent(name)}`);
+    const text = await res.text();
+    if (state.modal?.reqId !== reqId) return;
+    const body = $("fileModalBody");
+    if (!body) return;
+    if (!res.ok) {
+      let msg = `${res.status} ${res.statusText}`;
+      try { msg = JSON.parse(text).message || msg; } catch {}
+      body.textContent = `Could not load artifact: ${msg}`;
+      return;
+    }
+    body.textContent = text;
+  } catch (err) {
+    if (state.modal?.reqId !== reqId) return;
+    if ($("fileModalBody")) $("fileModalBody").textContent = `Could not load artifact: ${err.message}`;
+  }
 }
 
 function renderConnectedDevicesList() {
@@ -1380,6 +1483,11 @@ function wireEvents() {
     if (ctrl) { runControlAction(ctrl.dataset.control); return; }
     const waitTab = e.target.closest("[data-wait-tab]");
     if (waitTab) { state.selectedWaitId = waitTab.dataset.waitTab; renderDetail(true); return; }
+    const viewArtBtn = e.target.closest("[data-view-artifact]");
+    if (viewArtBtn) {
+      openArtifactViewer(viewArtBtn.dataset.viewArtifact, viewArtBtn.dataset.viewLabel);
+      return;
+    }
     const openReviewBtn = e.target.closest("[data-open-review]");
     const dev = selectedDevice();
     if (openReviewBtn && dev && state.selectedJob) {
@@ -1395,7 +1503,7 @@ function wireEvents() {
           if (!href) throw new Error("Review launcher returned an invalid URL");
           if (popup && !popup.closed) popup.location.href = href;
           if (state.selectedDeviceId === dev.id && state.selectedJobId === jobId && $("openReviewLink")) {
-            $("openReviewLink").innerHTML = `<a href="${escHtml(href)}" target="_blank" rel="noopener noreferrer">Open active review \u2197</a>`;
+            $("openReviewLink").innerHTML = `<a class="ext-link" href="${escHtml(href)}" target="_blank" rel="noopener noreferrer"><span>Open active review</span>${EXT_LINK_ICON}</a>`;
           }
         })
         .catch((err) => {

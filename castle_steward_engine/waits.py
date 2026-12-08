@@ -54,20 +54,54 @@ class File(BaseModel):
     model_config = _WAIT_MODEL_CONFIG
 
     type: Literal["file"] = "file"
-    path: _NonBlankPath
+    path: _NonBlankPath = Field(description="Absolute path to the file.")
     label: NonBlankStr | None = None
 
 
+def is_safe_artifact_name(name: str) -> bool:
+    """Return True iff `name` is a single plain filename without path separators or NUL bytes."""
+    return (
+        bool(name)
+        and "\x00" not in name
+        and "/" not in name
+        and "\\" not in name
+        and name not in (".", "..")
+        and Path(name).name == name
+    )
+
+
+class Artifact(BaseModel):
+    """Job-scoped artifact file stored under the job's artifacts directory."""
+
+    model_config = _WAIT_MODEL_CONFIG
+
+    type: Literal["artifact"] = "artifact"
+    name: NonBlankStr = Field(description="Plain filename within the job's artifacts directory.")
+    label: NonBlankStr | None = None
+
+    @model_validator(mode="after")
+    def _validate_filename(self) -> Artifact:
+        if not is_safe_artifact_name(self.name):
+            raise ValueError(f"Artifact name must be a plain filename, got {self.name!r}")
+        return self
+
+
 class CommitDiff(BaseModel):
-    """Git commit-range comparison (`base..head`, or `base...head` when `merge_base=True`)."""
+    """Git commit-range comparison between `base` and `head`."""
 
     model_config = _WAIT_MODEL_CONFIG
 
     type: Literal["commit_diff"] = "commit_diff"
-    repo: _NonBlankPath
+    repo: _NonBlankPath = Field(description="Absolute path to the Git checkout.")
     base: NonBlankStr
     head: NonBlankStr
-    merge_base: bool = False
+    merge_base: bool = Field(
+        default=False,
+        description=(
+            "If true, diff `head` from where it branched off `base` "
+            "(PR-style, ignoring newer commits on `base`)."
+        ),
+    )
     label: NonBlankStr | None = None
 
 
@@ -77,7 +111,7 @@ class WorkingTreeDiff(BaseModel):
     model_config = _WAIT_MODEL_CONFIG
 
     type: Literal["working_tree_diff"] = "working_tree_diff"
-    repo: _NonBlankPath
+    repo: _NonBlankPath = Field(description="Absolute path to the Git checkout.")
     base: NonBlankStr = "HEAD"
     label: NonBlankStr | None = None
 
@@ -88,12 +122,13 @@ class PatchFile(BaseModel):
     model_config = _WAIT_MODEL_CONFIG
 
     type: Literal["patch"] = "patch"
-    path: _NonBlankPath
+    path: _NonBlankPath = Field(description="Absolute path to the patch file.")
     label: NonBlankStr | None = None
 
 
 Reference = Annotated[
-    Link | File | CommitDiff | WorkingTreeDiff | PatchFile, Field(discriminator="type")
+    Link | File | Artifact | CommitDiff | WorkingTreeDiff | PatchFile,
+    Field(discriminator="type"),
 ]
 CodeDiff = Annotated[CommitDiff | WorkingTreeDiff | PatchFile, Field(discriminator="type")]
 HtmlTarget = Annotated[File | Link, Field(discriminator="type")]
@@ -117,7 +152,10 @@ class Option(BaseModel):
 
     id: NonBlankStr
     label: NonBlankStr
-    note: NotePolicy = NotePolicy.NONE
+    note: NotePolicy = Field(
+        default=NotePolicy.NONE,
+        description="Whether the human can attach a free-text note when choosing this option.",
+    )
 
 
 class DiffSide(StrEnum):
@@ -192,9 +230,20 @@ class _WaitBase(BaseModel):
 
     model_config = _WAIT_MODEL_CONFIG
 
-    question: NonBlankStr
-    context: NonBlankStr | None = None
-    links: tuple[Reference, ...] = ()
+    question: NonBlankStr = Field(
+        description=(
+            "Short question or headline shown at the top of the prompt. "
+            "Put background details, tradeoffs, and code snippets in `context`."
+        )
+    )
+    context: NonBlankStr | None = Field(
+        default=None,
+        description="Optional Markdown background details, tradeoffs, or code snippets.",
+    )
+    links: tuple[Reference, ...] = Field(
+        default=(),
+        description="Optional URLs, local files, or Git diffs relevant to the ask.",
+    )
     is_escalation: bool = False
     version: NonBlankStr | None = None
 
@@ -350,6 +399,7 @@ def validate_wait_reply(wait: Wait, value: Any) -> WaitReply:
 
 
 __all__ = [
+    "Artifact",
     "ChoiceReply",
     "ChoiceWait",
     "CodeComment",
