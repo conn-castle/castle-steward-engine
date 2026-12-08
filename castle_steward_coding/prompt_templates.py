@@ -30,7 +30,7 @@ Call `submit_assessment` with your `difficulty` determination, then confirm with
 IMPLEMENT = """
 Implement the task below. Before editing files, use `ask` if the task leaves a genuine architectural or product tradeoff where a wrong choice would be costly to undo, or if it requires an unspecified new public module or contract (include a short ~15-line type/API skeleton to confirm); otherwise implement directly.
 
-Reuse existing code and established patterns where appropriate, and evolve awkward existing types or boundaries at the source instead of building local workarounds. Before committing:
+Reuse existing code and established patterns where appropriate, and evolve awkward existing types or boundaries at the source instead of building local workarounds. Keep changes minimal and proportional to the task; do not add speculative fallbacks or abstractions. Before committing:
 - Simplify the changes without altering required behavior or broadening scope: remove unnecessary complexity, duplication, dead code, premature abstractions, and tests that cannot detect a realistic product defect.
 - Run appropriate checks for your final changes and fix any failures; reuse valid results when the tree has not changed.
 - Check completion against every requirement in the task; passing tests are supporting evidence, not proof of completion.
@@ -54,11 +54,11 @@ In addition to a general review, pay particular attention to:
 - unmet requirements, out-of-scope changes, or broken public/internal contracts
 - correctness defects, error paths, and regressions across affected integration paths
 - security, safety, reliability, concurrency, data-integrity, or rollback hazards
-- unnecessary complexity, duplication, dead code, or duplicate state
+- unnecessary complexity, duplication, dead code, duplicate state, or speculative edge-case fallbacks not justified by the task
 - local workarounds around awkward existing types or methods instead of fixing them at the source
 - boilerplate classes or helpers created only for literal rule compliance (empty markers, repeated field blocks, thin wrappers)
 - anything that doesn't match the code around it
-- missing behavioral tests for key paths and failures, or tautological tests that would pass despite a realistic defect
+- missing behavioral tests for key paths and failures, tautological tests that would pass despite a realistic defect, or oversized test suites
 
 Classify each finding into one of two lists (do not expand the task's scope):
 - `blocking_findings` — Concrete, actionable in-scope defects that must be fixed before shipping (such as unmet requirements, correctness or reliability bugs, flawed design, security or data-integrity hazards, broken contracts, missing key-path verification, or material over-engineering).
