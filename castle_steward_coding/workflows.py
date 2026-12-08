@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from castle_steward_coding import code, github, models, review, ship
-from castle_steward_engine import END, Graph, JobInfo, JobLabel, Workflow
+from castle_steward_engine import END, Graph, JobInfo, JobLabel, Workflow, waits
 
 
 def _build_code_and_ship_graph() -> Graph[models.CodeAndShipState]:
@@ -109,12 +109,42 @@ def coding_label(job_input: models._CheckoutInput) -> JobLabel:
     return JobLabel(group=group, title=title, target_path=str(job_input.checkout))
 
 
+def coding_diff(state: models.CodeStateBase | models.ShipState) -> waits.CodeDiff | None:
+    """Derive a view-only diff target for coding and ship workflow states."""
+    checkout = state.input.checkout
+    if not checkout.is_dir():
+        return None
+    if isinstance(state, models.ShipState) and state.pr and state.pr.current.readiness:
+        readiness = state.pr.current.readiness
+        head = state.revisions[-1].head_sha if state.revisions else readiness.head_sha
+        if readiness.base_branch and head:
+            return waits.CommitDiff(
+                repo=checkout,
+                base=readiness.base_branch,
+                head=head,
+                merge_base=True,
+                label=f"Diff {readiness.base_branch}..{github.short_sha(head)}",
+            )
+    if state.revisions:
+        base = state.revisions[0].base_sha
+        head = state.revisions[-1].head_sha
+        if head != base:
+            return waits.CommitDiff(
+                repo=checkout,
+                base=base,
+                head=head,
+                label=f"Diff {github.short_sha(base)}..{github.short_sha(head)}",
+            )
+    return waits.WorkingTreeDiff(repo=checkout, label="Working tree diff")
+
+
 CODE_AND_SHIP_WORKFLOW = Workflow(
     name="code-and-ship",
     input=models.CodeInput,
     state=models.CodeAndShipState,
     graph=_build_code_and_ship_graph(),
     label=coding_label,
+    diff=coding_diff,
 )
 CODE_WORKFLOW = Workflow(
     name="code",
@@ -122,6 +152,7 @@ CODE_WORKFLOW = Workflow(
     state=models.CodeState,
     graph=_build_code_graph(),
     label=coding_label,
+    diff=coding_diff,
 )
 SHIP_WORKFLOW = Workflow(
     name="ship",
@@ -129,4 +160,5 @@ SHIP_WORKFLOW = Workflow(
     state=models.ShipState,
     graph=_build_ship_graph(),
     label=coding_label,
+    diff=coding_diff,
 )

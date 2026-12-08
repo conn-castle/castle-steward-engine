@@ -7,6 +7,7 @@ import logging
 import sqlite3
 import threading
 from collections.abc import Mapping
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, cast
 from uuid import UUID, uuid4
@@ -59,7 +60,7 @@ from castle_steward_engine.turns import (
     drain_reason_for_desired_state,
     error_kind_for,
 )
-from castle_steward_engine.waits import Wait, WaitReply, validate_wait_reply
+from castle_steward_engine.waits import CodeDiff, Wait, WaitReply, validate_wait_reply
 from castle_steward_engine.workflow import Workflow, load_workflow, load_workflows
 
 _JSON_ADAPTER: TypeAdapter[Any] = TypeAdapter(Any)
@@ -241,12 +242,17 @@ class Engine:
             last_error=resolved_job.last_error,
             has_unanswered_waits=any(not wait.answered for wait in pending_waits),
         )
+        diff: CodeDiff | None = None
+        if (wf := self._workflows.get(resolved_job.workflow)) is not None:
+            with suppress(ValidationError):
+                diff = wf.resolve_diff(snapshot.values)
         return JobStatus(
             job_id=resolved_job.job_id,
             workflow=resolved_job.workflow,
             group=resolved_job.group_name,
             title=resolved_job.title,
             target_path=resolved_job.target_path,
+            diff=diff,
             phase=phase,
             desired_state=resolved_job.desired_state,
             last_error=resolved_job.last_error,
@@ -621,6 +627,13 @@ class Engine:
     def inspect(self, job_id: UUID) -> JobStatus:
         """Non-blocking snapshot of job phase, pending waits, active turns, and state."""
         return self._snapshot_status(job_id, running=self.store.is_running(job_id))
+
+    def resolve_job_diff(self, job_id: UUID) -> CodeDiff | None:
+        """Resolve the view-only `CodeDiff` target for `job_id`, or None if unavailable."""
+        job = self.store.get_job(job_id)
+        workflow = self._get_workflow(job.workflow)
+        snapshot = self._get_graph(workflow).get_state(cast(Any, self._thread_config(job_id)))
+        return workflow.resolve_diff(snapshot.values)
 
     def check_active_jobs(self) -> CheckResult:
         """Verify every active job's checkpoint loads cleanly against the current workflow code."""

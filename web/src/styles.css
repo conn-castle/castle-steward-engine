@@ -221,6 +221,11 @@ section.detail-pane { display: flex; flex-direction: column; min-height: 0; min-
 .tl-step.failed .tl-icon { color: var(--danger); background: transparent; width: auto; height: auto; }
 .tl-step.cancelled .tl-icon { color: var(--text-3); background: transparent; width: auto; height: auto; }
 .tl-step-name { font-weight: 500; }
+.tl-step-group { display: flex; flex-direction: column; gap: 2px; }
+.tl-step-group-toggle { width: 100%; background: transparent; border: 0; border-left: 2px solid var(--line-soft); text-align: left; cursor: pointer; font-family: inherit; }
+.tl-step-group-toggle:hover { background: var(--list-hover); }
+.tl-group-caret { color: var(--text-3); font-size: 11px; margin-left: 2px; }
+.tl-step-group-items { display: flex; flex-direction: column; gap: 2px; margin-left: 14px; }
 
 .tl-card { background: var(--elev); border: 1px solid var(--line-soft); border-left: 3px solid var(--line); border-radius: var(--radius-ctl); padding: 9px 12px; display: flex; flex-direction: column; gap: 6px; }
 .tl-card.done { border-left-color: var(--ok); }

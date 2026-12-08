@@ -26,6 +26,7 @@ from pydantic import TypeAdapter, ValidationError
 from castle_steward_engine.errors import EngineError, JobStateError, UnknownWaitError
 from castle_steward_engine.supervisor import Supervisor
 from castle_steward_engine.waits import (
+    CodeDiff,
     CodeReviewWait,
     CommitDiff,
     File,
@@ -268,15 +269,41 @@ class ReviewBridge:
 
         threading.Thread(target=_watch, daemon=True, name=f"review-{job_id}").start()
 
-    def _launch_code(
+    def open_diff(
         self,
-        key: tuple[UUID, str],
-        wait: CodeReviewWait,
-        session: _Session,
+        job_id: UUID,
+        diff: CodeDiff,
         *,
-        return_url: str | None,
-        tailscale: bool,
+        return_url: str | None = None,
+        tailscale: bool = False,
     ) -> str:
+        """Open a fresh view-only `code_review.py --read-only` diff, replacing any prior one."""
+        key = (job_id, "diff")
+        session = _Session(kind="code")
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Review bridge is shutting down")
+            prev = self._sessions.get(key)
+            if prev is not None:
+                prev.done = True
+            self._sessions[key] = session
+        if prev is not None and prev.url:
+            _cancel_code_review(prev.url)
+        try:
+            url, _ = self._start_code_review(
+                diff, read_only=True, return_url=return_url, tailscale=tailscale
+            )
+            with self._lock:
+                if self._closed or self._sessions.get(key) is not session:
+                    _cancel_code_review(url)
+                    raise RuntimeError("Diff session was superseded or bridge is shutting down")
+                session.url = url
+            return url
+        except Exception:
+            self._drop(key, session)
+            raise
+
+    def _code_review_env(self) -> tuple[str, Path, Path]:
         script = _find_script(self._skills_dir, _CODE_SCRIPT)
         py = (
             sys.executable
@@ -285,6 +312,17 @@ class ReviewBridge:
         )
         state_dir = self._state_dir / "code"
         state_dir.mkdir(parents=True, exist_ok=True)
+        return py, script, state_dir
+
+    def _start_code_review(
+        self,
+        diff: CodeDiff,
+        *,
+        read_only: bool,
+        return_url: str | None,
+        tailscale: bool,
+    ) -> tuple[str, str]:
+        py, script, state_dir = self._code_review_env()
         cmd = [
             py,
             "-B",
@@ -292,8 +330,10 @@ class ReviewBridge:
             "--state-dir",
             str(state_dir),
             "start",
-            *_diff_args(wait.diff),
+            *_diff_args(diff),
         ]
+        if read_only:
+            cmd.append("--read-only")
         if tailscale:
             cmd.append("--tailscale")
         if return_url:
@@ -311,7 +351,21 @@ class ReviewBridge:
                 f"code_review.py start failed: {started.stderr.strip() or started.stdout.strip()}"
             )
         info = json.loads(started.stdout)
-        url, review_id = str(info["url"]), str(info["session"])
+        return str(info["url"]), str(info["session"])
+
+    def _launch_code(
+        self,
+        key: tuple[UUID, str],
+        wait: CodeReviewWait,
+        session: _Session,
+        *,
+        return_url: str | None,
+        tailscale: bool,
+    ) -> str:
+        py, script, state_dir = self._code_review_env()
+        url, review_id = self._start_code_review(
+            wait.diff, read_only=False, return_url=return_url, tailscale=tailscale
+        )
         waiter = subprocess.Popen(
             [py, "-B", str(script), "--state-dir", str(state_dir), "result", review_id, "--wait"],
             stdout=subprocess.PIPE,

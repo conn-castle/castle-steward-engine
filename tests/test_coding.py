@@ -3113,3 +3113,38 @@ def test_pr_stuck_open_comments_render_structured_links(tmp_path: Path) -> None:
     state = ShipState(input=ShipInput(checkout=tmp_path, difficulty="low"), pr=pr, pr_comments=(c,))
     ctx = ask_pr_stuck(state).context or ""
     assert "- [thread-1](https://example.test/t/1) (bot, a.py:9)" in ctx and "Codex" not in ctx
+
+
+def test_coding_diff_prefers_full_pr_range_on_ship_and_falls_back_to_working_tree(
+    tmp_path: Path,
+) -> None:
+    from castle_steward_coding.workflows import coding_diff
+
+    b, h1, h2 = "a" * 40, "b" * 40, "c" * 40
+    r = PrReadiness(
+        pr_number=9,
+        title="Fix",
+        url="https://x/9",
+        head_sha=h1,
+        head_branch="f",
+        base_branch="main",
+        ready=True,
+    )
+    ship_state = ShipState(
+        input=ShipInput(checkout=tmp_path, difficulty="low"),
+        revisions=(CodeRevision(base_sha=b, head_sha=h2),),
+        pr=PullRequest(number=9, attempts=(PrAttempt(head_sha=h1, readiness=r),)),
+    )
+    assert coding_diff(ship_state) == waits.CommitDiff(
+        repo=tmp_path, base="main", head=h2, merge_base=True, label=f"Diff main..{h2[:12]}"
+    )
+    code_state = CodeState(
+        input=CodeInput(checkout=tmp_path, task="t"),
+        revisions=(CodeRevision(base_sha=b, head_sha=h1),),
+    )
+    assert coding_diff(code_state) == waits.CommitDiff(
+        repo=tmp_path, base=b, head=h1, label=f"Diff {b[:12]}..{h1[:12]}"
+    )
+    assert coding_diff(CodeState(input=CodeInput(checkout=tmp_path, task="t"))) == (
+        waits.WorkingTreeDiff(repo=tmp_path, label="Working tree diff")
+    )

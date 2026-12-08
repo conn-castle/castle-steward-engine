@@ -60,12 +60,17 @@ def test_open_review_bridges_code_html_external_link_and_errors(tmp_path: Path) 
     fake_code = tmp_path / "request-human-code-review/scripts/code_review.py"
     fake_code.parent.mkdir(parents=True)
     fake_code.write_text(
-        "import json, sys, time\n"
+        "import json, secrets, sys, time\n"
         "from pathlib import Path\n"
         f"gate = Path({str(gate_file)!r})\n"
         "if 'start' in sys.argv:\n"
         "    assert '--return-url=http://127.0.0.1:8420/#job=' in ' '.join(sys.argv)\n"
-        "    print(json.dumps({'url': 'http://127.0.0.1:19991/sess1/', "
+        "    if '--read-only' in sys.argv:\n"
+        "        sid = f'ro-{secrets.token_hex(4)}'\n"
+        "        print(json.dumps({'url': f'http://127.0.0.1:19993/{sid}/', "
+        "'session': sid, 'files': 1}))\n"
+        "    else:\n"
+        "        print(json.dumps({'url': 'http://127.0.0.1:19991/sess1/', "
         "'session': 'sess1', 'files': 1}))\n"
         "elif 'result' in sys.argv and '--wait' in sys.argv:\n"
         "    while not gate.exists(): time.sleep(0.02)\n"
@@ -137,7 +142,12 @@ def test_open_review_bridges_code_html_external_link_and_errors(tmp_path: Path) 
 
     workflows = {
         "cr": Workflow(
-            name="cr", input=_Input, state=_State, graph=code_g, label=lambda _: JobLabel(group="g")
+            name="cr",
+            input=_Input,
+            state=_State,
+            graph=code_g,
+            label=lambda _: JobLabel(group="g"),
+            diff=lambda s: waits.PatchFile(path=Path(s.input.target)),
         ),
         "hr": Workflow(
             name="hr", input=_Input, state=_State, graph=html_g, label=lambda _: JobLabel(group="g")
@@ -227,3 +237,12 @@ def test_open_review_bridges_code_html_external_link_and_errors(tmp_path: Path) 
                 ).status_code
                 == 409
             )
+
+            # 4. On-demand view-only diff uses --read-only, refreshes per click, rejects diff-less
+            assert cj["diff"]["type"] == "patch" and tj["diff"] is None
+            d1 = client.post(f"/api/jobs/{cj['job_id']}/open-diff", json={}, headers=headers)
+            d2 = client.post(f"/api/jobs/{cj['job_id']}/open-diff", json={}, headers=headers)
+            assert d1.status_code == 200 and d2.status_code == 200
+            u1, u2 = d1.json()["url"], d2.json()["url"]
+            assert u1.startswith("http://127.0.0.1:19993/ro-") and u2 != u1
+            assert client.post(f"/api/jobs/{tj['job_id']}/open-diff", json={}).status_code == 400

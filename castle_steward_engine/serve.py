@@ -474,9 +474,7 @@ class _ApiHandlers:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return JSONResponse(updated.model_dump(mode="json"))
 
-    async def post_open_review(self, request: Request) -> Response:
-        job_id: UUID = request.path_params["job_id"]
-        wait_id: str = request.path_params["wait_id"]
+    def _review_launch_options(self, request: Request, job_id: UUID) -> tuple[str | None, bool]:
         origin = request.headers.get("origin")
         return_url: str | None = None
         if origin:
@@ -484,12 +482,41 @@ class _ApiHandlers:
             if parsed.scheme in ("http", "https") and parsed.netloc:
                 return_url = f"{parsed.scheme}://{parsed.netloc}/#job={job_id}"
         host_only = request.url.hostname or "127.0.0.1"
-        use_tailscale = not is_loopback_host(host_only)
+        return return_url, not is_loopback_host(host_only)
+
+    async def post_open_review(self, request: Request) -> Response:
+        job_id: UUID = request.path_params["job_id"]
+        wait_id: str = request.path_params["wait_id"]
+        return_url, use_tailscale = self._review_launch_options(request, job_id)
         try:
             url = await run_in_threadpool(
                 self._bridge.open_review,
                 job_id,
                 wait_id,
+                return_url=return_url,
+                tailscale=use_tailscale,
+            )
+        except EngineError:
+            raise
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        return JSONResponse({"url": url})
+
+    async def post_open_diff(self, request: Request) -> Response:
+        job_id: UUID = request.path_params["job_id"]
+        return_url, use_tailscale = self._review_launch_options(request, job_id)
+        try:
+            diff = await run_in_threadpool(self._supervisor.engine.resolve_job_diff, job_id)
+            if diff is None:
+                raise ValueError("Job has no diff to display")
+            url = await run_in_threadpool(
+                self._bridge.open_diff,
+                job_id,
+                diff,
                 return_url=return_url,
                 tailscale=use_tailscale,
             )
@@ -601,6 +628,11 @@ def create_app(
         Route(
             "/api/jobs/{job_id:uuid}/waits/{wait_id}/open-review",
             handlers.post_open_review,
+            methods=["POST"],
+        ),
+        Route(
+            "/api/jobs/{job_id:uuid}/open-diff",
+            handlers.post_open_diff,
             methods=["POST"],
         ),
         *(

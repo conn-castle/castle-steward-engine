@@ -17,14 +17,18 @@ from castle_steward_engine.errors import TurnFailedError, WorkflowNotFoundError
 from castle_steward_engine.waits import (
     ChoiceReply,
     ChoiceWait,
+    CodeDiff,
     CodeReviewReply,
     CodeReviewWait,
+    CommitDiff,
     HtmlReviewReply,
     HtmlReviewWait,
     NonBlankStr,
+    PatchFile,
     TextReply,
     TextWait,
     Wait,
+    WorkingTreeDiff,
 )
 
 # --- Constants & reducer alias ---
@@ -565,6 +569,7 @@ class Workflow:
     state: type[BaseModel]
     graph: Graph[Any]
     label: Callable[[Any], JobLabel] | None = None
+    diff: Callable[[Any], CodeDiff | None] | None = None
 
     def __post_init__(self) -> None:
         if not self.name or not self.name.strip():
@@ -597,6 +602,23 @@ class Workflow:
         if not isinstance(derived, JobLabel):
             raise TypeError(
                 f"Workflow {self.name!r} label callback must return JobLabel, "
+                f"got {type(derived).__name__}"
+            )
+        return derived
+
+    def resolve_diff(self, raw_state: BaseModel | dict[str, Any] | None) -> CodeDiff | None:
+        """Derive an optional view-only `CodeDiff` target for `raw_state`."""
+        if self.diff is None or not raw_state:
+            return None
+        state = (
+            raw_state if isinstance(raw_state, self.state) else self.state.model_validate(raw_state)
+        )
+        derived = self.diff(state)
+        if derived is not None and not isinstance(
+            derived, (CommitDiff, WorkingTreeDiff, PatchFile)
+        ):
+            raise TypeError(
+                f"Workflow {self.name!r} diff callback must return CodeDiff or None, "
                 f"got {type(derived).__name__}"
             )
         return derived

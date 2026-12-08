@@ -7,7 +7,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
-from castle_steward_engine.waits import NonBlankStr, Wait
+from castle_steward_engine.waits import CodeDiff, NonBlankStr, Wait
 
 
 class DesiredState(StrEnum):
@@ -99,6 +99,7 @@ class JobSummary(BaseModel):
 
 class JobStatus(JobSummary):
     target_path: str | None = None
+    diff: CodeDiff | None = None
     next_nodes: list[str] = Field(default_factory=list)
     pending_waits: list[PendingWait] = Field(default_factory=list)
     active_turns: list[ActiveTurnInfo] = Field(default_factory=list)

@@ -9,6 +9,7 @@ import {
   fetchJobDetail,
   fetchOpenWaits,
   mergeEvents,
+  safeHref,
 } from "./api";
 import { DagSvg } from "./components/DagSvg";
 import { JobList } from "./components/JobList";
@@ -198,6 +199,7 @@ export function App() {
 
   const [drafts, setDrafts] = useState<Record<string, WaitDraft>>({});
   const [busyAction, setBusyAction] = useState(false);
+  const [openingDiffJobId, setOpeningDiffJobId] = useState<string | null>(null);
   const [submittingWait, setSubmittingWait] = useState(false);
   const [submittingModal, setSubmittingModal] = useState(false);
   const [dockError, setDockError] = useState("");
@@ -1150,6 +1152,34 @@ export function App() {
     [refreshDevice, refreshSelectedJob, selectedJob, submittingWait],
   );
 
+  const handleOpenDiff = useCallback(() => {
+    const dev = devicesRef.current.find((d) => d.id === selectedDeviceIdRef.current);
+    const jobId = selectedJobIdRef.current;
+    if (!dev || !jobId || openingDiffJobId === jobId) return;
+    setOpeningDiffJobId(jobId);
+    setErrorBanner(null);
+    const popup = window.open("", "_blank");
+    if (popup) popup.opener = null;
+    api<{ url?: string }>("POST", `/api/jobs/${jobId}/open-diff`, undefined, dev.baseUrl)
+      .then((res) => {
+        const href = safeHref(res.url);
+        if (!href) throw new Error("Diff launcher returned an invalid URL");
+        if (popup && !popup.closed) popup.location.href = href;
+        else if (selectedJobIdRef.current === jobId) {
+          setErrorBanner(`Popup blocked — open diff manually: ${href}`);
+        }
+      })
+      .catch((err: unknown) => {
+        if (popup && !popup.closed) popup.close();
+        if (selectedJobIdRef.current === jobId) {
+          setErrorBanner(err instanceof Error ? err.message : String(err));
+        }
+      })
+      .finally(() => {
+        setOpeningDiffJobId((curr) => (curr === jobId ? null : curr));
+      });
+  }, [openingDiffJobId]);
+
   const activeWait =
     unansweredWaits.find((w) => w.wait_id === selectedWaitId) || unansweredWaits[0] || null;
   const activeDraftKey =
@@ -1402,6 +1432,18 @@ export function App() {
                             onClick={() => setDagOpen((v) => !v)}
                           >
                             DAG
+                          </button>
+                        )}
+                        {selectedJob.diff && (
+                          <button
+                            type="button"
+                            className="text-btn"
+                            id="openDiffBtn"
+                            title={selectedJob.diff.label || "Open view-only diff in a new tab"}
+                            disabled={openingDiffJobId === selectedJob.job_id}
+                            onClick={handleOpenDiff}
+                          >
+                            {openingDiffJobId === selectedJob.job_id ? "Opening\u2026" : "Diff"}
                           </button>
                         )}
                         {PAUSABLE.has(selectedJob.phase) && (

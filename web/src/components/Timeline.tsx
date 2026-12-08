@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   buildTimelineItems,
   formatAgentModel,
@@ -8,6 +8,7 @@ import {
   formatSessionLabel,
   humanizeNode,
   type TimelineItem,
+  type TimelineStepGroupItem,
   waitStepLabel,
 } from "../format";
 import type { JobDetail, RunEvent } from "../types";
@@ -75,6 +76,50 @@ export function WarningsPanel({
   );
 }
 
+function StepGroupRow({
+  item,
+  job,
+  onViewArtifact,
+}: {
+  item: TimelineStepGroupItem;
+  job: JobDetail | null;
+  onViewArtifact: (name: string, label: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const dur = item.endedAt ? formatDuration(item.startedAt, item.endedAt) : "";
+  return (
+    <div className="tl-step-group" data-event-node={item.node}>
+      <button
+        type="button"
+        className="tl-step done tl-step-group-toggle"
+        aria-expanded={open}
+        title={`${item.node} (${item.steps.length} consecutive steps)`}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <span className="tl-icon">{STEP_ICONS.done}</span>
+        <span className="tl-step-name">{humanizeNode(item.node)}</span>
+        <span className="tl-chip round">
+          {"\u00D7"}
+          {item.steps.length}
+        </span>
+        <span className="tl-spacer" />
+        {dur && <span className="tl-dur">{dur}</span>}
+        <span className="tl-time">{formatClock(item.startedAt)}</span>
+        <span className="tl-group-caret" aria-hidden="true">
+          {open ? "\u25BE" : "\u25B8"}
+        </span>
+      </button>
+      {open && (
+        <div className="tl-step-group-items">
+          {item.steps.map((step) => (
+            <TimelineRow key={step.key} item={step} job={job} onViewArtifact={onViewArtifact} />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function TimelineRow({
   item,
   job,
@@ -84,6 +129,10 @@ function TimelineRow({
   job: JobDetail | null;
   onViewArtifact: (name: string, label: string) => void;
 }) {
+  if (item.kind === "step-group") {
+    return <StepGroupRow item={item} job={job} onViewArtifact={onViewArtifact} />;
+  }
+
   if (item.kind === "step") {
     const tone =
       item.status === "completed"
@@ -364,7 +413,12 @@ export function TimelineThread({
       ) : (
         <>
           {filtered.map((item) => (
-            <TimelineRow key={item.key} item={item} job={job} onViewArtifact={onViewArtifact} />
+            <TimelineRow
+              key={`${job?.job_id ?? ""}:${item.key}`}
+              item={item}
+              job={job}
+              onViewArtifact={onViewArtifact}
+            />
           ))}
           {eventsTruncated && (
             <div className="sys-note">Event history truncated at {events.length} events.</div>

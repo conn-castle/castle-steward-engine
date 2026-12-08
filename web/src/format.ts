@@ -242,6 +242,15 @@ export interface TimelineTurnItem {
   errorKind: string | null;
 }
 
+export interface TimelineStepGroupItem {
+  kind: "step-group";
+  key: string;
+  node: string;
+  steps: TimelineStepItem[];
+  startedAt: string;
+  endedAt: string | null;
+}
+
 export interface TimelineRawItem {
   kind: "raw";
   key: string;
@@ -251,7 +260,11 @@ export interface TimelineRawItem {
   ev: RunEvent;
 }
 
-export type TimelineItem = TimelineStepItem | TimelineTurnItem | TimelineRawItem;
+export type TimelineItem =
+  | TimelineStepItem
+  | TimelineStepGroupItem
+  | TimelineTurnItem
+  | TimelineRawItem;
 
 export function buildTimelineItems(events: RunEvent[]): TimelineItem[] {
   const { counts: totalRounds, roundBySeq } = computeNodeRounds(events);
@@ -369,7 +382,38 @@ export function buildTimelineItems(events: RunEvent[]): TimelineItem[] {
     }
     items.push({ kind: "raw", key: `raw-${ev.seq}`, node: ev.node || null, round, nodeTotal, ev });
   }
-  return items;
+  const grouped: TimelineItem[] = [];
+  let i = 0;
+  while (i < items.length) {
+    const first = items[i];
+    if (first.kind === "step" && first.status === "completed") {
+      let j = i + 1;
+      while (
+        j < items.length &&
+        items[j].kind === "step" &&
+        (items[j] as TimelineStepItem).status === "completed" &&
+        items[j].node === first.node
+      ) {
+        j += 1;
+      }
+      if (j - i >= 2) {
+        const run = items.slice(i, j) as TimelineStepItem[];
+        grouped.push({
+          kind: "step-group",
+          key: `step-group-${run[0].key}`,
+          node: first.node,
+          steps: run,
+          startedAt: run[0].startedAt,
+          endedAt: run[run.length - 1].endedAt,
+        });
+        i = j;
+        continue;
+      }
+    }
+    grouped.push(first);
+    i += 1;
+  }
+  return grouped;
 }
 
 export function findWaitAgentLabel(events: RunEvent[], waitId: string): string | null {

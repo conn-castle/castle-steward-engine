@@ -81,7 +81,9 @@ describe("format and DAG helpers", () => {
     expect(checkNode.className).toContain("selected");
     expect(checkNode.rounds).toBe(2);
     expect(layout!.nodes.find((n) => n.name === "escalate_pr_stuck")!.className).toContain("wait");
-    expect(buildTimelineItems(events)).toHaveLength(2);
+    const timeline = buildTimelineItems(events);
+    expect(timeline).toHaveLength(1);
+    expect(timeline[0].kind === "step-group" && timeline[0].steps).toHaveLength(2);
   });
 });
 
@@ -383,5 +385,44 @@ describe("Markdown and active-wait thread filtering", () => {
     );
     expect(screen.getByText("Answered wait question")).toBeTruthy();
     expect(screen.queryByText("Live wait question")).toBeNull();
+  });
+
+  it("collapses consecutive completed steps into an expandable group while keeping running steps visible", () => {
+    const job: JobDetail = {
+      job_id: "00000000-0000-4000-8000-000000000005",
+      workflow: "ship",
+      group: "repo",
+      title: "Ship PR",
+      phase: "running",
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:01:00Z",
+      warning_count: 0,
+    };
+    const events: RunEvent[] = [
+      { seq: 1, job_id: job.job_id, ts: "2026-01-01T00:00:01Z", type: "step_started", node: "post_pr_replies" },
+      { seq: 2, job_id: job.job_id, ts: "2026-01-01T00:00:02Z", type: "step_completed", node: "post_pr_replies" },
+      { seq: 3, job_id: job.job_id, ts: "2026-01-01T00:00:03Z", type: "step_started", node: "post_pr_replies" },
+      { seq: 4, job_id: job.job_id, ts: "2026-01-01T00:00:04Z", type: "step_completed", node: "post_pr_replies" },
+      { seq: 5, job_id: job.job_id, ts: "2026-01-01T00:00:05Z", type: "step_started", node: "post_pr_replies" },
+      { seq: 6, job_id: job.job_id, ts: "2026-01-01T00:00:06Z", type: "step_completed", node: "post_pr_replies" },
+      { seq: 7, job_id: job.job_id, ts: "2026-01-01T00:00:07Z", type: "step_started", node: "post_pr_replies" },
+    ];
+    render(
+      <TimelineThread
+        events={events}
+        job={job}
+        nodeFilter={null}
+        eventsTruncated={false}
+        scrollForceSeq={0}
+        onViewArtifact={vi.fn()}
+      />,
+    );
+    const toggle = screen.getByRole("button", { name: /Post PR replies.*×3/i });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.getByText("running")).toBeTruthy();
+    expect(screen.queryByText("Round 2")).toBeNull();
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByText("Round 2")).toBeTruthy();
   });
 });

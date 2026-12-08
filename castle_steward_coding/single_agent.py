@@ -116,4 +116,5 @@ SINGLE_AGENT_CODE_WORKFLOW = Workflow(
         assign_agents=_step_assign_single_agent,
     ),
     label=workflows.coding_label,
+    diff=workflows.coding_diff,
 )
