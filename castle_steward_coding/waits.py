@@ -32,7 +32,12 @@ def _pr_links(
 ) -> tuple[waits.Reference, ...]:
     refs: list[waits.Reference] = []
     if readiness.url.strip():
-        refs.append(waits.Link(url=AnyHttpUrl(readiness.url), label=f"PR #{readiness.pr_number}"))
+        refs.append(
+            waits.Link(
+                url=AnyHttpUrl(readiness.url),
+                label=f"Open PR #{readiness.pr_number} on GitHub",
+            )
+        )
     if attempt.context_ref is not None:
         refs.append(
             waits.File(
@@ -48,8 +53,9 @@ def _pr_version(pr: models.PullRequest, readiness: github.PrReadiness) -> str:
 
 
 def _format_pr_comment(item: models.PrCommentStatus) -> str:
+    loc = f", {item.comment.location}" if item.comment.location else ""
     suffix = f": {item.reason}" if item.reason is not None else ""
-    return f"- [{item.comment.id}] ({item.comment.author}) — {item.disposition}{suffix}"
+    return f"- [{item.comment.id}] ({item.comment.author}{loc}) — {item.disposition}{suffix}"
 
 
 def _context(summary: str, *sections: tuple[str, Sequence[str]]) -> str:
@@ -205,14 +211,22 @@ def ask_pr_approval(state: models.ShipStateBase) -> waits.ChoiceWait:
     pr, attempt, readiness = _require_pr_readiness(state)
     verdict = attempt.verdict
     assert verdict is not None
+    heading = (
+        "Needs your judgment before merging"
+        if verdict.decision == "request_human_approval"
+        else "Ready to merge"
+    )
+    branch_range = f"{readiness.head_branch} -> {readiness.base_branch}"
+    question = (
+        f"Merge PR #{readiness.pr_number}: {readiness.title}?"
+        if readiness.title
+        else f"Merge PR #{readiness.pr_number} ({branch_range})?"
+    )
     summary = (
-        f"Branch: {readiness.head_branch} -> {readiness.base_branch} ({readiness.head_sha})\n"
-        f"Merge gate ({verdict.decision}): {verdict.reason}"
+        f"{heading} — {branch_range} ({github.short_sha(readiness.head_sha)})\n\n{verdict.reason}"
     )
     return waits.ChoiceWait(
-        question=(
-            f"Approve merging PR #{readiness.pr_number} ({github.short_sha(readiness.head_sha)})?"
-        ),
+        question=question,
         context=_context(
             summary,
             (

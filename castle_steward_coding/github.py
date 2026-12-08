@@ -41,7 +41,7 @@ _STOP_CHECK_INTERVAL = 0.2
 _GIT_COMMAND_TIMEOUT_SECONDS = 60.0
 _GH_COMMAND_TIMEOUT_SECONDS = 60.0
 _PR_VIEW_FIELDS = (
-    "number,url,state,isDraft,mergeStateStatus,headRefOid,headRefName,"
+    "number,title,url,state,isDraft,mergeStateStatus,headRefOid,headRefName,"
     "baseRefName,statusCheckRollup,mergeCommit"
 )
 # GitHub's REST API and gh pr view do not expose thread resolution or outdated status.
@@ -87,6 +87,7 @@ class PrReadiness(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
 
     pr_number: StrictInt = Field(gt=0)
+    title: str = ""
     url: str
     head_sha: str
     head_branch: str
@@ -447,6 +448,7 @@ def _eval_readiness(data: dict[str, Any], head: str) -> PrReadiness:
     reasons = tuple(failures + pending_reasons)
     return PrReadiness(
         pr_number=number,
+        title=str(data.get("title") or "").strip(),
         url=str(data.get("url") or ""),
         head_sha=pr_head,
         head_branch=str(data.get("headRefName") or ""),

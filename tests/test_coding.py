@@ -219,6 +219,7 @@ if args[:2] == ["pr", "view"]:
     save(st)
     print(json.dumps({{
         "number": st["number"],
+        "title": st.get("title", ""),
         "url": st["url"],
         "state": st["state"],
         "isDraft": st.get("isDraft", False),
@@ -2957,3 +2958,27 @@ def test_cleanup_merged_branch_detaches_in_linked_worktree(
     assert github.current_branch(wt) == "HEAD"
     assert github.current_branch(repo) == "main"
     assert _git(repo, "branch", "--list", "feat/clean-me") == ""
+
+
+def test_ask_pr_approval_plain_english_summary_and_title(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from castle_steward_coding import github
+    from castle_steward_coding import waits as coding_waits
+
+    repo = _init_repo(tmp_path, "appr-copy")
+    head = _git(repo, "rev-parse", "HEAD")
+    _install_fake_gh(
+        tmp_path / "gh-title", monkeypatch, {**_gh_pr_state(42, head), "title": "Fix timeout"}
+    )
+    readiness = github.pr_readiness(repo, head, pr_number=42)
+    pr = PullRequest.ship(None, number=42, head_sha=head).update_current(
+        readiness=readiness,
+        verdict=MergeGateDecision(decision="request_human_approval", reason="Touches auth."),
+    )
+    w = coding_waits.ask_pr_approval(
+        ShipState(input=ShipInput(checkout=repo, difficulty="low", pr_number=42), pr=pr)
+    )
+    assert w.question == "Merge PR #42: Fix timeout?" and w.context is not None
+    assert "Needs your judgment before merging" in w.context and "Touches auth." in w.context
+    assert head not in w.context and head[:12] in w.context

@@ -48,7 +48,7 @@
       "triage_repair",
       "verify_merge"
     ],
-    "state_schema_sha256": "0beabf6c3fe551db"
+    "state_schema_sha256": "c3ef742fbae73db9"
   },
   "ship": {
     "input_schema_sha256": "c29f6b8e2beb44d1",
@@ -71,7 +71,7 @@
       "triage_repair",
       "verify_merge"
     ],
-    "state_schema_sha256": "5f4d7222f3cc6c34"
+    "state_schema_sha256": "5cd71caa835329ec"
   },
   "single-agent-code": {
     "input_schema_sha256": "cc3eb9821e8eaf0f",
