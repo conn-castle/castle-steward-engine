@@ -91,6 +91,9 @@ AllowedSkills = Annotated[tuple[StrictStr, ...] | None, AfterValidator(validate_
 # --- Configuration & Input ---
 
 
+RoleName = Literal["orchestrator", "coder", "reviewer"]
+
+
 class RoleSkills(BaseModel):
     """Per-role repository skill allowlists passed through to Agent Layer."""
 
@@ -103,6 +106,16 @@ class RoleSkills(BaseModel):
     def items(self) -> tuple[tuple[str, tuple[str, ...] | None], ...]:
         """Return `(role_name, allowed_skills)` pairs for every configured role."""
         return tuple((name, getattr(self, name)) for name in type(self).model_fields)
+
+
+def _validate_relative_mirror_dir(value: Path) -> Path:
+    if value.is_absolute():
+        raise ValueError(f"artifact_mirror_dir must be a relative path, got {str(value)!r}")
+    if not value.parts:
+        raise ValueError(f"artifact_mirror_dir must not be empty or '.', got {str(value)!r}")
+    if ".." in value.parts:
+        raise ValueError(f"artifact_mirror_dir must not contain '..' segments, got {str(value)!r}")
+    return value
 
 
 class CodingConfig(BaseModel):
@@ -127,15 +140,52 @@ class CodingConfig(BaseModel):
     @field_validator("artifact_mirror_dir")
     @classmethod
     def _validate_artifact_mirror_dir(cls, value: Path) -> Path:
-        if value.is_absolute():
-            raise ValueError(f"artifact_mirror_dir must be a relative path, got {str(value)!r}")
-        if not value.parts:
-            raise ValueError(f"artifact_mirror_dir must not be empty or '.', got {str(value)!r}")
-        if ".." in value.parts:
-            raise ValueError(
-                f"artifact_mirror_dir must not contain '..' segments, got {str(value)!r}"
-            )
-        return value
+        return _validate_relative_mirror_dir(value)
+
+
+class CodingConfigOverrides(BaseModel):
+    """Partial per-job overrides merged onto `CodingSettings` defaults during setup."""
+
+    model_config = _STATE_MODEL_CONFIG
+
+    orchestrator: AgentSpec | None = None
+    routing: RoutingPolicy | None = None
+    allowed_skills: dict[RoleName, AllowedSkills] | None = None
+    artifact_mirror_dir: Path | None = None
+    allow_unattended_merge: bool | None = None
+    require_human_code_review: bool | None = None
+    max_code_review_rounds: int | None = Field(default=None, ge=1)
+    max_follow_up_review_rounds: int | None = Field(default=None, ge=1)
+    max_auto_resolutions: int | None = Field(default=None, ge=0)
+    max_readiness_retries: int | None = Field(default=None, ge=0)
+    merge_method: MergeMethodPreference | None = None
+    readiness_poll_seconds: float | None = Field(default=None, ge=0.0)
+    readiness_timeout_seconds: float | None = Field(default=None, ge=0.0)
+
+    @field_validator("artifact_mirror_dir")
+    @classmethod
+    def _validate_artifact_mirror_dir(cls, value: Path | None) -> Path | None:
+        return None if value is None else _validate_relative_mirror_dir(value)
+
+    def apply_to(self, base: CodingConfig) -> CodingConfig:
+        """Overlay non-None fields onto `base` and return a validated `CodingConfig`.
+
+        `allowed_skills` merges per role so scoping one role preserves other roles'
+        allowlists from `base` (explicit `None` for a role clears that role).
+        """
+        updates: dict[str, Any] = {}
+        for name in type(self).model_fields:
+            val = getattr(self, name)
+            if val is None:
+                continue
+            if name == "allowed_skills":
+                updates[name] = base.allowed_skills.model_copy(update=val)
+            else:
+                updates[name] = val
+        if not updates:
+            return base
+        merged = {name: getattr(base, name) for name in CodingConfig.model_fields} | updates
+        return CodingConfig.model_validate(merged)
 
 
 class CodingSettings(BaseSettings, CodingConfig):
@@ -171,7 +221,7 @@ class _TaskInput(_CheckoutInput):
 
 class _WorkflowInput(_CheckoutInput):
     orchestrator: AgentSpec | None = None
-    config: CodingConfig | None = None
+    config: CodingConfigOverrides | None = None
 
 
 class CodeInput(_WorkflowInput, _TaskInput):
@@ -193,7 +243,8 @@ class RunSetup(BaseModel):
 
     model_config = _STATE_MODEL_CONFIG
 
-    config: CodingConfig  # Resolved runtime config snapshot (input.config or STEW_ENGINE_CODING_*)
+    # Resolved runtime config snapshot (CodingSettings + input.config overrides)
+    config: CodingConfig
     orchestrator: AgentSpec  # Resolved agent for coordinate, triage_repair, and merge_gate
 
 

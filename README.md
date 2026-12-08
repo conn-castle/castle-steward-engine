@@ -79,10 +79,12 @@ stew-engine mcp --session-dir <session_dir>
 
 ## Coding Workflow Configuration & Routing
 
-- **Environment defaults:** `CodingSettings` reads `STEW_ENGINE_CODING_*` environment variables
-  (e.g., `STEW_ENGINE_CODING_ALLOW_UNATTENDED_MERGE`, `STEW_ENGINE_CODING_MAX_AUTO_RESOLUTIONS`)
-  once in `resolve_setup` / `resolve_ship_setup` and checkpoints the resolved `CodingConfig` on the
-  job.
+- **Environment defaults & partial per-job overrides:** `CodingSettings` reads `STEW_ENGINE_CODING_*`
+  environment variables (e.g., `STEW_ENGINE_CODING_ALLOW_UNATTENDED_MERGE`,
+  `STEW_ENGINE_CODING_MAX_AUTO_RESOLUTIONS`) once in `resolve_setup` / `resolve_ship_setup`, merges
+  any non-`None` fields from per-job `input.config` (`CodingConfigOverrides`) on top of those
+  defaults (`allowed_skills` merges per role where explicit `null` clears that role; `routing`
+  replaces the full `RoutingPolicy`), and checkpoints the resolved `CodingConfig` on the job.
 - **Per-role skill scoping:** `CodingConfig.allowed_skills` (`RoleSkills`, configurable via
   `STEW_ENGINE_CODING_ALLOWED_SKILLS` JSON) passes repository skill allowlists through to
   `al dispatch start` for `orchestrator`, `coder`, and `reviewer` with tri-state semantics per role:

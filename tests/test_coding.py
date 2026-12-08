@@ -25,6 +25,7 @@ from castle_steward_coding import (
     CodeInput,
     CodeState,
     CodingConfig,
+    CodingConfigOverrides,
     CodingSettings,
     RoleSkills,
     ShipInput,
@@ -917,9 +918,40 @@ def test_settings_env_checkpoint_immunity_max_repairs_zero_and_bounded_readiness
     cfg = CodingSettings().to_config()
     assert type(cfg) is CodingConfig and cfg.max_auto_resolutions == 0
     assert cfg.artifact_mirror_dir == Path(".custom-cache/steward")
-    inp_from_settings = CodeInput(task="Env test", checkout=repo, config=CodingSettings())
-    assert type(inp_from_settings.config) is CodingConfig
-    assert inp_from_settings.config.max_auto_resolutions == 0
+    assert set(CodingConfigOverrides.model_fields) == set(CodingConfig.model_fields)
+    # Partial per-job override survives JSON round-trip, preserves unset env defaults,
+    # and merges allowed_skills per role (explicit null clears only that role).
+    monkeypatch.setenv(
+        "STEW_ENGINE_CODING_ALLOWED_SKILLS", '{"orchestrator": [], "reviewer": ["r"]}'
+    )
+    partial_in = CodeInput.model_validate_json(
+        CodeInput.model_validate(
+            {
+                "task": "Env test",
+                "checkout": repo,
+                "config": {
+                    "require_human_code_review": True,
+                    "allowed_skills": {"coder": ["x"]},
+                },
+            }
+        ).model_dump_json()
+    )
+    assert partial_in.config is not None
+    merged = partial_in.config.apply_to(CodingSettings().to_config())
+    assert merged.require_human_code_review is True
+    assert merged.allow_unattended_merge is True
+    assert merged.max_auto_resolutions == 0
+    assert merged.artifact_mirror_dir == Path(".custom-cache/steward")
+    assert merged.allowed_skills == RoleSkills(orchestrator=(), coder=("x",), reviewer=("r",))
+    cleared = CodingConfigOverrides.model_validate(
+        {"allowed_skills": {"orchestrator": None}}
+    ).apply_to(merged)
+    assert cleared.allowed_skills == RoleSkills(orchestrator=None, coder=("x",), reviewer=("r",))
+    monkeypatch.delenv("STEW_ENGINE_CODING_ALLOWED_SKILLS")
+    with pytest.raises(ValidationError):
+        CodeInput.model_validate(
+            {"task": "t", "checkout": repo, "config": {"max_code_review_rounds": 0}}
+        )
 
     gh_file = _install_fake_gh(
         tmp_path / "gh",

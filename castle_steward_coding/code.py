@@ -55,7 +55,10 @@ def prepare_checkout_and_available(
 def _resolve_common_setup(
     state: models.CodeState | models.ShipStateBase, job: JobInfo, *, require_mirror: bool = False
 ) -> tuple[Path, models.CodingConfig, dict[str, AvailableAgent], AgentSpec]:
-    config = state.input.config or models.CodingSettings().to_config()
+    base_config = models.CodingSettings().to_config()
+    config = (
+        state.input.config.apply_to(base_config) if state.input.config is not None else base_config
+    )
     checkout, available = prepare_checkout_and_available(
         state.input.checkout, config, job, require_mirror=require_mirror
     )
