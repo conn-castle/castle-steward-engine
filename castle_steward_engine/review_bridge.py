@@ -7,7 +7,6 @@ import ipaddress
 import json
 import logging
 import secrets
-import select
 import shutil
 import subprocess
 import sys
@@ -139,16 +138,23 @@ def _map_html_comments(raw: list[dict[str, Any]], base_url: str) -> list[dict[st
     return mapped
 
 
-def _read_review_url(proc: subprocess.Popen[bytes]) -> str:
-    assert proc.stdout is not None
+def _read_ready_url(proc: subprocess.Popen[bytes], ready_path: Path) -> str:
     deadline = time.monotonic() + _START_TIMEOUT
-    while (remaining := deadline - time.monotonic()) > 0:
-        if not select.select([proc.stdout], [], [], remaining)[0]:
+    while time.monotonic() < deadline:
+        if ready_path.is_file():
+            try:
+                data = json.loads(ready_path.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError) as exc:
+                _reap(proc)
+                raise RuntimeError(f"html_review.mjs wrote unreadable ready JSON: {exc}") from exc
+            url = data.get("url") if isinstance(data, dict) else None
+            if isinstance(url, str) and url.strip():
+                return url.strip()
+            _reap(proc)
+            raise RuntimeError(f"html_review.mjs wrote invalid ready JSON: {data!r}")
+        if proc.poll() is not None:
             break
-        if not (raw := proc.stdout.readline()):
-            break
-        if (line := raw.decode("utf-8", errors="replace")).startswith("Review URL: "):
-            return line.removeprefix("Review URL: ").strip()
+        time.sleep(0.05)
     _reap(proc)
     stderr = proc.stderr.read().decode("utf-8", errors="replace").strip() if proc.stderr else ""
     raise RuntimeError(f"html_review.mjs failed to start: {stderr or f'exit {proc.returncode}'}")
@@ -357,21 +363,33 @@ class ReviewBridge:
             raise FileNotFoundError("Node.js (`node`) is required to run html_review.mjs")
         out_dir = self._state_dir / "html"
         out_dir.mkdir(parents=True, exist_ok=True)
-        output_path = out_dir / f"{key[0]}-{secrets.token_hex(6)}.json"
+        stem = f"{key[0]}-{secrets.token_hex(6)}"
+        output_path = out_dir / f"{stem}.json"
+        ready_path = out_dir / f"{stem}.ready.json"
         target = str(wait.page.path) if isinstance(wait.page, File) else str(wait.page.url)
-        cmd = [node, str(script), target, "--no-open", "--verdict", "--output", str(output_path)]
+        cmd = [
+            node,
+            str(script),
+            target,
+            "--no-open",
+            "--verdict",
+            "--output",
+            str(output_path),
+            "--ready-json",
+            str(ready_path),
+        ]
         if tailscale:
             cmd.append("--tailscale")
         if return_url:
             cmd.extend(("--return-url", return_url))
 
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         with self._lock:
             if self._closed:
                 _reap(proc)
                 raise RuntimeError("Review bridge is shutting down")
             session.kind, session.proc = "html", proc
-        url = _read_review_url(proc)
+        url = _read_ready_url(proc, ready_path)
 
         def _collect() -> dict[str, Any] | None:
             _, stderr_bytes = proc.communicate()
