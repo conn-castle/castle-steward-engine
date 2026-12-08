@@ -6,6 +6,7 @@ const RESUMABLE = new Set(["paused", "failed"]);
 const NON_ABANDONABLE = new Set(["completed", "abandoned", "abandoning"]);
 const WAIT_OPENED_TYPES = new Set(["wait_opened", "agent_wait_opened"]);
 const WAIT_CLOSED_TYPES = new Set(["wait_withdrawn", "reply_recorded"]);
+const WAIT_STATUS_GRACE_MS = 3000;
 const SSE_TYPES = [
   "job_created", "job_started", "job_waiting", "job_pausing", "job_paused", "job_resumed",
   "job_abandon_requested", "job_abandoned", "job_completed", "job_failed", "job_warning",
@@ -27,12 +28,13 @@ const state = {
   selectedJob: null,
   selectedEvents: [],
   selectedWaitId: null,
+  waitStatusEventSeq: 0,
   waitOpeningsAwaitingStatus: new Set(),
   dagOpen: window.innerWidth > 860,
   warningsOpen: false,
   nodeFilter: null,
   drafts: new Map(),
-  dockSignature: "",
+  dockSignature: null,
   busyAction: false,
   submittingWait: false,
   submittingModal: false,
@@ -342,8 +344,9 @@ async function selectJob(deviceId, jobId, { openMobileDetail = true } = {}) {
     state.eventsTruncated = false;
     state.nodeFilter = null;
     state.selectedWaitId = null;
-    state.waitOpeningsAwaitingStatus.clear();
-    state.dockSignature = "";
+    state.waitStatusEventSeq = 0;
+    state.waitOpeningsAwaitingStatus = new Set();
+    state.dockSignature = null;
     state.errorBanner = null;
   }
   const hash = !jobId ? "" : (deviceId === "local" ? `#job=${jobId}` : `#device=${encodeURIComponent(deviceId)}&job=${jobId}`);
@@ -356,17 +359,41 @@ async function selectJob(deviceId, jobId, { openMobileDetail = true } = {}) {
   await refreshSelectedJob(true);
 }
 
+function latestSelectedEventSeq() {
+  return state.selectedEvents.at(-1)?.seq ?? 0;
+}
+
+function stageWaitOpenings(seqs) {
+  if (!seqs.length) return;
+  const pending = state.waitOpeningsAwaitingStatus;
+  for (const seq of seqs) pending.add(seq);
+  window.setTimeout(() => {
+    if (state.waitOpeningsAwaitingStatus !== pending) return;
+    let expired = false;
+    for (const seq of seqs) {
+      if (pending.delete(seq)) expired = true;
+    }
+    if (expired) renderThreadAndDock(false);
+  }, WAIT_STATUS_GRACE_MS);
+}
+
 function releaseWaitOpenings(throughSeq) {
   for (const seq of state.waitOpeningsAwaitingStatus) {
     if (seq <= throughSeq) state.waitOpeningsAwaitingStatus.delete(seq);
   }
 }
 
+function acceptSelectedJob(job, eventSeqAtRequest) {
+  if (eventSeqAtRequest < state.waitStatusEventSeq) return false;
+  state.selectedJob = job;
+  state.waitStatusEventSeq = eventSeqAtRequest;
+  releaseWaitOpenings(eventSeqAtRequest);
+  return true;
+}
+
 async function refreshSelectedJob(reloadEvents = false) {
   const dev = selectedDevice();
   const jobId = state.selectedJobId;
-  const loadId = ++detailLoadSeq;
-  const eventSeqAtRequest = state.selectedEvents.at(-1)?.seq || 0;
   if (!dev || !jobId) {
     state.selectedJob = null;
     state.selectedEvents = [];
@@ -374,32 +401,34 @@ async function refreshSelectedJob(reloadEvents = false) {
     renderDetail(true);
     return;
   }
+  const pending = state.waitOpeningsAwaitingStatus;
+  const isSelected = () => state.selectedDeviceId === dev.id && state.selectedJobId === jobId
+    && state.waitOpeningsAwaitingStatus === pending;
+  let loadId = detailLoadSeq;
+  let eventSeqAtRequest = latestSelectedEventSeq();
   try {
-    const [job, evRes] = await Promise.all([
-      api("GET", `/api/jobs/${jobId}`, undefined, dev.baseUrl),
-      reloadEvents ? fetchAllJobEvents(dev, jobId) : Promise.resolve(null),
-    ]);
-    if (state.selectedDeviceId !== dev.id || state.selectedJobId !== jobId) return;
-    if (evRes !== null) {
+    if (reloadEvents) {
+      const evRes = await fetchAllJobEvents(dev, jobId);
+      if (!isSelected()) return;
+      const seen = new Set(state.selectedEvents.map((ev) => ev.seq));
       state.selectedEvents = mergeEvents(state.selectedEvents, evRes.events, jobId);
       state.eventsTruncated = evRes.truncated;
+      const newOpenings = state.selectedEvents.filter((ev) => !seen.has(ev.seq) && WAIT_OPENED_TYPES.has(ev.type));
+      stageWaitOpenings(newOpenings.map((ev) => ev.seq));
+      renderThreadAndDock(false);
     }
-    if (detailLoadSeq !== loadId) {
-      if (evRes !== null && state.selectedJob) renderDetail(false);
-      return;
-    }
-    state.selectedJob = job;
-    releaseWaitOpenings(eventSeqAtRequest);
+    // The status request must follow the events it is used to confirm.
+    loadId = ++detailLoadSeq;
+    eventSeqAtRequest = latestSelectedEventSeq();
+    const job = await api("GET", `/api/jobs/${jobId}`, undefined, dev.baseUrl);
+    if (!isSelected() || detailLoadSeq !== loadId) return;
+    acceptSelectedJob(job, eventSeqAtRequest);
     if (state.errorBanner?.startsWith("Refresh failed:") || state.errorBanner?.startsWith("Stream resync failed:")) {
       state.errorBanner = null;
     }
-    const waits = unansweredWaits();
-    state.selectedWaitId = waits.some((w) => w.wait_id === state.selectedWaitId)
-      ? state.selectedWaitId
-      : (waits[0]?.wait_id ?? null);
     renderDetail(reloadEvents);
   } catch (err) {
-    if (state.selectedDeviceId === dev.id && state.selectedJobId === jobId && detailLoadSeq === loadId) {
+    if (isSelected() && detailLoadSeq === loadId) {
       releaseWaitOpenings(eventSeqAtRequest);
       state.errorBanner = err.message;
       renderDetail(true);
@@ -413,6 +442,8 @@ function scheduleDeviceRefresh(dev, includeSelectedJob, reloadEvents = false) {
   if (dev.refreshTimer !== null) return;
   dev.refreshTimer = window.setTimeout(async () => {
     dev.refreshTimer = null;
+    const pending = state.selectedDeviceId === dev.id ? state.waitOpeningsAwaitingStatus : null;
+    const eventSeqAtRequest = latestSelectedEventSeq();
     const refreshJob = dev.jobRefreshPending;
     const reloadEv = dev.eventsReloadPending;
     dev.jobRefreshPending = false;
@@ -429,7 +460,7 @@ function scheduleDeviceRefresh(dev, includeSelectedJob, reloadEvents = false) {
         renderDetail(false);
       }
     } catch (err) {
-      if (state.selectedDeviceId === dev.id) state.waitOpeningsAwaitingStatus.clear();
+      if (state.waitOpeningsAwaitingStatus === pending) releaseWaitOpenings(eventSeqAtRequest);
       if (dev.isLocal || state.selectedDeviceId === dev.id) {
         state.errorBanner = `Refresh failed: ${err.message}`;
         renderDetail(false);
@@ -481,11 +512,14 @@ function connectDeviceSse(dev) {
   });
   es.addEventListener("reset", async () => {
     setStatus("live");
+    const pending = state.selectedDeviceId === dev.id ? state.waitOpeningsAwaitingStatus : null;
+    const eventSeqAtRequest = latestSelectedEventSeq();
     try {
       await refreshDevice(dev, { autoSelect: true });
       if (state.selectedDeviceId === dev.id && state.selectedJobId) await refreshSelectedJob(true);
     } catch (err) {
       if (state.selectedDeviceId === dev.id) {
+        if (state.waitOpeningsAwaitingStatus === pending) releaseWaitOpenings(eventSeqAtRequest);
         state.errorBanner = `Stream resync failed: ${err.message}`;
         renderDetail(false);
       }
@@ -499,8 +533,7 @@ function connectDeviceSse(dev) {
         if (isSelected && !state.selectedEvents.some((x) => x.seq === ev.seq)) {
           state.selectedEvents.push(ev);
           state.selectedEvents.sort((a, b) => a.seq - b.seq);
-          // Let the job status confirm a new wait before displaying its prompt.
-          if (WAIT_OPENED_TYPES.has(ev.type)) state.waitOpeningsAwaitingStatus.add(ev.seq);
+          if (WAIT_OPENED_TYPES.has(ev.type)) stageWaitOpenings([ev.seq]);
           if (ev.type === "job_warning") renderDetail(false);
           else renderThreadAndDock(false);
         }
@@ -977,18 +1010,12 @@ function renderWarningsPanel(warnings) {
     </div>`;
 }
 
-function waitEventPredatesOpening(ev, wait) {
-  // The store uses +00:00 and the event JSON uses Z. Retain microsecond precision
-  // because a withdrawal and reopening can happen within the same millisecond.
-  return wait.opened_at && ev.ts.replace(/Z$/, "") < wait.opened_at.replace(/\+00:00$/, "");
-}
-
-function renderThreadAndDock(forceDock) {
+function renderThreadAndDock(scrollToBottom) {
   const thread = $("detailThread");
   const dev = selectedDevice();
   const job = state.selectedJob;
   if (!thread || !dev || !job) return;
-  const nearBottom = forceDock || thread.scrollHeight - thread.scrollTop - thread.clientHeight < 64;
+  const nearBottom = scrollToBottom || thread.scrollHeight - thread.scrollTop - thread.clientHeight < 64;
   const items = buildTimelineItems(state.selectedEvents);
   const openItems = new Map();
   const lastClosures = new Map();
@@ -1010,8 +1037,11 @@ function renderThreadAndDock(forceDock) {
   for (const wait of unansweredWaits()) {
     const latest = openItems.get(wait.wait_id);
     const closed = lastClosures.get(wait.wait_id);
-    if (closed && (wait.opened_at ? !waitEventPredatesOpening(closed, wait) : !latest)) continue;
-    const opening = latest && !waitEventPredatesOpening(latest.ev, wait) ? latest : null;
+    // A status read after a closure can confirm a reopened wait, including one
+    // whose opening is beyond the loaded history. Only newer closures override it.
+    if (closed && closed.seq > state.waitStatusEventSeq) continue;
+    const opening = latest && latest.ev.seq <= state.waitStatusEventSeq
+      && !state.waitOpeningsAwaitingStatus.has(latest.ev.seq) ? latest : null;
     if (opening) hiddenOpenings.add(opening.ev.seq);
     const step = waitStepRoundLabel(wait.node, opening);
     const agent = opening?.ev.agent ? formatAgentModel(opening.ev.agent) : null;
@@ -1020,22 +1050,17 @@ function renderThreadAndDock(forceDock) {
   }
 
   const active = waits.find((wait) => wait.wait_id === state.selectedWaitId) || waits[0];
-  const sig = JSON.stringify([dev.id, job.job_id, active?.wait_id,
-    waits.map((wait) => [wait.wait_id, wait.opened_at, wait.wait.version, wait.step, wait.agent, wait.session])]);
-  if (forceDock || sig !== state.dockSignature) {
-    state.dockSignature = sig;
-    $("detailDock").innerHTML = active ? buildWaitDock(dev, job, waits, active) : "";
-  }
+  state.selectedWaitId = active?.wait_id ?? null;
+  renderWaitDock(dev, job, waits, active);
 
   const { nodeFilter } = state;
   const filtered = items.filter((it) => (!nodeFilter || it.node === nodeFilter) && !hiddenOpenings.has(it.ev?.seq));
   let body = filtered.map(renderTimelineItem).join("");
   if (filtered.length === 0) {
     const hasDockedWait = waits.some((w) => !nodeFilter || w.node === nodeFilter);
-    const nodeLabel = waitStepLabel(nodeFilter);
-    const message = hasDockedWait && nodeFilter && active.node !== nodeFilter ? `Select a tab for ${nodeLabel} in the reply dock below.`
+    const message = hasDockedWait && nodeFilter && active.node !== nodeFilter ? `Select a tab for ${waitStepLabel(nodeFilter)} in the reply dock below.`
       : hasDockedWait ? "See the reply dock below for open prompts."
-      : nodeFilter ? `No events recorded for "${nodeLabel}" yet.`
+      : nodeFilter ? `No events recorded for "${humanizeNode(nodeFilter)}" yet.`
       : "No events recorded yet.";
     body = `<div class="sys-note">${escHtml(message)}</div>`;
   }
@@ -1050,15 +1075,48 @@ function getDraft(deviceId, jobId, waitId) {
   return state.drafts.get(key);
 }
 
-function buildWaitDock(dev, job, waits, active) {
-  const w = active.wait;
-  const draft = getDraft(dev.id, job.job_id, active.wait_id);
+function buildWaitDockHeading(waits, active) {
   const tabs = waits.length > 1
     ? `<div class="wait-tabs">${waits.map((it, i) => {
       const label = [it.step, it.agent, it.session].filter(Boolean).join(" · ");
       return `<button type="button" class="wait-tab ${it.wait_id === active.wait_id ? "active" : ""}" data-wait-tab="${escHtml(it.wait_id)}">${i + 1}. ${escHtml(label)}</button>`;
     }).join("")}</div>`
     : "";
+  const badge = active.wait.is_escalation
+    ? `<span class="wait-badge">Escalation</span>`
+    : active.agent ? `<span class="wait-badge agent-ask">Question</span>` : "";
+  const headingText = [active.agent, active.step, active.session].filter(Boolean).join(" · ");
+  return `${tabs}
+    <div class="wait-dock-head">
+      <span class="wait-dock-title">${badge}<span class="wait-step-label">${escHtml(headingText)}</span></span>
+      <span class="wait-age">${escHtml(formatAge(active.opened_at))}</span>
+    </div>`;
+}
+
+function renderWaitDock(dev, job, waits, active) {
+  const dock = $("detailDock");
+  if (!active) {
+    dock.replaceChildren();
+    state.dockSignature = null;
+    return;
+  }
+  const draft = getDraft(dev.id, job.job_id, active.wait_id);
+  const composer = JSON.stringify([dev.id, job.job_id, active.wait_id, active.opened_at,
+    active.wait, job.state?.input?.checkout, draft.choice]);
+  const heading = buildWaitDockHeading(waits, active);
+  if (state.dockSignature?.composer !== composer) {
+    dock.innerHTML = buildWaitDock(job, active, draft, heading);
+  } else if (state.dockSignature.heading !== heading) {
+    const head = dock.querySelector(".wait-dock-head");
+    dock.querySelector(".wait-tabs")?.remove();
+    head.insertAdjacentHTML("beforebegin", heading);
+    head.remove();
+  }
+  state.dockSignature = { composer, heading };
+}
+
+function buildWaitDock(job, active, draft, heading) {
+  const w = active.wait;
   const renderedLinks = joinRefs(w.links, job);
   const links = renderedLinks ? `<div class="wait-links">${renderedLinks}</div>` : "";
 
@@ -1071,7 +1129,6 @@ function buildWaitDock(dev, job, waits, active) {
       </form>`;
   } else if (w.type === "choice") {
     const sel = w.options.some((o) => o.id === draft.choice) ? draft.choice : (w.options[0]?.id || "");
-    draft.choice = sel;
     const notePolicy = w.options.find((o) => o.id === sel)?.note || "none";
     const opts = w.options.map((o) => `
       <label class="opt-label">
@@ -1100,23 +1157,9 @@ function buildWaitDock(dev, job, waits, active) {
       </form>`;
   }
 
-  const badgeHtml = w.is_escalation
-    ? `<span class="wait-badge">Escalation</span>`
-    : active.agent
-      ? `<span class="wait-badge agent-ask">Question</span>`
-      : "";
-  const headingText = [active.agent, active.step, active.session].filter(Boolean).join(" · ");
-
   return `
     <div class="wait-dock">
-      ${tabs}
-      <div class="wait-dock-head">
-        <span class="wait-dock-title">
-          ${badgeHtml}
-          <span class="wait-step-label">${escHtml(headingText)}</span>
-        </span>
-        <span class="wait-age">${escHtml(formatAge(active.opened_at))}</span>
-      </div>
+      ${heading}
       <p class="wait-dock-prompt">${escHtml(w.question)}</p>
       ${w.context ? `<pre class="wait-dock-ctx">${escHtml(w.context)}</pre>` : ""}
       ${links}
@@ -1125,12 +1168,12 @@ function buildWaitDock(dev, job, waits, active) {
     </div>`;
 }
 
-function renderDetail(forceDock = false) {
+function renderDetail(scrollToBottom = false) {
   const pane = $("detailPane");
   const dev = selectedDevice();
   const job = state.selectedJob;
   if (!dev || !job) {
-    state.dockSignature = "";
+    state.dockSignature = null;
     pane.innerHTML = `${state.errorBanner ? `<div class="error-banner" role="alert">${escHtml(state.errorBanner)}</div>` : ""}<div class="empty-detail">Select a job to inspect its graph, live event thread, and open waits.</div>`;
     return;
   }
@@ -1187,7 +1230,7 @@ function renderDetail(forceDock = false) {
   $("detailError").innerHTML = errText ? `<div class="error-banner" role="alert">${escHtml(errText)}</div>` : "";
   $("detailWarnings").innerHTML = renderWarningsPanel(warnings);
 
-  renderThreadAndDock(forceDock);
+  renderThreadAndDock(scrollToBottom);
 }
 
 // --- Actions & Modals ---
@@ -1342,6 +1385,8 @@ async function removeRemoteDevice(deviceId) {
       state.selectedJobId = null;
       state.selectedJob = null;
       state.selectedEvents = [];
+      state.waitStatusEventSeq = 0;
+      state.waitOpeningsAwaitingStatus = new Set();
       renderDetail(true);
     }
     updateLivePill();
@@ -1381,9 +1426,11 @@ async function runControlAction(action) {
   state.busyAction = true;
   state.errorBanner = null;
   renderDetail(false);
+  const eventSeqAtRequest = latestSelectedEventSeq();
   try {
     const updated = await api("POST", `/api/jobs/${jobId}/${action}`, undefined, dev.baseUrl);
-    if (state.selectedDeviceId === dev.id && state.selectedJobId === jobId) state.selectedJob = updated;
+    if (state.selectedDeviceId === dev.id && state.selectedJobId === jobId
+      && !acceptSelectedJob(updated, eventSeqAtRequest)) await refreshSelectedJob();
     await refreshDevice(dev);
   } catch (err) {
     if (state.selectedDeviceId === dev.id && state.selectedJobId === jobId) state.errorBanner = err.message;
@@ -1403,11 +1450,12 @@ async function submitWaitReply(waitId, value) {
   const btns = [...document.querySelectorAll("#waitReplyForm button")];
   btns.forEach((b) => { b.disabled = true; });
   if ($("dockError")) $("dockError").textContent = "";
+  const eventSeqAtRequest = latestSelectedEventSeq();
   try {
     const payload = pending.wait.version ? { value, version: pending.wait.version } : { value };
     const updated = await api("POST", `/api/jobs/${jobId}/waits/${encodeURIComponent(waitId)}/reply`, payload, dev.baseUrl);
     state.drafts.delete(`${dev.id}:${jobId}:${waitId}`);
-    if (state.selectedDeviceId === dev.id && state.selectedJobId === jobId) state.selectedJob = updated;
+    if (state.selectedDeviceId === dev.id && state.selectedJobId === jobId) acceptSelectedJob(updated, eventSeqAtRequest);
     await refreshDevice(dev);
     if (state.selectedDeviceId === dev.id && state.selectedJobId === jobId) await refreshSelectedJob(true);
   } catch (err) {
@@ -1607,10 +1655,11 @@ function wireEvents() {
       state.submittingModal = true;
       const btn = $("confirmAbandonBtn");
       if (btn) btn.disabled = true;
+      const eventSeqAtRequest = latestSelectedEventSeq();
       try {
         const updated = await api("POST", `/api/jobs/${jobId}/abandon`, undefined, dev.baseUrl);
         closeModal();
-        if (state.selectedDeviceId === dev.id && state.selectedJobId === jobId) state.selectedJob = updated;
+        if (state.selectedDeviceId === dev.id && state.selectedJobId === jobId) acceptSelectedJob(updated, eventSeqAtRequest);
         await refreshDevice(dev);
         if (state.selectedDeviceId === dev.id && state.selectedJobId === jobId) await refreshSelectedJob(true);
       } catch (err) {
