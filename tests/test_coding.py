@@ -1104,7 +1104,9 @@ def test_readiness_blocked_pending_transition_and_git_failure_validation(
         "headRefOid": sha,
         "headRefName": "feat/task",
     }
-    monkeypatch.setattr(coding_github, "_view_pr", lambda _c, _n=None: base_pr)
+    monkeypatch.setattr(
+        coding_github, "_view_pr", lambda _c, _n=None: coding_github._PrView.model_validate(base_pr)
+    )
     assert verify_shipped_pr(repo, expected_head=sha, expected_pr=11) == (11, sha)
     for override, pattern in (
         ({"isDraft": True}, "draft"),
@@ -1114,7 +1116,9 @@ def test_readiness_blocked_pending_transition_and_git_failure_validation(
         ({"number": 99}, "does not match expected PR"),
     ):
         monkeypatch.setattr(
-            coding_github, "_view_pr", lambda _c, _n=None, o=override: {**base_pr, **o}
+            coding_github,
+            "_view_pr",
+            lambda _c, _n=None, o=override: coding_github._PrView.model_validate({**base_pr, **o}),
         )
         with pytest.raises(ValueError, match=pattern):
             verify_shipped_pr(repo, expected_head=sha, expected_pr=11)
@@ -2409,6 +2413,19 @@ def test_fetch_pr_comments_pagination_grouping_and_filtering(
     gh_file.write_text(json.dumps(gh_st), encoding="utf-8")
     with pytest.raises(GitHubError, match="exceeds 100 comments"):
         fetch_pr_comments(repo, 19, excluded_reply_ids={})
+    # Fail loudly on GraphQL errors or malformed/null thread connections
+    for bad_page, pattern in (
+        ({**_gql_page(), "errors": [{"message": "API rate limit exceeded"}]}, "GraphQL errors"),
+        (
+            {"data": {"repository": {"pullRequest": {"reviewThreads": None}}}},
+            "reviewThreads payload missing",
+        ),
+        (_gql_page({"isResolved": False, "isOutdated": False, "comments": None}), "Invalid JSON"),
+    ):
+        gh_st["graphql_pages"] = [bad_page]
+        gh_file.write_text(json.dumps(gh_st), encoding="utf-8")
+        with pytest.raises(GitHubError, match=pattern):
+            fetch_pr_comments(repo, 19, excluded_reply_ids={})
 
 
 def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
@@ -3060,6 +3077,51 @@ def test_cleanup_merged_branch_detaches_in_linked_worktree(
     assert github.current_branch(wt) == "HEAD"
     assert github.current_branch(repo) == "main"
     assert _git(repo, "branch", "--list", "feat/clean-me") == ""
+
+
+def test_github_wire_validation_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from castle_steward_coding import github
+
+    repo = _init_repo(tmp_path, "fail-closed")
+    sha = _git(repo, "rev-parse", "HEAD")
+
+    # Empty/missing mergeStateStatus must never pass as ready.
+    _install_fake_gh(tmp_path / "gh-ms", monkeypatch, _gh_pr_state(15, sha, mergeStateStatus=""))
+    missing = pr_readiness(repo, sha, pr_number=15)
+    assert missing.ready is False and missing.pending is False
+    assert any("MISSING" in reason for reason in missing.reasons)
+
+    # Malformed statusCheckRollup must raise GitHubError instead of being silently skipped.
+    for bad_checks in ("not-a-list", ["not-an-object"]):
+        _install_fake_gh(
+            tmp_path / f"gh-rollup-{type(bad_checks).__name__}",
+            monkeypatch,
+            _gh_pr_state(15, sha, checks=bad_checks),
+        )
+        with pytest.raises(GitHubError, match="Invalid JSON"):
+            pr_readiness(repo, sha, pr_number=15)
+
+    # Empty rollup entries or COMPLETED checks missing a conclusion must fail readiness.
+    for idx, bad_item in enumerate(({}, {"name": "ci", "status": "COMPLETED", "conclusion": None})):
+        _install_fake_gh(
+            tmp_path / f"gh-item-{idx}",
+            monkeypatch,
+            _gh_pr_state(15, sha, checks=[bad_item]),
+        )
+        res = pr_readiness(repo, sha, pr_number=15)
+        assert res.ready is False and res.pending is False and res.reasons
+
+    # Missing headRefOid on a merged PR must refuse to delete the local branch.
+    _install_fake_gh(
+        tmp_path / "gh-no-sha",
+        monkeypatch,
+        _gh_pr_state(16, "", state="MERGED", headRefName="feat/task"),
+    )
+    with pytest.raises(GitHubError, match="missing headRefOid"):
+        github.cleanup_merged_branch(repo, 16)
+    assert _git(repo, "branch", "--list", "feat/task") != ""
 
 
 def test_ask_pr_approval_plain_english_summary_and_title(

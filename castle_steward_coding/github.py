@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import subprocess
 import time
@@ -11,7 +10,17 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, StringConstraints
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    StringConstraints,
+    TypeAdapter,
+    ValidationError,
+)
 
 from castle_steward_engine import NonBlankStr
 
@@ -41,16 +50,6 @@ _STOP_CHECK_INTERVAL = 0.2
 # Bounded timeouts so hung git/gh calls fail loudly instead of pinning daemon workers.
 _GIT_COMMAND_TIMEOUT_SECONDS = 60.0
 _GH_COMMAND_TIMEOUT_SECONDS = 60.0
-_PR_VIEW_FIELDS = (
-    "number,title,url,state,isDraft,mergeStateStatus,headRefOid,headRefName,"
-    "baseRefName,statusCheckRollup,mergeCommit"
-)
-_MERGE_METHOD_FIELDS: tuple[tuple[MergeMethod, str], ...] = (
-    ("squash", "squashMergeAllowed"),
-    ("merge", "mergeCommitAllowed"),
-    ("rebase", "rebaseMergeAllowed"),
-)
-_REPO_MERGE_FIELDS = ",".join(field for _, field in _MERGE_METHOD_FIELDS)
 # GitHub's REST API and gh pr view do not expose thread resolution or outdated status.
 _PR_THREADS_QUERY = """query($owner: String!, $repo: String!, $pr: Int!, $endCursor: String) {
   repository(owner: $owner, name: $repo) {
@@ -88,6 +87,141 @@ def short_sha(sha: str) -> str:
 
 class GitHubError(RuntimeError):
     """Raised when a git or `gh` CLI operation fails unexpectedly."""
+
+
+def _coerce_positive_int(raw: Any) -> int:
+    """Validate a positive int or ASCII-digit BigInt string (e.g. GraphQL fullDatabaseId)."""
+    if type(raw) is int and raw > 0:
+        return raw
+    if type(raw) is str and raw.isascii() and raw.isdigit() and (val := int(raw)) > 0:
+        return val
+    raise ValueError(f"Expected positive integer, got {raw!r}")
+
+
+_PositiveId = Annotated[StrictInt, BeforeValidator(_coerce_positive_int)]
+
+
+class _WireModel(BaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+
+class _Actor(_WireModel):
+    login: str | None = None
+
+
+class _CommitRef(_WireModel):
+    oid: str | None = None
+
+
+class _RollupItem(_WireModel):
+    name: str | None = None
+    context: str | None = None
+    status: str | None = None
+    conclusion: str | None = None
+    state: str | None = None
+
+
+class _PrView(_WireModel):
+    number: StrictInt = Field(gt=0)
+    title: str | None = None
+    url: str | None = None
+    state: str | None = None
+    isDraft: StrictBool
+    mergeStateStatus: str | None = None
+    headRefOid: str | None = None
+    headRefName: str | None = None
+    baseRefName: str | None = None
+    statusCheckRollup: tuple[_RollupItem, ...] | None = None
+    mergeCommit: _CommitRef | None = None
+
+    @property
+    def merge_commit_sha(self) -> str | None:
+        oid = (self.mergeCommit.oid or "").strip() if self.mergeCommit else ""
+        return oid or None
+
+
+class _PageInfo(_WireModel):
+    hasNextPage: StrictBool
+
+
+class _ThreadComment(_WireModel):
+    fullDatabaseId: _PositiveId
+    author: _Actor | None = None
+    body: str | None = None
+    url: str | None = None
+    createdAt: NonBlankStr
+    updatedAt: str | None = None
+
+
+class _ThreadComments(_WireModel):
+    pageInfo: _PageInfo
+    nodes: tuple[_ThreadComment, ...]
+
+
+class _ReviewThread(_WireModel):
+    isResolved: StrictBool
+    isOutdated: StrictBool
+    path: str | None = None
+    line: StrictInt | None = None
+    originalLine: StrictInt | None = None
+    comments: _ThreadComments
+
+
+class _ReviewThreadConnection(_WireModel):
+    nodes: tuple[_ReviewThread, ...]
+
+
+class _GraphQlPullRequest(_WireModel):
+    reviewThreads: _ReviewThreadConnection | None = None
+
+
+class _GraphQlRepository(_WireModel):
+    pullRequest: _GraphQlPullRequest | None = None
+
+
+class _GraphQlData(_WireModel):
+    repository: _GraphQlRepository | None = None
+
+
+class _GraphQlPage(_WireModel):
+    data: _GraphQlData | None = None
+    errors: list[Any] | None = None
+
+
+class _RestReview(_WireModel):
+    id: _PositiveId
+    state: str | None = None
+    submitted_at: str | None = None
+    body: str | None = None
+    html_url: str | None = None
+    user: _Actor | None = None
+
+
+class _RestIssueComment(_WireModel):
+    id: _PositiveId
+    body: str | None = None
+    updated_at: str | None = None
+    created_at: NonBlankStr
+    html_url: str | None = None
+    user: _Actor | None = None
+
+
+class _ReplyPayload(_WireModel):
+    id: _PositiveId
+
+
+class _RepoMergeMethods(_WireModel):
+    squashMergeAllowed: StrictBool
+    mergeCommitAllowed: StrictBool
+    rebaseMergeAllowed: StrictBool
+
+
+_PR_VIEW_FIELDS = ",".join(_PrView.model_fields)
+_REPO_MERGE_FIELDS = ",".join(_RepoMergeMethods.model_fields)
+_PR_LIST_ADAPTER = TypeAdapter(tuple[_PrView, ...])
+_GRAPHQL_PAGES_ADAPTER = TypeAdapter(tuple[_GraphQlPage, ...])
+_REST_REVIEW_PAGES_ADAPTER = TypeAdapter(tuple[tuple[_RestReview, ...], ...])
+_REST_COMMENT_PAGES_ADAPTER = TypeAdapter(tuple[tuple[_RestIssueComment, ...], ...])
 
 
 class PrReadiness(BaseModel):
@@ -294,33 +428,32 @@ def _require_branch(checkout: Path) -> str:
     return branch
 
 
-def _parse_pr_json(stdout: str, args: Sequence[str], checkout: Path) -> dict[str, Any]:
+def _parse_model[M: BaseModel](stdout: str, model: type[M], context: str) -> M:
     try:
-        data = json.loads(stdout)
-    except json.JSONDecodeError as exc:
-        raise GitHubError(f"Invalid JSON from gh {' '.join(args)} in {checkout}: {exc}") from exc
-    if not isinstance(data, dict):
-        raise GitHubError(f"Expected JSON object from gh CLI, got {type(data).__name__}")
-    return data
+        return model.model_validate_json(stdout)
+    except ValidationError as exc:
+        raise GitHubError(f"Invalid JSON from {context}: {exc}") from exc
 
 
-def _validate_open_branch_pr(
-    data: dict[str, Any], *, branch: str, expected_pr: int | None = None
-) -> int:
-    raw_number = data.get("number")
-    if type(raw_number) is not int or raw_number <= 0:
-        raise ValueError(f"Pull request has invalid number: {raw_number!r}")
-    if expected_pr is not None and raw_number != expected_pr:
-        raise ValueError(f"PR #{raw_number} does not match expected PR #{expected_pr}")
-    state = str(data.get("state") or "")
+def _parse_json[T](stdout: str, adapter: TypeAdapter[T], context: str) -> T:
+    try:
+        return adapter.validate_json(stdout)
+    except ValidationError as exc:
+        raise GitHubError(f"Invalid JSON from {context}: {exc}") from exc
+
+
+def _validate_open_branch_pr(pr: _PrView, *, branch: str, expected_pr: int | None = None) -> int:
+    if expected_pr is not None and pr.number != expected_pr:
+        raise ValueError(f"PR #{pr.number} does not match expected PR #{expected_pr}")
+    state = pr.state or ""
     if state != "OPEN":
-        raise ValueError(f"PR #{raw_number} state is {state or 'UNKNOWN'}, expected OPEN")
-    head_branch = str(data.get("headRefName") or "")
+        raise ValueError(f"PR #{pr.number} state is {state or 'UNKNOWN'}, expected OPEN")
+    head_branch = pr.headRefName or ""
     if head_branch != branch:
         raise ValueError(
-            f"PR #{raw_number} branch {head_branch!r} does not match checked-out branch {branch!r}"
+            f"PR #{pr.number} branch {head_branch!r} does not match checked-out branch {branch!r}"
         )
-    return raw_number
+    return pr.number
 
 
 def verify_shipped_pr(
@@ -339,15 +472,15 @@ def verify_shipped_pr(
     except GitHubError as exc:
         raise ValueError(str(exc)) from exc
     try:
-        data = _view_pr(checkout, expected_pr)
+        pr = _view_pr(checkout, expected_pr)
     except GitHubError as exc:
         raise ValueError(f"Could not read pull request via gh: {exc}") from exc
 
-    pr_number = _validate_open_branch_pr(data, branch=branch, expected_pr=expected_pr)
-    if bool(data.get("isDraft", False)):
+    pr_number = _validate_open_branch_pr(pr, branch=branch, expected_pr=expected_pr)
+    if pr.isDraft:
         raise ValueError(f"PR #{pr_number} is still a draft; mark it ready for review")
 
-    remote_head = str(data.get("headRefOid") or "")
+    remote_head = pr.headRefOid or ""
     if remote_head != expected_head:
         raise ValueError(
             f"PR #{pr_number} head {remote_head!r} does not match expected commit "
@@ -366,7 +499,7 @@ def probe_ship_pr(
     _require_clean_checkout(checkout)
     branch = _require_branch(checkout)
     if expected_pr is not None:
-        data = _view_pr(checkout, expected_pr)
+        pr = _view_pr(checkout, expected_pr)
     else:
         args = (
             "pr",
@@ -380,108 +513,96 @@ def probe_ship_pr(
             "--json",
             _PR_VIEW_FIELDS,
         )
-        stdout = _run_gh(checkout, *args).stdout
-        try:
-            items = json.loads(stdout)
-        except json.JSONDecodeError as exc:
-            raise GitHubError(
-                f"Invalid JSON from gh {' '.join(args)} in {checkout}: {exc}"
-            ) from exc
-        if not isinstance(items, list):
-            raise GitHubError(f"Expected JSON list from gh pr list, got {type(items).__name__}")
+        items = _parse_json(
+            _run_gh(checkout, *args).stdout,
+            _PR_LIST_ADAPTER,
+            f"gh {' '.join(args)} in {checkout}",
+        )
         if not items:
             return None
         if len(items) > 1:
             raise GitHubError(
                 f"Expected at most one open PR for branch {branch!r}, found {len(items)}"
             )
-        if not isinstance(items[0], dict):
-            raise GitHubError(f"Expected JSON object in gh pr list, got {type(items[0]).__name__}")
-        data = items[0]
+        pr = items[0]
 
-    pr_number = _validate_open_branch_pr(data, branch=branch, expected_pr=expected_pr)
-    remote_head = str(data.get("headRefOid") or "")
-    if bool(data.get("isDraft", False)) or remote_head != expected_head:
+    pr_number = _validate_open_branch_pr(pr, branch=branch, expected_pr=expected_pr)
+    remote_head = pr.headRefOid or ""
+    if pr.isDraft or remote_head != expected_head:
         return None
     return pr_number, remote_head
 
 
-def _view_pr(checkout: Path, pr_number: int | None = None) -> dict[str, Any]:
+def _view_pr(checkout: Path, pr_number: int | None = None) -> _PrView:
     args = ["pr", "view"]
     if pr_number is not None:
         args.append(str(pr_number))
     args.extend(["--json", _PR_VIEW_FIELDS])
-    return _parse_pr_json(_run_gh(checkout, *args).stdout, args, checkout)
+    return _parse_model(
+        _run_gh(checkout, *args).stdout,
+        _PrView,
+        f"gh {' '.join(args)} in {checkout}",
+    )
 
 
-def _merge_commit_sha(data: dict[str, Any]) -> str | None:
-    mc = data.get("mergeCommit")
-    oid = mc.get("oid") if isinstance(mc, dict) else None
-    return str(oid) if oid else None
-
-
-def _classify_rollup_item(item: dict[str, Any]) -> tuple[Literal["ok", "pending", "failed"], str]:
+def _classify_rollup_item(item: _RollupItem) -> tuple[Literal["ok", "pending", "failed"], str]:
     """Normalize a GitHub CheckRun or StatusContext rollup entry into `(kind, reason)`."""
-    name = str(item.get("name") or item.get("context") or "check")
-    status = str(item.get("status") or "").upper()
-    conclusion = str(item.get("conclusion") or "").upper()
-    check_state = str(item.get("state") or "").upper()
+    name = item.name or item.context or "check"
+    status = (item.status or "").upper()
+    conclusion = (item.conclusion or "").upper()
+    check_state = (item.state or "").upper()
     if status in _PENDING_STATUSES or check_state in ("PENDING", "EXPECTED"):
         return ("pending", f"check {name!r} is {status or check_state}")
-    if status and status != "COMPLETED":
-        return ("failed", f"check {name!r} is {status}")
-    if conclusion and conclusion not in ("SUCCESS", "NEUTRAL", "SKIPPED"):
-        return ("failed", f"check {name!r} concluded {conclusion}")
-    if check_state and check_state != "SUCCESS":
-        return ("failed", f"status {name!r} is {check_state}")
-    return ("ok", "")
+    if status:
+        if status != "COMPLETED":
+            return ("failed", f"check {name!r} is {status}")
+        if conclusion not in ("SUCCESS", "NEUTRAL", "SKIPPED"):
+            return ("failed", f"check {name!r} concluded {conclusion or 'MISSING'}")
+        return ("ok", "")
+    if check_state:
+        if check_state != "SUCCESS":
+            return ("failed", f"status {name!r} is {check_state}")
+        return ("ok", "")
+    return ("failed", f"check {name!r} is missing status/state")
 
 
-def _eval_readiness(data: dict[str, Any], head: str) -> PrReadiness:
-    raw_number = data.get("number")
-    if type(raw_number) is not int or raw_number <= 0:
-        raise GitHubError(f"Pull request has invalid number: {raw_number!r}")
-    number = raw_number
-    pr_head = str(data.get("headRefOid") or "")
-    state = str(data.get("state") or "")
-    is_draft = bool(data.get("isDraft", False))
-    merge_state = str(data.get("mergeStateStatus") or "").upper()
+def _eval_readiness(pr: _PrView, head: str) -> PrReadiness:
+    pr_head = pr.headRefOid or ""
+    state = pr.state or ""
+    merge_state = (pr.mergeStateStatus or "").strip().upper()
 
     failures: list[str] = []
     pending_reasons: list[str] = []
     if state != "OPEN":
-        failures.append(f"PR #{number} state is {state or 'UNKNOWN'}, expected OPEN")
-    if is_draft:
-        failures.append(f"PR #{number} is still a draft")
+        failures.append(f"PR #{pr.number} state is {state or 'UNKNOWN'}, expected OPEN")
+    if pr.isDraft:
+        failures.append(f"PR #{pr.number} is still a draft")
     if pr_head != head:
-        failures.append(f"PR #{number} head {pr_head!r} does not match expected {head!r}")
+        failures.append(f"PR #{pr.number} head {pr_head!r} does not match expected {head!r}")
 
     buckets: dict[Literal["pending", "failed"], list[str]] = {
         "pending": pending_reasons,
         "failed": failures,
     }
-    rollup = data.get("statusCheckRollup")
-    if isinstance(rollup, list):
-        for item in rollup:
-            if isinstance(item, dict):
-                kind, reason = _classify_rollup_item(item)
-                if kind != "ok":
-                    buckets[kind].append(reason)
+    for item in pr.statusCheckRollup or ():
+        kind, reason = _classify_rollup_item(item)
+        if kind != "ok":
+            buckets[kind].append(reason)
 
     has_pending_checks = bool(pending_reasons)
     if merge_state == "UNKNOWN" or (has_pending_checks and merge_state in _PENDING_MERGE_STATES):
-        pending_reasons.append(f"PR #{number} mergeStateStatus is {merge_state}")
-    elif merge_state and merge_state not in ("CLEAN", "HAS_HOOKS"):
-        failures.append(f"PR #{number} mergeStateStatus is {merge_state}")
+        pending_reasons.append(f"PR #{pr.number} mergeStateStatus is {merge_state}")
+    elif merge_state not in ("CLEAN", "HAS_HOOKS"):
+        failures.append(f"PR #{pr.number} mergeStateStatus is {merge_state or 'MISSING'}")
 
     reasons = tuple(failures + pending_reasons)
     return PrReadiness(
-        pr_number=number,
-        title=str(data.get("title") or "").strip(),
-        url=str(data.get("url") or ""),
+        pr_number=pr.number,
+        title=(pr.title or "").strip(),
+        url=pr.url or "",
         head_sha=pr_head,
-        head_branch=str(data.get("headRefName") or ""),
-        base_branch=str(data.get("baseRefName") or ""),
+        head_branch=pr.headRefName or "",
+        base_branch=pr.baseRefName or "",
         ready=not reasons,
         pending=bool(pending_reasons) and not failures,
         reasons=reasons,
@@ -523,133 +644,86 @@ def wait_for_readiness(
     return readiness
 
 
-def _gh_api_pages(checkout: Path, *args: str) -> list[Any]:
-    """Run `gh api --paginate --slurp` and return the JSON array of fetched pages."""
-    proc = _run_gh(checkout, "api", "--paginate", "--slurp", *args)
-    try:
-        data = json.loads(proc.stdout)
-    except json.JSONDecodeError as exc:
-        raise GitHubError(f"Invalid JSON from gh api {args[0] if args else ''}: {exc}") from exc
-    if not isinstance(data, list):
-        raise GitHubError(f"Expected JSON list from gh api --slurp, got {type(data).__name__}")
-    return data
+def _fetch_rest_pages[T](
+    checkout: Path, endpoint: str, adapter: TypeAdapter[tuple[tuple[T, ...], ...]]
+) -> list[T]:
+    """Fetch and flatten paginated GitHub REST JSON array pages."""
+    proc = _run_gh(checkout, "api", "--paginate", "--slurp", endpoint)
+    pages = _parse_json(proc.stdout, adapter, f"gh api {endpoint}")
+    return [item for page in pages for item in page]
 
 
-def _fetch_rest_pages(checkout: Path, endpoint: str) -> list[dict[str, Any]]:
-    """Flatten paginated GitHub REST JSON array pages into a single list of objects."""
-    items: list[dict[str, Any]] = []
-    for page in _gh_api_pages(checkout, endpoint):
-        if not isinstance(page, list):
-            raise GitHubError(
-                f"Expected JSON array page from gh api {endpoint}, got {type(page).__name__}"
-            )
-        for item in page:
-            if not isinstance(item, dict):
-                raise GitHubError(
-                    f"Expected JSON object in gh api {endpoint}, got {type(item).__name__}"
-                )
-            items.append(item)
-    return items
+def _actor_login(actor: _Actor | None) -> str:
+    """Extract a GitHub login from a user/author object, defaulting to 'unknown'."""
+    login = (actor.login or "").strip() if actor else ""
+    return login or "unknown"
 
 
-def _login(entry: dict[str, Any], key: str = "user") -> str:
-    """Extract a GitHub login from a nested user/author object, defaulting to 'unknown'."""
-    user = entry.get(key)
-    login = user.get("login") if isinstance(user, dict) else None
-    return str(login).strip() if login else "unknown"
-
-
-def _positive_int(raw: Any, label: str) -> int:
-    """Validate a positive int or ASCII-digit BigInt string (e.g. GraphQL fullDatabaseId)."""
-    if type(raw) is int and raw > 0:
-        return raw
-    if type(raw) is str and raw.isascii() and raw.isdigit() and (val := int(raw)) > 0:
-        return val
-    raise GitHubError(f"Expected positive integer for {label}, got {raw!r}")
-
-
-def _parse_review_thread(node: dict[str, Any], excluded_ids: set[int]) -> PrComment | None:
+def _parse_review_thread(node: _ReviewThread, excluded_ids: set[int]) -> PrComment | None:
     """Convert one GraphQL reviewThread node into a PrComment, or None if resolved or excluded."""
-    if node.get("isResolved"):
+    if node.isResolved:
         return None
-    conn = node.get("comments") or {}
-    if not isinstance(conn, dict):
-        raise GitHubError(f"Expected JSON object reviewThread comments, got {type(conn).__name__}")
-    if (conn.get("pageInfo") or {}).get("hasNextPage"):
+    if node.comments.pageInfo.hasNextPage:
         raise GitHubError("PR review thread exceeds 100 comments and cannot be fetched completely")
-    raw_comments = conn.get("nodes") or ()
-    if not raw_comments:
+    comments = node.comments.nodes
+    if not comments:
         return None
-    pairs: list[tuple[int, dict[str, Any]]] = []
-    for item in raw_comments:
-        if not isinstance(item, dict):
-            raise GitHubError(
-                f"Expected JSON object reviewThread comment, got {type(item).__name__}"
-            )
-        pairs.append(
-            (_positive_int(item.get("fullDatabaseId"), "reviewThread comment fullDatabaseId"), item)
-        )
-    root_id = pairs[0][0]
-    visible = [item for cid, item in pairs if cid not in excluded_ids]
+    root_id = comments[0].fullDatabaseId
+    visible = [item for item in comments if item.fullDatabaseId not in excluded_ids]
     if not visible:
         return None
     first = visible[0]
-    parts = [str(first.get("body") or "").strip()] + [
-        f"Follow-up ({_login(f, 'author')}):\n{str(f.get('body') or '').strip()}"
-        for f in visible[1:]
+    parts = [(first.body or "").strip()] + [
+        f"Follow-up ({_actor_login(item.author)}):\n{(item.body or '').strip()}"
+        for item in visible[1:]
     ]
-    path, line = node.get("path"), node.get("line") or node.get("originalLine")
+    path, line = node.path, node.line or node.originalLine
     return PrComment(
         kind="thread",
         github_id=root_id,
-        updated_at=max(str(c.get("updatedAt") or c.get("createdAt") or "") for c in visible),
-        author=_login(first, "author"),
-        url=str(first.get("url") or ""),
+        updated_at=max((c.updatedAt or "").strip() or c.createdAt for c in visible),
+        author=_actor_login(first.author),
+        url=first.url or "",
         body="\n\n".join(parts),
         required=True,
-        location=(f"{path}:{line}" if line else str(path)) if path else None,
-        outdated=bool(node.get("isOutdated")),
+        location=(f"{path}:{line}" if line else path) if path else None,
+        outdated=node.isOutdated,
     )
 
 
-def _parse_review_threads(pages: list[Any], excluded_ids: set[int]) -> list[PrComment]:
+def _parse_review_threads(pages: Sequence[_GraphQlPage], excluded_ids: set[int]) -> list[PrComment]:
     """Extract open inline review threads from paginated GraphQL `reviewThreads` responses."""
     out: list[PrComment] = []
     for page in pages:
-        if not isinstance(page, dict):
+        if page.errors:
+            raise GitHubError(f"GraphQL errors from gh api graphql: {page.errors!r}")
+        pr = page.data.repository.pullRequest if page.data and page.data.repository else None
+        if pr is None or pr.reviewThreads is None:
             raise GitHubError(
-                f"Expected JSON object page from gh api graphql, got {type(page).__name__}"
+                "GraphQL pullRequest reviewThreads payload missing from gh api graphql"
             )
-        pr = ((page.get("data") or {}).get("repository") or {}).get("pullRequest")
-        if not isinstance(pr, dict):
-            raise GitHubError("GraphQL pullRequest payload missing from gh api graphql")
-        for node in (pr.get("reviewThreads") or {}).get("nodes") or ():
-            if not isinstance(node, dict):
-                raise GitHubError(
-                    f"Expected JSON object reviewThread node, got {type(node).__name__}"
-                )
+        for node in pr.reviewThreads.nodes:
             if comment := _parse_review_thread(node, excluded_ids):
                 out.append(comment)
     return out
 
 
-def _parse_reviews(raw: list[dict[str, Any]]) -> list[PrComment]:
+def _parse_reviews(raw: Sequence[_RestReview]) -> list[PrComment]:
     """Normalize submitted non-empty PR reviews from REST payloads into PrComment items."""
     entries: list[tuple[int, str, str, str, str, str]] = []
     latest_decisive: dict[str, tuple[str, int]] = {}
     for rev in raw:
-        state = str(rev.get("state") or "").upper()
-        submitted_at = str(rev.get("submitted_at") or "").strip()
+        state = (rev.state or "").upper()
+        submitted_at = (rev.submitted_at or "").strip()
         if state in ("PENDING", "DISMISSED") or not submitted_at:
             continue
-        rid = _positive_int(rev.get("id"), "review id")
-        author = _login(rev)
+        author = _actor_login(rev.user)
         if state in ("APPROVED", "CHANGES_REQUESTED"):
-            order = (submitted_at, rid)
+            order = (submitted_at, rev.id)
             if author not in latest_decisive or order > latest_decisive[author]:
                 latest_decisive[author] = order
-        if body := str(rev.get("body") or "").strip():
-            entries.append((rid, state, submitted_at, author, str(rev.get("html_url") or ""), body))
+        if body := (rev.body or "").strip():
+            entries.append((rev.id, state, submitted_at, author, rev.html_url or "", body))
     return [
         PrComment(
             kind="review",
@@ -666,21 +740,22 @@ def _parse_reviews(raw: list[dict[str, Any]]) -> list[PrComment]:
     ]
 
 
-def _parse_issue_comments(raw: list[dict[str, Any]], excluded_ids: set[int]) -> list[PrComment]:
+def _parse_issue_comments(
+    raw: Sequence[_RestIssueComment], excluded_ids: set[int]
+) -> list[PrComment]:
     """Normalize non-excluded PR issue comments from REST payloads into PrComment items."""
     out: list[PrComment] = []
     for item in raw:
-        cid = _positive_int(item.get("id"), "issue comment id")
-        body = str(item.get("body") or "").strip()
-        if cid in excluded_ids or not body:
+        body = (item.body or "").strip()
+        if item.id in excluded_ids or not body:
             continue
         out.append(
             PrComment(
                 kind="comment",
-                github_id=cid,
-                updated_at=str(item.get("updated_at") or item.get("created_at") or ""),
-                author=_login(item),
-                url=str(item.get("html_url") or ""),
+                github_id=item.id,
+                updated_at=(item.updated_at or "").strip() or item.created_at,
+                author=_actor_login(item.user),
+                url=item.html_url or "",
                 body=body,
                 required=False,
             )
@@ -695,26 +770,36 @@ def fetch_pr_comments(
     excluded_reply_ids: Mapping[PrCommentKind, Collection[int]],
 ) -> tuple[PrComment, ...]:
     """Fetch open PR review threads, reviews, and human issue comments sorted by (kind, id)."""
-    threads = _parse_review_threads(
-        _gh_api_pages(
-            checkout,
-            "graphql",
-            "-F",
-            "owner={owner}",
-            "-F",
-            "repo={repo}",
-            "-F",
-            f"pr={pr_number}",
-            "-f",
-            f"query={_PR_THREADS_QUERY}",
-        ),
-        set(excluded_reply_ids.get("thread", ())),
+    graphql_proc = _run_gh(
+        checkout,
+        "api",
+        "--paginate",
+        "--slurp",
+        "graphql",
+        "-F",
+        "owner={owner}",
+        "-F",
+        "repo={repo}",
+        "-F",
+        f"pr={pr_number}",
+        "-f",
+        f"query={_PR_THREADS_QUERY}",
     )
+    graphql_pages = _parse_json(graphql_proc.stdout, _GRAPHQL_PAGES_ADAPTER, "gh api graphql")
+    threads = _parse_review_threads(graphql_pages, set(excluded_reply_ids.get("thread", ())))
     reviews = _parse_reviews(
-        _fetch_rest_pages(checkout, f"repos/{{owner}}/{{repo}}/pulls/{pr_number}/reviews")
+        _fetch_rest_pages(
+            checkout,
+            f"repos/{{owner}}/{{repo}}/pulls/{pr_number}/reviews",
+            _REST_REVIEW_PAGES_ADAPTER,
+        )
     )
     issue_comments = _parse_issue_comments(
-        _fetch_rest_pages(checkout, f"repos/{{owner}}/{{repo}}/issues/{pr_number}/comments"),
+        _fetch_rest_pages(
+            checkout,
+            f"repos/{{owner}}/{{repo}}/issues/{pr_number}/comments",
+            _REST_COMMENT_PAGES_ADAPTER,
+        ),
         set(excluded_reply_ids.get("comment", ())),
     )
     return tuple(sorted([*threads, *reviews, *issue_comments], key=lambda c: (c.kind, c.github_id)))
@@ -727,21 +812,24 @@ def post_pr_comment_reply(checkout: Path, pr_number: int, comment: PrComment, bo
         if comment.kind == "thread"
         else f"repos/{{owner}}/{{repo}}/issues/{pr_number}/comments"
     )
-    args = ("api", endpoint, "-f", f"body={body}")
-    data = _parse_pr_json(_run_gh(checkout, *args).stdout, args, checkout)
-    return _positive_int(data.get("id"), f"reply id from {endpoint}")
+    reply = _parse_model(
+        _run_gh(checkout, "api", endpoint, "-f", f"body={body}").stdout,
+        _ReplyPayload,
+        f"gh api {endpoint} in {checkout}",
+    )
+    return reply.id
 
 
-def _reconcile_pr_view(data: dict[str, Any], pr: int, head: str) -> MergeResult | None:
+def _reconcile_pr_view(pr_view: _PrView, pr: int, head: str) -> MergeResult | None:
     """Return a merged/readiness_changed MergeResult from `gh pr view`, or None if ready."""
-    if str(data.get("state") or "") == "MERGED" and str(data.get("headRefOid") or "") == head:
+    if pr_view.state == "MERGED" and pr_view.headRefOid == head:
         return MergeResult(
             status="merged",
             pr_number=pr,
             head_sha=head,
-            merge_commit_sha=_merge_commit_sha(data),
+            merge_commit_sha=pr_view.merge_commit_sha,
         )
-    readiness = _eval_readiness(data, head)
+    readiness = _eval_readiness(pr_view, head)
     if not readiness.ready:
         return MergeResult(
             status="readiness_changed",
@@ -757,16 +845,19 @@ def _resolve_merge_method(checkout: Path, preferred: MergeMethodPreference) -> M
     if preferred != "auto":
         return preferred
     args = ("repo", "view", "--json", _REPO_MERGE_FIELDS)
-    data = _parse_pr_json(_run_gh(checkout, *args).stdout, args, checkout)
-    chosen: MergeMethod | None = None
-    for method, field in _MERGE_METHOD_FIELDS:
-        val = data.get(field)
-        if type(val) is not bool:
-            raise GitHubError(f"Expected boolean {field!r} from gh repo view, got {val!r}")
-        if val and chosen is None:
-            chosen = method
-    if chosen is not None:
-        return chosen
+    methods = _parse_model(
+        _run_gh(checkout, *args).stdout,
+        _RepoMergeMethods,
+        f"gh {' '.join(args)} in {checkout}",
+    )
+    candidates: tuple[tuple[MergeMethod, bool], ...] = (
+        ("squash", methods.squashMergeAllowed),
+        ("merge", methods.mergeCommitAllowed),
+        ("rebase", methods.rebaseMergeAllowed),
+    )
+    for method, allowed in candidates:
+        if allowed:
+            return method
     raise GitHubError(f"Repository in {checkout} does not allow squash, merge, or rebase merges")
 
 
@@ -820,37 +911,42 @@ def merge_pr_exact_head(
 
 def verify_pr_merged(checkout: Path, pr: int, head: str) -> MergeResult:
     """Confirm via `gh pr view` that `pr` is MERGED at exact `head`."""
-    data = _view_pr(checkout, pr)
-    state = str(data.get("state") or "")
-    pr_head = str(data.get("headRefOid") or "")
+    pr_view = _view_pr(checkout, pr)
+    state = pr_view.state or ""
+    pr_head = pr_view.headRefOid or ""
     if state != "MERGED":
         raise GitHubError(f"PR #{pr} expected state MERGED, got {state!r}")
     if pr_head != head:
         raise GitHubError(f"PR #{pr} merged head {pr_head!r} does not match expected {head!r}")
     return MergeResult(
-        status="merged", pr_number=pr, head_sha=head, merge_commit_sha=_merge_commit_sha(data)
+        status="merged", pr_number=pr, head_sha=head, merge_commit_sha=pr_view.merge_commit_sha
     )
 
 
 def cleanup_merged_branch(checkout: Path, pr: int) -> str | None:
     """Safely delete the local PR head branch after verifying merge and exact local tip."""
-    data = _view_pr(checkout, pr)
-    if str(data.get("state") or "") != "MERGED":
+    pr_view = _view_pr(checkout, pr)
+    if pr_view.state != "MERGED":
         raise GitHubError(f"Refusing to clean branch: PR #{pr} is not MERGED")
     if dirty_status(checkout):
         raise GitHubError(f"Refusing to clean branch: checkout {checkout} is dirty")
 
-    head_branch = str(data.get("headRefName") or "")
-    base_branch = str(data.get("baseRefName") or "")
-    merged_head_sha = str(data.get("headRefOid") or "")
+    head_branch = pr_view.headRefName or ""
+    base_branch = pr_view.baseRefName or ""
+    merged_head_sha = (pr_view.headRefOid or "").strip()
     if not head_branch or head_branch == base_branch:
         return None
 
     ref = f"refs/heads/{head_branch}"
     if run_git(checkout, "show-ref", "--verify", "--quiet", ref, check=False).returncode != 0:
         return None
+    if not merged_head_sha:
+        raise GitHubError(
+            f"Refusing to delete local branch {head_branch!r}: "
+            f"merged PR #{pr} is missing headRefOid"
+        )
     local_tip = run_git(checkout, "rev-parse", ref).stdout.strip()
-    if merged_head_sha and local_tip != merged_head_sha:
+    if local_tip != merged_head_sha:
         raise GitHubError(
             f"Refusing to delete local branch {head_branch!r}: "
             f"tip {local_tip} != merged PR head {merged_head_sha}"
