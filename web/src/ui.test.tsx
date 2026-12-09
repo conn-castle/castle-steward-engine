@@ -503,4 +503,181 @@ describe("Markdown and active-wait thread filtering", () => {
     await waitFor(() => expect(screen.getByText("Resume failed")).toBeTruthy());
     expect(screen.getByText("Worker crashed with exit code 2")).toBeTruthy();
   });
+
+  it("marks failed and cancelled DAG turns accurately even with checkpointed next_nodes", () => {
+    const wf: WorkflowDescription = {
+      name: "code",
+      entry_node: "implement",
+      nodes: [
+        { name: "implement", kind: "agent", role: "coder" },
+        { name: "review_code", kind: "agent", role: "reviewer" },
+      ],
+      edges: [["implement", "review_code"]],
+    };
+    const job: JobDetail = {
+      job_id: "j-fail",
+      workflow: "code",
+      group: "repo",
+      phase: "failed",
+      next_nodes: ["implement"],
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:10Z",
+      warning_count: 0,
+    };
+    const agent = { agent: "codex", model: "gpt-6.2-sol" };
+    const events: RunEvent[] = [
+      {
+        seq: 1,
+        job_id: "j-fail",
+        ts: "2026-01-01T00:00:01Z",
+        type: "turn_completed",
+        node: "implement",
+        session_name: "coder",
+        turn_key: "t1",
+        turn_index: 0,
+        attempt: 1,
+        agent,
+        status: "failed",
+        outcome: "error",
+        error: "boom",
+      },
+      {
+        seq: 2,
+        job_id: "j-fail",
+        ts: "2026-01-01T00:00:02Z",
+        type: "turn_completed",
+        node: "review_code",
+        session_name: "rev",
+        turn_key: "t2",
+        turn_index: 0,
+        attempt: 1,
+        agent,
+        status: "cancelled",
+        outcome: "cancelled",
+      },
+    ];
+    const layout = computeDagLayout(wf, job, events, "review_code")!;
+    expect(layout.nodes.find((n) => n.name === "implement")!.className).toContain("failed");
+    expect(layout.nodes.find((n) => n.name === "implement")!.className).not.toContain("done");
+    expect(layout.nodes.find((n) => n.name === "implement")!.className).not.toContain("current");
+    expect(layout.nodes.find((n) => n.name === "review_code")!.className).toContain("cancelled");
+    expect(layout.focusNode?.name).toBe("implement");
+  });
+
+  it("traps and restores modal focus safely and focuses Display name on Manage Devices", async () => {
+    installMockEventSource();
+    const jobId = "77777777-7777-4777-8777-777777777777";
+    const remoteUrl = "https://remote.example.ts.net";
+    const job = {
+      job_id: jobId,
+      workflow: "code",
+      group: "repo-a",
+      title: "Active task",
+      phase: "running",
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+      warning_count: 0,
+      pending_waits: [],
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/api/devices") {
+          return jsonResponse({
+            self: { name: "Local" },
+            devices: [{ device_id: "rem-1", name: "Remote", url: remoteUrl }],
+          });
+        }
+        if (url === "/api/devices/discover") return jsonResponse({ peers: [] });
+        if (url.endsWith("/api/workflows")) return jsonResponse({ workflows: [] });
+        if (url.includes("/api/jobs?")) {
+          return jsonResponse({ jobs: url.startsWith(`${remoteUrl}/`) ? [] : [job] });
+        }
+        if (url.endsWith("/api/waits")) return jsonResponse({ waits: [] });
+        if (url === `/api/jobs/${jobId}`) return jsonResponse(job);
+        if (url.startsWith(`/api/jobs/${jobId}/events`)) return jsonResponse({ events: [] });
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Active task" })).toBeTruthy());
+
+    // Manage Devices opens with focus on Display name (NOT the destructive Remove button).
+    fireEvent.click(screen.getByTitle("Manage devices"));
+    const nameInput = screen.getByLabelText("Display name");
+    expect(document.activeElement).toBe(nameInput);
+    fireEvent.keyDown(document, { key: "Escape" });
+
+    // Abandon opens with focus on Cancel, traps Tab/Shift+Tab, and restores focus on Escape.
+    const abandonBtn = screen.getByRole("button", { name: "Abandon" });
+    abandonBtn.focus();
+    fireEvent.click(abandonBtn);
+    const dialog = screen.getByRole("dialog");
+    const cancelBtn = screen.getByRole("button", { name: "Cancel" });
+    const confirmBtn = screen.getByRole("button", { name: "Abandon Job" });
+    expect(dialog.getAttribute("aria-labelledby")).toBeTruthy();
+    expect(document.activeElement).toBe(cancelBtn);
+    fireEvent.keyDown(document, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(confirmBtn);
+    fireEvent.keyDown(document, { key: "Tab" });
+    expect(document.activeElement).toBe(cancelBtn);
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(abandonBtn);
+  });
+
+  it("clears stale detail when switching to an empty scope and preserves explicit scope across refreshes", async () => {
+    const { instances } = installMockEventSource();
+    const jobId = "88888888-8888-4888-8888-888888888888";
+    const job = {
+      job_id: jobId,
+      workflow: "code",
+      group: "repo-a",
+      title: "Running task",
+      phase: "running",
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+      warning_count: 0,
+      pending_waits: [],
+    };
+    const job2 = {
+      ...job,
+      job_id: "88888888-8888-4888-8888-888888888889",
+      title: "Second running task",
+    };
+    let jobsFetchCount = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/api/devices") return jsonResponse({ self: { name: "Local" }, devices: [] });
+        if (url === "/api/workflows") return jsonResponse({ workflows: [] });
+        if (url.startsWith("/api/jobs?")) {
+          jobsFetchCount += 1;
+          return jsonResponse({ jobs: jobsFetchCount > 1 ? [job, job2] : [job] });
+        }
+        if (url === "/api/waits") return jsonResponse({ waits: [] });
+        if (url === `/api/jobs/${jobId}`) return jsonResponse(job);
+        if (url.startsWith(`/api/jobs/${jobId}/events`)) return jsonResponse({ events: [] });
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Running task" })).toBeTruthy());
+
+    // Explicitly choose empty Waiting on You -> clears detail and stays on Waiting on You after SSE refresh renders new active count.
+    fireEvent.click(screen.getByRole("button", { name: /Waiting on You/i }));
+    await waitFor(() =>
+      expect(screen.getByText(/Select a job to inspect its graph/i)).toBeTruthy(),
+    );
+    instances[0].emit("ready");
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /All Active Jobs\s*2/i })).toBeTruthy(),
+    );
+    expect(screen.getByText("Waiting on You", { selector: ".list-heading" })).toBeTruthy();
+    expect(screen.getByText(/Select a job to inspect its graph/i)).toBeTruthy();
+  });
 });

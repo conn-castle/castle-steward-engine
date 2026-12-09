@@ -1,7 +1,15 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { fetchDiscoverPeers } from "../api";
 import { jobTitle, shortId } from "../format";
 import type { DeviceInfo, DiscoveredPeer, ModalState } from "../types";
+import { Markdown } from "./Markdown";
+
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function isMarkdownFilename(name: string): boolean {
+  return /\.(md|markdown)$/i.test(name.trim());
+}
 
 export function ModalHost({
   modal,
@@ -25,9 +33,82 @@ export function ModalHost({
   const [deviceName, setDeviceName] = useState("");
   const [deviceUrl, setDeviceUrl] = useState("");
   const [peers, setPeers] = useState<DiscoveredPeer[] | null>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const cancelBtnRef = useRef<HTMLButtonElement>(null);
+  const deviceNameRef = useRef<HTMLInputElement>(null);
+  const artifactBodyRef = useRef<HTMLDivElement | null>(null);
+  const titleId = useId();
+  const deviceNameId = useId();
+  const deviceUrlId = useId();
 
   const isManageDevices = modal?.kind === "manage_devices";
+  const modalKind = modal?.kind || null;
   const deviceIdsKey = devices.map((d) => d.id).join(",");
+
+  useEffect(() => {
+    if (!modalKind) return;
+    const prev = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const dialog = dialogRef.current;
+    if (dialog) {
+      if (modalKind === "abandon" && cancelBtnRef.current) {
+        cancelBtnRef.current.focus();
+      } else if (modalKind === "manage_devices" && deviceNameRef.current) {
+        deviceNameRef.current.focus();
+      } else if (modalKind === "view_artifact" && artifactBodyRef.current) {
+        artifactBodyRef.current.focus();
+      } else {
+        const focusables = dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR);
+        if (focusables.length > 0) focusables[0].focus();
+        else dialog.focus();
+      }
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Tab" || !dialogRef.current) return;
+      const focusables = Array.from(
+        dialogRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+      ).filter((el) => {
+        if (el.hasAttribute("hidden") || el.closest("[hidden]")) return false;
+        const style = window.getComputedStyle(el);
+        return style.display !== "none" && style.visibility !== "hidden";
+      });
+      if (focusables.length === 0) {
+        e.preventDefault();
+        dialogRef.current.focus();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+      if (e.shiftKey) {
+        if (active === first || !dialogRef.current.contains(active)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !dialogRef.current.contains(active)) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      if (prev && prev.isConnected) {
+        prev.focus();
+      }
+      if (!prev || !prev.isConnected || document.activeElement !== prev) {
+        const candidates: HTMLElement[] = [
+          ...Array.from(
+            document.querySelectorAll<HTMLElement>(".detail-actions button:not([disabled])"),
+          ),
+          ...Array.from(document.querySelectorAll<HTMLElement>(".live-pill")),
+        ];
+        for (const el of candidates) {
+          el.focus();
+          if (document.activeElement === el) break;
+        }
+      }
+    };
+  }, [modalKind]);
 
   useEffect(() => {
     if (!isManageDevices) {
@@ -49,25 +130,43 @@ export function ModalHost({
     };
   }, [isManageDevices, deviceIdsKey]);
 
-  const isOpen = modal !== null;
-  const isWide = modal?.kind === "view_artifact";
+  if (!modal) return null;
+  const isWide = modal.kind === "view_artifact";
 
   return (
     <div
-      className={`modal-bg ${isOpen ? "open" : ""}`}
-      role="dialog"
-      aria-modal="true"
-      aria-hidden={!isOpen}
+      className="modal-bg open"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className={`modal ${isWide ? "wide" : ""}`}>
-        {modal?.kind === "view_artifact" && (
+      <div
+        ref={dialogRef}
+        className={`modal ${isWide ? "wide" : ""}`}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        tabIndex={-1}
+      >
+        {modal.kind === "view_artifact" && (
           <>
-            <h3>{modal.label || modal.name}</h3>
+            <h3 id={titleId}>{modal.label || modal.name}</h3>
             <div className="file-modal-path">{modal.name}</div>
-            <pre className="file-modal-body">{modal.loading ? "Loading..." : modal.content}</pre>
+            <div
+              ref={artifactBodyRef}
+              className={`file-modal-body ${!modal.loading && isMarkdownFilename(modal.name) ? "file-modal-markdown" : ""}`.trim()}
+              role="region"
+              aria-label="Artifact content"
+              tabIndex={0}
+            >
+              {modal.loading ? (
+                <pre className="file-modal-pre">Loading...</pre>
+              ) : isMarkdownFilename(modal.name) ? (
+                <Markdown text={modal.content} />
+              ) : (
+                <pre className="file-modal-pre">{modal.content}</pre>
+              )}
+            </div>
             <div className="modal-foot">
               <button type="button" className="secondary" onClick={onClose}>
                 Close
@@ -76,9 +175,9 @@ export function ModalHost({
           </>
         )}
 
-        {modal?.kind === "abandon" && (
+        {modal.kind === "abandon" && (
           <>
-            <h3>Abandon job?</h3>
+            <h3 id={titleId}>Abandon job?</h3>
             <p>
               This requests terminal abandonment for <strong>{jobTitle(modal.job)}</strong> (
               {shortId(modal.job.job_id)}). Active turns will be cancelled and the job cannot be
@@ -88,7 +187,7 @@ export function ModalHost({
               {modalError}
             </div>
             <div className="modal-foot">
-              <button type="button" className="secondary" onClick={onClose}>
+              <button ref={cancelBtnRef} type="button" className="secondary" onClick={onClose}>
                 Cancel
               </button>
               <button
@@ -103,9 +202,9 @@ export function ModalHost({
           </>
         )}
 
-        {modal?.kind === "manage_devices" && (
+        {modal.kind === "manage_devices" && (
           <>
-            <h3>Manage Devices</h3>
+            <h3 id={titleId}>Manage Devices</h3>
             <p>
               Stream jobs directly from multiple <code>stew-engine serve</code> hosts over Tailscale
               HTTPS.
@@ -198,22 +297,35 @@ export function ModalHost({
                 });
               }}
             >
-              <input
-                type="text"
-                placeholder="Display name (e.g. MacBook)"
-                autoComplete="off"
-                required
-                value={deviceName}
-                onChange={(e) => setDeviceName(e.target.value)}
-              />
-              <input
-                type="text"
-                placeholder="Origin URL (e.g. https://laptop.example.ts.net)"
-                autoComplete="off"
-                required
-                value={deviceUrl}
-                onChange={(e) => setDeviceUrl(e.target.value)}
-              />
+              <div className="field-group">
+                <label className="field-label" htmlFor={deviceNameId}>
+                  Display name
+                </label>
+                <input
+                  ref={deviceNameRef}
+                  id={deviceNameId}
+                  type="text"
+                  placeholder="Display name (e.g. MacBook)"
+                  autoComplete="off"
+                  required
+                  value={deviceName}
+                  onChange={(e) => setDeviceName(e.target.value)}
+                />
+              </div>
+              <div className="field-group">
+                <label className="field-label" htmlFor={deviceUrlId}>
+                  Origin URL
+                </label>
+                <input
+                  id={deviceUrlId}
+                  type="text"
+                  placeholder="Origin URL (e.g. https://laptop.example.ts.net)"
+                  autoComplete="off"
+                  required
+                  value={deviceUrl}
+                  onChange={(e) => setDeviceUrl(e.target.value)}
+                />
+              </div>
               <div className="dock-error" role="alert">
                 {modalError}
               </div>

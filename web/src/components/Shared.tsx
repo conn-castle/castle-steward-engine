@@ -60,6 +60,27 @@ export function CopyIcon() {
   );
 }
 
+export function WarnIcon() {
+  return (
+    <svg
+      className="warn-icon"
+      width={12}
+      height={12}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.7}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M8 2.2 14.2 13.3H1.8L8 2.2z" />
+      <path d="M8 6.4v3.4" />
+      <circle cx={8} cy={11.5} r={0.75} fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
 export function PhasePill({ phase }: { phase: string }) {
   return (
     <span className={`phase-pill ${phase}`}>
@@ -112,7 +133,9 @@ export function RefItem({
   }
   if (refObj.type === "file" || refObj.type === "patch") {
     const rel = relativeDisplayPath(refObj.path, checkout);
-    return <code title={rel}>{refObj.label ? `${refObj.label}: ${rel}` : rel}</code>;
+    const label = refObj.label?.trim();
+    const display = label && label !== rel && label !== refObj.path ? `${label}: ${rel}` : rel;
+    return <code title={rel}>{display}</code>;
   }
   if (refObj.type === "commit_diff") {
     const range = `${refObj.base}${refObj.merge_base ? "..." : ".."}${refObj.head}`;

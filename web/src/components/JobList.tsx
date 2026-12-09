@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import { formatAge, jobTitle, shortId, SORT_LABELS } from "../format";
 import type { DeviceInfo, GroupTab, JobWithDevice, SortBy } from "../types";
-import { PhasePill } from "./Shared";
+import { PhasePill, WarnIcon } from "./Shared";
 
 const SCOPE_HEADINGS: Record<string, string> = {
   waiting: "Waiting on You",
@@ -61,7 +61,7 @@ export function JobList({
 
   return (
     <section className="list-pane" aria-label="Job list">
-      <div className="list-header">
+      <div className={`list-header ${isGroup ? "has-tabs" : ""}`.trim()}>
         <div className="list-heading" title={heading}>
           {heading}
         </div>
@@ -143,16 +143,18 @@ export function JobList({
                 </div>
                 <div className="row-title">{jobTitle(job)}</div>
                 <div className="row-meta">
-                  <PhasePill phase={job.phase} />
-                  {job.warning_count > 0 && (
-                    <span
-                      className="warn-pill"
-                      title={`${job.warning_count} warning${job.warning_count === 1 ? "" : "s"}`}
-                    >
-                      {"\u26A0"} {job.warning_count}
-                    </span>
-                  )}
-                  <span>
+                  <span className="row-meta-left">
+                    <PhasePill phase={job.phase} />
+                    {job.warning_count > 0 && (
+                      <span
+                        className="warn-pill"
+                        title={`${job.warning_count} warning${job.warning_count === 1 ? "" : "s"}`}
+                      >
+                        <WarnIcon /> {job.warning_count}
+                      </span>
+                    )}
+                  </span>
+                  <span className="row-meta-right">
                     {job.workflow} · {shortId(job.job_id)}
                   </span>
                 </div>

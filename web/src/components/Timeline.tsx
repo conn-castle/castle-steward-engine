@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   buildTimelineItems,
   formatAgentModel,
@@ -13,7 +13,7 @@ import {
 } from "../format";
 import type { JobDetail, JobWarningEvent, RunEvent } from "../types";
 import { Markdown } from "./Markdown";
-import { RefItem, RefList } from "./Shared";
+import { RefItem, RefList, WarnIcon } from "./Shared";
 
 const STEP_ICONS: Record<string, string> = {
   done: "\u2713",
@@ -48,8 +48,8 @@ export function WarningsPanel({
         aria-expanded={open}
         onClick={onToggle}
       >
-        <span>
-          {"\u26A0"} {warnings.length} warning{warnings.length === 1 ? "" : "s"} (non-fatal)
+        <span className="warnings-head-title">
+          <WarnIcon /> {warnings.length} warning{warnings.length === 1 ? "" : "s"} (non-fatal)
         </span>
         <span>{open ? "Hide" : "Show"}</span>
       </button>
@@ -57,7 +57,9 @@ export function WarningsPanel({
         <div className="warnings-list">
           {warnings.map((w) => (
             <div key={w.seq} className="warning-item">
-              <span className="tl-icon warn">{"\u26A0"}</span>
+              <span className="tl-icon warn">
+                <WarnIcon />
+              </span>
               <div className="warning-item-body">
                 <div>{w.message}</div>
                 <div className="warning-item-meta">
@@ -96,6 +98,9 @@ function StepGroupRow({
         onClick={() => setOpen((v) => !v)}
       >
         <span className="tl-icon">{STEP_ICONS.done}</span>
+        <span className="tl-group-caret" aria-hidden="true">
+          {open ? "\u25BE" : "\u25B8"}
+        </span>
         <span className="tl-step-name">{humanizeNode(item.node)}</span>
         <span className="tl-chip round">
           {"\u00D7"}
@@ -104,9 +109,6 @@ function StepGroupRow({
         <span className="tl-spacer" />
         {dur && <span className="tl-dur">{dur}</span>}
         <span className="tl-time">{formatClock(item.startedAt)}</span>
-        <span className="tl-group-caret" aria-hidden="true">
-          {open ? "\u25BE" : "\u25B8"}
-        </span>
       </button>
       {open && (
         <div className="tl-step-group-items">
@@ -174,7 +176,9 @@ function TimelineRow({
       <div className={`tl-card ${tone}`} title={item.node}>
         <div className="tl-card-head">
           <div className="tl-card-title">
-            <span className={`tl-icon ${tone}`}>{TURN_ICONS[tone]}</span>
+            <span className={`tl-icon ${tone}`}>
+              {tone === "warn" ? <WarnIcon /> : TURN_ICONS[tone]}
+            </span>
             <strong>{humanizeNode(item.node)}</strong>
             {item.nodeTotal > 1 && <span className="tl-chip round">Round {item.round}</span>}
             {item.isFollowUp && <span className="tl-chip">Follow-up</span>}
@@ -219,7 +223,9 @@ function TimelineRow({
     case "job_warning":
       return (
         <div className="tl-warn-row">
-          <span className="tl-icon warn">{"\u26A0"}</span>
+          <span className="tl-icon warn">
+            <WarnIcon />
+          </span>
           <span className="tl-warn-msg">{ev.message}</span>
           {ev.provider && <span className="tl-chip warn">{ev.provider}</span>}
           <span className="tl-time">{time}</span>
@@ -227,9 +233,10 @@ function TimelineRow({
       );
     case "job_failed": {
       const meta = [ev.error_kind?.replaceAll("_", " "), ev.provider].filter(Boolean) as string[];
+      const sameAsBanner = Boolean(job?.last_error && ev.error && job.last_error.trim() === ev.error.trim());
       return (
         <div className="error-banner" style={{ margin: 0 }}>
-          <div className="tl-fail-head">
+          <div className={`tl-fail-head ${sameAsBanner ? "compact" : ""}`.trim()}>
             <strong>Job failed</strong>
             {meta.map((m, idx) => (
               <span key={idx} className="tl-chip danger">
@@ -239,7 +246,7 @@ function TimelineRow({
             <span className="tl-spacer" />
             <span className="tl-time">{time}</span>
           </div>
-          <div className="tl-fail-body">{ev.error}</div>
+          {!sameAsBanner && <div className="tl-fail-body">{ev.error}</div>}
         </div>
       );
     }
@@ -352,6 +359,7 @@ export function TimelineThread({
   const threadRef = useRef<HTMLDivElement>(null);
   const nearBottomRef = useRef(true);
   const lastForceSeqRef = useRef(scrollForceSeq);
+  const lastSingleScrollJobRef = useRef<string | null>(null);
 
   const { activeWaitIds, activeWaitNodes } = useMemo(() => {
     const ids = new Set<string>();
@@ -381,16 +389,52 @@ export function TimelineThread({
     [items, nodeFilter],
   );
 
+  const getScrollContainer = (el: HTMLDivElement): HTMLElement => {
+    if (window.getComputedStyle(el).overflowY === "visible") {
+      return el.closest<HTMLElement>(".detail-pane") || el;
+    }
+    return el;
+  };
+
+  useEffect(() => {
+    const el = threadRef.current;
+    const pane = el?.closest<HTMLElement>(".detail-pane");
+    if (!el || !pane) return;
+    const onPaneScroll = () => {
+      if (window.getComputedStyle(el).overflowY === "visible") {
+        nearBottomRef.current = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 64;
+      }
+    };
+    pane.addEventListener("scroll", onPaneScroll, { passive: true });
+    return () => pane.removeEventListener("scroll", onPaneScroll);
+  }, []);
+
   useLayoutEffect(() => {
     const el = threadRef.current;
     if (!el) return;
+    const isSingleScroll = window.getComputedStyle(el).overflowY === "visible";
+    const scroller = getScrollContainer(el);
     const forced = scrollForceSeq !== lastForceSeqRef.current;
     lastForceSeqRef.current = scrollForceSeq;
+    const currentJobId = job?.job_id ?? null;
+    if (isSingleScroll) {
+      if (currentJobId !== lastSingleScrollJobRef.current) {
+        // On mobile/tablet single-scroll layout, land at the top when opening a
+        // job so the header, back button, and Reply jump remain visible.
+        lastSingleScrollJobRef.current = currentJobId;
+        scroller.scrollTop = 0;
+        nearBottomRef.current = false;
+      } else if (nearBottomRef.current) {
+        scroller.scrollTop = scroller.scrollHeight;
+      }
+      return;
+    }
+    lastSingleScrollJobRef.current = currentJobId;
     if (forced || nearBottomRef.current) {
-      el.scrollTop = el.scrollHeight;
+      scroller.scrollTop = scroller.scrollHeight;
       nearBottomRef.current = true;
     }
-  }, [filtered, scrollForceSeq]);
+  }, [filtered, scrollForceSeq, job?.job_id]);
 
   return (
     <div
@@ -398,7 +442,7 @@ export function TimelineThread({
       ref={threadRef}
       onScroll={() => {
         const el = threadRef.current;
-        if (el) {
+        if (el && window.getComputedStyle(el).overflowY !== "visible") {
           nearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
         }
       }}
