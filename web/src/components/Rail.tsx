@@ -1,11 +1,15 @@
 import { TERMINAL } from "../format";
-import type { DeviceInfo, JobWithDevice } from "../types";
+import type { ColorMode, DeviceInfo, JobWithDevice, ThemeFamily } from "../types";
 
 export function Rail({
   devices,
   pool,
   scope,
   deviceFilter,
+  family,
+  mode,
+  onSetFamily,
+  onSetMode,
   onSelectScope,
   onToggleDeviceFilter,
 }: {
@@ -13,6 +17,10 @@ export function Rail({
   pool: JobWithDevice[];
   scope: string;
   deviceFilter: string | null;
+  family: ThemeFamily;
+  mode: ColorMode;
+  onSetFamily: (family: ThemeFamily) => void;
+  onSetMode: (mode: ColorMode) => void;
   onSelectScope: (nextScope: string) => void;
   onToggleDeviceFilter: (deviceId: string) => void;
 }) {
@@ -49,7 +57,7 @@ export function Rail({
   );
 
   return (
-    <aside className="rail" aria-label="Scopes and groups">
+    <aside id="nav-rail" className="rail" aria-label="Scopes and groups">
       <div>
         <div className="rail-section-title">Overview</div>
         {renderNavBtn("waiting", "Waiting on You", waitingCount, waitingCount > 0)}
@@ -98,6 +106,43 @@ export function Rail({
             renderNavBtn(`group:${name}`, name, info.active || info.total, info.waiting),
           )
         )}
+      </div>
+      <div className="rail-theme-section">
+        <div className="rail-section-title">Appearance</div>
+        <div className="rail-theme-controls">
+          <div className="seg" role="group" aria-label="Theme family">
+            <button
+              type="button"
+              className={family === "swiss" ? "active" : ""}
+              onClick={() => onSetFamily("swiss")}
+            >
+              Swiss
+            </button>
+            <button
+              type="button"
+              className={family === "classic" ? "active" : ""}
+              onClick={() => onSetFamily("classic")}
+            >
+              Classic
+            </button>
+          </div>
+          <div className="seg" role="group" aria-label="Color mode">
+            <button
+              type="button"
+              className={mode === "light" ? "active" : ""}
+              onClick={() => onSetMode("light")}
+            >
+              Light
+            </button>
+            <button
+              type="button"
+              className={mode === "dark" ? "active" : ""}
+              onClick={() => onSetMode("dark")}
+            >
+              Dark
+            </button>
+          </div>
+        </div>
       </div>
     </aside>
   );

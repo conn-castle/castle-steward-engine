@@ -1,3 +1,5 @@
+import { useEffect, useMemo, useRef } from "react";
+import { computeDagLayout } from "../dag";
 import {
   formatAge,
   humanizeNode,
@@ -17,7 +19,7 @@ import type {
   WorkflowDescription,
 } from "../types";
 import { DagSvg } from "./DagSvg";
-import { CopyIcon, PhasePill } from "./Shared";
+import { CopyIcon, PhasePill, WarnIcon } from "./Shared";
 import { TimelineThread, WarningsPanel } from "./Timeline";
 import { WaitDock } from "./WaitDock";
 
@@ -111,6 +113,24 @@ export function JobDetailPane({
   onSetDockError: (msg: string) => void;
   onSubmitReply: (waitId: string, value: Record<string, unknown>) => Promise<void>;
 }) {
+  const dagScrollRef = useRef<HTMLDivElement>(null);
+  const dagLayout = useMemo(
+    () => (workflow && job && dagOpen ? computeDagLayout(workflow, job, events, nodeFilter) : null),
+    [workflow, job, events, nodeFilter, dagOpen],
+  );
+  const focusNodeName = dagLayout?.focusNode?.name || null;
+  const focusNodeX = dagLayout?.focusNode?.x ?? null;
+  const focusNodeY = dagLayout?.focusNode?.y ?? null;
+
+  useEffect(() => {
+    const el = dagScrollRef.current;
+    if (!el || !dagOpen || focusNodeX === null || focusNodeY === null) return;
+    const targetLeft = Math.max(0, focusNodeX - el.clientWidth / 2);
+    const targetTop = Math.max(0, focusNodeY - el.clientHeight / 2);
+    el.scrollLeft = targetLeft;
+    el.scrollTop = targetTop;
+  }, [dagOpen, job?.job_id, focusNodeName, focusNodeX, focusNodeY]);
+
   if (bootError) {
     return (
       <section className="detail-pane" aria-label="Job detail">
@@ -166,6 +186,7 @@ export function JobDetailPane({
   const titleText = jobTitle(job);
   const checkoutPath = typeof job.target_path === "string" ? job.target_path.trim() : "";
   const checkoutName = formatCheckoutName(checkoutPath);
+  const showCheckout = Boolean(checkoutName && checkoutName !== job.group);
   const copyLabel = `Copy job ID: ${job.job_id}`;
   const warnCount = Math.max(warnings.length, job.warning_count || 0);
   const devDotClass =
@@ -184,34 +205,23 @@ export function JobDetailPane({
             <h2 className="detail-title" title={titleText}>
               {titleText}
             </h2>
-            <div className="detail-meta">
-              <PhasePill phase={job.phase} />
-              <span>{job.group}</span>
-              <span className="device-tag" title={`Running on ${device.name} (${device.status})`}>
-                <span className={`dev-dot ${devDotClass}`} />
-                {device.name}
-              </span>
-              <span>{job.workflow}</span>
-              {checkoutName && (
-                <span className="detail-checkout" title={checkoutPath}>
-                  {checkoutName}
-                </span>
-              )}
-              <span className="detail-id">{shortId(job.job_id)}</span>
-              {warnCount > 0 && (
-                <button
-                  type="button"
-                  className="warn-chip"
-                  title="Toggle non-fatal warnings"
-                  onClick={onToggleWarnings}
-                >
-                  {"\u26A0"} {warnCount} warning{warnCount === 1 ? "" : "s"}
-                </button>
-              )}
-              <span>updated {formatAge(job.updated_at)}</span>
-            </div>
           </div>
           <div className="detail-actions">
+            {unansweredWaits.length > 0 && (
+              <button
+                type="button"
+                className="text-btn mobile-reply-jump"
+                onClick={() => {
+                  const dock = document.getElementById("wait-dock");
+                  if (dock) {
+                    dock.scrollIntoView({ behavior: "smooth", block: "end" });
+                    dock.focus({ preventScroll: true });
+                  }
+                }}
+              >
+                Reply {"\u2193"}
+              </button>
+            )}
             {workflow && (
               <button
                 type="button"
@@ -273,38 +283,66 @@ export function JobDetailPane({
             </button>
           </div>
         </div>
+        <div className="detail-meta">
+          <PhasePill phase={job.phase} />
+          <span>{job.group}</span>
+          <span className="device-tag" title={`Running on ${device.name} (${device.status})`}>
+            <span className={`dev-dot ${devDotClass}`} />
+            {device.name}
+          </span>
+          <span>{job.workflow}</span>
+          {showCheckout && (
+            <span className="detail-checkout" title={checkoutPath}>
+              {checkoutName}
+            </span>
+          )}
+          <span className="detail-id">{shortId(job.job_id)}</span>
+          {warnCount > 0 && (
+            <button
+              type="button"
+              className="warn-chip"
+              title="Toggle non-fatal warnings"
+              onClick={onToggleWarnings}
+            >
+              <WarnIcon /> {warnCount} warning{warnCount === 1 ? "" : "s"}
+            </button>
+          )}
+          <span>updated {formatAge(job.updated_at)}</span>
+        </div>
         <div className="copy-id-status" role="status">
           {copyStatus}
         </div>
       </div>
 
-      {workflow && dagOpen && (
+      {workflow && dagOpen && dagLayout && (
         <div className="dag-panel">
           <div className="dag-bar">
-            <span>Workflow graph · click a node to filter events</span>
+            <span className="dag-caption">Workflow graph · click node to filter</span>
             <div className="dag-legend">
               <span>
                 <span className="phase-dot" style={{ background: "var(--ok)" }} />
                 Done
               </span>
               <span>
-                <span className="phase-dot" style={{ background: "var(--accent)" }} />
+                <span className="phase-dot" style={{ background: "var(--running)" }} />
                 Active
               </span>
               <span>
                 <span className="phase-dot" style={{ background: "var(--wait)" }} />
                 Waiting
               </span>
+              <span>
+                <span className="phase-dot" style={{ background: "var(--danger)" }} />
+                Failed
+              </span>
+              <span>
+                <span className="phase-dot dag-dot-cancelled" />
+                Cancelled
+              </span>
             </div>
           </div>
-          <div className="dag-scroll">
-            <DagSvg
-              workflow={workflow}
-              job={job}
-              events={events}
-              selectedNode={nodeFilter}
-              onToggleNode={onToggleNode}
-            />
+          <div className="dag-scroll" ref={dagScrollRef}>
+            <DagSvg layout={dagLayout} onToggleNode={onToggleNode} />
           </div>
         </div>
       )}

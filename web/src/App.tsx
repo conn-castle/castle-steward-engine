@@ -164,7 +164,7 @@ export function App() {
   const [eventsTruncated, setEventsTruncated] = useState(false);
   const [scrollForceSeq, setScrollForceSeq] = useState(0);
 
-  const [dagOpen, setDagOpen] = useState(() => window.innerWidth > 860);
+  const [dagOpen, setDagOpen] = useState(() => window.innerWidth > 1180);
   const [warningsOpen, setWarningsOpen] = useState(false);
   const [nodeFilter, setNodeFilter] = useState<string | null>(null);
   const [railOpen, setRailOpen] = useState(false);
@@ -191,6 +191,13 @@ export function App() {
   const copyTimerRef = useRef<number | null>(null);
   const notFoundRef = useRef<NotFoundState | null>(null);
   notFoundRef.current = notFound;
+  const menuBtnRef = useRef<HTMLButtonElement>(null);
+  const shellRef = useRef<HTMLDivElement>(null);
+  const railOpenRef = useRef(railOpen);
+  railOpenRef.current = railOpen;
+  const wasRailOpenRef = useRef(false);
+  // Once the user explicitly picks a scope/group/device filter, keep that choice across SSE refreshes.
+  const userSelectedScopeRef = useRef(false);
 
   const devicesRef = useRef<DeviceInfo[]>([]);
   const selectedDeviceIdRef = useRef<string | null>(selectedDeviceId);
@@ -227,9 +234,58 @@ export function App() {
   }, [family, mode]);
 
   useEffect(() => {
+    if (typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(max-width: 1180px)");
+    const onChange = (e: MediaQueryListEvent) => {
+      if (!e.matches) setRailOpen(false);
+    };
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
+  useEffect(() => {
+    const shell = shellRef.current;
+    if (!shell) return;
+    const backgroundPanes = shell.querySelectorAll<HTMLElement>("section.list-pane, section.detail-pane");
+    const isDrawerMode =
+      typeof window.matchMedia === "function"
+        ? window.matchMedia("(max-width: 1180px)").matches
+        : window.innerWidth <= 1180;
+    const activeDrawer = railOpen && isDrawerMode;
+    for (const pane of backgroundPanes) {
+      pane.inert = activeDrawer;
+    }
+    if (activeDrawer) {
+      const rail = shell.querySelector<HTMLElement>("#nav-rail");
+      const firstFocusable = rail?.querySelector<HTMLElement>(
+        'button:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])',
+      );
+      firstFocusable?.focus();
+    } else if (wasRailOpenRef.current) {
+      const rail = shell.querySelector<HTMLElement>("#nav-rail");
+      if (
+        !document.activeElement ||
+        document.activeElement === document.body ||
+        rail?.contains(document.activeElement)
+      ) {
+        menuBtnRef.current?.focus();
+      }
+    }
+    wasRailOpenRef.current = activeDrawer;
+    return () => {
+      for (const pane of backgroundPanes) {
+        pane.inert = false;
+      }
+    };
+  }, [railOpen]);
+
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setSortOpen(false);
+        if (railOpenRef.current) {
+          setRailOpen(false);
+        }
         setModal(null);
         setModalError("");
         artifactReqRef.current = null;
@@ -516,7 +572,13 @@ export function App() {
       groupTabRef.current,
       sortByRef.current,
     );
-    if (visible.length === 0 && currentScope === "waiting" && allLoaded && pool.length > 0) {
+    if (
+      visible.length === 0 &&
+      currentScope === "waiting" &&
+      !userSelectedScopeRef.current &&
+      allLoaded &&
+      pool.length > 0
+    ) {
       currentScope = pool.some((j) => !TERMINAL.has(j.phase)) ? "active" : "history";
       scopeRef.current = currentScope;
       setScope(currentScope);
@@ -538,7 +600,8 @@ export function App() {
     return false;
   }, [cancelUnlistedLookup, resolveUnlistedJob, selectJob]);
 
-  const handleBackToDashboard = useCallback(() => {
+  const clearSelection = useCallback(() => {
+    detailLoadSeqRef.current += 1;
     cancelUnlistedLookup();
     notFoundRef.current = null;
     setNotFound(null);
@@ -548,11 +611,17 @@ export function App() {
     setSelectedJobId(null);
     setSelectedJob(null);
     setSelectedEvents([]);
-    setShowMobileDetail(false);
+    setSelectedWaitId(null);
+    setNodeFilter(null);
     const cleanUrl = window.location.pathname + window.location.search;
     if (window.location.hash) history.replaceState(null, "", cleanUrl);
+  }, [cancelUnlistedLookup]);
+
+  const handleBackToDashboard = useCallback(() => {
+    clearSelection();
+    setShowMobileDetail(false);
     void maybeAutoSelect();
-  }, [cancelUnlistedLookup, maybeAutoSelect]);
+  }, [clearSelection, maybeAutoSelect]);
 
   const handleRetryUnlisted = useCallback(() => {
     const curr = notFoundRef.current;
@@ -1175,6 +1244,35 @@ export function App() {
     if (window.location.hash) history.replaceState(null, "", cleanUrl);
   }, []);
 
+  const reconcileSelectionForView = useCallback(
+    (nextScope: string, nextGroupTab: GroupTab, nextDeviceFilter: string | null) => {
+      const nextPool = buildVisiblePool(devicesRef.current, nextDeviceFilter);
+      const nextWaitMap = buildOldestWaitMap(devicesRef.current, nextDeviceFilter);
+      const nextVisible = filterAndSortJobs(
+        nextPool,
+        nextWaitMap,
+        nextScope,
+        nextGroupTab,
+        sortByRef.current,
+      );
+      const currDev = selectedDeviceIdRef.current;
+      const currJob = selectedJobIdRef.current;
+      const stillVisible =
+        currDev !== null &&
+        currJob !== null &&
+        nextVisible.some((j) => j._device.id === currDev && j.job_id === currJob);
+      if (stillVisible) return;
+      clearSelection();
+      if (nextVisible.length > 0 && window.innerWidth > 860) {
+        void selectJob(nextVisible[0]._device.id, nextVisible[0].job_id, {
+          openMobileDetail: false,
+          historyMode: "replace",
+        });
+      }
+    },
+    [clearSelection, selectJob],
+  );
+
   const activeWait =
     unansweredWaits.find((w) => w.wait_id === selectedWaitId) || unansweredWaits[0] || null;
   const activeDraftKey =
@@ -1195,9 +1293,12 @@ export function App() {
       <header className="top-bar">
         <div className="top-left">
           <button
+            ref={menuBtnRef}
             type="button"
             className="mobile-menu-btn"
             aria-label="Toggle navigation"
+            aria-expanded={railOpen}
+            aria-controls="nav-rail"
             onClick={() => setRailOpen((v) => !v)}
           >
             Menu
@@ -1255,25 +1356,41 @@ export function App() {
       </header>
 
       <div
+        ref={shellRef}
         className={`shell ${railOpen ? "rail-open" : ""} ${showMobileDetail ? "show-detail" : ""}`.trim()}
       >
+        {railOpen && (
+          <div
+            className="rail-scrim"
+            aria-hidden="true"
+            onClick={() => setRailOpen(false)}
+          />
+        )}
         <Rail
           devices={devices}
           pool={pool}
           scope={scope}
           deviceFilter={deviceFilter}
+          family={family}
+          mode={mode}
+          onSetFamily={setFamily}
+          onSetMode={setMode}
           onSelectScope={(nextScope) => {
+            userSelectedScopeRef.current = true;
             scopeRef.current = nextScope;
             setScope(nextScope);
             setRailOpen(false);
             setShowMobileDetail(false);
+            reconcileSelectionForView(nextScope, groupTabRef.current, deviceFilterRef.current);
           }}
           onToggleDeviceFilter={(devId) => {
+            userSelectedScopeRef.current = true;
             const next = deviceFilterRef.current === devId ? null : devId;
             deviceFilterRef.current = next;
             setDeviceFilter(next);
             setRailOpen(false);
             setShowMobileDetail(false);
+            reconcileSelectionForView(scopeRef.current, groupTabRef.current, next);
           }}
         />
 
@@ -1288,7 +1405,12 @@ export function App() {
           anyTruncated={activeDevices.some((d) => d.jobsTruncated)}
           selectedDeviceId={selectedDeviceId}
           selectedJobId={selectedJobId}
-          onSelectGroupTab={setGroupTab}
+          onSelectGroupTab={(nextTab) => {
+            userSelectedScopeRef.current = true;
+            groupTabRef.current = nextTab;
+            setGroupTab(nextTab);
+            reconcileSelectionForView(scopeRef.current, nextTab, deviceFilterRef.current);
+          }}
           onToggleSortOpen={() => setSortOpen((v) => !v)}
           onCloseSort={() => setSortOpen(false)}
           onSelectSort={setSortBy}

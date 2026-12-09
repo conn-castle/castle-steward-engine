@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { api, safeHref } from "../api";
 import { findWaitAgentLabel, formatAge, formatSessionLabel, waitStepLabel } from "../format";
 import type { DeviceInfo, JobDetail, PendingWait, RunEvent, WaitDraft } from "../types";
@@ -37,6 +37,9 @@ export function WaitDock({
   const [openingReview, setOpeningReview] = useState(false);
   const [reviewLinks, setReviewLinks] = useState<Record<string, string>>({});
   const activeWaitKeyRef = useRef<string>("");
+  const replyInputId = useId();
+  const noteInputId = useId();
+  const summaryInputId = useId();
 
   if (waits.length === 0) return null;
   const active = waits.find((w) => w.wait_id === selectedWaitId) || waits[0];
@@ -134,59 +137,44 @@ export function WaitDock({
   };
 
   return (
-    <div className="wait-dock">
-      {waits.length > 1 && (
-        <div className="wait-tabs">
-          {waits.map((it, i) => (
-            <button
-              key={it.wait_id}
-              type="button"
-              className={`wait-tab ${it.wait_id === active.wait_id ? "active" : ""}`}
-              onClick={() => onSelectWait(it.wait_id)}
-            >
-              {i + 1}. {waitStepLabel(it.node)}
-            </button>
-          ))}
+    <div id="wait-dock" className="wait-dock" tabIndex={-1} aria-label="Reply to open wait">
+      <div className="wait-dock-body">
+        {waits.length > 1 && (
+          <div className="wait-tabs">
+            {waits.map((it, i) => (
+              <button
+                key={it.wait_id}
+                type="button"
+                className={`wait-tab ${it.wait_id === active.wait_id ? "active" : ""}`}
+                onClick={() => onSelectWait(it.wait_id)}
+              >
+                {i + 1}. {waitStepLabel(it.node)}
+              </button>
+            ))}
+          </div>
+        )}
+        <div className="wait-dock-head">
+          <span className="wait-dock-title">
+            {w.is_escalation ? (
+              <span className="wait-badge">Escalation</span>
+            ) : agentLabel ? (
+              <span className="wait-badge agent-ask">Question</span>
+            ) : null}
+            <span className="wait-step-label">{headingText}</span>
+            {sessionLabel && <span className="tl-chip">{sessionLabel}</span>}
+          </span>
+          <span className="wait-age">{formatAge(active.opened_at)}</span>
         </div>
-      )}
-      <div className="wait-dock-head">
-        <span className="wait-dock-title">
-          {w.is_escalation ? (
-            <span className="wait-badge">Escalation</span>
-          ) : agentLabel ? (
-            <span className="wait-badge agent-ask">Question</span>
-          ) : null}
-          <span className="wait-step-label">{headingText}</span>
-          {sessionLabel && <span className="tl-chip">{sessionLabel}</span>}
-        </span>
-        <span className="wait-age">{formatAge(active.opened_at)}</span>
-      </div>
-      <Markdown text={w.question} className="wait-dock-prompt" />
-      {w.context && <Markdown text={w.context} className="wait-dock-ctx" />}
-      {w.links && w.links.length > 0 && (
-        <div className="wait-links">
-          <RefList refs={w.links} job={job} onViewArtifact={onViewArtifact} />
-        </div>
-      )}
+        <Markdown text={w.question} className="wait-dock-prompt" />
+        {w.context && <Markdown text={w.context} className="wait-dock-ctx" />}
+        {w.links && w.links.length > 0 && (
+          <div className="wait-links">
+            <RefList refs={w.links} job={job} onViewArtifact={onViewArtifact} />
+          </div>
+        )}
 
-      {w.type === "text" && (
-        <form className="compose-row" onSubmit={handleSubmit}>
-          <input
-            type="text"
-            placeholder="Type your reply..."
-            value={draft.text}
-            autoComplete="off"
-            onChange={(e) => onUpdateDraft(active.wait_id, { text: e.target.value })}
-          />
-          <button type="submit" className="primary" disabled={submittingWait}>
-            Send Reply
-          </button>
-        </form>
-      )}
-
-      {w.type === "choice" && (
-        <form className="wait-form-col" onSubmit={handleSubmit}>
-          <div className="opt-row">
+        {w.type === "choice" && (
+          <div className="opt-row" role="radiogroup" aria-label={headingText}>
             {w.options.map((o) => (
               <label key={o.id} className="opt-label">
                 <input
@@ -207,86 +195,127 @@ export function WaitDock({
               </label>
             ))}
           </div>
-          <div className="compose-row">
-            {notePolicy !== "none" && (
-              <input
-                type="text"
-                placeholder={notePolicy === "required" ? "Required note..." : "Optional note..."}
-                value={draft.note}
-                autoComplete="off"
-                onChange={(e) => onUpdateDraft(active.wait_id, { note: e.target.value })}
+        )}
+
+        {(w.type === "code_review" || w.type === "html_review") && (
+          <>
+            <div className="wait-dock-ctx">
+              Target:{" "}
+              <RefItem
+                refObj={w.type === "code_review" ? w.diff : w.page}
+                job={job}
+                onViewArtifact={onViewArtifact}
               />
-            )}
-            <button type="submit" className="primary" disabled={submittingWait}>
-              Submit Choice
-            </button>
-          </div>
-        </form>
-      )}
-
-      {(w.type === "code_review" || w.type === "html_review") && (
-        <>
-          <div className="wait-dock-ctx">
-            Target:{" "}
-            <RefItem
-              refObj={w.type === "code_review" ? w.diff : w.page}
-              job={job}
-              onViewArtifact={onViewArtifact}
-            />
-          </div>
-          <form className="wait-form-col" onSubmit={(e) => e.preventDefault()}>
-            <div className="compose-row">
-              <button
-                type="button"
-                className="primary ext-link"
-                disabled={submittingWait || openingReview}
-                onClick={handleOpenReview}
-              >
-                <span>{w.type === "code_review" ? "Open Code Review" : "Open HTML Review"}</span>
-                <ExtLinkIcon />
-              </button>
-              <button
-                type="button"
-                className="secondary"
-                disabled={submittingWait}
-                onClick={() => handleQuickReview(true)}
-              >
-                Quick Approve
-              </button>
-              <button
-                type="button"
-                className="secondary"
-                disabled={submittingWait}
-                onClick={() => handleQuickReview(false)}
-              >
-                Request Changes
-              </button>
-              <span className="wait-links">
-                {activeReviewHref && (
-                  <a
-                    className="ext-link"
-                    href={activeReviewHref}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                  >
-                    <span>Open active review</span>
-                    <ExtLinkIcon />
-                  </a>
-                )}
-              </span>
             </div>
-            <textarea
-              rows={2}
-              placeholder="Optional summary for quick approve/request changes, or click Open Review above for inline comments..."
-              value={draft.summary}
-              onChange={(e) => onUpdateDraft(active.wait_id, { summary: e.target.value })}
-            />
-          </form>
-        </>
-      )}
+            <div className="field-group">
+              <label className="field-label" htmlFor={summaryInputId}>
+                Review summary (optional for Quick Approve, required for Request Changes)
+              </label>
+              <textarea
+                id={summaryInputId}
+                rows={2}
+                placeholder="Add a short summary, or click Open Review below for inline comments..."
+                value={draft.summary}
+                onChange={(e) => onUpdateDraft(active.wait_id, { summary: e.target.value })}
+              />
+            </div>
+          </>
+        )}
+      </div>
 
-      <div className="dock-error" role="alert">
-        {dockError}
+      <div className="wait-dock-footer">
+        {w.type === "text" && (
+          <form className="wait-form-col" onSubmit={handleSubmit}>
+            <label className="field-label" htmlFor={replyInputId}>
+              Reply
+            </label>
+            <div className="compose-row">
+              <input
+                id={replyInputId}
+                type="text"
+                placeholder="Type your reply..."
+                value={draft.text}
+                autoComplete="off"
+                onChange={(e) => onUpdateDraft(active.wait_id, { text: e.target.value })}
+              />
+              <button type="submit" className="primary" disabled={submittingWait}>
+                Send Reply
+              </button>
+            </div>
+          </form>
+        )}
+
+        {w.type === "choice" && (
+          <form className="wait-form-col" onSubmit={handleSubmit}>
+            {notePolicy !== "none" && (
+              <label className="field-label" htmlFor={noteInputId}>
+                {notePolicy === "required" ? "Note (required)" : "Note (optional)"}
+              </label>
+            )}
+            <div className="compose-row">
+              {notePolicy !== "none" && (
+                <input
+                  id={noteInputId}
+                  type="text"
+                  placeholder={notePolicy === "required" ? "Required note..." : "Optional note..."}
+                  value={draft.note}
+                  autoComplete="off"
+                  onChange={(e) => onUpdateDraft(active.wait_id, { note: e.target.value })}
+                />
+              )}
+              <button type="submit" className="primary" disabled={submittingWait}>
+                Submit Choice
+              </button>
+            </div>
+          </form>
+        )}
+
+        {(w.type === "code_review" || w.type === "html_review") && (
+          <div className="compose-row">
+            <button
+              type="button"
+              className="primary ext-link"
+              disabled={submittingWait || openingReview}
+              onClick={handleOpenReview}
+            >
+              <span>{w.type === "code_review" ? "Open Code Review" : "Open HTML Review"}</span>
+              <ExtLinkIcon />
+            </button>
+            <button
+              type="button"
+              className="secondary"
+              disabled={submittingWait}
+              onClick={() => handleQuickReview(true)}
+            >
+              Quick Approve
+            </button>
+            <button
+              type="button"
+              className="secondary"
+              disabled={submittingWait}
+              onClick={() => handleQuickReview(false)}
+            >
+              Request Changes
+            </button>
+            <span className="wait-links">
+              {activeReviewHref && (
+                <a
+                  className="ext-link"
+                  href={activeReviewHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  <span>Open active review</span>
+                  <ExtLinkIcon />
+                </a>
+              )}
+            </span>
+          </div>
+        )}
+
+        <div className="dock-error" role="alert">
+          {dockError}
+        </div>
       </div>
     </div>
   );

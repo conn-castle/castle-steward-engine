@@ -1,23 +1,13 @@
 import { memo } from "react";
-import { computeDagLayout, NODE_H, NODE_W } from "../dag";
-import type { JobDetail, RunEvent, WorkflowDescription } from "../types";
+import { NODE_H, NODE_W, type DagLayout } from "../dag";
 
 export const DagSvg = memo(function DagSvg({
-  workflow,
-  job,
-  events,
-  selectedNode,
+  layout,
   onToggleNode,
 }: {
-  workflow: WorkflowDescription;
-  job: JobDetail;
-  events: RunEvent[];
-  selectedNode: string | null;
+  layout: DagLayout;
   onToggleNode: (nodeName: string) => void;
 }) {
-  const layout = computeDagLayout(workflow, job, events, selectedNode);
-  if (!layout) return null;
-
   return (
     <svg
       className="dag-svg"
@@ -36,7 +26,7 @@ export const DagSvg = memo(function DagSvg({
           markerHeight={6}
           orient="auto-start-reverse"
         >
-          <path d="M 0 1 L 7 4 L 0 7 z" fill="var(--text-3)" />
+          <path d="M 0 1 L 7 4 L 0 7 z" fill="var(--dag-edge)" />
         </marker>
       </defs>
       <g className="dag-edges">
@@ -61,7 +51,7 @@ export const DagSvg = memo(function DagSvg({
             }}
           >
             <title>{n.titleText}</title>
-            <rect x={n.x} y={n.y} width={NODE_W} height={NODE_H} rx={2} ry={2} />
+            <rect className="dag-node-box" x={n.x} y={n.y} width={NODE_W} height={NODE_H} />
             <text className="dag-name" x={n.x + 10} y={n.y + 18}>
               {n.displayName}
             </text>
@@ -71,12 +61,11 @@ export const DagSvg = memo(function DagSvg({
             {n.rounds > 1 && (
               <g className="dag-loop-badge">
                 <rect
+                  className="dag-loop-box"
                   x={n.x + NODE_W - n.badgeW - 4}
                   y={n.y - 10}
                   width={n.badgeW}
                   height={15}
-                  rx={7.5}
-                  ry={7.5}
                 />
                 <text x={n.x + NODE_W - n.badgeW / 2 - 4} y={n.y + 1} textAnchor="middle">
                   {n.badgeLabel}
