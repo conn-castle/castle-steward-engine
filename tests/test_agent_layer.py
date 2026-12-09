@@ -178,25 +178,38 @@ def test_reserve_continue_classifications_and_command_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cases = (
-        ("provider acceptance is unknown; no provider session ID was recorded", True),
-        (
-            "its reserved start of invocation inv-1 was interrupted "
-            "before the conversation was recorded",
-            True,
-        ),
-        ("dispatch conversation 'h1' is a reservation that never started", False),
+        (81, False),  # reservation expired before launch
+        (83, False),  # reservation cancelled before launch
+        (86, False),  # reservation never started
+        (87, True),  # continuation acceptance unknown
     )
-    for stderr_text, expect_unknown in cases:
+    for exit_code, expect_unknown in cases:
         monkeypatch.setattr(
             subprocess,
             "run",
-            lambda cmd, _msg=stderr_text, **_kw: subprocess.CompletedProcess(
-                cmd, 1, stdout="", stderr=_msg
+            lambda cmd, _rc=exit_code, **_kw: subprocess.CompletedProcess(
+                cmd, _rc, stdout="", stderr=""
             ),
         )
         with pytest.raises(NoProviderConversationError) as exc_info:
             AgentLayer("al").reserve_continue(tmp_path, "h1")
+        assert exc_info.value.returncode == exit_code
         assert exc_info.value.provider_acceptance_unknown is expect_unknown
+
+    # Non-matching exit codes raise plain AgentLayerError regardless of stderr prose.
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(
+            cmd,
+            1,
+            stdout="",
+            stderr="provider acceptance is unknown; is a reservation that never started",
+        ),
+    )
+    with pytest.raises(AgentLayerError) as plain_exc:
+        AgentLayer("al").reserve_continue(tmp_path, "h1")
+    assert type(plain_exc.value) is AgentLayerError
 
     def _timeout_run(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
         raise subprocess.TimeoutExpired(cmd=cmd, timeout=kw["timeout"])

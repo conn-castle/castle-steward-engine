@@ -29,19 +29,21 @@ from castle_steward_engine.workflow import AgentSpec, AvailableAgent, QuotaReadi
 
 DEFAULT_AGENT_LAYER_EXECUTABLE = "al"
 DEFAULT_DISPATCH_MAX_DEPTH = 1
-ALREADY_STARTED_EXIT_CODE = 82
+EXIT_RESERVATION_EXPIRED = 81
+EXIT_RESERVATION_ALREADY_STARTED = 82
+EXIT_RESERVATION_CANCELLED = 83
 EXIT_QUOTA_PARTIAL = 84
 EXIT_QUOTA_NONE = 85
-TERMINAL_DISPATCH_STATES: Final[frozenset[str]] = frozenset({"completed", "failed", "cancelled"})
-# Matches `agent-layer` `checkContinuationEligible` messages (`reservation.go`) until dedicated
-# exit codes exist: a reservation that never launched can always be fresh-started, while an
-# interrupted or acceptance-unknown launch recovers only after a cancelled first turn.
-_NO_PROVIDER_CONVERSATION_PATTERNS = ("is a reservation that never started",)
-_PROVIDER_ACCEPTANCE_UNKNOWN_PATTERNS = (
-    "no provider session id was recorded",
-    "provider acceptance is unknown",
-    "was interrupted before the conversation was recorded",
+EXIT_RESERVATION_NEVER_STARTED = 86
+EXIT_CONTINUATION_ACCEPTANCE_UNKNOWN = 87
+_NO_PROVIDER_CONVERSATION_EXIT_CODES: Final[frozenset[int]] = frozenset(
+    {
+        EXIT_RESERVATION_EXPIRED,
+        EXIT_RESERVATION_CANCELLED,
+        EXIT_RESERVATION_NEVER_STARTED,
+    }
 )
+TERMINAL_DISPATCH_STATES: Final[frozenset[str]] = frozenset({"completed", "failed", "cancelled"})
 # Bounded timeout for short `al dispatch` control commands (never applied to blocking `wait`).
 _DISPATCH_COMMAND_TIMEOUT_SECONDS = 60.0
 # Retry transient local `al dispatch wait` crashes (e.g., brief CLI glitch) before failing;
@@ -166,16 +168,6 @@ def _configured_opt(cfg: object) -> object:
         return None
     raw = cfg.get("configured")
     return (raw.strip() or None) if isinstance(raw, str) else raw
-
-
-def _looks_like_no_provider_conversation(text: str) -> bool:
-    lower = text.lower()
-    return any(needle in lower for needle in _NO_PROVIDER_CONVERSATION_PATTERNS)
-
-
-def _looks_like_provider_acceptance_unknown(text: str) -> bool:
-    lower = text.lower()
-    return any(needle in lower for needle in _PROVIDER_ACCEPTANCE_UNKNOWN_PATTERNS)
 
 
 def _window_pace(w: _QuotaWindow, now: datetime | None) -> float | None:
@@ -452,8 +444,10 @@ class AgentLayer:
             else:
                 for skill in allowed_skills:
                     args.extend(["--allow-skill", skill])
-        proc = self._run(args, workdir=workdir, allow_exit_codes=(ALREADY_STARTED_EXIT_CODE,))
-        if proc.returncode == ALREADY_STARTED_EXIT_CODE:
+        proc = self._run(
+            args, workdir=workdir, allow_exit_codes=(EXIT_RESERVATION_ALREADY_STARTED,)
+        )
+        if proc.returncode == EXIT_RESERVATION_ALREADY_STARTED:
             return self.inspect(workdir, invocation_id)
         return DispatchResult.model_validate_json(proc.stdout)
 
@@ -461,8 +455,7 @@ class AgentLayer:
         try:
             proc = self._run(["reserve", "--continue", handle], workdir=workdir)
         except AgentLayerError as exc:
-            combined = f"{exc} {exc.stderr} {exc.stdout}"
-            if _looks_like_provider_acceptance_unknown(combined):
+            if exc.returncode == EXIT_CONTINUATION_ACCEPTANCE_UNKNOWN:
                 raise NoProviderConversationError(
                     str(exc),
                     returncode=exc.returncode,
@@ -470,9 +463,12 @@ class AgentLayer:
                     stderr=exc.stderr,
                     provider_acceptance_unknown=True,
                 ) from exc
-            if _looks_like_no_provider_conversation(combined):
+            if exc.returncode in _NO_PROVIDER_CONVERSATION_EXIT_CODES:
                 raise NoProviderConversationError(
-                    str(exc), returncode=exc.returncode, stdout=exc.stdout, stderr=exc.stderr
+                    str(exc),
+                    returncode=exc.returncode,
+                    stdout=exc.stdout,
+                    stderr=exc.stderr,
                 ) from exc
             raise
         return DispatchResult.model_validate_json(proc.stdout)
@@ -493,8 +489,10 @@ class AgentLayer:
             "--prompt-file",
             str(prompt_file),
         ]
-        proc = self._run(args, workdir=workdir, allow_exit_codes=(ALREADY_STARTED_EXIT_CODE,))
-        if proc.returncode == ALREADY_STARTED_EXIT_CODE:
+        proc = self._run(
+            args, workdir=workdir, allow_exit_codes=(EXIT_RESERVATION_ALREADY_STARTED,)
+        )
+        if proc.returncode == EXIT_RESERVATION_ALREADY_STARTED:
             return self.inspect(workdir, reservation_id)
         return DispatchResult.model_validate_json(proc.stdout)
 
