@@ -1,7 +1,8 @@
+import { memo } from "react";
 import { computeDagLayout, NODE_H, NODE_W } from "../dag";
 import type { JobDetail, RunEvent, WorkflowDescription } from "../types";
 
-export function DagSvg({
+export const DagSvg = memo(function DagSvg({
   workflow,
   job,
   events,
@@ -48,7 +49,6 @@ export function DagSvg({
           <g
             key={n.name}
             className={n.className}
-            data-node={n.name}
             role="button"
             tabIndex={0}
             aria-label={n.titleText}
@@ -88,4 +88,4 @@ export function DagSvg({
       </g>
     </svg>
   );
-}
+});

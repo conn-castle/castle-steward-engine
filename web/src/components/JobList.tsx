@@ -60,7 +60,7 @@ export function JobList({
   const heading = filteredDevice ? `${baseHeading} · ${filteredDevice.name}` : baseHeading;
 
   return (
-    <section className="list-pane" id="listPane" aria-label="Job list">
+    <section className="list-pane" aria-label="Job list">
       <div className="list-header">
         <div className="list-heading" title={heading}>
           {heading}
@@ -71,7 +71,6 @@ export function JobList({
               <button
                 type="button"
                 className={groupTab === "active" ? "active" : ""}
-                data-group-tab="active"
                 onClick={() => onSelectGroupTab("active")}
               >
                 Active
@@ -79,18 +78,16 @@ export function JobList({
               <button
                 type="button"
                 className={groupTab === "history" ? "active" : ""}
-                data-group-tab="history"
                 onClick={() => onSelectGroupTab("history")}
               >
                 History
               </button>
             </div>
           )}
-          <div className={`custom-select ${sortOpen ? "open" : ""}`} id="sortSelect" ref={selectRef}>
+          <div className={`custom-select ${sortOpen ? "open" : ""}`} ref={selectRef}>
             <button
               type="button"
               className="custom-select-btn"
-              id="sortSelectBtn"
               aria-haspopup="listbox"
               aria-expanded={sortOpen}
               onClick={(e) => {
@@ -107,7 +104,6 @@ export function JobList({
                   key={k}
                   type="button"
                   className={`custom-select-opt ${sortBy === k ? "active" : ""}`}
-                  data-sort={k}
                   role="option"
                   aria-selected={sortBy === k}
                   onClick={() => {
@@ -137,8 +133,6 @@ export function JobList({
                 key={key}
                 type="button"
                 className={`row-item ${selected ? "selected" : ""}`}
-                data-job-id={job.job_id}
-                data-job-device={job._device.id}
                 onClick={() => onSelectJob(job._device.id, job.job_id)}
               >
                 <div className="row-top">

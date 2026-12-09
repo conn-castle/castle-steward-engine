@@ -11,7 +11,7 @@ import {
   type TimelineStepGroupItem,
   waitStepLabel,
 } from "../format";
-import type { JobDetail, RunEvent } from "../types";
+import type { JobDetail, JobWarningEvent, RunEvent } from "../types";
 import { Markdown } from "./Markdown";
 import { RefItem, RefList } from "./Shared";
 
@@ -35,7 +35,7 @@ export function WarningsPanel({
   open,
   onToggle,
 }: {
-  warnings: RunEvent[];
+  warnings: JobWarningEvent[];
   open: boolean;
   onToggle: () => void;
 }) {
@@ -45,7 +45,6 @@ export function WarningsPanel({
       <button
         type="button"
         className="warnings-head"
-        id="toggleWarningsBtn"
         aria-expanded={open}
         onClick={onToggle}
       >
@@ -88,7 +87,7 @@ function StepGroupRow({
   const [open, setOpen] = useState(false);
   const dur = item.endedAt ? formatDuration(item.startedAt, item.endedAt) : "";
   return (
-    <div className="tl-step-group" data-event-node={item.node}>
+    <div className="tl-step-group">
       <button
         type="button"
         className="tl-step done tl-step-group-toggle"
@@ -146,7 +145,7 @@ function TimelineRow({
     const statusLabel =
       item.status === "failed" ? "failed" : item.status === "interrupted" ? "stopped" : dur;
     return (
-      <div className={`tl-step ${tone}`} data-event-node={item.node} title={item.node}>
+      <div className={`tl-step ${tone}`} title={item.node}>
         <span className="tl-icon">{STEP_ICONS[tone]}</span>
         <span className="tl-step-name">{humanizeNode(item.node)}</span>
         {item.nodeTotal > 1 && <span className="tl-chip round">Round {item.round}</span>}
@@ -172,7 +171,7 @@ function TimelineRow({
     const outcomeText = formatOutcomeLabel(item.status, item.outcome, item.errorKind);
     const showErr = Boolean(item.error && item.status !== "cancelled");
     return (
-      <div className={`tl-card ${tone}`} data-event-node={item.node} title={item.node}>
+      <div className={`tl-card ${tone}`} title={item.node}>
         <div className="tl-card-head">
           <div className="tl-card-title">
             <span className={`tl-icon ${tone}`}>{TURN_ICONS[tone]}</span>
@@ -209,127 +208,130 @@ function TimelineRow({
 
   const ev = item.ev;
   const time = formatClock(ev.ts);
-  const nodeAttr = ev.node || undefined;
 
-  if (ev.type === "job_created") {
-    return (
-      <div className="sys-note">
-        Job created · {ev.workflow} · {ev.group} · {time}
-      </div>
-    );
-  }
-  if (ev.type === "job_warning") {
-    return (
-      <div className="tl-warn-row" data-event-node={nodeAttr}>
-        <span className="tl-icon warn">{"\u26A0"}</span>
-        <span className="tl-warn-msg">{ev.message}</span>
-        {ev.provider && <span className="tl-chip warn">{ev.provider}</span>}
-        <span className="tl-time">{time}</span>
-      </div>
-    );
-  }
-  if (ev.type === "job_failed") {
-    const meta = [ev.error_kind?.replaceAll("_", " "), ev.provider].filter(Boolean) as string[];
-    return (
-      <div className="error-banner" style={{ margin: 0 }}>
-        <div className="tl-fail-head">
-          <strong>Job failed</strong>
-          {meta.map((m, idx) => (
-            <span key={idx} className="tl-chip danger">
-              {m}
-            </span>
-          ))}
-          <span className="tl-spacer" />
+  switch (ev.type) {
+    case "job_created":
+      return (
+        <div className="sys-note">
+          Job created · {ev.workflow} · {ev.group} · {time}
+        </div>
+      );
+    case "job_warning":
+      return (
+        <div className="tl-warn-row">
+          <span className="tl-icon warn">{"\u26A0"}</span>
+          <span className="tl-warn-msg">{ev.message}</span>
+          {ev.provider && <span className="tl-chip warn">{ev.provider}</span>}
           <span className="tl-time">{time}</span>
         </div>
-        <div className="tl-fail-body">{ev.error}</div>
-      </div>
-    );
-  }
-  if (ev.type.startsWith("job_")) {
-    return (
-      <div className="stage-line">
-        {ev.type.replaceAll("_", " ")} · {time}
-      </div>
-    );
-  }
-  if (ev.type === "wait_withdrawn") {
-    return (
-      <div className="sys-note" data-event-node={nodeAttr}>
-        Wait withdrawn on {waitStepLabel(ev.node)} · {time}
-      </div>
-    );
-  }
-  if (ev.type === "wait_opened" || ev.type === "agent_wait_opened") {
-    const w = ev.wait;
-    const stepName = waitStepLabel(ev.node);
-    const nodeLabel = stepName + (item.nodeTotal > 1 ? ` · Round ${item.round}` : "");
-    const who =
-      ev.type === "agent_wait_opened" && ev.agent
-        ? `${nodeLabel} · ${formatAgentModel(ev.agent)}`
-        : nodeLabel;
-    const targetRef =
-      w && w.type === "code_review"
-        ? w.diff
-        : w && w.type === "html_review"
-          ? w.page
-          : null;
-    const hasLinks = Boolean(w?.links && w.links.length > 0);
-    return (
-      <div className="msg agent" data-event-node={nodeAttr}>
-        <div className="msg-by">
-          {w?.is_escalation ? "Escalation · " : ""}
-          {who} · {time}
+      );
+    case "job_failed": {
+      const meta = [ev.error_kind?.replaceAll("_", " "), ev.provider].filter(Boolean) as string[];
+      return (
+        <div className="error-banner" style={{ margin: 0 }}>
+          <div className="tl-fail-head">
+            <strong>Job failed</strong>
+            {meta.map((m, idx) => (
+              <span key={idx} className="tl-chip danger">
+                {m}
+              </span>
+            ))}
+            <span className="tl-spacer" />
+            <span className="tl-time">{time}</span>
+          </div>
+          <div className="tl-fail-body">{ev.error}</div>
         </div>
-        <div className="bubble">
-          <Markdown text={w?.question || ""} />
-          {w?.context && <Markdown text={w.context} className="bubble-detail" />}
-          {targetRef && (
-            <div className="bubble-detail">
-              <RefItem refObj={targetRef} job={job} onViewArtifact={onViewArtifact} />
-            </div>
-          )}
-          {hasLinks && (
-            <div className="bubble-foot">
-              <RefList refs={w?.links} job={job} onViewArtifact={onViewArtifact} />
-            </div>
-          )}
+      );
+    }
+    case "job_started":
+    case "job_waiting":
+    case "job_pausing":
+    case "job_paused":
+    case "job_resumed":
+    case "job_abandon_requested":
+    case "job_abandoned":
+    case "job_completed":
+      return (
+        <div className="stage-line">
+          {ev.type.replaceAll("_", " ")} · {time}
         </div>
-      </div>
-    );
+      );
+    case "wait_withdrawn":
+      return (
+        <div className="sys-note">
+          Wait withdrawn on {waitStepLabel(ev.node)} · {time}
+        </div>
+      );
+    case "wait_opened":
+    case "agent_wait_opened": {
+      const w = ev.wait;
+      const stepName = waitStepLabel(ev.node);
+      const nodeLabel = stepName + (item.nodeTotal > 1 ? ` · Round ${item.round}` : "");
+      const who =
+        ev.type === "agent_wait_opened"
+          ? `${nodeLabel} · ${formatAgentModel(ev.agent)}`
+          : nodeLabel;
+      const targetRef =
+        w.type === "code_review" ? w.diff : w.type === "html_review" ? w.page : null;
+      const hasLinks = Boolean(w.links && w.links.length > 0);
+      return (
+        <div className="msg agent">
+          <div className="msg-by">
+            {w.is_escalation ? "Escalation · " : ""}
+            {who} · {time}
+          </div>
+          <div className="bubble">
+            <Markdown text={w.question} />
+            {w.context && <Markdown text={w.context} className="bubble-detail" />}
+            {targetRef && (
+              <div className="bubble-detail">
+                <RefItem refObj={targetRef} job={job} onViewArtifact={onViewArtifact} />
+              </div>
+            )}
+            {hasLinks && (
+              <div className="bubble-foot">
+                <RefList refs={w.links} job={job} onViewArtifact={onViewArtifact} />
+              </div>
+            )}
+          </div>
+        </div>
+      );
+    }
+    case "reply_recorded": {
+      const r = ev.reply;
+      return (
+        <div className="msg human">
+          <div className="msg-by">
+            You · {waitStepLabel(ev.node)} · {time}
+          </div>
+          <div className="bubble">
+            {r.type === "text" && <Markdown text={r.text} />}
+            {r.type === "choice" && (
+              <>
+                <strong>{r.choice}</strong>
+                {r.note && <Markdown text={r.note} className="bubble-detail" />}
+              </>
+            )}
+            {(r.type === "code_review" || r.type === "html_review") && (
+              <>
+                <strong>{r.approved ? "Approved" : "Changes requested"}</strong>
+                {r.comments &&
+                  r.comments.length > 0 &&
+                  ` · ${r.comments.length} comment${r.comments.length === 1 ? "" : "s"}`}
+                {r.summary && <Markdown text={r.summary} className="bubble-detail" />}
+              </>
+            )}
+          </div>
+        </div>
+      );
+    }
+    default:
+      return (
+        <div className="sys-note">
+          {ev.type} · {time}
+        </div>
+      );
   }
-  if (ev.type === "reply_recorded") {
-    const r = ev.reply || {};
-    const commentCount = Array.isArray(r.comments) ? r.comments.length : 0;
-    return (
-      <div className="msg human" data-event-node={nodeAttr}>
-        <div className="msg-by">
-          You · {waitStepLabel(ev.node)} · {time}
-        </div>
-        <div className="bubble">
-          {r.type === "text" && <Markdown text={r.text || ""} />}
-          {r.type === "choice" && (
-            <>
-              <strong>{r.choice}</strong>
-              {r.note && <Markdown text={r.note} className="bubble-detail" />}
-            </>
-          )}
-          {(r.type === "code_review" || r.type === "html_review") && (
-            <>
-              <strong>{r.approved ? "Approved" : "Changes requested"}</strong>
-              {commentCount > 0 && ` · ${commentCount} comment${commentCount === 1 ? "" : "s"}`}
-              {r.summary && <Markdown text={r.summary} className="bubble-detail" />}
-            </>
-          )}
-        </div>
-      </div>
-    );
-  }
-  return (
-    <div className="sys-note">
-      {ev.type} · {time}
-    </div>
-  );
 }
 
 export function TimelineThread({
@@ -351,16 +353,17 @@ export function TimelineThread({
   const nearBottomRef = useRef(true);
   const lastForceSeqRef = useRef(scrollForceSeq);
 
-  const unansweredWaits = (job?.pending_waits || []).filter((w) => !w.answered);
-  const activeWaitsKey = unansweredWaits.map((w) => `${w.wait_id}:${w.node}`).join(",");
-  const activeWaitIds = useMemo(
-    () => new Set(activeWaitsKey ? activeWaitsKey.split(",").map((p) => p.split(":")[0]) : []),
-    [activeWaitsKey],
-  );
-  const activeWaitNodes = useMemo(
-    () => new Set(activeWaitsKey ? activeWaitsKey.split(",").map((p) => p.split(":")[1]) : []),
-    [activeWaitsKey],
-  );
+  const { activeWaitIds, activeWaitNodes } = useMemo(() => {
+    const ids = new Set<string>();
+    const nodes = new Set<string>();
+    for (const w of job?.pending_waits || []) {
+      if (!w.answered) {
+        ids.add(w.wait_id);
+        nodes.add(w.node);
+      }
+    }
+    return { activeWaitIds: ids, activeWaitNodes: nodes };
+  }, [job?.pending_waits]);
   const items = useMemo(() => {
     const built = buildTimelineItems(events);
     if (activeWaitIds.size === 0) return built;
@@ -369,7 +372,6 @@ export function TimelineThread({
         !(
           it.kind === "raw" &&
           (it.ev.type === "wait_opened" || it.ev.type === "agent_wait_opened") &&
-          it.ev.wait_id &&
           activeWaitIds.has(it.ev.wait_id)
         ),
     );
@@ -393,7 +395,6 @@ export function TimelineThread({
   return (
     <div
       className="thread"
-      id="detailThread"
       ref={threadRef}
       onScroll={() => {
         const el = threadRef.current;

@@ -79,7 +79,7 @@ export function RefItem({
   onViewArtifact: (name: string, label: string) => void;
 }) {
   if (!refObj || typeof refObj !== "object") return null;
-  const checkout = job?.state?.input?.checkout || "";
+  const checkout = job?.target_path || "";
 
   if (refObj.type === "link") {
     const href = safeHref(refObj.url);

@@ -1,6 +1,6 @@
 import { useRef, useState } from "react";
 import { api, safeHref } from "../api";
-import { findWaitAgentLabel, formatAge, waitStepLabel } from "../format";
+import { findWaitAgentLabel, formatAge, formatSessionLabel, waitStepLabel } from "../format";
 import type { DeviceInfo, JobDetail, PendingWait, RunEvent, WaitDraft } from "../types";
 import { ExtLinkIcon, RefItem, RefList } from "./Shared";
 import { Markdown } from "./Markdown";
@@ -47,6 +47,7 @@ export function WaitDock({
 
   const stepLabel = waitStepLabel(active.node);
   const agentLabel = findWaitAgentLabel(events, active.wait_id);
+  const sessionLabel = formatSessionLabel(active.session_name);
   const headingText = agentLabel ? `${agentLabel} · ${stepLabel}` : stepLabel;
 
   const selectedChoice =
@@ -141,7 +142,6 @@ export function WaitDock({
               key={it.wait_id}
               type="button"
               className={`wait-tab ${it.wait_id === active.wait_id ? "active" : ""}`}
-              data-wait-tab={it.wait_id}
               onClick={() => onSelectWait(it.wait_id)}
             >
               {i + 1}. {waitStepLabel(it.node)}
@@ -157,6 +157,7 @@ export function WaitDock({
             <span className="wait-badge agent-ask">Question</span>
           ) : null}
           <span className="wait-step-label">{headingText}</span>
+          {sessionLabel && <span className="tl-chip">{sessionLabel}</span>}
         </span>
         <span className="wait-age">{formatAge(active.opened_at)}</span>
       </div>
@@ -169,15 +170,9 @@ export function WaitDock({
       )}
 
       {w.type === "text" && (
-        <form
-          className="compose-row"
-          id="waitReplyForm"
-          data-wait-id={active.wait_id}
-          onSubmit={handleSubmit}
-        >
+        <form className="compose-row" onSubmit={handleSubmit}>
           <input
             type="text"
-            id="waitTextInput"
             placeholder="Type your reply..."
             value={draft.text}
             autoComplete="off"
@@ -190,12 +185,7 @@ export function WaitDock({
       )}
 
       {w.type === "choice" && (
-        <form
-          id="waitReplyForm"
-          className="wait-form-col"
-          data-wait-id={active.wait_id}
-          onSubmit={handleSubmit}
-        >
+        <form className="wait-form-col" onSubmit={handleSubmit}>
           <div className="opt-row">
             {w.options.map((o) => (
               <label key={o.id} className="opt-label">
@@ -221,7 +211,6 @@ export function WaitDock({
             {notePolicy !== "none" && (
               <input
                 type="text"
-                id="waitNoteInput"
                 placeholder={notePolicy === "required" ? "Required note..." : "Optional note..."}
                 value={draft.note}
                 autoComplete="off"
@@ -245,17 +234,11 @@ export function WaitDock({
               onViewArtifact={onViewArtifact}
             />
           </div>
-          <form
-            id="waitReplyForm"
-            className="wait-form-col"
-            data-wait-id={active.wait_id}
-            onSubmit={(e) => e.preventDefault()}
-          >
+          <form className="wait-form-col" onSubmit={(e) => e.preventDefault()}>
             <div className="compose-row">
               <button
                 type="button"
                 className="primary ext-link"
-                data-open-review={active.wait_id}
                 disabled={submittingWait || openingReview}
                 onClick={handleOpenReview}
               >
@@ -265,7 +248,6 @@ export function WaitDock({
               <button
                 type="button"
                 className="secondary"
-                data-review-approve="true"
                 disabled={submittingWait}
                 onClick={() => handleQuickReview(true)}
               >
@@ -274,13 +256,12 @@ export function WaitDock({
               <button
                 type="button"
                 className="secondary"
-                data-review-approve="false"
                 disabled={submittingWait}
                 onClick={() => handleQuickReview(false)}
               >
                 Request Changes
               </button>
-              <span className="wait-links" id="openReviewLink">
+              <span className="wait-links">
                 {activeReviewHref && (
                   <a
                     className="ext-link"
@@ -295,7 +276,6 @@ export function WaitDock({
               </span>
             </div>
             <textarea
-              id="waitSummaryInput"
               rows={2}
               placeholder="Optional summary for quick approve/request changes, or click Open Review above for inline comments..."
               value={draft.summary}
@@ -305,7 +285,7 @@ export function WaitDock({
         </>
       )}
 
-      <div className="dock-error" id="dockError" role="alert">
+      <div className="dock-error" role="alert">
         {dockError}
       </div>
     </div>

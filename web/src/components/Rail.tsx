@@ -38,7 +38,6 @@ export function Rail({
       key={targetScope}
       type="button"
       className={`nav-item ${scope === targetScope ? "active" : ""}`}
-      data-scope={targetScope}
       onClick={() => onSelectScope(targetScope)}
     >
       <span className="nav-label">
@@ -50,7 +49,7 @@ export function Rail({
   );
 
   return (
-    <aside className="rail" id="rail" aria-label="Scopes and groups">
+    <aside className="rail" aria-label="Scopes and groups">
       <div>
         <div className="rail-section-title">Overview</div>
         {renderNavBtn("waiting", "Waiting on You", waitingCount, waitingCount > 0)}
@@ -76,7 +75,6 @@ export function Rail({
               key={dev.id}
               type="button"
               className={`nav-item ${active ? "active" : ""}`}
-              data-device-filter={dev.id}
               title={`${dev.baseUrl || "This host"} (${dev.status}) · click to filter`}
               onClick={() => onToggleDeviceFilter(dev.id)}
             >

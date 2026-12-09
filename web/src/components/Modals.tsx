@@ -55,7 +55,6 @@ export function ModalHost({
   return (
     <div
       className={`modal-bg ${isOpen ? "open" : ""}`}
-      id="modalBg"
       role="dialog"
       aria-modal="true"
       aria-hidden={!isOpen}
@@ -63,16 +62,14 @@ export function ModalHost({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className={`modal ${isWide ? "wide" : ""}`} id="modalBody">
+      <div className={`modal ${isWide ? "wide" : ""}`}>
         {modal?.kind === "view_artifact" && (
           <>
             <h3>{modal.label || modal.name}</h3>
             <div className="file-modal-path">{modal.name}</div>
-            <pre className="file-modal-body" id="fileModalBody">
-              {modal.loading ? "Loading..." : modal.content}
-            </pre>
+            <pre className="file-modal-body">{modal.loading ? "Loading..." : modal.content}</pre>
             <div className="modal-foot">
-              <button type="button" className="secondary" id="modalCancelBtn" onClick={onClose}>
+              <button type="button" className="secondary" onClick={onClose}>
                 Close
               </button>
             </div>
@@ -87,17 +84,16 @@ export function ModalHost({
               {shortId(modal.job.job_id)}). Active turns will be cancelled and the job cannot be
               resumed.
             </p>
-            <div className="dock-error" id="modalError" role="alert">
+            <div className="dock-error" role="alert">
               {modalError}
             </div>
             <div className="modal-foot">
-              <button type="button" className="secondary" id="modalCancelBtn" onClick={onClose}>
+              <button type="button" className="secondary" onClick={onClose}>
                 Cancel
               </button>
               <button
                 type="button"
                 className="primary danger-fill"
-                id="confirmAbandonBtn"
                 disabled={submittingModal}
                 onClick={() => void onConfirmAbandon(modal.deviceId, modal.job.job_id)}
               >
@@ -117,7 +113,7 @@ export function ModalHost({
             <div className="rail-section-title" style={{ padding: "0 0 6px" }}>
               Connected Devices
             </div>
-            <div id="manageDevicesList" className="manage-dev-list">
+            <div className="manage-dev-list">
               {devices.map((dev) => {
                 const dotClass =
                   dev.status === "live"
@@ -142,7 +138,6 @@ export function ModalHost({
                       <button
                         type="button"
                         className="text-btn danger"
-                        data-remove-device={dev.id}
                         aria-label={`Remove ${dev.name}`}
                         onClick={() => void onRemoveDevice(dev.id)}
                       >
@@ -153,7 +148,7 @@ export function ModalHost({
                 );
               })}
             </div>
-            <div id="discoverPeers" className="discover-list">
+            <div className="discover-list">
               {peers === null ? (
                 <span className="sys-note">Checking Tailscale peers...</span>
               ) : peers.length > 0 ? (
@@ -166,8 +161,6 @@ export function ModalHost({
                       key={p.url}
                       type="button"
                       className="discover-btn"
-                      data-add-peer-name={p.name}
-                      data-add-peer-url={p.url}
                       onClick={() =>
                         void onAddDevice(p.name, p.url).then((ok) => {
                           if (ok) {
@@ -191,7 +184,6 @@ export function ModalHost({
               Add Device
             </div>
             <form
-              id="addDeviceForm"
               className="wait-form-col"
               onSubmit={(e) => {
                 e.preventDefault();
@@ -208,7 +200,6 @@ export function ModalHost({
             >
               <input
                 type="text"
-                id="deviceNameInput"
                 placeholder="Display name (e.g. MacBook)"
                 autoComplete="off"
                 required
@@ -217,18 +208,17 @@ export function ModalHost({
               />
               <input
                 type="text"
-                id="deviceUrlInput"
                 placeholder="Origin URL (e.g. https://laptop.example.ts.net)"
                 autoComplete="off"
                 required
                 value={deviceUrl}
                 onChange={(e) => setDeviceUrl(e.target.value)}
               />
-              <div className="dock-error" id="modalError" role="alert">
+              <div className="dock-error" role="alert">
                 {modalError}
               </div>
               <div className="modal-foot">
-                <button type="button" className="secondary" id="modalCancelBtn" onClick={onClose}>
+                <button type="button" className="secondary" onClick={onClose}>
                   Done
                 </button>
                 <button type="submit" className="primary" disabled={submittingModal}>

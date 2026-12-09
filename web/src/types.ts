@@ -94,6 +94,7 @@ export type WaitPayload =
 export interface PendingWait {
   wait_id: string;
   node: string;
+  session_name?: string | null;
   opened_at: string;
   answered?: boolean;
   wait: WaitPayload;
@@ -103,8 +104,40 @@ export interface OpenWaitSummary {
   job_id: string;
   wait_id: string;
   node: string;
+  session_name?: string | null;
   opened_at: string;
 }
+
+export interface TextWaitReply {
+  type: "text";
+  text: string;
+}
+
+export interface ChoiceWaitReply {
+  type: "choice";
+  choice: string;
+  note?: string | null;
+}
+
+export interface CodeReviewWaitReply {
+  type: "code_review";
+  approved: boolean;
+  comments?: unknown[];
+  summary?: string | null;
+}
+
+export interface HtmlReviewWaitReply {
+  type: "html_review";
+  approved: boolean;
+  comments?: unknown[];
+  summary?: string | null;
+}
+
+export type WaitReply =
+  | TextWaitReply
+  | ChoiceWaitReply
+  | CodeReviewWaitReply
+  | HtmlReviewWaitReply;
 
 export interface ActiveTurn {
   node: string;
@@ -129,44 +162,123 @@ export interface JobDetail extends JobSummary {
   next_nodes?: string[];
   active_turns?: ActiveTurn[];
   last_error?: string | null;
-  state?: {
-    input?: {
-      checkout?: string;
-    };
-  };
 }
 
-export interface RunEvent {
+export interface EventBase {
   seq: number;
   job_id: string;
   ts: string;
-  type: string;
+}
+
+export interface JobCreatedEvent extends EventBase {
+  type: "job_created";
+  workflow: string;
+  group: string;
+  title?: string | null;
+}
+
+export type JobLifecycleEventType =
+  | "job_started"
+  | "job_waiting"
+  | "job_pausing"
+  | "job_paused"
+  | "job_resumed"
+  | "job_abandon_requested"
+  | "job_abandoned"
+  | "job_completed";
+
+export interface JobLifecycleEvent extends EventBase {
+  type: JobLifecycleEventType;
+}
+
+export interface JobFailedEvent extends EventBase {
+  type: "job_failed";
+  error: string;
+  error_kind?: string | null;
+  provider?: string | null;
+  al_invocation_id?: string | null;
+}
+
+export interface JobWarningEvent extends EventBase {
+  type: "job_warning";
+  code: string;
+  message: string;
   node?: string | null;
-  workflow?: string;
-  group?: string;
-  attempt?: number;
-  turn_key?: string;
-  session_name?: string;
-  agent?: AgentInfo | null;
-  status?: string;
-  outcome?: string | null;
+  provider?: string | null;
+  details?: Record<string, unknown>;
+}
+
+export interface StepEvent extends EventBase {
+  type: "step_started" | "step_completed";
+  node: string;
+}
+
+export interface TurnStartedEvent extends EventBase {
+  type: "turn_started";
+  node: string;
+  session_name: string;
+  turn_key: string;
+  turn_index: number;
+  attempt: number;
+  agent: AgentInfo;
+}
+
+export interface TurnCompletedEvent extends EventBase {
+  type: "turn_completed";
+  node: string;
+  session_name: string;
+  turn_key: string;
+  turn_index: number;
+  attempt: number;
+  agent: AgentInfo;
+  status: string;
+  outcome: string;
   error?: string | null;
   error_kind?: string | null;
-  message?: string;
-  provider?: string | null;
-  code?: string;
-  wait_id?: string;
-  wait?: WaitPayload;
-  reply?: {
-    type?: string;
-    text?: string;
-    choice?: string;
-    note?: string;
-    approved?: boolean;
-    comments?: unknown[];
-    summary?: string;
-  };
+  al_invocation_id?: string | null;
 }
+
+export interface WaitOpenedEvent extends EventBase {
+  type: "wait_opened";
+  wait_id: string;
+  node: string;
+  wait: WaitPayload;
+}
+
+export interface AgentWaitOpenedEvent extends EventBase {
+  type: "agent_wait_opened";
+  wait_id: string;
+  node: string;
+  session_name: string;
+  agent: AgentInfo;
+  wait: WaitPayload;
+}
+
+export interface WaitWithdrawnEvent extends EventBase {
+  type: "wait_withdrawn";
+  wait_id: string;
+  node: string;
+}
+
+export interface ReplyRecordedEvent extends EventBase {
+  type: "reply_recorded";
+  wait_id: string;
+  node: string;
+  reply: WaitReply;
+}
+
+export type RunEvent =
+  | JobCreatedEvent
+  | JobLifecycleEvent
+  | JobFailedEvent
+  | JobWarningEvent
+  | StepEvent
+  | TurnStartedEvent
+  | TurnCompletedEvent
+  | WaitOpenedEvent
+  | AgentWaitOpenedEvent
+  | WaitWithdrawnEvent
+  | ReplyRecordedEvent;
 
 export interface WorkflowNode {
   name: string;

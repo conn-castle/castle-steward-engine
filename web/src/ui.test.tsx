@@ -27,17 +27,20 @@ describe("format and DAG helpers", () => {
   });
 
   it("groups parallel wave turns into one round and counts revisits", () => {
+    const agent = { agent: "claude", model: "opus" };
     const events: RunEvent[] = [
-      { seq: 1, job_id: "j1", ts: "2026-01-01T00:00:00Z", type: "turn_started", node: "review", turn_key: "t1:0", attempt: 1, session_name: "r1" },
-      { seq: 2, job_id: "j1", ts: "2026-01-01T00:00:01Z", type: "turn_started", node: "review", turn_key: "t2:0", attempt: 1, session_name: "r2" },
-      { seq: 3, job_id: "j1", ts: "2026-01-01T00:00:02Z", type: "turn_started", node: "review", turn_key: "t1:1", attempt: 1, session_name: "r1" },
-      { seq: 4, job_id: "j1", ts: "2026-01-01T00:00:03Z", type: "turn_started", node: "review", turn_key: "t3:0", attempt: 1, session_name: "r1" },
+      { seq: 1, job_id: "j1", ts: "2026-01-01T00:00:00Z", type: "turn_started", node: "review", turn_key: "t1:0", turn_index: 0, attempt: 1, session_name: "r1", agent },
+      { seq: 2, job_id: "j1", ts: "2026-01-01T00:00:01Z", type: "turn_started", node: "review", turn_key: "t2:0", turn_index: 0, attempt: 1, session_name: "r2", agent },
+      { seq: 3, job_id: "j1", ts: "2026-01-01T00:00:02Z", type: "turn_started", node: "review", turn_key: "opaque", turn_index: 1, attempt: 1, session_name: "r1", agent },
+      { seq: 4, job_id: "j1", ts: "2026-01-01T00:00:03Z", type: "turn_started", node: "review", turn_key: "t3:0", turn_index: 0, attempt: 1, session_name: "r1", agent },
     ];
     const { counts, roundBySeq } = computeNodeRounds(events);
     expect(counts.get("review")).toBe(2);
     expect(roundBySeq.get(2)).toBe(1);
     expect(roundBySeq.get(3)).toBe(1);
     expect(roundBySeq.get(4)).toBe(2);
+    const turns = buildTimelineItems(events).filter((it) => it.kind === "turn");
+    expect(turns.map((t) => t.isFollowUp)).toEqual([false, false, true, false]);
   });
 
   it("computes DAG node states, back-edge lanes, and timeline pairings", () => {
@@ -112,16 +115,21 @@ describe("WaitDock", () => {
       created_at: "2026-01-01T00:00:00Z",
       updated_at: "2026-01-01T00:00:00Z",
       warning_count: 0,
+      target_path: "/work/repos/demo",
       pending_waits: [
         {
           wait_id: "w1",
           node: "escalate_pr_stuck",
+          session_name: "orchestrator:ship_pr",
           opened_at: "2026-01-01T00:00:00Z",
           wait: {
             type: "choice",
             is_escalation: true,
             question: "PR #4 is stuck",
-            links: [{ type: "artifact", name: "merge-context-a3.md", label: "Merge context" }],
+            links: [
+              { type: "artifact", name: "merge-context-a3.md", label: "Merge context" },
+              { type: "file", path: "/work/repos/demo/src/app.py", label: "Changed" },
+            ],
             options: [{ id: "guide", label: "Retry with guidance", note: "required" }],
           },
         },
@@ -147,6 +155,8 @@ describe("WaitDock", () => {
     );
 
     expect(screen.getByText("Escalation")).toBeTruthy();
+    expect(screen.getByText("orchestrator · ship pr")).toBeTruthy();
+    expect(screen.getByText("Changed: src/app.py")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Merge context" }));
     expect(onViewArtifact).toHaveBeenCalledWith("merge-context-a3.md", "Merge context");
 
@@ -156,25 +166,47 @@ describe("WaitDock", () => {
   });
 });
 
-function installMockEventSource() {
+function installMockEventSource(opts: { offlinePrefixes?: string[] } = {}) {
   const openedUrls: string[] = [];
+  const instances: FakeEventSource[] = [];
   class FakeEventSource {
     static CLOSED = 2;
     readyState = 1;
     url: string;
     onopen: (() => void) | null = null;
     onerror: (() => void) | null = null;
+    listeners = new Map<string, ((ev: Event) => void)[]>();
     constructor(url: string) {
       this.url = url;
       openedUrls.push(url);
+      instances.push(this);
+      const offline = (opts.offlinePrefixes || []).some((p) => url.startsWith(p));
+      queueMicrotask(() => {
+        if (this.readyState === FakeEventSource.CLOSED) return;
+        if (offline) {
+          this.readyState = FakeEventSource.CLOSED;
+          this.onerror?.();
+        } else {
+          this.emit("ready");
+        }
+      });
     }
-    addEventListener() {}
+    addEventListener(type: string, fn: (ev: Event) => void) {
+      const list = this.listeners.get(type) || [];
+      list.push(fn);
+      this.listeners.set(type, list);
+    }
+    emit(type: string, data = "{}") {
+      for (const fn of this.listeners.get(type) || []) {
+        fn(new MessageEvent(type, { data }));
+      }
+    }
     close() {
       this.readyState = FakeEventSource.CLOSED;
     }
   }
   vi.stubGlobal("EventSource", FakeEventSource);
-  return openedUrls;
+  return { openedUrls, instances };
 }
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -185,8 +217,8 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 describe("App lifecycle", () => {
-  it("opens SSE and fetches jobs immediately after adding a remote device", async () => {
-    const openedSse = installMockEventSource();
+  it("opens SSE and fetches jobs once on ready, including after adding a remote device", async () => {
+    const { openedUrls: openedSse, instances } = installMockEventSource();
     const remoteUrl = "https://laptop.example.ts.net";
     const fetchedUrls: string[] = [];
 
@@ -209,6 +241,15 @@ describe("App lifecycle", () => {
 
     render(<App />);
     await waitFor(() => expect(openedSse).toContain("/api/events"));
+    await waitFor(() =>
+      expect(fetchedUrls.filter((u) => u.startsWith("GET /api/jobs?")).length).toBe(1),
+    );
+
+    // Reconnect ready re-syncs the device cleanly.
+    instances[0].emit("ready");
+    await waitFor(() =>
+      expect(fetchedUrls.filter((u) => u.startsWith("GET /api/jobs?")).length).toBe(2),
+    );
 
     fireEvent.click(screen.getByTitle("Manage devices"));
     fireEvent.change(screen.getByPlaceholderText(/Display name/i), { target: { value: "Laptop" } });
@@ -222,7 +263,8 @@ describe("App lifecycle", () => {
   });
 
   it("falls back to Active and auto-selects when a remote device is offline", async () => {
-    installMockEventSource();
+    const remoteUrl = "https://offline.example.ts.net";
+    installMockEventSource({ offlinePrefixes: [remoteUrl] });
     const jobId = "44444444-4444-4444-8444-444444444444";
     const job = {
       job_id: jobId,
@@ -235,7 +277,6 @@ describe("App lifecycle", () => {
       warning_count: 0,
       pending_waits: [],
     };
-    const remoteUrl = "https://offline.example.ts.net";
 
     vi.stubGlobal(
       "fetch",
@@ -424,5 +465,42 @@ describe("Markdown and active-wait thread filtering", () => {
     fireEvent.click(toggle);
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
     expect(screen.getByText("Round 2")).toBeTruthy();
+  });
+
+  it("renders both transient error banner and job last_error without hiding last_error", async () => {
+    installMockEventSource();
+    const jobId = "66666666-6666-4666-8666-666666666666";
+    const failedJob = {
+      job_id: jobId,
+      workflow: "code",
+      group: "repo",
+      title: "Broken run",
+      phase: "failed",
+      last_error: "Worker crashed with exit code 2",
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+      warning_count: 0,
+      pending_waits: [],
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/api/devices") return jsonResponse({ self: { name: "Local" }, devices: [] });
+        if (url === "/api/workflows") return jsonResponse({ workflows: [] });
+        if (url.startsWith("/api/jobs?")) return jsonResponse({ jobs: [failedJob] });
+        if (url === "/api/waits") return jsonResponse({ waits: [] });
+        if (url === `/api/jobs/${jobId}` && init?.method !== "POST") return jsonResponse(failedJob);
+        if (url === `/api/jobs/${jobId}/resume`) return jsonResponse({ message: "Resume failed" }, 500);
+        if (url.startsWith(`/api/jobs/${jobId}/events`)) return jsonResponse({ events: [] });
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByText("Worker crashed with exit code 2")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "Resume" }));
+    await waitFor(() => expect(screen.getByText("Resume failed")).toBeTruthy());
+    expect(screen.getByText("Worker crashed with exit code 2")).toBeTruthy();
   });
 });

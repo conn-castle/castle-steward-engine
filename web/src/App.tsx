@@ -11,30 +11,18 @@ import {
   mergeEvents,
   safeHref,
 } from "./api";
-import { DagSvg } from "./components/DagSvg";
+import { JobDetailPane, type NotFoundState } from "./components/JobDetailPane";
 import { JobList } from "./components/JobList";
 import { ModalHost } from "./components/Modals";
 import { Rail } from "./components/Rail";
-import { CopyIcon, PhasePill } from "./components/Shared";
-import { TimelineThread, WarningsPanel } from "./components/Timeline";
-import { WaitDock } from "./components/WaitDock";
-import {
-  formatAge,
-  humanizeNode,
-  jobTitle,
-  NON_ABANDONABLE,
-  PAUSABLE,
-  RESUMABLE,
-  shortId,
-  SSE_TYPES,
-  TERMINAL,
-} from "./format";
+import { SSE_TYPES, TERMINAL } from "./format";
 import type {
   ColorMode,
   DeviceInfo,
   DeviceStatus,
   GroupTab,
   JobDetail,
+  JobWarningEvent,
   JobWithDevice,
   ModalState,
   RunEvent,
@@ -73,14 +61,6 @@ function createDeviceInfo(opts: {
   };
 }
 
-interface NotFoundState {
-  jobId: string;
-  deviceId: string | null;
-  heading: string;
-  detail: string;
-  retryable: boolean;
-}
-
 interface HashSelection {
   jobId: string | null;
   invalidJobId: string | null;
@@ -97,13 +77,6 @@ function parseHashSelection(): HashSelection {
     return { jobId: rawJob, invalidJobId: null, deviceId: deviceId || null };
   }
   return { jobId: null, invalidJobId: rawJob, deviceId: deviceId || null };
-}
-
-function formatCheckoutName(location: string): string {
-  const trimmed = location.trim();
-  if (!trimmed) return "";
-  const parts = trimmed.split(trimmed.startsWith("/") ? "/" : /[\\/]/).filter(Boolean);
-  return parts[parts.length - 1] || trimmed;
 }
 
 function getActiveDevices(devices: DeviceInfo[], deviceFilter: string | null): DeviceInfo[] {
@@ -700,6 +673,7 @@ export function App() {
       if (includeSelectedJob) rt.jobRefreshPending = true;
       if (reloadEvents) rt.eventsReloadPending = true;
       if (rt.refreshTimer !== null) return;
+      const delayMs = devicesRef.current.find((d) => d.id === deviceId)?.loaded ? 120 : 0;
       rt.refreshTimer = window.setTimeout(async () => {
         rt.refreshTimer = null;
         if (disposedRef.current) return;
@@ -717,13 +691,21 @@ export function App() {
             setErrorBanner(clearTransientRefreshError);
           }
         } catch (err) {
+          if (!dev.loaded) {
+            updateDeviceState(deviceId, (d) => ({
+              ...d,
+              loaded: true,
+              status: d.isLocal ? d.status : "offline",
+            }));
+            await maybeAutoSelect();
+          }
           if (dev.isLocal || selectedDeviceIdRef.current === deviceId) {
             setErrorBanner(`Refresh failed: ${err instanceof Error ? err.message : String(err)}`);
           }
         }
-      }, 120);
+      }, delayMs);
     },
-    [getRuntime, refreshDevice, refreshSelectedJob],
+    [getRuntime, maybeAutoSelect, refreshDevice, refreshSelectedJob, updateDeviceState],
   );
 
   const connectDeviceSse = useCallback(
@@ -749,8 +731,12 @@ export function App() {
       es.onerror = () => {
         if (rt.es !== es || disposedRef.current) return;
         const closed = es.readyState === EventSource.CLOSED;
-        const isLocal = devicesRef.current.find((d) => d.id === deviceId)?.isLocal ?? false;
-        setStatus(closed ? "offline" : isLocal ? "reconnecting" : "offline");
+        const current = devicesRef.current.find((d) => d.id === deviceId);
+        const isLocal = current?.isLocal ?? false;
+        const nextStatus: DeviceStatus = closed ? "offline" : isLocal ? "reconnecting" : "offline";
+        const wasLoaded = current?.loaded ?? true;
+        updateDeviceState(deviceId, (d) => ({ ...d, loaded: true, status: nextStatus }));
+        if (!wasLoaded) void maybeAutoSelect();
         if (closed) {
           rt.es = null;
           if (rt.reconnectTimer === null && devicesRef.current.some((d) => d.id === deviceId)) {
@@ -808,30 +794,14 @@ export function App() {
         });
       }
     },
-    [getRuntime, refreshDevice, refreshSelectedJob, scheduleDeviceRefresh, updateDeviceState],
-  );
-
-  const startDevice = useCallback(
-    async (deviceId: string) => {
-      const dev = devicesRef.current.find((d) => d.id === deviceId);
-      if (!dev || disposedRef.current) return;
-      try {
-        connectDeviceSse(deviceId);
-        const workflowMap = await fetchDeviceWorkflows(dev.baseUrl);
-        if (disposedRef.current) return;
-        updateDeviceState(deviceId, (d) => ({ ...d, workflowMap }));
-        await refreshDevice(deviceId, { autoSelect: true });
-      } catch {
-        if (disposedRef.current) return;
-        updateDeviceState(deviceId, (d) => ({
-          ...d,
-          loaded: true,
-          status: d.status === "connecting" ? "offline" : d.status,
-        }));
-        await maybeAutoSelect();
-      }
-    },
-    [connectDeviceSse, maybeAutoSelect, refreshDevice, updateDeviceState],
+    [
+      getRuntime,
+      maybeAutoSelect,
+      refreshDevice,
+      refreshSelectedJob,
+      scheduleDeviceRefresh,
+      updateDeviceState,
+    ],
   );
 
   useEffect(() => {
@@ -854,7 +824,7 @@ export function App() {
           ),
         ];
         commitDevices(initial);
-        await Promise.all(initial.map((dev) => startDevice(dev.id)));
+        for (const dev of initial) connectDeviceSse(dev.id);
       } catch (err) {
         if (!cancelled) {
           setBootError(err instanceof Error ? err.message : String(err));
@@ -873,7 +843,7 @@ export function App() {
         disconnectDevice(id);
       }
     };
-  }, [cancelUnlistedLookup, commitDevices, disconnectDevice, startDevice]);
+  }, [cancelUnlistedLookup, commitDevices, connectDeviceSse, disconnectDevice]);
 
   // Derived data
   const activeDevices = useMemo(
@@ -899,7 +869,7 @@ export function App() {
     [selectedJob],
   );
   const warnings = useMemo(
-    () => selectedEvents.filter((ev) => ev.type === "job_warning"),
+    () => selectedEvents.filter((ev): ev is JobWarningEvent => ev.type === "job_warning"),
     [selectedEvents],
   );
 
@@ -1004,7 +974,7 @@ export function App() {
           baseUrl: created.url,
         });
         commitDevices([...devicesRef.current, dev]);
-        void startDevice(dev.id);
+        connectDeviceSse(dev.id);
         return true;
       } catch (err) {
         setModalError(err instanceof Error ? err.message : String(err));
@@ -1013,7 +983,7 @@ export function App() {
         setSubmittingModal(false);
       }
     },
-    [commitDevices, startDevice, submittingModal],
+    [commitDevices, connectDeviceSse, submittingModal],
   );
 
   const handleRemoveDevice = useCallback(
@@ -1180,6 +1150,31 @@ export function App() {
       });
   }, [openingDiffJobId]);
 
+  const handleToggleNode = useCallback((nodeName: string) => {
+    setNodeFilter((prev) => (prev === nodeName ? null : nodeName));
+  }, []);
+
+  const handleCopyJobId = useCallback((id: string) => {
+    const showFeedback = (message: string) => {
+      setCopyFeedback({ jobId: id, message });
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopyFeedback((curr) => (curr?.jobId === id ? null : curr));
+      }, 1400);
+    };
+    void copyToClipboard(id)
+      .then(() => showFeedback("Copied job ID"))
+      .catch(() => showFeedback("Copy failed"));
+  }, []);
+
+  const handleMobileBack = useCallback(() => {
+    setShowMobileDetail(false);
+    const cleanUrl = window.location.pathname + window.location.search;
+    if (window.location.hash) history.replaceState(null, "", cleanUrl);
+  }, []);
+
   const activeWait =
     unansweredWaits.find((w) => w.wait_id === selectedWaitId) || unansweredWaits[0] || null;
   const activeDraftKey =
@@ -1188,15 +1183,12 @@ export function App() {
       : null;
   const activeDraft = activeDraftKey ? drafts[activeDraftKey] || EMPTY_DRAFT : EMPTY_DRAFT;
 
-  const wf = selectedDevice && selectedJob ? selectedDevice.workflowMap.get(selectedJob.workflow) : undefined;
-  const warnCount = selectedJob ? Math.max(warnings.length, selectedJob.warning_count || 0) : 0;
-  const errText = errorBanner || selectedJob?.last_error || null;
-  const devDotClass =
-    selectedDevice?.status === "live"
-      ? "live"
-      : selectedDevice?.status === "offline"
-        ? "offline"
-        : "reconnecting";
+  const wf =
+    selectedDevice && selectedJob ? selectedDevice.workflowMap.get(selectedJob.workflow) : undefined;
+  const copyStatus =
+    copyFeedback && selectedJob && copyFeedback.jobId === selectedJob.job_id
+      ? copyFeedback.message
+      : "";
 
   return (
     <>
@@ -1205,7 +1197,6 @@ export function App() {
           <button
             type="button"
             className="mobile-menu-btn"
-            id="mobileMenuBtn"
             aria-label="Toggle navigation"
             onClick={() => setRailOpen((v) => !v)}
           >
@@ -1217,12 +1208,11 @@ export function App() {
           <button
             type="button"
             className={`live-pill ${livePillClass}`.trim()}
-            id="livePill"
             title="Manage devices"
             onClick={() => openModalState({ kind: "manage_devices" })}
           >
-            <span className="live-dot" id="liveDot" />
-            <span id="liveText">{livePillText}</span>
+            <span className="live-dot" />
+            <span>{livePillText}</span>
             <span className="live-caret" aria-hidden="true">
               {"\u25BE"}
             </span>
@@ -1231,7 +1221,6 @@ export function App() {
             <div className="seg" role="group" aria-label="Theme family">
               <button
                 type="button"
-                id="famSwiss"
                 className={family === "swiss" ? "active" : ""}
                 onClick={() => setFamily("swiss")}
               >
@@ -1239,7 +1228,6 @@ export function App() {
               </button>
               <button
                 type="button"
-                id="famClassic"
                 className={family === "classic" ? "active" : ""}
                 onClick={() => setFamily("classic")}
               >
@@ -1249,7 +1237,6 @@ export function App() {
             <div className="seg" role="group" aria-label="Color mode">
               <button
                 type="button"
-                id="modeLight"
                 className={mode === "light" ? "active" : ""}
                 onClick={() => setMode("light")}
               >
@@ -1257,7 +1244,6 @@ export function App() {
               </button>
               <button
                 type="button"
-                id="modeDark"
                 className={mode === "dark" ? "active" : ""}
                 onClick={() => setMode("dark")}
               >
@@ -1270,7 +1256,6 @@ export function App() {
 
       <div
         className={`shell ${railOpen ? "rail-open" : ""} ${showMobileDetail ? "show-detail" : ""}`.trim()}
-        id="shell"
       >
         <Rail
           devices={devices}
@@ -1312,315 +1297,55 @@ export function App() {
           }
         />
 
-        <section className="detail-pane" id="detailPane" aria-label="Job detail">
-          {bootError ? (
-            <div className="error-banner">Failed to connect to Steward Engine: {bootError}</div>
-          ) : notFound ? (
-            <>
-              {errorBanner && (
-                <div className="error-banner" role="alert">
-                  {errorBanner}
-                </div>
-              )}
-              <div className="not-found-panel">
-                <h3>{notFound.heading}</h3>
-                <p>{notFound.detail}</p>
-                <div className="not-found-id">
-                  <code>{notFound.jobId}</code>
-                </div>
-                <div className="not-found-actions">
-                  {notFound.retryable && (
-                    <button
-                      type="button"
-                      className="primary"
-                      id="retryNotFoundBtn"
-                      onClick={handleRetryUnlisted}
-                    >
-                      Retry
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="secondary"
-                    id="backToDashboardBtn"
-                    onClick={handleBackToDashboard}
-                  >
-                    Back to dashboard
-                  </button>
-                </div>
-              </div>
-            </>
-          ) : !selectedDevice || !selectedJob ? (
-            <>
-              {errorBanner && (
-                <div className="error-banner" role="alert">
-                  {errorBanner}
-                </div>
-              )}
-              <div className="empty-detail">
-                Select a job to inspect its graph, live event thread, and open waits.
-              </div>
-            </>
-          ) : (
-            (() => {
-              const titleText = jobTitle(selectedJob);
-              const checkoutPath =
-                typeof selectedJob.target_path === "string" ? selectedJob.target_path.trim() : "";
-              const checkoutName = formatCheckoutName(checkoutPath);
-              const copyLabel = `Copy job ID: ${selectedJob.job_id}`;
-              const statusMsg =
-                copyFeedback && copyFeedback.jobId === selectedJob.job_id
-                  ? copyFeedback.message
-                  : "";
-              return (
-                <>
-                  <div id="detailHeader" className="detail-header">
-                    <div className="detail-header-main">
-                      <div className="detail-heading">
-                        <button
-                          type="button"
-                          className="text-btn mobile-back"
-                          id="mobileBackBtn"
-                          onClick={() => {
-                            setShowMobileDetail(false);
-                            const cleanUrl = window.location.pathname + window.location.search;
-                            if (window.location.hash) history.replaceState(null, "", cleanUrl);
-                          }}
-                        >
-                          {"\u2190"} Jobs
-                        </button>
-                        <h2 className="detail-title" title={titleText}>
-                          {titleText}
-                        </h2>
-                        <div className="detail-meta">
-                          <PhasePill phase={selectedJob.phase} />
-                          <span>{selectedJob.group}</span>
-                          <span
-                            className="device-tag"
-                            title={`Running on ${selectedDevice.name} (${selectedDevice.status})`}
-                          >
-                            <span className={`dev-dot ${devDotClass}`} />
-                            {selectedDevice.name}
-                          </span>
-                          <span>{selectedJob.workflow}</span>
-                          {checkoutName && (
-                            <span className="detail-checkout" title={checkoutPath}>
-                              {checkoutName}
-                            </span>
-                          )}
-                          <span className="detail-id">{shortId(selectedJob.job_id)}</span>
-                          {warnCount > 0 && (
-                            <button
-                              type="button"
-                              className="warn-chip"
-                              data-toggle-warnings=""
-                              title="Toggle non-fatal warnings"
-                              onClick={() => setWarningsOpen((v) => !v)}
-                            >
-                              {"\u26A0"} {warnCount} warning{warnCount === 1 ? "" : "s"}
-                            </button>
-                          )}
-                          <span>updated {formatAge(selectedJob.updated_at)}</span>
-                        </div>
-                      </div>
-                      <div className="detail-actions">
-                        {wf && (
-                          <button
-                            type="button"
-                            className={`text-btn ${dagOpen ? "active" : ""}`}
-                            id="toggleDagBtn"
-                            onClick={() => setDagOpen((v) => !v)}
-                          >
-                            DAG
-                          </button>
-                        )}
-                        {selectedJob.diff && (
-                          <button
-                            type="button"
-                            className="text-btn"
-                            id="openDiffBtn"
-                            title={selectedJob.diff.label || "Open view-only diff in a new tab"}
-                            disabled={openingDiffJobId === selectedJob.job_id}
-                            onClick={handleOpenDiff}
-                          >
-                            {openingDiffJobId === selectedJob.job_id ? "Opening\u2026" : "Diff"}
-                          </button>
-                        )}
-                        {PAUSABLE.has(selectedJob.phase) && (
-                          <button
-                            type="button"
-                            className="text-btn"
-                            data-control="pause"
-                            disabled={busyAction}
-                            onClick={() => void handleControlAction("pause")}
-                          >
-                            Pause
-                          </button>
-                        )}
-                        {RESUMABLE.has(selectedJob.phase) && (
-                          <button
-                            type="button"
-                            className="text-btn"
-                            data-control="resume"
-                            disabled={busyAction}
-                            onClick={() => void handleControlAction("resume")}
-                          >
-                            Resume
-                          </button>
-                        )}
-                        {!NON_ABANDONABLE.has(selectedJob.phase) && (
-                          <button
-                            type="button"
-                            className="text-btn danger"
-                            data-control="abandon"
-                            disabled={busyAction}
-                            onClick={() => void handleControlAction("abandon")}
-                          >
-                            Abandon
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          className="text-btn copy-id-btn"
-                          data-copy-id={selectedJob.job_id}
-                          aria-label={copyLabel}
-                          title={copyLabel}
-                          onClick={() => {
-                            const id = selectedJob.job_id;
-                            const showFeedback = (message: string) => {
-                              setCopyFeedback({ jobId: id, message });
-                              if (copyTimerRef.current !== null) {
-                                window.clearTimeout(copyTimerRef.current);
-                              }
-                              copyTimerRef.current = window.setTimeout(() => {
-                                setCopyFeedback((curr) => (curr?.jobId === id ? null : curr));
-                              }, 1400);
-                            };
-                            void copyToClipboard(id)
-                              .then(() => showFeedback("Copied job ID"))
-                              .catch(() => showFeedback("Copy failed"));
-                          }}
-                        >
-                          <CopyIcon />
-                        </button>
-                      </div>
-                    </div>
-                    <div id="copyIdStatus" className="copy-id-status" role="status">
-                      {statusMsg}
-                    </div>
-                  </div>
-
-              <div id="detailDag">
-                {wf && dagOpen && (
-                  <div className="dag-panel">
-                    <div className="dag-bar">
-                      <span>Workflow graph · click a node to filter events</span>
-                      <div className="dag-legend">
-                        <span>
-                          <span className="phase-dot" style={{ background: "var(--ok)" }} />
-                          Done
-                        </span>
-                        <span>
-                          <span className="phase-dot" style={{ background: "var(--accent)" }} />
-                          Active
-                        </span>
-                        <span>
-                          <span className="phase-dot" style={{ background: "var(--wait)" }} />
-                          Waiting
-                        </span>
-                      </div>
-                    </div>
-                    <div className="dag-scroll">
-                      <DagSvg
-                        workflow={wf}
-                        job={selectedJob}
-                        events={selectedEvents}
-                        selectedNode={nodeFilter}
-                        onToggleNode={(nodeName) =>
-                          setNodeFilter((prev) => (prev === nodeName ? null : nodeName))
-                        }
-                      />
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              <div id="detailFilter">
-                {nodeFilter && (
-                  <div className="filter-banner">
-                    <span>
-                      Filtered to step: <strong>{humanizeNode(nodeFilter)}</strong>{" "}
-                      <code>{nodeFilter}</code>
-                    </span>
-                    <button
-                      type="button"
-                      className="text-btn"
-                      id="clearNodeFilterBtn"
-                      onClick={() => setNodeFilter(null)}
-                    >
-                      Show All
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              <div id="detailError">
-                {errText && (
-                  <div className="error-banner" role="alert">
-                    {errText}
-                  </div>
-                )}
-              </div>
-
-              <div id="detailWarnings">
-                <WarningsPanel
-                  warnings={warnings}
-                  open={warningsOpen}
-                  onToggle={() => setWarningsOpen((v) => !v)}
-                />
-              </div>
-
-              <TimelineThread
-                events={selectedEvents}
-                job={selectedJob}
-                nodeFilter={nodeFilter}
-                eventsTruncated={eventsTruncated}
-                scrollForceSeq={scrollForceSeq}
-                onViewArtifact={(name, label) => void handleViewArtifact(name, label)}
-              />
-
-              <div id="detailDock">
-                <WaitDock
-                  device={selectedDevice}
-                  job={selectedJob}
-                  events={selectedEvents}
-                  waits={unansweredWaits}
-                  selectedWaitId={selectedWaitId}
-                  draft={activeDraft}
-                  submittingWait={submittingWait}
-                  dockError={dockError}
-                  onSelectWait={(waitId) => {
-                    selectedWaitIdRef.current = waitId;
-                    setSelectedWaitId(waitId);
-                    setDockError("");
-                  }}
-                  onUpdateDraft={(waitId, patch) => {
-                    const key = `${selectedDevice.id}:${selectedJob.job_id}:${waitId}`;
-                    setDrafts((prev) => ({
-                      ...prev,
-                      [key]: { ...(prev[key] || EMPTY_DRAFT), ...patch },
-                    }));
-                  }}
-                  onSetDockError={setDockError}
-                  onSubmitReply={handleSubmitWaitReply}
-                  onViewArtifact={(name, label) => void handleViewArtifact(name, label)}
-                />
-              </div>
-                </>
-              );
-            })()
-          )}
-        </section>
+        <JobDetailPane
+          bootError={bootError}
+          notFound={notFound}
+          errorBanner={errorBanner}
+          device={selectedDevice}
+          job={selectedJob}
+          workflow={wf}
+          events={selectedEvents}
+          eventsTruncated={eventsTruncated}
+          scrollForceSeq={scrollForceSeq}
+          warnings={warnings}
+          warningsOpen={warningsOpen}
+          dagOpen={dagOpen}
+          nodeFilter={nodeFilter}
+          unansweredWaits={unansweredWaits}
+          selectedWaitId={selectedWaitId}
+          activeDraft={activeDraft}
+          busyAction={busyAction}
+          openingDiff={selectedJob !== null && openingDiffJobId === selectedJob.job_id}
+          submittingWait={submittingWait}
+          dockError={dockError}
+          copyStatus={copyStatus}
+          onRetryUnlisted={handleRetryUnlisted}
+          onBackToDashboard={handleBackToDashboard}
+          onMobileBack={handleMobileBack}
+          onToggleWarnings={() => setWarningsOpen((v) => !v)}
+          onToggleDag={() => setDagOpen((v) => !v)}
+          onToggleNode={handleToggleNode}
+          onClearNodeFilter={() => setNodeFilter(null)}
+          onOpenDiff={handleOpenDiff}
+          onControlAction={(action) => void handleControlAction(action)}
+          onCopyJobId={handleCopyJobId}
+          onViewArtifact={(name, label) => void handleViewArtifact(name, label)}
+          onSelectWait={(waitId) => {
+            selectedWaitIdRef.current = waitId;
+            setSelectedWaitId(waitId);
+            setDockError("");
+          }}
+          onUpdateDraft={(waitId, patch) => {
+            if (!selectedDevice || !selectedJob) return;
+            const key = `${selectedDevice.id}:${selectedJob.job_id}:${waitId}`;
+            setDrafts((prev) => ({
+              ...prev,
+              [key]: { ...(prev[key] || EMPTY_DRAFT), ...patch },
+            }));
+          }}
+          onSetDockError={setDockError}
+          onSubmitReply={handleSubmitWaitReply}
+        />
       </div>
 
       <ModalHost

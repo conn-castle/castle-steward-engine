@@ -36,9 +36,7 @@ export async function api<T = unknown>(
   }
   if (!res.ok) {
     const msg =
-      (typeof data?.message === "string" && data.message) ||
-      (typeof data?.detail === "string" && data.detail) ||
-      `${res.status} ${res.statusText}`;
+      (typeof data?.message === "string" && data.message) || `${res.status} ${res.statusText}`;
     const err: ApiError = new Error(msg);
     err.status = res.status;
     throw err;

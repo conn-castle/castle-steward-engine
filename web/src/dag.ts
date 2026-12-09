@@ -145,10 +145,9 @@ function deriveNodeStates(job: JobDetail, events: RunEvent[]) {
   const doneNodes = new Set<string>();
   for (const ev of events || []) {
     if (
-      ev.node &&
-      (ev.type === "step_completed" ||
-        ev.type === "turn_completed" ||
-        ev.type === "reply_recorded")
+      ev.type === "step_completed" ||
+      ev.type === "turn_completed" ||
+      ev.type === "reply_recorded"
     ) {
       doneNodes.add(ev.node);
     }

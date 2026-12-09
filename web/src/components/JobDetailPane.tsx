@@ -1,0 +1,362 @@
+import {
+  formatAge,
+  humanizeNode,
+  jobTitle,
+  NON_ABANDONABLE,
+  PAUSABLE,
+  RESUMABLE,
+  shortId,
+} from "../format";
+import type {
+  DeviceInfo,
+  JobDetail,
+  JobWarningEvent,
+  PendingWait,
+  RunEvent,
+  WaitDraft,
+  WorkflowDescription,
+} from "../types";
+import { DagSvg } from "./DagSvg";
+import { CopyIcon, PhasePill } from "./Shared";
+import { TimelineThread, WarningsPanel } from "./Timeline";
+import { WaitDock } from "./WaitDock";
+
+export interface NotFoundState {
+  jobId: string;
+  deviceId: string | null;
+  heading: string;
+  detail: string;
+  retryable: boolean;
+}
+
+function formatCheckoutName(location: string): string {
+  const trimmed = location.trim();
+  if (!trimmed) return "";
+  const parts = trimmed.split(trimmed.startsWith("/") ? "/" : /[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || trimmed;
+}
+
+export function JobDetailPane({
+  bootError,
+  notFound,
+  errorBanner,
+  device,
+  job,
+  workflow,
+  events,
+  eventsTruncated,
+  scrollForceSeq,
+  warnings,
+  warningsOpen,
+  dagOpen,
+  nodeFilter,
+  unansweredWaits,
+  selectedWaitId,
+  activeDraft,
+  busyAction,
+  openingDiff,
+  submittingWait,
+  dockError,
+  copyStatus,
+  onRetryUnlisted,
+  onBackToDashboard,
+  onMobileBack,
+  onToggleWarnings,
+  onToggleDag,
+  onToggleNode,
+  onClearNodeFilter,
+  onOpenDiff,
+  onControlAction,
+  onCopyJobId,
+  onViewArtifact,
+  onSelectWait,
+  onUpdateDraft,
+  onSetDockError,
+  onSubmitReply,
+}: {
+  bootError: string | null;
+  notFound: NotFoundState | null;
+  errorBanner: string | null;
+  device: DeviceInfo | null;
+  job: JobDetail | null;
+  workflow: WorkflowDescription | undefined;
+  events: RunEvent[];
+  eventsTruncated: boolean;
+  scrollForceSeq: number;
+  warnings: JobWarningEvent[];
+  warningsOpen: boolean;
+  dagOpen: boolean;
+  nodeFilter: string | null;
+  unansweredWaits: PendingWait[];
+  selectedWaitId: string | null;
+  activeDraft: WaitDraft;
+  busyAction: boolean;
+  openingDiff: boolean;
+  submittingWait: boolean;
+  dockError: string;
+  copyStatus: string;
+  onRetryUnlisted: () => void;
+  onBackToDashboard: () => void;
+  onMobileBack: () => void;
+  onToggleWarnings: () => void;
+  onToggleDag: () => void;
+  onToggleNode: (nodeName: string) => void;
+  onClearNodeFilter: () => void;
+  onOpenDiff: () => void;
+  onControlAction: (action: "pause" | "resume" | "abandon") => void;
+  onCopyJobId: (jobId: string) => void;
+  onViewArtifact: (name: string, label: string) => void;
+  onSelectWait: (waitId: string) => void;
+  onUpdateDraft: (waitId: string, patch: Partial<WaitDraft>) => void;
+  onSetDockError: (msg: string) => void;
+  onSubmitReply: (waitId: string, value: Record<string, unknown>) => Promise<void>;
+}) {
+  if (bootError) {
+    return (
+      <section className="detail-pane" aria-label="Job detail">
+        <div className="error-banner">Failed to connect to Steward Engine: {bootError}</div>
+      </section>
+    );
+  }
+
+  if (notFound) {
+    return (
+      <section className="detail-pane" aria-label="Job detail">
+        {errorBanner && (
+          <div className="error-banner" role="alert">
+            {errorBanner}
+          </div>
+        )}
+        <div className="not-found-panel">
+          <h3>{notFound.heading}</h3>
+          <p>{notFound.detail}</p>
+          <div className="not-found-id">
+            <code>{notFound.jobId}</code>
+          </div>
+          <div className="not-found-actions">
+            {notFound.retryable && (
+              <button type="button" className="primary" onClick={onRetryUnlisted}>
+                Retry
+              </button>
+            )}
+            <button type="button" className="secondary" onClick={onBackToDashboard}>
+              Back to dashboard
+            </button>
+          </div>
+        </div>
+      </section>
+    );
+  }
+
+  if (!device || !job) {
+    return (
+      <section className="detail-pane" aria-label="Job detail">
+        {errorBanner && (
+          <div className="error-banner" role="alert">
+            {errorBanner}
+          </div>
+        )}
+        <div className="empty-detail">
+          Select a job to inspect its graph, live event thread, and open waits.
+        </div>
+      </section>
+    );
+  }
+
+  const titleText = jobTitle(job);
+  const checkoutPath = typeof job.target_path === "string" ? job.target_path.trim() : "";
+  const checkoutName = formatCheckoutName(checkoutPath);
+  const copyLabel = `Copy job ID: ${job.job_id}`;
+  const warnCount = Math.max(warnings.length, job.warning_count || 0);
+  const devDotClass =
+    device.status === "live" ? "live" : device.status === "offline" ? "offline" : "reconnecting";
+  const jobError = job.last_error || null;
+  const transientError = errorBanner && errorBanner !== jobError ? errorBanner : null;
+
+  return (
+    <section className="detail-pane" aria-label="Job detail">
+      <div className="detail-header">
+        <div className="detail-header-main">
+          <div className="detail-heading">
+            <button type="button" className="text-btn mobile-back" onClick={onMobileBack}>
+              {"\u2190"} Jobs
+            </button>
+            <h2 className="detail-title" title={titleText}>
+              {titleText}
+            </h2>
+            <div className="detail-meta">
+              <PhasePill phase={job.phase} />
+              <span>{job.group}</span>
+              <span className="device-tag" title={`Running on ${device.name} (${device.status})`}>
+                <span className={`dev-dot ${devDotClass}`} />
+                {device.name}
+              </span>
+              <span>{job.workflow}</span>
+              {checkoutName && (
+                <span className="detail-checkout" title={checkoutPath}>
+                  {checkoutName}
+                </span>
+              )}
+              <span className="detail-id">{shortId(job.job_id)}</span>
+              {warnCount > 0 && (
+                <button
+                  type="button"
+                  className="warn-chip"
+                  title="Toggle non-fatal warnings"
+                  onClick={onToggleWarnings}
+                >
+                  {"\u26A0"} {warnCount} warning{warnCount === 1 ? "" : "s"}
+                </button>
+              )}
+              <span>updated {formatAge(job.updated_at)}</span>
+            </div>
+          </div>
+          <div className="detail-actions">
+            {workflow && (
+              <button
+                type="button"
+                className={`text-btn ${dagOpen ? "active" : ""}`}
+                onClick={onToggleDag}
+              >
+                DAG
+              </button>
+            )}
+            {job.diff && (
+              <button
+                type="button"
+                className="text-btn"
+                title={job.diff.label || "Open view-only diff in a new tab"}
+                disabled={openingDiff}
+                onClick={onOpenDiff}
+              >
+                {openingDiff ? "Opening\u2026" : "Diff"}
+              </button>
+            )}
+            {PAUSABLE.has(job.phase) && (
+              <button
+                type="button"
+                className="text-btn"
+                disabled={busyAction}
+                onClick={() => onControlAction("pause")}
+              >
+                Pause
+              </button>
+            )}
+            {RESUMABLE.has(job.phase) && (
+              <button
+                type="button"
+                className="text-btn"
+                disabled={busyAction}
+                onClick={() => onControlAction("resume")}
+              >
+                Resume
+              </button>
+            )}
+            {!NON_ABANDONABLE.has(job.phase) && (
+              <button
+                type="button"
+                className="text-btn danger"
+                disabled={busyAction}
+                onClick={() => onControlAction("abandon")}
+              >
+                Abandon
+              </button>
+            )}
+            <button
+              type="button"
+              className="text-btn copy-id-btn"
+              aria-label={copyLabel}
+              title={copyLabel}
+              onClick={() => onCopyJobId(job.job_id)}
+            >
+              <CopyIcon />
+            </button>
+          </div>
+        </div>
+        <div className="copy-id-status" role="status">
+          {copyStatus}
+        </div>
+      </div>
+
+      {workflow && dagOpen && (
+        <div className="dag-panel">
+          <div className="dag-bar">
+            <span>Workflow graph · click a node to filter events</span>
+            <div className="dag-legend">
+              <span>
+                <span className="phase-dot" style={{ background: "var(--ok)" }} />
+                Done
+              </span>
+              <span>
+                <span className="phase-dot" style={{ background: "var(--accent)" }} />
+                Active
+              </span>
+              <span>
+                <span className="phase-dot" style={{ background: "var(--wait)" }} />
+                Waiting
+              </span>
+            </div>
+          </div>
+          <div className="dag-scroll">
+            <DagSvg
+              workflow={workflow}
+              job={job}
+              events={events}
+              selectedNode={nodeFilter}
+              onToggleNode={onToggleNode}
+            />
+          </div>
+        </div>
+      )}
+
+      {nodeFilter && (
+        <div className="filter-banner">
+          <span>
+            Filtered to step: <strong>{humanizeNode(nodeFilter)}</strong> <code>{nodeFilter}</code>
+          </span>
+          <button type="button" className="text-btn" onClick={onClearNodeFilter}>
+            Show All
+          </button>
+        </div>
+      )}
+
+      {transientError && (
+        <div className="error-banner" role="alert">
+          {transientError}
+        </div>
+      )}
+      {jobError && (
+        <div className="error-banner" role="alert">
+          {jobError}
+        </div>
+      )}
+
+      <WarningsPanel warnings={warnings} open={warningsOpen} onToggle={onToggleWarnings} />
+
+      <TimelineThread
+        events={events}
+        job={job}
+        nodeFilter={nodeFilter}
+        eventsTruncated={eventsTruncated}
+        scrollForceSeq={scrollForceSeq}
+        onViewArtifact={onViewArtifact}
+      />
+
+      <WaitDock
+        device={device}
+        job={job}
+        events={events}
+        waits={unansweredWaits}
+        selectedWaitId={selectedWaitId}
+        draft={activeDraft}
+        submittingWait={submittingWait}
+        dockError={dockError}
+        onSelectWait={onSelectWait}
+        onUpdateDraft={onUpdateDraft}
+        onSetDockError={onSetDockError}
+        onSubmitReply={onSubmitReply}
+        onViewArtifact={onViewArtifact}
+      />
+    </section>
+  );
+}

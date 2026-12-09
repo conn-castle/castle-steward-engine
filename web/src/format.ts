@@ -155,6 +155,10 @@ export function relativeDisplayPath(rawPath: string | null | undefined, checkout
   return parts.length > 2 ? `…/${parts.slice(-2).join("/")}` : path;
 }
 
+export function eventNode(ev: RunEvent): string | null {
+  return "node" in ev ? (ev.node ?? null) : null;
+}
+
 export function computeNodeRounds(events: RunEvent[]): {
   counts: Map<string, number>;
   roundBySeq: Map<number, number>;
@@ -165,16 +169,15 @@ export function computeNodeRounds(events: RunEvent[]): {
   let waveSessions = new Set<string>();
 
   for (const ev of events || []) {
-    const node = ev.node;
+    const node = eventNode(ev);
     if (!node) continue;
 
     if (ev.type === "turn_started") {
-      // Only a task's initial turn (`:0`, attempt 1) can start a new round; follow-ups
-      // (`:1`, `:2` from nudges or agent questions) and retries stay in the same visit.
-      const isInitialTaskTurn =
-        (ev.attempt || 1) === 1 && (!ev.turn_key || String(ev.turn_key).endsWith(":0"));
+      // Only a task's initial turn (`turn_index === 0`, attempt 1) starts a new round;
+      // follow-ups (nudges/agent questions) and retries stay in the same visit.
+      const isInitialTaskTurn = ev.attempt === 1 && ev.turn_index === 0;
       if (isInitialTaskTurn) {
-        const key = ev.session_name || ev.turn_key || String(ev.seq);
+        const key = ev.session_name;
         if (activeTurnNode !== node || waveSessions.has(key)) {
           counts.set(node, (counts.get(node) || 0) + 1);
           activeTurnNode = node;
@@ -273,10 +276,11 @@ export function buildTimelineItems(events: RunEvent[]): TimelineItem[] {
   const openTurns = new Map<string, TimelineTurnItem>();
 
   for (const ev of events || []) {
+    const node = eventNode(ev);
     const round = roundBySeq.get(ev.seq) || 1;
-    const nodeTotal = ev.node ? totalRounds.get(ev.node) || 1 : 1;
+    const nodeTotal = node ? totalRounds.get(node) || 1 : 1;
 
-    if (ev.type === "step_started" && ev.node) {
+    if (ev.type === "step_started") {
       const prev = openSteps.get(ev.node);
       if (prev) {
         prev.status = "interrupted";
@@ -296,7 +300,7 @@ export function buildTimelineItems(events: RunEvent[]): TimelineItem[] {
       openSteps.set(ev.node, item);
       continue;
     }
-    if (ev.type === "step_completed" && ev.node) {
+    if (ev.type === "step_completed") {
       const open = openSteps.get(ev.node);
       if (open) {
         open.endedAt = ev.ts;
@@ -324,17 +328,16 @@ export function buildTimelineItems(events: RunEvent[]): TimelineItem[] {
       }
       openSteps.clear();
     }
-    if (ev.type === "turn_started" && ev.node) {
+    if (ev.type === "turn_started") {
       const key = `${ev.turn_key}:${ev.attempt}`;
-      const isFollowUp = Boolean(ev.turn_key && !String(ev.turn_key).endsWith(":0"));
       const item: TimelineTurnItem = {
         kind: "turn",
         key: `turn-${ev.seq}`,
         node: ev.node,
         round,
         nodeTotal,
-        attempt: ev.attempt || 1,
-        isFollowUp,
+        attempt: ev.attempt,
+        isFollowUp: ev.turn_index > 0,
         sessionName: ev.session_name,
         agent: ev.agent,
         startedAt: ev.ts,
@@ -348,39 +351,38 @@ export function buildTimelineItems(events: RunEvent[]): TimelineItem[] {
       openTurns.set(key, item);
       continue;
     }
-    if (ev.type === "turn_completed" && ev.node) {
+    if (ev.type === "turn_completed") {
       const key = `${ev.turn_key}:${ev.attempt}`;
       const open = openTurns.get(key);
       if (open) {
         open.endedAt = ev.ts;
-        open.status = ev.status || "completed";
-        open.outcome = ev.outcome ?? null;
-        open.error = ev.error || null;
-        open.errorKind = ev.error_kind || null;
+        open.status = ev.status;
+        open.outcome = ev.outcome;
+        open.error = ev.error ?? null;
+        open.errorKind = ev.error_kind ?? null;
         openTurns.delete(key);
       } else {
-        const isFollowUp = Boolean(ev.turn_key && !String(ev.turn_key).endsWith(":0"));
         items.push({
           kind: "turn",
           key: `turn-${ev.seq}`,
           node: ev.node,
           round,
           nodeTotal,
-          attempt: ev.attempt || 1,
-          isFollowUp,
+          attempt: ev.attempt,
+          isFollowUp: ev.turn_index > 0,
           sessionName: ev.session_name,
           agent: ev.agent,
           startedAt: ev.ts,
           endedAt: ev.ts,
-          status: ev.status || "completed",
-          outcome: ev.outcome ?? null,
-          error: ev.error || null,
-          errorKind: ev.error_kind || null,
+          status: ev.status,
+          outcome: ev.outcome,
+          error: ev.error ?? null,
+          errorKind: ev.error_kind ?? null,
         });
       }
       continue;
     }
-    items.push({ kind: "raw", key: `raw-${ev.seq}`, node: ev.node || null, round, nodeTotal, ev });
+    items.push({ kind: "raw", key: `raw-${ev.seq}`, node, round, nodeTotal, ev });
   }
   const grouped: TimelineItem[] = [];
   let i = 0;
