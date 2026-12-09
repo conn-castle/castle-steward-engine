@@ -42,6 +42,19 @@ Commit your changes locally on top of `{head}` (do not push, amend, rebase, or r
 """
 
 # Placeholders:
+#   baseline = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
+#   head     = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
+#   task     = "Add --dry-run flag to the deploy CLI"
+SIMPLIFY = """
+Inspect `git diff {baseline}..{head}` and surrounding callers against the task below. Simplify any over-engineering, unnecessary abstractions, speculative defensive code, out-of-scope churn, or bloated/redundant tests without weakening the task's requirements or behavioral coverage.
+
+If the diff is already clean and proportional, make no edits and call `check_done` immediately without re-running tests. Otherwise run relevant checks, commit locally on top of `{head}` (do not push, amend, rebase, or rewind), leave the working tree clean, and call `check_done`.
+
+Task:
+{task}
+"""
+
+# Placeholders:
 #   baseline           = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
 #   reviewed_head      = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
 #   task               = "Add --dry-run flag to the deploy CLI"
@@ -126,7 +139,7 @@ Call `check_done` before ending your turn.
 #   task        = "Add --dry-run flag to the deploy CLI"
 #   context_ref = ".agent-layer/cache/steward-engine/<job-id>/merge-context-a1.md"
 MERGE_GATE = """
-Decide the next action for PR #{pr_number} at commit `{pr_head_sha}`. Inspect live PR checks and mergeability on GitHub via `gh` (read-only), and read the context file below for local review findings, PR feedback, prior merge gate verdicts, and any human escalation instructions (human instructions outrank earlier verdicts and reviews). Do not edit, create, or delete any files in the repository.
+Decide the next action for PR #{pr_number} at commit `{pr_head_sha}`. Inspect live PR checks and mergeability on GitHub via `gh` (read-only), and read the context file below for local review findings, PR feedback, prior merge gate verdicts, and any human PR decisions and instructions (human instructions outrank earlier verdicts and reviews). Do not edit, create, or delete any files in the repository.
 
 - `merge` — The PR is mergeable at its exact current head, every required check and repository gate is green, any repo-specific PR policy criteria are met, the task and any human instructions are satisfied, and no valid in-scope blocking review finding remains unaddressed (non-blocking findings do not block merging).
 - `request_human_approval` — Technically ready to merge, but involves judgment or risk the agent cannot responsibly approve on the user's behalf (such as architectural choices with lasting consequences, subjective end-user changes, security/data/operational risk, or irreversible actions).
@@ -149,17 +162,16 @@ Call `submit_gate_decision`, then confirm with `check_done` before ending your t
 #   reason             = "PR not ready: check 'ci' concluded FAILURE"
 #   pr_comments        = "Open PR comments:\n- [thread-1] (required) alice, a.py:1:\n  Fix guard"  # optional, None when empty
 #   human_instructions = "Human instructions:\nFix the timeout in test_deploy_cli instead of skipping the test."  # optional, None when unset
-RESOLVE_PR_BLOCKERS = """
-Resolve what is blocking PR #{pr_number} from merging.
+RESOLVE_PR_FEEDBACK = """
+Address what is keeping PR #{pr_number} from merging (blocking issues, failing checks, or open PR comments).
 
-- Diagnose and fix the root cause of the blocking issue below rather than working around it.
-- If a CI or GitHub check failed, inspect its logs on GitHub before choosing a fix.
+- Diagnose and fix the root cause of any blocking defect or failing check rather than working around it; inspect CI logs on GitHub before choosing a fix.
 - If the branch has merge conflicts, fetch and merge the PR's base branch rather than rebasing so `{head}` stays an ancestor.
-- For any open PR comments listed below, fix valid in-scope issues, defer out-of-scope or pre-existing work, or disagree when a request is wrong or harmful.
+- For open PR comments listed below: fix valid in-scope bugs and worthwhile nits cleanly without over-engineering; defer out-of-scope, pre-existing, or disproportionate refactors; disagree when a request is wrong or harmful.
 - Do not post PR comments on GitHub — your `submit_pr_resolution` responses are posted automatically.
 - Before committing code changes, run relevant checks and fix failures (no need to re-run checks that already passed on unchanged code).
 
-Blocking issue:
+Reason:
 {reason}
 
 {pr_comments}
@@ -167,28 +179,6 @@ Blocking issue:
 {human_instructions}
 
 {commit_requirement} Do not push, amend, rebase, or rewind `{head}`, and leave the working tree clean. Call `submit_pr_resolution` with one response (`fixed`, `deferred`, or `disagreed`) for every required `[comment_id]` listed above, then call `check_done` before ending your turn.
-"""
-
-# Placeholders:
-#   diff_range         = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2..f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
-#   task               = "Add --dry-run flag to the deploy CLI"
-#   reason             = "PR not ready: check 'ci' concluded FAILURE"
-#   human_instructions = "Human instructions:\nFix the timeout in test_deploy_cli instead of skipping the test."  # optional, blank when unset
-TRIAGE_REPAIR = """
-Decide whether the repair in `git diff {diff_range}` requires another code review pass before shipping. Do not edit, create, or delete any files in the repository.
-
-- `true` — The repair could change behavior or weaken tests (such as logic, interface, dependency, config, or merge-conflict changes).
-- `false` — The repair is a safe mechanical fix that cannot change behavior or weaken tests (such as formatting, lint, types, docs, or straightforward test fixes).
-
-Task:
-{task}
-
-Blocking issue:
-{reason}
-
-{human_instructions}
-
-Call `submit_repair_triage`, then confirm with `check_done` before ending your turn.
 """
 
 # Placeholders:
@@ -250,7 +240,6 @@ PR_COMMENT_OUTDATED = "outdated"
 PR_COMMENT_STATUS_LINE = "- [{comment_id}] ({author}) — {disposition}: {reason}\n{body}"
 HUMAN_INSTRUCTIONS_SECTION = "Human instructions:\n{instructions}"
 DEFAULT_REPAIR_REASON = "(no reason recorded)"
-EMPTY_REASON = "(none)"
 
 NO_REVIEWS = "(none)"
 REVIEW_VERDICT_APPROVED = "APPROVED"
@@ -282,14 +271,15 @@ MERGE_CONTEXT_READINESS_LINE = "- Readiness snapshot: {status}"
 MERGE_CONTEXT_REASONS_HEADING = "- Blocking or pending reasons:"
 MERGE_CONTEXT_REASON_LINE = "  - {reason}"
 
-MERGE_CONTEXT_ESCALATIONS_SECTION = """
-## Human Escalation History
+MERGE_CONTEXT_PR_DECISIONS_SECTION = """
+## Human PR Decision History
 Human instructions outrank earlier verdicts and reviews.
 {entries}
 """
-MERGE_CONTEXT_ESCALATION_LINE = "- Revision {revision} ({action}): {reason}"
-MERGE_CONTEXT_ESCALATION_LINE_WITH_INSTRUCTIONS = (
-    "- Revision {revision} ({action}): {instructions} (original issue: {reason})"
+MERGE_CONTEXT_PR_DECISION_PLANNED = "planned approval"
+MERGE_CONTEXT_PR_DECISION_LINE = "- Revision {revision} ({action}): {reason}"
+MERGE_CONTEXT_PR_DECISION_LINE_WITH_INSTRUCTIONS = (
+    "- Revision {revision} ({action}): {instructions} (context: {reason})"
 )
 
 MERGE_CONTEXT_PRIOR_VERDICTS_SECTION = """
@@ -304,10 +294,7 @@ MERGE_CONTEXT_REVIEWS_SECTION = """
 {reviews}
 """
 MERGE_CONTEXT_REVIEWS_HEADING = "## Latest Code Reviews"
-MERGE_CONTEXT_REVIEWS_HEADING_PRIOR_REV = "## Latest Code Reviews (from before the repair)"
-MERGE_CONTEXT_TRIAGE_SKIPPED = (
-    "Review context: repair triage skipped re-review of commit `{pr_head_sha}`: {reason}"
-)
+MERGE_CONTEXT_REVIEWS_HEADING_PRIOR_REV = "## Latest Code Reviews (from before PR feedback edits)"
 MERGE_CONTEXT_HUMAN_FOLLOW_UP_TRIAGE_SKIPPED = (
     "Review context: follow-up triage skipped automated re-review of commit `{pr_head_sha}`: "
     "{reason}"

@@ -43,7 +43,6 @@ from castle_steward_coding.tools import (
     FindingResponse,
     HumanFollowUpTriage,
     MergeGateDecision,
-    RepairTriage,
     TaskAssessment,
 )
 from castle_steward_engine import (
@@ -67,19 +66,12 @@ class ReviewEscalationAction(StrEnum):
     ABORT = "abort"
 
 
-class PrApprovalAction(StrEnum):
-    """Human decision at the PR merge-approval checkpoint."""
+class PrDecisionAction(StrEnum):
+    """Unified human decision for a pull request (merge, fix once, or stop)."""
 
-    APPROVE = "approve"
-    DECLINE = "decline"
-
-
-class PrEscalationAction(StrEnum):
-    """Human decision when PR shipping or merging is stuck."""
-
-    RECHECK = "recheck"
-    RETRY = "retry"
-    ABORT = "abort"
+    MERGE = "merge"
+    FIX = "fix"
+    STOP = "stop"
 
 
 def validated_replace[M: BaseModel](model: M, **changes: Any) -> M:
@@ -126,6 +118,7 @@ class CodingConfig(BaseModel):
     model_config = _STATE_MODEL_CONFIG
 
     orchestrator: AgentSpec = Field(default_factory=lambda: AgentProfiles().neon_high)
+    simplify_min_lines: int = Field(default=50, ge=0)
     routing: RoutingPolicy = Field(default_factory=RoutingPolicy)
     allowed_skills: RoleSkills = Field(default_factory=RoleSkills)
     artifact_mirror_dir: Path = Path(".agent-layer/cache/steward-engine")
@@ -151,6 +144,7 @@ class CodingConfigOverrides(BaseModel):
     model_config = _STATE_MODEL_CONFIG
 
     orchestrator: AgentSpec | None = None
+    simplify_min_lines: int | None = Field(default=None, ge=0)
     routing: RoutingPolicy | None = None
     allowed_skills: dict[RoleName, AllowedSkills] | None = None
     artifact_mirror_dir: Path | None = None
@@ -247,7 +241,7 @@ class RunSetup(BaseModel):
 
     # Resolved runtime config snapshot (CodingSettings + input.config overrides)
     config: CodingConfig
-    orchestrator: AgentSpec  # Resolved agent for coordinate, triage_repair, and merge_gate
+    orchestrator: AgentSpec  # Resolved agent for coordinate, human follow-up triage, and merge_gate
 
 
 class Finding(BaseModel):
@@ -335,9 +329,9 @@ class CodeRevision(BaseModel):
 
     base_sha: NonBlankStr  # Pre-revision commit SHA (lineage & diff base for verify/review/triage)
     head_sha: NonBlankStr  # Latest verified SHA (== base_sha at baseline before implement)
+    initial_changed_lines: int | None = Field(default=None, ge=0)  # Lines changed by implement
     review_rounds: int = Field(default=0, ge=0)  # Completed review rounds since start or retry
     max_review_rounds: int | None = Field(default=None, ge=1)  # Optional per-revision round cap
-    triage: RepairTriage | None = None  # Post-repair triage (populated on revisions >= 1)
     human_triage: HumanFollowUpTriage | None = None  # Post-human-review delta triage
 
 
@@ -385,7 +379,7 @@ class PostedPrReply(BaseModel):
 
 
 class PrAttempt(BaseModel):
-    """Chronological record of one PR shipment through readiness, gate, approval, and merge."""
+    """Chronological record of one PR shipment through readiness, gate, and merge."""
 
     model_config = _STATE_MODEL_CONFIG
 
@@ -393,7 +387,6 @@ class PrAttempt(BaseModel):
     readiness: PrReadiness | None = None  # GitHub check/mergeability snapshot for this shipment
     context_ref: _NonEmptyStr | None = None  # Workspace-relative mirror path for merge-gate context
     verdict: MergeGateDecision | None = None  # merge_gate decision for this shipment
-    approval: PrApprovalAction | None = None  # Human ask_pr_approval decision for this shipment
     merge: MergeResult | None = None  # merge_exact_head / verify_merge / cleanup outcome
 
 
@@ -431,21 +424,27 @@ class RepairCause(BaseModel):
     details: tuple[str, ...] = ()
 
 
-class EscalationRecord(BaseModel):
-    """Recorded human PR escalation pause and reply."""
+class PrDecisionRecord(BaseModel):
+    """Recorded human PR decision and the exact snapshot it certified."""
 
     model_config = _STATE_MODEL_CONFIG
 
-    revision: int = Field(ge=0)  # Revision index active when escalation paused
-    attempt: int = Field(ge=0)  # PR attempt count active when escalation paused
-    cause: RepairCause  # Structured failure cause presented to the human
-    action: PrEscalationAction  # Human escalation decision
-    instructions: NonBlankStr | None = None  # Optional live human escalation note/instructions
+    revision: int = Field(ge=0)  # Revision index active when the human decided
+    attempt: int = Field(ge=0)  # PR attempt count active when the human decided
+    head_sha: NonBlankStr  # PR head SHA shown when the human decided
+    comment_keys: tuple[tuple[NonBlankStr, NonBlankStr], ...] = ()  # PR comment keys shown
+    cause: RepairCause | None = None  # Stuck cause if escalated; None for planned approval
+    action: PrDecisionAction  # Human PR decision
+    instructions: NonBlankStr | None = None  # Optional instructions when action is 'fix'
 
     @model_validator(mode="after")
-    def _validate_instructions(self) -> EscalationRecord:
-        if self.action is PrEscalationAction.ABORT and self.instructions is not None:
-            raise ValueError("instructions are not allowed when action is 'abort'")
+    def _validate_instructions(self) -> PrDecisionRecord:
+        if self.action is not PrDecisionAction.FIX and self.instructions is not None:
+            raise ValueError("instructions are only allowed when action is 'fix'")
+        if self.action is PrDecisionAction.FIX and self.cause is None and self.instructions is None:
+            raise ValueError(
+                "instructions are required when action is 'fix' without a repair cause"
+            )
         return self
 
 
@@ -478,13 +477,13 @@ class ReviewEscalationRecord(BaseModel):
 
 
 class RetryCounters(BaseModel):
-    """Retry budgets reset to zero on human escalation retry."""
+    """Retry budgets for PR resolution and readiness bounces."""
 
     model_config = _STATE_MODEL_CONFIG
 
-    # Auto PR resolutions since start or last human retry (includes the retry resolution itself)
+    # Auto PR resolutions counted against max_auto_resolutions (human 'fix' grants 1 bounded turn)
     auto_resolutions: int = Field(default=0, ge=0)
-    readiness_checks: int = Field(default=0, ge=0)  # Merge readiness bounces since start or retry
+    readiness_checks: int = Field(default=0, ge=0)  # Merge readiness bounces since start or Merge
 
 
 class VerifiedCommit(BaseModel):
@@ -550,6 +549,10 @@ class WorkflowState(BaseModel, ABC):
     def coder_agent(self) -> AgentSpec:
         assert self.assignment is not None
         return self.assignment.coder
+
+    def simplifier_agent(self) -> AgentSpec | None:
+        assert self.assignment is not None
+        return self.assignment.simplifier
 
     def code_reviews_clean(self, *, head_sha: str | None) -> bool:
         assert self.assignment is not None
@@ -732,7 +735,7 @@ class ShipStateBase(WorkflowState):
     posted_pr_replies: AppendList[PostedPrReply] = Field(
         default_factory=list
     )  # Workflow-posted PR replies
-    escalations: AppendList[EscalationRecord] = Field(default_factory=list)  # Human escalations
+    pr_decisions: AppendList[PrDecisionRecord] = Field(default_factory=list)  # Human PR decisions
     retries: RetryCounters = Field(default_factory=RetryCounters)  # Resolution & readiness counts
 
     @property
@@ -793,22 +796,31 @@ class ShipStateBase(WorkflowState):
             )
         return None
 
-    def _retry_instructions(self, *, for_revision: int) -> str | None:
+    def merge_certified_for_current_snapshot(self) -> bool:
+        """True when the latest human decision is MERGE for the current head & comments."""
+        if self.pr is None or not self.pr_decisions:
+            return False
+        last = self.pr_decisions[-1]
+        readiness = self.pr.current.readiness
         if (
-            self.escalations
-            and (last := self.escalations[-1]).action is PrEscalationAction.RETRY
-            and last.revision == for_revision
+            last.action is not PrDecisionAction.MERGE
+            or readiness is None
+            or not readiness.ready
+            or readiness.head_sha != self.pr.current.head_sha
+            or last.head_sha != self.pr.current.head_sha
+        ):
+            return False
+        return {c.key for c in self.pr_comments} <= set(last.comment_keys)
+
+    def repair_instructions(self) -> str | None:
+        if (
+            self.pr_decisions
+            and (last := self.pr_decisions[-1]).action is PrDecisionAction.FIX
+            and last.revision == self.revision
             and (self.pr is None or last.attempt == len(self.pr.attempts))
         ):
             return last.instructions
         return None
-
-    # `resolve_pr_blockers` runs before appending a new revision; `triage_repair` runs after.
-    def repair_instructions(self) -> str | None:
-        return self._retry_instructions(for_revision=self.revision)
-
-    def triage_instructions(self) -> str | None:
-        return self._retry_instructions(for_revision=self.revision - 1)
 
 
 class ShipState(ShipStateBase):

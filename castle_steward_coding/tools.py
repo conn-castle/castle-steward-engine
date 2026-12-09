@@ -178,7 +178,7 @@ class PrCommentResponse(_DispositionResponse):
 
 
 class PrResolutionSubmission(BaseModel):
-    """Submit responses to PR comments after resolving PR blockers."""
+    """Submit responses to PR comments after resolving PR feedback."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -214,19 +214,6 @@ class MergeGateDecision(BaseModel):
 
     decision: MergeGateOutcome = Field(description="Next action for the pull request.")
     reason: NonBlankStr = Field(description="Concise rationale for the decision.")
-
-
-class RepairTriage(BaseModel):
-    """Submit whether the repair commit needs another code review."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    needs_code_review: bool = Field(
-        description="True if the repair commit needs another code review pass."
-    )
-    reason: NonBlankStr = Field(
-        description="Concise rationale for the triage choice (1-2 sentences)."
-    )
 
 
 class HumanReviewResponse(BaseModel):

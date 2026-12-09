@@ -21,6 +21,7 @@ from castle_steward_coding import (
     CODE_AND_SHIP_WORKFLOW,
     CODE_WORKFLOW,
     SHIP_WORKFLOW,
+    AgentProfiles,
     CodeAndShipState,
     CodeInput,
     CodeState,
@@ -50,12 +51,11 @@ from castle_steward_coding.models import (
     CodeReview,
     CodeReviewItem,
     CodeRevision,
-    EscalationRecord,
     Finding,
-    PrApprovalAction,
     PrAttempt,
     PrCommentStatus,
-    PrEscalationAction,
+    PrDecisionAction,
+    PrDecisionRecord,
     PullRequest,
     RepairCause,
     ReviewEscalationRecord,
@@ -67,11 +67,11 @@ from castle_steward_coding.prompts import (
     implement_prompt,
     merge_gate_prompt,
     render_merge_gate_context,
-    resolve_pr_blockers_prompt,
+    resolve_pr_feedback_prompt,
     review_code_prompt,
     ship_pr_prompt,
+    simplify_prompt,
     task_summary,
-    triage_repair_prompt,
 )
 from castle_steward_coding.tools import (
     CodeReviewFindings,
@@ -79,7 +79,6 @@ from castle_steward_coding.tools import (
     MergeGateDecision,
     PrCommentResponse,
     PrResolutionSubmission,
-    RepairTriage,
     ReviewResponseSubmission,
 )
 from castle_steward_engine import (
@@ -161,8 +160,6 @@ def _make_coding_handler(
             assert gh_file is not None
             _sync_gh_head(gh_file, _git(repo, "rev-parse", "HEAD"), merge_state=merge_state)
             assert not ctx.call_tool("check_done", {}).is_error
-        elif key == "submit_repair_triage":
-            ctx.call_tool(key, {"needs_code_review": False, "reason": "small"})
         elif key == "submit_gate_decision":
             ctx.call_tool(key, {"decision": "merge", "reason": "clean"})
         return None
@@ -639,8 +636,9 @@ def test_approval_request_human_approval_and_readiness_changed(
         gh_file = _install_fake_gh(
             tmp_path / f"gh-{name}",
             monkeypatch,
-            # ship_pr uses 2 views (check_done + read_outcome), check_readiness 3rd, merge 4th
-            _gh_pr_state(7, flip_dirty_on_view=4 if flip_dirty else 0),
+            # ship_pr uses 2 views (check_done + read_outcome), check_readiness 3rd;
+            # unattended merge is 4th, while post-Merge fast-path check_readiness is 4th & merge 5th
+            _gh_pr_state(7, flip_dirty_on_view=(4 if second_decision else 5) if flip_dirty else 0),
         )
         ships = gates = 0
 
@@ -675,25 +673,20 @@ def test_approval_request_human_approval_and_readiness_changed(
                 assert len(gate_calls) == 2 and all(not c.is_continue for c in gate_calls)
                 assert len({c.handle for c in gate_calls}) == 2
                 w = st.pending_waits[0]
-                assert st.phase == "waiting" and w.node == "escalate_pr_stuck"
+                assert st.phase == "waiting" and w.node == "ask_pr_decision"
                 assert isinstance(w.wait, waits.ChoiceWait) and w.wait.is_escalation is True
-                eng.reply(jid, w.wait_id, {"choice": "abort"})
+                eng.reply(jid, w.wait_id, {"choice": "stop"})
                 aborted = eng.run(jid)
                 assert aborted.phase == "completed"
                 return st, json.loads(gh_file.read_text())
             w = st.pending_waits[0]
-            assert st.phase == "waiting" and w.node == "ask_pr_approval"
+            assert st.phase == "waiting" and w.node == "ask_pr_decision"
             assert isinstance(w.wait, waits.ChoiceWait) and w.wait.is_escalation is False
-            eng.reply(jid, w.wait_id, {"choice": "approve" if approve else "decline"})
+            eng.reply(jid, w.wait_id, {"choice": "merge" if approve else "stop"})
             st = eng.run(jid)
             if flip_dirty:
-                # merge_exact_head bounces directly to check_readiness without re-running ship_pr
-                assert st.phase == "waiting" and ships == 1 and gates == 2
-                gate_calls = [c for c in al.calls if c.expects_tool == "submit_gate_decision"]
-                assert len(gate_calls) == 2 and all(not c.is_continue for c in gate_calls)
-                assert len({c.handle for c in gate_calls}) == 2
-                eng.reply(jid, st.pending_waits[0].wait_id, {"choice": "approve"})
-                st = eng.run(jid)
+                # Human Merge fast path skips a 2nd merge_gate and retries cleanly after bounce
+                assert st.phase == "completed" and ships == 1 and gates == 1
             return st, json.loads(gh_file.read_text())
 
     st_no, gh_no = _run("no", unattended=False, decision="merge", approve=False, flip_dirty=False)
@@ -704,9 +697,9 @@ def test_approval_request_human_approval_and_readiness_changed(
     )
     assert st_yes.phase == "completed" and gh_yes["state"] == "MERGED"
     yes_attempts = cast(dict[str, Any], st_yes.state)["pr"]["attempts"]
-    assert len(yes_attempts) == 2
-    assert yes_attempts[0]["merge"]["status"] == "readiness_changed"
-    assert yes_attempts[1]["merge"]["status"] == "merged"
+    assert len(yes_attempts) == 3
+    assert yes_attempts[1]["merge"]["status"] == "readiness_changed"
+    assert yes_attempts[2]["merge"]["status"] == "merged"
 
     st_esc, gh_esc = _run(
         "restart",
@@ -718,7 +711,7 @@ def test_approval_request_human_approval_and_readiness_changed(
     )
     assert gh_esc["state"] == "OPEN"
     esc_wait = st_esc.pending_waits[0]
-    assert st_esc.phase == "waiting" and esc_wait.node == "escalate_pr_stuck"
+    assert st_esc.phase == "waiting" and esc_wait.node == "ask_pr_decision"
     assert isinstance(esc_wait.wait, waits.ChoiceWait) and esc_wait.wait.is_escalation is True
     assert st_esc.state is not None
     esc_data = cast(dict[str, Any], st_esc.state)
@@ -735,7 +728,7 @@ def test_approval_request_human_approval_and_readiness_changed(
     )
 
 
-def test_repair_triage_escalation_retry_and_reviewer_continuity(
+def test_pr_feedback_direct_ship_and_bounded_fix_decision(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo = _init_repo(tmp_path)
@@ -747,10 +740,9 @@ def test_repair_triage_escalation_retry_and_reviewer_continuity(
     )
     commits: list[str] = []
     gates = 0
-    triages = 0
 
     def handler(ctx: FakeTurnContext) -> None:
-        nonlocal gates, triages
+        nonlocal gates
         tool = ctx.active_turn.expects_tool
         check = ctx.active_turn.expects_check
         if tool == "submit_assessment":
@@ -770,52 +762,19 @@ def test_repair_triage_escalation_retry_and_reviewer_continuity(
             elif n == 3:
                 assert "gate-2" in ctx.prompt and "add boundary guard" in ctx.prompt
                 assert "PR not ready" not in ctx.prompt
-            elif n == 5:
+            elif n == 4:
                 assert "gate-3" in ctx.prompt
                 assert "add boundary guard" not in ctx.prompt and "gate-2" not in ctx.prompt
             sha = _commit(repo, "f.txt", f"v{n}\n", f"commit {n}")
             commits.append(sha)
             assert not ctx.call_tool(tool, {"responses": []}).is_error
-        elif tool == "submit_review_response":
-            sha = _commit(repo, "f.txt", f"v{len(commits) + 1}\n", f"commit {len(commits) + 1}")
-            commits.append(sha)
-            assert not ctx.call_tool(tool, _fix_all(ctx)).is_error
         elif tool == "submit_code_review":
-            bf = ["tighten"] if triages == 2 and len(commits) == 3 else []
-            ctx.call_tool(tool, {"approved": not bf, "summary": "ok", "blocking_findings": bf})
-        elif tool == "submit_repair_triage":
-            triages += 1
-            assert f"{commits[-2]}..{commits[-1]}" in ctx.prompt
-            if triages == 1:
-                # Receives exact non-ready PR repair_reason, not stale gate verdict.reason
-                assert "PR not ready: check 'ci' concluded FAILURE" in ctx.prompt
-                assert "stale-gate-1" not in ctx.prompt
-                assert not ctx.call_tool(
-                    "submit_repair_triage",
-                    {"needs_code_review": False, "reason": "tiny fix"},
-                ).is_error
-            elif triages == 2:
-                # After escalation retry, receives repair_reason + human_instructions
-                assert "gate-2" in ctx.prompt and "add boundary guard" in ctx.prompt
-                assert "PR not ready" not in ctx.prompt
-                assert not ctx.call_tool(
-                    "submit_repair_triage",
-                    {"needs_code_review": True, "reason": "substantive"},
-                ).is_error
-            else:
-                # Neither prior repair_reason nor human_instructions leaks into later triage
-                assert "gate-3" in ctx.prompt
-                assert "add boundary guard" not in ctx.prompt and "gate-2" not in ctx.prompt
-                assert "PR not ready" not in ctx.prompt
-                assert not ctx.call_tool(
-                    "submit_repair_triage",
-                    {"needs_code_review": False, "reason": "followup"},
-                ).is_error
+            ctx.call_tool(tool, {"approved": True, "summary": "ok"})
         elif check == "pr":
             sha = _git(repo, "rev-parse", "HEAD")
             st = json.loads(gh_file.read_text(encoding="utf-8"))
             st["headRefOid"] = sha
-            if triages >= 1:
+            if len(commits) >= 2:
                 st["checks"] = [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}]
             gh_file.write_text(json.dumps(st), encoding="utf-8")
             assert not ctx.call_tool("check_done", {}).is_error
@@ -829,11 +788,8 @@ def test_repair_triage_escalation_retry_and_reviewer_continuity(
             if gates == 1:
                 dec, reason = "merge", "stale-gate-1"
             elif gates == 2:
-                assert "repair triage skipped re-review" in ctx_doc and "tiny fix" in ctx_doc
-                assert "repair triage skipped re-review" not in ctx.prompt
                 dec, reason = "escalate", "gate-2"
             elif gates == 3:
-                assert f"(head {commits[3]}): ok" in ctx_doc
                 assert "add boundary guard" in ctx_doc
                 assert "Prior Merge Gate Verdicts" in ctx_doc
                 dec, reason = "request_changes", "gate-3"
@@ -848,54 +804,38 @@ def test_repair_triage_escalation_retry_and_reviewer_continuity(
             _base_input(repo, config={"allow_unattended_merge": True, "max_auto_resolutions": 2}),
         ).job_id
         st = eng.run(jid)
-        assert st.phase == "waiting" and st.pending_waits[0].node == "escalate_pr_stuck"
+        assert st.phase == "waiting" and st.pending_waits[0].node == "ask_pr_decision"
         assert st.state is not None and len(cast(dict[str, Any], st.state)["revisions"]) == 2
-        assert triages == 1
 
+        # Human Fix gives 1 bounded turn: gate-3 request_changes returns straight to ask_pr_decision
         eng.reply(
             jid,
             st.pending_waits[0].wait_id,
-            {"choice": "retry", "note": "add boundary guard"},
+            {"choice": "fix", "note": "add boundary guard"},
         )
-        st = eng.run(jid)
-        assert st.phase == "completed" and st.state is not None
-        data = cast(dict[str, Any], st.state)
+        st2 = eng.run(jid)
+        assert st2.phase == "waiting" and st2.pending_waits[0].node == "ask_pr_decision"
+        assert gates == 3
+
+        # A second Fix completes and merges without ever re-running local code review
+        eng.reply(jid, st2.pending_waits[0].wait_id, {"choice": "fix"})
+        st3 = eng.run(jid)
+        assert st3.phase == "completed" and st3.state is not None
+        data = cast(dict[str, Any], st3.state)
         revs = data["revisions"]
         assert len(revs) == 4 and revs[0]["base_sha"] == initial_baseline
-        # address_review on rev 2 updates head_sha while preserving base_sha and triage
-        assert revs[2]["base_sha"] == commits[1] and revs[2]["head_sha"] == commits[3]
-        assert revs[2]["triage"] == {
-            "needs_code_review": True,
-            "reason": "substantive",
-        }
-        assert [r["triage"]["needs_code_review"] if r["triage"] else None for r in revs] == [
-            None,
-            False,
-            True,
-            False,
-        ]
         assert data["pr"]["attempts"][-1]["merge"]["status"] == "merged"
         assert len(data["pr"]["attempts"]) == 4
-        assert len(data["escalations"]) == 1 and data["escalations"][0]["action"] == "retry"
-        assert sorted({r["revision"] for r in data["code_reviews"]}) == [0, 2]
-        assert len(data["code_reviews"]) == 6
-
-        # Both cross-family reviewer sessions continued across rev 0 -> rev 2 (rev 1 & 3 skipped)
-        rev_calls = [c for c in al.calls if c.role == "reviewer"]
-        assert len({c.handle for c in rev_calls}) == 2
-        for h in {c.handle for c in rev_calls}:
-            handle_calls = [c for c in rev_calls if c.handle == h]
-            assert [c.is_continue for c in handle_calls] == [False, True, True]
-        # Orchestrator runs fresh sessions (never continued) with distinct handles across all steps
+        assert [d["action"] for d in data["pr_decisions"]] == ["fix", "fix"]
+        # Local review ran ONLY on rev 0 (initial build); PR repairs went straight to ship_pr
+        assert sorted({r["revision"] for r in data["code_reviews"]}) == [0]
+        assert len(data["code_reviews"]) == 2
         orch_calls = [c for c in al.calls if c.role == "orchestrator"]
         assert [c.expects_tool for c in orch_calls] == [
             "submit_assessment",
             "submit_gate_decision",
-            "submit_repair_triage",
             "submit_gate_decision",
-            "submit_repair_triage",
             "submit_gate_decision",
-            "submit_repair_triage",
             "submit_gate_decision",
         ]
         assert all(not c.is_continue for c in orch_calls)
@@ -983,8 +923,8 @@ def test_settings_env_checkpoint_immunity_max_repairs_zero_and_bounded_readiness
         # Omit explicit `config` so resolve_setup loads CodingSettings().to_config()
         jid = eng.start("code-and-ship", {"task": "Env test", "checkout": repo}).job_id
         st = eng.run(jid)
-        # max_auto_resolutions=0 escalates immediately on first request_changes
-        assert st.phase == "waiting" and st.pending_waits[0].node == "escalate_pr_stuck"
+        # max_auto_resolutions=0 pauses immediately on first request_changes
+        assert st.phase == "waiting" and st.pending_waits[0].node == "ask_pr_decision"
         assert st.state is not None
         assert cast(dict[str, Any], st.state)["retries"]["auto_resolutions"] == 0
 
@@ -993,10 +933,10 @@ def test_settings_env_checkpoint_immunity_max_repairs_zero_and_bounded_readiness
         monkeypatch.setenv("STEW_ENGINE_CODING_MAX_AUTO_RESOLUTIONS", "99")
         monkeypatch.setenv("STEW_ENGINE_CODING_MAX_READINESS_RETRIES", "99")
         monkeypatch.setenv("STEW_ENGINE_CODING_ARTIFACT_MIRROR_DIR", ".other-cache/steward")
-        eng.reply(jid, st.pending_waits[0].wait_id, {"choice": "retry", "note": "fix"})
+        eng.reply(jid, st.pending_waits[0].wait_id, {"choice": "fix", "note": "fix"})
         st = eng.run(jid)
-        # After 1 readiness_changed retry (max_readiness_retries=1), the 2nd escalates
-        assert st.phase == "waiting" and st.pending_waits[0].node == "escalate_pr_stuck"
+        # After 1 readiness_changed retry (max_readiness_retries=1), the 2nd pauses at decision
+        assert st.phase == "waiting" and st.pending_waits[0].node == "ask_pr_decision"
         assert "PR readiness changed" in (st.pending_waits[0].wait.context or "")
         assert st.state is not None
         env_data = cast(dict[str, Any], st.state)
@@ -1012,7 +952,7 @@ def test_settings_env_checkpoint_immunity_max_repairs_zero_and_bounded_readiness
         assert latest_mirror.is_file() and stat.S_IMODE(latest_mirror.stat().st_mode) == 0o444
         assert not (repo / ".other-cache").exists()
 
-        eng.reply(jid, st.pending_waits[0].wait_id, {"choice": "retry", "note": "ship"})
+        eng.reply(jid, st.pending_waits[0].wait_id, {"choice": "fix", "note": "ship"})
         done = eng.run(jid)
         assert done.phase == "completed" and json.loads(gh_file.read_text())["state"] == "MERGED"
         assert not (repo / ".custom-cache/steward" / str(jid)).exists()
@@ -1178,11 +1118,6 @@ def test_repair_rejects_noop_after_address_review_and_stop_interrupts_ci_polling
             # Emit a finding on round 1 so address_review executes and advances head
             bf = ["polish"] if commit_step == 1 else []
             ctx.call_tool(tool, {"approved": not bf, "summary": "nit", "blocking_findings": bf})
-        elif tool == "submit_repair_triage":
-            ctx.call_tool(
-                "submit_repair_triage",
-                {"needs_code_review": False, "reason": "small"},
-            )
         elif check == "pr":
             sha = _git(repo, "rev-parse", "HEAD")
             st = json.loads(gh_file.read_text())
@@ -1312,46 +1247,49 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
                 readiness=readiness_fail,
                 context_ref=ctx_ref_1,
                 verdict=MergeGateDecision(decision="request_changes", reason="fix bug"),
-                approval=PrApprovalAction.APPROVE,
                 merge=MergeResult(
                     status="readiness_changed", pr_number=5, head_sha=full_sha, reasons=("DIRTY",)
                 ),
             ),
         ),
     )
-    esc = EscalationRecord(
+    dec = PrDecisionRecord(
         revision=0,
         attempt=1,
+        head_sha=full_sha,
         cause=RepairCause(kind="gate_verdict", details=("fix bug",)),
-        action=PrEscalationAction.RETRY,
+        action=PrDecisionAction.FIX,
         instructions="retry-note",
     )
     st_rev0 = CodeAndShipState(
         input=CodeInput(task="Do task", checkout=tmp_path),
         revisions=(CodeRevision(base_sha="b0", head_sha=full_sha),),
         pr=pr_bounced,
-        escalations=[esc],
+        pr_decisions=[dec],
     )
+    assert f"b0..{full_sha}" in simplify_prompt(st_rev0)
     gate_p = merge_gate_prompt(st_rev0)
     assert ctx_ref_1 in gate_p and str(tmp_path) not in gate_p
 
     ctx0 = render_merge_gate_context(st_rev0, pr_bounced)
     assert "check 'ci' concluded FAILURE" in ctx0 and "retry-note" in ctx0 and "fix bug" in ctx0
     assert "retry-note" not in render_merge_gate_context(
-        st_rev0.model_copy(update={"escalations": []}), pr_bounced
+        st_rev0.model_copy(update={"pr_decisions": []}), pr_bounced
     )
     no_instr_ctx = render_merge_gate_context(
-        st_rev0.model_copy(update={"escalations": [esc.model_copy(update={"instructions": None})]}),
+        st_rev0.model_copy(
+            update={"pr_decisions": [dec.model_copy(update={"instructions": None})]}
+        ),
         pr_bounced,
     )
-    assert "fix bug" in no_instr_ctx and "original issue" not in no_instr_ctx
+    assert "fix bug" in no_instr_ctx and "context:" not in no_instr_ctx
 
-    rev0_repair = resolve_pr_blockers_prompt(st_rev0)
+    rev0_repair = resolve_pr_feedback_prompt(st_rev0)
     assert "retry-note" in rev0_repair and str(tmp_path) not in rev0_repair
     assert (
         rev0_repair
-        == resolve_pr_blockers_prompt(st_rev0, require_new_commit=True)
-        != resolve_pr_blockers_prompt(st_rev0, require_new_commit=False)
+        == resolve_pr_feedback_prompt(st_rev0, require_new_commit=True)
+        != resolve_pr_feedback_prompt(st_rev0, require_new_commit=False)
     )
 
     revs1 = (
@@ -1359,11 +1297,8 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
         CodeRevision(base_sha=full_sha, head_sha="h2"),
     )
     st_rev1 = st_rev0.model_copy(update={"revisions": revs1})
-    rev1_triage = triage_repair_prompt(st_rev1)
-    rev1_repair = resolve_pr_blockers_prompt(st_rev1)
-    assert "DIRTY" in rev1_triage and "retry-note" in rev1_triage
-    assert "retry-note" not in rev1_repair
-    assert str(tmp_path) not in rev1_triage and str(tmp_path) not in rev1_repair
+    rev1_repair = resolve_pr_feedback_prompt(st_rev1)
+    assert "retry-note" not in rev1_repair and str(tmp_path) not in rev1_repair
 
     pr_attempt2 = PullRequest(
         number=5,
@@ -1380,14 +1315,7 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
     )
     st_rev2 = st_rev1.model_copy(
         update={
-            "revisions": (
-                *revs1,
-                CodeRevision(
-                    base_sha="h2",
-                    head_sha="h3",
-                    triage=RepairTriage(needs_code_review=False, reason="lint-only"),
-                ),
-            ),
+            "revisions": (*revs1, CodeRevision(base_sha="h2", head_sha="h3")),
             "code_reviews": [
                 CodeReview(
                     revision=0,
@@ -1401,13 +1329,9 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
             "pr": pr_attempt2,
         }
     )
-    assert "retry-note" not in triage_repair_prompt(st_rev2)
     assert ctx_ref_2 in merge_gate_prompt(st_rev2)
     ctx2 = render_merge_gate_context(st_rev2, pr_attempt2)
-    assert all(
-        tok in ctx2
-        for tok in ("lint-only", "opus_high", "code polish", "request_changes", "fix bug")
-    )
+    assert all(tok in ctx2 for tok in ("opus_high", "code polish", "request_changes", "fix bug"))
 
     # 1:1 constant + placeholder parity between prompt_templates.py and prompts.py
     defined = {k: v for k, v in vars(prompt_templates).items() if not k.startswith("_")}
@@ -1446,25 +1370,28 @@ def test_input_checkout_and_submission_constraints(tmp_path: Path) -> None:
         with pytest.raises(ValidationError, match="artifact_mirror_dir"):
             CodingConfig.model_validate({"artifact_mirror_dir": bad_mirror})
     assert (
-        EscalationRecord(
+        PrDecisionRecord(
             revision=0,
             attempt=1,
+            head_sha="a",
             cause=RepairCause(kind="gate_verdict", details=("r",)),
-            action=PrEscalationAction.RETRY,
+            action=PrDecisionAction.FIX,
         ).instructions
         is None
     )
-    for bad_esc in (
-        {"action": "retry", "instructions": "   "},
-        {"action": "abort", "instructions": "nope"},
+    for bad_dec in (
+        {"action": "fix", "instructions": "   "},
+        {"action": "merge", "instructions": "nope"},
+        {"action": "stop", "instructions": "nope"},
     ):
         with pytest.raises(ValidationError):
-            EscalationRecord.model_validate(
+            PrDecisionRecord.model_validate(
                 {
                     "revision": 0,
                     "attempt": 1,
+                    "head_sha": "a",
                     "cause": {"kind": "gate_verdict", "details": ["r"]},
-                    **bad_esc,
+                    **bad_dec,
                 }
             )
     for bad in (
@@ -1615,19 +1542,19 @@ def test_ship_workflow_flows_resume_and_fail_fast_setup(
         ).job_id
         paused = eng.run(jid)
         pw = paused.pending_waits[0]
-        assert paused.phase == "waiting" and pw.node == "ask_pr_approval"
+        assert paused.phase == "waiting" and pw.node == "ask_pr_decision"
         assert isinstance(pw.wait, waits.ChoiceWait) and pw.wait.is_escalation is False
         wait_id = pw.wait_id
     with Engine(state_dir=st_dir, agent_layer=al_new, workflows=_WORKFLOWS) as eng2:
-        eng2.reply(jid, wait_id, {"choice": "approve"})
+        eng2.reply(jid, wait_id, {"choice": "merge"})
         done = eng2.run(jid)
         assert done.phase == "completed" and done.state is not None
         d1 = cast(dict[str, Any], done.state)
-        assert d1["pr"]["number"] == 33 and d1["pr"]["attempts"][0]["merge"]["status"] == "merged"
+        assert d1["pr"]["number"] == 33 and d1["pr"]["attempts"][-1]["merge"]["status"] == "merged"
 
-    # 2. Explicit pr_number=55 on unpushed branch -> repair -> triage -> review -> coder continuity
+    # 2. Explicit pr_number=55 on unpushed branch -> direct PR repair -> ship_pr (coder continuity)
     r_rep = _init_repo(tmp_path, "unpushed")
-    head0 = _commit(r_rep, "auth.py", "ok = 1\n", "Add auth fix")
+    _commit(r_rep, "auth.py", "ok = 1\n", "Add auth fix")
     gh_rep = _install_fake_gh(
         tmp_path / "gh-rep",
         monkeypatch,
@@ -1654,16 +1581,6 @@ def test_ship_workflow_flows_resume_and_fail_fast_setup(
             rep_commits += 1
             _commit(r_rep, "auth.py", f"ok = {rep_commits + 1}\n", f"fix {rep_commits}")
             assert not ctx.call_tool(t, {"responses": []}).is_error
-        elif t == "submit_review_response":
-            rep_commits += 1
-            _commit(r_rep, "auth.py", f"ok = {rep_commits + 1}\n", f"fix {rep_commits}")
-            assert not ctx.call_tool(t, _fix_all(ctx)).is_error
-        elif t == "submit_repair_triage":
-            assert f"{head0}.." in ctx.prompt
-            ctx.call_tool(t, {"needs_code_review": True, "reason": "logic"})
-        elif t == "submit_code_review":
-            bf = ["p"] if rep_commits == 1 else []
-            ctx.call_tool(t, {"approved": not bf, "summary": "nit", "blocking_findings": bf})
 
     al_rep = _fake_al(h_rep)
     ship_in = {"checkout": r_rep, "difficulty": "low", "pr_number": 55, "config": cfg}
@@ -1673,16 +1590,15 @@ def test_ship_workflow_flows_resume_and_fail_fast_setup(
         assert st2.phase == "completed" and st2.state is not None
         d2 = cast(dict[str, Any], st2.state)
         a2 = d2["pr"]["attempts"]
-        assert ships == gates == rep_commits == 2 and d2["pr"]["number"] == 55
+        assert ships == gates == 2 and rep_commits == 1 and d2["pr"]["number"] == 55
         assert len(a2) == 2 and a2[-1]["merge"]["status"] == "merged"
         assert not (r_rep / ".agent-layer/cache/steward-engine" / str(jid2)).exists()
         coder = [c for c in al_rep.calls if c.role == "coder"]
         assert len({c.handle for c in coder}) == 1
-        assert [c.is_continue for c in coder] == [False, True, True, True]
+        assert [c.is_continue for c in coder] == [False, True, True]
         assert [c.expects_tool or c.expects_check for c in coder] == [
             "pr",
             "submit_pr_resolution",
-            "submit_review_response",
             "pr",
         ]
 
@@ -1834,8 +1750,6 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
             ) is (gates == 1)
             dec = "request_changes" if gates == 1 else "request_human_approval"
             ctx.call_tool(t, {"decision": dec, "reason": f"g{gates}"})
-        elif t == "submit_repair_triage":
-            ctx.call_tool(t, {"needs_code_review": True, "reason": "logic"})
 
     al_esc = _fake_al(h_esc)
     with Engine(state_dir=tmp_path / "st-esc", agent_layer=al_esc, workflows=_WORKFLOWS) as eng:
@@ -1852,8 +1766,6 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
             ("Coder made no changes", {"choice": "retry", "note": "note-2"}),
             (limit_msg, {"choice": "retry"}),
             (limit_msg, pwi),
-            (limit_msg, {"choice": "retry"}),
-            (limit_msg, {"choice": "proceed"}),
         ]
         seen_versions: set[str] = set()
         for idx, (expected_reason, reply_val) in enumerate(steps):
@@ -1869,16 +1781,16 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
             if idx == 1:
                 assert "deferred: follow-up" in w.wait.context
             eng.reply(jid, w.wait_id, reply_val, version=w.wait.version)
-        # After repair rev 1, ask_pr_approval carries rev-0 (fixed) + rev-1 unresolved findings
+        # After direct PR repair (no Stage 1 re-review), ask_pr_decision carries rev-0 findings
         appr = eng.run(jid)
         aw = appr.pending_waits[0]
-        assert appr.phase == "waiting" and aw.node == "ask_pr_approval"
+        assert appr.phase == "waiting" and aw.node == "ask_pr_decision"
         assert isinstance(aw.wait, waits.ChoiceWait) and aw.wait.is_escalation is False
         assert "#88" in aw.wait.question and aw.wait.context is not None
         assert "Human-accepted unresolved findings:" in aw.wait.context
-        assert "x — fixed" in aw.wait.context and "] y" in aw.wait.context
+        assert "x — fixed" in aw.wait.context
         assert "Deferred findings:" not in aw.wait.context
-        eng.reply(jid, aw.wait_id, {"choice": "approve"}, version=aw.wait.version)
+        eng.reply(jid, aw.wait_id, {"choice": "merge"}, version=aw.wait.version)
         done = eng.run(jid)
         assert done.phase == "completed" and json.loads(gh_file.read_text())["state"] == "MERGED"
         assert cast(dict[str, Any], done.state)["revisions"][0]["review_rounds"] == 1
@@ -2101,7 +2013,7 @@ def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
         ).job_id
         assert eng.run(jid).phase == "waiting"
         w1 = eng.inspect(jid).pending_waits[0]
-        assert w1.node == "ask_pr_approval" and isinstance(w1.wait, waits.ChoiceWait)
+        assert w1.node == "ask_pr_decision" and isinstance(w1.wait, waits.ChoiceWait)
         assert w1.wait.is_escalation is False and "#61" in w1.wait.question
         assert w1.wait.context is not None
         assert "g1" in w1.wait.context and "acc-defer" in w1.wait.context
@@ -2109,13 +2021,14 @@ def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
         assert any(
             isinstance(r, waits.Artifact) and r.name == "merge-context-a1.md" for r in w1.wait.links
         )
-        eng.reply(jid, w1.wait_id, {"choice": "approve"})
+        # Flip dirty on the Merge re-check (view 4) -> voids snapshot -> merge_gate escalates
+        eng.reply(jid, w1.wait_id, {"choice": "merge"})
         assert eng.run(jid).phase == "waiting"
         w2 = eng.inspect(jid).pending_waits[0]
-        assert w2.node == "escalate_pr_stuck" and isinstance(w2.wait, waits.ChoiceWait)
+        assert w2.node == "ask_pr_decision" and isinstance(w2.wait, waits.ChoiceWait)
         assert w2.wait.is_escalation is True and "#61" in w2.wait.question
         assert w2.wait.context is not None and "g2" in w2.wait.context
-        eng.reply(jid, w2.wait_id, {"choice": "abort"})
+        eng.reply(jid, w2.wait_id, {"choice": "stop"})
         done = eng.run(jid)
         assert done.phase == "completed" and done.state is not None
         reloaded = CodeAndShipState.model_validate(cast(dict[str, Any], done.state))
@@ -2432,8 +2345,6 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
                 heads.append(_commit(repo, "app.py", "x = 2\n", "guard zero"))
                 payload = {"responses": [_pr_resp("thread-101")]}
             assert not ctx.call_tool(t, payload).is_error
-        elif t == "submit_repair_triage":
-            ctx.call_tool(t, {"needs_code_review": False, "reason": "tiny"})
         elif chk == "pr":
             _sync_gh_head(gh_file, sha)
             assert not ctx.call_tool("check_done", {}).is_error
@@ -2443,21 +2354,20 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
         jid = eng.start("ship", ship_in).job_id
         p1 = eng.run(jid)
         w1 = p1.pending_waits[0]
-        assert p1.phase == "waiting" and w1.node == "ask_pr_approval"
+        assert p1.phase == "waiting" and w1.node == "ask_pr_decision"
         assert w1.wait.context is not None
         assert "Deferred PR comments:\n- [thread-101]" in w1.wait.context
         assert "Disagreed PR comments:\n- [review-201]" in w1.wait.context
         assert [c.expects_tool or c.expects_check for c in al.calls if c.role == "coder"] == [
             "submit_pr_resolution"
         ]
-        assert not [c for c in al.calls if c.expects_tool == "submit_repair_triage"]
 
-        eng.reply(jid, w1.wait_id, {"choice": "approve"})
+        eng.reply(jid, w1.wait_id, {"choice": "merge"})
         p2 = eng.run(jid)
         w2 = p2.pending_waits[0]
-        assert p2.phase == "waiting" and w2.node == "ask_pr_approval"
+        assert p2.phase == "waiting" and w2.node == "ask_pr_decision"
         assert "Deferred PR comments" not in (w2.wait.context or "")
-        eng.reply(jid, w2.wait_id, {"choice": "approve"})
+        eng.reply(jid, w2.wait_id, {"choice": "merge"})
         done = eng.run(jid)
         assert done.phase == "completed" and done.state is not None
         assert (
@@ -2472,7 +2382,7 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
         assert posted[0]["endpoint"].endswith("/pulls/51/comments/101/replies")
         assert posted[1]["endpoint"].endswith("/issues/51/comments")
 
-    # Escalation retry instructions expire after reply-only round; gate request_changes with
+    # Fix instructions expire after reply-only round; gate request_changes with
     # only an optional comment still requires a new commit
     r_esc, _, gh_esc, ship_esc = _ship_fixture(
         tmp_path,
@@ -2520,12 +2430,16 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
     with _ship_engine(tmp_path, "reply-esc", h_reply_esc) as eng:
         jid = eng.start("ship", ship_esc).job_id
         paused = eng.run(jid)
-        assert paused.phase == "waiting" and paused.pending_waits[0].node == "escalate_pr_stuck"
+        assert paused.phase == "waiting" and paused.pending_waits[0].node == "ask_pr_decision"
         eng.reply(
             jid,
             paused.pending_waits[0].wait_id,
-            {"choice": "retry", "note": "keep-scope-tight"},
+            {"choice": "fix", "note": "keep-scope-tight"},
         )
+        # Fix grants 1 bounded turn, so gate-2 request_changes returns cleanly to ask_pr_decision
+        paused2 = eng.run(jid)
+        assert paused2.phase == "waiting" and paused2.pending_waits[0].node == "ask_pr_decision"
+        eng.reply(jid, paused2.pending_waits[0].wait_id, {"choice": "fix"})
         assert eng.run(jid).phase == "completed" and esc_resolves == 2 and esc_gates == 3
 
 
@@ -2623,10 +2537,6 @@ def test_human_code_review_skip_approve_and_comments_follow_up(
             elif t == "submit_pr_resolution":
                 heads.append(_commit(repo, "app.py", "v = 3\n", "pr-repair"))
                 assert not ctx.call_tool(t, {"responses": []}).is_error
-            elif t == "submit_repair_triage":
-                assert not ctx.call_tool(
-                    t, {"needs_code_review": False, "reason": "lint fix"}
-                ).is_error
             elif t == "submit_gate_decision":
                 ref = ctx.prompt.split("Context file:\n", 1)[1].splitlines()[0]
                 ctx_docs.append((repo / ref).read_text(encoding="utf-8"))
@@ -3064,7 +2974,7 @@ def test_github_wire_validation_fails_closed(
     assert _git(repo, "branch", "--list", "feat/task") != ""
 
 
-def test_ask_pr_approval_plain_english_summary_and_title(
+def test_ask_pr_decision_plain_english_summary_and_title(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from castle_steward_coding import github
@@ -3080,17 +2990,18 @@ def test_ask_pr_approval_plain_english_summary_and_title(
         readiness=readiness,
         verdict=MergeGateDecision(decision="request_human_approval", reason="Touches auth."),
     )
-    w = coding_waits.ask_pr_approval(
+    w = coding_waits.ask_pr_decision(
         ShipState(input=ShipInput(checkout=repo, difficulty="low", pr_number=42), pr=pr)
     )
     assert "#42" in w.question and "Fix timeout" in w.question and w.context is not None
     assert "Touches auth." in w.context and head not in w.context and head[:12] in w.context
+    assert w.is_escalation is False and [o.id for o in w.options] == ["merge", "fix", "stop"]
 
 
-def test_pr_escalation_recheck_skips_coder_and_merges_when_green(
+def test_pr_decision_merge_certifies_snapshot_and_handles_pending_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repo = _init_repo(tmp_path, "recheck")
+    repo = _init_repo(tmp_path, "merge-cert")
     head = _git(repo, "rev-parse", "HEAD")
     bad = [{"name": "mar", "status": "COMPLETED", "conclusion": "FAILURE"}]
     gh_file = _install_fake_gh(
@@ -3112,7 +3023,7 @@ def test_pr_escalation_recheck_skips_coder_and_merges_when_green(
         state_dir=tmp_path / "st-recheck", agent_layer=_fake_al(handler), workflows=_WORKFLOWS
     ) as eng:
         cfg = {
-            "allow_unattended_merge": True,
+            "allow_unattended_merge": False,
             "max_auto_resolutions": 0,
             "readiness_poll_seconds": 0.01,
         }
@@ -3120,21 +3031,150 @@ def test_pr_escalation_recheck_skips_coder_and_merges_when_green(
             "ship", {"checkout": repo, "difficulty": "low", "pr_number": 55, "config": cfg}
         ).job_id
         w1 = eng.run(jid).pending_waits[0]
-        assert w1.node == "escalate_pr_stuck" and isinstance(w1.wait, waits.ChoiceWait)
-        assert w1.wait.question == "PR #55 is stuck: Fix header"
-        assert [o.id for o in w1.wait.options] == ["recheck", "retry", "abort"]
+        assert w1.node == "ask_pr_decision" and isinstance(w1.wait, waits.ChoiceWait)
+        assert w1.wait.is_escalation is True
+        assert w1.wait.question == "PR #55 needs a decision: Fix header"
+        assert [o.id for o in w1.wait.options] == ["merge", "fix", "stop"]
+        assert w1.wait.options[0].label == "Recheck and merge if ready"
+        assert w1.wait.options[1].note is waits.NotePolicy.OPTIONAL
 
-        # Still-failing recheck returns straight to escalation without launching the coder.
-        eng.reply(jid, w1.wait_id, {"choice": "recheck", "note": "Still checking"})
+        # While still failing, Merge re-checks and returns via merge_gate without launching coder.
+        eng.reply(jid, w1.wait_id, {"choice": "merge"})
         w2 = eng.run(jid).pending_waits[0]
-        assert w2.node == "escalate_pr_stuck" and gates == 2
+        assert w2.node == "ask_pr_decision" and gates == 2
 
+        # Once green with the same snapshot, Merge fast-paths straight to merge (skips merge_gate!).
         gh_data = json.loads(gh_file.read_text(encoding="utf-8"))
         gh_data["checks"] = [{"name": "mar", "status": "COMPLETED", "conclusion": "SUCCESS"}]
         gh_file.write_text(json.dumps(gh_data), encoding="utf-8")
-        eng.reply(jid, w2.wait_id, {"choice": "recheck", "note": "Re-ran MAR"})
-        assert eng.run(jid).phase == "completed" and gates == 3
+        eng.reply(jid, w2.wait_id, {"choice": "merge"})
+        assert eng.run(jid).phase == "completed" and gates == 2
         assert json.loads(gh_file.read_text(encoding="utf-8"))["state"] == "MERGED"
+
+    # Pending readiness timeout routes directly to ask_pr_decision (0 coder turns, 0 gate turns);
+    # a brand-new bot comment invalidates Merge snapshot certification and enters merge_gate.
+    repo2 = _init_repo(tmp_path, "pending-and-new-cmt")
+    head2 = _git(repo2, "rev-parse", "HEAD")
+    gh_p = _install_fake_gh(
+        tmp_path / "gh-pending",
+        monkeypatch,
+        {**_gh_pr_state(56, head2), "pending_views": 2},
+    )
+    gates2 = 0
+
+    def handler2(ctx: FakeTurnContext) -> None:
+        nonlocal gates2
+        assert ctx.active_turn.expects_tool == "submit_gate_decision"
+        gates2 += 1
+        ctx.call_tool("submit_gate_decision", {"decision": "merge", "reason": "ok"})
+
+    with Engine(
+        state_dir=tmp_path / "st-pending", agent_layer=_fake_al(handler2), workflows=_WORKFLOWS
+    ) as eng2:
+        cfg2 = {
+            "allow_unattended_merge": False,
+            "max_auto_resolutions": 0,
+            "readiness_poll_seconds": 0.01,
+            "readiness_timeout_seconds": 0.0,
+        }
+        jid2 = eng2.start(
+            "ship", {"checkout": repo2, "difficulty": "low", "pr_number": 56, "config": cfg2}
+        ).job_id
+        wp = eng2.run(jid2).pending_waits[0]
+        assert (
+            wp.node == "ask_pr_decision" and isinstance(wp.wait, waits.ChoiceWait) and gates2 == 0
+        )
+        assert wp.wait.options[0].label == "Merge PR when checks are green"
+        # Before replying Merge, a new bot comment arrives and checks finish: snapshot must void.
+        d = json.loads(gh_p.read_text(encoding="utf-8"))
+        d["pending_views"] = 0
+        d["review_threads"] = [_gh_thread(_gh_tcomment(701, "new blocker"))]
+        gh_p.write_text(json.dumps(d), encoding="utf-8")
+        eng2.reply(jid2, wp.wait_id, {"choice": "merge"})
+        wp2 = eng2.run(jid2).pending_waits[0]
+        assert wp2.node == "ask_pr_decision" and isinstance(wp2.wait, waits.ChoiceWait)
+        assert gates2 == 1 and wp2.wait.options[0].label == "Merge PR"
+        # Confirming Merge on the updated snapshot (now containing thread-701) merges cleanly.
+        eng2.reply(jid2, wp2.wait_id, {"choice": "merge"})
+        assert eng2.run(jid2).phase == "completed" and gates2 == 1
+        assert json.loads(gh_p.read_text(encoding="utf-8"))["state"] == "MERGED"
+
+    # Planned approval (ready PR, no repair cause) requires a note when choosing Fix.
+    repo3 = _init_repo(tmp_path, "planned-fix-note")
+    head3 = _git(repo3, "rev-parse", "HEAD")
+    _install_fake_gh(tmp_path / "gh-planned", monkeypatch, _gh_pr_state(57, head3))
+    with Engine(
+        state_dir=tmp_path / "st-planned", agent_layer=_fake_al(handler2), workflows=_WORKFLOWS
+    ) as eng3:
+        jid3 = eng3.start(
+            "ship",
+            {
+                "checkout": repo3,
+                "difficulty": "low",
+                "pr_number": 57,
+                "config": {"allow_unattended_merge": False, "readiness_poll_seconds": 0.01},
+            },
+        ).job_id
+        w_plan = eng3.run(jid3).pending_waits[0]
+        assert w_plan.node == "ask_pr_decision" and isinstance(w_plan.wait, waits.ChoiceWait)
+        assert w_plan.wait.is_escalation is False
+        assert w_plan.wait.options[0].label == "Merge PR"
+        assert w_plan.wait.options[1].note is waits.NotePolicy.REQUIRED
+        with pytest.raises(ValueError, match="note"):
+            eng3.reply(jid3, w_plan.wait_id, {"choice": "fix"})
+
+
+def test_simplify_pass_threshold_and_behavior(tmp_path: Path) -> None:
+    def _run(name: str, *, lines: int, simplify_edits: bool) -> tuple[Any, int, str, str]:
+        repo = _init_repo(tmp_path, name, gitignore_path=None)
+        reviewed_heads: list[str] = []
+        simplify_agents: list[AgentSpec] = []
+        impl_head = ""
+
+        def _on_commit(ctx: FakeTurnContext) -> None:
+            nonlocal impl_head
+            if ctx.active_turn.context["require_new_commit"]:
+                body = "".join(f"x_{i} = {i}\n" for i in range(lines))
+                impl_head = _commit(repo, "feat.py", body, "impl")
+            else:
+                simplify_agents.append(ctx.agent)
+                if simplify_edits:
+                    _commit(repo, "feat.py", "x = 1\n", "simplify")
+            assert not ctx.call_tool("check_done", {}).is_error
+
+        def _on_review(ctx: FakeTurnContext) -> None:
+            reviewed_heads.append(_git(repo, "rev-parse", "HEAD"))
+            ctx.call_tool("submit_code_review", {"approved": True, "summary": "clean"})
+
+        al = _fake_al(
+            _make_coding_handler(
+                repo, overrides={"commit": _on_commit, "submit_code_review": _on_review}
+            )
+        )
+        with Engine(state_dir=tmp_path / f"st-{name}", agent_layer=al, workflows=_WORKFLOWS) as eng:
+            jid = eng.start("code", _base_input(repo)).job_id
+            st = eng.run(jid)
+            assert st.phase == "completed" and st.state is not None
+            state_dict = cast(dict[str, Any], st.state)
+            final_head = state_dict["revisions"][0]["head_sha"]
+            assert reviewed_heads and all(h == final_head for h in reviewed_heads)
+            assigned = AgentSpec.model_validate(state_dict["assignment"]["simplifier"])
+            assert assigned in (AgentProfiles().fable_high, AgentProfiles().carbon_high)
+            assert all(a == assigned for a in simplify_agents)
+            return st, len(simplify_agents), impl_head, final_head
+
+    # <= 50 lines skips simplify_pass entirely
+    st_small, small_calls, small_impl, small_final = _run("small", lines=50, simplify_edits=False)
+    assert cast(dict[str, Any], st_small.state)["revisions"][0]["initial_changed_lines"] == 50
+    assert small_calls == 0 and small_final == small_impl
+
+    # > 50 lines runs simplify_pass with fable_high (both no-op and simplifying commit)
+    _, noop_calls, noop_impl, noop_final = _run("noop", lines=51, simplify_edits=False)
+    assert noop_calls == 1 and noop_final == noop_impl
+
+    st_trim, trim_calls, trim_impl, trim_final = _run("trim", lines=60, simplify_edits=True)
+    assert trim_calls == 1 and trim_final != trim_impl
+    assert cast(dict[str, Any], st_trim.state)["revisions"][0]["initial_changed_lines"] == 60
 
 
 def test_merge_pr_exact_head_auto_detects_allowed_merge_methods(
@@ -3159,8 +3199,8 @@ def test_merge_pr_exact_head_auto_detects_allowed_merge_methods(
         assert saved.get("repo_views", 0) == views
 
 
-def test_pr_stuck_open_comments_render_structured_links(tmp_path: Path) -> None:
-    from castle_steward_coding.waits import ask_pr_stuck
+def test_pr_decision_open_comments_render_structured_links(tmp_path: Path) -> None:
+    from castle_steward_coding.waits import ask_pr_decision
 
     c = PrComment(
         kind="thread",
@@ -3183,7 +3223,9 @@ def test_pr_stuck_open_comments_render_structured_links(tmp_path: Path) -> None:
     )
     pr = PullRequest(number=9, attempts=(PrAttempt(head_sha="a" * 40, readiness=r),))
     state = ShipState(input=ShipInput(checkout=tmp_path, difficulty="low"), pr=pr, pr_comments=(c,))
-    ctx = ask_pr_stuck(state).context or ""
+    w = ask_pr_decision(state)
+    ctx = w.context or ""
+    assert w.is_escalation is True
     assert "https://example.test/t/1" in ctx and "a.py:9" in ctx and "Codex" not in ctx
 
 

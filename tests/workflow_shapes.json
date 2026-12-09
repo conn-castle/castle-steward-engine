@@ -1,6 +1,6 @@
 {
   "code": {
-    "input_schema_sha256": "2e62cf845255947a",
+    "input_schema_sha256": "b567553fabe5d5ee",
     "nodes": [
       "address_human_review",
       "address_review",
@@ -15,16 +15,17 @@
       "record_baseline",
       "resolve_setup",
       "review_code",
+      "simplify_pass",
       "triage_human_follow_up"
     ],
-    "state_schema_sha256": "5703d7a5d32d8b3e"
+    "state_schema_sha256": "bb8070c0044dc3e2"
   },
   "code-and-ship": {
-    "input_schema_sha256": "2e62cf845255947a",
+    "input_schema_sha256": "b567553fabe5d5ee",
     "nodes": [
       "address_human_review",
       "address_review",
-      "ask_pr_approval",
+      "ask_pr_decision",
       "assign_agents",
       "check_readiness",
       "cleanup",
@@ -32,7 +33,6 @@
       "coordinate",
       "dispatch_code_review",
       "escalate_code_review_stuck",
-      "escalate_pr_stuck",
       "human_code_review",
       "human_review_gate",
       "implement",
@@ -40,38 +40,31 @@
       "merge_gate",
       "post_pr_replies",
       "record_baseline",
-      "resolve_pr_blockers",
+      "resolve_pr_feedback",
       "resolve_setup",
       "review_code",
       "ship_pr",
+      "simplify_pass",
       "triage_human_follow_up",
-      "triage_repair",
       "verify_merge"
     ],
-    "state_schema_sha256": "c1f63bcfafa66736"
+    "state_schema_sha256": "783ad267830e3753"
   },
   "ship": {
-    "input_schema_sha256": "f5141b4df1f99f15",
+    "input_schema_sha256": "e4580d45cd97ebb3",
     "nodes": [
-      "address_review",
-      "ask_pr_approval",
+      "ask_pr_decision",
       "check_readiness",
       "cleanup",
-      "collect_code_reviews",
-      "dispatch_code_review",
-      "escalate_code_review_stuck",
-      "escalate_pr_stuck",
       "merge_exact_head",
       "merge_gate",
       "post_pr_replies",
-      "resolve_pr_blockers",
+      "resolve_pr_feedback",
       "resolve_ship_setup",
-      "review_code",
       "ship_pr",
-      "triage_repair",
       "verify_merge"
     ],
-    "state_schema_sha256": "81ea31ea8d39c0b8"
+    "state_schema_sha256": "9bbb2c26cfe909e2"
   },
   "single-agent-code": {
     "input_schema_sha256": "cc3eb9821e8eaf0f",
@@ -86,6 +79,6 @@
       "resolve_setup",
       "review_code"
     ],
-    "state_schema_sha256": "a1cf162617f8aa15"
+    "state_schema_sha256": "3a40071919f3af30"
   }
 }

@@ -12,8 +12,6 @@ from castle_steward_engine import END, Graph, JobInfo, JobLabel, Workflow, waits
 
 def _build_code_and_ship_graph() -> Graph[models.CodeAndShipState]:
     g: Graph[models.CodeAndShipState] = Graph()
-    # Stage 3 PR-repair reviews also exit through human_review_gate and proceed immediately
-    # once pre-PR human review is settled (no post-approval human-follow-up triage pending).
     code.add_code_stage(
         g,
         after_review="human_review_gate",
@@ -54,6 +52,7 @@ def build_single_agent_code_graph[S: models.CodeStateBase](
         resolve_setup=resolve_setup,
         assign_agents=assign_agents,
         allow_reviewer_fallback=False,
+        enable_simplify=False,
     )
     return g
 
@@ -61,8 +60,6 @@ def build_single_agent_code_graph[S: models.CodeStateBase](
 def _build_ship_graph() -> Graph[models.ShipState]:
     g: Graph[models.ShipState] = Graph()
     g.step("resolve_ship_setup", code.step_resolve_ship_setup)
-    review.add_code_review_loop(g, after_review="ship_pr", on_limit="escalate_code_review_stuck")
-    review.add_review_escalation(g, after_review="ship_pr")
     ship.add_ship_stage(g)
     g.entry("resolve_ship_setup")
     g.branch(

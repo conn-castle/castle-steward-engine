@@ -494,3 +494,60 @@ def test_assignment_candidates_and_skill_filter_with_unfiltered_available() -> N
             AgentSpec(agent="codex"),
             {"codex": AvailableAgent(agent="codex", session_mcp=False)},
         )
+
+
+def test_simplifier_selection_cross_family_and_usage_rate() -> None:
+    from castle_steward_coding.routing import select_simplifier
+
+    policy = RoutingPolicy()
+    p = policy.profiles
+    elig = _available()
+
+    # Claude coder -> carbon_high (falls back to fable_high if antigravity unusable)
+    assert select_simplifier(coder=p.opus_high, policy=policy, available=elig, quota=_quota()) == (
+        "carbon_high",
+        p.carbon_high,
+    )
+    assert select_simplifier(
+        coder=p.fable_high,
+        policy=policy,
+        available=elig,
+        quota=_quota({"antigravity": (True, None)}),
+    ) == ("fable_high", p.fable_high)
+
+    # Gemini (antigravity) coder -> fable_high (falls back to carbon_high if claude unusable)
+    assert select_simplifier(coder=p.neon_high, policy=policy, available=elig, quota=_quota()) == (
+        "fable_high",
+        p.fable_high,
+    )
+    assert select_simplifier(
+        coder=p.hydrogen_xhigh,
+        policy=policy,
+        available=elig,
+        quota=_quota({"claude": (True, None)}),
+    ) == ("carbon_high", p.carbon_high)
+
+    # Neither Claude nor Gemini coder -> whichever of fable_high / carbon_high has lower usage rate
+    assert select_simplifier(
+        coder=p.sol_high,
+        policy=policy,
+        available=elig,
+        quota=_quota({"claude": (False, 0.3), "antigravity": (False, 0.8)}),
+    ) == ("fable_high", p.fable_high)
+    assert select_simplifier(
+        coder=p.grok,
+        policy=policy,
+        available=elig,
+        quota=_quota({"claude": (False, 0.7), "antigravity": (False, 0.2)}),
+    ) == ("carbon_high", p.carbon_high)
+
+    # Both unavailable/blocked -> None (simplify_pass skipped cleanly)
+    assert (
+        select_simplifier(
+            coder=p.sol_xhigh,
+            policy=policy,
+            available=_available("antigravity"),
+            quota=_quota({"claude": (True, None)}),
+        )
+        is None
+    )

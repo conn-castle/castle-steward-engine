@@ -388,6 +388,22 @@ def is_ancestor(checkout: Path, ancestor: str, descendant: str) -> bool:
     )
 
 
+def diff_changed_lines(checkout: Path, base_sha: str, head_sha: str) -> int:
+    """Return total added + removed lines across all files in `base_sha..head_sha`."""
+    out = run_git(
+        checkout, "diff", "--no-renames", "--numstat", "-z", f"{base_sha}..{head_sha}"
+    ).stdout
+    total = 0
+    for entry in out.split("\x00"):
+        if not entry:
+            continue
+        added, removed, _path = entry.split("\t", 2)
+        if added == "-" or removed == "-":
+            continue
+        total += int(added) + int(removed)
+    return total
+
+
 def _require_clean_checkout(checkout: Path) -> None:
     dirty = dirty_status(checkout)
     if dirty:

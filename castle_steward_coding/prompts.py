@@ -97,11 +97,6 @@ def _latest_code_review_target(state: WorkflowState) -> tuple[int, str] | None:
 
 def _format_review_context_note(state: ShipStateBase, pr_head_sha: str) -> str | None:
     rev = state.current_revision
-    if rev is not None and rev.triage is not None and not rev.triage.needs_code_review:
-        return tpl.MERGE_CONTEXT_TRIAGE_SKIPPED.format(
-            pr_head_sha=pr_head_sha,
-            reason=rev.triage.reason,
-        )
     if rev is not None and rev.human_triage is not None and not rev.human_triage.needs_code_review:
         return tpl.MERGE_CONTEXT_HUMAN_FOLLOW_UP_TRIAGE_SKIPPED.format(
             pr_head_sha=pr_head_sha,
@@ -143,30 +138,34 @@ def _render_pr_section(pr: PullRequest, pr_head_sha: str) -> str:
     )
 
 
-def _render_escalations_section(state: ShipStateBase) -> str:
-    if not state.escalations:
+def _render_pr_decisions_section(state: ShipStateBase) -> str:
+    if not state.pr_decisions:
         return ""
     entries: list[str] = []
-    for e in state.escalations:
-        reason = format_repair_cause(e.cause)
-        if e.instructions is not None:
+    for d in state.pr_decisions:
+        reason = (
+            format_repair_cause(d.cause)
+            if d.cause is not None
+            else tpl.MERGE_CONTEXT_PR_DECISION_PLANNED
+        )
+        if d.instructions is not None:
             entries.append(
-                tpl.MERGE_CONTEXT_ESCALATION_LINE_WITH_INSTRUCTIONS.format(
-                    revision=e.revision,
-                    action=e.action,
-                    instructions=e.instructions,
+                tpl.MERGE_CONTEXT_PR_DECISION_LINE_WITH_INSTRUCTIONS.format(
+                    revision=d.revision,
+                    action=d.action,
+                    instructions=d.instructions,
                     reason=reason,
                 )
             )
         else:
             entries.append(
-                tpl.MERGE_CONTEXT_ESCALATION_LINE.format(
-                    revision=e.revision,
-                    action=e.action,
+                tpl.MERGE_CONTEXT_PR_DECISION_LINE.format(
+                    revision=d.revision,
+                    action=d.action,
                     reason=reason,
                 )
             )
-    return _render(tpl.MERGE_CONTEXT_ESCALATIONS_SECTION, entries="\n".join(entries))
+    return _render(tpl.MERGE_CONTEXT_PR_DECISIONS_SECTION, entries="\n".join(entries))
 
 
 def _render_prior_verdicts_section(pr: PullRequest) -> str:
@@ -294,7 +293,7 @@ def render_merge_gate_context(
     sections = [
         tpl.MERGE_CONTEXT_HEADER.format(pr_number=pr.number, attempt=len(pr.attempts)),
         _render_pr_section(pr, pr_head_sha),
-        _render_escalations_section(state),
+        _render_pr_decisions_section(state),
         _render_prior_verdicts_section(pr),
         _render_reviews_section(state, pr_head_sha),
         _render_human_review_follow_up_section(state),
@@ -334,6 +333,10 @@ def coordinate_prompt(state: CodeStateBase) -> str:
 
 def implement_prompt(state: CodeStateBase) -> str:
     return _render(tpl.IMPLEMENT, head=state.head, task=state.task_text)
+
+
+def simplify_prompt(state: CodeStateBase) -> str:
+    return _render(tpl.SIMPLIFY, baseline=state.diff_base, head=state.head, task=state.task_text)
 
 
 def review_code_prompt(item: CodeReviewItem) -> str:
@@ -394,7 +397,7 @@ def format_repair_reason(state: ShipStateBase, *, default: str = "") -> str:
     return format_repair_cause(cause) or default
 
 
-def resolve_pr_blockers_prompt(
+def resolve_pr_feedback_prompt(
     state: ShipStateBase, *, require_new_commit: bool | None = None
 ) -> str:
     assert state.pr is not None
@@ -411,24 +414,19 @@ def resolve_pr_blockers_prompt(
         if require_new_commit
         else tpl.RESOLVE_PR_COMMIT_OPTIONAL.format(head=state.head)
     )
+    fallback_reason = (
+        state.pr.current.verdict.reason
+        if state.pr.current.verdict is not None
+        else tpl.DEFAULT_REPAIR_REASON
+    )
     return _render(
-        tpl.RESOLVE_PR_BLOCKERS,
+        tpl.RESOLVE_PR_FEEDBACK,
         pr_number=state.pr.number,
         head=state.head,
         commit_requirement=commit_requirement,
-        reason=format_repair_reason(state, default=tpl.DEFAULT_REPAIR_REASON),
+        reason=format_repair_reason(state, default=fallback_reason),
         pr_comments=pr_comments,
         human_instructions=_format_human_instructions(state.repair_instructions()),
-    )
-
-
-def triage_repair_prompt(state: ShipStateBase) -> str:
-    return _render(
-        tpl.TRIAGE_REPAIR,
-        diff_range=f"{state.diff_base}..{state.head}",
-        task=task_summary(state),
-        reason=format_repair_reason(state, default=tpl.EMPTY_REASON),
-        human_instructions=_format_human_instructions(state.triage_instructions()),
     )
 
 

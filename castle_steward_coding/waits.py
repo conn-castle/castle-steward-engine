@@ -9,6 +9,7 @@ from typing import Any
 from pydantic import AnyHttpUrl
 
 from castle_steward_coding import github, models, prompts
+from castle_steward_coding.roles import setup_of
 from castle_steward_engine import waits
 
 
@@ -206,9 +207,41 @@ def on_human_code_review(state: models.CodeState, reply: waits.CodeReviewReply) 
     }
 
 
-def ask_pr_approval(state: models.ShipStateBase) -> waits.ChoiceWait:
-    """Request planned human approval to merge a ready PR."""
-    pr, attempt, readiness = _require_pr_readiness(state)
+def _format_open_pr_comment(comment: github.PrComment) -> str:
+    loc = f", {comment.location}" if comment.location else ""
+    url = comment.url.strip()
+    label = f"[{comment.id}]({url})" if url else f"[{comment.id}]"
+    return f"- {label} ({comment.author}{loc})"
+
+
+def _pr_decision_copy(
+    state: models.ShipStateBase,
+    pr: models.PullRequest,
+    attempt: models.PrAttempt,
+    readiness: github.PrReadiness,
+    cause: models.RepairCause | None,
+) -> tuple[str, str]:
+    branch_range = f"{readiness.head_branch} -> {readiness.base_branch}"
+    short = github.short_sha(readiness.head_sha)
+    if cause is not None:
+        question = (
+            f"PR #{readiness.pr_number} needs a decision: {readiness.title}"
+            if readiness.title
+            else f"PR #{readiness.pr_number} ({readiness.head_branch}) needs a decision"
+        )
+        lines = [
+            f"Why it stopped: {prompts.format_repair_cause(cause)}",
+            (
+                f"Branch: {branch_range} "
+                f"({short}, revision {state.revision}, attempt {len(pr.attempts)})"
+            ),
+        ]
+        if attempt.verdict is not None and cause.kind != "gate_verdict":
+            lines.append(
+                f"Merge gate verdict ({attempt.verdict.decision}): {attempt.verdict.reason}"
+            )
+        return question, "\n\n".join(lines)
+
     verdict = attempt.verdict
     assert verdict is not None
     heading = (
@@ -216,19 +249,36 @@ def ask_pr_approval(state: models.ShipStateBase) -> waits.ChoiceWait:
         if verdict.decision == "request_human_approval"
         else "Ready to merge"
     )
-    branch_range = f"{readiness.head_branch} -> {readiness.base_branch}"
     question = (
         f"Merge PR #{readiness.pr_number}: {readiness.title}?"
         if readiness.title
         else f"Merge PR #{readiness.pr_number} ({branch_range})?"
     )
-    summary = (
-        f"{heading} — {branch_range} ({github.short_sha(readiness.head_sha)})\n\n{verdict.reason}"
-    )
+    return question, f"{heading} — {branch_range} ({short})\n\n{verdict.reason}"
+
+
+def _merge_button_label(readiness: github.PrReadiness) -> str:
+    if readiness.ready:
+        return "Merge PR"
+    if readiness.pending:
+        return "Merge PR when checks are green"
+    return "Recheck and merge if ready"
+
+
+def ask_pr_decision(state: models.ShipStateBase) -> waits.ChoiceWait:
+    """Unified human PR checkpoint covering both planned merge approval and stuck escalations."""
+    pr, attempt, readiness = _require_pr_readiness(state)
+    cause = state.repair_cause()
+    question, summary = _pr_decision_copy(state, pr, attempt, readiness, cause)
+    fix_note = waits.NotePolicy.OPTIONAL if cause is not None else waits.NotePolicy.REQUIRED
     return waits.ChoiceWait(
         question=question,
         context=_context(
             summary,
+            (
+                "Open PR comments needing replies",
+                [_format_open_pr_comment(c) for c in state.open_required_pr_comments()],
+            ),
             (
                 "Human-accepted unresolved findings",
                 [prompts.format_finding_status(f) for f in state.unresolved_findings()],
@@ -247,100 +297,43 @@ def ask_pr_approval(state: models.ShipStateBase) -> waits.ChoiceWait:
             ),
         ),
         links=_pr_links(state, attempt, readiness),
-        is_escalation=False,
+        is_escalation=cause is not None,
         version=_pr_version(pr, readiness),
         options=(
-            waits.Option(id=models.PrApprovalAction.APPROVE, label="Approve and merge PR"),
-            waits.Option(id=models.PrApprovalAction.DECLINE, label="Decline merge (end workflow)"),
-        ),
-    )
-
-
-def on_pr_approval(state: models.ShipStateBase, reply: waits.ChoiceReply) -> dict[str, Any]:
-    """Update the current PR attempt with the human merge approval decision."""
-    pr = _require_pr(state)
-    action = models.PrApprovalAction(reply.choice)
-    return {"pr": pr.update_current(approval=action)}
-
-
-def _require_repair_cause(state: models.ShipStateBase) -> models.RepairCause:
-    cause = state.repair_cause()
-    assert cause is not None
-    return cause
-
-
-def _format_open_pr_comment(comment: github.PrComment) -> str:
-    loc = f", {comment.location}" if comment.location else ""
-    url = comment.url.strip()
-    label = f"[{comment.id}]({url})" if url else f"[{comment.id}]"
-    return f"- {label} ({comment.author}{loc})"
-
-
-def ask_pr_stuck(state: models.ShipStateBase) -> waits.ChoiceWait:
-    """Prompt the human when PR shipping, checks, comments, or merge gets stuck."""
-    pr, attempt, readiness = _require_pr_readiness(state)
-    cause = _require_repair_cause(state)
-    reason = prompts.format_repair_cause(cause)
-    question = (
-        f"PR #{readiness.pr_number} is stuck: {readiness.title}"
-        if readiness.title
-        else f"PR #{readiness.pr_number} ({readiness.head_branch}) is stuck"
-    )
-    lines = [
-        f"Why it stopped: {reason}",
-        (
-            f"Branch: {readiness.head_branch} -> {readiness.base_branch} "
-            f"({github.short_sha(readiness.head_sha)}, "
-            f"revision {state.revision}, attempt {len(pr.attempts)})"
-        ),
-    ]
-    if attempt.verdict is not None and cause.kind != "gate_verdict":
-        lines.append(f"Merge gate verdict ({attempt.verdict.decision}): {attempt.verdict.reason}")
-    return waits.ChoiceWait(
-        question=question,
-        context=_context(
-            "\n\n".join(lines),
-            (
-                "Open PR comments needing replies",
-                [_format_open_pr_comment(c) for c in state.open_required_pr_comments()],
-            ),
-        ),
-        links=_pr_links(state, attempt, readiness),
-        is_escalation=True,
-        version=_pr_version(pr, readiness),
-        options=(
+            waits.Option(id=models.PrDecisionAction.MERGE, label=_merge_button_label(readiness)),
             waits.Option(
-                id=models.PrEscalationAction.RECHECK,
-                label="Re-check PR (checks or comments updated externally)",
-                note=waits.NotePolicy.OPTIONAL,
+                id=models.PrDecisionAction.FIX,
+                label="Have coder fix or reply (1 turn)",
+                note=fix_note,
             ),
-            waits.Option(
-                id=models.PrEscalationAction.RETRY,
-                label="Have coder fix or reply to blockers",
-                note=waits.NotePolicy.OPTIONAL,
-            ),
-            waits.Option(id=models.PrEscalationAction.ABORT, label="Abort workflow"),
+            waits.Option(id=models.PrDecisionAction.STOP, label="Stop workflow"),
         ),
     )
 
 
-def on_pr_stuck(state: models.ShipStateBase, reply: waits.ChoiceReply) -> dict[str, Any]:
-    """Update workflow state from the PR escalation reply."""
+def on_pr_decision(state: models.ShipStateBase, reply: waits.ChoiceReply) -> dict[str, Any]:
+    """Record the human PR decision and the exact snapshot it certified."""
     pr = _require_pr(state)
-    action = models.PrEscalationAction(reply.choice)
+    cfg = setup_of(state).config
+    action = models.PrDecisionAction(reply.choice)
     update: dict[str, Any] = {
-        "escalations": [
-            models.EscalationRecord(
+        "pr_decisions": [
+            models.PrDecisionRecord(
                 revision=state.revision,
                 attempt=len(pr.attempts),
-                cause=_require_repair_cause(state),
+                head_sha=pr.current.head_sha,
+                comment_keys=tuple(c.key for c in state.pr_comments),
+                cause=state.repair_cause(),
                 action=action,
                 instructions=reply.note,
             )
         ]
     }
-    if action is models.PrEscalationAction.RETRY:
-        update["retries"] = models.RetryCounters()
-    elif action is models.PrEscalationAction.RECHECK:
+    if action is models.PrDecisionAction.MERGE:
         update["retries"] = models.validated_replace(state.retries, readiness_checks=0)
+    elif action is models.PrDecisionAction.FIX:
+        update["retries"] = models.RetryCounters(
+            auto_resolutions=max(cfg.max_auto_resolutions - 1, 0),
+            readiness_checks=0,
+        )
     return update

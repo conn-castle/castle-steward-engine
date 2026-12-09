@@ -12,7 +12,6 @@ from castle_steward_coding import waits as coding_waits
 from castle_steward_coding.roles import (
     CODER,
     ORCHESTRATOR,
-    replace_latest_revision,
     revision_of,
     setup_of,
 )
@@ -161,18 +160,20 @@ def _step_cleanup(state: models.ShipStateBase, job: JobInfo) -> dict[str, Any]:
     return {"pr": pr.update_current(merge=updated_merge)}
 
 
-def _route_repair_triage(state: models.ShipStateBase) -> str:
-    triage = revision_of(state).triage
-    assert triage is not None
-    return "review" if triage.needs_code_review else "skip"
-
-
 def _route_post_pr_replies(state: models.ShipStateBase) -> str:
     return "more" if state.unposted_pr_replies() else "done"
 
 
-def _route_resolve_pr_blockers(state: models.ShipStateBase) -> str:
-    return "triage" if state.head != _pr(state).current.head_sha else "post_replies"
+def _route_check_readiness(state: models.ShipStateBase) -> str:
+    if state.merge_certified_for_current_snapshot():
+        return "merge"
+    if _readiness(state).pending:
+        return "ask"
+    return "gate"
+
+
+def _route_resolve_pr_feedback(state: models.ShipStateBase) -> str:
+    return "ship" if state.head != _pr(state).current.head_sha else "post_replies"
 
 
 def _route_merge_gate(state: models.ShipStateBase) -> str:
@@ -181,34 +182,26 @@ def _route_merge_gate(state: models.ShipStateBase) -> str:
     assert attempt.verdict is not None
     ready = bool(attempt.readiness and attempt.readiness.ready)
     if attempt.verdict.decision == "escalate":
-        return "escalate"
+        return "ask"
     if (
         attempt.verdict.decision == "request_changes"
         or not ready
         or state.open_required_pr_comments()
     ):
-        return (
-            "resolve" if state.retries.auto_resolutions < cfg.max_auto_resolutions else "escalate"
-        )
+        return "resolve" if state.retries.auto_resolutions < cfg.max_auto_resolutions else "ask"
     if attempt.verdict.decision == "request_human_approval":
-        return "approve"
-    return "merge" if cfg.allow_unattended_merge else "approve"
+        return "ask"
+    return "merge" if cfg.allow_unattended_merge else "ask"
 
 
-def _route_approval(state: models.ShipStateBase) -> str:
-    approval = _pr(state).current.approval
-    assert approval is not None
-    return "merge" if approval is models.PrApprovalAction.APPROVE else "stop"
-
-
-def _route_escalation(state: models.ShipStateBase) -> str:
-    assert state.escalations
-    action = state.escalations[-1].action
-    if action is models.PrEscalationAction.ABORT:
-        return "stop"
-    if action is models.PrEscalationAction.RECHECK:
-        return "recheck"
-    return "retry"
+def _route_pr_decision(state: models.ShipStateBase) -> str:
+    assert state.pr_decisions
+    action = state.pr_decisions[-1].action
+    if action is models.PrDecisionAction.MERGE:
+        return "check"
+    if action is models.PrDecisionAction.FIX:
+        return "fix"
+    return "stop"
 
 
 def _route_merge_result(state: models.ShipStateBase) -> str:
@@ -219,19 +212,19 @@ def _route_merge_result(state: models.ShipStateBase) -> str:
         return "merged"
     if state.retries.readiness_checks <= cfg.max_readiness_retries:
         return "readiness_changed"
-    return "escalate"
+    return "ask"
 
 
 def route_ship_entry(state: models.ShipStateBase) -> str:
     return "check" if state.pr is not None else "ship"
 
 
-def _resolve_pr_blockers_turn(state: models.ShipStateBase) -> Turn:
+def _resolve_pr_feedback_turn(state: models.ShipStateBase) -> Turn:
     shown = state.open_pr_comments()
     require_new_commit = state.requires_pr_repair_commit()
     return Turn(
         session="coder",
-        prompt=prompts.resolve_pr_blockers_prompt(state, require_new_commit=require_new_commit),
+        prompt=prompts.resolve_pr_feedback_prompt(state, require_new_commit=require_new_commit),
         context={
             "checkout": str(state.input.checkout),
             "baseline": state.head,
@@ -275,19 +268,6 @@ def _on_pr_resolution(
 
 def add_ship_stage[S: models.ShipStateBase](g: Graph[S]) -> None:
     g.agent(
-        "triage_repair",
-        role=ORCHESTRATOR,
-        expects=tools.RepairTriage,
-        ask=lambda s: Turn(
-            session=f"orchestrator:triage:r{s.revision}",
-            prompt=prompts.triage_repair_prompt(s),
-            agent=setup_of(s).orchestrator,
-            workdir=s.input.checkout,
-            allowed_skills=setup_of(s).config.allowed_skills.orchestrator,
-        ),
-        then=lambda s, r: replace_latest_revision(s, triage=r),
-    )
-    g.agent(
         "ship_pr",
         role=CODER,
         expects=models.VerifiedPr,
@@ -323,59 +303,51 @@ def add_ship_stage[S: models.ShipStateBase](g: Graph[S]) -> None:
         ),
         then=lambda s, r: {"pr": _pr(s).update_current(verdict=r)},
     )
-    g.wait(
-        "ask_pr_approval",
-        ask=coding_waits.ask_pr_approval,
-        then=coding_waits.on_pr_approval,
-    )
     g.agent(
-        "resolve_pr_blockers",
+        "resolve_pr_feedback",
         role=CODER,
         expects=tools.PrResolutionSubmission,
-        ask=_resolve_pr_blockers_turn,
+        ask=_resolve_pr_feedback_turn,
         then=_on_pr_resolution,
     )
     g.wait(
-        "escalate_pr_stuck",
-        ask=coding_waits.ask_pr_stuck,
-        then=coding_waits.on_pr_stuck,
+        "ask_pr_decision",
+        ask=coding_waits.ask_pr_decision,
+        then=coding_waits.on_pr_decision,
     )
     g.step("merge_exact_head", _step_merge_exact_head)
     g.step("verify_merge", _step_verify_merge)
     g.step("cleanup", _step_cleanup)
 
-    g.branch(
-        "triage_repair",
-        _route_repair_triage,
-        {"review": "dispatch_code_review", "skip": "ship_pr"},
-    )
     g.edge("ship_pr", "post_pr_replies")
     g.branch(
         "post_pr_replies",
         _route_post_pr_replies,
         {"more": "post_pr_replies", "done": "check_readiness"},
     )
-    g.edge("check_readiness", "merge_gate")
+    g.branch(
+        "check_readiness",
+        _route_check_readiness,
+        {"merge": "merge_exact_head", "ask": "ask_pr_decision", "gate": "merge_gate"},
+    )
     g.branch(
         "merge_gate",
         _route_merge_gate,
         {
             "merge": "merge_exact_head",
-            "approve": "ask_pr_approval",
-            "resolve": "resolve_pr_blockers",
-            "escalate": "escalate_pr_stuck",
+            "resolve": "resolve_pr_feedback",
+            "ask": "ask_pr_decision",
         },
     )
-    g.branch("ask_pr_approval", _route_approval, {"merge": "merge_exact_head", "stop": END})
     g.branch(
-        "resolve_pr_blockers",
-        _route_resolve_pr_blockers,
-        {"post_replies": "post_pr_replies", "triage": "triage_repair"},
+        "resolve_pr_feedback",
+        _route_resolve_pr_feedback,
+        {"post_replies": "post_pr_replies", "ship": "ship_pr"},
     )
     g.branch(
-        "escalate_pr_stuck",
-        _route_escalation,
-        {"retry": "resolve_pr_blockers", "recheck": "check_readiness", "stop": END},
+        "ask_pr_decision",
+        _route_pr_decision,
+        {"check": "check_readiness", "fix": "resolve_pr_feedback", "stop": END},
     )
     g.branch(
         "merge_exact_head",
@@ -383,7 +355,7 @@ def add_ship_stage[S: models.ShipStateBase](g: Graph[S]) -> None:
         {
             "readiness_changed": "check_readiness",
             "merged": "verify_merge",
-            "escalate": "escalate_pr_stuck",
+            "ask": "ask_pr_decision",
         },
     )
     g.edge("verify_merge", "cleanup")

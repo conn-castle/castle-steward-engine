@@ -48,7 +48,6 @@ ORCHESTRATOR = Role(
     tools={
         "submit_assessment": tools.TaskAssessment,
         "submit_human_follow_up_triage": tools.HumanFollowUpTriage,
-        "submit_repair_triage": tools.RepairTriage,
         "submit_gate_decision": tools.MergeGateDecision,
     },
     can_ask_human=True,

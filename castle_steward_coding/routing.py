@@ -31,6 +31,7 @@ class AgentProfiles(BaseModel):
     opus_high: AgentSpec = AgentSpec(agent="claude", model="opus", reasoning_effort="high")
     opus_xhigh: AgentSpec = AgentSpec(agent="claude", model="opus", reasoning_effort="xhigh")
     fable_high: AgentSpec = AgentSpec(agent="claude", model="fable", reasoning_effort="high")
+    carbon_high: AgentSpec = AgentSpec(agent="antigravity", model="gemini-4-carbon-high")
     neon_high: AgentSpec = AgentSpec(agent="antigravity", model="gemini-4-neon-high")
     neon_xhigh: AgentSpec = AgentSpec(agent="antigravity", model="gemini-4-neon-xhigh")
     hydrogen_xhigh: AgentSpec = AgentSpec(agent="antigravity", model="gemini-4-hydrogen-xhigh")
@@ -70,12 +71,14 @@ class Candidate(BaseModel):
 
 
 class _AssignmentBase(BaseModel):
-    """Shared coder and reviewer assignment fields for coding workflows."""
+    """Shared coder, simplifier, and reviewer assignment fields for coding workflows."""
 
     model_config = _ROUTING_MODEL_CONFIG
 
     coder_profile: NonBlankStr
     coder: AgentSpec
+    simplifier_profile: NonBlankStr | None = None
+    simplifier: AgentSpec | None = None
     reviewers: tuple[AssignedReviewer, ...]
 
 
@@ -422,6 +425,36 @@ def select_reviewers(
     )
 
 
+def select_simplifier(
+    *,
+    coder: AgentSpec,
+    policy: RoutingPolicy,
+    available: Mapping[str, AvailableAgent],
+    quota: QuotaSnapshot,
+    rng: random.Random | None = None,
+) -> tuple[str, AgentSpec] | None:
+    """Select the post-implement simplifier profile and resolved `AgentSpec` (or `None`).
+
+    - Claude coder -> prefer `carbon_high` (fallback `fable_high`).
+    - Gemini (`antigravity`) coder -> prefer `fable_high` (fallback `carbon_high`).
+    - Any other coder -> lower usage rate (`pace_ratio` tier) of `fable_high` and `carbon_high`.
+    """
+    p = policy.profiles
+    fable = ("fable_high", p.fable_high)
+    carbon = ("carbon_high", p.carbon_high)
+    if coder.agent == p.fable_high.agent:
+        ordered: tuple[tuple[str, AgentSpec], ...] = (carbon, fable)
+    elif coder.agent == p.carbon_high.agent:
+        ordered = (fable, carbon)
+    else:
+        pick = lowest_ratio((fable, carbon), available=available, quota=quota, rng=rng)
+        return (pick[0], resolve_agent(pick[1], available)) if pick is not None else None
+    for name, spec in ordered:
+        if is_usable(spec, available, quota):
+            return name, resolve_agent(spec, available)
+    return None
+
+
 def filter_for_skills(
     role_name: str,
     available: Mapping[str, AvailableAgent],
@@ -492,9 +525,18 @@ def assign_agents(
                 "(upgrade agent-layer or leave allowed_skills.reviewer unset)"
             ) from exc
         raise
+    simplifier_pick = select_simplifier(
+        coder=coder,
+        policy=policy,
+        available=coder_available,
+        quota=quota,
+        rng=rng,
+    )
     return Assignment(
         coder_profile=coder_profile,
         coder=coder,
+        simplifier_profile=simplifier_pick[0] if simplifier_pick is not None else None,
+        simplifier=simplifier_pick[1] if simplifier_pick is not None else None,
         reviewers=reviewers,
         candidates=tuple(
             Candidate(profile=name, available=available.get(spec.agent), quota=quota.for_spec(spec))
@@ -573,6 +615,8 @@ def reassign_reviewers(
     updated = Assignment(
         coder_profile=assignment.coder_profile,
         coder=assignment.coder,
+        simplifier_profile=assignment.simplifier_profile,
+        simplifier=assignment.simplifier,
         reviewers=reviewers,
         candidates=assignment.candidates,
     )
