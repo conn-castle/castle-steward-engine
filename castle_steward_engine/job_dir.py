@@ -16,9 +16,11 @@ from castle_steward_engine.fsutil import LOCK_FILE_MODE
 # Fixed internal layout names (not configurable; root state_dir comes from EngineSettings).
 _DEFAULT_STATE_DIR_NAME = "castle-steward-engine"
 _DB_FILENAME = "engine.db"
+_SUPERVISOR_LOCK_FILENAME = "supervisor.lock"
 _LOCKS_DIRNAME = "locks"
 _SESSIONS_DIRNAME = "sessions"
 _ARTIFACTS_DIRNAME = "artifacts"
+_REVIEWS_DIRNAME = "reviews"
 
 # Brief non-blocking flock retries smooth over transient lock handoffs (~50 ms total).
 DEFAULT_JOB_LOCK_RETRY_ATTEMPTS = 10
@@ -43,6 +45,10 @@ class JobDir:
         return self.root / _DB_FILENAME
 
     @property
+    def supervisor_lock_path(self) -> Path:
+        return self.root / _SUPERVISOR_LOCK_FILENAME
+
+    @property
     def locks_dir(self) -> Path:
         return self.root / _LOCKS_DIRNAME
 
@@ -54,14 +60,22 @@ class JobDir:
     def artifacts_root(self) -> Path:
         return self.root / _ARTIFACTS_DIRNAME
 
+    @property
+    def reviews_dir(self) -> Path:
+        return self.root / _REVIEWS_DIRNAME
+
     def lock_path(self, job_id: UUID) -> Path:
         return self.locks_dir / f"{job_id}.lock"
 
     def session_dir(self, session_id: str) -> Path:
         return self.sessions_dir / session_id
 
+    def artifacts_path(self, job_id: UUID) -> Path:
+        """Pure path to `job_id`'s artifacts directory (does not create it)."""
+        return self.artifacts_root / str(job_id)
+
     def artifacts_dir(self, job_id: UUID) -> Path:
-        path = self.artifacts_root / str(job_id)
+        path = self.artifacts_path(job_id)
         path.mkdir(parents=True, exist_ok=True)
         return path
 

@@ -5,37 +5,40 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from pydantic import JsonValue
+from pydantic import BaseModel, Field, JsonValue, StrictBool, StrictInt
 
 from castle_steward_coding import github, models, tools
-from castle_steward_engine import Role
+from castle_steward_engine import NonBlankStr, Role
 
 
-def _require_check_ctx(context: dict[str, JsonValue], key: str) -> JsonValue:
-    val = context.get(key)
-    if val is None:
-        raise ValueError(f"Completion check context missing required key {key!r}")
-    return val
+class _CommitCheckContext(BaseModel):
+    model_config = tools.STRICT_CONTEXT_CONFIG
+
+    checkout: NonBlankStr
+    baseline: NonBlankStr
+    require_new_commit: StrictBool
+
+
+class _PrCheckContext(BaseModel):
+    model_config = tools.STRICT_CONTEXT_CONFIG
+
+    checkout: NonBlankStr
+    expected_head: NonBlankStr
+    expected_pr: StrictInt | None = Field(default=None, gt=0)
 
 
 def _check_commit(context: dict[str, JsonValue]) -> models.VerifiedCommit:
-    checkout = Path(str(_require_check_ctx(context, "checkout")))
-    baseline = str(_require_check_ctx(context, "baseline"))
-    require_new = bool(_require_check_ctx(context, "require_new_commit"))
+    ctx = _CommitCheckContext.model_validate(context)
     head = github.verify_commit_lineage(
-        checkout, baseline_sha=baseline, require_new_commit=require_new
+        Path(ctx.checkout), baseline_sha=ctx.baseline, require_new_commit=ctx.require_new_commit
     )
     return models.VerifiedCommit(head_sha=head)
 
 
 def _check_pr(context: dict[str, JsonValue]) -> models.VerifiedPr:
-    checkout = Path(str(_require_check_ctx(context, "checkout")))
-    expected_head = str(_require_check_ctx(context, "expected_head"))
-    raw_pr = context.get("expected_pr")
-    if raw_pr is not None and type(raw_pr) is not int:
-        raise ValueError(f"Completion check context 'expected_pr' must be int, got {raw_pr!r}")
+    ctx = _PrCheckContext.model_validate(context)
     pr_number, head = github.verify_shipped_pr(
-        checkout, expected_head=expected_head, expected_pr=raw_pr
+        Path(ctx.checkout), expected_head=ctx.expected_head, expected_pr=ctx.expected_pr
     )
     return models.VerifiedPr(pr_number=pr_number, head_sha=head)
 

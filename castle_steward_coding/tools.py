@@ -9,9 +9,17 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Literal, Self
+from typing import Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictStr,
+    ValidationInfo,
+    model_validator,
+)
 
 from castle_steward_coding.github import verify_commit_lineage
 from castle_steward_coding.routing import Difficulty
@@ -20,18 +28,34 @@ from castle_steward_engine import NonBlankStr
 Disposition = Literal["fixed", "deferred", "disagreed"]
 MergeGateOutcome = Literal["merge", "request_human_approval", "request_changes", "escalate"]
 
-
-def _require_ctx(info: ValidationInfo, key: str) -> Any:
-    if not isinstance(info.context, dict) or key not in info.context or info.context[key] is None:
-        raise ValueError(f"Validation context missing required key {key!r}")
-    return info.context[key]
+STRICT_CONTEXT_CONFIG = ConfigDict(extra="forbid", frozen=True, strict=True)
 
 
-def _require_str_list_ctx(info: ValidationInfo, key: str) -> list[str]:
-    raw = _require_ctx(info, key)
-    if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
-        raise ValueError(f"Validation context {key!r} must be a list of strings")
-    return raw
+class _OpenFindingIdsContext(BaseModel):
+    model_config = STRICT_CONTEXT_CONFIG
+
+    open_finding_ids: list[StrictStr]
+
+
+class _LineageContext(BaseModel):
+    model_config = STRICT_CONTEXT_CONFIG
+
+    checkout: NonBlankStr
+    baseline: NonBlankStr
+
+
+class _ReviewResponseContext(_LineageContext):
+    finding_ids: list[StrictStr]
+
+
+class _PrResolutionContext(_LineageContext):
+    required_comment_ids: list[StrictStr]
+    known_comment_ids: list[StrictStr]
+    require_new_commit: StrictBool
+
+
+def _validate_ctx[M: BaseModel](info: ValidationInfo, model_cls: type[M]) -> M:
+    return model_cls.model_validate(info.context or {})
 
 
 class TaskAssessment(BaseModel):
@@ -78,8 +102,8 @@ class CodeReviewFindings(BaseModel):
             counts = Counter(self.still_blocking)
             if dupes := sorted(fid for fid, count in counts.items() if count > 1):
                 raise ValueError(f"Duplicate finding ID(s) in still_blocking: {', '.join(dupes)}")
-            open_ids = _require_str_list_ctx(info, "open_finding_ids")
-            if unknown := sorted(set(self.still_blocking) - set(open_ids)):
+            ctx = _validate_ctx(info, _OpenFindingIdsContext)
+            if unknown := sorted(set(self.still_blocking) - set(ctx.open_finding_ids)):
                 raise ValueError(f"Unknown finding ID(s) in still_blocking: {', '.join(unknown)}")
         return self
 
@@ -132,18 +156,16 @@ class ReviewResponseSubmission(BaseModel):
 
     @model_validator(mode="after")
     def _check_response(self, info: ValidationInfo) -> ReviewResponseSubmission:
-        raw_ids = _require_str_list_ctx(info, "finding_ids")
+        ctx = _validate_ctx(info, _ReviewResponseContext)
         _validate_id_cover(
             [r.finding_id for r in self.responses],
-            required=raw_ids,
-            known=raw_ids,
+            required=ctx.finding_ids,
+            known=ctx.finding_ids,
             label="finding",
         )
-        checkout = Path(str(_require_ctx(info, "checkout")))
-        baseline = str(_require_ctx(info, "baseline"))
         verify_commit_lineage(
-            checkout,
-            baseline_sha=baseline,
+            Path(ctx.checkout),
+            baseline_sha=ctx.baseline,
             require_new_commit=any(r.disposition == "fixed" for r in self.responses),
         )
         return self
@@ -167,20 +189,19 @@ class PrResolutionSubmission(BaseModel):
 
     @model_validator(mode="after")
     def _check_resolution(self, info: ValidationInfo) -> PrResolutionSubmission:
+        ctx = _validate_ctx(info, _PrResolutionContext)
         _validate_id_cover(
             [r.comment_id for r in self.responses],
-            required=_require_str_list_ctx(info, "required_comment_ids"),
-            known=_require_str_list_ctx(info, "known_comment_ids"),
+            required=ctx.required_comment_ids,
+            known=ctx.known_comment_ids,
             label="PR comment",
         )
-        checkout = Path(str(_require_ctx(info, "checkout")))
-        baseline = str(_require_ctx(info, "baseline"))
-        require_new_commit = bool(_require_ctx(info, "require_new_commit")) or any(
+        require_new_commit = ctx.require_new_commit or any(
             r.disposition == "fixed" for r in self.responses
         )
         verify_commit_lineage(
-            checkout,
-            baseline_sha=baseline,
+            Path(ctx.checkout),
+            baseline_sha=ctx.baseline,
             require_new_commit=require_new_commit,
         )
         return self
@@ -219,9 +240,10 @@ class HumanReviewResponse(BaseModel):
 
     @model_validator(mode="after")
     def _check_lineage(self, info: ValidationInfo) -> HumanReviewResponse:
-        checkout = Path(str(_require_ctx(info, "checkout")))
-        baseline = str(_require_ctx(info, "baseline"))
-        verify_commit_lineage(checkout, baseline_sha=baseline, require_new_commit=False)
+        ctx = _validate_ctx(info, _LineageContext)
+        verify_commit_lineage(
+            Path(ctx.checkout), baseline_sha=ctx.baseline, require_new_commit=False
+        )
         return self
 
 

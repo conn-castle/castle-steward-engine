@@ -60,7 +60,6 @@ def _assert_assignment_invariants(assignment: Assignment, *, expected_reviewers:
     for reviewer in assignment.reviewers:
         if reviewer.agent.agent == "antigravity":
             assert reviewer.agent.reasoning_effort is None
-    assert assignment.summary.strip()
 
 
 def test_low_difficulty_coder_default_pace_swap_fallback_and_exhaustion() -> None:
@@ -115,7 +114,7 @@ def test_low_difficulty_coder_default_pace_swap_fallback_and_exhaustion() -> Non
     )
     assert opus_fb.coder_profile == "opus_high"
     _assert_assignment_invariants(opus_fb, expected_reviewers=2)
-    neon_profile, _, _ = select_coder(
+    neon_profile, _ = select_coder(
         difficulty="low",
         policy=policy,
         available=elig,
@@ -306,13 +305,13 @@ def test_reviewer_selection_pace_tiers_and_seeded_ties() -> None:
         (policy.profiles.opus_high, "sol_high"),  # codex 0.2 < antigravity 0.4
         (policy.profiles.neon_high, "sol_high"),  # codex 0.2 < claude 0.7
     ):
-        revs, _ = select_reviewers(
+        revs = select_reviewers(
             difficulty="medium", coder=coder, policy=policy, available=elig, quota=q
         )
         assert [r.profile for r in revs] == [expected_top, "muse"]
 
     # High difficulty picks BOTH non-coder top-tier families + lowest of {grok, muse}
-    high_revs, _ = select_reviewers(
+    high_revs = select_reviewers(
         difficulty="high", coder=policy.profiles.fable_high, policy=policy, available=elig, quota=q
     )
     assert [r.profile for r in high_revs] == ["sol_high", "neon_high", "muse"]
@@ -327,7 +326,7 @@ def test_reviewer_selection_pace_tiers_and_seeded_ties() -> None:
                 available=elig,
                 quota=tie_q,
                 rng=random.Random(seed),
-            )[0][2].profile
+            )[2].profile
             for seed in range(20)
         ]
         picks_b = [
@@ -338,7 +337,7 @@ def test_reviewer_selection_pace_tiers_and_seeded_ties() -> None:
                 available=elig,
                 quota=tie_q,
                 rng=random.Random(seed),
-            )[0][2].profile
+            )[2].profile
             for seed in range(20)
         ]
         assert picks_a == picks_b
@@ -350,7 +349,7 @@ def test_reviewer_shortfall_substitution_degradation_and_minimum_guarantee() -> 
     elig = _available()
 
     # Medium with both grok & muse blocked -> shortfall picks the other top-tier reviewer
-    med_revs, med_summary = select_reviewers(
+    med_revs = select_reviewers(
         difficulty="medium",
         coder=policy.profiles.sol_high,
         policy=policy,
@@ -358,7 +357,6 @@ def test_reviewer_shortfall_substitution_degradation_and_minimum_guarantee() -> 
         quota=_quota({"grok": (True, None), "muse": (True, None)}),
     )
     assert {r.profile for r in med_revs} == {"opus_high", "neon_high"}
-    assert "shortfall" in med_summary
 
     # Over-budget secondary defers to shortfall; on-budget (<= 1.0) still wins primary slot
     for claude_r, grok_q, muse_r, expected in (
@@ -366,7 +364,7 @@ def test_reviewer_shortfall_substitution_degradation_and_minimum_guarantee() -> 
         (1.4, (True, None), 2.5, ["neon_high", "opus_high"]),  # less-over-budget top wins shortfall
         (0.5, (True, None), 1.0, ["neon_high", "muse"]),  # 1.0 boundary stays in primary slot
     ):
-        revs, _ = select_reviewers(
+        revs = select_reviewers(
             difficulty="medium",
             coder=policy.profiles.sol_high,
             policy=policy,
@@ -383,7 +381,7 @@ def test_reviewer_shortfall_substitution_degradation_and_minimum_guarantee() -> 
         assert [r.profile for r in revs] == expected
 
     # High with one top-tier blocked -> shortfall picks BOTH grok and muse (still 3 reviewers)
-    high_sub, _ = select_reviewers(
+    high_sub = select_reviewers(
         difficulty="high",
         coder=policy.profiles.fable_high,
         policy=policy,
@@ -393,7 +391,7 @@ def test_reviewer_shortfall_substitution_degradation_and_minimum_guarantee() -> 
     assert {r.profile for r in high_sub} == {"neon_high", "grok", "muse"}
 
     # High with both grok & muse blocked -> cleanly degrades to 2 cross-family top-tier reviewers
-    high_deg, deg_summary = select_reviewers(
+    high_deg = select_reviewers(
         difficulty="high",
         coder=policy.profiles.neon_xhigh,
         policy=policy,
@@ -401,10 +399,9 @@ def test_reviewer_shortfall_substitution_degradation_and_minimum_guarantee() -> 
         quota=_quota({"grok": (True, None), "muse": (True, None)}),
     )
     assert [r.profile for r in high_deg] == ["sol_high", "opus_high"]
-    assert "degraded from 3 to 2" in deg_summary
 
     # Grok coder with codex blocked -> opus_high + lowest of {neon_high, muse}
-    grok_sub, _ = select_reviewers(
+    grok_sub = select_reviewers(
         difficulty="low",
         coder=policy.profiles.grok,
         policy=policy,
@@ -430,7 +427,7 @@ def test_reviewer_shortfall_substitution_degradation_and_minimum_guarantee() -> 
         profiles=AgentProfiles(grok=AgentSpec(agent="xai", model="grok-custom"))
     )
     custom_elig = {**_available(), "xai": AvailableAgent(agent="xai", session_mcp=True)}
-    custom_revs, _ = select_reviewers(
+    custom_revs = select_reviewers(
         difficulty="low",
         coder=custom_policy.profiles.grok,
         policy=custom_policy,
@@ -479,7 +476,17 @@ def test_assignment_candidates_and_skill_filter_with_unfiltered_available() -> N
             quota=QuotaSnapshot(),
             require_coder_skills=True,
         )
-    from castle_steward_coding.routing import resolve_agent
+    from castle_steward_coding.routing import reassign_reviewers, resolve_agent
+
+    # reassign_reviewers keeps original candidates snapshot and returns structured replacements.
+    reassigned = reassign_reviewers(
+        res,
+        policy=policy,
+        available=_available(),
+        quota=_quota({"claude": (True, None)}),
+    )
+    assert reassigned.assignment.candidates == res.candidates
+    assert reassigned.replaced
 
     assert "allowed_skills" not in str(exc.value)
     with pytest.raises(ValueError, match="al upgrade"):

@@ -506,8 +506,8 @@ def test_serve_and_create_app_require_built_ui(
 def test_devices_crud_cors_and_tailscale_discovery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from castle_steward_engine.errors import EngineError
-    from castle_steward_engine.store import normalize_device_url
+    from castle_steward_engine.errors import EngineError, InvalidDeviceError
+    from castle_steward_engine.urls import normalize_device_url
 
     # URL normalization: lowercase host, strip default ports, reject invalid hosts/backslashes.
     assert (
@@ -517,7 +517,7 @@ def test_devices_crud_cors_and_tailscale_discovery(
     assert normalize_device_url("http://127.0.0.1:80/") == "http://127.0.0.1"
     assert normalize_device_url("http://127.0.0.1:8420/") == "http://127.0.0.1:8420"
     for bad in ("https://exa<mple.com", r"https://host\evil", "https://x.ts.net/sub", "*"):
-        with pytest.raises(ValueError):
+        with pytest.raises(InvalidDeviceError):
             normalize_device_url(bad)
 
     fake_ts = tmp_path / "tailscale"

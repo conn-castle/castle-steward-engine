@@ -31,7 +31,6 @@ from castle_steward_engine.errors import (
     WorkflowNotFoundError,
 )
 from castle_steward_engine.events import (
-    ErrorKind,
     JobCreatedEvent,
     JobEvent,
     JobFailedEvent,
@@ -53,18 +52,22 @@ from castle_steward_engine.status import (
     StartResult,
     derive_phase,
 )
-from castle_steward_engine.store import SQLITE_BUSY_TIMEOUT_SECONDS, JobRecord, Store
+from castle_steward_engine.store import (
+    SQLITE_BUSY_TIMEOUT_SECONDS,
+    SQLITE_PRAGMAS,
+    JobRecord,
+    Store,
+)
 from castle_steward_engine.turns import (
     RunContext,
     cancel_active_turns,
     drain_reason_for_desired_state,
     error_kind_for,
 )
-from castle_steward_engine.waits import CodeDiff, Wait, WaitReply, validate_wait_reply
+from castle_steward_engine.waits import CodeDiff, Wait, WaitReply, parse_wait, validate_wait_reply
 from castle_steward_engine.workflow import Workflow, load_workflow, load_workflows
 
 _JSON_ADAPTER: TypeAdapter[Any] = TypeAdapter(Any)
-_WAIT_ADAPTER: TypeAdapter[Wait] = TypeAdapter(Wait)
 logger = logging.getLogger(__name__)
 
 
@@ -108,7 +111,7 @@ class _StoreRunControl(RunControl):
 
 def _decode_stored_wait(job_id: UUID, wait_id: str, raw_json: str) -> Wait:
     try:
-        return _WAIT_ADAPTER.validate_json(raw_json)
+        return parse_wait(raw_json)
     except ValidationError as exc:
         raise EngineError(f"Corrupt stored wait {wait_id!r} on job {job_id}: {exc}") from exc
 
@@ -132,8 +135,8 @@ def open_checkpointer_conn(db_path: Path) -> sqlite3.Connection:
         check_same_thread=False,
         isolation_level="DEFERRED",
     )
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
+    for pragma in SQLITE_PRAGMAS:
+        conn.execute(pragma)
     return conn
 
 
@@ -213,6 +216,7 @@ class Engine:
                 PendingWait(
                     wait_id=row.wait_id,
                     node=row.node,
+                    session_name=row.session_name,
                     answered=row.answered_at is not None,
                     opened_at=row.opened_at,
                     wait=_decode_stored_wait(job_id, row.wait_id, row.wait_json),
@@ -224,7 +228,7 @@ class Engine:
         self,
         job_id: UUID,
         *,
-        snapshot: StateSnapshot,
+        snapshot: StateSnapshot | None,
         running: bool,
         job: JobRecord | None = None,
     ) -> JobStatus:
@@ -233,7 +237,11 @@ class Engine:
             ActiveTurnInfo.model_validate(turn, from_attributes=True)
             for turn in self.store.list_active_turns(job_id)
         ]
-        live_interrupt_ids = {pending_interrupt.id for pending_interrupt in snapshot.interrupts}
+        live_interrupt_ids = (
+            {pending_interrupt.id for pending_interrupt in snapshot.interrupts}
+            if snapshot is not None
+            else set()
+        )
         pending_waits = self._pending_waits(job_id, live_interrupt_ids=live_interrupt_ids)
         phase = derive_phase(
             ended_at=resolved_job.ended_at,
@@ -243,7 +251,7 @@ class Engine:
             has_unanswered_waits=any(not wait.answered for wait in pending_waits),
         )
         diff: CodeDiff | None = None
-        if (wf := self._workflows.get(resolved_job.workflow)) is not None:
+        if snapshot is not None and (wf := self._workflows.get(resolved_job.workflow)) is not None:
             with suppress(ValidationError):
                 diff = wf.resolve_diff(snapshot.values)
         return JobStatus(
@@ -257,10 +265,10 @@ class Engine:
             desired_state=resolved_job.desired_state,
             last_error=resolved_job.last_error,
             warning_count=self.store.count_job_warnings(job_id),
-            next_nodes=list(snapshot.next),
+            next_nodes=list(snapshot.next) if snapshot is not None else [],
             pending_waits=pending_waits,
             active_turns=active_turns,
-            state=_dump_json_state(snapshot.values),
+            state=_dump_json_state(snapshot.values) if snapshot is not None else None,
             created_at=resolved_job.created_at,
             updated_at=resolved_job.updated_at,
             ended_at=resolved_job.ended_at,
@@ -269,7 +277,15 @@ class Engine:
     def _snapshot_status(self, job_id: UUID, *, running: bool) -> JobStatus:
         job = self.store.get_job(job_id)
         workflow = self._get_workflow(job.workflow)
-        snapshot = self._get_graph(workflow).get_state(cast(Any, self._thread_config(job_id)))
+        snapshot: StateSnapshot | None = None
+        try:
+            snapshot = self._get_graph(workflow).get_state(cast(Any, self._thread_config(job_id)))
+        except ValidationError as exc:
+            if job.ended_at is None:
+                raise
+            logger.warning(
+                "Ended job %s checkpoint incompatible with current schema: %s", job_id, exc
+            )
         return self._status_from_snapshot(job_id, snapshot=snapshot, running=running, job=job)
 
     def _prune_stale_waits(self, job_id: UUID, snapshot: StateSnapshot) -> None:
@@ -532,7 +548,7 @@ class Engine:
             provider = exc.provider
             al_invocation_id = exc.al_invocation_id
             if exc.error_kind is not None:
-                error_kind = ErrorKind(exc.error_kind)
+                error_kind = exc.error_kind
         logger.error(
             "Job %s failed [%s] provider=%s invocation=%s: %s",
             job_id,
@@ -562,7 +578,7 @@ class Engine:
         job = self.store.get_job(job_id)
         if job.desired_state != DesiredState.ACTIVE:
             raise JobStateError(
-                f"Cannot run job {job_id}: desired_state is {job.desired_state!r} "
+                f"Cannot run job {job_id}: desired_state is {str(job.desired_state)!r} "
                 "(call resume first)"
             )
         return job
@@ -632,8 +648,16 @@ class Engine:
         """Resolve the view-only `CodeDiff` target for `job_id`, or None if unavailable."""
         job = self.store.get_job(job_id)
         workflow = self._get_workflow(job.workflow)
-        snapshot = self._get_graph(workflow).get_state(cast(Any, self._thread_config(job_id)))
-        return workflow.resolve_diff(snapshot.values)
+        try:
+            snapshot = self._get_graph(workflow).get_state(cast(Any, self._thread_config(job_id)))
+            return workflow.resolve_diff(snapshot.values)
+        except ValidationError as exc:
+            if job.ended_at is None:
+                raise
+            logger.warning(
+                "Ended job %s diff unavailable due to incompatible schema: %s", job_id, exc
+            )
+            return None
 
     def check_active_jobs(self) -> CheckResult:
         """Verify every active job's checkpoint loads cleanly against the current workflow code."""
@@ -645,12 +669,11 @@ class Engine:
                 workflow.input.model_validate_json(job.input_json)
                 graph = self._get_graph(workflow)
                 config = cast(Any, self._thread_config(job.job_id))
-                missing_nodes = {
-                    wait_row.node
-                    for wait_row in self.store.list_unanswered_waits(job.job_id)
-                    if _WAIT_ADAPTER.validate_json(wait_row.wait_json)
-                    and wait_row.node not in workflow.graph.nodes
-                }
+                missing_nodes: set[str] = set()
+                for wait_row in self.store.list_unanswered_waits(job.job_id):
+                    parse_wait(wait_row.wait_json)
+                    if wait_row.node not in workflow.graph.nodes:
+                        missing_nodes.add(wait_row.node)
                 # Use the graph's allowlisted checkpointer so strict msgpack deserializes cleanly.
                 saved = graph._state_checkpointer(config).get_tuple(config)
                 stale_fields: list[str] = []

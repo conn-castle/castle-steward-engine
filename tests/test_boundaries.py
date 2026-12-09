@@ -56,7 +56,14 @@ def test_workflow_sdk_only_imports_stdlib_and_pydantic() -> None:
         ("errors.py", set[str]()),
         ("waits.py", set[str]()),
         ("workflow.py", {"castle_steward_engine.errors", "castle_steward_engine.waits"}),
-        ("events.py", {"castle_steward_engine.waits", "castle_steward_engine.workflow"}),
+        (
+            "events.py",
+            {
+                "castle_steward_engine.errors",
+                "castle_steward_engine.waits",
+                "castle_steward_engine.workflow",
+            },
+        ),
     ):
         sdk_path = ENGINE_DIR / filename
         for level, mod in _imports(sdk_path):

@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import ipaddress
 import json
-import re
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -12,10 +10,9 @@ from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
-from pydantic import TypeAdapter
+from pydantic import ValidationError
 from sqlalchemy import Connection, Engine, Index, UniqueConstraint, delete, event, func
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import URL
@@ -26,11 +23,14 @@ from sqlmodel.sql.sqltypes import AutoString
 
 from castle_steward_engine.errors import (
     DuplicateDeviceError,
+    EngineError,
+    InvalidDeviceError,
     JobNotFoundError,
     JobStateError,
     SchemaVersionError,
+    TurnTerminalStatus,
 )
-from castle_steward_engine.events import EventBase, TurnTerminalStatus
+from castle_steward_engine.events import EventBase
 from castle_steward_engine.job_dir import (
     DEFAULT_JOB_LOCK_RETRY_ATTEMPTS,
     JobDir,
@@ -44,13 +44,13 @@ from castle_steward_engine.status import (
     TurnStatus,
     derive_phase,
 )
-from castle_steward_engine.waits import Wait
+from castle_steward_engine.urls import normalize_device_url
+from castle_steward_engine.waits import parse_wait
 from castle_steward_engine.workflow import AgentSpec, validate_allowed_skills
-
-_WAIT_ADAPTER: TypeAdapter[Wait] = TypeAdapter(Wait)
 
 # Allow concurrent readers/writers to wait up to 30s on SQLite WAL busy contention.
 SQLITE_BUSY_TIMEOUT_SECONDS = 30.0
+SQLITE_PRAGMAS: tuple[str, ...] = ("PRAGMA journal_mode=WAL", "PRAGMA synchronous=NORMAL")
 
 _NAMING_CONVENTION: dict[str, str] = {
     "ix": "ix_%(column_0_label)s",
@@ -80,53 +80,6 @@ class DeviceRecord(_StoreBase, table=True):
     url: str
     created_at: str
     updated_at: str
-
-
-_DNS_HOST_RE = re.compile(
-    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"
-)
-
-
-def _is_valid_host(host: str) -> bool:
-    if not host or len(host) > 253:
-        return False
-    if _DNS_HOST_RE.fullmatch(host) is not None:
-        return True
-    try:
-        ipaddress.ip_address(host)
-    except ValueError:
-        return False
-    return True
-
-
-def normalize_device_url(raw: str) -> str:
-    """Validate and normalize a remote engine origin (`http(s)://host[:port]`)."""
-    cleaned = raw.strip()
-    if "\\" in cleaned or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in cleaned):
-        raise ValueError("Device URL must be a valid http:// or https:// origin")
-    try:
-        parts = urlsplit(cleaned)
-        port = parts.port
-    except ValueError as exc:
-        raise ValueError("Device URL must be a valid http:// or https:// origin") from exc
-    if (
-        parts.scheme not in ("http", "https")
-        or not parts.hostname
-        or parts.username is not None
-        or parts.password is not None
-        or parts.query
-        or parts.fragment
-        or parts.path not in ("", "/")
-    ):
-        raise ValueError("Device URL must be a plain http:// or https:// origin (no path/query)")
-    host = parts.hostname.lower().rstrip(".")
-    if not _is_valid_host(host):
-        raise ValueError("Device URL must have a valid hostname or IP address")
-    netloc = f"[{host}]" if ":" in host else host
-    default_port = 443 if parts.scheme == "https" else 80
-    if port is not None and port != default_port:
-        netloc = f"{netloc}:{port}"
-    return f"{parts.scheme}://{netloc}"
 
 
 class JobRecord(_StoreBase, table=True):
@@ -170,6 +123,7 @@ class WaitRecord(_StoreBase, table=True):
     job_id: UUID = Field(primary_key=True)
     wait_id: str = Field(primary_key=True)
     node: str
+    session_name: str | None = None
     task_id: str
     ordinal: int
     wait_json: str
@@ -216,6 +170,7 @@ class TurnRecord(_StoreBase, table=True):
     job_id: UUID = Field(primary_key=True)
     turn_key: str = Field(primary_key=True)
     attempt: int = Field(primary_key=True)
+    turn_index: int
     node: str
     session_name: str
     al_handle: str
@@ -224,8 +179,6 @@ class TurnRecord(_StoreBase, table=True):
     prompt_path: str
     created_at: str
     completed_at: str | None = None
-    error: str | None = None
-    error_kind: str | None = None
 
     @property
     def prompt_file(self) -> Path:
@@ -309,8 +262,8 @@ def create_sqlite_engine(url: URL) -> Engine:
     def _on_sqlite_connect(dbapi_connection: Any, _connection_record: Any) -> None:
         dbapi_connection.isolation_level = None
         cursor = dbapi_connection.cursor()
-        cursor.execute("PRAGMA journal_mode=WAL")
-        cursor.execute("PRAGMA synchronous=NORMAL")
+        for pragma in SQLITE_PRAGMAS:
+            cursor.execute(pragma)
         cursor.close()
 
     @event.listens_for(engine, "begin")
@@ -329,8 +282,6 @@ class Store:
         self.job_dir = JobDir(state_dir or default_state_dir())
         self.state_dir = self.job_dir.root
         self.db_path = self.job_dir.db_path
-        self.locks_dir = self.job_dir.locks_dir
-        self.sessions_dir = self.job_dir.sessions_dir
         if not create and not self.db_path.is_file():
             raise JobNotFoundError(f"Engine database not found at {self.db_path}")
         if create:
@@ -560,19 +511,28 @@ class Store:
         )
         with self._read_session() as session:
             rows = session.exec(stmt).all()
-        return [
-            OpenWait(
-                job_id=job.job_id,
-                workflow=job.workflow,
-                group=job.group_name,
-                title=job.title,
-                wait_id=wait.wait_id,
-                node=wait.node,
-                opened_at=wait.opened_at,
-                wait=_WAIT_ADAPTER.validate_json(wait.wait_json),
+        result: list[OpenWait] = []
+        for wait, job in rows:
+            try:
+                parsed = parse_wait(wait.wait_json)
+            except ValidationError as exc:
+                raise EngineError(
+                    f"Corrupt stored wait {wait.wait_id!r} on job {job.job_id}: {exc}"
+                ) from exc
+            result.append(
+                OpenWait(
+                    job_id=job.job_id,
+                    workflow=job.workflow,
+                    group=job.group_name,
+                    title=job.title,
+                    wait_id=wait.wait_id,
+                    node=wait.node,
+                    session_name=wait.session_name,
+                    opened_at=wait.opened_at,
+                    wait=parsed,
+                )
             )
-            for wait, job in rows
-        ]
+        return result
 
     def append_event[E: EventBase](self, job_id: UUID, event_cls: type[E], **fields: Any) -> E:
         """Atomically allocate the next per-job `seq` and insert a validated event record."""
@@ -661,8 +621,8 @@ class Store:
                 raise JobStateError(f"Job {job_id} has already ended")
             if job.desired_state not in allowed_from:
                 raise JobStateError(
-                    f"Cannot transition job {job_id} from {job.desired_state!r} "
-                    f"to {desired_state!r}"
+                    f"Cannot transition job {job_id} from {str(job.desired_state)!r} "
+                    f"to {str(desired_state)!r}"
                 )
             previous_state = job.desired_state
             had_error = job.last_error is not None
@@ -715,6 +675,7 @@ class Store:
         task_id: str,
         ordinal: int,
         wait_json: str,
+        session_name: str | None = None,
     ) -> bool:
         """Insert a wait row with `ON CONFLICT DO NOTHING`; return True iff newly inserted."""
         with self._engine.begin() as conn:
@@ -724,6 +685,7 @@ class Store:
                     job_id=job_id,
                     wait_id=wait_id,
                     node=node,
+                    session_name=session_name,
                     task_id=task_id,
                     ordinal=ordinal,
                     wait_json=wait_json,
@@ -906,16 +868,8 @@ class Store:
         turn_key: str,
         attempt: int,
         status: TurnTerminalStatus,
-        *,
-        error: str | None = None,
-        error_kind: str | None = None,
     ) -> bool:
         """Atomically transition an active (`reserved`/`running`) turn to a terminal status."""
-        values: dict[str, Any] = {"status": status, "completed_at": utc_now()}
-        if error is not None:
-            values["error"] = error
-        if error_kind is not None:
-            values["error_kind"] = error_kind
         with self._write_session() as session:
             result = session.exec(
                 update(TurnRecord)
@@ -925,7 +879,7 @@ class Store:
                     col(TurnRecord.attempt) == attempt,
                     col(TurnRecord.status).in_((TurnStatus.RESERVED, TurnStatus.RUNNING)),
                 )
-                .values(**values)
+                .values(status=status, completed_at=utc_now())
             )
             session.commit()
             return bool(result.rowcount)
@@ -999,25 +953,15 @@ class Store:
                 desired_state=job.desired_state,
             )
 
-    def update_turn_status(
-        self,
-        job_id: UUID,
-        turn_key: str,
-        attempt: int,
-        status: TurnStatus,
-        *,
-        error: str | None = None,
-        error_kind: str | None = None,
-    ) -> TurnRecord:
+    def mark_turn_failed(self, job_id: UUID, turn_key: str, attempt: int) -> TurnRecord:
+        """Mark a completed turn failed after post-turn validation rejects its outcome."""
         with self._write_session() as session:
             turn = session.get(TurnRecord, (job_id, turn_key, attempt))
             if turn is None:
                 raise LookupError(f"Unknown turn {turn_key!r} (attempt {attempt}) for job {job_id}")
-            turn.status = status
-            if error is not None:
-                turn.error = error
-            if error_kind is not None:
-                turn.error_kind = error_kind
+            turn.status = TurnStatus.FAILED
+            if turn.completed_at is None:
+                turn.completed_at = utc_now()
             session.commit()
             return turn
 
@@ -1033,7 +977,7 @@ class Store:
         """Persist a new remote device origin (`DuplicateDeviceError` on duplicate URL)."""
         clean_name = name.strip()
         if not clean_name:
-            raise ValueError("Device name cannot be blank")
+            raise InvalidDeviceError("Device name cannot be blank")
         clean_url = normalize_device_url(url)
         now = utc_now()
         record = DeviceRecord(

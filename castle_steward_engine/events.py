@@ -17,23 +17,11 @@ from pydantic import (
     ValidationError,
 )
 
+from castle_steward_engine.errors import ErrorKind, TurnTerminalStatus
 from castle_steward_engine.waits import NonBlankStr, Wait, WaitReply
 from castle_steward_engine.workflow import AgentSpec
 
 _EVENT_MODEL_CONFIG = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
-
-
-class ErrorKind(StrEnum):
-    TURN_FAILED = "turn_failed"
-    INCOMPLETE = "incomplete"
-    CANCELLED = "cancelled"
-    WORKFLOW_ERROR = "workflow_error"
-
-
-class TurnTerminalStatus(StrEnum):
-    COMPLETED = "completed"
-    FAILED = "failed"
-    CANCELLED = "cancelled"
 
 
 class TurnOutcome(StrEnum):
@@ -102,6 +90,7 @@ class _TurnEvent(EventBase):
     node: NonBlankStr
     session_name: NonBlankStr
     turn_key: NonBlankStr
+    turn_index: StrictInt = Field(ge=0)
     attempt: StrictInt = Field(ge=1)
     agent: AgentSpec
 

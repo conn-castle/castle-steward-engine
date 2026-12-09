@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -43,6 +44,7 @@ from castle_steward_coding.tools import (
     HumanFollowUpTriage,
     MergeGateDecision,
     RepairTriage,
+    TaskAssessment,
 )
 from castle_steward_engine import (
     AgentSpec,
@@ -248,15 +250,6 @@ class RunSetup(BaseModel):
     orchestrator: AgentSpec  # Resolved agent for coordinate, triage_repair, and merge_gate
 
 
-class TaskClassification(BaseModel):
-    """Orchestrator classification: difficulty level and rationale."""
-
-    model_config = _STATE_MODEL_CONFIG
-
-    difficulty: Difficulty  # Classified task difficulty (low, medium, or high)
-    rationale: NonBlankStr  # Concise justification for difficulty choice
-
-
 class Finding(BaseModel):
     """Code review finding with a stable, deterministic identifier."""
 
@@ -348,14 +341,6 @@ class CodeRevision(BaseModel):
     human_triage: HumanFollowUpTriage | None = None  # Post-human-review delta triage
 
 
-class MergeApproval(BaseModel):
-    """Human decision on an `ask_pr_approval` wait, persisted on the PR shipment attempt."""
-
-    model_config = _STATE_MODEL_CONFIG
-
-    approved: bool  # Whether the human approved merging this shipment
-
-
 class PrCommentStatus(BaseModel):
     """Coder's recorded disposition for a specific GitHub PR comment snapshot."""
 
@@ -364,6 +349,12 @@ class PrCommentStatus(BaseModel):
     comment: PrComment  # Exact PR comment snapshot (id + version) that was answered
     disposition: Disposition  # Coder disposition ('fixed', 'deferred', or 'disagreed')
     reason: NonBlankStr | None = None  # Justification (required for deferred/disagreed)
+
+    @model_validator(mode="after")
+    def _require_reason_unless_fixed(self) -> PrCommentStatus:
+        if self.disposition != "fixed" and self.reason is None:
+            raise ValueError(f"disposition={self.disposition!r} requires a non-empty reason")
+        return self
 
     def reply_body(self, head_sha: str) -> str:
         """Render the deterministic GitHub reply text citing `head_sha` for fixes."""
@@ -402,7 +393,7 @@ class PrAttempt(BaseModel):
     readiness: PrReadiness | None = None  # GitHub check/mergeability snapshot for this shipment
     context_ref: _NonEmptyStr | None = None  # Workspace-relative mirror path for merge-gate context
     verdict: MergeGateDecision | None = None  # merge_gate decision for this shipment
-    approval: MergeApproval | None = None  # Human ask_pr_approval decision for this shipment
+    approval: PrApprovalAction | None = None  # Human ask_pr_approval decision for this shipment
     merge: MergeResult | None = None  # merge_exact_head / verify_merge / cleanup outcome
 
 
@@ -431,6 +422,15 @@ class PullRequest(BaseModel):
         return PullRequest(number=self.number, attempts=(*self.attempts[:-1], updated))
 
 
+class RepairCause(BaseModel):
+    """Structured cause explaining why the latest PR attempt requires resolution or escalation."""
+
+    model_config = _STATE_MODEL_CONFIG
+
+    kind: Literal["readiness_changed", "gate_verdict", "pr_not_ready", "pr_comments"]
+    details: tuple[str, ...] = ()
+
+
 class EscalationRecord(BaseModel):
     """Recorded human PR escalation pause and reply."""
 
@@ -438,7 +438,7 @@ class EscalationRecord(BaseModel):
 
     revision: int = Field(ge=0)  # Revision index active when escalation paused
     attempt: int = Field(ge=0)  # PR attempt count active when escalation paused
-    reason: NonBlankStr  # Failure reason presented to the human
+    cause: RepairCause  # Structured failure cause presented to the human
     action: PrEscalationAction  # Human escalation decision
     instructions: NonBlankStr | None = None  # Optional live human escalation note/instructions
 
@@ -456,7 +456,6 @@ class ReviewEscalationRecord(BaseModel):
 
     revision: int = Field(ge=0)
     head_sha: NonBlankStr
-    reason: NonBlankStr
     action: ReviewEscalationAction
     instructions: NonBlankStr | None = None
 
@@ -486,15 +485,6 @@ class RetryCounters(BaseModel):
     # Auto PR resolutions since start or last human retry (includes the retry resolution itself)
     auto_resolutions: int = Field(default=0, ge=0)
     readiness_checks: int = Field(default=0, ge=0)  # Merge readiness bounces since start or retry
-
-
-class RepairCause(BaseModel):
-    """Structured cause explaining why the latest PR attempt requires resolution or escalation."""
-
-    model_config = _STATE_MODEL_CONFIG
-
-    kind: Literal["readiness_changed", "gate_verdict", "pr_not_ready", "pr_comments"]
-    details: tuple[str, ...] = ()
 
 
 class VerifiedCommit(BaseModel):
@@ -700,7 +690,7 @@ class CodeStateBase(WorkflowState):
     """Shared coordination channel for code-stage workflows."""
 
     input: _TaskInput
-    coordination: TaskClassification | None = None  # Task difficulty and rationale
+    coordination: TaskAssessment | None = None  # Task difficulty and rationale
 
     @property
     def task_text(self) -> str:
@@ -757,9 +747,12 @@ class ShipStateBase(WorkflowState):
             excluded[bucket].add(posted.reply_id)
         return excluded
 
-    def open_pr_comments(self) -> tuple[PrComment, ...]:
+    def open_pr_comments(
+        self, comments: Sequence[PrComment] | None = None
+    ) -> tuple[PrComment, ...]:
         answered = {r.comment.key for r in self.pr_comment_responses}
-        return tuple(c for c in self.pr_comments if c.key not in answered)
+        source = self.pr_comments if comments is None else comments
+        return tuple(c for c in source if c.key not in answered)
 
     def open_required_pr_comments(self) -> tuple[PrComment, ...]:
         return tuple(c for c in self.open_pr_comments() if c.required)

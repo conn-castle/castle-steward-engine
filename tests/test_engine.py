@@ -173,7 +173,8 @@ def test_fanout_parallel_ask_partial_reply_exclusivity_and_loop(tmp_path: Path) 
         assert st.phase == "waiting" and len(st.pending_waits) == 2
         w1, w2 = st.pending_waits
         assert all(isinstance(w.wait, waits.TextWait) for w in (w1, w2))
-        assert {w.wait.context for w in (w1, w2)} == {"Session: w-x", "Session: w-y"}
+        assert {w.session_name for w in (w1, w2)} == {"w-x", "w-y"}
+        assert all(w.wait.context is None for w in (w1, w2))
         for bad_reply in ("bare", {"text": "   "}):
             with pytest.raises(ValidationError):
                 eng.reply(jid, w1.wait_id, bad_reply)  # type: ignore[arg-type]
@@ -731,7 +732,11 @@ def test_ask_session_payload_and_cli_inspect_waits(
         assert cli_main(["--state-dir", str(st_dir), "inspect", str(jid), "--waits"]) == 0
         (w,) = json.loads(capsys.readouterr().out)
         assert w["node"] == "decide" and w["wait"]["type"] == "text"
-        assert w["wait"]["question"] == "clarify?" and w["wait"]["context"] == "Session: lead"
+        assert (
+            w["wait"]["question"] == "clarify?"
+            and w["wait"]["context"] is None
+            and w["session_name"] == "lead"
+        )
         stale_rc = cli_main(
             [
                 "--state-dir",
@@ -1027,9 +1032,8 @@ def test_agent_ask_all_wait_types(tmp_path: Path) -> None:
         for _tool, _args, wait_cls, good in cases:
             pw = eng.run(jid).pending_waits[0]
             assert isinstance(pw.wait, wait_cls)
-            assert pw.wait.context == (
-                "Session: w\n\nCtx" if wait_cls is waits.TextWait else "Session: w"
-            )
+            assert pw.session_name == "w"
+            assert pw.wait.context == ("Ctx" if wait_cls is waits.TextWait else None)
             if wait_cls is waits.ChoiceWait:
                 with pytest.raises(ValidationError):
                     eng.reply(jid, pw.wait_id, {"choice": "x"})
@@ -1265,6 +1269,33 @@ def test_check_active_jobs_flags_breaking_changes_without_false_alarms(tmp_path:
             session.commit()
         assert eng.check_active_jobs().ok is True
 
+    # Ended job with incompatible checkpoint schema degrades cleanly on inspect & resolve_job_diff.
+    g_v1: Graph[_V1State] = Graph()
+    g_v1.step("set_note", lambda _s, _j: {"note": "not-an-int"})
+    g_v1.wait("gate", ask=lambda _s: waits.TextWait(question="ok?"), then=lambda _s, _r: {})
+    g_v1.entry("set_note").edge("set_note", "gate").edge("gate", END)
+    g_v2: Graph[_RetypedFieldState] = Graph()
+    g_v2.step("set_note", lambda _s, _j: {})
+    g_v2.wait("gate", ask=lambda _s: waits.TextWait(question="ok?"), then=lambda _s, _r: {})
+    g_v2.entry("set_note").edge("set_note", "gate").edge("gate", END)
+    wf_v1 = Workflow(name="steps", input=DemoInput, state=_V1State, graph=g_v1)
+    wf_v2 = Workflow(
+        name="steps",
+        input=DemoInput,
+        state=_RetypedFieldState,
+        graph=g_v2,
+        diff=lambda _s: waits.WorkingTreeDiff(repo=tmp_path),
+    )
+    ended_dir = tmp_path / "ended_compat"
+    with Engine(state_dir=ended_dir, workflows={"steps": wf_v1}) as eng:
+        ejid = eng.start("steps", {"items": ["a"]}).job_id
+        assert eng.run(ejid).phase == "waiting"
+        assert eng.abandon(ejid).phase == "abandoned"
+    with Engine(state_dir=ended_dir, workflows={"steps": wf_v2}, create=False) as eng:
+        status = eng.inspect(ejid)
+        assert status.phase == "abandoned" and status.state is None and status.diff is None
+        assert eng.resolve_job_diff(ejid) is None
+
 
 def test_structured_warnings_and_turn_errors(tmp_path: Path) -> None:
     from castle_steward_engine.events import (
@@ -1338,8 +1369,7 @@ def test_structured_warnings_and_turn_errors(tmp_path: Path) -> None:
         assert failed_turns[0].al_invocation_id is not None
 
         db_turn = eng.store.get_latest_turn(jid, failed_turns[0].turn_key)
-        assert db_turn is not None and db_turn.error_kind == "turn_failed"
-        assert db_turn.error is not None and "429" in db_turn.error
+        assert db_turn is not None and db_turn.status == "failed"
 
         job_failed = [e for e in evs if isinstance(e, JobFailedEvent)]
         assert len(job_failed) == 1

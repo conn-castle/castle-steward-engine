@@ -47,8 +47,9 @@ class PendingWait(BaseModel):
 
     wait_id: str
     node: NonBlankStr
+    session_name: NonBlankStr | None = None
     answered: bool = False
-    opened_at: str | None = None
+    opened_at: str
     wait: Wait
 
 
@@ -63,6 +64,7 @@ class OpenWait(BaseModel):
     title: str | None = None
     wait_id: str
     node: NonBlankStr
+    session_name: NonBlankStr | None = None
     opened_at: str
     wait: Wait
 

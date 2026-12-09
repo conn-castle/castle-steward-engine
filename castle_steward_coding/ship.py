@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import os
 import shutil
-import tempfile
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -18,7 +16,7 @@ from castle_steward_coding.roles import (
     revision_of,
     setup_of,
 )
-from castle_steward_engine import END, Graph, JobInfo, Turn
+from castle_steward_engine import END, Graph, JobInfo, Turn, atomic_write_text
 
 _READ_ONLY_FILE_MODE = 0o444
 PROBE_ARTIFACT_NAME = "probe.md"
@@ -48,36 +46,13 @@ def require_ignored_artifact_path(checkout: Path, mirror_root: Path, rel_path: P
         )
 
 
-def _atomic_write_text(path: Path, content: str, *, read_only: bool = False) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            "w",
-            encoding="utf-8",
-            dir=path.parent,
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as fh:
-            tmp_path = Path(fh.name)
-            fh.write(content)
-        if read_only:
-            os.chmod(tmp_path, _READ_ONLY_FILE_MODE)
-        os.replace(tmp_path, path)
-    except BaseException:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
-        raise
-
-
 def _write_artifact(
     checkout: Path, mirror_root: Path, job: JobInfo, name: str, content: str
 ) -> str:
-    _atomic_write_text(job.artifacts_dir / name, content, read_only=False)
+    atomic_write_text(job.artifacts_dir / name, content)
     rel_path = artifact_mirror_rel_path(mirror_root, job.job_id, name)
     require_ignored_artifact_path(checkout, mirror_root, rel_path)
-    _atomic_write_text(checkout / rel_path, content, read_only=True)
+    atomic_write_text(checkout / rel_path, content, mode=_READ_ONLY_FILE_MODE)
     return rel_path.as_posix()
 
 
@@ -130,13 +105,12 @@ def _step_check_readiness(state: models.ShipStateBase, job: JobInfo) -> dict[str
         excluded_reply_ids=state.excluded_reply_ids(),
     )
     updated_pr = pr.update_current(readiness=readiness)
-    preview_state = models.validated_replace(state, pr=updated_pr, pr_comments=comments)
     context_ref = _write_artifact(
         state.input.checkout,
         cfg.artifact_mirror_dir,
         job,
         _MERGE_CONTEXT_ARTIFACT_TEMPLATE.format(attempt=len(updated_pr.attempts)),
-        prompts.render_merge_gate_context(preview_state, updated_pr),
+        prompts.render_merge_gate_context(state, updated_pr, pr_comments=comments),
     )
     return {
         "pr": updated_pr.update_current(context_ref=context_ref),
@@ -222,15 +196,14 @@ def _route_merge_gate(state: models.ShipStateBase) -> str:
 
 
 def _route_approval(state: models.ShipStateBase) -> str:
-    return (
-        "merge"
-        if (state.pr and state.pr.current.approval and state.pr.current.approval.approved)
-        else "stop"
-    )
+    approval = _pr(state).current.approval
+    assert approval is not None
+    return "merge" if approval is models.PrApprovalAction.APPROVE else "stop"
 
 
 def _route_escalation(state: models.ShipStateBase) -> str:
-    action = state.escalations[-1].action if state.escalations else models.PrEscalationAction.RETRY
+    assert state.escalations
+    action = state.escalations[-1].action
     if action is models.PrEscalationAction.ABORT:
         return "stop"
     if action is models.PrEscalationAction.RECHECK:

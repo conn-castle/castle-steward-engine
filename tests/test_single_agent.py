@@ -211,19 +211,16 @@ def test_single_agent_entry_point_and_assignment_boundaries() -> None:
         AssignedReviewer(profile="r2", agent=spec),
     )
     with pytest.raises(ValidationError):
-        Assignment(coder_profile="c", coder=spec, reviewers=one, summary="s")
+        Assignment(coder_profile="c", coder=spec, reviewers=one)
     for bad_reviewers in ((), two):
         with pytest.raises(ValidationError):
-            SingleAgentAssignment(
-                coder_profile="single_agent", coder=spec, reviewers=bad_reviewers, summary="s"
-            )
+            SingleAgentAssignment(coder_profile="single_agent", coder=spec, reviewers=bad_reviewers)
     other = AgentSpec(agent="codex", model="other-model")
     with pytest.raises(ValidationError, match="must match coder"):
         SingleAgentAssignment(
             coder_profile="single_agent",
             coder=spec,
             reviewers=(AssignedReviewer(profile="single_reviewer", agent=other),),
-            summary="s",
         )
 
 

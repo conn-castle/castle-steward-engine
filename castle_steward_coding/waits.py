@@ -130,7 +130,6 @@ def on_code_review_stuck(state: models.WorkflowState, reply: waits.ChoiceReply) 
             models.ReviewEscalationRecord(
                 revision=state.revision,
                 head_sha=rev.head_sha,
-                reason=_code_review_stuck_reason(state),
                 action=action,
                 instructions=reply.note,
             )
@@ -261,17 +260,13 @@ def on_pr_approval(state: models.ShipStateBase, reply: waits.ChoiceReply) -> dic
     """Update the current PR attempt with the human merge approval decision."""
     pr = _require_pr(state)
     action = models.PrApprovalAction(reply.choice)
-    return {
-        "pr": pr.update_current(
-            approval=models.MergeApproval(approved=action is models.PrApprovalAction.APPROVE)
-        )
-    }
+    return {"pr": pr.update_current(approval=action)}
 
 
-def _pr_stuck_reason(state: models.ShipStateBase) -> str:
+def _require_repair_cause(state: models.ShipStateBase) -> models.RepairCause:
     cause = state.repair_cause()
     assert cause is not None
-    return prompts.format_repair_cause(cause)
+    return cause
 
 
 def _format_open_pr_comment(comment: github.PrComment) -> str:
@@ -284,7 +279,8 @@ def _format_open_pr_comment(comment: github.PrComment) -> str:
 def ask_pr_stuck(state: models.ShipStateBase) -> waits.ChoiceWait:
     """Prompt the human when PR shipping, checks, comments, or merge gets stuck."""
     pr, attempt, readiness = _require_pr_readiness(state)
-    reason = _pr_stuck_reason(state)
+    cause = _require_repair_cause(state)
+    reason = prompts.format_repair_cause(cause)
     question = (
         f"PR #{readiness.pr_number} is stuck: {readiness.title}"
         if readiness.title
@@ -298,7 +294,7 @@ def ask_pr_stuck(state: models.ShipStateBase) -> waits.ChoiceWait:
             f"revision {state.revision}, attempt {len(pr.attempts)})"
         ),
     ]
-    if attempt.verdict is not None and attempt.verdict.reason != reason:
+    if attempt.verdict is not None and cause.kind != "gate_verdict":
         lines.append(f"Merge gate verdict ({attempt.verdict.decision}): {attempt.verdict.reason}")
     return waits.ChoiceWait(
         question=question,
@@ -337,7 +333,7 @@ def on_pr_stuck(state: models.ShipStateBase, reply: waits.ChoiceReply) -> dict[s
             models.EscalationRecord(
                 revision=state.revision,
                 attempt=len(pr.attempts),
-                reason=_pr_stuck_reason(state),
+                cause=_require_repair_cause(state),
                 action=action,
                 instructions=reply.note,
             )

@@ -16,6 +16,7 @@ from pydantic import (
     StrictBool,
     StrictInt,
     StringConstraints,
+    TypeAdapter,
     ValidationInfo,
     model_validator,
 )
@@ -292,6 +293,8 @@ Wait = Annotated[
     Field(discriminator="type"),
 ]
 _WAIT_TYPES = (TextWait, ChoiceWait, CodeReviewWait, HtmlReviewWait)
+_CODE_DIFF_TYPES = (CommitDiff, WorkingTreeDiff, PatchFile)
+_WAIT_ADAPTER: TypeAdapter[Wait] = TypeAdapter(Wait)
 
 
 # --- Concrete human reply outputs ---
@@ -383,6 +386,16 @@ def is_wait(value: Any) -> TypeIs[Wait]:
     return type(value) in _WAIT_TYPES
 
 
+def is_code_diff(value: Any) -> TypeIs[CodeDiff]:
+    """Return True iff `value` is an exact instance of a supported `CodeDiff` variant."""
+    return type(value) in _CODE_DIFF_TYPES
+
+
+def parse_wait(raw_json: str) -> Wait:
+    """Validate and deserialize a JSON-encoded `Wait` payload."""
+    return _WAIT_ADAPTER.validate_json(raw_json)
+
+
 def validate_wait_reply(wait: Wait, value: Any) -> WaitReply:
     """Validate raw reply `value` against the concrete reply type for `wait`."""
     match wait:
@@ -424,4 +437,6 @@ __all__ = [
     "Wait",
     "WaitReply",
     "WorkingTreeDiff",
+    "is_code_diff",
+    "parse_wait",
 ]

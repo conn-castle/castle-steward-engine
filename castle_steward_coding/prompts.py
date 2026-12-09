@@ -148,13 +148,14 @@ def _render_escalations_section(state: ShipStateBase) -> str:
         return ""
     entries: list[str] = []
     for e in state.escalations:
+        reason = format_repair_cause(e.cause)
         if e.instructions is not None:
             entries.append(
                 tpl.MERGE_CONTEXT_ESCALATION_LINE_WITH_INSTRUCTIONS.format(
                     revision=e.revision,
                     action=e.action,
                     instructions=e.instructions,
-                    reason=e.reason,
+                    reason=reason,
                 )
             )
         else:
@@ -162,7 +163,7 @@ def _render_escalations_section(state: ShipStateBase) -> str:
                 tpl.MERGE_CONTEXT_ESCALATION_LINE.format(
                     revision=e.revision,
                     action=e.action,
-                    reason=e.reason,
+                    reason=reason,
                 )
             )
     return _render(tpl.MERGE_CONTEXT_ESCALATIONS_SECTION, entries="\n".join(entries))
@@ -233,8 +234,10 @@ def _format_pr_comments(items: Sequence[PrComment]) -> str:
     return "\n".join(blocks)
 
 
-def _render_open_pr_comments_section(state: ShipStateBase) -> str:
-    items = state.open_pr_comments()
+def _render_open_pr_comments_section(
+    state: ShipStateBase, pr_comments: Sequence[PrComment] | None = None
+) -> str:
+    items = state.open_pr_comments(pr_comments)
     if not items:
         return ""
     return _render(tpl.MERGE_CONTEXT_OPEN_PR_COMMENTS_SECTION, entries=_format_pr_comments(items))
@@ -279,7 +282,12 @@ def _render_human_review_follow_up_section(state: ShipStateBase) -> str:
     )
 
 
-def render_merge_gate_context(state: ShipStateBase, pr: PullRequest) -> str:
+def render_merge_gate_context(
+    state: ShipStateBase,
+    pr: PullRequest,
+    *,
+    pr_comments: Sequence[PrComment] | None = None,
+) -> str:
     """Render the per-attempt Markdown context artifact read by `merge_gate`."""
     readiness = pr.current.readiness
     pr_head_sha = readiness.head_sha if readiness else pr.current.head_sha
@@ -292,7 +300,7 @@ def render_merge_gate_context(state: ShipStateBase, pr: PullRequest) -> str:
         _render_human_review_follow_up_section(state),
         _render_findings_section(tpl.MERGE_CONTEXT_UNRESOLVED_SECTION, state.unresolved_findings()),
         _render_findings_section(tpl.MERGE_CONTEXT_DEFERRED_SECTION, state.deferred_findings()),
-        _render_open_pr_comments_section(state),
+        _render_open_pr_comments_section(state, pr_comments=pr_comments),
         _render_pr_comment_statuses_section(
             tpl.MERGE_CONTEXT_DEFERRED_PR_COMMENTS_SECTION, state.deferred_pr_comments()
         ),

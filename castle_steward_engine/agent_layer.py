@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import json
 import subprocess
 import threading
 import time
@@ -163,11 +162,39 @@ class _QuotaResponse(_WireModel):
     results: list[_QuotaResult]
 
 
-def _configured_opt(cfg: object) -> object:
-    if not isinstance(cfg, dict):
-        return None
-    raw = cfg.get("configured")
-    return (raw.strip() or None) if isinstance(raw, str) else raw
+class _FieldOption(_WireModel):
+    configured: str = ""
+
+
+class _CapabilityOption(_WireModel):
+    supported: bool = False
+
+
+class _AgentOption(_WireModel):
+    agent: NonBlankStr
+    available: bool = False
+    model: _FieldOption = Field(default_factory=_FieldOption)
+    reasoning_effort: _FieldOption = Field(default_factory=_FieldOption)
+    session_mcp_servers: _CapabilityOption = Field(default_factory=_CapabilityOption)
+    session_skills: _CapabilityOption = Field(default_factory=_CapabilityOption)
+
+
+class _OptionsResponse(_WireModel):
+    agents: list[_AgentOption] = Field(default_factory=list)
+
+
+def _parse_dispatch_result(
+    stdout: str, *, returncode: int | None = None, stderr: str = ""
+) -> DispatchResult:
+    try:
+        return DispatchResult.model_validate_json(stdout)
+    except ValidationError as exc:
+        raise AgentLayerError(
+            f"Invalid al dispatch result payload: {exc}",
+            returncode=returncode,
+            stdout=stdout,
+            stderr=stderr,
+        ) from exc
 
 
 def _window_pace(w: _QuotaWindow, now: datetime | None) -> float | None:
@@ -363,25 +390,25 @@ class AgentLayer:
 
     def options(self, workdir: Path | None = None) -> dict[str, AvailableAgent]:
         proc = self._run(["options"], workdir=workdir)
-        data = json.loads(proc.stdout)
-        if not isinstance(data, dict):
-            raise AgentLayerError("Expected JSON object from al dispatch options")
+        try:
+            response = _OptionsResponse.model_validate_json(proc.stdout)
+        except ValidationError as exc:
+            raise AgentLayerError(
+                f"Invalid al dispatch options payload: {exc}",
+                returncode=proc.returncode,
+                stdout=proc.stdout,
+                stderr=proc.stderr,
+            ) from exc
         result: dict[str, AvailableAgent] = {}
-        for entry in data.get("agents", []):
-            if not isinstance(entry, dict) or not entry.get("available"):
+        for entry in response.agents:
+            if not entry.available:
                 continue
-            mcp_cfg = entry.get("session_mcp_servers")
-            session_mcp = bool(isinstance(mcp_cfg, dict) and mcp_cfg.get("supported"))
-            skills_cfg = entry.get("session_skills")
-            session_skills = bool(isinstance(skills_cfg, dict) and skills_cfg.get("supported"))
-            agent = AvailableAgent.model_validate(
-                {
-                    "agent": str(entry["agent"]),
-                    "default_model": _configured_opt(entry.get("model")),
-                    "default_reasoning_effort": _configured_opt(entry.get("reasoning_effort")),
-                    "session_mcp": session_mcp,
-                    "session_skills": session_skills,
-                }
+            agent = AvailableAgent(
+                agent=entry.agent,
+                default_model=entry.model.configured.strip() or None,
+                default_reasoning_effort=entry.reasoning_effort.configured.strip() or None,
+                session_mcp=entry.session_mcp_servers.supported,
+                session_skills=entry.session_skills.supported,
             )
             result[agent.agent] = agent
         return result
@@ -405,7 +432,8 @@ class AgentLayer:
         return _to_quota_snapshot(response)
 
     def reserve_start(self, workdir: Path) -> DispatchResult:
-        return DispatchResult.model_validate_json(self._run(["reserve"], workdir=workdir).stdout)
+        proc = self._run(["reserve"], workdir=workdir)
+        return _parse_dispatch_result(proc.stdout, returncode=proc.returncode, stderr=proc.stderr)
 
     def start(
         self,
@@ -449,7 +477,7 @@ class AgentLayer:
         )
         if proc.returncode == EXIT_RESERVATION_ALREADY_STARTED:
             return self.inspect(workdir, invocation_id)
-        return DispatchResult.model_validate_json(proc.stdout)
+        return _parse_dispatch_result(proc.stdout, returncode=proc.returncode, stderr=proc.stderr)
 
     def reserve_continue(self, workdir: Path, handle: str) -> DispatchResult:
         try:
@@ -471,7 +499,7 @@ class AgentLayer:
                     stderr=exc.stderr,
                 ) from exc
             raise
-        return DispatchResult.model_validate_json(proc.stdout)
+        return _parse_dispatch_result(proc.stdout, returncode=proc.returncode, stderr=proc.stderr)
 
     def continue_session(
         self,
@@ -494,7 +522,7 @@ class AgentLayer:
         )
         if proc.returncode == EXIT_RESERVATION_ALREADY_STARTED:
             return self.inspect(workdir, reservation_id)
-        return DispatchResult.model_validate_json(proc.stdout)
+        return _parse_dispatch_result(proc.stdout, returncode=proc.returncode, stderr=proc.stderr)
 
     def wait(self, workdir: Path, invocation_id: str) -> DispatchResult:
         cmd = [
@@ -513,7 +541,7 @@ class AgentLayer:
             )
             if returncode == 0:
                 unexpected_deaths = 0
-                outcome = DispatchResult.model_validate_json(stdout)
+                outcome = _parse_dispatch_result(stdout, returncode=returncode, stderr=stderr)
                 if outcome.condition_met is not False:
                     return outcome
                 continue
@@ -535,8 +563,8 @@ class AgentLayer:
 
     def cancel(self, workdir: Path, invocation_id: str) -> DispatchResult:
         proc = self._run(["cancel", invocation_id], workdir=workdir)
-        return DispatchResult.model_validate_json(proc.stdout)
+        return _parse_dispatch_result(proc.stdout, returncode=proc.returncode, stderr=proc.stderr)
 
     def inspect(self, workdir: Path, invocation_id: str) -> DispatchResult:
         proc = self._run(["inspect", invocation_id], workdir=workdir)
-        return DispatchResult.model_validate_json(proc.stdout)
+        return _parse_dispatch_result(proc.stdout, returncode=proc.returncode, stderr=proc.stderr)

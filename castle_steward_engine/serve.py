@@ -39,17 +39,22 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from castle_steward_engine.errors import (
     DuplicateDeviceError,
     EngineError,
+    InvalidDeviceError,
     JobBusyError,
     JobNotFoundError,
     JobStateError,
+    ReviewLaunchError,
+    ReviewRequestError,
+    ReviewUnavailableError,
     StaleWaitError,
     UnknownWaitError,
     WorkflowNotFoundError,
 )
 from castle_steward_engine.review_bridge import ReviewBridge
 from castle_steward_engine.status import Phase
-from castle_steward_engine.store import normalize_device_url
+from castle_steward_engine.store import Store
 from castle_steward_engine.supervisor import Supervisor
+from castle_steward_engine.urls import is_loopback_host, normalize_device_url
 from castle_steward_engine.waits import NonBlankStr, is_safe_artifact_name
 
 logger = logging.getLogger(__name__)
@@ -124,14 +129,19 @@ class _JobEventsQuery(BaseModel):
     limit: int = Field(default=500, ge=1, le=2000)
 
 
-def is_loopback_host(host: str) -> bool:
-    """Return True iff `host` is `localhost` or a loopback IPv4/IPv6 literal."""
-    cleaned = host.strip().lower().strip("[]")
-    if cleaned == "localhost":
-        return True
-    with suppress(ValueError):
-        return ipaddress.ip_address(cleaned).is_loopback
-    return False
+class _TailscalePeer(BaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    OS: str | None = None
+    DNSName: str | None = None
+    HostName: str | None = None
+    Online: bool = False
+
+
+class _TailscaleStatus(BaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    Peer: dict[str, Any] | None = None
 
 
 def validate_bind_host(host: str, *, allow_non_loopback: bool) -> None:
@@ -184,12 +194,12 @@ async def _validate_body[M: BaseModel](model_cls: type[M], request: Request) -> 
 _MAX_ARTIFACT_VIEW_BYTES = 512 * 1024
 
 
-def _read_job_artifact(store: Any, job_id: UUID, name: str) -> str:
+def _read_job_artifact(store: Store, job_id: UUID, name: str) -> str:
     """Read a plain non-symlink file from `job_id`'s canonical artifacts directory."""
     store.get_job(job_id)
     if not is_safe_artifact_name(name):
         raise HTTPException(status_code=400, detail="Invalid artifact filename")
-    artifacts_dir = store.job_dir.artifacts_root / str(job_id)
+    artifacts_dir = store.job_dir.artifacts_path(job_id)
     target = artifacts_dir / name
     if (
         not artifacts_dir.is_dir()
@@ -271,19 +281,6 @@ def _initial_sse_frame(latest: int, last_event_id: str | None) -> tuple[int, dic
     }
 
 
-def _parse_tailscale_peer(peer: Any, existing_urls: set[str]) -> dict[str, Any] | None:
-    if not isinstance(peer, dict) or str(peer.get("OS") or "").lower() in ("ios", "android"):
-        return None
-    dns = str(peer.get("DNSName") or "").rstrip(".").lower()
-    if not dns:
-        return None
-    url = f"https://{dns}"
-    if url in existing_urls:
-        return None
-    name = str(peer.get("HostName") or dns.split(".", 1)[0]).strip() or dns
-    return {"name": name, "url": url, "online": bool(peer.get("Online"))}
-
-
 def _discover_tailscale_peers(existing_urls: set[str]) -> list[dict[str, Any]]:
     """Best-effort Tailscale peer discovery via `tailscale status --json`."""
     ts = shutil.which("tailscale")
@@ -300,18 +297,26 @@ def _discover_tailscale_peers(existing_urls: set[str]) -> list[dict[str, Any]]:
         logger.warning("tailscale status exited with code %s", proc.returncode)
         return []
     try:
-        data = json.loads(proc.stdout)
-    except json.JSONDecodeError as exc:
-        logger.warning("Invalid JSON from tailscale status: %s", exc)
+        status = _TailscaleStatus.model_validate_json(proc.stdout)
+    except ValidationError as exc:
+        logger.warning("Invalid tailscale status payload: %s", exc)
         return []
-    raw_peers = data.get("Peer") if isinstance(data, dict) else None
-    if not isinstance(raw_peers, dict):
-        return []
-    peers = [
-        entry
-        for peer in raw_peers.values()
-        if (entry := _parse_tailscale_peer(peer, existing_urls)) is not None
-    ]
+    peers: list[dict[str, Any]] = []
+    for raw_peer in (status.Peer or {}).values():
+        try:
+            peer = _TailscalePeer.model_validate(raw_peer)
+        except ValidationError:
+            continue
+        if (peer.OS or "").lower() in ("ios", "android"):
+            continue
+        dns = (peer.DNSName or "").rstrip(".").lower()
+        if not dns:
+            continue
+        url = f"https://{dns}"
+        if url in existing_urls:
+            continue
+        name = ((peer.HostName or "") or dns.split(".", 1)[0]).strip() or dns
+        peers.append({"name": name, "url": url, "online": peer.Online})
     return sorted(peers, key=lambda item: (not item["online"], item["name"].lower()))
 
 
@@ -324,7 +329,7 @@ def _validate_cors_settings(settings: ServeSettings) -> tuple[list[str], str | N
             raise EngineError("Wildcard '*' is not allowed in --allow-origin")
         try:
             normalized.append(normalize_device_url(stripped))
-        except ValueError as exc:
+        except InvalidDeviceError as exc:
             raise EngineError(f"Invalid --allow-origin {raw!r}: {exc}") from exc
     regex = settings.allowed_origin_regex
     if regex is not None:
@@ -355,37 +360,14 @@ class _ApiHandlers:
         return JSONResponse(
             {
                 "self": {"name": self._device_name},
-                "devices": [
-                    {
-                        "device_id": str(r.device_id),
-                        "name": r.name,
-                        "url": r.url,
-                        "created_at": r.created_at,
-                        "updated_at": r.updated_at,
-                    }
-                    for r in rows
-                ],
+                "devices": [r.model_dump(mode="json") for r in rows],
             }
         )
 
     async def post_devices(self, request: Request) -> Response:
         payload = await _validate_body(AddDeviceRequest, request)
-        try:
-            row = await run_in_threadpool(
-                self._supervisor.store.add_device, payload.name, payload.url
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        return JSONResponse(
-            {
-                "device_id": str(row.device_id),
-                "name": row.name,
-                "url": row.url,
-                "created_at": row.created_at,
-                "updated_at": row.updated_at,
-            },
-            status_code=201,
-        )
+        row = await run_in_threadpool(self._supervisor.store.add_device, payload.name, payload.url)
+        return JSONResponse(row.model_dump(mode="json"), status_code=201)
 
     async def delete_device(self, request: Request) -> Response:
         device_id: UUID = request.path_params["device_id"]
@@ -488,46 +470,28 @@ class _ApiHandlers:
         job_id: UUID = request.path_params["job_id"]
         wait_id: str = request.path_params["wait_id"]
         return_url, use_tailscale = self._review_launch_options(request, job_id)
-        try:
-            url = await run_in_threadpool(
-                self._bridge.open_review,
-                job_id,
-                wait_id,
-                return_url=return_url,
-                tailscale=use_tailscale,
-            )
-        except EngineError:
-            raise
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except RuntimeError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        url = await run_in_threadpool(
+            self._bridge.open_review,
+            job_id,
+            wait_id,
+            return_url=return_url,
+            tailscale=use_tailscale,
+        )
         return JSONResponse({"url": url})
 
     async def post_open_diff(self, request: Request) -> Response:
         job_id: UUID = request.path_params["job_id"]
         return_url, use_tailscale = self._review_launch_options(request, job_id)
-        try:
-            diff = await run_in_threadpool(self._supervisor.engine.resolve_job_diff, job_id)
-            if diff is None:
-                raise ValueError("Job has no diff to display")
-            url = await run_in_threadpool(
-                self._bridge.open_diff,
-                job_id,
-                diff,
-                return_url=return_url,
-                tailscale=use_tailscale,
-            )
-        except EngineError:
-            raise
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except RuntimeError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        diff = await run_in_threadpool(self._supervisor.engine.resolve_job_diff, job_id)
+        if diff is None:
+            raise ReviewRequestError("Job has no diff to display")
+        url = await run_in_threadpool(
+            self._bridge.open_diff,
+            job_id,
+            diff,
+            return_url=return_url,
+            tailscale=use_tailscale,
+        )
         return JSONResponse({"url": url})
 
     async def post_control(self, request: Request, *, action: str) -> Response:
@@ -682,6 +646,8 @@ def create_app(
         middleware=middlewares,
         exception_handlers={
             HTTPException: _http_exception_handler,
+            InvalidDeviceError: _json_error_handler(422),
+            ReviewRequestError: _json_error_handler(400),
             JobNotFoundError: _json_error_handler(404),
             WorkflowNotFoundError: _json_error_handler(404),
             UnknownWaitError: _json_error_handler(404),
@@ -689,6 +655,8 @@ def create_app(
             JobStateError: _json_error_handler(409),
             JobBusyError: _json_error_handler(409),
             StaleWaitError: _json_error_handler(409),
+            ReviewLaunchError: _json_error_handler(502),
+            ReviewUnavailableError: _json_error_handler(503),
         },
     )
 

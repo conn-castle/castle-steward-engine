@@ -77,15 +77,22 @@ class _AssignmentBase(BaseModel):
     coder_profile: NonBlankStr
     coder: AgentSpec
     reviewers: tuple[AssignedReviewer, ...]
-    summary: NonBlankStr
 
 
 class Assignment(_AssignmentBase):
     """Deterministic coder and cross-family reviewer assignment for a job."""
 
     reviewers: tuple[AssignedReviewer, ...] = Field(min_length=2)
-    coder_summary: NonBlankStr | None = None
     candidates: tuple[Candidate, ...] = ()
+
+
+class ReviewerReplacement(BaseModel):
+    """Single reviewer slot swapped during mid-run reassignment."""
+
+    model_config = _ROUTING_MODEL_CONFIG
+
+    previous: NonBlankStr
+    replacement: NonBlankStr
 
 
 class ReassignmentResult(BaseModel):
@@ -94,17 +101,13 @@ class ReassignmentResult(BaseModel):
     model_config = _ROUTING_MODEL_CONFIG
 
     assignment: Assignment
-    notes: tuple[NonBlankStr, ...] = ()
+    replaced: tuple[ReviewerReplacement, ...] = ()
     dropped_profiles: tuple[NonBlankStr, ...] = ()
 
 
 def agent_label(spec: AgentSpec) -> str:
     """Return a concise `agent/model` (or `agent`) display label."""
     return f"{spec.agent}/{spec.model}" if spec.model else spec.agent
-
-
-def _fmt_ratio(ratio: float | None) -> str:
-    return "unknown" if ratio is None else f"{ratio:.2f}"
 
 
 def resolve_agent(spec: AgentSpec, available: Mapping[str, AvailableAgent]) -> AgentSpec:
@@ -256,29 +259,23 @@ def _coder_steps(difficulty: Difficulty, policy: RoutingPolicy) -> tuple[_CoderS
     )
 
 
-def _step_skip_reason(
+def _is_step_eligible(
     step: _CoderStep,
     available: Mapping[str, AvailableAgent],
     quota: QuotaSnapshot,
-) -> str | None:
+) -> bool:
     avail = available.get(step.spec.agent)
     if avail is None or not avail.session_mcp:
-        return f"{step.profile} unavailable"
+        return False
     reading = quota.for_spec(step.spec)
     if reading.blocked:
-        return f"{step.profile} blocked"
+        return False
     if step.max_ratio is None:
-        return None
+        return True
     ratio = reading.pace_ratio
     if ratio is None:
-        return None if step.allow_unknown else f"{step.profile} pace unknown"
-    if step.strict:
-        if ratio >= step.max_ratio:
-            return f"{step.profile}={ratio:.2f} >= {step.max_ratio:g}"
-        return None
-    if ratio > step.max_ratio:
-        return f"{step.profile}={ratio:.2f} > {step.max_ratio:g}"
-    return None
+        return step.allow_unknown
+    return ratio < step.max_ratio if step.strict else ratio <= step.max_ratio
 
 
 def _select_coder(
@@ -286,20 +283,10 @@ def _select_coder(
     steps: Sequence[_CoderStep],
     available: Mapping[str, AvailableAgent],
     quota: QuotaSnapshot,
-) -> tuple[str, AgentSpec, str]:
-    skipped: list[str] = []
+) -> tuple[str, AgentSpec]:
     for step in steps:
-        reason = _step_skip_reason(step, available, quota)
-        if reason is None:
-            ratio = _fmt_ratio(quota.for_spec(step.spec).pace_ratio)
-            skip_note = f"; skipped: {', '.join(skipped)}" if skipped else ""
-            return (
-                step.profile,
-                resolve_agent(step.spec, available),
-                f"coder={step.profile} ({difficulty}; pace={ratio}{skip_note})",
-            )
-        if reason not in skipped:
-            skipped.append(reason)
+        if _is_step_eligible(step, available, quota):
+            return step.profile, resolve_agent(step.spec, available)
     tried = ", ".join(dict.fromkeys(step.profile for step in steps))
     raise ValueError(f"No usable coder available for {difficulty} task (tried {tried})")
 
@@ -310,8 +297,8 @@ def select_coder(
     policy: RoutingPolicy,
     available: Mapping[str, AvailableAgent],
     quota: QuotaSnapshot,
-) -> tuple[str, AgentSpec, str]:
-    """Select the coder profile and resolved `AgentSpec` with a summary explanation."""
+) -> tuple[str, AgentSpec]:
+    """Select the coder profile and resolved `AgentSpec`."""
     return _select_coder(difficulty, _coder_steps(difficulty, policy), available, quota)
 
 
@@ -397,7 +384,7 @@ def select_reviewers(
     available: Mapping[str, AvailableAgent],
     quota: QuotaSnapshot,
     rng: random.Random | None = None,
-) -> tuple[tuple[AssignedReviewer, ...], str]:
+) -> tuple[AssignedReviewer, ...]:
     """Select distinct cross-family reviewers with shortfall substitution and >= 2 guarantee."""
     top_tier, secondary_pool = _reviewer_pools(policy)
     picker = rng if rng is not None else random.Random()
@@ -413,7 +400,7 @@ def select_reviewers(
         quota=quota,
         picker=picker,
     )
-    shortfall_picks = _fill_reviewer_shortfall(
+    _fill_reviewer_shortfall(
         target=target,
         chosen=chosen,
         used_agents=used_agents,
@@ -429,18 +416,10 @@ def select_reviewers(
             f"found {len(chosen)} ({found})"
         )
 
-    reviewers = tuple(
+    return tuple(
         AssignedReviewer(profile=name, agent=resolve_agent(spec, available))
         for name, spec in chosen
     )
-    parts = [f"{name}({_fmt_ratio(quota.for_spec(spec).pace_ratio)})" for name, spec in chosen]
-    notes: list[str] = []
-    if shortfall_picks:
-        notes.append(f"shortfall filled by {', '.join(shortfall_picks)}")
-    if len(reviewers) < target:
-        notes.append(f"degraded from {target} to {len(reviewers)}")
-    suffix = f" ({'; '.join(notes)})" if notes else ""
-    return reviewers, f"reviewers=[{', '.join(parts)}]{suffix}"
 
 
 def filter_for_skills(
@@ -481,7 +460,7 @@ def assign_agents(
     mcp_count = sum(1 for info in available.values() if info.session_mcp)
     coder_available = filter_for_skills("coder", available, required=require_coder_skills)
     try:
-        coder_profile, coder, coder_summary = select_coder(
+        coder_profile, coder = select_coder(
             difficulty=difficulty,
             policy=policy,
             available=coder_available,
@@ -498,7 +477,7 @@ def assign_agents(
         "reviewer", available, required=require_reviewer_skills, min_count=2
     )
     try:
-        reviewers, reviewer_summary = select_reviewers(
+        reviewers = select_reviewers(
             difficulty=difficulty,
             coder=coder,
             policy=policy,
@@ -517,8 +496,6 @@ def assign_agents(
         coder_profile=coder_profile,
         coder=coder,
         reviewers=reviewers,
-        coder_summary=coder_summary,
-        summary=f"{coder_summary}; {reviewer_summary}",
         candidates=tuple(
             Candidate(profile=name, available=available.get(spec.agent), quota=quota.for_spec(spec))
             for name, spec in policy.profiles
@@ -587,22 +564,16 @@ def reassign_reviewers(
         for name, spec in chosen[len(surviving) :]
     ]
     reviewers = (*surviving, *replacements)
-    notes = tuple(
-        f"replaced {prev.profile}->{added[i]}" if i < len(added) else f"dropped {prev.profile}"
+    replaced = tuple(
+        ReviewerReplacement(previous=prev.profile, replacement=added[i])
         for i, prev in enumerate(removed)
+        if i < len(added)
     )
     dropped = tuple(prev.profile for i, prev in enumerate(removed) if i >= len(added))
-    coder_part = assignment.coder_summary or f"coder={assignment.coder_profile}"
-    parts = [f"{r.profile}({_fmt_ratio(quota.for_spec(r.agent).pace_ratio)})" for r in reviewers]
     updated = Assignment(
         coder_profile=assignment.coder_profile,
         coder=assignment.coder,
         reviewers=reviewers,
-        coder_summary=assignment.coder_summary,
-        summary=f"{coder_part}; reviewers=[{', '.join(parts)}] ({'; '.join(notes)})",
-        candidates=tuple(
-            Candidate(profile=name, available=available.get(spec.agent), quota=quota.for_spec(spec))
-            for name, spec in policy.profiles
-        ),
+        candidates=assignment.candidates,
     )
-    return ReassignmentResult(assignment=updated, notes=notes, dropped_profiles=dropped)
+    return ReassignmentResult(assignment=updated, replaced=replaced, dropped_profiles=dropped)

@@ -73,16 +73,11 @@ def assign_single_agent(
 ) -> SingleAgentAssignment:
     """Validate `spec` against live availability & quota and assign it to coder and reviewer."""
     target = routing.resolve_agent(spec, available) if resolve_defaults else spec
-    reading = _check_single_agent(target, available=available, quota=quota)
+    _check_single_agent(target, available=available, quota=quota)
     return SingleAgentAssignment(
         coder_profile="single_agent",
         coder=target,
         reviewers=(AssignedReviewer(profile="single_reviewer", agent=target),),
-        summary=(
-            f"coder=single_agent ({routing.agent_label(target)}; "
-            f"pace={routing._fmt_ratio(reading.pace_ratio)}); "
-            "reviewers=[single_reviewer]"
-        ),
     )
 
 

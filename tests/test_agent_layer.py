@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from pydantic import ValidationError
 
 from castle_steward_engine import (
     AgentLayer,
@@ -169,7 +168,7 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
     cancelled = al.cancel(tmp_path, "inv2")
     assert cancelled.state == "cancelled" and cancelled.termination_confirmed is True
     assert calls[-1] == ["al", "-q", "dispatch", "cancel", "inv2"]
-    with pytest.raises(ValidationError):
+    with pytest.raises(AgentLayerError):
         al.inspect(tmp_path, "inv2")
     assert not responses and not wait_responses
 

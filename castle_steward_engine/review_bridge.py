@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import importlib.util
-import ipaddress
 import json
 import logging
 import secrets
@@ -21,25 +20,35 @@ from typing import Any
 from urllib.parse import urljoin, urlsplit
 from uuid import UUID
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import ValidationError
 
-from castle_steward_engine.errors import EngineError, JobStateError, UnknownWaitError
+from castle_steward_engine.errors import (
+    EngineError,
+    JobStateError,
+    ReviewLaunchError,
+    ReviewRequestError,
+    ReviewUnavailableError,
+    UnknownWaitError,
+)
 from castle_steward_engine.supervisor import Supervisor
+from castle_steward_engine.urls import is_loopback_url
 from castle_steward_engine.waits import (
     CodeDiff,
+    CodeReviewReply,
     CodeReviewWait,
     CommitDiff,
     File,
+    HtmlReviewReply,
     HtmlReviewWait,
     Link,
     PatchFile,
-    Wait,
+    WaitReply,
     WorkingTreeDiff,
+    parse_wait,
 )
 
 logger = logging.getLogger(__name__)
 
-_WAIT_ADAPTER: TypeAdapter[Wait] = TypeAdapter(Wait)
 _START_TIMEOUT = 65.0
 _REPO_SKILLS_DIR = Path(__file__).resolve().parent.parent / ".agent-layer/skills-imported"
 _CODE_SCRIPT = "request-human-code-review/scripts/code_review.py"
@@ -74,15 +83,6 @@ def _cancel_code_review(url: str) -> None:
         pass
 
 
-def _is_loopback(url: str) -> bool:
-    host = (urlsplit(url).hostname or "").strip().lower().strip("[]")
-    if host == "localhost":
-        return True
-    with suppress(ValueError):
-        return ipaddress.ip_address(host).is_loopback
-    return False
-
-
 def _find_script(skills_dir: Path | None, rel: str) -> Path:
     roots = [
         *([] if skills_dir is None else [skills_dir]),
@@ -93,7 +93,7 @@ def _find_script(skills_dir: Path | None, rel: str) -> Path:
     for root in roots:
         if (path := root / rel).is_file():
             return path.resolve()
-    raise FileNotFoundError(f"Review skill script not found: {rel} (searched: {roots})")
+    raise ReviewUnavailableError(f"Review skill script not found: {rel} (searched: {roots})")
 
 
 def _diff_args(diff: CommitDiff | WorkingTreeDiff | PatchFile) -> list[str]:
@@ -104,7 +104,7 @@ def _diff_args(diff: CommitDiff | WorkingTreeDiff | PatchFile) -> list[str]:
         return ["--repo", str(diff.repo), f"--base={diff.base}"]
     if isinstance(diff, PatchFile):
         return ["--patch", str(diff.path)]
-    raise ValueError(f"Unsupported diff target: {type(diff).__name__}")
+    raise ReviewRequestError(f"Unsupported diff target: {type(diff).__name__}")
 
 
 def _hop(entry: Any) -> str:
@@ -147,18 +147,22 @@ def _read_ready_url(proc: subprocess.Popen[bytes], ready_path: Path) -> str:
                 data = json.loads(ready_path.read_text(encoding="utf-8"))
             except (json.JSONDecodeError, OSError) as exc:
                 _reap(proc)
-                raise RuntimeError(f"html_review.mjs wrote unreadable ready JSON: {exc}") from exc
+                raise ReviewLaunchError(
+                    f"html_review.mjs wrote unreadable ready JSON: {exc}"
+                ) from exc
             url = data.get("url") if isinstance(data, dict) else None
             if isinstance(url, str) and url.strip():
                 return url.strip()
             _reap(proc)
-            raise RuntimeError(f"html_review.mjs wrote invalid ready JSON: {data!r}")
+            raise ReviewLaunchError(f"html_review.mjs wrote invalid ready JSON: {data!r}")
         if proc.poll() is not None:
             break
         time.sleep(0.05)
     _reap(proc)
     stderr = proc.stderr.read().decode("utf-8", errors="replace").strip() if proc.stderr else ""
-    raise RuntimeError(f"html_review.mjs failed to start: {stderr or f'exit {proc.returncode}'}")
+    raise ReviewLaunchError(
+        f"html_review.mjs failed to start: {stderr or f'exit {proc.returncode}'}"
+    )
 
 
 @dataclass
@@ -177,9 +181,10 @@ class ReviewBridge:
     def __init__(self, supervisor: Supervisor, *, skills_dir: Path | None = None) -> None:
         self._supervisor = supervisor
         self._skills_dir = skills_dir
-        self._state_dir = supervisor.state_dir / "reviews"
+        self._state_dir = supervisor.store.job_dir.reviews_dir
         self._lock = threading.Lock()
         self._sessions: dict[tuple[UUID, str], _Session] = {}
+        self._diff_sessions: dict[UUID, _Session] = {}
         self._closed = False
 
     def _load_wait(self, job_id: UUID, wait_id: str) -> CodeReviewWait | HtmlReviewWait:
@@ -189,11 +194,11 @@ class ReviewBridge:
         if row is None or row.answered_at is not None:
             raise UnknownWaitError(f"Wait {wait_id!r} is not pending on job {job_id}")
         try:
-            wait = _WAIT_ADAPTER.validate_json(row.wait_json)
+            wait = parse_wait(row.wait_json)
         except ValidationError as exc:
             raise EngineError(f"Corrupt wait {wait_id!r} on job {job_id}: {exc}") from exc
         if not isinstance(wait, (CodeReviewWait, HtmlReviewWait)):
-            raise ValueError(f"Wait {wait_id!r} is not a code or HTML review wait")
+            raise ReviewRequestError(f"Wait {wait_id!r} is not a code or HTML review wait")
         return wait
 
     def open_review(
@@ -204,14 +209,14 @@ class ReviewBridge:
         if (
             isinstance(wait, HtmlReviewWait)
             and isinstance(wait.page, Link)
-            and not _is_loopback(url_str := str(wait.page.url))
+            and not is_loopback_url(url_str := str(wait.page.url))
         ):
             return url_str
 
         key = (job_id, wait_id)
         with self._lock:
             if self._closed:
-                raise RuntimeError("Review bridge is shutting down")
+                raise ReviewLaunchError("Review bridge is shutting down")
             if (existing := self._sessions.get(key)) is not None and not existing.done:
                 leader, session = False, existing
             else:
@@ -223,7 +228,7 @@ class ReviewBridge:
             if session.error is not None:
                 raise session.error
             if session.url is None:
-                raise RuntimeError("Review session failed to become ready")
+                raise ReviewLaunchError("Review session failed to become ready")
             return session.url
 
         try:
@@ -249,12 +254,18 @@ class ReviewBridge:
             if self._sessions.get(key) is session:
                 self._sessions.pop(key, None)
 
+    def _drop_diff(self, job_id: UUID, session: _Session) -> None:
+        session.done = True
+        with self._lock:
+            if self._diff_sessions.get(job_id) is session:
+                self._diff_sessions.pop(job_id, None)
+
     def _spawn_watcher(
         self,
         key: tuple[UUID, str],
         session: _Session,
         version: str | None,
-        collect: Callable[[], dict[str, Any] | None],
+        collect: Callable[[], WaitReply | None],
     ) -> None:
         job_id, wait_id = key
 
@@ -278,15 +289,14 @@ class ReviewBridge:
         tailscale: bool = False,
     ) -> str:
         """Open a fresh view-only `code_review.py --read-only` diff, replacing any prior one."""
-        key = (job_id, "diff")
         session = _Session(kind="code")
         with self._lock:
             if self._closed:
-                raise RuntimeError("Review bridge is shutting down")
-            prev = self._sessions.get(key)
+                raise ReviewLaunchError("Review bridge is shutting down")
+            prev = self._diff_sessions.get(job_id)
             if prev is not None:
                 prev.done = True
-            self._sessions[key] = session
+            self._diff_sessions[job_id] = session
         if prev is not None and prev.url:
             _cancel_code_review(prev.url)
         try:
@@ -294,13 +304,15 @@ class ReviewBridge:
                 diff, read_only=True, return_url=return_url, tailscale=tailscale
             )
             with self._lock:
-                if self._closed or self._sessions.get(key) is not session:
+                if self._closed or self._diff_sessions.get(job_id) is not session:
                     _cancel_code_review(url)
-                    raise RuntimeError("Diff session was superseded or bridge is shutting down")
+                    raise ReviewLaunchError(
+                        "Diff session was superseded or bridge is shutting down"
+                    )
                 session.url = url
             return url
         except Exception:
-            self._drop(key, session)
+            self._drop_diff(job_id, session)
             raise
 
     def _code_review_env(self) -> tuple[str, Path, Path]:
@@ -342,15 +354,22 @@ class ReviewBridge:
             started = subprocess.run(
                 cmd, capture_output=True, text=True, timeout=_START_TIMEOUT, check=False
             )
+        except OSError as exc:
+            raise ReviewLaunchError(f"Failed to launch code_review.py: {exc}") from exc
         except subprocess.TimeoutExpired as exc:
-            raise RuntimeError(
+            raise ReviewLaunchError(
                 f"code_review.py start timed out after {_START_TIMEOUT:.0f}s"
             ) from exc
         if started.returncode != 0:
-            raise RuntimeError(
+            raise ReviewLaunchError(
                 f"code_review.py start failed: {started.stderr.strip() or started.stdout.strip()}"
             )
-        info = json.loads(started.stdout)
+        try:
+            info = json.loads(started.stdout)
+        except json.JSONDecodeError as exc:
+            raise ReviewLaunchError(f"code_review.py start returned invalid JSON: {exc}") from exc
+        if not isinstance(info, dict) or "url" not in info or "session" not in info:
+            raise ReviewLaunchError(f"code_review.py start returned unexpected payload: {info!r}")
         return str(info["url"]), str(info["session"])
 
     def _launch_code(
@@ -366,20 +385,33 @@ class ReviewBridge:
         url, review_id = self._start_code_review(
             wait.diff, read_only=False, return_url=return_url, tailscale=tailscale
         )
-        waiter = subprocess.Popen(
-            [py, "-B", str(script), "--state-dir", str(state_dir), "result", review_id, "--wait"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
+        try:
+            waiter = subprocess.Popen(
+                [
+                    py,
+                    "-B",
+                    str(script),
+                    "--state-dir",
+                    str(state_dir),
+                    "result",
+                    review_id,
+                    "--wait",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        except OSError as exc:
+            _cancel_code_review(url)
+            raise ReviewLaunchError(f"Failed to watch code_review.py: {exc}") from exc
         with self._lock:
             if self._closed:
                 _cancel_code_review(url)
                 _reap(waiter)
-                raise RuntimeError("Review bridge is shutting down")
+                raise ReviewLaunchError("Review bridge is shutting down")
             session.kind, session.url, session.proc = "code", url, waiter
 
-        def _collect() -> dict[str, Any] | None:
+        def _collect() -> CodeReviewReply | None:
             stdout, stderr = waiter.communicate()
             if waiter.returncode != 0:
                 logger.warning("code_review.py result --wait failed: %s", stderr.strip())
@@ -392,12 +424,13 @@ class ReviewBridge:
                 for c in (data.get("comments") or [])
                 if str(c.get("body") or "").strip()
             ]
-            return {
-                "type": "code_review",
-                "approved": bool(data["approved"]),
-                "comments": comments,
-                **({"summary": data["summary"]} if data.get("summary") else {}),
-            }
+            return CodeReviewReply.model_validate(
+                {
+                    "approved": bool(data["approved"]),
+                    "comments": comments,
+                    **({"summary": data["summary"]} if data.get("summary") else {}),
+                }
+            )
 
         self._spawn_watcher(key, session, wait.version, _collect)
         return url
@@ -414,7 +447,7 @@ class ReviewBridge:
         script = _find_script(self._skills_dir, _HTML_SCRIPT)
         node = shutil.which("node")
         if node is None:
-            raise FileNotFoundError("Node.js (`node`) is required to run html_review.mjs")
+            raise ReviewUnavailableError("Node.js (`node`) is required to run html_review.mjs")
         out_dir = self._state_dir / "html"
         out_dir.mkdir(parents=True, exist_ok=True)
         stem = f"{key[0]}-{secrets.token_hex(6)}"
@@ -437,15 +470,18 @@ class ReviewBridge:
         if return_url:
             cmd.extend(("--return-url", return_url))
 
-        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        except OSError as exc:
+            raise ReviewLaunchError(f"Failed to launch html_review.mjs: {exc}") from exc
         with self._lock:
             if self._closed:
                 _reap(proc)
-                raise RuntimeError("Review bridge is shutting down")
+                raise ReviewLaunchError("Review bridge is shutting down")
             session.kind, session.proc = "html", proc
         url = _read_ready_url(proc, ready_path)
 
-        def _collect() -> dict[str, Any] | None:
+        def _collect() -> HtmlReviewReply | None:
             _, stderr_bytes = proc.communicate()
             err = stderr_bytes.decode("utf-8", errors="replace").strip()
             if not output_path.is_file():
@@ -458,12 +494,13 @@ class ReviewBridge:
                 )
             data = json.loads(output_path.read_text(encoding="utf-8"))
             base_url = str(wait.page.url) if isinstance(wait.page, Link) else url
-            return {
-                "type": "html_review",
-                "approved": bool(data["approved"]),
-                "comments": _map_html_comments(data.get("comments") or [], base_url),
-                **({"summary": data["summary"]} if data.get("summary") else {}),
-            }
+            return HtmlReviewReply.model_validate(
+                {
+                    "approved": bool(data["approved"]),
+                    "comments": _map_html_comments(data.get("comments") or [], base_url),
+                    **({"summary": data["summary"]} if data.get("summary") else {}),
+                }
+            )
 
         self._spawn_watcher(key, session, wait.version, _collect)
         return url
@@ -472,8 +509,9 @@ class ReviewBridge:
         """Cancel owned code reviews and reap active subprocesses on daemon shutdown."""
         with self._lock:
             self._closed = True
-            sessions = list(self._sessions.values())
+            sessions = [*self._sessions.values(), *self._diff_sessions.values()]
             self._sessions.clear()
+            self._diff_sessions.clear()
         for session in sessions:
             session.done = True
             if session.kind == "code" and session.url:

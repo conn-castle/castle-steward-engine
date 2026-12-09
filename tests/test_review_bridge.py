@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
+import pytest
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict
 from starlette.testclient import TestClient
 
@@ -50,7 +51,9 @@ def _wait_for_completed(client: TestClient, job_id: str, timeout: float = 5.0) -
     raise AssertionError(f"Job {job_id} did not reach COMPLETED within {timeout}s")
 
 
-def test_open_review_bridges_code_html_external_link_and_errors(tmp_path: Path) -> None:
+def test_open_review_bridges_code_html_external_link_and_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     patch_file = tmp_path / "demo.patch"
     patch_file.write_text("--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-1\n+2\n", encoding="utf-8")
     html_file = tmp_path / "page.html"
@@ -246,3 +249,27 @@ def test_open_review_bridges_code_html_external_link_and_errors(tmp_path: Path) 
             u1, u2 = d1.json()["url"], d2.json()["url"]
             assert u1.startswith("http://127.0.0.1:19993/ro-") and u2 != u1
             assert client.post(f"/api/jobs/{tj['job_id']}/open-diff", json={}).status_code == 400
+
+            # 5. Failing launcher maps to 502; missing runtime maps to 503.
+            cj2 = client.post(
+                "/api/jobs", json={"workflow": "cr", "input": {"target": str(patch_file)}}
+            ).json()
+            cwid2 = cj2["pending_waits"][0]["wait_id"]
+            fake_code.write_text("#!/usr/bin/env python3\nimport sys; sys.exit(1)\n")
+            assert (
+                client.post(
+                    f"/api/jobs/{cj2['job_id']}/waits/{cwid2}/open-review", json={}
+                ).status_code
+                == 502
+            )
+            hj2 = client.post(
+                "/api/jobs", json={"workflow": "hr", "input": {"target": str(html_file)}}
+            ).json()
+            hwid2 = hj2["pending_waits"][0]["wait_id"]
+            monkeypatch.setattr("castle_steward_engine.review_bridge.shutil.which", lambda _n: None)
+            assert (
+                client.post(
+                    f"/api/jobs/{hj2['job_id']}/waits/{hwid2}/open-review", json={}
+                ).status_code
+                == 503
+            )

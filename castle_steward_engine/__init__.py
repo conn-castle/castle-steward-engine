@@ -46,6 +46,7 @@ if TYPE_CHECKING:
     from castle_steward_engine.engine import Engine
     from castle_steward_engine.errors import (
         AgentLayerError,
+        DuplicateDeviceError,
         EngineError,
         IncompleteWorkError,
         JobBusyError,
@@ -59,6 +60,7 @@ if TYPE_CHECKING:
         UnknownWaitError,
         WaitDetachedError,
     )
+    from castle_steward_engine.fsutil import atomic_write_text
     from castle_steward_engine.job_dir import JobDir
     from castle_steward_engine.serve import ServeSettings
     from castle_steward_engine.status import (
@@ -80,6 +82,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "AgentLayerError": ("castle_steward_engine.errors", "AgentLayerError"),
     "CheckResult": ("castle_steward_engine.status", "CheckResult"),
     "CompatibilityIssue": ("castle_steward_engine.status", "CompatibilityIssue"),
+    "DuplicateDeviceError": ("castle_steward_engine.errors", "DuplicateDeviceError"),
     "Engine": ("castle_steward_engine.engine", "Engine"),
     "EngineError": ("castle_steward_engine.errors", "EngineError"),
     "EngineSettings": ("castle_steward_engine.cli", "EngineSettings"),
@@ -106,6 +109,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "TurnFailedError": ("castle_steward_engine.errors", "TurnFailedError"),
     "UnknownWaitError": ("castle_steward_engine.errors", "UnknownWaitError"),
     "WaitDetachedError": ("castle_steward_engine.errors", "WaitDetachedError"),
+    "atomic_write_text": ("castle_steward_engine.fsutil", "atomic_write_text"),
 }
 
 __all__ = [
@@ -119,6 +123,7 @@ __all__ = [
     "BranchDescription",
     "CheckResult",
     "CompatibilityIssue",
+    "DuplicateDeviceError",
     "Engine",
     "EngineError",
     "EngineSettings",
@@ -157,6 +162,7 @@ __all__ = [
     "Workflow",
     "WorkflowDescription",
     "WorkflowNotFoundError",
+    "atomic_write_text",
     "events",
     "load_workflow",
     "load_workflows",

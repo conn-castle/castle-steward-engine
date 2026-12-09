@@ -20,15 +20,13 @@ from castle_steward_engine.waits import (
     CodeDiff,
     CodeReviewReply,
     CodeReviewWait,
-    CommitDiff,
     HtmlReviewReply,
     HtmlReviewWait,
     NonBlankStr,
-    PatchFile,
     TextReply,
     TextWait,
     Wait,
-    WorkingTreeDiff,
+    is_code_diff,
 )
 
 # --- Constants & reducer alias ---
@@ -206,8 +204,8 @@ class JobInfo:
     )
     _quota_fn: Callable[[Path | None], QuotaSnapshot] = field(repr=False, compare=False)
     _check_stop_fn: Callable[[], None] = field(repr=False, compare=False)
-    _warn_fn: Callable[[str, str, str | None, Mapping[str, JsonValue] | None], None] | None = field(
-        default=None, repr=False, compare=False
+    _warn_fn: Callable[[str, str, str | None, Mapping[str, JsonValue] | None], None] = field(
+        repr=False, compare=False
     )
 
     def available_agents(self, workdir: Path | None = None) -> dict[str, AvailableAgent]:
@@ -231,8 +229,7 @@ class JobInfo:
         details: Mapping[str, JsonValue] | None = None,
     ) -> None:
         """Record a non-fatal structured warning event for this job."""
-        if self._warn_fn is not None:
-            self._warn_fn(code, message, provider, details)
+        self._warn_fn(code, message, provider, details)
 
 
 @dataclass(frozen=True)
@@ -306,10 +303,6 @@ class Role:
         if fn is None:
             raise ValueError(f"Check {check_name!r} is not registered on role {self.name!r}")
         return fn
-
-    def result_models_by_tool(self) -> dict[str, type[BaseModel]]:
-        """Map submission tool names to their Pydantic models."""
-        return dict(self.tools)
 
 
 def validate_allowed_skills(skills: Sequence[str] | None) -> tuple[str, ...] | None:
@@ -614,9 +607,7 @@ class Workflow:
             raw_state if isinstance(raw_state, self.state) else self.state.model_validate(raw_state)
         )
         derived = self.diff(state)
-        if derived is not None and not isinstance(
-            derived, (CommitDiff, WorkingTreeDiff, PatchFile)
-        ):
+        if derived is not None and not is_code_diff(derived):
             raise TypeError(
                 f"Workflow {self.name!r} diff callback must return CodeDiff or None, "
                 f"got {type(derived).__name__}"

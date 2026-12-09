@@ -27,7 +27,7 @@ from pydantic import (
 )
 
 from castle_steward_engine.fsutil import atomic_write_text
-from castle_steward_engine.waits import NonBlankStr, Wait
+from castle_steward_engine.waits import NonBlankStr, Wait, parse_wait
 from castle_steward_engine.workflow import (
     ASK_TOOL_MODELS,
     CHECK_DONE_TOOL_NAME,
@@ -75,7 +75,6 @@ class ActiveTurn(BaseModel):
         return self
 
 
-_WAIT_ADAPTER: TypeAdapter[Wait] = TypeAdapter(Wait)
 _CONTEXT_ADAPTER: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue])
 _AGENT_FORBIDDEN_ASK_FIELDS: Final[frozenset[str]] = frozenset({"is_escalation", "version"})
 
@@ -228,7 +227,7 @@ class SessionDir:
         """Read and validate the outcome artifacts recorded in `turn_dir`."""
         q_path = turn_dir / QUESTION_FILENAME
         if q_path.exists():
-            asked = _WAIT_ADAPTER.validate_json(q_path.read_text(encoding="utf-8"))
+            asked = parse_wait(q_path.read_text(encoding="utf-8"))
             return ("question", asked)
         inv_path = turn_dir / INVALID_OUTCOME_FILENAME
         if inv_path.exists():
@@ -266,7 +265,7 @@ class SessionToolHost:
     def __init__(self, session_dir: Path, role: Role) -> None:
         self._session = SessionDir(session_dir)
         self.role = role
-        self._models_by_tool = role.result_models_by_tool()
+        self._models_by_tool = dict(role.tools)
         self._tools = self._build_tools()
 
     @classmethod

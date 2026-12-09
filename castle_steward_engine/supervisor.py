@@ -16,16 +16,17 @@ from uuid import UUID
 
 from castle_steward_engine.agent_layer import AgentLayer, AgentLayerClient
 from castle_steward_engine.engine import Engine
-from castle_steward_engine.errors import EngineError, JobBusyError, SupervisorBusyError
-from castle_steward_engine.events import ErrorKind, JobFailedEvent
+from castle_steward_engine.errors import EngineError, ErrorKind, JobBusyError, SupervisorBusyError
+from castle_steward_engine.events import JobFailedEvent
 from castle_steward_engine.fsutil import LOCK_FILE_MODE
+from castle_steward_engine.job_dir import JobDir
 from castle_steward_engine.status import DesiredState, JobStatus, Phase
 from castle_steward_engine.store import Store
+from castle_steward_engine.waits import WaitReply
 from castle_steward_engine.workflow import Workflow
 
 logger = logging.getLogger(__name__)
 
-_SUPERVISOR_LOCK_FILENAME = "supervisor.lock"
 _WATCHER_JOIN_TIMEOUT_SECONDS = 5.0
 _IDLE_POLL_INTERVAL_SECONDS = 1.0
 
@@ -153,7 +154,7 @@ class Supervisor:
         self.stop()
 
     def _acquire_lock(self) -> int:
-        lock_path = self.state_dir / _SUPERVISOR_LOCK_FILENAME
+        lock_path = JobDir(self.state_dir).supervisor_lock_path
         lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, LOCK_FILE_MODE)
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -259,7 +260,7 @@ class Supervisor:
         """Verify active jobs, reconcile locks/abandons, and launch the watcher (single-use)."""
         with self._cond:
             if self._started or self._stopped:
-                raise RuntimeError("Supervisor is single-use and cannot be restarted")
+                raise EngineError("Supervisor is single-use and cannot be restarted")
             self._started = True
         check = self.engine.check_active_jobs()
         if not check.ok:
@@ -373,7 +374,12 @@ class Supervisor:
         return self._spawn_and_inspect(started.job_id)
 
     def reply(
-        self, job_id: UUID, wait_id: str, value: Mapping[str, Any], *, version: str | None = None
+        self,
+        job_id: UUID,
+        wait_id: str,
+        value: WaitReply | Mapping[str, Any],
+        *,
+        version: str | None = None,
     ) -> JobStatus:
         """Record a wait reply, notify SSE, and schedule the job to resume."""
         self.engine.reply(job_id, wait_id, value, version=version)

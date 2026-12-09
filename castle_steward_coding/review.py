@@ -18,9 +18,7 @@ from castle_steward_engine import END, Graph, JobInfo, Turn, TurnFailedError
 
 def _reconcile_reviewers(state: models.WorkflowState, job: JobInfo) -> dict[str, Any]:
     assignment = state.assignment
-    assert assignment is not None
-    if not isinstance(assignment, routing.Assignment):
-        return {}
+    assert isinstance(assignment, routing.Assignment)
     rev = revision_of(state)
     quota = job.agent_quota(state.input.checkout)
     completed = state.completed_reviewer_profiles(state.revision, rev.head_sha)
@@ -52,7 +50,20 @@ def _reconcile_reviewers(state: models.WorkflowState, job: JobInfo) -> dict[str,
                 f"{recent[-1].error} ({exc})", provider=recent[-1].agent.agent
             ) from exc
         raise
-    job.warn("reviewer_reassigned", f"Updated reviewers: {', '.join(reassigned.notes)}")
+    summary_parts = [
+        *(f"replaced {r.previous}->{r.replacement}" for r in reassigned.replaced),
+        *(f"dropped {p}" for p in reassigned.dropped_profiles),
+    ]
+    job.warn(
+        "reviewer_reassigned",
+        f"Updated reviewers: {', '.join(summary_parts)}",
+        details={
+            "replaced": [
+                {"previous": r.previous, "replacement": r.replacement} for r in reassigned.replaced
+            ],
+            "dropped": list(reassigned.dropped_profiles),
+        },
+    )
     if not any(r.profile not in completed for r in reassigned.assignment.reviewers):
         dropped = set(reassigned.dropped_profiles)
         if dropped and any(
@@ -61,17 +72,16 @@ def _reconcile_reviewers(state: models.WorkflowState, job: JobInfo) -> dict[str,
             job.warn(
                 "reviewer_dropped_blockers",
                 "Dropped reviewer had prior blocking findings not reviewed by remaining reviewers",
+                details={"dropped": [*sorted(dropped)]},
             )
     return {"assignment": reassigned.assignment}
 
 
-def _step_dispatch_code_review(state: models.WorkflowState, job: JobInfo) -> dict[str, Any]:
-    return _reconcile_reviewers(state, job)
-
-
-def _step_collect_code_reviews(state: models.WorkflowState, job: JobInfo) -> dict[str, Any]:
+def _step_collect_code_reviews(
+    state: models.WorkflowState, job: JobInfo, *, allow_reviewer_fallback: bool = True
+) -> dict[str, Any]:
     rev = revision_of(state)
-    if state.missing_reviewers_for(state.revision, rev.head_sha):
+    if allow_reviewer_fallback and state.missing_reviewers_for(state.revision, rev.head_sha):
         update = _reconcile_reviewers(state, job)
         updated_assignment = update.get("assignment", state.assignment)
         assert updated_assignment is not None
@@ -169,7 +179,11 @@ def _on_review_failed(item: models.CodeReviewItem, exc: TurnFailedError) -> dict
 def add_code_review_loop[S: models.WorkflowState](
     g: Graph[S], *, after_review: str, on_limit: str, allow_reviewer_fallback: bool = True
 ) -> None:
-    g.step("dispatch_code_review", _step_dispatch_code_review)
+    # Fan-out anchor node; only reconciles blocked/burned reviewers when fallback is enabled.
+    g.step(
+        "dispatch_code_review",
+        _reconcile_reviewers if allow_reviewer_fallback else (lambda _s, _j: {}),
+    )
     g.agent(
         "review_code",
         role=REVIEWER,
@@ -185,7 +199,12 @@ def add_code_review_loop[S: models.WorkflowState](
         then=lambda item, r: {"code_reviews": [item.to_review(r)]},
         on_failed=_on_review_failed if allow_reviewer_fallback else None,
     )
-    g.step("collect_code_reviews", _step_collect_code_reviews)
+    g.step(
+        "collect_code_reviews",
+        lambda s, j: _step_collect_code_reviews(
+            s, j, allow_reviewer_fallback=allow_reviewer_fallback
+        ),
+    )
     g.agent(
         "address_review",
         role=CODER,

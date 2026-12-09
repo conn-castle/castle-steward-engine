@@ -161,6 +161,7 @@ def test_store_reads_do_not_block_and_errors_are_typed(tmp_path: Path) -> None:
             job_id=missing,
             turn_key="k:0",
             attempt=1,
+            turn_index=0,
             node="decide",
             session_name="lead",
             al_handle="h1",
@@ -179,7 +180,7 @@ def test_store_reads_do_not_block_and_errors_are_typed(tmp_path: Path) -> None:
             store.update_session_handle_and_create_turn(missing, "lead", "h2", orphan_turn)
         assert store.get_latest_turn(missing, "k:0") is None
         with pytest.raises(LookupError):
-            store.update_turn_status(missing, "k:0", 1, TurnStatus.COMPLETED)
+            store.mark_turn_failed(missing, "k:0", 1)
     finally:
         store.close()
 

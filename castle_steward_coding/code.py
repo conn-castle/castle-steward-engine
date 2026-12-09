@@ -204,11 +204,7 @@ def add_code_stage[S: models.CodeStateBase](
             workdir=s.input.checkout,
             allowed_skills=setup_of(s).config.allowed_skills.orchestrator,
         ),
-        then=lambda _s, r: {
-            "coordination": models.TaskClassification(
-                difficulty=r.difficulty, rationale=r.rationale
-            )
-        },
+        then=lambda _s, r: {"coordination": r},
     )
     g.step("assign_agents", assign_agents)
     g.step("record_baseline", _step_record_baseline)

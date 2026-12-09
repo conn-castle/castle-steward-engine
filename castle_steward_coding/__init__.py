@@ -9,15 +9,14 @@ from castle_steward_coding.models import (
     CodingConfigOverrides,
     CodingSettings,
     FindingStatus,
-    MergeApproval,
     PrApprovalAction,
     PrCommentStatus,
     PrEscalationAction,
+    RepairCause,
     ReviewEscalationAction,
     RoleSkills,
     ShipInput,
     ShipState,
-    TaskClassification,
 )
 from castle_steward_coding.routing import (
     AgentProfiles,
@@ -27,6 +26,7 @@ from castle_steward_coding.routing import (
     Difficulty,
     RoutingPolicy,
 )
+from castle_steward_coding.tools import TaskAssessment
 from castle_steward_coding.workflows import (
     CODE_AND_SHIP_WORKFLOW,
     CODE_WORKFLOW,
@@ -49,17 +49,17 @@ __all__ = [
     "CodingSettings",
     "Difficulty",
     "FindingStatus",
-    "MergeApproval",
     "MergeResult",
     "PrApprovalAction",
     "PrComment",
     "PrCommentStatus",
     "PrEscalationAction",
     "PrReadiness",
+    "RepairCause",
     "ReviewEscalationAction",
     "RoleSkills",
     "RoutingPolicy",
     "ShipInput",
     "ShipState",
-    "TaskClassification",
+    "TaskAssessment",
 ]

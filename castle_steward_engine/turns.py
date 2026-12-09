@@ -5,7 +5,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 from uuid import UUID, uuid4
 
 from langgraph.errors import GraphDrained
@@ -14,17 +14,17 @@ from castle_steward_engine.agent_layer import AgentLayerClient, DispatchResult
 from castle_steward_engine.errors import (
     AgentLayerError,
     EngineError,
+    ErrorKind,
     IncompleteWorkError,
     NoProviderConversationError,
     TurnFailedError,
+    TurnTerminalStatus,
     WaitDetachedError,
 )
 from castle_steward_engine.events import (
-    ErrorKind,
     TurnCompletedEvent,
     TurnOutcome,
     TurnStartedEvent,
-    TurnTerminalStatus,
 )
 from castle_steward_engine.mcp_server import (
     QUESTION_FILENAME,
@@ -38,6 +38,11 @@ from castle_steward_engine.status import (
 )
 from castle_steward_engine.store import SessionRecord, Store, TurnRecord, utc_now
 from castle_steward_engine.workflow import AgentNode, Turn, Workflow
+
+
+def make_turn_key(task_id: str, turn_index: int) -> str:
+    """Build the canonical per-task turn key for `(task_id, turn_index)`."""
+    return f"{task_id}:{turn_index}"
 
 
 def error_kind_for(exc: BaseException) -> ErrorKind:
@@ -128,6 +133,7 @@ def _emit_turn_event(
         node=node_name,
         session_name=turn.session_name,
         turn_key=turn.turn_key,
+        turn_index=turn.turn_index,
         attempt=turn.attempt,
         agent=session.agent,
         status=status,
@@ -275,6 +281,7 @@ def _prepare_reserved_turn(
     *,
     session_dir: SessionDir,
     turn_key: str,
+    turn_index: int,
     attempt: int,
     prompt: str,
     al_handle: str,
@@ -294,6 +301,7 @@ def _prepare_reserved_turn(
         job_id=context.job_id,
         turn_key=turn_key,
         attempt=attempt,
+        turn_index=turn_index,
         node=node.name,
         session_name=turn.session,
         al_handle=al_handle,
@@ -310,6 +318,7 @@ def _reserve_new_session(
     turn: Turn,
     *,
     turn_key: str,
+    turn_index: int,
     prompt: str,
 ) -> tuple[SessionRecord, TurnRecord]:
     if turn.agent is None:
@@ -340,6 +349,7 @@ def _reserve_new_session(
         turn,
         session_dir=session_dir,
         turn_key=turn_key,
+        turn_index=turn_index,
         attempt=1,
         prompt=prompt,
         al_handle=reservation.handle,
@@ -357,6 +367,7 @@ def _reserve_existing_session(
     session: SessionRecord,
     *,
     turn_key: str,
+    turn_index: int,
     prompt: str,
     latest_turn: TurnRecord | None,
 ) -> tuple[SessionRecord, TurnRecord]:
@@ -388,6 +399,7 @@ def _reserve_existing_session(
         turn,
         session_dir=session_dir,
         turn_key=turn_key,
+        turn_index=turn_index,
         attempt=attempt,
         prompt=turn_prompt,
         al_handle=reservation.handle,
@@ -408,6 +420,7 @@ def _reserve_turn(
     turn: Turn,
     *,
     turn_key: str,
+    turn_index: int,
     prompt: str,
     latest_turn: TurnRecord | None,
 ) -> tuple[SessionRecord, TurnRecord]:
@@ -415,13 +428,16 @@ def _reserve_turn(
     if existing_session is None:
         if latest_turn is not None:
             raise EngineError(f"Missing session row {turn.session!r} for turn {turn_key}")
-        return _reserve_new_session(context, node, turn, turn_key=turn_key, prompt=prompt)
+        return _reserve_new_session(
+            context, node, turn, turn_key=turn_key, turn_index=turn_index, prompt=prompt
+        )
     return _reserve_existing_session(
         context,
         node,
         turn,
         existing_session,
         turn_key=turn_key,
+        turn_index=turn_index,
         prompt=prompt,
         latest_turn=latest_turn,
     )
@@ -461,8 +477,6 @@ def _wait_and_finalize(
         turn_record.turn_key,
         turn_record.attempt,
         final_status,
-        error=turn_error,
-        error_kind=error_kind.value if error_kind is not None else None,
     )
     if final_status != TurnTerminalStatus.COMPLETED:
         if transitioned:
@@ -481,10 +495,10 @@ def _wait_and_finalize(
         detail = f": {outcome.error}" if outcome.error else ""
         raise TurnFailedError(
             f"Turn {turn_record.turn_key} on node {node_name!r} ended with status "
-            f"{final_status!r}{detail}",
+            f"{str(final_status)!r}{detail}",
             provider=session.agent.agent,
             al_invocation_id=turn_record.al_invocation_id,
-            error_kind=error_kind.value if error_kind is not None else None,
+            error_kind=error_kind,
         )
     return turn_record.prompt_file.parent
 
@@ -518,8 +532,31 @@ def _claim_before_launch(
     if not claim.can_launch:
         raise EngineError(
             f"Turn {turn_record.turn_key} (attempt {turn_record.attempt}) cannot launch from "
-            f"status {claim.turn.status!r}"
+            f"status {str(claim.turn.status)!r}"
         )
+
+
+def _cancel_and_drain(
+    context: RunContext,
+    turn_record: TurnRecord,
+    session: SessionRecord,
+    desired_state: DesiredState,
+    *,
+    invocation_id: str | None = None,
+) -> NoReturn:
+    try:
+        cancel_turn(
+            context.store,
+            context.agent_layer,
+            context.job_id,
+            turn_record,
+            session,
+            holds_lock=True,
+            invocation_id=invocation_id,
+        )
+    except WaitDetachedError as exc:
+        raise GraphDrained(DrainReason.SHUTDOWN) from exc
+    raise GraphDrained(drain_reason_for_desired_state(desired_state))
 
 
 def _launch_turn_invocation(
@@ -554,11 +591,7 @@ def _launch_turn_invocation(
         desired_state = store.get_job(context.job_id).desired_state
         if desired_state == DesiredState.ACTIVE:
             raise
-        try:
-            cancel_turn(store, agent_layer, context.job_id, turn_record, session, holds_lock=True)
-        except WaitDetachedError as exc:
-            raise GraphDrained(DrainReason.SHUTDOWN) from exc
-        raise GraphDrained(drain_reason_for_desired_state(desired_state)) from None
+        _cancel_and_drain(context, turn_record, session, desired_state)
 
 
 def _cancel_if_inactive(
@@ -587,6 +620,7 @@ def execute_turn(
     turn: Turn,
     *,
     turn_key: str,
+    turn_index: int,
     prompt: str,
 ) -> tuple[Path, tuple[SessionRecord, TurnRecord] | None]:
     """Drive `(job_id, turn_key)` to `completed`; return `(turn_dir, (session, turn) | None)`."""
@@ -616,11 +650,17 @@ def execute_turn(
         )
     elif latest_turn is None or latest_turn.status in (TurnStatus.FAILED, TurnStatus.CANCELLED):
         session, turn_record = _reserve_turn(
-            context, node, turn, turn_key=turn_key, prompt=prompt, latest_turn=latest_turn
+            context,
+            node,
+            turn,
+            turn_key=turn_key,
+            turn_index=turn_index,
+            prompt=prompt,
+            latest_turn=latest_turn,
         )
         newly_reserved = True
     else:
-        raise EngineError(f"Unexpected turn status {latest_turn.status!r} for {turn_key}")
+        raise EngineError(f"Unexpected turn status {str(latest_turn.status)!r} for {turn_key}")
 
     _claim_before_launch(context, session, node.name, turn_record, newly_reserved=newly_reserved)
 
@@ -634,19 +674,13 @@ def execute_turn(
     )
     if not running.transitioned:
         if running.desired_state != DesiredState.ACTIVE:
-            try:
-                cancel_turn(
-                    store,
-                    context.agent_layer,
-                    job_id,
-                    turn_record,
-                    session,
-                    holds_lock=True,
-                    invocation_id=invocation.invocation_id,
-                )
-            except WaitDetachedError as exc:
-                raise GraphDrained(DrainReason.SHUTDOWN) from exc
-            raise GraphDrained(drain_reason_for_desired_state(running.desired_state))
+            _cancel_and_drain(
+                context,
+                turn_record,
+                session,
+                running.desired_state,
+                invocation_id=invocation.invocation_id,
+            )
         return _wait_and_finalize(context, session, node.name, running.turn), (
             session,
             running.turn,
@@ -657,6 +691,7 @@ def execute_turn(
         node=node.name,
         session_name=running.turn.session_name,
         turn_key=running.turn.turn_key,
+        turn_index=running.turn.turn_index,
         attempt=running.turn.attempt,
         agent=session.agent,
     )
@@ -664,20 +699,7 @@ def execute_turn(
     return _wait_and_finalize(context, session, node.name, running.turn), (session, running.turn)
 
 
-def mark_turn_failed(
-    context: RunContext,
-    turn_key: str,
-    *,
-    error: str | None = None,
-    error_kind: str | None = None,
-) -> None:
+def mark_turn_failed(context: RunContext, turn_key: str) -> None:
     latest_turn = context.store.get_latest_turn(context.job_id, turn_key)
     if latest_turn is not None:
-        context.store.update_turn_status(
-            context.job_id,
-            turn_key,
-            latest_turn.attempt,
-            TurnStatus.FAILED,
-            error=error,
-            error_kind=error_kind,
-        )
+        context.store.mark_turn_failed(context.job_id, turn_key, latest_turn.attempt)

@@ -52,11 +52,12 @@ from castle_steward_coding.models import (
     CodeRevision,
     EscalationRecord,
     Finding,
-    MergeApproval,
+    PrApprovalAction,
     PrAttempt,
     PrCommentStatus,
     PrEscalationAction,
     PullRequest,
+    RepairCause,
     ReviewEscalationRecord,
     RunSetup,
     ShipStateBase,
@@ -1315,7 +1316,7 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
                 readiness=readiness_fail,
                 context_ref=ctx_ref_1,
                 verdict=MergeGateDecision(decision="request_changes", reason="fix bug"),
-                approval=MergeApproval(approved=True),
+                approval=PrApprovalAction.APPROVE,
                 merge=MergeResult(
                     status="readiness_changed", pr_number=5, head_sha=full_sha, reasons=("DIRTY",)
                 ),
@@ -1325,7 +1326,7 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
     esc = EscalationRecord(
         revision=0,
         attempt=1,
-        reason="fix bug",
+        cause=RepairCause(kind="gate_verdict", details=("fix bug",)),
         action=PrEscalationAction.RETRY,
         instructions="retry-note",
     )
@@ -1347,7 +1348,10 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
         st_rev0.model_copy(update={"escalations": []}), pr_bounced
     )
     no_instr = EscalationRecord(
-        revision=0, attempt=1, reason="fix bug", action=PrEscalationAction.RETRY
+        revision=0,
+        attempt=1,
+        cause=RepairCause(kind="gate_verdict", details=("fix bug",)),
+        action=PrEscalationAction.RETRY,
     )
     no_instr_ctx = render_merge_gate_context(
         st_rev0.model_copy(update={"escalations": [no_instr]}), pr_bounced
@@ -1457,7 +1461,10 @@ def test_input_checkout_and_submission_constraints(tmp_path: Path) -> None:
             CodingConfig.model_validate({"artifact_mirror_dir": bad_mirror})
     assert (
         EscalationRecord(
-            revision=0, attempt=1, reason="r", action=PrEscalationAction.RETRY
+            revision=0,
+            attempt=1,
+            cause=RepairCause(kind="gate_verdict", details=("r",)),
+            action=PrEscalationAction.RETRY,
         ).instructions
         is None
     )
@@ -1467,8 +1474,15 @@ def test_input_checkout_and_submission_constraints(tmp_path: Path) -> None:
         {"action": "abort", "instructions": "nope"},
     ):
         with pytest.raises(ValidationError):
-            EscalationRecord.model_validate({"revision": 0, "attempt": 1, "reason": "r", **bad_esc})
-    rec_base: dict[str, Any] = {"revision": 0, "head_sha": "a", "reason": "r"}
+            EscalationRecord.model_validate(
+                {
+                    "revision": 0,
+                    "attempt": 1,
+                    "cause": {"kind": "gate_verdict", "details": ["r"]},
+                    **bad_esc,
+                }
+            )
+    rec_base: dict[str, Any] = {"revision": 0, "head_sha": "a"}
     for bad in (
         {"action": "proceed_with_instructions"},
         {"action": "proceed_with_instructions", "instructions": ""},
@@ -2027,6 +2041,31 @@ def test_review_and_response_tool_validation(tmp_path: Path) -> None:
     ReviewResponseSubmission.model_validate(
         {"responses": [_d("r-1"), _d("r-2", "disagreed")]}, context=ctx_val
     )
+
+    # PrCommentStatus requires a reason for deferred/disagreed; contexts reject bool coercion.
+    sample_comment = PrComment(
+        kind="thread",
+        github_id=1,
+        updated_at="2026-01-01T00:00:00Z",
+        author="a",
+        url="",
+        body="b",
+        required=True,
+    )
+    for disp in ("deferred", "disagreed"):
+        with pytest.raises(ValidationError, match="requires a non-empty reason"):
+            PrCommentStatus.model_validate({"comment": sample_comment, "disposition": disp})
+    with pytest.raises(ValidationError):
+        PrResolutionSubmission.model_validate(
+            {"responses": []},
+            context={
+                "checkout": str(repo),
+                "baseline": base,
+                "required_comment_ids": [],
+                "known_comment_ids": [],
+                "require_new_commit": "false",
+            },
+        )
 
 
 def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(

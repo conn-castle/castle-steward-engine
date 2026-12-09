@@ -1,6 +1,21 @@
-"""Centralized engine exception hierarchy (stdlib only)."""
+"""Centralized engine exception hierarchy and stdlib enums (stdlib only)."""
 
 from __future__ import annotations
+
+from enum import StrEnum
+
+
+class ErrorKind(StrEnum):
+    TURN_FAILED = "turn_failed"
+    INCOMPLETE = "incomplete"
+    CANCELLED = "cancelled"
+    WORKFLOW_ERROR = "workflow_error"
+
+
+class TurnTerminalStatus(StrEnum):
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
 
 
 class EngineError(RuntimeError):
@@ -16,7 +31,7 @@ class TurnFailedError(EngineError):
         *,
         provider: str | None = None,
         al_invocation_id: str | None = None,
-        error_kind: str | None = None,
+        error_kind: ErrorKind | None = None,
     ) -> None:
         super().__init__(message)
         self.provider = provider
@@ -99,3 +114,19 @@ class SupervisorBusyError(EngineError):
 
 class DuplicateDeviceError(EngineError):
     """Raised when adding a remote device whose normalized URL is already registered."""
+
+
+class InvalidDeviceError(EngineError):
+    """Raised when a remote device name or origin URL is invalid."""
+
+
+class ReviewUnavailableError(EngineError):
+    """Raised when a required external review tool or runtime (e.g. Node.js) is unavailable."""
+
+
+class ReviewRequestError(EngineError):
+    """Raised when a review or diff request is invalid for the target job or wait."""
+
+
+class ReviewLaunchError(EngineError):
+    """Raised when launching or coordinating an external review session fails."""

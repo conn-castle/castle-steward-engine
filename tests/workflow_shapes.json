@@ -17,7 +17,7 @@
       "review_code",
       "triage_human_follow_up"
     ],
-    "state_schema_sha256": "36af9bc1646eb86d"
+    "state_schema_sha256": "5703d7a5d32d8b3e"
   },
   "code-and-ship": {
     "input_schema_sha256": "2e62cf845255947a",
@@ -48,7 +48,7 @@
       "triage_repair",
       "verify_merge"
     ],
-    "state_schema_sha256": "0f09000997c7b4d6"
+    "state_schema_sha256": "c1f63bcfafa66736"
   },
   "ship": {
     "input_schema_sha256": "f5141b4df1f99f15",
@@ -71,7 +71,7 @@
       "triage_repair",
       "verify_merge"
     ],
-    "state_schema_sha256": "9952a05a9c126839"
+    "state_schema_sha256": "81ea31ea8d39c0b8"
   },
   "single-agent-code": {
     "input_schema_sha256": "cc3eb9821e8eaf0f",
@@ -86,6 +86,6 @@
       "resolve_setup",
       "review_code"
     ],
-    "state_schema_sha256": "d0ab29a2d3f48319"
+    "state_schema_sha256": "a1cf162617f8aa15"
   }
 }

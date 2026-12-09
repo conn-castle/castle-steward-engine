@@ -13,14 +13,18 @@ from langgraph.runtime import Runtime
 from langgraph.types import Interrupt, interrupt
 from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 
-from castle_steward_engine.errors import EngineError, IncompleteWorkError, TurnFailedError
+from castle_steward_engine.errors import (
+    EngineError,
+    ErrorKind,
+    IncompleteWorkError,
+    TurnFailedError,
+    TurnTerminalStatus,
+)
 from castle_steward_engine.events import (
     AgentWaitOpenedEvent,
-    ErrorKind,
     JobWarningEvent,
     StepEvent,
     TurnOutcome,
-    TurnTerminalStatus,
     WaitOpenedEvent,
 )
 from castle_steward_engine.fsutil import atomic_write_text
@@ -32,16 +36,24 @@ from castle_steward_engine.mcp_server import (
     format_validation_error,
 )
 from castle_steward_engine.status import DrainReason
-from castle_steward_engine.store import SessionRecord
+from castle_steward_engine.store import SessionRecord, TurnRecord
 from castle_steward_engine.turns import (
     RunContext,
     emit_turn_completed,
     execute_turn,
     expected_turn_outcome,
+    make_turn_key,
     mark_turn_failed,
     require_session,
 )
-from castle_steward_engine.waits import TextReply, Wait, WaitReply, is_wait, validate_wait_reply
+from castle_steward_engine.waits import (
+    TextReply,
+    Wait,
+    WaitReply,
+    is_wait,
+    parse_wait,
+    validate_wait_reply,
+)
 from castle_steward_engine.workflow import (
     CHECK_DONE_TOOL_NAME,
     AgentNode,
@@ -53,7 +65,6 @@ from castle_steward_engine.workflow import (
 )
 
 logger = logging.getLogger(__name__)
-_WAIT_ADAPTER: TypeAdapter[Wait] = TypeAdapter(Wait)
 
 
 def _emit_job_warning(
@@ -150,12 +161,6 @@ def _invalid_outcome_nudge(expects_tool: str | None, detail: str) -> str:
     )
 
 
-def _attach_session_context(wait: Wait, session: str) -> Wait:
-    session_tag = f"Session: {session}"
-    context = session_tag if wait.context is None else f"{session_tag}\n\n{wait.context}"
-    return wait.model_copy(update={"context": context})
-
-
 def _format_wait_reply_prompt(reply: WaitReply) -> str:
     body = (
         reply.text
@@ -196,7 +201,7 @@ def _interrupt_wait(
     session: SessionRecord | None = None,
 ) -> Any:
     try:
-        return interrupt({"node": node_name, "wait": wait.model_dump(mode="json")})
+        return interrupt({"node": node_name, "ordinal": ordinal})
     except GraphInterrupt as exc:
         interrupts: Sequence[Interrupt] = exc.args[0]
         if interrupts:
@@ -208,6 +213,7 @@ def _interrupt_wait(
                 task_id=task_id,
                 ordinal=ordinal,
                 wait_json=wait.model_dump_json(),
+                session_name=session.session_name if session is not None else None,
             )
             if inserted:
                 _emit_wait_opened(
@@ -218,7 +224,7 @@ def _interrupt_wait(
 
 def _resolve_initial_turn(context: RunContext, node: AgentNode, state: Any, task_id: str) -> Turn:
     """Resolve persisted turn/session context on resume; call `node.ask(state)` only once."""
-    first_turn = context.store.get_latest_turn(context.job_id, f"{task_id}:0")
+    first_turn = context.store.get_latest_turn(context.job_id, make_turn_key(task_id, 0))
     if first_turn is not None:
         session = require_session(
             context.store, context.job_id, first_turn.session_name, first_turn.turn_key
@@ -275,6 +281,56 @@ def _has_non_question_outcome(turn_dir: Path) -> bool:
     )
 
 
+def _handle_incomplete_outcome(
+    context: RunContext,
+    *,
+    node_name: str,
+    turn_key: str,
+    executed_turn: tuple[SessionRecord, TurnRecord] | None,
+    nudged: bool,
+    outcome: TurnOutcome,
+    event_error: str,
+    warning_message: str,
+    failure_message: str,
+    nudge_prompt: str,
+    cause: Exception | None = None,
+) -> str:
+    """Emit nudge warning and return retry prompt on first miss, or fail turn after nudge."""
+    if not nudged:
+        emit_turn_completed(
+            context,
+            node_name,
+            executed_turn,
+            status=TurnTerminalStatus.COMPLETED,
+            outcome=outcome,
+            error=event_error,
+            error_kind=ErrorKind.INCOMPLETE,
+        )
+        if executed_turn is not None:
+            _emit_job_warning(
+                context,
+                code="turn_nudge",
+                message=warning_message,
+                node=node_name,
+                provider=executed_turn[0].agent.agent,
+                details={"outcome": outcome.value},
+            )
+        return nudge_prompt
+    mark_turn_failed(context, turn_key)
+    emit_turn_completed(
+        context,
+        node_name,
+        executed_turn,
+        status=TurnTerminalStatus.FAILED,
+        outcome=outcome,
+        error=failure_message,
+        error_kind=ErrorKind.INCOMPLETE,
+    )
+    if cause is not None:
+        raise IncompleteWorkError(failure_message) from cause
+    raise IncompleteWorkError(failure_message)
+
+
 def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[RunContext]) -> dict[str, Any]:
     context = runtime.context
     assert runtime.execution_info is not None
@@ -283,6 +339,7 @@ def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[RunContext]) -
     initial_turn = _resolve_initial_turn(context, node, state, task_id)
     expects_tool, expects_check = expected_turn_outcome(node)
     check_fn = node.role.check_fn(expects_check) if expects_check is not None else None
+    target = expects_tool or CHECK_DONE_TOOL_NAME
 
     round_index = 0
     wait_ordinal = 0
@@ -291,9 +348,9 @@ def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[RunContext]) -
 
     while True:
         _raise_if_draining(runtime)
-        turn_key = f"{task_id}:{round_index}"
+        turn_key = make_turn_key(task_id, round_index)
         turn_dir, executed_turn = execute_turn(
-            context, node, initial_turn, turn_key=turn_key, prompt=prompt
+            context, node, initial_turn, turn_key=turn_key, turn_index=round_index, prompt=prompt
         )
 
         if executed_turn is None and not _has_non_question_outcome(turn_dir):
@@ -302,7 +359,7 @@ def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[RunContext]) -
                 prompt = _interrupt_agent_wait(
                     context,
                     node.name,
-                    _WAIT_ADAPTER.validate_json(existing.wait_json),
+                    parse_wait(existing.wait_json),
                     session_name=initial_turn.session,
                     task_id=task_id,
                     turn_key=turn_key,
@@ -320,46 +377,26 @@ def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[RunContext]) -
             detail = format_validation_error(exc) if isinstance(exc, ValidationError) else str(exc)
             atomic_write_text(turn_dir / INVALID_OUTCOME_FILENAME, detail)
             (turn_dir / SUBMISSION_FILENAME).unlink(missing_ok=True)
-            if not nudged:
-                emit_turn_completed(
-                    context,
-                    node.name,
-                    executed_turn,
-                    status=TurnTerminalStatus.COMPLETED,
-                    outcome=TurnOutcome.INVALID,
-                    error=detail,
-                    error_kind=ErrorKind.INCOMPLETE,
-                )
-                if executed_turn is not None:
-                    _emit_job_warning(
-                        context,
-                        code="turn_nudge",
-                        message=(
-                            f"Agent submission on {node.name} was invalid; "
-                            f"nudging to retry ({detail})"
-                        ),
-                        node=node.name,
-                        provider=executed_turn[0].agent.agent,
-                        details={"outcome": "invalid"},
-                    )
-                nudged = True
-                prompt = _invalid_outcome_nudge(expects_tool, detail)
-                round_index += 1
-                continue
-            mark_turn_failed(context, turn_key, error=detail, error_kind=ErrorKind.INCOMPLETE.value)
-            emit_turn_completed(
+            prompt = _handle_incomplete_outcome(
                 context,
-                node.name,
-                executed_turn,
-                status=TurnTerminalStatus.FAILED,
+                node_name=node.name,
+                turn_key=turn_key,
+                executed_turn=executed_turn,
+                nudged=nudged,
                 outcome=TurnOutcome.INVALID,
-                error=detail,
-                error_kind=ErrorKind.INCOMPLETE,
+                event_error=detail,
+                warning_message=(
+                    f"Agent submission on {node.name} was invalid; nudging to retry ({detail})"
+                ),
+                failure_message=(
+                    f"Node {node.name!r} ended with invalid state after {target} nudge: {detail}"
+                ),
+                nudge_prompt=_invalid_outcome_nudge(expects_tool, detail),
+                cause=exc,
             )
-            target = expects_tool or CHECK_DONE_TOOL_NAME
-            raise IncompleteWorkError(
-                f"Node {node.name!r} ended with invalid state after {target} nudge: {detail}"
-            ) from exc
+            nudged = True
+            round_index += 1
+            continue
 
         if kind == "question":
             assert is_wait(payload)
@@ -373,7 +410,7 @@ def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[RunContext]) -
             prompt = _interrupt_agent_wait(
                 context,
                 node.name,
-                _attach_session_context(payload, initial_turn.session),
+                payload,
                 session_name=initial_turn.session,
                 session=executed_turn[0] if executed_turn is not None else None,
                 task_id=task_id,
@@ -395,46 +432,22 @@ def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[RunContext]) -
 
         if not nudged:
             atomic_write_text(turn_dir / MISSING_OUTCOME_FILENAME, "")
-            emit_turn_completed(
-                context,
-                node.name,
-                executed_turn,
-                status=TurnTerminalStatus.COMPLETED,
-                outcome=TurnOutcome.MISSING,
-                error=f"Turn ended without calling {expects_tool or CHECK_DONE_TOOL_NAME}",
-                error_kind=ErrorKind.INCOMPLETE,
-            )
-            if executed_turn is not None:
-                _emit_job_warning(
-                    context,
-                    code="turn_nudge",
-                    message=(
-                        f"Agent finished {node.name} without calling "
-                        f"{expects_tool or CHECK_DONE_TOOL_NAME}; nudging to complete"
-                    ),
-                    node=node.name,
-                    provider=executed_turn[0].agent.agent,
-                    details={"outcome": "missing"},
-                )
-            nudged = True
-            prompt = _missing_outcome_nudge(expects_tool)
-            round_index += 1
-            continue
-        target = expects_tool or CHECK_DONE_TOOL_NAME
-        missing_err = f"Node {node.name!r} ended without calling {target} after nudge."
-        mark_turn_failed(
-            context, turn_key, error=missing_err, error_kind=ErrorKind.INCOMPLETE.value
-        )
-        emit_turn_completed(
+        prompt = _handle_incomplete_outcome(
             context,
-            node.name,
-            executed_turn,
-            status=TurnTerminalStatus.FAILED,
+            node_name=node.name,
+            turn_key=turn_key,
+            executed_turn=executed_turn,
+            nudged=nudged,
             outcome=TurnOutcome.MISSING,
-            error=missing_err,
-            error_kind=ErrorKind.INCOMPLETE,
+            event_error=f"Turn ended without calling {target}",
+            warning_message=(
+                f"Agent finished {node.name} without calling {target}; nudging to complete"
+            ),
+            failure_message=f"Node {node.name!r} ended without calling {target} after nudge.",
+            nudge_prompt=_missing_outcome_nudge(expects_tool),
         )
-        raise IncompleteWorkError(missing_err)
+        nudged = True
+        round_index += 1
 
 
 def build_field_validators(state_cls: type[BaseModel]) -> dict[str, TypeAdapter[Any]]:
@@ -510,7 +523,7 @@ def make_wait_runner(
         task_id = runtime.execution_info.task_id
         existing = context.store.get_wait_by_task(context.job_id, task_id, 0)
         if existing is not None:
-            wait = _WAIT_ADAPTER.validate_json(existing.wait_json)
+            wait = parse_wait(existing.wait_json)
         else:
             wait = node.ask(state)
             if not is_wait(wait):
