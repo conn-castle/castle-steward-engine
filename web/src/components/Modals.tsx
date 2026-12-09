@@ -94,10 +94,16 @@ export function ModalHost({
       document.removeEventListener("keydown", onKeyDown);
       if (prev && prev.isConnected) {
         prev.focus();
-      } else {
-        const fallback =
-          document.querySelector<HTMLElement>(".detail-actions button:not([disabled])") ||
-          document.querySelector<HTMLElement>(".live-pill");
+      }
+      if (!prev || !prev.isConnected || document.activeElement !== prev) {
+        const candidates = Array.from(
+          document.querySelectorAll<HTMLElement>(".detail-actions button:not([disabled])"),
+        );
+        const visibleDetailBtn = candidates.find((el) => {
+          const style = window.getComputedStyle(el);
+          return style.display !== "none" && style.visibility !== "hidden";
+        });
+        const fallback = visibleDetailBtn || document.querySelector<HTMLElement>(".live-pill");
         fallback?.focus();
       }
     };

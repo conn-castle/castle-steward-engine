@@ -40,6 +40,7 @@ export function WaitDock({
   const replyInputId = useId();
   const noteInputId = useId();
   const summaryInputId = useId();
+  const choiceFormId = useId();
 
   if (waits.length === 0) return null;
   const active = waits.find((w) => w.wait_id === selectedWaitId) || waits[0];
@@ -137,7 +138,7 @@ export function WaitDock({
   };
 
   return (
-    <div id="wait-dock" className="wait-dock" tabIndex={-1} aria-label="Reply to open wait">
+    <section id="wait-dock" className="wait-dock" tabIndex={-1} aria-label="Reply to open wait">
       <div className="wait-dock-body">
         {waits.length > 1 && (
           <div className="wait-tabs">
@@ -180,6 +181,7 @@ export function WaitDock({
                 <input
                   type="radio"
                   name="waitChoice"
+                  form={choiceFormId}
                   value={o.id}
                   checked={o.id === selectedChoice}
                   onChange={() => onUpdateDraft(active.wait_id, { choice: o.id })}
@@ -246,7 +248,7 @@ export function WaitDock({
         )}
 
         {w.type === "choice" && (
-          <form className="wait-form-col" onSubmit={handleSubmit}>
+          <form id={choiceFormId} className="wait-form-col" onSubmit={handleSubmit}>
             {notePolicy !== "none" && (
               <label className="field-label" htmlFor={noteInputId}>
                 {notePolicy === "required" ? "Note (required)" : "Note (optional)"}
@@ -317,6 +319,6 @@ export function WaitDock({
           {dockError}
         </div>
       </div>
-    </div>
+    </section>
   );
 }

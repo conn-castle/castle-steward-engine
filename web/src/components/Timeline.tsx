@@ -411,9 +411,21 @@ export function TimelineThread({
   useLayoutEffect(() => {
     const el = threadRef.current;
     if (!el) return;
+    const isSingleScroll = window.getComputedStyle(el).overflowY === "visible";
     const scroller = getScrollContainer(el);
     const forced = scrollForceSeq !== lastForceSeqRef.current;
     lastForceSeqRef.current = scrollForceSeq;
+    if (isSingleScroll) {
+      if (forced) {
+        // On mobile/tablet single-scroll layout, land at the top so the header,
+        // back button, and Reply jump remain visible on job open.
+        scroller.scrollTop = 0;
+        nearBottomRef.current = false;
+      } else if (nearBottomRef.current) {
+        scroller.scrollTop = scroller.scrollHeight;
+      }
+      return;
+    }
     if (forced || nearBottomRef.current) {
       scroller.scrollTop = scroller.scrollHeight;
       nearBottomRef.current = true;

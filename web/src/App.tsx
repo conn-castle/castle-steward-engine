@@ -613,6 +613,10 @@ export function App() {
     setSelectedEvents([]);
     setSelectedWaitId(null);
     setNodeFilter(null);
+    setErrorBanner(null);
+    setDockError("");
+    setEventsTruncated(false);
+    setCopyFeedback(null);
     const cleanUrl = window.location.pathname + window.location.search;
     if (window.location.hash) history.replaceState(null, "", cleanUrl);
   }, [cancelUnlistedLookup]);
@@ -1323,6 +1327,7 @@ export function App() {
               <button
                 type="button"
                 className={family === "swiss" ? "active" : ""}
+                aria-pressed={family === "swiss"}
                 onClick={() => setFamily("swiss")}
               >
                 Swiss
@@ -1330,6 +1335,7 @@ export function App() {
               <button
                 type="button"
                 className={family === "classic" ? "active" : ""}
+                aria-pressed={family === "classic"}
                 onClick={() => setFamily("classic")}
               >
                 Classic
@@ -1339,6 +1345,7 @@ export function App() {
               <button
                 type="button"
                 className={mode === "light" ? "active" : ""}
+                aria-pressed={mode === "light"}
                 onClick={() => setMode("light")}
               >
                 Light
@@ -1346,6 +1353,7 @@ export function App() {
               <button
                 type="button"
                 className={mode === "dark" ? "active" : ""}
+                aria-pressed={mode === "dark"}
                 onClick={() => setMode("dark")}
               >
                 Dark
@@ -1384,7 +1392,6 @@ export function App() {
             reconcileSelectionForView(nextScope, groupTabRef.current, deviceFilterRef.current);
           }}
           onToggleDeviceFilter={(devId) => {
-            userSelectedScopeRef.current = true;
             const next = deviceFilterRef.current === devId ? null : devId;
             deviceFilterRef.current = next;
             setDeviceFilter(next);
@@ -1406,7 +1413,6 @@ export function App() {
           selectedDeviceId={selectedDeviceId}
           selectedJobId={selectedJobId}
           onSelectGroupTab={(nextTab) => {
-            userSelectedScopeRef.current = true;
             groupTabRef.current = nextTab;
             setGroupTab(nextTab);
             reconcileSelectionForView(scopeRef.current, nextTab, deviceFilterRef.current);

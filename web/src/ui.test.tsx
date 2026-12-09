@@ -591,7 +591,9 @@ describe("Markdown and active-wait thread filtering", () => {
         }
         if (url === "/api/devices/discover") return jsonResponse({ peers: [] });
         if (url.endsWith("/api/workflows")) return jsonResponse({ workflows: [] });
-        if (url.includes("/api/jobs?")) return jsonResponse({ jobs: url.startsWith(remoteUrl) ? [] : [job] });
+        if (url.includes("/api/jobs?")) {
+          return jsonResponse({ jobs: url.startsWith(`${remoteUrl}/`) ? [] : [job] });
+        }
         if (url.endsWith("/api/waits")) return jsonResponse({ waits: [] });
         if (url === `/api/jobs/${jobId}`) return jsonResponse(job);
         if (url.startsWith(`/api/jobs/${jobId}/events`)) return jsonResponse({ events: [] });
@@ -640,13 +642,17 @@ describe("Markdown and active-wait thread filtering", () => {
       warning_count: 0,
       pending_waits: [],
     };
+    let jobsFetchCount = 0;
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
         if (url === "/api/devices") return jsonResponse({ self: { name: "Local" }, devices: [] });
         if (url === "/api/workflows") return jsonResponse({ workflows: [] });
-        if (url.startsWith("/api/jobs?")) return jsonResponse({ jobs: [job] });
+        if (url.startsWith("/api/jobs?")) {
+          jobsFetchCount += 1;
+          return jsonResponse({ jobs: [job] });
+        }
         if (url === "/api/waits") return jsonResponse({ waits: [] });
         if (url === `/api/jobs/${jobId}`) return jsonResponse(job);
         if (url.startsWith(`/api/jobs/${jobId}/events`)) return jsonResponse({ events: [] });
@@ -657,15 +663,15 @@ describe("Markdown and active-wait thread filtering", () => {
     render(<App />);
     await waitFor(() => expect(screen.getByRole("heading", { name: "Running task" })).toBeTruthy());
 
-    // Explicitly choose empty Waiting on You -> clears detail and stays on Waiting on You across SSE ready.
+    // Explicitly choose empty Waiting on You -> clears detail and stays on Waiting on You after SSE refresh completes.
     fireEvent.click(screen.getByRole("button", { name: /Waiting on You/i }));
     await waitFor(() =>
       expect(screen.getByText(/Select a job to inspect its graph/i)).toBeTruthy(),
     );
+    const fetchesBefore = jobsFetchCount;
     instances[0].emit("ready");
-    await waitFor(() =>
-      expect(screen.getByText("Waiting on You", { selector: ".list-heading" })).toBeTruthy(),
-    );
+    await waitFor(() => expect(jobsFetchCount).toBeGreaterThan(fetchesBefore));
+    expect(screen.getByText("Waiting on You", { selector: ".list-heading" })).toBeTruthy();
     expect(screen.getByText(/Select a job to inspect its graph/i)).toBeTruthy();
   });
 });

@@ -114,22 +114,26 @@ export function JobDetailPane({
   onSubmitReply: (waitId: string, value: Record<string, unknown>) => Promise<void>;
 }) {
   const dagScrollRef = useRef<HTMLDivElement>(null);
+  const lastCenteredJobRef = useRef<string | null>(null);
   const dagLayout = useMemo(
     () => (workflow && job && dagOpen ? computeDagLayout(workflow, job, events, nodeFilter) : null),
     [workflow, job, events, nodeFilter, dagOpen],
   );
-  const focusNodeName = dagLayout?.focusNode?.name || null;
   const focusNodeX = dagLayout?.focusNode?.x ?? null;
   const focusNodeY = dagLayout?.focusNode?.y ?? null;
 
   useEffect(() => {
     const el = dagScrollRef.current;
-    if (!el || !dagOpen || focusNodeX === null || focusNodeY === null) return;
-    const targetLeft = Math.max(0, focusNodeX - el.clientWidth / 2);
-    const targetTop = Math.max(0, focusNodeY - el.clientHeight / 2);
-    el.scrollLeft = targetLeft;
-    el.scrollTop = targetTop;
-  }, [dagOpen, job?.job_id, focusNodeName, focusNodeX, focusNodeY]);
+    if (!dagOpen || !job) {
+      lastCenteredJobRef.current = null;
+      return;
+    }
+    if (!el || focusNodeX === null || focusNodeY === null) return;
+    if (lastCenteredJobRef.current === job.job_id) return;
+    lastCenteredJobRef.current = job.job_id;
+    el.scrollLeft = Math.max(0, focusNodeX - el.clientWidth / 2);
+    el.scrollTop = Math.max(0, focusNodeY - el.clientHeight / 2);
+  }, [dagOpen, job, focusNodeX, focusNodeY]);
 
   if (bootError) {
     return (

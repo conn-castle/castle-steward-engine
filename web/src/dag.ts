@@ -139,41 +139,63 @@ function computePositions(
   return { pos, width, height };
 }
 
-function deriveNodeStates(job: JobDetail, events: RunEvent[]) {
+function deriveNodeStates(
+  job: JobDetail,
+  events: RunEvent[],
+  roundBySeq: Map<number, number>,
+) {
   const waitNodes = new Set(
     (job.pending_waits || []).filter((w) => !w.answered).map((w) => w.node),
   );
   const activeTurnNodes = new Set((job.active_turns || []).map((t) => t.node));
   const nextNodes = new Set(job.next_nodes || []);
   const terminalState = new Map<string, "done" | "failed" | "cancelled">();
-  const openStepNodes = new Set<string>();
+  const openStepCounts = new Map<string, number>();
+  const latestTurnRound = new Map<string, number>();
+  const waveTurnStatuses = new Map<string, Map<string, "done" | "failed" | "cancelled">>();
 
   for (const ev of events || []) {
-    if (ev.type === "step_started") {
-      openStepNodes.add(ev.node);
+    if (ev.type === "job_started" || ev.type === "job_resumed") {
+      openStepCounts.clear();
+    } else if (ev.type === "step_started") {
+      openStepCounts.set(ev.node, (openStepCounts.get(ev.node) || 0) + 1);
     } else if (ev.type === "step_completed") {
-      openStepNodes.delete(ev.node);
+      const next = (openStepCounts.get(ev.node) || 0) - 1;
+      if (next <= 0) openStepCounts.delete(ev.node);
+      else openStepCounts.set(ev.node, next);
       terminalState.set(ev.node, "done");
     } else if (ev.type === "reply_recorded") {
       terminalState.set(ev.node, "done");
     } else if (ev.type === "turn_completed") {
-      if (ev.status === "failed") {
-        terminalState.set(ev.node, "failed");
-      } else if (ev.status === "cancelled") {
-        if (terminalState.get(ev.node) !== "failed") {
-          terminalState.set(ev.node, "cancelled");
-        }
-      } else {
-        terminalState.set(ev.node, "done");
+      const round = roundBySeq.get(ev.seq) || 0;
+      const prevRound = latestTurnRound.get(ev.node) ?? -1;
+      if (round > prevRound) {
+        latestTurnRound.set(ev.node, round);
+        waveTurnStatuses.set(ev.node, new Map());
+      }
+      if (round >= prevRound) {
+        const status: "done" | "failed" | "cancelled" =
+          ev.status === "failed"
+            ? "failed"
+            : ev.status === "cancelled"
+              ? "cancelled"
+              : "done";
+        const key = ev.turn_key || `${ev.session_name}:${ev.turn_index}`;
+        const statuses = waveTurnStatuses.get(ev.node)!;
+        statuses.set(key, status);
+        const vals = Array.from(statuses.values());
+        if (vals.includes("failed")) terminalState.set(ev.node, "failed");
+        else if (vals.includes("cancelled")) terminalState.set(ev.node, "cancelled");
+        else terminalState.set(ev.node, "done");
       }
     }
   }
 
-  // If the job ended in failed/abandoned while a step was still open, mark that
-  // re-entered step failed/cancelled instead of leaving an earlier "done" state.
+  // If the job ended in failed/abandoned while a step still had outstanding invocations,
+  // mark that node failed/cancelled instead of leaving an earlier "done" state.
   if (job.phase === "failed" || job.phase === "abandoned") {
     const endState = job.phase === "failed" ? "failed" : "cancelled";
-    for (const node of openStepNodes) {
+    for (const node of openStepCounts.keys()) {
       if (terminalState.get(node) !== "failed") {
         terminalState.set(node, endState);
       }
@@ -194,8 +216,12 @@ export function computeDagLayout(
   }
   const rawEdges = collectEdges(workflow);
   const { pos, width, height } = computePositions(workflow, rawEdges);
-  const { waitNodes, activeTurnNodes, nextNodes, terminalState } = deriveNodeStates(job, events);
-  const { counts: nodeCounts } = computeNodeRounds(events);
+  const { counts: nodeCounts, roundBySeq } = computeNodeRounds(events);
+  const { waitNodes, activeTurnNodes, nextNodes, terminalState } = deriveNodeStates(
+    job,
+    events,
+    roundBySeq,
+  );
 
   let backCount = 0;
   let extraBottom = 0;
@@ -245,7 +271,8 @@ export function computeDagLayout(
   let focusNode: DagFocusPoint | null = null;
   let focusRank = 99;
 
-  const isActivelyRunning = job.phase === "running" || job.phase === "queued";
+  const isTerminalPhase =
+    job.phase === "failed" || job.phase === "abandoned" || job.phase === "completed";
 
   for (const { node, x, y } of pos.values()) {
     const lastTerminal = terminalState.get(node.name);
@@ -254,9 +281,7 @@ export function computeDagLayout(
       state = "wait";
     } else if (activeTurnNodes.has(node.name)) {
       state = "current";
-    } else if (!isActivelyRunning && (lastTerminal === "failed" || lastTerminal === "cancelled")) {
-      state = lastTerminal;
-    } else if (nextNodes.has(node.name)) {
+    } else if (!isTerminalPhase && nextNodes.has(node.name)) {
       state = "current";
     } else if (lastTerminal) {
       state = lastTerminal;

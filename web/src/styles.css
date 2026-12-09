@@ -144,7 +144,7 @@ section.list-pane { background: var(--list); border-right: 1px solid var(--pane-
 .row-item.selected { background: var(--accent-soft); border-left-color: var(--accent); }
 .row-top, .row-meta { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-family: var(--mono); font-size: 11px; color: var(--text-3); }
 .row-meta-left { display: inline-flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap; }
-.row-meta-right { white-space: nowrap; flex-shrink: 0; }
+.row-meta-right { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row-top { text-transform: var(--caps); }
 .row-group { font-weight: 600; color: var(--text-2); }
 .row-age.urgent { color: var(--wait-ink); font-weight: 700; }
@@ -306,8 +306,8 @@ section.detail-pane { display: flex; flex-direction: column; min-height: 0; min-
 .md-content pre { margin: 0.5em 0; padding: 8px 10px; border-radius: var(--radius-ctl); background: var(--list); border: 1px solid var(--line-soft); overflow-x: auto; white-space: pre-wrap; word-break: break-word; }
 .md-content pre code { padding: 0; border: none; background: transparent; font-size: 11.5px; }
 .md-content blockquote { margin: 0.5em 0; padding: 2px 10px; border-left: 3px solid var(--line-soft); color: var(--text-2); }
-.md-content a { color: var(--accent-ink); text-decoration: none; }
-.md-content a:hover { text-decoration: underline; }
+.md-content a { color: var(--accent-ink); text-decoration: underline; text-underline-offset: 2px; }
+.md-content a:hover { text-decoration-thickness: 2px; }
 .md-content table { border-collapse: collapse; margin: 0.5em 0; font-size: 12px; width: 100%; }
 .md-content th, .md-content td { border: 1px solid var(--line-soft); padding: 4px 8px; text-align: left; }
 .md-content th { background: var(--elev); font-weight: 600; }
@@ -330,7 +330,7 @@ button.ref-link:hover { text-decoration: underline; }
 .ref-sep { color: var(--text-3); user-select: none; }
 
 /* ========= DOCKED WAIT COMPOSER & FORMS ========= */
-.wait-dock { flex: 0 1 auto; min-height: 0; border-top: 2px solid var(--wait-border); background: var(--wait-bg); display: flex; flex-direction: column; max-height: min(48vh, 420px); overflow: hidden; outline: none; }
+.wait-dock { flex: 0 0 auto; min-height: 0; border-top: 2px solid var(--wait-border); background: var(--wait-bg); display: flex; flex-direction: column; max-height: min(48vh, 420px); overflow: hidden; outline: none; }
 .wait-dock:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .wait-dock-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 12px 22px 10px; display: flex; flex-direction: column; gap: 8px; scrollbar-width: thin; scrollbar-color: var(--control-border) transparent; }
 .wait-dock-footer { flex-shrink: 0; padding: 8px 22px 12px; border-top: 1px solid color-mix(in srgb, var(--wait) 25%, transparent); background: var(--wait-bg); display: flex; flex-direction: column; gap: 6px; }

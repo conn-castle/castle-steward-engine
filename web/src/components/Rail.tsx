@@ -114,6 +114,7 @@ export function Rail({
             <button
               type="button"
               className={family === "swiss" ? "active" : ""}
+              aria-pressed={family === "swiss"}
               onClick={() => onSetFamily("swiss")}
             >
               Swiss
@@ -121,6 +122,7 @@ export function Rail({
             <button
               type="button"
               className={family === "classic" ? "active" : ""}
+              aria-pressed={family === "classic"}
               onClick={() => onSetFamily("classic")}
             >
               Classic
@@ -130,6 +132,7 @@ export function Rail({
             <button
               type="button"
               className={mode === "light" ? "active" : ""}
+              aria-pressed={mode === "light"}
               onClick={() => onSetMode("light")}
             >
               Light
@@ -137,6 +140,7 @@ export function Rail({
             <button
               type="button"
               className={mode === "dark" ? "active" : ""}
+              aria-pressed={mode === "dark"}
               onClick={() => onSetMode("dark")}
             >
               Dark
