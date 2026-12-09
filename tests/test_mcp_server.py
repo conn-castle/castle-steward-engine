@@ -7,13 +7,15 @@ from pathlib import Path
 
 import pytest
 
-from castle_steward_engine.mcp_server import SessionDir, _ask_tool_schema
-from castle_steward_engine.workflow import ASK_TOOL_MODELS
+from castle_steward_engine.mcp_server import SessionDir, SessionToolHost
+from castle_steward_engine.workflow import ASK_TOOL_MODELS, Role
 
 
-def test_ask_tool_schemas_include_field_guidance() -> None:
-    for tool_name, model in ASK_TOOL_MODELS.items():
-        props = _ask_tool_schema(model)["properties"]
+def test_ask_tool_schemas_include_field_guidance(tmp_path: Path) -> None:
+    host = SessionToolHost(tmp_path / "ask-tools", Role(name="lead", can_ask_human=True))
+    tools = {t.name: t for t in host.list_tools()}
+    for tool_name in ASK_TOOL_MODELS:
+        props = tools[tool_name].input_schema["properties"]
         assert props["question"].get("description"), f"{tool_name} missing question guidance"
         assert props["context"].get("description"), f"{tool_name} missing context guidance"
         assert "is_escalation" not in props and "version" not in props

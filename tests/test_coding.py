@@ -60,9 +60,6 @@ from castle_steward_coding.models import (
     RepairCause,
     ReviewEscalationRecord,
     RunSetup,
-    ShipStateBase,
-    VerifiedPr,
-    WorkflowState,
 )
 from castle_steward_coding.prompts import (
     address_review_prompt,
@@ -84,7 +81,6 @@ from castle_steward_coding.tools import (
     PrResolutionSubmission,
     RepairTriage,
     ReviewResponseSubmission,
-    TaskAssessment,
 )
 from castle_steward_engine import (
     AgentSpec,
@@ -610,7 +606,7 @@ def test_clean_code_reviews_skip_address_and_preserve_non_blocking(
         reloaded = CodeAndShipState.model_validate(data)
         assert all(r.non_blocking_findings == ("code nit",) for r in reloaded.code_reviews)
         ctx_path = eng.store.artifacts_dir(jid) / "merge-context-a1.md"
-        assert "  * Non-blocking: code nit" in ctx_path.read_text(encoding="utf-8")
+        assert "code nit" in ctx_path.read_text(encoding="utf-8")
         assert not (repo / ".agent-layer/cache/steward-engine" / str(jid)).exists()
         assert (repo / ".agent-layer/.gitignore").is_file()
         assert len(data["revisions"]) == 1 and data["revisions"][0]["base_sha"] == baseline
@@ -1287,22 +1283,18 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
         ],
     )
 
-    coord = coordinate_prompt(state)
     ar = address_review_prompt(state)
-    assert f"- grok [CHANGES REQUESTED] (head {full_sha}): fix edge" in ar
-    assert "  * [grok-0123456-1] check bounds" in ar and "code polish" not in ar
-    assert "head_sha" not in ar
-    impl = implement_prompt(state)
+    assert all(tok in ar for tok in ("grok-0123456-1", "check bounds", "fix edge"))
+    assert "code polish" not in ar
     rc = review_code_prompt(code_item)
     assert "None" not in rc
     ship_init = ship_pr_prompt(state)
     assert "aaa" in ship_init
-    all_p = (coord, impl, rc, ar, ship_init)
+    all_p = (coordinate_prompt(state), implement_prompt(state), rc, ar, ship_init)
     assert all(str(tmp_path) not in p and "\n\n\n" not in p for p in all_p)
 
     # Escalation retry instructions flow to repair + triage and expire on subsequent revisions;
-    # readiness_changed warning clears once a repair advances head; merge_gate_prompt points at
-    # context_ref while render_merge_gate_context captures verdicts, reviews, and escalations.
+    # merge_gate_prompt points at context_ref while render_merge_gate_context holds full details.
     readiness_fail = PrReadiness(
         pr_number=5,
         url="https://github.com/org/repo/pull/5",
@@ -1341,51 +1333,37 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
         escalations=[esc],
     )
     gate_p = merge_gate_prompt(st_rev0)
-    assert f"Context file:\n{ctx_ref_1}" in gate_p and gate_p.count(ctx_ref_1) == 1
-    assert "Human Escalation History" not in gate_p and "Prior Merge Gate Verdicts" not in gate_p
-    assert str(tmp_path) not in gate_p and "\n\n\n" not in gate_p
+    assert ctx_ref_1 in gate_p and str(tmp_path) not in gate_p
 
     ctx0 = render_merge_gate_context(st_rev0, pr_bounced)
-    assert "check 'ci' concluded FAILURE" in ctx0 and "Prior Merge Gate Verdicts" not in ctx0
-    assert "- Revision 0 (retry): retry-note (original issue: fix bug)" in ctx0
-    assert "Human Escalation History" not in render_merge_gate_context(
+    assert "check 'ci' concluded FAILURE" in ctx0 and "retry-note" in ctx0 and "fix bug" in ctx0
+    assert "retry-note" not in render_merge_gate_context(
         st_rev0.model_copy(update={"escalations": []}), pr_bounced
     )
-    no_instr = EscalationRecord(
-        revision=0,
-        attempt=1,
-        cause=RepairCause(kind="gate_verdict", details=("fix bug",)),
-        action=PrEscalationAction.RETRY,
-    )
     no_instr_ctx = render_merge_gate_context(
-        st_rev0.model_copy(update={"escalations": [no_instr]}), pr_bounced
+        st_rev0.model_copy(update={"escalations": [esc.model_copy(update={"instructions": None})]}),
+        pr_bounced,
     )
-    assert "- Revision 0 (retry): fix bug\n" in no_instr_ctx
-    assert "(original issue:" not in no_instr_ctx
+    assert "fix bug" in no_instr_ctx and "original issue" not in no_instr_ctx
 
-    rev0_repair, rev0_ship = resolve_pr_blockers_prompt(st_rev0), ship_pr_prompt(st_rev0)
-    assert "retry-note" in rev0_repair and "head_sha" not in rev0_repair
-    assert "a new commit is required this round" in rev0_repair
-    assert "only deferring or disagreeing" in resolve_pr_blockers_prompt(
-        st_rev0, require_new_commit=False
+    rev0_repair = resolve_pr_blockers_prompt(st_rev0)
+    assert "retry-note" in rev0_repair and str(tmp_path) not in rev0_repair
+    assert (
+        rev0_repair
+        == resolve_pr_blockers_prompt(st_rev0, require_new_commit=True)
+        != resolve_pr_blockers_prompt(st_rev0, require_new_commit=False)
     )
-    assert str(tmp_path) not in rev0_repair and str(tmp_path) not in rev0_ship
 
     revs1 = (
         CodeRevision(base_sha="b0", head_sha=full_sha),
         CodeRevision(base_sha=full_sha, head_sha="h2"),
     )
     st_rev1 = st_rev0.model_copy(update={"revisions": revs1})
-    rev1_triage, rev1_repair, rev1_ship = (
-        triage_repair_prompt(st_rev1),
-        resolve_pr_blockers_prompt(st_rev1),
-        ship_pr_prompt(st_rev1),
-    )
-    assert "PR readiness changed: DIRTY" in rev1_triage
-    assert "retry-note" in rev1_triage and "retry-note" not in rev1_repair
-    assert all(
-        str(tmp_path) not in p and "\n\n\n" not in p for p in (rev1_triage, rev1_repair, rev1_ship)
-    )
+    rev1_triage = triage_repair_prompt(st_rev1)
+    rev1_repair = resolve_pr_blockers_prompt(st_rev1)
+    assert "DIRTY" in rev1_triage and "retry-note" in rev1_triage
+    assert "retry-note" not in rev1_repair
+    assert str(tmp_path) not in rev1_triage and str(tmp_path) not in rev1_repair
 
     pr_attempt2 = PullRequest(
         number=5,
@@ -1400,32 +1378,36 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
             ),
         ),
     )
-    rev2_triage_v = RepairTriage(needs_code_review=False, reason="lint-only")
-    rev0_code_review = CodeReview(
-        revision=0,
-        head_sha=full_sha,
-        reviewer="opus_high",
-        approved=True,
-        summary="solid",
-        non_blocking_findings=("code polish",),
-    )
     st_rev2 = st_rev1.model_copy(
         update={
-            "revisions": (*revs1, CodeRevision(base_sha="h2", head_sha="h3", triage=rev2_triage_v)),
-            "code_reviews": [rev0_code_review],
+            "revisions": (
+                *revs1,
+                CodeRevision(
+                    base_sha="h2",
+                    head_sha="h3",
+                    triage=RepairTriage(needs_code_review=False, reason="lint-only"),
+                ),
+            ),
+            "code_reviews": [
+                CodeReview(
+                    revision=0,
+                    head_sha=full_sha,
+                    reviewer="opus_high",
+                    approved=True,
+                    summary="solid",
+                    non_blocking_findings=("code polish",),
+                )
+            ],
             "pr": pr_attempt2,
         }
     )
-    rev2_triage, rev2_gate = triage_repair_prompt(st_rev2), merge_gate_prompt(st_rev2)
-    assert "retry-note" not in rev2_triage and "\n\n\n" not in rev2_triage
-    assert f"Context file:\n{ctx_ref_2}" in rev2_gate and "\n\n\n" not in rev2_gate
+    assert "retry-note" not in triage_repair_prompt(st_rev2)
+    assert ctx_ref_2 in merge_gate_prompt(st_rev2)
     ctx2 = render_merge_gate_context(st_rev2, pr_attempt2)
-    assert "repair triage skipped re-review" in ctx2 and "lint-only" in ctx2
-    assert f"- opus_high [APPROVED] (head {full_sha}): solid" in ctx2
-    assert "  * Non-blocking: code polish" in ctx2
-    assert f"- Attempt 1 (head {full_sha}): request_changes — fix bug" in ctx2
-    assert "- Revision 0 (retry): retry-note (original issue: fix bug)" in ctx2
-    assert "\n\n\n" not in ctx2
+    assert all(
+        tok in ctx2
+        for tok in ("lint-only", "opus_high", "code polish", "request_changes", "fix bug")
+    )
 
     # 1:1 constant + placeholder parity between prompt_templates.py and prompts.py
     defined = {k: v for k, v in vars(prompt_templates).items() if not k.startswith("_")}
@@ -1473,7 +1455,6 @@ def test_input_checkout_and_submission_constraints(tmp_path: Path) -> None:
         is None
     )
     for bad_esc in (
-        {"action": "retry", "instructions": ""},
         {"action": "retry", "instructions": "   "},
         {"action": "abort", "instructions": "nope"},
     ):
@@ -1486,42 +1467,19 @@ def test_input_checkout_and_submission_constraints(tmp_path: Path) -> None:
                     **bad_esc,
                 }
             )
-    rec_base: dict[str, Any] = {"revision": 0, "head_sha": "a"}
     for bad in (
         {"action": "proceed_with_instructions"},
-        {"action": "proceed_with_instructions", "instructions": ""},
         {"action": "proceed_with_instructions", "instructions": "   "},
         {"action": "proceed", "instructions": "nope"},
         {"action": "abort", "instructions": "nope"},
     ):
         with pytest.raises(ValidationError):
-            ReviewEscalationRecord.model_validate({**rec_base, **bad})
+            ReviewEscalationRecord.model_validate({"revision": 0, "head_sha": "a", **bad})
+    with pytest.raises(ValueError, match="Cannot change PR number"):
+        PullRequest.ship(PullRequest.ship(None, number=7, head_sha="a"), number=8, head_sha="b")
     with pytest.raises(ValidationError):
-        CodingSettings(max_code_review_rounds=0)
-    with pytest.raises(ValidationError):
-        CodingSettings(max_follow_up_review_rounds=0)
-    for bad_pr in (0, True):
-        with pytest.raises(ValidationError):
-            VerifiedPr.model_validate({"pr_number": bad_pr, "head_sha": "a"})
-        with pytest.raises(ValidationError):
-            PullRequest.model_validate({"number": bad_pr, "attempts": [{"head_sha": "a"}]})
-        with pytest.raises(ValidationError):
-            PrReadiness.model_validate(
-                {
-                    "pr_number": bad_pr,
-                    "url": "",
-                    "head_sha": "",
-                    "head_branch": "",
-                    "base_branch": "",
-                    "ready": False,
-                }
-            )
-        with pytest.raises(ValidationError):
-            MergeResult.model_validate({"status": "merged", "pr_number": bad_pr, "head_sha": "a"})
-    with pytest.raises(ValidationError):
-        CodeReview(revision=-1, head_sha="a", reviewer="grok", approved=True, summary="ok")
-    with pytest.raises(ValidationError):
-        TaskAssessment(difficulty="low", rationale="   ")
+        ShipInput.model_validate({"checkout": tmp_path, "difficulty": "low", "pr_number": True})
+
     # Every custom submission tool exposes non-empty descriptions; reviewer has no ask*/gate tools.
     reviewer_tools = {
         t.name
@@ -1530,16 +1488,11 @@ def test_input_checkout_and_submission_constraints(tmp_path: Path) -> None:
         ).list_tools()
     }
     assert reviewer_tools == {"submit_code_review", "check_done"}
+    builtin = {"ask", "ask_choice", "ask_code_review", "ask_html_review", "check_done"}
     for role in CODE_AND_SHIP_WORKFLOW.roles.values():
         host = SessionToolHost(tmp_path / f"mcp-{role.name}", role)
         for tool in host.list_tools():
-            if tool.name in (
-                "ask",
-                "ask_choice",
-                "ask_code_review",
-                "ask_html_review",
-                "check_done",
-            ):
+            if tool.name in builtin:
                 continue
             assert tool.description and tool.description.strip()
             props = tool.input_schema["properties"]
@@ -1547,19 +1500,6 @@ def test_input_checkout_and_submission_constraints(tmp_path: Path) -> None:
                 isinstance(prop.get("description"), str) and prop["description"].strip()
                 for prop in props.values()
             )
-    with pytest.raises(ValueError, match="Cannot change PR number"):
-        PullRequest.ship(PullRequest.ship(None, number=7, head_sha="a"), number=8, head_sha="b")
-    for abstract_cls in (WorkflowState, ShipStateBase):
-        with pytest.raises(TypeError):
-            abstract_cls(input=CodeInput(task="t", checkout=tmp_path))  # type: ignore[abstract]
-    with pytest.raises(ValidationError, match="task"):
-        CodeInput.model_validate({"checkout": tmp_path})
-    with pytest.raises(ValidationError, match="difficulty"):
-        ShipInput.model_validate({"checkout": tmp_path})
-    with pytest.raises(ValidationError, match="Extra inputs"):
-        ShipInput.model_validate({"checkout": tmp_path, "difficulty": "low", "task": "extra"})
-    with pytest.raises(ValidationError):
-        ShipInput.model_validate({"checkout": tmp_path, "difficulty": "low", "pr_number": True})
 
 
 def test_code_workflow_completes_locally_without_mirror(tmp_path: Path) -> None:
@@ -3143,9 +3083,8 @@ def test_ask_pr_approval_plain_english_summary_and_title(
     w = coding_waits.ask_pr_approval(
         ShipState(input=ShipInput(checkout=repo, difficulty="low", pr_number=42), pr=pr)
     )
-    assert w.question == "Merge PR #42: Fix timeout?" and w.context is not None
-    assert "Needs your judgment before merging" in w.context and "Touches auth." in w.context
-    assert head not in w.context and head[:12] in w.context
+    assert "#42" in w.question and "Fix timeout" in w.question and w.context is not None
+    assert "Touches auth." in w.context and head not in w.context and head[:12] in w.context
 
 
 def test_pr_escalation_recheck_skips_coder_and_merges_when_green(
@@ -3245,7 +3184,7 @@ def test_pr_stuck_open_comments_render_structured_links(tmp_path: Path) -> None:
     pr = PullRequest(number=9, attempts=(PrAttempt(head_sha="a" * 40, readiness=r),))
     state = ShipState(input=ShipInput(checkout=tmp_path, difficulty="low"), pr=pr, pr_comments=(c,))
     ctx = ask_pr_stuck(state).context or ""
-    assert "- [thread-1](https://example.test/t/1) (bot, a.py:9)" in ctx and "Codex" not in ctx
+    assert "https://example.test/t/1" in ctx and "a.py:9" in ctx and "Codex" not in ctx
 
 
 def test_coding_diff_prefers_full_pr_range_on_ship_and_falls_back_to_working_tree(

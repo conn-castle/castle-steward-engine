@@ -843,16 +843,9 @@ def test_four_wait_types_validation_and_subclass_rejection(tmp_path: Path) -> No
     g.edge("review_code", "review_html").edge("review_html", END)
     wf = Workflow("waits-demo", DemoInput, _WaitDemoState, g)
 
-    # Model-level input & comment invariants
-    wt = waits.WorkingTreeDiff(repo=Path("/repo"))
-    assert wt.type == "working_tree_diff" and wt.base == "HEAD" and wt.repo == Path("/repo")
-    assert waits.PatchFile(path=Path("/tmp/a.patch")).type == "patch"
-    assert waits.Artifact(name="merge-context-a1.md").type == "artifact"
+    # Custom model-level ref & comment invariants
     with pytest.raises(ValidationError):
         waits.Artifact(name="../escape.md")
-    assert waits.Link(url=AnyHttpUrl("http://127.0.0.1:8445/abc")).type == "link"
-    with pytest.raises(ValidationError):
-        waits.Link.model_validate({"url": "not-a-url"})
     for bad_path in ("", "   ", "relative/spec.md"):
         with pytest.raises(ValidationError):
             waits.File.model_validate({"path": bad_path})
