@@ -359,6 +359,7 @@ export function TimelineThread({
   const threadRef = useRef<HTMLDivElement>(null);
   const nearBottomRef = useRef(true);
   const lastForceSeqRef = useRef(scrollForceSeq);
+  const lastSingleScrollJobRef = useRef<string | null>(null);
 
   const { activeWaitIds, activeWaitNodes } = useMemo(() => {
     const ids = new Set<string>();
@@ -415,10 +416,12 @@ export function TimelineThread({
     const scroller = getScrollContainer(el);
     const forced = scrollForceSeq !== lastForceSeqRef.current;
     lastForceSeqRef.current = scrollForceSeq;
+    const currentJobId = job?.job_id ?? null;
     if (isSingleScroll) {
-      if (forced) {
-        // On mobile/tablet single-scroll layout, land at the top so the header,
-        // back button, and Reply jump remain visible on job open.
+      if (currentJobId !== lastSingleScrollJobRef.current) {
+        // On mobile/tablet single-scroll layout, land at the top when opening a
+        // job so the header, back button, and Reply jump remain visible.
+        lastSingleScrollJobRef.current = currentJobId;
         scroller.scrollTop = 0;
         nearBottomRef.current = false;
       } else if (nearBottomRef.current) {
@@ -426,11 +429,12 @@ export function TimelineThread({
       }
       return;
     }
+    lastSingleScrollJobRef.current = currentJobId;
     if (forced || nearBottomRef.current) {
       scroller.scrollTop = scroller.scrollHeight;
       nearBottomRef.current = true;
     }
-  }, [filtered, scrollForceSeq]);
+  }, [filtered, scrollForceSeq, job?.job_id]);
 
   return (
     <div

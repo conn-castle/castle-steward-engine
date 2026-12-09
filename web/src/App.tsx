@@ -196,8 +196,8 @@ export function App() {
   const railOpenRef = useRef(railOpen);
   railOpenRef.current = railOpen;
   const wasRailOpenRef = useRef(false);
-  // Once the user explicitly picks a scope/group/device filter, keep that choice across SSE refreshes.
-  const userSelectedScopeRef = useRef(false);
+  // Only fall back from default empty "waiting" scope once during initial boot.
+  const bootFallbackDoneRef = useRef(false);
 
   const devicesRef = useRef<DeviceInfo[]>([]);
   const selectedDeviceIdRef = useRef<string | null>(selectedDeviceId);
@@ -572,23 +572,20 @@ export function App() {
       groupTabRef.current,
       sortByRef.current,
     );
-    if (
-      visible.length === 0 &&
-      currentScope === "waiting" &&
-      !userSelectedScopeRef.current &&
-      allLoaded &&
-      pool.length > 0
-    ) {
-      currentScope = pool.some((j) => !TERMINAL.has(j.phase)) ? "active" : "history";
-      scopeRef.current = currentScope;
-      setScope(currentScope);
-      visible = filterAndSortJobs(
-        pool,
-        waitMap,
-        currentScope,
-        groupTabRef.current,
-        sortByRef.current,
-      );
+    if (allLoaded && !bootFallbackDoneRef.current) {
+      bootFallbackDoneRef.current = true;
+      if (visible.length === 0 && currentScope === "waiting" && pool.length > 0) {
+        currentScope = pool.some((j) => !TERMINAL.has(j.phase)) ? "active" : "history";
+        scopeRef.current = currentScope;
+        setScope(currentScope);
+        visible = filterAndSortJobs(
+          pool,
+          waitMap,
+          currentScope,
+          groupTabRef.current,
+          sortByRef.current,
+        );
+      }
     }
     if (visible.length > 0 && (allLoaded || currentScope === "waiting")) {
       await selectJob(visible[0]._device.id, visible[0].job_id, {
@@ -1384,7 +1381,7 @@ export function App() {
           onSetFamily={setFamily}
           onSetMode={setMode}
           onSelectScope={(nextScope) => {
-            userSelectedScopeRef.current = true;
+            bootFallbackDoneRef.current = true;
             scopeRef.current = nextScope;
             setScope(nextScope);
             setRailOpen(false);
@@ -1392,6 +1389,7 @@ export function App() {
             reconcileSelectionForView(nextScope, groupTabRef.current, deviceFilterRef.current);
           }}
           onToggleDeviceFilter={(devId) => {
+            bootFallbackDoneRef.current = true;
             const next = deviceFilterRef.current === devId ? null : devId;
             deviceFilterRef.current = next;
             setDeviceFilter(next);

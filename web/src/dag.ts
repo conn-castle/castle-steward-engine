@@ -180,7 +180,9 @@ function deriveNodeStates(
             : ev.status === "cancelled"
               ? "cancelled"
               : "done";
-        const key = ev.turn_key || `${ev.session_name}:${ev.turn_index}`;
+        const key =
+          ev.turn_key ||
+          (ev.session_name ? `${ev.session_name}:${ev.turn_index ?? ev.seq}` : `seq:${ev.seq}`);
         const statuses = waveTurnStatuses.get(ev.node)!;
         statuses.set(key, status);
         const vals = Array.from(statuses.values());

@@ -96,15 +96,16 @@ export function ModalHost({
         prev.focus();
       }
       if (!prev || !prev.isConnected || document.activeElement !== prev) {
-        const candidates = Array.from(
-          document.querySelectorAll<HTMLElement>(".detail-actions button:not([disabled])"),
-        );
-        const visibleDetailBtn = candidates.find((el) => {
-          const style = window.getComputedStyle(el);
-          return style.display !== "none" && style.visibility !== "hidden";
-        });
-        const fallback = visibleDetailBtn || document.querySelector<HTMLElement>(".live-pill");
-        fallback?.focus();
+        const candidates: HTMLElement[] = [
+          ...Array.from(
+            document.querySelectorAll<HTMLElement>(".detail-actions button:not([disabled])"),
+          ),
+          ...Array.from(document.querySelectorAll<HTMLElement>(".live-pill")),
+        ];
+        for (const el of candidates) {
+          el.focus();
+          if (document.activeElement === el) break;
+        }
       }
     };
   }, [modalKind]);

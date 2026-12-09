@@ -642,6 +642,11 @@ describe("Markdown and active-wait thread filtering", () => {
       warning_count: 0,
       pending_waits: [],
     };
+    const job2 = {
+      ...job,
+      job_id: "88888888-8888-4888-8888-888888888889",
+      title: "Second running task",
+    };
     let jobsFetchCount = 0;
     vi.stubGlobal(
       "fetch",
@@ -651,7 +656,7 @@ describe("Markdown and active-wait thread filtering", () => {
         if (url === "/api/workflows") return jsonResponse({ workflows: [] });
         if (url.startsWith("/api/jobs?")) {
           jobsFetchCount += 1;
-          return jsonResponse({ jobs: [job] });
+          return jsonResponse({ jobs: jobsFetchCount > 1 ? [job, job2] : [job] });
         }
         if (url === "/api/waits") return jsonResponse({ waits: [] });
         if (url === `/api/jobs/${jobId}`) return jsonResponse(job);
@@ -663,14 +668,15 @@ describe("Markdown and active-wait thread filtering", () => {
     render(<App />);
     await waitFor(() => expect(screen.getByRole("heading", { name: "Running task" })).toBeTruthy());
 
-    // Explicitly choose empty Waiting on You -> clears detail and stays on Waiting on You after SSE refresh completes.
+    // Explicitly choose empty Waiting on You -> clears detail and stays on Waiting on You after SSE refresh renders new active count.
     fireEvent.click(screen.getByRole("button", { name: /Waiting on You/i }));
     await waitFor(() =>
       expect(screen.getByText(/Select a job to inspect its graph/i)).toBeTruthy(),
     );
-    const fetchesBefore = jobsFetchCount;
     instances[0].emit("ready");
-    await waitFor(() => expect(jobsFetchCount).toBeGreaterThan(fetchesBefore));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /All Active Jobs\s*2/i })).toBeTruthy(),
+    );
     expect(screen.getByText("Waiting on You", { selector: ".list-heading" })).toBeTruthy();
     expect(screen.getByText(/Select a job to inspect its graph/i)).toBeTruthy();
   });
