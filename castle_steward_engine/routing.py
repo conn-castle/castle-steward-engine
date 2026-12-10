@@ -129,13 +129,16 @@ def fill_agent_shortfall(
     pool: Sequence[tuple[str, AgentSpec]],
     available: Mapping[str, AvailableAgent],
     quota: QuotaSnapshot,
-    picker: random.Random,
+    rng: random.Random | None = None,
 ) -> list[str]:
     """Append lowest-pace picks from unused agent families until `target` or exhaustion.
 
+    Pass `rng` to control tie-breaking.
+    Supply any additional excluded families in `used_agents`.
     Updates `chosen` and `used_agents` in place and returns the added profile names.
-    `used_agents` includes the families in `chosen` and any other excluded families.
     """
+    used_agents.update(spec.agent for _, spec in chosen)
+    picker = rng if rng is not None else random.Random()
     added: list[str] = []
     while len(chosen) < target:
         remaining = [entry for entry in pool if entry[1].agent not in used_agents]

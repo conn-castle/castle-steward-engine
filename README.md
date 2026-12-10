@@ -43,6 +43,8 @@ target, and `filter_for_skills` narrows the available pool for roles that scope 
 or below `ON_BUDGET_PACE_RATIO` (1.0), then unknown readings, then over-budget readings.
 `fill_agent_shortfall` uses that ranking to add distinct agent families from a caller-defined
 pool. `Candidate` records a profile's availability and quota for assignment diagnostics.
+If you previously imported `Candidate` from `castle_steward_coding`, switch to
+`from castle_steward_engine import Candidate`.
 
 Human waits use a 4-type Input -> Output contract in `castle_steward_engine.waits`:
 `TextWait -> TextReply`, `ChoiceWait -> ChoiceReply`, `CodeReviewWait -> CodeReviewReply`

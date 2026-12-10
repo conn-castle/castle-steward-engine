@@ -281,13 +281,14 @@ def test_lowest_ratio_pace_tiers(
 
 def test_agent_shortfall_adds_distinct_usable_families_in_pace_order() -> None:
     chosen = [("primary", AgentSpec(agent="codex"))]
-    used_agents = {"codex", "claude"}
+    used_agents = {"claude"}
     added = fill_agent_shortfall(
         target=4,
         chosen=chosen,
         used_agents=used_agents,
         pool=[
             ("excluded", AgentSpec(agent="claude")),
+            ("same_family", AgentSpec(agent="codex", model="alternate")),
             ("blocked", AgentSpec(agent="antigravity")),
             ("unavailable", AgentSpec(agent="missing")),
             ("slow", AgentSpec(agent="grok", model="slow")),
@@ -296,10 +297,9 @@ def test_agent_shortfall_adds_distinct_usable_families_in_pace_order() -> None:
         ],
         available=_available(),
         quota=_quota(
-            {"claude": (False, 0.0), "antigravity": (True, 0.0)},
+            {"claude": (False, 0.0), "codex": (False, 0.0), "antigravity": (True, 0.0)},
             {"grok": {"slow": (False, 0.8), "fast": (False, 0.2)}},
         ),
-        picker=random.Random(0),
     )
     assert added == ["fast", "unknown"]
     assert [name for name, _ in chosen] == ["primary", "fast", "unknown"]

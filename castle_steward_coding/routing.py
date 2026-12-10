@@ -289,7 +289,7 @@ def select_reviewers(
         pool=(*top_tier, *secondary_pool),
         available=available,
         quota=quota,
-        picker=picker,
+        rng=picker,
     )
     if len(chosen) < 2:
         found = ", ".join(name for name, _ in chosen) or "none"
@@ -432,7 +432,6 @@ def reassign_reviewers(
     top_tier, secondary_pool = _reviewer_pools(policy)
     used_agents = {
         assignment.coder.agent,
-        *(r.agent.agent for r in surviving),
         *(r.agent.agent for r in removed),
         *burned,
     }
@@ -444,7 +443,7 @@ def reassign_reviewers(
         pool=(*top_tier, *secondary_pool),
         available=reviewer_available,
         quota=quota,
-        picker=rng if rng is not None else random.Random(),
+        rng=rng,
     )
     if len(chosen) < 2:
         rem = ", ".join(r.profile for r in removed)
