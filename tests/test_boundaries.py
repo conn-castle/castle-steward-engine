@@ -54,6 +54,10 @@ def test_workflow_sdk_only_imports_stdlib_and_pydantic() -> None:
     forbidden = {"langgraph", "mcp", "sqlite3", "sqlalchemy", "sqlmodel", "alembic", "subprocess"}
     for filename, allowed_mods in (
         ("errors.py", set[str]()),
+        (
+            "routing.py",
+            {"castle_steward_engine.waits", "castle_steward_engine.workflow"},
+        ),
         ("waits.py", set[str]()),
         ("workflow.py", {"castle_steward_engine.errors", "castle_steward_engine.waits"}),
         (
@@ -133,6 +137,7 @@ def test_lazy_top_level_and_mcp_never_load_langgraph_sqlite_or_testing() -> None
         "assert castle_steward_engine.NonBlankStr is castle_steward_engine.waits.NonBlankStr; "
         "assert castle_steward_engine.Wait is castle_steward_engine.waits.Wait; "
         "assert castle_steward_engine.RunEvent is castle_steward_engine.events.RunEvent; "
+        "assert 'castle_steward_coding' not in sys.modules; "
         "assert [castle_steward_engine.load_workflow(n).name for n in "
         "('code-and-ship', 'code', 'ship', 'single-agent-code')] == "
         "['code-and-ship', 'code', 'ship', 'single-agent-code']; "

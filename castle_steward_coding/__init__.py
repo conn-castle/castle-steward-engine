@@ -22,7 +22,6 @@ from castle_steward_coding.routing import (
     AgentProfiles,
     AssignedReviewer,
     Assignment,
-    Candidate,
     Difficulty,
     RoutingPolicy,
 )
@@ -40,7 +39,6 @@ __all__ = [
     "AgentProfiles",
     "AssignedReviewer",
     "Assignment",
-    "Candidate",
     "CodeAndShipState",
     "CodeInput",
     "CodeState",

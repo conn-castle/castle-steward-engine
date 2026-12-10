@@ -17,6 +17,16 @@ os.environ.setdefault("LANGGRAPH_STRICT_MSGPACK", "true")
 from castle_steward_engine import events, waits
 from castle_steward_engine.errors import WorkflowNotFoundError
 from castle_steward_engine.events import CostKind, RunEvent, TurnUsage
+from castle_steward_engine.routing import (
+    ON_BUDGET_PACE_RATIO,
+    Candidate,
+    agent_label,
+    fill_agent_shortfall,
+    filter_for_skills,
+    is_usable,
+    lowest_ratio,
+    resolve_agent,
+)
 from castle_steward_engine.waits import NonBlankStr, Wait
 from castle_steward_engine.workflow import (
     END,
@@ -114,6 +124,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 
 __all__ = [
     "END",
+    "ON_BUDGET_PACE_RATIO",
     "ActiveTurnInfo",
     "AgentLayer",
     "AgentLayerError",
@@ -121,6 +132,7 @@ __all__ = [
     "AppendList",
     "AvailableAgent",
     "BranchDescription",
+    "Candidate",
     "CheckResult",
     "CompatibilityIssue",
     "CostKind",
@@ -164,10 +176,16 @@ __all__ = [
     "Workflow",
     "WorkflowDescription",
     "WorkflowNotFoundError",
+    "agent_label",
     "atomic_write_text",
     "events",
+    "fill_agent_shortfall",
+    "filter_for_skills",
+    "is_usable",
     "load_workflow",
     "load_workflows",
+    "lowest_ratio",
+    "resolve_agent",
     "validate_allowed_skills",
     "waits",
 ]

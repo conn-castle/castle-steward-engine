@@ -36,6 +36,14 @@ Workflows import exclusively from `castle_steward_engine`:
 `AgentSpec`, `AvailableAgent`, `QuotaReading`, `QuotaSnapshot`, `AppendList`, `END`,
 `load_workflows`, `load_workflow`.
 
+The SDK also exports agent routing primitives for workflow-defined profiles. `resolve_agent`
+checks session MCP support and fills model and reasoning defaults, `agent_label` formats the
+target, and `filter_for_skills` narrows the available pool for roles that scope skills.
+`is_usable` checks availability and quota blocks. `lowest_ratio` prefers known pace ratios at
+or below `ON_BUDGET_PACE_RATIO` (1.0), then unknown readings, then over-budget readings.
+`fill_agent_shortfall` uses that ranking to add distinct agent families from a caller-defined
+pool. `Candidate` records a profile's availability and quota for assignment diagnostics.
+
 Human waits use a 4-type Input -> Output contract in `castle_steward_engine.waits`:
 `TextWait -> TextReply`, `ChoiceWait -> ChoiceReply`, `CodeReviewWait -> CodeReviewReply`
 (`CommitDiff | WorkingTreeDiff | PatchFile`), and `HtmlReviewWait -> HtmlReviewReply`
@@ -156,8 +164,9 @@ stew-engine mcp --session-dir <session_dir>
   the job's checkout mirror directory; aborted, declined, or failed runs leave their gitignored
   cache directory in place, and canonical copies always remain in `state_dir`.
 - **Deterministic routing:** `RoutingPolicy` and `AgentProfiles` in
-  `castle_steward_coding/routing.py` map `difficulty` plus host availability and
-  quota telemetry to a coder and distinct cross-family reviewers. `AgentLayer.quota()` parses
+  `castle_steward_coding/routing.py` define the coding defaults and concrete profiles. The
+  coding workflow applies its difficulty rules and the SDK routing primitives to assign a coder,
+  an optional simplifier, and distinct cross-family reviewers. `AgentLayer.quota()` parses
   `al -q dispatch quota` into `QuotaSnapshot` for burn-rate pace thresholds and lowest-pace
   reviewer selection; `AgentLayer.start()` caps dispatched sessions at `--max-depth 1`.
 
