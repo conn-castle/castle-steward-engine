@@ -7,7 +7,7 @@ override BIN := .venv/bin
 bootstrap: hooks           ## one-time setup in a clone
 
 install: ui-install ui-build  ## create the virtual environment, install dependencies, and build the web UI
-	uv sync --locked --python $(or $(UV_PYTHON),3.15.2)
+	uv sync --locked --inexact --python $(or $(UV_PYTHON),3.15.2)
 
 ui-install:                ## install web dashboard dependencies from web/pnpm-lock.yaml
 	pnpm --dir web install --frozen-lockfile

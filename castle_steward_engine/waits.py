@@ -33,12 +33,7 @@ def _validate_absolute_path(value: Any) -> Any:
 
 
 _NonBlankPath = Annotated[Path, BeforeValidator(_validate_absolute_path)]
-_WAIT_MODEL_CONFIG = ConfigDict(
-    extra="forbid",
-    frozen=True,
-    revalidate_instances="always",
-    json_schema_serialization_defaults_required=True,
-)
+_WAIT_MODEL_CONFIG = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
 
 
 # --- Shared references & review targets ---

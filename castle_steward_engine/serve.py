@@ -106,10 +106,12 @@ class CreateJobRequest(BaseModel):
     job_id: UUID | None = None
 
 
-class ReplyRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+class ReplyRequest[T = dict[str, Any]](BaseModel):
+    """The HTTP handler validates the reply value against the persisted wait."""
 
-    value: dict[str, Any]
+    model_config = ConfigDict(extra="forbid", frozen=True, title="ReplyRequest")
+
+    value: T
     version: str | None = None
 
 

@@ -10,6 +10,7 @@ from castle_steward_engine.events import RunEvent
 from castle_steward_engine.serve import AddDeviceRequest, DiscoveredPeer, ReplyRequest
 from castle_steward_engine.status import JobStatus, JobSummary, OpenWait
 from castle_steward_engine.store import DeviceRecord
+from castle_steward_engine.waits import WaitReply
 from castle_steward_engine.workflow import WorkflowDescription
 
 
@@ -26,6 +27,17 @@ class WebSchema(GenerateJsonSchema):
             result["items"] = result.pop("prefixItems")
         return result
 
+    def tagged_union_schema(self, schema: core_schema.TaggedUnionSchema) -> JsonSchemaValue:
+        result = super().tagged_union_schema(schema)
+        # A tagged union requires its discriminator even when a concrete model defaults it.
+        if discriminator := result.get("discriminator"):
+            tag = discriminator["propertyName"]
+            for variant in result["oneOf"]:
+                required = self.resolve_ref_schema(variant).setdefault("required", [])
+                if tag not in required:
+                    required.append(tag)
+        return result
+
 
 if __name__ == "__main__":
     responses = (
@@ -36,7 +48,7 @@ if __name__ == "__main__":
         OpenWait,
         WorkflowDescription,
     )
-    requests = (AddDeviceRequest, ReplyRequest)
+    requests = (AddDeviceRequest, ReplyRequest[WaitReply])
     roots, schema = TypeAdapter.json_schemas(
         [
             ("RunEvent", "serialization", TypeAdapter(RunEvent)),

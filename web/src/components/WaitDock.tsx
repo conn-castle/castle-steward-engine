@@ -124,14 +124,14 @@ export function WaitDock({
       });
   };
 
-  const handleQuickReview = (approved: boolean) => {
+  const handleQuickReview = (type: "code_review" | "html_review", approved: boolean) => {
     const summary = draft.summary.trim();
     if (!approved && !summary) {
       onSetDockError("Please provide a summary when requesting changes.");
       return;
     }
     void onSubmitReply(active.wait_id, {
-      type: w.type,
+      type,
       approved,
       comments: [],
       ...(summary ? { summary } : {}),
@@ -288,7 +288,7 @@ export function WaitDock({
               type="button"
               className="secondary"
               disabled={submittingWait}
-              onClick={() => handleQuickReview(true)}
+              onClick={() => handleQuickReview(w.type, true)}
             >
               Quick Approve
             </button>
@@ -296,7 +296,7 @@ export function WaitDock({
               type="button"
               className="secondary"
               disabled={submittingWait}
-              onClick={() => handleQuickReview(false)}
+              onClick={() => handleQuickReview(w.type, false)}
             >
               Request Changes
             </button>

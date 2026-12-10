@@ -22,12 +22,8 @@ from castle_steward_engine.errors import ErrorKind, TurnTerminalStatus
 from castle_steward_engine.waits import NonBlankStr, Wait, WaitReply
 from castle_steward_engine.workflow import AgentSpec
 
-_EVENT_MODEL_CONFIG = ConfigDict(
-    extra="forbid",
-    frozen=True,
-    revalidate_instances="always",
-    json_schema_serialization_defaults_required=True,
-)
+# Historical records are replayed as stored and can omit fields with defaults.
+_EVENT_MODEL_CONFIG = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
 
 
 class CostKind(StrEnum):

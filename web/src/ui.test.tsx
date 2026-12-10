@@ -1,5 +1,5 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 import { App } from "./App";
 import { Markdown } from "./components/Markdown";
 import { Rail } from "./components/Rail";
@@ -10,12 +10,14 @@ import {
   buildTimelineItems,
   computeNodeRounds,
   humanizeNode,
+  SSE_TYPES,
   waitStepLabel,
 } from "./format";
 import type {
   JobStatus,
   JobSummary,
   Phase,
+  ReplyRequest,
   RunEvent,
   TextWait,
   TurnCompletedEvent,
@@ -54,6 +56,10 @@ function textWait(question: string): TextWait {
 }
 
 describe("format and DAG helpers", () => {
+  it("subscribes to every run event type", () => {
+    expectTypeOf<(typeof SSE_TYPES)[number]>().toEqualTypeOf<RunEvent["type"]>();
+  });
+
   it("humanizes acronyms and strips wait step prefixes", () => {
     expect(humanizeNode("check_pr_ci")).toBe("Check PR CI");
     expect(waitStepLabel("escalate_pr_stuck")).toBe("PR stuck");
@@ -127,6 +133,12 @@ describe("format and DAG helpers", () => {
 });
 
 describe("WaitDock", () => {
+  it("requires variant-specific fields in outgoing replies", () => {
+    expectTypeOf<{}>().not.toExtend<ReplyRequest["value"]>();
+    expectTypeOf<{ type: "text"; txet: string }>().not.toExtend<ReplyRequest["value"]>();
+    expectTypeOf<{ type: "choice"; choice: string }>().toExtend<ReplyRequest["value"]>();
+  });
+
   it("renders escalation badge, artifact ref button, and validates required choice note", () => {
     const onViewArtifact = vi.fn();
     const onSetDockError = vi.fn();
@@ -576,7 +588,6 @@ describe("Markdown and active-wait thread filtering", () => {
       error: null,
       error_kind: null,
       al_invocation_id: null,
-      usage: null,
     } satisfies Partial<TurnCompletedEvent>;
     const events: RunEvent[] = [
       {

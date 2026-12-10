@@ -9,7 +9,14 @@ import {
   RESUMABLE,
   shortId,
 } from "../format";
-import type { JobStatus, JobWarningEvent, PendingWait, RunEvent, WorkflowDescription } from "../types";
+import type {
+  JobStatus,
+  JobWarningEvent,
+  PendingWait,
+  ReplyRequest,
+  RunEvent,
+  WorkflowDescription,
+} from "../types";
 import type { DeviceInfo, WaitDraft } from "../view-types";
 import { DagSvg } from "./DagSvg";
 import { CopyIcon, PhasePill, WarnIcon } from "./Shared";
@@ -104,7 +111,7 @@ export function JobDetailPane({
   onSelectWait: (waitId: string) => void;
   onUpdateDraft: (waitId: string, patch: Partial<WaitDraft>) => void;
   onSetDockError: (msg: string) => void;
-  onSubmitReply: (waitId: string, value: Record<string, unknown>) => Promise<void>;
+  onSubmitReply: (waitId: string, value: ReplyRequest["value"]) => Promise<void>;
 }) {
   const dagScrollRef = useRef<HTMLDivElement>(null);
   const lastCenteredJobRef = useRef<string | null>(null);
