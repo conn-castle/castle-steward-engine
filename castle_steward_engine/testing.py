@@ -24,6 +24,7 @@ from castle_steward_engine.errors import (
     NoProviderConversationError,
     WaitDetachedError,
 )
+from castle_steward_engine.events import TurnUsage
 from castle_steward_engine.mcp_server import (
     ActiveTurn,
     SessionDir,
@@ -43,6 +44,7 @@ class FakeTurnOutcome:
     provider_started: bool = True
     provider_acceptance_unknown: bool = False
     error: str | None = None
+    usage: TurnUsage | None = None
 
 
 @dataclass(frozen=True)
@@ -318,6 +320,7 @@ class FakeAgentLayer:
                 condition_met=True,
                 termination_confirmed=True,
                 error=spec.error,
+                usage=spec.usage,
             )
 
         if self._crash_after_launch is not None and self._crash_after_launch(turn_context):

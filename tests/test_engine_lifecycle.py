@@ -11,12 +11,14 @@ import pytest
 
 from castle_steward_engine import (
     END,
+    CostKind,
     Engine,
     Graph,
     JobStateError,
     NoProviderConversationError,
     Turn,
     TurnFailedError,
+    TurnUsage,
     Workflow,
     events,
     waits,
@@ -140,6 +142,14 @@ def test_pause_cancels_active_turn_guards_resume_while_pausing_and_retries_attem
         assert cancel_unblocks_wait.wait(timeout=_THREAD_TIMEOUT_SECONDS)
         return cancelled_result[0]
 
+    cancel_usage = TurnUsage(
+        model="claude-opus-4-6",
+        input_tokens=80,
+        output_tokens=10,
+        cost_usd=0.08,
+        cost_kind=CostKind.PROVIDER_REPORTED,
+    )
+
     def on_cancel(invocation_id: str) -> DispatchResult:
         # Hold cancel briefly so we can verify `resume()` raises while `phase == "pausing"`.
         assert allow_cancel_finish.wait(timeout=_THREAD_TIMEOUT_SECONDS)
@@ -149,6 +159,7 @@ def test_pause_cancels_active_turn_guards_resume_while_pausing_and_retries_attem
             state="cancelled",
             termination_confirmed=True,
             condition_met=True,
+            usage=cancel_usage,
         )
         cancelled_result.append(result)
         cancel_unblocks_wait.set()
@@ -196,6 +207,13 @@ def test_pause_cancels_active_turn_guards_resume_while_pausing_and_retries_attem
         done = engine.run(job_id)
         assert done.phase == "completed" and done.state is not None
         assert done.state["note"] == "retry-ok"
+        assert done.cost_usd == pytest.approx(0.08)
+        cancelled_ev = [
+            e
+            for e in engine.events(job_id)
+            if isinstance(e, events.TurnCompletedEvent) and e.status == "cancelled"
+        ]
+        assert len(cancelled_ev) == 1 and cancelled_ev[0].usage == cancel_usage
         assert [call.attempt for call in fake_al.calls] == [1, 2]
 
 

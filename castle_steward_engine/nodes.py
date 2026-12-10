@@ -36,8 +36,9 @@ from castle_steward_engine.mcp_server import (
     format_validation_error,
 )
 from castle_steward_engine.status import DrainReason
-from castle_steward_engine.store import SessionRecord, TurnRecord
+from castle_steward_engine.store import SessionRecord
 from castle_steward_engine.turns import (
+    ExecutedTurn,
     RunContext,
     emit_turn_completed,
     execute_turn,
@@ -286,7 +287,7 @@ def _handle_incomplete_outcome(
     *,
     node_name: str,
     turn_key: str,
-    executed_turn: tuple[SessionRecord, TurnRecord] | None,
+    executed_turn: ExecutedTurn | None,
     nudged: bool,
     outcome: TurnOutcome,
     event_error: str,
@@ -312,7 +313,7 @@ def _handle_incomplete_outcome(
                 code="turn_nudge",
                 message=warning_message,
                 node=node_name,
-                provider=executed_turn[0].agent.agent,
+                provider=executed_turn.session.agent.agent,
                 details={"outcome": outcome.value},
             )
         return nudge_prompt
@@ -412,7 +413,7 @@ def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[RunContext]) -
                 node.name,
                 payload,
                 session_name=initial_turn.session,
-                session=executed_turn[0] if executed_turn is not None else None,
+                session=executed_turn.session if executed_turn is not None else None,
                 task_id=task_id,
                 turn_key=turn_key,
                 ordinal=wait_ordinal,

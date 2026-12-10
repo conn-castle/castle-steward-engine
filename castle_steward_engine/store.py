@@ -30,7 +30,7 @@ from castle_steward_engine.errors import (
     SchemaVersionError,
     TurnTerminalStatus,
 )
-from castle_steward_engine.events import EventBase
+from castle_steward_engine.events import EventBase, TurnUsage
 from castle_steward_engine.job_dir import (
     DEFAULT_JOB_LOCK_RETRY_ATTEMPTS,
     JobDir,
@@ -179,6 +179,8 @@ class TurnRecord(_StoreBase, table=True):
     prompt_path: str
     created_at: str
     completed_at: str | None = None
+    cost_usd: float | None = None
+    usage_json: str | None = None
 
     @property
     def prompt_file(self) -> Path:
@@ -462,6 +464,13 @@ class Store:
                     .group_by(col(EventRecord.job_id))
                 ).all()
             )
+            cost_totals = dict(
+                session.exec(
+                    select(TurnRecord.job_id, func.sum(TurnRecord.cost_usd)).group_by(
+                        col(TurnRecord.job_id)
+                    )
+                ).all()
+            )
         summaries: list[JobSummary] = []
         for row in rows:
             derived = derive_phase(
@@ -473,6 +482,7 @@ class Store:
             )
             if phase is not None and derived != phase:
                 continue
+            raw_cost = cost_totals.get(row.job_id)
             summaries.append(
                 JobSummary(
                     job_id=row.job_id,
@@ -483,6 +493,7 @@ class Store:
                     desired_state=row.desired_state,
                     last_error=row.last_error,
                     warning_count=int(warning_counts.get(row.job_id, 0)),
+                    cost_usd=float(raw_cost) if raw_cost is not None else None,
                     created_at=row.created_at,
                     updated_at=row.updated_at,
                     ended_at=row.ended_at,
@@ -597,6 +608,14 @@ class Store:
                 )
             ).one()
             return int(total or 0)
+
+    def sum_job_cost_usd(self, job_id: UUID) -> float | None:
+        """Return summed USD cost across turns with reported cost for `job_id`, or `None`."""
+        with self._read_session() as session:
+            total = session.exec(
+                select(func.sum(TurnRecord.cost_usd)).where(col(TurnRecord.job_id) == job_id)
+            ).one()
+            return float(total) if total is not None else None
 
     def latest_event_id(self) -> int:
         """Return the highest global `events.id` persisted in `engine.db` (or `0`)."""
@@ -868,8 +887,14 @@ class Store:
         turn_key: str,
         attempt: int,
         status: TurnTerminalStatus,
+        *,
+        usage: TurnUsage | None = None,
     ) -> bool:
         """Atomically transition an active (`reserved`/`running`) turn to a terminal status."""
+        values: dict[str, Any] = {"status": status, "completed_at": utc_now()}
+        if usage is not None:
+            values["cost_usd"] = usage.cost_usd
+            values["usage_json"] = usage.model_dump_json(exclude_none=True)
         with self._write_session() as session:
             result = session.exec(
                 update(TurnRecord)
@@ -879,7 +904,7 @@ class Store:
                     col(TurnRecord.attempt) == attempt,
                     col(TurnRecord.status).in_((TurnStatus.RESERVED, TurnStatus.RUNNING)),
                 )
-                .values(status=status, completed_at=utc_now())
+                .values(**values)
             )
             session.commit()
             return bool(result.rowcount)

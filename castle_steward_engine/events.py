@@ -15,6 +15,7 @@ from pydantic import (
     StrictInt,
     TypeAdapter,
     ValidationError,
+    model_validator,
 )
 
 from castle_steward_engine.errors import ErrorKind, TurnTerminalStatus
@@ -22,6 +23,31 @@ from castle_steward_engine.waits import NonBlankStr, Wait, WaitReply
 from castle_steward_engine.workflow import AgentSpec
 
 _EVENT_MODEL_CONFIG = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
+
+
+class CostKind(StrEnum):
+    PROVIDER_REPORTED = "provider_reported"
+    ESTIMATED_API_EQUIVALENT = "estimated_api_equivalent"
+
+
+class TurnUsage(BaseModel):
+    """Normalized per-turn token usage and USD cost."""
+
+    model_config = _EVENT_MODEL_CONFIG
+
+    model: NonBlankStr
+    input_tokens: StrictInt = Field(ge=0)
+    output_tokens: StrictInt = Field(ge=0)
+    cached_input_tokens: StrictInt | None = Field(default=None, ge=0)
+    cache_creation_tokens: StrictInt | None = Field(default=None, ge=0)
+    cost_usd: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    cost_kind: CostKind | None = None
+
+    @model_validator(mode="after")
+    def _check_cost_pair(self) -> TurnUsage:
+        if (self.cost_usd is None) != (self.cost_kind is None):
+            raise ValueError("cost_usd and cost_kind must either both be set or both be None")
+        return self
 
 
 class TurnOutcome(StrEnum):
@@ -106,6 +132,7 @@ class TurnCompletedEvent(_TurnEvent):
     error: NonBlankStr | None = None
     error_kind: ErrorKind | None = None
     al_invocation_id: NonBlankStr | None = None
+    usage: TurnUsage | None = None
 
 
 class _WaitOpenedBase(EventBase):
@@ -165,6 +192,7 @@ def parse_run_event(payload_json: str) -> RunEvent:
 
 __all__ = [
     "AgentWaitOpenedEvent",
+    "CostKind",
     "ErrorKind",
     "EventBase",
     "JobCreatedEvent",
@@ -178,6 +206,7 @@ __all__ = [
     "TurnOutcome",
     "TurnStartedEvent",
     "TurnTerminalStatus",
+    "TurnUsage",
     "WaitOpenedEvent",
     "WaitWithdrawnEvent",
     "parse_run_event",

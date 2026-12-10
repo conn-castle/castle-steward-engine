@@ -106,6 +106,27 @@ def test_populated_prior_revision_migrates_to_head_and_rejects_unknown_revision(
             for row in raw.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
         }
         assert "waits" in tables and "events" in tables and "replies" not in tables
+        turn_cols = {row[1] for row in raw.execute("PRAGMA table_info(turns)").fetchall()}
+        assert {"cost_usd", "usage_json"} <= turn_cols
+    finally:
+        raw.close()
+
+    # Verify turn usage/cost migration downgrades cleanly and re-upgrades to head.
+    recheck = create_sqlite_engine(URL.create("sqlite", database=str(db_path)))
+    try:
+        with recheck.begin() as conn:
+            cfg.attributes["connection"] = conn
+            command.downgrade(cfg, "d4e5f6a7b8c9")
+            cols_before = {
+                row[1] for row in conn.exec_driver_sql("PRAGMA table_info(turns)").fetchall()
+            }
+            assert "cost_usd" not in cols_before and "usage_json" not in cols_before
+            command.upgrade(cfg, "head")
+    finally:
+        recheck.dispose()
+
+    raw = sqlite3.connect(str(db_path))
+    try:
         # Unknown or newer schema revision must fail loudly with SchemaVersionError.
         raw.execute("UPDATE alembic_version SET version_num = ?", (_UNKNOWN_FUTURE_REVISION,))
         raw.commit()

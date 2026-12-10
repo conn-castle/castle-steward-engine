@@ -49,8 +49,12 @@ or `--wait-version` on `stew-engine reply`.
 For live observability, the engine appends Pydantic-validated `RunEvent` records
 (job, step, agent turn, wait, and reply lifecycle events) to the canonical `events` table in
 `<state_dir>/engine.db` without affecting checkpoint resume durability. Read them with
-`Engine.events(job_id, after_seq=..., limit=...)` (`events` and `RunEvent` are re-exported
-from `castle_steward_engine`).
+`Engine.events(job_id, after_seq=..., limit=...)` (`events`, `RunEvent`, and `TurnUsage` are
+re-exported from `castle_steward_engine`). When `al dispatch` reports per-invocation token/cost
+usage (`agent-layer >= v1.9.0`), the engine persists `cost_usd` and `usage_json` on each `turns`
+row, includes `usage` on `TurnCompletedEvent`, and sums reported turn costs onto
+`JobSummary.cost_usd` / `JobStatus.cost_usd` (if `al dispatch cancel` returns before the worker
+finalizes partial usage, a cancelled turn may omit `usage`).
 
 For deterministic in-process workflow tests without real LLMs or `al` subprocesses, import the
 public test harness (`FakeAgentLayer`, `FakeTurnContext`, `FakeTurnOutcome`, `SimulatedCrash`)

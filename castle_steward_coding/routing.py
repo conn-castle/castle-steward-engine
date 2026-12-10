@@ -128,9 +128,14 @@ def resolve_agent(spec: AgentSpec, available: Mapping[str, AvailableAgent]) -> A
             f"Agent {spec.agent!r} is unavailable or lacks session_mcp support "
             f"(eligible: {names}){hint}"
         )
+    resolved_model = spec.model if spec.model is not None else avail.default_model
+    if resolved_model is None:
+        raise ValueError(
+            f"Agent {avail.agent!r} has no configured default model; specify AgentSpec.model"
+        )
     return AgentSpec(
         agent=avail.agent,
-        model=spec.model if spec.model is not None else avail.default_model,
+        model=resolved_model,
         reasoning_effort=(
             spec.reasoning_effort
             if spec.reasoning_effort is not None

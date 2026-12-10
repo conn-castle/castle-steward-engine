@@ -265,6 +265,7 @@ class Engine:
             desired_state=resolved_job.desired_state,
             last_error=resolved_job.last_error,
             warning_count=self.store.count_job_warnings(job_id),
+            cost_usd=self.store.sum_job_cost_usd(job_id),
             next_nodes=list(snapshot.next) if snapshot is not None else [],
             pending_waits=pending_waits,
             active_turns=active_turns,

@@ -144,6 +144,18 @@ export interface ActiveTurn {
   session_name?: string;
 }
 
+export type CostKind = "provider_reported" | "estimated_api_equivalent";
+
+export interface TurnUsage {
+  model: string;
+  input_tokens: number;
+  output_tokens: number;
+  cached_input_tokens?: number | null;
+  cache_creation_tokens?: number | null;
+  cost_usd?: number | null;
+  cost_kind?: CostKind | null;
+}
+
 export interface JobSummary {
   job_id: string;
   workflow: string;
@@ -153,6 +165,7 @@ export interface JobSummary {
   created_at: string;
   updated_at: string;
   warning_count: number;
+  cost_usd?: number | null;
 }
 
 export interface JobDetail extends JobSummary {
@@ -236,6 +249,7 @@ export interface TurnCompletedEvent extends EventBase {
   error?: string | null;
   error_kind?: string | null;
   al_invocation_id?: string | null;
+  usage?: TurnUsage | null;
 }
 
 export interface WaitOpenedEvent extends EventBase {

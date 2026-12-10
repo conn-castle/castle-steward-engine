@@ -16,7 +16,7 @@ os.environ.setdefault("LANGGRAPH_STRICT_MSGPACK", "true")
 
 from castle_steward_engine import events, waits
 from castle_steward_engine.errors import WorkflowNotFoundError
-from castle_steward_engine.events import RunEvent
+from castle_steward_engine.events import CostKind, RunEvent, TurnUsage
 from castle_steward_engine.waits import NonBlankStr, Wait
 from castle_steward_engine.workflow import (
     END,
@@ -123,6 +123,7 @@ __all__ = [
     "BranchDescription",
     "CheckResult",
     "CompatibilityIssue",
+    "CostKind",
     "DuplicateDeviceError",
     "Engine",
     "EngineError",
@@ -156,6 +157,7 @@ __all__ = [
     "SupervisorBusyError",
     "Turn",
     "TurnFailedError",
+    "TurnUsage",
     "UnknownWaitError",
     "Wait",
     "WaitDetachedError",

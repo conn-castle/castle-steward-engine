@@ -16,12 +16,18 @@ from castle_steward_engine import (
     AgentLayer,
     AgentLayerError,
     AgentSpec,
+    CostKind,
     NoProviderConversationError,
     QuotaReading,
     QuotaSnapshot,
+    TurnUsage,
     WaitDetachedError,
 )
-from castle_steward_engine.agent_layer import EXIT_QUOTA_NONE, EXIT_QUOTA_PARTIAL
+from castle_steward_engine.agent_layer import (
+    EXIT_QUOTA_NONE,
+    EXIT_QUOTA_PARTIAL,
+    resolve_turn_usage,
+)
 from tests.conftest import SPEC
 
 QUOTA_NOW = "2026-11-27T12:00:00Z"
@@ -109,6 +115,16 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
                 "error": None,
                 "termination_confirmed": True,
                 "condition_met": True,
+                "usage": {
+                    "model": "claude-opus-4-6",
+                    "input_tokens": 1200,
+                    "cached_input_tokens": 0,
+                    "output_tokens": 300,
+                    "provider_cost_usd": 0.042,
+                    "cost_usd": 0.042,
+                    "cost_kind": "provider_reported",
+                    "future_usage_field": "ignored",
+                },
                 "future_additive_field": {"nested": True},
             },
         ),
@@ -165,8 +181,34 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
     assert cont.invocation_id == "inv2" and calls[-1][-2:] == ["inspect", "inv2"]
     waited = al.wait(tmp_path, "inv2")
     assert waited.condition_met is True and waited.termination_confirmed is True
+    assert waited.usage == TurnUsage(
+        model="claude-opus-4-6",
+        input_tokens=1200,
+        cached_input_tokens=0,
+        output_tokens=300,
+        cost_usd=0.042,
+        cost_kind=CostKind.PROVIDER_REPORTED,
+    )
     cancelled = al.cancel(tmp_path, "inv2")
     assert cancelled.state == "cancelled" and cancelled.termination_confirmed is True
+    assert cancelled.usage is None
+
+    # Fallback model fills omitted wire model; malformed/unpaired payloads warn without crashing.
+    fallback_usage, warn = resolve_turn_usage(
+        {"input_tokens": 10, "output_tokens": 5, "thinking_tokens": 2},
+        fallback_model="grok-4.7",
+    )
+    assert warn is None and fallback_usage == TurnUsage(
+        model="grok-4.7", input_tokens=10, output_tokens=5
+    )
+    bad_usage, bad_warn = resolve_turn_usage(
+        {"model": "grok-4.7", "input_tokens": 10, "cost_usd": 0.5, "cost_kind": "provider_reported"}
+    )
+    assert bad_usage is None and bad_warn is not None and "dropped cost_usd=0.5" in bad_warn
+    unpaired, unpaired_warn = resolve_turn_usage(
+        {"model": "grok-4.7", "input_tokens": 10, "output_tokens": 5, "cost_usd": 0.5}
+    )
+    assert unpaired is None and unpaired_warn is not None and "cost_usd" in unpaired_warn
     assert calls[-1] == ["al", "-q", "dispatch", "cancel", "inv2"]
     with pytest.raises(AgentLayerError):
         al.inspect(tmp_path, "inv2")

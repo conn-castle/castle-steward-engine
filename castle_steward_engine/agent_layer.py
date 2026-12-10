@@ -6,9 +6,10 @@ import contextlib
 import subprocess
 import threading
 import time
+from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
-from typing import Final, Protocol
+from typing import Any, Final, Protocol
 
 from pydantic import (
     AwareDatetime,
@@ -23,6 +24,7 @@ from castle_steward_engine.errors import (
     NoProviderConversationError,
     WaitDetachedError,
 )
+from castle_steward_engine.events import TurnUsage
 from castle_steward_engine.waits import NonBlankStr
 from castle_steward_engine.workflow import AgentSpec, AvailableAgent, QuotaReading, QuotaSnapshot
 
@@ -68,6 +70,9 @@ class DispatchResult(BaseModel):
     error: str | None = None
     termination_confirmed: bool = False
     condition_met: bool | None = None
+    usage: TurnUsage | None = None
+    raw_usage: dict[str, Any] | None = None
+    usage_warning: str | None = None
 
     @property
     def is_confirmed_terminal(self) -> bool:
@@ -183,11 +188,60 @@ class _OptionsResponse(_WireModel):
     agents: list[_AgentOption] = Field(default_factory=list)
 
 
+_USAGE_KEYS = (
+    "model",
+    "input_tokens",
+    "output_tokens",
+    "cached_input_tokens",
+    "cache_creation_tokens",
+    "cost_usd",
+    "cost_kind",
+)
+
+
+class _DispatchResultWire(BaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    handle: NonBlankStr
+    invocation_id: NonBlankStr
+    state: NonBlankStr
+    error: str | None = None
+    termination_confirmed: bool = False
+    condition_met: bool | None = None
+    usage: Any = None
+
+
+def resolve_turn_usage(
+    raw: Mapping[str, Any], *, fallback_model: str | None = None
+) -> tuple[TurnUsage | None, str | None]:
+    """Validate an `al dispatch` wire `usage` dict into a normalized `TurnUsage`.
+
+    Returns `(usage, None)` on success, or `(None, warning_message)` when the payload is
+    incomplete or malformed so telemetry defects never break a finished turn.
+    """
+    filtered = {k: raw[k] for k in _USAGE_KEYS if k in raw and raw[k] is not None}
+    raw_model = filtered.get("model")
+    if isinstance(raw_model, str) and not raw_model.strip():
+        filtered.pop("model", None)
+    if "model" not in filtered and fallback_model is not None:
+        filtered["model"] = fallback_model
+    try:
+        return TurnUsage.model_validate(filtered), None
+    except ValidationError as exc:
+        dropped_cost = raw.get("cost_usd")
+        cost_note = (
+            f" (dropped cost_usd={dropped_cost!r})"
+            if dropped_cost is not None
+            else " (no cost_usd present)"
+        )
+        return None, f"Ignoring malformed al dispatch usage payload{cost_note}: {exc}"
+
+
 def _parse_dispatch_result(
     stdout: str, *, returncode: int | None = None, stderr: str = ""
 ) -> DispatchResult:
     try:
-        return DispatchResult.model_validate_json(stdout)
+        wire = _DispatchResultWire.model_validate_json(stdout)
     except ValidationError as exc:
         raise AgentLayerError(
             f"Invalid al dispatch result payload: {exc}",
@@ -195,6 +249,31 @@ def _parse_dispatch_result(
             stdout=stdout,
             stderr=stderr,
         ) from exc
+    usage: TurnUsage | None = None
+    raw_usage: dict[str, Any] | None = None
+    usage_warning: str | None = None
+    if wire.usage is not None:
+        if isinstance(wire.usage, dict):
+            parsed, _ = resolve_turn_usage(wire.usage)
+            if parsed is not None:
+                usage = parsed
+            else:
+                raw_usage = dict(wire.usage)
+        else:
+            usage_warning = (
+                f"Ignoring non-object al dispatch usage payload ({type(wire.usage).__name__})"
+            )
+    return DispatchResult(
+        handle=wire.handle,
+        invocation_id=wire.invocation_id,
+        state=wire.state,
+        error=wire.error,
+        termination_confirmed=wire.termination_confirmed,
+        condition_met=wire.condition_met,
+        usage=usage,
+        raw_usage=raw_usage,
+        usage_warning=usage_warning,
+    )
 
 
 def _window_pace(w: _QuotaWindow, now: datetime | None) -> float | None:

@@ -21,6 +21,8 @@ from pydantic import (
 
 from castle_steward_engine import (
     END,
+    AgentSpec,
+    CostKind,
     Engine,
     EngineError,
     Graph,
@@ -35,6 +37,7 @@ from castle_steward_engine import (
     StaleWaitError,
     Turn,
     TurnFailedError,
+    TurnUsage,
     UnknownWaitError,
     Workflow,
     events,
@@ -1383,8 +1386,107 @@ def test_agent_on_failed_commits_validated_recovery_update(tmp_path: Path) -> No
     )
     g.entry("decide").edge("decide", END)
     wf = Workflow(name="recover", input=DemoInput, state=DemoState, graph=g)
-    al = FakeAgentLayer({"recover": wf}, lambda _c: FakeTurnOutcome(state="failed", error="429"))
+    failed_usage = TurnUsage(
+        model="gpt-6.2-sol",
+        input_tokens=50,
+        output_tokens=10,
+        cost_usd=0.05,
+        cost_kind=CostKind.ESTIMATED_API_EQUIVALENT,
+    )
+    al = FakeAgentLayer(
+        {"recover": wf},
+        lambda _c: FakeTurnOutcome(state="failed", error="429", usage=failed_usage),
+    )
     with Engine(state_dir=tmp_path, agent_layer=al, workflows={"recover": wf}) as eng:
-        st = eng.run(eng.start("recover", {"items": ["a"]}).job_id)
+        jid = eng.start("recover", {"items": ["a"]}).job_id
+        st = eng.run(jid)
         assert st.phase == "completed" and st.state is not None
         assert st.state["note"] == "recovered:codex"
+        assert st.cost_usd == pytest.approx(0.05)
+        failed_ev = next(e for e in eng.events(jid) if isinstance(e, events.TurnCompletedEvent))
+        assert failed_ev.status == "failed" and failed_ev.usage == failed_usage
+
+
+def test_turn_usage_and_cost_persistence(tmp_path: Path) -> None:
+    wf = _make_workflow(workdir=tmp_path)
+    nudge_usage = TurnUsage(
+        model="claude-opus-4-6",
+        input_tokens=100,
+        cached_input_tokens=0,
+        output_tokens=20,
+        cost_usd=0.125,
+        cost_kind=CostKind.PROVIDER_REPORTED,
+    )
+    decide_usage = TurnUsage(
+        model="gpt-6.2-sol",
+        input_tokens=200,
+        output_tokens=50,
+        cost_usd=0.25,
+        cost_kind=CostKind.ESTIMATED_API_EQUIVALENT,
+    )
+    tokens_only = TurnUsage(model="muse-1", input_tokens=40, output_tokens=10)
+    mode = {"with_cost": True}
+
+    def handler(ctx: FakeTurnContext) -> FakeTurnOutcome:
+        tool = ctx.active_turn.expects_tool
+        if tool == "submit_choice":
+            if mode["with_cost"] and not ctx.is_continue:
+                return FakeTurnOutcome(usage=nudge_usage)  # missing submission -> nudge
+            ctx.call_tool("submit_choice", {"go": True, "note": "ok"})
+            return FakeTurnOutcome(usage=decide_usage if mode["with_cost"] else tokens_only)
+        if tool == "submit_work":
+            ctx.call_tool("submit_work", {"value": ctx.prompt})
+            return FakeTurnOutcome(usage=tokens_only)
+        ctx.call_tool("submit_report", {"summary": "done"})
+        return FakeTurnOutcome()
+
+    al = FakeAgentLayer({"demo": wf}, handler)
+    with Engine(state_dir=tmp_path, agent_layer=al, workflows={"demo": wf}) as eng:
+        jid_cost = eng.start("demo", {"items": ["a"], "loops": 1}).job_id
+        st_wait = eng.run(jid_cost)
+        eng.reply(jid_cost, st_wait.pending_waits[0].wait_id, {"choice": "yes"})
+        st_done = eng.run(jid_cost)
+        assert st_done.phase == "completed"
+        assert st_done.cost_usd == pytest.approx(0.375)
+
+        turn_events = [e for e in eng.events(jid_cost) if isinstance(e, events.TurnCompletedEvent)]
+        assert [e.usage for e in turn_events] == [nudge_usage, decide_usage, tokens_only, None]
+        # Persisted turn row retains both cost_usd and structured usage_json.
+        first_row = eng.store.get_latest_turn(jid_cost, turn_events[0].turn_key)
+        assert first_row is not None and first_row.status == "completed"
+        assert first_row.cost_usd == pytest.approx(0.125)
+        assert first_row.usage_json is not None
+        assert TurnUsage.model_validate_json(first_row.usage_json) == nudge_usage
+
+        mode["with_cost"] = False
+        jid_free = eng.start("demo", {"items": ["b"], "loops": 1}).job_id
+        st_wait_free = eng.run(jid_free)
+        eng.reply(jid_free, st_wait_free.pending_waits[0].wait_id, {"choice": "yes"})
+        st_done_free = eng.run(jid_free)
+        assert st_done_free.cost_usd is None
+
+        by_id = {j.job_id: j for j in eng.store.list_jobs()}
+        assert by_id[jid_cost].cost_usd == pytest.approx(0.375)
+        assert by_id[jid_free].cost_usd is None
+
+    # Engine must reject sessions whose AgentSpec omits model.
+    g_nomodel: Graph[DemoState] = Graph()
+    g_nomodel.agent(
+        "decide",
+        role=LEAD,
+        expects=StepChoice,
+        ask=lambda _s: Turn(
+            session="lead", prompt="go", agent=AgentSpec(agent="codex"), workdir=tmp_path
+        ),
+        then=lambda _s, r: {"note": r.note},
+    ).entry("decide").edge("decide", END)
+    wf_nomodel = Workflow(name="nomodel", input=DemoInput, state=DemoState, graph=g_nomodel)
+    with (
+        Engine(
+            state_dir=tmp_path / "nomodel",
+            agent_layer=FakeAgentLayer({"nomodel": wf_nomodel}, lambda _c: None),
+            workflows={"nomodel": wf_nomodel},
+        ) as eng,
+        pytest.raises(EngineError, match=r"AgentSpec\.model"),
+    ):
+        eng.run(eng.start("nomodel", {"items": ["a"]}).job_id)

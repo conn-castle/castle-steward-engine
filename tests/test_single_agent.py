@@ -164,9 +164,9 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
             eng.run(jid_m)
     assert [c.expects_tool for c in al_mid.calls] == ["submit_assessment"]
 
-    # Resolved setup.orchestrator (with model=None) stays pinned if defaults appear later
+    # Resolved setup.orchestrator stays pinned if configured defaults change mid-job.
     repo_pin = _init_repo(tmp_path, "repo-pin")
-    current_codex = AvailableAgent(agent="codex", default_model=None, session_mcp=True)
+    current_codex = AvailableAgent(agent="codex", default_model="initial-model", session_mcp=True)
 
     class _ShiftingFakeAL(FakeAgentLayer):
         def options(self, workdir: Path | None = None) -> dict[str, AvailableAgent]:
@@ -194,7 +194,7 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
         ).job_id
         st_p = eng.run(jid_p)
         assert st_p.phase == "completed"
-    pinned = AgentSpec(agent="codex")
+    pinned = AgentSpec(agent="codex", model="initial-model")
     assert all(c.agent == pinned for c in al_pin.calls)
     assert {c.role for c in al_pin.calls} == {"orchestrator", "coder", "reviewer"}
 
