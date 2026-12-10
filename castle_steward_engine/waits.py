@@ -33,7 +33,12 @@ def _validate_absolute_path(value: Any) -> Any:
 
 
 _NonBlankPath = Annotated[Path, BeforeValidator(_validate_absolute_path)]
-_WAIT_MODEL_CONFIG = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
+_WAIT_MODEL_CONFIG = ConfigDict(
+    extra="forbid",
+    frozen=True,
+    revalidate_instances="always",
+    json_schema_serialization_defaults_required=True,
+)
 
 
 # --- Shared references & review targets ---
@@ -127,12 +132,12 @@ class PatchFile(BaseModel):
     label: NonBlankStr | None = None
 
 
-Reference = Annotated[
+type Reference = Annotated[
     Link | File | Artifact | CommitDiff | WorkingTreeDiff | PatchFile,
     Field(discriminator="type"),
 ]
-CodeDiff = Annotated[CommitDiff | WorkingTreeDiff | PatchFile, Field(discriminator="type")]
-HtmlTarget = Annotated[File | Link, Field(discriminator="type")]
+type CodeDiff = Annotated[CommitDiff | WorkingTreeDiff | PatchFile, Field(discriminator="type")]
+type HtmlTarget = Annotated[File | Link, Field(discriminator="type")]
 
 
 # --- Choice & review supporting types ---
@@ -288,7 +293,7 @@ class HtmlReviewWait(_WaitBase):
     page: HtmlTarget
 
 
-Wait = Annotated[
+type Wait = Annotated[
     TextWait | ChoiceWait | CodeReviewWait | HtmlReviewWait,
     Field(discriminator="type"),
 ]
@@ -375,7 +380,7 @@ class HtmlReviewReply(BaseModel):
         return self
 
 
-WaitReply = Annotated[
+type WaitReply = Annotated[
     TextReply | ChoiceReply | CodeReviewReply | HtmlReviewReply,
     Field(discriminator="type"),
 ]

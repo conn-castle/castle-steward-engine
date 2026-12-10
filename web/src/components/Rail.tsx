@@ -1,5 +1,5 @@
 import { TERMINAL } from "../format";
-import type { ColorMode, DeviceInfo, JobWithDevice, ThemeFamily } from "../types";
+import type { ColorMode, DeviceInfo, JobWithDevice, ThemeFamily } from "../view-types";
 
 export function Rail({
   devices,

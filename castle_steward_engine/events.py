@@ -22,7 +22,12 @@ from castle_steward_engine.errors import ErrorKind, TurnTerminalStatus
 from castle_steward_engine.waits import NonBlankStr, Wait, WaitReply
 from castle_steward_engine.workflow import AgentSpec
 
-_EVENT_MODEL_CONFIG = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
+_EVENT_MODEL_CONFIG = ConfigDict(
+    extra="forbid",
+    frozen=True,
+    revalidate_instances="always",
+    json_schema_serialization_defaults_required=True,
+)
 
 
 class CostKind(StrEnum):
@@ -164,7 +169,7 @@ class ReplyRecordedEvent(EventBase):
     reply: WaitReply
 
 
-RunEvent = Annotated[
+type RunEvent = Annotated[
     JobCreatedEvent
     | JobEvent
     | JobFailedEvent

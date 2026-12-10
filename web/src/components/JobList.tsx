@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 import { formatAge, jobTitle, shortId, SORT_LABELS } from "../format";
-import type { DeviceInfo, GroupTab, JobWithDevice, SortBy } from "../types";
+import type { DeviceInfo, GroupTab, JobWithDevice, SortBy } from "../view-types";
 import { PhasePill, WarnIcon } from "./Shared";
 
 const SCOPE_HEADINGS: Record<string, string> = {

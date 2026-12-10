@@ -17,19 +17,24 @@ import { ModalHost } from "./components/Modals";
 import { Rail } from "./components/Rail";
 import { SSE_TYPES, TERMINAL } from "./format";
 import type {
+  AddDeviceRequest,
+  DeviceRecord,
+  JobStatus,
+  JobWarningEvent,
+  ReplyRequest,
+  RunEvent,
+} from "./types";
+import type {
   ColorMode,
   DeviceInfo,
   DeviceStatus,
   GroupTab,
-  JobDetail,
-  JobWarningEvent,
   JobWithDevice,
   ModalState,
-  RunEvent,
   SortBy,
   ThemeFamily,
   WaitDraft,
-} from "./types";
+} from "./view-types";
 
 interface DeviceRuntime {
   es: EventSource | null;
@@ -158,7 +163,7 @@ export function App() {
 
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
-  const [selectedJob, setSelectedJob] = useState<JobDetail | null>(null);
+  const [selectedJob, setSelectedJob] = useState<JobStatus | null>(null);
   const [selectedEvents, setSelectedEvents] = useState<RunEvent[]>([]);
   const [selectedWaitId, setSelectedWaitId] = useState<string | null>(null);
   const [eventsTruncated, setEventsTruncated] = useState(false);
@@ -883,7 +888,7 @@ export function App() {
       try {
         const devRes = await api<{
           self?: { name?: string };
-          devices?: { device_id: string; name: string; url: string }[];
+          devices?: DeviceRecord[];
         }>("GET", "/api/devices");
         if (cancelled) return;
         const localName = devRes.self?.name || "This device";
@@ -1032,10 +1037,10 @@ export function App() {
       setSubmittingModal(true);
       setModalError("");
       try {
-        const created = await api<{ device_id: string; name: string; url: string }>(
+        const created = await api<DeviceRecord>(
           "POST",
           "/api/devices",
-          { name, url },
+          { name, url } satisfies AddDeviceRequest,
         );
         const dev = createDeviceInfo({
           id: created.device_id,
@@ -1099,7 +1104,7 @@ export function App() {
       setBusyAction(true);
       setErrorBanner(null);
       try {
-        const updated = await api<JobDetail>(
+        const updated = await api<JobStatus>(
           "POST",
           `/api/jobs/${jobId}/${action}`,
           undefined,
@@ -1128,7 +1133,7 @@ export function App() {
       setSubmittingModal(true);
       setModalError("");
       try {
-        const updated = await api<JobDetail>(
+        const updated = await api<JobStatus>(
           "POST",
           `/api/jobs/${jobId}/abandon`,
           undefined,
@@ -1152,7 +1157,7 @@ export function App() {
   );
 
   const handleSubmitWaitReply = useCallback(
-    async (waitId: string, value: Record<string, unknown>) => {
+    async (waitId: string, value: ReplyRequest["value"]) => {
       const dev = devicesRef.current.find((d) => d.id === selectedDeviceIdRef.current);
       const pending = selectedJob?.pending_waits?.find((w) => w.wait_id === waitId);
       if (!dev || !selectedJob || !pending || submittingWait) return;
@@ -1160,8 +1165,10 @@ export function App() {
       setSubmittingWait(true);
       setDockError("");
       try {
-        const payload = pending.wait.version ? { value, version: pending.wait.version } : { value };
-        const updated = await api<JobDetail>(
+        const payload: ReplyRequest = pending.wait.version
+          ? { value, version: pending.wait.version }
+          : { value };
+        const updated = await api<JobStatus>(
           "POST",
           `/api/jobs/${jobId}/waits/${encodeURIComponent(waitId)}/reply`,
           payload,

@@ -1,0 +1,48 @@
+"""Export the Pydantic schemas consumed by the dashboard."""
+
+import json
+
+from pydantic import TypeAdapter
+from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
+from pydantic_core import core_schema
+
+from castle_steward_engine.events import RunEvent
+from castle_steward_engine.serve import AddDeviceRequest, DiscoveredPeer, ReplyRequest
+from castle_steward_engine.status import JobStatus, JobSummary, OpenWait
+from castle_steward_engine.store import DeviceRecord
+from castle_steward_engine.workflow import WorkflowDescription
+
+
+class WebSchema(GenerateJsonSchema):
+    def field_title_should_be_set(self, schema: object) -> bool:
+        # Keep field types inline instead of generating an alias for each field title.
+        return False
+
+    def tuple_schema(self, schema: core_schema.TupleSchema) -> JsonSchemaValue:
+        result = super().tuple_schema(schema)
+        # json-schema-to-typescript reads positional tuple schemas from `items`.
+        if "prefixItems" in result:
+            result["additionalItems"] = result.get("items", False)
+            result["items"] = result.pop("prefixItems")
+        return result
+
+
+if __name__ == "__main__":
+    responses = (
+        DeviceRecord,
+        DiscoveredPeer,
+        JobSummary,
+        JobStatus,
+        OpenWait,
+        WorkflowDescription,
+    )
+    requests = (AddDeviceRequest, ReplyRequest)
+    roots, schema = TypeAdapter.json_schemas(
+        [
+            ("RunEvent", "serialization", TypeAdapter(RunEvent)),
+            *((model.__name__, "serialization", TypeAdapter(model)) for model in responses),
+            *((model.__name__, "validation", TypeAdapter(model)) for model in requests),
+        ],
+        schema_generator=WebSchema,
+    )
+    print(json.dumps({"anyOf": list(roots.values()), **schema}))

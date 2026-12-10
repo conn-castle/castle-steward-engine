@@ -1,7 +1,8 @@
 import { useId, useRef, useState } from "react";
 import { api, safeHref } from "../api";
 import { findWaitAgentLabel, formatAge, formatSessionLabel, waitStepLabel } from "../format";
-import type { DeviceInfo, JobDetail, PendingWait, RunEvent, WaitDraft } from "../types";
+import type { JobStatus, PendingWait, ReplyRequest, RunEvent } from "../types";
+import type { DeviceInfo, WaitDraft } from "../view-types";
 import { ExtLinkIcon, RefItem, RefList } from "./Shared";
 import { Markdown } from "./Markdown";
 
@@ -21,7 +22,7 @@ export function WaitDock({
   onViewArtifact,
 }: {
   device: DeviceInfo;
-  job: JobDetail;
+  job: JobStatus;
   events: RunEvent[];
   waits: PendingWait[];
   selectedWaitId: string | null;
@@ -31,7 +32,7 @@ export function WaitDock({
   onSelectWait: (waitId: string) => void;
   onUpdateDraft: (waitId: string, patch: Partial<WaitDraft>) => void;
   onSetDockError: (msg: string) => void;
-  onSubmitReply: (waitId: string, value: Record<string, unknown>) => Promise<void>;
+  onSubmitReply: (waitId: string, value: ReplyRequest["value"]) => Promise<void>;
   onViewArtifact: (name: string, label: string) => void;
 }) {
   const [openingReview, setOpeningReview] = useState(false);

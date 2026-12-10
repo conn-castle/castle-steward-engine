@@ -9,15 +9,8 @@ import {
   RESUMABLE,
   shortId,
 } from "../format";
-import type {
-  DeviceInfo,
-  JobDetail,
-  JobWarningEvent,
-  PendingWait,
-  RunEvent,
-  WaitDraft,
-  WorkflowDescription,
-} from "../types";
+import type { JobStatus, JobWarningEvent, PendingWait, RunEvent, WorkflowDescription } from "../types";
+import type { DeviceInfo, WaitDraft } from "../view-types";
 import { DagSvg } from "./DagSvg";
 import { CopyIcon, PhasePill, WarnIcon } from "./Shared";
 import { TimelineThread, WarningsPanel } from "./Timeline";
@@ -80,7 +73,7 @@ export function JobDetailPane({
   notFound: NotFoundState | null;
   errorBanner: string | null;
   device: DeviceInfo | null;
-  job: JobDetail | null;
+  job: JobStatus | null;
   workflow: WorkflowDescription | undefined;
   events: RunEvent[];
   eventsTruncated: boolean;

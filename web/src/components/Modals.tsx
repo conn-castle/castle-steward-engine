@@ -1,7 +1,8 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { fetchDiscoverPeers } from "../api";
 import { jobTitle, shortId } from "../format";
-import type { DeviceInfo, DiscoveredPeer, ModalState } from "../types";
+import type { DiscoveredPeer } from "../types";
+import type { DeviceInfo, ModalState } from "../view-types";
 import { Markdown } from "./Markdown";
 
 const FOCUSABLE_SELECTOR =
