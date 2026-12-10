@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { Markdown } from "./components/Markdown";
+import { Rail } from "./components/Rail";
 import { TimelineThread } from "./components/Timeline";
 import { WaitDock } from "./components/WaitDock";
 import { computeDagLayout } from "./dag";
@@ -11,7 +12,7 @@ import {
   humanizeNode,
   waitStepLabel,
 } from "./format";
-import type { DeviceInfo, JobDetail, RunEvent, WorkflowDescription } from "./types";
+import type { DeviceInfo, JobDetail, JobSummary, RunEvent, WorkflowDescription } from "./types";
 
 afterEach(() => {
   cleanup();
@@ -679,5 +680,73 @@ describe("Markdown and active-wait thread filtering", () => {
     );
     expect(screen.getByText("Waiting on You", { selector: ".list-heading" })).toBeTruthy();
     expect(screen.getByText(/Select a job to inspect its graph/i)).toBeTruthy();
+  });
+});
+
+describe("Rail counts", () => {
+  it("shows active job counts consistently without cross-metric fallbacks", () => {
+    const job = (id: string, group: string, phase: string): JobSummary => ({
+      job_id: id,
+      workflow: "code",
+      group,
+      phase,
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+      warning_count: 0,
+    });
+    const baseDev: DeviceInfo = {
+      id: "local",
+      isLocal: false,
+      name: "",
+      baseUrl: "",
+      status: "live",
+      loaded: true,
+      jobs: [],
+      openWaits: [],
+      workflowMap: new Map(),
+      jobsTruncated: false,
+    };
+    const devices: DeviceInfo[] = [
+      {
+        ...baseDev,
+        id: "local",
+        isLocal: true,
+        name: "Primary",
+        jobs: [job("j1", "alpha", "waiting"), job("j2", "alpha", "running"), job("j3", "alpha", "completed")],
+      },
+      { ...baseDev, id: "rem-1", name: "Archive", jobs: [job("j4", "beta", "completed"), job("j5", "beta", "abandoned")] },
+      { ...baseDev, id: "rem-2", name: "Loading", status: "connecting", loaded: false },
+      { ...baseDev, id: "rem-3", name: "OfflineHost", status: "offline", jobs: [job("j6", "gamma", "running")] },
+    ];
+    const pool = devices.flatMap((d) => d.jobs.map((j) => ({ ...j, _device: d })));
+
+    render(
+      <Rail
+        devices={devices}
+        pool={pool}
+        scope="active"
+        deviceFilter={null}
+        family="swiss"
+        mode="light"
+        onSetFamily={vi.fn()}
+        onSetMode={vi.fn()}
+        onSelectScope={vi.fn()}
+        onToggleDeviceFilter={vi.fn()}
+      />,
+    );
+
+    const navBtn = (label: string) => screen.getByText(label).closest("button")!;
+    const countOf = (label: string) => navBtn(label).querySelector(".nav-count")?.textContent;
+
+    expect([countOf("Primary"), countOf("Archive"), countOf("Loading"), countOf("OfflineHost")]).toEqual([
+      "2",
+      "0",
+      "—",
+      "off",
+    ]);
+    expect(countOf("alpha")).toBe("2");
+    expect(navBtn("alpha").querySelector(".nav-dot")).not.toBeNull();
+    expect(countOf("beta")).toBe("0");
+    expect(navBtn("beta").querySelector(".nav-dot")).toBeNull();
   });
 });
