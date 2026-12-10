@@ -963,7 +963,7 @@ export function App() {
       connecting: "Devices · connecting",
     };
     if (status !== "connecting") livePillClass = status;
-    livePillText = labels[status] || "Devices · connecting";
+    livePillText = labels[status];
   } else {
     const liveCount = devices.filter((d) => d.status === "live").length;
     if (liveCount === devices.length) livePillClass = "live";

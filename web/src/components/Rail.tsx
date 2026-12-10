@@ -26,10 +26,9 @@ export function Rail({
 }) {
   const waitingCount = pool.filter((j) => j.phase === "waiting").length;
   const activeCount = pool.filter((j) => !TERMINAL.has(j.phase)).length;
-  const groups = new Map<string, { active: number; total: number; waiting: boolean }>();
+  const groups = new Map<string, { active: number; waiting: boolean }>();
   for (const job of pool) {
-    const g = groups.get(job.group) || { active: 0, total: 0, waiting: false };
-    g.total += 1;
+    const g = groups.get(job.group) || { active: 0, waiting: false };
     if (!TERMINAL.has(job.phase)) g.active += 1;
     if (job.phase === "waiting") g.waiting = true;
     groups.set(job.group, g);
@@ -67,10 +66,8 @@ export function Rail({
       <div>
         <div className="rail-section-title">Devices</div>
         {devices.map((dev) => {
-          const devWaiting = dev.jobs.filter((j) => j.phase === "waiting").length;
           const devActive = dev.jobs.filter((j) => !TERMINAL.has(j.phase)).length;
-          const countLabel =
-            dev.status === "offline" ? "off" : devWaiting || devActive || dev.jobs.length;
+          const countLabel = dev.status === "offline" ? "off" : !dev.loaded ? "—" : devActive;
           const active = deviceFilter === dev.id;
           const dotClass =
             dev.status === "live"
@@ -103,7 +100,7 @@ export function Rail({
           </div>
         ) : (
           sortedGroups.map(([name, info]) =>
-            renderNavBtn(`group:${name}`, name, info.active || info.total, info.waiting),
+            renderNavBtn(`group:${name}`, name, info.active, info.waiting),
           )
         )}
       </div>

@@ -185,7 +185,7 @@ export function JobDetailPane({
   const checkoutName = formatCheckoutName(checkoutPath);
   const showCheckout = Boolean(checkoutName && checkoutName !== job.group);
   const copyLabel = `Copy job ID: ${job.job_id}`;
-  const warnCount = Math.max(warnings.length, job.warning_count || 0);
+  const warnCount = warnings.length;
   const devDotClass =
     device.status === "live" ? "live" : device.status === "offline" ? "offline" : "reconnecting";
   const jobError = job.last_error || null;
