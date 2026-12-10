@@ -16,7 +16,15 @@ from castle_steward_coding.roles import (
     revision_of,
     setup_of,
 )
-from castle_steward_engine import AgentSpec, AvailableAgent, Graph, JobInfo, Turn
+from castle_steward_engine import (
+    AgentSpec,
+    AvailableAgent,
+    Graph,
+    JobInfo,
+    Turn,
+    filter_for_skills,
+    resolve_agent,
+)
 
 
 def require_session_skills(
@@ -65,14 +73,12 @@ def _resolve_common_setup(
     checkout, available = prepare_checkout_and_available(
         state.input.checkout, config, job, require_mirror=require_mirror
     )
-    orchestrator = routing.resolve_agent(state.input.orchestrator or config.orchestrator, available)
+    orchestrator = resolve_agent(state.input.orchestrator or config.orchestrator, available)
     require_session_skills(
         ORCHESTRATOR.name, orchestrator, config.allowed_skills.orchestrator, available
     )
-    routing.filter_for_skills(
-        CODER.name, available, required=config.allowed_skills.coder is not None
-    )
-    routing.filter_for_skills(
+    filter_for_skills(CODER.name, available, required=config.allowed_skills.coder is not None)
+    filter_for_skills(
         REVIEWER.name, available, required=config.allowed_skills.reviewer is not None, min_count=2
     )
     return checkout, config, available, orchestrator

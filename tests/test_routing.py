@@ -1,4 +1,4 @@
-"""Behavioral unit tests for deterministic coder and reviewer routing."""
+"""Behavioral tests for SDK routing and coding assignments."""
 
 from __future__ import annotations
 
@@ -10,16 +10,25 @@ from pydantic import ValidationError
 from castle_steward_coding.routing import (
     AgentProfiles,
     Assignment,
-    Candidate,
     Difficulty,
     RoutingPolicy,
     assign_agents,
-    filter_for_skills,
-    lowest_ratio,
+    reassign_reviewers,
     select_coder,
     select_reviewers,
+    select_simplifier,
 )
-from castle_steward_engine import AgentSpec, AvailableAgent, QuotaReading, QuotaSnapshot
+from castle_steward_engine import (
+    AgentSpec,
+    AvailableAgent,
+    Candidate,
+    QuotaReading,
+    QuotaSnapshot,
+    fill_agent_shortfall,
+    filter_for_skills,
+    lowest_ratio,
+    resolve_agent,
+)
 
 
 def _available(*excluded: str, no_mcp: tuple[str, ...] = ()) -> dict[str, AvailableAgent]:
@@ -258,38 +267,48 @@ def test_high_difficulty_fable_gate_fallbacks_and_model_pool_granularity() -> No
         )
 
 
+@pytest.mark.parametrize(
+    ("first_ratio", "second_ratio", "winner"),
+    [(1.0, None, 0), (None, 0.5, 1), (1.5, None, 1), (1.5, 2.0, 0)],
+)
+def test_lowest_ratio_pace_tiers(
+    first_ratio: float | None, second_ratio: float | None, winner: int
+) -> None:
+    pair = [("first", AgentSpec(agent="grok")), ("second", AgentSpec(agent="muse"))]
+    quota = _quota({"grok": (False, first_ratio), "muse": (False, second_ratio)})
+    assert lowest_ratio(pair, available=_available(), quota=quota) == pair[winner]
+
+
+def test_agent_shortfall_adds_distinct_usable_families_in_pace_order() -> None:
+    chosen = [("primary", AgentSpec(agent="codex"))]
+    used_agents = {"claude"}
+    added = fill_agent_shortfall(
+        target=4,
+        chosen=chosen,
+        used_agents=used_agents,
+        pool=[
+            ("excluded", AgentSpec(agent="claude")),
+            ("same_family", AgentSpec(agent="codex", model="alternate")),
+            ("blocked", AgentSpec(agent="antigravity")),
+            ("unavailable", AgentSpec(agent="missing")),
+            ("slow", AgentSpec(agent="grok", model="slow")),
+            ("fast", AgentSpec(agent="grok", model="fast")),
+            ("unknown", AgentSpec(agent="muse")),
+        ],
+        available=_available(),
+        quota=_quota(
+            {"claude": (False, 0.0), "codex": (False, 0.0), "antigravity": (True, 0.0)},
+            {"grok": {"slow": (False, 0.8), "fast": (False, 0.2)}},
+        ),
+    )
+    assert added == ["fast", "unknown"]
+    assert [name for name, _ in chosen] == ["primary", "fast", "unknown"]
+    assert used_agents == {"codex", "claude", "grok", "muse"}
+
+
 def test_reviewer_selection_pace_tiers_and_seeded_ties() -> None:
     policy = RoutingPolicy()
     elig = _available()
-    pair = [("grok", policy.profiles.grok), ("muse", policy.profiles.muse)]
-
-    # Pace ratio 1.0 = exact linear weekly budget pace (<= 1.0 on budget, > 1.0 over budget)
-    under_budget = 0.5  # 50% of weekly budget pace
-    at_budget_limit = 1.0  # exact on-budget boundary
-    over_budget = 1.5  # 50% over weekly budget pace
-    further_over_budget = 2.0  # 100% over weekly budget pace
-
-    # Known on-budget (<= 1.0) beats unknown (None)
-    assert lowest_ratio(pair, available=elig, quota=_quota({"grok": (False, at_budget_limit)})) == (
-        "grok",
-        policy.profiles.grok,
-    )
-    assert lowest_ratio(pair, available=elig, quota=_quota({"muse": (False, under_budget)})) == (
-        "muse",
-        policy.profiles.muse,
-    )
-    # Unknown (None) beats over-budget (> 1.0)
-    assert lowest_ratio(pair, available=elig, quota=_quota({"grok": (False, over_budget)})) == (
-        "muse",
-        policy.profiles.muse,
-    )
-    # When all usable candidates are over budget, lowest over-budget ratio wins
-    assert lowest_ratio(
-        pair,
-        available=elig,
-        quota=_quota({"grok": (False, over_budget), "muse": (False, further_over_budget)}),
-    ) == ("grok", policy.profiles.grok)
-
     # Low/medium reviewer selection picks lowest ratio from each pool for each coder family
     q = _quota(
         {
@@ -476,8 +495,6 @@ def test_assignment_candidates_and_skill_filter_with_unfiltered_available() -> N
             quota=QuotaSnapshot(),
             require_coder_skills=True,
         )
-    from castle_steward_coding.routing import reassign_reviewers, resolve_agent
-
     # reassign_reviewers keeps original candidates snapshot and returns structured replacements.
     reassigned = reassign_reviewers(
         res,
@@ -497,8 +514,6 @@ def test_assignment_candidates_and_skill_filter_with_unfiltered_available() -> N
 
 
 def test_simplifier_selection_cross_family_and_usage_rate() -> None:
-    from castle_steward_coding.routing import select_simplifier
-
     policy = RoutingPolicy()
     p = policy.profiles
     elig = _available()

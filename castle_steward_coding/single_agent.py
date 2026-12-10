@@ -13,7 +13,7 @@ from typing import Any
 
 from pydantic import Field, model_validator
 
-from castle_steward_coding import code, models, roles, routing, workflows
+from castle_steward_coding import code, models, roles, workflows
 from castle_steward_coding.models import CodeStateBase, _TaskInput
 from castle_steward_coding.routing import AssignedReviewer, _AssignmentBase
 from castle_steward_engine import (
@@ -23,6 +23,8 @@ from castle_steward_engine import (
     QuotaReading,
     QuotaSnapshot,
     Workflow,
+    agent_label,
+    resolve_agent,
 )
 
 
@@ -57,10 +59,10 @@ def _check_single_agent(
     available: Mapping[str, AvailableAgent],
     quota: QuotaSnapshot,
 ) -> QuotaReading:
-    routing.resolve_agent(spec, available)
+    resolve_agent(spec, available)
     reading = quota.for_spec(spec)
     if reading.blocked:
-        raise ValueError(f"Single-agent target {routing.agent_label(spec)!r} is quota-blocked")
+        raise ValueError(f"Single-agent target {agent_label(spec)!r} is quota-blocked")
     return reading
 
 
@@ -72,7 +74,7 @@ def assign_single_agent(
     resolve_defaults: bool = True,
 ) -> SingleAgentAssignment:
     """Validate `spec` against live availability & quota and assign it to coder and reviewer."""
-    target = routing.resolve_agent(spec, available) if resolve_defaults else spec
+    target = resolve_agent(spec, available) if resolve_defaults else spec
     _check_single_agent(target, available=available, quota=quota)
     return SingleAgentAssignment(
         coder_profile="single_agent",
@@ -84,7 +86,7 @@ def assign_single_agent(
 def _step_resolve_single_setup(state: SingleAgentCodeState, job: JobInfo) -> dict[str, Any]:
     config = models.CodingSettings().to_config()
     checkout, available = code.prepare_checkout_and_available(state.input.checkout, config, job)
-    resolved = routing.resolve_agent(state.input.agent, available)
+    resolved = resolve_agent(state.input.agent, available)
     _check_single_agent(resolved, available=available, quota=job.agent_quota(checkout))
     for role_name, skills in config.allowed_skills.items():
         code.require_session_skills(role_name, resolved, skills, available)

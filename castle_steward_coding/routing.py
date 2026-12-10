@@ -10,11 +10,17 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from castle_steward_engine import (
+    ON_BUDGET_PACE_RATIO,
     AgentSpec,
     AvailableAgent,
+    Candidate,
     NonBlankStr,
-    QuotaReading,
     QuotaSnapshot,
+    fill_agent_shortfall,
+    filter_for_skills,
+    is_usable,
+    lowest_ratio,
+    resolve_agent,
 )
 
 Difficulty = Literal["low", "medium", "high"]
@@ -60,16 +66,6 @@ class AssignedReviewer(BaseModel):
     agent: AgentSpec
 
 
-class Candidate(BaseModel):
-    """What routing knew about one configured profile when it assigned agents."""
-
-    model_config = _ROUTING_MODEL_CONFIG
-
-    profile: NonBlankStr
-    available: AvailableAgent | None
-    quota: QuotaReading
-
-
 class _AssignmentBase(BaseModel):
     """Shared coder, simplifier, and reviewer assignment fields for coding workflows."""
 
@@ -108,106 +104,6 @@ class ReassignmentResult(BaseModel):
     dropped_profiles: tuple[NonBlankStr, ...] = ()
 
 
-def agent_label(spec: AgentSpec) -> str:
-    """Return a concise `agent/model` (or `agent`) display label."""
-    return f"{spec.agent}/{spec.model}" if spec.model else spec.agent
-
-
-def resolve_agent(spec: AgentSpec, available: Mapping[str, AvailableAgent]) -> AgentSpec:
-    """Validate `spec.agent` is available with `session_mcp=True` and fill omitted defaults."""
-    avail = available.get(spec.agent)
-    if avail is None or not avail.session_mcp:
-        eligible = sorted(k for k, v in available.items() if v.session_mcp)
-        names = ", ".join(eligible) or "(none)"
-        hint = (
-            " — if this repository pins an older Agent Layer (< 1.6.0), run `al upgrade`"
-            if not eligible and available
-            else ""
-        )
-        raise ValueError(
-            f"Agent {spec.agent!r} is unavailable or lacks session_mcp support "
-            f"(eligible: {names}){hint}"
-        )
-    resolved_model = spec.model if spec.model is not None else avail.default_model
-    if resolved_model is None:
-        raise ValueError(
-            f"Agent {avail.agent!r} has no configured default model; specify AgentSpec.model"
-        )
-    return AgentSpec(
-        agent=avail.agent,
-        model=resolved_model,
-        reasoning_effort=(
-            spec.reasoning_effort
-            if spec.reasoning_effort is not None
-            else avail.default_reasoning_effort
-        ),
-    )
-
-
-def is_usable(
-    spec: AgentSpec,
-    available: Mapping[str, AvailableAgent],
-    quota: QuotaSnapshot,
-) -> bool:
-    """Return True iff `spec.agent` is available with `session_mcp=True` and not quota-blocked."""
-    avail = available.get(spec.agent)
-    return avail is not None and avail.session_mcp and not quota.for_spec(spec).blocked
-
-
-_ON_BUDGET_PACE_RATIO = 1.0  # 1.0x = spending at exact linear weekly budget pace
-
-
-def _pick_lowest(
-    entries: Sequence[tuple[str, AgentSpec, float]],
-    rng: random.Random | None,
-) -> tuple[str, AgentSpec]:
-    min_ratio = min(ratio for _, _, ratio in entries)
-    tied = [(name, spec) for name, spec, ratio in entries if ratio == min_ratio]
-    if len(tied) == 1:
-        return tied[0]
-    picker = rng if rng is not None else random.Random()
-    return picker.choice(tied)
-
-
-def lowest_ratio(
-    candidates: Sequence[tuple[str, AgentSpec]],
-    *,
-    available: Mapping[str, AvailableAgent],
-    quota: QuotaSnapshot,
-    rng: random.Random | None = None,
-) -> tuple[str, AgentSpec] | None:
-    """Pick the best usable candidate by pace tier, breaking ties randomly via `rng`.
-
-    Priority: known `pace_ratio <= 1.0` (lowest wins), then unknown (`None`), then
-    over-budget `pace_ratio > 1.0` (lowest wins). Returns `None` if no candidate is usable.
-    """
-    usable = [
-        (name, spec, quota.for_spec(spec).pace_ratio)
-        for name, spec in candidates
-        if is_usable(spec, available, quota)
-    ]
-    if not usable:
-        return None
-
-    on_budget = [
-        (name, spec, ratio)
-        for name, spec, ratio in usable
-        if ratio is not None and ratio <= _ON_BUDGET_PACE_RATIO
-    ]
-    if on_budget:
-        return _pick_lowest(on_budget, rng)
-
-    unknown = [(name, spec) for name, spec, ratio in usable if ratio is None]
-    if unknown:
-        if len(unknown) == 1:
-            return unknown[0]
-        picker = rng if rng is not None else random.Random()
-        return picker.choice(unknown)
-
-    over_budget = [(name, spec, ratio) for name, spec, ratio in usable if ratio is not None]
-    return _pick_lowest(over_budget, rng)
-
-
 @dataclass(frozen=True, slots=True)
 class _CoderStep:
     profile: str
@@ -240,13 +136,13 @@ def _coder_steps(difficulty: Difficulty, policy: RoutingPolicy) -> tuple[_CoderS
             _CoderStep(
                 "opus_high",
                 p.opus_high,
-                max_ratio=_ON_BUDGET_PACE_RATIO,
+                max_ratio=ON_BUDGET_PACE_RATIO,
                 allow_unknown=False,
             ),
             _CoderStep(
                 "hydrogen_xhigh",
                 p.hydrogen_xhigh,
-                max_ratio=_ON_BUDGET_PACE_RATIO,
+                max_ratio=ON_BUDGET_PACE_RATIO,
                 allow_unknown=False,
             ),
             _CoderStep("sol_high", p.sol_high),
@@ -347,31 +243,9 @@ def _select_primary_reviewers(
         ratio = quota.for_spec(pick[1]).pace_ratio
         # Defer over-budget secondary picks to shortfall so lowest_ratio compares them
         # against remaining top-tier candidates (on-budget, unknown, or less over-budget).
-        if ratio is None or ratio <= _ON_BUDGET_PACE_RATIO:
+        if ratio is None or ratio <= ON_BUDGET_PACE_RATIO:
             _add(pick)
     return chosen, used_agents
-
-
-def _fill_reviewer_shortfall(
-    *,
-    target: int,
-    chosen: list[tuple[str, AgentSpec]],
-    used_agents: set[str],
-    pool: Sequence[tuple[str, AgentSpec]],
-    available: Mapping[str, AvailableAgent],
-    quota: QuotaSnapshot,
-    picker: random.Random,
-) -> list[str]:
-    added: list[str] = []
-    while len(chosen) < target:
-        remaining = [entry for entry in pool if entry[1].agent not in used_agents]
-        pick = lowest_ratio(remaining, available=available, quota=quota, rng=picker)
-        if pick is None:
-            break
-        chosen.append(pick)
-        used_agents.add(pick[1].agent)
-        added.append(pick[0])
-    return added
 
 
 def _reviewer_pools(
@@ -408,14 +282,14 @@ def select_reviewers(
         quota=quota,
         picker=picker,
     )
-    _fill_reviewer_shortfall(
+    fill_agent_shortfall(
         target=target,
         chosen=chosen,
         used_agents=used_agents,
         pool=(*top_tier, *secondary_pool),
         available=available,
         quota=quota,
-        picker=picker,
+        rng=picker,
     )
     if len(chosen) < 2:
         found = ", ".join(name for name, _ in chosen) or "none"
@@ -458,30 +332,6 @@ def select_simplifier(
         if is_usable(spec, available, quota):
             return name, resolve_agent(spec, available)
     return None
-
-
-def filter_for_skills(
-    role_name: str,
-    available: Mapping[str, AvailableAgent],
-    *,
-    required: bool,
-    min_count: int = 1,
-) -> Mapping[str, AvailableAgent]:
-    """Filter available agents to `session_mcp=True` and `session_skills=True` when `required`."""
-    if not required:
-        return available
-    capable = {
-        name: info for name, info in available.items() if info.session_mcp and info.session_skills
-    }
-    if len(capable) < min_count:
-        need = f"at least {min_count} agents" if min_count > 1 else "an agent"
-        raise ValueError(
-            f"Role {role_name!r} configures allowed_skills, which requires {need} with "
-            f"session_mcp=True and session_skills=True (found {len(capable)}). Upgrade "
-            f"agent-layer to a version supporting per-session skill scoping or leave "
-            f"allowed_skills unset for this role."
-        )
-    return capable
 
 
 def assign_agents(
@@ -561,7 +411,7 @@ def reassign_reviewers(
     require_reviewer_skills: bool = False,
     rng: random.Random | None = None,
 ) -> ReassignmentResult:
-    """Replace blocked or burned reviewer slots via `_fill_reviewer_shortfall` (>= 2 guarantee)."""
+    """Replace blocked or burned reviewer slots via `fill_agent_shortfall` (>= 2 guarantee)."""
     burned = set(burned_agents)
     done = set(completed_profiles)
     surviving: list[AssignedReviewer] = []
@@ -582,19 +432,18 @@ def reassign_reviewers(
     top_tier, secondary_pool = _reviewer_pools(policy)
     used_agents = {
         assignment.coder.agent,
-        *(r.agent.agent for r in surviving),
         *(r.agent.agent for r in removed),
         *burned,
     }
     chosen = [(r.profile, r.agent) for r in surviving]
-    added = _fill_reviewer_shortfall(
+    added = fill_agent_shortfall(
         target=len(assignment.reviewers),
         chosen=chosen,
         used_agents=used_agents,
         pool=(*top_tier, *secondary_pool),
         available=reviewer_available,
         quota=quota,
-        picker=rng if rng is not None else random.Random(),
+        rng=rng,
     )
     if len(chosen) < 2:
         rem = ", ".join(r.profile for r in removed)
