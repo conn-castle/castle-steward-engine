@@ -1,8 +1,8 @@
 import type {
   DiscoveredPeer,
-  JobDetail,
+  JobStatus,
   JobSummary,
-  OpenWaitSummary,
+  OpenWait,
   RunEvent,
   WorkflowDescription,
 } from "./types";
@@ -88,8 +88,8 @@ export async function fetchAllJobs(
   return { jobs: [...byId.values()], truncated };
 }
 
-export async function fetchOpenWaits(baseUrl: string): Promise<OpenWaitSummary[]> {
-  const res = await api<{ waits?: OpenWaitSummary[] }>("GET", "/api/waits", undefined, baseUrl);
+export async function fetchOpenWaits(baseUrl: string): Promise<OpenWait[]> {
+  const res = await api<{ waits?: OpenWait[] }>("GET", "/api/waits", undefined, baseUrl);
   return res.waits || [];
 }
 
@@ -132,8 +132,8 @@ export async function fetchJobDetail(
   baseUrl: string,
   jobId: string,
   signal?: AbortSignal,
-): Promise<JobDetail> {
-  return api<JobDetail>("GET", `/api/jobs/${jobId}`, undefined, baseUrl, signal);
+): Promise<JobStatus> {
+  return api<JobStatus>("GET", `/api/jobs/${jobId}`, undefined, baseUrl, signal);
 }
 
 export async function fetchDiscoverPeers(): Promise<DiscoveredPeer[]> {

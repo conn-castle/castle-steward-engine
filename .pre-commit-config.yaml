@@ -22,6 +22,12 @@ repos:
         entry: .venv/bin/ruff format
         language: system
         types_or: [python, pyi]
+      - id: check-web-types
+        name: Check generated dashboard wire types
+        entry: pnpm --dir web run generate-types --check
+        language: system
+        pass_filenames: false
+        always_run: true
       - id: check-python
         name: Engine type checks and tests
         entry: make check-python

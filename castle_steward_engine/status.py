@@ -84,7 +84,9 @@ class ActiveTurnInfo(BaseModel):
 class JobSummary(BaseModel):
     """Canonical job summary derived directly from `engine.db` and per-job lock state."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(
+        extra="forbid", frozen=True, json_schema_serialization_defaults_required=True
+    )
 
     job_id: UUID
     workflow: str

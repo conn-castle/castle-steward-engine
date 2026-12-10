@@ -90,6 +90,14 @@ class AddDeviceRequest(BaseModel):
     url: NonBlankStr
 
 
+class DiscoveredPeer(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: str
+    url: str
+    online: bool
+
+
 class CreateJobRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -98,10 +106,12 @@ class CreateJobRequest(BaseModel):
     job_id: UUID | None = None
 
 
-class ReplyRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+class ReplyRequest[T = dict[str, Any]](BaseModel):
+    """The HTTP handler validates the reply value against the persisted wait."""
 
-    value: dict[str, Any]
+    model_config = ConfigDict(extra="forbid", frozen=True, title="ReplyRequest")
+
+    value: T
     version: str | None = None
 
 
@@ -281,7 +291,7 @@ def _initial_sse_frame(latest: int, last_event_id: str | None) -> tuple[int, dic
     }
 
 
-def _discover_tailscale_peers(existing_urls: set[str]) -> list[dict[str, Any]]:
+def _discover_tailscale_peers(existing_urls: set[str]) -> list[DiscoveredPeer]:
     """Best-effort Tailscale peer discovery via `tailscale status --json`."""
     ts = shutil.which("tailscale")
     if ts is None:
@@ -301,7 +311,7 @@ def _discover_tailscale_peers(existing_urls: set[str]) -> list[dict[str, Any]]:
     except ValidationError as exc:
         logger.warning("Invalid tailscale status payload: %s", exc)
         return []
-    peers: list[dict[str, Any]] = []
+    peers: list[DiscoveredPeer] = []
     for raw_peer in (status.Peer or {}).values():
         try:
             peer = _TailscalePeer.model_validate(raw_peer)
@@ -316,8 +326,8 @@ def _discover_tailscale_peers(existing_urls: set[str]) -> list[dict[str, Any]]:
         if url in existing_urls:
             continue
         name = ((peer.HostName or "") or dns.split(".", 1)[0]).strip() or dns
-        peers.append({"name": name, "url": url, "online": peer.Online})
-    return sorted(peers, key=lambda item: (not item["online"], item["name"].lower()))
+        peers.append(DiscoveredPeer(name=name, url=url, online=peer.Online))
+    return sorted(peers, key=lambda item: (not item.online, item.name.lower()))
 
 
 def _validate_cors_settings(settings: ServeSettings) -> tuple[list[str], str | None]:
@@ -379,7 +389,7 @@ class _ApiHandlers:
     async def get_discover_devices(self, _request: Request) -> Response:
         existing = {row.url for row in await run_in_threadpool(self._supervisor.store.list_devices)}
         peers = await run_in_threadpool(_discover_tailscale_peers, existing)
-        return JSONResponse({"peers": peers})
+        return JSONResponse({"peers": [peer.model_dump(mode="json") for peer in peers]})
 
     async def get_workflows(self, _request: Request) -> Response:
         workflows = [

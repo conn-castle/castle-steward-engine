@@ -10,14 +10,14 @@ import {
   shortId,
 } from "../format";
 import type {
-  DeviceInfo,
-  JobDetail,
+  JobStatus,
   JobWarningEvent,
   PendingWait,
+  ReplyRequest,
   RunEvent,
-  WaitDraft,
   WorkflowDescription,
 } from "../types";
+import type { DeviceInfo, WaitDraft } from "../view-types";
 import { DagSvg } from "./DagSvg";
 import { CopyIcon, PhasePill, WarnIcon } from "./Shared";
 import { TimelineThread, WarningsPanel } from "./Timeline";
@@ -80,7 +80,7 @@ export function JobDetailPane({
   notFound: NotFoundState | null;
   errorBanner: string | null;
   device: DeviceInfo | null;
-  job: JobDetail | null;
+  job: JobStatus | null;
   workflow: WorkflowDescription | undefined;
   events: RunEvent[];
   eventsTruncated: boolean;
@@ -111,7 +111,7 @@ export function JobDetailPane({
   onSelectWait: (waitId: string) => void;
   onUpdateDraft: (waitId: string, patch: Partial<WaitDraft>) => void;
   onSetDockError: (msg: string) => void;
-  onSubmitReply: (waitId: string, value: Record<string, unknown>) => Promise<void>;
+  onSubmitReply: (waitId: string, value: ReplyRequest["value"]) => Promise<void>;
 }) {
   const dagScrollRef = useRef<HTMLDivElement>(null);
   const lastCenteredJobRef = useRef<string | null>(null);

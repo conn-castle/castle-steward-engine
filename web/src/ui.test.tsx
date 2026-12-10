@@ -1,5 +1,5 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 import { App } from "./App";
 import { Markdown } from "./components/Markdown";
 import { Rail } from "./components/Rail";
@@ -10,9 +10,20 @@ import {
   buildTimelineItems,
   computeNodeRounds,
   humanizeNode,
+  SSE_TYPES,
   waitStepLabel,
 } from "./format";
-import type { DeviceInfo, JobDetail, JobSummary, RunEvent, WorkflowDescription } from "./types";
+import type {
+  JobStatus,
+  JobSummary,
+  Phase,
+  ReplyRequest,
+  RunEvent,
+  TextWait,
+  TurnCompletedEvent,
+  WorkflowDescription,
+} from "./types";
+import type { DeviceInfo } from "./view-types";
 
 afterEach(() => {
   cleanup();
@@ -20,7 +31,35 @@ afterEach(() => {
   window.history.replaceState(null, "", "/");
 });
 
+const jobSummaryDefaults = {
+  desired_state: "active",
+  title: null,
+  last_error: null,
+  ended_at: null,
+  cost_usd: null,
+} satisfies Partial<JobSummary>;
+
+const jobDefaults = {
+  ...jobSummaryDefaults,
+  target_path: null,
+  diff: null,
+  next_nodes: [],
+  pending_waits: [],
+  active_turns: [],
+  state: null,
+} satisfies Partial<JobStatus>;
+
+const workflowDefaults = { branches: [], fan_outs: [], input_schema: {} };
+
+function textWait(question: string): TextWait {
+  return { type: "text", question, context: null, links: [], is_escalation: false, version: null };
+}
+
 describe("format and DAG helpers", () => {
+  it("subscribes to every run event type", () => {
+    expectTypeOf<(typeof SSE_TYPES)[number]>().toEqualTypeOf<RunEvent["type"]>();
+  });
+
   it("humanizes acronyms and strips wait step prefixes", () => {
     expect(humanizeNode("check_pr_ci")).toBe("Check PR CI");
     expect(waitStepLabel("escalate_pr_stuck")).toBe("PR stuck");
@@ -46,6 +85,7 @@ describe("format and DAG helpers", () => {
 
   it("computes DAG node states, back-edge lanes, and timeline pairings", () => {
     const wf: WorkflowDescription = {
+      ...workflowDefaults,
       name: "ship",
       entry_node: "check",
       nodes: [
@@ -54,7 +94,8 @@ describe("format and DAG helpers", () => {
       ],
       edges: [["check", "escalate_pr_stuck"], ["escalate_pr_stuck", "check"]],
     };
-    const job: JobDetail = {
+    const job: JobStatus = {
+      ...jobDefaults,
       job_id: "j1",
       workflow: "ship",
       group: "repo",
@@ -67,7 +108,7 @@ describe("format and DAG helpers", () => {
           wait_id: "w1",
           node: "escalate_pr_stuck",
           opened_at: "2026-01-01T00:00:05Z",
-          wait: { type: "text", question: "Continue?" },
+          wait: textWait("Continue?"),
         },
       ],
     };
@@ -92,6 +133,12 @@ describe("format and DAG helpers", () => {
 });
 
 describe("WaitDock", () => {
+  it("requires variant-specific fields in outgoing replies", () => {
+    expectTypeOf<{}>().not.toExtend<ReplyRequest["value"]>();
+    expectTypeOf<{ type: "text"; txet: string }>().not.toExtend<ReplyRequest["value"]>();
+    expectTypeOf<{ type: "choice"; choice: string }>().toExtend<ReplyRequest["value"]>();
+  });
+
   it("renders escalation badge, artifact ref button, and validates required choice note", () => {
     const onViewArtifact = vi.fn();
     const onSetDockError = vi.fn();
@@ -108,7 +155,8 @@ describe("WaitDock", () => {
       workflowMap: new Map(),
       jobsTruncated: false,
     };
-    const job: JobDetail = {
+    const job: JobStatus = {
+      ...jobDefaults,
       job_id: "11111111-1111-4111-8111-111111111111",
       workflow: "ship",
       group: "repo",
@@ -127,6 +175,8 @@ describe("WaitDock", () => {
             type: "choice",
             is_escalation: true,
             question: "PR #4 is stuck",
+            context: null,
+            version: null,
             links: [
               { type: "artifact", name: "merge-context-a3.md", label: "Merge context" },
               { type: "file", path: "/work/repos/demo/src/app.py", label: "Changed" },
@@ -368,7 +418,8 @@ describe("Markdown and active-wait thread filtering", () => {
   });
 
   it("hides currently unanswered waits in the thread while keeping answered waits visible", () => {
-    const job: JobDetail = {
+    const job: JobStatus = {
+      ...jobDefaults,
       job_id: "11111111-1111-4111-8111-111111111111",
       workflow: "ship",
       group: "repo",
@@ -382,7 +433,7 @@ describe("Markdown and active-wait thread filtering", () => {
           node: "escalate_pr_stuck",
           opened_at: "2026-01-01T00:01:00Z",
           answered: false,
-          wait: { type: "text", question: "Live wait question" },
+          wait: textWait("Live wait question"),
         },
       ],
     };
@@ -394,7 +445,7 @@ describe("Markdown and active-wait thread filtering", () => {
         type: "wait_opened",
         node: "ask_pr_approval",
         wait_id: "w-old",
-        wait: { type: "text", question: "Answered wait question" },
+        wait: textWait("Answered wait question"),
       },
       {
         seq: 2,
@@ -412,7 +463,7 @@ describe("Markdown and active-wait thread filtering", () => {
         type: "wait_opened",
         node: "escalate_pr_stuck",
         wait_id: "w-live",
-        wait: { type: "text", question: "Live wait question" },
+        wait: textWait("Live wait question"),
       },
     ];
     render(
@@ -430,7 +481,8 @@ describe("Markdown and active-wait thread filtering", () => {
   });
 
   it("collapses consecutive completed steps into an expandable group while keeping running steps visible", () => {
-    const job: JobDetail = {
+    const job: JobStatus = {
+      ...jobDefaults,
       job_id: "00000000-0000-4000-8000-000000000005",
       workflow: "ship",
       group: "repo",
@@ -507,6 +559,7 @@ describe("Markdown and active-wait thread filtering", () => {
 
   it("marks failed and cancelled DAG turns accurately even with checkpointed next_nodes", () => {
     const wf: WorkflowDescription = {
+      ...workflowDefaults,
       name: "code",
       entry_node: "implement",
       nodes: [
@@ -515,7 +568,8 @@ describe("Markdown and active-wait thread filtering", () => {
       ],
       edges: [["implement", "review_code"]],
     };
-    const job: JobDetail = {
+    const job: JobStatus = {
+      ...jobDefaults,
       job_id: "j-fail",
       workflow: "code",
       group: "repo",
@@ -526,33 +580,36 @@ describe("Markdown and active-wait thread filtering", () => {
       warning_count: 0,
     };
     const agent = { agent: "codex", model: "gpt-6.2-sol" };
+    const turnDefaults = {
+      type: "turn_completed",
+      attempt: 1,
+      turn_index: 0,
+      agent,
+      error: null,
+      error_kind: null,
+      al_invocation_id: null,
+    } satisfies Partial<TurnCompletedEvent>;
     const events: RunEvent[] = [
       {
+        ...turnDefaults,
         seq: 1,
         job_id: "j-fail",
         ts: "2026-01-01T00:00:01Z",
-        type: "turn_completed",
         node: "implement",
         session_name: "coder",
         turn_key: "t1",
-        turn_index: 0,
-        attempt: 1,
-        agent,
         status: "failed",
-        outcome: "error",
+        outcome: "failed",
         error: "boom",
       },
       {
+        ...turnDefaults,
         seq: 2,
         job_id: "j-fail",
         ts: "2026-01-01T00:00:02Z",
-        type: "turn_completed",
         node: "review_code",
         session_name: "rev",
         turn_key: "t2",
-        turn_index: 0,
-        attempt: 1,
-        agent,
         status: "cancelled",
         outcome: "cancelled",
       },
@@ -685,7 +742,8 @@ describe("Markdown and active-wait thread filtering", () => {
 
 describe("Rail counts", () => {
   it("shows active job counts consistently without cross-metric fallbacks", () => {
-    const job = (id: string, group: string, phase: string): JobSummary => ({
+    const job = (id: string, group: string, phase: Phase): JobSummary => ({
+      ...jobSummaryDefaults,
       job_id: id,
       workflow: "code",
       group,

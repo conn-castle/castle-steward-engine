@@ -7,8 +7,7 @@ override BIN := .venv/bin
 bootstrap: hooks           ## one-time setup in a clone
 
 install: ui-install ui-build  ## create the virtual environment, install dependencies, and build the web UI
-	uv venv --allow-existing --python $(or $(UV_PYTHON),3.15.2) .venv
-	uv pip install --python $(BIN)/python --group dev -e .
+	uv sync --locked --inexact --python $(or $(UV_PYTHON),3.15.2)
 
 ui-install:                ## install web dashboard dependencies from web/pnpm-lock.yaml
 	pnpm --dir web install --frozen-lockfile
@@ -16,7 +15,7 @@ ui-install:                ## install web dashboard dependencies from web/pnpm-l
 ui-build:                  ## build the web dashboard into castle_steward_engine/ui/
 	pnpm --dir web run build
 
-ui-check:                  ## type-check, test, and build the web dashboard
+ui-check:                  ## check generated types, type-check, test, and build the web dashboard
 	pnpm --dir web run check
 
 hooks: install             ## install the pre-commit and pre-push git hooks
@@ -38,5 +37,5 @@ check:                     ## non-mutating: uv lock --check, ruff, ui-check, myp
 	$(MAKE) check-python
 
 check-python:              ## type-check packages and run tests
-	$(BIN)/mypy castle_steward_engine castle_steward_coding tests
+	$(BIN)/mypy
 	$(BIN)/pytest -q

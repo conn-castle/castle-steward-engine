@@ -1,4 +1,5 @@
-import type { AgentInfo, JobSummary, RunEvent, SortBy } from "./types";
+import type { AgentSpec, JobSummary, RunEvent } from "./types";
+import type { SortBy } from "./view-types";
 
 export const TERMINAL = new Set(["completed", "abandoned"]);
 export const PAUSABLE = new Set(["queued", "running", "waiting"]);
@@ -25,7 +26,7 @@ export const SSE_TYPES = [
   "agent_wait_opened",
   "wait_withdrawn",
   "reply_recorded",
-] as const;
+] as const satisfies readonly RunEvent["type"][];
 
 export const SORT_LABELS: Record<SortBy, string> = {
   updated: "Recently updated",
@@ -115,7 +116,7 @@ export function formatSessionLabel(sessionName: string | null | undefined): stri
   return parts.join(" · ").replaceAll("_", " ");
 }
 
-export function formatAgentModel(agent: AgentInfo | null | undefined): string {
+export function formatAgentModel(agent: AgentSpec | null | undefined): string {
   if (!agent) return "agent";
   const model = agent.model || agent.agent;
   return agent.reasoning_effort ? `${model} · ${agent.reasoning_effort}` : model;
@@ -236,7 +237,7 @@ export interface TimelineTurnItem {
   attempt: number;
   isFollowUp: boolean;
   sessionName?: string;
-  agent?: AgentInfo | null;
+  agent?: AgentSpec | null;
   startedAt: string;
   endedAt: string | null;
   status: string;

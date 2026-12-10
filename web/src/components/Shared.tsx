@@ -1,7 +1,7 @@
 import { Fragment } from "react";
 import { safeHref } from "../api";
 import { relativeDisplayPath } from "../format";
-import type { JobDetail, WaitRef } from "../types";
+import type { JobStatus, Reference } from "../types";
 
 export function ExtLinkIcon() {
   return (
@@ -95,8 +95,8 @@ export function RefItem({
   job,
   onViewArtifact,
 }: {
-  refObj: WaitRef | null | undefined;
-  job: JobDetail | null;
+  refObj: Reference | null | undefined;
+  job: JobStatus | null;
   onViewArtifact: (name: string, label: string) => void;
 }) {
   if (!refObj || typeof refObj !== "object") return null;
@@ -149,7 +149,7 @@ export function RefItem({
   return null;
 }
 
-function isRenderableRef(refObj: WaitRef | null | undefined): refObj is WaitRef {
+function isRenderableRef(refObj: Reference | null | undefined): refObj is Reference {
   return Boolean(
     refObj &&
       typeof refObj === "object" &&
@@ -167,8 +167,8 @@ export function RefList({
   job,
   onViewArtifact,
 }: {
-  refs: WaitRef[] | undefined;
-  job: JobDetail | null;
+  refs: Reference[] | undefined;
+  job: JobStatus | null;
   onViewArtifact: (name: string, label: string) => void;
 }) {
   const valid = (refs || []).filter(isRenderableRef);

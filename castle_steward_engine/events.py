@@ -22,6 +22,7 @@ from castle_steward_engine.errors import ErrorKind, TurnTerminalStatus
 from castle_steward_engine.waits import NonBlankStr, Wait, WaitReply
 from castle_steward_engine.workflow import AgentSpec
 
+# Historical records are replayed as stored and can omit fields with defaults.
 _EVENT_MODEL_CONFIG = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
 
 
@@ -164,7 +165,7 @@ class ReplyRecordedEvent(EventBase):
     reply: WaitReply
 
 
-RunEvent = Annotated[
+type RunEvent = Annotated[
     JobCreatedEvent
     | JobEvent
     | JobFailedEvent

@@ -163,7 +163,7 @@ stew-engine mcp --session-dir <session_dir>
 
 ## Development
 
-Python 3.14 and 3.15 are supported; local `make install` defaults to `3.15.2` (to switch an existing `.venv` to 3.14, run `rm -rf .venv && UV_PYTHON=3.14 make install`).
+Python 3.14 and 3.15 are supported. `make install` uses `uv.lock` and defaults to Python `3.15.2`. Run `UV_PYTHON=3.14 make install` to use Python 3.14.
 The web dashboard lives in `web/` (React + Vite + TypeScript) and compiles static assets into gitignored `castle_steward_engine/ui/` using Node 22+ and `pnpm` (no Node server runs at runtime). After pulling changes into an editable checkout used by `stew-engine serve`, run `make ui-build` (or `make install` if `web/pnpm-lock.yaml` changed) before restarting the daemon.
 
 ```bash
@@ -172,6 +172,8 @@ make ui-build     # build web/ into castle_steward_engine/ui/
 make check        # uv lock --check, ruff, ui-check (tsc, vitest, vite build), mypy, pytest
 make hooks-check  # run pre-commit and pre-push hooks across all project files
 ```
+
+After changing a Pydantic schema used by the dashboard, run `pnpm --dir web run generate-types` and commit the updated `web/src/types.ts`. Pre-commit and `pnpm --dir web run check` verify that the file is current.
 
 ### Database Migrations
 

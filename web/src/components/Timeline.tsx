@@ -11,7 +11,7 @@ import {
   type TimelineStepGroupItem,
   waitStepLabel,
 } from "../format";
-import type { JobDetail, JobWarningEvent, RunEvent } from "../types";
+import type { JobStatus, JobWarningEvent, RunEvent } from "../types";
 import { Markdown } from "./Markdown";
 import { RefItem, RefList, WarnIcon } from "./Shared";
 
@@ -83,7 +83,7 @@ function StepGroupRow({
   onViewArtifact,
 }: {
   item: TimelineStepGroupItem;
-  job: JobDetail | null;
+  job: JobStatus | null;
   onViewArtifact: (name: string, label: string) => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -127,7 +127,7 @@ function TimelineRow({
   onViewArtifact,
 }: {
   item: TimelineItem;
-  job: JobDetail | null;
+  job: JobStatus | null;
   onViewArtifact: (name: string, label: string) => void;
 }) {
   if (item.kind === "step-group") {
@@ -350,7 +350,7 @@ export function TimelineThread({
   onViewArtifact,
 }: {
   events: RunEvent[];
-  job: JobDetail | null;
+  job: JobStatus | null;
   nodeFilter: string | null;
   eventsTruncated: boolean;
   scrollForceSeq: number;

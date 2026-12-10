@@ -1,5 +1,5 @@
 import { computeNodeRounds, humanizeNode } from "./format";
-import type { JobDetail, RunEvent, WorkflowDescription, WorkflowNode } from "./types";
+import type { JobStatus, NodeDescription, RunEvent, WorkflowDescription } from "./types";
 
 const END_NODE = "__end__";
 export const NODE_W = 148;
@@ -17,7 +17,7 @@ interface DagEdgeRaw {
 }
 
 interface PositionedNode {
-  node: WorkflowNode;
+  node: NodeDescription;
   col: number;
   row: number;
   x: number;
@@ -110,7 +110,7 @@ function computePositions(
     if (!layer.has(n.name)) layer.set(n.name, 0);
   }
 
-  const columns = new Map<number, WorkflowNode[]>();
+  const columns = new Map<number, NodeDescription[]>();
   for (const n of nodes) {
     const col = layer.get(n.name)!;
     if (!columns.has(col)) columns.set(col, []);
@@ -140,7 +140,7 @@ function computePositions(
 }
 
 function deriveNodeStates(
-  job: JobDetail,
+  job: JobStatus,
   events: RunEvent[],
   roundBySeq: Map<number, number>,
 ) {
@@ -209,7 +209,7 @@ function deriveNodeStates(
 
 export function computeDagLayout(
   workflow: WorkflowDescription,
-  job: JobDetail,
+  job: JobStatus,
   events: RunEvent[],
   selectedNode: string | null,
 ): DagLayout | null {
