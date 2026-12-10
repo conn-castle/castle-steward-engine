@@ -65,20 +65,12 @@ def _context(summary: str, *sections: tuple[str, Sequence[str]]) -> str:
     return "\n\n".join(parts)
 
 
-def _code_review_stuck_reason(state: models.WorkflowState) -> str:
-    rev = state.current_revision
-    assert rev is not None and state.setup is not None
-    if rev.review_rounds >= (rev.max_review_rounds or state.setup.config.max_code_review_rounds):
-        return f"Reached the limit for code review rounds ({rev.review_rounds})."
-    return "Coder made no changes to address blocking code review findings."
-
-
 def ask_code_review_stuck(state: models.WorkflowState) -> waits.ChoiceWait:
-    """Prompt the human when local code review stalls or hits its round limit."""
+    """Prompt the human when local code review hits its round limit."""
     rev = state.current_revision
     assert rev is not None and state.setup is not None
-    reason = _code_review_stuck_reason(state)
     max_rounds = rev.max_review_rounds or state.setup.config.max_code_review_rounds
+    reason = f"Reached the limit for code review rounds ({rev.review_rounds})."
     base_short, head_short = github.short_sha(rev.base_sha), github.short_sha(rev.head_sha)
     summary = (
         f"Reason: {reason}\n"
@@ -183,6 +175,14 @@ def ask_human_code_review(state: models.CodeState) -> waits.CodeReviewWait:
                 "Human-accepted unresolved findings",
                 [prompts.format_finding_status(f) for f in state.unresolved_findings()],
             ),
+            (
+                "Deferred findings",
+                [prompts.format_finding_status(f) for f in state.deferred_findings()],
+            ),
+            (
+                "Disagreed findings",
+                [prompts.format_finding_status(f) for f in state.disagreed_findings()],
+            ),
         ),
         diff=waits.CommitDiff(
             repo=state.input.checkout,
@@ -286,6 +286,10 @@ def ask_pr_decision(state: models.ShipStateBase) -> waits.ChoiceWait:
             (
                 "Deferred findings",
                 [prompts.format_finding_status(f) for f in state.deferred_findings()],
+            ),
+            (
+                "Disagreed findings",
+                [prompts.format_finding_status(f) for f in state.disagreed_findings()],
             ),
             (
                 "Deferred PR comments",

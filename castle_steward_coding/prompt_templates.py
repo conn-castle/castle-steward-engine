@@ -30,10 +30,7 @@ Call `submit_assessment` with your `difficulty` determination, then confirm with
 IMPLEMENT = """
 Implement the task below. Before editing files, use `ask` if the task leaves a genuine architectural or product tradeoff where a wrong choice would be costly to undo, or if it requires an unspecified new public module or contract (include a short ~15-line type/API skeleton to confirm); otherwise implement directly.
 
-Reuse existing code and established patterns where appropriate, and evolve awkward existing types or boundaries at the source instead of building local workarounds. Keep changes minimal and proportional to the task; do not add speculative fallbacks or abstractions. Before committing:
-- Simplify the changes without altering required behavior or broadening scope: remove unnecessary complexity, duplication, dead code, premature abstractions, and tests that cannot detect a realistic product defect.
-- Run appropriate checks for your final changes and fix any failures; reuse valid results when the tree has not changed.
-- Check completion against every requirement in the task; passing tests are supporting evidence, not proof of completion.
+Reuse existing code and established patterns where appropriate, and evolve awkward existing types or boundaries at the source instead of building local workarounds. Keep changes minimal and proportional to the task; do not add speculative fallbacks or abstractions. If tests are required (they may not be), keep them focused and roughly proportional in size to the runtime code they verify — extend existing test files and helpers with table-driven cases rather than creating new test files or duplicating mocks. Run relevant checks for your final changes and fix any failures before committing.
 
 Task:
 {task}
@@ -46,7 +43,11 @@ Commit your changes locally on top of `{head}` (do not push, amend, rebase, or r
 #   head     = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
 #   task     = "Add --dry-run flag to the deploy CLI"
 SIMPLIFY = """
-Inspect `git diff {baseline}..{head}` and surrounding callers against the task below. Simplify any over-engineering, unnecessary abstractions, speculative defensive code, out-of-scope churn, or bloated/redundant tests without weakening the task's requirements or behavioral coverage.
+You own the final diff size and cleanliness of `git diff {baseline}..{head}` for the task below.
+
+1. Inspect `git diff --stat {baseline}..{head}` and consider the following three buckets: runtime code, tests, and other (docs, config, lockfiles).
+2. Compare the test bucket against the runtime bucket: keep tests focused and roughly <= 1x the runtime code lines (trim redundant cases, table permutations, and duplicate mocks while preserving key-path behavioral coverage).
+3. Simplify the runtime diff into the smallest clean diff without changing required behavior (for example, collapsing unnecessary abstractions, thin helpers, speculative fallbacks, duplicate logic, or out-of-scope churn).
 
 If the diff is already clean and proportional, make no edits and call `check_done` immediately without re-running tests. Otherwise run relevant checks, commit locally on top of `{head}` (do not push, amend, rebase, or rewind), leave the working tree clean, and call `check_done`.
 
@@ -59,22 +60,13 @@ Task:
 #   reviewed_head      = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
 #   task               = "Add --dry-run flag to the deploy CLI"
 #   prior_responses    = "Coder's responses to your previous blocking findings:\n  * [grok-a1b2c3d-1] ..."  # optional, None on round 1
+#   declined_findings  = "Previously declined by the coder (...):\n  * [grok-a1b2c3d-2] ..."  # optional, None when empty
 #   human_instructions = "Human instructions:\nIgnore legacy formatting."  # optional, None when unset
 REVIEW_CODE = """
-Review the changes in `git diff {baseline}..{reviewed_head}` against the task below. Read modified functions and their callers in full (not just diff hunks) to catch duplicate work and integration issues.
-
-In addition to a general review, pay particular attention to:
-- unmet requirements, out-of-scope changes, or broken public/internal contracts
-- correctness defects, error paths, and regressions across affected integration paths
-- security, safety, reliability, concurrency, data-integrity, or rollback hazards
-- unnecessary complexity, duplication, dead code, duplicate state, or speculative edge-case fallbacks not justified by the task
-- local workarounds around awkward existing types or methods instead of fixing them at the source
-- boilerplate classes or helpers created only for literal rule compliance (empty markers, repeated field blocks, thin wrappers)
-- anything that doesn't match the code around it
-- missing behavioral tests for key paths and failures, tautological tests that would pass despite a realistic defect, or oversized test suites
+Review the changes in `git diff {baseline}..{reviewed_head}` against the task below. Inspect surrounding code and callers where needed, and avoid running full test suites unnecessarily when static inspection suffices.
 
 Classify each finding into one of two lists (do not expand the task's scope):
-- `blocking_findings` — Concrete, actionable in-scope defects that must be fixed before shipping (such as unmet requirements, correctness or reliability bugs, flawed design, security or data-integrity hazards, broken contracts, missing key-path verification, or material over-engineering).
+- `blocking_findings` — Concrete, actionable in-scope defects that must be fixed before shipping.
 - `non_blocking_findings` — Minor polish, style preferences, or low-risk edge cases.
 Do not demand changes whose added complexity outweighs their benefit.
 Approve (`approved=true`) only when no blocking findings remain; non-blocking findings may remain.
@@ -85,6 +77,8 @@ Task:
 {task}
 
 {prior_responses}
+
+{declined_findings}
 
 {human_instructions}
 
@@ -100,7 +94,8 @@ Evaluate the blocking code review findings below against the task and current co
 
 - Fix findings that identify a material in-scope correctness, security, safety, reliability, maintainability, verification, or contract-completion defect.
 - You may defer worthwhile new features, pre-existing issues, or unrelated refactors, but never defer a defect introduced by your changes.
-- You may disagree with unsupported, harmful, out-of-scope, or disproportionate findings whose added complexity outweighs their benefit. Check any finding tied to an explicit requirement against the task before rejecting it, and never dismiss a valid finding to avoid work.
+- You may disagree with unsupported, harmful, or out-of-scope findings, or changes whose complexity outweighs their benefit. Do not expand scope into unrelated subsystems or new contracts to satisfy a finding — decline it with a reason instead.
+- Declined findings (`deferred` or `disagreed`) are final for this review loop and surfaced to the merge gate and human reviewer.
 - If an explicit task requirement would force disproportionate complexity, use `ask` before editing to confirm the tradeoff.
 - If you edit files, run appropriate checks and fix failures before committing (reuse valid results when the tree has not changed).
 
@@ -252,6 +247,10 @@ Coder's responses to your previous blocking findings:
 {entries}
 Put any finding ID above that still blocks shipping in `still_blocking` (do not duplicate it in `blocking_findings`), report only brand-new blocking defects in `blocking_findings`, and put any non-blocking findings in `non_blocking_findings`.
 """
+DECLINED_FINDINGS_SECTION = """
+Previously declined by the coder (do not re-block or re-raise these; they are logged for the merge gate and human review):
+{entries}
+"""
 
 
 # --- Merge gate context artifact ---
@@ -317,6 +316,10 @@ The human chose to proceed past these unresolved local code review findings.
 """
 MERGE_CONTEXT_DEFERRED_SECTION = """
 ## Deferred Code Review Findings
+{entries}
+"""
+MERGE_CONTEXT_DISAGREED_SECTION = """
+## Disagreed Code Review Findings
 {entries}
 """
 MERGE_CONTEXT_OPEN_PR_COMMENTS_SECTION = """

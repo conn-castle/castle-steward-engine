@@ -121,6 +121,12 @@ class _RollupItem(_WireModel):
     state: str | None = None
 
 
+class _RequiredCheck(_WireModel):
+    name: str
+    state: str
+    bucket: str
+
+
 class _PrView(_WireModel):
     number: StrictInt = Field(gt=0)
     title: str | None = None
@@ -217,8 +223,10 @@ class _RepoMergeMethods(_WireModel):
 
 
 _PR_VIEW_FIELDS = ",".join(_PrView.model_fields)
+_REQUIRED_CHECK_FIELDS = ",".join(_RequiredCheck.model_fields)
 _REPO_MERGE_FIELDS = ",".join(_RepoMergeMethods.model_fields)
 _PR_LIST_ADAPTER = TypeAdapter(tuple[_PrView, ...])
+_REQUIRED_CHECKS_ADAPTER = TypeAdapter(tuple[_RequiredCheck, ...])
 _GRAPHQL_PAGES_ADAPTER = TypeAdapter(tuple[_GraphQlPage, ...])
 _REST_REVIEW_PAGES_ADAPTER = TypeAdapter(tuple[tuple[_RestReview, ...], ...])
 _REST_COMMENT_PAGES_ADAPTER = TypeAdapter(tuple[tuple[_RestIssueComment, ...], ...])
@@ -582,7 +590,51 @@ def _classify_rollup_item(item: _RollupItem) -> tuple[Literal["ok", "pending", "
     return ("failed", f"check {name!r} is missing status/state")
 
 
-def _eval_readiness(pr: _PrView, head: str) -> PrReadiness:
+def _fetch_required_checks(checkout: Path, pr_number: int) -> tuple[_RequiredCheck, ...] | None:
+    """Fetch required PR checks via `gh pr checks --required`, or None if unavailable."""
+    proc = _run_gh(
+        checkout,
+        "pr",
+        "checks",
+        str(pr_number),
+        "--required",
+        "--json",
+        _REQUIRED_CHECK_FIELDS,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    return _parse_json(proc.stdout, _REQUIRED_CHECKS_ADAPTER, "gh pr checks --required") or None
+
+
+def _collect_required_check_reasons(
+    pr: _PrView,
+    required_checks: Sequence[_RequiredCheck],
+    failures: list[str],
+    pending_reasons: list[str],
+) -> None:
+    for item in pr.statusCheckRollup or ():
+        kind, reason = _classify_rollup_item(item)
+        if kind == "pending":
+            pending_reasons.append(reason)
+    for check in required_checks:
+        bucket = check.bucket.strip().lower()
+        if bucket in ("pass", "skipping"):
+            continue
+        if bucket == "pending":
+            msg = f"check {check.name!r} is {check.state or 'PENDING'}"
+            if msg not in pending_reasons:
+                pending_reasons.append(msg)
+        else:
+            failures.append(f"check {check.name!r} concluded {check.state or bucket.upper()}")
+
+
+def _eval_readiness(
+    pr: _PrView,
+    head: str,
+    *,
+    required_checks: Sequence[_RequiredCheck] | None = None,
+) -> PrReadiness:
     pr_head = pr.headRefOid or ""
     state = pr.state or ""
     merge_state = (pr.mergeStateStatus or "").strip().upper()
@@ -596,20 +648,25 @@ def _eval_readiness(pr: _PrView, head: str) -> PrReadiness:
     if pr_head != head:
         failures.append(f"PR #{pr.number} head {pr_head!r} does not match expected {head!r}")
 
-    buckets: dict[Literal["pending", "failed"], list[str]] = {
-        "pending": pending_reasons,
-        "failed": failures,
-    }
-    for item in pr.statusCheckRollup or ():
-        kind, reason = _classify_rollup_item(item)
-        if kind != "ok":
-            buckets[kind].append(reason)
+    if required_checks is not None:
+        _collect_required_check_reasons(pr, required_checks, failures, pending_reasons)
+    else:
+        buckets: dict[Literal["pending", "failed"], list[str]] = {
+            "pending": pending_reasons,
+            "failed": failures,
+        }
+        for item in pr.statusCheckRollup or ():
+            kind, reason = _classify_rollup_item(item)
+            if kind != "ok":
+                buckets[kind].append(reason)
 
-    has_pending_checks = bool(pending_reasons)
-    if merge_state == "UNKNOWN" or (has_pending_checks and merge_state in _PENDING_MERGE_STATES):
-        pending_reasons.append(f"PR #{pr.number} mergeStateStatus is {merge_state}")
-    elif merge_state not in ("CLEAN", "HAS_HOOKS"):
-        failures.append(f"PR #{pr.number} mergeStateStatus is {merge_state or 'MISSING'}")
+        has_pending_checks = bool(pending_reasons)
+        if merge_state == "UNKNOWN" or (
+            has_pending_checks and merge_state in _PENDING_MERGE_STATES
+        ):
+            pending_reasons.append(f"PR #{pr.number} mergeStateStatus is {merge_state}")
+        elif merge_state not in ("CLEAN", "HAS_HOOKS"):
+            failures.append(f"PR #{pr.number} mergeStateStatus is {merge_state or 'MISSING'}")
 
     reasons = tuple(failures + pending_reasons)
     return PrReadiness(
@@ -625,9 +682,27 @@ def _eval_readiness(pr: _PrView, head: str) -> PrReadiness:
     )
 
 
+def _eval_pr_readiness(checkout: Path, pr: _PrView, head: str) -> PrReadiness:
+    """Evaluate PR readiness, allowing `UNSTABLE` when every required check passes."""
+    readiness = _eval_readiness(pr, head)
+    merge_state = (pr.mergeStateStatus or "").strip().upper()
+    if (
+        not readiness.ready
+        and not readiness.pending
+        and merge_state == "UNSTABLE"
+        and pr.state == "OPEN"
+        and not pr.isDraft
+        and (pr.headRefOid or "") == head
+    ):
+        required_checks = _fetch_required_checks(checkout, pr.number)
+        if required_checks is not None:
+            return _eval_readiness(pr, head, required_checks=required_checks)
+    return readiness
+
+
 def pr_readiness(checkout: Path, head: str, pr_number: int | None = None) -> PrReadiness:
     """Inspect PR state, head SHA, mergeability, and checks via `gh pr view`."""
-    return _eval_readiness(_view_pr(checkout, pr_number), head)
+    return _eval_pr_readiness(checkout, _view_pr(checkout, pr_number), head)
 
 
 def wait_for_readiness(
@@ -836,7 +911,7 @@ def post_pr_comment_reply(checkout: Path, pr_number: int, comment: PrComment, bo
     return reply.id
 
 
-def _reconcile_pr_view(pr_view: _PrView, pr: int, head: str) -> MergeResult | None:
+def _reconcile_pr_view(checkout: Path, pr_view: _PrView, pr: int, head: str) -> MergeResult | None:
     """Return a merged/readiness_changed MergeResult from `gh pr view`, or None if ready."""
     if pr_view.state == "MERGED" and pr_view.headRefOid == head:
         return MergeResult(
@@ -845,7 +920,7 @@ def _reconcile_pr_view(pr_view: _PrView, pr: int, head: str) -> MergeResult | No
             head_sha=head,
             merge_commit_sha=pr_view.merge_commit_sha,
         )
-    readiness = _eval_readiness(pr_view, head)
+    readiness = _eval_pr_readiness(checkout, pr_view, head)
     if not readiness.ready:
         return MergeResult(
             status="readiness_changed",
@@ -887,7 +962,7 @@ def merge_pr_exact_head(
     excluded_reply_ids: Mapping[PrCommentKind, Collection[int]],
 ) -> tuple[MergeResult, tuple[PrComment, ...] | None]:
     """Idempotently verify readiness and merge exact head via `gh pr merge`."""
-    if result := _reconcile_pr_view(_view_pr(checkout, pr), pr, head):
+    if result := _reconcile_pr_view(checkout, _view_pr(checkout, pr), pr, head):
         return result, None
     comments = fetch_pr_comments(checkout, pr, excluded_reply_ids=excluded_reply_ids)
     if frozenset(c.key for c in comments) - expected_comment_keys:
@@ -914,11 +989,11 @@ def merge_pr_exact_head(
             check=False,
         )
     except GitHubError:
-        if result := _reconcile_pr_view(_view_pr(checkout, pr), pr, head):
+        if result := _reconcile_pr_view(checkout, _view_pr(checkout, pr), pr, head):
             return result, None
         raise
     if proc.returncode != 0:
-        if result := _reconcile_pr_view(_view_pr(checkout, pr), pr, head):
+        if result := _reconcile_pr_view(checkout, _view_pr(checkout, pr), pr, head):
             return result, None
         detail = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
         raise GitHubError(f"gh pr merge #{pr} failed: {detail}")

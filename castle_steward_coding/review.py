@@ -67,7 +67,8 @@ def _reconcile_reviewers(state: models.WorkflowState, job: JobInfo) -> dict[str,
     if not any(r.profile not in completed for r in reassigned.assignment.reviewers):
         dropped = set(reassigned.dropped_profiles)
         if dropped and any(
-            f.reviewer in dropped for f in state.blocking_findings(exclude_head=rev.head_sha)
+            f.reviewer in dropped and f.disposition not in ("deferred", "disagreed")
+            for f in state.blocking_findings(exclude_head=rev.head_sha)
         ):
             job.warn(
                 "reviewer_dropped_blockers",
@@ -96,11 +97,13 @@ def _code_review_items(state: models.WorkflowState) -> list[models.CodeReviewIte
     assert state.assignment is not None
     rev = revision_of(state)
     blocking = state.blocking_findings(exclude_head=rev.head_sha)
+    open_blocking = tuple(f for f in blocking if f.disposition not in ("deferred", "disagreed"))
+    declined = state.declined_findings(revision=state.revision)
     human_instructions = state.review_code_instructions()
     reviewer_skills = setup_of(state).config.allowed_skills.reviewer
     targets = state.missing_reviewers_for(state.revision, rev.head_sha)
     active_profiles = {r.profile for r in state.assignment.reviewers}
-    orphaned = tuple(f for f in blocking if f.reviewer not in active_profiles)
+    orphaned = tuple(f for f in open_blocking if f.reviewer not in active_profiles)
     orphan_owner: str | None = None
     if orphaned and targets:
         prior_head = state.latest_code_review_head(exclude_head=rev.head_sha)
@@ -122,8 +125,9 @@ def _code_review_items(state: models.WorkflowState) -> list[models.CodeReviewIte
             baseline=rev.base_sha,
             reviewed_head=rev.head_sha,
             human_instructions=human_instructions,
-            prior_findings=tuple(f for f in blocking if f.reviewer == r.profile)
+            prior_findings=tuple(f for f in open_blocking if f.reviewer == r.profile)
             + (orphaned if r.profile == orphan_owner else ()),
+            declined_findings=declined,
             allowed_skills=reviewer_skills,
         )
         for r in targets
@@ -144,7 +148,7 @@ def _route_code_reviews(state: models.WorkflowState) -> str:
 def _route_address_review(state: models.WorkflowState) -> str:
     if state.proceed_with_instructions_escalation() is not None:
         return "proceed"
-    return "review" if state.head != state.latest_code_review_head() else "stalled"
+    return "review" if state.head != state.latest_code_review_head() else "proceed"
 
 
 def _route_review_escalation(state: models.WorkflowState) -> str:
@@ -234,7 +238,7 @@ def add_code_review_loop[S: models.WorkflowState](
     g.branch(
         "address_review",
         _route_address_review,
-        {"review": "dispatch_code_review", "proceed": after_review, "stalled": on_limit},
+        {"review": "dispatch_code_review", "proceed": after_review},
     )
 
 

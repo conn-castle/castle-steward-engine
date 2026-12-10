@@ -11,16 +11,16 @@ points (`castle_steward_engine.workflows`).
   never touches SQLite), and `stew-engine` CLI. Never imports workflow packages.
 - `castle_steward_coding`: Declarative coding workflows registered via entry points: combined
   `code-and-ship` (`resolve_setup -> coordinate -> assign_agents -> record_baseline -> implement ->
-  optional simplify_pass -> parallel review -> optional human code review -> ship -> merge gate ->
+  parallel review -> optional simplify_pass -> optional human code review -> ship -> merge gate ->
   exact-head merge -> verify -> cleanup`) alongside
-  separately runnable `code` (local implementation, optional `simplify_pass`, bounded code-review
-  loop, and optional human code review) and `ship` (PR
+  separately runnable `code` (local implementation, bounded code-review loop, optional
+  `simplify_pass`, and optional human code review) and `ship` (PR
   shipment, readiness, merge gate, feedback resolution, exact-head merge,
   and cleanup; `code` and `ship` do not chain statefully). Consolidates `coordinate`, `triage_human_follow_up`, and `merge_gate` under a
   fresh-session `orchestrator` role paired with deterministic, quota-aware coder, simplifier, and
-  cross-family reviewer routing (running an optional fresh-session `simplify_pass` after
-  `implement` when `added + removed` exceeds `simplify_min_lines`, default `50`: `carbon_high` for
-  Claude coders, `fable_high` for Gemini coders, or whichever has lower usage rate otherwise). Separates internal state (`models.py`), deterministic routing (`routing.py`),
+  cross-family reviewer routing (running an optional fresh-session `simplify_pass` after Stage 1
+  code review when net `added + removed` exceeds `simplify_min_lines`, default `50`: `carbon_high`
+  for Claude coders, `fable_high` for Gemini coders, or whichever has lower usage rate otherwise). Separates internal state (`models.py`), deterministic routing (`routing.py`),
   agent-facing MCP tool contracts (`tools.py`), human wait definitions (`waits.py`), and pure
   agent-facing prompt templates (`prompt_templates.py`). Imports only top-level
   `castle_steward_engine` public exports.
@@ -98,13 +98,16 @@ stew-engine mcp --session-dir <session_dir>
   (`STEW_ENGINE_CODING_MAX_CODE_REVIEW_ROUNDS`, default `3`) per revision, re-reviewing after each
   `address_review` commit. Code reviewers classify issues into `blocking_findings` (which gate
   approval) and optional `non_blocking_findings` (which do not block approval or trigger
-  revision/escalation rounds). Reaching the round limit or stalling without a new commit
-  pauses on `escalate_code_review_stuck` (`ChoiceWait` with `retry` and optional note,
-  `proceed_with_instructions` with required note for one final `address_review` turn without local
-  re-review, `proceed`, or `abort`); `single-agent-code` exits cleanly at the limit or stall
-  without escalating. PR-stage waits use one unified checkpoint, `ask_pr_decision` (`ChoiceWait`
-  with `merge`, `fix` with optional note for one bounded turn, or `stop`; sets `is_escalation=True`
-  when stopped by a failure or open feedback, `False` for planned approval).
+  revision/escalation rounds). The coder has real decline authority: findings marked `deferred` or
+  `disagreed` (with a reason) cannot be re-blocked in later review rounds and are surfaced directly
+  to the merge gate and human review; declining every finding without a new commit exits the review
+  loop cleanly. Reaching the round limit pauses on `escalate_code_review_stuck` (`ChoiceWait` with
+  `retry` and optional note, `proceed_with_instructions` with required note for one final
+  `address_review` turn without local re-review, `proceed`, or `abort`); `single-agent-code` exits
+  cleanly at the limit without escalating. PR-stage waits use one unified checkpoint,
+  `ask_pr_decision` (`ChoiceWait` with `merge`, `fix` with optional note for one bounded turn, or
+  `stop`; sets `is_escalation=True` when stopped by a failure or open feedback, `False` for planned
+  approval).
 - **Optional pre-PR human code review (`code` & `code-and-ship`):** Set
   `CodingConfig.require_human_code_review=True` (`STEW_ENGINE_CODING_REQUIRE_HUMAN_CODE_REVIEW`,
   default `False`) to pause at a `CodeReviewWait` (`human_code_review`) after automated code review
@@ -123,9 +126,11 @@ stew-engine mcp --session-dir <session_dir>
   Runs fresh sessions for `coordinate` (`submit_assessment`), `triage_human_follow_up`
   (`submit_human_follow_up_triage`), and each `merge_gate` attempt (`submit_gate_decision`,
   including `escalate`).
-- **PR feedback and deterministic replies:** `check_readiness` fetches live PR review threads,
-  reviews, and human issue comments via `gh api --paginate --slurp`, excluding workflow-posted
-  replies by GitHub ID. `resolve_pr_feedback` validates Git lineage and submits per-comment
+- **PR feedback, readiness, and deterministic replies:** `check_readiness` inspects GitHub check
+  status (when `mergeStateStatus` is `UNSTABLE`, checks `gh pr checks --required` so failing
+  non-required checks do not block readiness when every required check passes, failing closed if
+  the repo defines no required checks) and fetches live PR review threads, reviews, and human issue
+  comments via `gh api --paginate --slurp`, excluding workflow-posted replies by GitHub ID. `resolve_pr_feedback` validates Git lineage and submits per-comment
   dispositions (`fixed`, `deferred`, `disagreed`) through `submit_pr_resolution`, and
   `post_pr_replies` posts replies deterministically one per checkpoint (bounding mid-POST crash
   replays to at most one duplicate). `merge_exact_head` verifies PR feedback has not changed before

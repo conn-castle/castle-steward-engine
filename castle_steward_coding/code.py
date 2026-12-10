@@ -186,23 +186,24 @@ def _on_human_review_response(
     return update
 
 
-def _on_implement(state: models.CodeStateBase, r: models.VerifiedCommit) -> dict[str, Any]:
-    changed_lines = github.diff_changed_lines(
-        state.input.checkout, revision_of(state).base_sha, r.head_sha
-    )
-    return replace_latest_revision(state, head_sha=r.head_sha, initial_changed_lines=changed_lines)
+def _step_simplify_gate(state: models.CodeStateBase, _job: JobInfo) -> dict[str, Any]:
+    if state.revision != 0 or state.proceed_with_instructions_escalation() is not None:
+        return {}
+    rev = revision_of(state)
+    changed_lines = github.diff_changed_lines(state.input.checkout, rev.base_sha, rev.head_sha)
+    return replace_latest_revision(state, changed_lines=changed_lines)
 
 
-def _route_after_implement(state: models.CodeStateBase) -> str:
+def _route_simplify_gate(state: models.CodeStateBase) -> str:
     rev = revision_of(state)
     threshold = setup_of(state).config.simplify_min_lines
     if (
         state.simplifier_agent() is not None
-        and rev.initial_changed_lines is not None
-        and rev.initial_changed_lines > threshold
+        and rev.changed_lines is not None
+        and rev.changed_lines > threshold
     ):
         return "simplify"
-    return "review"
+    return "proceed"
 
 
 def _simplifier_agent(state: models.CodeStateBase) -> AgentSpec:
@@ -254,9 +255,17 @@ def add_code_stage[S: models.CodeStateBase](
             workdir=s.input.checkout,
             allowed_skills=setup_of(s).config.allowed_skills.coder,
         ),
-        then=_on_implement,
+        then=lambda s, r: replace_latest_revision(s, head_sha=r.head_sha),
+    )
+    review_exit = "simplify_gate" if enable_simplify else after_review
+    review.add_code_review_loop(
+        g,
+        after_review=review_exit,
+        on_limit=on_review_limit,
+        allow_reviewer_fallback=allow_reviewer_fallback,
     )
     if enable_simplify:
+        g.step("simplify_gate", _step_simplify_gate)
         g.agent(
             "simplify_pass",
             role=CODER,
@@ -276,27 +285,20 @@ def add_code_stage[S: models.CodeStateBase](
             ),
             then=lambda s, r: replace_latest_revision(s, head_sha=r.head_sha),
         )
-    review.add_code_review_loop(
-        g,
-        after_review=after_review,
-        on_limit=on_review_limit,
-        allow_reviewer_fallback=allow_reviewer_fallback,
-    )
 
     g.entry("resolve_setup")
     g.edge("resolve_setup", "coordinate")
     g.edge("coordinate", "assign_agents")
     g.edge("assign_agents", "record_baseline")
     g.edge("record_baseline", "implement")
+    g.edge("implement", "dispatch_code_review")
     if enable_simplify:
         g.branch(
-            "implement",
-            _route_after_implement,
-            {"simplify": "simplify_pass", "review": "dispatch_code_review"},
+            "simplify_gate",
+            _route_simplify_gate,
+            {"simplify": "simplify_pass", "proceed": after_review},
         )
-        g.edge("simplify_pass", "dispatch_code_review")
-    else:
-        g.edge("implement", "dispatch_code_review")
+        g.edge("simplify_pass", after_review)
 
 
 def add_human_code_review_stage[S: models.CodeState](

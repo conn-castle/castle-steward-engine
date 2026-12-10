@@ -299,6 +299,7 @@ def render_merge_gate_context(
         _render_human_review_follow_up_section(state),
         _render_findings_section(tpl.MERGE_CONTEXT_UNRESOLVED_SECTION, state.unresolved_findings()),
         _render_findings_section(tpl.MERGE_CONTEXT_DEFERRED_SECTION, state.deferred_findings()),
+        _render_findings_section(tpl.MERGE_CONTEXT_DISAGREED_SECTION, state.disagreed_findings()),
         _render_open_pr_comments_section(state, pr_comments=pr_comments),
         _render_pr_comment_statuses_section(
             tpl.MERGE_CONTEXT_DEFERRED_PR_COMMENTS_SECTION, state.deferred_pr_comments()
@@ -315,6 +316,15 @@ def _format_prior_responses(items: Sequence[FindingStatus]) -> str | None:
         return None
     return _render(
         tpl.PRIOR_RESPONSES_SECTION,
+        entries="\n".join(format_finding_status(item) for item in items),
+    )
+
+
+def _format_declined_findings(items: Sequence[FindingStatus]) -> str | None:
+    if not items:
+        return None
+    return _render(
+        tpl.DECLINED_FINDINGS_SECTION,
         entries="\n".join(format_finding_status(item) for item in items),
     )
 
@@ -346,15 +356,18 @@ def review_code_prompt(item: CodeReviewItem) -> str:
         reviewed_head=item.reviewed_head,
         task=item.task,
         prior_responses=_format_prior_responses(item.prior_findings),
+        declined_findings=_format_declined_findings(item.declined_findings),
         human_instructions=_format_human_instructions(item.human_instructions),
     )
 
 
 def address_review_prompt(state: WorkflowState) -> str:
+    head = state.latest_code_review_head()
+    reviews = state.code_reviews_for(state.revision, head) if head is not None else []
     return _render(
         tpl.ADDRESS_REVIEW,
         head=state.head,
-        reviews=_format_code_reviews(state.blocking_code_reviews()),
+        reviews=_format_code_reviews(reviews),
         human_instructions=_format_human_instructions(state.address_review_instructions()),
     )
 

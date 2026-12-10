@@ -329,7 +329,7 @@ class CodeRevision(BaseModel):
 
     base_sha: NonBlankStr  # Pre-revision commit SHA (lineage & diff base for verify/review/triage)
     head_sha: NonBlankStr  # Latest verified SHA (== base_sha at baseline before implement)
-    initial_changed_lines: int | None = Field(default=None, ge=0)  # Lines changed by implement
+    changed_lines: int | None = Field(default=None, ge=0)  # Stage 1 net lines changed
     review_rounds: int = Field(default=0, ge=0)  # Completed review rounds since start or retry
     max_review_rounds: int | None = Field(default=None, ge=1)  # Optional per-revision round cap
     human_triage: HumanFollowUpTriage | None = None  # Post-human-review delta triage
@@ -605,28 +605,35 @@ class WorkflowState(BaseModel, ABC):
             for f in r.blocking_findings
         )
 
-    def deferred_findings(self) -> tuple[FindingStatus, ...]:
-        """Return reviewer-accepted code review findings whose latest disposition is `deferred`."""
+    def _findings_by_dispositions(
+        self, dispositions: tuple[Disposition, ...], *, revision: int | None = None
+    ) -> tuple[FindingStatus, ...]:
         responses = self.latest_finding_responses()
-        latest_head_by_rev = {r.revision: r.head_sha for r in self.code_reviews}
-        open_by_rev: dict[int, set[str]] = {}
-        for rec in self.code_reviews:
-            if rec.head_sha == latest_head_by_rev[rec.revision]:
-                open_by_rev.setdefault(rec.revision, set()).update(
-                    f.id for f in rec.blocking_findings
-                )
         seen: set[str] = set()
-        deferred: list[FindingStatus] = []
+        matched: list[FindingStatus] = []
         for rec in self.code_reviews:
-            still_open = open_by_rev.get(rec.revision, set())
+            if revision is not None and rec.revision != revision:
+                continue
             for finding in rec.blocking_findings:
-                if finding.id in seen or finding.id in still_open:
+                if finding.id in seen:
                     continue
                 resp = responses.get(finding.id)
-                if resp is not None and resp.disposition == "deferred":
+                if resp is not None and resp.disposition in dispositions:
                     seen.add(finding.id)
-                    deferred.append(FindingStatus.from_finding(rec.reviewer, finding, resp))
-        return tuple(deferred)
+                    matched.append(FindingStatus.from_finding(rec.reviewer, finding, resp))
+        return tuple(matched)
+
+    def deferred_findings(self) -> tuple[FindingStatus, ...]:
+        """Return code review findings whose latest coder disposition is `deferred`."""
+        return self._findings_by_dispositions(("deferred",))
+
+    def disagreed_findings(self) -> tuple[FindingStatus, ...]:
+        """Return code review findings whose latest coder disposition is `disagreed`."""
+        return self._findings_by_dispositions(("disagreed",))
+
+    def declined_findings(self, *, revision: int | None = None) -> tuple[FindingStatus, ...]:
+        """Return findings whose latest coder disposition is `deferred` or `disagreed`."""
+        return self._findings_by_dispositions(("deferred", "disagreed"), revision=revision)
 
     def address_review_instructions(self) -> str | None:
         last = self.review_escalations[-1] if self.review_escalations else None
@@ -679,13 +686,13 @@ class WorkflowState(BaseModel, ABC):
                 if rec.approved:
                     continue
                 for finding in rec.blocking_findings:
-                    if finding.id not in seen:
-                        seen.add(finding.id)
-                        unresolved.append(
-                            FindingStatus.from_finding(
-                                rec.reviewer, finding, responses.get(finding.id)
-                            )
-                        )
+                    if finding.id in seen:
+                        continue
+                    resp = responses.get(finding.id)
+                    if resp is not None and resp.disposition in ("deferred", "disagreed"):
+                        continue
+                    seen.add(finding.id)
+                    unresolved.append(FindingStatus.from_finding(rec.reviewer, finding, resp))
         return tuple(unresolved)
 
 
@@ -857,7 +864,10 @@ class CodeReviewItem(BaseModel):
     baseline: NonBlankStr  # Revision baseline commit SHA (diff start)
     reviewed_head: NonBlankStr  # Commit SHA being reviewed (diff end)
     human_instructions: NonBlankStr | None = None  # Optional human retry instructions
-    prior_findings: tuple[FindingStatus, ...] = ()  # Prior blockers + coder responses (Round 2+)
+    prior_findings: tuple[FindingStatus, ...] = ()  # Prior fixed/open blockers (Round 2+)
+    declined_findings: tuple[
+        FindingStatus, ...
+    ] = ()  # Prior deferred/disagreed blockers (read-only)
     allowed_skills: AllowedSkills = None  # Optional reviewer skill allowlist pass-through
 
     def to_review(self, findings: CodeReviewFindings) -> CodeReview:

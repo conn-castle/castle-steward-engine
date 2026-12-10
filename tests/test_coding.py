@@ -270,6 +270,12 @@ elif args[:2] == ["pr", "merge"]:
     st["merges"] = st.get("merges", 0) + 1
     save(st)
     print("merged")
+elif args[:2] == ["pr", "checks"]:
+    req = st.get("required_checks")
+    if req is None:
+        sys.stderr.write("no required checks reported\\n")
+        sys.exit(1)
+    print(json.dumps(req))
 elif args[:1] == ["api"]:
     rest = args[1:]
     slurp = "--paginate" in rest and "--slurp" in rest
@@ -1680,7 +1686,7 @@ def test_ship_workflow_flows_resume_and_fail_fast_setup(
 def test_bounded_code_review_escalations_retry_proceed_and_abort(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # 1. Cap + multi-stall retry + once-only instruction isolation + proceed -> merge_gate context
+    # 1. Cap + retry instruction isolation + proceed_with_instructions -> merge_gate context
     r_esc = _init_repo(tmp_path, "esc")
     gh_file = _install_fake_gh(
         tmp_path / "gh-esc",
@@ -1697,40 +1703,29 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
             ctx.call_tool(t, {"difficulty": "low", "rationale": "small"})
         elif chk == "commit":
             turns += 1
-            assert "note-1" not in ctx.prompt and "note-2" not in ctx.prompt
+            assert "note-1" not in ctx.prompt
             heads.append(_commit(r_esc, "f.py", f"v = {turns}\n", f"c{turns}"))
             assert not ctx.call_tool("check_done", {}).is_error
         elif t == "submit_pr_resolution":
             turns += 1
-            assert "note-1" not in ctx.prompt and "note-2" not in ctx.prompt
+            assert "note-1" not in ctx.prompt
             heads.append(_commit(r_esc, "f.py", f"v = {turns}\n", f"c{turns}"))
             assert not ctx.call_tool(t, {"responses": []}).is_error
         elif t == "submit_review_response":
             turns += 1
-            fids = cast(list[str], ctx.active_turn.context["finding_ids"])
-            if turns == 2:  # retry #1 -> stalls (no commit; defer finding)
+            if turns == 2:  # retry #1 with note-1 -> commits H2
                 assert "note-1" in ctx.prompt
-                payload = {
-                    "responses": [
-                        {"finding_id": fid, "disposition": "deferred", "reason": "follow-up"}
-                        for fid in fids
-                    ],
-                }
-            elif turns == 3:  # retry #2 after stall -> only note-2, then commits H2
-                assert "note-2" in ctx.prompt and "note-1" not in ctx.prompt
                 heads.append(_commit(r_esc, "f.py", "v = 2\n", "fix-2"))
-                payload = _fix_all(ctx)
-            else:  # retry without instructions (H3, H6) or proceed_with_instructions (H4)
-                assert ("ship tweak" in ctx.prompt) is (turns == 5)
-                assert "note-1" not in ctx.prompt and "note-2" not in ctx.prompt
+            else:  # retry without note (H3) or proceed_with_instructions (H4)
+                assert ("ship tweak" in ctx.prompt) is (turns == 4)
+                assert "note-1" not in ctx.prompt
                 heads.append(_commit(r_esc, "f.py", f"v = {turns}\n", f"c{turns}"))
-                payload = _fix_all(ctx)
-            assert not ctx.call_tool(t, payload).is_error
+            assert not ctx.call_tool(t, _fix_all(ctx)).is_error
         elif t == "submit_code_review":
             if len(heads) == 2:
-                assert "note-1\nnote-2" in ctx.prompt
+                assert "note-1" in ctx.prompt
             else:
-                assert all(s not in ctx.prompt for s in ("note-1", "note-2", "ship tweak"))
+                assert all(s not in ctx.prompt for s in ("note-1", "ship tweak"))
             bf = ["x"] if len(heads) <= 3 else ["y"]
             ctx.call_tool(t, {"approved": False, "summary": "r", "blocking_findings": bf})
         elif chk == "pr":
@@ -1763,12 +1758,11 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
         pwi = {"choice": "proceed_with_instructions", "note": "ship tweak"}
         steps: list[tuple[str, dict[str, Any]]] = [
             (limit_msg, {"choice": "retry", "note": "note-1"}),
-            ("Coder made no changes", {"choice": "retry", "note": "note-2"}),
             (limit_msg, {"choice": "retry"}),
             (limit_msg, pwi),
         ]
         seen_versions: set[str] = set()
-        for idx, (expected_reason, reply_val) in enumerate(steps):
+        for expected_reason, reply_val in steps:
             p = eng.run(jid)
             w = p.pending_waits[0]
             assert p.phase == "waiting" and w.node == "escalate_code_review_stuck"
@@ -1778,8 +1772,6 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
             seen_versions.add(w.wait.version)
             assert len(w.wait.links) == 1 and isinstance(w.wait.links[0], waits.CommitDiff)
             assert w.wait.links[0].repo == r_esc
-            if idx == 1:
-                assert "deferred: follow-up" in w.wait.context
             eng.reply(jid, w.wait_id, reply_val, version=w.wait.version)
         # After direct PR repair (no Stage 1 re-review), ask_pr_decision carries rev-0 findings
         appr = eng.run(jid)
@@ -1933,6 +1925,7 @@ def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
     )
     gates = addressed = 0
     rev_handles: list[str] = []
+    declined_ids: list[str] = []
 
     def handler(ctx: FakeTurnContext) -> None:
         nonlocal gates, addressed
@@ -1949,27 +1942,37 @@ def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
             open_ids = cast(list[str], ctx.active_turn.context["open_finding_ids"])
             if addressed == 0:
                 assert "Coder's responses" not in ctx.prompt and open_ids == []
-                bf = ["rej-defer", "acc-defer"] if is_first else ["r1-only"]
+                bf = ["recheck-fix", "acc-defer", "no-fix"] if is_first else ["r1-only"]
                 extra = {"non_blocking_findings": ["r1-nit"]} if is_first else {}
                 ctx.call_tool(
                     t, {"approved": False, "summary": "r1", "blocking_findings": bf, **extra}
                 )
             elif addressed == 1:
+                # Declined findings are read-only context and rejected if placed in still_blocking.
+                assert "Previously declined by the coder" in ctx.prompt
+                assert "acc-defer — deferred: follow-up" in ctx.prompt
+                assert "no-fix — disagreed: out of scope" in ctx.prompt
+                for d_id in declined_ids:
+                    assert d_id not in open_ids
+                    assert ctx.call_tool(
+                        t, {"approved": False, "summary": "bad", "still_blocking": [d_id]}
+                    ).is_error
                 if is_first:
-                    assert "rej-defer — deferred: skip-1" in ctx.prompt
-                    assert "acc-defer — deferred: follow-up" in ctx.prompt
-                    assert "r1-only" not in ctx.prompt
-                    # Reject rej-defer via still_blocking; accept acc-defer by dropping it
+                    assert "recheck-fix — fixed" in ctx.prompt and "r1-only" not in ctx.prompt
+                    assert len(open_ids) == 1
                     res = ctx.call_tool(
                         t, {"approved": False, "summary": "r2", "still_blocking": [open_ids[0]]}
                     )
                     assert not res.is_error
                 else:
-                    assert "r1-only — fixed" in ctx.prompt and "rej-defer" not in ctx.prompt
+                    assert "r1-only — fixed" in ctx.prompt and "recheck-fix" not in ctx.prompt
                     assert not ctx.call_tool(t, {"approved": True, "summary": "ok"}).is_error
             else:
+                # Round 3 still carries Round 1 declined findings read-only.
+                assert "acc-defer — deferred: follow-up" in ctx.prompt
+                assert "no-fix — disagreed: out of scope" in ctx.prompt
                 if is_first:
-                    assert "rej-defer — fixed" in ctx.prompt and "acc-defer" not in ctx.prompt
+                    assert "recheck-fix — fixed" in ctx.prompt
                 else:
                     assert "Coder's responses" not in ctx.prompt and open_ids == []
                 assert not ctx.call_tool(t, {"approved": True, "summary": "clean"}).is_error
@@ -1978,22 +1981,28 @@ def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
             fids = cast(list[str], ctx.active_turn.context["finding_ids"])
             _commit(repo, "f.py", f"v = {addressed + 1}\n", f"addr {addressed}")
             if addressed == 1:
-                assert "r1-nit" not in ctx.prompt and len(fids) == 3
+                assert "r1-nit" not in ctx.prompt and len(fids) == 4
                 responses: list[dict[str, str]] = []
                 for fid in fids:
-                    if f"[{fid}] rej-defer" in ctx.prompt:
-                        responses.append(
-                            {"finding_id": fid, "disposition": "deferred", "reason": "skip-1"}
-                        )
-                    elif f"[{fid}] acc-defer" in ctx.prompt:
+                    if f"[{fid}] acc-defer" in ctx.prompt:
+                        declined_ids.append(fid)
                         responses.append(
                             {"finding_id": fid, "disposition": "deferred", "reason": "follow-up"}
+                        )
+                    elif f"[{fid}] no-fix" in ctx.prompt:
+                        declined_ids.append(fid)
+                        responses.append(
+                            {
+                                "finding_id": fid,
+                                "disposition": "disagreed",
+                                "reason": "out of scope",
+                            }
                         )
                     else:
                         responses.append({"finding_id": fid, "disposition": "fixed"})
                 assert not ctx.call_tool(t, {"responses": responses}).is_error
             else:
-                assert len(fids) == 1 and "rej-defer" in ctx.prompt
+                assert len(fids) == 1 and "recheck-fix" in ctx.prompt
                 assert not ctx.call_tool(t, _fix_all(ctx)).is_error
         elif chk == "pr":
             _sync_gh_head(gh_file, _git(repo, "rev-parse", "HEAD"), merge_state="CLEAN")
@@ -2002,7 +2011,10 @@ def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
             gates += 1
             ctx_doc = (repo / ctx.prompt.split("Context file:\n", 1)[1].splitlines()[0]).read_text()
             assert "## Deferred Code Review Findings" in ctx_doc
-            assert "acc-defer — deferred: follow-up" in ctx_doc and "rej-defer" not in ctx_doc
+            assert "acc-defer — deferred: follow-up" in ctx_doc
+            assert "## Disagreed Code Review Findings" in ctx_doc
+            assert "no-fix — disagreed: out of scope" in ctx_doc
+            assert "recheck-fix" not in ctx_doc
             dec = "request_human_approval" if gates == 1 else "escalate"
             ctx.call_tool(t, {"decision": dec, "reason": f"g{gates}"})
 
@@ -2017,6 +2029,7 @@ def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
         assert w1.wait.is_escalation is False and "#61" in w1.wait.question
         assert w1.wait.context is not None
         assert "g1" in w1.wait.context and "acc-defer" in w1.wait.context
+        assert "Disagreed findings:" in w1.wait.context and "no-fix" in w1.wait.context
         assert any(isinstance(r, waits.Link) and "/pr/61" in str(r.url) for r in w1.wait.links)
         assert any(
             isinstance(r, waits.Artifact) and r.name == "merge-context-a1.md" for r in w1.wait.links
@@ -2033,6 +2046,42 @@ def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
         assert done.phase == "completed" and done.state is not None
         reloaded = CodeAndShipState.model_validate(cast(dict[str, Any], done.state))
         assert {d.text for d in reloaded.deferred_findings()} == {"acc-defer"}
+        assert {d.text for d in reloaded.disagreed_findings()} == {"no-fix"}
+
+    # Declining every finding without committing exits Stage 1 cleanly (no escalation) and surfaces
+    # deferred/disagreed findings on ask_human_code_review.
+    repo_dec = _init_repo(tmp_path, "decline-exit", gitignore_path=None)
+
+    def h_decline(ctx: FakeTurnContext) -> None:
+        t = ctx.active_turn.expects_tool
+        if t == "submit_code_review":
+            ctx.call_tool(t, {"approved": False, "summary": "r1", "blocking_findings": ["nit"]})
+        elif t == "submit_review_response":
+            fids = cast(list[str], ctx.active_turn.context["finding_ids"])
+            ctx.call_tool(
+                t,
+                {
+                    "responses": [
+                        {"finding_id": fid, "disposition": "disagreed", "reason": "not a bug"}
+                        for fid in fids
+                    ]
+                },
+            )
+        else:
+            _make_coding_handler(repo_dec)(ctx)
+
+    with Engine(
+        state_dir=tmp_path / "st-decline", agent_layer=_fake_al(h_decline), workflows=_WORKFLOWS
+    ) as eng:
+        jid_d = eng.start(
+            "code", _base_input(repo_dec, config={"require_human_code_review": True})
+        ).job_id
+        w_h = eng.run(jid_d).pending_waits[0]
+        assert w_h.node == "human_code_review" and isinstance(w_h.wait, waits.CodeReviewWait)
+        assert w_h.wait.context is not None and "Disagreed findings:" in w_h.wait.context
+        assert "not a bug" in w_h.wait.context
+        eng.reply(jid_d, w_h.wait_id, {"approved": True})
+        assert eng.run(jid_d).phase == "completed"
 
 
 def _gh_comment(
@@ -2824,11 +2873,7 @@ def test_mid_run_reviewer_fallback_finding_handoff_drop_and_floor(tmp_path: Path
         fids = cast(list[str], ctx.active_turn.context["finding_ids"])
         assert not ctx.call_tool(
             "submit_review_response",
-            {
-                "responses": [
-                    {"finding_id": f, "disposition": "deferred", "reason": "later"} for f in fids
-                ]
-            },
+            {"responses": [{"finding_id": f, "disposition": "fixed"} for f in fids]},
         ).is_error
         quota = _quota_snap(
             claude=(False, 0.1), antigravity=(False, 0.3), grok=(True, None), muse=(False, 0.9)
@@ -2855,7 +2900,6 @@ def test_mid_run_reviewer_fallback_finding_handoff_drop_and_floor(tmp_path: Path
         assert [r.profile for r in reloaded.assignment.reviewers] == ["neon_high", "muse"]
         assert reloaded.burned_reviewer_agents() == frozenset({"claude"})
         assert any(agent == "muse" and pids for agent, pids in seen_prior)
-        assert [f.disposition for f in reloaded.deferred_findings()] == ["deferred"]
         assert any(
             isinstance(e, events.JobWarningEvent) and e.code == "reviewer_reassigned"
             for e in eng.events(jid)
@@ -3125,17 +3169,20 @@ def test_pr_decision_merge_certifies_snapshot_and_handles_pending_timeout(
 
 
 def test_simplify_pass_threshold_and_behavior(tmp_path: Path) -> None:
-    def _run(name: str, *, lines: int, simplify_edits: bool) -> tuple[Any, int, str, str]:
+    def _run(
+        name: str, *, lines: int, review_lines: int = 0, simplify_edits: bool
+    ) -> tuple[Any, int, str, str]:
         repo = _init_repo(tmp_path, name, gitignore_path=None)
         reviewed_heads: list[str] = []
         simplify_agents: list[AgentSpec] = []
-        impl_head = ""
+        pre_simplify_head = ""
+        rounds = 0
 
         def _on_commit(ctx: FakeTurnContext) -> None:
-            nonlocal impl_head
+            nonlocal pre_simplify_head
             if ctx.active_turn.context["require_new_commit"]:
                 body = "".join(f"x_{i} = {i}\n" for i in range(lines))
-                impl_head = _commit(repo, "feat.py", body, "impl")
+                pre_simplify_head = _commit(repo, "feat.py", body, "impl")
             else:
                 simplify_agents.append(ctx.agent)
                 if simplify_edits:
@@ -3143,12 +3190,31 @@ def test_simplify_pass_threshold_and_behavior(tmp_path: Path) -> None:
             assert not ctx.call_tool("check_done", {}).is_error
 
         def _on_review(ctx: FakeTurnContext) -> None:
+            nonlocal rounds
             reviewed_heads.append(_git(repo, "rev-parse", "HEAD"))
-            ctx.call_tool("submit_code_review", {"approved": True, "summary": "clean"})
+            if review_lines and rounds == 0:
+                rounds += 1
+                ctx.call_tool(
+                    "submit_code_review",
+                    {"approved": False, "summary": "expand", "blocking_findings": ["add more"]},
+                )
+            else:
+                ctx.call_tool("submit_code_review", {"approved": True, "summary": "clean"})
+
+        def _on_addr(ctx: FakeTurnContext) -> None:
+            nonlocal pre_simplify_head
+            extra = "".join(f"y_{i} = {i}\n" for i in range(review_lines))
+            pre_simplify_head = _commit(repo, "extra.py", extra, "addr")
+            assert not ctx.call_tool("submit_review_response", _fix_all(ctx)).is_error
 
         al = _fake_al(
             _make_coding_handler(
-                repo, overrides={"commit": _on_commit, "submit_code_review": _on_review}
+                repo,
+                overrides={
+                    "commit": _on_commit,
+                    "submit_code_review": _on_review,
+                    "submit_review_response": _on_addr,
+                },
             )
         )
         with Engine(state_dir=tmp_path / f"st-{name}", agent_layer=al, workflows=_WORKFLOWS) as eng:
@@ -3157,24 +3223,97 @@ def test_simplify_pass_threshold_and_behavior(tmp_path: Path) -> None:
             assert st.phase == "completed" and st.state is not None
             state_dict = cast(dict[str, Any], st.state)
             final_head = state_dict["revisions"][0]["head_sha"]
-            assert reviewed_heads and all(h == final_head for h in reviewed_heads)
+            assert reviewed_heads and reviewed_heads[-1] == pre_simplify_head
             assigned = AgentSpec.model_validate(state_dict["assignment"]["simplifier"])
             assert assigned in (AgentProfiles().fable_high, AgentProfiles().carbon_high)
             assert all(a == assigned for a in simplify_agents)
-            return st, len(simplify_agents), impl_head, final_head
+            return st, len(simplify_agents), pre_simplify_head, final_head
 
-    # <= 50 lines skips simplify_pass entirely
-    st_small, small_calls, small_impl, small_final = _run("small", lines=50, simplify_edits=False)
-    assert cast(dict[str, Any], st_small.state)["revisions"][0]["initial_changed_lines"] == 50
-    assert small_calls == 0 and small_final == small_impl
+    # <= 50 net lines skips simplify_pass entirely
+    st_small, small_calls, small_pre, small_final = _run("small", lines=50, simplify_edits=False)
+    assert cast(dict[str, Any], st_small.state)["revisions"][0]["changed_lines"] == 50
+    assert small_calls == 0 and small_final == small_pre
 
-    # > 50 lines runs simplify_pass with fable_high (both no-op and simplifying commit)
-    _, noop_calls, noop_impl, noop_final = _run("noop", lines=51, simplify_edits=False)
-    assert noop_calls == 1 and noop_final == noop_impl
+    # > 50 net lines runs simplify_pass after Stage 1 review (both no-op and simplifying commit)
+    _, noop_calls, noop_pre, noop_final = _run("noop", lines=51, simplify_edits=False)
+    assert noop_calls == 1 and noop_final == noop_pre
 
-    st_trim, trim_calls, trim_impl, trim_final = _run("trim", lines=60, simplify_edits=True)
-    assert trim_calls == 1 and trim_final != trim_impl
-    assert cast(dict[str, Any], st_trim.state)["revisions"][0]["initial_changed_lines"] == 60
+    # Combined implement (30) + address_review (30) > 50 triggers simplify_pass after review
+    st_trim, trim_calls, trim_pre, trim_final = _run(
+        "trim", lines=30, review_lines=30, simplify_edits=True
+    )
+    assert trim_calls == 1 and trim_final != trim_pre
+    assert cast(dict[str, Any], st_trim.state)["revisions"][0]["changed_lines"] == 60
+
+
+def test_unstable_readiness_ignores_failing_non_required_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_repo(tmp_path, "unstable-checks")
+    sha = _git(repo, "rev-parse", "HEAD")
+    rest_checks = [
+        {"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"},
+        {"name": "cli-upgrades-push", "status": "COMPLETED", "conclusion": "FAILURE"},
+    ]
+
+    # 1. UNSTABLE with passing required check and failing non-required check -> ready + mergeable.
+    _install_fake_gh(
+        tmp_path / "gh-ok",
+        monkeypatch,
+        _gh_pr_state(
+            21,
+            sha,
+            mergeStateStatus="UNSTABLE",
+            checks=rest_checks,
+            required_checks=[{"name": "ci", "state": "SUCCESS", "bucket": "pass"}],
+        ),
+    )
+    ok = pr_readiness(repo, sha, pr_number=21)
+    assert ok.ready is True and ok.pending is False and ok.reasons == ()
+    merged, _ = merge_pr_exact_head(
+        repo,
+        21,
+        sha,
+        merge_method="squash",
+        expected_comment_keys=frozenset(),
+        excluded_reply_ids={},
+    )
+    assert merged.status == "merged"
+
+    # 2. Failing non-required check + still-running check -> stays pending instead of failing early.
+    _install_fake_gh(
+        tmp_path / "gh-pend",
+        monkeypatch,
+        _gh_pr_state(
+            22,
+            sha,
+            mergeStateStatus="UNSTABLE",
+            checks=[*rest_checks, {"name": "mar", "status": "IN_PROGRESS", "conclusion": ""}],
+            required_checks=[{"name": "ci", "state": "SUCCESS", "bucket": "pass"}],
+        ),
+    )
+    pend = pr_readiness(repo, sha, pr_number=22)
+    assert pend.ready is False and pend.pending is True
+    assert pend.reasons == ("check 'mar' is IN_PROGRESS",)
+
+    # 3. Fails closed when no required checks exist or a required check failed.
+    for tag, expected_substr, extra in (
+        ("no-req", "mergeStateStatus is UNSTABLE", {}),
+        ("empty-req", "mergeStateStatus is UNSTABLE", {"required_checks": []}),
+        (
+            "req-fail",
+            "check 'ci' concluded FAILURE",
+            {"required_checks": [{"name": "ci", "state": "FAILURE", "bucket": "fail"}]},
+        ),
+    ):
+        _install_fake_gh(
+            tmp_path / f"gh-{tag}",
+            monkeypatch,
+            _gh_pr_state(23, sha, mergeStateStatus="UNSTABLE", checks=rest_checks, **extra),
+        )
+        res = pr_readiness(repo, sha, pr_number=23)
+        assert res.ready is False and res.pending is False
+        assert any(expected_substr in r for r in res.reasons)
 
 
 def test_merge_pr_exact_head_auto_detects_allowed_merge_methods(
