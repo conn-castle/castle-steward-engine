@@ -1,4 +1,4 @@
-import { computeNodeRounds, humanizeNode } from "./format";
+import { canReplyToWaits, computeNodeRounds, getReplyableWaits, humanizeNode } from "./format";
 import type { JobStatus, NodeDescription, RunEvent, WorkflowDescription } from "./types";
 
 const END_NODE = "__end__";
@@ -144,9 +144,7 @@ function deriveNodeStates(
   events: RunEvent[],
   roundBySeq: Map<number, number>,
 ) {
-  const waitNodes = new Set(
-    (job.pending_waits || []).filter((w) => !w.answered).map((w) => w.node),
-  );
+  const waitNodes = new Set(getReplyableWaits(job).map((w) => w.node));
   const activeTurnNodes = new Set((job.active_turns || []).map((t) => t.node));
   const nextNodes = new Set(job.next_nodes || []);
   const terminalState = new Map<string, "done" | "failed" | "cancelled">();
@@ -272,9 +270,7 @@ export function computeDagLayout(
   const nodes: DagNodeLayout[] = [];
   let focusNode: DagFocusPoint | null = null;
   let focusRank = 99;
-
-  const isTerminalPhase =
-    job.phase === "failed" || job.phase === "abandoned" || job.phase === "completed";
+  const isTerminalPhase = !canReplyToWaits(job.phase);
 
   for (const { node, x, y } of pos.values()) {
     const lastTerminal = terminalState.get(node.name);

@@ -6,6 +6,7 @@ import {
   formatDuration,
   formatOutcomeLabel,
   formatSessionLabel,
+  getReplyableWaits,
   humanizeNode,
   type TimelineItem,
   type TimelineStepGroupItem,
@@ -365,14 +366,12 @@ export function TimelineThread({
   const { activeWaitIds, activeWaitNodes } = useMemo(() => {
     const ids = new Set<string>();
     const nodes = new Set<string>();
-    for (const w of job?.pending_waits || []) {
-      if (!w.answered) {
-        ids.add(w.wait_id);
-        nodes.add(w.node);
-      }
+    for (const w of getReplyableWaits(job)) {
+      ids.add(w.wait_id);
+      nodes.add(w.node);
     }
     return { activeWaitIds: ids, activeWaitNodes: nodes };
-  }, [job?.pending_waits]);
+  }, [job]);
   const items = useMemo(() => {
     const built = buildTimelineItems(events);
     if (activeWaitIds.size === 0) return built;

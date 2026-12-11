@@ -16,7 +16,7 @@ import { JobList } from "./components/JobList";
 import { ModalHost } from "./components/Modals";
 import { Rail } from "./components/Rail";
 import { StatsPane } from "./components/StatsPane";
-import { SSE_TYPES, TERMINAL } from "./format";
+import { canReplyToWaits, getReplyableWaits, SSE_TYPES, TERMINAL } from "./format";
 import type {
   AddDeviceRequest,
   DeviceRecord,
@@ -100,7 +100,11 @@ function buildVisiblePool(devices: DeviceInfo[], deviceFilter: string | null): J
 function buildOldestWaitMap(devices: DeviceInfo[], deviceFilter: string | null): Map<string, number> {
   const map = new Map<string, number>();
   for (const dev of getActiveDevices(devices, deviceFilter)) {
+    const replyableJobIds = new Set(
+      dev.jobs.filter((job) => canReplyToWaits(job.phase)).map((job) => job.job_id),
+    );
     for (const w of dev.openWaits) {
+      if (!replyableJobIds.has(w.job_id)) continue;
       const key = `${dev.id}:${w.job_id}`;
       const ts = Date.parse(w.opened_at);
       if (!Number.isNaN(ts) && (map.get(key) ?? Infinity) > ts) map.set(key, ts);
@@ -367,7 +371,7 @@ export function App() {
       if (detailLoadSeqRef.current !== loadId) return;
       setSelectedJob(job);
       setErrorBanner(clearTransientRefreshError);
-      const waits = (job.pending_waits || []).filter((w) => !w.answered);
+      const waits = getReplyableWaits(job);
       const nextWaitId = waits.some((w) => w.wait_id === selectedWaitIdRef.current)
         ? selectedWaitIdRef.current
         : (waits[0]?.wait_id ?? null);
@@ -942,10 +946,7 @@ export function App() {
     () => (deviceFilter ? devices.find((d) => d.id === deviceFilter) || null : null),
     [devices, deviceFilter],
   );
-  const unansweredWaits = useMemo(
-    () => (selectedJob?.pending_waits || []).filter((w) => !w.answered),
-    [selectedJob],
-  );
+  const replyableWaits = useMemo(() => getReplyableWaits(selectedJob), [selectedJob]);
   const warnings = useMemo(
     () => selectedEvents.filter((ev): ev is JobWarningEvent => ev.type === "job_warning"),
     [selectedEvents],
@@ -1162,7 +1163,7 @@ export function App() {
   const handleSubmitWaitReply = useCallback(
     async (waitId: string, value: ReplyRequest["value"]) => {
       const dev = devicesRef.current.find((d) => d.id === selectedDeviceIdRef.current);
-      const pending = selectedJob?.pending_waits?.find((w) => w.wait_id === waitId);
+      const pending = replyableWaits.find((w) => w.wait_id === waitId);
       if (!dev || !selectedJob || !pending || submittingWait) return;
       const jobId = selectedJob.job_id;
       setSubmittingWait(true);
@@ -1199,7 +1200,7 @@ export function App() {
         setSubmittingWait(false);
       }
     },
-    [refreshDevice, refreshSelectedJob, selectedJob, submittingWait],
+    [refreshDevice, refreshSelectedJob, replyableWaits, selectedJob, submittingWait],
   );
 
   const handleOpenDiff = useCallback(() => {
@@ -1296,7 +1297,7 @@ export function App() {
   };
 
   const activeWait =
-    unansweredWaits.find((w) => w.wait_id === selectedWaitId) || unansweredWaits[0] || null;
+    replyableWaits.find((w) => w.wait_id === selectedWaitId) || replyableWaits[0] || null;
   const activeDraftKey =
     selectedDevice && selectedJob && activeWait
       ? `${selectedDevice.id}:${selectedJob.job_id}:${activeWait.wait_id}`
@@ -1466,7 +1467,7 @@ export function App() {
             warningsOpen={warningsOpen}
             dagOpen={dagOpen}
             nodeFilter={nodeFilter}
-            unansweredWaits={unansweredWaits}
+            replyableWaits={replyableWaits}
             selectedWaitId={selectedWaitId}
             activeDraft={activeDraft}
             busyAction={busyAction}

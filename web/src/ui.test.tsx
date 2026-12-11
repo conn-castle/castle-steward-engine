@@ -270,6 +270,78 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 describe("App lifecycle", () => {
+  it.each<[Phase, boolean]>([
+    ["waiting", true],
+    ["running", true],
+    ["paused", true],
+    ["completed", false],
+    ["failed", false],
+    ["abandoned", false],
+  ])("applies wait reply eligibility to %s jobs", async (phase, replyable) => {
+    installMockEventSource();
+    const jobId = "11111111-1111-4111-8111-111111111111";
+    const title = "Ship dashboard";
+    const question = "How should we proceed?";
+    const pendingWait = {
+      wait_id: "w1",
+      node: "escalate_pr_stuck",
+      opened_at: "2026-01-01T00:00:05Z",
+      wait: { ...textWait(question), is_escalation: true },
+    };
+    const job: JobStatus = {
+      ...jobDefaults,
+      job_id: jobId,
+      workflow: "ship",
+      group: "repo",
+      title,
+      phase,
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: pendingWait.opened_at,
+      warning_count: 0,
+      pending_waits: [pendingWait],
+    };
+    const workflow: WorkflowDescription = {
+      ...workflowDefaults,
+      name: job.workflow,
+      entry_node: pendingWait.node,
+      nodes: [{ name: pendingWait.node, kind: "wait" }],
+      edges: [],
+    };
+    const events: RunEvent[] = [{
+      seq: 1, job_id: jobId, ts: pendingWait.opened_at, type: "wait_opened",
+      node: pendingWait.node, wait_id: pendingWait.wait_id, wait: pendingWait.wait,
+    }];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/devices") return jsonResponse({ self: { name: "Local" }, devices: [] });
+      if (url === "/api/workflows") return jsonResponse({ workflows: [workflow] });
+      if (url.startsWith("/api/jobs?")) return jsonResponse({ jobs: [job] });
+      // The wait snapshot may predate a job's final phase.
+      if (url === "/api/waits") return jsonResponse({ waits: [{ ...pendingWait, job_id: jobId }] });
+      if (url === `/api/jobs/${jobId}`) return jsonResponse(job);
+      if (url.startsWith(`/api/jobs/${jobId}/events`)) return jsonResponse({ events });
+      return jsonResponse({}, 404);
+    }));
+
+    render(<App />);
+    await screen.findByRole("heading", { name: title });
+    const row = within(screen.getByRole("region", { name: "Job list" }))
+      .getByRole("button", { name: new RegExp(title) });
+    expect(row.querySelector(".row-age")?.classList.contains("urgent")).toBe(replyable);
+    const waitingNav = screen.getByRole("button", { name: /Waiting on You/i });
+    expect(waitingNav.querySelector(".nav-count")?.textContent).toBe(phase === "waiting" ? "1" : "0");
+    expect(Boolean(screen.queryByRole("region", { name: "Reply to open wait" }))).toBe(replyable);
+    expect(Boolean(screen.queryByRole("button", { name: "Reply ↓" }))).toBe(replyable);
+
+    fireEvent.click(screen.getByRole("button", { name: "DAG" }));
+    const node = screen.getByRole("button", { name: /Escalate PR stuck \(wait\)/i });
+    expect(node.classList.contains("wait")).toBe(replyable);
+    fireEvent.click(node);
+    const thread = within(screen.getByRole("region", { name: "Job detail" }).querySelector(".thread")!);
+    expect(Boolean(thread.queryByText(question))).toBe(!replyable);
+    expect(Boolean(thread.queryByText(/is shown in the reply dock below/))).toBe(replyable);
+  });
+
   it("opens SSE and fetches jobs once on ready, including after adding a remote device", async () => {
     const { openedUrls: openedSse, instances } = installMockEventSource();
     const remoteUrl = "https://laptop.example.ts.net";

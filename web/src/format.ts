@@ -1,10 +1,21 @@
-import type { AgentSpec, DiffStats, JobSummary, Phase, RunEvent } from "./types";
+import type { AgentSpec, DiffStats, JobStatus, JobSummary, PendingWait, Phase, RunEvent } from "./types";
 import type { SortBy } from "./view-types";
 
 export const TERMINAL = new Set(["completed", "abandoned"]);
 export const PAUSABLE = new Set(["queued", "running", "waiting"]);
 export const RESUMABLE = new Set(["paused", "failed"]);
 export const NON_ABANDONABLE = new Set(["completed", "abandoned", "abandoning"]);
+
+export function canReplyToWaits(phase: Phase): boolean {
+  // Failed jobs stay in the Active list because they can be resumed.
+  return !TERMINAL.has(phase) && phase !== "failed";
+}
+
+export function getReplyableWaits(job: JobStatus | null): PendingWait[] {
+  return job && canReplyToWaits(job.phase)
+    ? (job.pending_waits || []).filter((wait) => !wait.answered)
+    : [];
+}
 
 export const SSE_TYPES = [
   "job_created",
