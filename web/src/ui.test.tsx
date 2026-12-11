@@ -69,6 +69,22 @@ describe("format and DAG helpers", () => {
     expect(waitStepLabel("ask_html_review")).toBe("HTML review");
   });
 
+  it.each<[Phase, Partial<JobSummary>, boolean]>([
+    ["queued", {}, true],
+    ["running", {}, true],
+    ["pausing", { desired_state: "paused" }, true],
+    ["paused", { desired_state: "paused" }, true],
+    ["waiting", {}, true],
+    ["completed", { ended_at: "2026-01-01T00:00:00Z" }, false],
+    ["failed", { last_error: "runner failed" }, false],
+    ["abandoning", { desired_state: "abandoned" }, false],
+    ["abandoned", { desired_state: "abandoned", ended_at: "2026-01-01T00:00:00Z" }, false],
+    ["running", { last_error: "runner failed" }, false],
+  ])("checks wait reply eligibility for %s with %j", (phase, fields, replyable) => {
+    const job = { ...jobSummaryDefaults, phase, ...fields };
+    expect(canReplyToWaits(job)).toBe(replyable);
+  });
+
   it("groups parallel wave turns into one round and counts revisits", () => {
     const agent = { agent: "claude", model: "opus" };
     const events: RunEvent[] = [
@@ -129,9 +145,18 @@ describe("format and DAG helpers", () => {
     expect(checkNode.className).toContain("selected");
     expect(checkNode.rounds).toBe(2);
     expect(layout!.nodes.find((n) => n.name === "escalate_pr_stuck")!.className).toContain("wait");
-    expect((["queued", "running", "paused", "waiting"] as const).every(canReplyToWaits)).toBe(true);
-    expect((["completed", "failed", "abandoned"] as const).some(canReplyToWaits)).toBe(false);
-    expect(computeDagLayout(wf, { ...job, phase: "abandoned" }, events, null)!.nodes[1].className).not.toContain("wait");
+    for (const phase of ["abandoning", "abandoned"] as const) {
+      const stoppedJob: JobStatus = {
+        ...job,
+        phase,
+        desired_state: "abandoned",
+        ended_at: phase === "abandoned" ? job.updated_at : null,
+        next_nodes: ["escalate_pr_stuck"],
+      };
+      const stoppedLayout = computeDagLayout(wf, stoppedJob, events, null)!;
+      const stoppedWaitNode = stoppedLayout.nodes.find((n) => n.name === "escalate_pr_stuck")!;
+      expect(stoppedWaitNode.className).toContain("pending");
+    }
     const timeline = buildTimelineItems(events);
     expect(timeline).toHaveLength(1);
     expect(timeline[0].kind === "step-group" && timeline[0].steps).toHaveLength(2);
@@ -274,14 +299,18 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 describe("App lifecycle", () => {
-  it("excludes ended jobs from open-wait badges and hides reply controls", async () => {
+  it.each<[Phase, Partial<JobStatus>]>([
+    ["failed", { last_error: "runner failed" }],
+    ["abandoning", { desired_state: "abandoned" }],
+  ])("excludes %s jobs from open-wait badges and hides reply controls", async (phase, fields) => {
     installMockEventSource();
     const wait = { wait_id: "w1", node: "ask_ok", opened_at: "2026-01-01T00:00:05Z", wait: { ...textWait("Proceed?"), is_escalation: true } };
     const mkJob = (n: number, title: string, phase: Phase): JobStatus => ({
       ...jobDefaults, job_id: `11111111-1111-4111-8111-11111111111${n}`, workflow: "ship", group: "repo",
       title, phase, created_at: "2026-01-01T00:00:00Z", updated_at: wait.opened_at, warning_count: 0, pending_waits: [wait],
     });
-    const jobs = [mkJob(1, "Failed ship", "failed"), mkJob(2, "Paused ship", "paused")];
+    const closedJob = { ...mkJob(1, "Stopped ship", phase), ...fields };
+    const jobs = [closedJob, mkJob(2, "Paused ship", "paused")];
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url === "/api/devices") return jsonResponse({ self: { name: "Local" }, devices: [] });
@@ -293,10 +322,10 @@ describe("App lifecycle", () => {
     }));
 
     render(<App />);
-    await screen.findByRole("heading", { name: "Failed ship" });
+    await screen.findByRole("heading", { name: closedJob.title! });
     const list = within(screen.getByRole("region", { name: "Job list" }));
     expect(screen.getByRole("button", { name: /Waiting on You/i }).querySelector(".nav-count")?.textContent).toBe("0");
-    expect(list.getByRole("button", { name: /Failed ship/ }).querySelector(".row-age.urgent")).toBeNull();
+    expect(list.getByRole("button", { name: /Stopped ship/ }).querySelector(".row-age.urgent")).toBeNull();
     expect(list.getByRole("button", { name: /Paused ship/ }).querySelector(".row-age.urgent")).not.toBeNull();
     expect(screen.queryByRole("region", { name: "Reply to open wait" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Reply ↓" })).toBeNull();
@@ -516,9 +545,9 @@ describe("Markdown and active-wait thread filtering", () => {
     );
     expect(screen.getByText("Answered wait question")).toBeTruthy();
     expect(screen.queryByText("Live wait question")).toBeNull();
-    rerender(<TimelineThread events={events} job={{ ...job, phase: "abandoned" }} nodeFilter="escalate_pr_stuck" eventsTruncated={false} scrollForceSeq={0} onViewArtifact={vi.fn()} />);
+    rerender(<TimelineThread events={events} job={{ ...job, phase: "abandoning", desired_state: "abandoned" }} nodeFilter="escalate_pr_stuck" eventsTruncated={false} scrollForceSeq={0} onViewArtifact={vi.fn()} />);
     expect(screen.getByText("Live wait question")).toBeTruthy();
-    rerender(<TimelineThread events={[]} job={{ ...job, phase: "completed" }} nodeFilter="escalate_pr_stuck" eventsTruncated={false} scrollForceSeq={0} onViewArtifact={vi.fn()} />);
+    rerender(<TimelineThread events={[]} job={{ ...job, phase: "completed", ended_at: job.updated_at }} nodeFilter="escalate_pr_stuck" eventsTruncated={false} scrollForceSeq={0} onViewArtifact={vi.fn()} />);
     expect(screen.queryByText(/is shown in the reply dock below/)).toBeNull();
   });
 

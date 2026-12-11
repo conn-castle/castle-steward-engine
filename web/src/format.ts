@@ -6,12 +6,12 @@ export const PAUSABLE = new Set(["queued", "running", "waiting"]);
 export const RESUMABLE = new Set(["paused", "failed"]);
 export const NON_ABANDONABLE = new Set(["completed", "abandoned", "abandoning"]);
 
-export function canReplyToWaits(phase: Phase): boolean {
-  return !TERMINAL.has(phase) && phase !== "failed";
+export function canReplyToWaits(job: Pick<JobSummary, "ended_at" | "desired_state" | "last_error">): boolean {
+  return job.ended_at === null && job.desired_state !== "abandoned" && job.last_error === null;
 }
 
 export function getReplyableWaits(job: JobStatus | null): PendingWait[] {
-  return job && canReplyToWaits(job.phase)
+  return job && canReplyToWaits(job)
     ? (job.pending_waits || []).filter((wait) => !wait.answered)
     : [];
 }

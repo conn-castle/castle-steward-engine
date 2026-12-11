@@ -363,9 +363,7 @@ class Engine:
         version: str | None = None,
     ) -> None:
         """Validate and record a reply strictly against the persisted `waits` row."""
-        job = self.store.get_job(job_id)
-        if job.ended_at is not None:
-            raise JobStateError(f"Cannot reply to ended job {job_id}")
+        self.store.require_job_can_reply(job_id)
         wait_row = self.store.get_wait(job_id, wait_id)
         if wait_row is None or wait_row.answered_at is not None:
             raise UnknownWaitError(f"Wait {wait_id!r} is not pending on job {job_id}")
