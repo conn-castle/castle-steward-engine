@@ -39,6 +39,7 @@ from castle_steward_engine.status import DrainReason
 from castle_steward_engine.store import SessionRecord
 from castle_steward_engine.turns import (
     ExecutedTurn,
+    QuotaWarningState,
     RunContext,
     emit_turn_completed,
     execute_turn,
@@ -99,10 +100,20 @@ def _emit_quota_warnings(
     context: RunContext, node_name: str, workdir: Path | None, snapshot: QuotaSnapshot
 ) -> None:
     target_dir = workdir or context.default_workdir
+    states = context.quota_warning_states
     for agent, reading in sorted(snapshot.by_agent.items()):
+        state: QuotaWarningState
         if reading.status is not None and reading.status != "ok":
-            reason = f" ({reading.reason})" if reading.reason else ""
-            if reading.status == "credentials_unavailable":
+            state = ("unavailable", reading.status, reading.reason)
+        else:
+            state = ("blocked",) if reading.blocked else ("ok",)
+        if states.get(agent) == state:
+            continue
+
+        if state[0] == "unavailable":
+            _, status, reason = state
+            reason_suffix = f" ({reason})" if reason else ""
+            if status == "credentials_unavailable":
                 where = f"in {target_dir}" if target_dir is not None else "in this repository"
                 hint = f" — run `al {agent}` {where} to sign in"
             else:
@@ -110,16 +121,16 @@ def _emit_quota_warnings(
             _emit_job_warning(
                 context,
                 code="quota_unavailable",
-                message=f"{agent} quota {reading.status}{reason}{hint}",
+                message=f"{agent} quota {status}{reason_suffix}{hint}",
                 node=node_name,
                 provider=agent,
                 details={
-                    "status": reading.status,
-                    **({"reason": reading.reason} if reading.reason else {}),
+                    "status": status,
+                    **({"reason": reason} if reason else {}),
                     **({"workdir": str(target_dir)} if target_dir is not None else {}),
                 },
             )
-        elif reading.blocked:
+        elif state[0] == "blocked":
             _emit_job_warning(
                 context,
                 code="quota_blocked",
@@ -131,6 +142,7 @@ def _emit_quota_warnings(
                 provider=agent,
                 details={"blocked": True},
             )
+        states[agent] = state
 
 
 def _raise_if_draining(runtime: Runtime[RunContext]) -> None:
@@ -490,7 +502,8 @@ def make_step_runner(
 
         def _quota_with_warnings(workdir: Path | None) -> QuotaSnapshot:
             snapshot = context.agent_layer.quota(workdir)
-            _emit_quota_warnings(context, node.name, workdir, snapshot)
+            with context.quota_warning_lock:
+                _emit_quota_warnings(context, node.name, workdir, snapshot)
             return snapshot
 
         job_info = JobInfo(

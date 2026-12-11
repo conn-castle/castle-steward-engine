@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
-from typing import Any, NoReturn
+from threading import Lock
+from typing import Any, Literal, NoReturn
 from uuid import UUID, uuid4
 
 from langgraph.errors import GraphDrained
@@ -69,6 +71,11 @@ class ExecutedTurn:
     usage: TurnUsage | None = None
 
 
+type QuotaWarningState = (
+    tuple[Literal["unavailable"], str, str | None] | tuple[Literal["blocked", "ok"]]
+)
+
+
 @dataclass(frozen=True)
 class RunContext:
     store: Store
@@ -77,6 +84,23 @@ class RunContext:
     workflow: Workflow
     job_id: UUID
     artifacts_dir: Path
+    quota_warning_lock: Lock = field(default_factory=Lock, repr=False, compare=False)
+
+    @cached_property
+    def quota_warning_states(self) -> dict[str, QuotaWarningState]:
+        """Seed from the latest recorded warning per provider on the first quota check."""
+        states: dict[str, QuotaWarningState] = {}
+        for row in self.store.list_job_events(self.job_id, types=("job_warning",)):
+            warning = JobWarningEvent.model_validate_json(row.payload_json)
+            if warning.provider is None:
+                continue
+            if warning.code == "quota_blocked":
+                states[warning.provider] = ("blocked",)
+            elif warning.code == "quota_unavailable":
+                status, reason = warning.details.get("status"), warning.details.get("reason")
+                if isinstance(status, str) and (reason is None or isinstance(reason, str)):
+                    states[warning.provider] = ("unavailable", status, reason)
+        return states
 
     def emit(self, event_cls: type[Any], **fields: Any) -> None:
         self.store.append_event(self.job_id, event_cls, **fields)

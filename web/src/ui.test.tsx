@@ -3,12 +3,13 @@ import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 import { App } from "./App";
 import { Markdown } from "./components/Markdown";
 import { Rail } from "./components/Rail";
-import { TimelineThread } from "./components/Timeline";
+import { TimelineThread, WarningsPanel } from "./components/Timeline";
 import { WaitDock } from "./components/WaitDock";
 import { computeDagLayout } from "./dag";
 import {
   buildTimelineItems,
   computeNodeRounds,
+  formatClock,
   humanizeNode,
   SSE_TYPES,
   waitStepLabel,
@@ -18,6 +19,7 @@ import type {
   JobStats,
   JobStatus,
   JobSummary,
+  JobWarningEvent,
   Phase,
   ReplyRequest,
   RunEvent,
@@ -143,6 +145,41 @@ describe("format and DAG helpers", () => {
     const timeline = buildTimelineItems(events);
     expect(timeline).toHaveLength(1);
     expect(timeline[0].kind === "step-group" && timeline[0].steps).toHaveLength(2);
+  });
+});
+
+describe("WarningsPanel", () => {
+  it.each([false, true])("shows the raw count and expands occurrences (same second: %s)", (sameSecond) => {
+    const warnings: JobWarningEvent[] = [
+      ["probe_quota", "claude", "00.123"],
+      ["check_quota", "codex", sameSecond ? "00.456" : "01.123"],
+      ["retry_probe", "claude", sameSecond ? "00.789" : "02.123"],
+    ].map(([node, provider, seconds], i) => ({
+      type: "job_warning", seq: i + 1, job_id: "j1", ts: `2026-01-01T00:00:${seconds}Z`,
+      code: "quota_unavailable", message: "Quota unavailable", node, provider, details: {},
+    }));
+    render(<WarningsPanel warnings={warnings} open onToggle={vi.fn()} />);
+
+    expect(screen.getByRole("button", { name: /3 warnings \(non-fatal\)/ })).toBeTruthy();
+    const rows = screen.getAllByText("Quota unavailable");
+    expect(rows).toHaveLength(2);
+    const toggle = rows[0].closest("summary")!;
+    const group = toggle.closest("details")!;
+    expect(group.open).toBe(false);
+    expect(within(toggle).getByText("×2")).toBeTruthy();
+    const firstClock = formatClock(warnings[0].ts);
+    const timeLabel = sameSecond ? firstClock : `${firstClock} – ${formatClock(warnings[2].ts)}`;
+    expect(within(toggle).getByText(timeLabel)).toBeTruthy();
+    expect(within(rows[1].parentElement!).getByText("Check quota")).toBeTruthy();
+
+    fireEvent.click(toggle);
+    expect(group.open).toBe(true);
+    const occurrences = within(group).getAllByRole("listitem");
+    expect(occurrences).toHaveLength(2);
+    for (const [i, warning] of [warnings[0], warnings[2]].entries()) {
+      expect(within(occurrences[i]).getByText(humanizeNode(warning.node))).toBeTruthy();
+      expect(within(occurrences[i]).getByText(formatClock(warning.ts)).getAttribute("datetime")).toBe(warning.ts);
+    }
   });
 });
 

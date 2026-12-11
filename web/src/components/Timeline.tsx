@@ -41,6 +41,15 @@ export function WarningsPanel({
   onToggle: () => void;
 }) {
   if (!warnings.length) return null;
+  const groups = new Map<string, JobWarningEvent[]>();
+  if (open) {
+    for (const warning of warnings) {
+      const key = JSON.stringify([warning.code, warning.provider ?? "", warning.message]);
+      const group = groups.get(key);
+      if (group) group.push(warning);
+      else groups.set(key, [warning]);
+    }
+  }
   return (
     <div className="warnings-panel">
       <button
@@ -56,25 +65,55 @@ export function WarningsPanel({
       </button>
       {open && (
         <div className="warnings-list">
-          {warnings.map((w) => (
-            <div key={w.seq} className="warning-item">
-              <span className="tl-icon warn">
-                <WarnIcon />
-              </span>
-              <div className="warning-item-body">
-                <div>{w.message}</div>
-                <div className="warning-item-meta">
-                  {w.provider && <span className="tl-chip warn">{w.provider}</span>}
-                  {w.node && <span className="tl-chip">{humanizeNode(w.node)}</span>}
-                  <span className="tl-chip">{w.code}</span>
-                  <span className="tl-time">{formatClock(w.ts)}</span>
-                </div>
-              </div>
-            </div>
+          {Array.from(groups, ([key, group]) => (
+            <WarningRow key={key} warnings={group} />
           ))}
         </div>
       )}
     </div>
+  );
+}
+
+function WarningRow({ warnings }: { warnings: JobWarningEvent[] }) {
+  const first = warnings[0];
+  const repeated = warnings.length > 1;
+  const firstClock = formatClock(first.ts);
+  const lastClock = repeated ? formatClock(warnings[warnings.length - 1].ts) : firstClock;
+  const body = (
+    <>
+      <span className="tl-icon warn"><WarnIcon /></span>
+      <span className="warning-item-body">
+        <span>{first.message}</span>
+        <span className="warning-item-meta">
+          {first.provider && <span className="tl-chip warn">{first.provider}</span>}
+          {!repeated && first.node && <span className="tl-chip">{humanizeNode(first.node)}</span>}
+          <span className="tl-chip">{first.code}</span>
+          {repeated && <span className="tl-chip round">×{warnings.length}</span>}
+          <span className="tl-time">
+            {firstClock === lastClock ? firstClock : `${firstClock} – ${lastClock}`}
+          </span>
+        </span>
+      </span>
+    </>
+  );
+  if (!repeated) return <div className="warning-item">{body}</div>;
+  return (
+    <details className="warning-group">
+      <summary className="warning-item">
+        {body}
+        <span className="tl-group-caret" aria-hidden="true" />
+      </summary>
+      <ul className="warning-occurrences">
+        {warnings.map((warning) => (
+          <li key={warning.seq} className="warning-item-meta">
+            {warning.node && <span className="tl-chip">{humanizeNode(warning.node)}</span>}
+            <time className="tl-time" dateTime={warning.ts} title={warning.ts}>
+              {formatClock(warning.ts)}
+            </time>
+          </li>
+        ))}
+      </ul>
+    </details>
   );
 }
 
