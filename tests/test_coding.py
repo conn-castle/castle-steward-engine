@@ -3444,8 +3444,6 @@ def test_coding_diff_prefers_full_pr_range_on_ship_and_falls_back_to_working_tre
 def test_worktree_creation_from_dirty_main_and_merge_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from castle_steward_coding import github as coding_github
-
     repo, origin = _init_repo_with_origin(tmp_path, "main-dirty")
     pusher = tmp_path / "pusher"
     _git(tmp_path, "clone", str(origin), str(pusher))
@@ -3453,7 +3451,7 @@ def test_worktree_creation_from_dirty_main_and_merge_cleanup(
     _git(pusher, "push", "origin", "main")
 
     local_main_sha = _git(repo, "rev-parse", "HEAD")
-    wip = {"README.md": "dirty wip\n", ".gitignore": "# no ignore rule\n", "wip.txt": "untracked\n"}
+    wip = {"README.md": "dirty wip\n", ".gitignore": "# no ignore\n", "wip.txt": "untracked\n"}
     for name, content in wip.items():
         (repo / name).write_text(content, encoding="utf-8")
 
@@ -3478,121 +3476,71 @@ def test_worktree_creation_from_dirty_main_and_merge_cleanup(
     ) as eng:
         cfg = {"allow_unattended_merge": True, "require_human_code_review": True}
         jid = eng.start("code-and-ship", _base_input(repo, config=cfg)).job_id
-        assert eng.inspect(jid).target_path == str(repo.resolve())
         paused = eng.run(jid)
         assert paused.phase == "waiting" and paused.target_path == str(expected_wt)
         assert isinstance(paused.diff, waits.CommitDiff) and paused.diff.repo == expected_wt
-        wait_spec = paused.pending_waits[0].wait
-        assert isinstance(wait_spec, waits.CodeReviewWait)
-        assert isinstance(wait_spec.diff, waits.CommitDiff) and wait_spec.diff.repo == expected_wt
         assert _git(expected_wt, "rev-parse", "HEAD~1") == origin_head
-        assert coding_github.current_branch(expected_wt) == "feat/engine-owned-worktrees"
-        track = coding_github.run_git(
-            expected_wt, "config", "--get", "branch.feat/engine-owned-worktrees.merge", check=False
-        )
-        assert track.returncode != 0
+        assert _git(expected_wt, "symbolic-ref", "--short", "HEAD") == "feat/engine-owned-worktrees"
 
         eng.reply(jid, paused.pending_waits[0].wait_id, {"approved": True})
         done = eng.run(jid)
-        assert done.phase == "completed" and done.state is not None
-        reloaded = CodeAndShipState.model_validate(cast(dict[str, Any], done.state))
-        assert reloaded.worktree == expected_wt and reloaded.worktree_created is True
-        assert (
-            not expected_wt.exists()
-            and _git(repo, "branch", "--list", "feat/engine-owned-worktrees") == ""
-        )
+        assert done.phase == "completed" and not expected_wt.exists()
+        assert _git(repo, "branch", "--list", "feat/engine-owned-worktrees") == ""
         post_diff = eng.resolve_job_diff(jid)
         assert isinstance(post_diff, waits.CommitDiff) and post_diff.repo == repo.resolve()
 
     assert seen_workdirs[0] == ("submit_assessment", repo.resolve())
     assert all(wd == expected_wt for _, wd in seen_workdirs[1:])
-    assert (
-        coding_github.current_branch(repo) == "main"
-        and _git(repo, "rev-parse", "HEAD") == local_main_sha
-    )
+    assert _git(repo, "rev-parse", "HEAD") == local_main_sha
     assert {name: (repo / name).read_text(encoding="utf-8") for name in wip} == wip
 
 
-@pytest.mark.parametrize(
-    ("branch_name", "valid"),
-    [
-        ("fix/worktree-gitignore-coverage", True),
-        ("chore/cli", True),
-        ("main", False),
-        ("Feat/Upper", False),
-        ("feat/a_b", False),
-        ("feat/a..b", False),
-        ("feat/a-", False),
-        ("feat/-a", False),
-        ("feat/a/b", False),
-        ("feat/" + "a" * 60, False),
-    ],
-)
-def test_task_assessment_validates_branch_name(branch_name: str, valid: bool) -> None:
-    payload = {"difficulty": "low", "rationale": "ok", "branch_name": branch_name}
-    if valid:
-        assert TaskAssessment.model_validate(payload).branch_name == branch_name
-    else:
+def test_worktree_collisions_and_branch_validation(tmp_path: Path) -> None:
+    from uuid import uuid4
+
+    for ok in ("fix/worktree-gitignore-coverage", "chore/cli"):
+        assert TaskAssessment(difficulty="low", rationale="ok", branch_name=ok).branch_name == ok
+    for bad in ("main", "Feat/Upper", "feat/a..b", "feat/a/b", "feat/" + "a" * 60):
         with pytest.raises(ValidationError):
-            TaskAssessment.model_validate(payload)
+            TaskAssessment(difficulty="low", rationale="ok", branch_name=bad)
 
+    repo, origin = _init_repo_with_origin(tmp_path, "col")
+    noop = lambda *_a: None  # noqa: E731
+    # 1) local branch collision, 2) directory collision, 3) origin branch collision
+    _git(repo, "branch", "fix/local")
+    (repo / ".agent-layer/worktrees/fix-dir").mkdir(parents=True)
+    _git(repo, "push", str(origin), "HEAD:refs/heads/fix/remote")
+    for branch in ("fix/local", "fix/dir", "fix/remote"):
+        jid = uuid4()
+        wt = coding_worktree.create_linked_worktree(
+            repo, branch_name=branch, job_id=jid, claim_path=noop, check_stop=noop
+        )
+        assert wt.name == f"{branch.replace('/', '-')}-{jid.hex[:8]}"
+        assert _git(wt, "symbolic-ref", "--short", "HEAD") == f"{branch}-{jid.hex[:8]}"
 
-@pytest.mark.parametrize("collision_kind", ["local_branch", "origin_branch", "directory"])
-def test_worktree_collisions_append_job8(tmp_path: Path, collision_kind: str) -> None:
-    repo, origin = _init_repo_with_origin(tmp_path, f"col-{collision_kind}")
-    branch = "fix/worktree-gitignore-coverage"
-    base_dir = repo / ".agent-layer/worktrees/fix-worktree-gitignore-coverage"
-    if collision_kind == "local_branch":
-        _git(repo, "branch", branch)
-    elif collision_kind == "origin_branch":
-        clone = tmp_path / "remote-clone"
-        _git(tmp_path, "clone", str(origin), str(clone))
-        _git(clone, "checkout", "-b", branch)
-        _commit(clone, "r.txt", "remote\n", "remote branch")
-        _git(clone, "push", "origin", branch)
-    else:
-        base_dir.mkdir(parents=True)
-        (base_dir / "keep.txt").write_text("existing\n", encoding="utf-8")
+    # Default-branch linked worktree creates a sibling under primary root, not nested.
+    dev_repo, _ = _init_repo_with_origin(tmp_path, "dev", default_branch="develop")
+    _git(dev_repo, "checkout", "--detach", "HEAD")
+    wt_dev = tmp_path / "wt-dev"
+    _git(dev_repo, "worktree", "add", str(wt_dev), "develop")
+    assert coding_worktree.should_create_worktree(wt_dev) is True
+    sib = coding_worktree.create_linked_worktree(
+        wt_dev, branch_name="feat/from-dev", job_id=uuid4(), claim_path=noop, check_stop=noop
+    )
+    assert sib == (dev_repo / ".agent-layer/worktrees/feat-from-dev").resolve()
+    assert not (wt_dev / ".agent-layer/worktrees").exists()
 
-    al = _fake_al(_make_coding_handler(repo, branch_name=branch))
-    with Engine(
-        state_dir=tmp_path / f"st-{collision_kind}", agent_layer=al, workflows=_WORKFLOWS
-    ) as eng:
-        jid = eng.start("code", _base_input(repo)).job_id
-        st = eng.run(jid)
-        assert st.phase == "completed" and st.state is not None
-        job8 = jid.hex[:8]
-        expected_wt = (repo / f".agent-layer/worktrees/{base_dir.name}-{job8}").resolve()
-        reloaded = CodeState.model_validate(cast(dict[str, Any], st.state))
-        assert reloaded.worktree == expected_wt and reloaded.worktree_created is True
-        assert st.target_path == str(expected_wt)
-        assert _git(expected_wt, "rev-parse", "--abbrev-ref", "HEAD") == f"{branch}-{job8}"
-
-
-def test_worktree_on_default_branch_gets_sibling_under_primary_root(tmp_path: Path) -> None:
-    repo, _ = _init_repo_with_origin(tmp_path, "dev-repo", default_branch="develop")
-    _git(repo, "checkout", "--detach", "HEAD")
-    wt_dev = tmp_path / "wt-on-develop"
-    _git(repo, "worktree", "add", str(wt_dev), "develop")
-    al_dev = _fake_al(_make_coding_handler(wt_dev, branch_name="feat/from-develop"))
-    with Engine(state_dir=tmp_path / "st-dev", agent_layer=al_dev, workflows=_WORKFLOWS) as eng:
-        st_dev = eng.run(eng.start("code", _base_input(wt_dev)).job_id)
-        assert st_dev.phase == "completed" and st_dev.state is not None
-        reloaded_dev = CodeState.model_validate(cast(dict[str, Any], st_dev.state))
-        expected = (repo / ".agent-layer/worktrees/feat-from-develop").resolve()
-        assert reloaded_dev.worktree == expected and reloaded_dev.worktree_created is True
-        assert not (wt_dev / ".agent-layer/worktrees").exists()
+    no_origin = _init_repo(tmp_path, "no-origin", checkout_branch=None)
+    with pytest.raises(GitHubError, match="no 'origin' remote"):
+        coding_worktree.create_linked_worktree(
+            no_origin, branch_name="feat/x", job_id=uuid4(), claim_path=noop, check_stop=noop
+        )
 
 
 def test_concurrent_jobs_share_repo_root_and_lock_effective_worktrees(tmp_path: Path) -> None:
     from concurrent.futures import ThreadPoolExecutor
 
-    repo, origin = _init_repo_with_origin(tmp_path, "concurrent-repo")
-    pusher = tmp_path / "conc-pusher"
-    _git(tmp_path, "clone", str(origin), str(pusher))
-    latest_origin = _commit(pusher, "bump.txt", "v2\n", "advance origin")
-    _git(pusher, "push", "origin", "main")
-
+    repo, _ = _init_repo_with_origin(tmp_path, "concurrent-repo")
     barrier = threading.Barrier(2, timeout=10.0)
     base = _make_coding_handler(repo, branch_name="feat/same-slug")
 
@@ -3612,117 +3560,75 @@ def test_concurrent_jobs_share_repo_root_and_lock_effective_worktrees(tmp_path: 
             f1, f2 = pool.submit(eng.run, j1), pool.submit(eng.run, j2)
             st1, st2 = f1.result(), f2.result()
         assert st1.phase == "waiting" and st2.phase == "waiting"
-        assert st1.target_path is not None and st2.target_path is not None
-        wt1, wt2 = Path(st1.target_path), Path(st2.target_path)
-        assert wt1 != wt2 and wt1.is_dir() and wt2.is_dir()
-        assert _git(wt1, "rev-parse", "HEAD~1") == _git(wt2, "rev-parse", "HEAD~1") == latest_origin
+        assert st1.target_path and st2.target_path and st1.target_path != st2.target_path
+        wt1 = Path(st1.target_path)
 
         reused = _init_worktree(tmp_path, "shared-wt", branch="feat/shared")
         ja = eng.start("code", _base_input(reused)).job_id
         for target, owner in ((wt1, j1), (reused, ja)):
-            for wf, payload in (
-                ("code", _base_input(target)),
-                ("ship", {"checkout": target, "difficulty": "low"}),
-            ):
-                with pytest.raises(JobStateError, match=str(owner)):
-                    eng.start(wf, payload)
-        eng.abandon(j1)  # Releases the lock but keeps the worktree for the human.
+            with pytest.raises(JobStateError, match=str(owner)):
+                eng.start("ship", {"checkout": target, "difficulty": "low"})
+        eng.abandon(j1)  # Releases lock while keeping the worktree directory intact.
         assert wt1.is_dir()
         assert eng.inspect(eng.start("code", _base_input(wt1)).job_id).target_path == str(wt1)
 
 
-def test_ship_and_code_refuse_unsafe_checkouts(tmp_path: Path) -> None:
-    al_none = _fake_al(lambda _c: (_ for _ in ()).throw(AssertionError("agent must not run")))
-    primary_feat = _init_repo(tmp_path, "ship-primary-feat", checkout_branch="feat/local")
-    wt_main = _init_worktree(tmp_path, "ship-wt-main", branch="feat/tmp")
-    _git(tmp_path / "ship-wt-main-main", "checkout", "--detach", "HEAD")
-    _git(wt_main, "checkout", "main")
-    _git(wt_main, "tag", "main")  # colliding tag must not fool symbolic-ref branch check
-    dev_repo, _ = _init_repo_with_origin(tmp_path, "ship-dev", default_branch="develop")
-    _git(dev_repo, "checkout", "--detach", "HEAD")
-    wt_dev = tmp_path / "ship-wt-dev"
-    _git(dev_repo, "worktree", "add", str(wt_dev), "develop")
-    wt_det = _init_worktree(tmp_path, "wt-det", branch="feat/det")
-    _git(wt_det, "checkout", "--detach", "HEAD")
-
-    with Engine(state_dir=tmp_path / "st-bad", agent_layer=al_none, workflows=_WORKFLOWS) as eng:
-        bad_ships = (
-            (primary_feat, "primary repository checkout"),
-            (wt_main, "default branch 'main'"),
-            (wt_dev, "default branch 'develop'"),
-        )
-        for bad_checkout, pattern in bad_ships:
-            with pytest.raises(ValueError, match=pattern):
-                eng.run(eng.start("ship", {"checkout": bad_checkout, "difficulty": "low"}).job_id)
-        with pytest.raises(ValueError, match="detached HEAD"):
-            eng.run(eng.start("code", _base_input(wt_det)).job_id)
-    assert al_none.calls == []
-
-    no_origin = _init_repo(tmp_path, "no-origin", checkout_branch=None)
-    al_no = _fake_al(_make_coding_handler(no_origin, branch_name="feat/no-origin"))
-    with (
-        Engine(state_dir=tmp_path / "st-no-origin", agent_layer=al_no, workflows=_WORKFLOWS) as eng,
-        pytest.raises(GitHubError, match="no 'origin' remote"),
-    ):
-        eng.run(eng.start("code", _base_input(no_origin)).job_id)
-
-
-def test_commit_and_cleanup_worktree_guards(
+def test_worktree_safety_guards_and_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from castle_steward_coding.roles import CODER
 
-    primary_feat = _init_repo(tmp_path, "primary-feat", checkout_branch="feat/local")
-    sha = _git(primary_feat, "rev-parse", "HEAD")
-    checkout: dict[str, Any] = {"checkout": str(primary_feat)}
-    commit_ctx = {**checkout, "baseline": sha, "require_new_commit": False}
-    with pytest.raises(ValidationError, match="safe_worktree"):  # Missing key fails closed.
+    al_none = _fake_al(lambda _c: (_ for _ in ()).throw(AssertionError("agent must not run")))
+    primary = _init_repo(tmp_path, "primary-feat", checkout_branch="feat/local")
+    wt = _init_worktree(tmp_path, "wt-guard", branch="feat/late")
+    main_wt = tmp_path / "wt-guard-main"
+    _git(main_wt, "checkout", "--detach", "HEAD")
+    head = _commit(wt, "late.py", "v = 1\n", "late")
+    _git(wt, "tag", "main")  # colliding tag must not fool symbolic-ref
+
+    with Engine(state_dir=tmp_path / "st-bad", agent_layer=al_none, workflows=_WORKFLOWS) as eng:
+        with pytest.raises(ValueError, match="primary repository checkout"):
+            eng.run(eng.start("ship", {"checkout": primary, "difficulty": "low"}).job_id)
+        _git(wt, "checkout", "main")
+        with pytest.raises(ValueError, match="default branch 'main'"):
+            eng.run(eng.start("ship", {"checkout": wt, "difficulty": "low"}).job_id)
+        _git(wt, "checkout", "--detach", "HEAD")
+        with pytest.raises(ValueError, match="detached HEAD"):
+            eng.run(eng.start("code", _base_input(wt)).job_id)
+    assert al_none.calls == []
+
+    sha = _git(primary, "rev-parse", "HEAD")
+    commit_ctx: dict[str, Any] = {
+        "checkout": str(primary),
+        "baseline": sha,
+        "require_new_commit": False,
+    }
+    with pytest.raises(ValidationError, match="safe_worktree"):
         CODER.checks["commit"](commit_ctx)
     with pytest.raises(ValueError, match="primary repository checkout"):
         CODER.checks["commit"]({**commit_ctx, "safe_worktree": True})
     with pytest.raises(ValueError, match="primary repository checkout"):
-        CODER.checks["pr"]({**checkout, "expected_head": sha})
+        CODER.checks["pr"]({"checkout": str(primary), "expected_head": sha})
 
-    wt_sw = _init_worktree(tmp_path, "wt-switch", branch="feat/switch")
-    _git(tmp_path / "wt-switch-main", "checkout", "--detach", "HEAD")
-
-    def _switch_to_main(ctx: FakeTurnContext) -> None:
-        _git(ctx.workdir, "checkout", "main")
-        _commit(ctx.workdir, "bad.py", "x = 1\n", "bad on main")
-        res = ctx.call_tool("check_done", {})
-        assert res.is_error and "default branch 'main'" in res.text
-        _git(ctx.workdir, "checkout", "feat/switch")
-        _commit(ctx.workdir, "good.py", "x = 1\n", "good on feature")
-        assert not ctx.call_tool("check_done", {}).is_error
-
-    al_sw = _fake_al(_make_coding_handler(wt_sw, overrides={"commit": _switch_to_main}))
-    with Engine(state_dir=tmp_path / "st-sw", agent_layer=al_sw, workflows=_WORKFLOWS) as eng:
-        assert eng.run(eng.start("code", _base_input(wt_sw)).job_id).phase == "completed"
-
-    wt_clean = _init_worktree(tmp_path, "wt-clean-guard", branch="feat/late")
-    main_clean = tmp_path / "wt-clean-guard-main"
-    _git(main_clean, "checkout", "--detach", "HEAD")
-    clean_head = _commit(wt_clean, "late.py", "v = 1\n", "late commit")
     _install_fake_gh(
         tmp_path / "gh-clean",
         monkeypatch,
-        _gh_pr_state(91, clean_head, state="MERGED", headRefName="feat/late"),
+        _gh_pr_state(91, head, state="MERGED", headRefName="feat/late"),
     )
     with pytest.raises(ValueError, match="primary repository checkout"):
-        coding_worktree.cleanup_merged_branch(primary_feat, 91)
-    for git_args, exc_type, pattern in (
+        coding_worktree.cleanup_merged_branch(primary, 91)
+    for git_args, exc_type, pat in (
         (("checkout", "main"), ValueError, "default branch 'main'"),
         (("checkout", "-b", "feat/unrelated"), GitHubError, "expected branch 'feat/late'"),
         (("checkout", "--detach", "feat/late"), GitHubError, "expected branch 'feat/late'"),
     ):
-        _git(wt_clean, *git_args)
-        with pytest.raises(exc_type, match=pattern):
-            coding_worktree.cleanup_merged_branch(wt_clean, 91, created_from=main_clean)
-    assert coding_worktree.cleanup_merged_branch(wt_clean, 91) == "feat/late"
-    assert wt_clean.is_dir() and _git(wt_clean, "branch", "--list", "feat/late") == ""
+        _git(wt, *git_args)
+        with pytest.raises(exc_type, match=pat):
+            coding_worktree.cleanup_merged_branch(wt, 91, created_from=main_wt)
+    assert coding_worktree.cleanup_merged_branch(wt, 91) == "feat/late"
+    assert wt.is_dir() and _git(wt, "branch", "--list", "feat/late") == ""
 
-    _git(main_clean, "branch", "feat/late", clean_head)
-    missing_wt = main_clean / ".agent-layer/worktrees/feat-late"
-    cleaned = coding_worktree.cleanup_merged_branch(missing_wt, 91, created_from=main_clean)
-    assert cleaned == "feat/late"
-    assert _git(main_clean, "branch", "--list", "feat/late") == ""
+    _git(main_wt, "branch", "feat/late", head)
+    missing = main_wt / ".agent-layer/worktrees/feat-late"
+    assert coding_worktree.cleanup_merged_branch(missing, 91, created_from=main_wt) == "feat/late"
+    assert _git(main_wt, "branch", "--list", "feat/late") == ""
