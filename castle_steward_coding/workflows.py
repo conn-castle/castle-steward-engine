@@ -7,7 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from castle_steward_coding import code, github, models, review, ship
+from castle_steward_coding import code, github, models, review, ship, worktree
 from castle_steward_engine import END, Graph, JobInfo, JobLabel, Workflow, waits
 
 
@@ -109,7 +109,7 @@ def coding_label(job_input: models._CheckoutInput) -> JobLabel:
     lock_path = (
         str(job_input.checkout)
         if isinstance(job_input, (models.CodeInput, models.ShipInput))
-        and github.is_reusable_feature_worktree(job_input.checkout)
+        and worktree.is_reusable_feature_worktree(job_input.checkout)
         else None
     )
     return JobLabel(
@@ -124,7 +124,7 @@ def coding_diff(state: models.CodeStateBase | models.ShipState) -> waits.CodeDif
     """Derive a view-only diff target for coding and ship workflow states."""
     if isinstance(state, models.CodeState) and state.worktree is None:
         return None
-    checkout = state.effective_checkout
+    checkout = state.workdir
     worktree_present = checkout.is_dir()
     commit_repo = checkout if worktree_present else state.input.checkout
     if not commit_repo.is_dir():

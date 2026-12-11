@@ -24,6 +24,7 @@ from pydantic import (
 
 from castle_steward_coding.github import verify_commit_lineage
 from castle_steward_coding.routing import Difficulty
+from castle_steward_coding.worktree import require_safe_worktree
 from castle_steward_engine import NonBlankStr
 
 Disposition = Literal["fixed", "deferred", "disagreed"]
@@ -57,7 +58,7 @@ class _LineageContext(BaseModel):
 
 class _ReviewResponseContext(_LineageContext):
     finding_ids: list[StrictStr]
-    safe_worktree: StrictBool = False
+    safe_worktree: StrictBool
 
 
 class _PrResolutionContext(_LineageContext):
@@ -187,11 +188,12 @@ class ReviewResponseSubmission(BaseModel):
             known=ctx.finding_ids,
             label="finding",
         )
+        if ctx.safe_worktree:
+            require_safe_worktree(Path(ctx.checkout))
         verify_commit_lineage(
             Path(ctx.checkout),
             baseline_sha=ctx.baseline,
             require_new_commit=any(r.disposition == "fixed" for r in self.responses),
-            safe_worktree=ctx.safe_worktree,
         )
         return self
 
@@ -224,11 +226,11 @@ class PrResolutionSubmission(BaseModel):
         require_new_commit = ctx.require_new_commit or any(
             r.disposition == "fixed" for r in self.responses
         )
+        require_safe_worktree(Path(ctx.checkout))
         verify_commit_lineage(
             Path(ctx.checkout),
             baseline_sha=ctx.baseline,
             require_new_commit=require_new_commit,
-            safe_worktree=True,
         )
         return self
 
@@ -254,11 +256,9 @@ class HumanReviewResponse(BaseModel):
     @model_validator(mode="after")
     def _check_lineage(self, info: ValidationInfo) -> HumanReviewResponse:
         ctx = _validate_ctx(info, _LineageContext)
+        require_safe_worktree(Path(ctx.checkout))
         verify_commit_lineage(
-            Path(ctx.checkout),
-            baseline_sha=ctx.baseline,
-            require_new_commit=False,
-            safe_worktree=True,
+            Path(ctx.checkout), baseline_sha=ctx.baseline, require_new_commit=False
         )
         return self
 

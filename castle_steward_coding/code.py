@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from castle_steward_coding import github, models, prompts, review, routing, ship, tools
+from castle_steward_coding import github, models, prompts, review, routing, ship, tools, worktree
 from castle_steward_coding import waits as coding_waits
 from castle_steward_coding.roles import (
     CODER,
@@ -47,18 +47,22 @@ def require_session_skills(
         )
 
 
+def _require_ignored_mirror(checkout: Path, config: models.CodingConfig, job: JobInfo) -> None:
+    ship.require_ignored_artifact_path(
+        checkout,
+        config.artifact_mirror_dir,
+        ship.artifact_mirror_rel_path(
+            config.artifact_mirror_dir, job.job_id, ship.PROBE_ARTIFACT_NAME
+        ),
+    )
+
+
 def prepare_checkout_and_available(
     checkout: Path, config: models.CodingConfig, job: JobInfo, *, require_mirror: bool = False
 ) -> tuple[Path, dict[str, AvailableAgent]]:
     verified_checkout = github.verify_checkout_root(checkout)
     if require_mirror:
-        ship.require_ignored_artifact_path(
-            verified_checkout,
-            config.artifact_mirror_dir,
-            ship.artifact_mirror_rel_path(
-                config.artifact_mirror_dir, job.job_id, ship.PROBE_ARTIFACT_NAME
-            ),
-        )
+        _require_ignored_mirror(verified_checkout, config, job)
     return verified_checkout, job.available_agents(verified_checkout)
 
 
@@ -88,20 +92,14 @@ def _resolve_common_setup(
 
 def step_resolve_code_setup(state: models.CodeState, job: JobInfo) -> dict[str, Any]:
     checkout, config, _available, orchestrator = _resolve_common_setup(state, job)
-    github.should_create_worktree(checkout)
+    worktree.should_create_worktree(checkout)  # Rejects a detached worktree before any agent runs.
     return {"setup": models.RunSetup(config=config, orchestrator=orchestrator)}
 
 
 def step_resolve_code_and_ship_setup(state: models.CodeState, job: JobInfo) -> dict[str, Any]:
     checkout, config, _available, orchestrator = _resolve_common_setup(state, job)
-    if not github.should_create_worktree(checkout):
-        ship.require_ignored_artifact_path(
-            checkout,
-            config.artifact_mirror_dir,
-            ship.artifact_mirror_rel_path(
-                config.artifact_mirror_dir, job.job_id, ship.PROBE_ARTIFACT_NAME
-            ),
-        )
+    if not worktree.should_create_worktree(checkout):
+        _require_ignored_mirror(checkout, config, job)
     return {"setup": models.RunSetup(config=config, orchestrator=orchestrator)}
 
 
@@ -109,7 +107,7 @@ def step_resolve_ship_setup(state: models.ShipState, job: JobInfo) -> dict[str, 
     checkout, config, available, orchestrator = _resolve_common_setup(
         state, job, require_mirror=True
     )
-    github.require_safe_worktree(checkout)
+    worktree.require_safe_worktree(checkout)
     job.claim_target_path(checkout)
     head = github.head_sha(checkout)
     probed = github.probe_ship_pr(checkout, expected_head=head, expected_pr=state.input.pr_number)
@@ -132,54 +130,33 @@ def step_resolve_ship_setup(state: models.ShipState, job: JobInfo) -> dict[str, 
     return update
 
 
-def _require_mirror_if_needed(
-    checkout: Path, state: models.CodeState, job: JobInfo, *, require_mirror: bool
-) -> None:
-    if not require_mirror:
-        return
-    cfg = setup_of(state).config
-    ship.require_ignored_artifact_path(
-        checkout,
-        cfg.artifact_mirror_dir,
-        ship.artifact_mirror_rel_path(
-            cfg.artifact_mirror_dir, job.job_id, ship.PROBE_ARTIFACT_NAME
-        ),
-    )
-
-
 def _step_prepare_worktree(
     state: models.CodeStateBase, job: JobInfo, *, require_mirror: bool
 ) -> dict[str, Any]:
     assert isinstance(state, models.CodeState)
-    if state.worktree is not None:
-        github.require_safe_worktree(state.worktree)
-        _require_mirror_if_needed(state.worktree, state, job, require_mirror=require_mirror)
-        job.claim_target_path(state.worktree)
-        return {}
-    verified = github.verify_checkout_root(state.input.checkout)
-    if github.should_create_worktree(verified):
-        coord = state.coordination
-        assert coord is not None
-        worktree = github.create_linked_worktree(
-            verified,
-            branch_name=coord.branch_name,
+    assert state.coordination is not None
+    checkout = github.verify_checkout_root(state.input.checkout)
+    created = worktree.should_create_worktree(checkout)
+    if created:
+        checkout = worktree.create_linked_worktree(
+            checkout,
+            branch_name=state.coordination.branch_name,
             job_id=job.job_id,
             claim_path=job.claim_target_path,
             check_stop=job.check_stop,
         )
-        _require_mirror_if_needed(worktree, state, job, require_mirror=require_mirror)
-        return {"worktree": worktree, "worktree_created": True}
-    github.require_safe_worktree(verified)
-    _require_mirror_if_needed(verified, state, job, require_mirror=require_mirror)
-    job.claim_target_path(verified)
-    return {"worktree": verified, "worktree_created": False}
+        if require_mirror:
+            _require_ignored_mirror(checkout, setup_of(state).config, job)
+    else:
+        job.claim_target_path(checkout)
+    return {"worktree": checkout, "worktree_created": created}
 
 
 def step_assign_agents(state: models.CodeState, job: JobInfo) -> dict[str, Any]:
     setup = setup_of(state)
     coord = state.coordination
     assert coord is not None
-    checkout = state.effective_checkout
+    checkout = state.workdir
     available = job.available_agents(checkout)
     quota = job.agent_quota(checkout)
     assignment = routing.assign_agents(
@@ -194,7 +171,7 @@ def step_assign_agents(state: models.CodeState, job: JobInfo) -> dict[str, Any]:
 
 
 def _step_record_baseline(state: models.CodeStateBase, _job: JobInfo) -> dict[str, Any]:
-    sha = github.head_sha(state.effective_checkout)
+    sha = github.head_sha(state.workdir)
     return {"revisions": (models.CodeRevision(base_sha=sha, head_sha=sha),)}
 
 
@@ -227,7 +204,7 @@ def _on_human_review_response(
     state: models.CodeState, resp: tools.HumanReviewResponse
 ) -> dict[str, Any]:
     prior_head = revision_of(state).head_sha
-    head = github.head_sha(state.effective_checkout)
+    head = github.head_sha(state.workdir)
     updated_review = models.validated_replace(
         state.human_code_reviews[-1], coder_summary=resp.summary
     )
@@ -252,7 +229,7 @@ def _step_simplify_gate(state: models.CodeStateBase, _job: JobInfo) -> dict[str,
     if state.revision != 0 or state.proceed_with_instructions_escalation() is not None:
         return {}
     rev = revision_of(state)
-    diff = github.diff_stats(state.effective_checkout, rev.base_sha, rev.head_sha)
+    diff = github.diff_stats(state.workdir, rev.base_sha, rev.head_sha)
     return replace_latest_revision(state, pre_simplify_sha=rev.head_sha, pre_simplify_diff=diff)
 
 
@@ -275,7 +252,7 @@ def _simplifier_agent(state: models.CodeStateBase) -> AgentSpec:
 
 
 def _on_simplified(state: models.CodeStateBase, commit: models.VerifiedCommit) -> dict[str, Any]:
-    diff = github.diff_stats(state.effective_checkout, revision_of(state).base_sha, commit.head_sha)
+    diff = github.diff_stats(state.workdir, revision_of(state).base_sha, commit.head_sha)
     return replace_latest_revision(state, head_sha=commit.head_sha, post_simplify_diff=diff)
 
 
@@ -288,9 +265,9 @@ def _commit_turn(
     require_new_commit: bool,
     safe_worktree: bool,
 ) -> Turn:
-    checkout = state.effective_checkout
+    checkout = state.workdir
     if safe_worktree:
-        github.require_safe_worktree(checkout)
+        worktree.require_safe_worktree(checkout)
     return Turn(
         session=session,
         prompt=prompt,
@@ -307,8 +284,8 @@ def _commit_turn(
 
 
 def _address_human_review_turn(state: models.CodeState) -> Turn:
-    checkout = state.effective_checkout
-    github.require_safe_worktree(checkout)
+    checkout = state.workdir
+    worktree.require_safe_worktree(checkout)
     return Turn(
         session="coder",
         prompt=prompts.address_human_review_prompt(state),
@@ -436,7 +413,7 @@ def add_human_code_review_stage[S: models.CodeState](
             session=f"orchestrator:human_triage:r{s.revision}",
             prompt=prompts.triage_human_follow_up_prompt(s),
             agent=setup_of(s).orchestrator,
-            workdir=s.effective_checkout,
+            workdir=s.workdir,
             allowed_skills=setup_of(s).config.allowed_skills.orchestrator,
         ),
         then=lambda s, r: replace_latest_revision(s, human_triage=r),

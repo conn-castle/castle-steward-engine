@@ -155,7 +155,12 @@ def test_real_stdio_mcp_server_smoke(tmp_path: Path) -> None:
         turn_key="t1:0",
         attempt=1,
         expects_tool="submit_review_response",
-        context={"checkout": str(repo), "baseline": sha, "finding_ids": ["r-1"]},
+        context={
+            "checkout": str(repo),
+            "baseline": sha,
+            "finding_ids": ["r-1"],
+            "safe_worktree": False,
+        },
         prompt="address review",
     )
 

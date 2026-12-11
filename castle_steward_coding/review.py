@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from castle_steward_coding import github, models, prompts, routing, tools
+from castle_steward_coding import github, models, prompts, routing, tools, worktree
 from castle_steward_coding import waits as coding_waits
 from castle_steward_coding.roles import (
     CODER,
@@ -20,7 +20,7 @@ def _reconcile_reviewers(state: models.WorkflowState, job: JobInfo) -> dict[str,
     assignment = state.assignment
     assert isinstance(assignment, routing.Assignment)
     rev = revision_of(state)
-    checkout = state.effective_checkout
+    checkout = state.workdir
     quota = job.agent_quota(checkout)
     completed = state.completed_reviewer_profiles(state.revision, rev.head_sha)
     burned = state.burned_reviewer_agents()
@@ -120,7 +120,7 @@ def _code_review_items(state: models.WorkflowState) -> list[models.CodeReviewIte
         models.CodeReviewItem(
             reviewer=r.profile,
             agent=r.agent,
-            checkout=state.effective_checkout,
+            checkout=state.workdir,
             task=prompts.task_summary(state),
             revision=state.revision,
             baseline=rev.base_sha,
@@ -160,7 +160,7 @@ def _route_review_escalation(state: models.WorkflowState) -> str:
 def _on_review_response(
     state: models.WorkflowState, resp: tools.ReviewResponseSubmission
 ) -> dict[str, Any]:
-    head = github.head_sha(state.effective_checkout)
+    head = github.head_sha(state.workdir)
     update: dict[str, Any] = {"finding_responses": list(resp.responses)}
     if head != state.head:
         update.update(replace_latest_revision(state, head_sha=head))
@@ -182,9 +182,9 @@ def _on_review_failed(item: models.CodeReviewItem, exc: TurnFailedError) -> dict
 
 
 def _address_review_turn(state: models.WorkflowState, *, safe_worktree: bool) -> Turn:
-    checkout = state.effective_checkout
+    checkout = state.workdir
     if safe_worktree:
-        github.require_safe_worktree(checkout)
+        worktree.require_safe_worktree(checkout)
     return Turn(
         session="coder",
         prompt=prompts.address_review_prompt(state),

@@ -388,17 +388,29 @@ class Store:
         """Non-blocking probe to check if a runner currently holds the exclusive lock."""
         return self.job_dir.is_running(job_id)
 
-    def _require_lock_available(
-        self, session: Session, lock_path: str, *, exclude_job_id: UUID | None = None
-    ) -> None:
-        stmt = select(JobRecord.job_id).where(
-            col(JobRecord.ended_at).is_(None),
-            col(JobRecord.lock_path) == lock_path,
-        )
-        if exclude_job_id is not None:
-            stmt = stmt.where(col(JobRecord.job_id) != exclude_job_id)
-        if (holder := session.exec(stmt.limit(1)).first()) is not None:
-            raise JobStateError(f"Checkout {lock_path} is already locked by active job {holder}")
+    @staticmethod
+    def _commit_job(session: Session, job: JobRecord, *, conflict: str) -> None:
+        """Commit `job`, turning a unique-index violation into `JobStateError`.
+
+        `uq_jobs_active_lock_path` is what enforces checkout exclusivity; this only names the
+        active job that holds `job.lock_path`, falling back to `conflict` when none does.
+        """
+        job_id, lock_path = job.job_id, job.lock_path
+        try:
+            session.commit()
+        except IntegrityError as exc:
+            session.rollback()
+            if lock_path is not None:
+                holder = session.exec(
+                    select(JobRecord.job_id).where(
+                        col(JobRecord.ended_at).is_(None),
+                        col(JobRecord.lock_path) == lock_path,
+                        col(JobRecord.job_id) != job_id,
+                    )
+                ).first()
+                if holder is not None:
+                    conflict = f"Checkout {lock_path} is already locked by active job {holder}"
+            raise JobStateError(conflict) from exc
 
     def create_job(
         self,
@@ -425,16 +437,8 @@ class Store:
             updated_at=now,
         )
         with self._write_session() as session:
-            if lock_path is not None:
-                self._require_lock_available(session, lock_path)
             session.add(job)
-            try:
-                session.commit()
-            except IntegrityError as exc:
-                session.rollback()
-                if lock_path is not None:
-                    self._require_lock_available(session, lock_path)
-                raise JobStateError(f"Job {job_id} already exists") from exc
+            self._commit_job(session, job, conflict=f"Job {job_id} already exists")
         return job
 
     def claim_target_path(self, job_id: UUID, path: Path) -> None:
@@ -446,18 +450,12 @@ class Store:
                 raise JobNotFoundError(f"Unknown job: {job_id}")
             if job.ended_at is not None:
                 raise JobStateError(f"Job {job_id} has already ended")
-            self._require_lock_available(session, resolved, exclude_job_id=job_id)
             job.target_path = resolved
             job.lock_path = resolved
             job.updated_at = utc_now()
-            try:
-                session.commit()
-            except IntegrityError as exc:
-                session.rollback()
-                self._require_lock_available(session, resolved, exclude_job_id=job_id)
-                raise JobStateError(
-                    f"Checkout {resolved} is already locked by another job"
-                ) from exc
+            self._commit_job(
+                session, job, conflict=f"Checkout {resolved} is already locked by another job"
+            )
 
     def get_job(self, job_id: UUID) -> JobRecord:
         with self._read_session() as session:

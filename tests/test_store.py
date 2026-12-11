@@ -264,20 +264,14 @@ def test_store_lock_path_exclusivity_and_claim_target_path(tmp_path: Path) -> No
         rec1 = store.get_job(j1)
         assert rec1.target_path == resolved_a and rec1.lock_path == resolved_a
 
-        ship_a = {
-            "workflow": "ship",
-            "input_json": "{}",
-            "target_path": resolved_a,
-            "lock_path": resolved_a,
-        }
         with pytest.raises(JobStateError, match=str(j1)):
             store.claim_target_path(j2, wt_a)
         with pytest.raises(JobStateError, match=str(j1)):
-            store.create_job(j3, **ship_a)
+            store.create_job(j3, workflow="ship", input_json="{}", lock_path=resolved_a)
 
         store.claim_target_path(j2, wt_b)
         store.mark_ended(j1)
-        store.create_job(j3, **ship_a)
+        store.create_job(j3, workflow="ship", input_json="{}", lock_path=resolved_a)
         assert store.get_job(j3).lock_path == resolved_a
         with pytest.raises(JobStateError, match="already ended"):
             store.claim_target_path(j1, wt_a)

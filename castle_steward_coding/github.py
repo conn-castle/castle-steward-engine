@@ -1,17 +1,14 @@
-"""Git lineage verification (`git -C`) and `gh` CLI PR readiness/merge/cleanup."""
+"""Git lineage verification (`git -C`) and `gh` CLI PR readiness/merge."""
 
 from __future__ import annotations
 
-import contextlib
-import fcntl
 import hashlib
 import os
 import subprocess
 import time
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Annotated, Any, Literal
-from uuid import UUID
 
 from pydantic import (
     BaseModel,
@@ -25,15 +22,13 @@ from pydantic import (
     ValidationError,
 )
 
-from castle_steward_engine import JobStateError, NonBlankStr
+from castle_steward_engine import NonBlankStr
 
 MergeMethod = Literal["squash", "merge", "rebase"]
 MergeMethodPreference = Literal["auto", "squash", "merge", "rebase"]
 PrCommentKind = Literal["thread", "review", "comment"]
 _NonEmptyStr = Annotated[str, StringConstraints(min_length=1)]
 SHORT_SHA_LENGTH = 12
-WORKTREES_REL_DIR = Path(".agent-layer/worktrees")
-_DEFAULT_BRANCH_FALLBACKS = ("main", "master")
 _REPO_LOCAL_GIT_ENV = frozenset(
     {
         "GIT_DIR",
@@ -462,12 +457,9 @@ def verify_commit_lineage(
     *,
     baseline_sha: str,
     require_new_commit: bool = True,
-    safe_worktree: bool = False,
 ) -> str:
     """Validate clean checkout and descendant Git lineage from `baseline_sha`."""
     try:
-        if safe_worktree:
-            require_safe_worktree(checkout)
         _require_clean_checkout(checkout)
         head = head_sha(checkout)
         if not is_ancestor(checkout, baseline_sha, head):
@@ -488,232 +480,6 @@ def _require_branch(checkout: Path) -> str:
     if branch == "HEAD":
         raise ValueError("Checkout is in detached HEAD state; check out a branch first.")
     return branch
-
-
-def _git_dirs(checkout: Path) -> tuple[Path, Path]:
-    git_dir, common_dir = run_git(
-        checkout, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"
-    ).stdout.splitlines()
-    return Path(git_dir).resolve(), Path(common_dir).resolve()
-
-
-def is_linked_worktree(checkout: Path) -> bool:
-    """Return True iff `checkout` is a linked Git worktree (not the primary checkout)."""
-    git_dir, common_dir = _git_dirs(checkout)
-    return git_dir != common_dir
-
-
-def primary_repo_root(checkout: Path) -> Path:
-    """Return the primary (main) repository root for `checkout` or a linked worktree."""
-    git_dir, common_dir = _git_dirs(checkout)
-    if git_dir == common_dir:
-        return checkout.resolve()
-    stanzas = run_git(checkout, "worktree", "list", "--porcelain").stdout.split("\n\n")
-    for stanza in stanzas:
-        lines = [line for line in stanza.splitlines() if line]
-        if lines and lines[0].startswith("worktree ") and "bare" not in lines:
-            return Path(lines[0].removeprefix("worktree ")).resolve()
-    if common_dir.name == ".git":
-        return common_dir.parent.resolve()
-    raise GitHubError(f"Could not locate primary repository root for linked worktree {checkout}")
-
-
-def origin_head_branch(checkout: Path) -> str | None:
-    """Return `origin/HEAD`'s target branch from the local remote-tracking symbolic ref."""
-    proc = run_git(checkout, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD", check=False)
-    if proc.returncode == 0 and (ref := proc.stdout.strip()).startswith("refs/remotes/origin/"):
-        return ref.removeprefix("refs/remotes/origin/")
-    return None
-
-
-def is_default_branch(checkout: Path, branch: str | None = None) -> bool:
-    """Return True iff `branch` (or current HEAD branch) is a protected default branch."""
-    name = current_branch(checkout) if branch is None else branch
-    if name in _DEFAULT_BRANCH_FALLBACKS:
-        return True
-    origin_head = origin_head_branch(checkout)
-    return origin_head is not None and name == origin_head
-
-
-def is_reusable_feature_worktree(checkout: Path) -> bool:
-    """Return True iff `checkout` is an existing linked Git worktree on a non-default branch."""
-    resolved = checkout.resolve()
-    if not resolved.is_dir():
-        return False
-    top = run_git(resolved, "rev-parse", "--show-toplevel", check=False)
-    if top.returncode != 0 or Path(top.stdout.strip()).resolve() != resolved:
-        return False
-    if not is_linked_worktree(resolved):
-        return False
-    branch = current_branch(resolved)
-    return branch != "HEAD" and not is_default_branch(resolved, branch)
-
-
-def should_create_worktree(checkout: Path) -> bool:
-    """Return True if `checkout` needs a fresh linked worktree, False if reusable as-is."""
-    if not is_linked_worktree(checkout):
-        return True
-    branch = current_branch(checkout)
-    if branch == "HEAD":
-        raise ValueError(
-            f"Linked worktree {checkout} is in detached HEAD state; "
-            "check out a feature branch or pass the repository root to create a new worktree."
-        )
-    return is_default_branch(checkout, branch)
-
-
-def require_safe_worktree(checkout: Path) -> str:
-    """Refuse mutating work on the primary checkout, detached HEAD, or a default branch."""
-    verified = verify_checkout_root(checkout)
-    if not is_linked_worktree(verified):
-        raise ValueError(
-            f"Refusing to run mutating work in primary repository checkout {verified}; "
-            "use a linked Git worktree on a non-default branch."
-        )
-    branch = _require_branch(verified)
-    if is_default_branch(verified, branch):
-        raise ValueError(
-            f"Refusing to run mutating work on default branch {branch!r} in {verified}; "
-            "use a linked Git worktree on a non-default branch."
-        )
-    return branch
-
-
-def worktree_dir_name(branch_name: str) -> str:
-    """Deterministically derive the linked worktree directory name from `branch_name`."""
-    return branch_name.replace("/", "-")
-
-
-def _ref_exists(repo: Path, ref: str) -> bool:
-    return run_git(repo, "show-ref", "--verify", "--quiet", ref, check=False).returncode == 0
-
-
-def _origin_branch_exists(repo: Path, branch: str) -> bool:
-    proc = run_git(
-        repo, "ls-remote", "--exit-code", "--heads", "origin", f"refs/heads/{branch}", check=False
-    )
-    if proc.returncode == 0:
-        return True
-    if proc.returncode == 2:
-        return False
-    detail = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
-    raise GitHubError(f"git ls-remote origin failed in {repo}: {detail}")
-
-
-def _resolve_origin_default_branch(repo: Path) -> str:
-    if run_git(repo, "remote", "get-url", "origin", check=False).returncode != 0:
-        raise GitHubError(
-            f"Repository {repo} has no 'origin' remote; "
-            "cannot fetch default branch to create a linked worktree."
-        )
-    if (head := origin_head_branch(repo)) is not None:
-        return head
-    proc = run_git(repo, "ls-remote", "--symref", "origin", "HEAD")
-    for line in proc.stdout.splitlines():
-        if line.startswith("ref: refs/heads/") and line.endswith("\tHEAD"):
-            return line.removeprefix("ref: refs/heads/").removesuffix("\tHEAD")
-    for candidate in _DEFAULT_BRANCH_FALLBACKS:
-        if _ref_exists(repo, f"refs/remotes/origin/{candidate}") or _ref_exists(
-            repo, f"refs/heads/{candidate}"
-        ):
-            return candidate
-    raise GitHubError(f"Could not determine default branch for origin in {repo}")
-
-
-@contextlib.contextmanager
-def _repo_worktree_lock(
-    common_dir: Path, *, check_stop: Callable[[], None] | None = None
-) -> Iterator[None]:
-    """Serialize per-repository fetch and worktree creation via advisory flock on `common_dir`."""
-    fd = os.open(str(common_dir), os.O_RDONLY)
-    try:
-        while True:
-            if check_stop is not None:
-                check_stop()
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                time.sleep(0.05)
-        try:
-            yield
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        os.close(fd)
-
-
-def _candidate_collides(repo_root: Path, branch: str, path: Path) -> bool:
-    return (
-        path.exists()
-        or path.is_symlink()
-        or _ref_exists(repo_root, f"refs/heads/{branch}")
-        or _ref_exists(repo_root, f"refs/remotes/origin/{branch}")
-        or _origin_branch_exists(repo_root, branch)
-    )
-
-
-def _select_worktree_target(
-    repo_root: Path,
-    *,
-    branch_name: str,
-    job_id: UUID,
-    claim_path: Callable[[Path], None] | None,
-) -> tuple[str, Path]:
-    job8 = job_id.hex[:8]
-    base_dir = worktree_dir_name(branch_name)
-    worktrees_root = repo_root / WORKTREES_REL_DIR
-    base_branch, base_path = branch_name, worktrees_root / base_dir
-    if not _candidate_collides(repo_root, base_branch, base_path):
-        if claim_path is None:
-            return base_branch, base_path
-        try:
-            claim_path(base_path)
-            return base_branch, base_path
-        except JobStateError:
-            pass
-    fallback_branch = f"{branch_name}-{job8}"
-    fallback_path = worktrees_root / f"{base_dir}-{job8}"
-    if _candidate_collides(repo_root, fallback_branch, fallback_path):
-        raise GitHubError(
-            f"Cannot create worktree: branch {fallback_branch!r} or directory {fallback_path} "
-            "already exists"
-        )
-    if claim_path is not None:
-        claim_path(fallback_path)
-    return fallback_branch, fallback_path
-
-
-def create_linked_worktree(
-    checkout: Path,
-    *,
-    branch_name: str,
-    job_id: UUID,
-    claim_path: Callable[[Path], None] | None = None,
-    check_stop: Callable[[], None] | None = None,
-) -> Path:
-    """Fetch `origin/<default-branch>` and create a clean linked worktree with collision guard."""
-    repo_root = primary_repo_root(checkout)
-    _, common_dir = _git_dirs(repo_root)
-    with _repo_worktree_lock(common_dir, check_stop=check_stop):
-        default_branch = _resolve_origin_default_branch(repo_root)
-        remote_ref = f"refs/remotes/origin/{default_branch}"
-        run_git(repo_root, "fetch", "origin", f"+refs/heads/{default_branch}:{remote_ref}")
-        cand_branch, cand_path = _select_worktree_target(
-            repo_root, branch_name=branch_name, job_id=job_id, claim_path=claim_path
-        )
-        cand_path.parent.mkdir(parents=True, exist_ok=True)
-        run_git(
-            repo_root,
-            "worktree",
-            "add",
-            "--no-track",
-            "-b",
-            cand_branch,
-            str(cand_path),
-            remote_ref,
-        )
-        return cand_path.resolve()
 
 
 def _parse_model[M: BaseModel](stdout: str, model: type[M], context: str) -> M:
@@ -752,11 +518,11 @@ def verify_shipped_pr(
 ) -> tuple[int, str]:
     """Verify clean checkout at `expected_head` and an open non-draft PR on GitHub at that SHA."""
     try:
-        branch = require_safe_worktree(checkout)
         _require_clean_checkout(checkout)
         head = head_sha(checkout)
         if head != expected_head:
             raise ValueError(f"Expected HEAD {expected_head!r}, but checkout HEAD is {head!r}.")
+        branch = _require_branch(checkout)
     except GitHubError as exc:
         raise ValueError(str(exc)) from exc
     try:
@@ -1278,113 +1044,18 @@ def verify_pr_merged(checkout: Path, pr: int, head: str) -> MergeResult:
     )
 
 
-def _delete_local_branch(repo: Path, branch: str) -> None:
-    if run_git(repo, "branch", "-d", branch, check=False).returncode != 0:
-        # Safe for squash-merged branches: PR is verified MERGED and local tip matches.
-        run_git(repo, "branch", "-D", branch)
-
-
-def _resolve_cleanup_target(
-    checkout: Path, *, remove_worktree: bool, fallback_repo: Path | None
-) -> tuple[Path, str | None]:
-    if not checkout.exists():
-        if remove_worktree and fallback_repo is not None and fallback_repo.is_dir():
-            return fallback_repo, None
-        raise GitHubError(f"Refusing to clean branch: checkout {checkout} does not exist")
-    verified = verify_checkout_root(checkout)
-    if not is_linked_worktree(verified):
-        raise ValueError(
-            f"Refusing to run cleanup in primary repository checkout {verified}; "
-            "use a linked Git worktree on a non-default branch."
-        )
-    branch = current_branch(verified)
-    if branch != "HEAD" and is_default_branch(verified, branch):
-        raise ValueError(
-            f"Refusing to run cleanup on default branch {branch!r} in {verified}; "
-            "use a linked Git worktree on a non-default branch."
-        )
-    return verified, branch
-
-
-def _require_cleanup_worktree_state(
-    checkout: Path, *, branch: str, merged_head_sha: str, remove_worktree: bool
-) -> None:
-    if dirty_status(checkout):
-        raise GitHubError(f"Refusing to clean branch: checkout {checkout} is dirty")
-    if branch == "HEAD":
-        if not remove_worktree and merged_head_sha and head_sha(checkout) == merged_head_sha:
-            return
-        raise ValueError("Checkout is in detached HEAD state; check out a branch first.")
-
-
-def _verify_merged_branch_tip(
-    git_target: Path, pr: int, head_branch: str, merged_head_sha: str
-) -> bool:
-    ref = f"refs/heads/{head_branch}"
-    if not _ref_exists(git_target, ref):
-        return False
+def merged_pr_head(checkout: Path, pr: int) -> tuple[str, str] | None:
+    """Return MERGED `pr`'s `(head_branch, head_sha)`, or None without a separate head branch."""
+    pr_view = _view_pr(checkout, pr)
+    if pr_view.state != "MERGED":
+        raise GitHubError(f"Refusing to clean branch: PR #{pr} is not MERGED")
+    head_branch = pr_view.headRefName or ""
+    if not head_branch or head_branch == pr_view.baseRefName:
+        return None
+    merged_head_sha = (pr_view.headRefOid or "").strip()
     if not merged_head_sha:
         raise GitHubError(
             f"Refusing to delete local branch {head_branch!r}: "
             f"merged PR #{pr} is missing headRefOid"
         )
-    local_tip = run_git(git_target, "rev-parse", ref).stdout.strip()
-    if local_tip != merged_head_sha:
-        raise GitHubError(
-            f"Refusing to delete local branch {head_branch!r}: "
-            f"tip {local_tip} != merged PR head {merged_head_sha}"
-        )
-    return True
-
-
-def _verify_worktree_matches_pr(checkout: Path, *, head_branch: str, merged_head_sha: str) -> None:
-    checked_out = current_branch(checkout)
-    tip = head_sha(checkout)
-    if checked_out != head_branch or tip != merged_head_sha:
-        raise GitHubError(
-            f"Refusing to remove worktree {checkout}: expected branch {head_branch!r} at "
-            f"{merged_head_sha}, found {checked_out!r} at {tip}"
-        )
-
-
-def cleanup_merged_branch(
-    checkout: Path,
-    pr: int,
-    *,
-    remove_worktree: bool = False,
-    fallback_repo: Path | None = None,
-) -> str | None:
-    """Safely delete the local PR branch (and engine-created linked worktree when requested)."""
-    git_target, branch = _resolve_cleanup_target(
-        checkout, remove_worktree=remove_worktree, fallback_repo=fallback_repo
-    )
-    pr_view = _view_pr(git_target, pr)
-    if pr_view.state != "MERGED":
-        raise GitHubError(f"Refusing to clean branch: PR #{pr} is not MERGED")
-    head_branch = pr_view.headRefName or ""
-    base_branch = pr_view.baseRefName or ""
-    merged_head_sha = (pr_view.headRefOid or "").strip()
-    if branch is not None:
-        _require_cleanup_worktree_state(
-            git_target,
-            branch=branch,
-            merged_head_sha=merged_head_sha,
-            remove_worktree=remove_worktree,
-        )
-    if not head_branch or head_branch == base_branch:
-        return None
-    if not _verify_merged_branch_tip(git_target, pr, head_branch, merged_head_sha):
-        return None
-
-    if branch is not None and remove_worktree:
-        _verify_worktree_matches_pr(
-            git_target, head_branch=head_branch, merged_head_sha=merged_head_sha
-        )
-        repo_root = primary_repo_root(git_target)
-        run_git(repo_root, "worktree", "remove", str(git_target))
-        git_target = repo_root
-    elif branch == head_branch:
-        run_git(git_target, "checkout", "--detach", "HEAD")
-
-    _delete_local_branch(git_target, head_branch)
-    return head_branch
+    return head_branch, merged_head_sha

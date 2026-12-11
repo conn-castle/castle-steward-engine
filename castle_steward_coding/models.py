@@ -539,12 +539,9 @@ class WorkflowState(BaseModel, ABC):
     def task_text(self) -> str | None: ...
 
     @property
-    def effective_checkout(self) -> Path:
+    def workdir(self) -> Path:
+        """Checkout where this job's agents and Git commands run."""
         return self.input.checkout
-
-    @property
-    def owns_worktree(self) -> bool:
-        return False
 
     @property
     def head(self) -> str | None:
@@ -728,18 +725,14 @@ class CodeState(CodeStateBase):
 
     input: CodeInput
     coordination: CoordinationAssessment | None = None  # Difficulty, rationale, and branch name
-    worktree: Path | None = None  # Effective linked worktree path (set by prepare_worktree)
-    worktree_created: bool = False  # True iff prepare_worktree created a new linked worktree
+    worktree: Path | None = None  # Linked worktree the job works in (set by prepare_worktree)
+    worktree_created: bool = False  # True iff prepare_worktree created `worktree`; else reused
     assignment: Assignment | None = None
     human_code_reviews: tuple[HumanCodeReview, ...] = ()  # Chronological human code reviews
 
     @property
-    def effective_checkout(self) -> Path:
-        return self.worktree if self.worktree is not None else self.input.checkout
-
-    @property
-    def owns_worktree(self) -> bool:
-        return self.worktree_created
+    def workdir(self) -> Path:
+        return self.worktree or self.input.checkout
 
     def needs_human_code_review(self) -> bool:
         assert self.setup is not None

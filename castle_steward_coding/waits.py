@@ -88,7 +88,7 @@ def ask_code_review_stuck(state: models.WorkflowState) -> waits.ChoiceWait:
         ),
         links=(
             waits.CommitDiff(
-                repo=state.effective_checkout,
+                repo=state.workdir,
                 base=rev.base_sha,
                 head=rev.head_sha,
                 label=f"Diff {base_short}..{head_short}",
@@ -185,7 +185,7 @@ def ask_human_code_review(state: models.CodeState) -> waits.CodeReviewWait:
             ),
         ),
         diff=waits.CommitDiff(
-            repo=state.effective_checkout,
+            repo=state.workdir,
             base=diff_base,
             head=head,
             label=f"Diff {diff_base_short}..{head_short}",

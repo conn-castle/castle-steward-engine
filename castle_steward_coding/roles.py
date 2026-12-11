@@ -7,7 +7,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field, JsonValue, StrictBool, StrictInt
 
-from castle_steward_coding import github, models, tools
+from castle_steward_coding import github, models, tools, worktree
 from castle_steward_engine import NonBlankStr, Role
 
 
@@ -17,7 +17,7 @@ class _CommitCheckContext(BaseModel):
     checkout: NonBlankStr
     baseline: NonBlankStr
     require_new_commit: StrictBool
-    safe_worktree: StrictBool = False
+    safe_worktree: StrictBool
 
 
 class _PrCheckContext(BaseModel):
@@ -30,17 +30,17 @@ class _PrCheckContext(BaseModel):
 
 def _check_commit(context: dict[str, JsonValue]) -> models.VerifiedCommit:
     ctx = _CommitCheckContext.model_validate(context)
+    if ctx.safe_worktree:
+        worktree.require_safe_worktree(Path(ctx.checkout))
     head = github.verify_commit_lineage(
-        Path(ctx.checkout),
-        baseline_sha=ctx.baseline,
-        require_new_commit=ctx.require_new_commit,
-        safe_worktree=ctx.safe_worktree,
+        Path(ctx.checkout), baseline_sha=ctx.baseline, require_new_commit=ctx.require_new_commit
     )
     return models.VerifiedCommit(head_sha=head)
 
 
 def _check_pr(context: dict[str, JsonValue]) -> models.VerifiedPr:
     ctx = _PrCheckContext.model_validate(context)
+    worktree.require_safe_worktree(Path(ctx.checkout))
     pr_number, head = github.verify_shipped_pr(
         Path(ctx.checkout), expected_head=ctx.expected_head, expected_pr=ctx.expected_pr
     )
@@ -99,7 +99,7 @@ def replace_latest_revision(state: models.WorkflowState, **changes: Any) -> dict
 
 def final_diff_update(state: models.WorkflowState, *, head: str | None = None) -> dict[str, Any]:
     """Measure the whole job so far, from its first baseline to `head` (or latest revision head)."""
-    checkout = state.effective_checkout
+    checkout = state.workdir
     base = state.revisions[0].base_sha
     target = head or revision_of(state).head_sha
     return {

@@ -6,6 +6,7 @@ import os
 import subprocess
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 from pydantic import BaseModel, ConfigDict, Field
@@ -122,21 +123,10 @@ def init_repo(
 
 
 def init_worktree(
-    tmp_path: Path,
-    name: str = "repo",
-    *,
-    gitignore_path: str | None = ".gitignore",
-    gitignore: str = "/.agent-layer/\n",
-    branch: str = "feat/task",
+    tmp_path: Path, name: str = "repo", *, branch: str = "feat/task", **repo_kwargs: Any
 ) -> Path:
     """Create a primary repo on `main` plus a linked feature worktree at `tmp_path / name`."""
-    main_repo = init_repo(
-        tmp_path,
-        f"{name}-main",
-        gitignore_path=gitignore_path,
-        gitignore=gitignore,
-        checkout_branch=None,
-    )
+    main_repo = init_repo(tmp_path, f"{name}-main", checkout_branch=None, **repo_kwargs)
     wt = tmp_path / name
     git(main_repo, "worktree", "add", "-b", branch, str(wt), "main")
     return wt
