@@ -149,11 +149,13 @@ describe("format and DAG helpers", () => {
 });
 
 describe("WarningsPanel", () => {
-  it("shows the raw count and expands repeated warnings with their individual timing", () => {
+  it.each([false, true])("shows the raw count and expands occurrences (same second: %s)", (sameSecond) => {
     const warnings: JobWarningEvent[] = [
-      ["probe_quota", "claude"], ["check_quota", "codex"], ["retry_probe", "claude"],
-    ].map(([node, provider], i) => ({
-      type: "job_warning", seq: i + 1, job_id: "j1", ts: `2026-01-01T00:00:0${i}.123Z`,
+      ["probe_quota", "claude", "00.123"],
+      ["check_quota", "codex", sameSecond ? "00.456" : "01.123"],
+      ["retry_probe", "claude", sameSecond ? "00.789" : "02.123"],
+    ].map(([node, provider, seconds], i) => ({
+      type: "job_warning", seq: i + 1, job_id: "j1", ts: `2026-01-01T00:00:${seconds}Z`,
       code: "quota_unavailable", message: "Quota unavailable", node, provider, details: {},
     }));
     render(<WarningsPanel warnings={warnings} open onToggle={vi.fn()} />);
@@ -165,7 +167,9 @@ describe("WarningsPanel", () => {
     const group = toggle.closest("details")!;
     expect(group.open).toBe(false);
     expect(within(toggle).getByText("×2")).toBeTruthy();
-    expect(within(toggle).getByText(`${formatClock(warnings[0].ts)} – ${formatClock(warnings[2].ts)}`)).toBeTruthy();
+    const firstClock = formatClock(warnings[0].ts);
+    const timeLabel = sameSecond ? firstClock : `${firstClock} – ${formatClock(warnings[2].ts)}`;
+    expect(within(toggle).getByText(timeLabel)).toBeTruthy();
     expect(within(rows[1].parentElement!).getByText("Check quota")).toBeTruthy();
 
     fireEvent.click(toggle);

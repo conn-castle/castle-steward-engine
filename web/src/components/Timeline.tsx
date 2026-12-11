@@ -77,6 +77,8 @@ export function WarningsPanel({
 function WarningRow({ warnings }: { warnings: JobWarningEvent[] }) {
   const first = warnings[0];
   const repeated = warnings.length > 1;
+  const firstClock = formatClock(first.ts);
+  const lastClock = repeated ? formatClock(warnings[warnings.length - 1].ts) : firstClock;
   const body = (
     <>
       <span className="tl-icon warn"><WarnIcon /></span>
@@ -88,8 +90,7 @@ function WarningRow({ warnings }: { warnings: JobWarningEvent[] }) {
           <span className="tl-chip">{first.code}</span>
           {repeated && <span className="tl-chip round">×{warnings.length}</span>}
           <span className="tl-time">
-            {formatClock(first.ts)}
-            {repeated && ` – ${formatClock(warnings[warnings.length - 1].ts)}`}
+            {firstClock === lastClock ? firstClock : `${firstClock} – ${lastClock}`}
           </span>
         </span>
       </span>
