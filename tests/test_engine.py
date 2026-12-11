@@ -233,6 +233,11 @@ def test_errors_nudge_empty_fanout_and_missing_workdir(tmp_path: Path) -> None:
         if ctx.active_turn.expects_tool == "submit_choice":
             if not ctx.is_continue:
                 return FakeTurnOutcome()
+            assert ctx.prompt == (
+                "Your turn ended without calling submit_choice. "
+                "Before you end your turn, you must call check_done "
+                "and it must confirm that you are done."
+            )
             if mode["nudge_submit"]:
                 ctx.call_tool("submit_choice", {"go": True, "note": "nudged"})
             return FakeTurnOutcome()
@@ -544,7 +549,11 @@ def test_check_only_completion_nudge_invalidation_and_inactive_tool(tmp_path: Pa
             )
             assert not sub_file.exists()
             return
-        assert "without verifying completion with check_done" in ctx.prompt
+        assert ctx.prompt == (
+            "Your turn ended without calling check_done. "
+            "Before you end your turn, you must call check_done "
+            "and it must confirm that you are done."
+        )
         live["ok"] = True
         live["value"] = "final"
         assert not ctx.call_tool("check_done", {}).is_error
