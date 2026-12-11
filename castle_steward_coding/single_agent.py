@@ -114,4 +114,5 @@ SINGLE_AGENT_CODE_WORKFLOW = Workflow(
     ),
     label=workflows.coding_label,
     diff=workflows.coding_diff,
+    stats=workflows.coding_stats,
 )

@@ -563,6 +563,7 @@ class Workflow:
     graph: Graph[Any]
     label: Callable[[Any], JobLabel] | None = None
     diff: Callable[[Any], CodeDiff | None] | None = None
+    stats: Callable[[Any], BaseModel] | None = None
 
     def __post_init__(self) -> None:
         if not self.name or not self.name.strip():
@@ -599,20 +600,36 @@ class Workflow:
             )
         return derived
 
+    def _validated_state(self, raw_state: BaseModel | dict[str, Any]) -> BaseModel:
+        return (
+            raw_state if isinstance(raw_state, self.state) else self.state.model_validate(raw_state)
+        )
+
     def resolve_diff(self, raw_state: BaseModel | dict[str, Any] | None) -> CodeDiff | None:
         """Derive an optional view-only `CodeDiff` target for `raw_state`."""
         if self.diff is None or not raw_state:
             return None
-        state = (
-            raw_state if isinstance(raw_state, self.state) else self.state.model_validate(raw_state)
-        )
-        derived = self.diff(state)
+        derived = self.diff(self._validated_state(raw_state))
         if derived is not None and not is_code_diff(derived):
             raise TypeError(
                 f"Workflow {self.name!r} diff callback must return CodeDiff or None, "
                 f"got {type(derived).__name__}"
             )
         return derived
+
+    def resolve_stats(
+        self, raw_state: BaseModel | dict[str, Any] | None
+    ) -> dict[str, JsonValue] | None:
+        """Derive optional workflow stats JSON for `raw_state` (None before first checkpoint)."""
+        if self.stats is None or not raw_state:
+            return None
+        derived = self.stats(self._validated_state(raw_state))
+        if not isinstance(derived, BaseModel):
+            raise TypeError(
+                f"Workflow {self.name!r} stats callback must return a BaseModel, "
+                f"got {type(derived).__name__}"
+            )
+        return derived.model_dump(mode="json")
 
     def describe(self) -> WorkflowDescription:
         """Return static graph topology and input JSON schema for this workflow."""

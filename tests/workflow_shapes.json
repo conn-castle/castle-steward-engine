@@ -19,7 +19,7 @@
       "simplify_pass",
       "triage_human_follow_up"
     ],
-    "state_schema_sha256": "ca729c1076a328fd"
+    "state_schema_sha256": "79c0165eeb96e2cc"
   },
   "code-and-ship": {
     "input_schema_sha256": "b567553fabe5d5ee",
@@ -50,7 +50,7 @@
       "triage_human_follow_up",
       "verify_merge"
     ],
-    "state_schema_sha256": "ba2ad34abb70e3e3"
+    "state_schema_sha256": "23917252232bc1c7"
   },
   "ship": {
     "input_schema_sha256": "e4580d45cd97ebb3",
@@ -66,7 +66,7 @@
       "ship_pr",
       "verify_merge"
     ],
-    "state_schema_sha256": "42224ac35e10d27b"
+    "state_schema_sha256": "ae6074778d4c40b6"
   },
   "single-agent-code": {
     "input_schema_sha256": "cc3eb9821e8eaf0f",
@@ -81,6 +81,6 @@
       "resolve_setup",
       "review_code"
     ],
-    "state_schema_sha256": "7c33ae1f8773c6e2"
+    "state_schema_sha256": "e1b68b376632438e"
   }
 }

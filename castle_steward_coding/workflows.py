@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -135,6 +136,75 @@ def coding_diff(state: models.CodeStateBase | models.ShipState) -> waits.CodeDif
     return waits.WorkingTreeDiff(repo=checkout, label="Working tree diff")
 
 
+def _finding_counts(state: models.WorkflowState) -> models.FindingCounts:
+    blocking = {f.id for review in state.code_reviews for f in review.blocking_findings}
+    dispositions = Counter(
+        response.disposition
+        for finding_id, response in state.latest_finding_responses().items()
+        if finding_id in blocking
+    )
+    return models.FindingCounts(
+        blocking=len(blocking),
+        non_blocking=sum(len(review.non_blocking_findings) for review in state.code_reviews),
+        fixed=dispositions["fixed"],
+        deferred=dispositions["deferred"],
+        disagreed=dispositions["disagreed"],
+    )
+
+
+def _pr_comment_counts(state: models.ShipStateBase) -> models.PrCommentCounts:
+    latest = {r.comment.id: r.disposition for r in state.pr_comment_responses}
+    # An answered comment that was edited afterward is open again, not resolved.
+    open_ids = {c.id for c in state.open_pr_comments()}
+    dispositions = Counter(d for comment_id, d in latest.items() if comment_id not in open_ids)
+    return models.PrCommentCounts(
+        total=len({c.id for c in state.pr_comments} | latest.keys()),
+        fixed=dispositions["fixed"],
+        deferred=dispositions["deferred"],
+        disagreed=dispositions["disagreed"],
+        open=len(open_ids),
+    )
+
+
+def coding_stats(state: models.WorkflowState) -> models.CodingWorkflowStats:
+    """Project dashboard metrics from a coding workflow state."""
+    difficulty = None
+    if isinstance(state, models.CodeStateBase) and state.coordination is not None:
+        difficulty = state.coordination.difficulty
+    elif isinstance(state, models.ShipState):
+        difficulty = state.input.difficulty
+    simplifier = state.assignment.simplifier if state.assignment else None
+    stage1 = state.revisions[0] if state.revisions else None
+    ship_state = state if isinstance(state, models.ShipStateBase) else None
+    pr = ship_state.pr if ship_state is not None else None
+    pr_url = next(
+        (
+            a.readiness.url
+            for a in (reversed(pr.attempts) if pr else ())
+            if a.readiness and a.readiness.url.strip()
+        ),
+        None,
+    )
+    return models.CodingWorkflowStats(
+        difficulty=difficulty,
+        coder_model=state.assignment.coder.model if state.assignment else None,
+        simplifier_model=simplifier.model if simplifier else None,
+        stage1_review_rounds=len({(r.revision, r.head_sha) for r in state.code_reviews}),
+        stage1_findings=_finding_counts(state),
+        stage3_fix_rounds=ship_state.pr_fix_rounds if ship_state is not None else 0,
+        pr_number=pr.number if pr is not None else None,
+        pr_url=pr_url,
+        pr_merged=bool(pr and pr.current.merge and pr.current.merge.status == "merged"),
+        pr_comments=_pr_comment_counts(ship_state)
+        if ship_state is not None
+        else models.PrCommentCounts(),
+        commit_count=state.commit_count,
+        pre_simplify_diff=stage1.pre_simplify_diff if stage1 else None,
+        post_simplify_diff=stage1.post_simplify_diff if stage1 else None,
+        final_diff=state.final_diff,
+    )
+
+
 CODE_AND_SHIP_WORKFLOW = Workflow(
     name="code-and-ship",
     input=models.CodeInput,
@@ -142,6 +212,7 @@ CODE_AND_SHIP_WORKFLOW = Workflow(
     graph=_build_code_and_ship_graph(),
     label=coding_label,
     diff=coding_diff,
+    stats=coding_stats,
 )
 CODE_WORKFLOW = Workflow(
     name="code",
@@ -150,6 +221,7 @@ CODE_WORKFLOW = Workflow(
     graph=_build_code_graph(),
     label=coding_label,
     diff=coding_diff,
+    stats=coding_stats,
 )
 SHIP_WORKFLOW = Workflow(
     name="ship",
@@ -158,4 +230,5 @@ SHIP_WORKFLOW = Workflow(
     graph=_build_ship_graph(),
     label=coding_label,
     diff=coding_diff,
+    stats=coding_stats,
 )

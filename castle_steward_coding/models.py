@@ -22,6 +22,7 @@ from pydantic import (
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from castle_steward_coding.github import (
+    DiffStats,
     MergeMethodPreference,
     MergeResult,
     PrComment,
@@ -329,7 +330,9 @@ class CodeRevision(BaseModel):
 
     base_sha: NonBlankStr  # Pre-revision commit SHA (lineage & diff base for verify/review/triage)
     head_sha: NonBlankStr  # Latest verified SHA (== base_sha at baseline before implement)
-    changed_lines: int | None = Field(default=None, ge=0)  # Stage 1 net lines changed
+    pre_simplify_sha: NonBlankStr | None = None  # head_sha when simplify_gate measured Stage 1
+    pre_simplify_diff: DiffStats | None = None  # base_sha..head when simplify_gate measured Stage 1
+    post_simplify_diff: DiffStats | None = None  # base_sha..head after simplify_pass, if it ran
     review_rounds: int = Field(default=0, ge=0)  # Completed review rounds since start or retry
     max_review_rounds: int | None = Field(default=None, ge=1)  # Optional per-revision round cap
     human_triage: HumanFollowUpTriage | None = None  # Post-human-review delta triage
@@ -525,6 +528,10 @@ class WorkflowState(BaseModel, ABC):
     review_escalations: AppendList[ReviewEscalationRecord] = Field(
         default_factory=list
     )  # Human escalations in the code-review loop
+
+    # --- Whole-job diff (first base_sha..head), re-recorded at ship, merge, and local completion
+    final_diff: DiffStats | None = None
+    commit_count: StrictInt | None = Field(default=None, ge=0)
 
     @property
     @abstractmethod
@@ -744,6 +751,7 @@ class ShipStateBase(WorkflowState):
     )  # Workflow-posted PR replies
     pr_decisions: AppendList[PrDecisionRecord] = Field(default_factory=list)  # Human PR decisions
     retries: RetryCounters = Field(default_factory=RetryCounters)  # Resolution & readiness counts
+    pr_fix_rounds: StrictInt = Field(default=0, ge=0)  # Completed resolve_pr_feedback turns
 
     @property
     def initial_pr_number(self) -> int | None:
@@ -889,3 +897,53 @@ class CodeReviewItem(BaseModel):
             blocking_findings=(*carried, *new_findings),
             non_blocking_findings=findings.non_blocking_findings,
         )
+
+
+_STATS_MODEL_CONFIG = ConfigDict(
+    extra="forbid", frozen=True, json_schema_serialization_defaults_required=True
+)
+
+
+class FindingCounts(BaseModel):
+    """Local code-review findings and the coder's latest disposition of the blocking ones."""
+
+    model_config = _STATS_MODEL_CONFIG
+
+    blocking: int = Field(default=0, ge=0)
+    non_blocking: int = Field(default=0, ge=0)
+    fixed: int = Field(default=0, ge=0)
+    deferred: int = Field(default=0, ge=0)
+    disagreed: int = Field(default=0, ge=0)
+
+
+class PrCommentCounts(BaseModel):
+    """PR comments split into unanswered (`open`) and the coder's latest disposition."""
+
+    model_config = _STATS_MODEL_CONFIG
+
+    total: int = Field(default=0, ge=0)
+    fixed: int = Field(default=0, ge=0)
+    deferred: int = Field(default=0, ge=0)
+    disagreed: int = Field(default=0, ge=0)
+    open: int = Field(default=0, ge=0)
+
+
+class CodingWorkflowStats(BaseModel):
+    """Statistics projected from a coding workflow's durable state."""
+
+    model_config = _STATS_MODEL_CONFIG
+
+    difficulty: Difficulty | None = None
+    coder_model: NonBlankStr | None = None
+    simplifier_model: NonBlankStr | None = None
+    stage1_review_rounds: int = Field(default=0, ge=0)
+    stage1_findings: FindingCounts = Field(default_factory=FindingCounts)
+    stage3_fix_rounds: int = Field(default=0, ge=0)
+    pr_number: int | None = None
+    pr_url: NonBlankStr | None = None
+    pr_merged: bool = False
+    pr_comments: PrCommentCounts = Field(default_factory=PrCommentCounts)
+    commit_count: int | None = None
+    pre_simplify_diff: DiffStats | None = None
+    post_simplify_diff: DiffStats | None = None
+    final_diff: DiffStats | None = None

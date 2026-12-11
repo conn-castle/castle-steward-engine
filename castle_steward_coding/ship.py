@@ -12,6 +12,7 @@ from castle_steward_coding import waits as coding_waits
 from castle_steward_coding.roles import (
     CODER,
     ORCHESTRATOR,
+    final_diff_update,
     revision_of,
     setup_of,
 )
@@ -146,7 +147,7 @@ def _step_verify_merge(state: models.ShipStateBase, _job: JobInfo) -> dict[str, 
     verified = github.verify_pr_merged(
         state.input.checkout, readiness.pr_number, readiness.head_sha
     )
-    return {"pr": pr.update_current(merge=verified)}
+    return {"pr": pr.update_current(merge=verified), **final_diff_update(state)}
 
 
 def _step_cleanup(state: models.ShipStateBase, job: JobInfo) -> dict[str, Any]:
@@ -254,7 +255,8 @@ def _on_pr_resolution(
     update: dict[str, Any] = {
         "retries": models.validated_replace(
             state.retries, auto_resolutions=state.retries.auto_resolutions + 1
-        )
+        ),
+        "pr_fix_rounds": state.pr_fix_rounds + 1,
     }
     if statuses:
         update["pr_comment_responses"] = statuses
@@ -263,6 +265,7 @@ def _on_pr_resolution(
             *state.revisions,
             models.CodeRevision(base_sha=revision_of(state).head_sha, head_sha=head),
         )
+        update.update(final_diff_update(state, head=head))
     return update
 
 
@@ -285,7 +288,8 @@ def add_ship_stage[S: models.ShipStateBase](g: Graph[S]) -> None:
             allowed_skills=setup_of(s).config.allowed_skills.coder,
         ),
         then=lambda s, r: {
-            "pr": models.PullRequest.ship(s.pr, number=r.pr_number, head_sha=r.head_sha)
+            "pr": models.PullRequest.ship(s.pr, number=r.pr_number, head_sha=r.head_sha),
+            **final_diff_update(s),
         },
     )
     g.step("post_pr_replies", _step_post_pr_replies)

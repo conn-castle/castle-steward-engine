@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 import uvicorn
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sse_starlette.sse import EventSourceResponse
 from starlette.applications import Starlette
@@ -130,6 +130,15 @@ class _WaitsQuery(BaseModel):
 
     group: str | None = None
     workflow: str | None = None
+
+
+class _StatsQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    group: str | None = None
+    workflow: str | None = None
+    since: AwareDatetime | None = None
+    until: AwareDatetime | None = None
 
 
 class _JobEventsQuery(BaseModel):
@@ -516,6 +525,17 @@ class _ApiHandlers:
         )
         return JSONResponse({"waits": [wait.model_dump(mode="json") for wait in waits]})
 
+    async def get_stats(self, request: Request) -> Response:
+        query = _validate_query(_StatsQuery, request)
+        rows = await run_in_threadpool(
+            self._supervisor.engine.stats,
+            group=query.group,
+            workflow=query.workflow,
+            since=query.since,
+            until=query.until,
+        )
+        return JSONResponse({"stats": [row.model_dump(mode="json") for row in rows]})
+
     async def _stream_events(self, request: Request) -> AsyncIterator[dict[str, str]]:
         loop, wake_event = asyncio.get_running_loop(), asyncio.Event()
 
@@ -618,6 +638,7 @@ def create_app(
             for action in ("pause", "resume", "abandon")
         ),
         Route("/api/waits", handlers.get_waits, methods=["GET"]),
+        Route("/api/stats", handlers.get_stats, methods=["GET"]),
         Route("/api/events", handlers.get_events, methods=["GET"]),
         Mount("/", app=_RevalidatingStaticFiles(directory=_UI_DIR, html=True)),
     ]

@@ -9,6 +9,7 @@ export const NON_ABANDONABLE = new Set(["completed", "abandoned", "abandoning"])
 export const SSE_TYPES = [
   "job_created",
   "job_started",
+  "job_queued",
   "job_waiting",
   "job_pausing",
   "job_paused",

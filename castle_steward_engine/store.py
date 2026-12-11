@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -434,10 +434,15 @@ class Store:
         phase: Phase | None = None,
         group: str | None = None,
         workflow: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
         limit: int | None = None,
         offset: int = 0,
     ) -> list[JobSummary]:
-        """List jobs with canonical phases derived directly from SQLite and per-job locks."""
+        """List jobs with canonical phases derived directly from SQLite and per-job locks.
+
+        `since` (inclusive) and `until` (exclusive) bound `created_at`.
+        """
         if offset < 0:
             raise ValueError(f"offset must be >= 0, got {offset}")
         if limit is not None and limit < 1:
@@ -447,6 +452,14 @@ class Store:
             stmt = stmt.where(col(JobRecord.group_name) == group)
         if workflow is not None:
             stmt = stmt.where(col(JobRecord.workflow) == workflow)
+        # `created_at` is always written by `utc_now()`, so UTC ISO-8601 strings sort by time.
+        for name, bound in (("since", since), ("until", until)):
+            if bound is not None and (bound.tzinfo is None or bound.utcoffset() is None):
+                raise ValueError(f"{name} must be timezone-aware")
+        if since is not None:
+            stmt = stmt.where(col(JobRecord.created_at) >= since.astimezone(UTC).isoformat())
+        if until is not None:
+            stmt = stmt.where(col(JobRecord.created_at) < until.astimezone(UTC).isoformat())
         stmt = stmt.order_by(col(JobRecord.created_at).desc(), col(JobRecord.job_id).desc())
         with self._read_session() as session:
             rows = list(session.exec(stmt).all())
@@ -566,9 +579,14 @@ class Store:
         return event
 
     def list_job_events(
-        self, job_id: UUID, *, after_seq: int = 0, limit: int | None = None
+        self,
+        job_id: UUID,
+        *,
+        after_seq: int = 0,
+        limit: int | None = None,
+        types: Collection[str] | None = None,
     ) -> list[EventRecord]:
-        """Return persisted event rows for `job_id` with `seq > after_seq`."""
+        """Return persisted event rows for `job_id` with `seq > after_seq`, optionally by type."""
         if after_seq < 0:
             raise ValueError(f"after_seq must be >= 0, got {after_seq}")
         if limit is not None and limit < 1:
@@ -578,6 +596,8 @@ class Store:
             .where(col(EventRecord.job_id) == job_id, col(EventRecord.seq) > after_seq)
             .order_by(col(EventRecord.seq).asc())
         )
+        if types is not None:
+            stmt = stmt.where(col(EventRecord.type).in_(types))
         if limit is not None:
             stmt = stmt.limit(limit)
         with self._read_session() as session:

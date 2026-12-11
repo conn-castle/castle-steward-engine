@@ -396,20 +396,42 @@ def is_ancestor(checkout: Path, ancestor: str, descendant: str) -> bool:
     )
 
 
-def diff_changed_lines(checkout: Path, base_sha: str, head_sha: str) -> int:
-    """Return total added + removed lines across all files in `base_sha..head_sha`."""
+class DiffStats(BaseModel):
+    """Size of a Git diff."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
+
+    files: StrictInt = Field(ge=0)
+    added: StrictInt = Field(ge=0)
+    deleted: StrictInt = Field(ge=0)
+
+    # A plain property: checkpoints round-trip `model_dump()` through `extra="forbid"`.
+    @property
+    def total(self) -> int:
+        return self.added + self.deleted
+
+
+def diff_stats(checkout: Path, base_sha: str, head_sha: str) -> DiffStats:
+    """Return files changed and lines added/deleted in `base_sha..head_sha`."""
     out = run_git(
         checkout, "diff", "--no-renames", "--numstat", "-z", f"{base_sha}..{head_sha}"
     ).stdout
-    total = 0
+    files = added = deleted = 0
     for entry in out.split("\x00"):
         if not entry:
             continue
-        added, removed, _path = entry.split("\t", 2)
-        if added == "-" or removed == "-":
-            continue
-        total += int(added) + int(removed)
-    return total
+        files += 1
+        file_added, file_deleted, _path = entry.split("\t", 2)
+        # Binary files report "-" for both counts.
+        if file_added != "-" and file_deleted != "-":
+            added += int(file_added)
+            deleted += int(file_deleted)
+    return DiffStats(files=files, added=added, deleted=deleted)
+
+
+def commit_count(checkout: Path, base_sha: str, head_sha: str) -> int:
+    """Return the number of commits in `base_sha..head_sha`."""
+    return int(run_git(checkout, "rev-list", "--count", f"{base_sha}..{head_sha}").stdout)
 
 
 def _require_clean_checkout(checkout: Path) -> None:

@@ -6,8 +6,10 @@ from pydantic import TypeAdapter
 from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
 from pydantic_core import core_schema
 
+from castle_steward_coding.models import CodingWorkflowStats
 from castle_steward_engine.events import RunEvent
 from castle_steward_engine.serve import AddDeviceRequest, DiscoveredPeer, ReplyRequest
+from castle_steward_engine.stats import JobStats
 from castle_steward_engine.status import JobStatus, JobSummary, OpenWait
 from castle_steward_engine.store import DeviceRecord
 from castle_steward_engine.waits import WaitReply
@@ -45,6 +47,8 @@ if __name__ == "__main__":
         DiscoveredPeer,
         JobSummary,
         JobStatus,
+        JobStats,
+        CodingWorkflowStats,
         OpenWait,
         WorkflowDescription,
     )

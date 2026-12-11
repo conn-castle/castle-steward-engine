@@ -81,6 +81,7 @@ class JobEvent(EventBase):
 
     type: Literal[
         "job_started",
+        "job_queued",
         "job_waiting",
         "job_pausing",
         "job_paused",

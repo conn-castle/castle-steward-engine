@@ -251,6 +251,7 @@ function TimelineRow({
       );
     }
     case "job_started":
+    case "job_queued":
     case "job_waiting":
     case "job_pausing":
     case "job_paused":

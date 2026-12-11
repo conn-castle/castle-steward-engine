@@ -73,6 +73,7 @@ if TYPE_CHECKING:
     from castle_steward_engine.fsutil import atomic_write_text
     from castle_steward_engine.job_dir import JobDir
     from castle_steward_engine.serve import ServeSettings
+    from castle_steward_engine.stats import JobStats
     from castle_steward_engine.status import (
         ActiveTurnInfo,
         CheckResult,
@@ -101,6 +102,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "JobDir": ("castle_steward_engine.job_dir", "JobDir"),
     "JobNotFoundError": ("castle_steward_engine.errors", "JobNotFoundError"),
     "JobStateError": ("castle_steward_engine.errors", "JobStateError"),
+    "JobStats": ("castle_steward_engine.stats", "JobStats"),
     "JobStatus": ("castle_steward_engine.status", "JobStatus"),
     "JobSummary": ("castle_steward_engine.status", "JobSummary"),
     "NoProviderConversationError": (
@@ -149,6 +151,7 @@ __all__ = [
     "JobLabel",
     "JobNotFoundError",
     "JobStateError",
+    "JobStats",
     "JobStatus",
     "JobSummary",
     "NoProviderConversationError",

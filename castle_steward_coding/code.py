@@ -12,6 +12,7 @@ from castle_steward_coding.roles import (
     CODER,
     ORCHESTRATOR,
     REVIEWER,
+    final_diff_update,
     replace_latest_revision,
     revision_of,
     setup_of,
@@ -189,6 +190,7 @@ def _on_human_review_response(
                 max_review_rounds=min(cfg.max_follow_up_review_rounds, cfg.max_code_review_rounds),
             ),
         )
+        update.update(final_diff_update(state, head=head))
     return update
 
 
@@ -196,8 +198,8 @@ def _step_simplify_gate(state: models.CodeStateBase, _job: JobInfo) -> dict[str,
     if state.revision != 0 or state.proceed_with_instructions_escalation() is not None:
         return {}
     rev = revision_of(state)
-    changed_lines = github.diff_changed_lines(state.input.checkout, rev.base_sha, rev.head_sha)
-    return replace_latest_revision(state, changed_lines=changed_lines)
+    diff = github.diff_stats(state.input.checkout, rev.base_sha, rev.head_sha)
+    return replace_latest_revision(state, pre_simplify_sha=rev.head_sha, pre_simplify_diff=diff)
 
 
 def _route_simplify_gate(state: models.CodeStateBase) -> str:
@@ -205,8 +207,8 @@ def _route_simplify_gate(state: models.CodeStateBase) -> str:
     threshold = setup_of(state).config.simplify_min_lines
     if (
         state.simplifier_agent() is not None
-        and rev.changed_lines is not None
-        and rev.changed_lines > threshold
+        and rev.pre_simplify_diff is not None
+        and rev.pre_simplify_diff.total > threshold
     ):
         return "simplify"
     return "proceed"
@@ -216,6 +218,11 @@ def _simplifier_agent(state: models.CodeStateBase) -> AgentSpec:
     simplifier = state.simplifier_agent()
     assert simplifier is not None
     return simplifier
+
+
+def _on_simplified(state: models.CodeStateBase, commit: models.VerifiedCommit) -> dict[str, Any]:
+    diff = github.diff_stats(state.input.checkout, revision_of(state).base_sha, commit.head_sha)
+    return replace_latest_revision(state, head_sha=commit.head_sha, post_simplify_diff=diff)
 
 
 def add_code_stage[S: models.CodeStateBase](
@@ -289,7 +296,7 @@ def add_code_stage[S: models.CodeStateBase](
                 workdir=s.input.checkout,
                 allowed_skills=setup_of(s).config.allowed_skills.coder,
             ),
-            then=lambda s, r: replace_latest_revision(s, head_sha=r.head_sha),
+            then=_on_simplified,
         )
 
     g.entry("resolve_setup")

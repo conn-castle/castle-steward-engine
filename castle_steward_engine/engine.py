@@ -8,6 +8,7 @@ import sqlite3
 import threading
 from collections.abc import Mapping
 from contextlib import suppress
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 from uuid import UUID, uuid4
@@ -40,6 +41,7 @@ from castle_steward_engine.events import (
     parse_run_event,
 )
 from castle_steward_engine.graph_builder import build_state_graph
+from castle_steward_engine.stats import ACTIVITY_EVENT_TYPES, JobStats, derive_job_stats
 from castle_steward_engine.status import (
     ActiveTurnInfo,
     CheckResult,
@@ -47,6 +49,7 @@ from castle_steward_engine.status import (
     DesiredState,
     DrainReason,
     JobStatus,
+    JobSummary,
     PendingWait,
     Phase,
     StartResult,
@@ -514,6 +517,7 @@ class Engine:
         post_snapshot = graph.get_state(config)
         self._prune_stale_waits(job_id, post_snapshot)
         if drain_reason == DrainReason.SHUTDOWN:
+            self._emit(job_id, JobEvent, type="job_queued")
             return self._status_from_snapshot(job_id, snapshot=post_snapshot, running=False)
 
         post_job = self.store.get_job(job_id)
@@ -525,6 +529,7 @@ class Engine:
             if _is_complete(post_snapshot):
                 return self._mark_completed_locked(job_id, post_snapshot)
         except WaitDetachedError:
+            self._emit(job_id, JobEvent, type="job_queued")
             return self._status_from_snapshot(job_id, snapshot=post_snapshot, running=False)
 
         status = self._status_from_snapshot(job_id, snapshot=post_snapshot, running=False)
@@ -532,6 +537,8 @@ class Engine:
             self._emit(job_id, JobEvent, type="job_paused")
         elif status.phase == Phase.WAITING:
             self._emit(job_id, JobEvent, type="job_waiting")
+        else:
+            self._emit(job_id, JobEvent, type="job_queued")
         return status
 
     def _record_run_failure(
@@ -659,6 +666,49 @@ class Engine:
                 "Ended job %s diff unavailable due to incompatible schema: %s", job_id, exc
             )
             return None
+
+    def _workflow_stats(self, job: JobSummary) -> dict[str, JsonValue] | None:
+        try:
+            workflow = self._get_workflow(job.workflow)
+            if workflow.stats is None:
+                return None
+            snapshot = self._get_graph(workflow).get_state(
+                cast(Any, self._thread_config(job.job_id))
+            )
+            return workflow.resolve_stats(snapshot.values)
+        except ValidationError as exc:
+            if job.ended_at is None:
+                raise
+            logger.warning("Ended job %s workflow stats unavailable: %s", job.job_id, exc)
+            return None
+        except WorkflowNotFoundError as exc:
+            logger.warning("Job %s workflow stats unavailable: %s", job.job_id, exc)
+            return None
+
+    def stats(
+        self,
+        *,
+        group: str | None = None,
+        workflow: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+    ) -> list[JobStats]:
+        """Derive statistics rows, newest first, for jobs created in `[since, until)`."""
+        now = datetime.now(UTC)
+        return [
+            derive_job_stats(
+                job,
+                (
+                    parse_run_event(e.payload_json)
+                    for e in self.store.list_job_events(job.job_id, types=ACTIVITY_EVENT_TYPES)
+                ),
+                now=now,
+                workflow_stats=self._workflow_stats(job),
+            )
+            for job in self.store.list_jobs(
+                group=group, workflow=workflow, since=since, until=until
+            )
+        ]
 
     def check_active_jobs(self) -> CheckResult:
         """Verify every active job's checkpoint loads cleanly against the current workflow code."""

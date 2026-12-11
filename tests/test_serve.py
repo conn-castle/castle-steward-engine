@@ -15,6 +15,7 @@ import time
 import urllib.request
 from contextlib import suppress
 from pathlib import Path
+from typing import cast
 from uuid import UUID, uuid4
 
 import pytest
@@ -196,6 +197,41 @@ def test_http_api_lifecycle_security_and_sse_replay(tmp_path: Path) -> None:
                         break
             reset_body = "\n".join(reset_lines)
             assert "event: reset" in reset_body and "malformed_last_event_id" in reset_body
+
+
+def test_stats_api_reports_rows_and_filters_by_scope_and_time_window(tmp_path: Path) -> None:
+    with Supervisor(
+        tmp_path / "st",
+        max_runners=1,
+        poll_interval_seconds=60.0,
+        workflows={"demo": _wait_workflow()},
+        spawner=lambda _job_id: _FakeHandle(rc=0),
+    ) as sup:
+        app = create_app(sup, settings=ServeSettings(poll_interval_seconds=60.0))
+        with TestClient(app, base_url="http://127.0.0.1") as client:
+            job_id = sup.engine.start("demo", {"name": "alpha"}).job_id
+            sup.engine.run(job_id)  # stops at the planned human wait
+
+            def _stats(**params: str) -> list[dict[str, object]]:
+                rows: list[dict[str, object]] = client.get("/api/stats", params=params).json()[
+                    "stats"
+                ]
+                return rows
+
+            (row,) = _stats(group="grp", workflow="demo")
+            assert (row["job_id"], row["title"], row["phase"], row["workflow_stats"]) == (
+                str(job_id),
+                "alpha",
+                "waiting",
+                None,
+            )
+            assert (row["planned_wait_count"], row["escalation_wait_count"]) == (1, 0)
+            assert cast(float, row["human_wait_seconds"]) > 0
+
+            created_at = cast(str, row["created_at"])
+            assert len(_stats(since=created_at)) == 1 and _stats(until=created_at) == []
+            assert _stats(group="other") == [] and _stats(workflow="other") == []
+            assert client.get("/api/stats?since=yesterday").status_code == 422
 
 
 def test_job_detail_exposes_persisted_target_path_before_first_checkpoint(tmp_path: Path) -> None:

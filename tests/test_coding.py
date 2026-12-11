@@ -34,6 +34,7 @@ from castle_steward_coding import (
     prompt_templates,
 )
 from castle_steward_coding.github import (
+    DiffStats,
     GitHubError,
     MergeMethodPreference,
     MergeResult,
@@ -51,8 +52,10 @@ from castle_steward_coding.models import (
     CodeReview,
     CodeReviewItem,
     CodeRevision,
+    CodingWorkflowStats,
     Finding,
     PrAttempt,
+    PrCommentCounts,
     PrCommentStatus,
     PrDecisionAction,
     PrDecisionRecord,
@@ -2431,6 +2434,18 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
         assert posted[0]["endpoint"].endswith("/pulls/51/comments/101/replies")
         assert posted[1]["endpoint"].endswith("/issues/51/comments")
 
+        (row,) = eng.stats()
+        ws = CodingWorkflowStats.model_validate(row.workflow_stats)
+        assert (row.phase, row.planned_wait_count, row.escalation_wait_count) == ("completed", 2, 0)
+        assert (ws.difficulty, ws.pr_number, ws.pr_merged, ws.stage3_fix_rounds) == (
+            "low",
+            51,
+            True,
+            2,
+        )
+        assert ws.pr_comments == PrCommentCounts(total=2, fixed=1, disagreed=1)
+        assert ws.commit_count == 1 and ws.final_diff == DiffStats(files=1, added=1, deleted=1)
+
     # Fix instructions expire after reply-only round; gate request_changes with
     # only an optional comment still requires a new commit
     r_esc, _, gh_esc, ship_esc = _ship_fixture(
@@ -3171,7 +3186,7 @@ def test_pr_decision_merge_certifies_snapshot_and_handles_pending_timeout(
 def test_simplify_pass_threshold_and_behavior(tmp_path: Path) -> None:
     def _run(
         name: str, *, lines: int, review_lines: int = 0, simplify_edits: bool
-    ) -> tuple[Any, int, str, str]:
+    ) -> tuple[CodingWorkflowStats, int, str, str]:
         repo = _init_repo(tmp_path, name, gitignore_path=None)
         reviewed_heads: list[str] = []
         simplify_agents: list[AgentSpec] = []
@@ -3223,27 +3238,35 @@ def test_simplify_pass_threshold_and_behavior(tmp_path: Path) -> None:
             assert st.phase == "completed" and st.state is not None
             state_dict = cast(dict[str, Any], st.state)
             final_head = state_dict["revisions"][0]["head_sha"]
+            assert state_dict["revisions"][0]["pre_simplify_sha"] == pre_simplify_head
             assert reviewed_heads and reviewed_heads[-1] == pre_simplify_head
             assigned = AgentSpec.model_validate(state_dict["assignment"]["simplifier"])
             assert assigned in (AgentProfiles().fable_high, AgentProfiles().carbon_high)
             assert all(a == assigned for a in simplify_agents)
-            return st, len(simplify_agents), pre_simplify_head, final_head
+            stats = CodingWorkflowStats.model_validate(eng.stats()[0].workflow_stats)
+            assert stats.simplifier_model == assigned.model
+            return stats, len(simplify_agents), pre_simplify_head, final_head
 
     # <= 50 net lines skips simplify_pass entirely
-    st_small, small_calls, small_pre, small_final = _run("small", lines=50, simplify_edits=False)
-    assert cast(dict[str, Any], st_small.state)["revisions"][0]["changed_lines"] == 50
-    assert small_calls == 0 and small_final == small_pre
+    small, small_calls, small_pre, small_final = _run("small", lines=50, simplify_edits=False)
+    assert small_calls == 0 and small_final == small_pre and small.post_simplify_diff is None
+    assert small.pre_simplify_diff == small.final_diff == DiffStats(files=1, added=50, deleted=0)
+    assert small.commit_count == 1
 
     # > 50 net lines runs simplify_pass after Stage 1 review (both no-op and simplifying commit)
-    _, noop_calls, noop_pre, noop_final = _run("noop", lines=51, simplify_edits=False)
+    noop, noop_calls, noop_pre, noop_final = _run("noop", lines=51, simplify_edits=False)
     assert noop_calls == 1 and noop_final == noop_pre
+    assert noop.post_simplify_diff == noop.pre_simplify_diff
 
     # Combined implement (30) + address_review (30) > 50 triggers simplify_pass after review
-    st_trim, trim_calls, trim_pre, trim_final = _run(
+    trim, trim_calls, trim_pre, trim_final = _run(
         "trim", lines=30, review_lines=30, simplify_edits=True
     )
     assert trim_calls == 1 and trim_final != trim_pre
-    assert cast(dict[str, Any], st_trim.state)["revisions"][0]["changed_lines"] == 60
+    assert trim.pre_simplify_diff == DiffStats(files=2, added=60, deleted=0)
+    assert trim.post_simplify_diff == trim.final_diff == DiffStats(files=2, added=31, deleted=0)
+    assert (trim.commit_count, trim.stage1_review_rounds) == (3, 2)
+    assert (trim.stage1_findings.blocking, trim.stage1_findings.fixed) == (1, 1)
 
 
 def test_unstable_readiness_ignores_failing_non_required_checks(

@@ -82,4 +82,18 @@ def revision_of(state: models.WorkflowState) -> models.CodeRevision:
 
 def replace_latest_revision(state: models.WorkflowState, **changes: Any) -> dict[str, Any]:
     updated = models.validated_replace(revision_of(state), **changes)
-    return {"revisions": (*state.revisions[:-1], updated)}
+    update: dict[str, Any] = {"revisions": (*state.revisions[:-1], updated)}
+    if "head_sha" in changes:
+        update.update(final_diff_update(state, head=updated.head_sha))
+    return update
+
+
+def final_diff_update(state: models.WorkflowState, *, head: str | None = None) -> dict[str, Any]:
+    """Measure the whole job so far, from its first baseline to `head` (or latest revision head)."""
+    checkout = state.input.checkout
+    base = state.revisions[0].base_sha
+    target = head or revision_of(state).head_sha
+    return {
+        "final_diff": github.diff_stats(checkout, base, target),
+        "commit_count": github.commit_count(checkout, base, target),
+    }
