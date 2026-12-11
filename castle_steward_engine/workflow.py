@@ -57,17 +57,18 @@ AppendList = Annotated[list[T], operator.add]
 
 
 class JobLabel(BaseModel):
-    """Display grouping, optional title, and optional target path derived from workflow input."""
+    """Display grouping, optional title, target path, and exclusive lock path."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
 
     group: NonBlankStr
     title: NonBlankStr | None = None
     target_path: NonBlankStr | None = None
+    lock_path: NonBlankStr | None = None
 
-    @field_validator("target_path", mode="before")
+    @field_validator("target_path", "lock_path", mode="before")
     @classmethod
-    def _coerce_target_path(cls, value: object) -> object:
+    def _coerce_path(cls, value: object) -> object:
         return str(value) if isinstance(value, Path) else value
 
 
@@ -207,6 +208,7 @@ class JobInfo:
     _warn_fn: Callable[[str, str, str | None, Mapping[str, JsonValue] | None], None] = field(
         repr=False, compare=False
     )
+    _claim_target_fn: Callable[[Path], None] = field(repr=False, compare=False)
 
     def available_agents(self, workdir: Path | None = None) -> dict[str, AvailableAgent]:
         """Return available agents reported by Agent Layer for `workdir`."""
@@ -230,6 +232,10 @@ class JobInfo:
     ) -> None:
         """Record a non-fatal structured warning event for this job."""
         self._warn_fn(code, message, provider, details)
+
+    def claim_target_path(self, path: Path) -> None:
+        """Atomically update display `target_path` and exclusively claim `lock_path`."""
+        self._claim_target_fn(path)
 
 
 @dataclass(frozen=True)

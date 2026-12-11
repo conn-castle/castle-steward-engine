@@ -19,6 +19,7 @@ def _build_code_and_ship_graph() -> Graph[models.CodeAndShipState]:
         on_review_limit="escalate_code_review_stuck",
         resolve_setup=code.step_resolve_code_and_ship_setup,
         assign_agents=code.step_assign_agents,
+        require_mirror=True,
     )
     review.add_review_escalation(g, after_review="human_review_gate")
     code.add_human_code_review_stage(g, after_human_review="ship_pr")
@@ -54,6 +55,7 @@ def build_single_agent_code_graph[S: models.CodeStateBase](
         assign_agents=assign_agents,
         allow_reviewer_fallback=False,
         enable_simplify=False,
+        enable_worktree=False,
     )
     return g
 
@@ -104,20 +106,35 @@ def coding_label(job_input: models._CheckoutInput) -> JobLabel:
                 branch = name
         pr = f"PR #{job_input.pr_number}" if job_input.pr_number is not None else None
         title = f"{pr} ({branch})" if pr and branch else pr or branch
-    return JobLabel(group=group, title=title, target_path=str(job_input.checkout))
+    lock_path = (
+        str(job_input.checkout)
+        if isinstance(job_input, (models.CodeInput, models.ShipInput))
+        and github.is_reusable_feature_worktree(job_input.checkout)
+        else None
+    )
+    return JobLabel(
+        group=group,
+        title=title,
+        target_path=str(job_input.checkout),
+        lock_path=lock_path,
+    )
 
 
 def coding_diff(state: models.CodeStateBase | models.ShipState) -> waits.CodeDiff | None:
     """Derive a view-only diff target for coding and ship workflow states."""
-    checkout = state.input.checkout
-    if not checkout.is_dir():
+    if isinstance(state, models.CodeState) and state.worktree is None:
+        return None
+    checkout = state.effective_checkout
+    worktree_present = checkout.is_dir()
+    commit_repo = checkout if worktree_present else state.input.checkout
+    if not commit_repo.is_dir():
         return None
     if isinstance(state, models.ShipState) and state.pr and state.pr.current.readiness:
         readiness = state.pr.current.readiness
         head = state.revisions[-1].head_sha if state.revisions else readiness.head_sha
         if readiness.base_branch and head:
             return waits.CommitDiff(
-                repo=checkout,
+                repo=commit_repo,
                 base=readiness.base_branch,
                 head=head,
                 merge_base=True,
@@ -128,11 +145,13 @@ def coding_diff(state: models.CodeStateBase | models.ShipState) -> waits.CodeDif
         head = state.revisions[-1].head_sha
         if head != base:
             return waits.CommitDiff(
-                repo=checkout,
+                repo=commit_repo,
                 base=base,
                 head=head,
                 label=f"Diff {github.short_sha(base)}..{github.short_sha(head)}",
             )
+    if not worktree_present:
+        return None
     return waits.WorkingTreeDiff(repo=checkout, label="Working tree diff")
 
 

@@ -17,6 +17,7 @@ class _CommitCheckContext(BaseModel):
     checkout: NonBlankStr
     baseline: NonBlankStr
     require_new_commit: StrictBool
+    require_safe_worktree: StrictBool = False
 
 
 class _PrCheckContext(BaseModel):
@@ -30,7 +31,10 @@ class _PrCheckContext(BaseModel):
 def _check_commit(context: dict[str, JsonValue]) -> models.VerifiedCommit:
     ctx = _CommitCheckContext.model_validate(context)
     head = github.verify_commit_lineage(
-        Path(ctx.checkout), baseline_sha=ctx.baseline, require_new_commit=ctx.require_new_commit
+        Path(ctx.checkout),
+        baseline_sha=ctx.baseline,
+        require_new_commit=ctx.require_new_commit,
+        enforce_safe_worktree=ctx.require_safe_worktree,
     )
     return models.VerifiedCommit(head_sha=head)
 
@@ -46,10 +50,15 @@ def _check_pr(context: dict[str, JsonValue]) -> models.VerifiedPr:
 ORCHESTRATOR = Role(
     name="orchestrator",
     tools={
-        "submit_assessment": tools.TaskAssessment,
+        "submit_assessment": tools.CoordinationAssessment,
         "submit_human_follow_up_triage": tools.HumanFollowUpTriage,
         "submit_gate_decision": tools.MergeGateDecision,
     },
+    can_ask_human=True,
+)
+SINGLE_AGENT_ORCHESTRATOR = Role(
+    name="orchestrator",
+    tools={"submit_assessment": tools.TaskAssessment},
     can_ask_human=True,
 )
 CODER = Role(
@@ -90,7 +99,7 @@ def replace_latest_revision(state: models.WorkflowState, **changes: Any) -> dict
 
 def final_diff_update(state: models.WorkflowState, *, head: str | None = None) -> dict[str, Any]:
     """Measure the whole job so far, from its first baseline to `head` (or latest revision head)."""
-    checkout = state.input.checkout
+    checkout = state.effective_checkout
     base = state.revisions[0].base_sha
     target = head or revision_of(state).head_sha
     return {

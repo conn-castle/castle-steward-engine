@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 
 from pydantic import (
     BaseModel,
@@ -17,6 +17,7 @@ from pydantic import (
     Field,
     StrictBool,
     StrictStr,
+    StringConstraints,
     ValidationInfo,
     model_validator,
 )
@@ -27,6 +28,16 @@ from castle_steward_engine import NonBlankStr
 
 Disposition = Literal["fixed", "deferred", "disagreed"]
 MergeGateOutcome = Literal["merge", "request_human_approval", "request_changes", "escalate"]
+_BRANCH_NAME_PATTERN = r"^[a-z][a-z0-9]*/[a-z0-9]+(?:-[a-z0-9]+)*$"
+BranchName = Annotated[
+    str,
+    StringConstraints(
+        strip_whitespace=True,
+        min_length=3,
+        max_length=60,
+        pattern=_BRANCH_NAME_PATTERN,
+    ),
+]
 
 STRICT_CONTEXT_CONFIG = ConfigDict(extra="forbid", frozen=True, strict=True)
 
@@ -42,6 +53,7 @@ class _LineageContext(BaseModel):
 
     checkout: NonBlankStr
     baseline: NonBlankStr
+    require_safe_worktree: StrictBool = False
 
 
 class _ReviewResponseContext(_LineageContext):
@@ -66,6 +78,18 @@ class TaskAssessment(BaseModel):
     difficulty: Difficulty = Field(description="How hard the task is to get right.")
     rationale: NonBlankStr = Field(
         description="Short explanation for your difficulty choice (1-2 sentences)."
+    )
+
+
+class CoordinationAssessment(TaskAssessment):
+    """Submit the task's difficulty classification and branch name."""
+
+    branch_name: BranchName = Field(
+        description=(
+            "Concise, self-documenting Git branch name in <type>/<kebab-slug> format "
+            "(e.g., feat/engine-owned-worktrees, fix/worktree-gitignore-coverage, "
+            "chore/upgrade-cli-pins); lowercase ASCII letters, digits, hyphens, max 60 chars."
+        )
     )
 
 
@@ -167,6 +191,7 @@ class ReviewResponseSubmission(BaseModel):
             Path(ctx.checkout),
             baseline_sha=ctx.baseline,
             require_new_commit=any(r.disposition == "fixed" for r in self.responses),
+            enforce_safe_worktree=ctx.require_safe_worktree,
         )
         return self
 
@@ -203,6 +228,7 @@ class PrResolutionSubmission(BaseModel):
             Path(ctx.checkout),
             baseline_sha=ctx.baseline,
             require_new_commit=require_new_commit,
+            enforce_safe_worktree=True,
         )
         return self
 
@@ -229,7 +255,10 @@ class HumanReviewResponse(BaseModel):
     def _check_lineage(self, info: ValidationInfo) -> HumanReviewResponse:
         ctx = _validate_ctx(info, _LineageContext)
         verify_commit_lineage(
-            Path(ctx.checkout), baseline_sha=ctx.baseline, require_new_commit=False
+            Path(ctx.checkout),
+            baseline_sha=ctx.baseline,
+            require_new_commit=False,
+            enforce_safe_worktree=True,
         )
         return self
 

@@ -25,7 +25,7 @@ from castle_steward_coding.routing import (
     Difficulty,
     RoutingPolicy,
 )
-from castle_steward_coding.tools import TaskAssessment
+from castle_steward_coding.tools import CoordinationAssessment, TaskAssessment
 from castle_steward_coding.workflows import (
     CODE_AND_SHIP_WORKFLOW,
     CODE_WORKFLOW,
@@ -45,6 +45,7 @@ __all__ = [
     "CodingConfig",
     "CodingConfigOverrides",
     "CodingSettings",
+    "CoordinationAssessment",
     "Difficulty",
     "FindingStatus",
     "MergeResult",

@@ -40,6 +40,7 @@ from castle_steward_coding.routing import (
 )
 from castle_steward_coding.tools import (
     CodeReviewFindings,
+    CoordinationAssessment,
     Disposition,
     FindingResponse,
     HumanFollowUpTriage,
@@ -538,6 +539,14 @@ class WorkflowState(BaseModel, ABC):
     def task_text(self) -> str | None: ...
 
     @property
+    def effective_checkout(self) -> Path:
+        return self.input.checkout
+
+    @property
+    def owns_worktree(self) -> bool:
+        return False
+
+    @property
     def head(self) -> str | None:
         return self.revisions[-1].head_sha if self.revisions else None
 
@@ -718,8 +727,19 @@ class CodeState(CodeStateBase):
     """Durable checkpoint state for `code`."""
 
     input: CodeInput
+    coordination: CoordinationAssessment | None = None  # Difficulty, rationale, and branch name
+    worktree: Path | None = None  # Effective linked worktree path (set by prepare_worktree)
+    worktree_created: bool = False  # True iff prepare_worktree created a new linked worktree
     assignment: Assignment | None = None
     human_code_reviews: tuple[HumanCodeReview, ...] = ()  # Chronological human code reviews
+
+    @property
+    def effective_checkout(self) -> Path:
+        return self.worktree if self.worktree is not None else self.input.checkout
+
+    @property
+    def owns_worktree(self) -> bool:
+        return self.worktree_created
 
     def needs_human_code_review(self) -> bool:
         assert self.setup is not None

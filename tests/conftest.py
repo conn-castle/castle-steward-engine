@@ -101,10 +101,12 @@ def init_repo(
     *,
     gitignore_path: str | None = ".gitignore",
     gitignore: str = "/.agent-layer/\n",
+    default_branch: str = "main",
+    checkout_branch: str | None = "feat/task",
 ) -> Path:
     repo = tmp_path / name
     repo.mkdir()
-    git(repo, "init", "-b", "main")
+    git(repo, "init", "-b", default_branch)
     (repo / "README.md").write_text("init\n", encoding="utf-8")
     files = ["README.md"]
     if gitignore_path is not None:
@@ -114,8 +116,56 @@ def init_repo(
         files.append(gitignore_path)
     git(repo, "add", *files)
     git(repo, "commit", "-m", "initial")
-    git(repo, "checkout", "-b", "feat/task")
+    if checkout_branch is not None:
+        git(repo, "checkout", "-b", checkout_branch)
     return repo
+
+
+def init_worktree(
+    tmp_path: Path,
+    name: str = "repo",
+    *,
+    gitignore_path: str | None = ".gitignore",
+    gitignore: str = "/.agent-layer/\n",
+    branch: str = "feat/task",
+) -> Path:
+    """Create a primary repo on `main` plus a linked feature worktree at `tmp_path / name`."""
+    main_repo = init_repo(
+        tmp_path,
+        f"{name}-main",
+        gitignore_path=gitignore_path,
+        gitignore=gitignore,
+        checkout_branch=None,
+    )
+    wt = tmp_path / name
+    git(main_repo, "worktree", "add", "-b", branch, str(wt), "main")
+    return wt
+
+
+def init_repo_with_origin(
+    tmp_path: Path,
+    name: str = "repo",
+    *,
+    default_branch: str = "main",
+    gitignore_path: str | None = ".gitignore",
+    gitignore: str = "/.agent-layer/\n",
+) -> tuple[Path, Path]:
+    """Create a primary repo on `default_branch` backed by a local bare `origin` remote."""
+    origin = tmp_path / f"{name}-origin.git"
+    origin.mkdir()
+    git(origin, "init", "--bare", "-b", default_branch)
+    repo = init_repo(
+        tmp_path,
+        name,
+        gitignore_path=gitignore_path,
+        gitignore=gitignore,
+        default_branch=default_branch,
+        checkout_branch=None,
+    )
+    git(repo, "remote", "add", "origin", str(origin))
+    git(repo, "push", "-u", "origin", default_branch)
+    git(repo, "remote", "set-head", "origin", default_branch)
+    return repo, origin
 
 
 def commit(repo: Path, filename: str, content: str, msg: str) -> str:

@@ -275,3 +275,28 @@ def test_single_agent_code_exits_at_review_cap_and_stall_without_escalating(
             reloaded = SingleAgentCodeState.model_validate(cast(dict[str, Any], st.state))
             assert reloaded.revisions[0].review_rounds == expected_rounds
             assert not (repo / ".agent-layer/cache/steward-engine" / str(jid)).exists()
+
+    # Runs directly in primary checkout on `main` without worktrees or requiring branch_name.
+    repo_main = _init_repo(tmp_path, "main-container", checkout_branch=None)
+    workdirs: list[Path] = []
+
+    def main_handler(ctx: FakeTurnContext) -> None:
+        workdirs.append(ctx.workdir)
+        t, chk = ctx.active_turn.expects_tool, ctx.active_turn.expects_check
+        if t == "submit_assessment":
+            ctx.call_tool(t, {"difficulty": "low", "rationale": "container run"})
+        elif chk == "commit":
+            _commit(repo_main, "fix.py", "ok = True\n", "fix")
+            assert not ctx.call_tool("check_done", {}).is_error
+        elif t == "submit_code_review":
+            ctx.call_tool(t, {"approved": True, "summary": "lgtm", "blocking_findings": []})
+
+    al_main = FakeAgentLayer(workflows, main_handler, available_agents=_CODEX_ONLY)
+    with Engine(state_dir=tmp_path / "st-main", agent_layer=al_main, workflows=workflows) as eng:
+        jid_main = eng.start(
+            "single-agent-code",
+            {"task": "Container fix", "checkout": repo_main, "agent": AgentSpec(agent="codex")},
+        ).job_id
+        assert eng.run(jid_main).phase == "completed"
+    assert workdirs and all(wd == repo_main.resolve() for wd in workdirs)
+    assert not (repo_main / ".agent-layer/worktrees").exists()
