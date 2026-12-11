@@ -1083,7 +1083,7 @@ def test_readiness_blocked_pending_transition_and_git_failure_validation(
         verify_shipped_pr(repo, expected_head=sha)
 
 
-def test_repair_rejects_noop_after_address_review_and_stop_interrupts_ci_polling(
+def test_repair_rejects_dirty_checkout_and_stop_interrupts_ci_polling(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo = _init_worktree(tmp_path)
@@ -1102,11 +1102,10 @@ def test_repair_rejects_noop_after_address_review_and_stop_interrupts_ci_polling
     )
     commit_step = 0
     addressed_sha = ""
-    noop_rejected = False
     gates = 0
 
     def handler(ctx: FakeTurnContext) -> None:
-        nonlocal commit_step, addressed_sha, noop_rejected, gates
+        nonlocal commit_step, addressed_sha, gates
         tool = ctx.active_turn.expects_tool
         check = ctx.active_turn.expects_check
         if tool == "submit_assessment":
@@ -1118,9 +1117,9 @@ def test_repair_rejects_noop_after_address_review_and_stop_interrupts_ci_polling
         elif tool == "submit_pr_resolution":
             commit_step += 1
             assert addressed_sha in ctx.prompt
-            noop = ctx.call_tool(tool, {"responses": []})
-            assert noop.is_error and "equals baseline" in noop.text.lower()
-            noop_rejected = True
+            (repo / "f.txt").write_text("in progress\n", encoding="utf-8")
+            dirty = ctx.call_tool(tool, {"responses": []})
+            assert dirty.is_error and "uncommitted changes" in dirty.text.lower()
             _commit(repo, "f.txt", "repaired\n", "repair")
             assert not ctx.call_tool(tool, {"responses": []}).is_error
         elif tool == "submit_review_response":
@@ -1185,7 +1184,6 @@ def test_repair_rejects_noop_after_address_review_and_stop_interrupts_ci_polling
         assert not t.is_alive()
         assert time.monotonic() - pause_started < 5.0
         assert holder["st"].phase == "paused"
-        assert noop_rejected is True
 
         eng.resume(jid)
         st_data = json.loads(gh_file.read_text())
@@ -1299,10 +1297,15 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
 
     rev0_repair = resolve_pr_feedback_prompt(st_rev0)
     assert "retry-note" in rev0_repair and str(tmp_path) not in rev0_repair
-    assert (
-        rev0_repair
-        == resolve_pr_feedback_prompt(st_rev0, require_new_commit=True)
-        != resolve_pr_feedback_prompt(st_rev0, require_new_commit=False)
+    assert all(
+        guidance in rev0_repair
+        for guidance in (
+            "gh run view <run-id> --log-failed",
+            "gh run rerun <run-id> --failed",
+            "`queued` or `in_progress` before submitting",
+            "PR title and description edits or review thread resolution",
+            f"For PR-only actions, leave `HEAD` at `{full_sha}`.",
+        )
     )
 
     revs1 = (
@@ -1902,7 +1905,7 @@ def test_review_and_response_tool_validation(tmp_path: Path) -> None:
         {"responses": [_d("r-1"), _d("r-2", "disagreed")]}, context=ctx_val
     )
 
-    # PrCommentStatus requires a reason for deferred/disagreed; contexts reject bool coercion.
+    # PrCommentStatus requires a reason for deferred/disagreed; contexts reject ID coercion.
     sample_comment = PrComment(
         kind="thread",
         github_id=1,
@@ -1915,15 +1918,14 @@ def test_review_and_response_tool_validation(tmp_path: Path) -> None:
     for disp in ("deferred", "disagreed"):
         with pytest.raises(ValidationError, match="requires a non-empty reason"):
             PrCommentStatus.model_validate({"comment": sample_comment, "disposition": disp})
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValidationError, match="known_comment_ids"):
         PrResolutionSubmission.model_validate(
             {"responses": []},
             context={
                 "checkout": str(repo),
                 "baseline": base,
                 "required_comment_ids": [],
-                "known_comment_ids": [],
-                "require_new_commit": "false",
+                "known_comment_ids": [1],
             },
         )
 
@@ -2231,18 +2233,16 @@ def test_pr_resolution_submission_validation(tmp_path: Path) -> None:
         "baseline": base,
         "required_comment_ids": ["thread-1"],
         "known_comment_ids": ["thread-1", "comment-2"],
-        "require_new_commit": False,
     }
     r1 = _pr_resp("thread-1", "deferred", "a")
-    for resps, extra, pat in (
-        ([], {}, "Missing disposition"),
-        ([r1, _pr_resp("thread-1", "disagreed", "a")], {}, "Duplicate"),
-        ([r1, _pr_resp("comment-99", "deferred", "a")], {}, "Unknown"),
-        ([_pr_resp("thread-1")], {}, "equals baseline"),
-        ([r1], {"require_new_commit": True}, "equals baseline"),
+    for resps, pat in (
+        ([], "Missing disposition"),
+        ([r1, _pr_resp("thread-1", "disagreed", "a")], "Duplicate"),
+        ([r1, _pr_resp("comment-99", "deferred", "a")], "Unknown"),
+        ([r1, _pr_resp("comment-2")], "equals baseline"),
     ):
         with pytest.raises(ValidationError, match=pat):
-            PrResolutionSubmission.model_validate({"responses": resps}, context={**ctx, **extra})
+            PrResolutionSubmission.model_validate({"responses": resps}, context=ctx)
     PrResolutionSubmission.model_validate({"responses": [r1]}, context=ctx)
 
 
@@ -2455,14 +2455,14 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
         assert ws.pr_comments == PrCommentCounts(total=2, fixed=1, disagreed=1)
         assert ws.commit_count == 1 and ws.final_diff == DiffStats(files=1, added=1, deleted=1)
 
-    # Fix instructions expire after reply-only round; gate request_changes with
-    # only an optional comment still requires a new commit
+    # Fix instructions expire after a reply-only round, and optional feedback can be deferred.
     r_esc, _, gh_esc, ship_esc = _ship_fixture(
         tmp_path,
         monkeypatch,
         "reply-only-esc",
         53,
         config={"max_auto_resolutions": 2},
+        checks=[{"name": "ci", "status": "COMPLETED", "conclusion": "FAILURE"}],
         review_threads=[_gh_thread(_gh_tcomment(30, "required thread"))],
         issue_comments=[_gh_comment(99, "optional fyi", user="carol")],
     )
@@ -2479,16 +2479,14 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
         esc_resolves += 1
         if esc_resolves == 1:
             assert "keep-scope-tight" in ctx.prompt
+            gh_state = json.loads(gh_esc.read_text())
+            gh_state["pending_views"] = gh_state["views"] + 1
+            gh_state["checks"][0]["conclusion"] = "SUCCESS"
+            gh_esc.write_text(json.dumps(gh_state))
             payload: dict[str, Any] = {"responses": [_pr_resp("thread-30", "deferred", "later")]}
         else:
             assert "keep-scope-tight" not in ctx.prompt
-            bypass = ctx.call_tool(
-                "submit_pr_resolution",
-                {"responses": [_pr_resp("comment-99", "deferred", "skip")]},
-            )
-            assert bypass.is_error and "equals baseline" in bypass.text.lower()
-            _commit(r_esc, "app.py", "a = 2\n", "fix")
-            payload = {"responses": []}
+            payload = {"responses": [_pr_resp("comment-99", "deferred", "skip")]}
         assert not ctx.call_tool("submit_pr_resolution", payload).is_error
 
     h_reply_esc = _make_coding_handler(
@@ -3312,20 +3310,27 @@ def test_unstable_readiness_ignores_failing_non_required_checks(
     assert merged.status == "merged"
 
     # 2. Failing non-required check + still-running check -> stays pending instead of failing early.
-    _install_fake_gh(
+    gh_pending = _install_fake_gh(
         tmp_path / "gh-pend",
         monkeypatch,
         _gh_pr_state(
             22,
             sha,
             mergeStateStatus="UNSTABLE",
-            checks=[*rest_checks, {"name": "mar", "status": "IN_PROGRESS", "conclusion": ""}],
+            pending_merge_state="UNSTABLE",
+            pending_views=2,
+            pending_checks=[*rest_checks, {"name": "mar", "status": "IN_PROGRESS"}],
+            checks=rest_checks,
             required_checks=[{"name": "ci", "state": "SUCCESS", "bucket": "pass"}],
         ),
     )
     pend = pr_readiness(repo, sha, pr_number=22)
     assert pend.ready is False and pend.pending is True
-    assert pend.reasons == ("check 'mar' is IN_PROGRESS",)
+    assert "check 'cli-upgrades-push' concluded FAILURE" in pend.reasons
+    assert "check 'mar' is IN_PROGRESS" in pend.reasons
+    settled = wait_for_readiness(repo, head=sha, pr_number=22, poll_seconds=0.01, timeout_seconds=1)
+    assert settled.ready is True and settled.pending is False
+    assert json.loads(gh_pending.read_text())["views"] == 3
 
     # 3. Fails closed when no required checks exist or a required check failed.
     for tag, expected_substr, extra in (

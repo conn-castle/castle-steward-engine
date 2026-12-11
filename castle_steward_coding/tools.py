@@ -64,7 +64,6 @@ class _ReviewResponseContext(_LineageContext):
 class _PrResolutionContext(_LineageContext):
     required_comment_ids: list[StrictStr]
     known_comment_ids: list[StrictStr]
-    require_new_commit: StrictBool
 
 
 def _validate_ctx[M: BaseModel](info: ValidationInfo, model_cls: type[M]) -> M:
@@ -218,14 +217,11 @@ class PrResolutionSubmission(BaseModel):
             known=ctx.known_comment_ids,
             label="PR comment",
         )
-        require_new_commit = ctx.require_new_commit or any(
-            r.disposition == "fixed" for r in self.responses
-        )
         require_safe_worktree(Path(ctx.checkout))
         verify_commit_lineage(
             Path(ctx.checkout),
             baseline_sha=ctx.baseline,
-            require_new_commit=require_new_commit,
+            require_new_commit=any(r.disposition == "fixed" for r in self.responses),
         )
         return self
 
@@ -236,7 +232,17 @@ class MergeGateDecision(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     decision: MergeGateOutcome = Field(description="Next action for the pull request.")
-    reason: NonBlankStr = Field(description="Concise rationale for the decision.")
+    reason: NonBlankStr = Field(
+        description=(
+            "Concise rationale for the decision. For 'escalate' or 'request_human_approval', "
+            "the human sees this directly above the dashboard decision buttons (Merge / Recheck, "
+            "Have coder fix or reply (1 turn), Stop workflow). Write 2-4 concise sentences in "
+            "plain English explaining what blocks merging or needs judgment. Explain that "
+            "Have coder fix or reply runs one coder turn with any instructions the human enters "
+            "and Merge / Recheck checks the PR again and merges if ready. Avoid dumping raw "
+            "commit SHAs, workflow job IDs, or GraphQL node IDs."
+        )
+    )
 
 
 class HumanReviewResponse(BaseModel):

@@ -410,22 +410,13 @@ def format_repair_reason(state: ShipStateBase, *, default: str = "") -> str:
     return format_repair_cause(cause) or default
 
 
-def resolve_pr_feedback_prompt(
-    state: ShipStateBase, *, require_new_commit: bool | None = None
-) -> str:
+def resolve_pr_feedback_prompt(state: ShipStateBase) -> str:
     assert state.pr is not None
-    if require_new_commit is None:
-        require_new_commit = state.requires_pr_repair_commit()
     open_comments = state.open_pr_comments()
     pr_comments = (
         tpl.PR_COMMENTS_SECTION.format(entries=_format_pr_comments(open_comments))
         if open_comments
         else None
-    )
-    commit_requirement = (
-        tpl.RESOLVE_PR_COMMIT_REQUIRED.format(head=state.head)
-        if require_new_commit
-        else tpl.RESOLVE_PR_COMMIT_OPTIONAL.format(head=state.head)
     )
     fallback_reason = (
         state.pr.current.verdict.reason
@@ -436,7 +427,6 @@ def resolve_pr_feedback_prompt(
         tpl.RESOLVE_PR_FEEDBACK,
         pr_number=state.pr.number,
         head=state.head,
-        commit_requirement=commit_requirement,
         reason=format_repair_reason(state, default=fallback_reason),
         pr_comments=pr_comments,
         human_instructions=_format_human_instructions(state.repair_instructions()),

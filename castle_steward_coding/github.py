@@ -707,7 +707,7 @@ def _eval_readiness(
         head_branch=pr.headRefName or "",
         base_branch=pr.baseRefName or "",
         ready=not reasons,
-        pending=bool(pending_reasons) and not failures,
+        pending=bool(pending_reasons),
         reasons=reasons,
     )
 

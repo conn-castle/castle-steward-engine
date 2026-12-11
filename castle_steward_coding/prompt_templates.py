@@ -140,8 +140,10 @@ Decide the next action for PR #{pr_number} at commit `{pr_head_sha}`. Inspect li
 
 - `merge` — The PR is mergeable at its exact current head, every required check and repository gate is green, any repo-specific PR policy criteria are met, the task and any human instructions are satisfied, and no valid in-scope blocking review finding remains unaddressed (non-blocking findings do not block merging).
 - `request_human_approval` — Technically ready to merge, but involves judgment or risk the agent cannot responsibly approve on the user's behalf (such as architectural choices with lasting consequences, subjective end-user changes, security/data/operational risk, or irreversible actions).
-- `request_changes` — A concrete, recoverable defect blocks merging that the coder can fix in a follow-up commit (failing required check, merge conflict, unmet requirement, policy gate violation, or unaddressed valid blocking review finding). Execution difficulty alone is not a reason to escalate.
-- `escalate` — Another incremental commit will not resolve the problem or requires human judgment/authority: the approach is unsound, requirements or tradeoffs need human input, an external or human-only gate blocks merging, or repeated repairs are not converging.
+- `request_changes` — The coder can address a concrete blocker, such as a code defect, merge conflict, or unmet requirement. Use this for recoverable PR actions too, such as rerunning a clearly transient CI failure, updating the PR body or verification notes, or resolving review threads when required by repository policy or requested by the human.
+- `escalate` — Progress needs human judgment or authority, an external gate blocks merging, or another coder turn is unlikely to help because the approach is unsound or repeated repairs have stalled.
+
+For `escalate` or `request_human_approval`, the dashboard shows your `reason` directly above the decision buttons (Merge / Recheck, Have coder fix or reply (1 turn), Stop workflow). Write 2-4 concise sentences in plain English explaining what blocks merging or needs judgment. Explain that **Have coder fix or reply** runs one coder turn with any instructions the human enters and **Merge / Recheck** checks the PR again and merges if ready. Avoid dumping raw commit SHAs, workflow job IDs, or GraphQL node IDs.
 
 Task:
 {task}
@@ -155,14 +157,14 @@ Call `submit_gate_decision`, then confirm with `check_done` before ending your t
 # Placeholders:
 #   pr_number          = 42
 #   head               = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
-#   commit_requirement = "Commit your fix on top of `f6e5d4c3...` (a new commit is required this round)."
 #   reason             = "PR not ready: check 'ci' concluded FAILURE"
 #   pr_comments        = "Open PR comments:\n- [thread-1] (required) alice, a.py:1:\n  Fix guard"  # optional, None when empty
 #   human_instructions = "Human instructions:\nFix the timeout in test_deploy_cli instead of skipping the test."  # optional, None when unset
 RESOLVE_PR_FEEDBACK = """
 Address what is keeping PR #{pr_number} from merging (blocking issues, failing checks, or open PR comments).
 
-- Diagnose and fix the root cause of any blocking defect or failing check rather than working around it; inspect CI logs on GitHub before choosing a fix.
+- Inspect failed CI logs on GitHub with `gh run view <run-id> --log-failed` before deciding whether to fix the root cause in code or rerun a flake. For a clearly unrelated transient CI failure, run `gh run rerun <run-id> --failed` and verify that the rerun reaches `queued` or `in_progress` before submitting so the next check sees the new attempt.
+- Use `gh` for PR title and description edits or review thread resolution when the human explicitly requests it or repository policy requires it.
 - If the branch has merge conflicts, fetch and merge the PR's base branch rather than rebasing so `{head}` stays an ancestor.
 - For open PR comments listed below: fix valid in-scope bugs and worthwhile nits cleanly without over-engineering; defer out-of-scope, pre-existing, or disproportionate refactors; disagree when a request is wrong or harmful.
 - Do not post PR comments on GitHub — your `submit_pr_resolution` responses are posted automatically.
@@ -175,7 +177,7 @@ Reason:
 
 {human_instructions}
 
-{commit_requirement} Do not push, amend, rebase, or rewind `{head}`, and leave the working tree clean. Call `submit_pr_resolution` with one response (`fixed`, `deferred`, or `disagreed`) for every required `[comment_id]` listed above, then call `check_done` before ending your turn.
+Commit code changes on top of `{head}`. The `fixed` disposition requires a new commit. For PR-only actions, leave `HEAD` at `{head}`. Do not push, amend, rebase, or rewind `{head}`, and leave the working tree clean. Call `submit_pr_resolution` with one response (`fixed`, `deferred`, or `disagreed`) for every required `[comment_id]` listed above, then call `check_done` before ending your turn.
 """
 
 # Placeholders:
@@ -222,13 +224,6 @@ Call `submit_human_follow_up_triage`, then confirm with `check_done` before endi
 REPAIR_CAUSE_READINESS_CHANGED = "PR readiness changed: {reasons}"
 REPAIR_CAUSE_PR_NOT_READY = "PR not ready: {reasons}"
 REPAIR_CAUSE_PR_COMMENTS = "Open PR comments: {reasons}"
-RESOLVE_PR_COMMIT_REQUIRED = (
-    "Commit your fix on top of `{head}` (a new commit is required this round)."
-)
-RESOLVE_PR_COMMIT_OPTIONAL = (
-    "If you make code changes (or mark any comment `fixed`), commit them on top of `{head}`; "
-    "if you are only deferring or disagreeing with PR comments, leave `HEAD` at `{head}`."
-)
 PR_COMMENTS_SECTION = "Open PR comments:\n{entries}"
 PR_COMMENT_HEADER = "- [{comment_id}] ({requirement}) {meta}:"
 PR_COMMENT_REQUIRED = "required"
