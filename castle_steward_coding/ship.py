@@ -155,13 +155,13 @@ def _step_cleanup(state: models.ShipStateBase, job: JobInfo) -> dict[str, Any]:
     merge = pr.current.merge
     assert readiness is not None and merge is not None
     checkout = state.workdir
+    if checkout.exists():
+        _remove_mirror_dir(checkout, setup_of(state).config.artifact_mirror_dir, job.job_id)
     # Only `code-and-ship` creates worktrees; `ship` always reuses the one it was given.
     created = isinstance(state, models.CodeAndShipState) and state.worktree_created
     cleaned = worktree.cleanup_merged_branch(
         checkout, readiness.pr_number, created_from=state.input.checkout if created else None
     )
-    if checkout.exists():
-        _remove_mirror_dir(checkout, setup_of(state).config.artifact_mirror_dir, job.job_id)
     updated_merge = models.validated_replace(merge, cleaned_branch=cleaned)
     return {"pr": pr.update_current(merge=updated_merge)}
 
