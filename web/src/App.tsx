@@ -100,11 +100,9 @@ function buildVisiblePool(devices: DeviceInfo[], deviceFilter: string | null): J
 function buildOldestWaitMap(devices: DeviceInfo[], deviceFilter: string | null): Map<string, number> {
   const map = new Map<string, number>();
   for (const dev of getActiveDevices(devices, deviceFilter)) {
-    const replyableJobIds = new Set(
-      dev.jobs.filter((job) => canReplyToWaits(job.phase)).map((job) => job.job_id),
-    );
+    const replyable = new Set(dev.jobs.filter((j) => canReplyToWaits(j.phase)).map((j) => j.job_id));
     for (const w of dev.openWaits) {
-      if (!replyableJobIds.has(w.job_id)) continue;
+      if (!replyable.has(w.job_id)) continue;
       const key = `${dev.id}:${w.job_id}`;
       const ts = Date.parse(w.opened_at);
       if (!Number.isNaN(ts) && (map.get(key) ?? Infinity) > ts) map.set(key, ts);

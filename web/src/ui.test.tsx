@@ -8,6 +8,7 @@ import { WaitDock } from "./components/WaitDock";
 import { computeDagLayout } from "./dag";
 import {
   buildTimelineItems,
+  canReplyToWaits,
   computeNodeRounds,
   humanizeNode,
   SSE_TYPES,
@@ -128,6 +129,9 @@ describe("format and DAG helpers", () => {
     expect(checkNode.className).toContain("selected");
     expect(checkNode.rounds).toBe(2);
     expect(layout!.nodes.find((n) => n.name === "escalate_pr_stuck")!.className).toContain("wait");
+    expect((["queued", "running", "paused", "waiting"] as const).every(canReplyToWaits)).toBe(true);
+    expect((["completed", "failed", "abandoned"] as const).some(canReplyToWaits)).toBe(false);
+    expect(computeDagLayout(wf, { ...job, phase: "abandoned" }, events, null)!.nodes[1].className).not.toContain("wait");
     const timeline = buildTimelineItems(events);
     expect(timeline).toHaveLength(1);
     expect(timeline[0].kind === "step-group" && timeline[0].steps).toHaveLength(2);
@@ -270,76 +274,36 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 describe("App lifecycle", () => {
-  it.each<[Phase, boolean]>([
-    ["waiting", true],
-    ["running", true],
-    ["paused", true],
-    ["completed", false],
-    ["failed", false],
-    ["abandoned", false],
-  ])("applies wait reply eligibility to %s jobs", async (phase, replyable) => {
+  it("excludes ended jobs from open-wait badges and hides reply controls", async () => {
     installMockEventSource();
-    const jobId = "11111111-1111-4111-8111-111111111111";
-    const title = "Ship dashboard";
-    const question = "How should we proceed?";
-    const pendingWait = {
-      wait_id: "w1",
-      node: "escalate_pr_stuck",
-      opened_at: "2026-01-01T00:00:05Z",
-      wait: { ...textWait(question), is_escalation: true },
-    };
-    const job: JobStatus = {
-      ...jobDefaults,
-      job_id: jobId,
-      workflow: "ship",
-      group: "repo",
-      title,
-      phase,
-      created_at: "2026-01-01T00:00:00Z",
-      updated_at: pendingWait.opened_at,
-      warning_count: 0,
-      pending_waits: [pendingWait],
-    };
-    const workflow: WorkflowDescription = {
-      ...workflowDefaults,
-      name: job.workflow,
-      entry_node: pendingWait.node,
-      nodes: [{ name: pendingWait.node, kind: "wait" }],
-      edges: [],
-    };
-    const events: RunEvent[] = [{
-      seq: 1, job_id: jobId, ts: pendingWait.opened_at, type: "wait_opened",
-      node: pendingWait.node, wait_id: pendingWait.wait_id, wait: pendingWait.wait,
-    }];
+    const wait = { wait_id: "w1", node: "ask_ok", opened_at: "2026-01-01T00:00:05Z", wait: { ...textWait("Proceed?"), is_escalation: true } };
+    const mkJob = (n: number, title: string, phase: Phase): JobStatus => ({
+      ...jobDefaults, job_id: `11111111-1111-4111-8111-11111111111${n}`, workflow: "ship", group: "repo",
+      title, phase, created_at: "2026-01-01T00:00:00Z", updated_at: wait.opened_at, warning_count: 0, pending_waits: [wait],
+    });
+    const jobs = [mkJob(1, "Failed ship", "failed"), mkJob(2, "Paused ship", "paused")];
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url === "/api/devices") return jsonResponse({ self: { name: "Local" }, devices: [] });
-      if (url === "/api/workflows") return jsonResponse({ workflows: [workflow] });
-      if (url.startsWith("/api/jobs?")) return jsonResponse({ jobs: [job] });
-      // The wait snapshot may predate a job's final phase.
-      if (url === "/api/waits") return jsonResponse({ waits: [{ ...pendingWait, job_id: jobId }] });
-      if (url === `/api/jobs/${jobId}`) return jsonResponse(job);
-      if (url.startsWith(`/api/jobs/${jobId}/events`)) return jsonResponse({ events });
-      return jsonResponse({}, 404);
+      if (url === "/api/workflows") return jsonResponse({ workflows: [] });
+      if (url.startsWith("/api/jobs?")) return jsonResponse({ jobs });
+      if (url === "/api/waits") return jsonResponse({ waits: jobs.map((j) => ({ ...wait, job_id: j.job_id })) });
+      if (url.includes("/events?")) return jsonResponse({ events: [] });
+      return jsonResponse(jobs.find((j) => url === `/api/jobs/${j.job_id}`) ?? {});
     }));
 
     render(<App />);
-    await screen.findByRole("heading", { name: title });
-    const row = within(screen.getByRole("region", { name: "Job list" }))
-      .getByRole("button", { name: new RegExp(title) });
-    expect(row.querySelector(".row-age")?.classList.contains("urgent")).toBe(replyable);
-    const waitingNav = screen.getByRole("button", { name: /Waiting on You/i });
-    expect(waitingNav.querySelector(".nav-count")?.textContent).toBe(phase === "waiting" ? "1" : "0");
-    expect(Boolean(screen.queryByRole("region", { name: "Reply to open wait" }))).toBe(replyable);
-    expect(Boolean(screen.queryByRole("button", { name: "Reply ↓" }))).toBe(replyable);
-
-    fireEvent.click(screen.getByRole("button", { name: "DAG" }));
-    const node = screen.getByRole("button", { name: /Escalate PR stuck \(wait\)/i });
-    expect(node.classList.contains("wait")).toBe(replyable);
-    fireEvent.click(node);
-    const thread = within(screen.getByRole("region", { name: "Job detail" }).querySelector(".thread")!);
-    expect(Boolean(thread.queryByText(question))).toBe(!replyable);
-    expect(Boolean(thread.queryByText(/is shown in the reply dock below/))).toBe(replyable);
+    await screen.findByRole("heading", { name: "Failed ship" });
+    const list = within(screen.getByRole("region", { name: "Job list" }));
+    expect(screen.getByRole("button", { name: /Waiting on You/i }).querySelector(".nav-count")?.textContent).toBe("0");
+    expect(list.getByRole("button", { name: /Failed ship/ }).querySelector(".row-age.urgent")).toBeNull();
+    expect(list.getByRole("button", { name: /Paused ship/ }).querySelector(".row-age.urgent")).not.toBeNull();
+    expect(screen.queryByRole("region", { name: "Reply to open wait" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reply ↓" })).toBeNull();
+    fireEvent.click(list.getByRole("button", { name: /Paused ship/ }));
+    await screen.findByRole("heading", { name: "Paused ship" });
+    expect(screen.getByRole("region", { name: "Reply to open wait" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Reply ↓" })).toBeTruthy();
   });
 
   it("opens SSE and fetches jobs once on ready, including after adding a remote device", async () => {
@@ -540,7 +504,7 @@ describe("Markdown and active-wait thread filtering", () => {
         wait: textWait("Live wait question"),
       },
     ];
-    render(
+    const { rerender } = render(
       <TimelineThread
         events={events}
         job={job}
@@ -552,6 +516,10 @@ describe("Markdown and active-wait thread filtering", () => {
     );
     expect(screen.getByText("Answered wait question")).toBeTruthy();
     expect(screen.queryByText("Live wait question")).toBeNull();
+    rerender(<TimelineThread events={events} job={{ ...job, phase: "abandoned" }} nodeFilter="escalate_pr_stuck" eventsTruncated={false} scrollForceSeq={0} onViewArtifact={vi.fn()} />);
+    expect(screen.getByText("Live wait question")).toBeTruthy();
+    rerender(<TimelineThread events={[]} job={{ ...job, phase: "completed" }} nodeFilter="escalate_pr_stuck" eventsTruncated={false} scrollForceSeq={0} onViewArtifact={vi.fn()} />);
+    expect(screen.queryByText(/is shown in the reply dock below/)).toBeNull();
   });
 
   it("collapses consecutive completed steps into an expandable group while keeping running steps visible", () => {

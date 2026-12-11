@@ -7,7 +7,6 @@ export const RESUMABLE = new Set(["paused", "failed"]);
 export const NON_ABANDONABLE = new Set(["completed", "abandoned", "abandoning"]);
 
 export function canReplyToWaits(phase: Phase): boolean {
-  // Failed jobs stay in the Active list because they can be resumed.
   return !TERMINAL.has(phase) && phase !== "failed";
 }
 
