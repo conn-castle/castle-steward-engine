@@ -236,11 +236,9 @@ class MergeGateDecision(BaseModel):
         description=(
             "Concise rationale for the decision. For 'escalate' or 'request_human_approval', "
             "the human sees this directly above the dashboard decision buttons (Merge / Recheck, "
-            "Have coder fix or reply (1 turn), Stop workflow). Write 2-4 concise sentences in "
-            "plain English explaining what blocks merging or needs judgment. Explain that "
-            "Have coder fix or reply runs one coder turn with any instructions the human enters "
-            "and Merge / Recheck checks the PR again and merges if ready. Avoid dumping raw "
-            "commit SHAs, workflow job IDs, or GraphQL node IDs."
+            "Have coder fix or reply (1 turn), Stop workflow): write 2-4 plain-English sentences "
+            "on what blocks merging or needs judgment and what Have coder fix or reply vs. "
+            "Merge / Recheck will do, without raw commit SHAs, workflow job IDs, or GraphQL IDs."
         )
     )
 

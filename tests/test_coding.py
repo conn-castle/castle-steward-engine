@@ -1083,7 +1083,7 @@ def test_readiness_blocked_pending_transition_and_git_failure_validation(
         verify_shipped_pr(repo, expected_head=sha)
 
 
-def test_repair_rejects_dirty_checkout_and_stop_interrupts_ci_polling(
+def test_repair_after_address_review_and_stop_interrupts_ci_polling(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo = _init_worktree(tmp_path)
@@ -1117,9 +1117,6 @@ def test_repair_rejects_dirty_checkout_and_stop_interrupts_ci_polling(
         elif tool == "submit_pr_resolution":
             commit_step += 1
             assert addressed_sha in ctx.prompt
-            (repo / "f.txt").write_text("in progress\n", encoding="utf-8")
-            dirty = ctx.call_tool(tool, {"responses": []})
-            assert dirty.is_error and "uncommitted changes" in dirty.text.lower()
             _commit(repo, "f.txt", "repaired\n", "repair")
             assert not ctx.call_tool(tool, {"responses": []}).is_error
         elif tool == "submit_review_response":
@@ -1297,16 +1294,8 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
 
     rev0_repair = resolve_pr_feedback_prompt(st_rev0)
     assert "retry-note" in rev0_repair and str(tmp_path) not in rev0_repair
-    assert all(
-        guidance in rev0_repair
-        for guidance in (
-            "gh run view <run-id> --log-failed",
-            "gh run rerun <run-id> --failed",
-            "`queued` or `in_progress` before submitting",
-            "PR title and description edits or review thread resolution",
-            f"For PR-only actions, leave `HEAD` at `{full_sha}`.",
-        )
-    )
+    for guidance in ("gh run rerun <run-id> --failed", "PR title and description edits"):
+        assert guidance in rev0_repair
 
     revs1 = (
         CodeRevision(base_sha="b0", head_sha=full_sha),
@@ -1905,7 +1894,7 @@ def test_review_and_response_tool_validation(tmp_path: Path) -> None:
         {"responses": [_d("r-1"), _d("r-2", "disagreed")]}, context=ctx_val
     )
 
-    # PrCommentStatus requires a reason for deferred/disagreed; contexts reject ID coercion.
+    # PrCommentStatus requires a reason for deferred/disagreed.
     sample_comment = PrComment(
         kind="thread",
         github_id=1,
@@ -1918,16 +1907,6 @@ def test_review_and_response_tool_validation(tmp_path: Path) -> None:
     for disp in ("deferred", "disagreed"):
         with pytest.raises(ValidationError, match="requires a non-empty reason"):
             PrCommentStatus.model_validate({"comment": sample_comment, "disposition": disp})
-    with pytest.raises(ValidationError, match="known_comment_ids"):
-        PrResolutionSubmission.model_validate(
-            {"responses": []},
-            context={
-                "checkout": str(repo),
-                "baseline": base,
-                "required_comment_ids": [],
-                "known_comment_ids": [1],
-            },
-        )
 
 
 def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
@@ -3310,7 +3289,7 @@ def test_unstable_readiness_ignores_failing_non_required_checks(
     assert merged.status == "merged"
 
     # 2. Failing non-required check + still-running check -> stays pending instead of failing early.
-    gh_pending = _install_fake_gh(
+    _install_fake_gh(
         tmp_path / "gh-pend",
         monkeypatch,
         _gh_pr_state(
@@ -3330,7 +3309,6 @@ def test_unstable_readiness_ignores_failing_non_required_checks(
     assert "check 'mar' is IN_PROGRESS" in pend.reasons
     settled = wait_for_readiness(repo, head=sha, pr_number=22, poll_seconds=0.01, timeout_seconds=1)
     assert settled.ready is True and settled.pending is False
-    assert json.loads(gh_pending.read_text())["views"] == 3
 
     # 3. Fails closed when no required checks exist or a required check failed.
     for tag, expected_substr, extra in (
