@@ -181,21 +181,21 @@ def _on_review_failed(item: models.CodeReviewItem, exc: TurnFailedError) -> dict
     }
 
 
-def _address_review_turn(state: models.WorkflowState, *, require_safe_worktree: bool) -> Turn:
+def _address_review_turn(state: models.WorkflowState, *, safe_worktree: bool) -> Turn:
     checkout = state.effective_checkout
-    if require_safe_worktree:
+    if safe_worktree:
         github.require_safe_worktree(checkout)
-    context: dict[str, Any] = {
-        "checkout": str(checkout),
-        "baseline": state.head,
-        "finding_ids": [f.id for r in state.blocking_code_reviews() for f in r.blocking_findings],
-    }
-    if require_safe_worktree:
-        context["require_safe_worktree"] = True
     return Turn(
         session="coder",
         prompt=prompts.address_review_prompt(state),
-        context=context,
+        context={
+            "checkout": str(checkout),
+            "baseline": state.head,
+            "finding_ids": [
+                f.id for r in state.blocking_code_reviews() for f in r.blocking_findings
+            ],
+            "safe_worktree": safe_worktree,
+        },
         agent=state.coder_agent(),
         workdir=checkout,
         allowed_skills=setup_of(state).config.allowed_skills.coder,
@@ -208,7 +208,7 @@ def add_code_review_loop[S: models.WorkflowState](
     after_review: str,
     on_limit: str,
     allow_reviewer_fallback: bool = True,
-    require_safe_worktree: bool = True,
+    safe_worktree: bool = True,
 ) -> None:
     # Fan-out anchor node; only reconciles blocked/burned reviewers when fallback is enabled.
     g.step(
@@ -240,7 +240,7 @@ def add_code_review_loop[S: models.WorkflowState](
         "address_review",
         role=CODER,
         expects=tools.ReviewResponseSubmission,
-        ask=lambda s: _address_review_turn(s, require_safe_worktree=require_safe_worktree),
+        ask=lambda s: _address_review_turn(s, safe_worktree=safe_worktree),
         then=_on_review_response,
     )
     g.fan_out("dispatch_code_review", "review_code", models.CodeReviewItem, _code_review_items)

@@ -193,13 +193,8 @@ def step_assign_agents(state: models.CodeState, job: JobInfo) -> dict[str, Any]:
     return {"assignment": assignment}
 
 
-def _step_record_baseline(
-    state: models.CodeStateBase, _job: JobInfo, *, enforce_safe_worktree: bool
-) -> dict[str, Any]:
-    checkout = state.effective_checkout
-    if enforce_safe_worktree:
-        github.require_safe_worktree(checkout)
-    sha = github.head_sha(checkout)
+def _step_record_baseline(state: models.CodeStateBase, _job: JobInfo) -> dict[str, Any]:
+    sha = github.head_sha(state.effective_checkout)
     return {"revisions": (models.CodeRevision(base_sha=sha, head_sha=sha),)}
 
 
@@ -291,22 +286,20 @@ def _commit_turn(
     prompt: str,
     agent: AgentSpec,
     require_new_commit: bool,
-    enable_worktree: bool,
+    safe_worktree: bool,
 ) -> Turn:
     checkout = state.effective_checkout
-    if enable_worktree:
+    if safe_worktree:
         github.require_safe_worktree(checkout)
-    context: dict[str, Any] = {
-        "checkout": str(checkout),
-        "baseline": state.head,
-        "require_new_commit": require_new_commit,
-    }
-    if enable_worktree:
-        context["require_safe_worktree"] = True
     return Turn(
         session=session,
         prompt=prompt,
-        context=context,
+        context={
+            "checkout": str(checkout),
+            "baseline": state.head,
+            "require_new_commit": require_new_commit,
+            "safe_worktree": safe_worktree,
+        },
         agent=agent,
         workdir=checkout,
         allowed_skills=setup_of(state).config.allowed_skills.coder,
@@ -319,11 +312,7 @@ def _address_human_review_turn(state: models.CodeState) -> Turn:
     return Turn(
         session="coder",
         prompt=prompts.address_human_review_prompt(state),
-        context={
-            "checkout": str(checkout),
-            "baseline": state.head,
-            "require_safe_worktree": True,
-        },
+        context={"checkout": str(checkout), "baseline": state.head},
         agent=state.coder_agent(),
         workdir=checkout,
         allowed_skills=setup_of(state).config.allowed_skills.coder,
@@ -339,33 +328,30 @@ def add_code_stage[S: models.CodeStateBase](
     assign_agents: Callable[[S, JobInfo], dict[str, Any]],
     allow_reviewer_fallback: bool = True,
     enable_simplify: bool = True,
-    enable_worktree: bool = True,
+    safe_worktree: bool = True,
     require_mirror: bool = False,
 ) -> None:
     g.step("resolve_setup", resolve_setup)
     g.agent(
         "coordinate",
-        role=ORCHESTRATOR if enable_worktree else SINGLE_AGENT_ORCHESTRATOR,
-        expects=tools.CoordinationAssessment if enable_worktree else tools.TaskAssessment,
+        role=ORCHESTRATOR if safe_worktree else SINGLE_AGENT_ORCHESTRATOR,
+        expects=tools.CoordinationAssessment if safe_worktree else tools.TaskAssessment,
         ask=lambda s: Turn(
             session="orchestrator:coordinate",
-            prompt=prompts.coordinate_prompt(s, include_branch_name=enable_worktree),
+            prompt=prompts.coordinate_prompt(s, include_branch_name=safe_worktree),
             agent=setup_of(s).orchestrator,
             workdir=s.input.checkout,
             allowed_skills=setup_of(s).config.allowed_skills.orchestrator,
         ),
         then=lambda _s, r: {"coordination": r},
     )
-    if enable_worktree:
+    if safe_worktree:
         g.step(
             "prepare_worktree",
             lambda s, j: _step_prepare_worktree(s, j, require_mirror=require_mirror),
         )
     g.step("assign_agents", assign_agents)
-    g.step(
-        "record_baseline",
-        lambda s, j: _step_record_baseline(s, j, enforce_safe_worktree=enable_worktree),
-    )
+    g.step("record_baseline", _step_record_baseline)
     g.agent(
         "implement",
         role=CODER,
@@ -377,7 +363,7 @@ def add_code_stage[S: models.CodeStateBase](
             prompt=prompts.implement_prompt(s),
             agent=s.coder_agent(),
             require_new_commit=True,
-            enable_worktree=enable_worktree,
+            safe_worktree=safe_worktree,
         ),
         then=lambda s, r: replace_latest_revision(s, head_sha=r.head_sha),
     )
@@ -387,7 +373,7 @@ def add_code_stage[S: models.CodeStateBase](
         after_review=review_exit,
         on_limit=on_review_limit,
         allow_reviewer_fallback=allow_reviewer_fallback,
-        require_safe_worktree=enable_worktree,
+        safe_worktree=safe_worktree,
     )
     if enable_simplify:
         g.step("simplify_gate", _step_simplify_gate)
@@ -402,14 +388,14 @@ def add_code_stage[S: models.CodeStateBase](
                 prompt=prompts.simplify_prompt(s),
                 agent=_simplifier_agent(s),
                 require_new_commit=False,
-                enable_worktree=enable_worktree,
+                safe_worktree=safe_worktree,
             ),
             then=_on_simplified,
         )
 
     g.entry("resolve_setup")
     g.edge("resolve_setup", "coordinate")
-    if enable_worktree:
+    if safe_worktree:
         g.edge("coordinate", "prepare_worktree")
         g.edge("prepare_worktree", "assign_agents")
     else:

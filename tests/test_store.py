@@ -253,42 +253,32 @@ def test_store_lists_jobs_and_sequences_events(tmp_path: Path) -> None:
 def test_store_lock_path_exclusivity_and_claim_target_path(tmp_path: Path) -> None:
     store = Store(tmp_path)
     try:
-        wt_a = tmp_path / "wt-a"
-        wt_b = tmp_path / "wt-b"
+        wt_a, wt_b = tmp_path / "wt-a", tmp_path / "wt-b"
+        resolved_a = str(wt_a.resolve())
         j1, j2, j3 = uuid4(), uuid4(), uuid4()
-        # Multiple active jobs with lock_path=None sharing the same display target_path succeed.
         store.create_job(j1, workflow="code", input_json="{}", target_path=str(tmp_path))
         store.create_job(j2, workflow="code", input_json="{}", target_path=str(tmp_path))
 
-        # claim_target_path updates target_path + lock_path and is idempotent for the owner.
         store.claim_target_path(j1, wt_a)
         store.claim_target_path(j1, wt_a)
         rec1 = store.get_job(j1)
-        assert rec1.target_path == str(wt_a.resolve()) and rec1.lock_path == str(wt_a.resolve())
+        assert rec1.target_path == resolved_a and rec1.lock_path == resolved_a
 
-        # Another active job cannot claim or start with the same lock_path.
+        ship_a = {
+            "workflow": "ship",
+            "input_json": "{}",
+            "target_path": resolved_a,
+            "lock_path": resolved_a,
+        }
         with pytest.raises(JobStateError, match=str(j1)):
             store.claim_target_path(j2, wt_a)
         with pytest.raises(JobStateError, match=str(j1)):
-            store.create_job(
-                j3,
-                workflow="ship",
-                input_json="{}",
-                target_path=str(wt_a.resolve()),
-                lock_path=str(wt_a.resolve()),
-            )
+            store.create_job(j3, **ship_a)
 
-        # Claiming a different path succeeds; ending j1 releases wt_a for j3.
         store.claim_target_path(j2, wt_b)
         store.mark_ended(j1)
-        store.create_job(
-            j3,
-            workflow="ship",
-            input_json="{}",
-            target_path=str(wt_a.resolve()),
-            lock_path=str(wt_a.resolve()),
-        )
-        assert store.get_job(j3).lock_path == str(wt_a.resolve())
+        store.create_job(j3, **ship_a)
+        assert store.get_job(j3).lock_path == resolved_a
         with pytest.raises(JobStateError, match="already ended"):
             store.claim_target_path(j1, wt_a)
     finally:

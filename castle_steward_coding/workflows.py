@@ -55,7 +55,7 @@ def build_single_agent_code_graph[S: models.CodeStateBase](
         assign_agents=assign_agents,
         allow_reviewer_fallback=False,
         enable_simplify=False,
-        enable_worktree=False,
+        safe_worktree=False,
     )
     return g
 

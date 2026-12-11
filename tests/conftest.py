@@ -143,25 +143,13 @@ def init_worktree(
 
 
 def init_repo_with_origin(
-    tmp_path: Path,
-    name: str = "repo",
-    *,
-    default_branch: str = "main",
-    gitignore_path: str | None = ".gitignore",
-    gitignore: str = "/.agent-layer/\n",
+    tmp_path: Path, name: str = "repo", *, default_branch: str = "main"
 ) -> tuple[Path, Path]:
     """Create a primary repo on `default_branch` backed by a local bare `origin` remote."""
     origin = tmp_path / f"{name}-origin.git"
     origin.mkdir()
     git(origin, "init", "--bare", "-b", default_branch)
-    repo = init_repo(
-        tmp_path,
-        name,
-        gitignore_path=gitignore_path,
-        gitignore=gitignore,
-        default_branch=default_branch,
-        checkout_branch=None,
-    )
+    repo = init_repo(tmp_path, name, default_branch=default_branch, checkout_branch=None)
     git(repo, "remote", "add", "origin", str(origin))
     git(repo, "push", "-u", "origin", default_branch)
     git(repo, "remote", "set-head", "origin", default_branch)

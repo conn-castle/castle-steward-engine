@@ -17,7 +17,7 @@ class _CommitCheckContext(BaseModel):
     checkout: NonBlankStr
     baseline: NonBlankStr
     require_new_commit: StrictBool
-    require_safe_worktree: StrictBool = False
+    safe_worktree: StrictBool = False
 
 
 class _PrCheckContext(BaseModel):
@@ -34,7 +34,7 @@ def _check_commit(context: dict[str, JsonValue]) -> models.VerifiedCommit:
         Path(ctx.checkout),
         baseline_sha=ctx.baseline,
         require_new_commit=ctx.require_new_commit,
-        enforce_safe_worktree=ctx.require_safe_worktree,
+        safe_worktree=ctx.safe_worktree,
     )
     return models.VerifiedCommit(head_sha=head)
 

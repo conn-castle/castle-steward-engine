@@ -266,7 +266,6 @@ class Supervisor:
         if not check.ok:
             details = "; ".join(f"{i.job_id} ({i.workflow}): {i.reason}" for i in check.issues)
             raise EngineError(f"Incompatible active job(s) in engine.db: {details}")
-        self.engine.reconcile_missing_locks()
         for job in self.store.list_active_jobs():
             if self.store.is_running(job.job_id):
                 with self._cond:

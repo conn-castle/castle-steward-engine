@@ -68,19 +68,21 @@ def test_assign_single_agent_resolves_defaults_and_rejects_unavailable_or_blocke
 def test_single_agent_code_workflow_end_to_end_and_quota_gates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repo = _init_repo(tmp_path)
+    repo = _init_repo(tmp_path, checkout_branch=None)
     workflows = {"single-agent-code": SINGLE_AGENT_CODE_WORKFLOW}
     expected = AgentSpec(agent="codex", model="gpt-6.2-sol", reasoning_effort="high")
     commits = 0
 
     def handler(ctx: FakeTurnContext) -> None:
         nonlocal commits
+        assert ctx.workdir == repo.resolve()
         t, chk = ctx.active_turn.expects_tool, ctx.active_turn.expects_check
         if t == "submit_assessment":
             ctx.call_tool(t, {"difficulty": "medium", "rationale": "moderate"})
         elif t == "submit_code_review":
             ctx.call_tool(t, {"approved": True, "summary": "lgtm", "blocking_findings": []})
         elif chk == "commit":
+            assert ctx.active_turn.context["safe_worktree"] is False
             commits += 1
             _commit(repo, "feat.py", f"v = {commits}\n", f"feat-{commits}")
             assert not ctx.call_tool("check_done", {}).is_error
@@ -104,6 +106,7 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
     assert all(c.agent == expected and c.allowed_skills is None for c in al.calls)
     assert {c.role for c in al.calls} == {"orchestrator", "coder", "reviewer"}
     assert len({c.handle for c in al.calls}) == 3
+    assert not (repo / ".agent-layer/worktrees").exists()
 
     job_in = {"task": "Add feature", "checkout": repo, "agent": AgentSpec(agent="codex")}
     monkeypatch.setenv("STEW_ENGINE_CODING_ALLOWED_SKILLS", '{"coder": ["s1"], "reviewer": []}')
@@ -275,28 +278,3 @@ def test_single_agent_code_exits_at_review_cap_and_stall_without_escalating(
             reloaded = SingleAgentCodeState.model_validate(cast(dict[str, Any], st.state))
             assert reloaded.revisions[0].review_rounds == expected_rounds
             assert not (repo / ".agent-layer/cache/steward-engine" / str(jid)).exists()
-
-    # Runs directly in primary checkout on `main` without worktrees or requiring branch_name.
-    repo_main = _init_repo(tmp_path, "main-container", checkout_branch=None)
-    workdirs: list[Path] = []
-
-    def main_handler(ctx: FakeTurnContext) -> None:
-        workdirs.append(ctx.workdir)
-        t, chk = ctx.active_turn.expects_tool, ctx.active_turn.expects_check
-        if t == "submit_assessment":
-            ctx.call_tool(t, {"difficulty": "low", "rationale": "container run"})
-        elif chk == "commit":
-            _commit(repo_main, "fix.py", "ok = True\n", "fix")
-            assert not ctx.call_tool("check_done", {}).is_error
-        elif t == "submit_code_review":
-            ctx.call_tool(t, {"approved": True, "summary": "lgtm", "blocking_findings": []})
-
-    al_main = FakeAgentLayer(workflows, main_handler, available_agents=_CODEX_ONLY)
-    with Engine(state_dir=tmp_path / "st-main", agent_layer=al_main, workflows=workflows) as eng:
-        jid_main = eng.start(
-            "single-agent-code",
-            {"task": "Container fix", "checkout": repo_main, "agent": AgentSpec(agent="codex")},
-        ).job_id
-        assert eng.run(jid_main).phase == "completed"
-    assert workdirs and all(wd == repo_main.resolve() for wd in workdirs)
-    assert not (repo_main / ".agent-layer/worktrees").exists()

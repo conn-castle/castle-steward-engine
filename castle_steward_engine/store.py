@@ -477,17 +477,6 @@ class Store:
                 ).all()
             )
 
-    def list_active_unlocked_jobs(self) -> list[JobRecord]:
-        """Return active jobs with `lock_path IS NULL`, ordered FIFO by `(created_at, job_id)`."""
-        with self._read_session() as session:
-            return list(
-                session.exec(
-                    select(JobRecord)
-                    .where(col(JobRecord.ended_at).is_(None), col(JobRecord.lock_path).is_(None))
-                    .order_by(col(JobRecord.created_at).asc(), col(JobRecord.job_id).asc())
-                ).all()
-            )
-
     def list_jobs(
         self,
         *,

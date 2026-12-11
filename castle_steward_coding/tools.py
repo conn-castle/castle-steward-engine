@@ -53,11 +53,11 @@ class _LineageContext(BaseModel):
 
     checkout: NonBlankStr
     baseline: NonBlankStr
-    require_safe_worktree: StrictBool = False
 
 
 class _ReviewResponseContext(_LineageContext):
     finding_ids: list[StrictStr]
+    safe_worktree: StrictBool = False
 
 
 class _PrResolutionContext(_LineageContext):
@@ -191,7 +191,7 @@ class ReviewResponseSubmission(BaseModel):
             Path(ctx.checkout),
             baseline_sha=ctx.baseline,
             require_new_commit=any(r.disposition == "fixed" for r in self.responses),
-            enforce_safe_worktree=ctx.require_safe_worktree,
+            safe_worktree=ctx.safe_worktree,
         )
         return self
 
@@ -228,7 +228,7 @@ class PrResolutionSubmission(BaseModel):
             Path(ctx.checkout),
             baseline_sha=ctx.baseline,
             require_new_commit=require_new_commit,
-            enforce_safe_worktree=True,
+            safe_worktree=True,
         )
         return self
 
@@ -258,7 +258,7 @@ class HumanReviewResponse(BaseModel):
             Path(ctx.checkout),
             baseline_sha=ctx.baseline,
             require_new_commit=False,
-            enforce_safe_worktree=True,
+            safe_worktree=True,
         )
         return self
 

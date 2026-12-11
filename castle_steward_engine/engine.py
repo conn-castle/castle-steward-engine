@@ -35,7 +35,6 @@ from castle_steward_engine.events import (
     JobCreatedEvent,
     JobEvent,
     JobFailedEvent,
-    JobWarningEvent,
     ReplyRecordedEvent,
     RunEvent,
     WaitWithdrawnEvent,
@@ -317,35 +316,6 @@ class Engine:
         except JobBusyError:
             return
 
-    def _resolve_job_lock_path(self, job: JobRecord, workflow: Workflow) -> str | None:
-        validated = workflow.input.model_validate_json(job.input_json)
-        return workflow.resolve_label(validated).lock_path
-
-    def reconcile_missing_locks(self) -> None:
-        """Backfill `lock_path` for active pre-migration jobs, isolating per-job failures."""
-        for active in self.store.list_active_unlocked_jobs():
-            try:
-                wf = self._get_workflow(active.workflow)
-                if (lock_path := self._resolve_job_lock_path(active, wf)) is not None:
-                    self.store.claim_target_path(active.job_id, Path(lock_path))
-            except (WorkflowNotFoundError, ValidationError) as exc:
-                logger.warning("Skipping lock backfill for active job %s: %s", active.job_id, exc)
-            except Exception as exc:
-                error_message = f"{type(exc).__name__}: {exc}"
-                logger.warning(
-                    "Failed to reconcile lock for active job %s: %s",
-                    active.job_id,
-                    error_message,
-                )
-                if active.last_error != error_message and not self.store.is_running(active.job_id):
-                    self._emit(
-                        active.job_id,
-                        JobWarningEvent,
-                        code="lock_reconcile_failed",
-                        message=error_message,
-                    )
-                    self.store.set_last_error(active.job_id, error_message)
-
     def start(
         self,
         workflow: str,
@@ -361,8 +331,6 @@ class Engine:
             else workflow_def.input.model_validate(raw_input)
         )
         label = workflow_def.resolve_label(validated)
-        if label.lock_path is not None:
-            self.reconcile_missing_locks()
         resolved_id = job_id if job_id is not None else uuid4()
         self.store.create_job(
             resolved_id,
@@ -658,10 +626,6 @@ class Engine:
             control = _StoreRunControl(self.store, job_id, self.agent_layer)
             drain_reason: str | None = None
             try:
-                if job.lock_path is None and (
-                    expected_lock := self._resolve_job_lock_path(job, workflow)
-                ):
-                    self.store.claim_target_path(job_id, Path(expected_lock))
                 self._emit(job_id, JobEvent, type="job_started")
                 graph.invoke(
                     graph_input, config, context=context, durability="sync", control=control
