@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+from itertools import pairwise
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
@@ -1302,6 +1303,55 @@ def test_check_active_jobs_flags_breaking_changes_without_false_alarms(tmp_path:
         status = eng.inspect(ejid)
         assert status.phase == "abandoned" and status.state is None and status.diff is None
         assert eng.resolve_job_diff(ejid) is None
+
+
+def test_quota_warnings_follow_provider_state_across_steps_and_resume(tmp_path: Path) -> None:
+    unavailable = QuotaReading(status="credentials_unavailable")
+    failed = QuotaReading(status="probe_failed")
+    timed_out = QuotaReading(status="probe_failed", reason="timeout")
+    blocked = QuotaReading(status="ok", blocked=True)
+    ok = QuotaReading(status="ok")
+    cases = [
+        ("initial", unavailable, blocked, ("claude", "grok")),
+        ("repeated", unavailable, blocked, ()),
+        ("status_changed", failed, blocked, ("claude",)),
+        ("after_wait", failed, blocked, ()),
+        ("reason_changed", timed_out, blocked, ("claude",)),
+        ("healthy", ok, ok, ()),
+        ("regressed", timed_out, blocked, ("claude", "grok")),
+    ]
+
+    def probe(_state: DemoState, info: JobInfo) -> dict[str, Any]:
+        info.agent_quota()
+        return {}
+
+    graph: Graph[DemoState] = Graph()
+    for name, *_ in cases:
+        graph.step(name, probe)
+    graph.wait("gate", ask=lambda _: waits.TextWait(question="Continue?"), then=lambda _s, _r: {})
+    path = [case[0] for case in cases]
+    path.insert(3, "gate")
+    graph.entry(path[0])
+    for source, target in pairwise([*path, END]):
+        graph.edge(source, target)
+    workflows = {"demo": Workflow(name="demo", input=DemoInput, state=DemoState, graph=graph)}
+    snapshots = iter(QuotaSnapshot(by_agent={"claude": c, "grok": g}) for _, c, g, _ in cases)
+    agent_layer = FakeAgentLayer(workflows, lambda _: None, quota=lambda _: next(snapshots))
+
+    with Engine(state_dir=tmp_path, agent_layer=agent_layer, workflows=workflows) as eng:
+        jid = eng.start("demo", {"items": ["a"]}).job_id
+        waiting = eng.run(jid)
+        assert waiting.phase == "waiting" and waiting.warning_count == 3
+        assert eng.pause(jid).phase == "paused"
+    with Engine(
+        state_dir=tmp_path, agent_layer=agent_layer, workflows=workflows, create=False
+    ) as eng:
+        assert eng.resume(jid).phase == "waiting"
+        eng.reply(jid, waiting.pending_waits[0].wait_id, {"text": "go"})
+        assert eng.run(jid).phase == "completed"
+        assert [
+            (e.node, e.provider) for e in eng.events(jid) if isinstance(e, events.JobWarningEvent)
+        ] == [(node, provider) for node, _, _, providers in cases for provider in providers]
 
 
 def test_structured_warnings_and_turn_errors(tmp_path: Path) -> None:
