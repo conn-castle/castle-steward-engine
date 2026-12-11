@@ -31,8 +31,10 @@ from castle_steward_coding import (
     RoleSkills,
     ShipInput,
     ShipState,
+    TaskAssessment,
     prompt_templates,
 )
+from castle_steward_coding import worktree as coding_worktree
 from castle_steward_coding.github import (
     DiffStats,
     GitHubError,
@@ -88,6 +90,7 @@ from castle_steward_engine import (
     AgentSpec,
     AvailableAgent,
     Engine,
+    JobStateError,
     QuotaReading,
     QuotaSnapshot,
     TurnFailedError,
@@ -99,8 +102,15 @@ from castle_steward_engine.testing import FakeAgentLayer, FakeTurnContext, FakeT
 from tests.conftest import commit as _commit
 from tests.conftest import git as _git
 from tests.conftest import init_repo as _init_repo
+from tests.conftest import init_repo_with_origin as _init_repo_with_origin
+from tests.conftest import init_worktree as _init_worktree
 
 pytestmark = pytest.mark.usefixtures("isolate_git_env")
+_ASSESS_LOW: dict[str, Any] = {
+    "difficulty": "low",
+    "rationale": "small",
+    "branch_name": "feat/task",
+}
 
 _ALL_AGENTS: dict[str, AvailableAgent] = {
     "antigravity": AvailableAgent(agent="antigravity", session_mcp=True),
@@ -137,6 +147,7 @@ def _make_coding_handler(
     *,
     gh_file: Path | None = None,
     difficulty: str = "low",
+    branch_name: str = "feat/task",
     commit_file: str = "f.py",
     merge_state: str | None = None,
     overrides: dict[str, Any] | None = None,
@@ -152,16 +163,23 @@ def _make_coding_handler(
             res = custom[key](ctx)
             return res if isinstance(res, (FakeTurnOutcome, str)) else None
         if key == "submit_assessment":
-            ctx.call_tool(key, {"difficulty": difficulty, "rationale": f"{difficulty} change"})
+            ctx.call_tool(
+                key,
+                {
+                    "difficulty": difficulty,
+                    "rationale": f"{difficulty} change",
+                    "branch_name": branch_name,
+                },
+            )
         elif key == "commit":
             commits += 1
-            _commit(repo, commit_file, f"v = {commits}\n", f"c{commits}")
+            _commit(ctx.workdir, commit_file, f"v = {commits}\n", f"c{commits}")
             assert not ctx.call_tool("check_done", {}).is_error
         elif key == "submit_code_review":
             ctx.call_tool(key, {"approved": True, "summary": "ok"})
         elif key == "pr":
             assert gh_file is not None
-            _sync_gh_head(gh_file, _git(repo, "rev-parse", "HEAD"), merge_state=merge_state)
+            _sync_gh_head(gh_file, _git(ctx.workdir, "rev-parse", "HEAD"), merge_state=merge_state)
             assert not ctx.call_tool("check_done", {}).is_error
         elif key == "submit_gate_decision":
             ctx.call_tool(key, {"decision": "merge", "reason": "clean"})
@@ -393,7 +411,7 @@ def test_setup_filters_session_mcp_and_idempotent_already_merged_replay(
         with pytest.raises(ValueError, match="session_mcp"):
             eng.run(jid)
 
-    unignored = _init_repo(tmp_path, "unignored", gitignore_path=None)
+    unignored = _init_worktree(tmp_path, "unignored", gitignore_path=None)
     al_unignored = _fake_al(
         lambda _c: (_ for _ in ()).throw(AssertionError("agent must not run on unignored checkout"))
     )
@@ -423,7 +441,7 @@ def test_setup_filters_session_mcp_and_idempotent_already_merged_replay(
 def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_merge(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repo = _init_repo(tmp_path)
+    repo = _init_worktree(tmp_path)
     gh_file = _install_fake_gh(
         tmp_path / "gh",
         monkeypatch,
@@ -462,21 +480,11 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
         if tool == "submit_assessment":
             assert ctx.role == "orchestrator"
             assert ctx.agent == AgentSpec(agent="antigravity", model="gemini-4-neon-high")
-            assert ctx.call_tool(
-                "submit_assessment",
-                {"difficulty": "extreme", "rationale": "bad"},
-            ).is_error
-            assert ctx.call_tool(
-                "submit_assessment",
-                {"difficulty": "medium", "unexpected": True, "rationale": "extra field"},
-            ).is_error
-            assert not ctx.call_tool(
-                "submit_assessment",
-                {
-                    "difficulty": "medium",
-                    "rationale": "multi-module change with targeted behavioral tests",
-                },
-            ).is_error
+            good = {**_ASSESS_LOW, "difficulty": "medium"}
+            no_branch = {k: v for k, v in good.items() if k != "branch_name"}
+            for invalid in ({**good, "difficulty": "extreme"}, {**good, "extra": 1}, no_branch):
+                assert ctx.call_tool("submit_assessment", invalid).is_error
+            assert not ctx.call_tool("submit_assessment", good).is_error
         elif tool == "submit_code_review":
             findings = ["tighten check"] if code_commits == 1 else []
             assert not ctx.call_tool(
@@ -553,8 +561,10 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
         assert attempt["merge"]["status"] == "merged"
         assert attempt["merge"]["cleaned_branch"] == "feat/task"
         assert json.loads(gh_file.read_text())["merge_method"] == "--squash"
-        assert _git(repo, "rev-parse", "--abbrev-ref", "HEAD") == "main"
+        assert _git(repo, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"
         assert "feat/task" not in _git(repo, "branch")
+        assert str(data["worktree"]) == str(repo) and data["worktree_created"] is False
+        assert not (repo / ".agent-layer/worktrees").exists()
         rev0 = data["revisions"][0]
         assert len(data["revisions"]) == 1 and rev0["base_sha"] == baseline_sha
         code_revs = data["code_reviews"]
@@ -582,7 +592,7 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
 def test_clean_code_reviews_skip_address_and_preserve_non_blocking(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repo = _init_repo(tmp_path, gitignore_path=".agent-layer/.gitignore", gitignore="/cache/\n")
+    repo = _init_worktree(tmp_path, gitignore_path=".agent-layer/.gitignore", gitignore="/cache/\n")
     baseline = _git(repo, "rev-parse", "HEAD")
     gh_file = _install_fake_gh(tmp_path / "gh", monkeypatch, _gh_pr_state(3))
 
@@ -641,7 +651,7 @@ def test_approval_request_human_approval_and_readiness_changed(
         flip_dirty: bool,
         second_decision: str | None = None,
     ) -> Any:
-        repo = _init_repo(tmp_path, name)
+        repo = _init_worktree(tmp_path, name)
         gh_file = _install_fake_gh(
             tmp_path / f"gh-{name}",
             monkeypatch,
@@ -740,7 +750,7 @@ def test_approval_request_human_approval_and_readiness_changed(
 def test_pr_feedback_direct_ship_and_bounded_fix_decision(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repo = _init_repo(tmp_path)
+    repo = _init_worktree(tmp_path)
     initial_baseline = _git(repo, "rev-parse", "HEAD")
     gh_file = _install_fake_gh(
         tmp_path / "gh",
@@ -755,10 +765,7 @@ def test_pr_feedback_direct_ship_and_bounded_fix_decision(
         tool = ctx.active_turn.expects_tool
         check = ctx.active_turn.expects_check
         if tool == "submit_assessment":
-            ctx.call_tool(
-                "submit_assessment",
-                {"difficulty": "low", "rationale": "small change"},
-            )
+            ctx.call_tool("submit_assessment", _ASSESS_LOW)
         elif check == "commit":
             sha = _commit(repo, "f.txt", "v1\n", "commit 1")
             commits.append(sha)
@@ -854,7 +861,7 @@ def test_pr_feedback_direct_ship_and_bounded_fix_decision(
 def test_settings_env_checkpoint_immunity_max_repairs_zero_and_bounded_readiness(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repo = _init_repo(tmp_path, gitignore="/.custom-cache/\n")
+    repo = _init_worktree(tmp_path, gitignore="/.custom-cache/\n")
     monkeypatch.setenv("STEW_ENGINE_CODING_ALLOW_UNATTENDED_MERGE", "true")
     monkeypatch.setenv("STEW_ENGINE_CODING_MAX_AUTO_RESOLUTIONS", "0")
     monkeypatch.setenv("STEW_ENGINE_CODING_MAX_READINESS_RETRIES", "1")
@@ -993,7 +1000,7 @@ def test_is_ignored_checks_symlink_entry(tmp_path: Path, ignore_rule: str, expec
 def test_readiness_blocked_pending_transition_and_git_failure_validation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repo = _init_repo(tmp_path)
+    repo = _init_worktree(tmp_path)
     sha = _git(repo, "rev-parse", "HEAD")
 
     gh_file = _install_fake_gh(
@@ -1079,7 +1086,7 @@ def test_readiness_blocked_pending_transition_and_git_failure_validation(
 def test_repair_rejects_noop_after_address_review_and_stop_interrupts_ci_polling(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repo = _init_repo(tmp_path)
+    repo = _init_worktree(tmp_path)
     assert CodingConfig().readiness_timeout_seconds == 1800.0
 
     gh_file = _install_fake_gh(
@@ -1103,10 +1110,7 @@ def test_repair_rejects_noop_after_address_review_and_stop_interrupts_ci_polling
         tool = ctx.active_turn.expects_tool
         check = ctx.active_turn.expects_check
         if tool == "submit_assessment":
-            ctx.call_tool(
-                "submit_assessment",
-                {"difficulty": "low", "rationale": "small change"},
-            )
+            ctx.call_tool("submit_assessment", _ASSESS_LOW)
         elif check == "commit":
             commit_step += 1
             _commit(repo, "f.txt", "impl\n", "implement")
@@ -1439,7 +1443,7 @@ def test_input_checkout_and_submission_constraints(tmp_path: Path) -> None:
 
 
 def test_code_workflow_completes_locally_without_mirror(tmp_path: Path) -> None:
-    repo = _init_repo(tmp_path, "code", gitignore_path=None)
+    repo = _init_worktree(tmp_path, "code", gitignore_path=None)
     commits = 0
 
     def _on_review(ctx: FakeTurnContext) -> None:
@@ -1517,7 +1521,7 @@ def test_ship_workflow_flows_resume_and_fail_fast_setup(
     }
 
     # 1. No-PR branch -> ship_pr opens PR -> pause at ask_pr_approval -> fresh Engine resume + merge
-    r_new = _init_repo(tmp_path, "no-pr")
+    r_new = _init_worktree(tmp_path, "no-pr")
     h_new = _commit(r_new, "a.py", "a = 1\n", "init")
     gh_new = _install_fake_gh(
         tmp_path / "gh-new",
@@ -1562,7 +1566,7 @@ def test_ship_workflow_flows_resume_and_fail_fast_setup(
         assert d1["pr"]["number"] == 33 and d1["pr"]["attempts"][-1]["merge"]["status"] == "merged"
 
     # 2. Explicit pr_number=55 on unpushed branch -> direct PR repair -> ship_pr (coder continuity)
-    r_rep = _init_repo(tmp_path, "unpushed")
+    r_rep = _init_worktree(tmp_path, "unpushed")
     _commit(r_rep, "auth.py", "ok = 1\n", "Add auth fix")
     gh_rep = _install_fake_gh(
         tmp_path / "gh-rep",
@@ -1612,7 +1616,7 @@ def test_ship_workflow_flows_resume_and_fail_fast_setup(
         ]
 
     # 3. Existing open PR at HEAD -> skips ship_pr, uses SHIP_DEFAULT_TASK
-    r_open = _init_repo(tmp_path, "open-pr")
+    r_open = _init_worktree(tmp_path, "open-pr")
     h_open_sha = _commit(r_open, "w.py", "w = 1\n", "Fix widget")
     _install_fake_gh(
         tmp_path / "gh-open",
@@ -1639,7 +1643,7 @@ def test_ship_workflow_flows_resume_and_fail_fast_setup(
         assert r3.task_text is None and task_summary(r3) == prompt_templates.SHIP_DEFAULT_TASK
 
     # 4. Fail-fast setup rejections (0 agent calls)
-    r_fail = _init_repo(tmp_path, "fail-fast")
+    r_fail = _init_worktree(tmp_path, "fail-fast")
     h_fail = _commit(r_fail, "x.py", "x = 1\n", "c")
     al_none = _fake_al(lambda _c: (_ for _ in ()).throw(AssertionError("agent must not run")))
     cases: list[tuple[str, dict[str, Any], int | None, type[Exception], str]] = [
@@ -1690,7 +1694,7 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # 1. Cap + retry instruction isolation + proceed_with_instructions -> merge_gate context
-    r_esc = _init_repo(tmp_path, "esc")
+    r_esc = _init_worktree(tmp_path, "esc")
     gh_file = _install_fake_gh(
         tmp_path / "gh-esc",
         monkeypatch,
@@ -1703,7 +1707,7 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
         nonlocal turns, gates
         t, chk = ctx.active_turn.expects_tool, ctx.active_turn.expects_check
         if t == "submit_assessment":
-            ctx.call_tool(t, {"difficulty": "low", "rationale": "small"})
+            ctx.call_tool(t, _ASSESS_LOW)
         elif chk == "commit":
             turns += 1
             assert "note-1" not in ctx.prompt
@@ -1791,14 +1795,14 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
         assert cast(dict[str, Any], done.state)["revisions"][0]["review_rounds"] == 1
 
     # 2. `code`: abort + proceed_with_instructions without a new commit (no re-review / no stall)
-    r_ab = _init_repo(tmp_path, "abort")
+    r_ab = _init_worktree(tmp_path, "abort")
     h1 = ""
 
     def h_ab(ctx: FakeTurnContext) -> None:
         nonlocal h1
         t, chk = ctx.active_turn.expects_tool, ctx.active_turn.expects_check
         if t == "submit_assessment":
-            ctx.call_tool(t, {"difficulty": "low", "rationale": "small"})
+            ctx.call_tool(t, _ASSESS_LOW)
         elif chk == "commit":
             h1 = _commit(r_ab, "a.py", f"v = {len(al_ab.calls)}\n", "c")
             assert not ctx.call_tool("check_done", {}).is_error
@@ -1870,7 +1874,12 @@ def test_review_and_response_tool_validation(tmp_path: Path) -> None:
 
     repo = _init_repo(tmp_path, "val")
     base = _git(repo, "rev-parse", "HEAD")
-    ctx_val = {"checkout": str(repo), "baseline": base, "finding_ids": ["r-1", "r-2"]}
+    ctx_val = {
+        "checkout": str(repo),
+        "baseline": base,
+        "finding_ids": ["r-1", "r-2"],
+        "safe_worktree": False,
+    }
 
     def _d(fid: str, disp: str = "deferred") -> dict[str, str]:
         return {"finding_id": fid, "disposition": disp, "reason": "r"}
@@ -1922,7 +1931,7 @@ def test_review_and_response_tool_validation(tmp_path: Path) -> None:
 def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repo = _init_repo(tmp_path, "acct")
+    repo = _init_worktree(tmp_path, "acct")
     gh_file = _install_fake_gh(
         tmp_path / "gh-acct", monkeypatch, _gh_pr_state(61, flip_dirty_on_view=4)
     )
@@ -1934,7 +1943,7 @@ def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
         nonlocal gates, addressed
         t, chk = ctx.active_turn.expects_tool, ctx.active_turn.expects_check
         if t == "submit_assessment":
-            ctx.call_tool(t, {"difficulty": "low", "rationale": "small"})
+            ctx.call_tool(t, _ASSESS_LOW)
         elif chk == "commit":
             _commit(repo, "f.py", "v = 1\n", "impl")
             assert not ctx.call_tool("check_done", {}).is_error
@@ -2053,7 +2062,7 @@ def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
 
     # Declining every finding without committing exits Stage 1 cleanly (no escalation) and surfaces
     # deferred/disagreed findings on ask_human_code_review.
-    repo_dec = _init_repo(tmp_path, "decline-exit", gitignore_path=None)
+    repo_dec = _init_worktree(tmp_path, "decline-exit", gitignore_path=None)
 
     def h_decline(ctx: FakeTurnContext) -> None:
         t = ctx.active_turn.expects_tool
@@ -2171,7 +2180,7 @@ def _ship_fixture(
     config: dict[str, Any] | None = None,
     **gh_extra: Any,
 ) -> tuple[Path, str, Path, dict[str, Any]]:
-    repo = _init_repo(tmp_path, name)
+    repo = _init_worktree(tmp_path, name)
     head0 = _commit(repo, "app.py", "x = 1\n", "init")
     gh_file = _install_fake_gh(
         tmp_path / f"gh-{name}", monkeypatch, _gh_pr_state(num, head0, **gh_extra)
@@ -2215,7 +2224,7 @@ def test_pr_resolution_submission_validation(tmp_path: Path) -> None:
             == expected
         )
 
-    repo = _init_repo(tmp_path, "pr-res-val")
+    repo = _init_worktree(tmp_path, "pr-res-val")
     base = _git(repo, "rev-parse", "HEAD")
     ctx: dict[str, Any] = {
         "checkout": str(repo),
@@ -2513,7 +2522,7 @@ def test_human_code_review_skip_approve_and_comments_follow_up(
     def _run_code(
         name: str, *, require_human: bool = True, reply: dict[str, Any] | None = None
     ) -> tuple[Any, FakeAgentLayer]:
-        repo = _init_repo(tmp_path, name, gitignore_path=None)
+        repo = _init_worktree(tmp_path, name, gitignore_path=None)
         base = _git(repo, "rev-parse", "HEAD")
 
         def _on_human_resp(ctx: FakeTurnContext) -> None:
@@ -2561,14 +2570,14 @@ def test_human_code_review_skip_approve_and_comments_follow_up(
 
     # 4 & 5. Approve + comments with commit: small edit (merge context note) vs big rewrite
     def _run_ship_comments(name: str, *, needs_cr: bool, needs_hr: bool) -> None:
-        repo = _init_repo(tmp_path, name)
+        repo = _init_worktree(tmp_path, name)
         gh_file = _install_fake_gh(tmp_path / f"gh-{name}", monkeypatch, _gh_pr_state(55))
         heads, ctx_docs = [], []
 
         def handler(ctx: FakeTurnContext) -> None:
             t, chk = ctx.active_turn.expects_tool, ctx.active_turn.expects_check
             if t == "submit_assessment":
-                ctx.call_tool(t, {"difficulty": "low", "rationale": "small"})
+                ctx.call_tool(t, _ASSESS_LOW)
             elif chk == "commit":
                 heads.append(_commit(repo, "app.py", "v = 1\n", "impl"))
                 assert not ctx.call_tool("check_done", {}).is_error
@@ -2658,13 +2667,13 @@ def test_human_code_review_skip_approve_and_comments_follow_up(
 
 def test_human_code_review_request_changes_cap_and_zero_commit_loop(tmp_path: Path) -> None:
     # 1. Request changes + commit: triage cannot waive, delta review capped at 2 passes
-    r_cap = _init_repo(tmp_path, "hcr-cap", gitignore_path=None)
+    r_cap = _init_worktree(tmp_path, "hcr-cap", gitignore_path=None)
     heads: list[str] = []
 
     def h_cap(ctx: FakeTurnContext) -> None:
         t, chk = ctx.active_turn.expects_tool, ctx.active_turn.expects_check
         if t == "submit_assessment":
-            ctx.call_tool(t, {"difficulty": "low", "rationale": "small"})
+            ctx.call_tool(t, _ASSESS_LOW)
         elif chk == "commit":
             heads.append(_commit(r_cap, "f.py", "v = 1\n", "impl"))
             assert not ctx.call_tool("check_done", {}).is_error
@@ -2722,7 +2731,7 @@ def test_human_code_review_request_changes_cap_and_zero_commit_loop(tmp_path: Pa
         assert eng.run(jid).phase == "completed"
 
     # 2. Request changes + 0 commits: returns to human_code_review with base..head + summary
-    r_zero = _init_repo(tmp_path, "hcr-zero", gitignore_path=None)
+    r_zero = _init_worktree(tmp_path, "hcr-zero", gitignore_path=None)
     base_zero = _git(r_zero, "rev-parse", "HEAD")
 
     h_zero = _make_coding_handler(
@@ -2767,7 +2776,7 @@ def test_role_skills_validation_routing_and_fail_fast(
     assert CodingSettings().to_config().allowed_skills == RoleSkills(coder=("s1",), reviewer=())
     monkeypatch.delenv("STEW_ENGINE_CODING_ALLOWED_SKILLS")
 
-    repo = _init_repo(tmp_path, "skills", gitignore_path=None)
+    repo = _init_worktree(tmp_path, "skills", gitignore_path=None)
     handler = _make_coding_handler(repo)
 
     no_sec = {
@@ -2856,7 +2865,7 @@ def _quota_snap(**entries: tuple[bool, float | None]) -> QuotaSnapshot:
 def test_mid_run_reviewer_fallback_finding_handoff_drop_and_floor(tmp_path: Path) -> None:
     # 1) Runtime failure swaps immediately (preserving sibling & burning failed family), and a
     #    proactive round-2 quota block swaps again while handing off orphaned blocking findings.
-    repo = _init_repo(tmp_path, "fallback")
+    repo = _init_worktree(tmp_path, "fallback")
     commits = 0
     seen_prior: list[tuple[str, list[str]]] = []
     quota = _quota_snap(
@@ -2922,7 +2931,7 @@ def test_mid_run_reviewer_fallback_finding_handoff_drop_and_floor(tmp_path: Path
     assert [c.agent.agent for c in al.calls if c.role == "reviewer"].count("grok") == 1
 
     # 2) High difficulty (3 reviewers) degrades 3 -> 2 when no 4th family is usable.
-    repo_b = _init_repo(tmp_path, "drop")
+    repo_b = _init_worktree(tmp_path, "drop")
     al_b = _fake_al(
         _make_coding_handler(
             repo_b,
@@ -2945,7 +2954,7 @@ def test_mid_run_reviewer_fallback_finding_handoff_drop_and_floor(tmp_path: Path
         assert [r.profile for r in state_b.assignment.reviewers] == ["sol_high", "opus_high"]
 
     # 3) < 2 surviving reviewers fails cleanly with the provider error.
-    repo_c = _init_repo(tmp_path, "floor")
+    repo_c = _init_worktree(tmp_path, "floor")
     al_c = _fake_al(
         _make_coding_handler(
             repo_c,
@@ -2982,7 +2991,7 @@ def test_cleanup_merged_branch_detaches_in_linked_worktree(
     pr_state = {**_gh_pr_state(9, head, state="MERGED"), "headRefName": "feat/clean-me"}
     _install_fake_gh(tmp_path / "gh-wt", monkeypatch, pr_state)
 
-    assert github.cleanup_merged_branch(wt, 9) == "feat/clean-me"
+    assert coding_worktree.cleanup_merged_branch(wt, 9) == "feat/clean-me"
     assert github.current_branch(wt) == "HEAD"
     assert github.current_branch(repo) == "main"
     assert _git(repo, "branch", "--list", "feat/clean-me") == ""
@@ -2991,9 +3000,8 @@ def test_cleanup_merged_branch_detaches_in_linked_worktree(
 def test_github_wire_validation_fails_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from castle_steward_coding import github
 
-    repo = _init_repo(tmp_path, "fail-closed")
+    repo = _init_worktree(tmp_path, "fail-closed")
     sha = _git(repo, "rev-parse", "HEAD")
 
     # Empty/missing mergeStateStatus must never pass as ready.
@@ -3029,7 +3037,7 @@ def test_github_wire_validation_fails_closed(
         _gh_pr_state(16, "", state="MERGED", headRefName="feat/task"),
     )
     with pytest.raises(GitHubError, match="missing headRefOid"):
-        github.cleanup_merged_branch(repo, 16)
+        coding_worktree.cleanup_merged_branch(repo, 16)
     assert _git(repo, "branch", "--list", "feat/task") != ""
 
 
@@ -3060,7 +3068,7 @@ def test_ask_pr_decision_plain_english_summary_and_title(
 def test_pr_decision_merge_certifies_snapshot_and_handles_pending_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repo = _init_repo(tmp_path, "merge-cert")
+    repo = _init_worktree(tmp_path, "merge-cert")
     head = _git(repo, "rev-parse", "HEAD")
     bad = [{"name": "mar", "status": "COMPLETED", "conclusion": "FAILURE"}]
     gh_file = _install_fake_gh(
@@ -3112,7 +3120,7 @@ def test_pr_decision_merge_certifies_snapshot_and_handles_pending_timeout(
 
     # Pending readiness timeout routes directly to ask_pr_decision (0 coder turns, 0 gate turns);
     # a brand-new bot comment invalidates Merge snapshot certification and enters merge_gate.
-    repo2 = _init_repo(tmp_path, "pending-and-new-cmt")
+    repo2 = _init_worktree(tmp_path, "pending-and-new-cmt")
     head2 = _git(repo2, "rev-parse", "HEAD")
     gh_p = _install_fake_gh(
         tmp_path / "gh-pending",
@@ -3159,7 +3167,7 @@ def test_pr_decision_merge_certifies_snapshot_and_handles_pending_timeout(
         assert json.loads(gh_p.read_text(encoding="utf-8"))["state"] == "MERGED"
 
     # Planned approval (ready PR, no repair cause) requires a note when choosing Fix.
-    repo3 = _init_repo(tmp_path, "planned-fix-note")
+    repo3 = _init_worktree(tmp_path, "planned-fix-note")
     head3 = _git(repo3, "rev-parse", "HEAD")
     _install_fake_gh(tmp_path / "gh-planned", monkeypatch, _gh_pr_state(57, head3))
     with Engine(
@@ -3187,7 +3195,7 @@ def test_simplify_pass_threshold_and_behavior(tmp_path: Path) -> None:
     def _run(
         name: str, *, lines: int, review_lines: int = 0, simplify_edits: bool
     ) -> tuple[CodingWorkflowStats, int, str, str]:
-        repo = _init_repo(tmp_path, name, gitignore_path=None)
+        repo = _init_worktree(tmp_path, name, gitignore_path=None)
         reviewed_heads: list[str] = []
         simplify_agents: list[AgentSpec] = []
         pre_simplify_head = ""
@@ -3414,13 +3422,213 @@ def test_coding_diff_prefers_full_pr_range_on_ship_and_falls_back_to_working_tre
     assert coding_diff(ship_state) == waits.CommitDiff(
         repo=tmp_path, base="main", head=h2, merge_base=True, label=f"Diff main..{h2[:12]}"
     )
-    code_state = CodeState(
-        input=CodeInput(checkout=tmp_path, task="t"),
-        revisions=(CodeRevision(base_sha=b, head_sha=h1),),
-    )
-    assert coding_diff(code_state) == waits.CommitDiff(
+
+    def code_state(**fields: Any) -> CodeState:
+        return CodeState(input=CodeInput(checkout=tmp_path, task="t"), **fields)
+
+    revs = (CodeRevision(base_sha=b, head_sha=h1),)
+    commit_diff = waits.CommitDiff(
         repo=tmp_path, base=b, head=h1, label=f"Diff {b[:12]}..{h1[:12]}"
     )
-    assert coding_diff(CodeState(input=CodeInput(checkout=tmp_path, task="t"))) == (
-        waits.WorkingTreeDiff(repo=tmp_path, label="Working tree diff")
+    assert coding_diff(code_state(worktree=tmp_path, revisions=revs)) == commit_diff
+    assert coding_diff(code_state(worktree=tmp_path)) == waits.WorkingTreeDiff(
+        repo=tmp_path, label="Working tree diff"
     )
+    assert coding_diff(code_state()) is None  # No worktree prepared yet.
+    # After cleanup removed the worktree, commits stay viewable from the input checkout.
+    gone = {"worktree": tmp_path / "deleted-wt", "worktree_created": True}
+    assert coding_diff(code_state(**gone, revisions=revs)) == commit_diff
+    assert coding_diff(code_state(**gone)) is None
+
+
+def test_worktree_creation_from_dirty_main_and_merge_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, origin = _init_repo_with_origin(tmp_path, "main-dirty")
+    pusher = tmp_path / "pusher"
+    _git(tmp_path, "clone", str(origin), str(pusher))
+    origin_head = _commit(pusher, "upstream.txt", "from-origin\n", "upstream")
+    _git(pusher, "push", "origin", "main")
+
+    local_main_sha = _git(repo, "rev-parse", "HEAD")
+    wip = {"README.md": "dirty wip\n", ".gitignore": "# no ignore\n", "wip.txt": "untracked\n"}
+    for name, content in wip.items():
+        (repo / name).write_text(content, encoding="utf-8")
+
+    expected_wt = (repo / ".agent-layer/worktrees/feat-engine-owned-worktrees").resolve()
+    gh_file = _install_fake_gh(
+        tmp_path / "gh-wt", monkeypatch, _gh_pr_state(41, headRefName="feat/engine-owned-worktrees")
+    )
+    base = _make_coding_handler(repo, gh_file=gh_file, branch_name="feat/engine-owned-worktrees")
+    seen_workdirs: list[tuple[str, Path]] = []
+
+    def handler(ctx: FakeTurnContext) -> Any:
+        key = ctx.active_turn.expects_tool or ctx.active_turn.expects_check or ""
+        seen_workdirs.append((key, ctx.workdir))
+        if key == "commit":
+            assert ctx.active_turn.context["safe_worktree"] is True
+            assert (ctx.workdir / "upstream.txt").read_text(encoding="utf-8") == "from-origin\n"
+            assert not (ctx.workdir / "wip.txt").exists()
+        return base(ctx)
+
+    with Engine(
+        state_dir=tmp_path / "st", agent_layer=_fake_al(handler), workflows=_WORKFLOWS
+    ) as eng:
+        cfg = {"allow_unattended_merge": True, "require_human_code_review": True}
+        jid = eng.start("code-and-ship", _base_input(repo, config=cfg)).job_id
+        paused = eng.run(jid)
+        assert paused.phase == "waiting" and paused.target_path == str(expected_wt)
+        assert isinstance(paused.diff, waits.CommitDiff) and paused.diff.repo == expected_wt
+        assert _git(expected_wt, "rev-parse", "HEAD~1") == origin_head
+        assert _git(expected_wt, "symbolic-ref", "--short", "HEAD") == "feat/engine-owned-worktrees"
+
+        eng.reply(jid, paused.pending_waits[0].wait_id, {"approved": True})
+        done = eng.run(jid)
+        assert done.phase == "completed" and not expected_wt.exists()
+        assert _git(repo, "branch", "--list", "feat/engine-owned-worktrees") == ""
+        post_diff = eng.resolve_job_diff(jid)
+        assert isinstance(post_diff, waits.CommitDiff) and post_diff.repo == repo.resolve()
+
+    assert seen_workdirs[0] == ("submit_assessment", repo.resolve())
+    assert all(wd == expected_wt for _, wd in seen_workdirs[1:])
+    assert _git(repo, "rev-parse", "HEAD") == local_main_sha
+    assert {name: (repo / name).read_text(encoding="utf-8") for name in wip} == wip
+
+
+def test_worktree_collisions_and_branch_validation(tmp_path: Path) -> None:
+    from uuid import uuid4
+
+    for ok in ("fix/worktree-gitignore-coverage", "chore/cli"):
+        assert TaskAssessment(difficulty="low", rationale="ok", branch_name=ok).branch_name == ok
+    for bad in ("main", "Feat/Upper", "feat/a..b", "feat/a/b", "feat/" + "a" * 60):
+        with pytest.raises(ValidationError):
+            TaskAssessment(difficulty="low", rationale="ok", branch_name=bad)
+
+    repo, origin = _init_repo_with_origin(tmp_path, "col")
+    noop = lambda *_a: None  # noqa: E731
+    # 1) local branch collision, 2) directory collision, 3) origin branch collision
+    _git(repo, "branch", "fix/local")
+    (repo / ".agent-layer/worktrees/fix-dir").mkdir(parents=True)
+    _git(repo, "push", str(origin), "HEAD:refs/heads/fix/remote")
+    for branch in ("fix/local", "fix/dir", "fix/remote"):
+        jid = uuid4()
+        wt = coding_worktree.create_linked_worktree(
+            repo, branch_name=branch, job_id=jid, claim_path=noop, check_stop=noop
+        )
+        assert wt.name == f"{branch.replace('/', '-')}-{jid.hex[:8]}"
+        assert _git(wt, "symbolic-ref", "--short", "HEAD") == f"{branch}-{jid.hex[:8]}"
+
+    # Default-branch linked worktree creates a sibling under primary root, not nested.
+    dev_repo, _ = _init_repo_with_origin(tmp_path, "dev", default_branch="develop")
+    _git(dev_repo, "checkout", "--detach", "HEAD")
+    wt_dev = tmp_path / "wt-dev"
+    _git(dev_repo, "worktree", "add", str(wt_dev), "develop")
+    assert coding_worktree.should_create_worktree(wt_dev) is True
+    sib = coding_worktree.create_linked_worktree(
+        wt_dev, branch_name="feat/from-dev", job_id=uuid4(), claim_path=noop, check_stop=noop
+    )
+    assert sib == (dev_repo / ".agent-layer/worktrees/feat-from-dev").resolve()
+    assert not (wt_dev / ".agent-layer/worktrees").exists()
+
+    no_origin = _init_repo(tmp_path, "no-origin", checkout_branch=None)
+    with pytest.raises(GitHubError, match="no 'origin' remote"):
+        coding_worktree.create_linked_worktree(
+            no_origin, branch_name="feat/x", job_id=uuid4(), claim_path=noop, check_stop=noop
+        )
+
+
+def test_concurrent_jobs_share_repo_root_and_lock_effective_worktrees(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    repo, _ = _init_repo_with_origin(tmp_path, "concurrent-repo")
+    barrier = threading.Barrier(2, timeout=10.0)
+    base = _make_coding_handler(repo, branch_name="feat/same-slug")
+
+    def parallel_handler(ctx: FakeTurnContext) -> Any:
+        res = base(ctx)
+        if ctx.active_turn.expects_tool == "submit_assessment":
+            barrier.wait()
+        return res
+
+    with Engine(
+        state_dir=tmp_path / "st-conc", agent_layer=_fake_al(parallel_handler), workflows=_WORKFLOWS
+    ) as eng:
+        cfg = {"require_human_code_review": True}
+        j1 = eng.start("code", _base_input(repo, config=cfg)).job_id
+        j2 = eng.start("code", _base_input(repo, config=cfg)).job_id
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1, f2 = pool.submit(eng.run, j1), pool.submit(eng.run, j2)
+            st1, st2 = f1.result(), f2.result()
+        assert st1.phase == "waiting" and st2.phase == "waiting"
+        assert st1.target_path and st2.target_path and st1.target_path != st2.target_path
+        wt1 = Path(st1.target_path)
+
+        reused = _init_worktree(tmp_path, "shared-wt", branch="feat/shared")
+        ja = eng.start("code", _base_input(reused)).job_id
+        for target, owner in ((wt1, j1), (reused, ja)):
+            with pytest.raises(JobStateError, match=str(owner)):
+                eng.start("ship", {"checkout": target, "difficulty": "low"})
+        eng.abandon(j1)  # Releases lock while keeping the worktree directory intact.
+        assert wt1.is_dir()
+        assert eng.inspect(eng.start("code", _base_input(wt1)).job_id).target_path == str(wt1)
+
+
+def test_worktree_safety_guards_and_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from castle_steward_coding.roles import CODER
+
+    al_none = _fake_al(lambda _c: (_ for _ in ()).throw(AssertionError("agent must not run")))
+    primary = _init_repo(tmp_path, "primary-feat", checkout_branch="feat/local")
+    wt = _init_worktree(tmp_path, "wt-guard", branch="feat/late")
+    main_wt = tmp_path / "wt-guard-main"
+    _git(main_wt, "checkout", "--detach", "HEAD")
+    head = _commit(wt, "late.py", "v = 1\n", "late")
+    _git(wt, "tag", "main")  # colliding tag must not fool symbolic-ref
+
+    with Engine(state_dir=tmp_path / "st-bad", agent_layer=al_none, workflows=_WORKFLOWS) as eng:
+        with pytest.raises(ValueError, match="primary repository checkout"):
+            eng.run(eng.start("ship", {"checkout": primary, "difficulty": "low"}).job_id)
+        _git(wt, "checkout", "main")
+        with pytest.raises(ValueError, match="default branch 'main'"):
+            eng.run(eng.start("ship", {"checkout": wt, "difficulty": "low"}).job_id)
+        _git(wt, "checkout", "--detach", "HEAD")
+        with pytest.raises(ValueError, match="detached HEAD"):
+            eng.run(eng.start("code", _base_input(wt)).job_id)
+    assert al_none.calls == []
+
+    sha = _git(primary, "rev-parse", "HEAD")
+    commit_ctx: dict[str, Any] = {
+        "checkout": str(primary),
+        "baseline": sha,
+        "require_new_commit": False,
+    }
+    with pytest.raises(ValidationError, match="safe_worktree"):
+        CODER.checks["commit"](commit_ctx)
+    with pytest.raises(ValueError, match="primary repository checkout"):
+        CODER.checks["commit"]({**commit_ctx, "safe_worktree": True})
+    with pytest.raises(ValueError, match="primary repository checkout"):
+        CODER.checks["pr"]({"checkout": str(primary), "expected_head": sha})
+
+    _install_fake_gh(
+        tmp_path / "gh-clean",
+        monkeypatch,
+        _gh_pr_state(91, head, state="MERGED", headRefName="feat/late"),
+    )
+    with pytest.raises(ValueError, match="primary repository checkout"):
+        coding_worktree.cleanup_merged_branch(primary, 91)
+    for git_args, exc_type, pat in (
+        (("checkout", "main"), ValueError, "default branch 'main'"),
+        (("checkout", "-b", "feat/unrelated"), GitHubError, "expected branch 'feat/late'"),
+        (("checkout", "--detach", "feat/late"), GitHubError, "expected branch 'feat/late'"),
+    ):
+        _git(wt, *git_args)
+        with pytest.raises(exc_type, match=pat):
+            coding_worktree.cleanup_merged_branch(wt, 91, created_from=main_wt)
+    assert coding_worktree.cleanup_merged_branch(wt, 91) == "feat/late"
+    assert wt.is_dir() and _git(wt, "branch", "--list", "feat/late") == ""
+
+    _git(main_wt, "branch", "feat/late", head)
+    missing = main_wt / ".agent-layer/worktrees/feat-late"
+    assert coding_worktree.cleanup_merged_branch(missing, 91, created_from=main_wt) == "feat/late"
+    assert _git(main_wt, "branch", "--list", "feat/late") == ""

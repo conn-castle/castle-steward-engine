@@ -1,4 +1,4 @@
-"""Git lineage verification (`git -C`) and `gh` CLI PR readiness/merge/cleanup."""
+"""Git lineage verification (`git -C`) and `gh` CLI PR readiness/merge."""
 
 from __future__ import annotations
 
@@ -355,7 +355,15 @@ def head_sha(checkout: Path) -> str:
 
 
 def current_branch(checkout: Path) -> str:
-    return run_git(checkout, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+    """Return the checked-out branch name from `HEAD` (`'HEAD'` when detached)."""
+    proc = run_git(checkout, "symbolic-ref", "--quiet", "HEAD", check=False)
+    if proc.returncode == 0:
+        return proc.stdout.strip().removeprefix("refs/heads/")
+    if proc.returncode == 1 and not proc.stderr.strip():
+        run_git(checkout, "rev-parse", "--verify", "HEAD")
+        return "HEAD"
+    detail = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
+    raise GitHubError(f"git symbolic-ref HEAD failed in {checkout}: {detail}")
 
 
 def dirty_status(checkout: Path) -> list[str]:
@@ -1036,52 +1044,18 @@ def verify_pr_merged(checkout: Path, pr: int, head: str) -> MergeResult:
     )
 
 
-def cleanup_merged_branch(checkout: Path, pr: int) -> str | None:
-    """Safely delete the local PR head branch after verifying merge and exact local tip."""
+def merged_pr_head(checkout: Path, pr: int) -> tuple[str, str] | None:
+    """Return MERGED `pr`'s `(head_branch, head_sha)`, or None without a separate head branch."""
     pr_view = _view_pr(checkout, pr)
     if pr_view.state != "MERGED":
         raise GitHubError(f"Refusing to clean branch: PR #{pr} is not MERGED")
-    if dirty_status(checkout):
-        raise GitHubError(f"Refusing to clean branch: checkout {checkout} is dirty")
-
     head_branch = pr_view.headRefName or ""
-    base_branch = pr_view.baseRefName or ""
+    if not head_branch or head_branch == pr_view.baseRefName:
+        return None
     merged_head_sha = (pr_view.headRefOid or "").strip()
-    if not head_branch or head_branch == base_branch:
-        return None
-
-    ref = f"refs/heads/{head_branch}"
-    if run_git(checkout, "show-ref", "--verify", "--quiet", ref, check=False).returncode != 0:
-        return None
     if not merged_head_sha:
         raise GitHubError(
             f"Refusing to delete local branch {head_branch!r}: "
             f"merged PR #{pr} is missing headRefOid"
         )
-    local_tip = run_git(checkout, "rev-parse", ref).stdout.strip()
-    if local_tip != merged_head_sha:
-        raise GitHubError(
-            f"Refusing to delete local branch {head_branch!r}: "
-            f"tip {local_tip} != merged PR head {merged_head_sha}"
-        )
-
-    if current_branch(checkout) == head_branch:
-        git_dir, common_dir = run_git(
-            checkout, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"
-        ).stdout.splitlines()
-        base_ref = f"refs/heads/{base_branch}"
-        try_base = (
-            git_dir == common_dir
-            and bool(base_branch)
-            and run_git(
-                checkout, "show-ref", "--verify", "--quiet", base_ref, check=False
-            ).returncode
-            == 0
-        )
-        if not try_base or run_git(checkout, "checkout", base_branch, check=False).returncode != 0:
-            run_git(checkout, "checkout", "--detach", "HEAD")
-
-    if run_git(checkout, "branch", "-d", head_branch, check=False).returncode != 0:
-        # Safe for squash-merged branches: PR is verified MERGED and local tip matches.
-        run_git(checkout, "branch", "-D", head_branch)
-    return head_branch
+    return head_branch, merged_head_sha

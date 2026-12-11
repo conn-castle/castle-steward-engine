@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from castle_steward_coding import github, models, prompts, routing, tools
+from castle_steward_coding import github, models, prompts, routing, tools, worktree
 from castle_steward_coding import waits as coding_waits
 from castle_steward_coding.roles import (
     CODER,
@@ -20,7 +20,8 @@ def _reconcile_reviewers(state: models.WorkflowState, job: JobInfo) -> dict[str,
     assignment = state.assignment
     assert isinstance(assignment, routing.Assignment)
     rev = revision_of(state)
-    quota = job.agent_quota(state.input.checkout)
+    checkout = state.workdir
+    quota = job.agent_quota(checkout)
     completed = state.completed_reviewer_profiles(state.revision, rev.head_sha)
     burned = state.burned_reviewer_agents()
     if not any(
@@ -33,7 +34,7 @@ def _reconcile_reviewers(state: models.WorkflowState, job: JobInfo) -> dict[str,
         reassigned = routing.reassign_reviewers(
             assignment,
             policy=setup.config.routing,
-            available=job.available_agents(state.input.checkout),
+            available=job.available_agents(checkout),
             quota=quota,
             burned_agents=burned,
             completed_profiles=completed,
@@ -119,7 +120,7 @@ def _code_review_items(state: models.WorkflowState) -> list[models.CodeReviewIte
         models.CodeReviewItem(
             reviewer=r.profile,
             agent=r.agent,
-            checkout=state.input.checkout,
+            checkout=state.workdir,
             task=prompts.task_summary(state),
             revision=state.revision,
             baseline=rev.base_sha,
@@ -159,7 +160,7 @@ def _route_review_escalation(state: models.WorkflowState) -> str:
 def _on_review_response(
     state: models.WorkflowState, resp: tools.ReviewResponseSubmission
 ) -> dict[str, Any]:
-    head = github.head_sha(state.input.checkout)
+    head = github.head_sha(state.workdir)
     update: dict[str, Any] = {"finding_responses": list(resp.responses)}
     if head != state.head:
         update.update(replace_latest_revision(state, head_sha=head))
@@ -180,8 +181,34 @@ def _on_review_failed(item: models.CodeReviewItem, exc: TurnFailedError) -> dict
     }
 
 
+def _address_review_turn(state: models.WorkflowState, *, safe_worktree: bool) -> Turn:
+    checkout = state.workdir
+    if safe_worktree:
+        worktree.require_safe_worktree(checkout)
+    return Turn(
+        session="coder",
+        prompt=prompts.address_review_prompt(state),
+        context={
+            "checkout": str(checkout),
+            "baseline": state.head,
+            "finding_ids": [
+                f.id for r in state.blocking_code_reviews() for f in r.blocking_findings
+            ],
+            "safe_worktree": safe_worktree,
+        },
+        agent=state.coder_agent(),
+        workdir=checkout,
+        allowed_skills=setup_of(state).config.allowed_skills.coder,
+    )
+
+
 def add_code_review_loop[S: models.WorkflowState](
-    g: Graph[S], *, after_review: str, on_limit: str, allow_reviewer_fallback: bool = True
+    g: Graph[S],
+    *,
+    after_review: str,
+    on_limit: str,
+    allow_reviewer_fallback: bool = True,
+    safe_worktree: bool = True,
 ) -> None:
     # Fan-out anchor node; only reconciles blocked/burned reviewers when fallback is enabled.
     g.step(
@@ -213,20 +240,7 @@ def add_code_review_loop[S: models.WorkflowState](
         "address_review",
         role=CODER,
         expects=tools.ReviewResponseSubmission,
-        ask=lambda s: Turn(
-            session="coder",
-            prompt=prompts.address_review_prompt(s),
-            context={
-                "checkout": str(s.input.checkout),
-                "baseline": s.head,
-                "finding_ids": [
-                    f.id for r in s.blocking_code_reviews() for f in r.blocking_findings
-                ],
-            },
-            agent=s.coder_agent(),
-            workdir=s.input.checkout,
-            allowed_skills=setup_of(s).config.allowed_skills.coder,
-        ),
+        ask=lambda s: _address_review_turn(s, safe_worktree=safe_worktree),
         then=_on_review_response,
     )
     g.fan_out("dispatch_code_review", "review_code", models.CodeReviewItem, _code_review_items)

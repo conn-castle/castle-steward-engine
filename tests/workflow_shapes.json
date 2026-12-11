@@ -12,6 +12,7 @@
       "human_code_review",
       "human_review_gate",
       "implement",
+      "prepare_worktree",
       "record_baseline",
       "resolve_setup",
       "review_code",
@@ -19,7 +20,7 @@
       "simplify_pass",
       "triage_human_follow_up"
     ],
-    "state_schema_sha256": "79c0165eeb96e2cc"
+    "state_schema_sha256": "b4d0e4ffb4d7b4a9"
   },
   "code-and-ship": {
     "input_schema_sha256": "b567553fabe5d5ee",
@@ -40,6 +41,7 @@
       "merge_exact_head",
       "merge_gate",
       "post_pr_replies",
+      "prepare_worktree",
       "record_baseline",
       "resolve_pr_feedback",
       "resolve_setup",
@@ -50,7 +52,7 @@
       "triage_human_follow_up",
       "verify_merge"
     ],
-    "state_schema_sha256": "23917252232bc1c7"
+    "state_schema_sha256": "fec04ed19662156f"
   },
   "ship": {
     "input_schema_sha256": "e4580d45cd97ebb3",
@@ -81,6 +83,6 @@
       "resolve_setup",
       "review_code"
     ],
-    "state_schema_sha256": "e1b68b376632438e"
+    "state_schema_sha256": "6ac5bc8a024a6052"
   }
 }

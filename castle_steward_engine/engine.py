@@ -340,6 +340,7 @@ class Engine:
             group=label.group,
             title=label.title,
             target_path=label.target_path,
+            lock_path=label.lock_path,
         )
         self._emit(
             resolved_id,

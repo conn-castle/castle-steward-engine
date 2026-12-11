@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from castle_steward_coding import github, models, prompts, tools
+from castle_steward_coding import github, models, prompts, tools, worktree
 from castle_steward_coding import waits as coding_waits
 from castle_steward_coding.roles import (
     CODER,
@@ -69,7 +69,7 @@ def _step_post_pr_replies(state: models.ShipStateBase, _job: JobInfo) -> dict[st
     pr = _pr(state)
     item = pending[0]
     reply_id = github.post_pr_comment_reply(
-        state.input.checkout,
+        state.workdir,
         pr.number,
         item.comment,
         item.reply_body(pr.current.head_sha),
@@ -91,8 +91,9 @@ def _step_check_readiness(state: models.ShipStateBase, job: JobInfo) -> dict[str
     if pr.current.readiness is not None:
         pr = models.PullRequest.ship(pr, number=pr.number, head_sha=pr.current.head_sha)
     cfg = setup_of(state).config
+    checkout = state.workdir
     readiness = github.wait_for_readiness(
-        state.input.checkout,
+        checkout,
         head=pr.current.head_sha,
         pr_number=pr.number,
         poll_seconds=cfg.readiness_poll_seconds,
@@ -100,13 +101,13 @@ def _step_check_readiness(state: models.ShipStateBase, job: JobInfo) -> dict[str
         check_stop=job.check_stop,
     )
     comments = github.fetch_pr_comments(
-        state.input.checkout,
+        checkout,
         pr.number,
         excluded_reply_ids=state.excluded_reply_ids(),
     )
     updated_pr = pr.update_current(readiness=readiness)
     context_ref = _write_artifact(
-        state.input.checkout,
+        checkout,
         cfg.artifact_mirror_dir,
         job,
         _MERGE_CONTEXT_ARTIFACT_TEMPLATE.format(attempt=len(updated_pr.attempts)),
@@ -123,7 +124,7 @@ def _step_merge_exact_head(state: models.ShipStateBase, _job: JobInfo) -> dict[s
     readiness = _readiness(state)
     cfg = setup_of(state).config
     result, live_comments = github.merge_pr_exact_head(
-        state.input.checkout,
+        state.workdir,
         readiness.pr_number,
         readiness.head_sha,
         merge_method=cfg.merge_method,
@@ -144,9 +145,7 @@ def _step_verify_merge(state: models.ShipStateBase, _job: JobInfo) -> dict[str, 
     pr = _pr(state)
     readiness = pr.current.readiness
     assert readiness is not None
-    verified = github.verify_pr_merged(
-        state.input.checkout, readiness.pr_number, readiness.head_sha
-    )
+    verified = github.verify_pr_merged(state.workdir, readiness.pr_number, readiness.head_sha)
     return {"pr": pr.update_current(merge=verified), **final_diff_update(state)}
 
 
@@ -155,8 +154,14 @@ def _step_cleanup(state: models.ShipStateBase, job: JobInfo) -> dict[str, Any]:
     readiness = pr.current.readiness
     merge = pr.current.merge
     assert readiness is not None and merge is not None
-    cleaned = github.cleanup_merged_branch(state.input.checkout, readiness.pr_number)
-    _remove_mirror_dir(state.input.checkout, setup_of(state).config.artifact_mirror_dir, job.job_id)
+    checkout = state.workdir
+    if checkout.exists():
+        _remove_mirror_dir(checkout, setup_of(state).config.artifact_mirror_dir, job.job_id)
+    # Only `code-and-ship` creates worktrees; `ship` always reuses the one it was given.
+    created = isinstance(state, models.CodeAndShipState) and state.worktree_created
+    cleaned = worktree.cleanup_merged_branch(
+        checkout, readiness.pr_number, created_from=state.input.checkout if created else None
+    )
     updated_merge = models.validated_replace(merge, cleaned_branch=cleaned)
     return {"pr": pr.update_current(merge=updated_merge)}
 
@@ -220,21 +225,40 @@ def route_ship_entry(state: models.ShipStateBase) -> str:
     return "check" if state.pr is not None else "ship"
 
 
+def _ship_pr_turn(state: models.ShipStateBase) -> Turn:
+    checkout = state.workdir
+    worktree.require_safe_worktree(checkout)
+    return Turn(
+        session="coder",
+        prompt=prompts.ship_pr_prompt(state),
+        context={
+            "checkout": str(checkout),
+            "expected_head": state.head,
+            "expected_pr": state.pr.number if state.pr else state.initial_pr_number,
+        },
+        agent=state.coder_agent(),
+        workdir=checkout,
+        allowed_skills=setup_of(state).config.allowed_skills.coder,
+    )
+
+
 def _resolve_pr_feedback_turn(state: models.ShipStateBase) -> Turn:
+    checkout = state.workdir
+    worktree.require_safe_worktree(checkout)
     shown = state.open_pr_comments()
     require_new_commit = state.requires_pr_repair_commit()
     return Turn(
         session="coder",
         prompt=prompts.resolve_pr_feedback_prompt(state, require_new_commit=require_new_commit),
         context={
-            "checkout": str(state.input.checkout),
+            "checkout": str(checkout),
             "baseline": state.head,
             "required_comment_ids": [c.id for c in shown if c.required],
             "known_comment_ids": [c.id for c in shown],
             "require_new_commit": require_new_commit,
         },
         agent=state.coder_agent(),
-        workdir=state.input.checkout,
+        workdir=checkout,
         allowed_skills=setup_of(state).config.allowed_skills.coder,
     )
 
@@ -242,7 +266,7 @@ def _resolve_pr_feedback_turn(state: models.ShipStateBase) -> Turn:
 def _on_pr_resolution(
     state: models.ShipStateBase, resp: tools.PrResolutionSubmission
 ) -> dict[str, Any]:
-    head = github.head_sha(state.input.checkout)
+    head = github.head_sha(state.workdir)
     by_id = {c.id: c for c in state.pr_comments}
     statuses = [
         models.PrCommentStatus(
@@ -275,18 +299,7 @@ def add_ship_stage[S: models.ShipStateBase](g: Graph[S]) -> None:
         role=CODER,
         expects=models.VerifiedPr,
         check="pr",
-        ask=lambda s: Turn(
-            session="coder",
-            prompt=prompts.ship_pr_prompt(s),
-            context={
-                "checkout": str(s.input.checkout),
-                "expected_head": s.head,
-                "expected_pr": s.pr.number if s.pr else s.initial_pr_number,
-            },
-            agent=s.coder_agent(),
-            workdir=s.input.checkout,
-            allowed_skills=setup_of(s).config.allowed_skills.coder,
-        ),
+        ask=_ship_pr_turn,
         then=lambda s, r: {
             "pr": models.PullRequest.ship(s.pr, number=r.pr_number, head_sha=r.head_sha),
             **final_diff_update(s),
@@ -302,7 +315,7 @@ def add_ship_stage[S: models.ShipStateBase](g: Graph[S]) -> None:
             session=f"orchestrator:merge_gate:a{len(_pr(s).attempts)}",
             prompt=prompts.merge_gate_prompt(s),
             agent=setup_of(s).orchestrator,
-            workdir=s.input.checkout,
+            workdir=s.workdir,
             allowed_skills=setup_of(s).config.allowed_skills.orchestrator,
         ),
         then=lambda s, r: {"pr": _pr(s).update_current(verdict=r)},

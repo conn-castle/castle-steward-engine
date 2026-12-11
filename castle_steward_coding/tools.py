@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 
 from pydantic import (
     BaseModel,
@@ -17,16 +17,28 @@ from pydantic import (
     Field,
     StrictBool,
     StrictStr,
+    StringConstraints,
     ValidationInfo,
     model_validator,
 )
 
 from castle_steward_coding.github import verify_commit_lineage
 from castle_steward_coding.routing import Difficulty
+from castle_steward_coding.worktree import require_safe_worktree
 from castle_steward_engine import NonBlankStr
 
 Disposition = Literal["fixed", "deferred", "disagreed"]
 MergeGateOutcome = Literal["merge", "request_human_approval", "request_changes", "escalate"]
+_BRANCH_NAME_PATTERN = r"^[a-z][a-z0-9]*/[a-z0-9]+(?:-[a-z0-9]+)*$"
+BranchName = Annotated[
+    str,
+    StringConstraints(
+        strip_whitespace=True,
+        min_length=3,
+        max_length=60,
+        pattern=_BRANCH_NAME_PATTERN,
+    ),
+]
 
 STRICT_CONTEXT_CONFIG = ConfigDict(extra="forbid", frozen=True, strict=True)
 
@@ -46,6 +58,7 @@ class _LineageContext(BaseModel):
 
 class _ReviewResponseContext(_LineageContext):
     finding_ids: list[StrictStr]
+    safe_worktree: StrictBool
 
 
 class _PrResolutionContext(_LineageContext):
@@ -59,13 +72,20 @@ def _validate_ctx[M: BaseModel](info: ValidationInfo, model_cls: type[M]) -> M:
 
 
 class TaskAssessment(BaseModel):
-    """Submit the task's difficulty classification."""
+    """Submit the task's difficulty classification and branch name."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     difficulty: Difficulty = Field(description="How hard the task is to get right.")
     rationale: NonBlankStr = Field(
         description="Short explanation for your difficulty choice (1-2 sentences)."
+    )
+    branch_name: BranchName = Field(
+        description=(
+            "Concise, self-documenting Git branch name in <type>/<kebab-slug> format "
+            "(e.g., feat/engine-owned-worktrees, fix/worktree-gitignore-coverage, "
+            "chore/upgrade-cli-pins); lowercase ASCII letters, digits, hyphens, max 60 chars."
+        )
     )
 
 
@@ -163,6 +183,8 @@ class ReviewResponseSubmission(BaseModel):
             known=ctx.finding_ids,
             label="finding",
         )
+        if ctx.safe_worktree:
+            require_safe_worktree(Path(ctx.checkout))
         verify_commit_lineage(
             Path(ctx.checkout),
             baseline_sha=ctx.baseline,
@@ -199,6 +221,7 @@ class PrResolutionSubmission(BaseModel):
         require_new_commit = ctx.require_new_commit or any(
             r.disposition == "fixed" for r in self.responses
         )
+        require_safe_worktree(Path(ctx.checkout))
         verify_commit_lineage(
             Path(ctx.checkout),
             baseline_sha=ctx.baseline,
@@ -228,6 +251,7 @@ class HumanReviewResponse(BaseModel):
     @model_validator(mode="after")
     def _check_lineage(self, info: ValidationInfo) -> HumanReviewResponse:
         ctx = _validate_ctx(info, _LineageContext)
+        require_safe_worktree(Path(ctx.checkout))
         verify_commit_lineage(
             Path(ctx.checkout), baseline_sha=ctx.baseline, require_new_commit=False
         )

@@ -13,7 +13,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from pydantic import ValidationError
-from sqlalchemy import Connection, Engine, Index, UniqueConstraint, delete, event, func
+from sqlalchemy import Connection, Engine, Index, UniqueConstraint, delete, event, func, text
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import URL
 from sqlalchemy.exc import IntegrityError
@@ -84,12 +84,21 @@ class DeviceRecord(_StoreBase, table=True):
 
 class JobRecord(_StoreBase, table=True):
     __tablename__ = "jobs"
+    __table_args__ = (
+        Index(
+            "uq_jobs_active_lock_path",
+            "lock_path",
+            unique=True,
+            sqlite_where=text("ended_at IS NULL AND lock_path IS NOT NULL"),
+        ),
+    )
 
     job_id: UUID = Field(primary_key=True)
     workflow: str
     group_name: str = ""
     title: str | None = None
     target_path: str | None = None
+    lock_path: str | None = None
     input_json: str
     desired_state: DesiredState = Field(default=DesiredState.ACTIVE, sa_type=AutoString)
     last_error: str | None = None
@@ -389,6 +398,30 @@ class Store:
         """Non-blocking probe to check if a runner currently holds the exclusive lock."""
         return self.job_dir.is_running(job_id)
 
+    @staticmethod
+    def _commit_job(session: Session, job: JobRecord, *, conflict: str) -> None:
+        """Commit `job`, turning a unique-index violation into `JobStateError`.
+
+        `uq_jobs_active_lock_path` is what enforces checkout exclusivity; this only names the
+        active job that holds `job.lock_path`, falling back to `conflict` when none does.
+        """
+        job_id, lock_path = job.job_id, job.lock_path
+        try:
+            session.commit()
+        except IntegrityError as exc:
+            session.rollback()
+            if lock_path is not None:
+                holder = session.exec(
+                    select(JobRecord.job_id).where(
+                        col(JobRecord.ended_at).is_(None),
+                        col(JobRecord.lock_path) == lock_path,
+                        col(JobRecord.job_id) != job_id,
+                    )
+                ).first()
+                if holder is not None:
+                    conflict = f"Checkout {lock_path} is already locked by active job {holder}"
+            raise JobStateError(conflict) from exc
+
     def create_job(
         self,
         job_id: UUID,
@@ -398,6 +431,7 @@ class Store:
         group: str = "",
         title: str | None = None,
         target_path: str | None = None,
+        lock_path: str | None = None,
     ) -> JobRecord:
         now = utc_now()
         job = JobRecord(
@@ -406,6 +440,7 @@ class Store:
             group_name=group,
             title=title,
             target_path=target_path,
+            lock_path=lock_path,
             input_json=input_json,
             desired_state=DesiredState.ACTIVE,
             created_at=now,
@@ -413,12 +448,24 @@ class Store:
         )
         with self._write_session() as session:
             session.add(job)
-            try:
-                session.commit()
-            except IntegrityError as exc:
-                session.rollback()
-                raise JobStateError(f"Job {job_id} already exists") from exc
+            self._commit_job(session, job, conflict=f"Job {job_id} already exists")
         return job
+
+    def claim_target_path(self, job_id: UUID, path: Path) -> None:
+        """Atomically update `target_path` and exclusively claim `lock_path` for `job_id`."""
+        resolved = str(path.resolve())
+        with self._write_session() as session:
+            job = session.get(JobRecord, job_id)
+            if job is None:
+                raise JobNotFoundError(f"Unknown job: {job_id}")
+            if job.ended_at is not None:
+                raise JobStateError(f"Job {job_id} has already ended")
+            job.target_path = resolved
+            job.lock_path = resolved
+            job.updated_at = utc_now()
+            self._commit_job(
+                session, job, conflict=f"Checkout {resolved} is already locked by another job"
+            )
 
     def get_job(self, job_id: UUID) -> JobRecord:
         with self._read_session() as session:

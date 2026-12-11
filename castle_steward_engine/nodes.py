@@ -507,6 +507,7 @@ def make_step_runner(
                 provider=provider,
                 details=details,
             ),
+            _claim_target_fn=lambda path: context.store.claim_target_path(context.job_id, path),
         )
         update = _validate_state_update(node.name, validators, node.fn(state, job_info))
         context.emit(StepEvent, type="step_completed", node=node.name)

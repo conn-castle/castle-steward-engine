@@ -68,19 +68,23 @@ def test_assign_single_agent_resolves_defaults_and_rejects_unavailable_or_blocke
 def test_single_agent_code_workflow_end_to_end_and_quota_gates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repo = _init_repo(tmp_path)
+    repo = _init_repo(tmp_path, checkout_branch=None)
     workflows = {"single-agent-code": SINGLE_AGENT_CODE_WORKFLOW}
     expected = AgentSpec(agent="codex", model="gpt-6.2-sol", reasoning_effort="high")
     commits = 0
 
     def handler(ctx: FakeTurnContext) -> None:
         nonlocal commits
+        assert ctx.workdir == repo.resolve()
         t, chk = ctx.active_turn.expects_tool, ctx.active_turn.expects_check
         if t == "submit_assessment":
-            ctx.call_tool(t, {"difficulty": "medium", "rationale": "moderate"})
+            ctx.call_tool(
+                t, {"difficulty": "medium", "rationale": "moderate", "branch_name": "feat/add"}
+            )
         elif t == "submit_code_review":
             ctx.call_tool(t, {"approved": True, "summary": "lgtm", "blocking_findings": []})
         elif chk == "commit":
+            assert ctx.active_turn.context["safe_worktree"] is False
             commits += 1
             _commit(repo, "feat.py", f"v = {commits}\n", f"feat-{commits}")
             assert not ctx.call_tool("check_done", {}).is_error
@@ -104,6 +108,7 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
     assert all(c.agent == expected and c.allowed_skills is None for c in al.calls)
     assert {c.role for c in al.calls} == {"orchestrator", "coder", "reviewer"}
     assert len({c.handle for c in al.calls}) == 3
+    assert not (repo / ".agent-layer/worktrees").exists()
 
     job_in = {"task": "Add feature", "checkout": repo, "agent": AgentSpec(agent="codex")}
     monkeypatch.setenv("STEW_ENGINE_CODING_ALLOWED_SKILLS", '{"coder": ["s1"], "reviewer": []}')
@@ -146,7 +151,10 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
     def flip_after_coordinate(ctx: FakeTurnContext) -> None:
         nonlocal current_quota
         assert ctx.active_turn.expects_tool == "submit_assessment"
-        ctx.call_tool("submit_assessment", {"difficulty": "low", "rationale": "quick"})
+        ctx.call_tool(
+            "submit_assessment",
+            {"difficulty": "low", "rationale": "quick", "branch_name": "fix/quick"},
+        )
         current_quota = QuotaSnapshot(by_agent={"codex": QuotaReading(blocked=True)})
 
     al_mid = FakeAgentLayer(
@@ -176,7 +184,9 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
         nonlocal current_codex
         t, chk = ctx.active_turn.expects_tool, ctx.active_turn.expects_check
         if t == "submit_assessment":
-            ctx.call_tool(t, {"difficulty": "low", "rationale": "quick"})
+            ctx.call_tool(
+                t, {"difficulty": "low", "rationale": "quick", "branch_name": "fix/quick"}
+            )
             current_codex = AvailableAgent(
                 agent="codex", default_model="later-model", session_mcp=True
             )
@@ -238,7 +248,9 @@ def test_single_agent_code_exits_at_review_cap_and_stall_without_escalating(
             nonlocal commits
             t, chk = ctx.active_turn.expects_tool, ctx.active_turn.expects_check
             if t == "submit_assessment":
-                ctx.call_tool(t, {"difficulty": "low", "rationale": "quick"})
+                ctx.call_tool(
+                    t, {"difficulty": "low", "rationale": "quick", "branch_name": "fix/quick"}
+                )
             elif t == "submit_code_review":
                 ctx.call_tool(
                     t, {"approved": False, "summary": "bad", "blocking_findings": ["fix"]}
