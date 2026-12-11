@@ -8,9 +8,9 @@ import { WaitDock } from "./components/WaitDock";
 import { computeDagLayout } from "./dag";
 import {
   buildTimelineItems,
-  canReplyToWaits,
   computeNodeRounds,
   humanizeNode,
+  NON_REPLYABLE,
   SSE_TYPES,
   waitStepLabel,
 } from "./format";
@@ -69,20 +69,13 @@ describe("format and DAG helpers", () => {
     expect(waitStepLabel("ask_html_review")).toBe("HTML review");
   });
 
-  it.each<[Phase, Partial<JobSummary>, boolean]>([
-    ["queued", {}, true],
-    ["running", {}, true],
-    ["pausing", { desired_state: "paused" }, true],
-    ["paused", { desired_state: "paused" }, true],
-    ["waiting", {}, true],
-    ["completed", { ended_at: "2026-01-01T00:00:00Z" }, false],
-    ["failed", { last_error: "runner failed" }, false],
-    ["abandoning", { desired_state: "abandoned" }, false],
-    ["abandoned", { desired_state: "abandoned", ended_at: "2026-01-01T00:00:00Z" }, false],
-    ["running", { last_error: "runner failed" }, false],
-  ])("checks wait reply eligibility for %s with %j", (phase, fields, replyable) => {
-    const job = { ...jobSummaryDefaults, phase, ...fields };
-    expect(canReplyToWaits(job)).toBe(replyable);
+  it("treats only completed, abandoned, abandoning, and failed phases as non-replyable", () => {
+    for (const phase of ["queued", "running", "pausing", "paused", "waiting"] as const) {
+      expect(NON_REPLYABLE.has(phase)).toBe(false);
+    }
+    for (const phase of ["completed", "failed", "abandoning", "abandoned"] as const) {
+      expect(NON_REPLYABLE.has(phase)).toBe(true);
+    }
   });
 
   it("groups parallel wave turns into one round and counts revisits", () => {

@@ -13,17 +13,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from pydantic import ValidationError
-from sqlalchemy import (
-    ColumnElement,
-    Connection,
-    Engine,
-    Index,
-    UniqueConstraint,
-    and_,
-    delete,
-    event,
-    func,
-)
+from sqlalchemy import Connection, Engine, Index, UniqueConstraint, delete, event, func
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import URL
 from sqlalchemy.exc import IntegrityError
@@ -108,12 +98,14 @@ class JobRecord(_StoreBase, table=True):
     ended_at: str | None = None
 
 
-def _job_can_reply_to_waits() -> ColumnElement[bool]:
-    return and_(
-        col(JobRecord.ended_at).is_(None),
-        col(JobRecord.desired_state) != DesiredState.ABANDONED,
-        col(JobRecord.last_error).is_(None),
-    )
+def validate_job_replyable(job: JobRecord) -> None:
+    """Raise `JobStateError` if `job` is ended, abandoning, or failed."""
+    if job.ended_at is not None:
+        raise JobStateError(f"Cannot reply to ended job {job.job_id}")
+    if job.desired_state == DesiredState.ABANDONED:
+        raise JobStateError(f"Cannot reply to job {job.job_id} while it is being abandoned")
+    if job.last_error is not None:
+        raise JobStateError(f"Cannot reply to failed job {job.job_id}. Resume the job first.")
 
 
 class EventRecord(_StoreBase, table=True):
@@ -540,7 +532,12 @@ class Store:
         stmt = (
             select(WaitRecord, JobRecord)
             .join(JobRecord, col(JobRecord.job_id) == col(WaitRecord.job_id))
-            .where(col(WaitRecord.answered_at).is_(None), _job_can_reply_to_waits())
+            .where(
+                col(WaitRecord.answered_at).is_(None),
+                col(JobRecord.ended_at).is_(None),
+                col(JobRecord.desired_state) != DesiredState.ABANDONED,
+                col(JobRecord.last_error).is_(None),
+            )
         )
         if group is not None:
             stmt = stmt.where(col(JobRecord.group_name) == group)
@@ -790,29 +787,13 @@ class Store:
                 ).all()
             )
 
-    @staticmethod
-    def _require_job_can_reply(session: Session, job_id: UUID) -> None:
-        row = session.exec(
-            select(JobRecord, _job_can_reply_to_waits()).where(col(JobRecord.job_id) == job_id)
-        ).one_or_none()
-        if row is None:
-            raise JobNotFoundError(f"Unknown job: {job_id}")
-        job, can_reply = row
-        if not can_reply:
-            if job.ended_at is not None:
-                raise JobStateError(f"Cannot reply to ended job {job_id}")
-            if job.desired_state == DesiredState.ABANDONED:
-                raise JobStateError(f"Cannot reply to job {job_id} while it is being abandoned")
-            raise JobStateError(f"Cannot reply to failed job {job_id}. Resume the job first.")
-
-    def require_job_can_reply(self, job_id: UUID) -> None:
-        with self._read_session() as session:
-            self._require_job_can_reply(session, job_id)
-
     def record_reply(self, job_id: UUID, wait_id: str, reply_json: str) -> bool:
         """Atomically answer a replyable wait; return True iff updated."""
         with self._write_session() as session:
-            self._require_job_can_reply(session, job_id)
+            job = session.get(JobRecord, job_id)
+            if job is None:
+                raise JobNotFoundError(f"Unknown job: {job_id}")
+            validate_job_replyable(job)
             result = session.exec(
                 update(WaitRecord)
                 .where(
