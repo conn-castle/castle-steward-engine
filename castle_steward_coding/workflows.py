@@ -16,12 +16,11 @@ def _build_code_and_ship_graph() -> Graph[models.CodeAndShipState]:
     code.add_code_stage(
         g,
         after_review="human_review_gate",
-        on_review_limit="escalate_code_review_stuck",
+        on_review_limit=review.STUCK_REVIEW_NODE,
         resolve_setup=code.step_resolve_code_and_ship_setup,
         assign_agents=code.step_assign_agents,
         require_mirror=True,
     )
-    review.add_review_escalation(g, after_review="human_review_gate")
     code.add_human_code_review_stage(g, after_human_review="ship_pr")
     ship.add_ship_stage(g)
     return g
@@ -32,11 +31,10 @@ def _build_code_graph() -> Graph[models.CodeState]:
     code.add_code_stage(
         g,
         after_review="human_review_gate",
-        on_review_limit="escalate_code_review_stuck",
+        on_review_limit=review.STUCK_REVIEW_NODE,
         resolve_setup=code.step_resolve_code_setup,
         assign_agents=code.step_assign_agents,
     )
-    review.add_review_escalation(g, after_review="human_review_gate")
     code.add_human_code_review_stage(g, after_human_review=END)
     return g
 
