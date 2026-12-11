@@ -232,7 +232,14 @@ def test_errors_nudge_empty_fanout_and_missing_workdir(tmp_path: Path) -> None:
     def handler(ctx: FakeTurnContext) -> FakeTurnOutcome:
         if ctx.active_turn.expects_tool == "submit_choice":
             if not ctx.is_continue:
+                if mode["nudge_submit"]:
+                    assert ctx.call_tool("submit_choice", {}).is_error
                 return FakeTurnOutcome()
+            assert ctx.prompt == (
+                "Your turn ended without a valid submit_choice submission. "
+                "Before you end your turn, you must call check_done "
+                "and it must confirm that you are done."
+            )
             if mode["nudge_submit"]:
                 ctx.call_tool("submit_choice", {"go": True, "note": "nudged"})
             return FakeTurnOutcome()
@@ -513,7 +520,7 @@ def test_check_only_completion_nudge_invalidation_and_inactive_tool(tmp_path: Pa
     ).entry("do_work").edge("do_work", END)
     wf = Workflow(name="chk", input=DemoInput, state=DemoState, graph=g)
 
-    # Inactive tool error, check failure clears stale submission.json, missing check_done nudges
+    # A failed check clears the stale submission and triggers the missing-outcome nudge.
     turn_idx = 0
 
     def handler_ok(ctx: FakeTurnContext) -> None:
@@ -544,7 +551,11 @@ def test_check_only_completion_nudge_invalidation_and_inactive_tool(tmp_path: Pa
             )
             assert not sub_file.exists()
             return
-        assert "without verifying completion with check_done" in ctx.prompt
+        assert ctx.prompt == (
+            "Your turn ended without successful confirmation from check_done. "
+            "Before you end your turn, you must call check_done "
+            "and it must confirm that you are done."
+        )
         live["ok"] = True
         live["value"] = "final"
         assert not ctx.call_tool("check_done", {}).is_error
