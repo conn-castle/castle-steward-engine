@@ -64,7 +64,6 @@ class _ReviewResponseContext(_LineageContext):
 class _PrResolutionContext(_LineageContext):
     required_comment_ids: list[StrictStr]
     known_comment_ids: list[StrictStr]
-    require_new_commit: StrictBool
 
 
 def _validate_ctx[M: BaseModel](info: ValidationInfo, model_cls: type[M]) -> M:
@@ -218,14 +217,11 @@ class PrResolutionSubmission(BaseModel):
             known=ctx.known_comment_ids,
             label="PR comment",
         )
-        require_new_commit = ctx.require_new_commit or any(
-            r.disposition == "fixed" for r in self.responses
-        )
         require_safe_worktree(Path(ctx.checkout))
         verify_commit_lineage(
             Path(ctx.checkout),
             baseline_sha=ctx.baseline,
-            require_new_commit=require_new_commit,
+            require_new_commit=any(r.disposition == "fixed" for r in self.responses),
         )
         return self
 

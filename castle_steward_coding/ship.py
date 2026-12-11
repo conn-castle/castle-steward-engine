@@ -246,16 +246,14 @@ def _resolve_pr_feedback_turn(state: models.ShipStateBase) -> Turn:
     checkout = state.workdir
     worktree.require_safe_worktree(checkout)
     shown = state.open_pr_comments()
-    require_new_commit = state.requires_pr_repair_commit()
     return Turn(
         session="coder",
-        prompt=prompts.resolve_pr_feedback_prompt(state, require_new_commit=require_new_commit),
+        prompt=prompts.resolve_pr_feedback_prompt(state),
         context={
             "checkout": str(checkout),
             "baseline": state.head,
             "required_comment_ids": [c.id for c in shown if c.required],
             "known_comment_ids": [c.id for c in shown],
-            "require_new_commit": require_new_commit,
         },
         agent=state.coder_agent(),
         workdir=checkout,

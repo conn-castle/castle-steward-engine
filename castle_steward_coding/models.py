@@ -801,10 +801,6 @@ class ShipStateBase(WorkflowState):
     def disagreed_pr_comments(self) -> tuple[PrCommentStatus, ...]:
         return self._pr_comments_by_disposition("disagreed")
 
-    def requires_pr_repair_commit(self) -> bool:
-        readiness = self.pr.current.readiness if self.pr is not None else None
-        return (readiness is None or not readiness.ready) or not self.open_required_pr_comments()
-
     def repair_cause(self) -> RepairCause | None:
         if self.pr is None:
             return None
