@@ -93,10 +93,15 @@ def step_resolve_code_setup(state: models.CodeState, job: JobInfo) -> dict[str, 
 
 
 def step_resolve_code_and_ship_setup(state: models.CodeState, job: JobInfo) -> dict[str, Any]:
-    checkout, config, _available, orchestrator = _resolve_common_setup(
-        state, job, require_mirror=True
-    )
-    github.should_create_worktree(checkout)
+    checkout, config, _available, orchestrator = _resolve_common_setup(state, job)
+    if not github.should_create_worktree(checkout):
+        ship.require_ignored_artifact_path(
+            checkout,
+            config.artifact_mirror_dir,
+            ship.artifact_mirror_rel_path(
+                config.artifact_mirror_dir, job.job_id, ship.PROBE_ARTIFACT_NAME
+            ),
+        )
     return {"setup": models.RunSetup(config=config, orchestrator=orchestrator)}
 
 
@@ -127,12 +132,28 @@ def step_resolve_ship_setup(state: models.ShipState, job: JobInfo) -> dict[str, 
     return update
 
 
+def _require_mirror_if_needed(
+    checkout: Path, state: models.CodeState, job: JobInfo, *, require_mirror: bool
+) -> None:
+    if not require_mirror:
+        return
+    cfg = setup_of(state).config
+    ship.require_ignored_artifact_path(
+        checkout,
+        cfg.artifact_mirror_dir,
+        ship.artifact_mirror_rel_path(
+            cfg.artifact_mirror_dir, job.job_id, ship.PROBE_ARTIFACT_NAME
+        ),
+    )
+
+
 def _step_prepare_worktree(
     state: models.CodeStateBase, job: JobInfo, *, require_mirror: bool
 ) -> dict[str, Any]:
     assert isinstance(state, models.CodeState)
     if state.worktree is not None:
         github.require_safe_worktree(state.worktree)
+        _require_mirror_if_needed(state.worktree, state, job, require_mirror=require_mirror)
         job.claim_target_path(state.worktree)
         return {}
     verified = github.verify_checkout_root(state.input.checkout)
@@ -144,18 +165,12 @@ def _step_prepare_worktree(
             branch_name=coord.branch_name,
             job_id=job.job_id,
             claim_path=job.claim_target_path,
+            check_stop=job.check_stop,
         )
-        if require_mirror:
-            cfg = setup_of(state).config
-            ship.require_ignored_artifact_path(
-                worktree,
-                cfg.artifact_mirror_dir,
-                ship.artifact_mirror_rel_path(
-                    cfg.artifact_mirror_dir, job.job_id, ship.PROBE_ARTIFACT_NAME
-                ),
-            )
+        _require_mirror_if_needed(worktree, state, job, require_mirror=require_mirror)
         return {"worktree": worktree, "worktree_created": True}
     github.require_safe_worktree(verified)
+    _require_mirror_if_needed(verified, state, job, require_mirror=require_mirror)
     job.claim_target_path(verified)
     return {"worktree": verified, "worktree_created": False}
 

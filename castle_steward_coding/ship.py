@@ -92,6 +92,7 @@ def _step_check_readiness(state: models.ShipStateBase, job: JobInfo) -> dict[str
         pr = models.PullRequest.ship(pr, number=pr.number, head_sha=pr.current.head_sha)
     cfg = setup_of(state).config
     checkout = state.effective_checkout
+    github.require_safe_worktree(checkout)
     readiness = github.wait_for_readiness(
         checkout,
         head=pr.current.head_sha,
@@ -123,8 +124,10 @@ def _step_merge_exact_head(state: models.ShipStateBase, _job: JobInfo) -> dict[s
     pr = _pr(state)
     readiness = _readiness(state)
     cfg = setup_of(state).config
+    checkout = state.effective_checkout
+    github.require_safe_worktree(checkout)
     result, live_comments = github.merge_pr_exact_head(
-        state.effective_checkout,
+        checkout,
         readiness.pr_number,
         readiness.head_sha,
         merge_method=cfg.merge_method,
@@ -157,6 +160,8 @@ def _step_cleanup(state: models.ShipStateBase, job: JobInfo) -> dict[str, Any]:
     merge = pr.current.merge
     assert readiness is not None and merge is not None
     checkout = state.effective_checkout
+    if checkout.exists():
+        github.require_safe_worktree(checkout)
     cleaned = github.cleanup_merged_branch(
         checkout,
         readiness.pr_number,

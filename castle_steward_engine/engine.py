@@ -316,6 +316,18 @@ class Engine:
         except JobBusyError:
             return
 
+    def _resolve_job_lock_path(self, job: JobRecord, workflow: Workflow) -> str | None:
+        validated = workflow.input.model_validate_json(job.input_json)
+        return workflow.resolve_label(validated).lock_path
+
+    def reconcile_missing_locks(self) -> None:
+        """Backfill `lock_path` for active pre-migration jobs whose workflow requires one."""
+        for active in self.store.list_active_unlocked_jobs():
+            with suppress(WorkflowNotFoundError, ValidationError, JobStateError):
+                wf = self._get_workflow(active.workflow)
+                if (lock_path := self._resolve_job_lock_path(active, wf)) is not None:
+                    self.store.claim_target_path(active.job_id, Path(lock_path))
+
     def start(
         self,
         workflow: str,
@@ -331,6 +343,8 @@ class Engine:
             else workflow_def.input.model_validate(raw_input)
         )
         label = workflow_def.resolve_label(validated)
+        if label.lock_path is not None:
+            self.reconcile_missing_locks()
         resolved_id = job_id if job_id is not None else uuid4()
         self.store.create_job(
             resolved_id,
@@ -626,6 +640,10 @@ class Engine:
             control = _StoreRunControl(self.store, job_id, self.agent_layer)
             drain_reason: str | None = None
             try:
+                if job.lock_path is None and (
+                    expected_lock := self._resolve_job_lock_path(job, workflow)
+                ):
+                    self.store.claim_target_path(job_id, Path(expected_lock))
                 self._emit(job_id, JobEvent, type="job_started")
                 graph.invoke(
                     graph_input, config, context=context, durability="sync", control=control

@@ -405,7 +405,7 @@ def test_setup_filters_session_mcp_and_idempotent_already_merged_replay(
         with pytest.raises(ValueError, match="session_mcp"):
             eng.run(jid)
 
-    unignored = _init_repo(tmp_path, "unignored", gitignore_path=None)
+    unignored = _init_worktree(tmp_path, "unignored", gitignore_path=None)
     al_unignored = _fake_al(
         lambda _c: (_ for _ in ()).throw(AssertionError("agent must not run on unignored checkout"))
     )
@@ -3490,9 +3490,10 @@ def test_engine_owned_worktree_creation_dirty_main_lifecycle_and_cleanup(
     origin_head = _commit(pusher, "upstream.txt", "from-origin\n", "upstream commit")
     _git(pusher, "push", "origin", "main")
 
-    # Leave uncommitted tracked and untracked WIP on the user's primary main checkout.
+    # Leave uncommitted tracked, untracked, and .gitignore WIP on the user's primary main checkout.
     local_main_sha = _git(repo, "rev-parse", "HEAD")
     (repo / "README.md").write_text("dirty wip\n", encoding="utf-8")
+    (repo / ".gitignore").write_text("# temporarily removed ignore rule\n", encoding="utf-8")
     (repo / "wip.txt").write_text("untracked wip\n", encoding="utf-8")
 
     expected_wt = (repo / ".agent-layer/worktrees/feat-engine-owned-worktrees").resolve()
@@ -3587,6 +3588,9 @@ def test_engine_owned_worktree_creation_dirty_main_lifecycle_and_cleanup(
     assert _git(repo, "rev-parse", "--abbrev-ref", "HEAD") == "main"
     assert _git(repo, "rev-parse", "HEAD") == local_main_sha
     assert (repo / "README.md").read_text(encoding="utf-8") == "dirty wip\n"
+    assert (repo / ".gitignore").read_text(encoding="utf-8") == (
+        "# temporarily removed ignore rule\n"
+    )
     assert (repo / "wip.txt").read_text(encoding="utf-8") == "untracked wip\n"
 
     # Crash-resume cleanup: if engine-created worktree was already removed, branch still cleans
@@ -3718,14 +3722,18 @@ def test_worktree_reuse_and_default_branch_worktree_creation(
         # Option 2: user-created/reused worktree directory stays on disk (HEAD detached).
         assert wt.is_dir() and _git(wt, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"
 
-    # 2. Linked worktree checked out on origin/HEAD's custom default branch (`develop`) creates a
-    #    sibling worktree under `<repo-root>/.agent-layer/worktrees/`, never nested inside input.
+    # 2. Linked worktree checked out on origin's custom default branch (`develop`), even when
+    #    local `refs/remotes/origin/HEAD` is absent: `code` creates a sibling worktree (never
+    #    nested) and `ship` refuses it.
     repo, _origin = _init_repo_with_origin(tmp_path, "dev-repo", default_branch="develop")
+    _git(repo, "symbolic-ref", "-d", "refs/remotes/origin/HEAD")
     _git(repo, "checkout", "--detach", "HEAD")
     wt_dev = tmp_path / "wt-on-develop"
     _git(repo, "worktree", "add", str(wt_dev), "develop")
     al_dev = _fake_al(_make_coding_handler(wt_dev, branch_name="feat/from-develop"))
     with Engine(state_dir=tmp_path / "st-dev", agent_layer=al_dev, workflows=_WORKFLOWS) as eng:
+        with pytest.raises(ValueError, match="default branch 'develop'"):
+            eng.run(eng.start("ship", {"checkout": wt_dev, "difficulty": "low"}).job_id)
         st_dev = eng.run(eng.start("code", _base_input(wt_dev)).job_id)
         assert st_dev.phase == "completed" and st_dev.state is not None
         reloaded_dev = CodeState.model_validate(cast(dict[str, Any], st_dev.state))
@@ -3736,23 +3744,47 @@ def test_worktree_reuse_and_default_branch_worktree_creation(
 
 
 def test_concurrent_checkout_protection_allows_shared_repo_root_and_rejects_shared_worktree(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repo, _origin = _init_repo_with_origin(tmp_path, "concurrent-repo")
-    al = _fake_al(_make_coding_handler(repo, branch_name="feat/same-slug"))
+    from concurrent.futures import ThreadPoolExecutor
+
+    repo, origin = _init_repo_with_origin(tmp_path, "concurrent-repo")
+    # Advance origin/main so simultaneous parallel fetches would race on refs/remotes/origin/main.
+    pusher = tmp_path / "conc-pusher"
+    _git(tmp_path, "clone", str(origin), str(pusher))
+    latest_origin = _commit(pusher, "bump.txt", "v2\n", "advance origin")
+    _git(pusher, "push", "origin", "main")
+
+    coord_barrier = threading.Barrier(2, timeout=10.0)
+    base_handler = _make_coding_handler(repo, branch_name="feat/same-slug")
+
+    def parallel_handler(ctx: FakeTurnContext) -> Any:
+        if ctx.active_turn.expects_tool == "submit_assessment":
+            res = base_handler(ctx)
+            coord_barrier.wait()
+            return res
+        return base_handler(ctx)
+
+    al = _fake_al(parallel_handler)
     with Engine(state_dir=tmp_path / "st-conc", agent_layer=al, workflows=_WORKFLOWS) as eng:
-        # Two active jobs started on the same primary repo root succeed with distinct worktrees.
+        # Two active jobs started on the same primary repo root run prepare_worktree in parallel
+        # against an advanced origin/main and succeed with distinct worktrees.
         cfg = {"require_human_code_review": True}
         j1 = eng.start("code", _base_input(repo, config=cfg)).job_id
         j2 = eng.start("code", _base_input(repo, config=cfg)).job_id
-        st1 = eng.run(j1)
-        st2 = eng.run(j2)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(eng.run, j1)
+            f2 = pool.submit(eng.run, j2)
+            st1, st2 = f1.result(), f2.result()
         assert st1.phase == "waiting" and st2.phase == "waiting"
         assert st1.target_path is not None and st2.target_path is not None
         wt1, wt2 = Path(st1.target_path), Path(st2.target_path)
         assert wt1 != wt2 and wt1.is_dir() and wt2.is_dir()
-        assert wt1.name == "feat-same-slug"
-        assert wt2.name == f"feat-same-slug-{j2.hex[:8]}"
+        assert _git(wt1, "rev-parse", "HEAD~1") == latest_origin
+        assert _git(wt2, "rev-parse", "HEAD~1") == latest_origin
+        names = {wt1.name, wt2.name}
+        assert "feat-same-slug" in names
+        assert any(name.startswith("feat-same-slug-") for name in names)
 
         # Another active job targeting j1's active engine-created worktree is rejected naming j1.
         with pytest.raises(JobStateError, match=str(j1)):
@@ -3772,6 +3804,62 @@ def test_concurrent_checkout_protection_allows_shared_repo_root_and_rejects_shar
             eng.start("code", _base_input(reused))
         with pytest.raises(JobStateError, match=str(ja)):
             eng.start("ship", {"checkout": reused, "difficulty": "low"})
+
+    # Pre-migration in-flight `ship` waiter (NULL lock_path) participates in lock protection both
+    # against new starts and on resume if another job claimed the worktree.
+    wt_mig = _init_worktree(tmp_path, "mig-ship", branch="feat/mig")
+    mig_head = _commit(wt_mig, "m.py", "m = 1\n", "ship commit")
+    _install_fake_gh(
+        tmp_path / "gh-mig", monkeypatch, _gh_pr_state(88, mig_head, headRefName="feat/mig")
+    )
+    al_mig = _fake_al(
+        _make_coding_handler(
+            wt_mig,
+            overrides={
+                "submit_gate_decision": lambda ctx: ctx.call_tool(
+                    "submit_gate_decision", {"decision": "request_human_approval", "reason": "ok"}
+                )
+            },
+        )
+    )
+    with Engine(state_dir=tmp_path / "st-mig", agent_layer=al_mig, workflows=_WORKFLOWS) as eng:
+        ship_jid = eng.start(
+            "ship",
+            {
+                "checkout": wt_mig,
+                "difficulty": "low",
+                "config": {"allow_unattended_merge": False, "readiness_poll_seconds": 0.01},
+            },
+        ).job_id
+        paused_ship = eng.run(ship_jid)
+        assert paused_ship.phase == "waiting"
+        assert paused_ship.pending_waits[0].node == "ask_pr_decision"
+
+        # Simulate a pre-migration DB row where lock_path was NULL after adding the column.
+        with eng.store._engine.begin() as conn:
+            conn.exec_driver_sql("UPDATE jobs SET lock_path = NULL")
+        with pytest.raises(JobStateError, match=str(ship_jid)):
+            eng.start("code", _base_input(wt_mig))
+        assert eng.store.get_job(ship_jid).lock_path == str(wt_mig.resolve())
+
+        # If lock_path is NULL and another job holds the lock, resuming the waiter fails before
+        # running any agent turn.
+        with eng.store._engine.begin() as conn:
+            conn.exec_driver_sql("UPDATE jobs SET lock_path = NULL")
+        from uuid import uuid4
+
+        other_jid = eng.store.create_job(
+            job_id=uuid4(),
+            workflow="code",
+            input_json="{}",
+            target_path=str(wt_mig.resolve()),
+            lock_path=str(wt_mig.resolve()),
+        ).job_id
+        calls_before = len(al_mig.calls)
+        eng.reply(ship_jid, paused_ship.pending_waits[0].wait_id, {"choice": "fix", "note": "go"})
+        with pytest.raises(JobStateError, match=str(other_jid)):
+            eng.run(ship_jid)
+        assert len(al_mig.calls) == calls_before
 
 
 def test_mutating_steps_and_ship_refuse_default_branch_and_primary_checkout(
@@ -3857,3 +3945,56 @@ def test_mutating_steps_and_ship_refuse_default_branch_and_primary_checkout(
     )
     with Engine(state_dir=tmp_path / "st-sw", agent_layer=al_sw, workflows=_WORKFLOWS) as eng:
         assert eng.run(eng.start("code", _base_input(wt_switch)).job_id).phase == "completed"
+
+    # 4. Late shipping mutations (check_readiness after wait, cleanup_merged_branch worktree
+    #    removal) refuse when the worktree was switched to `main` or a different branch.
+    wt_late = _init_worktree(tmp_path, "wt-late-ship", branch="feat/late")
+    _git(tmp_path / "wt-late-ship-main", "checkout", "--detach", "HEAD")
+    late_head = _commit(wt_late, "late.py", "v = 1\n", "late commit")
+    _install_fake_gh(
+        tmp_path / "gh-late", monkeypatch, _gh_pr_state(91, late_head, headRefName="feat/late")
+    )
+    al_late = _fake_al(
+        _make_coding_handler(
+            wt_late,
+            overrides={
+                "submit_gate_decision": lambda ctx: ctx.call_tool(
+                    "submit_gate_decision", {"decision": "request_human_approval", "reason": "ok"}
+                )
+            },
+        )
+    )
+    with Engine(state_dir=tmp_path / "st-late", agent_layer=al_late, workflows=_WORKFLOWS) as eng:
+        jid_late = eng.start(
+            "ship",
+            {
+                "checkout": wt_late,
+                "difficulty": "low",
+                "config": {"allow_unattended_merge": False, "readiness_poll_seconds": 0.01},
+            },
+        ).job_id
+        paused_late = eng.run(jid_late)
+        assert paused_late.phase == "waiting"
+        _git(wt_late, "checkout", "main")
+        eng.reply(jid_late, paused_late.pending_waits[0].wait_id, {"choice": "merge"})
+        with pytest.raises(ValueError, match="default branch 'main'"):
+            eng.run(jid_late)
+        assert not (
+            wt_late / ".agent-layer/cache/steward-engine" / str(jid_late) / "merge-context-a2.md"
+        ).exists()
+
+    # Engine-owned cleanup refuses removing a worktree switched to `main` or another branch.
+    from castle_steward_coding import github as coding_github
+
+    _install_fake_gh(
+        tmp_path / "gh-late-merged",
+        monkeypatch,
+        _gh_pr_state(91, late_head, state="MERGED", headRefName="feat/late"),
+    )
+    with pytest.raises(GitHubError, match="default branch 'main'"):
+        coding_github.cleanup_merged_branch(wt_late, 91, remove_worktree=True)
+    assert wt_late.is_dir()
+    _git(wt_late, "checkout", "-b", "feat/unrelated")
+    with pytest.raises(GitHubError, match="expected branch 'feat/late'"):
+        coding_github.cleanup_merged_branch(wt_late, 91, remove_worktree=True)
+    assert wt_late.is_dir()
