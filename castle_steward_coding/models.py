@@ -40,7 +40,6 @@ from castle_steward_coding.routing import (
 )
 from castle_steward_coding.tools import (
     CodeReviewFindings,
-    CoordinationAssessment,
     Disposition,
     FindingResponse,
     HumanFollowUpTriage,
@@ -713,7 +712,7 @@ class CodeStateBase(WorkflowState):
     """Shared coordination channel for code-stage workflows."""
 
     input: _TaskInput
-    coordination: TaskAssessment | None = None  # Task difficulty and rationale
+    coordination: TaskAssessment | None = None  # Difficulty, rationale, and branch name
 
     @property
     def task_text(self) -> str:
@@ -724,7 +723,6 @@ class CodeState(CodeStateBase):
     """Durable checkpoint state for `code`."""
 
     input: CodeInput
-    coordination: CoordinationAssessment | None = None  # Difficulty, rationale, and branch name
     worktree: Path | None = None  # Linked worktree the job works in (set by prepare_worktree)
     worktree_created: bool = False  # True iff prepare_worktree created `worktree`; else reused
     assignment: Assignment | None = None

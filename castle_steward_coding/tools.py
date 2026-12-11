@@ -72,7 +72,7 @@ def _validate_ctx[M: BaseModel](info: ValidationInfo, model_cls: type[M]) -> M:
 
 
 class TaskAssessment(BaseModel):
-    """Submit the task's difficulty classification."""
+    """Submit the task's difficulty classification and branch name."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -80,11 +80,6 @@ class TaskAssessment(BaseModel):
     rationale: NonBlankStr = Field(
         description="Short explanation for your difficulty choice (1-2 sentences)."
     )
-
-
-class CoordinationAssessment(TaskAssessment):
-    """Submit the task's difficulty classification and branch name."""
-
     branch_name: BranchName = Field(
         description=(
             "Concise, self-documenting Git branch name in <type>/<kebab-slug> format "

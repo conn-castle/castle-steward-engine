@@ -337,12 +337,8 @@ def task_summary(state: WorkflowState) -> str:
     return state.task_text or tpl.SHIP_DEFAULT_TASK
 
 
-def coordinate_prompt(state: CodeStateBase, *, include_branch_name: bool = True) -> str:
-    return _render(
-        tpl.COORDINATE,
-        task=state.task_text,
-        branch_name_rule=tpl.COORDINATE_BRANCH_NAME_RULE if include_branch_name else None,
-    )
+def coordinate_prompt(state: CodeStateBase) -> str:
+    return _render(tpl.COORDINATE, task=state.task_text)
 
 
 def implement_prompt(state: CodeStateBase) -> str:

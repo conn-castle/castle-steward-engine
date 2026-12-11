@@ -78,7 +78,9 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
         assert ctx.workdir == repo.resolve()
         t, chk = ctx.active_turn.expects_tool, ctx.active_turn.expects_check
         if t == "submit_assessment":
-            ctx.call_tool(t, {"difficulty": "medium", "rationale": "moderate"})
+            ctx.call_tool(
+                t, {"difficulty": "medium", "rationale": "moderate", "branch_name": "feat/add"}
+            )
         elif t == "submit_code_review":
             ctx.call_tool(t, {"approved": True, "summary": "lgtm", "blocking_findings": []})
         elif chk == "commit":
@@ -149,7 +151,10 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
     def flip_after_coordinate(ctx: FakeTurnContext) -> None:
         nonlocal current_quota
         assert ctx.active_turn.expects_tool == "submit_assessment"
-        ctx.call_tool("submit_assessment", {"difficulty": "low", "rationale": "quick"})
+        ctx.call_tool(
+            "submit_assessment",
+            {"difficulty": "low", "rationale": "quick", "branch_name": "fix/quick"},
+        )
         current_quota = QuotaSnapshot(by_agent={"codex": QuotaReading(blocked=True)})
 
     al_mid = FakeAgentLayer(
@@ -179,7 +184,9 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
         nonlocal current_codex
         t, chk = ctx.active_turn.expects_tool, ctx.active_turn.expects_check
         if t == "submit_assessment":
-            ctx.call_tool(t, {"difficulty": "low", "rationale": "quick"})
+            ctx.call_tool(
+                t, {"difficulty": "low", "rationale": "quick", "branch_name": "fix/quick"}
+            )
             current_codex = AvailableAgent(
                 agent="codex", default_model="later-model", session_mcp=True
             )
@@ -241,7 +248,9 @@ def test_single_agent_code_exits_at_review_cap_and_stall_without_escalating(
             nonlocal commits
             t, chk = ctx.active_turn.expects_tool, ctx.active_turn.expects_check
             if t == "submit_assessment":
-                ctx.call_tool(t, {"difficulty": "low", "rationale": "quick"})
+                ctx.call_tool(
+                    t, {"difficulty": "low", "rationale": "quick", "branch_name": "fix/quick"}
+                )
             elif t == "submit_code_review":
                 ctx.call_tool(
                     t, {"approved": False, "summary": "bad", "blocking_findings": ["fix"]}

@@ -12,7 +12,6 @@ from castle_steward_coding.roles import (
     CODER,
     ORCHESTRATOR,
     REVIEWER,
-    SINGLE_AGENT_ORCHESTRATOR,
     final_diff_update,
     replace_latest_revision,
     revision_of,
@@ -311,11 +310,11 @@ def add_code_stage[S: models.CodeStateBase](
     g.step("resolve_setup", resolve_setup)
     g.agent(
         "coordinate",
-        role=ORCHESTRATOR if safe_worktree else SINGLE_AGENT_ORCHESTRATOR,
-        expects=tools.CoordinationAssessment if safe_worktree else tools.TaskAssessment,
+        role=ORCHESTRATOR,
+        expects=tools.TaskAssessment,
         ask=lambda s: Turn(
             session="orchestrator:coordinate",
-            prompt=prompts.coordinate_prompt(s, include_branch_name=safe_worktree),
+            prompt=prompts.coordinate_prompt(s),
             agent=setup_of(s).orchestrator,
             workdir=s.input.checkout,
             allowed_skills=setup_of(s).config.allowed_skills.orchestrator,

@@ -9,22 +9,21 @@ SHIP_DEFAULT_TASK = "Ship the existing branch; judge the PR on its description a
 # --- Full prompt templates ---
 
 # Placeholders:
-#   task             = "Add --dry-run flag to the deploy CLI"
-#   branch_name_rule = COORDINATE_BRANCH_NAME_RULE  # optional, None when no worktree is created
+#   task = "Add --dry-run flag to the deploy CLI"
 COORDINATE = """
-You are the workflow orchestrator, the first agent in a multi-step coding workflow. Your sole job is to assess the following task as described below. Do not edit, create, or delete any files in the repository or mutate Git state.
+You are the workflow orchestrator, the first agent in a multi-step coding workflow. Your sole job is to classify the following task's `difficulty` and choose a concise, self-documenting Git `branch_name`. Do not edit, create, or delete any files in the repository or mutate Git state.
 
 `difficulty` measures how hard the change is to get right — independent of diff size or file count. It determines coder capability and reviewer count:
 - `low` — Unambiguous requirements and an obvious mechanism following established local patterns, with no subtle invariant, public contract, persistence, concurrency, or security impact, and straightforward rollback. Realistic mistakes surface immediately in local checks or basic tests.
 - `medium` — Non-trivial control flow, cross-module coordination, interface updates, or edge cases and failure paths that require deliberate handling and targeted behavioral tests, within well-understood boundaries and straightforward rollback.
 - `high` — High-risk or subtly coupled work where defects can escape basic tests or cause serious harm: concurrency, ordering, or lifecycle hazards; security, auth, or trust boundaries; persistence invariants, schema migrations, or irreversible external effects; complex state machines or cross-cutting architectural changes; or non-obvious root causes and interactions.
 
-{branch_name_rule}
+`branch_name` is a concise, self-documenting Git branch name for this work. It must follow `<type>/<kebab-slug>` (lowercase ASCII letters, digits, and hyphens; max 60 chars), e.g., `feat/engine-owned-worktrees`, `fix/worktree-gitignore-coverage`, or `chore/upgrade-cli-pins`.
 
 Task:
 {task}
 
-Call `submit_assessment` with your assessment, then confirm with `check_done` before ending your turn.
+Call `submit_assessment` with your `difficulty`, `rationale`, and `branch_name`, then confirm with `check_done` before ending your turn.
 """
 
 # Placeholders:
@@ -220,7 +219,6 @@ Call `submit_human_follow_up_triage`, then confirm with `check_done` before endi
 
 # --- Conditional and formatted text snippets ---
 
-COORDINATE_BRANCH_NAME_RULE = "`branch_name` is a concise, self-documenting Git branch name for this work. It must follow `<type>/<kebab-slug>` (lowercase ASCII letters, digits, and hyphens; max 60 chars), e.g., `feat/engine-owned-worktrees`, `fix/worktree-gitignore-coverage`, or `chore/upgrade-cli-pins`."
 REPAIR_CAUSE_READINESS_CHANGED = "PR readiness changed: {reasons}"
 REPAIR_CAUSE_PR_NOT_READY = "PR not ready: {reasons}"
 REPAIR_CAUSE_PR_COMMENTS = "Open PR comments: {reasons}"

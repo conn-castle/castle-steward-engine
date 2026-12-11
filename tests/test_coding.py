@@ -28,10 +28,10 @@ from castle_steward_coding import (
     CodingConfig,
     CodingConfigOverrides,
     CodingSettings,
-    CoordinationAssessment,
     RoleSkills,
     ShipInput,
     ShipState,
+    TaskAssessment,
     prompt_templates,
 )
 from castle_steward_coding import worktree as coding_worktree
@@ -3528,13 +3528,13 @@ def test_worktree_creation_from_dirty_main_and_merge_cleanup(
         ("feat/" + "a" * 60, False),
     ],
 )
-def test_coordination_assessment_validates_branch_name(branch_name: str, valid: bool) -> None:
+def test_task_assessment_validates_branch_name(branch_name: str, valid: bool) -> None:
     payload = {"difficulty": "low", "rationale": "ok", "branch_name": branch_name}
     if valid:
-        assert CoordinationAssessment.model_validate(payload).branch_name == branch_name
+        assert TaskAssessment.model_validate(payload).branch_name == branch_name
     else:
         with pytest.raises(ValidationError):
-            CoordinationAssessment.model_validate(payload)
+            TaskAssessment.model_validate(payload)
 
 
 @pytest.mark.parametrize("collision_kind", ["local_branch", "origin_branch", "directory"])

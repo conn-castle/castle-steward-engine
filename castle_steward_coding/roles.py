@@ -50,15 +50,10 @@ def _check_pr(context: dict[str, JsonValue]) -> models.VerifiedPr:
 ORCHESTRATOR = Role(
     name="orchestrator",
     tools={
-        "submit_assessment": tools.CoordinationAssessment,
+        "submit_assessment": tools.TaskAssessment,
         "submit_human_follow_up_triage": tools.HumanFollowUpTriage,
         "submit_gate_decision": tools.MergeGateDecision,
     },
-    can_ask_human=True,
-)
-SINGLE_AGENT_ORCHESTRATOR = Role(
-    name="orchestrator",
-    tools={"submit_assessment": tools.TaskAssessment},
     can_ask_human=True,
 )
 CODER = Role(
