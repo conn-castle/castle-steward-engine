@@ -173,7 +173,13 @@ stew-engine mcp --session-dir <session_dir>
   coding workflow applies its difficulty rules and the SDK routing primitives to assign a coder,
   an optional simplifier, and distinct cross-family reviewers. `AgentLayer.quota()` parses
   `al -q dispatch quota` into `QuotaSnapshot` for burn-rate pace thresholds and lowest-pace
-  reviewer selection; `AgentLayer.start()` caps dispatched sessions at `--max-depth 1`.
+  reviewer selection.
+- **Nested dispatch:** `AgentLayer.start()` passes `--max-depth 2`. A top-level engine starts
+  workers at depth 1, so a worker can dispatch a consultant at depth 2 if the repository and
+  inherited caps permit it. Agent Layer rejects dispatches once the caller reaches the effective
+  cap. The worker is responsible for consulting another agent only when a human explicitly asks.
+  Pausing or abandoning a job cancels its tracked turns. A nested consultation runs independently
+  and can continue after its parent turn is cancelled.
 
 ## Development
 

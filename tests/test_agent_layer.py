@@ -166,7 +166,7 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
     assert start_cmd[:4] == ["al", "-q", "dispatch", "start"]
     assert "--no-skills" not in start_cmd and "--allow-skill" not in start_cmd
     max_depth_idx = start_cmd.index("--max-depth")
-    assert start_cmd[max_depth_idx : max_depth_idx + 2] == ["--max-depth", "1"]
+    assert start_cmd[max_depth_idx : max_depth_idx + 2] == ["--max-depth", "2"]
     assert started.invocation_id == "inv1" and calls[-1][-2:] == ["inspect", "inv1"]
     for skills in ((), ("alpha", "beta")):
         al.start(tmp_path, **start_kw, allowed_skills=skills)

@@ -29,7 +29,7 @@ from castle_steward_engine.waits import NonBlankStr
 from castle_steward_engine.workflow import AgentSpec, AvailableAgent, QuotaReading, QuotaSnapshot
 
 DEFAULT_AGENT_LAYER_EXECUTABLE = "al"
-DEFAULT_DISPATCH_MAX_DEPTH = 1
+DEFAULT_DISPATCH_MAX_DEPTH = 2
 EXIT_RESERVATION_EXPIRED = 81
 EXIT_RESERVATION_ALREADY_STARTED = 82
 EXIT_RESERVATION_CANCELLED = 83
