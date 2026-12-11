@@ -139,14 +139,15 @@ def _raise_if_draining(runtime: Runtime[RunContext]) -> None:
 
 
 def _missing_outcome_nudge(expects_tool: str | None) -> str:
-    if expects_tool is not None:
-        return (
-            f"Your turn ended without calling {expects_tool}. "
-            f"Continue until you are done, as verified by {CHECK_DONE_TOOL_NAME}."
-        )
+    missing = (
+        f"a valid {expects_tool} submission"
+        if expects_tool is not None
+        else f"successful confirmation from {CHECK_DONE_TOOL_NAME}"
+    )
     return (
-        f"Your turn ended without verifying completion with {CHECK_DONE_TOOL_NAME}. "
-        f"Continue until you are done, as verified by {CHECK_DONE_TOOL_NAME}."
+        f"Your turn ended without {missing}. "
+        f"Before you end your turn, you must call {CHECK_DONE_TOOL_NAME} "
+        "and it must confirm that you are done."
     )
 
 

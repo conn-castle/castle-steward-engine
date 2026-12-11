@@ -29,6 +29,7 @@ from castle_steward_engine import (
     Graph,
     JobDir,
     JobLabel,
+    JobStateError,
     Phase,
     ServeSettings,
     Supervisor,
@@ -80,6 +81,51 @@ def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
+
+
+@pytest.mark.parametrize(
+    "phase", [Phase.COMPLETED, Phase.ABANDONED, Phase.ABANDONING, Phase.FAILED]
+)
+def test_http_wait_replies_close_with_the_job_state(tmp_path: Path, phase: Phase) -> None:
+    with Supervisor(
+        tmp_path / "st",
+        max_runners=1,
+        poll_interval_seconds=60.0,
+        workflows={"demo": _wait_workflow()},
+        spawner=lambda _: _FakeHandle(rc=0),
+    ) as sup:
+        job_id = sup.engine.start("demo", {"name": "alpha"}).job_id
+        wait_id = sup.engine.run(job_id).pending_waits[0].wait_id
+        if phase == Phase.ABANDONED:
+            sup.engine.abandon(job_id)
+        elif phase == Phase.ABANDONING:
+            sup.store.transition_desired_state(
+                job_id, DesiredState.ABANDONED, allowed_from=(DesiredState.ACTIVE,)
+            )
+        elif phase == Phase.COMPLETED:
+            sup.store.mark_ended(job_id)
+        elif phase == Phase.FAILED:
+            sup.store.set_last_error(job_id, "runner failed")
+
+        with TestClient(
+            create_app(sup, settings=ServeSettings()), base_url="http://127.0.0.1"
+        ) as client:
+            job_url = f"/api/jobs/{job_id}"
+            reply_url = f"{job_url}/waits/{wait_id}/reply"
+            reply = waits.TextReply(text="go")
+            payload = {"value": reply.model_dump(mode="json")}
+            assert client.get(job_url).json()["phase"] == phase
+            assert client.get("/api/waits").json()["waits"] == []
+            assert client.post(reply_url, json=payload).status_code == 409
+            # The write must also reject a reply if the state changed after preflight.
+            with pytest.raises(JobStateError, match="Cannot reply"):
+                sup.store.record_reply(job_id, wait_id, reply.model_dump_json())
+            assert [w.wait_id for w in sup.store.list_unanswered_waits(job_id)] == [wait_id]
+
+            if phase == Phase.FAILED:
+                assert client.post(f"{job_url}/resume", json={}).json()["phase"] == "waiting"
+                assert [w["wait_id"] for w in client.get("/api/waits").json()["waits"]] == [wait_id]
+                assert client.post(reply_url, json=payload).status_code == 200
 
 
 def test_http_api_lifecycle_security_and_sse_replay(tmp_path: Path) -> None:

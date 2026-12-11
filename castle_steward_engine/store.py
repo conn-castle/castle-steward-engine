@@ -107,6 +107,16 @@ class JobRecord(_StoreBase, table=True):
     ended_at: str | None = None
 
 
+def validate_job_replyable(job: JobRecord) -> None:
+    """Raise `JobStateError` if `job` is ended, abandoning, or failed."""
+    if job.ended_at is not None:
+        raise JobStateError(f"Cannot reply to ended job {job.job_id}")
+    if job.desired_state == DesiredState.ABANDONED:
+        raise JobStateError(f"Cannot reply to job {job.job_id} while it is being abandoned")
+    if job.last_error is not None:
+        raise JobStateError(f"Cannot reply to failed job {job.job_id}. Resume the job first.")
+
+
 class EventRecord(_StoreBase, table=True):
     __tablename__ = "events"
     __table_args__ = (
@@ -565,11 +575,16 @@ class Store:
     def list_open_waits(
         self, *, group: str | None = None, workflow: str | None = None
     ) -> list[OpenWait]:
-        """Return all unanswered waits across non-ended jobs."""
+        """Return unanswered waits on jobs that can accept replies."""
         stmt = (
             select(WaitRecord, JobRecord)
             .join(JobRecord, col(JobRecord.job_id) == col(WaitRecord.job_id))
-            .where(col(WaitRecord.answered_at).is_(None), col(JobRecord.ended_at).is_(None))
+            .where(
+                col(WaitRecord.answered_at).is_(None),
+                col(JobRecord.ended_at).is_(None),
+                col(JobRecord.desired_state) != DesiredState.ABANDONED,
+                col(JobRecord.last_error).is_(None),
+            )
         )
         if group is not None:
             stmt = stmt.where(col(JobRecord.group_name) == group)
@@ -820,13 +835,12 @@ class Store:
             )
 
     def record_reply(self, job_id: UUID, wait_id: str, reply_json: str) -> bool:
-        """Atomically answer an unanswered wait row for a non-ended job; return True iff updated."""
+        """Atomically answer a replyable wait; return True iff updated."""
         with self._write_session() as session:
             job = session.get(JobRecord, job_id)
             if job is None:
                 raise JobNotFoundError(f"Unknown job: {job_id}")
-            if job.ended_at is not None:
-                raise JobStateError(f"Cannot reply to ended job {job_id}")
+            validate_job_replyable(job)
             result = session.exec(
                 update(WaitRecord)
                 .where(

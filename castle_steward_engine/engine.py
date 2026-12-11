@@ -60,6 +60,7 @@ from castle_steward_engine.store import (
     SQLITE_PRAGMAS,
     JobRecord,
     Store,
+    validate_job_replyable,
 )
 from castle_steward_engine.turns import (
     RunContext,
@@ -365,8 +366,7 @@ class Engine:
     ) -> None:
         """Validate and record a reply strictly against the persisted `waits` row."""
         job = self.store.get_job(job_id)
-        if job.ended_at is not None:
-            raise JobStateError(f"Cannot reply to ended job {job_id}")
+        validate_job_replyable(job)
         wait_row = self.store.get_wait(job_id, wait_id)
         if wait_row is None or wait_row.answered_at is not None:
             raise UnknownWaitError(f"Wait {wait_id!r} is not pending on job {job_id}")

@@ -128,6 +128,18 @@ describe("format and DAG helpers", () => {
     expect(checkNode.className).toContain("selected");
     expect(checkNode.rounds).toBe(2);
     expect(layout!.nodes.find((n) => n.name === "escalate_pr_stuck")!.className).toContain("wait");
+    for (const phase of ["abandoning", "abandoned"] as const) {
+      const stoppedJob: JobStatus = {
+        ...job,
+        phase,
+        desired_state: "abandoned",
+        ended_at: phase === "abandoned" ? job.updated_at : null,
+        next_nodes: ["escalate_pr_stuck"],
+      };
+      const stoppedLayout = computeDagLayout(wf, stoppedJob, events, null)!;
+      const stoppedWaitNode = stoppedLayout.nodes.find((n) => n.name === "escalate_pr_stuck")!;
+      expect(stoppedWaitNode.className).toContain("pending");
+    }
     const timeline = buildTimelineItems(events);
     expect(timeline).toHaveLength(1);
     expect(timeline[0].kind === "step-group" && timeline[0].steps).toHaveLength(2);
@@ -270,6 +282,42 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 describe("App lifecycle", () => {
+  it.each<[Phase, Partial<JobStatus>]>([
+    ["failed", { last_error: "runner failed" }],
+    ["abandoning", { desired_state: "abandoned" }],
+  ])("excludes %s jobs from open-wait badges and hides reply controls", async (phase, fields) => {
+    installMockEventSource();
+    const wait = { wait_id: "w1", node: "ask_ok", opened_at: "2026-01-01T00:00:05Z", wait: { ...textWait("Proceed?"), is_escalation: true } };
+    const mkJob = (n: number, title: string, phase: Phase): JobStatus => ({
+      ...jobDefaults, job_id: `11111111-1111-4111-8111-11111111111${n}`, workflow: "ship", group: "repo",
+      title, phase, created_at: "2026-01-01T00:00:00Z", updated_at: wait.opened_at, warning_count: 0, pending_waits: [wait],
+    });
+    const closedJob = { ...mkJob(1, "Stopped ship", phase), ...fields };
+    const jobs = [closedJob, mkJob(2, "Paused ship", "paused")];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/devices") return jsonResponse({ self: { name: "Local" }, devices: [] });
+      if (url === "/api/workflows") return jsonResponse({ workflows: [] });
+      if (url.startsWith("/api/jobs?")) return jsonResponse({ jobs });
+      if (url === "/api/waits") return jsonResponse({ waits: jobs.map((j) => ({ ...wait, job_id: j.job_id })) });
+      if (url.includes("/events?")) return jsonResponse({ events: [] });
+      return jsonResponse(jobs.find((j) => url === `/api/jobs/${j.job_id}`) ?? {});
+    }));
+
+    render(<App />);
+    await screen.findByRole("heading", { name: closedJob.title! });
+    const list = within(screen.getByRole("region", { name: "Job list" }));
+    expect(screen.getByRole("button", { name: /Waiting on You/i }).querySelector(".nav-count")?.textContent).toBe("0");
+    expect(list.getByRole("button", { name: /Stopped ship/ }).querySelector(".row-age.urgent")).toBeNull();
+    expect(list.getByRole("button", { name: /Paused ship/ }).querySelector(".row-age.urgent")).not.toBeNull();
+    expect(screen.queryByRole("region", { name: "Reply to open wait" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reply ↓" })).toBeNull();
+    fireEvent.click(list.getByRole("button", { name: /Paused ship/ }));
+    await screen.findByRole("heading", { name: "Paused ship" });
+    expect(screen.getByRole("region", { name: "Reply to open wait" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Reply ↓" })).toBeTruthy();
+  });
+
   it("opens SSE and fetches jobs once on ready, including after adding a remote device", async () => {
     const { openedUrls: openedSse, instances } = installMockEventSource();
     const remoteUrl = "https://laptop.example.ts.net";
@@ -468,7 +516,7 @@ describe("Markdown and active-wait thread filtering", () => {
         wait: textWait("Live wait question"),
       },
     ];
-    render(
+    const { rerender } = render(
       <TimelineThread
         events={events}
         job={job}
@@ -480,6 +528,10 @@ describe("Markdown and active-wait thread filtering", () => {
     );
     expect(screen.getByText("Answered wait question")).toBeTruthy();
     expect(screen.queryByText("Live wait question")).toBeNull();
+    rerender(<TimelineThread events={events} job={{ ...job, phase: "abandoning", desired_state: "abandoned" }} nodeFilter="escalate_pr_stuck" eventsTruncated={false} scrollForceSeq={0} onViewArtifact={vi.fn()} />);
+    expect(screen.getByText("Live wait question")).toBeTruthy();
+    rerender(<TimelineThread events={[]} job={{ ...job, phase: "completed", ended_at: job.updated_at }} nodeFilter="escalate_pr_stuck" eventsTruncated={false} scrollForceSeq={0} onViewArtifact={vi.fn()} />);
+    expect(screen.queryByText(/is shown in the reply dock below/)).toBeNull();
   });
 
   it("collapses consecutive completed steps into an expandable group while keeping running steps visible", () => {
