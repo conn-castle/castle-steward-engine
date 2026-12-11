@@ -170,7 +170,8 @@ stew-engine mcp --session-dir <session_dir>
   coding workflow applies its difficulty rules and the SDK routing primitives to assign a coder,
   an optional simplifier, and distinct cross-family reviewers. `AgentLayer.quota()` parses
   `al -q dispatch quota` into `QuotaSnapshot` for burn-rate pace thresholds and lowest-pace
-  reviewer selection; `AgentLayer.start()` caps dispatched sessions at `--max-depth 1`.
+  reviewer selection. `AgentLayer.start()` caps dispatched sessions at `--max-depth 2`, allowing
+  workers to consult another agent when a human explicitly asks. Those agents cannot dispatch further.
 
 ## Development
 
