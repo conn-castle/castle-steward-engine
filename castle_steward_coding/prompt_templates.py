@@ -41,20 +41,24 @@ Commit your changes locally on top of `{head}` (do not push, amend, rebase, or r
 """
 
 # Placeholders:
-#   baseline = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
-#   head     = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
-#   task     = "Add --dry-run flag to the deploy CLI"
+#   baseline           = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
+#   head               = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
+#   task               = "Add --dry-run flag to the deploy CLI"
+#   human_instructions = "Human instructions:\nKeep the existing CLI default."  # optional, None when unset
 SIMPLIFY = """
 You own the final diff size and cleanliness of `git diff {baseline}..{head}` for the task below.
 
 1. Inspect `git diff --stat {baseline}..{head}` and consider the following three buckets: runtime code, tests, and other (docs, config, lockfiles).
 2. Compare the test bucket against the runtime bucket: keep tests focused and roughly <= 1x the runtime code lines (trim redundant cases, table permutations, and duplicate mocks while preserving key-path behavioral coverage).
 3. Simplify the runtime diff into the smallest clean diff without changing required behavior (for example, collapsing unnecessary abstractions, thin helpers, speculative fallbacks, duplicate logic, or out-of-scope churn).
+4. Preserve any requirements and decisions in the human instructions below when removing out-of-scope churn.
 
 If the diff is already clean and proportional, make no edits and call `check_done` immediately without re-running tests. Otherwise run relevant checks, commit locally on top of `{head}` (do not push, amend, rebase, or rewind), leave the working tree clean, and call `check_done`.
 
 Task:
 {task}
+
+{human_instructions}
 """
 
 # Placeholders:

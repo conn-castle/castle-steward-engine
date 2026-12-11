@@ -102,7 +102,9 @@ def ask_code_review_stuck(state: models.WorkflowState) -> waits.ChoiceWait:
                 label="Retry code review",
                 note=waits.NotePolicy.OPTIONAL,
             ),
-            waits.Option(id=models.ReviewEscalationAction.PROCEED, label="Proceed as-is"),
+            waits.Option(
+                id=models.ReviewEscalationAction.PROCEED, label="Proceed with unresolved findings"
+            ),
             waits.Option(
                 id=models.ReviewEscalationAction.PROCEED_WITH_INSTRUCTIONS,
                 label="Apply final instructions and proceed",

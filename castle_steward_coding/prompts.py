@@ -346,7 +346,13 @@ def implement_prompt(state: CodeStateBase) -> str:
 
 
 def simplify_prompt(state: CodeStateBase) -> str:
-    return _render(tpl.SIMPLIFY, baseline=state.diff_base, head=state.head, task=state.task_text)
+    return _render(
+        tpl.SIMPLIFY,
+        baseline=state.diff_base,
+        head=state.head,
+        task=state.task_text,
+        human_instructions=_format_human_instructions(state.simplify_instructions()),
+    )
 
 
 def review_code_prompt(item: CodeReviewItem) -> str:

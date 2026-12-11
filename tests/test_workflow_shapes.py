@@ -1,4 +1,4 @@
-"""Snapshot guard flagging workflow node or schema changes that may break active jobs."""
+"""Snapshot guard for workflow nodes, branch targets, and schemas."""
 
 from __future__ import annotations
 
@@ -24,8 +24,8 @@ def _strip_docs(obj: Any) -> Any:
     return obj
 
 
-def _schema_hash(schema: dict[str, Any]) -> str:
-    canonical = json.dumps(_strip_docs(schema), sort_keys=True, separators=(",", ":"))
+def _shape_hash(shape: dict[str, Any]) -> str:
+    canonical = json.dumps(shape, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 
@@ -33,8 +33,9 @@ def _current_shapes() -> dict[str, Any]:
     return {
         name: {
             "nodes": sorted(wf.graph.nodes),
-            "input_schema_sha256": _schema_hash(wf.input.model_json_schema()),
-            "state_schema_sha256": _schema_hash(wf.state.model_json_schema()),
+            "branches_sha256": _shape_hash({b.src: b.targets for b in wf.graph.branches}),
+            "input_schema_sha256": _shape_hash(_strip_docs(wf.input.model_json_schema())),
+            "state_schema_sha256": _shape_hash(_strip_docs(wf.state.model_json_schema())),
         }
         for name, wf in sorted(load_workflows().items())
     }

@@ -225,7 +225,7 @@ def _on_human_review_response(
 
 
 def _step_simplify_gate(state: models.CodeStateBase, _job: JobInfo) -> dict[str, Any]:
-    if state.revision != 0 or state.proceed_with_instructions_escalation() is not None:
+    if state.revision != 0:
         return {}
     rev = revision_of(state)
     diff = github.diff_stats(state.workdir, rev.base_sha, rev.head_sha)
@@ -233,6 +233,8 @@ def _step_simplify_gate(state: models.CodeStateBase, _job: JobInfo) -> dict[str,
 
 
 def _route_simplify_gate(state: models.CodeStateBase) -> str:
+    if state.revision != 0:
+        return "proceed"
     rev = revision_of(state)
     threshold = setup_of(state).config.simplify_min_lines
     if (
@@ -351,6 +353,8 @@ def add_code_stage[S: models.CodeStateBase](
         allow_reviewer_fallback=allow_reviewer_fallback,
         safe_worktree=safe_worktree,
     )
+    if on_review_limit == "escalate_code_review_stuck":
+        review.add_review_escalation(g, after_review=review_exit)
     if enable_simplify:
         g.step("simplify_gate", _step_simplify_gate)
         g.agent(

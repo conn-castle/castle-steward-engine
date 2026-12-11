@@ -1,5 +1,6 @@
 {
   "code": {
+    "branches_sha256": "ebf7060b7b2f5f4d",
     "input_schema_sha256": "b567553fabe5d5ee",
     "nodes": [
       "address_human_review",
@@ -23,6 +24,7 @@
     "state_schema_sha256": "b4d0e4ffb4d7b4a9"
   },
   "code-and-ship": {
+    "branches_sha256": "d0cf79e1f541ad9b",
     "input_schema_sha256": "b567553fabe5d5ee",
     "nodes": [
       "address_human_review",
@@ -55,6 +57,7 @@
     "state_schema_sha256": "fec04ed19662156f"
   },
   "ship": {
+    "branches_sha256": "0bd5f2533b252e90",
     "input_schema_sha256": "e4580d45cd97ebb3",
     "nodes": [
       "ask_pr_decision",
@@ -71,6 +74,7 @@
     "state_schema_sha256": "ae6074778d4c40b6"
   },
   "single-agent-code": {
+    "branches_sha256": "0d28d680e5986977",
     "input_schema_sha256": "cc3eb9821e8eaf0f",
     "nodes": [
       "address_review",

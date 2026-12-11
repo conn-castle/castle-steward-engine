@@ -1708,6 +1708,10 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
         t, chk = ctx.active_turn.expects_tool, ctx.active_turn.expects_check
         if t == "submit_assessment":
             ctx.call_tool(t, _ASSESS_LOW)
+        elif chk == "commit" and not ctx.active_turn.context["require_new_commit"]:
+            assert "Human instructions:\nnote-1\nship tweak" in ctx.prompt
+            assert ctx.active_turn.context["baseline"] == heads[3]
+            assert not ctx.call_tool("check_done", {}).is_error
         elif chk == "commit":
             turns += 1
             assert "note-1" not in ctx.prompt
@@ -1758,7 +1762,12 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
         jid = eng.start(
             "code-and-ship",
             _base_input(
-                r_esc, config={"allow_unattended_merge": True, "max_code_review_rounds": 1}
+                r_esc,
+                config={
+                    "allow_unattended_merge": True,
+                    "max_code_review_rounds": 1,
+                    "simplify_min_lines": 0,
+                },
             ),
         ).job_id
         limit_msg = "Reached the limit for code review rounds (1)."
@@ -1792,9 +1801,10 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
         eng.reply(jid, aw.wait_id, {"choice": "merge"}, version=aw.wait.version)
         done = eng.run(jid)
         assert done.phase == "completed" and json.loads(gh_file.read_text())["state"] == "MERGED"
-        assert cast(dict[str, Any], done.state)["revisions"][0]["review_rounds"] == 1
+        rev = cast(dict[str, Any], done.state)["revisions"][0]
+        assert rev["review_rounds"] == 1 and rev["post_simplify_diff"] is not None
 
-    # 2. `code`: abort + proceed_with_instructions without a new commit (no re-review / no stall)
+    # 2. `code`: abort and both proceed choices (with no coder commit on final instructions)
     r_ab = _init_worktree(tmp_path, "abort")
     h1 = ""
 
@@ -1804,7 +1814,8 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
         if t == "submit_assessment":
             ctx.call_tool(t, _ASSESS_LOW)
         elif chk == "commit":
-            h1 = _commit(r_ab, "a.py", f"v = {len(al_ab.calls)}\n", "c")
+            if ctx.active_turn.context["require_new_commit"]:
+                h1 = _commit(r_ab, "a.py", f"v = {len(al_ab.calls)}\n", "c")
             assert not ctx.call_tool("check_done", {}).is_error
         elif t == "submit_code_review":
             ctx.call_tool(t, {"approved": False, "summary": "r", "blocking_findings": ["x"]})
@@ -1816,24 +1827,26 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
 
     al_ab = _fake_al(h_ab)
     with Engine(state_dir=tmp_path / "st-ab", agent_layer=al_ab, workflows=_WORKFLOWS) as eng:
-        jid_a = eng.start("code", _base_input(r_ab, config={"max_code_review_rounds": 1})).job_id
-        pa = eng.run(jid_a)
-        assert pa.phase == "waiting" and pa.pending_waits[0].node == "escalate_code_review_stuck"
-        n_before = len(al_ab.calls)
-        eng.reply(jid_a, pa.pending_waits[0].wait_id, {"choice": "abort"})
-        ab = eng.run(jid_a)
-        assert ab.phase == "completed" and len(al_ab.calls) == n_before
-        assert cast(dict[str, Any], ab.state)["review_escalations"][-1]["action"] == "abort"
-
-        jp = eng.start("code", _base_input(r_ab, config={"max_code_review_rounds": 1})).job_id
-        wp = eng.run(jp).pending_waits[0].wait_id
-        n_before = len(al_ab.calls)
-        eng.reply(jp, wp, {"choice": "proceed_with_instructions", "note": "final touch"})
-        done_p = eng.run(jp)
-        st_p = cast(dict[str, Any], done_p.state)
-        assert done_p.phase == "completed" and len(al_ab.calls) == n_before + 1
-        assert st_p["revisions"][0]["head_sha"] == h1
-        assert not (r_ab / ".agent-layer/cache/steward-engine" / str(jp)).exists()
+        raw = _base_input(r_ab, config={"max_code_review_rounds": 1, "simplify_min_lines": 0})
+        for reply, turns_after_reply in (
+            ({"choice": "abort"}, 0),
+            ({"choice": "proceed"}, 1),
+            ({"choice": "proceed_with_instructions", "note": "final touch"}, 2),
+        ):
+            jp = eng.start("code", raw).job_id
+            wp = eng.run(jp).pending_waits[0]
+            assert wp.node == "escalate_code_review_stuck" and isinstance(wp.wait, waits.ChoiceWait)
+            assert wp.wait.options[1].label == "Proceed with unresolved findings"
+            n_before = len(al_ab.calls)
+            eng.reply(jp, wp.wait_id, reply)
+            done_p = eng.run(jp)
+            assert done_p.phase == "completed" and len(al_ab.calls) == n_before + turns_after_reply
+            state = CodeState.model_validate(done_p.state)
+            assert state.review_escalations[-1].action == reply["choice"]
+            rev = state.revisions[0]
+            assert rev.head_sha == h1
+            assert (rev.post_simplify_diff is not None) is (reply["choice"] != "abort")
+            assert not (r_ab / ".agent-layer/cache/steward-engine" / str(jp)).exists()
 
 
 def test_review_and_response_tool_validation(tmp_path: Path) -> None:
@@ -2675,6 +2688,7 @@ def test_human_code_review_request_changes_cap_and_zero_commit_loop(tmp_path: Pa
         if t == "submit_assessment":
             ctx.call_tool(t, _ASSESS_LOW)
         elif chk == "commit":
+            assert ctx.active_turn.context["require_new_commit"]
             heads.append(_commit(r_cap, "f.py", "v = 1\n", "impl"))
             assert not ctx.call_tool("check_done", {}).is_error
         elif t == "submit_code_review":
@@ -2710,6 +2724,7 @@ def test_human_code_review_request_changes_cap_and_zero_commit_loop(tmp_path: Pa
                     "require_human_code_review": True,
                     "max_code_review_rounds": 3,
                     "max_follow_up_review_rounds": 2,
+                    "simplify_min_lines": 1,
                 },
             ),
         ).job_id
