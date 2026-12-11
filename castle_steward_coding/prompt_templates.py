@@ -50,8 +50,7 @@ You own the final diff size and cleanliness of `git diff {baseline}..{head}` for
 
 1. Inspect `git diff --stat {baseline}..{head}` and consider the following three buckets: runtime code, tests, and other (docs, config, lockfiles).
 2. Compare the test bucket against the runtime bucket: keep tests focused and roughly <= 1x the runtime code lines (trim redundant cases, table permutations, and duplicate mocks while preserving key-path behavioral coverage).
-3. Simplify the runtime diff into the smallest clean diff without changing required behavior (for example, collapsing unnecessary abstractions, thin helpers, speculative fallbacks, duplicate logic, or out-of-scope churn).
-4. If human instructions appear below, preserve their requirements and decisions rather than reverting them as out-of-scope churn.
+3. Simplify the runtime diff into the smallest clean diff that preserves required behavior and honors any human instructions. Look for unnecessary abstractions, thin helpers, speculative fallbacks, duplicate logic, and out-of-scope churn.
 
 If the diff is already clean and proportional, make no edits and call `check_done` immediately without re-running tests. Otherwise run relevant checks, commit locally on top of `{head}` (do not push, amend, rebase, or rewind), leave the working tree clean, and call `check_done`.
 
