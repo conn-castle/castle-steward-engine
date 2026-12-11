@@ -68,8 +68,10 @@ def _step_post_pr_replies(state: models.ShipStateBase, _job: JobInfo) -> dict[st
         return {}
     pr = _pr(state)
     item = pending[0]
+    checkout = state.effective_checkout
+    github.require_safe_worktree(checkout)
     reply_id = github.post_pr_comment_reply(
-        state.effective_checkout,
+        checkout,
         pr.number,
         item.comment,
         item.reply_body(pr.current.head_sha),
@@ -107,6 +109,7 @@ def _step_check_readiness(state: models.ShipStateBase, job: JobInfo) -> dict[str
         excluded_reply_ids=state.excluded_reply_ids(),
     )
     updated_pr = pr.update_current(readiness=readiness)
+    github.require_safe_worktree(checkout)
     context_ref = _write_artifact(
         checkout,
         cfg.artifact_mirror_dir,
@@ -161,7 +164,11 @@ def _step_cleanup(state: models.ShipStateBase, job: JobInfo) -> dict[str, Any]:
     assert readiness is not None and merge is not None
     checkout = state.effective_checkout
     if checkout.exists():
-        github.require_safe_worktree(checkout)
+        github.require_safe_cleanup_worktree(
+            checkout,
+            merged_head_sha=merge.head_sha,
+            allow_detached=not state.owns_worktree,
+        )
     cleaned = github.cleanup_merged_branch(
         checkout,
         readiness.pr_number,

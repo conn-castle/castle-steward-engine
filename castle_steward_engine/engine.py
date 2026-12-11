@@ -35,6 +35,7 @@ from castle_steward_engine.events import (
     JobCreatedEvent,
     JobEvent,
     JobFailedEvent,
+    JobWarningEvent,
     ReplyRecordedEvent,
     RunEvent,
     WaitWithdrawnEvent,
@@ -321,12 +322,29 @@ class Engine:
         return workflow.resolve_label(validated).lock_path
 
     def reconcile_missing_locks(self) -> None:
-        """Backfill `lock_path` for active pre-migration jobs whose workflow requires one."""
+        """Backfill `lock_path` for active pre-migration jobs, isolating per-job failures."""
         for active in self.store.list_active_unlocked_jobs():
-            with suppress(WorkflowNotFoundError, ValidationError, JobStateError):
+            try:
                 wf = self._get_workflow(active.workflow)
                 if (lock_path := self._resolve_job_lock_path(active, wf)) is not None:
                     self.store.claim_target_path(active.job_id, Path(lock_path))
+            except (WorkflowNotFoundError, ValidationError) as exc:
+                logger.warning("Skipping lock backfill for active job %s: %s", active.job_id, exc)
+            except Exception as exc:
+                error_message = f"{type(exc).__name__}: {exc}"
+                logger.warning(
+                    "Failed to reconcile lock for active job %s: %s",
+                    active.job_id,
+                    error_message,
+                )
+                if active.last_error != error_message and not self.store.is_running(active.job_id):
+                    self._emit(
+                        active.job_id,
+                        JobWarningEvent,
+                        code="lock_reconcile_failed",
+                        message=error_message,
+                    )
+                    self.store.set_last_error(active.job_id, error_message)
 
     def start(
         self,

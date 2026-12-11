@@ -100,10 +100,10 @@ def coding_label(job_input: models._CheckoutInput) -> JobLabel:
         branch: str | None = None
         if job_input.checkout.is_dir():
             proc = github.run_git(
-                job_input.checkout, "rev-parse", "--abbrev-ref", "HEAD", check=False
+                job_input.checkout, "symbolic-ref", "--quiet", "HEAD", check=False
             )
-            if proc.returncode == 0 and (name := proc.stdout.strip()) and name != "HEAD":
-                branch = name
+            if proc.returncode == 0 and (ref := proc.stdout.strip()):
+                branch = ref.removeprefix("refs/heads/")
         pr = f"PR #{job_input.pr_number}" if job_input.pr_number is not None else None
         title = f"{pr} ({branch})" if pr and branch else pr or branch
     lock_path = (

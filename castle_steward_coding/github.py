@@ -360,7 +360,15 @@ def head_sha(checkout: Path) -> str:
 
 
 def current_branch(checkout: Path) -> str:
-    return run_git(checkout, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+    """Return the checked-out branch name from `HEAD` (`'HEAD'` when detached)."""
+    proc = run_git(checkout, "symbolic-ref", "--quiet", "HEAD", check=False)
+    if proc.returncode == 0:
+        return proc.stdout.strip().removeprefix("refs/heads/")
+    if proc.returncode == 1 and not proc.stderr.strip():
+        run_git(checkout, "rev-parse", "--verify", "HEAD")
+        return "HEAD"
+    detail = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
+    raise GitHubError(f"git symbolic-ref HEAD failed in {checkout}: {detail}")
 
 
 def dirty_status(checkout: Path) -> list[str]:
@@ -599,6 +607,28 @@ def require_safe_worktree(checkout: Path) -> str:
             "use a linked Git worktree on a non-default branch."
         )
     return branch
+
+
+def require_safe_cleanup_worktree(
+    checkout: Path, *, merged_head_sha: str, allow_detached: bool
+) -> None:
+    """Validate linked checkout for cleanup, permitting detached HEAD at `merged_head_sha`."""
+    verified = verify_checkout_root(checkout)
+    if not is_linked_worktree(verified):
+        raise ValueError(
+            f"Refusing to run cleanup in primary repository checkout {verified}; "
+            "use a linked Git worktree on a non-default branch."
+        )
+    branch = current_branch(verified)
+    if branch == "HEAD":
+        if allow_detached and head_sha(verified) == merged_head_sha:
+            return
+        raise ValueError("Checkout is in detached HEAD state; check out a branch first.")
+    if is_default_branch(verified, branch):
+        raise ValueError(
+            f"Refusing to run cleanup on default branch {branch!r} in {verified}; "
+            "use a linked Git worktree on a non-default branch."
+        )
 
 
 def worktree_dir_name(branch_name: str) -> str:

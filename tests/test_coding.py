@@ -3747,6 +3747,7 @@ def test_concurrent_checkout_protection_allows_shared_repo_root_and_rejects_shar
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from concurrent.futures import ThreadPoolExecutor
+    from uuid import uuid4
 
     repo, origin = _init_repo_with_origin(tmp_path, "concurrent-repo")
     # Advance origin/main so simultaneous parallel fetches would race on refs/remotes/origin/main.
@@ -3835,19 +3836,57 @@ def test_concurrent_checkout_protection_allows_shared_repo_root_and_rejects_shar
         assert paused_ship.phase == "waiting"
         assert paused_ship.pending_waits[0].node == "ask_pr_decision"
 
-        # Simulate a pre-migration DB row where lock_path was NULL after adding the column.
+        # Simulate a pre-migration DB row where lock_path was NULL after adding the column,
+        # alongside a second unlocked job whose label lookup fails (e.g. Git timeout).
+        broken_wt = _init_worktree(tmp_path, "mig-broken", branch="feat/broken")
+        broken_jid = eng.store.create_job(
+            job_id=uuid4(),
+            workflow="ship",
+            input_json=ShipInput(checkout=broken_wt, difficulty="low").model_dump_json(),
+            target_path=str(broken_wt.resolve()),
+            lock_path=None,
+        ).job_id
         with eng.store._engine.begin() as conn:
             conn.exec_driver_sql("UPDATE jobs SET lock_path = NULL")
+
+        from castle_steward_coding import github as coding_github
+
+        orig_reusable = coding_github.is_reusable_feature_worktree
+
+        def _flaky_reusable(path: Path) -> bool:
+            if path.resolve() == broken_wt.resolve():
+                raise GitHubError("git ls-remote origin timed out")
+            return orig_reusable(path)
+
+        monkeypatch.setattr(coding_github, "is_reusable_feature_worktree", _flaky_reusable)
+        # Reconciliation isolates the broken job: surfaces failure on broken_jid, preserves
+        # checkout exclusion on ship_jid, and does not block unrelated locked starts.
         with pytest.raises(JobStateError, match=str(ship_jid)):
             eng.start("code", _base_input(wt_mig))
         assert eng.store.get_job(ship_jid).lock_path == str(wt_mig.resolve())
+        broken_row = eng.store.get_job(broken_jid)
+        assert broken_row.last_error is not None and "timed out" in broken_row.last_error
+        assert any(
+            isinstance(ev, events.JobWarningEvent) and ev.code == "lock_reconcile_failed"
+            for ev in eng.events(broken_jid)
+        )
+        unrelated_wt = _init_worktree(tmp_path, "mig-unrelated", branch="feat/unrelated")
+        assert eng.start("code", _base_input(unrelated_wt)).job_id is not None
+        monkeypatch.setattr(coding_github, "is_reusable_feature_worktree", orig_reusable)
+
+        # Unborn linked worktree resolves its symbolic branch cleanly without raising GitHubError.
+        unborn_main = _init_repo(tmp_path, "unborn-main", checkout_branch=None)
+        unborn_wt = tmp_path / "unborn-wt"
+        _git(unborn_main, "worktree", "add", "--orphan", "-b", "feat/unborn", str(unborn_wt))
+        assert coding_github.current_branch(unborn_wt) == "feat/unborn"
+        assert coding_github.is_reusable_feature_worktree(unborn_wt) is True
 
         # If lock_path is NULL and another job holds the lock, resuming the waiter fails before
         # running any agent turn.
         with eng.store._engine.begin() as conn:
-            conn.exec_driver_sql("UPDATE jobs SET lock_path = NULL")
-        from uuid import uuid4
-
+            conn.exec_driver_sql(
+                "UPDATE jobs SET lock_path = NULL WHERE job_id = ?", (ship_jid.hex,)
+            )
         other_jid = eng.store.create_job(
             job_id=uuid4(),
             workflow="code",
@@ -3874,6 +3913,12 @@ def test_mutating_steps_and_ship_refuse_default_branch_and_primary_checkout(
     wt_main = _init_worktree(tmp_path, "ship-wt-main", branch="feat/tmp")
     _git(tmp_path / "ship-wt-main-main", "checkout", "--detach", "HEAD")
     _git(wt_main, "checkout", "main")
+    # Also create a tag named `main` so `rev-parse --abbrev-ref HEAD` would emit `heads/main`.
+    _git(wt_main, "tag", "main")
+    from castle_steward_coding import github as coding_github
+
+    assert coding_github.current_branch(wt_main) == "main"
+    assert coding_github.should_create_worktree(wt_main) is True
     wt_master = _init_worktree(tmp_path, "ship-wt-master", branch="master")
     dev_repo, _ = _init_repo_with_origin(tmp_path, "ship-dev", default_branch="develop")
     _git(dev_repo, "checkout", "--detach", "HEAD")
@@ -3983,9 +4028,8 @@ def test_mutating_steps_and_ship_refuse_default_branch_and_primary_checkout(
             wt_late / ".agent-layer/cache/steward-engine" / str(jid_late) / "merge-context-a2.md"
         ).exists()
 
-    # Engine-owned cleanup refuses removing a worktree switched to `main` or another branch.
-    from castle_steward_coding import github as coding_github
-
+    # Engine-owned cleanup refuses removing a worktree switched to `main` or another branch,
+    # while reused worktree cleanup can resume after detaching at the verified merged SHA.
     _install_fake_gh(
         tmp_path / "gh-late-merged",
         monkeypatch,
@@ -3998,3 +4042,78 @@ def test_mutating_steps_and_ship_refuse_default_branch_and_primary_checkout(
     with pytest.raises(GitHubError, match="expected branch 'feat/late'"):
         coding_github.cleanup_merged_branch(wt_late, 91, remove_worktree=True)
     assert wt_late.is_dir()
+    _git(wt_late, "checkout", "feat/late")
+    _git(wt_late, "checkout", "--detach", "HEAD")
+    coding_github.require_safe_cleanup_worktree(
+        wt_late, merged_head_sha=late_head, allow_detached=True
+    )
+    assert coding_github.cleanup_merged_branch(wt_late, 91, remove_worktree=False) == "feat/late"
+    assert wt_late.is_dir() and _git(wt_late, "branch", "--list", "feat/late") == ""
+    with pytest.raises(ValueError, match="detached HEAD"):
+        coding_github.require_safe_cleanup_worktree(
+            wt_late, merged_head_sha="0" * 40, allow_detached=True
+        )
+    with pytest.raises(ValueError, match="detached HEAD"):
+        coding_github.require_safe_cleanup_worktree(
+            wt_late, merged_head_sha=late_head, allow_detached=False
+        )
+
+    # 5. Late shipping guards also catch branch switches before post_pr_replies and DURING
+    #    wait_for_readiness polling (before mirror write).
+    from castle_steward_coding import ship as coding_ship
+
+    wt_poll = _init_worktree(tmp_path, "wt-poll-switch", branch="feat/poll")
+    _git(tmp_path / "wt-poll-switch-main", "checkout", "--detach", "HEAD")
+    poll_head = _commit(wt_poll, "p.py", "p = 1\n", "poll commit")
+    _install_fake_gh(
+        tmp_path / "gh-poll",
+        monkeypatch,
+        _gh_pr_state(92, poll_head, headRefName="feat/poll"),
+    )
+    orig_wait = coding_github.wait_for_readiness
+
+    def _switch_during_poll(checkout: Path, **kwargs: Any) -> PrReadiness:
+        res = orig_wait(checkout, **kwargs)
+        _git(checkout, "checkout", "main")
+        return res
+
+    monkeypatch.setattr(coding_github, "wait_for_readiness", _switch_during_poll)
+    al_poll = _fake_al(_make_coding_handler(wt_poll))
+    with Engine(state_dir=tmp_path / "st-poll", agent_layer=al_poll, workflows=_WORKFLOWS) as eng:
+        jid_poll = eng.start(
+            "ship",
+            {
+                "checkout": wt_poll,
+                "difficulty": "low",
+                "config": {"allow_unattended_merge": True, "readiness_poll_seconds": 0.01},
+            },
+        ).job_id
+        with pytest.raises(ValueError, match="default branch 'main'"):
+            eng.run(jid_poll)
+        assert not (
+            wt_poll / ".agent-layer/cache/steward-engine" / str(jid_poll) / "merge-context-a1.md"
+        ).exists()
+    monkeypatch.setattr(coding_github, "wait_for_readiness", orig_wait)
+
+    # post_pr_replies refuses on default branch.
+    reply_state = ShipState(
+        input=ShipInput(checkout=wt_poll, difficulty="low"),
+        pr=PullRequest.ship(None, number=92, head_sha=poll_head),
+        pr_comment_responses=[
+            PrCommentStatus(
+                comment=PrComment(
+                    kind="comment",
+                    github_id=1,
+                    updated_at="2026-01-01T00:00:00Z",
+                    author="alice",
+                    url="https://example.test/c/1",
+                    body="check",
+                    required=False,
+                ),
+                disposition="deferred",
+                reason="later",
+            )
+        ],
+    )
+    with pytest.raises(ValueError, match="default branch 'main'"):
+        coding_ship._step_post_pr_replies(reply_state, cast(Any, None))
