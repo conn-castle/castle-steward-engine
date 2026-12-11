@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import { formatAge, jobTitle, shortId, SORT_LABELS } from "../format";
 import type { DeviceInfo, GroupTab, JobWithDevice, SortBy } from "../view-types";
-import { PhasePill, WarnIcon } from "./Shared";
+import { PhasePill, StatsIcon, WarnIcon } from "./Shared";
 
 const SCOPE_HEADINGS: Record<string, string> = {
   waiting: "Waiting on You",
@@ -20,6 +20,8 @@ export function JobList({
   anyTruncated,
   selectedDeviceId,
   selectedJobId,
+  statsOpen,
+  onToggleStats,
   onSelectGroupTab,
   onToggleSortOpen,
   onCloseSort,
@@ -36,6 +38,8 @@ export function JobList({
   anyTruncated: boolean;
   selectedDeviceId: string | null;
   selectedJobId: string | null;
+  statsOpen: boolean;
+  onToggleStats: () => void;
   onSelectGroupTab: (tab: GroupTab) => void;
   onToggleSortOpen: () => void;
   onCloseSort: () => void;
@@ -62,8 +66,20 @@ export function JobList({
   return (
     <section className="list-pane" aria-label="Job list">
       <div className={`list-header ${isGroup ? "has-tabs" : ""}`.trim()}>
-        <div className="list-heading" title={heading}>
-          {heading}
+        <div className="list-heading-row">
+          <div className="list-heading" title={heading}>
+            {heading}
+          </div>
+          <button
+            type="button"
+            className={`text-btn stats-btn ${statsOpen ? "active" : ""}`.trim()}
+            title="Statistics"
+            aria-label="Statistics"
+            aria-pressed={statsOpen}
+            onClick={onToggleStats}
+          >
+            <StatsIcon />
+          </button>
         </div>
         <div className="list-subcontrols">
           {isGroup && (

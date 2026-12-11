@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 import { App } from "./App";
 import { Markdown } from "./components/Markdown";
@@ -14,6 +14,8 @@ import {
   waitStepLabel,
 } from "./format";
 import type {
+  CodingWorkflowStats,
+  JobStats,
   JobStatus,
   JobSummary,
   Phase,
@@ -737,6 +739,130 @@ describe("Markdown and active-wait thread filtering", () => {
     );
     expect(screen.getByText("Waiting on You", { selector: ".list-heading" })).toBeTruthy();
     expect(screen.getByText(/Select a job to inspect its graph/i)).toBeTruthy();
+  });
+});
+
+describe("Statistics pane", () => {
+  it("toggles from the list header, scopes /api/stats, derives statuses, and opens a job", async () => {
+    installMockEventSource();
+    const coding: CodingWorkflowStats = {
+      difficulty: "high",
+      coder_model: "gpt-6.2-sol",
+      simplifier_model: null,
+      stage1_review_rounds: 2,
+      stage1_findings: { blocking: 3, non_blocking: 1, fixed: 2, deferred: 1, disagreed: 0 },
+      stage3_fix_rounds: 1,
+      pr_number: 42,
+      pr_url: "https://github.com/o/r/pull/42",
+      pr_merged: true,
+      pr_comments: { total: 4, fixed: 2, deferred: 1, disagreed: 0, open: 1 },
+      commit_count: 5,
+      pre_simplify_diff: { files: 3, added: 120, deleted: 4 },
+      post_simplify_diff: null,
+      final_diff: { files: 4, added: 130, deleted: 9 },
+    };
+    const stat = (day: number, title: string, phase: Phase, ws: JobStats["workflow_stats"]): JobStats => ({
+      ...jobSummaryDefaults,
+      job_id: `0000000${day}-0000-4000-8000-000000000000`,
+      workflow: "code",
+      group: "repo-a",
+      title,
+      phase,
+      created_at: `2026-01-0${day}T00:00:00Z`,
+      updated_at: `2026-01-0${day}T00:00:00Z`,
+      warning_count: 0,
+      cost_usd: day === 1 ? 1.5 : null,
+      engine_seconds: 125,
+      human_wait_seconds: 3600,
+      planned_wait_count: 2,
+      escalation_wait_count: day === 1 ? 1 : 0,
+      workflow_stats: ws,
+    });
+    // Served oldest-first; the pane must show newest-first.
+    const stats = [
+      stat(1, "Shipped", "completed", { ...coding }),
+      stat(2, "Merged then failed", "failed", { ...coding, pr_url: "javascript:alert(1)" }),
+      stat(3, "Broke", "failed", null),
+      stat(4, "Dropped", "abandoned", { ...coding, pr_merged: false }),
+      stat(5, "In flight", "running", { unexpected: 1 }),
+    ];
+    const listed = { ...stats[4], pending_waits: [] };
+    const statsUrls: string[] = [];
+    let failStats = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/api/devices") return jsonResponse({ self: { name: "Local" }, devices: [] });
+        if (url === "/api/workflows") return jsonResponse({ workflows: [] });
+        if (url.startsWith("/api/jobs?")) return jsonResponse({ jobs: [listed] });
+        if (url === "/api/waits") return jsonResponse({ waits: [] });
+        if (url.startsWith("/api/stats")) {
+          statsUrls.push(url);
+          return failStats ? jsonResponse({ error: "boom" }, 500) : jsonResponse({ stats });
+        }
+        if (url.endsWith("/events?after_seq=0&limit=2000")) return jsonResponse({ events: [] });
+        const job = stats.find((s) => url === `/api/jobs/${s.job_id}`);
+        return job ? jsonResponse({ ...listed, ...job }) : jsonResponse({}, 404);
+      }),
+    );
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("heading", { name: "In flight" })).toBeTruthy());
+    const toggle = screen.getByRole("button", { name: "Statistics" });
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    await waitFor(() => expect(screen.getByText("Shipped")).toBeTruthy());
+    expect(statsUrls).toEqual(["/api/stats"]);
+
+    const rows = screen.getAllByRole("row").slice(1);
+    expect(rows.map((r) => within(r).getByRole("img").getAttribute("aria-label"))).toEqual([
+      "Ongoing", "Abandoned", "Failed", "Merged with issue", "Completed",
+    ]);
+    expect(screen.getByText("Failed", { selector: ".stats-count" }).textContent).toBe("Failed1");
+
+    const shipped = rows[4];
+    for (const text of [
+      "2m 5s", "1h", "2 planned · 1 esc", "$1.50", "high", "gpt-6.2-sol",
+      "3 blk / 1 non-blk", "2 fix · 1 def · 0 dis · 1 open", "3f +120/-4",
+    ]) {
+      expect(shipped.textContent).toContain(text);
+    }
+    expect(within(shipped).getByRole("link", { name: "#42" }).getAttribute("href")).toBe(coding.pr_url);
+    expect(within(rows[3]).queryByRole("link", { name: "#42" })).toBeNull();
+    expect(within(rows[3]).getByText("#42")).toBeTruthy();
+    expect(within(rows[2]).getAllByText("\u2014")).toHaveLength(5);
+    expect(within(rows[2]).queryByText("Unrecognized stats")).toBeNull();
+    expect(within(rows[0]).getByText("Unrecognized stats")).toBeTruthy();
+
+    fireEvent.click(within(screen.getByLabelText("Scopes and groups")).getByRole("button", { name: /repo-a/ }));
+    await waitFor(() => expect(statsUrls.at(-1)).toBe("/api/stats?group=repo-a"));
+    fireEvent.click(await screen.findByRole("button", { name: "24h" }));
+    await waitFor(() => expect(statsUrls.at(-1)).toContain("since="));
+    const params = new URL(statsUrls.at(-1)!, "http://x").searchParams;
+    expect(params.get("group")).toBe("repo-a");
+    expect(params.get("since")).toMatch(/Z$/);
+    expect(Math.abs(Date.now() - 24 * 3_600_000 - Date.parse(params.get("since")!))).toBeLessThan(60_000);
+
+    failStats = true;
+    fireEvent.click(screen.getByRole("button", { name: "7d" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("Could not load statistics");
+    expect(screen.queryByText(/No jobs in this scope/)).toBeNull();
+    expect(screen.queryByText("Engine time")).toBeNull();
+    failStats = false;
+    fireEvent.click(screen.getByRole("button", { name: "All" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Shipped" }));
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Shipped" })).toBeTruthy());
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    expect(screen.queryByRole("table")).toBeNull();
+
+    // Mobile back button closes Stats and returns to the job list.
+    fireEvent.click(toggle);
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Statistics" })).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: /← Jobs/ }));
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    expect(screen.queryByRole("heading", { name: "Statistics" })).toBeNull();
   });
 });
 

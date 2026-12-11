@@ -1,5 +1,7 @@
 import type {
+  CodingWorkflowStats,
   DiscoveredPeer,
+  JobStats,
   JobStatus,
   JobSummary,
   OpenWait,
@@ -134,6 +136,60 @@ export async function fetchJobDetail(
   signal?: AbortSignal,
 ): Promise<JobStatus> {
   return api<JobStatus>("GET", `/api/jobs/${jobId}`, undefined, baseUrl, signal);
+}
+
+export async function fetchStats(
+  baseUrl: string,
+  filters: { group: string | null; since: string | null },
+  signal?: AbortSignal,
+): Promise<JobStats[]> {
+  const params = new URLSearchParams();
+  if (filters.group) params.set("group", filters.group);
+  if (filters.since) params.set("since", filters.since);
+  const query = params.toString();
+  const res = await api<{ stats?: JobStats[] }>(
+    "GET",
+    `/api/stats${query ? `?${query}` : ""}`,
+    undefined,
+    baseUrl,
+    signal,
+  );
+  if (!Array.isArray(res?.stats)) throw new Error("Malformed /api/stats response");
+  return res.stats;
+}
+
+const isObj = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+const isNonNegInt = (v: unknown) => typeof v === "number" && Number.isInteger(v) && v >= 0;
+const hasInts = (keys: readonly string[]) => (v: unknown) =>
+  isObj(v) && keys.every((k) => isNonNegInt(v[k]));
+const isDiffOrNull = (v: unknown) => v === null || hasInts(["files", "added", "deleted"])(v);
+const isOptStr = (v: unknown) => v === null || typeof v === "string";
+const isOptInt = (v: unknown) => v === null || isNonNegInt(v);
+
+const CODING_STATS_SHAPE: Record<keyof CodingWorkflowStats, (v: unknown) => boolean> = {
+  difficulty: (v) => v === null || v === "low" || v === "medium" || v === "high",
+  coder_model: isOptStr,
+  simplifier_model: isOptStr,
+  stage1_review_rounds: isNonNegInt,
+  stage1_findings: hasInts(["blocking", "non_blocking", "fixed", "deferred", "disagreed"]),
+  stage3_fix_rounds: isNonNegInt,
+  pr_number: isOptInt,
+  pr_url: isOptStr,
+  pr_merged: (v) => typeof v === "boolean",
+  pr_comments: hasInts(["total", "fixed", "deferred", "disagreed", "open"]),
+  commit_count: isOptInt,
+  pre_simplify_diff: isDiffOrNull,
+  post_simplify_diff: isDiffOrNull,
+  final_diff: isDiffOrNull,
+};
+
+/** Narrows a job's `workflow_stats` to coding statistics; `null` means it is not that shape. */
+export function parseCodingStats(raw: unknown): CodingWorkflowStats | null {
+  if (!isObj(raw)) return null;
+  return Object.entries(CODING_STATS_SHAPE).every(([k, check]) => check(raw[k]))
+    ? (raw as unknown as CodingWorkflowStats)
+    : null;
 }
 
 export async function fetchDiscoverPeers(): Promise<DiscoveredPeer[]> {

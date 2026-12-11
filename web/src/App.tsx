@@ -15,6 +15,7 @@ import { JobDetailPane, type NotFoundState } from "./components/JobDetailPane";
 import { JobList } from "./components/JobList";
 import { ModalHost } from "./components/Modals";
 import { Rail } from "./components/Rail";
+import { StatsPane } from "./components/StatsPane";
 import { SSE_TYPES, TERMINAL } from "./format";
 import type {
   AddDeviceRequest,
@@ -174,6 +175,7 @@ export function App() {
   const [nodeFilter, setNodeFilter] = useState<string | null>(null);
   const [railOpen, setRailOpen] = useState(false);
   const [showMobileDetail, setShowMobileDetail] = useState(false);
+  const [statsOpen, setStatsOpen] = useState(false);
 
   const [drafts, setDrafts] = useState<Record<string, WaitDraft>>({});
   const [busyAction, setBusyAction] = useState(false);
@@ -282,7 +284,7 @@ export function App() {
         pane.inert = false;
       }
     };
-  }, [railOpen]);
+  }, [railOpen, statsOpen]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -642,6 +644,7 @@ export function App() {
 
   useEffect(() => {
     const onHashChange = () => {
+      setStatsOpen(false);
       cancelUnlistedLookup();
       const hash = parseHashSelection();
       if (hash.invalidJobId) {
@@ -1281,6 +1284,17 @@ export function App() {
     [clearSelection, selectJob],
   );
 
+  const setStatsView = (open: boolean) => {
+    if (open && bootError) return;
+    setStatsOpen(open);
+    if (!open) setShowMobileDetail(false);
+  };
+
+  const handleSelectJob = (deviceId: string, jobId: string) => {
+    setStatsOpen(false);
+    void selectJob(deviceId, jobId, { openMobileDetail: true, historyMode: "push" });
+  };
+
   const activeWait =
     unansweredWaits.find((w) => w.wait_id === selectedWaitId) || unansweredWaits[0] || null;
   const activeDraftKey =
@@ -1369,7 +1383,7 @@ export function App() {
 
       <div
         ref={shellRef}
-        className={`shell ${railOpen ? "rail-open" : ""} ${showMobileDetail ? "show-detail" : ""}`.trim()}
+        className={`shell ${railOpen ? "rail-open" : ""} ${showMobileDetail || (statsOpen && !bootError) ? "show-detail" : ""}`.trim()}
       >
         {railOpen && (
           <div
@@ -1392,7 +1406,7 @@ export function App() {
             scopeRef.current = nextScope;
             setScope(nextScope);
             setRailOpen(false);
-            setShowMobileDetail(false);
+            if (!statsOpen) setShowMobileDetail(false);
             reconcileSelectionForView(nextScope, groupTabRef.current, deviceFilterRef.current);
           }}
           onToggleDeviceFilter={(devId) => {
@@ -1401,7 +1415,7 @@ export function App() {
             deviceFilterRef.current = next;
             setDeviceFilter(next);
             setRailOpen(false);
-            setShowMobileDetail(false);
+            if (!statsOpen) setShowMobileDetail(false);
             reconcileSelectionForView(scopeRef.current, groupTabRef.current, next);
           }}
         />
@@ -1417,6 +1431,8 @@ export function App() {
           anyTruncated={activeDevices.some((d) => d.jobsTruncated)}
           selectedDeviceId={selectedDeviceId}
           selectedJobId={selectedJobId}
+          statsOpen={statsOpen && !bootError}
+          onToggleStats={() => setStatsView(!statsOpen)}
           onSelectGroupTab={(nextTab) => {
             groupTabRef.current = nextTab;
             setGroupTab(nextTab);
@@ -1425,60 +1441,67 @@ export function App() {
           onToggleSortOpen={() => setSortOpen((v) => !v)}
           onCloseSort={() => setSortOpen(false)}
           onSelectSort={setSortBy}
-          onSelectJob={(devId, jobId) =>
-            void selectJob(devId, jobId, { openMobileDetail: true, historyMode: "push" })
-          }
+          onSelectJob={handleSelectJob}
         />
 
-        <JobDetailPane
-          bootError={bootError}
-          notFound={notFound}
-          errorBanner={errorBanner}
-          device={selectedDevice}
-          job={selectedJob}
-          workflow={wf}
-          events={selectedEvents}
-          eventsTruncated={eventsTruncated}
-          scrollForceSeq={scrollForceSeq}
-          warnings={warnings}
-          warningsOpen={warningsOpen}
-          dagOpen={dagOpen}
-          nodeFilter={nodeFilter}
-          unansweredWaits={unansweredWaits}
-          selectedWaitId={selectedWaitId}
-          activeDraft={activeDraft}
-          busyAction={busyAction}
-          openingDiff={selectedJob !== null && openingDiffJobId === selectedJob.job_id}
-          submittingWait={submittingWait}
-          dockError={dockError}
-          copyStatus={copyStatus}
-          onRetryUnlisted={handleRetryUnlisted}
-          onBackToDashboard={handleBackToDashboard}
-          onMobileBack={handleMobileBack}
-          onToggleWarnings={() => setWarningsOpen((v) => !v)}
-          onToggleDag={() => setDagOpen((v) => !v)}
-          onToggleNode={handleToggleNode}
-          onClearNodeFilter={() => setNodeFilter(null)}
-          onOpenDiff={handleOpenDiff}
-          onControlAction={(action) => void handleControlAction(action)}
-          onCopyJobId={handleCopyJobId}
-          onViewArtifact={(name, label) => void handleViewArtifact(name, label)}
-          onSelectWait={(waitId) => {
-            selectedWaitIdRef.current = waitId;
-            setSelectedWaitId(waitId);
-            setDockError("");
-          }}
-          onUpdateDraft={(waitId, patch) => {
-            if (!selectedDevice || !selectedJob) return;
-            const key = `${selectedDevice.id}:${selectedJob.job_id}:${waitId}`;
-            setDrafts((prev) => ({
-              ...prev,
-              [key]: { ...(prev[key] || EMPTY_DRAFT), ...patch },
-            }));
-          }}
-          onSetDockError={setDockError}
-          onSubmitReply={handleSubmitWaitReply}
-        />
+        {statsOpen && !bootError ? (
+          <StatsPane
+            devices={filteredDevice ? [filteredDevice] : devices.filter((d) => d.status !== "offline")}
+            group={scope.startsWith("group:") ? scope.slice(6) : null}
+            onSelectJob={handleSelectJob}
+            onMobileBack={() => setStatsView(false)}
+          />
+        ) : (
+          <JobDetailPane
+            bootError={bootError}
+            notFound={notFound}
+            errorBanner={errorBanner}
+            device={selectedDevice}
+            job={selectedJob}
+            workflow={wf}
+            events={selectedEvents}
+            eventsTruncated={eventsTruncated}
+            scrollForceSeq={scrollForceSeq}
+            warnings={warnings}
+            warningsOpen={warningsOpen}
+            dagOpen={dagOpen}
+            nodeFilter={nodeFilter}
+            unansweredWaits={unansweredWaits}
+            selectedWaitId={selectedWaitId}
+            activeDraft={activeDraft}
+            busyAction={busyAction}
+            openingDiff={selectedJob !== null && openingDiffJobId === selectedJob.job_id}
+            submittingWait={submittingWait}
+            dockError={dockError}
+            copyStatus={copyStatus}
+            onRetryUnlisted={handleRetryUnlisted}
+            onBackToDashboard={handleBackToDashboard}
+            onMobileBack={handleMobileBack}
+            onToggleWarnings={() => setWarningsOpen((v) => !v)}
+            onToggleDag={() => setDagOpen((v) => !v)}
+            onToggleNode={handleToggleNode}
+            onClearNodeFilter={() => setNodeFilter(null)}
+            onOpenDiff={handleOpenDiff}
+            onControlAction={(action) => void handleControlAction(action)}
+            onCopyJobId={handleCopyJobId}
+            onViewArtifact={(name, label) => void handleViewArtifact(name, label)}
+            onSelectWait={(waitId) => {
+              selectedWaitIdRef.current = waitId;
+              setSelectedWaitId(waitId);
+              setDockError("");
+            }}
+            onUpdateDraft={(waitId, patch) => {
+              if (!selectedDevice || !selectedJob) return;
+              const key = `${selectedDevice.id}:${selectedJob.job_id}:${waitId}`;
+              setDrafts((prev) => ({
+                ...prev,
+                [key]: { ...(prev[key] || EMPTY_DRAFT), ...patch },
+              }));
+            }}
+            onSetDockError={setDockError}
+            onSubmitReply={handleSubmitWaitReply}
+          />
+        )}
       </div>
 
       <ModalHost

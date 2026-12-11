@@ -1,4 +1,4 @@
-import type { AgentSpec, JobSummary, RunEvent } from "./types";
+import type { AgentSpec, DiffStats, JobSummary, Phase, RunEvent } from "./types";
 import type { SortBy } from "./view-types";
 
 export const TERMINAL = new Set(["completed", "abandoned"]);
@@ -97,7 +97,11 @@ export function formatDuration(
   const b = Date.parse(endIso || "");
   if (Number.isNaN(a) || Number.isNaN(b) || b < a) return "";
   const secs = Math.round((b - a) / 1000);
-  if (secs < 1) return "<1s";
+  return secs < 1 ? "<1s" : formatSeconds(secs);
+}
+
+export function formatSeconds(totalSeconds: number): string {
+  const secs = Math.round(totalSeconds);
   if (secs < 60) return `${secs}s`;
   const mins = Math.floor(secs / 60);
   const rem = secs % 60;
@@ -105,6 +109,32 @@ export function formatDuration(
   const hrs = Math.floor(mins / 60);
   const remM = mins % 60;
   return remM ? `${hrs}h ${remM}m` : `${hrs}h`;
+}
+
+export function formatCost(usd: number | null): string {
+  return usd === null ? "\u2014" : `$${usd.toFixed(2)}`;
+}
+
+export function formatDiffStats(diff: DiffStats | null): string {
+  return diff ? `${diff.files}f +${diff.added}/-${diff.deleted}` : "\u2014";
+}
+
+export type StatsStatus = "completed" | "merged_with_issue" | "failed" | "abandoned" | "ongoing";
+
+export const STATS_STATUS_LABELS: Record<StatsStatus, string> = {
+  completed: "Completed",
+  merged_with_issue: "Merged with issue",
+  failed: "Failed",
+  abandoned: "Abandoned",
+  ongoing: "Ongoing",
+};
+
+export function statsStatus(phase: Phase, prMerged: boolean): StatsStatus {
+  if (phase === "completed") return "completed";
+  if (phase === "failed" || phase === "abandoned" || phase === "abandoning") {
+    return prMerged ? "merged_with_issue" : phase === "failed" ? "failed" : "abandoned";
+  }
+  return "ongoing";
 }
 
 export function formatSessionLabel(sessionName: string | null | undefined): string {
