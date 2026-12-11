@@ -235,10 +235,10 @@ class MergeGateDecision(BaseModel):
     reason: NonBlankStr = Field(
         description=(
             "Concise rationale for the decision. For 'escalate' or 'request_human_approval', "
-            "the human reads this directly above the dashboard decision buttons: write 2-4 "
-            "plain-English sentences on what blocks merging or needs judgment and what "
-            "Have coder fix or reply and Merge / Recheck will do. No raw commit SHAs, "
-            "workflow job IDs, or GraphQL IDs."
+            "the human reads this directly above the dashboard decision buttons, so write 2-4 "
+            "plain-English sentences telling them what blocks merging or needs judgment and "
+            "what Have coder fix or reply and Merge / Recheck will do. Leave out raw "
+            "identifiers such as commit SHAs, workflow job IDs, or GraphQL IDs."
         )
     )
 
