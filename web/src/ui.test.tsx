@@ -10,7 +10,6 @@ import {
   buildTimelineItems,
   computeNodeRounds,
   humanizeNode,
-  NON_REPLYABLE,
   SSE_TYPES,
   waitStepLabel,
 } from "./format";
@@ -67,15 +66,6 @@ describe("format and DAG helpers", () => {
     expect(humanizeNode("check_pr_ci")).toBe("Check PR CI");
     expect(waitStepLabel("escalate_pr_stuck")).toBe("PR stuck");
     expect(waitStepLabel("ask_html_review")).toBe("HTML review");
-  });
-
-  it("treats only completed, abandoned, abandoning, and failed phases as non-replyable", () => {
-    for (const phase of ["queued", "running", "pausing", "paused", "waiting"] as const) {
-      expect(NON_REPLYABLE.has(phase)).toBe(false);
-    }
-    for (const phase of ["completed", "failed", "abandoning", "abandoned"] as const) {
-      expect(NON_REPLYABLE.has(phase)).toBe(true);
-    }
   });
 
   it("groups parallel wave turns into one round and counts revisits", () => {

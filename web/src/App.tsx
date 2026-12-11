@@ -100,6 +100,8 @@ function buildVisiblePool(devices: DeviceInfo[], deviceFilter: string | null): J
 function buildOldestWaitMap(devices: DeviceInfo[], deviceFilter: string | null): Map<string, number> {
   const map = new Map<string, number>();
   for (const dev of getActiveDevices(devices, deviceFilter)) {
+    // Filter against current job phase so SSE phase transitions and older remote
+    // devices cannot briefly display waits from stopped jobs before /api/waits refreshes.
     const replyable = new Set(
       dev.jobs.filter((j) => !NON_REPLYABLE.has(j.phase)).map((j) => j.job_id),
     );

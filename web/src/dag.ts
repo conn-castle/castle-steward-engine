@@ -1,4 +1,4 @@
-import { computeNodeRounds, getReplyableWaits, humanizeNode, NON_REPLYABLE } from "./format";
+import { computeNodeRounds, getReplyableWaits, humanizeNode, TERMINAL } from "./format";
 import type { JobStatus, NodeDescription, RunEvent, WorkflowDescription } from "./types";
 
 const END_NODE = "__end__";
@@ -270,7 +270,8 @@ export function computeDagLayout(
   const nodes: DagNodeLayout[] = [];
   let focusNode: DagFocusPoint | null = null;
   let focusRank = 99;
-  const isStoppedPhase = NON_REPLYABLE.has(job.phase);
+  const isStoppedPhase =
+    TERMINAL.has(job.phase) || job.phase === "failed" || job.phase === "abandoning";
 
   for (const { node, x, y } of pos.values()) {
     const lastTerminal = terminalState.get(node.name);
