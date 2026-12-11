@@ -143,7 +143,7 @@ Decide the next action for PR #{pr_number} at commit `{pr_head_sha}`. Inspect li
 - `request_changes` — Another coder turn can plausibly unblock the PR. That holds whether the fix is in the code (e.g., a defect, merge conflict, or unmet requirement) or on the PR itself (e.g., rerunning a clearly transient CI failure, updating the PR title, body, or verification notes, or resolving review threads when repository policy requires it or the human asks).
 - `escalate` — Progress needs human judgment or authority, or another coder turn is unlikely to help (e.g., an external gate blocks merging, the approach is unsound, or repeated repairs have stalled).
 
-For `escalate` or `request_human_approval`, the dashboard shows your `reason` directly above the decision buttons (**Merge / Recheck**, **Have coder fix or reply**, **Stop workflow**), so write it for a human choosing among them. In 2-4 plain-English sentences, say what blocks merging or needs judgment and what the two main buttons will do. **Have coder fix or reply** runs one coder turn with any instructions the human enters, and **Merge / Recheck** checks the PR again and merges if ready. Leave out raw identifiers such as commit SHAs, workflow job IDs, or GraphQL node IDs.
+For `escalate` or `request_human_approval`, the dashboard shows your `reason` directly above the decision buttons (**Merge / Recheck**, **Have coder fix or reply**, **Stop workflow**). Write 2-4 plain-English sentences for a human deciding between them: what blocks merging or needs judgment, and what clicking **Have coder fix or reply** (one coder turn with their instructions) vs. **Merge / Recheck** (rechecks the PR and merges if ready) will do.
 
 Task:
 {task}
@@ -163,8 +163,7 @@ Call `submit_gate_decision`, then confirm with `check_done` before ending your t
 RESOLVE_PR_FEEDBACK = """
 Address what is keeping PR #{pr_number} from merging (blocking issues, failing checks, or open PR comments).
 
-- Diagnose a failing check before acting on it. Read the failed logs with `gh run view <run-id> --log-failed`, then fix the root cause in code unless the failure is clearly unrelated and transient. In that case, rerun it with `gh run rerun <run-id> --failed` and confirm the rerun is `queued` or `in_progress` before submitting, so the next check sees the new attempt.
-- When the human explicitly requests it or repository policy requires it, use `gh` to edit the PR title or description or to resolve review threads.
+- If you rerun a failed CI check, confirm it shows queued or in progress before submitting so the next readiness check does not read the stale failure.
 - If the branch has merge conflicts, fetch and merge the PR's base branch rather than rebasing so `{head}` stays an ancestor.
 - For open PR comments listed below: fix valid in-scope bugs and worthwhile nits cleanly without over-engineering; defer out-of-scope, pre-existing, or disproportionate refactors; disagree when a request is wrong or harmful.
 - Do not post PR comments on GitHub — your `submit_pr_resolution` responses are posted automatically.

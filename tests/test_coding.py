@@ -1294,8 +1294,6 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
 
     rev0_repair = resolve_pr_feedback_prompt(st_rev0)
     assert "retry-note" in rev0_repair and str(tmp_path) not in rev0_repair
-    for guidance in ("gh run rerun <run-id> --failed", "edit the PR title or description"):
-        assert guidance in rev0_repair
 
     revs1 = (
         CodeRevision(base_sha="b0", head_sha=full_sha),
