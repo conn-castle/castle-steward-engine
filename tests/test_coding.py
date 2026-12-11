@@ -3317,11 +3317,14 @@ def test_unstable_readiness_ignores_failing_non_required_checks(
             "check 'ci' concluded FAILURE",
             {"required_checks": [{"name": "ci", "state": "FAILURE", "bucket": "fail"}]},
         ),
+        ("closed-unknown", "state is CLOSED", {"state": "CLOSED", "mergeStateStatus": "UNKNOWN"}),
     ):
         _install_fake_gh(
             tmp_path / f"gh-{tag}",
             monkeypatch,
-            _gh_pr_state(23, sha, mergeStateStatus="UNSTABLE", checks=rest_checks, **extra),
+            _gh_pr_state(
+                23, sha, **{"mergeStateStatus": "UNSTABLE", "checks": rest_checks, **extra}
+            ),
         )
         res = pr_readiness(repo, sha, pr_number=23)
         assert res.ready is False and res.pending is False

@@ -671,6 +671,7 @@ def _eval_readiness(
 
     failures: list[str] = []
     pending_reasons: list[str] = []
+    terminal_pr_issue = state != "OPEN" or bool(pr.isDraft) or pr_head != head
     if state != "OPEN":
         failures.append(f"PR #{pr.number} state is {state or 'UNKNOWN'}, expected OPEN")
     if pr.isDraft:
@@ -707,7 +708,7 @@ def _eval_readiness(
         head_branch=pr.headRefName or "",
         base_branch=pr.baseRefName or "",
         ready=not reasons,
-        pending=bool(pending_reasons),
+        pending=bool(pending_reasons) and not terminal_pr_issue,
         reasons=reasons,
     )
 
