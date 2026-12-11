@@ -52,7 +52,7 @@ export function JobDetailPane({
   warningsOpen,
   dagOpen,
   nodeFilter,
-  unansweredWaits,
+  replyableWaits,
   selectedWaitId,
   activeDraft,
   busyAction,
@@ -89,7 +89,7 @@ export function JobDetailPane({
   warningsOpen: boolean;
   dagOpen: boolean;
   nodeFilter: string | null;
-  unansweredWaits: PendingWait[];
+  replyableWaits: PendingWait[];
   selectedWaitId: string | null;
   activeDraft: WaitDraft;
   busyAction: boolean;
@@ -211,7 +211,7 @@ export function JobDetailPane({
             </h2>
           </div>
           <div className="detail-actions">
-            {unansweredWaits.length > 0 && (
+            {replyableWaits.length > 0 && (
               <button
                 type="button"
                 className="text-btn mobile-reply-jump"
@@ -388,7 +388,7 @@ export function JobDetailPane({
         device={device}
         job={job}
         events={events}
-        waits={unansweredWaits}
+        waits={replyableWaits}
         selectedWaitId={selectedWaitId}
         draft={activeDraft}
         submittingWait={submittingWait}
