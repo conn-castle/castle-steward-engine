@@ -440,7 +440,7 @@ def _require_clean_checkout(checkout: Path) -> None:
         preview = ", ".join(dirty[:5])
         raise ValueError(
             f"Checkout has uncommitted changes ({len(dirty)} file(s): {preview}). "
-            "Commit or discard all changes first."
+            "Commit your changes first (never discard pre-existing changes you did not make)."
         )
 
 
