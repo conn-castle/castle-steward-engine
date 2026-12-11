@@ -1709,7 +1709,10 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
         if t == "submit_assessment":
             ctx.call_tool(t, _ASSESS_LOW)
         elif chk == "commit" and not ctx.active_turn.context["require_new_commit"]:
-            assert "Human instructions:\nnote-1\nship tweak" in ctx.prompt
+            assert (
+                "Human instructions:\nEarlier Retry notes (earliest first):\nnote-1" in ctx.prompt
+            )
+            assert "Final proceed decisions to preserve:\nship tweak" in ctx.prompt
             assert ctx.active_turn.context["baseline"] == heads[3]
             assert not ctx.call_tool("check_done", {}).is_error
         elif chk == "commit":

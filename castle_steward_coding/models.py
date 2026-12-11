@@ -714,11 +714,13 @@ class CodeStateBase(WorkflowState):
     input: _TaskInput
     coordination: TaskAssessment | None = None  # Difficulty, rationale, and branch name
 
-    def simplify_instructions(self) -> str | None:
+    def simplify_retry_notes(self) -> str | None:
         notes = [
             e.instructions
             for e in self.review_escalations
-            if e.revision == self.revision and e.instructions is not None
+            if e.revision == self.revision
+            and e.action is ReviewEscalationAction.RETRY
+            and e.instructions is not None
         ]
         return "\n".join(notes) if notes else None
 

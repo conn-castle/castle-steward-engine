@@ -353,7 +353,7 @@ def add_code_stage[S: models.CodeStateBase](
         allow_reviewer_fallback=allow_reviewer_fallback,
         safe_worktree=safe_worktree,
     )
-    if on_review_limit == "escalate_code_review_stuck":
+    if on_review_limit == review.STUCK_REVIEW_NODE:
         review.add_review_escalation(g, after_review=review_exit)
     if enable_simplify:
         g.step("simplify_gate", _step_simplify_gate)

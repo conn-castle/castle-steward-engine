@@ -15,6 +15,8 @@ from castle_steward_coding.roles import (
 )
 from castle_steward_engine import END, Graph, JobInfo, Turn, TurnFailedError
 
+STUCK_REVIEW_NODE = "escalate_code_review_stuck"
+
 
 def _reconcile_reviewers(state: models.WorkflowState, job: JobInfo) -> dict[str, Any]:
     assignment = state.assignment
@@ -258,12 +260,12 @@ def add_code_review_loop[S: models.WorkflowState](
 
 def add_review_escalation[S: models.WorkflowState](g: Graph[S], *, after_review: str) -> None:
     g.wait(
-        "escalate_code_review_stuck",
+        STUCK_REVIEW_NODE,
         ask=coding_waits.ask_code_review_stuck,
         then=coding_waits.on_code_review_stuck,
     )
     g.branch(
-        "escalate_code_review_stuck",
+        STUCK_REVIEW_NODE,
         _route_review_escalation,
         {
             models.ReviewEscalationAction.RETRY.value: "address_review",

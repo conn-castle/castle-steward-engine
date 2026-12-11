@@ -18,9 +18,10 @@ points (`castle_steward_engine.workflows`).
   shipment, readiness, merge gate, feedback resolution, exact-head merge,
   and cleanup; `code` and `ship` do not chain statefully). Consolidates `coordinate`, `triage_human_follow_up`, and `merge_gate` under a
   fresh-session `orchestrator` role paired with deterministic, quota-aware coder, simplifier, and
-  cross-family reviewer routing (running an optional fresh-session `simplify_pass` after Stage 1
-  code review when net `added + removed` exceeds `simplify_min_lines`, default `50`: `carbon_high`
-  for Claude coders, `fable_high` for Gemini coders, or whichever has lower usage rate otherwise). Separates internal state (`models.py`), deterministic routing (`routing.py`),
+  cross-family reviewer routing. On revision 0, a fresh-session `simplify_pass` can run when
+  automated code review ends and `added + removed` exceeds `simplify_min_lines` (default `50`).
+  It uses `carbon_high` for Claude coders, `fable_high` for Gemini coders, or whichever has the
+  lower usage rate otherwise. The package separates internal state (`models.py`), deterministic routing (`routing.py`),
   agent-facing MCP tool contracts (`tools.py`), human wait definitions (`waits.py`), and pure
   agent-facing prompt templates (`prompt_templates.py`). Imports only top-level
   `castle_steward_engine` public exports.
@@ -115,10 +116,12 @@ stew-engine mcp --session-dir <session_dir>
   revision/escalation rounds). The coder has real decline authority: findings marked `deferred` or
   `disagreed` (with a reason) cannot be re-blocked in later review rounds and are surfaced directly
   to the merge gate and human review; declining every finding without a new commit exits the review
-  loop cleanly. Reaching the round limit pauses on `escalate_code_review_stuck` (`ChoiceWait` with
-  `retry` and optional note, `proceed_with_instructions` with required note for one final
-  `address_review` turn without local re-review, `proceed`, or `abort`); `single-agent-code` exits
-  cleanly at the limit without escalating. PR-stage waits use one unified checkpoint,
+  loop cleanly. Reaching the round limit pauses on `escalate_code_review_stuck`. The choices are
+  Retry with an optional note, Proceed with unresolved findings, Apply final instructions and proceed
+  with a required note for one final `address_review` turn, and Abort workflow. Both proceed choices
+  exit through the same `simplify_gate` as a clean review. On revision 0, `simplify_pass` can add a
+  commit before optional human review or PR shipment. `single-agent-code` exits cleanly at the
+  limit without escalating. PR-stage waits use one unified checkpoint,
   `ask_pr_decision` (`ChoiceWait` with `merge`, `fix` with optional note for one bounded turn, or
   `stop`; sets `is_escalation=True` when stopped by a failure or open feedback, `False` for planned
   approval).

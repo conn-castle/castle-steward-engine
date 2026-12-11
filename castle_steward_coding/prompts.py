@@ -346,12 +346,17 @@ def implement_prompt(state: CodeStateBase) -> str:
 
 
 def simplify_prompt(state: CodeStateBase) -> str:
+    sections = []
+    if (notes := state.simplify_retry_notes()) is not None:
+        sections.append(tpl.SIMPLIFY_RETRY_CONTEXT.format(notes=notes))
+    if (final := state.proceed_with_instructions_escalation()) is not None:
+        sections.append(tpl.SIMPLIFY_FINAL_DECISIONS.format(instructions=final.instructions))
     return _render(
         tpl.SIMPLIFY,
         baseline=state.diff_base,
         head=state.head,
         task=state.task_text,
-        human_instructions=_format_human_instructions(state.simplify_instructions()),
+        human_instructions=_format_human_instructions("\n\n".join(sections) or None),
     )
 
 
