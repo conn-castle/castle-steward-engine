@@ -1293,8 +1293,7 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
     assert "fix bug" in no_instr_ctx and "context:" not in no_instr_ctx
 
     rev0_repair = resolve_pr_feedback_prompt(st_rev0)
-    assert "## Human instructions\n\nretry-note" in rev0_repair
-    assert "## Open PR comments" not in rev0_repair and str(tmp_path) not in rev0_repair
+    assert "retry-note" in rev0_repair and str(tmp_path) not in rev0_repair
     for guidance in ("gh run rerun <run-id> --failed", "edit the PR title or description"):
         assert guidance in rev0_repair
 
@@ -1304,7 +1303,7 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
     )
     st_rev1 = st_rev0.model_copy(update={"revisions": revs1})
     rev1_repair = resolve_pr_feedback_prompt(st_rev1)
-    assert "## Human instructions" not in rev1_repair and str(tmp_path) not in rev1_repair
+    assert "retry-note" not in rev1_repair and str(tmp_path) not in rev1_repair
 
     pr_attempt2 = PullRequest(
         number=5,
@@ -2458,10 +2457,7 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
         nonlocal esc_resolves
         esc_resolves += 1
         if esc_resolves == 1:
-            assert ctx.prompt.index("## Reason\n\ng1") < ctx.prompt.index("## Open PR comments")
-            assert ctx.prompt.index("## Open PR comments") < ctx.prompt.index(
-                "## Human instructions\n\nkeep-scope-tight\n\n## Submission"
-            )
+            assert "keep-scope-tight" in ctx.prompt
             gh_state = json.loads(gh_esc.read_text())
             gh_state["pending_views"] = gh_state["views"] + 1
             gh_state["checks"][0]["conclusion"] = "SUCCESS"

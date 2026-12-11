@@ -63,7 +63,7 @@ Task:
 #   task               = "Add --dry-run flag to the deploy CLI"
 #   prior_responses    = "Coder's responses to your previous blocking findings:\n  * [grok-a1b2c3d-1] ..."  # optional, None on round 1
 #   declined_findings  = "Previously declined by the coder (...):\n  * [grok-a1b2c3d-2] ..."  # optional, None when empty
-#   human_instructions = "## Human instructions\n\nIgnore legacy formatting."  # optional, None when unset
+#   human_instructions = "Human instructions:\nIgnore legacy formatting."  # optional, None when unset
 REVIEW_CODE = """
 Review the changes in `git diff {baseline}..{reviewed_head}` against the task below. Inspect surrounding code and callers where needed, and avoid running full test suites unnecessarily when static inspection suffices.
 
@@ -84,15 +84,13 @@ Task:
 
 {human_instructions}
 
-## Submission
-
 Call `submit_code_review`, then confirm with `check_done` before ending your turn.
 """
 
 # Placeholders:
 #   head               = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
 #   reviews            = "- opus_high [CHANGES REQUESTED] (head f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5): Unvalidated flag\n  * [opus_high-f6e5d4c-1] Reject mutually exclusive flags"
-#   human_instructions = "## Human instructions\n\nKeep the existing CLI default."  # optional, None when unset
+#   human_instructions = "Human instructions:\nKeep the existing CLI default."  # optional, None when unset
 ADDRESS_REVIEW = """
 Evaluate the blocking code review findings below against the task and current codebase, and fix every valid in-scope problem.
 
@@ -107,8 +105,6 @@ Review findings:
 {reviews}
 
 {human_instructions}
-
-## Submission
 
 Commit any changes locally on top of `{head}` (or leave `HEAD` at `{head}` if no changes were needed; do not push, amend, rebase, or rewind) and leave the working tree clean. Call `submit_review_response` with one response (`fixed`, `deferred`, or `disagreed`) per `[finding_id]` listed above, then confirm with `check_done` before ending your turn.
 """
@@ -144,10 +140,10 @@ Decide the next action for PR #{pr_number} at commit `{pr_head_sha}`. Inspect li
 
 - `merge` — The PR is mergeable at its exact current head, every required check and repository gate is green, any repo-specific PR policy criteria are met, the task and any human instructions are satisfied, and no valid in-scope blocking review finding remains unaddressed (non-blocking findings do not block merging).
 - `request_human_approval` — Technically ready to merge, but involves judgment or risk the agent cannot responsibly approve on the user's behalf (such as architectural choices with lasting consequences, subjective end-user changes, security/data/operational risk, or irreversible actions).
-- `request_changes` — The coder can clear a blocker by fixing code or a merge conflict, rerunning a CI flake, updating the PR body or verification notes, or resolving threads as requested or required.
-- `escalate` — Human judgment or authority is needed, an external gate blocks progress, or another repair is unlikely to help.
+- `request_changes` — The coder can fix a concrete blocker: a code defect, merge conflict, or unmet requirement. Also use this for recoverable PR-only actions: rerunning a clearly transient CI failure, updating the PR title, body, or verification notes, or resolving review threads when repository policy requires it or the human asks.
+- `escalate` — Progress needs human judgment or authority, an external gate blocks merging, or another coder turn is unlikely to help (unsound approach or stalled repairs).
 
-For `escalate` or `request_human_approval`, `reason` appears above the dashboard buttons. In 2-4 plain-English sentences, explain what blocks merging or needs judgment and what the choices do. **Have coder fix or reply** gives the coder one turn with any instructions. **Merge / Recheck** rechecks the PR and merges if ready. Omit raw commit SHAs, job IDs, and GraphQL IDs.
+For `escalate` or `request_human_approval`, the dashboard shows your `reason` directly above the decision buttons (**Merge / Recheck**, **Have coder fix or reply**, **Stop workflow**). Write 2-4 plain-English sentences: what blocks merging or needs judgment, and what the two main buttons do — **Have coder fix or reply** runs one coder turn with the human's instructions; **Merge / Recheck** rechecks the PR and merges if ready. Do not include raw commit SHAs, workflow job IDs, or GraphQL node IDs.
 
 Task:
 {task}
@@ -162,27 +158,24 @@ Call `submit_gate_decision`, then confirm with `check_done` before ending your t
 #   pr_number          = 42
 #   head               = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
 #   reason             = "PR not ready: check 'ci' concluded FAILURE"
-#   pr_comments        = "## Open PR comments\n\n- [thread-1] (required) alice, a.py:1:\n  Fix guard"  # optional, None when empty
-#   human_instructions = "## Human instructions\n\nFix the timeout in test_deploy_cli."  # optional, None when unset
+#   pr_comments        = "Open PR comments:\n- [thread-1] (required) alice, a.py:1:\n  Fix guard"  # optional, None when empty
+#   human_instructions = "Human instructions:\nFix the timeout in test_deploy_cli instead of skipping the test."  # optional, None when unset
 RESOLVE_PR_FEEDBACK = """
 Address what is keeping PR #{pr_number} from merging (blocking issues, failing checks, or open PR comments).
 
-- Read failed CI logs with `gh run view <run-id> --log-failed` before choosing a fix. For a clearly unrelated flake, use `gh run rerun <run-id> --failed` and confirm the rerun reaches `queued` or `in_progress` before submitting.
-- If the human asks or repo policy requires it, use `gh` to edit the PR title or description or resolve review threads.
+- For failed CI, read the logs with `gh run view <run-id> --log-failed`, then fix the root cause in code or, if the failure is clearly unrelated and transient, rerun it with `gh run rerun <run-id> --failed`. Before submitting, verify the rerun is `queued` or `in_progress` so the next check sees the new attempt.
+- Use `gh` to edit the PR title or description or resolve review threads when the human explicitly requests it or repository policy requires it.
 - If the branch has merge conflicts, fetch and merge the PR's base branch rather than rebasing so `{head}` stays an ancestor.
 - For open PR comments listed below: fix valid in-scope bugs and worthwhile nits cleanly without over-engineering; defer out-of-scope, pre-existing, or disproportionate refactors; disagree when a request is wrong or harmful.
 - Do not post PR comments on GitHub — your `submit_pr_resolution` responses are posted automatically.
 - Before committing code changes, run relevant checks and fix failures (no need to re-run checks that already passed on unchanged code).
 
-## Reason
-
+Reason:
 {reason}
 
 {pr_comments}
 
 {human_instructions}
-
-## Submission
 
 Commit code changes on top of `{head}`. The `fixed` disposition requires a new commit. For PR-only actions, leave `HEAD` at `{head}`. Do not push, amend, rebase, or rewind `{head}`, and leave the working tree clean. Call `submit_pr_resolution` with one response (`fixed`, `deferred`, or `disagreed`) for every required `[comment_id]` listed above, then call `check_done` before ending your turn.
 """
@@ -231,13 +224,13 @@ Call `submit_human_follow_up_triage`, then confirm with `check_done` before endi
 REPAIR_CAUSE_READINESS_CHANGED = "PR readiness changed: {reasons}"
 REPAIR_CAUSE_PR_NOT_READY = "PR not ready: {reasons}"
 REPAIR_CAUSE_PR_COMMENTS = "Open PR comments: {reasons}"
-PR_COMMENTS_SECTION = "## Open PR comments\n\n{entries}"
+PR_COMMENTS_SECTION = "Open PR comments:\n{entries}"
 PR_COMMENT_HEADER = "- [{comment_id}] ({requirement}) {meta}:"
 PR_COMMENT_REQUIRED = "required"
 PR_COMMENT_OPTIONAL = "optional"
 PR_COMMENT_OUTDATED = "outdated"
 PR_COMMENT_STATUS_LINE = "- [{comment_id}] ({author}) — {disposition}: {reason}\n{body}"
-HUMAN_INSTRUCTIONS_SECTION = "## Human instructions\n\n{instructions}"
+HUMAN_INSTRUCTIONS_SECTION = "Human instructions:\n{instructions}"
 DEFAULT_REPAIR_REASON = "(no reason recorded)"
 
 NO_REVIEWS = "(none)"
