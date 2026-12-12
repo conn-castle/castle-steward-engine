@@ -39,6 +39,23 @@ DEFAULT_UPDATE_INTERVAL_SECONDS = 900.0
 _SHA256_RE = re.compile(r"sha256:([0-9a-fA-F]{64})")
 
 
+class _ValidatingRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: object,
+        code: int,
+        msg: str,
+        headers: object,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        validate_release_url(newurl, label="redirect URL")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)  # type: ignore[arg-type]
+
+
+_URL_OPENER = urllib.request.build_opener(_ValidatingRedirectHandler)
+
+
 class _ReleaseAsset(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True)
     name: str
@@ -149,7 +166,7 @@ class Updater:
             headers["If-None-Match"] = self._etag
         req = urllib.request.Request(self._release_url, headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=30.0) as resp:
+            with _URL_OPENER.open(req, timeout=30.0) as resp:
                 release = ReleaseInfo.from_github_json(resp.read())
                 self._etag, self._cached_release = resp.headers.get("ETag"), release
                 return release
@@ -167,7 +184,7 @@ class Updater:
             headers={"User-Agent": f"castle-steward-engine/{self._running_version}"},
         )
         try:
-            with urllib.request.urlopen(req, timeout=300.0) as resp:
+            with _URL_OPENER.open(req, timeout=300.0) as resp:
                 data = resp.read()
         except urllib.error.HTTPError as exc:
             with exc:
@@ -225,14 +242,14 @@ class Updater:
             self._supervisor.drain(target)
 
     def _prune(self) -> None:
-        keep = {self._running_version}
-        for name in (self._supervisor.draining_for, self._pending_target):
-            if name is not None:
-                keep.add(name)
-        for job in self._supervisor.store.list_active_jobs():
-            if job.engine_version is not None:
-                keep.add(job.engine_version)
         try:
+            keep = {self._running_version}
+            for name in (self._supervisor.draining_for, self._pending_target):
+                if name is not None:
+                    keep.add(name)
+            for job in self._supervisor.store.list_active_jobs():
+                if job.engine_version is not None:
+                    keep.add(job.engine_version)
             prune_versions(self._install_root, keep)
         except Exception:
             logger.exception("Failed to prune unused engine versions")
@@ -254,18 +271,18 @@ class Updater:
         def _activate() -> None:
             activate_version(self._install_root, target)
 
-        if epoch == SCHEMA_EPOCH:
-            _activate()
-        elif not self._supervisor.cutover_if_idle(_activate):
+        if not self._supervisor.cutover(_activate, require_idle=epoch > SCHEMA_EPOCH):
             return False
 
         self._pending_target = self._pending_epoch = None
         self._restart_signaled = True
-        self._prune()
-        logger.info(
-            "Activated %s; requesting clean restart (exit %d)", target, UPDATE_RESTART_EXIT_CODE
-        )
-        self._on_restart()
+        try:
+            self._prune()
+        finally:
+            logger.info(
+                "Activated %s; requesting clean restart (exit %d)", target, UPDATE_RESTART_EXIT_CODE
+            )
+            self._on_restart()
         return True
 
     def tick(self) -> bool:

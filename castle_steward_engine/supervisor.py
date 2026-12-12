@@ -367,7 +367,9 @@ class Supervisor:
         finished: list[tuple[UUID, int | None]] = []
         with self._cond:
             snapshot = list(self._active.items())
+            had_retired = bool(self._retired)
             self._retired = [handle for handle in self._retired if handle.poll() is None]
+            retired_drained = had_retired and not self._retired
         for job_id, handle in snapshot:
             if handle is not None:
                 rc = handle.poll()
@@ -395,7 +397,7 @@ class Supervisor:
         if finished or latest_event > self._scheduled_event_id:
             self._scheduled_event_id = latest_event
             self._schedule_runnable()
-        self._sync_events_and_notify(force=bool(finished))
+        self._sync_events_and_notify(force=bool(finished) or retired_drained)
 
     def _wait_for_cycle(self) -> bool:
         with self._cond:
@@ -434,26 +436,33 @@ class Supervisor:
     def drain(self, version: str) -> None:
         """Pause normal job admission while waiting for open jobs to finish before upgrading."""
         with self._admission_lock:
-            if self._draining_for != version:
+            changed = self._draining_for != version
+            if changed:
                 logger.info("Entering drain mode for engine version %s", version)
             self._draining_for = version
+        if changed:
+            self.notify()
 
     def clear_drain(self) -> None:
         """Exit drain mode and re-allow job submissions."""
         with self._admission_lock:
-            if self._draining_for is not None:
+            changed = self._draining_for is not None
+            if changed:
                 logger.info("Clearing drain mode (was draining for %s)", self._draining_for)
             self._draining_for = None
             self._admission_closed = False
+        if changed:
+            self.notify()
 
-    def cutover_if_idle(self, activate: Callable[[], None]) -> bool:
-        """Atomically activate an upgrade and close admission iff no jobs or runners are active."""
+    def cutover(self, activate: Callable[[], None], *, require_idle: bool = True) -> bool:
+        """Atomically activate an upgrade and close admission (requiring idle if breaking)."""
         with self._admission_lock:
-            with self._cond:
-                if self._active:
+            if require_idle:
+                with self._cond:
+                    if self._active or self._retired:
+                        return False
+                if self.store.list_active_jobs():
                     return False
-            if self.store.list_active_jobs():
-                return False
             activate()
             self._admission_closed = True
             return True
@@ -469,9 +478,9 @@ class Supervisor:
         """Record a new job in `engine.db`, notify SSE, and spawn a detached runner."""
         with self._admission_lock:
             if self._admission_closed:
+                suffix = f" to v{self._draining_for}" if self._draining_for else ""
                 raise EngineDrainingError(
-                    f"Engine is shutting down to activate upgrade to v{self._draining_for}; "
-                    "retry after restart."
+                    f"Engine is shutting down to activate upgrade{suffix}; retry after restart."
                 )
             if self._draining_for is not None and not force:
                 raise EngineDrainingError(

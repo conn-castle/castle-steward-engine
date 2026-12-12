@@ -583,6 +583,7 @@ class _ApiHandlers:
         unsubscribe = self._supervisor.subscribe(_wake)
         try:
             latest = await run_in_threadpool(self._supervisor.store.latest_event_id)
+            last_draining = self._supervisor.draining_for
             cursor, initial = _initial_sse_frame(latest, request.headers.get("last-event-id"))
             if initial is not None:
                 yield initial
@@ -600,6 +601,10 @@ class _ApiHandlers:
                         yield {"event": row.type, "id": str(row.id), "data": row.payload_json}
                     if len(batch) < self._batch_size:
                         break
+                current_draining = self._supervisor.draining_for
+                if current_draining != last_draining:
+                    last_draining = current_draining
+                    yield {"event": "ready", "data": json.dumps({"latest_event_id": cursor})}
                 await wake_event.wait()
         finally:
             unsubscribe()

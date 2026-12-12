@@ -1397,7 +1397,7 @@ export function App() {
               openCount > 0
                 ? `${openCount} open job${openCount === 1 ? "" : "s"} blocking cutover`
                 : "waiting to restart";
-            const prefix = devices.length > 1 ? `${dev.name}: ` : "";
+            const prefix = activeDevices.length > 1 ? `${dev.name}: ` : "";
             return (
               <div key={dev.id} className="drain-banner-row">
                 <span className="drain-dot" aria-hidden="true" />
