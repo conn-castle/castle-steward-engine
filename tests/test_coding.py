@@ -1232,10 +1232,11 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
     assert all(tok in ar for tok in ("grok-0123456-1", "check bounds", "fix edge"))
     assert "code polish" not in ar
     rc = review_code_prompt(code_item)
-    assert "Task:\nDo <task> & keep {{ literal }}\n\nNext line\n\nCall `submit_code_review`" in rc
+    assert f"Task:\n{code_item.task}\n\nCall `submit_code_review`" in rc
+    assert str(tmp_path) not in rc
     ship_init = ship_pr_prompt(state)
     assert "aaa" in ship_init
-    all_p = (coordinate_prompt(state), implement_prompt(state), rc, ar, ship_init)
+    all_p = (coordinate_prompt(state), implement_prompt(state), ar, ship_init)
     assert all(str(tmp_path) not in p and "\n\n\n" not in p for p in all_p)
 
     # Escalation retry instructions flow to repair + triage and expire on subsequent revisions;
@@ -2336,6 +2337,8 @@ def test_fetch_pr_comments_pagination_grouping_and_filtering(
 def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    feedback = "guard zero\n\n```python\ndef first():\n    pass\n\n\ndef second():\n    pass\n```"
+    indented_code = "      pass\n\n\n  def second():"
     repo, head0, gh_file, ship_in = _ship_fixture(
         tmp_path,
         monkeypatch,
@@ -2343,7 +2346,7 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
         51,
         config={"max_auto_resolutions": 3},
         checks=[{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
-        review_threads=[_gh_thread(_gh_tcomment(101, "guard zero"))],
+        review_threads=[_gh_thread(_gh_tcomment(101, feedback))],
     )
     st0 = json.loads(gh_file.read_text())
     st0["reviews"] = [_gh_review(201, "CHANGES_REQUESTED", head0, "rename helper")]
@@ -2363,6 +2366,7 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
             ctx_doc = (repo / ctx.prompt.split("Context file:\n", 1)[1].splitlines()[0]).read_text()
             if gates == 1:
                 assert "## Open Pull Request Feedback" in ctx_doc and "[thread-101]" in ctx_doc
+                assert indented_code in ctx_doc
                 dec = "merge"  # overridden deterministically by open required PR comments
             elif gates == 2:
                 assert "## Deferred Pull Request Comments" in ctx_doc and "[thread-101]" in ctx_doc
@@ -2387,6 +2391,7 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
                     "[thread-101] (required)" in ctx.prompt
                     and "[review-201] (required)" in ctx.prompt
                 )
+                assert indented_code in ctx.prompt
                 resps = [
                     _pr_resp("thread-101", "deferred", "later"),
                     _pr_resp("review-201", "disagreed", "clear"),

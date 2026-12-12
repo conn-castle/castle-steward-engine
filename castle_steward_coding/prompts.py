@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping, Sequence
+from functools import lru_cache
 from textwrap import indent
 from typing import Any
 
-from jinja2 import Environment, StrictUndefined
+from jinja2 import Environment, StrictUndefined, Template
 
 from castle_steward_coding import prompt_templates as tpl
 from castle_steward_coding.github import PrComment
@@ -33,17 +33,19 @@ _ENV = Environment(
     lstrip_blocks=True,
     keep_trailing_newline=False,
 )
-_FINDING_STATUS = _ENV.from_string(tpl.FINDING_STATUS)
-_REPAIR_CAUSE = _ENV.from_string(tpl.REPAIR_CAUSE)
+
+
+@lru_cache
+def _compile(template: str) -> Template:
+    return _ENV.from_string(template.strip("\n"))
 
 
 def _render(template: str, **fields: Any) -> str:
-    rendered = _ENV.from_string(template).render(**fields)
-    return re.sub(r"\n{3,}", "\n\n", rendered).strip()
+    return _compile(template).render(**fields)
 
 
 def format_finding_status(item: FindingStatus) -> str:
-    return _FINDING_STATUS.render(item=item)
+    return _render(tpl.FINDING_STATUS, item=item)
 
 
 def _render_code_reviews(
@@ -68,7 +70,7 @@ def _render_code_reviews(
         reviews=reviews,
         finding_line=format_finding_status,
         include_non_blocking=include_non_blocking,
-    )
+    ).removesuffix("\n")
 
 
 def _latest_code_review_target(state: WorkflowState) -> tuple[int, str] | None:
@@ -81,7 +83,7 @@ def _latest_code_review_target(state: WorkflowState) -> tuple[int, str] | None:
 
 
 def _render_pr_comments(items: Sequence[PrComment]) -> str:
-    return _render(tpl.PR_COMMENTS, comments=items, indent_body=indent)
+    return _render(tpl.PR_COMMENTS, comments=items, indent_body=indent).removesuffix("\n")
 
 
 def _human_review_follow_up(state: ShipStateBase) -> tuple[HumanCodeReview, CodeRevision] | None:
@@ -112,7 +114,7 @@ def render_merge_gate_context(
     target = _latest_code_review_target(state)
     reviews = state.code_reviews_for(*target) if target is not None else []
     revision = state.current_revision
-    context = _render(
+    return _render(
         tpl.MERGE_CONTEXT,
         pr_number=pr.number,
         attempt=len(pr.attempts),
@@ -141,7 +143,6 @@ def render_merge_gate_context(
         disagreed_comments=state.disagreed_pr_comments(),
         indent_body=indent,
     )
-    return f"{context}\n"
 
 
 def task_summary(state: WorkflowState) -> str:
@@ -213,7 +214,7 @@ def merge_gate_prompt(state: ShipStateBase) -> str:
 
 
 def format_repair_cause(cause: RepairCause) -> str:
-    return _REPAIR_CAUSE.render(cause=cause)
+    return _render(tpl.REPAIR_CAUSE, cause=cause)
 
 
 def format_repair_reason(state: ShipStateBase, *, default: str = "") -> str:

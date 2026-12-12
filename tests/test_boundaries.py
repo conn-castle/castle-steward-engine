@@ -127,6 +127,35 @@ def test_coding_import_boundaries() -> None:
                 assert top in STDLIB or top in allowed, f"{path} unexpected import: {mod}"
 
 
+def test_prompt_template_context_matches_render_calls() -> None:
+    from jinja2 import meta
+
+    from castle_steward_coding import prompt_templates
+    from castle_steward_coding.prompts import _ENV
+
+    templates = {name: value for name, value in vars(prompt_templates).items() if name.isupper()}
+    tree = ast.parse((CODING_DIR / "prompts.py").read_text(encoding="utf-8"))
+    referenced = {
+        node.attr
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "tpl"
+    }
+    assert referenced == templates.keys()
+    for call in ast.walk(tree):
+        if not (
+            isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Name)
+            and call.func.id == "_render"
+        ):
+            continue
+        template = call.args[0]
+        assert isinstance(template, ast.Attribute) and template.attr in templates
+        expected = meta.find_undeclared_variables(_ENV.parse(templates[template.attr]))
+        assert {kw.arg for kw in call.keywords} == expected, template.attr
+
+
 def test_lazy_top_level_and_mcp_never_load_langgraph_sqlite_or_testing() -> None:
     code = (
         "import sys, castle_steward_engine, castle_steward_engine.mcp_server, "

@@ -1,7 +1,7 @@
 """Jinja2 templates and default text for coding workflows.
 
-This module contains only string constants (no functions, imports, or control flow) so all
-agent-facing prose can be reviewed in one place.
+All agent-facing prose lives in string constants. Jinja2 blocks control optional sections
+and repeated entries within those constants.
 """
 
 SHIP_DEFAULT_TASK = "Ship the existing branch; judge the PR on its description and diff."
@@ -58,19 +58,20 @@ Use the human instructions below as context for decisions already applied to the
 If the diff is already clean and proportional, make no edits and call `check_done` immediately without re-running tests. Otherwise run relevant checks, commit locally on top of `{{ head }}` (do not push, amend, rebase, or rewind), leave the working tree clean, and call `check_done`.
 
 Task:
-{{ task }}
+{{ task }}{% if retry_notes is not none or final_decisions is not none +%}
 
-{% if retry_notes is not none or final_decisions is not none %}
 Human instructions:
 {% if retry_notes is not none %}
 Earlier Retry notes (earliest first):
 {{ retry_notes }}
+{%- endif %}
+{% if final_decisions is not none %}
+{% if retry_notes is not none +%}
 
 {% endif %}
-{% if final_decisions is not none %}
 Final proceed decisions to preserve:
 {{ final_decisions }}
-{% endif %}
+{%- endif %}
 {% endif %}
 """
 
@@ -81,7 +82,7 @@ Final proceed decisions to preserve:
 #   prior_findings     = (FindingStatus(id="grok-a1b2c3d-1", reviewer="grok", text="Check bounds", disposition="fixed"),)
 #   declined_findings  = (FindingStatus(id="grok-a1b2c3d-2", reviewer="grok", text="Rename option", disposition="deferred", reason="Follow-up"),)
 #   human_instructions = "Ignore legacy formatting."  # optional, None when unset
-#   finding_line       = format_finding_status  # formats each entry when either tuple is nonempty
+# Renderer callable: finding_line = format_finding_status
 REVIEW_CODE = """
 Review the changes in `git diff {{ baseline }}..{{ reviewed_head }}` against the task below. Inspect surrounding code and callers where needed, and avoid running full test suites unnecessarily when static inspection suffices.
 
@@ -116,7 +117,6 @@ Human instructions:
 {{ human_instructions }}
 
 {% endif %}
-
 Call `submit_code_review`, then confirm with `check_done` before ending your turn.
 """
 
@@ -276,6 +276,10 @@ FINDING_STATUS = """  * [{{ item.id }}] {{ item.text }}
 {%- endif %}
 """
 
+# Placeholders:
+#   reviews = sequence of (CodeReview, sequence of FindingStatus) pairs
+#   include_non_blocking = False
+# Renderer callable: finding_line = format_finding_status
 CODE_REVIEWS = """
 {% for review, findings in reviews %}
 - {{ review.reviewer }} [{{ 'APPROVED' if review.approved else 'CHANGES REQUESTED' }}] (head {{ review.head_sha }}): {{ review.summary }}
@@ -292,6 +296,9 @@ CODE_REVIEWS = """
 {% endfor %}
 """
 
+# Placeholders:
+#   comments = sequence of PrComment snapshots
+# Renderer callable: indent_body = textwrap.indent
 PR_COMMENTS = """
 {% for comment in comments %}
 - [{{ comment.id }}] ({{ 'required' if comment.required else 'optional' }}) {{ comment.author }}{% if comment.location %}, {{ comment.location }}{% endif %}{% if comment.outdated %}, outdated{% endif %}:
@@ -302,6 +309,21 @@ PR_COMMENTS = """
 
 # --- Merge gate context artifact ---
 
+# Placeholders:
+#   pr_number, attempt, pr_head_sha = PR number, current attempt number, and exact head SHA
+#   readiness = PrReadiness or None
+#   pr_decisions = sequence of PrDecisionRecord
+#   prior_verdicts = sequence of (original attempt number, PrAttempt with a verdict) pairs
+#   reviews_from_prior_revision = False
+#   human_triage = HumanFollowUpTriage or None
+#   escalation = ReviewEscalationRecord or None
+#   reviews = rendered CODE_REVIEWS text
+#   human_follow_up = (HumanCodeReview, CodeRevision with human triage) or None
+#   unresolved_findings, deferred_findings, disagreed_findings = sequences of FindingStatus
+#   open_comments = rendered PR_COMMENTS text
+#   deferred_comments, disagreed_comments = sequences of PrCommentStatus
+# Renderer callables: repair_cause = format_repair_cause, finding_line = format_finding_status,
+#   indent_body = textwrap.indent
 MERGE_CONTEXT = """
 # Merge Gate Context — PR #{{ pr_number }} (Attempt {{ attempt }})
 
@@ -342,12 +364,13 @@ After the reviews below escalated, the human directed the coder to apply final i
 {% endif %}
 {{ reviews }}
 {% if human_follow_up %}
-{% set last_review, follow_up = human_follow_up %}
+{% with last_review = human_follow_up[0], follow_up = human_follow_up[1] %}
 
 ## Human Code Review Follow-Up
 The human approved commit `{{ last_review.head_sha }}` with comments, and follow-up commits (`{{ last_review.head_sha }}..{{ follow_up.head_sha }}`) were made afterward without being re-shown to the human.
 - Coder summary: {{ last_review.coder_summary }}
 - Triage: {{ follow_up.human_triage.reason }}
+{% endwith %}
 {% endif %}
 {% if unresolved_findings %}
 
