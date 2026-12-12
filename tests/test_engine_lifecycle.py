@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from pathlib import Path
@@ -24,6 +25,7 @@ from castle_steward_engine import (
     waits,
 )
 from castle_steward_engine.agent_layer import DispatchResult
+from castle_steward_engine.mcp_server import SessionDir
 from castle_steward_engine.testing import (
     FakeAgentLayer,
     FakeTurnContext,
@@ -458,3 +460,25 @@ def test_detach_during_wait_leaves_turn_running_and_readopts_cleanly(tmp_path: P
         assert done.phase == "completed" and done.state is not None
         assert done.state["note"] == "adopted-ok"
         assert readopt_al.calls == []
+
+
+def test_reserved_turn_launch_refreshes_mcp_config(tmp_path: Path) -> None:
+    wf = _make_single_agent_workflow(tmp_path)
+    crash = iter((True, False))
+
+    def handler(ctx: FakeTurnContext) -> None:
+        cfg = json.loads(SessionDir(ctx.session_dir).mcp_config_path.read_text(encoding="utf-8"))
+        assert cfg["mcpServers"]["castle-steward"]["args"][0] == "-P"
+        ctx.call_tool("submit_choice", {"go": True, "note": "ok"})
+
+    al = FakeAgentLayer({"single": wf}, handler, crash_before_launch=lambda _i, _c: next(crash))
+    with Engine(state_dir=tmp_path / "state", agent_layer=al, workflows={"single": wf}) as eng:
+        jid = eng.start("single", {}).job_id
+        with pytest.raises(SimulatedCrash):
+            eng.run(jid)
+        sess = eng.store.get_session(jid, "lead")
+        assert sess is not None
+        SessionDir(eng.store.session_dir(sess.session_id)).mcp_config_path.write_text(
+            "{}", encoding="utf-8"
+        )
+        assert eng.run(jid).phase == "completed"

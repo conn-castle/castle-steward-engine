@@ -126,12 +126,8 @@ class SessionDir:
     def active_turn_path(self) -> Path:
         return self.path / _ACTIVE_TURN_FILENAME
 
-    def init(self, *, workflow: str, role: str) -> Path:
-        """Create `session.json` and `mcp-config.json` inside `self.path`."""
-        self.path.mkdir(parents=True, exist_ok=True)
-        (self.path / _TURNS_DIRNAME).mkdir(exist_ok=True)
-        meta = SessionMeta(workflow=workflow, role=role)
-        atomic_write_text(self.meta_path, meta.model_dump_json(indent=2))
+    def write_mcp_config(self) -> Path:
+        """Atomically write `mcp-config.json` for this session directory."""
         mcp_env = {"PATH": os.environ.get("PATH", "")}
         if pythonpath := os.environ.get("PYTHONPATH"):
             mcp_env["PYTHONPATH"] = pythonpath
@@ -139,13 +135,28 @@ class SessionDir:
             "mcpServers": {
                 _MCP_SERVER_NAME: {
                     "command": sys.executable,
-                    "args": ["-m", "castle_steward_engine", "mcp", "--session-dir", str(self.path)],
+                    "args": [
+                        "-P",
+                        "-m",
+                        "castle_steward_engine",
+                        "mcp",
+                        "--session-dir",
+                        str(self.path),
+                    ],
                     "env": mcp_env,
                 }
             }
         }
         atomic_write_text(self.mcp_config_path, json.dumps(mcp_config, indent=2))
         return self.mcp_config_path
+
+    def init(self, *, workflow: str, role: str) -> Path:
+        """Create `session.json` and `mcp-config.json` inside `self.path`."""
+        self.path.mkdir(parents=True, exist_ok=True)
+        (self.path / _TURNS_DIRNAME).mkdir(exist_ok=True)
+        meta = SessionMeta(workflow=workflow, role=role)
+        atomic_write_text(self.meta_path, meta.model_dump_json(indent=2))
+        return self.write_mcp_config()
 
     def prepare_turn(
         self,

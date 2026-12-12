@@ -673,13 +673,14 @@ def _launch_turn_invocation(
         if store.is_initial_session_turn(
             context.job_id, turn_record.al_handle, turn_record.turn_key, turn_record.attempt
         ):
+            mcp_config = SessionDir(store.session_dir(session.session_id)).write_mcp_config()
             return agent_layer.start(
                 session.workdir_path,
                 reservation_handle=turn_record.al_handle,
                 invocation_id=turn_record.al_invocation_id,
                 agent=session.agent,
                 prompt_file=turn_record.prompt_file,
-                mcp_config=SessionDir(store.session_dir(session.session_id)).mcp_config_path,
+                mcp_config=mcp_config,
                 role=node.role.name,
                 allowed_skills=session.allowed_skills,
             )

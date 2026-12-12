@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import sys
 from pathlib import Path
 from uuid import uuid4
 
@@ -164,11 +163,12 @@ def test_real_stdio_mcp_server_smoke(tmp_path: Path) -> None:
         prompt="address review",
     )
 
+    server = json.loads(session.mcp_config_path.read_text(encoding="utf-8"))["mcpServers"][
+        "castle-steward"
+    ]
+
     async def _exercise() -> None:
-        params = StdioServerParameters(
-            command=sys.executable,
-            args=["-m", "castle_steward_engine", "mcp", "--session-dir", str(session.path)],
-        )
+        params = StdioServerParameters(command=server["command"], args=server["args"])
         async with (
             stdio_client(params) as (read_stream, write_stream),
             ClientSession(read_stream, write_stream) as client,

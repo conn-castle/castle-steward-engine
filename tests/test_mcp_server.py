@@ -27,15 +27,16 @@ def test_session_dir_forwards_pythonpath_when_set(
     monkeypatch.delenv("PYTHONPATH", raising=False)
     s1 = SessionDir(tmp_path / "s1")
     s1.init(workflow="demo", role="lead")
-    env1 = json.loads(s1.mcp_config_path.read_text(encoding="utf-8"))["mcpServers"][
+    srv1 = json.loads(s1.mcp_config_path.read_text(encoding="utf-8"))["mcpServers"][
         "castle-steward"
-    ]["env"]
-    assert "PATH" in env1 and "PYTHONPATH" not in env1
+    ]
+    assert srv1["args"][0] == "-P"
+    assert "PATH" in srv1["env"] and "PYTHONPATH" not in srv1["env"]
 
     monkeypatch.setenv("PYTHONPATH", "/custom/workflows")
     s2 = SessionDir(tmp_path / "s2")
     s2.init(workflow="demo", role="lead")
-    env2 = json.loads(s2.mcp_config_path.read_text(encoding="utf-8"))["mcpServers"][
+    srv2 = json.loads(s2.mcp_config_path.read_text(encoding="utf-8"))["mcpServers"][
         "castle-steward"
-    ]["env"]
-    assert env2["PYTHONPATH"] == "/custom/workflows"
+    ]
+    assert srv2["args"][0] == "-P" and srv2["env"]["PYTHONPATH"] == "/custom/workflows"
