@@ -196,6 +196,8 @@ curl -fsSL https://raw.githubusercontent.com/conn-castle/castle-steward-engine/m
 
 Service templates for running `stew-engine serve` as a background daemon live in `deploy/stew-engine.service` (systemd user unit) and `deploy/com.conn-castle.stew-engine.plist` (macOS launchd).
 
+When running from a versioned install, `stew-engine serve` checks GitHub Releases every 15 minutes (`STEW_ENGINE_SERVE_AUTO_UPDATE=true`, `STEW_ENGINE_SERVE_RELEASE_URL`, `STEW_ENGINE_SERVE_UPDATE_INTERVAL_SECONDS`), installs compatible updates automatically, prunes unreferenced versions, and exits with code `75` so systemd/launchd restarts it while active jobs stay pinned to their previous version. Breaking schema-epoch releases enter HTTP drain mode (`409` on `POST /api/jobs` unless `force=true`) until zero open jobs remain, then cut over automatically (`stew-engine start` CLI bypasses HTTP drain, with the database migration refusing to bump epochs while open jobs exist). Set `STEW_ENGINE_SERVE_AUTO_UPDATE=false` when testing a locally installed wheel.
+
 ## Development
 
 Python 3.14 and 3.15 are supported. `make install` uses `uv.lock` and defaults to Python `3.15.2`. Run `UV_PYTHON=3.14 make install` to use Python 3.14.

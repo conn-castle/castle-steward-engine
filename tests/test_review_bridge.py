@@ -21,6 +21,7 @@ from castle_steward_engine import (
     Workflow,
     waits,
 )
+from castle_steward_engine.review_bridge import ReviewBridge
 from castle_steward_engine.serve import create_app
 
 
@@ -174,12 +175,15 @@ def test_open_review_bridges_code_html_external_link_and_errors(
         spawner=_spawner,
     ) as sup:
         sup_box.append(sup)
+        bridge = ReviewBridge(sup, skills_dir=settings.skills_dir)
         with TestClient(
-            create_app(sup, settings=settings), base_url="http://127.0.0.1:8420"
+            create_app(sup, settings=settings, review_bridge=bridge),
+            base_url="http://127.0.0.1:8420",
         ) as client:
             headers = {"Origin": "http://127.0.0.1:8420"}
 
             # 1. CodeReviewWait: idempotent open + auto-reply after watcher completes
+            assert not bridge.has_active_sessions()
             cj = client.post(
                 "/api/jobs", json={"workflow": "cr", "input": {"target": str(patch_file)}}
             ).json()
@@ -193,8 +197,13 @@ def test_open_review_bridges_code_html_external_link_and_errors(
             assert r1.status_code == 200 and r1.json() == r2.json() == {
                 "url": "http://127.0.0.1:19991/sess1/"
             }
+            assert bridge.has_active_sessions()
             gate_file.write_text("go", encoding="utf-8")
             _wait_for_completed(client, cj["job_id"])
+            deadline = time.monotonic() + 5.0
+            while bridge.has_active_sessions() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert not bridge.has_active_sessions()
             st_c = sup.engine.read_checkpoint_state(UUID(cj["job_id"]))
             assert st_c is not None and st_c["approved"] is True and st_c["comments"] == 2
 
@@ -250,6 +259,7 @@ def test_open_review_bridges_code_html_external_link_and_errors(
             assert d1.status_code == 200 and d2.status_code == 200
             u1, u2 = d1.json()["url"], d2.json()["url"]
             assert u1.startswith("http://127.0.0.1:19993/ro-") and u2 != u1
+            assert not bridge.has_active_sessions()
             assert client.post(f"/api/jobs/{tj['job_id']}/open-diff", json={}).status_code == 400
 
             # 5. Failing launcher maps to 502; missing runtime maps to 503.

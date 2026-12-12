@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import http.server
+import json
 import os
 import subprocess
+import threading
+import zipfile
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -157,3 +161,84 @@ def commit(repo: Path, filename: str, content: str, msg: str) -> str:
     git(repo, "add", filename)
     git(repo, "commit", "-m", msg)
     return git(repo, "rev-parse", "HEAD")
+
+
+def make_test_wheel(dest: Path, ver: str, *, meta: bool = True) -> Path:
+    """Write a minimal valid wheel zip for local installer/updater tests."""
+    path = dest / f"castle_steward_engine-{ver}-py3-none-any.whl"
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr(
+            f"castle_steward_engine-{ver}.dist-info/METADATA",
+            f"Metadata-Version: 2.1\nName: castle-steward-engine\nVersion: {ver}\n",
+        )
+        if meta:
+            zf.writestr("castle_steward_engine/_install_meta/requirements.txt", "pydantic==2.14\n")
+            zf.writestr("castle_steward_engine/_install_meta/python-version.txt", "3.15.2\n")
+    return path
+
+
+class LocalReleaseServer:
+    """Minimal loopback GitHub Releases `/releases/latest` + `/wheels/*` server with ETag 304."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.etag = '"e0"'
+        self.payload: dict[str, Any] = {}
+        self.wheels: dict[str, bytes] = {}
+        self.not_modified_count = 0
+        outer = self
+
+        class _H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                with outer._lock:
+                    etag, payload = outer.etag, outer.payload
+                    whl = outer.wheels.get(self.path.removeprefix("/wheels/"))
+                if self.path == "/releases/latest":
+                    if self.headers.get("If-None-Match") == etag:
+                        with outer._lock:
+                            outer.not_modified_count += 1
+                        self.send_response(304)
+                        self.end_headers()
+                        return
+                    body = json.dumps(payload).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("ETag", etag)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path.startswith("/wheels/") and whl is not None:
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(whl)))
+                    self.end_headers()
+                    self.wfile.write(whl)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        self._srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _H)
+        self.base_url = f"http://127.0.0.1:{self._srv.server_port}"
+        threading.Thread(target=self._srv.serve_forever, daemon=True).start()
+
+    def publish(self, ver: str, whl: Path, sha256: str, *, etag: str | None = None) -> None:
+        with self._lock:
+            self.wheels[whl.name] = whl.read_bytes()
+            self.etag = etag or f'"v{ver}"'
+            self.payload = {
+                "tag_name": f"v{ver}",
+                "assets": [
+                    {
+                        "name": whl.name,
+                        "browser_download_url": f"{self.base_url}/wheels/{whl.name}",
+                        "digest": f"sha256:{sha256}",
+                    }
+                ],
+            }
+
+    def close(self) -> None:
+        self._srv.shutdown()
+        self._srv.server_close()

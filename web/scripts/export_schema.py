@@ -8,7 +8,12 @@ from pydantic_core import core_schema
 
 from castle_steward_coding.models import CodingWorkflowStats
 from castle_steward_engine.events import RunEvent
-from castle_steward_engine.serve import AddDeviceRequest, DiscoveredPeer, ReplyRequest
+from castle_steward_engine.serve import (
+    AddDeviceRequest,
+    DiscoveredPeer,
+    HealthResponse,
+    ReplyRequest,
+)
 from castle_steward_engine.stats import JobStats
 from castle_steward_engine.status import JobStatus, JobSummary, OpenWait
 from castle_steward_engine.store import DeviceRecord
@@ -45,6 +50,7 @@ if __name__ == "__main__":
     responses = (
         DeviceRecord,
         DiscoveredPeer,
+        HealthResponse,
         JobSummary,
         JobStatus,
         JobStats,

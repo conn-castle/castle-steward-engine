@@ -78,7 +78,13 @@ jobs:
           set -euo pipefail
           make wheel
           (cd release-dist && sha256sum *.whl > checksums.txt)
-          STEW_ENGINE_SMOKE_DIR="$PWD/release-dist" .venv/bin/pytest -q tests/test_wheel_smoke.py
+          tmp_next="$(mktemp -d)"
+          trap 'rm -rf "$tmp_next"' EXIT
+          next_ver="0.1.$((${STEW_ENGINE_BUILD_VERSION##*.} + 1))"
+          make wheel WHEEL_OUT_DIR="$tmp_next" STEW_ENGINE_BUILD_VERSION="$next_ver"
+          STEW_ENGINE_SMOKE_DIR="$PWD/release-dist" \
+            STEW_ENGINE_SMOKE_NEXT_DIR="$tmp_next" \
+            .venv/bin/pytest -q tests/test_wheel_smoke.py
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         with:

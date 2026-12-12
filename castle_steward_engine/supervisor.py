@@ -16,7 +16,13 @@ from uuid import UUID
 
 from castle_steward_engine.agent_layer import AgentLayer, AgentLayerClient
 from castle_steward_engine.engine import Engine
-from castle_steward_engine.errors import EngineError, ErrorKind, JobBusyError, SupervisorBusyError
+from castle_steward_engine.errors import (
+    EngineDrainingError,
+    EngineError,
+    ErrorKind,
+    JobBusyError,
+    SupervisorBusyError,
+)
 from castle_steward_engine.events import JobFailedEvent
 from castle_steward_engine.fsutil import LOCK_FILE_MODE
 from castle_steward_engine.job_dir import JobDir
@@ -27,7 +33,7 @@ from castle_steward_engine.status import (
     parse_checkpoint_summary,
 )
 from castle_steward_engine.store import JobRecord, Store
-from castle_steward_engine.version import version_python
+from castle_steward_engine.version import engine_version, version_python
 from castle_steward_engine.waits import WaitReply
 from castle_steward_engine.workflow import Workflow
 
@@ -105,6 +111,7 @@ class Supervisor:
         self._poll_interval_seconds = poll_interval_seconds
         self._agent_layer_executable = agent_layer_executable
         self._install_root = install_root.resolve() if install_root is not None else None
+        self._running_version = installed_version or engine_version()
         self._lock_fd: int | None = self._acquire_lock()
         try:
             al = agent_layer or (
@@ -125,6 +132,9 @@ class Supervisor:
 
         self._cond = threading.Condition(threading.Lock())
         self._sub_lock = threading.Lock()
+        self._admission_lock = threading.Lock()
+        self._draining_for: str | None = None
+        self._admission_closed = False
         # Active runners: `RunHandle` for spawned children, `None` for adopted pre-existing locks.
         self._active: dict[UUID, RunHandle | None] = {}
         # Superseded handles reaped silently so stale exit codes never fail a resumed run.
@@ -179,16 +189,22 @@ class Supervisor:
 
         return _unsubscribe
 
-    def _sync_events_and_notify(self) -> None:
-        latest = self.store.latest_event_id()
+    def notify(self) -> None:
+        """Wake all subscribers immediately (used on runner reap or review session close)."""
         with self._sub_lock:
-            if latest <= self._last_event_id:
-                return
-            self._last_event_id = latest
             callbacks = tuple(self._subscribers)
         for callback in callbacks:
             with suppress(Exception):
                 callback()
+
+    def _sync_events_and_notify(self, *, force: bool = False) -> None:
+        latest = self.store.latest_event_id()
+        with self._sub_lock:
+            if not force and latest <= self._last_event_id:
+                return
+            if latest > self._last_event_id:
+                self._last_event_id = latest
+        self.notify()
 
     def _record_runner_crash(self, job_id: UUID, message: str) -> None:
         try:
@@ -351,7 +367,9 @@ class Supervisor:
         finished: list[tuple[UUID, int | None]] = []
         with self._cond:
             snapshot = list(self._active.items())
+            had_retired = bool(self._retired)
             self._retired = [handle for handle in self._retired if handle.poll() is None]
+            retired_drained = had_retired and not self._retired
         for job_id, handle in snapshot:
             if handle is not None:
                 rc = handle.poll()
@@ -379,7 +397,7 @@ class Supervisor:
         if finished or latest_event > self._scheduled_event_id:
             self._scheduled_event_id = latest_event
             self._schedule_runnable()
-        self._sync_events_and_notify()
+        self._sync_events_and_notify(force=bool(finished) or retired_drained)
 
     def _wait_for_cycle(self) -> bool:
         with self._cond:
@@ -405,11 +423,72 @@ class Supervisor:
         self._sync_events_and_notify()
         return self.engine.inspect(job_id)
 
+    @property
+    def running_version(self) -> str:
+        """Engine version reported by this supervisor daemon."""
+        return self._running_version
+
+    @property
+    def draining_for(self) -> str | None:
+        """Target upgrade version while draining for a breaking schema epoch, else None."""
+        return self._draining_for
+
+    def drain(self, version: str) -> None:
+        """Pause normal job admission while waiting for open jobs to finish before upgrading."""
+        with self._admission_lock:
+            changed = self._draining_for != version
+            if changed:
+                logger.info("Entering drain mode for engine version %s", version)
+            self._draining_for = version
+        if changed:
+            self.notify()
+
+    def clear_drain(self) -> None:
+        """Exit drain mode and re-allow job submissions."""
+        with self._admission_lock:
+            changed = self._draining_for is not None
+            if changed:
+                logger.info("Clearing drain mode (was draining for %s)", self._draining_for)
+            self._draining_for = None
+            self._admission_closed = False
+        if changed:
+            self.notify()
+
+    def cutover(self, activate: Callable[[], None], *, require_idle: bool = True) -> bool:
+        """Atomically activate an upgrade and close admission (requiring idle if breaking)."""
+        with self._admission_lock:
+            if require_idle:
+                with self._cond:
+                    if self._active or self._retired:
+                        return False
+                if self.store.list_active_jobs():
+                    return False
+            activate()
+            self._admission_closed = True
+            return True
+
     def create_job(
-        self, workflow: str, raw_input: Mapping[str, Any], *, job_id: UUID | None = None
+        self,
+        workflow: str,
+        raw_input: Mapping[str, Any],
+        *,
+        job_id: UUID | None = None,
+        force: bool = False,
     ) -> JobStatus:
         """Record a new job in `engine.db`, notify SSE, and spawn a detached runner."""
-        started = self.engine.start(workflow, dict(raw_input), job_id=job_id)
+        with self._admission_lock:
+            if self._admission_closed:
+                suffix = f" to v{self._draining_for}" if self._draining_for else ""
+                raise EngineDrainingError(
+                    f"Engine is shutting down to activate upgrade{suffix}; retry after restart."
+                )
+            if self._draining_for is not None and not force:
+                raise EngineDrainingError(
+                    f"Engine is draining for breaking upgrade to v{self._draining_for} and not "
+                    "accepting new jobs. Wait for open jobs to finish, or pass force=true to "
+                    "submit on the current version."
+                )
+            started = self.engine.start(workflow, dict(raw_input), job_id=job_id)
         return self._spawn_and_inspect(started.job_id)
 
     def reply(

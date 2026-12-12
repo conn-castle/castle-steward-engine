@@ -193,6 +193,7 @@ const localDevice: DeviceInfo = {
   openWaits: [],
   workflowMap: new Map(),
   jobsTruncated: false,
+  drainingFor: null,
 };
 
 const baseWaitJob: JobStatus = {
@@ -917,6 +918,32 @@ describe("Markdown and active-wait thread filtering", () => {
     expect(screen.getByText("Waiting on You", { selector: ".list-heading" })).toBeTruthy();
     expect(screen.getByText(/Select a job to inspect its graph/i)).toBeTruthy();
   });
+
+  it("renders a subtle draining banner from /api/health with open job count", async () => {
+    const { instances } = installMockEventSource();
+    const job = {
+      job_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", workflow: "code", group: "repo-a",
+      title: "Active task", phase: "running", created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z", warning_count: 0, pending_waits: [],
+    };
+    let drainingFor: string | null = "0.2.0";
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/devices") return jsonResponse({ self: { name: "Local" }, devices: [] });
+      if (url === "/api/health") return jsonResponse({ status: "ok", latest_event_id: 1, version: "0.1.9", draining_for: drainingFor });
+      if (url === "/api/workflows") return jsonResponse({ workflows: [] });
+      if (url.startsWith("/api/jobs?")) return jsonResponse({ jobs: [job] });
+      if (url === "/api/waits") return jsonResponse({ waits: [] });
+      if (url === `/api/jobs/${job.job_id}`) return jsonResponse(job);
+      if (url.startsWith(`/api/jobs/${job.job_id}/events`)) return jsonResponse({ events: [] });
+      return jsonResponse({}, 404);
+    }));
+    render(<App />);
+    expect((await screen.findByText("Draining for v0.2.0 — 1 open job blocking cutover")).closest("[role='status']")).not.toBeNull();
+    drainingFor = null;
+    instances[0].emit("ready");
+    await waitFor(() => expect(screen.queryByText(/Draining for v0\.2\.0/)).toBeNull());
+  });
 });
 
 describe("Statistics pane", () => {
@@ -1066,6 +1093,7 @@ describe("Rail counts", () => {
       openWaits: [],
       workflowMap: new Map(),
       jobsTruncated: false,
+      drainingFor: null,
     };
     const devices: DeviceInfo[] = [
       {

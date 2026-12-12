@@ -1,0 +1,318 @@
+"""Background auto-updater, breaking-epoch drain coordinator, and version pruner."""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import re
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Callable
+from pathlib import Path
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from castle_steward_engine.errors import EngineError
+from castle_steward_engine.install import (
+    activate_version,
+    ensure_installed,
+    installed_schema_epoch,
+    prune_versions,
+    read_link_version,
+)
+from castle_steward_engine.review_bridge import ReviewBridge
+from castle_steward_engine.supervisor import Supervisor
+from castle_steward_engine.urls import validate_release_url
+from castle_steward_engine.version import SCHEMA_EPOCH, version_dir, version_python
+from castle_steward_engine.waits import is_safe_artifact_name
+
+logger = logging.getLogger(__name__)
+
+UPDATE_RESTART_EXIT_CODE = 75
+DEFAULT_RELEASE_URL = (
+    "https://api.github.com/repos/conn-castle/castle-steward-engine/releases/latest"
+)
+DEFAULT_UPDATE_INTERVAL_SECONDS = 900.0
+_SHA256_RE = re.compile(r"sha256:([0-9a-fA-F]{64})")
+
+
+class _ValidatingRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: object,
+        code: int,
+        msg: str,
+        headers: object,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        validate_release_url(newurl, label="redirect URL")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)  # type: ignore[arg-type]
+
+
+_URL_OPENER = urllib.request.build_opener(_ValidatingRedirectHandler)
+
+
+class _ReleaseAsset(BaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True)
+    name: str
+    browser_download_url: str
+    digest: str | None = None
+
+
+class ReleaseInfo(BaseModel):
+    """Validated target release extracted from a GitHub Releases API payload."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    version: str
+    asset_name: str
+    wheel_url: str
+    sha256: str
+
+    @classmethod
+    def from_github_json(cls, raw_json: bytes) -> ReleaseInfo:
+        class _Payload(BaseModel):
+            model_config = ConfigDict(extra="ignore", frozen=True)
+            tag_name: str
+            assets: list[_ReleaseAsset] = Field(default_factory=list)
+
+        try:
+            payload = _Payload.model_validate_json(raw_json)
+        except ValidationError as exc:
+            raise EngineError(f"Invalid release metadata JSON: {exc}") from exc
+        version = payload.tag_name.strip().removeprefix("v")
+        version_dir(Path(), version)
+        wheels = [asset for asset in payload.assets if asset.name.endswith(".whl")]
+        if len(wheels) != 1:
+            raise EngineError(
+                f"Release {payload.tag_name!r} must have 1 .whl asset (found {len(wheels)})"
+            )
+        asset = wheels[0]
+        if not is_safe_artifact_name(asset.name):
+            raise EngineError(f"Unsafe wheel asset filename: {asset.name!r}")
+        wheel_url = validate_release_url(asset.browser_download_url, label="wheel download URL")
+        match = _SHA256_RE.fullmatch((asset.digest or "").strip())
+        if match is None:
+            raise EngineError(f"Release asset {asset.name!r} is missing a valid sha256 digest")
+        return cls(
+            version=version,
+            asset_name=asset.name,
+            wheel_url=wheel_url,
+            sha256=match.group(1).lower(),
+        )
+
+
+class Updater:
+    """Single-thread daemon updater coordinating staging, draining, cutover, and pruning."""
+
+    def __init__(
+        self,
+        *,
+        install_root: Path,
+        running_version: str,
+        supervisor: Supervisor,
+        review_bridge: ReviewBridge,
+        release_url: str = DEFAULT_RELEASE_URL,
+        interval_seconds: float = DEFAULT_UPDATE_INTERVAL_SECONDS,
+        on_restart: Callable[[], None],
+    ) -> None:
+        if interval_seconds <= 0:
+            raise ValueError("interval_seconds must be > 0")
+        self._release_url = validate_release_url(release_url)
+        self._install_root = install_root.resolve()
+        self._running_version = running_version
+        self._supervisor = supervisor
+        self._review_bridge = review_bridge
+        self._interval_seconds = interval_seconds
+        self._on_restart = on_restart
+
+        self._etag: str | None = None
+        self._cached_release: ReleaseInfo | None = None
+        self._pending_target: str | None = None
+        self._pending_epoch: int | None = None
+        self._rejected_version: str | None = None
+        self._restart_signaled = False
+        self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._unsub: Callable[[], None] | None = None
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._unsub = self._supervisor.subscribe(self._wake_event.set)
+        self._thread = threading.Thread(target=self._loop, name="stew-engine-updater", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._wake_event.set()
+        if self._unsub is not None:
+            self._unsub()
+            self._unsub = None
+        thread, self._thread = self._thread, None
+        if thread is not None:
+            thread.join(timeout=5.0)
+
+    def _fetch_release(self) -> ReleaseInfo | None:
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "User-Agent": f"castle-steward-engine/{self._running_version}",
+        }
+        if self._etag is not None:
+            headers["If-None-Match"] = self._etag
+        req = urllib.request.Request(self._release_url, headers=headers)
+        try:
+            with _URL_OPENER.open(req, timeout=30.0) as resp:
+                release = ReleaseInfo.from_github_json(resp.read())
+                self._etag, self._cached_release = resp.headers.get("ETag"), release
+                return release
+        except urllib.error.HTTPError as exc:
+            with exc:
+                if exc.code == 304:
+                    return self._cached_release
+                raise EngineError(f"Release check failed (HTTP {exc.code}): {exc.reason}") from exc
+        except OSError as exc:
+            raise EngineError(f"Release check failed: {exc}") from exc
+
+    def _download_and_install(self, release: ReleaseInfo) -> None:
+        req = urllib.request.Request(
+            release.wheel_url,
+            headers={"User-Agent": f"castle-steward-engine/{self._running_version}"},
+        )
+        try:
+            with _URL_OPENER.open(req, timeout=300.0) as resp:
+                data = resp.read()
+        except urllib.error.HTTPError as exc:
+            with exc:
+                raise EngineError(f"Wheel download failed (HTTP {exc.code}): {exc.reason}") from exc
+        except OSError as exc:
+            raise EngineError(f"Wheel download failed: {exc}") from exc
+
+        actual = hashlib.sha256(data).hexdigest().lower()
+        if actual != release.sha256:
+            raise EngineError(
+                f"Wheel SHA-256 mismatch for {release.asset_name}: "
+                f"expected {release.sha256}, got {actual}"
+            )
+        with tempfile.TemporaryDirectory(prefix="stew-engine-update-") as tmp_dir:
+            wheel_path = Path(tmp_dir) / release.asset_name
+            wheel_path.write_bytes(data)
+            installed = ensure_installed(self._install_root, wheel_path=wheel_path)
+            if installed != release.version:
+                self._rejected_version = release.version
+                raise EngineError(
+                    f"Wheel {release.asset_name} installed {installed!r}, "
+                    f"expected {release.version!r}"
+                )
+
+    def _is_skipped_target(self, target: str) -> bool:
+        previous = read_link_version(self._install_root, "previous")
+        return target in (self._running_version, previous, self._rejected_version)
+
+    def _stage_release(self, release: ReleaseInfo) -> None:
+        target = release.version
+        if self._rejected_version is not None and target != self._rejected_version:
+            self._rejected_version = None
+        if self._is_skipped_target(target):
+            self._pending_target = self._pending_epoch = None
+            self._supervisor.clear_drain()
+            return
+        if not version_python(self._install_root, target).is_file():
+            self._download_and_install(release)
+        target_epoch = installed_schema_epoch(self._install_root, target)
+        if target_epoch < SCHEMA_EPOCH:
+            logger.error(
+                "Ignoring release %s: schema epoch %d is older than running epoch %d",
+                target,
+                target_epoch,
+                SCHEMA_EPOCH,
+            )
+            self._rejected_version = target
+            self._pending_target = self._pending_epoch = None
+            self._supervisor.clear_drain()
+            return
+        self._pending_target, self._pending_epoch = target, target_epoch
+        if target_epoch == SCHEMA_EPOCH:
+            self._supervisor.clear_drain()
+        else:
+            self._supervisor.drain(target)
+
+    def _prune(self) -> None:
+        try:
+            keep = {self._running_version}
+            for name in (self._supervisor.draining_for, self._pending_target):
+                if name is not None:
+                    keep.add(name)
+            for job in self._supervisor.store.list_active_jobs():
+                if job.engine_version is not None:
+                    keep.add(job.engine_version)
+            prune_versions(self._install_root, keep)
+        except Exception:
+            logger.exception("Failed to prune unused engine versions")
+
+    def _try_cutover(self) -> bool:
+        if self._restart_signaled or self._stop_event.is_set():
+            return self._restart_signaled
+        target, epoch = self._pending_target, self._pending_epoch
+        if target is None or epoch is None:
+            return False
+        if self._is_skipped_target(target):
+            self._pending_target = self._pending_epoch = None
+            self._supervisor.clear_drain()
+            return False
+        if self._review_bridge.has_active_sessions():
+            logger.info("Deferring upgrade to %s while an active review session is open", target)
+            return False
+
+        def _activate() -> None:
+            activate_version(self._install_root, target)
+
+        if not self._supervisor.cutover(_activate, require_idle=epoch > SCHEMA_EPOCH):
+            return False
+
+        self._pending_target = self._pending_epoch = None
+        self._restart_signaled = True
+        try:
+            self._prune()
+        finally:
+            logger.info(
+                "Activated %s; requesting clean restart (exit %d)", target, UPDATE_RESTART_EXIT_CODE
+            )
+            self._on_restart()
+        return True
+
+    def tick(self) -> bool:
+        """Fetch latest release, stage/drain/cutover as needed, and prune unused versions."""
+        if self._restart_signaled:
+            return True
+        try:
+            release = self._fetch_release()
+            if release is not None:
+                self._stage_release(release)
+                self._try_cutover()
+        finally:
+            if not self._restart_signaled:
+                self._prune()
+        return self._restart_signaled
+
+    def _loop(self) -> None:
+        next_poll_at = 0.0
+        while not self._stop_event.is_set():
+            self._wake_event.clear()
+            should_poll = time.monotonic() >= next_poll_at
+            try:
+                if should_poll:
+                    self.tick()
+                else:
+                    self._try_cutover()
+            except Exception:
+                logger.exception("Auto-updater cycle failed")
+            if should_poll:
+                next_poll_at = time.monotonic() + self._interval_seconds
+            if self._stop_event.is_set() or self._restart_signaled:
+                return
+            self._wake_event.wait(timeout=max(0.0, next_poll_at - time.monotonic()))

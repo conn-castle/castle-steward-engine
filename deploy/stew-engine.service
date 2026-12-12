@@ -4,10 +4,15 @@ After=network-online.target
 
 [Service]
 Type=simple
+# Include ~/.local/bin so uv (used by auto-update) and agent CLIs are on PATH.
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 Environment=STEW_ENGINE_STATE_DIR=%h/.local/state/castle-steward-engine
 ExecStart=%h/.local/bin/stew-engine serve --host 127.0.0.1 --port 8420
 Restart=on-failure
 RestartSec=2
+# Treat auto-update exit 75 as a clean exit while still forcing an immediate restart.
+SuccessExitStatus=75
+RestartForceExitStatus=75
 # Send SIGTERM only to `stew-engine serve`; detached `stew-engine run` children keep running
 # uninterrupted across daemon restarts and are re-adopted automatically on startup.
 KillMode=process
