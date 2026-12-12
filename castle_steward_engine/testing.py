@@ -141,6 +141,7 @@ class FakeAgentLayer:
         self.calls: list[FakeCallRecord] = []
         self.adopted: list[str] = []
         self.cancelled: list[str] = []
+        self.synced_workdirs: list[Path] = []
 
     def detach(self) -> None:
         self._detached.set()
@@ -152,6 +153,10 @@ class FakeAgentLayer:
         with self._lock:
             self._counter += 1
             return f"{prefix}-{self._counter}"
+
+    def sync_if_unsynced(self, workdir: Path) -> None:
+        with self._lock:
+            self.synced_workdirs.append(workdir)
 
     def options(self, workdir: Path | None = None) -> dict[str, AvailableAgent]:
         return dict(self._available)

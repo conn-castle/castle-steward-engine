@@ -215,6 +215,21 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
     assert not responses and not wait_responses
 
 
+def test_sync_if_unsynced(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    returncodes = iter((0, 1))
+
+    def fake_run(cmd: list[str], *, cwd: str, **_kw: Any) -> subprocess.CompletedProcess[str]:
+        assert cmd == ["al", "-q", "sync", "--if-unsynced"] and cwd == str(tmp_path)
+        return subprocess.CompletedProcess(cmd, next(returncodes), stdout="", stderr="sync warning")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    al = AgentLayer("al")
+    al.sync_if_unsynced(tmp_path)
+    with pytest.raises(AgentLayerError, match="sync warning") as exc:
+        al.sync_if_unsynced(tmp_path)
+    assert exc.value.returncode == 1
+
+
 def test_reserve_continue_classifications_and_command_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -258,6 +273,8 @@ def test_reserve_continue_classifications_and_command_timeout(
     monkeypatch.setattr(subprocess, "run", _timeout_run)
     with pytest.raises(AgentLayerError, match="timed out"):
         AgentLayer("al").inspect(tmp_path, "inv-1")
+    with pytest.raises(AgentLayerError, match="timed out"):
+        AgentLayer("al").sync_if_unsynced(tmp_path)
 
 
 def test_agent_layer_detach_terminates_live_wait_subprocess(tmp_path: Path) -> None:

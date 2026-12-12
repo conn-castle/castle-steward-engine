@@ -155,19 +155,33 @@ def create_linked_worktree(
     branch_name: str,
     job_id: UUID,
     claim_path: Callable[[Path], None],
+    claimed_path: Callable[[], Path | None],
     check_stop: Callable[[], None],
 ) -> Path:
     """Create and claim a worktree on new `branch_name` from freshly fetched origin default.
 
+    On retry, reuse a valid worktree already created at this job's claimed path.
     If the branch, its directory, or its checkout lock is taken, `-<job8>` is appended to both.
     """
     repo_root = _primary_repo_root(checkout)
+    candidates = [
+        (branch, repo_root / _WORKTREES_REL_DIR / branch.replace("/", "-"))
+        for branch in (branch_name, f"{branch_name}-{job_id.hex[:8]}")
+    ]
     with _repo_lock(repo_root, check_stop):
+        if (claimed := claimed_path()) is not None:
+            candidates.sort(key=lambda candidate: candidate[1].resolve() != claimed)
+            branch, path = candidates[0]
+            if path.exists() and path.resolve() == claimed:
+                with contextlib.suppress(ValueError, GitHubError):
+                    root, actual_branch = _linked_feature_checkout(path)
+                    if actual_branch == branch and _primary_repo_root(root) == repo_root:
+                        return path
+
         default_branch = _origin_default_branch(repo_root)
         start_ref = f"refs/remotes/origin/{default_branch}"
         run_git(repo_root, "fetch", "origin", f"+refs/heads/{default_branch}:{start_ref}")
-        for branch in (branch_name, f"{branch_name}-{job_id.hex[:8]}"):
-            path = repo_root / _WORKTREES_REL_DIR / branch.replace("/", "-")
+        for branch, path in candidates:
             if (
                 os.path.lexists(path)
                 or _local_branch_exists(repo_root, branch)

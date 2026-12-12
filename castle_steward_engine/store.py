@@ -474,6 +474,11 @@ class Store:
             raise JobNotFoundError(f"Unknown job: {job_id}")
         return job
 
+    def claimed_target_path(self, job_id: UUID) -> Path | None:
+        """Return the path held by the job's active checkout lock, if any."""
+        job = self.get_job(job_id)
+        return Path(job.lock_path) if job.lock_path is not None and job.ended_at is None else None
+
     def list_active_jobs(self) -> list[JobRecord]:
         """Return all non-ended jobs ordered FIFO by `(created_at, job_id)`."""
         with self._read_session() as session:
