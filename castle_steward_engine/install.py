@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import secrets
@@ -9,13 +10,14 @@ import shutil
 import subprocess
 import tempfile
 import zipfile
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from email.parser import Parser
 from importlib import resources
 from pathlib import Path, PurePosixPath
 
 from castle_steward_engine.errors import EngineError
-from castle_steward_engine.fsutil import atomic_write_text
+from castle_steward_engine.fsutil import LOCK_FILE_MODE, atomic_write_text
 from castle_steward_engine.version import PACKAGE_NAME, version_dir, version_python
 
 _REQUIREMENTS_MEMBER = "castle_steward_engine/_install_meta/requirements.txt"
@@ -170,17 +172,40 @@ def _read_link_version(install_dir: Path, link_name: str) -> str | None:
     return resolved.name
 
 
-def activate_version(install_dir: Path, version: str) -> str | None:
-    """Atomically point `current` to `versions/<version>`, updating `previous` if changed."""
-    resolved_dir = install_dir.resolve()
+@contextmanager
+def _install_lock(install_dir: Path) -> Iterator[None]:
+    install_dir.mkdir(parents=True, exist_ok=True)
+    fd = os.open(install_dir / ".install.lock", os.O_CREAT | os.O_RDWR, LOCK_FILE_MODE)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        with suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _activate_locked(resolved_dir: Path, version: str) -> str | None:
     python_path = version_python(resolved_dir, version)
     if not python_path.is_file():
         raise EngineError(f"Installed version {version!r} not found at {python_path}")
     old_version = _read_link_version(resolved_dir, "current")
-    if old_version is not None and old_version != version:
-        _atomic_symlink(resolved_dir / "previous", f"versions/{old_version}")
     _atomic_symlink(resolved_dir / "current", f"versions/{version}")
+    if old_version is not None and old_version != version:
+        try:
+            _atomic_symlink(resolved_dir / "previous", f"versions/{old_version}")
+        except BaseException:
+            with suppress(OSError):
+                _atomic_symlink(resolved_dir / "current", f"versions/{old_version}")
+            raise
     return old_version
+
+
+def activate_version(install_dir: Path, version: str) -> str | None:
+    """Atomically point `current` to `versions/<version>`, updating `previous` if changed."""
+    resolved_dir = install_dir.resolve()
+    with _install_lock(resolved_dir):
+        return _activate_locked(resolved_dir, version)
 
 
 def install_and_activate(
@@ -200,13 +225,14 @@ def install_and_activate(
 def rollback_version(install_dir: Path) -> tuple[str, str | None]:
     """Atomically swap `current` and `previous` so rolling forward again needs no reinstall."""
     resolved_dir = install_dir.resolve()
-    target_version = _read_link_version(resolved_dir, "previous")
-    if target_version is None:
-        raise EngineError(f"No previous version symlink found in {resolved_dir}")
-    if _read_link_version(resolved_dir, "current") == target_version:
-        raise EngineError(f"Current and previous both point to version {target_version!r}")
-    previous = activate_version(resolved_dir, target_version)
-    return target_version, previous
+    with _install_lock(resolved_dir):
+        target_version = _read_link_version(resolved_dir, "previous")
+        if target_version is None:
+            raise EngineError(f"No previous version symlink found in {resolved_dir}")
+        if _read_link_version(resolved_dir, "current") == target_version:
+            raise EngineError(f"Current and previous both point to version {target_version!r}")
+        previous = _activate_locked(resolved_dir, target_version)
+        return target_version, previous
 
 
 def install_launcher(bin_dir: Path | None = None) -> Path:

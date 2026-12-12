@@ -122,13 +122,22 @@ def test_install_activate_rollback_launcher_and_cli(
     assert out["args"] == ["-P", "-m", "castle_steward_engine", "version", "--x"]
     assert out["leaked"] == []
 
-    # Failed activation cleans up versions/<ver> so retry is not blocked.
-    monkeypatch.setattr(
-        inst, "activate_version", lambda _d, _v: (_ for _ in ()).throw(OSError("x"))
-    )
-    assert cli_main(["update", "--wheel", str(_whl(tmp_path, "4.0.0"))]) == 1
-    capsys.readouterr()
-    assert not (root / "versions/4.0.0").exists()
+    # Failed symlink switches preserve both `current` and `previous`, and clean up versions/<ver>.
+    orig_sym = inst._atomic_symlink
+    for fail_link in ("current", "previous"):
+
+        def _fail(lp: Path, tgt: str, _name: str = fail_link) -> None:
+            if lp.name == _name:
+                raise OSError("x")
+            orig_sym(lp, tgt)
+
+        monkeypatch.setattr(inst, "_atomic_symlink", _fail)
+        assert cli_main(["update", "--wheel", str(_whl(tmp_path, f"4.{fail_link}"))]) == 1
+        capsys.readouterr()
+        assert not (root / f"versions/4.{fail_link}").exists()
+        assert (root / "current").readlink() == Path("versions/2.0.0")
+        assert (root / "previous").readlink() == Path("versions/1.0.0")
+    monkeypatch.setattr(inst, "_atomic_symlink", orig_sym)
 
     assert (
         versioned_install_root(root / "versions/2.0.0/venv") == root
