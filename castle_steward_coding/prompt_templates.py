@@ -1,7 +1,7 @@
-"""Pure agent-facing prompt templates and text snippets for coding workflows.
+"""Jinja2 templates and default text for coding workflows.
 
-This module contains only string constants (no functions, imports, or control flow) so all
-agent-facing prose can be reviewed in one place.
+All agent-facing prose lives in string constants. Jinja2 blocks control optional sections
+and repeated entries within those constants.
 """
 
 SHIP_DEFAULT_TASK = "Ship the existing branch; judge the PR on its description and diff."
@@ -21,7 +21,7 @@ You are the workflow orchestrator, the first agent in a multi-step coding workfl
 `branch_name` is a concise, self-documenting Git branch name for this work. It must follow `<type>/<kebab-slug>` (lowercase ASCII letters, digits, and hyphens; max 60 chars), e.g., `feat/engine-owned-worktrees`, `fix/worktree-gitignore-coverage`, or `chore/upgrade-cli-pins`.
 
 Task:
-{task}
+{{ task }}
 
 Call `submit_assessment` with your `difficulty`, `rationale`, and `branch_name`, then confirm with `check_done` before ending your turn.
 """
@@ -35,45 +35,56 @@ Implement the task below. Before editing files, use `ask` if the task leaves a g
 Reuse existing code and established patterns where appropriate, and evolve awkward existing types or boundaries at the source instead of building local workarounds. Keep changes minimal and proportional to the task; do not add speculative fallbacks or abstractions. If tests are required (they may not be), keep them focused and roughly proportional in size to the runtime code they verify — extend existing test files and helpers with table-driven cases rather than creating new test files or duplicating mocks. Run relevant checks for your final changes and fix any failures before committing.
 
 Task:
-{task}
+{{ task }}
 
-Commit your changes locally on top of `{head}` (do not push, amend, rebase, or rewind), leave the working tree clean, and call `check_done` before ending your turn.
+Commit your changes locally on top of `{{ head }}` (do not push, amend, rebase, or rewind), leave the working tree clean, and call `check_done` before ending your turn.
 """
 
 # Placeholders:
-#   baseline           = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
-#   head               = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
-#   task               = "Add --dry-run flag to the deploy CLI"
-#   human_instructions = "Human instructions:\nFinal proceed decisions to preserve:\nKeep the existing CLI default."  # optional, None when unset
+#   baseline        = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
+#   head            = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
+#   task            = "Add --dry-run flag to the deploy CLI"
+#   retry_notes     = "Preserve support for repeated flags."  # optional, None when unset
+#   final_decisions = "Keep the existing CLI default."  # optional, None when unset
 SIMPLIFY = """
-You own the final diff size and cleanliness of `git diff {baseline}..{head}` for the task below.
+You own the final diff size and cleanliness of `git diff {{ baseline }}..{{ head }}` for the task below.
 
 Use the human instructions below as context for decisions already applied to the current diff. Preserve those decisions and constraints throughout the pass, giving them priority over size guidance, including the test-size target. If notes conflict, use the later decision and give final proceed decisions precedence over Retry notes. Limit your work to simplifying the resulting diff.
 
-1. Inspect `git diff --stat {baseline}..{head}` and consider the following three buckets: runtime code, tests, and other (docs, config, lockfiles).
+1. Inspect `git diff --stat {{ baseline }}..{{ head }}` and consider the following three buckets: runtime code, tests, and other (docs, config, lockfiles).
 2. Compare the test bucket against the runtime bucket: keep tests focused and roughly <= 1x the runtime code lines (trim redundant cases, table permutations, and duplicate mocks while preserving key-path behavioral coverage).
 3. Simplify the runtime diff into the smallest clean diff that preserves required behavior. Look for unnecessary abstractions, thin helpers, speculative fallbacks, duplicate logic, and out-of-scope churn.
 
-If the diff is already clean and proportional, make no edits and call `check_done` immediately without re-running tests. Otherwise run relevant checks, commit locally on top of `{head}` (do not push, amend, rebase, or rewind), leave the working tree clean, and call `check_done`.
+If the diff is already clean and proportional, make no edits and call `check_done` immediately without re-running tests. Otherwise run relevant checks, commit locally on top of `{{ head }}` (do not push, amend, rebase, or rewind), leave the working tree clean, and call `check_done`.
 
 Task:
-{task}
+{{ task }}{% if retry_notes is not none or final_decisions is not none +%}
 
-{human_instructions}
+Human instructions:
+{% if retry_notes is not none %}
+Earlier Retry notes (earliest first):
+{{ retry_notes }}
+{%- endif %}
+{% if final_decisions is not none %}
+{% if retry_notes is not none +%}
+
+{% endif %}
+Final proceed decisions to preserve:
+{{ final_decisions }}
+{%- endif %}
+{% endif %}
 """
-
-SIMPLIFY_RETRY_CONTEXT = "Earlier Retry notes (earliest first):\n{notes}"
-SIMPLIFY_FINAL_DECISIONS = "Final proceed decisions to preserve:\n{instructions}"
 
 # Placeholders:
 #   baseline           = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
 #   reviewed_head      = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
 #   task               = "Add --dry-run flag to the deploy CLI"
-#   prior_responses    = "Coder's responses to your previous blocking findings:\n  * [grok-a1b2c3d-1] ..."  # optional, None on round 1
-#   declined_findings  = "Previously declined by the coder (...):\n  * [grok-a1b2c3d-2] ..."  # optional, None when empty
-#   human_instructions = "Human instructions:\nIgnore legacy formatting."  # optional, None when unset
+#   prior_findings     = (FindingStatus(id="grok-a1b2c3d-1", reviewer="grok", text="Check bounds", disposition="fixed"),)
+#   declined_findings  = (FindingStatus(id="grok-a1b2c3d-2", reviewer="grok", text="Rename option", disposition="deferred", reason="Follow-up"),)
+#   human_instructions = "Ignore legacy formatting."  # optional, None when unset
+# Renderer callable: finding_line = format_finding_status
 REVIEW_CODE = """
-Review the changes in `git diff {baseline}..{reviewed_head}` against the task below. Inspect surrounding code and callers where needed, and avoid running full test suites unnecessarily when static inspection suffices.
+Review the changes in `git diff {{ baseline }}..{{ reviewed_head }}` against the task below. Inspect surrounding code and callers where needed, and avoid running full test suites unnecessarily when static inspection suffices.
 
 Classify each finding into one of two lists (do not expand the task's scope):
 - `blocking_findings` — Concrete, actionable in-scope defects that must be fixed before shipping.
@@ -84,21 +95,35 @@ Approve (`approved=true`) only when no blocking findings remain; non-blocking fi
 Do not edit, create, or delete any files in the repository.
 
 Task:
-{task}
+{{ task }}
 
-{prior_responses}
+{% if prior_findings %}
+Coder's responses to your previous blocking findings:
+{% for finding in prior_findings %}
+{{ finding_line(finding) }}
+{% endfor %}
+Put any finding ID above that still blocks shipping in `still_blocking` (do not duplicate it in `blocking_findings`), report only brand-new blocking defects in `blocking_findings`, and put any non-blocking findings in `non_blocking_findings`.
 
-{declined_findings}
+{% endif %}
+{% if declined_findings %}
+Previously declined by the coder (do not re-block or re-raise these; they are logged for the merge gate and human review):
+{% for finding in declined_findings %}
+{{ finding_line(finding) }}
+{% endfor %}
 
-{human_instructions}
+{% endif %}
+{% if human_instructions is not none %}
+Human instructions:
+{{ human_instructions }}
 
+{% endif %}
 Call `submit_code_review`, then confirm with `check_done` before ending your turn.
 """
 
 # Placeholders:
 #   head               = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
 #   reviews            = "- opus_high [CHANGES REQUESTED] (head f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5): Unvalidated flag\n  * [opus_high-f6e5d4c-1] Reject mutually exclusive flags"
-#   human_instructions = "Human instructions:\nKeep the existing CLI default."  # optional, None when unset
+#   human_instructions = "Keep the existing CLI default."  # optional, None when unset
 ADDRESS_REVIEW = """
 Evaluate the blocking code review findings below against the task and current codebase, and fix every valid in-scope problem.
 
@@ -110,19 +135,22 @@ Evaluate the blocking code review findings below against the task and current co
 - If you edit files, run appropriate checks and fix failures before committing (reuse valid results when the tree has not changed).
 
 Review findings:
-{reviews}
+{{ reviews }}
 
-{human_instructions}
+{% if human_instructions is not none %}
+Human instructions:
+{{ human_instructions }}
 
-Commit any changes locally on top of `{head}` (or leave `HEAD` at `{head}` if no changes were needed; do not push, amend, rebase, or rewind) and leave the working tree clean. Call `submit_review_response` with one response (`fixed`, `deferred`, or `disagreed`) per `[finding_id]` listed above, then confirm with `check_done` before ending your turn.
+{% endif %}
+Commit any changes locally on top of `{{ head }}` (or leave `HEAD` at `{{ head }}` if no changes were needed; do not push, amend, rebase, or rewind) and leave the working tree clean. Call `submit_review_response` with one response (`fixed`, `deferred`, or `disagreed`) per `[finding_id]` listed above, then confirm with `check_done` before ending your turn.
 """
 
 # Placeholders:
 #   head = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
 SHIP_PR_INITIAL = """
-Push commit `{head}` and open a non-draft pull request for it with a clear title and summary derived from the changes. If this branch already has an open pull request, update that one instead (and mark it ready for review if it is a draft).
+Push commit `{{ head }}` and open a non-draft pull request for it with a clear title and summary derived from the changes. If this branch already has an open pull request, update that one instead (and mark it ready for review if it is a draft).
 
-Push `{head}` as-is with a clean working tree. Do not edit, create, or delete any files in the repository or change `HEAD`. Do not post GitHub PR comments.
+Push `{{ head }}` as-is with a clean working tree. Do not edit, create, or delete any files in the repository or change `HEAD`. Do not post GitHub PR comments.
 
 Call `check_done` before ending your turn.
 """
@@ -131,9 +159,9 @@ Call `check_done` before ending your turn.
 #   head      = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
 #   pr_number = 42
 SHIP_PR_UPDATE = """
-Push commit `{head}` to existing PR #{pr_number}. Do not open a new pull request; ensure PR #{pr_number} is open and non-draft.
+Push commit `{{ head }}` to existing PR #{{ pr_number }}. Do not open a new pull request; ensure PR #{{ pr_number }} is open and non-draft.
 
-Push `{head}` as-is with a clean working tree. Do not edit, create, or delete any files in the repository or change `HEAD`. Do not post GitHub PR comments.
+Push `{{ head }}` as-is with a clean working tree. Do not edit, create, or delete any files in the repository or change `HEAD`. Do not post GitHub PR comments.
 
 Call `check_done` before ending your turn.
 """
@@ -144,7 +172,7 @@ Call `check_done` before ending your turn.
 #   task        = "Add --dry-run flag to the deploy CLI"
 #   context_ref = ".agent-layer/cache/steward-engine/<job-id>/merge-context-a1.md"
 MERGE_GATE = """
-Decide the next action for PR #{pr_number} at commit `{pr_head_sha}`. Inspect live PR checks and mergeability on GitHub via `gh` (read-only), and read the context file below for local review findings, PR feedback, prior merge gate verdicts, and any human PR decisions and instructions (human instructions outrank earlier verdicts and reviews). Do not edit, create, or delete any files in the repository.
+Decide the next action for PR #{{ pr_number }} at commit `{{ pr_head_sha }}`. Inspect live PR checks and mergeability on GitHub via `gh` (read-only), and read the context file below for local review findings, PR feedback, prior merge gate verdicts, and any human PR decisions and instructions (human instructions outrank earlier verdicts and reviews). Do not edit, create, or delete any files in the repository.
 
 - `merge` — The PR is mergeable at its exact current head, every required check and repository gate is green, any repo-specific PR policy criteria are met, the task and any human instructions are satisfied, and no valid in-scope blocking review finding remains unaddressed (non-blocking findings do not block merging).
 - `request_human_approval` — Technically ready to merge, but involves judgment or risk the agent cannot responsibly approve on the user's behalf (such as architectural choices with lasting consequences, subjective end-user changes, security/data/operational risk, or irreversible actions).
@@ -154,10 +182,10 @@ Decide the next action for PR #{pr_number} at commit `{pr_head_sha}`. Inspect li
 For `escalate` or `request_human_approval`, the dashboard shows your `reason` directly above the decision buttons (**Merge / Recheck**, **Have coder fix or reply**, **Stop workflow**). Write 2-4 plain-English sentences for a human deciding between them: what blocks merging or needs judgment, and what clicking **Have coder fix or reply** (one coder turn with their instructions) vs. **Merge / Recheck** (rechecks the PR and merges if ready) will do.
 
 Task:
-{task}
+{{ task }}
 
 Context file:
-{context_ref}
+{{ context_ref }}
 
 Call `submit_gate_decision`, then confirm with `check_done` before ending your turn.
 """
@@ -166,38 +194,44 @@ Call `submit_gate_decision`, then confirm with `check_done` before ending your t
 #   pr_number          = 42
 #   head               = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
 #   reason             = "PR not ready: check 'ci' concluded FAILURE"
-#   pr_comments        = "Open PR comments:\n- [thread-1] (required) alice, a.py:1:\n  Fix guard"  # optional, None when empty
-#   human_instructions = "Human instructions:\nFix the timeout in test_deploy_cli instead of skipping the test."  # optional, None when unset
+#   pr_comments        = "- [thread-1] (required) alice, a.py:1:\n  Fix guard"  # empty string when no comments are open
+#   human_instructions = "Fix the timeout in test_deploy_cli instead of skipping the test."  # optional, None when unset
 RESOLVE_PR_FEEDBACK = """
-Address what is keeping PR #{pr_number} from merging (blocking issues, failing checks, or open PR comments).
+Address what is keeping PR #{{ pr_number }} from merging (blocking issues, failing checks, or open PR comments).
 
 - If you rerun a failed CI check, confirm it shows queued or in progress before submitting so the next readiness check does not read the stale failure.
-- If the branch has merge conflicts, fetch and merge the PR's base branch rather than rebasing so `{head}` stays an ancestor.
+- If the branch has merge conflicts, fetch and merge the PR's base branch rather than rebasing so `{{ head }}` stays an ancestor.
 - For open PR comments listed below: fix valid in-scope bugs and worthwhile nits cleanly without over-engineering; defer out-of-scope, pre-existing, or disproportionate refactors; disagree when a request is wrong or harmful.
 - Do not post PR comments on GitHub — your `submit_pr_resolution` responses are posted automatically.
 - Before committing code changes, run relevant checks and fix failures (no need to re-run checks that already passed on unchanged code).
 
 Reason:
-{reason}
+{{ reason }}
 
-{pr_comments}
+{% if pr_comments %}
+Open PR comments:
+{{ pr_comments }}
 
-{human_instructions}
+{% endif %}
+{% if human_instructions is not none %}
+Human instructions:
+{{ human_instructions }}
 
-Commit code changes on top of `{head}`. The `fixed` disposition requires a new commit. For PR-only actions, leave `HEAD` at `{head}`. Do not push, amend, rebase, or rewind `{head}`, and leave the working tree clean. Call `submit_pr_resolution` with one response (`fixed`, `deferred`, or `disagreed`) for every required `[comment_id]` listed above, then call `check_done` before ending your turn.
+{% endif %}
+Commit code changes on top of `{{ head }}`. The `fixed` disposition requires a new commit. For PR-only actions, leave `HEAD` at `{{ head }}`. Do not push, amend, rebase, or rewind `{{ head }}`, and leave the working tree clean. Call `submit_pr_resolution` with one response (`fixed`, `deferred`, or `disagreed`) for every required `[comment_id]` listed above, then call `check_done` before ending your turn.
 """
 
 # Placeholders:
 #   head   = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
 #   review = '{"approved": false, "summary": "Simplify helper", "comments": [...]}'
 ADDRESS_HUMAN_REVIEW = """
-Address the human code review feedback below for commit `{head}`.
+Address the human code review feedback below for commit `{{ head }}`.
 
-- Implement valid requested changes and fix defects identified by the human. If you edit files, verify your changes and commit them locally (do not push, amend, rebase, or rewind); otherwise leave `HEAD` at `{head}`. Either way, finish with a clean working tree.
+- Implement valid requested changes and fix defects identified by the human. If you edit files, verify your changes and commit them locally (do not push, amend, rebase, or rewind); otherwise leave `HEAD` at `{{ head }}`. Either way, finish with a clean working tree.
 - Explain what you changed — or why no change was needed — in `summary`.
 
 Human code review (JSON):
-{review}
+{{ review }}
 
 Call `submit_human_review_response` with `summary`, then confirm with `check_done` before ending your turn.
 """
@@ -208,133 +242,177 @@ Call `submit_human_review_response` with `summary`, then confirm with `check_don
 #   review        = '{"approved": true, "comments": [{"path": "app.py", "body": "Tighten nil check"}]}'
 #   coder_summary = "Added nil guard and unit test."
 TRIAGE_HUMAN_FOLLOW_UP = """
-Review the changes the coder made after human code review (`git diff {diff_range}`), along with the human's feedback and the coder's summary. Decide whether these changes need automated code review and whether the human needs to review them again. Do not edit, create, or delete any files.
+Review the changes the coder made after human code review (`git diff {{ diff_range }}`), along with the human's feedback and the coder's summary. Decide whether these changes need automated code review and whether the human needs to review them again. Do not edit, create, or delete any files.
 
 - `needs_code_review`: `true` if the changes could alter behavior, introduce bugs, or weaken tests; `false` for safe mechanical edits (comments, docs, formatting, lint, simple renames).
 - `needs_human_review` (only matters when the human approved with comments; if they requested changes, they always review again): `true` only if the changes grew larger than, deviated from, or introduced tradeoffs beyond what the human asked for — not just because a requested change touches logic.
 
 Task:
-{task}
+{{ task }}
 
 Human code review (JSON):
-{review}
+{{ review }}
 
 Coder summary:
-{coder_summary}
+{{ coder_summary }}
 
 Call `submit_human_follow_up_triage`, then confirm with `check_done` before ending your turn.
 """
 
 
-# --- Conditional and formatted text snippets ---
+# --- Shared list and line templates ---
 
-REPAIR_CAUSE_READINESS_CHANGED = "PR readiness changed: {reasons}"
-REPAIR_CAUSE_PR_NOT_READY = "PR not ready: {reasons}"
-REPAIR_CAUSE_PR_COMMENTS = "Open PR comments: {reasons}"
-PR_COMMENTS_SECTION = "Open PR comments:\n{entries}"
-PR_COMMENT_HEADER = "- [{comment_id}] ({requirement}) {meta}:"
-PR_COMMENT_REQUIRED = "required"
-PR_COMMENT_OPTIONAL = "optional"
-PR_COMMENT_OUTDATED = "outdated"
-PR_COMMENT_STATUS_LINE = "- [{comment_id}] ({author}) — {disposition}: {reason}\n{body}"
-HUMAN_INSTRUCTIONS_SECTION = "Human instructions:\n{instructions}"
 DEFAULT_REPAIR_REASON = "(no reason recorded)"
 
-NO_REVIEWS = "(none)"
-REVIEW_VERDICT_APPROVED = "APPROVED"
-REVIEW_VERDICT_CHANGES_REQUESTED = "CHANGES REQUESTED"
-NON_BLOCKING_FINDING_LINE = "  * Non-blocking: {finding}"
-REVIEW_LINE_CODE = "- {reviewer} [{verdict}] (head {head_sha}): {summary}"
-REVIEW_FINDING_LINE = "  * [{finding_id}] {finding}"
-PRIOR_RESPONSES_SECTION = """
-Coder's responses to your previous blocking findings:
-{entries}
-Put any finding ID above that still blocks shipping in `still_blocking` (do not duplicate it in `blocking_findings`), report only brand-new blocking defects in `blocking_findings`, and put any non-blocking findings in `non_blocking_findings`.
+REPAIR_CAUSE = """{% if cause.kind == 'readiness_changed' %}
+PR readiness changed: {% elif cause.kind == 'pr_not_ready' %}
+PR not ready: {% elif cause.kind == 'pr_comments' %}
+Open PR comments: {% endif %}{{ cause.details | join('; ') }}
 """
-DECLINED_FINDINGS_SECTION = """
-Previously declined by the coder (do not re-block or re-raise these; they are logged for the merge gate and human review):
-{entries}
+
+FINDING_STATUS = """  * [{{ item.id }}] {{ item.text }}
+{%- if item.disposition is not none %} — {{ item.disposition }}
+{%- if item.reason is not none %}: {{ item.reason }}{% endif %}
+{%- endif %}
+"""
+
+# Placeholders:
+#   reviews = sequence of (CodeReview, sequence of FindingStatus) pairs
+#   include_non_blocking = False
+# Renderer callable: finding_line = format_finding_status
+CODE_REVIEWS = """
+{% for review, findings in reviews %}
+- {{ review.reviewer }} [{{ 'APPROVED' if review.approved else 'CHANGES REQUESTED' }}] (head {{ review.head_sha }}): {{ review.summary }}
+{% for finding in findings %}
+{{ finding_line(finding) }}
+{% endfor %}
+{% if include_non_blocking %}
+{% for finding in review.non_blocking_findings %}
+  * Non-blocking: {{ finding }}
+{% endfor %}
+{% endif %}
+{% else %}
+(none)
+{% endfor %}
+"""
+
+# Placeholders:
+#   comments = sequence of PrComment snapshots
+# Renderer callable: indent_body = textwrap.indent
+PR_COMMENTS = """
+{% for comment in comments %}
+- [{{ comment.id }}] ({{ 'required' if comment.required else 'optional' }}) {{ comment.author }}{% if comment.location %}, {{ comment.location }}{% endif %}{% if comment.outdated %}, outdated{% endif %}:
+{{ indent_body(comment.body, '  ') }}
+{% endfor %}
 """
 
 
 # --- Merge gate context artifact ---
 
-MERGE_CONTEXT_HEADER = "# Merge Gate Context — PR #{pr_number} (Attempt {attempt})"
-MERGE_CONTEXT_PR_SECTION = """
-## Pull Request
-- PR: #{pr_number}{url_suffix}
-- Head commit: `{head_sha}`
-{readiness_lines}
-"""
-MERGE_CONTEXT_PR_URL = " ({url})"
-MERGE_CONTEXT_READINESS_READY = "Ready to merge"
-MERGE_CONTEXT_READINESS_PENDING = "Pending (checks or mergeability still in progress)"
-MERGE_CONTEXT_READINESS_NOT_READY = "Not ready"
-MERGE_CONTEXT_READINESS_LINE = "- Readiness snapshot: {status}"
-MERGE_CONTEXT_REASONS_HEADING = "- Blocking or pending reasons:"
-MERGE_CONTEXT_REASON_LINE = "  - {reason}"
+# Placeholders:
+#   pr_number, attempt, pr_head_sha = PR number, current attempt number, and exact head SHA
+#   readiness = PrReadiness or None
+#   pr_decisions = sequence of PrDecisionRecord
+#   prior_verdicts = sequence of (original attempt number, PrAttempt with a verdict) pairs
+#   reviews_from_prior_revision = False
+#   human_triage = HumanFollowUpTriage or None
+#   escalation = ReviewEscalationRecord or None
+#   reviews = rendered CODE_REVIEWS text
+#   human_follow_up = (HumanCodeReview, CodeRevision with human triage) or None
+#   unresolved_findings, deferred_findings, disagreed_findings = sequences of FindingStatus
+#   open_comments = rendered PR_COMMENTS text
+#   deferred_comments, disagreed_comments = sequences of PrCommentStatus
+# Renderer callables: repair_cause = format_repair_cause, finding_line = format_finding_status,
+#   indent_body = textwrap.indent
+MERGE_CONTEXT = """
+# Merge Gate Context — PR #{{ pr_number }} (Attempt {{ attempt }})
 
-MERGE_CONTEXT_PR_DECISIONS_SECTION = """
+## Pull Request
+- PR: #{{ pr_number }}{% if readiness and readiness.url %} ({{ readiness.url }}){% endif +%}
+- Head commit: `{{ pr_head_sha }}`
+{% if readiness %}
+- Readiness snapshot: {% if readiness.ready %}Ready to merge{% elif readiness.pending %}Pending (checks or mergeability still in progress){% else %}Not ready{% endif +%}
+{% if readiness.reasons %}
+- Blocking or pending reasons:
+{% for reason in readiness.reasons %}
+  - {{ reason }}
+{% endfor %}
+{% endif %}
+{% endif %}
+{% if pr_decisions %}
+
 ## Human PR Decision History
 Human instructions outrank earlier verdicts and reviews.
-{entries}
-"""
-MERGE_CONTEXT_PR_DECISION_PLANNED = "planned approval"
-MERGE_CONTEXT_PR_DECISION_LINE = "- Revision {revision} ({action}): {reason}"
-MERGE_CONTEXT_PR_DECISION_LINE_WITH_INSTRUCTIONS = (
-    "- Revision {revision} ({action}): {instructions} (context: {reason})"
-)
+{% for decision in pr_decisions %}
+{% set reason = repair_cause(decision.cause) if decision.cause is not none else 'planned approval' %}
+- Revision {{ decision.revision }} ({{ decision.action }}): {% if decision.instructions is not none %}{{ decision.instructions }} (context: {{ reason }}){% else %}{{ reason }}{% endif +%}
+{% endfor %}
+{% endif %}
+{% if prior_verdicts %}
 
-MERGE_CONTEXT_PRIOR_VERDICTS_SECTION = """
 ## Prior Merge Gate Verdicts
-{entries}
-"""
-MERGE_CONTEXT_PRIOR_VERDICT_LINE = "- Attempt {attempt} (head {head_sha}): {decision} — {reason}"
+{% for index, prior in prior_verdicts %}
+- Attempt {{ index }} (head {{ prior.head_sha }}): {{ prior.verdict.decision }} — {{ prior.verdict.reason }}
+{% endfor %}
+{% endif %}
 
-MERGE_CONTEXT_REVIEWS_SECTION = """
-{heading}
-{review_note}
-{reviews}
-"""
-MERGE_CONTEXT_REVIEWS_HEADING = "## Latest Code Reviews"
-MERGE_CONTEXT_REVIEWS_HEADING_PRIOR_REV = "## Latest Code Reviews (from before PR feedback edits)"
-MERGE_CONTEXT_HUMAN_FOLLOW_UP_TRIAGE_SKIPPED = (
-    "Review context: follow-up triage skipped automated re-review of commit `{pr_head_sha}`: "
-    "{reason}"
-)
-MERGE_CONTEXT_PROCEED_WITH_INSTRUCTIONS = (
-    "After the reviews below escalated, the human directed the coder to apply final "
-    "instructions and proceed to commit `{pr_head_sha}` without another local review round. "
-    "Human instructions: {instructions}"
-)
-MERGE_CONTEXT_HUMAN_REVIEW_FOLLOW_UP_SECTION = """
+## Latest Code Reviews{% if reviews_from_prior_revision %} (from before PR feedback edits){% endif +%}
+{% if human_triage is not none and not human_triage.needs_code_review %}
+Review context: follow-up triage skipped automated re-review of commit `{{ pr_head_sha }}`: {{ human_triage.reason }}
+{% elif escalation is not none %}
+After the reviews below escalated, the human directed the coder to apply final instructions and proceed to commit `{{ pr_head_sha }}` without another local review round. Human instructions: {{ escalation.instructions }}
+{% endif %}
+{{ reviews }}
+{% if human_follow_up %}
+{% with last_review = human_follow_up[0], follow_up = human_follow_up[1] %}
+
 ## Human Code Review Follow-Up
-The human approved commit `{approved_head}` with comments, and follow-up commits (`{approved_head}..{follow_up_head}`) were made afterward without being re-shown to the human.
-- Coder summary: {coder_summary}
-- Triage: {triage_reason}
-"""
-MERGE_CONTEXT_UNRESOLVED_SECTION = """
+The human approved commit `{{ last_review.head_sha }}` with comments, and follow-up commits (`{{ last_review.head_sha }}..{{ follow_up.head_sha }}`) were made afterward without being re-shown to the human.
+- Coder summary: {{ last_review.coder_summary }}
+- Triage: {{ follow_up.human_triage.reason }}
+{% endwith %}
+{% endif %}
+{% if unresolved_findings %}
+
 ## Human-Accepted Unresolved Findings
 The human chose to proceed past these unresolved local code review findings.
-{entries}
-"""
-MERGE_CONTEXT_DEFERRED_SECTION = """
+{% for finding in unresolved_findings %}
+{{ finding_line(finding) }}
+{% endfor %}
+{% endif %}
+{% if deferred_findings %}
+
 ## Deferred Code Review Findings
-{entries}
-"""
-MERGE_CONTEXT_DISAGREED_SECTION = """
+{% for finding in deferred_findings %}
+{{ finding_line(finding) }}
+{% endfor %}
+{% endif %}
+{% if disagreed_findings %}
+
 ## Disagreed Code Review Findings
-{entries}
-"""
-MERGE_CONTEXT_OPEN_PR_COMMENTS_SECTION = """
+{% for finding in disagreed_findings %}
+{{ finding_line(finding) }}
+{% endfor %}
+{% endif %}
+{% if open_comments %}
+
 ## Open Pull Request Feedback
-{entries}
-"""
-MERGE_CONTEXT_DEFERRED_PR_COMMENTS_SECTION = """
+{{ open_comments }}
+{% endif %}
+{% if deferred_comments %}
+
 ## Deferred Pull Request Comments
-{entries}
-"""
-MERGE_CONTEXT_DISAGREED_PR_COMMENTS_SECTION = """
+{% for item in deferred_comments %}
+- [{{ item.comment.id }}] ({{ item.comment.author }}) — {{ item.disposition }}: {{ item.reason }}
+{{ indent_body(item.comment.body, '  ') }}
+{% endfor %}
+{% endif %}
+{% if disagreed_comments %}
+
 ## Disagreed Pull Request Comments
-{entries}
+{% for item in disagreed_comments %}
+- [{{ item.comment.id }}] ({{ item.comment.author }}) — {{ item.disposition }}: {{ item.reason }}
+{{ indent_body(item.comment.body, '  ') }}
+{% endfor %}
+{% endif %}
 """

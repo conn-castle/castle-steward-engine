@@ -97,7 +97,7 @@ def test_store_never_imports_sqlite3() -> None:
         assert not mod.startswith("castle_steward_engine.migrations"), f"store.py imports {mod}"
 
 
-def test_coding_only_imports_public_engine_sdk_stdlib_and_pydantic() -> None:
+def test_coding_import_boundaries() -> None:
     coding_files = sorted(CODING_DIR.rglob("*.py"))
     assert CODING_DIR / "models.py" in coding_files
     assert CODING_DIR / "routing.py" in coding_files
@@ -109,7 +109,7 @@ def test_coding_only_imports_public_engine_sdk_stdlib_and_pydantic() -> None:
         assert not isinstance(
             node, (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
         ), f"prompt_templates.py must contain only pure text constants, found {type(node).__name__}"
-    allowed = {"pydantic", "pydantic_settings", "castle_steward_coding"}
+    allowed = {"jinja2", "pydantic", "pydantic_settings", "castle_steward_coding"}
     for path in coding_files:
         for level, mod in _imports(path):
             assert level <= 1, f"{path} has escaping relative import level={level}"
@@ -125,6 +125,35 @@ def test_coding_only_imports_public_engine_sdk_stdlib_and_pydantic() -> None:
                 )
             else:
                 assert top in STDLIB or top in allowed, f"{path} unexpected import: {mod}"
+
+
+def test_prompt_template_context_matches_render_calls() -> None:
+    from jinja2 import meta
+
+    from castle_steward_coding import prompt_templates
+    from castle_steward_coding.prompts import _ENV
+
+    templates = {name: value for name, value in vars(prompt_templates).items() if name.isupper()}
+    tree = ast.parse((CODING_DIR / "prompts.py").read_text(encoding="utf-8"))
+    referenced = {
+        node.attr
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "tpl"
+    }
+    assert referenced == templates.keys()
+    for call in ast.walk(tree):
+        if not (
+            isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Name)
+            and call.func.id == "_render"
+        ):
+            continue
+        template = call.args[0]
+        assert isinstance(template, ast.Attribute) and template.attr in templates
+        expected = meta.find_undeclared_variables(_ENV.parse(templates[template.attr]))
+        assert {kw.arg for kw in call.keywords} == expected, template.attr
 
 
 def test_lazy_top_level_and_mcp_never_load_langgraph_sqlite_or_testing() -> None:

@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import ast
 import json
 import os
 import stat
-import string
 import subprocess
 import sys
 import threading
@@ -17,6 +15,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from jinja2 import UndefinedError
 from pydantic import ValidationError
 
 from castle_steward_coding import (
@@ -1207,7 +1206,7 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
         reviewer="opus_high",
         agent=spec,
         checkout=tmp_path,
-        task="Do task",
+        task="Do <task> & keep {{ literal }}\n\n\nNext line",
         revision=0,
         baseline="aaa",
         reviewed_head="bbb",
@@ -1235,10 +1234,11 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
     assert all(tok in ar for tok in ("grok-0123456-1", "check bounds", "fix edge"))
     assert "code polish" not in ar
     rc = review_code_prompt(code_item)
-    assert "None" not in rc
+    assert f"Task:\n{code_item.task}\n\nCall `submit_code_review`" in rc
+    assert str(tmp_path) not in rc
     ship_init = ship_pr_prompt(state)
     assert "aaa" in ship_init
-    all_p = (coordinate_prompt(state), implement_prompt(state), rc, ar, ship_init)
+    all_p = (coordinate_prompt(state), implement_prompt(state), ar, ship_init)
     assert all(str(tmp_path) not in p and "\n\n\n" not in p for p in all_p)
 
     # Escalation retry instructions flow to repair + triage and expire on subsequent revisions;
@@ -1307,6 +1307,7 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
     st_rev1 = st_rev0.model_copy(update={"revisions": revs1})
     rev1_repair = resolve_pr_feedback_prompt(st_rev1)
     assert "retry-note" not in rev1_repair and str(tmp_path) not in rev1_repair
+    assert "Reason:\nPR readiness changed: DIRTY\n\nCommit code changes" in rev1_repair
 
     pr_attempt2 = PullRequest(
         number=5,
@@ -1341,32 +1342,16 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
     ctx2 = render_merge_gate_context(st_rev2, pr_attempt2)
     assert all(tok in ctx2 for tok in ("opus_high", "code polish", "request_changes", "fix bug"))
 
-    # 1:1 constant + placeholder parity between prompt_templates.py and prompts.py
-    defined = {k: v for k, v in vars(prompt_templates).items() if not k.startswith("_")}
-    prm_path = Path(__file__).resolve().parent.parent / "castle_steward_coding" / "prompts.py"
-    prm_tree = ast.parse(prm_path.read_text(encoding="utf-8"))
 
-    def _tpl(e: ast.AST) -> str | None:
-        return (
-            e.attr
-            if isinstance(e, ast.Attribute)
-            and isinstance(e.value, ast.Name)
-            and e.value.id == "tpl"
-            else None
-        )
-
-    assert set(defined) == {n for node in ast.walk(prm_tree) if (n := _tpl(node))}
-    fmt = string.Formatter()
-    for call in (c for c in ast.walk(prm_tree) if isinstance(c, ast.Call)):
-        fn = call.func
-        name = (
-            _tpl(call.args[0])
-            if isinstance(fn, ast.Name) and fn.id == "_render" and call.args
-            else (_tpl(fn.value) if isinstance(fn, ast.Attribute) and fn.attr == "format" else None)
-        )
-        if name is not None:
-            expected_fields = {f for _, f, _, _ in fmt.parse(defined[name]) if f is not None}
-            assert expected_fields == {kw.arg for kw in call.keywords}, f"tpl.{name}"
+def test_prompt_rejects_undefined_optional_variable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    state = CodeState(input=CodeInput(task="Do task", checkout=tmp_path))
+    monkeypatch.setattr(
+        prompt_templates, "COORDINATE", "{% if missing_task %}{{ task }}{% endif %}"
+    )
+    with pytest.raises(UndefinedError, match="'missing_task' is undefined"):
+        coordinate_prompt(state)
 
 
 def test_input_checkout_and_submission_constraints(tmp_path: Path) -> None:
@@ -2366,6 +2351,8 @@ def test_fetch_pr_comments_pagination_grouping_and_filtering(
 def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    feedback = "guard zero\n\n```python\ndef first():\n    pass\n\n\ndef second():\n    pass\n```"
+    indented_code = "      pass\n\n\n  def second():"
     repo, head0, gh_file, ship_in = _ship_fixture(
         tmp_path,
         monkeypatch,
@@ -2373,7 +2360,7 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
         51,
         config={"max_auto_resolutions": 3},
         checks=[{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
-        review_threads=[_gh_thread(_gh_tcomment(101, "guard zero"))],
+        review_threads=[_gh_thread(_gh_tcomment(101, feedback))],
     )
     st0 = json.loads(gh_file.read_text())
     st0["reviews"] = [_gh_review(201, "CHANGES_REQUESTED", head0, "rename helper")]
@@ -2393,6 +2380,7 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
             ctx_doc = (repo / ctx.prompt.split("Context file:\n", 1)[1].splitlines()[0]).read_text()
             if gates == 1:
                 assert "## Open Pull Request Feedback" in ctx_doc and "[thread-101]" in ctx_doc
+                assert indented_code in ctx_doc
                 dec = "merge"  # overridden deterministically by open required PR comments
             elif gates == 2:
                 assert "## Deferred Pull Request Comments" in ctx_doc and "[thread-101]" in ctx_doc
@@ -2417,6 +2405,7 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
                     "[thread-101] (required)" in ctx.prompt
                     and "[review-201] (required)" in ctx.prompt
                 )
+                assert indented_code in ctx.prompt
                 resps = [
                     _pr_resp("thread-101", "deferred", "later"),
                     _pr_resp("review-201", "disagreed", "clear"),
