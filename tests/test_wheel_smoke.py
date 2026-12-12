@@ -20,7 +20,9 @@ _HOST_ENV = dict(os.environ)  # capture before conftest overrides XDG_DATA_HOME
 
 
 def _run(cmd: list[str], *, env: dict[str, str], cwd: Path | None = None) -> str:
-    return subprocess.run(cmd, env=env, cwd=cwd, capture_output=True, text=True, check=True).stdout
+    proc = subprocess.run(cmd, env=env, cwd=cwd, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"{cmd!r} ({proc.returncode}):\n{proc.stdout}\n{proc.stderr}"
+    return proc.stdout
 
 
 def _http_get(url: str) -> tuple[int, str]:
@@ -84,7 +86,8 @@ def test_packaged_wheel_install_script_cli_and_serve(tmp_path: Path) -> None:
                     if _http_get(f"{base}/api/health")[0] == 200:
                         break
                 except OSError:
-                    time.sleep(0.1)
+                    pass
+                time.sleep(0.1)
             else:
                 pytest.fail(f"health timeout:\n{log.read_text(errors='replace')}")
 

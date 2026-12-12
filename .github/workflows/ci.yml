@@ -106,7 +106,8 @@ jobs:
         run: |
           set -euo pipefail
           tag="v${VERSION}"
-          highest="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq '.[].tag_name' \
+          highest="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' \
             | sed 's/^v//' | sort -V | tail -n1)"
           latest_flag="--latest"
           if [ -n "$highest" ] && [ "$(printf '%s\n%s\n' "$highest" "$VERSION" | sort -V | tail -n1)" != "$VERSION" ]; then

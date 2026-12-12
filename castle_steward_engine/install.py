@@ -215,17 +215,18 @@ def install_and_activate(
     resolved_wheel = wheel_path.resolve()
     version, _, _ = _inspect_wheel(resolved_wheel)
     installed = False
-    if not version_python(resolved_dir, version).is_file():
-        version = install_wheel(
-            resolved_dir, wheel_path=resolved_wheel, uv_executable=uv_executable
-        )
-        installed = True
-    try:
-        previous = activate_version(resolved_dir, version)
-    except BaseException:
-        if installed:
-            shutil.rmtree(version_dir(resolved_dir, version), ignore_errors=True)
-        raise
+    with _install_lock(resolved_dir):
+        if not version_python(resolved_dir, version).is_file():
+            version = install_wheel(
+                resolved_dir, wheel_path=resolved_wheel, uv_executable=uv_executable
+            )
+            installed = True
+        try:
+            previous = _activate_locked(resolved_dir, version)
+        except BaseException:
+            if installed:
+                shutil.rmtree(version_dir(resolved_dir, version), ignore_errors=True)
+            raise
     return version, previous
 
 

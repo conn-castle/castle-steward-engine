@@ -2,6 +2,7 @@
 set -eu
 
 RELEASE_BASE_URL="${STEW_ENGINE_RELEASE_BASE_URL:-https://github.com/conn-castle/castle-steward-engine/releases/latest/download}"
+RELEASE_BASE_URL="${RELEASE_BASE_URL%/}"
 TMP_DIR=""
 
 cleanup() {
