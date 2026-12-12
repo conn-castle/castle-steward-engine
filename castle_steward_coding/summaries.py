@@ -1,0 +1,289 @@
+"""Timeline summaries each coding node records on its completion event.
+
+Each callback receives the node's pre-update state and its result (a step's state update or an
+agent's submission).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Sequence
+from pathlib import Path
+from typing import Any
+
+from pydantic import AnyHttpUrl
+
+from castle_steward_coding import github, models, routing, tools
+from castle_steward_coding.roles import revision_of, setup_of
+from castle_steward_engine import AgentSpec, DetailSection, NodeSummary, waits
+
+
+def _summary(*parts: str | None, **fields: Any) -> NodeSummary:
+    """Build a summary whose headline joins the non-empty `parts`."""
+    return NodeSummary(summary=" · ".join(p for p in parts if p) or None, **fields)
+
+
+def _sha(sha: str) -> str:
+    return f"`{sha[:7]}`"
+
+
+def _diff(diff: github.DiffStats) -> str:
+    return f"`{diff.files}f +{diff.added}/-{diff.deleted}`"
+
+
+def _count(count: int, noun: str) -> str | None:
+    return f"{count} {noun}" if count else None
+
+
+def _plural(count: int, noun: str) -> str:
+    return f"{count} {noun}{'' if abs(count) == 1 else 's'}"
+
+
+def _agent(spec: AgentSpec, profile: str | None = None) -> str:
+    label = " ".join(filter(None, (spec.model or spec.agent, spec.reasoning_effort)))
+    return f"{profile} ({label})" if profile else label
+
+
+def _bullets(items: Iterable[str]) -> str:
+    return "\n".join("- " + item.replace("\n", "\n  ") for item in items)
+
+
+def _section(label: str, items: Sequence[str]) -> DetailSection | None:
+    return DetailSection(label=f"{label} ({len(items)})", body=_bullets(items)) if items else None
+
+
+def _reasons(label: str, reasons: Sequence[str]) -> dict[str, Any]:
+    """Show up to two reasons inline; collapse a longer list."""
+    if len(reasons) > 2:
+        return {"details": _section(label, reasons)}
+    return {"body": _bullets(reasons) or None}
+
+
+def _pr_summary(
+    pr: models.PullRequest | None, label: str, *parts: str | None, **fields: Any
+) -> NodeSummary:
+    """Summarize with the PR as a link when its URL is known, else as headline text."""
+    attempts = pr.attempts if pr is not None else ()
+    urls = (a.readiness.url for a in reversed(attempts) if a.readiness and a.readiness.url)
+    url = next(urls, "")
+    # `Link.url` accepts nothing else, and a malformed URL must not cost the node its summary.
+    if not url.startswith(("http://", "https://")):
+        return _summary(*parts, label, **fields)
+    return _summary(*parts, links=(waits.Link(url=AnyHttpUrl(url), label=label),), **fields)
+
+
+def _dispositions(
+    label: str, rows: Sequence[tuple[str, tools.FindingResponse | tools.PrCommentResponse]]
+) -> NodeSummary | None:
+    if not rows:
+        return None
+    given = [response.disposition for _, response in rows]
+    return _summary(
+        *(f"{given.count(d)} {d}" for d in ("fixed", "deferred", "disagreed")),
+        details=_section(
+            label,
+            [
+                f"{head} **{r.disposition}**" + (f" — {r.reason}" if r.reason else "")
+                for head, r in rows
+            ],
+        ),
+    )
+
+
+# --- Code stage ---
+
+
+def resolve_setup(state: models.WorkflowState, update: dict[str, Any]) -> NodeSummary:
+    setup: models.RunSetup = update["setup"]
+    config = setup.config
+    reviewed = isinstance(state, models.CodeState)  # Human code review and simplify stages
+    ships = state if isinstance(state, models.ShipStateBase) else None
+    pr: models.PullRequest | None = update.get("pr")
+    pr_number = pr.number if pr else ships.initial_pr_number if ships else None
+    on_off = {True: "on", False: "off"}
+    return _summary(
+        f"Orchestrator: {_agent(setup.orchestrator)}",
+        f"Human review: {on_off[config.require_human_code_review]}" if reviewed else None,
+        f"Auto-merge: {on_off[config.allow_unattended_merge]}" if ships else None,
+        f"Simplify >{config.simplify_min_lines} lines" if reviewed else None,
+        f"PR #{pr_number}" if pr_number else None,
+    )
+
+
+def coordinate(_state: models.CodeStateBase, result: tools.TaskAssessment) -> NodeSummary:
+    return _summary(f"`{result.difficulty}`", f"`{result.branch_name}`", body=result.rationale)
+
+
+def prepare_worktree(_state: models.CodeStateBase, update: dict[str, Any]) -> NodeSummary:
+    worktree = waits.File(path=update["worktree"], label="Worktree")
+    return _summary("created" if update["worktree_created"] else "reused", links=(worktree,))
+
+
+def assign_agents(_state: models.CodeStateBase, update: dict[str, Any]) -> NodeSummary:
+    a: routing.Assignment = update["assignment"]
+    simplifier = _agent(a.simplifier, a.simplifier_profile) if a.simplifier else "none"
+    return _summary(
+        f"Coder: {_agent(a.coder, a.coder_profile)}",
+        f"Simplifier: {simplifier}",
+        f"Reviewers: {', '.join(_agent(r.agent, r.profile) for r in a.reviewers)}",
+    )
+
+
+def record_baseline(_state: models.CodeStateBase, update: dict[str, Any]) -> NodeSummary:
+    return _summary(f"base {_sha(update['revisions'][0].base_sha)}")
+
+
+def implement(state: models.CodeStateBase, result: models.VerifiedCommit) -> NodeSummary:
+    diff = github.diff_stats(state.workdir, state.revisions[0].base_sha, result.head_sha)
+    return _summary(_sha(result.head_sha), _diff(diff))
+
+
+def review_code(item: models.CodeReviewItem, result: tools.CodeReviewFindings) -> NodeSummary:
+    review = item.to_review(result)
+    blocking, non_blocking = review.blocking_findings, review.non_blocking_findings
+    findings = [
+        *(f"`{f.id}` **blocking** — {f.text}" for f in blocking),
+        *(f"non-blocking — {text}" for text in non_blocking),
+    ]
+    return _summary(
+        "**Approved**" if review.approved else "**Changes requested**",
+        _count(len(blocking), "blocking"),
+        _count(len(non_blocking), "non-blocking"),
+        body=review.summary,
+        details=_section("Findings", findings),
+    )
+
+
+def collect_code_reviews(state: models.WorkflowState, _update: dict[str, Any]) -> NodeSummary:
+    at = (state.revision, revision_of(state).head_sha)
+    reviews = state.code_reviews_for(*at)
+    missing = {r.profile for r in state.missing_reviewers_for(*at)}
+    failed = {
+        f.reviewer
+        for f in state.review_failures
+        if (f.revision, f.head_sha) == at and f.reviewer in missing
+    }
+    return _summary(
+        f"{sum(r.approved for r in reviews)}/{len(reviews)} approved" if reviews else None,
+        _count(sum(len(r.blocking_findings) for r in reviews), "blocking"),
+        _count(len(failed), "failed"),
+    )
+
+
+def address_review(
+    _state: models.WorkflowState, result: tools.ReviewResponseSubmission
+) -> NodeSummary | None:
+    rows = [(f"`{response.finding_id}`", response) for response in result.responses]
+    return _dispositions("Finding dispositions", rows)
+
+
+def simplify_gate(state: models.CodeStateBase, update: dict[str, Any]) -> NodeSummary:
+    if state.revision != 0:
+        return _summary("skipped (initial revision only)")
+    diff: github.DiffStats = update["revisions"][-1].pre_simplify_diff
+    min_lines = setup_of(state).config.simplify_min_lines
+    simplify = routing.should_simplify(
+        revision=state.revision,
+        has_simplifier=state.simplifier_agent() is not None,
+        diff_lines=diff.total,
+        min_lines=min_lines,
+    )
+    measured = f"{_diff(diff)} ({_plural(diff.total, 'line')} vs >{min_lines})"
+    return _summary(measured, "→ simplify" if simplify else "skipped")
+
+
+def simplify_pass(state: models.CodeStateBase, result: models.VerifiedCommit) -> NodeSummary:
+    rev = state.revisions[0]
+    before = rev.pre_simplify_diff
+    assert before is not None
+    if result.head_sha == rev.pre_simplify_sha:
+        return _summary("unchanged")
+    after = github.diff_stats(state.workdir, rev.base_sha, result.head_sha)
+    delta = after.total - before.total
+    sign = "+" if delta > 0 else ""
+    return _summary(f"{_diff(before)} → {_diff(after)} ({sign}{_plural(delta, 'line')})")
+
+
+def address_human_review(state: models.CodeState, result: tools.HumanReviewResponse) -> NodeSummary:
+    head = github.head_sha(state.workdir)
+    return _summary(_sha(head) if head != state.head else None, body=result.summary)
+
+
+def triage_human_follow_up(
+    _state: models.CodeState, result: tools.HumanFollowUpTriage
+) -> NodeSummary:
+    yes_no = {True: "yes", False: "no"}
+    return _summary(
+        f"Code review: {yes_no[result.needs_code_review]}",
+        f"Human review: {yes_no[result.needs_human_review]}",
+        body=result.reason,
+    )
+
+
+# --- Ship stage ---
+
+
+def ship_pr(state: models.ShipStateBase, result: models.VerifiedPr) -> NodeSummary:
+    return _pr_summary(state.pr, f"PR #{result.pr_number}", _sha(result.head_sha))
+
+
+def post_pr_replies(_state: models.ShipStateBase, update: dict[str, Any]) -> NodeSummary:
+    replies: Sequence[models.PostedPrReply] = update.get("posted_pr_replies", ())
+    return _summary(*(f"`{reply.comment_id}`" for reply in replies))
+
+
+def check_readiness(state: models.ShipStateBase, update: dict[str, Any]) -> NodeSummary:
+    pr: models.PullRequest = update["pr"]
+    readiness = pr.current.readiness
+    assert readiness is not None
+    status = "Ready" if readiness.ready else "Pending" if readiness.pending else "Not ready"
+    settled = readiness.ready and not readiness.pending
+    open_comments = len(state.open_pr_comments(update["pr_comments"]))
+    return _pr_summary(
+        pr,
+        f"PR #{readiness.pr_number}",
+        f"**{status}**",
+        _plural(open_comments, "open comment") if open_comments else None,
+        **({} if settled else _reasons("Readiness reasons", readiness.reasons)),
+    )
+
+
+def merge_gate(state: models.ShipStateBase, result: tools.MergeGateDecision) -> NodeSummary:
+    assert state.pr is not None
+    ref = state.pr.current.context_ref
+    context = waits.Artifact(name=Path(ref).name, label="Merge gate context") if ref else None
+    return _summary(
+        f"**{result.decision.replace('_', ' ')}**",
+        body=result.reason,
+        links=(context,) if context else (),
+    )
+
+
+def resolve_pr_feedback(
+    state: models.ShipStateBase, result: tools.PrResolutionSubmission
+) -> NodeSummary | None:
+    comments = {c.id: c for c in state.pr_comments}
+    rows = []
+    for response in result.responses:
+        c = comments[response.comment_id]
+        ident = f"[{c.id}]({c.url})" if c.url else f"`{c.id}`"
+        rows.append((f"{ident} @{c.author}" + (f" `{c.location}`" if c.location else ""), response))
+    return _dispositions("PR comment dispositions", rows)
+
+
+def merge_exact_head(_state: models.ShipStateBase, update: dict[str, Any]) -> NodeSummary:
+    merge: github.MergeResult = update["pr"].current.merge
+    status = "Merged" if merge.status == "merged" else "Readiness changed"
+    merged_at = merge.merge_commit_sha
+    sha = f"`merge {merged_at[:7]}`" if merged_at else _sha(merge.head_sha)
+    return _summary(f"**{status}**", sha, **_reasons("Merge details", merge.reasons))
+
+
+def verify_merge(_state: models.ShipStateBase, update: dict[str, Any]) -> NodeSummary:
+    pr: models.PullRequest = update["pr"]
+    commits = _plural(update["commit_count"], "commit")
+    return _pr_summary(pr, f"PR #{pr.number} merged", _diff(update["final_diff"]), commits)
+
+
+def cleanup(_state: models.ShipStateBase, update: dict[str, Any]) -> NodeSummary | None:
+    cleaned = update["pr"].current.merge.cleaned_branch
+    return _summary(f"cleaned `{cleaned}`") if cleaned else None

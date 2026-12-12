@@ -23,6 +23,7 @@ from castle_steward_engine.waits import (
     NonBlankStr,
     QuestionsReply,
     QuestionsWait,
+    Reference,
     Wait,
     is_code_diff,
 )
@@ -122,6 +123,26 @@ class AgentSpec(BaseModel):
     agent: NonBlankStr
     model: NonBlankStr | None = None
     reasoning_effort: NonBlankStr | None = None
+
+
+class DetailSection(BaseModel):
+    """Collapsible Markdown section of a node summary."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    label: NonBlankStr
+    body: NonBlankStr
+
+
+class NodeSummary(BaseModel):
+    """What a node did, recorded on its completion event. Text fields are Markdown."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    summary: NonBlankStr | None = None  # Short inline headline
+    body: NonBlankStr | None = None  # Prose shown below the headline
+    details: DetailSection | None = None
+    links: tuple[Reference, ...] = ()
 
 
 class AvailableAgent(BaseModel):
@@ -380,8 +401,15 @@ class Graph[S: BaseModel]:
             raise ValueError(f"Duplicate node name: {node.name!r}")
         self.nodes[node.name] = node
 
-    def step(self, name: str, fn: Callable[[S, JobInfo], dict[str, Any]]) -> Self:
-        self._register_node(StepNode(name=name, fn=fn))
+    def step(
+        self,
+        name: str,
+        fn: Callable[[S, JobInfo], dict[str, Any]],
+        *,
+        summary: Callable[[S, dict[str, Any]], NodeSummary | None] | None = None,
+    ) -> Self:
+        """Add a step; `summary(state, update)` is recorded on its `step_completed` event."""
+        self._register_node(StepNode(name=name, fn=fn, summary=summary))
         return self
 
     def agent[R: BaseModel](
@@ -394,7 +422,9 @@ class Graph[S: BaseModel]:
         then: Callable[[Any, R], dict[str, Any]],
         check: str | None = None,
         on_failed: Callable[[Any, TurnFailedError], dict[str, Any]] | None = None,
+        summary: Callable[[Any, R], NodeSummary | None] | None = None,
     ) -> Self:
+        """Add an agent; `summary(state, result)` is recorded on its `turn_completed` event."""
         self._register_node(
             AgentNode(
                 name=name,
@@ -404,6 +434,7 @@ class Graph[S: BaseModel]:
                 then=then,
                 check=check,
                 on_failed=on_failed,
+                summary=summary,
             )
         )
         return self
@@ -699,6 +730,7 @@ def load_workflows() -> dict[str, Workflow]:
 class StepNode:
     name: str
     fn: Callable[[Any, JobInfo], dict[str, Any]]
+    summary: Callable[[Any, dict[str, Any]], NodeSummary | None] | None = None
 
 
 @dataclass(frozen=True)
@@ -710,6 +742,7 @@ class AgentNode:
     then: Callable[[Any, Any], dict[str, Any]]
     check: str | None = None
     on_failed: Callable[[Any, TurnFailedError], dict[str, Any]] | None = None
+    summary: Callable[[Any, Any], NodeSummary | None] | None = None
 
 
 @dataclass(frozen=True)

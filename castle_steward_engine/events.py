@@ -20,7 +20,7 @@ from pydantic import (
 
 from castle_steward_engine.errors import ErrorKind, TurnTerminalStatus
 from castle_steward_engine.waits import NonBlankStr, Wait, WaitReply
-from castle_steward_engine.workflow import AgentSpec
+from castle_steward_engine.workflow import AgentSpec, NodeSummary
 
 # Historical records are replayed as stored and can omit fields with defaults.
 _EVENT_MODEL_CONFIG = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
@@ -112,6 +112,7 @@ class JobWarningEvent(EventBase):
 class StepEvent(EventBase):
     type: Literal["step_started", "step_completed"]
     node: NonBlankStr
+    summary: NodeSummary | None = None  # `step_completed` only
 
 
 class _TurnEvent(EventBase):
@@ -135,6 +136,7 @@ class TurnCompletedEvent(_TurnEvent):
     error_kind: ErrorKind | None = None
     al_invocation_id: NonBlankStr | None = None
     usage: TurnUsage | None = None
+    summary: NodeSummary | None = None  # Submissions only
 
 
 class _WaitOpenedBase(EventBase):

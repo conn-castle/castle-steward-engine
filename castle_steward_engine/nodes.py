@@ -61,6 +61,7 @@ from castle_steward_engine.workflow import (
     CHECK_DONE_TOOL_NAME,
     AgentNode,
     JobInfo,
+    NodeSummary,
     QuotaSnapshot,
     StepNode,
     Turn,
@@ -144,6 +145,32 @@ def _emit_quota_warnings(
                 details={"blocked": True},
             )
         states[agent] = state
+
+
+def _node_summary(
+    context: RunContext,
+    node_name: str,
+    summary_fn: Callable[[Any, Any], NodeSummary | None] | None,
+    state: Any,
+    result: Any,
+) -> NodeSummary | None:
+    """Resolve a node's event summary; a failing callback warns instead of failing the run."""
+    if summary_fn is None:
+        return None
+    try:
+        summary = summary_fn(state, result)
+        if summary is not None and not isinstance(summary, NodeSummary):
+            raise TypeError(f"expected NodeSummary or None, got {type(summary).__name__}")
+    except Exception as exc:
+        logger.exception("Node %r summary omitted for job %s", node_name, context.job_id)
+        _emit_job_warning(
+            context,
+            code="node_summary_failed",
+            message=f"Summary omitted for {node_name}: {str(exc).strip() or type(exc).__name__}",
+            node=node_name,
+        )
+        return None
+    return summary if summary != NodeSummary() else None
 
 
 def _raise_if_draining(runtime: Runtime[RunContext]) -> None:
@@ -451,12 +478,18 @@ def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[RunContext]) -
             round_index += 1
             continue
         if kind == "submission":
+            # Emitted before `then` so a crash there never loses the turn's cost record.
             emit_turn_completed(
                 context,
                 node.name,
                 executed_turn,
                 status=TurnTerminalStatus.COMPLETED,
                 outcome=TurnOutcome.SUBMISSION,
+                summary=(
+                    _node_summary(context, node.name, node.summary, state, payload)
+                    if executed_turn is not None
+                    else None
+                ),
             )
             return node.then(state, payload)
 
@@ -541,7 +574,8 @@ def make_step_runner(
             _sync_worktree_fn=context.agent_layer.sync_if_unsynced,
         )
         update = _validate_state_update(node.name, validators, node.fn(state, job_info))
-        context.emit(StepEvent, type="step_completed", node=node.name)
+        summary = _node_summary(context, node.name, node.summary, state, update)
+        context.emit(StepEvent, type="step_completed", node=node.name, summary=summary)
         return update
 
     return _run

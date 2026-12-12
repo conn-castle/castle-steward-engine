@@ -11,6 +11,9 @@ import {
   buildTimelineItems,
   computeNodeRounds,
   formatClock,
+  formatCodeCommentLocation,
+  formatTurnCost,
+  formatTurnTokens,
   humanizeNode,
   SSE_TYPES,
   waitStepLabel,
@@ -21,6 +24,7 @@ import type {
   JobStatus,
   JobSummary,
   JobWarningEvent,
+  NodeSummary,
   Phase,
   QuestionsWait,
   RunEvent,
@@ -1137,5 +1141,157 @@ describe("Rail counts", () => {
     expect(navBtn("alpha").querySelector(".nav-dot")).not.toBeNull();
     expect(countOf("beta")).toBe("0");
     expect(navBtn("beta").querySelector(".nav-dot")).toBeNull();
+  });
+});
+
+describe("Timeline richness", () => {
+  it("formats turn token totals, cost tooltips, and code comment locations", () => {
+    const tokens = formatTurnTokens({
+      model: "opus",
+      input_tokens: 1_000,
+      cached_input_tokens: 8_000,
+      cache_creation_tokens: 1_000,
+      output_tokens: 500,
+    });
+    expect(tokens).toEqual({
+      label: "10k in (80% cached) · 500 out",
+      title: "Input: 10,000 (1,000 uncached, 8,000 cached, 1,000 cache write) · Output: 500 · Model: opus",
+    });
+    expect(
+      formatTurnTokens({ model: "m", input_tokens: 999, cached_input_tokens: 1, output_tokens: 10 })?.label,
+    ).toBe("1k in (<1% cached) · 10 out");
+    expect(
+      formatTurnCost({
+        model: "opus",
+        input_tokens: 1,
+        output_tokens: 1,
+        cost_usd: 0.0042,
+        cost_kind: "estimated_api_equivalent",
+      }),
+    ).toEqual({
+      label: "~$0.00",
+      title: "Estimated API-equivalent cost ($0.0042) · model: opus",
+    });
+    expect(formatCodeCommentLocation({ path: "src/a.ts", start_line: 10, end_line: 12, side: "new", body: "x" })).toBe(
+      "src/a.ts:10-12 (new)",
+    );
+  });
+
+  it("renders node summaries, turn usage, and review reply comments", () => {
+    const onViewArtifact = vi.fn();
+    const job: JobStatus = {
+      ...jobDefaults,
+      job_id: "00000000-0000-4000-8000-000000000099",
+      workflow: "code-and-ship",
+      group: "repo",
+      phase: "completed",
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:01:00Z",
+      warning_count: 0,
+    };
+    const base = { job_id: job.job_id, ts: "2026-01-01T00:00:00Z" };
+    const events: RunEvent[] = [];
+    const push = (ev: Record<string, unknown>) => events.push({ ...base, seq: events.length + 1, ...ev } as RunEvent);
+    const step = (node: string, summary?: NodeSummary) => {
+      push({ type: "step_started", node });
+      push({ type: "step_completed", node, summary });
+    };
+
+    step("check_readiness", {
+      summary: "**Not ready** · 2 open comments",
+      body: "- check `ci` failed",
+      links: [
+        { type: "link", url: "https://github.com/o/r/pull/7", label: "PR #7" },
+        { type: "link", url: "javascript:alert(1)", label: "unsafe" },
+      ],
+    });
+    push({
+      type: "turn_completed",
+      node: "merge_gate",
+      session_name: "s:merge_gate",
+      turn_key: "merge_gate:0",
+      turn_index: 0,
+      attempt: 1,
+      agent: { agent: "claude", model: "opus", reasoning_effort: "high" },
+      status: "completed",
+      outcome: "submission",
+      usage: { model: "opus", input_tokens: 200, cached_input_tokens: 800, output_tokens: 100, cost_usd: 0.12, cost_kind: "provider_reported" },
+      summary: {
+        summary: "**request changes**",
+        body: "Fix `head` first.",
+        details: {
+          label: "PR comment dispositions (2)",
+          body: "- [thread-1](https://github.com/o/r/pull/7#r1) @alice `src/b.ts:9` **fixed**\n- [review-2](javascript:alert(1)) @bob **disagreed** — No",
+        },
+        links: [{ type: "artifact", name: "merge-context-a1.md", label: "Merge gate context" }],
+      } satisfies NodeSummary,
+    });
+    step("cleanup");
+    for (const id of ["thread-8", "thread-9"]) step("post_pr_replies", { summary: `\`${id}\`` });
+    push({
+      type: "reply_recorded",
+      wait_id: "w-code",
+      node: "human_code_review",
+      reply: {
+        type: "code_review",
+        approved: false,
+        comments: [{ path: "a.ts", start_line: 3, selected_text: "const x = 1", body: "Rename `x`" }],
+      },
+    });
+    push({
+      type: "reply_recorded",
+      wait_id: "w-html",
+      node: "html_review",
+      reply: {
+        type: "html_review",
+        approved: false,
+        comments: [
+          { selector: "#a", page_url: "javascript:alert(1)", body: "c1" },
+          { selector: "#b", page_url: "https://example.com/p", body: "c2" },
+          { selector: "#c", body: "c3" },
+          { selector: "#d", body: "c4" },
+        ],
+      },
+    });
+
+    const { container } = render(
+      <TimelineThread events={events} job={job} nodeFilter={null} eventsTruncated={false} scrollForceSeq={0} onViewArtifact={onViewArtifact} />,
+    );
+    const row = (label: string) => screen.getByText(label).closest<HTMLElement>(".tl-step, .tl-card")!;
+
+    // Step: inline Markdown headline, sanitized links beside it, and a Markdown body below.
+    const readiness = row("Check readiness");
+    expect(readiness.querySelector(".tl-inline-md strong")?.textContent).toBe("Not ready");
+    expect(within(readiness).getByRole("link", { name: "PR #7" }).getAttribute("href")).toBe("https://github.com/o/r/pull/7");
+    expect(within(readiness).getByText("unsafe").closest("a")).toBeNull();
+    expect(readiness.querySelector(".tl-node-body .tl-node-text code")?.textContent).toBe("ci");
+    // Turn: cost and tokens, headline, body, artifact link, and a collapsible Markdown section.
+    const gate = row("Merge gate");
+    expect(within(gate).getByText("$0.12")).toBeTruthy();
+    expect(within(gate).getByText("1k in (80% cached) · 100 out")).toBeTruthy();
+    expect(gate.querySelector(".tl-card-meta .tl-inline-md strong")?.textContent).toBe("request changes");
+    expect(gate.querySelector(".tl-node-text code")?.textContent).toBe("head");
+    fireEvent.click(within(gate).getByRole("button", { name: "Merge gate context" }));
+    expect(onViewArtifact).toHaveBeenCalledWith("merge-context-a1.md", "Merge gate context");
+    const section = gate.querySelector<HTMLElement>("details.tl-details")!;
+    expect(section.querySelector("summary")?.textContent).toBe("PR comment dispositions (2)");
+    expect(section.querySelectorAll(".tl-details-body li")).toHaveLength(2);
+    expect(within(section).getByRole("link", { name: "thread-1" }).getAttribute("href")).toBe("https://github.com/o/r/pull/7#r1");
+    expect(section.querySelectorAll("a")).toHaveLength(1);
+    expect(section.textContent).toContain("review-2 @bob disagreed — No");
+    // A step without a summary renders as a bare row.
+    expect(row("Cleanup").querySelector(".md-content, .tl-node-body")).toBeNull();
+    // Consecutive steps group under a button of spans and reveal their summaries when expanded.
+    const groupBtn = screen.getByRole("button", { name: /Post PR replies.*×2/i });
+    expect(groupBtn.querySelector("div")).toBeNull();
+    fireEvent.click(groupBtn);
+    expect(screen.getByText("thread-9")).toBeTruthy();
+    // Code review <=3 inline; HTML review >3 collapsible with sanitized page_url.
+    expect(screen.getByText("a.ts:3")).toBeTruthy();
+    expect(screen.getByText("const x = 1")).toBeTruthy();
+    expect(screen.getByText("Show 4 comments")).toBeTruthy();
+    expect(screen.getByText("javascript:alert(1)").closest("a")).toBeNull();
+    expect(screen.getByRole("link", { name: "https://example.com/p" })).toBeTruthy();
+    expect(container.textContent).not.toContain("`");
   });
 });

@@ -13,10 +13,11 @@ from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 from typing import Any, cast
+from uuid import UUID
 
 import pytest
 from jinja2 import UndefinedError
-from pydantic import ValidationError
+from pydantic import AnyHttpUrl, ValidationError
 
 from castle_steward_coding import (
     CODE_AND_SHIP_WORKFLOW,
@@ -93,6 +94,7 @@ from castle_steward_engine import (
     AvailableAgent,
     Engine,
     JobStateError,
+    NodeSummary,
     QuotaReading,
     QuotaSnapshot,
     TurnFailedError,
@@ -395,6 +397,19 @@ def _sync_gh_head(gh_file: Path, sha: str, *, merge_state: str | None = None) ->
     tmp.replace(gh_file)
 
 
+def _node_summaries(eng: Engine, jid: UUID) -> dict[str, list[NodeSummary]]:
+    """Return each node's recorded summaries, requiring that no summary callback failed."""
+    evs = eng.events(jid)
+    assert not [
+        e for e in evs if isinstance(e, events.JobWarningEvent) and e.code == "node_summary_failed"
+    ]
+    recorded: dict[str, list[NodeSummary]] = {}
+    for e in evs:
+        if isinstance(e, (events.StepEvent, events.TurnCompletedEvent)) and e.summary is not None:
+            recorded.setdefault(e.node, []).append(e.summary)
+    return recorded
+
+
 def test_setup_filters_session_mcp_and_idempotent_already_merged_replay(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -589,6 +604,60 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
         ]
         assert all(not c.is_continue for c in orch_calls)
         assert len({c.handle for c in orch_calls}) == 2
+        # Each node that ran recorded its summary on its own completion event.
+        d = _node_summaries(eng, jid)
+        first, head = f"`{code_revs[0]['head_sha'][:7]}`", f"`{attempt['head_sha'][:7]}`"
+        assert {node: [s.summary for s in recorded] for node, recorded in d.items()} == {
+            "resolve_setup": [
+                "Orchestrator: gemini-4-neon-high · Human review: off · Auto-merge: on"
+                " · Simplify >50 lines"
+            ],
+            "coordinate": ["`medium` · `feat/task`"],
+            "prepare_worktree": ["reused"],
+            "assign_agents": [
+                "Coder: sol_high (gpt-6.2-sol high) · Simplifier: fable_high (fable high)"
+                " · Reviewers: opus_high (opus high), grok (grok-4.7 xhigh)"
+            ],
+            "record_baseline": [f"base `{baseline_sha[:7]}`"],
+            "implement": [f"{first} · `1f +1/-0`"],
+            "review_code": [*["**Changes requested** · 1 blocking"] * 2, *["**Approved**"] * 2],
+            "collect_code_reviews": ["0/2 approved · 2 blocking", "2/2 approved"],
+            "address_review": ["2 fixed · 0 deferred · 0 disagreed"],
+            "simplify_gate": ["`1f +1/-0` (1 line vs >50) · skipped"],
+            "ship_pr": [f"{head} · PR #42"],  # No readiness check has reported the PR URL yet
+            "check_readiness": ["**Ready**"],
+            "merge_gate": ["**merge**"],
+            "merge_exact_head": [f"**Merged** · {head}"],
+            "verify_merge": ["`1f +1/-0` · 2 commits"],
+            "cleanup": ["cleaned `feat/task`"],
+        }
+        finding_ids = [f["id"] for r in code_revs[:2] for f in r["blocking_findings"]]
+        assert d["coordinate"][0].body == "small" and d["review_code"][0].body == "nit"
+        assert d["prepare_worktree"][0].links == (waits.File(path=repo, label="Worktree"),)
+        assert [
+            s.model_dump(include={"details"}) for s in (d["review_code"][0], *d["address_review"])
+        ] == [
+            {
+                "details": {
+                    "label": "Findings (1)",
+                    "body": f"- `{finding_ids[0]}` **blocking** — tighten check",
+                }
+            },
+            {
+                "details": {
+                    "label": "Finding dispositions (2)",
+                    "body": "\n".join(f"- `{i}` **fixed**" for i in finding_ids),
+                }
+            },
+        ]
+        pr_url = AnyHttpUrl("https://example.test/pr/42")
+        assert d["check_readiness"][0].links == (waits.Link(url=pr_url, label="PR #42"),)
+        assert d["verify_merge"][0].links == (waits.Link(url=pr_url, label="PR #42 merged"),)
+        assert d["merge_gate"][0] == NodeSummary(
+            summary="**merge**",
+            body="ready",
+            links=(waits.Artifact(name="merge-context-a1.md", label="Merge gate context"),),
+        )
 
 
 def test_clean_code_reviews_skip_address_and_preserve_non_blocking(
@@ -2464,6 +2533,44 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
         )
         assert ws.pr_comments == PrCommentCounts(total=2, fixed=1, disagreed=1)
         assert ws.commit_count == 1 and ws.final_diff == DiffStats(files=1, added=1, deleted=1)
+        d = _node_summaries(eng, jid)
+        assert d["resolve_ship_setup"][0].summary == (
+            "Orchestrator: gemini-4-neon-high · Auto-merge: on · PR #51"
+        )
+        assert [s.summary for s in d["check_readiness"]] == [
+            "**Ready** · 2 open comments",
+            "**Ready**",
+            "**Ready** · 1 open comment",
+            *["**Ready**"] * 2,
+        ]
+        assert [s.summary for s in d["merge_gate"]] == [
+            *["**merge**", "**request human approval**"] * 2
+        ]
+        thread = "[thread-101](https://example.test/c/101) @alice `app.py:1`"
+        assert [s.model_dump(exclude={"body", "links"}) for s in d["resolve_pr_feedback"]] == [
+            {
+                "summary": "0 fixed · 1 deferred · 1 disagreed",
+                "details": {
+                    "label": "PR comment dispositions (2)",
+                    "body": f"- {thread} **deferred** — later\n"
+                    "- [review-201](https://example.test/r/201) @bob **disagreed** — clear",
+                },
+            },
+            {
+                "summary": "1 fixed · 0 deferred · 0 disagreed",
+                "details": {
+                    "label": "PR comment dispositions (1)",
+                    "body": f"- {thread} **fixed**",
+                },
+            },
+        ]
+        # A no-op reply round records nothing.
+        assert [s.summary for s in d["post_pr_replies"]] == [
+            *["`thread-101`", "`review-201`", "`thread-101`"]
+        ]
+        assert d["ship_pr"][0].summary == f"`{heads[-1][:7]}`" and d["ship_pr"][0].links == (
+            waits.Link(url=AnyHttpUrl("https://example.test/pr/51"), label="PR #51"),
+        )
 
     # Fix instructions expire after a reply-only round, and optional feedback can be deferred.
     r_esc, _, gh_esc, ship_esc = _ship_fixture(
@@ -2668,6 +2775,19 @@ def test_human_code_review_skip_approve_and_comments_follow_up(
             orch_calls = [c for c in al.calls if c.role == "orchestrator"]
             assert len({c.handle for c in orch_calls}) == len(orch_calls)
             assert all(not c.is_continue for c in orch_calls)
+            d = _node_summaries(eng, jid)
+            assert d["address_human_review"] == [
+                NodeSummary(summary=f"`{heads[1][:7]}`", body="Renamed variable")
+            ]
+            yes_no = {True: "yes", False: "no"}
+            assert d["triage_human_follow_up"][0].summary == (
+                f"Code review: {yes_no[needs_cr]} · Human review: {yes_no[needs_hr]}"
+            )
+            # The simplify gate measures only the initial revision, not the follow-up re-review.
+            assert [s.summary for s in d["simplify_gate"]] == [
+                "`1f +1/-0` (1 line vs >50) · skipped",
+                "skipped (initial revision only)",
+            ][: 1 + needs_cr]
 
     _run_ship_comments("hcr-small", needs_cr=False, needs_hr=False)
     _run_ship_comments("hcr-big", needs_cr=True, needs_hr=True)
@@ -3210,6 +3330,8 @@ def test_pr_decision_merge_certifies_snapshot_and_handles_pending_timeout(
 
 
 def test_simplify_pass_threshold_and_behavior(tmp_path: Path) -> None:
+    recorded: dict[str, list[str | None]] = {}
+
     def _run(
         name: str, *, lines: int, review_lines: int = 0, simplify_edits: bool
     ) -> tuple[CodingWorkflowStats, int, str, str]:
@@ -3271,6 +3393,8 @@ def test_simplify_pass_threshold_and_behavior(tmp_path: Path) -> None:
             assert all(a == assigned for a in simplify_agents)
             stats = CodingWorkflowStats.model_validate(eng.stats()[0].workflow_stats)
             assert stats.simplifier_model == assigned.model
+            d = _node_summaries(eng, jid)
+            recorded[name] = [s.summary for s in (*d["simplify_gate"], *d.get("simplify_pass", []))]
             return stats, len(simplify_agents), pre_simplify_head, final_head
 
     # <= 50 net lines skips simplify_pass entirely
@@ -3293,6 +3417,14 @@ def test_simplify_pass_threshold_and_behavior(tmp_path: Path) -> None:
     assert trim.post_simplify_diff == trim.final_diff == DiffStats(files=2, added=31, deleted=0)
     assert (trim.commit_count, trim.stage1_review_rounds) == (3, 2)
     assert (trim.stage1_findings.blocking, trim.stage1_findings.fixed) == (1, 1)
+    assert recorded == {
+        "small": ["`1f +50/-0` (50 lines vs >50) · skipped"],
+        "noop": ["`1f +51/-0` (51 lines vs >50) · → simplify", "unchanged"],
+        "trim": [
+            "`2f +60/-0` (60 lines vs >50) · → simplify",
+            "`2f +60/-0` → `2f +31/-0` (-29 lines)",
+        ],
+    }
 
 
 def test_unstable_readiness_ignores_failing_non_required_checks(

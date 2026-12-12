@@ -1,4 +1,15 @@
-import type { AgentSpec, DiffStats, JobStatus, JobSummary, PendingWait, Phase, RunEvent } from "./types";
+import type {
+  AgentSpec,
+  CodeComment,
+  DiffStats,
+  JobStatus,
+  JobSummary,
+  NodeSummary,
+  PendingWait,
+  Phase,
+  RunEvent,
+  TurnUsage,
+} from "./types";
 import type { SortBy } from "./view-types";
 
 export const TERMINAL = new Set(["completed", "abandoned"]);
@@ -120,6 +131,75 @@ export function formatSeconds(totalSeconds: number): string {
 
 export function formatCost(usd: number | null): string {
   return usd === null ? "\u2014" : `$${usd.toFixed(2)}`;
+}
+
+export function formatTokenCount(count: number): string {
+  if (count >= 999_950) return `${(count / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
+  if (count >= 1_000) return `${(count / 1_000).toFixed(1).replace(/\.0$/, "")}k`;
+  return String(Math.round(count));
+}
+
+export function formatTurnCost(
+  usage: TurnUsage | null | undefined,
+): { label: string; title: string } | null {
+  if (!usage || usage.cost_usd == null || !Number.isFinite(usage.cost_usd)) return null;
+  const estimated = usage.cost_kind === "estimated_api_equivalent";
+  const label = `${estimated ? "~" : ""}$${usage.cost_usd.toFixed(2)}`;
+  const kindLabel = estimated
+    ? "Estimated API-equivalent cost"
+    : usage.cost_kind === "provider_reported"
+      ? "Provider-reported cost"
+      : usage.cost_kind || "Reported cost";
+  const exact = usage.cost_usd > 0 && usage.cost_usd < 0.01 ? ` ($${usage.cost_usd.toFixed(4)})` : "";
+  return { label, title: `${kindLabel}${exact} · model: ${usage.model}` };
+}
+
+export function formatTurnTokens(
+  usage: TurnUsage | null | undefined,
+): { label: string; title: string } | null {
+  if (!usage) return null;
+  const uncached = usage.input_tokens;
+  const cached = usage.cached_input_tokens ?? 0;
+  const cacheWrite = usage.cache_creation_tokens ?? 0;
+  const totalInput = uncached + cached + cacheWrite;
+  const output = usage.output_tokens;
+  let inPart = `${formatTokenCount(totalInput)} in`;
+  if (cached > 0 && totalInput > 0) {
+    const pct = Math.round((cached / totalInput) * 100);
+    inPart += ` (${pct === 0 ? "<1%" : `${pct}%`} cached)`;
+  }
+  const fmt = (n: number) => n.toLocaleString("en-US");
+  const titleParts = [`Input: ${fmt(totalInput)}`];
+  if (usage.cached_input_tokens != null || usage.cache_creation_tokens != null) {
+    const breakdown = [`${fmt(uncached)} uncached`];
+    if (usage.cached_input_tokens != null) breakdown.push(`${fmt(cached)} cached`);
+    if (usage.cache_creation_tokens != null) breakdown.push(`${fmt(cacheWrite)} cache write`);
+    titleParts[0] += ` (${breakdown.join(", ")})`;
+  }
+  titleParts.push(`Output: ${fmt(output)}`);
+  if (usage.model) titleParts.push(`Model: ${usage.model}`);
+  return {
+    label: `${inPart} · ${formatTokenCount(output)} out`,
+    title: titleParts.join(" · "),
+  };
+}
+
+export function formatCodeCommentLocation(comment: CodeComment): string {
+  const path = comment.path?.trim();
+  if (!path) return "General";
+  let loc = path;
+  if (comment.start_line != null) {
+    loc +=
+      comment.end_line != null && comment.end_line !== comment.start_line
+        ? `:${comment.start_line}-${comment.end_line}`
+        : `:${comment.start_line}`;
+  }
+  if (comment.side) loc += ` (${comment.side})`;
+  return loc;
+}
+
+export function plural(count: number, noun: string): string {
+  return `${count} ${noun}${Math.abs(count) === 1 ? "" : "s"}`;
 }
 
 export function formatDiffStats(diff: DiffStats | null): string {
@@ -264,6 +344,7 @@ export interface TimelineStepItem {
   startedAt: string;
   endedAt: string | null;
   status: "running" | "completed" | "failed" | "interrupted";
+  summary: NodeSummary | null;
 }
 
 export interface TimelineTurnItem {
@@ -282,6 +363,8 @@ export interface TimelineTurnItem {
   outcome: string | null;
   error: string | null;
   errorKind: string | null;
+  usage: TurnUsage | null;
+  summary: NodeSummary | null;
 }
 
 export interface TimelineStepGroupItem {
@@ -334,6 +417,7 @@ export function buildTimelineItems(events: RunEvent[]): TimelineItem[] {
         startedAt: ev.ts,
         endedAt: null,
         status: "running",
+        summary: null,
       };
       items.push(item);
       openSteps.set(ev.node, item);
@@ -344,6 +428,7 @@ export function buildTimelineItems(events: RunEvent[]): TimelineItem[] {
       if (open) {
         open.endedAt = ev.ts;
         open.status = "completed";
+        open.summary = ev.summary ?? null;
         openSteps.delete(ev.node);
       } else {
         items.push({
@@ -355,6 +440,7 @@ export function buildTimelineItems(events: RunEvent[]): TimelineItem[] {
           startedAt: ev.ts,
           endedAt: ev.ts,
           status: "completed",
+          summary: ev.summary ?? null,
         });
       }
       continue;
@@ -385,6 +471,8 @@ export function buildTimelineItems(events: RunEvent[]): TimelineItem[] {
         outcome: null,
         error: null,
         errorKind: null,
+        usage: null,
+        summary: null,
       };
       items.push(item);
       openTurns.set(key, item);
@@ -399,6 +487,8 @@ export function buildTimelineItems(events: RunEvent[]): TimelineItem[] {
         open.outcome = ev.outcome;
         open.error = ev.error ?? null;
         open.errorKind = ev.error_kind ?? null;
+        open.usage = ev.usage ?? null;
+        open.summary = ev.summary ?? null;
         openTurns.delete(key);
       } else {
         items.push({
@@ -417,6 +507,8 @@ export function buildTimelineItems(events: RunEvent[]): TimelineItem[] {
           outcome: ev.outcome,
           error: ev.error ?? null,
           errorKind: ev.error_kind ?? null,
+          usage: ev.usage ?? null,
+          summary: ev.summary ?? null,
         });
       }
       continue;

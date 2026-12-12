@@ -7,7 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from castle_steward_coding import code, github, models, review, ship, worktree
+from castle_steward_coding import code, github, models, review, ship, summaries, worktree
 from castle_steward_engine import END, Graph, JobInfo, JobLabel, Workflow, waits
 
 
@@ -60,7 +60,7 @@ def build_single_agent_code_graph[S: models.CodeStateBase](
 
 def _build_ship_graph() -> Graph[models.ShipState]:
     g: Graph[models.ShipState] = Graph()
-    g.step("resolve_ship_setup", code.step_resolve_ship_setup)
+    g.step("resolve_ship_setup", code.step_resolve_ship_setup, summary=summaries.resolve_setup)
     ship.add_ship_stage(g)
     g.entry("resolve_ship_setup")
     g.branch(

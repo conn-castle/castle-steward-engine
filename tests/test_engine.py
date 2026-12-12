@@ -24,6 +24,7 @@ from castle_steward_engine import (
     END,
     AgentSpec,
     CostKind,
+    DetailSection,
     Engine,
     EngineError,
     Graph,
@@ -32,6 +33,7 @@ from castle_steward_engine import (
     JobInfo,
     JobNotFoundError,
     JobStateError,
+    NodeSummary,
     QuotaReading,
     QuotaSnapshot,
     Role,
@@ -1671,3 +1673,86 @@ def test_other_version_job_ownership_gate_summary_and_tolerant_reply(tmp_path: P
     with Engine(state_dir=st_dir, workflows={}, create=False, installed_version="2.0.0") as v2:
         assert v2.run(jid).phase == "completed"
         assert v2.abandon(jid2).phase == "abandoned"
+
+
+def test_node_summary_recorded_on_completion_events_and_failures_warn(tmp_path: Path) -> None:
+    def boom(_state: DemoState, _update: dict[str, Any]) -> NodeSummary:
+        raise RuntimeError("bad summary")
+
+    def crash(_state: DemoState, _result: StepChoice) -> dict[str, Any]:
+        raise RuntimeError("then blew up")
+
+    full = NodeSummary(
+        summary="**ok** · `hi`",
+        body="Because.",
+        details=DetailSection(label="Items (1)", body="- one"),
+        links=(waits.Link(url=AnyHttpUrl("https://example.test/pr/1"), label="PR #1"),),
+    )
+    g: Graph[DemoState] = Graph()
+    g.step("ok", lambda _s, _j: {"note": "hi"}, summary=lambda _s, _u: full)
+    g.step("none", lambda _s, _j: {}, summary=lambda _s, _u: None)
+    g.step("empty", lambda _s, _j: {}, summary=lambda _s, _u: NodeSummary())
+    g.step("boom", lambda _s, _j: {}, summary=boom)
+    g.step("untyped", lambda _s, _j: {}, summary=lambda _s, _u: {"summary": "x"})  # type: ignore[arg-type, return-value]
+    g.agent(
+        "act",
+        role=LEAD,
+        expects=StepChoice,
+        ask=lambda _s: Turn(session="lead", prompt="go", agent=SPEC, workdir=tmp_path),
+        then=crash,
+        summary=lambda s, r: NodeSummary(summary=f"{s.note} -> {r.note}"),
+    )
+    g.entry("ok").edge("ok", "none").edge("none", "empty").edge("empty", "boom")
+    g.edge("boom", "untyped").edge("untyped", "act").edge("act", END)
+    wf = Workflow("summary", DemoInput, DemoState, g)
+    usage = TurnUsage(
+        model="m",
+        input_tokens=10,
+        output_tokens=5,
+        cost_usd=0.01,
+        cost_kind=CostKind.PROVIDER_REPORTED,
+    )
+    asked = False
+
+    def handler(ctx: FakeTurnContext) -> FakeTurnOutcome:
+        nonlocal asked
+        if not asked:
+            asked = True
+            ctx.call_tool("ask", {"questions": [{"prompt": "ok?"}]})
+        else:
+            ctx.call_tool("submit_choice", {"go": True, "note": "finish"})
+        return FakeTurnOutcome(usage=usage)
+
+    with Engine(
+        state_dir=tmp_path / "st",
+        agent_layer=FakeAgentLayer({"summary": wf}, handler),
+        workflows={"summary": wf},
+    ) as eng:
+        jid = eng.start("summary", {}).job_id
+        wait = eng.run(jid).pending_waits[0]
+        eng.reply(jid, wait.wait_id, {"answers": [{"text": "yes"}]})
+        with pytest.raises(RuntimeError, match="then blew up"):
+            eng.run(jid)
+        evs = eng.events(jid)
+
+    # A step's summary round-trips; empty ones are dropped; a failing or mistyped callback warns.
+    steps = {e.node: e.summary for e in evs if e.type == "step_completed"}
+    assert steps == {"ok": full, "none": None, "empty": None, "boom": None, "untyped": None}
+    assert all(e.summary is None for e in evs if e.type == "step_started")
+    warned = {
+        e.node: e.message
+        for e in evs
+        if isinstance(e, events.JobWarningEvent) and e.code == "node_summary_failed"
+    }
+    assert warned.keys() == {"boom", "untyped"} and "bad summary" in warned["boom"]
+    # Only the submission carries a summary, and its cost record is written before `then` crashes.
+    question, submission = (e for e in evs if isinstance(e, events.TurnCompletedEvent))
+    assert (question.outcome, question.summary) == (events.TurnOutcome.QUESTION, None)
+    assert (submission.outcome, submission.usage) == (events.TurnOutcome.SUBMISSION, usage)
+    assert submission.summary == NodeSummary(summary="hi -> finish")
+
+    # Records written by another engine version replay without a summary or with unknown fields.
+    stored = submission.model_dump(mode="json", exclude={"summary"}) | {"future_field": 1}
+    assert events.parse_run_event(json.dumps(stored)).summary is None  # type: ignore[union-attr]
+    stored["summary"] = {"summary": "x", "future_field": 1}
+    assert events.parse_run_event(json.dumps(stored)).summary == NodeSummary(summary="x")  # type: ignore[union-attr]

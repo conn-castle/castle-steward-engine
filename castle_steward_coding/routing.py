@@ -334,6 +334,17 @@ def select_simplifier(
     return None
 
 
+def should_simplify(
+    *,
+    revision: int,
+    has_simplifier: bool,
+    diff_lines: int | None,
+    min_lines: int,
+) -> bool:
+    """Return True iff the post-review simplify pass should run."""
+    return revision == 0 and has_simplifier and diff_lines is not None and diff_lines > min_lines
+
+
 def assign_agents(
     *,
     difficulty: Difficulty,

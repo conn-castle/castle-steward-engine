@@ -45,7 +45,7 @@ from castle_steward_engine.status import (
     TurnStatus,
 )
 from castle_steward_engine.store import SessionRecord, Store, TurnRecord, utc_now
-from castle_steward_engine.workflow import AgentNode, Turn, Workflow
+from castle_steward_engine.workflow import AgentNode, NodeSummary, Turn, Workflow
 
 
 def make_turn_key(task_id: str, turn_index: int) -> str:
@@ -166,6 +166,7 @@ def _emit_turn_event(
     error: str | None = None,
     error_kind: ErrorKind | None = None,
     usage: TurnUsage | None = None,
+    summary: NodeSummary | None = None,
 ) -> None:
     store.append_event(
         job_id,
@@ -182,6 +183,7 @@ def _emit_turn_event(
         error_kind=error_kind,
         al_invocation_id=turn.al_invocation_id or None,
         usage=usage,
+        summary=summary,
     )
 
 
@@ -194,6 +196,7 @@ def emit_turn_completed(
     outcome: TurnOutcome,
     error: str | None = None,
     error_kind: ErrorKind | None = None,
+    summary: NodeSummary | None = None,
 ) -> None:
     if executed_turn is None:
         return
@@ -208,6 +211,7 @@ def emit_turn_completed(
         error=error,
         error_kind=error_kind,
         usage=executed_turn.usage,
+        summary=summary,
     )
 
 

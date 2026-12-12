@@ -6,7 +6,17 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from castle_steward_coding import github, models, prompts, review, routing, ship, tools, worktree
+from castle_steward_coding import (
+    github,
+    models,
+    prompts,
+    review,
+    routing,
+    ship,
+    summaries,
+    tools,
+    worktree,
+)
 from castle_steward_coding import waits as coding_waits
 from castle_steward_coding.roles import (
     CODER,
@@ -228,17 +238,17 @@ def _step_simplify_gate(state: models.CodeStateBase, _job: JobInfo) -> dict[str,
 
 
 def _route_simplify_gate(state: models.CodeStateBase) -> str:
-    if state.revision != 0:
-        return "proceed"
     rev = revision_of(state)
-    threshold = setup_of(state).config.simplify_min_lines
-    if (
-        state.simplifier_agent() is not None
-        and rev.pre_simplify_diff is not None
-        and rev.pre_simplify_diff.total > threshold
-    ):
-        return "simplify"
-    return "proceed"
+    return (
+        "simplify"
+        if routing.should_simplify(
+            revision=state.revision,
+            has_simplifier=state.simplifier_agent() is not None,
+            diff_lines=rev.pre_simplify_diff.total if rev.pre_simplify_diff is not None else None,
+            min_lines=setup_of(state).config.simplify_min_lines,
+        )
+        else "proceed"
+    )
 
 
 def _simplifier_agent(state: models.CodeStateBase) -> AgentSpec:
@@ -304,7 +314,7 @@ def add_code_stage[S: models.CodeStateBase](
     safe_worktree: bool = True,
     require_mirror: bool = False,
 ) -> None:
-    g.step("resolve_setup", resolve_setup)
+    g.step("resolve_setup", resolve_setup, summary=summaries.resolve_setup)
     g.agent(
         "coordinate",
         role=ORCHESTRATOR,
@@ -317,14 +327,16 @@ def add_code_stage[S: models.CodeStateBase](
             allowed_skills=setup_of(s).config.allowed_skills.orchestrator,
         ),
         then=lambda _s, r: {"coordination": r},
+        summary=summaries.coordinate,
     )
     if safe_worktree:
         g.step(
             "prepare_worktree",
             lambda s, j: _step_prepare_worktree(s, j, require_mirror=require_mirror),
+            summary=summaries.prepare_worktree,
         )
-    g.step("assign_agents", assign_agents)
-    g.step("record_baseline", _step_record_baseline)
+    g.step("assign_agents", assign_agents, summary=summaries.assign_agents)
+    g.step("record_baseline", _step_record_baseline, summary=summaries.record_baseline)
     g.agent(
         "implement",
         role=CODER,
@@ -339,6 +351,7 @@ def add_code_stage[S: models.CodeStateBase](
             safe_worktree=safe_worktree,
         ),
         then=lambda s, r: replace_latest_revision(s, head_sha=r.head_sha),
+        summary=summaries.implement,
     )
     review_exit = "simplify_gate" if enable_simplify else after_review
     review.add_code_review_loop(
@@ -351,7 +364,7 @@ def add_code_stage[S: models.CodeStateBase](
     if on_review_limit == review.STUCK_REVIEW_NODE:
         review.add_review_escalation(g, after_review=review_exit)
     if enable_simplify:
-        g.step("simplify_gate", _step_simplify_gate)
+        g.step("simplify_gate", _step_simplify_gate, summary=summaries.simplify_gate)
         g.agent(
             "simplify_pass",
             role=CODER,
@@ -366,6 +379,7 @@ def add_code_stage[S: models.CodeStateBase](
                 safe_worktree=safe_worktree,
             ),
             then=_on_simplified,
+            summary=summaries.simplify_pass,
         )
 
     g.entry("resolve_setup")
@@ -402,6 +416,7 @@ def add_human_code_review_stage[S: models.CodeState](
         expects=tools.HumanReviewResponse,
         ask=_address_human_review_turn,
         then=_on_human_review_response,
+        summary=summaries.address_human_review,
     )
     g.agent(
         "triage_human_follow_up",
@@ -415,6 +430,7 @@ def add_human_code_review_stage[S: models.CodeState](
             allowed_skills=setup_of(s).config.allowed_skills.orchestrator,
         ),
         then=lambda s, r: replace_latest_revision(s, human_triage=r),
+        summary=summaries.triage_human_follow_up,
     )
     g.branch(
         "human_review_gate",

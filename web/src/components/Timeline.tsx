@@ -1,20 +1,34 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { safeHref } from "../api";
 import {
   buildTimelineItems,
   formatAgentModel,
   formatClock,
+  formatCodeCommentLocation,
   formatDuration,
   formatOutcomeLabel,
   formatSessionLabel,
+  formatTurnCost,
+  formatTurnTokens,
   getReplyableWaits,
   humanizeNode,
   type TimelineItem,
   type TimelineStepGroupItem,
   waitStepLabel,
 } from "../format";
-import type { Answer, JobStatus, JobWarningEvent, Question, RunEvent, Wait } from "../types";
+import type {
+  Answer,
+  CodeComment,
+  HtmlComment,
+  JobStatus,
+  JobWarningEvent,
+  NodeSummary,
+  Question,
+  RunEvent,
+  Wait,
+} from "../types";
 import { Markdown } from "./Markdown";
-import { RefItem, RefList, WarnIcon } from "./Shared";
+import { ExtLinkIcon, RefItem, RefList, WarnIcon } from "./Shared";
 
 const STEP_ICONS: Record<string, string> = {
   done: "\u2713",
@@ -117,6 +131,113 @@ function WarningRow({ warnings }: { warnings: JobWarningEvent[] }) {
   );
 }
 
+function ReviewReplyComments({
+  comments,
+  kind,
+}: {
+  comments: CodeComment[] | HtmlComment[];
+  kind: "code_review" | "html_review";
+}) {
+  if (comments.length === 0) return null;
+  const list = (
+    <div className="reply-comments">
+      {comments.map((comment, idx) => {
+        if (kind === "code_review") {
+          const c = comment as CodeComment;
+          const quote = c.selected_text?.trim();
+          return (
+            <div key={idx} className="reply-comment">
+              <div className="reply-comment-head">
+                <span className="reply-comment-loc">{formatCodeCommentLocation(c)}</span>
+              </div>
+              {quote && <pre className="reply-comment-quote">{quote}</pre>}
+              <Markdown text={c.body} className="reply-comment-body" />
+            </div>
+          );
+        }
+        const c = comment as HtmlComment;
+        const urlHref = c.page_url ? safeHref(c.page_url) : null;
+        const quote = c.selected_text?.trim();
+        const hasAnchors = Boolean(
+          c.selector?.trim() || c.page_url?.trim() || (c.iframe_path && c.iframe_path.length > 0),
+        );
+        return (
+          <div key={idx} className="reply-comment">
+            {hasAnchors && (
+              <div className="reply-comment-head">
+                {c.selector?.trim() && <span className="reply-comment-loc">{c.selector.trim()}</span>}
+                {c.page_url?.trim() &&
+                  (urlHref ? (
+                    <a
+                      className="reply-comment-loc ext-link"
+                      href={urlHref}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      <span>{c.page_url.trim()}</span>
+                      <ExtLinkIcon />
+                    </a>
+                  ) : (
+                    <span className="reply-comment-loc">{c.page_url.trim()}</span>
+                  ))}
+                {c.iframe_path && c.iframe_path.length > 0 && (
+                  <span className="reply-comment-loc">iframe: {c.iframe_path.join(" > ")}</span>
+                )}
+              </div>
+            )}
+            {quote && <pre className="reply-comment-quote">{quote}</pre>}
+            <Markdown text={c.body} className="reply-comment-body" />
+          </div>
+        );
+      })}
+    </div>
+  );
+  if (comments.length <= 3) return list;
+  return (
+    <details className="reply-comments-details">
+      <summary className="reply-comments-summary">
+        <span className="tl-group-caret" aria-hidden="true" />
+        <span>Show {comments.length} comments</span>
+      </summary>
+      {list}
+    </details>
+  );
+}
+
+/** Renders what a node recorded on its completion event: headline and links, then a body. */
+function NodeSummaryView({
+  summary,
+  job,
+  onViewArtifact,
+}: {
+  summary: NodeSummary | null;
+  job: JobStatus | null;
+  onViewArtifact: (name: string, label: string) => void;
+}) {
+  if (!summary) return null;
+  const { body, details } = summary;
+  return (
+    <>
+      {summary.summary && <Markdown text={summary.summary} className="tl-inline-md" />}
+      <RefList refs={summary.links} job={job} onViewArtifact={onViewArtifact} />
+      {(body || details) && (
+        <div className="tl-node-body">
+          {body && <Markdown text={body} className="tl-node-text" />}
+          {details && (
+            <details className="tl-details">
+              <summary className="tl-details-summary">
+                <span className="tl-group-caret" aria-hidden="true" />
+                <span>{details.label}</span>
+              </summary>
+              <Markdown text={details.body} className="tl-details-body" />
+            </details>
+          )}
+        </div>
+      )}
+    </>
+  );
+}
+
 function StepGroupRow({
   item,
   job,
@@ -212,9 +333,11 @@ function TimelineRow({
         <span className="tl-icon">{STEP_ICONS[tone]}</span>
         <span className="tl-step-name">{humanizeNode(item.node)}</span>
         {item.nodeTotal > 1 && <span className="tl-chip round">Round {item.round}</span>}
-        <span className="tl-spacer" />
-        {statusLabel && <span className="tl-dur">{statusLabel}</span>}
-        <span className="tl-time">{formatClock(item.startedAt)}</span>
+        <NodeSummaryView summary={item.summary} job={job} onViewArtifact={onViewArtifact} />
+        <span className="tl-step-right">
+          {statusLabel && <span className="tl-dur">{statusLabel}</span>}
+          <span className="tl-time">{formatClock(item.startedAt)}</span>
+        </span>
       </div>
     );
   }
@@ -233,6 +356,8 @@ function TimelineRow({
     const dur = item.endedAt ? formatDuration(item.startedAt, item.endedAt) : "running\u2026";
     const outcomeText = formatOutcomeLabel(item.status, item.outcome, item.errorKind);
     const showErr = Boolean(item.error && item.status !== "cancelled");
+    const costInfo = formatTurnCost(item.usage);
+    const tokenInfo = formatTurnTokens(item.usage);
     return (
       <div className={`tl-card ${tone}`} title={item.node}>
         <div className="tl-card-head">
@@ -256,6 +381,17 @@ function TimelineRow({
           )}
           <span className="tl-chip model">{formatAgentModel(item.agent)}</span>
           <span className={`tl-chip outcome ${tone}`}>{outcomeText}</span>
+          {costInfo && (
+            <span className="tl-chip cost" title={costInfo.title}>
+              {costInfo.label}
+            </span>
+          )}
+          {tokenInfo && (
+            <span className="tl-chip tokens" title={tokenInfo.title}>
+              {tokenInfo.label}
+            </span>
+          )}
+          <NodeSummaryView summary={item.summary} job={job} onViewArtifact={onViewArtifact} />
         </div>
         {showErr && (
           <div className={`tl-err ${tone === "warn" ? "warn" : ""}`}>
@@ -421,6 +557,9 @@ function TimelineRow({
                   r.comments.length > 0 &&
                   ` · ${r.comments.length} comment${r.comments.length === 1 ? "" : "s"}`}
                 {r.summary && <Markdown text={r.summary} className="bubble-detail" />}
+                {r.comments && r.comments.length > 0 && (
+                  <ReviewReplyComments comments={r.comments} kind={r.type} />
+                )}
               </>
             )}
           </div>

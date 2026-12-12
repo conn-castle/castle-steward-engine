@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from castle_steward_coding import github, models, prompts, routing, tools, worktree
+from castle_steward_coding import github, models, prompts, routing, summaries, tools, worktree
 from castle_steward_coding import waits as coding_waits
 from castle_steward_coding.roles import (
     CODER,
@@ -231,12 +231,14 @@ def add_code_review_loop[S: models.WorkflowState](
         ),
         then=lambda item, r: {"code_reviews": [item.to_review(r)]},
         on_failed=_on_review_failed if allow_reviewer_fallback else None,
+        summary=summaries.review_code,
     )
     g.step(
         "collect_code_reviews",
         lambda s, j: _step_collect_code_reviews(
             s, j, allow_reviewer_fallback=allow_reviewer_fallback
         ),
+        summary=summaries.collect_code_reviews,
     )
     g.agent(
         "address_review",
@@ -244,6 +246,7 @@ def add_code_review_loop[S: models.WorkflowState](
         expects=tools.ReviewResponseSubmission,
         ask=lambda s: _address_review_turn(s, safe_worktree=safe_worktree),
         then=_on_review_response,
+        summary=summaries.address_review,
     )
     g.fan_out("dispatch_code_review", "review_code", models.CodeReviewItem, _code_review_items)
     g.edge("review_code", "collect_code_reviews")

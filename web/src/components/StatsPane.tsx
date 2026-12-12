@@ -5,6 +5,7 @@ import {
   formatDiffStats,
   formatSeconds,
   jobTitle,
+  plural,
   shortId,
   STATS_STATUS_LABELS,
   type StatsStatus,
@@ -26,7 +27,6 @@ interface StatsRow {
   status: StatsStatus;
 }
 
-const plural = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
 const formatDispositions = (c: { fixed: number; deferred: number; disagreed: number }) =>
   `${c.fixed} fix · ${c.deferred} def · ${c.disagreed} dis`;
 

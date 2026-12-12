@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from castle_steward_coding import github, models, prompts, tools, worktree
+from castle_steward_coding import github, models, prompts, summaries, tools, worktree
 from castle_steward_coding import waits as coding_waits
 from castle_steward_coding.roles import (
     CODER,
@@ -302,9 +302,10 @@ def add_ship_stage[S: models.ShipStateBase](g: Graph[S]) -> None:
             "pr": models.PullRequest.ship(s.pr, number=r.pr_number, head_sha=r.head_sha),
             **final_diff_update(s),
         },
+        summary=summaries.ship_pr,
     )
-    g.step("post_pr_replies", _step_post_pr_replies)
-    g.step("check_readiness", _step_check_readiness)
+    g.step("post_pr_replies", _step_post_pr_replies, summary=summaries.post_pr_replies)
+    g.step("check_readiness", _step_check_readiness, summary=summaries.check_readiness)
     g.agent(
         "merge_gate",
         role=ORCHESTRATOR,
@@ -317,6 +318,7 @@ def add_ship_stage[S: models.ShipStateBase](g: Graph[S]) -> None:
             allowed_skills=setup_of(s).config.allowed_skills.orchestrator,
         ),
         then=lambda s, r: {"pr": _pr(s).update_current(verdict=r)},
+        summary=summaries.merge_gate,
     )
     g.agent(
         "resolve_pr_feedback",
@@ -324,15 +326,16 @@ def add_ship_stage[S: models.ShipStateBase](g: Graph[S]) -> None:
         expects=tools.PrResolutionSubmission,
         ask=_resolve_pr_feedback_turn,
         then=_on_pr_resolution,
+        summary=summaries.resolve_pr_feedback,
     )
     g.wait(
         "ask_pr_decision",
         ask=coding_waits.ask_pr_decision,
         then=coding_waits.on_pr_decision,
     )
-    g.step("merge_exact_head", _step_merge_exact_head)
-    g.step("verify_merge", _step_verify_merge)
-    g.step("cleanup", _step_cleanup)
+    g.step("merge_exact_head", _step_merge_exact_head, summary=summaries.merge_exact_head)
+    g.step("verify_merge", _step_verify_merge, summary=summaries.verify_merge)
+    g.step("cleanup", _step_cleanup, summary=summaries.cleanup)
 
     g.edge("ship_pr", "post_pr_replies")
     g.branch(
