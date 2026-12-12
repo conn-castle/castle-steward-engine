@@ -1669,4 +1669,5 @@ def test_other_version_job_ownership_gate_summary_and_tolerant_reply(tmp_path: P
         v1.run(jid2)
 
     with Engine(state_dir=st_dir, workflows={}, create=False, installed_version="2.0.0") as v2:
+        assert v2.run(jid).phase == "completed"
         assert v2.abandon(jid2).phase == "abandoned"

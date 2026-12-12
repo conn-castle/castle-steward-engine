@@ -821,6 +821,13 @@ def test_supervisor_other_version_spawning_and_isolation(tmp_path: Path) -> None
             sup._try_spawn(jid)
             assert (jid in spawned) is expected
 
+        # Already-locked job (e.g. external CLI run) must not spawn a duplicate runner.
+        busy_j = _mk(sup.store)
+        with sup.store.job_lock(busy_j):
+            spawned.clear()
+            sup._try_spawn(busy_j)
+            assert spawned == []
+
     root, invoked, st2 = tmp_path / "install", tmp_path / "invoked.txt", tmp_path / "st2"
     stub_py = root / "versions/1.0.0/venv/bin/python"
     stub_py.parent.mkdir(parents=True)

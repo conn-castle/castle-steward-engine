@@ -232,7 +232,7 @@ class Supervisor:
         """
         if job.ended_at is not None or job.desired_state != DesiredState.ACTIVE:
             return False
-        if job.last_error is not None:
+        if job.last_error is not None or self.store.is_running(job.job_id):
             return False
         waits = self.store.list_waits(job.job_id)
         unanswered = [wait for wait in waits if wait.answered_at is None]

@@ -135,7 +135,6 @@ def install_wheel(install_dir: Path, *, wheel_path: Path, uv_executable: str = "
                     "--python",
                     str(venv_python),
                     "--no-deps",
-                    "--no-editable",
                     str(resolved_wheel),
                 ]
             )

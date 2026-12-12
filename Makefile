@@ -20,10 +20,11 @@ ui-check:                  ## check generated types, type-check, test, and build
 	pnpm --dir web run check
 
 wheel: ui-build            ## build a standalone wheel with bundled UI, requirements lock, and Python pin
-	rm -rf build castle_steward_engine/_install_meta
-	mkdir -p castle_steward_engine/_install_meta
-	uv export --frozen --no-dev --no-emit-project -o castle_steward_engine/_install_meta/requirements.txt
-	printf '%s\n' '$(PYTHON_VERSION)' > castle_steward_engine/_install_meta/python-version.txt
+	@set -eu; trap 'rm -rf castle_steward_engine/_install_meta' EXIT; \
+	rm -rf build castle_steward_engine/_install_meta; \
+	mkdir -p castle_steward_engine/_install_meta; \
+	uv export --frozen --no-dev --no-emit-project -o castle_steward_engine/_install_meta/requirements.txt; \
+	printf '%s\n' '$(PYTHON_VERSION)' > castle_steward_engine/_install_meta/python-version.txt; \
 	STEW_ENGINE_BUILD_VERSION="$(or $(STEW_ENGINE_BUILD_VERSION),0.1.0.dev$$(date -u +%Y%m%d%H%M%S))" uv build --wheel
 
 hooks: install             ## install the pre-commit and pre-push git hooks

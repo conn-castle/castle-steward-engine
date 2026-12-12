@@ -142,13 +142,13 @@ def _summarize_values(
     diff: CodeDiff | None = None
     try:
         diff = workflow.resolve_diff(values)
-    except ValidationError as exc:
-        logger.warning("Job %s diff omitted from checkpoint summary: %s", job_id, exc)
+    except Exception:
+        logger.exception("Job %s diff omitted from checkpoint summary", job_id)
     workflow_stats: dict[str, JsonValue] | None = None
     try:
         workflow_stats = workflow.resolve_stats(values)
-    except ValidationError as exc:
-        logger.warning("Job %s workflow stats omitted from checkpoint summary: %s", job_id, exc)
+    except Exception:
+        logger.exception("Job %s workflow stats omitted from checkpoint summary", job_id)
     return CheckpointSummary(
         next_nodes=list(next_nodes),
         live_wait_ids=list(live_wait_ids),
@@ -351,11 +351,15 @@ class Engine:
         if next_nodes == ["__start__"] and not values:
             return
         try:
+            live_wait_ids = _chunk_live_wait_ids(chunk)
+            if not live_wait_ids:
+                prior = _decode_checkpoint_summary(self.store.get_job(job_id))
+                live_wait_ids = list(prior.live_wait_ids) if prior is not None else []
             summary = _summarize_values(
                 workflow,
                 values,
                 next_nodes=next_nodes,
-                live_wait_ids=_chunk_live_wait_ids(chunk),
+                live_wait_ids=live_wait_ids,
                 job_id=job_id,
             )
             self.store.save_checkpoint_summary(job_id, summary)
@@ -658,24 +662,25 @@ class Engine:
 
     def _require_runnable(self, job_id: UUID) -> JobRecord:
         job = self.store.get_job(job_id)
-        if not self.owns_job_checkpoint(job):
-            raise EngineError(
-                f"Refusing to run job {job_id}: pinned to engine version "
-                f"{job.engine_version!r}, running version is {self._installed_version!r}"
-            )
         if job.desired_state != DesiredState.ACTIVE:
             raise JobStateError(
                 f"Cannot run job {job_id}: desired_state is {str(job.desired_state)!r} "
                 "(call resume first)"
             )
+        if job.ended_at is None and not self.owns_job_checkpoint(job):
+            raise EngineError(
+                f"Refusing to run job {job_id}: pinned to engine version "
+                f"{job.engine_version!r}, running version is {self._installed_version!r}"
+            )
         return job
 
     def _ended_run_result(self, job: JobRecord) -> RunResult:
         state: dict[str, JsonValue] | None = None
-        try:
-            state = self.read_checkpoint_state(job.job_id)
-        except (ValidationError, WorkflowNotFoundError) as exc:
-            logger.warning("Ended job %s checkpoint state unavailable: %s", job.job_id, exc)
+        if self.owns_job_checkpoint(job):
+            try:
+                state = self.read_checkpoint_state(job.job_id)
+            except (ValidationError, WorkflowNotFoundError) as exc:
+                logger.warning("Ended job %s checkpoint state unavailable: %s", job.job_id, exc)
         return _to_run_result(
             self._status_from_summary(job, running=False, summary=_decode_checkpoint_summary(job)),
             state,
