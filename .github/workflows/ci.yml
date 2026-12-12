@@ -11,6 +11,7 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -26,7 +27,6 @@ jobs:
           node-version: "24"
           cache: "pnpm"
           cache-dependency-path: web/pnpm-lock.yaml
-      # Latest uv, so it can download the tested CPython versions (older uv may not list them).
       - uses: astral-sh/setup-uv@v6
         with:
           version: latest
@@ -35,3 +35,87 @@ jobs:
           UV_PYTHON: ${{ matrix.python-version }}
       - run: make check
       - run: .venv/bin/pre-commit run --all-files --show-diff-on-failure
+
+  wheel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Compute release version
+        id: version
+        run: |
+          set -euo pipefail
+          if [ "$(git rev-parse --is-shallow-repository)" != "false" ]; then
+            echo "Error: shallow clone detected; full history is required." >&2
+            exit 1
+          fi
+          echo "version=0.1.$(git rev-list --count HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.28.6
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+          cache-dependency-path: web/pnpm-lock.yaml
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: latest
+      - run: make install
+        env:
+          UV_PYTHON: "3.15.2"
+      - name: Build and smoke-test release wheel
+        env:
+          STEW_ENGINE_BUILD_VERSION: ${{ steps.version.outputs.version }}
+          WHEEL_OUT_DIR: release-dist
+        run: |
+          set -euo pipefail
+          make wheel
+          (cd release-dist && sha256sum *.whl > checksums.txt)
+          STEW_ENGINE_SMOKE_DIR="$PWD/release-dist" .venv/bin/pytest -q tests/test_wheel_smoke.py
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          name: release-dist
+          path: release-dist/
+          if-no-files-found: error
+
+  publish-release:
+    needs: [check, wheel]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: release-dist
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.wheel.outputs.version }}
+        run: |
+          set -euo pipefail
+          tag="v${VERSION}"
+          highest="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq '.[].tag_name' \
+            | sed 's/^v//' | sort -V | tail -n1)"
+          latest_flag="--latest"
+          if [ -n "$highest" ] && [ "$(printf '%s\n%s\n' "$highest" "$VERSION" | sort -V | tail -n1)" != "$VERSION" ]; then
+            latest_flag="--latest=false"
+          fi
+          gh release create "$tag" \
+            release-dist/*.whl \
+            release-dist/checksums.txt \
+            --title "$tag" \
+            --generate-notes \
+            --target "$GITHUB_SHA" \
+            "$latest_flag"

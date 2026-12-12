@@ -258,7 +258,7 @@ def _run_install_command(args: argparse.Namespace) -> tuple[str, int] | None:
                 "version": version,
                 "previous_version": previous,
                 "install_root": str(install_dir.resolve()),
-                "restart_required": True,
+                "restart_required": previous != version,
             },
             indent=2,
         ),

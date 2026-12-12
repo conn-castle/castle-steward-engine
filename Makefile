@@ -2,8 +2,9 @@
 # Match the virtual environment used by the Git hooks and CI.
 override BIN := .venv/bin
 PYTHON_VERSION := 3.15.2
+WHEEL_OUT_DIR ?= dist
 
-.PHONY: bootstrap install ui-install ui-build ui-check wheel hooks hooks-check fmt check check-python
+.PHONY: bootstrap install ui-install ui-build ui-check wheel wheel-smoke hooks hooks-check fmt check check-python
 
 bootstrap: hooks           ## one-time setup in a clone
 
@@ -20,12 +21,19 @@ ui-check:                  ## check generated types, type-check, test, and build
 	pnpm --dir web run check
 
 wheel: ui-build            ## build a standalone wheel with bundled UI, requirements lock, and Python pin
-	@set -eu; trap 'rm -rf castle_steward_engine/_install_meta' EXIT; \
+	@set -eu; trap 'rm -rf build castle_steward_engine/_install_meta' EXIT; \
 	rm -rf build castle_steward_engine/_install_meta; \
 	mkdir -p castle_steward_engine/_install_meta; \
 	uv export --frozen --no-dev --no-emit-project -o castle_steward_engine/_install_meta/requirements.txt; \
 	printf '%s\n' '$(PYTHON_VERSION)' > castle_steward_engine/_install_meta/python-version.txt; \
-	STEW_ENGINE_BUILD_VERSION="$(or $(STEW_ENGINE_BUILD_VERSION),0.1.0.dev$$(date -u +%Y%m%d%H%M%S))" uv build --wheel
+	STEW_ENGINE_BUILD_VERSION="$(or $(STEW_ENGINE_BUILD_VERSION),0.1.0.dev$$(date -u +%Y%m%d%H%M%S))" \
+	uv build --wheel --out-dir "$(WHEEL_OUT_DIR)"
+
+wheel-smoke:               ## build a wheel in a temp dir and smoke-test install.sh, CLI, and HTTP/UI
+	@set -eu; tmp="$$(mktemp -d)"; trap 'rm -rf "$$tmp"' EXIT; \
+	$(MAKE) wheel WHEEL_OUT_DIR="$$tmp"; \
+	(cd "$$tmp" && if command -v sha256sum >/dev/null 2>&1; then sha256sum *.whl; else shasum -a 256 *.whl; fi > checksums.txt); \
+	STEW_ENGINE_SMOKE_DIR="$$tmp" $(BIN)/pytest -q tests/test_wheel_smoke.py
 
 hooks: install             ## install the pre-commit and pre-push git hooks
 	$(BIN)/pre-commit install --install-hooks

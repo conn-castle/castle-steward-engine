@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sqlite3
 from contextlib import closing
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 import pytest
+import sqlalchemy as sa
 from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.config import Config
@@ -46,8 +49,10 @@ from castle_steward_engine.waits import (
 )
 
 _PRIOR_REVISION = "49ded16b5c4b"
+_EPOCH_INTRO_REVISION = "b8c9d0e1f2a3"
 _UNKNOWN_FUTURE_REVISION = "ffffffffffff"
 _MIGRATIONS_DIR = Path(__file__).resolve().parent.parent / "castle_steward_engine" / "migrations"
+_REWRITE_DDL_RE = re.compile(r"\b(?:DROP\s+TABLE|RENAME\s+TO)\b", re.IGNORECASE)
 
 
 def _alembic_cfg() -> Config:
@@ -416,3 +421,63 @@ def test_unify_questions_wait_migration_rewrites_legacy_waits_and_events(tmp_pat
         assert isinstance(e4, WaitOpenedEvent) and isinstance(e4.wait, CodeReviewWait)
     finally:
         store.close()
+
+
+def _breaking_schema_changes(db_path: Path, from_rev: str, to_rev: str) -> list[str]:
+    def _snap(conn: sa.Connection) -> dict[str, dict[str, tuple[str, bool, object]]]:
+        insp = sa.inspect(conn)
+        return {
+            t: {
+                c["name"]: (str(c["type"]), bool(c["nullable"]), c["default"])
+                for c in insp.get_columns(t)
+            }
+            for t in insp.get_table_names()
+            if t != "alembic_version"
+        }
+
+    engine = create_sqlite_engine(URL.create("sqlite", database=str(db_path)))
+    rewrites: list[str] = []
+
+    def _on_exec(_c: Any, _cur: Any, stmt: str, *_a: Any) -> None:
+        if _REWRITE_DDL_RE.search(stmt):
+            rewrites.append(stmt.strip())
+
+    try:
+        with engine.connect() as conn:
+            cfg = _alembic_cfg()
+            cfg.attributes["connection"] = conn
+            command.upgrade(cfg, from_rev)
+            before_epoch = int(conn.exec_driver_sql("PRAGMA user_version").scalar_one())
+            before = _snap(conn)
+            sa.event.listen(engine, "before_cursor_execute", _on_exec)
+            try:
+                command.upgrade(cfg, to_rev)
+            finally:
+                sa.event.remove(engine, "before_cursor_execute", _on_exec)
+            if int(conn.exec_driver_sql("PRAGMA user_version").scalar_one()) > before_epoch:
+                return []
+            after = _snap(conn)
+    finally:
+        engine.dispose()
+
+    issues = [f"rewrite DDL: {sql}" for sql in rewrites]
+    for t, cols in before.items():
+        if t not in after:
+            issues.append(f"dropped table {t}")
+            continue
+        for c, (typ, nullable, _) in cols.items():
+            nxt = after[t].get(c)
+            if nxt is None or nxt[0] != typ or (nullable and not nxt[1]):
+                issues.append(f"incompatible column {t}.{c}")
+        issues.extend(
+            f"non-nullable without default {t}.{c}"
+            for c, (_, nullable, default) in after[t].items()
+            if c not in cols and not nullable and default is None
+        )
+    return issues
+
+
+def test_post_epoch_migrations_enforce_schema_epoch_guard(tmp_path: Path) -> None:
+    assert not _breaking_schema_changes(tmp_path / "head.db", _EPOCH_INTRO_REVISION, "head")
+    assert not _breaking_schema_changes(tmp_path / "add.db", "e1f2a3b4c5d6", "b8a9d6c7e4f2")
+    assert _breaking_schema_changes(tmp_path / "break.db", "b8a9d6c7e4f2", "d4e5f6a7b8c9")
