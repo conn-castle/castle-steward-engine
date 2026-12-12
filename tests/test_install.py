@@ -91,6 +91,9 @@ def test_install_activate_rollback_launcher_and_cli(
     for cmd, exp in (
         (["update", "--wheel", str(w1)], ("1.0.0", None, True)),
         (["update", "--wheel", str(w2)], ("2.0.0", "1.0.0", True)),
+        (["update", "--wheel", str(w2)], ("2.0.0", "2.0.0", False)),
+        (["rollback"], ("1.0.0", "2.0.0", True)),
+        (["update", "--wheel", str(w2)], ("2.0.0", "1.0.0", True)),
         (["rollback"], ("1.0.0", "2.0.0", True)),
         (["rollback"], ("2.0.0", "1.0.0", True)),
     ):

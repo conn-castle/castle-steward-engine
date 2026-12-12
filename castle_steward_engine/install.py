@@ -210,14 +210,23 @@ def activate_version(install_dir: Path, version: str) -> str | None:
 def install_and_activate(
     install_dir: Path, *, wheel_path: Path, uv_executable: str = "uv"
 ) -> tuple[str, str | None]:
-    """Install `wheel_path` and activate it, removing the installed dir if activation fails."""
+    """Install `wheel_path` (if not already present) and activate it."""
     resolved_dir = install_dir.resolve()
-    version = install_wheel(resolved_dir, wheel_path=wheel_path, uv_executable=uv_executable)
-    try:
-        previous = activate_version(resolved_dir, version)
-    except BaseException:
-        shutil.rmtree(version_dir(resolved_dir, version), ignore_errors=True)
-        raise
+    resolved_wheel = wheel_path.resolve()
+    version, _, _ = _inspect_wheel(resolved_wheel)
+    installed = False
+    with _install_lock(resolved_dir):
+        if not version_python(resolved_dir, version).is_file():
+            version = install_wheel(
+                resolved_dir, wheel_path=resolved_wheel, uv_executable=uv_executable
+            )
+            installed = True
+        try:
+            previous = _activate_locked(resolved_dir, version)
+        except BaseException:
+            if installed:
+                shutil.rmtree(version_dir(resolved_dir, version), ignore_errors=True)
+            raise
     return version, previous
 
 

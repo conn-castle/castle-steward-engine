@@ -186,6 +186,16 @@ stew-engine rollback
   Pausing or abandoning a job cancels its tracked turns. A nested consultation runs independently
   and can continue after its parent turn is cancelled.
 
+## Installation
+
+Install the latest wheel release into an isolated versioned environment (`~/.local/share/castle-steward-engine`) and install the `~/.local/bin/stew-engine` launcher:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/conn-castle/castle-steward-engine/main/deploy/install.sh | sh
+```
+
+Service templates for running `stew-engine serve` as a background daemon live in `deploy/stew-engine.service` (systemd user unit) and `deploy/com.conn-castle.stew-engine.plist` (macOS launchd).
+
 ## Development
 
 Python 3.14 and 3.15 are supported. `make install` uses `uv.lock` and defaults to Python `3.15.2`. Run `UV_PYTHON=3.14 make install` to use Python 3.14.
@@ -195,6 +205,7 @@ The web dashboard lives in `web/` (React + Vite + TypeScript) and compiles stati
 make bootstrap    # create .venv, install Python + web deps, build UI, install hooks
 make ui-build     # build web/ into castle_steward_engine/ui/
 make wheel        # build a standalone wheel with bundled UI, lockfile, and Python pin
+make wheel-smoke  # build a wheel in a temp dir and smoke-test install, CLI, and HTTP/UI
 make check        # uv lock --check, ruff, ui-check (tsc, vitest, vite build), mypy, pytest
 make hooks-check  # run pre-commit and pre-push hooks across all project files
 ```
