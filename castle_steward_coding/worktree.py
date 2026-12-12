@@ -97,10 +97,35 @@ def should_create_worktree(checkout: Path) -> bool:
     return _is_default_branch(checkout, branch)
 
 
+def _worktree_entries(checkout: Path) -> Iterator[tuple[Path, set[str]]]:
+    """Yield registered worktree paths and their porcelain field names in Git's order."""
+    listing = run_git(checkout, "worktree", "list", "--porcelain", "-z").stdout
+    for record in filter(None, listing.split("\0\0")):
+        path, *fields = record.split("\0")
+        yield (
+            Path(path.removeprefix("worktree ")).resolve(),
+            {field.partition(" ")[0] for field in fields},
+        )
+
+
 def _primary_repo_root(checkout: Path) -> Path:
     """Return the repository's main worktree, which Git always lists first."""
-    listing = run_git(checkout, "worktree", "list", "--porcelain").stdout
-    return Path(listing.splitlines()[0].removeprefix("worktree ")).resolve()
+    return next(_worktree_entries(checkout))[0]
+
+
+def _can_reuse_claimed_worktree(checkout: Path, branch: str, repo_root: Path) -> bool:
+    try:
+        root, actual_branch = _linked_feature_checkout(checkout)
+    except ValueError:
+        return False
+    entries = _worktree_entries(root)
+    return (
+        actual_branch == branch
+        and next(entries)[0] == repo_root
+        and any(
+            path == root and fields.isdisjoint(("locked", "prunable")) for path, fields in entries
+        )
+    )
 
 
 def _origin_default_branch(repo: Path) -> str:
@@ -172,11 +197,12 @@ def create_linked_worktree(
         if (claimed := claimed_path()) is not None:
             candidates.sort(key=lambda candidate: candidate[1].resolve() != claimed)
             branch, path = candidates[0]
-            if path.exists() and path.resolve() == claimed:
-                with contextlib.suppress(ValueError, GitHubError):
-                    root, actual_branch = _linked_feature_checkout(path)
-                    if actual_branch == branch and _primary_repo_root(root) == repo_root:
-                        return path
+            if (
+                path.exists()
+                and path.resolve() == claimed
+                and _can_reuse_claimed_worktree(path, branch, repo_root)
+            ):
+                return path
 
         default_branch = _origin_default_branch(repo_root)
         start_ref = f"refs/remotes/origin/{default_branch}"

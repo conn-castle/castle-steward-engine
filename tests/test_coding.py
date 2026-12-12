@@ -1624,10 +1624,12 @@ def test_ship_workflow_flows_resume_and_fail_fast_setup(
 
     al_skip = _fake_al(h_skip)
     write_artifact = coding_ship.atomic_write_text
+    mirrored_writes: list[Path] = []
 
     def write_after_sync(path: Path, text: str, *, mode: int | None = None) -> None:
         if path.is_relative_to(r_open):
             assert al_skip.synced_workdirs == [r_open]
+            mirrored_writes.append(path)
         write_artifact(path, text, mode=mode)
 
     monkeypatch.setattr(coding_ship, "atomic_write_text", write_after_sync)
@@ -1636,6 +1638,7 @@ def test_ship_workflow_flows_resume_and_fail_fast_setup(
             eng.start("ship", {"checkout": r_open, "difficulty": "medium", "config": cfg}).job_id
         )
         assert st3.phase == "completed" and st3.state is not None
+        assert mirrored_writes
         d3 = cast(dict[str, Any], st3.state)
         assert "coordination" not in d3
         assert [c.role for c in al_skip.calls] == ["orchestrator"] and d3["pr"]["number"] == 77
@@ -3524,6 +3527,51 @@ def test_worktree_creation_from_dirty_main_and_merge_cleanup(
     assert all(wd == expected_wt for _, wd in seen_workdirs[1:])
     assert _git(repo, "rev-parse", "HEAD") == local_main_sha
     assert {name: (repo / name).read_text(encoding="utf-8") for name in wip} == wip
+
+
+@pytest.mark.parametrize("failure", ["locked", "prunable", "inspection-error"])
+def test_worktree_retry_checks_registration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    from uuid import uuid4
+
+    repo, _ = _init_repo_with_origin(tmp_path, "retry")
+    claims: list[Path] = []
+    jid = uuid4()
+    create_worktree = partial(
+        coding_worktree.create_linked_worktree,
+        repo,
+        branch_name="feat/retry",
+        job_id=jid,
+        claim_path=claims.append,
+        claimed_path=lambda: claims[-1] if claims else None,
+        check_stop=lambda: None,
+    )
+    claimed = create_worktree()
+    if failure == "inspection-error":
+        run_git = coding_worktree.run_git
+
+        def fail_inspection(
+            checkout: Path, *args: str, check: bool = True
+        ) -> subprocess.CompletedProcess[str]:
+            if checkout == claimed and args[:2] == ("worktree", "list"):
+                raise GitHubError("git worktree list timed out")
+            return run_git(checkout, *args, check=check)
+
+        monkeypatch.setattr(coding_worktree, "run_git", fail_inspection)
+        with pytest.raises(GitHubError, match="timed out"):
+            create_worktree()
+        assert claims == [claimed] and list(claimed.parent.iterdir()) == [claimed]
+        return
+
+    if failure == "locked":
+        _git(repo, "worktree", "lock", "--reason", "initializing", str(claimed))
+    else:
+        git_dir = Path(_git(claimed, "rev-parse", "--absolute-git-dir"))
+        (git_dir / "gitdir").write_text(f"{claimed}/missing/../.git\n", encoding="utf-8")
+    fallback = claimed.with_name(f"{claimed.name}-{jid.hex[:8]}")
+    assert create_worktree() == fallback
+    assert claims == [claimed, fallback]
 
 
 def test_worktree_collisions_and_branch_validation(tmp_path: Path) -> None:
