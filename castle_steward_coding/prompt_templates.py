@@ -8,6 +8,8 @@ SHIP_DEFAULT_TASK = "Ship the existing branch; judge the PR on its description a
 
 # --- Full prompt templates ---
 
+# Placeholders:
+#   task = "Add --dry-run flag to the deploy CLI"
 COORDINATE = """
 You are the workflow orchestrator, the first agent in a multi-step coding workflow. Your sole job is to classify the following task's `difficulty` and choose a concise, self-documenting Git `branch_name`. Do not edit, create, or delete any files in the repository or mutate Git state.
 
@@ -24,6 +26,9 @@ Task:
 Call `submit_assessment` with your `difficulty`, `rationale`, and `branch_name`, then confirm with `check_done` before ending your turn.
 """
 
+# Placeholders:
+#   head = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
+#   task = "Add --dry-run flag to the deploy CLI"
 IMPLEMENT = """
 Implement the task below. Before editing files, use `ask` if the task leaves a genuine architectural or product tradeoff where a wrong choice would be costly to undo, or if it requires an unspecified new public module or contract (include a short ~15-line type/API skeleton to confirm); otherwise implement directly.
 
@@ -35,6 +40,12 @@ Task:
 Commit your changes locally on top of `{{ head }}` (do not push, amend, rebase, or rewind), leave the working tree clean, and call `check_done` before ending your turn.
 """
 
+# Placeholders:
+#   baseline        = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
+#   head            = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
+#   task            = "Add --dry-run flag to the deploy CLI"
+#   retry_notes     = "Preserve support for repeated flags."  # optional, None when unset
+#   final_decisions = "Keep the existing CLI default."  # optional, None when unset
 SIMPLIFY = """
 You own the final diff size and cleanliness of `git diff {{ baseline }}..{{ head }}` for the task below.
 
@@ -63,6 +74,14 @@ Final proceed decisions to preserve:
 {% endif %}
 """
 
+# Placeholders:
+#   baseline           = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
+#   reviewed_head      = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
+#   task               = "Add --dry-run flag to the deploy CLI"
+#   prior_findings     = (FindingStatus(id="grok-a1b2c3d-1", reviewer="grok", text="Check bounds", disposition="fixed"),)
+#   declined_findings  = (FindingStatus(id="grok-a1b2c3d-2", reviewer="grok", text="Rename option", disposition="deferred", reason="Follow-up"),)
+#   human_instructions = "Ignore legacy formatting."  # optional, None when unset
+#   finding_line       = format_finding_status  # formats each entry when either tuple is nonempty
 REVIEW_CODE = """
 Review the changes in `git diff {{ baseline }}..{{ reviewed_head }}` against the task below. Inspect surrounding code and callers where needed, and avoid running full test suites unnecessarily when static inspection suffices.
 
@@ -101,6 +120,10 @@ Human instructions:
 Call `submit_code_review`, then confirm with `check_done` before ending your turn.
 """
 
+# Placeholders:
+#   head               = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
+#   reviews            = "- opus_high [CHANGES REQUESTED] (head f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5): Unvalidated flag\n  * [opus_high-f6e5d4c-1] Reject mutually exclusive flags"
+#   human_instructions = "Keep the existing CLI default."  # optional, None when unset
 ADDRESS_REVIEW = """
 Evaluate the blocking code review findings below against the task and current codebase, and fix every valid in-scope problem.
 
@@ -122,6 +145,8 @@ Human instructions:
 Commit any changes locally on top of `{{ head }}` (or leave `HEAD` at `{{ head }}` if no changes were needed; do not push, amend, rebase, or rewind) and leave the working tree clean. Call `submit_review_response` with one response (`fixed`, `deferred`, or `disagreed`) per `[finding_id]` listed above, then confirm with `check_done` before ending your turn.
 """
 
+# Placeholders:
+#   head = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
 SHIP_PR_INITIAL = """
 Push commit `{{ head }}` and open a non-draft pull request for it with a clear title and summary derived from the changes. If this branch already has an open pull request, update that one instead (and mark it ready for review if it is a draft).
 
@@ -130,6 +155,9 @@ Push `{{ head }}` as-is with a clean working tree. Do not edit, create, or delet
 Call `check_done` before ending your turn.
 """
 
+# Placeholders:
+#   head      = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
+#   pr_number = 42
 SHIP_PR_UPDATE = """
 Push commit `{{ head }}` to existing PR #{{ pr_number }}. Do not open a new pull request; ensure PR #{{ pr_number }} is open and non-draft.
 
@@ -138,6 +166,11 @@ Push `{{ head }}` as-is with a clean working tree. Do not edit, create, or delet
 Call `check_done` before ending your turn.
 """
 
+# Placeholders:
+#   pr_number   = 42
+#   pr_head_sha = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
+#   task        = "Add --dry-run flag to the deploy CLI"
+#   context_ref = ".agent-layer/cache/steward-engine/<job-id>/merge-context-a1.md"
 MERGE_GATE = """
 Decide the next action for PR #{{ pr_number }} at commit `{{ pr_head_sha }}`. Inspect live PR checks and mergeability on GitHub via `gh` (read-only), and read the context file below for local review findings, PR feedback, prior merge gate verdicts, and any human PR decisions and instructions (human instructions outrank earlier verdicts and reviews). Do not edit, create, or delete any files in the repository.
 
@@ -157,6 +190,12 @@ Context file:
 Call `submit_gate_decision`, then confirm with `check_done` before ending your turn.
 """
 
+# Placeholders:
+#   pr_number          = 42
+#   head               = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
+#   reason             = "PR not ready: check 'ci' concluded FAILURE"
+#   pr_comments        = "- [thread-1] (required) alice, a.py:1:\n  Fix guard"  # empty string when no comments are open
+#   human_instructions = "Fix the timeout in test_deploy_cli instead of skipping the test."  # optional, None when unset
 RESOLVE_PR_FEEDBACK = """
 Address what is keeping PR #{{ pr_number }} from merging (blocking issues, failing checks, or open PR comments).
 
@@ -182,6 +221,9 @@ Human instructions:
 Commit code changes on top of `{{ head }}`. The `fixed` disposition requires a new commit. For PR-only actions, leave `HEAD` at `{{ head }}`. Do not push, amend, rebase, or rewind `{{ head }}`, and leave the working tree clean. Call `submit_pr_resolution` with one response (`fixed`, `deferred`, or `disagreed`) for every required `[comment_id]` listed above, then call `check_done` before ending your turn.
 """
 
+# Placeholders:
+#   head   = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
+#   review = '{"approved": false, "summary": "Simplify helper", "comments": [...]}'
 ADDRESS_HUMAN_REVIEW = """
 Address the human code review feedback below for commit `{{ head }}`.
 
@@ -194,6 +236,11 @@ Human code review (JSON):
 Call `submit_human_review_response` with `summary`, then confirm with `check_done` before ending your turn.
 """
 
+# Placeholders:
+#   diff_range    = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2..f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
+#   task          = "Add --dry-run flag to the deploy CLI"
+#   review        = '{"approved": true, "comments": [{"path": "app.py", "body": "Tighten nil check"}]}'
+#   coder_summary = "Added nil guard and unit test."
 TRIAGE_HUMAN_FOLLOW_UP = """
 Review the changes the coder made after human code review (`git diff {{ diff_range }}`), along with the human's feedback and the coder's summary. Decide whether these changes need automated code review and whether the human needs to review them again. Do not edit, create, or delete any files.
 
