@@ -27,7 +27,7 @@ from pydantic import (
 )
 
 from castle_steward_engine.fsutil import atomic_write_text
-from castle_steward_engine.waits import NonBlankStr, Wait, parse_wait
+from castle_steward_engine.waits import NonBlankStr, QuestionsWait, Wait, parse_wait
 from castle_steward_engine.workflow import (
     ASK_TOOL_MODELS,
     CHECK_DONE_TOOL_NAME,
@@ -302,7 +302,7 @@ class SessionToolHost:
                     name=tool_name,
                     description=(
                         f"Pause the turn and request human input "
-                        f"({(model.__doc__ or '').strip()}). "
+                        f"({' '.join((model.__doc__ or '').split())}). "
                         "The human sees only this request — make it self-contained."
                     ),
                     input_schema=_ask_tool_schema(model),
@@ -382,10 +382,11 @@ class SessionToolHost:
                 msg=f"Invalid '{name}' arguments:\n{format_validation_error(exc)}",
             )
         atomic_write_text(turn_dir / QUESTION_FILENAME, asked.model_dump_json(indent=2))
+        summary = asked.questions[0].prompt if isinstance(asked, QuestionsWait) else asked.question
         return self._ok(
             turn_dir,
             tool=name,
-            detail=f"{asked.type}: {asked.question}",
+            detail=f"{asked.type}: {summary}",
             text=(
                 f"Question recorded. Call {CHECK_DONE_TOOL_NAME} and end your turn to wait for a "
                 "reply."

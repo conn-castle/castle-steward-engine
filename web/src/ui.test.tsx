@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 import { App } from "./App";
@@ -21,13 +22,12 @@ import type {
   JobSummary,
   JobWarningEvent,
   Phase,
-  ReplyRequest,
+  QuestionsWait,
   RunEvent,
-  TextWait,
   TurnCompletedEvent,
   WorkflowDescription,
 } from "./types";
-import type { DeviceInfo } from "./view-types";
+import type { DeviceInfo, WaitDraft } from "./view-types";
 
 afterEach(() => {
   cleanup();
@@ -55,8 +55,8 @@ const jobDefaults = {
 
 const workflowDefaults = { branches: [], fan_outs: [], input_schema: {} };
 
-function textWait(question: string): TextWait {
-  return { type: "text", question, context: null, links: [], is_escalation: false, version: null };
+function textWait(prompt: string): QuestionsWait {
+  return { type: "questions", questions: [{ prompt }] };
 }
 
 describe("format and DAG helpers", () => {
@@ -183,38 +183,65 @@ describe("WarningsPanel", () => {
   });
 });
 
-describe("WaitDock", () => {
-  it("requires variant-specific fields in outgoing replies", () => {
-    expectTypeOf<{}>().not.toExtend<ReplyRequest["value"]>();
-    expectTypeOf<{ type: "text"; txet: string }>().not.toExtend<ReplyRequest["value"]>();
-    expectTypeOf<{ type: "choice"; choice: string }>().toExtend<ReplyRequest["value"]>();
-  });
+const localDevice: DeviceInfo = {
+  id: "local",
+  isLocal: true,
+  name: "host",
+  baseUrl: "",
+  status: "live",
+  loaded: true,
+  jobs: [],
+  openWaits: [],
+  workflowMap: new Map(),
+  jobsTruncated: false,
+};
 
+const baseWaitJob: JobStatus = {
+  ...jobDefaults,
+  job_id: "11111111-1111-4111-8111-111111111111",
+  workflow: "ship",
+  group: "repo",
+  phase: "waiting",
+  created_at: "2026-01-01T00:00:00Z",
+  updated_at: "2026-01-01T00:00:00Z",
+  warning_count: 0,
+};
+
+function renderDock(
+  job: JobStatus,
+  initial: WaitDraft = { answers: [], summary: "" },
+) {
+  const onSetDockError = vi.fn();
+  const onSubmitReply = vi.fn().mockResolvedValue(undefined);
+  const onViewArtifact = vi.fn();
+  function Harness() {
+    const [draft, setDraft] = useState<WaitDraft>(initial);
+    return (
+      <WaitDock
+        device={localDevice}
+        job={job}
+        events={[]}
+        waits={job.pending_waits!}
+        selectedWaitId={job.pending_waits![0].wait_id}
+        draft={draft}
+        submittingWait={false}
+        dockError=""
+        onSelectWait={vi.fn()}
+        onUpdateDraft={(_id, patch) => setDraft((prev) => ({ ...prev, ...patch }))}
+        onSetDockError={onSetDockError}
+        onSubmitReply={onSubmitReply}
+        onViewArtifact={onViewArtifact}
+      />
+    );
+  }
+  render(<Harness />);
+  return { onSetDockError, onSubmitReply, onViewArtifact };
+}
+
+describe("WaitDock", () => {
   it("renders escalation badge, artifact ref button, and validates required choice note", () => {
-    const onViewArtifact = vi.fn();
-    const onSetDockError = vi.fn();
-    const onSubmitReply = vi.fn().mockResolvedValue(undefined);
-    const device: DeviceInfo = {
-      id: "local",
-      isLocal: true,
-      name: "host",
-      baseUrl: "",
-      status: "live",
-      loaded: true,
-      jobs: [],
-      openWaits: [],
-      workflowMap: new Map(),
-      jobsTruncated: false,
-    };
     const job: JobStatus = {
-      ...jobDefaults,
-      job_id: "11111111-1111-4111-8111-111111111111",
-      workflow: "ship",
-      group: "repo",
-      phase: "waiting",
-      created_at: "2026-01-01T00:00:00Z",
-      updated_at: "2026-01-01T00:00:00Z",
-      warning_count: 0,
+      ...baseWaitJob,
       target_path: "/work/repos/demo",
       pending_waits: [
         {
@@ -223,48 +250,91 @@ describe("WaitDock", () => {
           session_name: "orchestrator:ship_pr",
           opened_at: "2026-01-01T00:00:00Z",
           wait: {
-            type: "choice",
+            type: "questions",
             is_escalation: true,
-            question: "PR #4 is stuck",
-            context: null,
-            version: null,
             links: [
               { type: "artifact", name: "merge-context-a3.md", label: "Merge context" },
               { type: "file", path: "/work/repos/demo/src/app.py", label: "Changed" },
             ],
-            options: [{ id: "guide", label: "Retry with guidance", note: "required" }],
+            questions: [
+              {
+                prompt: "PR #4 is stuck",
+                allow_other: false,
+                options: [{ id: "guide", label: "Retry with guidance", note: "required" }],
+              },
+            ],
           },
         },
       ],
     };
-
-    render(
-      <WaitDock
-        device={device}
-        job={job}
-        events={[]}
-        waits={job.pending_waits!}
-        selectedWaitId="w1"
-        draft={{ text: "", choice: "guide", note: "", summary: "" }}
-        submittingWait={false}
-        dockError=""
-        onSelectWait={vi.fn()}
-        onUpdateDraft={vi.fn()}
-        onSetDockError={onSetDockError}
-        onSubmitReply={onSubmitReply}
-        onViewArtifact={onViewArtifact}
-      />,
-    );
-
+    const { onSetDockError, onSubmitReply, onViewArtifact } = renderDock(job, {
+      answers: [{ mode: "option", choice: "guide", text: "" }],
+      summary: "",
+    });
     expect(screen.getByText("Escalation")).toBeTruthy();
     expect(screen.getByText("orchestrator · ship pr")).toBeTruthy();
     expect(screen.getByText("Changed: src/app.py")).toBeTruthy();
+    expect(screen.queryByText("Other")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Merge context" }));
     expect(onViewArtifact).toHaveBeenCalledWith("merge-context-a3.md", "Merge context");
-
-    fireEvent.click(screen.getByRole("button", { name: "Submit Choice" }));
+    fireEvent.click(screen.getByRole("button", { name: "Send Reply" }));
     expect(onSetDockError).toHaveBeenCalledWith("Selected option requires a note.");
     expect(onSubmitReply).not.toHaveBeenCalled();
+  });
+
+  it("validates multi-question forms, clears text on Other toggle, and submits", () => {
+    const job: JobStatus = {
+      ...baseWaitJob,
+      pending_waits: [
+        {
+          wait_id: "w-multi",
+          node: "implement",
+          opened_at: "2026-01-01T00:00:00Z",
+          wait: {
+            type: "questions",
+            context: "Shared framing",
+            questions: [
+              {
+                prompt: "Database?",
+                context: "Postgres recommended",
+                options: [{ id: "pg", label: "PostgreSQL", note: "optional" }],
+              },
+              { prompt: "Auth?", options: [{ id: "jwt", label: "JWT", note: "none" }] },
+              { prompt: "Notes?" },
+            ],
+          },
+        },
+      ],
+    };
+    const { onSetDockError, onSubmitReply } = renderDock(job);
+    expect(screen.getByText("Shared framing")).toBeTruthy();
+    expect(screen.getByText("Postgres recommended")).toBeTruthy();
+    const [g0, g1] = screen.getAllByRole("radiogroup");
+    expect(within(g0).getAllByRole("radio")[0].getAttribute("name")).not.toBe(
+      within(g1).getAllByRole("radio")[0].getAttribute("name"),
+    );
+
+    fireEvent.click(within(g0).getByLabelText("PostgreSQL"));
+    fireEvent.change(screen.getByPlaceholderText("Optional note..."), { target: { value: "v16" } });
+    fireEvent.click(within(g0).getByLabelText("Other"));
+    expect((screen.getByLabelText("Other (required)") as HTMLTextAreaElement).value).toBe("");
+    fireEvent.click(within(g0).getByLabelText("PostgreSQL"));
+    fireEvent.change(screen.getByPlaceholderText("Optional note..."), { target: { value: "v16" } });
+    fireEvent.click(within(g1).getByLabelText("Other"));
+    fireEvent.change(screen.getByLabelText("Other (required)"), { target: { value: "mTLS" } });
+    expect(screen.getByText("2 of 3 answered")).toBeTruthy();
+
+    const submit = screen.getByRole("button", { name: "Submit Answers" });
+    fireEvent.click(submit);
+    expect(onSetDockError).toHaveBeenCalledWith("Question 3: Reply text cannot be empty.");
+    expect(onSubmitReply).not.toHaveBeenCalled();
+
+    fireEvent.change(screen.getByLabelText("Answer"), { target: { value: "Line 1\nLine 2" } });
+    fireEvent.click(submit);
+    expect(onSubmitReply).toHaveBeenCalledWith("w-multi", {
+      type: "questions",
+      answers: [{ choice: "pg", text: "v16" }, { text: "mTLS" }, { text: "Line 1\nLine 2" }],
+    });
   });
 });
 
@@ -504,16 +574,9 @@ describe("Markdown and active-wait thread filtering", () => {
     expect(container.querySelector("img")).toBeNull();
   });
 
-  it("hides currently unanswered waits in the thread while keeping answered waits visible", () => {
+  it("hides active waits while rendering answered multi-question bubbles and label fallbacks", () => {
     const job: JobStatus = {
-      ...jobDefaults,
-      job_id: "11111111-1111-4111-8111-111111111111",
-      workflow: "ship",
-      group: "repo",
-      phase: "waiting",
-      created_at: "2026-01-01T00:00:00Z",
-      updated_at: "2026-01-01T00:00:00Z",
-      warning_count: 0,
+      ...baseWaitJob,
       pending_waits: [
         {
           wait_id: "w-live",
@@ -524,28 +587,42 @@ describe("Markdown and active-wait thread filtering", () => {
         },
       ],
     };
+    const base = { job_id: job.job_id, ts: "2026-01-01T00:00:10Z", node: "ask_pr_approval" };
     const events: RunEvent[] = [
       {
+        ...base,
         seq: 1,
-        job_id: job.job_id,
-        ts: "2026-01-01T00:00:10Z",
         type: "wait_opened",
-        node: "ask_pr_approval",
         wait_id: "w-old",
-        wait: textWait("Answered wait question"),
+        wait: {
+          type: "questions",
+          questions: [
+            {
+              prompt: "Answered wait question",
+              context: "Round limit",
+              options: [{ id: "inst", label: "Apply instructions" }],
+            },
+            { prompt: "Fallback?", options: [{ id: "pg", label: "PostgreSQL" }] },
+          ],
+        },
       },
       {
+        ...base,
         seq: 2,
-        job_id: job.job_id,
-        ts: "2026-01-01T00:00:20Z",
         type: "reply_recorded",
-        node: "ask_pr_approval",
         wait_id: "w-old",
-        reply: { type: "text", text: "Looks good" },
+        reply: { type: "questions", answers: [{ choice: "inst", text: "Keep" }, { text: "DuckDB" }] },
       },
       {
+        ...base,
         seq: 3,
-        job_id: job.job_id,
+        type: "reply_recorded",
+        wait_id: "w-missing",
+        reply: { type: "questions", answers: [{ choice: "raw_id" }] },
+      },
+      {
+        ...base,
+        seq: 4,
         ts: "2026-01-01T00:01:00Z",
         type: "wait_opened",
         node: "escalate_pr_stuck",
@@ -553,21 +630,33 @@ describe("Markdown and active-wait thread filtering", () => {
         wait: textWait("Live wait question"),
       },
     ];
-    const { rerender } = render(
+    const thread = (evs: RunEvent[], j: JobStatus, nodeFilter: string | null = null) => (
       <TimelineThread
-        events={events}
-        job={job}
-        nodeFilter={null}
+        events={evs}
+        job={j}
+        nodeFilter={nodeFilter}
         eventsTruncated={false}
         scrollForceSeq={0}
         onViewArtifact={vi.fn()}
-      />,
+      />
     );
-    expect(screen.getByText("Answered wait question")).toBeTruthy();
+    const { rerender } = render(thread(events, job));
+    for (const s of [
+      "Answered wait question",
+      "Round limit",
+      "Apply instructions",
+      "Keep",
+      "Other",
+      "DuckDB",
+      "raw_id",
+    ]) {
+      expect(screen.getByText(s)).toBeTruthy();
+    }
+    expect(screen.queryByText("inst")).toBeNull();
     expect(screen.queryByText("Live wait question")).toBeNull();
-    rerender(<TimelineThread events={events} job={{ ...job, phase: "abandoning", desired_state: "abandoned" }} nodeFilter="escalate_pr_stuck" eventsTruncated={false} scrollForceSeq={0} onViewArtifact={vi.fn()} />);
+    rerender(thread(events, { ...job, phase: "abandoning", desired_state: "abandoned" }, "escalate_pr_stuck"));
     expect(screen.getByText("Live wait question")).toBeTruthy();
-    rerender(<TimelineThread events={[]} job={{ ...job, phase: "completed", ended_at: job.updated_at }} nodeFilter="escalate_pr_stuck" eventsTruncated={false} scrollForceSeq={0} onViewArtifact={vi.fn()} />);
+    rerender(thread([], { ...job, phase: "completed", ended_at: job.updated_at }, "escalate_pr_stuck"));
     expect(screen.queryByText(/is shown in the reply dock below/)).toBeNull();
   });
 

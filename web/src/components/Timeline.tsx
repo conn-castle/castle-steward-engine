@@ -12,7 +12,7 @@ import {
   type TimelineStepGroupItem,
   waitStepLabel,
 } from "../format";
-import type { JobStatus, JobWarningEvent, RunEvent } from "../types";
+import type { Answer, JobStatus, JobWarningEvent, Question, RunEvent, Wait } from "../types";
 import { Markdown } from "./Markdown";
 import { RefItem, RefList, WarnIcon } from "./Shared";
 
@@ -161,13 +161,34 @@ function StepGroupRow({
   );
 }
 
+function renderAnswerContent(ans: Answer, question?: Question) {
+  if (ans.choice) {
+    const label = question?.options?.find((o) => o.id === ans.choice)?.label ?? ans.choice;
+    return (
+      <>
+        <strong>{label}</strong>
+        {ans.text && <Markdown text={ans.text} className="bubble-detail" />}
+      </>
+    );
+  }
+  const isOther = Boolean(question?.options && question.options.length > 0);
+  return (
+    <>
+      {isOther && <span className="bubble-other-tag">Other</span>}
+      {ans.text && <Markdown text={ans.text} />}
+    </>
+  );
+}
+
 function TimelineRow({
   item,
   job,
+  waitById,
   onViewArtifact,
 }: {
   item: TimelineItem;
   job: JobStatus | null;
+  waitById?: ReadonlyMap<string, Wait>;
   onViewArtifact: (name: string, label: string) => void;
 }) {
   if (item.kind === "step-group") {
@@ -329,8 +350,34 @@ function TimelineRow({
             {who} · {time}
           </div>
           <div className="bubble">
-            <Markdown text={w.question} />
-            {w.context && <Markdown text={w.context} className="bubble-detail" />}
+            {w.type === "questions" ? (
+              w.questions.length === 1 ? (
+                <>
+                  <Markdown text={w.questions[0].prompt} />
+                  {w.context && <Markdown text={w.context} className="bubble-detail" />}
+                  {w.questions[0].context && (
+                    <Markdown text={w.questions[0].context} className="bubble-detail" />
+                  )}
+                </>
+              ) : (
+                <>
+                  {w.context && <Markdown text={w.context} className="bubble-detail" />}
+                  <ol className="bubble-questions">
+                    {w.questions.map((q, idx) => (
+                      <li key={idx} className="bubble-question-item">
+                        <Markdown text={q.prompt} />
+                        {q.context && <Markdown text={q.context} className="bubble-detail" />}
+                      </li>
+                    ))}
+                  </ol>
+                </>
+              )
+            ) : (
+              <>
+                <Markdown text={w.question} />
+                {w.context && <Markdown text={w.context} className="bubble-detail" />}
+              </>
+            )}
             {targetRef && (
               <div className="bubble-detail">
                 <RefItem refObj={targetRef} job={job} onViewArtifact={onViewArtifact} />
@@ -347,19 +394,26 @@ function TimelineRow({
     }
     case "reply_recorded": {
       const r = ev.reply;
+      const opened = waitById?.get(ev.wait_id);
+      const questions = opened?.type === "questions" ? opened.questions : null;
       return (
         <div className="msg human">
           <div className="msg-by">
             You · {waitStepLabel(ev.node)} · {time}
           </div>
           <div className="bubble">
-            {r.type === "text" && <Markdown text={r.text} />}
-            {r.type === "choice" && (
-              <>
-                <strong>{r.choice}</strong>
-                {r.note && <Markdown text={r.note} className="bubble-detail" />}
-              </>
-            )}
+            {r.type === "questions" &&
+              (r.answers.length === 1 ? (
+                renderAnswerContent(r.answers[0], questions?.[0])
+              ) : (
+                <ol className="bubble-answers">
+                  {r.answers.map((ans, idx) => (
+                    <li key={idx} className="bubble-answer-item">
+                      {renderAnswerContent(ans, questions?.[idx])}
+                    </li>
+                  ))}
+                </ol>
+              ))}
             {(r.type === "code_review" || r.type === "html_review") && (
               <>
                 <strong>{r.approved ? "Approved" : "Changes requested"}</strong>
@@ -411,6 +465,15 @@ export function TimelineThread({
     }
     return { activeWaitIds: ids, activeWaitNodes: nodes };
   }, [job]);
+  const waitById = useMemo(() => {
+    const map = new Map<string, Wait>();
+    for (const ev of events) {
+      if (ev.type === "wait_opened" || ev.type === "agent_wait_opened") {
+        map.set(ev.wait_id, ev.wait);
+      }
+    }
+    return map;
+  }, [events]);
   const items = useMemo(() => {
     const built = buildTimelineItems(events);
     if (activeWaitIds.size === 0) return built;
@@ -501,6 +564,7 @@ export function TimelineThread({
               key={`${job?.job_id ?? ""}:${item.key}`}
               item={item}
               job={job}
+              waitById={waitById}
               onViewArtifact={onViewArtifact}
             />
           ))}

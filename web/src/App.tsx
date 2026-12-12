@@ -45,7 +45,7 @@ interface DeviceRuntime {
   eventsReloadPending: boolean;
 }
 
-const EMPTY_DRAFT: WaitDraft = { text: "", choice: "", note: "", summary: "" };
+const EMPTY_DRAFT: WaitDraft = { answers: [], summary: "" };
 
 function createDeviceInfo(opts: {
   id: string;

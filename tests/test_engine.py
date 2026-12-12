@@ -64,6 +64,10 @@ from tests.conftest import (
 )
 
 
+def _q_wait(prompt: str) -> waits.QuestionsWait:
+    return waits.QuestionsWait(questions=(waits.Question(prompt=prompt),))
+
+
 def _make_workflow(
     on_step: Any = None,
     workdir: Path | None = None,
@@ -102,15 +106,20 @@ def _make_workflow(
     )
     g.wait(
         "confirm",
-        ask=lambda s: waits.ChoiceWait(
-            question=f"ok {len(s.results)}?",
-            version=f"iter-{s.iteration}",
-            options=(
-                waits.Option(id="yes", label="Approve"),
-                waits.Option(id="no", label="Reject"),
+        ask=lambda s: waits.QuestionsWait(
+            questions=(
+                waits.Question(
+                    prompt=f"ok {len(s.results)}?",
+                    allow_other=False,
+                    options=(
+                        waits.Option(id="yes", label="Approve", note=waits.NotePolicy.NONE),
+                        waits.Option(id="no", label="Reject", note=waits.NotePolicy.NONE),
+                    ),
+                ),
             ),
+            version=f"iter-{s.iteration}",
         ),
-        then=lambda _s, r: {"approved": r.choice == "yes"},
+        then=lambda _s, r: {"approved": r.answers[0].choice == "yes"},
     )
     g.agent(
         "finish",
@@ -153,13 +162,15 @@ def test_fanout_parallel_ask_partial_reply_exclusivity_and_loop(tmp_path: Path) 
             assert ctx.call_tool("submit_report", {"summary": "early"}).is_error
             assert "Incomplete" in ctx.call_tool("check_done", {}).text
             assert not ctx.call_tool("submit_choice", {"go": True, "note": "ok"}).is_error
-            assert ctx.call_tool("ask", {"question": "too late?"}).is_error
+            assert ctx.call_tool("ask", {"questions": [{"prompt": "too late?"}]}).is_error
             assert "Complete" in ctx.call_tool("check_done", {}).text
         elif tool == "submit_work":
             label = ctx.prompt if not ctx.is_continue else ("x" if "from-x" in ctx.prompt else "y")
             if ctx.handle not in asked and not ctx.is_continue:
                 asked.add(ctx.handle)
-                assert not ctx.call_tool("ask", {"question": f"need {label}?"}).is_error
+                assert not ctx.call_tool(
+                    "ask", {"questions": [{"prompt": f"need {label}?"}]}
+                ).is_error
                 assert ctx.call_tool("submit_work", {"value": "bad"}).is_error
                 assert "Waiting for human input" in ctx.call_tool("check_done", {}).text
                 return
@@ -176,35 +187,35 @@ def test_fanout_parallel_ask_partial_reply_exclusivity_and_loop(tmp_path: Path) 
         assert seen_quota == [expected_quota]
         assert st.phase == "waiting" and len(st.pending_waits) == 2
         w1, w2 = st.pending_waits
-        assert all(isinstance(w.wait, waits.TextWait) for w in (w1, w2))
+        assert isinstance(w1.wait, waits.QuestionsWait) and isinstance(w2.wait, waits.QuestionsWait)
         assert {w.session_name for w in (w1, w2)} == {"w-x", "w-y"}
         assert all(w.wait.context is None for w in (w1, w2))
-        for bad_reply in ("bare", {"text": "   "}):
+        for bad_reply in ("bare", {"answers": [{"text": "   "}]}):
             with pytest.raises(ValidationError):
                 eng.reply(jid, w1.wait_id, bad_reply)  # type: ignore[arg-type]
-        eng.reply(jid, w1.wait_id, {"text": f"from-{'x' if 'need x' in w1.wait.question else 'y'}"})
+        ans1 = f"from-{'x' if 'need x' in w1.wait.questions[0].prompt else 'y'}"
+        eng.reply(jid, w1.wait_id, {"answers": [{"text": ans1}]})
         st = eng.run(jid)
         assert st.phase == "waiting" and len(st.pending_waits) == 1
         rem = st.pending_waits[0]
-        assert rem.wait_id == w2.wait_id
-        eng.reply(
-            jid, rem.wait_id, {"text": f"from-{'x' if 'need x' in rem.wait.question else 'y'}"}
-        )
+        assert rem.wait_id == w2.wait_id and isinstance(rem.wait, waits.QuestionsWait)
+        ans2 = f"from-{'x' if 'need x' in rem.wait.questions[0].prompt else 'y'}"
+        eng.reply(jid, rem.wait_id, {"answers": [{"text": ans2}]})
 
         st = eng.run(jid)
         confirm = st.pending_waits[0]
         assert st.phase == "waiting" and confirm.node == "confirm"
-        assert isinstance(confirm.wait, waits.ChoiceWait) and confirm.wait.version == "iter-1"
+        assert isinstance(confirm.wait, waits.QuestionsWait) and confirm.wait.version == "iter-1"
         wid = confirm.wait_id
         with pytest.raises(ValidationError):
-            eng.reply(jid, wid, {"choice": "yes", "extra": 1})
-        with pytest.raises(ValidationError, match="Unknown choice"):
-            eng.reply(jid, wid, {"choice": "maybe"})
+            eng.reply(jid, wid, {"answers": [{"choice": "yes"}], "extra": 1})
+        with pytest.raises(ValidationError, match="unknown choice"):
+            eng.reply(jid, wid, {"answers": [{"choice": "maybe"}]})
         with pytest.raises(StaleWaitError):
-            eng.reply(jid, wid, {"choice": "yes"}, version="iter-0")
+            eng.reply(jid, wid, {"answers": [{"choice": "yes"}]}, version="iter-0")
         with pytest.raises(UnknownWaitError):
-            eng.reply(jid, "missing", {"choice": "yes"})
-        eng.reply(jid, wid, {"choice": "yes"}, version="iter-1")
+            eng.reply(jid, "missing", {"answers": [{"choice": "yes"}]})
+        eng.reply(jid, wid, {"answers": [{"choice": "yes"}]}, version="iter-1")
 
         st = eng.run(jid)
         assert st.phase == "completed" and st.state is not None
@@ -213,7 +224,6 @@ def test_fanout_parallel_ask_partial_reply_exclusivity_and_loop(tmp_path: Path) 
             "submit_choice",
             "submit_report",
             "ask",
-            "ask_choice",
             "ask_code_review",
             "ask_html_review",
             "check_done",
@@ -353,7 +363,7 @@ def test_crash_recovery_all_boundaries_and_immutable_session_id(tmp_path: Path) 
 
         st = eng.run(jid)
         assert st.phase == "waiting" and counts["decide"] == 2
-        eng.reply(jid, st.pending_waits[0].wait_id, {"choice": "yes"})
+        eng.reply(jid, st.pending_waits[0].wait_id, {"answers": [{"choice": "yes"}]})
 
         with pytest.raises(TurnFailedError, match="provider exploded"):
             eng.run(jid)
@@ -371,7 +381,7 @@ def test_crash_recovery_all_boundaries_and_immutable_session_id(tmp_path: Path) 
         j_e = e.start("demo", {"items": ["a"]}).job_id
         with pytest.raises(TurnFailedError):
             e.run(j_e)
-        e.reply(j_e, e.run(j_e).pending_waits[0].wait_id, {"choice": "yes"})
+        e.reply(j_e, e.run(j_e).pending_waits[0].wait_id, {"answers": [{"choice": "yes"}]})
         assert e.run(j_e).phase == "completed"
     e_calls = [(c.is_continue, c.allowed_skills) for c in al_e.calls if c.role == "lead"]
     assert e_calls == [(False, ()), (False, ()), (True, None)]
@@ -379,7 +389,7 @@ def test_crash_recovery_all_boundaries_and_immutable_session_id(tmp_path: Path) 
     al_d = FakeAgentLayer({"demo": wf_d}, handler)
     with Engine(state_dir=tmp_path / "d", agent_layer=al_d, workflows={"demo": wf_d}) as eng:
         jid_d = eng.start("demo", {"items": ["a"]}).job_id
-        eng.reply(jid_d, eng.run(jid_d).pending_waits[0].wait_id, {"choice": "yes"})
+        eng.reply(jid_d, eng.run(jid_d).pending_waits[0].wait_id, {"answers": [{"choice": "yes"}]})
         with pytest.raises(EngineError, match="allowed_skills"):
             eng.run(jid_d)
 
@@ -428,7 +438,7 @@ def test_pause_drain_unanswered_wait_and_nonblocking_inspect(tmp_path: Path) -> 
         assert eng.pause(jid).phase == "paused"
         assert eng.resume(jid).phase == "waiting"
 
-        eng.reply(jid, st.pending_waits[0].wait_id, {"choice": "yes"})
+        eng.reply(jid, st.pending_waits[0].wait_id, {"answers": [{"choice": "yes"}]})
         assert eng.run(jid).phase == "completed"
 
 
@@ -530,7 +540,6 @@ def test_check_only_completion_nudge_invalidation_and_inactive_tool(tmp_path: Pa
         assert ctx.list_tools() == [
             "submit_work",
             "ask",
-            "ask_choice",
             "ask_code_review",
             "ask_html_review",
             "check_done",
@@ -610,7 +619,7 @@ def test_check_only_completion_nudge_invalidation_and_inactive_tool(tmp_path: Pa
         elif ask_round == 2:
             assert "invalid state after check_done" in ctx.prompt
             live["value"] = "r0"  # Restored to round-0 value; stale submission must NOT replay!
-            assert not ctx.call_tool("ask", {"question": "confirm value?"}).is_error
+            assert not ctx.call_tool("ask", {"questions": [{"prompt": "confirm value?"}]}).is_error
         else:
             assert "use-human-value" in ctx.prompt
             live["value"] = "use-human-value"
@@ -620,10 +629,10 @@ def test_check_only_completion_nudge_invalidation_and_inactive_tool(tmp_path: Pa
     with Engine(state_dir=tmp_path / "s3", agent_layer=al3, workflows={"chk": wf}) as eng3:
         j3 = eng3.start("chk", {}).job_id
         paused = eng3.run(j3)
-        assert (
-            paused.phase == "waiting" and paused.pending_waits[0].wait.question == "confirm value?"
-        )
-        eng3.reply(j3, paused.pending_waits[0].wait_id, {"text": "use-human-value"})
+        paused_wait = paused.pending_waits[0].wait
+        assert paused.phase == "waiting" and isinstance(paused_wait, waits.QuestionsWait)
+        assert paused_wait.questions[0].prompt == "confirm value?"
+        eng3.reply(j3, paused.pending_waits[0].wait_id, {"answers": [{"text": "use-human-value"}]})
         done = eng3.run(j3)
         assert done.phase == "completed" and done.state is not None
         assert done.state["summary"] == "use-human-value"
@@ -733,7 +742,7 @@ def test_ask_session_payload_and_cli_inspect_waits(
         if ctx.active_turn.expects_tool == "submit_work":
             assert not ctx.call_tool("submit_work", {"value": "ok"}).is_error
         elif not ctx.is_continue:
-            assert not ctx.call_tool("ask", {"question": "clarify?"}).is_error
+            assert not ctx.call_tool("ask", {"questions": [{"prompt": "clarify?"}]}).is_error
         else:
             assert "yes" in ctx.prompt
             assert not ctx.call_tool("submit_choice", {"go": True, "note": "ok"}).is_error
@@ -746,9 +755,9 @@ def test_ask_session_payload_and_cli_inspect_waits(
         assert eng.run(jid).phase == "waiting"
         assert cli_main(["--state-dir", str(st_dir), "inspect", str(jid), "--waits"]) == 0
         (w,) = json.loads(capsys.readouterr().out)
-        assert w["node"] == "decide" and w["wait"]["type"] == "text"
+        assert w["node"] == "decide" and w["wait"]["type"] == "questions"
         assert (
-            w["wait"]["question"] == "clarify?"
+            w["wait"]["questions"][0]["prompt"] == "clarify?"
             and w["wait"]["context"] is None
             and w["session_name"] == "lead"
         )
@@ -760,7 +769,7 @@ def test_ask_session_payload_and_cli_inspect_waits(
                 str(jid),
                 w["wait_id"],
                 "--value",
-                '{"text": "yes"}',
+                '{"answers": [{"text": "yes"}]}',
                 "--wait-version",
                 "stale",
             ]
@@ -776,7 +785,7 @@ def test_ask_session_payload_and_cli_inspect_waits(
                     str(jid),
                     w["wait_id"],
                     "--value",
-                    '{"text": "yes"}',
+                    '{"answers": [{"text": "yes"}]}',
                 ]
             )
             == 0
@@ -795,7 +804,7 @@ def test_ask_session_payload_and_cli_inspect_waits(
                     str(jid),
                     paused_confirm.pending_waits[0].wait_id,
                     "--value",
-                    '{"choice": "yes"}',
+                    '{"answers": [{"choice": "yes"}]}',
                     "--wait-version",
                     "iter-1",
                 ]
@@ -804,13 +813,14 @@ def test_ask_session_payload_and_cli_inspect_waits(
         )
 
 
-def test_four_wait_types_validation_and_subclass_rejection(tmp_path: Path) -> None:
+def test_wait_types_validation_and_subclass_rejection(tmp_path: Path) -> None:
     class _WaitDemoState(BaseModel):
         model_config = ConfigDict(extra="forbid", frozen=True)
         input: DemoInput
         text: str = ""
         choice: str = ""
         note: str | None = None
+        other: str = ""
         code_approved: bool = False
         code_comments: int = 0
         html_approved: bool = False
@@ -818,25 +828,34 @@ def test_four_wait_types_validation_and_subclass_rejection(tmp_path: Path) -> No
 
     g: Graph[_WaitDemoState] = Graph()
     g.wait(
-        "ask_text",
-        ask=lambda _s: waits.TextWait(
-            question="Summary?", links=(waits.File(path=Path("/tmp/spec.md"), label="Spec"),)
-        ),
-        then=lambda _s, r: {"text": r.text},
-    )
-    g.wait(
-        "ask_choice",
-        ask=lambda _s: waits.ChoiceWait(
-            question="Pick action",
+        "ask_questions",
+        ask=lambda _s: waits.QuestionsWait(
             is_escalation=True,
             version="v1",
-            options=(
-                waits.Option(id="stop", label="Stop", note=waits.NotePolicy.NONE),
-                waits.Option(id="retry", label="Retry", note=waits.NotePolicy.OPTIONAL),
-                waits.Option(id="fix", label="Fix", note=waits.NotePolicy.REQUIRED),
+            links=(waits.File(path=Path("/tmp/spec.md"), label="Spec"),),
+            questions=(
+                waits.Question(prompt="Summary?"),
+                waits.Question(
+                    prompt="Pick action",
+                    allow_other=False,
+                    options=(
+                        waits.Option(id="stop", label="Stop", note=waits.NotePolicy.NONE),
+                        waits.Option(id="retry", label="Retry", note=waits.NotePolicy.OPTIONAL),
+                        waits.Option(id="fix", label="Fix", note=waits.NotePolicy.REQUIRED),
+                    ),
+                ),
+                waits.Question(
+                    prompt="Deployment target",
+                    options=(waits.Option(id="prod", label="Production"),),
+                ),
             ),
         ),
-        then=lambda _s, r: {"choice": r.choice, "note": r.note},
+        then=lambda _s, r: {
+            "text": r.answers[0].text,
+            "choice": r.answers[1].choice,
+            "note": r.answers[1].text,
+            "other": r.answers[2].text,
+        },
     )
     g.wait(
         "review_code",
@@ -854,7 +873,7 @@ def test_four_wait_types_validation_and_subclass_rejection(tmp_path: Path) -> No
         ),
         then=lambda _s, r: {"html_approved": r.approved, "html_comments": len(r.comments)},
     )
-    g.entry("ask_text").edge("ask_text", "ask_choice").edge("ask_choice", "review_code")
+    g.entry("ask_questions").edge("ask_questions", "review_code")
     g.edge("review_code", "review_html").edge("review_html", END)
     wf = Workflow("waits-demo", DemoInput, _WaitDemoState, g)
 
@@ -864,11 +883,26 @@ def test_four_wait_types_validation_and_subclass_rejection(tmp_path: Path) -> No
     for bad_path in ("", "   ", "relative/spec.md"):
         with pytest.raises(ValidationError):
             waits.File.model_validate({"path": bad_path})
-    with pytest.raises(ValidationError, match="Duplicate option"):
-        waits.ChoiceWait(
-            question="dup?",
-            options=(waits.Option(id="a", label="A"), waits.Option(id="a", label="B")),
+    for bad_q, msg in (
+        ({"prompt": "p", "allow_other": "false"}, "bool"),
+        ({"prompt": "p", "allow_other": False}, "at least one option"),
+        ({"prompt": "p", "options": [{"id": "a", "label": "A"}, {"id": "a", "label": "B"}]}, "id"),
+        (
+            {"prompt": "p", "options": [{"id": "a", "label": "Yes"}, {"id": "b", "label": "yes"}]},
+            "label",
+        ),
+        ({"prompt": "p", "options": [{"id": "o", "label": "Other"}]}, "already provides"),
+    ):
+        with pytest.raises(ValidationError, match=msg):
+            waits.Question.model_validate(bad_q)
+    assert (
+        waits.Question(
+            prompt="p", allow_other=False, options=(waits.Option(id="o", label="Other"),)
         )
+        .options[0]
+        .label
+        == "Other"
+    )
     for bad_cc in (
         {"body": "x", "side": "new"},
         {"body": "x", "path": "a.py", "end_line": 5},
@@ -885,20 +919,27 @@ def test_four_wait_types_validation_and_subclass_rejection(tmp_path: Path) -> No
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows={"waits-demo": wf}) as eng:
         jid = eng.start("waits-demo", {}).job_id
         st = eng.run(jid)
-        assert isinstance(st.pending_waits[0].wait, waits.TextWait)
-        eng.reply(jid, st.pending_waits[0].wait_id, waits.TextReply(text="hello"))
-
-        st = eng.run(jid)
-        cw = st.pending_waits[0]
-        assert isinstance(cw.wait, waits.ChoiceWait) and cw.wait.is_escalation is True
-        for bad_choice in (
-            {"choice": "stop", "note": "nope"},
-            {"choice": "fix"},
-            {"choice": "fix", "note": "   "},
+        qw = st.pending_waits[0]
+        assert isinstance(qw.wait, waits.QuestionsWait) and qw.wait.is_escalation is True
+        for bad_answers in (
+            {"answers": [{"text": "only-one"}]},
+            {"answers": [{"choice": "a", "text": "x"}, {"choice": "stop"}, {"choice": "prod"}]},
+            {"answers": [{"text": "ok"}, {"text": "off-menu"}, {"choice": "prod"}]},
+            {"answers": [{"text": "ok"}, {"choice": "stop", "text": "nope"}, {"choice": "prod"}]},
+            {"answers": [{"text": "ok"}, {"choice": "fix"}, {"choice": "prod"}]},
+            {"answers": [{"text": "ok"}, {"choice": "fix", "text": "   "}, {"choice": "prod"}]},
+            {"answers": [{"text": "ok"}, {"choice": "retry"}, {}]},
         ):
             with pytest.raises(ValidationError):
-                eng.reply(jid, cw.wait_id, bad_choice)
-        eng.reply(jid, cw.wait_id, {"choice": "fix", "note": "tighten guard"}, version="v1")
+                eng.reply(jid, qw.wait_id, bad_answers)
+        good_reply = waits.QuestionsReply(
+            answers=(
+                waits.Answer(text="hello"),
+                waits.Answer(choice="fix", text="tighten guard"),
+                waits.Answer(text="staging"),
+            )
+        )
+        eng.reply(jid, qw.wait_id, good_reply, version="v1")
 
         st = eng.run(jid)
         rw = st.pending_waits[0]
@@ -952,6 +993,7 @@ def test_four_wait_types_validation_and_subclass_rejection(tmp_path: Path) -> No
             "text": "hello",
             "choice": "fix",
             "note": "tighten guard",
+            "other": "staging",
             "code_approved": False,
             "code_comments": 3,
             "html_approved": True,
@@ -959,13 +1001,13 @@ def test_four_wait_types_validation_and_subclass_rejection(tmp_path: Path) -> No
         }
 
     # Custom Wait subclass is rejected before interrupt
-    class _CustomTextWait(waits.TextWait):
+    class _CustomQuestionsWait(waits.QuestionsWait):
         pass
 
     g_bad: Graph[DemoState] = Graph()
     g_bad.wait(
         "bad_wait",
-        ask=lambda _s: _CustomTextWait(question="bad?"),
+        ask=lambda _s: _CustomQuestionsWait(questions=(waits.Question(prompt="bad?"),)),
         then=lambda _s, _r: {},
     ).entry("bad_wait").edge("bad_wait", END)
     wf_bad = Workflow("bad-wait", DemoInput, DemoState, g_bad)
@@ -988,17 +1030,30 @@ def test_agent_ask_all_wait_types(tmp_path: Path) -> None:
         then=lambda _s, r: {"summary": r.value},
     ).entry("work").edge("work", END)
     wf = Workflow("ask-waits", DemoInput, DemoState, g)
-    opts = [{"id": "a", "label": "A"}, {"id": "b", "label": "B", "note": "required"}]
+    opts = [
+        {"id": "pg", "label": "PostgreSQL"},
+        {"id": "sq", "label": "SQLite", "note": "required"},
+    ]
     diff = {"type": "working_tree_diff", "repo": str(tmp_path)}
     page = {"type": "link", "url": "https://preview.example/ui.html"}
+    multi_q = [
+        {"prompt": "Primary DB?", "context": "Tradeoffs", "options": opts},
+        {"prompt": "Cache?", "options": [{"id": "redis", "label": "Redis"}]},
+        {"prompt": "Region?"},
+    ]
+    multi_a = [
+        {"choice": "sq", "text": "WAL mode"},
+        {"text": "In-memory LRU"},
+        {"text": "us-east-1"},
+    ]
     cases: list[tuple[str, dict[str, Any], type[Any], dict[str, Any]]] = [
-        ("ask", {"question": "DB?", "context": "Ctx"}, waits.TextWait, {"text": "pg"}),
         (
-            "ask_choice",
-            {"question": "Pick?", "options": opts},
-            waits.ChoiceWait,
-            {"choice": "b", "note": "go"},
+            "ask",
+            {"context": "Ctx", "questions": [{"prompt": "DB?"}]},
+            waits.QuestionsWait,
+            {"answers": [{"text": "pg"}]},
         ),
+        ("ask", {"questions": multi_q}, waits.QuestionsWait, {"answers": multi_a}),
         (
             "ask_code_review",
             {"question": "Diff?", "diff": diff},
@@ -1018,13 +1073,13 @@ def test_agent_ask_all_wait_types(tmp_path: Path) -> None:
         idx = len(prompts)
         prompts.append(ctx.prompt)
         if idx == 0:
-            for bad in (
-                {"question": "x", "options": opts},
-                {"question": "x", "is_escalation": True},
-                {"question": "x", "version": "v1"},
-            ):
+            bad_asks: tuple[dict[str, Any], ...] = (
+                {"questions": []},
+                {"questions": [{"prompt": "x"}], "is_escalation": True},
+                {"questions": [{"prompt": "x"}], "version": "v1"},
+            )
+            for bad in bad_asks:
                 assert ctx.call_tool("ask", bad).is_error
-            assert ctx.call_tool("ask_choice", {"question": "x"}).is_error
             assert ctx.call_tool(
                 "ask_code_review",
                 {"question": "x", "diff": {"type": "working_tree_diff", "repo": "rel"}},
@@ -1037,27 +1092,34 @@ def test_agent_ask_all_wait_types(tmp_path: Path) -> None:
     al = FakeAgentLayer({"ask-waits": wf}, handler)
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows={"ask-waits": wf}) as eng:
         jid = eng.start("ask-waits", {}).job_id
-        for _tool, _args, wait_cls, good in cases:
+        for case_idx, (_tool, _args, wait_cls, good) in enumerate(cases):
             pw = eng.run(jid).pending_waits[0]
             assert isinstance(pw.wait, wait_cls)
             assert pw.session_name == "w"
-            assert pw.wait.context == ("Ctx" if wait_cls is waits.TextWait else None)
-            if wait_cls is waits.ChoiceWait:
+            assert pw.wait.context == ("Ctx" if case_idx == 0 else None)
+            if case_idx == 1:
                 with pytest.raises(ValidationError):
-                    eng.reply(jid, pw.wait_id, {"choice": "x"})
+                    eng.reply(jid, pw.wait_id, {"answers": [{"choice": "x"}]})
             eng.reply(jid, pw.wait_id, good)
         assert eng.run(jid).phase == "completed"
         reply_types = [
             type(e.reply) for e in eng.events(jid) if isinstance(e, events.ReplyRecordedEvent)
         ]
         assert reply_types == [
-            waits.TextReply,
-            waits.ChoiceReply,
+            waits.QuestionsReply,
+            waits.QuestionsReply,
             waits.CodeReviewReply,
             waits.HtmlReviewReply,
         ]
     assert prompts[1] == "Human reply to your question:\n\npg"
-    for p, (*_, good) in zip(prompts[2:], cases[1:], strict=True):
+    assert prompts[2] == (
+        "Human replies to your questions:\n\n"
+        "1. SQLite\n"
+        "Note: WAL mode\n\n"
+        "2. Other: In-memory LRU\n\n"
+        "3. us-east-1"
+    )
+    for p, (*_, good) in zip(prompts[3:], cases[2:], strict=True):
         assert good.items() <= json.loads(p.split("\n\n", 1)[1]).items()
 
 
@@ -1072,7 +1134,7 @@ def test_run_feed_lifecycle_and_pagination(tmp_path: Path) -> None:
         elif tool == "submit_work":
             if ctx.handle not in asked and not ctx.is_continue:
                 asked.add(ctx.handle)
-                ctx.call_tool("ask", {"question": f"need {ctx.prompt}?"})
+                ctx.call_tool("ask", {"questions": [{"prompt": f"need {ctx.prompt}?"}]})
                 return
             ctx.call_tool("submit_work", {"value": ctx.prompt.splitlines()[-1]})
         else:
@@ -1099,18 +1161,18 @@ def test_run_feed_lifecycle_and_pagination(tmp_path: Path) -> None:
         asks = [e for e in evs if isinstance(e, events.AgentWaitOpenedEvent)]
         assert {a.session_name for a in asks} == {"w-x", "w-y"}
         assert {a.wait_id for a in asks} == {w.wait_id for w in st.pending_waits}
-        assert all(a.agent == SPEC and isinstance(a.wait, waits.TextWait) for a in asks)
+        assert all(a.agent == SPEC and isinstance(a.wait, waits.QuestionsWait) for a in asks)
         assert isinstance(evs[-1], events.JobEvent) and evs[-1].type == "job_waiting"
 
         # Partial reply + resume does not duplicate the unanswered AgentWaitOpenedEvent.
         w1, w2 = st.pending_waits
-        eng.reply(jid, w1.wait_id, {"text": "ans-1"})
+        eng.reply(jid, w1.wait_id, {"answers": [{"text": "ans-1"}]})
         assert eng.run(jid).phase == "waiting"
         assert len([e for e in eng.events(jid) if isinstance(e, events.AgentWaitOpenedEvent)]) == 2
 
-        eng.reply(jid, w2.wait_id, {"text": "ans-2"})
+        eng.reply(jid, w2.wait_id, {"answers": [{"text": "ans-2"}]})
         confirm = eng.run(jid).pending_waits[0]
-        eng.reply(jid, confirm.wait_id, {"choice": "yes"})
+        eng.reply(jid, confirm.wait_id, {"answers": [{"choice": "yes"}]})
         assert eng.run(jid).phase == "completed"
 
         all_events = eng.events(jid)
@@ -1118,7 +1180,7 @@ def test_run_feed_lifecycle_and_pagination(tmp_path: Path) -> None:
         assert any(
             isinstance(e, events.WaitOpenedEvent)
             and e.node == "confirm"
-            and isinstance(e.wait, waits.ChoiceWait)
+            and isinstance(e.wait, waits.QuestionsWait)
             for e in all_events
         )
         finish_turns = [
@@ -1206,11 +1268,9 @@ def test_check_active_jobs_flags_breaking_changes_without_false_alarms(tmp_path:
 
     def _wait_wf(node_name: str, state_cls: type[BaseModel]) -> Workflow:
         g: Graph[Any] = Graph()
-        g.wait(
-            node_name,
-            ask=lambda _s: waits.TextWait(question="ok?"),
-            then=lambda _s, _r: {},
-        ).entry(node_name).edge(node_name, END)
+        g.wait(node_name, ask=lambda _s: _q_wait("ok?"), then=lambda _s, _r: {}).entry(
+            node_name
+        ).edge(node_name, END)
         return Workflow(name="evol", input=DemoInput, state=state_cls, graph=g)
 
     st_dir = tmp_path / "st"
@@ -1280,11 +1340,11 @@ def test_check_active_jobs_flags_breaking_changes_without_false_alarms(tmp_path:
     # Ended job with incompatible checkpoint schema degrades cleanly on inspect & resolve_job_diff.
     g_v1: Graph[_V1State] = Graph()
     g_v1.step("set_note", lambda _s, _j: {"note": "not-an-int"})
-    g_v1.wait("gate", ask=lambda _s: waits.TextWait(question="ok?"), then=lambda _s, _r: {})
+    g_v1.wait("gate", ask=lambda _s: _q_wait("ok?"), then=lambda _s, _r: {})
     g_v1.entry("set_note").edge("set_note", "gate").edge("gate", END)
     g_v2: Graph[_RetypedFieldState] = Graph()
     g_v2.step("set_note", lambda _s, _j: {})
-    g_v2.wait("gate", ask=lambda _s: waits.TextWait(question="ok?"), then=lambda _s, _r: {})
+    g_v2.wait("gate", ask=lambda _s: _q_wait("ok?"), then=lambda _s, _r: {})
     g_v2.entry("set_note").edge("set_note", "gate").edge("gate", END)
     wf_v1 = Workflow(name="steps", input=DemoInput, state=_V1State, graph=g_v1)
     wf_v2 = Workflow(
@@ -1328,7 +1388,7 @@ def test_quota_warnings_follow_provider_state_across_steps_and_resume(tmp_path: 
     graph: Graph[DemoState] = Graph()
     for name, *_ in cases:
         graph.step(name, probe)
-    graph.wait("gate", ask=lambda _: waits.TextWait(question="Continue?"), then=lambda _s, _r: {})
+    graph.wait("gate", ask=lambda _: _q_wait("Continue?"), then=lambda _s, _r: {})
     path = [case[0] for case in cases]
     path.insert(3, "gate")
     graph.entry(path[0])
@@ -1347,7 +1407,7 @@ def test_quota_warnings_follow_provider_state_across_steps_and_resume(tmp_path: 
         state_dir=tmp_path, agent_layer=agent_layer, workflows=workflows, create=False
     ) as eng:
         assert eng.resume(jid).phase == "waiting"
-        eng.reply(jid, waiting.pending_waits[0].wait_id, {"text": "go"})
+        eng.reply(jid, waiting.pending_waits[0].wait_id, {"answers": [{"text": "go"}]})
         assert eng.run(jid).phase == "completed"
         assert [
             (e.node, e.provider) for e in eng.events(jid) if isinstance(e, events.JobWarningEvent)
@@ -1376,7 +1436,7 @@ def test_structured_warnings_and_turn_errors(tmp_path: Path) -> None:
             if calls["decide"] == 1:
                 return FakeTurnOutcome()  # trigger missing-submission nudge warning
             if calls["decide"] == 2:
-                ctx.call_tool("ask", {"question": "continue?"})
+                ctx.call_tool("ask", {"questions": [{"prompt": "continue?"}]})
                 return FakeTurnOutcome()
             return FakeTurnOutcome(
                 state="failed",
@@ -1398,7 +1458,7 @@ def test_structured_warnings_and_turn_errors(tmp_path: Path) -> None:
         assert st_wait.phase == "waiting" and st_wait.warning_count == 4
 
         # Replying replays the agent node; nudge warning must NOT duplicate on replay.
-        eng.reply(jid, st_wait.pending_waits[0].wait_id, {"text": "go"})
+        eng.reply(jid, st_wait.pending_waits[0].wait_id, {"answers": [{"text": "go"}]})
         with pytest.raises(TurnFailedError, match="429"):
             eng.run(jid)
 
@@ -1505,7 +1565,7 @@ def test_turn_usage_and_cost_persistence(tmp_path: Path) -> None:
     with Engine(state_dir=tmp_path, agent_layer=al, workflows={"demo": wf}) as eng:
         jid_cost = eng.start("demo", {"items": ["a"], "loops": 1}).job_id
         st_wait = eng.run(jid_cost)
-        eng.reply(jid_cost, st_wait.pending_waits[0].wait_id, {"choice": "yes"})
+        eng.reply(jid_cost, st_wait.pending_waits[0].wait_id, {"answers": [{"choice": "yes"}]})
         st_done = eng.run(jid_cost)
         assert st_done.phase == "completed"
         assert st_done.cost_usd == pytest.approx(0.375)
@@ -1522,7 +1582,7 @@ def test_turn_usage_and_cost_persistence(tmp_path: Path) -> None:
         mode["with_cost"] = False
         jid_free = eng.start("demo", {"items": ["b"], "loops": 1}).job_id
         st_wait_free = eng.run(jid_free)
-        eng.reply(jid_free, st_wait_free.pending_waits[0].wait_id, {"choice": "yes"})
+        eng.reply(jid_free, st_wait_free.pending_waits[0].wait_id, {"answers": [{"choice": "yes"}]})
         st_done_free = eng.run(jid_free)
         assert st_done_free.cost_usd is None
 

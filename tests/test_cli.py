@@ -180,7 +180,6 @@ def test_real_stdio_mcp_server_smoke(tmp_path: Path) -> None:
                 "submit_human_review_response",
                 "submit_pr_resolution",
                 "ask",
-                "ask_choice",
                 "ask_code_review",
                 "ask_html_review",
                 "check_done",
@@ -199,7 +198,7 @@ def test_real_stdio_mcp_server_smoke(tmp_path: Path) -> None:
                 },
             )
             assert not ok.is_error
-            conflict = await client.call_tool("ask", {"question": "too late?"})
+            conflict = await client.call_tool("ask", {"questions": [{"prompt": "too late?"}]})
             assert conflict.is_error
             after = await client.call_tool("check_done", {})
             assert not after.is_error

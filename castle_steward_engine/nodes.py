@@ -49,7 +49,8 @@ from castle_steward_engine.turns import (
     require_session,
 )
 from castle_steward_engine.waits import (
-    TextReply,
+    QuestionsReply,
+    QuestionsWait,
     Wait,
     WaitReply,
     is_wait,
@@ -175,12 +176,25 @@ def _invalid_outcome_nudge(expects_tool: str | None, detail: str) -> str:
     )
 
 
-def _format_wait_reply_prompt(reply: WaitReply) -> str:
-    body = (
-        reply.text
-        if isinstance(reply, TextReply)
-        else reply.model_dump_json(indent=2, exclude_none=True)
-    )
+def _format_questions_reply(wait: QuestionsWait, reply: QuestionsReply) -> str:
+    parts: list[str] = []
+    for question, answer in zip(wait.questions, reply.answers, strict=True):
+        if answer.choice is not None:
+            label = next(opt.label for opt in question.options if opt.id == answer.choice)
+            parts.append(f"{label}\nNote: {answer.text}" if answer.text is not None else label)
+        else:
+            assert answer.text is not None
+            parts.append(f"Other: {answer.text}" if question.options else answer.text)
+    if len(parts) == 1:
+        return f"Human reply to your question:\n\n{parts[0]}"
+    numbered = "\n\n".join(f"{idx}. {part}" for idx, part in enumerate(parts, 1))
+    return f"Human replies to your questions:\n\n{numbered}"
+
+
+def _format_wait_reply_prompt(wait: Wait, reply: WaitReply) -> str:
+    if isinstance(wait, QuestionsWait) and isinstance(reply, QuestionsReply):
+        return _format_questions_reply(wait, reply)
+    body = reply.model_dump_json(indent=2, exclude_none=True)
     return f"Human reply to your question:\n\n{body}"
 
 
@@ -285,7 +299,7 @@ def _interrupt_agent_wait(
         ordinal=ordinal,
         session=resolved_session,
     )
-    return _format_wait_reply_prompt(validate_wait_reply(wait_spec, raw_reply))
+    return _format_wait_reply_prompt(wait_spec, validate_wait_reply(wait_spec, raw_reply))
 
 
 def _has_non_question_outcome(turn_dir: Path) -> bool:

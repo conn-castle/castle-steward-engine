@@ -23,10 +23,14 @@ export interface JobWithDevice extends JobSummary {
   _device: DeviceInfo;
 }
 
-export interface WaitDraft {
-  text: string;
+export interface QuestionDraft {
+  mode: "option" | "other" | null;
   choice: string;
-  note: string;
+  text: string;
+}
+
+export interface WaitDraft {
+  answers: QuestionDraft[];
   summary: string;
 }
 

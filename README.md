@@ -26,7 +26,7 @@ points (`castle_steward_engine.workflows`).
   agent-facing prompt templates (`prompt_templates.py`). Imports only top-level
   `castle_steward_engine` public exports.
 - Every agent turn completes either by submitting a validated Pydantic payload through a
-  per-session MCP tool (or `ask` / `ask_choice` / `ask_code_review` / `ask_html_review`)
+  per-session MCP tool (or `ask` / `ask_code_review` / `ask_html_review`)
   verified by `check_done`, or via a check-only `check_done` callback that verifies live
   external state (such as Git commits and GitHub PRs); agent text output is never parsed.
 
@@ -47,13 +47,14 @@ pool. `Candidate` records a profile's availability and quota for assignment diag
 If you previously imported `Candidate` from `castle_steward_coding`, switch to
 `from castle_steward_engine import Candidate`.
 
-Human waits use a 4-type Input -> Output contract in `castle_steward_engine.waits`:
-`TextWait -> TextReply`, `ChoiceWait -> ChoiceReply`, `CodeReviewWait -> CodeReviewReply`
+Human waits use a 3-type Input -> Output contract in `castle_steward_engine.waits`:
+`QuestionsWait -> QuestionsReply` (one or more free-text or selectable-option questions, with
+optional per-question context and off-menu "Other" replies), `CodeReviewWait -> CodeReviewReply`
 (`CommitDiff | WorkingTreeDiff | PatchFile`), and `HtmlReviewWait -> HtmlReviewReply`
-(`File | Link`). Every wait carries a shared header (`question`, `context`,
-`links`, `is_escalation`, `version`); `Graph.wait` statically pairs each wait variant with
-its exact reply type, and roles with `can_ask_human=True` expose four built-in MCP tools
-(`ask`, `ask_choice`, `ask_code_review`, `ask_html_review`). Engine callers can pass an
+(`File | Link`). Every wait carries shared header fields (`context`, `links`, `is_escalation`,
+`version`); `Graph.wait` statically pairs each wait variant with
+its exact reply type, and roles with `can_ask_human=True` expose three built-in MCP tools
+(`ask`, `ask_code_review`, `ask_html_review`). Engine callers can pass an
 optional `version` consistency guard to `Engine.reply()` (raising `StaleWaitError` on mismatch)
 or `--wait-version` on `stew-engine reply`.
 
@@ -82,7 +83,7 @@ stew-engine run <job_id>
 stew-engine inspect <job_id>
 stew-engine inspect <job_id> --waits
 stew-engine events <job_id> [--after-seq N] [--limit N]
-stew-engine reply <job_id> <wait_id> --value '{"choice": "approve"}' [--wait-version <version>]
+stew-engine reply <job_id> <wait_id> --value '{"answers": [{"choice": "approve"}]}' [--wait-version <version>]
 stew-engine pause <job_id>
 stew-engine resume <job_id>
 stew-engine abandon <job_id>
@@ -122,7 +123,7 @@ stew-engine mcp --session-dir <session_dir>
   exit through the same `simplify_gate` as a clean review. On revision 0, `simplify_pass` can add a
   commit before optional human review or PR shipment. `single-agent-code` exits cleanly at the
   limit without escalating. PR-stage waits use one unified checkpoint,
-  `ask_pr_decision` (`ChoiceWait` with `merge`, `fix` with optional note for one bounded turn, or
+  `ask_pr_decision` (`QuestionsWait` with `merge`, `fix` with optional note for one bounded turn, or
   `stop`; sets `is_escalation=True` when stopped by a failure or open feedback, `False` for planned
   approval).
 - **Optional pre-PR human code review (`code` & `code-and-ship`):** Set
@@ -157,7 +158,7 @@ stew-engine mcp --session-dir <session_dir>
   tools); `address_review` submits via `submit_review_response`, `address_human_review` submits via
   `submit_human_review_response`, and `resolve_pr_feedback` submits
   via `submit_pr_resolution`. The `coder` role exposes `submit_review_response`,
-  `submit_human_review_response`, `submit_pr_resolution`, `ask`, `ask_choice`, `ask_code_review`,
+  `submit_human_review_response`, `submit_pr_resolution`, `ask`, `ask_code_review`,
   `ask_html_review`, and `check_done`.
 - **Immutable artifact mirrors:** Merge-gate context files (`merge-context-aN.md`) are written
   canonically under `<state_dir>/artifacts/<job_id>/` and mirrored read-only (`0o444`) under

@@ -328,6 +328,10 @@ section.detail-pane { display: flex; flex-direction: column; min-height: 0; min-
 .msg.human .md-content th { background: rgba(255, 255, 255, 0.14); }
 .msg.human .md-content a { color: inherit; text-decoration: underline; }
 .msg.human .bubble-detail { background: rgba(255, 255, 255, 0.12); border-color: rgba(255, 255, 255, 0.24); color: inherit; }
+.bubble-questions, .bubble-answers { margin: 0; padding-left: 1.35em; display: flex; flex-direction: column; gap: 8px; }
+.bubble-detail + .bubble-questions { margin-top: 8px; }
+.bubble-question-item, .bubble-answer-item { min-width: 0; }
+.bubble-other-tag { display: inline-block; margin-bottom: 4px; padding: 1px 6px; border-radius: var(--radius-pill); font-family: var(--mono); font-size: 10px; font-weight: 700; text-transform: var(--caps); background: rgba(255, 255, 255, 0.16); border: 1px solid rgba(255, 255, 255, 0.28); }
 .bubble-foot { margin-top: 6px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-family: var(--mono); font-size: 10.5px; color: var(--text-3); }
 .bubble-foot a, .wait-links a { color: var(--accent-ink); }
 .ext-link { display: inline-flex; align-items: center; gap: 4px; text-decoration: none; }
@@ -339,7 +343,7 @@ button.ref-link:hover { text-decoration: underline; }
 .ref-sep { color: var(--text-3); user-select: none; }
 
 /* ========= DOCKED WAIT COMPOSER & FORMS ========= */
-.wait-dock { flex: 0 0 auto; min-height: 0; border-top: 2px solid var(--wait-border); background: var(--wait-bg); display: flex; flex-direction: column; max-height: min(48vh, 420px); overflow: hidden; outline: none; }
+.wait-dock { flex: 0 1 auto; min-height: 180px; border-top: 2px solid var(--wait-border); background: var(--wait-bg); display: flex; flex-direction: column; max-height: min(52vh, 480px); overflow: hidden; outline: none; }
 .wait-dock:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .wait-dock-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 12px 22px 10px; display: flex; flex-direction: column; gap: 8px; scrollbar-width: thin; scrollbar-color: var(--control-border) transparent; }
 .wait-dock-footer { flex-shrink: 0; padding: 8px 22px 12px; border-top: 1px solid color-mix(in srgb, var(--wait) 25%, transparent); background: var(--wait-bg); display: flex; flex-direction: column; gap: 6px; }
@@ -354,20 +358,29 @@ button.ref-link:hover { text-decoration: underline; }
 .wait-age { font-family: var(--mono); font-size: 10.5px; text-transform: var(--caps); color: var(--text-3); white-space: nowrap; }
 .wait-dock-prompt { margin: 0; font-size: 13.5px; color: var(--text); line-height: 1.45; }
 .wait-dock-ctx { margin: 0; font-size: 12px; color: var(--text-2); white-space: pre-wrap; background: var(--canvas); border: 1px solid var(--line-soft); border-radius: var(--radius-ctl); padding: 7px 10px; }
+.wait-questions { display: flex; flex-direction: column; gap: 10px; }
+.wait-question-block { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; background: color-mix(in srgb, var(--canvas) 70%, transparent); border: 1px solid var(--line-soft); border-radius: var(--radius-ctl); }
+.wait-question-head { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+.wait-question-num { font-family: var(--mono); font-size: 12px; font-weight: 700; color: var(--wait-ink); flex-shrink: 0; }
+.wait-question-head .wait-dock-prompt { min-width: 0; flex: 1; overflow-wrap: anywhere; }
+.wait-progress { font-family: var(--mono); font-size: 11px; color: var(--text-3); }
 .wait-links { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-family: var(--mono); font-size: 11px; }
 .wait-links button.ref-link, .wait-links a { min-height: 24px; }
 .opt-row, .wait-form-col, .field-group { display: flex; flex-direction: column; gap: 6px; }
 .field-group { gap: 4px; }
 .field-label { font-family: var(--mono); font-size: 10.5px; font-weight: 600; text-transform: var(--caps); letter-spacing: 0.03em; color: var(--text-2); }
-.opt-label { display: flex; align-items: center; gap: 8px; padding: 3px 2px; min-height: 26px; cursor: pointer; font-size: 13px; }
-.opt-label input[type="radio"] { width: 15px; height: 15px; margin: 0; flex-shrink: 0; accent-color: var(--accent); }
+.opt-label { display: flex; align-items: flex-start; gap: 8px; padding: 3px 2px; min-height: 26px; cursor: pointer; font-size: 13px; }
+.opt-label span { min-width: 0; overflow-wrap: anywhere; }
+.opt-label input[type="radio"] { width: 15px; height: 15px; margin: 2px 0 0; flex-shrink: 0; accent-color: var(--accent); }
 .compose-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 input[type="text"], textarea { flex: 1; min-width: 180px; width: 100%; font-family: var(--font); font-size: 13px; padding: 8px 10px; border: 1px solid var(--control-border); border-radius: var(--radius-ctl); background: var(--canvas); color: var(--text); }
+.wait-dock textarea { min-width: 0; resize: vertical; line-height: 1.45; }
 input[type="text"]::placeholder, textarea::placeholder { color: var(--text-3); opacity: 1; }
 [data-family="swiss"] input[type="text"], [data-family="swiss"] textarea { font-family: var(--mono); font-size: 12px; }
 button.primary { background: var(--accent); color: var(--accent-text); border: 1px solid var(--accent); border-radius: var(--radius-ctl); padding: 8px 15px; min-height: 32px; font-family: var(--mono); font-size: 11.5px; font-weight: 700; text-transform: var(--caps); cursor: pointer; }
 button.primary.danger-fill { background: var(--danger); color: var(--danger-text); border-color: var(--danger); }
 button.secondary { background: var(--canvas); color: var(--text); border: 1px solid var(--control-border); border-radius: var(--radius-ctl); padding: 7px 12px; min-height: 32px; font-family: var(--mono); font-size: 11.5px; text-transform: var(--caps); cursor: pointer; }
+button.primary:disabled, button.secondary:disabled { opacity: 0.45; cursor: not-allowed; }
 .dock-error { color: var(--danger); font-family: var(--mono); font-size: 11px; }
 .dock-error:empty { display: none; }
 
@@ -460,6 +473,7 @@ button.secondary { background: var(--canvas); color: var(--text); border: 1px so
   .wait-dock { flex: none; max-height: none; overflow: visible; }
   .wait-dock-body { overflow: visible; }
   .wait-dock-footer { position: static; }
+  .wait-question-block { padding: 9px 10px; }
 }
 
 @media (max-width: 480px) {

@@ -15,16 +15,14 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 
 from castle_steward_engine.errors import TurnFailedError, WorkflowNotFoundError
 from castle_steward_engine.waits import (
-    ChoiceReply,
-    ChoiceWait,
     CodeDiff,
     CodeReviewReply,
     CodeReviewWait,
     HtmlReviewReply,
     HtmlReviewWait,
     NonBlankStr,
-    TextReply,
-    TextWait,
+    QuestionsReply,
+    QuestionsWait,
     Wait,
     is_code_diff,
 )
@@ -37,15 +35,14 @@ T = TypeVar("T")
 
 END: Final[str] = "__end__"
 WORKFLOW_ENTRY_POINT_GROUP: Final[str] = "castle_steward_engine.workflows"
-ASK_TOOL_MODELS: Final[
-    Mapping[str, type[TextWait | ChoiceWait | CodeReviewWait | HtmlReviewWait]]
-] = MappingProxyType(
-    {
-        "ask": TextWait,
-        "ask_choice": ChoiceWait,
-        "ask_code_review": CodeReviewWait,
-        "ask_html_review": HtmlReviewWait,
-    }
+ASK_TOOL_MODELS: Final[Mapping[str, type[QuestionsWait | CodeReviewWait | HtmlReviewWait]]] = (
+    MappingProxyType(
+        {
+            "ask": QuestionsWait,
+            "ask_code_review": CodeReviewWait,
+            "ask_html_review": HtmlReviewWait,
+        }
+    )
 )
 CHECK_DONE_TOOL_NAME: Final[str] = "check_done"
 BUILTIN_TOOL_NAMES: Final[frozenset[str]] = frozenset((*ASK_TOOL_MODELS, CHECK_DONE_TOOL_NAME))
@@ -416,17 +413,8 @@ class Graph[S: BaseModel]:
         self,
         name: str,
         *,
-        ask: Callable[[S], TextWait],
-        then: Callable[[S, TextReply], dict[str, Any]],
-    ) -> Self: ...
-
-    @overload
-    def wait(
-        self,
-        name: str,
-        *,
-        ask: Callable[[S], ChoiceWait],
-        then: Callable[[S, ChoiceReply], dict[str, Any]],
+        ask: Callable[[S], QuestionsWait],
+        then: Callable[[S, QuestionsReply], dict[str, Any]],
     ) -> Self: ...
 
     @overload

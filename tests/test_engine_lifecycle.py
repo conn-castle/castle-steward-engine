@@ -56,10 +56,10 @@ def test_wait_resume_does_not_recall_ask_and_reconciles_stale_waits(tmp_path: Pa
     wait_ask_calls = 0
     agent_ask_calls = 0
 
-    def _ask_wait(_state: DemoState) -> waits.TextWait:
+    def _ask_wait(_state: DemoState) -> waits.QuestionsWait:
         nonlocal wait_ask_calls
         wait_ask_calls += 1
-        return waits.TextWait(question=f"confirm #{wait_ask_calls}")
+        return waits.QuestionsWait(questions=(waits.Question(prompt=f"confirm #{wait_ask_calls}"),))
 
     def _ask_agent(_state: DemoState) -> Turn:
         nonlocal agent_ask_calls
@@ -67,7 +67,7 @@ def test_wait_resume_does_not_recall_ask_and_reconciles_stale_waits(tmp_path: Pa
         return Turn(session="lead", prompt=f"turn #{agent_ask_calls}", agent=SPEC, workdir=tmp_path)
 
     graph: Graph[DemoState] = Graph()
-    graph.wait("confirm", ask=_ask_wait, then=lambda _state, reply: {"note": reply.text})
+    graph.wait("confirm", ask=_ask_wait, then=lambda _state, reply: {"note": reply.answers[0].text})
     graph.agent(
         "decide",
         role=LEAD,
@@ -80,7 +80,7 @@ def test_wait_resume_does_not_recall_ask_and_reconciles_stale_waits(tmp_path: Pa
 
     def handler(ctx: FakeTurnContext) -> None:
         if not ctx.is_continue:
-            assert not ctx.call_tool("ask", {"question": "clarify?"}).is_error
+            assert not ctx.call_tool("ask", {"questions": [{"prompt": "clarify?"}]}).is_error
             return
         assert "agent-answer" in ctx.prompt
         assert not ctx.call_tool("submit_choice", {"go": True, "note": "done"}).is_error
@@ -94,7 +94,8 @@ def test_wait_resume_does_not_recall_ask_and_reconciles_stale_waits(tmp_path: Pa
         wait_status = engine.run(job_id)
         assert wait_status.phase == "waiting" and wait_ask_calls == 1
         assert wait_status.pending_waits[0].opened_at is not None
-        engine.reply(job_id, wait_status.pending_waits[0].wait_id, {"text": "wait-answer"})
+        wid = wait_status.pending_waits[0].wait_id
+        engine.reply(job_id, wid, {"answers": [{"text": "wait-answer"}]})
 
         agent_status = engine.run(job_id)
         assert agent_status.phase == "waiting"
@@ -102,15 +103,17 @@ def test_wait_resume_does_not_recall_ask_and_reconciles_stale_waits(tmp_path: Pa
         assert wait_ask_calls == 1 and agent_ask_calls == 1
 
         # Seed a stale unanswered wait row to verify reconciliation withdraws it cleanly.
+        stale = waits.QuestionsWait(questions=(waits.Question(prompt="obsolete?"),))
         engine.store.record_wait(
             job_id=job_id,
             wait_id="stale-wait",
             node="confirm",
             task_id="stale-task",
             ordinal=0,
-            wait_json=waits.TextWait(question="obsolete?").model_dump_json(),
+            wait_json=stale.model_dump_json(),
         )
-        engine.reply(job_id, agent_status.pending_waits[0].wait_id, {"text": "agent-answer"})
+        aid = agent_status.pending_waits[0].wait_id
+        engine.reply(job_id, aid, {"answers": [{"text": "agent-answer"}]})
 
         done = engine.run(job_id)
         assert done.phase == "completed" and done.state is not None

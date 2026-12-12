@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from pathlib import Path
 from uuid import uuid4
@@ -15,7 +16,13 @@ from sqlalchemy.engine import URL
 
 from castle_steward_engine import JobNotFoundError, JobStateError, Phase, SchemaVersionError
 from castle_steward_engine.engine import open_checkpointer_conn
-from castle_steward_engine.events import JobEvent
+from castle_steward_engine.events import (
+    AgentWaitOpenedEvent,
+    JobEvent,
+    ReplyRecordedEvent,
+    WaitOpenedEvent,
+    parse_run_event,
+)
 from castle_steward_engine.status import DesiredState, TurnStatus
 from castle_steward_engine.store import (
     METADATA,
@@ -25,10 +32,24 @@ from castle_steward_engine.store import (
     create_sqlite_engine,
     include_name,
 )
-from castle_steward_engine.waits import TextWait
+from castle_steward_engine.waits import (
+    CodeReviewWait,
+    Question,
+    QuestionsReply,
+    QuestionsWait,
+    parse_wait,
+    validate_wait_reply,
+)
 
 _PRIOR_REVISION = "49ded16b5c4b"
 _UNKNOWN_FUTURE_REVISION = "ffffffffffff"
+_MIGRATIONS_DIR = Path(__file__).resolve().parent.parent / "castle_steward_engine" / "migrations"
+
+
+def _alembic_cfg() -> Config:
+    cfg = Config()
+    cfg.set_main_option("script_location", str(_MIGRATIONS_DIR))
+    return cfg
 
 
 def test_alembic_metadata_parity_ignores_langgraph_tables(tmp_path: Path) -> None:
@@ -52,9 +73,7 @@ def test_populated_prior_revision_migrates_to_head_and_rejects_unknown_revision(
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "engine.db"
-    migrations_dir = Path(__file__).resolve().parent.parent / "castle_steward_engine" / "migrations"
-    cfg = Config()
-    cfg.set_main_option("script_location", str(migrations_dir))
+    cfg = _alembic_cfg()
 
     # Build a populated DB at the prior revision (`49ded16b5c4b`) before Job 2a.
     engine = create_sqlite_engine(URL.create("sqlite", database=str(db_path)))
@@ -112,21 +131,13 @@ def test_populated_prior_revision_migrates_to_head_and_rejects_unknown_revision(
     finally:
         raw.close()
 
-    # Verify turn usage/cost migration downgrades cleanly and re-upgrades to head.
+    # Verify irreversible head migration fails loudly on downgrade.
     recheck = create_sqlite_engine(URL.create("sqlite", database=str(db_path)))
     try:
         with recheck.begin() as conn:
             cfg.attributes["connection"] = conn
-            command.downgrade(cfg, "d4e5f6a7b8c9")
-            cols_before = {
-                row[1] for row in conn.exec_driver_sql("PRAGMA table_info(turns)").fetchall()
-            }
-            job_cols_before = {
-                row[1] for row in conn.exec_driver_sql("PRAGMA table_info(jobs)").fetchall()
-            }
-            assert "cost_usd" not in cols_before and "usage_json" not in cols_before
-            assert "lock_path" not in job_cols_before
-            command.upgrade(cfg, "head")
+            with pytest.raises(NotImplementedError):
+                command.downgrade(cfg, "f6a7b8c9d0e1")
     finally:
         recheck.dispose()
 
@@ -223,7 +234,7 @@ def test_store_lists_jobs_and_sequences_events(tmp_path: Path) -> None:
             node="ask",
             task_id="t1",
             ordinal=0,
-            wait_json=TextWait(question="Proceed?").model_dump_json(),
+            wait_json=QuestionsWait(questions=(Question(prompt="Proceed?"),)).model_dump_json(),
         )
         store.mark_ended(j2)
 
@@ -275,5 +286,81 @@ def test_store_lock_path_exclusivity_and_claim_target_path(tmp_path: Path) -> No
         assert store.get_job(j3).lock_path == resolved_a
         with pytest.raises(JobStateError, match="already ended"):
             store.claim_target_path(j1, wt_a)
+    finally:
+        store.close()
+
+
+def test_unify_questions_wait_migration_rewrites_legacy_waits_and_events(tmp_path: Path) -> None:
+    cfg, jid, ts = _alembic_cfg(), uuid4(), "2026-12-10T10:00:00+00:00"
+    link = {"type": "link", "url": "https://example.com/db"}
+    l_text = {"type": "text", "question": "DB?", "context": "Ctx", "version": "v1", "links": [link]}
+    opts = [
+        {"id": "s", "label": "Stop"},
+        {"id": "n", "label": "Skip", "note": None},
+        {"id": "f", "label": "Fix", "note": "required"},
+    ]
+    l_choice = {"type": "choice", "question": "Pick", "is_escalation": True, "options": opts}
+    c_rep, t_rep = {"type": "choice", "choice": "f", "note": "g"}, {"type": "text", "text": "pg"}
+    cr = {"type": "code_review", "question": "Diff", "diff": {"type": "patch", "path": "/tmp/a.p"}}
+    eng = create_sqlite_engine(URL.create("sqlite", database=str(tmp_path / "engine.db")))
+    try:
+        with eng.begin() as conn:
+            cfg.attributes["connection"] = conn
+            command.upgrade(cfg, "f6a7b8c9d0e1")
+            conn.exec_driver_sql(
+                "INSERT INTO jobs (job_id, workflow, group_name, input_json, desired_state, "
+                "created_at, updated_at) VALUES (?, 'demo', 'g', '{}', 'active', ?, ?)",
+                (jid.hex, ts, ts),
+            )
+            w_sql = (
+                "INSERT INTO waits (job_id, wait_id, node, task_id, ordinal, wait_json, "
+                "opened_at, reply_json, answered_at) VALUES (?, ?, 'ask', ?, 0, ?, ?, ?, ?)"
+            )
+            seed_w = [("wt", l_text, None), ("wc", l_choice, c_rep), ("wcr", cr, None)]
+            for i, (wid, wj, rj) in enumerate(seed_w):
+                r_s, a_t = (json.dumps(rj), ts) if rj else (None, None)
+                conn.exec_driver_sql(w_sql, (jid.hex, wid, f"t{i}", json.dumps(wj), ts, r_s, a_t))
+            a_ev: dict[str, object] = {
+                "wait_id": "wc",
+                "session_name": "c",
+                "agent": {"agent": "c"},
+                "wait": l_choice,
+            }
+            ev_rows: list[tuple[str, dict[str, object]]] = [
+                ("wait_opened", {"wait_id": "wt", "wait": l_text}),
+                ("agent_wait_opened", a_ev),
+                ("reply_recorded", {"wait_id": "wc", "reply": c_rep}),
+                ("reply_recorded", {"wait_id": "wt", "reply": t_rep}),
+                ("wait_opened", {"wait_id": "wcr", "wait": cr}),
+            ]
+            e_sql = "INSERT INTO events (job_id, seq, ts, type, payload_json) VALUES (?,?,?,?,?)"
+            for seq, (et, flds) in enumerate(ev_rows, 1):
+                p = {"seq": seq, "ts": ts, "job_id": str(jid), "type": et, "node": "ask", **flds}
+                conn.exec_driver_sql(e_sql, (jid.hex, seq, ts, et, json.dumps(p)))
+    finally:
+        eng.dispose()
+
+    store = Store(tmp_path)
+    try:
+        rows = {r.wait_id: r for r in store.list_waits(jid)}
+        tw, cw = parse_wait(rows["wt"].wait_json), parse_wait(rows["wc"].wait_json)
+        assert isinstance(tw, QuestionsWait) and tw.context == "Ctx" and tw.version == "v1"
+        assert tw.questions[0].prompt == "DB?" and tw.questions[0].allow_other and len(tw.links)
+        assert isinstance(cw, QuestionsWait) and cw.is_escalation
+        cq = cw.questions[0]
+        assert not cq.allow_other
+        assert [o.note.value for o in cq.options] == ["none", "none", "required"]
+        rep = validate_wait_reply(cw, json.loads(rows["wc"].reply_json or ""))
+        assert isinstance(rep, QuestionsReply)
+        assert (rep.answers[0].choice, rep.answers[0].text) == ("f", "g")
+        assert isinstance(parse_wait(rows["wcr"].wait_json), CodeReviewWait)
+        e0, e1, e2, e3, e4 = (parse_run_event(r.payload_json) for r in store.list_job_events(jid))
+        assert isinstance(e0, WaitOpenedEvent) and isinstance(e0.wait, QuestionsWait)
+        assert isinstance(e1, AgentWaitOpenedEvent) and isinstance(e1.wait, QuestionsWait)
+        assert not e1.wait.questions[0].allow_other
+        assert isinstance(e2, ReplyRecordedEvent) and isinstance(e2.reply, QuestionsReply)
+        assert isinstance(e3, ReplyRecordedEvent) and isinstance(e3.reply, QuestionsReply)
+        assert e3.reply.answers[0].text == "pg"
+        assert isinstance(e4, WaitOpenedEvent) and isinstance(e4.wait, CodeReviewWait)
     finally:
         store.close()

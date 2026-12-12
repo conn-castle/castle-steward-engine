@@ -20,15 +20,20 @@ from tests.conftest import commit, git, init_repo
 
 _START = datetime(2026, 1, 1, tzinfo=UTC)
 _JOB_ID = uuid4()
-_PLANNED = {"wait_id": "w1", "node": "ask", "wait": {"type": "text", "question": "ok?"}}
+_Q_WAIT = {"type": "questions", "questions": [{"prompt": "ok?"}]}
+_PLANNED = {"wait_id": "w1", "node": "ask", "wait": _Q_WAIT}
 _ESCALATION = {
     "wait_id": "w2",
     "node": "ask",
     "session_name": "coder",
     "agent": {"agent": "codex"},
-    "wait": {"type": "text", "question": "stuck", "is_escalation": True},
+    "wait": {**_Q_WAIT, "is_escalation": True},
 }
-_REPLY = {"wait_id": "w1", "node": "ask", "reply": {"type": "text", "text": "go"}}
+_REPLY = {
+    "wait_id": "w1",
+    "node": "ask",
+    "reply": {"type": "questions", "answers": [{"text": "go"}]},
+}
 _WITHDRAW = {"wait_id": "w2", "node": "ask"}
 
 

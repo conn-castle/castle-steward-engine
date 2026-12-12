@@ -57,8 +57,10 @@ def _wait_workflow() -> Workflow:
     g: Graph[_DemoState] = Graph()
     g.wait(
         "ask",
-        ask=lambda s: waits.TextWait(question=f"Approve {s.input.name}?", version="v1"),
-        then=lambda _s, reply: {"answer": reply.text},
+        ask=lambda s: waits.QuestionsWait(
+            questions=(waits.Question(prompt=f"Approve {s.input.name}?"),), version="v1"
+        ),
+        then=lambda _s, reply: {"answer": reply.answers[0].text},
     ).entry("ask").edge("ask", END)
     return Workflow(
         name="demo",
@@ -112,7 +114,7 @@ def test_http_wait_replies_close_with_the_job_state(tmp_path: Path, phase: Phase
         ) as client:
             job_url = f"/api/jobs/{job_id}"
             reply_url = f"{job_url}/waits/{wait_id}/reply"
-            reply = waits.TextReply(text="go")
+            reply = waits.QuestionsReply(answers=(waits.Answer(text="go"),))
             payload = {"value": reply.model_dump(mode="json")}
             assert client.get(job_url).json()["phase"] == phase
             assert client.get("/api/waits").json()["waits"] == []
@@ -180,12 +182,12 @@ def test_http_api_lifecycle_security_and_sse_replay(tmp_path: Path) -> None:
             # Stale wait version -> 409; valid reply -> completes job cleanly.
             stale = client.post(
                 f"/api/jobs/{job_id}/waits/{wait_id}/reply",
-                json={"value": {"text": "go"}, "version": "wrong"},
+                json={"value": {"answers": [{"text": "go"}]}, "version": "wrong"},
             )
             assert stale.status_code == 409
             replied = client.post(
                 f"/api/jobs/{job_id}/waits/{wait_id}/reply",
-                json={"value": {"text": "go"}, "version": "v1"},
+                json={"value": {"answers": [{"text": "go"}]}, "version": "v1"},
             )
             assert replied.status_code == 200 and replied.json()["phase"] == "completed"
             assert replied.json()["state"]["answer"] == "go"
@@ -218,7 +220,8 @@ def test_http_api_lifecycle_security_and_sse_replay(tmp_path: Path) -> None:
             assert client.get(f"/api/jobs/{j3_id}").status_code == 500
             assert (
                 client.post(
-                    f"/api/jobs/{j3_id}/waits/w-bad/reply", json={"value": {"text": "x"}}
+                    f"/api/jobs/{j3_id}/waits/w-bad/reply",
+                    json={"value": {"answers": [{"text": "x"}]}},
                 ).status_code
                 == 500
             )
@@ -351,7 +354,9 @@ def test_supervisor_max_runners_crash_recording_and_startup_reconcile(tmp_path: 
             node="ask",
             task_id="t1",
             ordinal=0,
-            wait_json=waits.TextWait(question="stale?").model_dump_json(),
+            wait_json=waits.QuestionsWait(
+                questions=(waits.Question(prompt="stale?"),)
+            ).model_dump_json(),
         )
 
     # Restart finalizes the dead abandoning job and prunes stale waits so j4 can schedule.

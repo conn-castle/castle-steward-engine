@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Iterable, Mapping
 from enum import StrEnum
 from pathlib import Path
-from typing import Annotated, Any, Literal, TypeIs, assert_never
+from typing import Annotated, Any, Literal, Self, TypeIs, assert_never
 
 from pydantic import (
     AnyHttpUrl,
@@ -147,16 +147,74 @@ class NotePolicy(StrEnum):
 
 
 class Option(BaseModel):
-    """Single selectable option within a `ChoiceWait`."""
+    """Single selectable option within a `Question`."""
 
     model_config = _WAIT_MODEL_CONFIG
 
-    id: NonBlankStr
-    label: NonBlankStr
+    id: NonBlankStr = Field(description="Short stable identifier returned when selected.")
+    label: NonBlankStr = Field(description="Human-readable option label shown in the UI.")
     note: NotePolicy = Field(
-        default=NotePolicy.NONE,
+        default=NotePolicy.OPTIONAL,
         description="Whether the human can attach a free-text note when choosing this option.",
     )
+
+
+def _duplicates(values: Iterable[str], *, key: Callable[[str], str] | None = None) -> list[str]:
+    seen: dict[str, str] = {}
+    dups: dict[str, str] = {}
+    for value in values:
+        k = value if key is None else key(value)
+        if k in seen:
+            dups.setdefault(k, seen[k])
+        else:
+            seen[k] = value
+    return list(dups.values())
+
+
+class Question(BaseModel):
+    """One question in a `QuestionsWait` (choice when `options` is non-empty, else free text)."""
+
+    model_config = _WAIT_MODEL_CONFIG
+
+    prompt: NonBlankStr = Field(description="Concise question shown directly to the human.")
+    context: NonBlankStr | None = Field(
+        default=None,
+        description=(
+            "Optional tradeoffs, pros/cons, and recommendation in Markdown, shown next to this "
+            "question."
+        ),
+    )
+    options: tuple[Option, ...] = Field(
+        default=(),
+        description=(
+            "Selectable options whenever the answer is a pick between alternatives; leave empty "
+            "for a free-text question."
+        ),
+    )
+    allow_other: StrictBool = Field(
+        default=True,
+        description=(
+            "When options are provided, whether the human may answer in free text instead of "
+            "picking an option."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _validate_options(self) -> Question:
+        if not self.options:
+            if not self.allow_other:
+                raise ValueError("allow_other=False requires at least one option")
+            return self
+        if dup_ids := _duplicates(opt.id for opt in self.options):
+            raise ValueError(f"Duplicate option id(s): {', '.join(dup_ids)}")
+        if dup_labels := _duplicates((opt.label for opt in self.options), key=str.casefold):
+            raise ValueError(f"Duplicate option label(s): {', '.join(dup_labels)}")
+        if self.allow_other and any(opt.label.casefold() == "other" for opt in self.options):
+            raise ValueError(
+                'Do not include an "Other" option when allow_other=True; '
+                "the UI already provides one"
+            )
+        return self
 
 
 class DiffSide(StrEnum):
@@ -227,19 +285,13 @@ class HtmlComment(BaseModel):
 
 
 class _WaitBase(BaseModel):
-    """Shared display header common to every human wait."""
+    """Shared display fields common to every human wait."""
 
     model_config = _WAIT_MODEL_CONFIG
 
-    question: NonBlankStr = Field(
-        description=(
-            "Short question or headline shown at the top of the prompt. "
-            "Put background details, tradeoffs, and code snippets in `context`."
-        )
-    )
     context: NonBlankStr | None = Field(
         default=None,
-        description="Optional Markdown background details, tradeoffs, or code snippets.",
+        description="Optional shared background details, tradeoffs, or code snippets in Markdown.",
     )
     links: tuple[Reference, ...] = Field(
         default=(),
@@ -249,39 +301,39 @@ class _WaitBase(BaseModel):
     version: NonBlankStr | None = None
 
 
-class TextWait(_WaitBase):
-    """Wait expecting a free-form `TextReply`."""
+class _ReviewWaitBase(_WaitBase):
+    """Shared prompt field for structured code and HTML review waits."""
 
-    type: Literal["text"] = "text"
-
-
-class ChoiceWait(_WaitBase):
-    """Wait expecting a `ChoiceReply` selecting one declared option."""
-
-    type: Literal["choice"] = "choice"
-    options: tuple[Option, ...] = Field(min_length=1)
-
-    @model_validator(mode="after")
-    def _validate_unique_option_ids(self) -> ChoiceWait:
-        seen: set[str] = set()
-        dups: list[str] = []
-        for opt in self.options:
-            if opt.id in seen and opt.id not in dups:
-                dups.append(opt.id)
-            seen.add(opt.id)
-        if dups:
-            raise ValueError(f"Duplicate option id(s): {', '.join(dups)}")
-        return self
+    question: NonBlankStr = Field(
+        description=(
+            "Short prompt shown at the top of the review request. "
+            "Put background details, tradeoffs, and code snippets in `context`."
+        )
+    )
 
 
-class CodeReviewWait(_WaitBase):
+class QuestionsWait(_WaitBase):
+    """Ask the human one or more structured questions.
+
+    Pass structured `options` whenever picking between alternatives (never list numbered options
+    in prose) and put tradeoffs, pros/cons, and your recommendation in `context`.
+    """
+
+    type: Literal["questions"] = "questions"
+    questions: tuple[Question, ...] = Field(
+        min_length=1,
+        description="One or more questions for the human to answer.",
+    )
+
+
+class CodeReviewWait(_ReviewWaitBase):
     """Wait expecting a structured `CodeReviewReply` for a Git diff or patch file."""
 
     type: Literal["code_review"] = "code_review"
     diff: CodeDiff
 
 
-class HtmlReviewWait(_WaitBase):
+class HtmlReviewWait(_ReviewWaitBase):
     """Wait expecting a structured `HtmlReviewReply` for a local HTML file or URL."""
 
     type: Literal["html_review"] = "html_review"
@@ -289,10 +341,10 @@ class HtmlReviewWait(_WaitBase):
 
 
 type Wait = Annotated[
-    TextWait | ChoiceWait | CodeReviewWait | HtmlReviewWait,
+    QuestionsWait | CodeReviewWait | HtmlReviewWait,
     Field(discriminator="type"),
 ]
-_WAIT_TYPES = (TextWait, ChoiceWait, CodeReviewWait, HtmlReviewWait)
+_WAIT_TYPES = (QuestionsWait, CodeReviewWait, HtmlReviewWait)
 _CODE_DIFF_TYPES = (CommitDiff, WorkingTreeDiff, PatchFile)
 _WAIT_ADAPTER: TypeAdapter[Wait] = TypeAdapter(Wait)
 
@@ -300,83 +352,102 @@ _WAIT_ADAPTER: TypeAdapter[Wait] = TypeAdapter(Wait)
 # --- Concrete human reply outputs ---
 
 
-class TextReply(BaseModel):
-    """Human reply to a `TextWait`."""
+class Answer(BaseModel):
+    """Human answer to one `Question` (selected option id and/or free-text reply or note)."""
 
     model_config = _WAIT_MODEL_CONFIG
 
-    type: Literal["text"] = "text"
-    text: NonBlankStr
-
-
-class ChoiceReply(BaseModel):
-    """Human reply to a `ChoiceWait`."""
-
-    model_config = _WAIT_MODEL_CONFIG
-
-    type: Literal["choice"] = "choice"
-    choice: NonBlankStr
-    note: NonBlankStr | None = None
+    choice: NonBlankStr | None = None
+    text: NonBlankStr | None = None
 
     @model_validator(mode="after")
-    def _validate_against_options(self, info: ValidationInfo) -> ChoiceReply:
+    def _require_choice_or_text(self) -> Answer:
+        if self.choice is None and self.text is None:
+            raise ValueError("Answer must provide choice, text, or both")
+        return self
+
+
+def _validate_question_answer(idx: int, question: Question, answer: Answer) -> None:
+    if not question.options:
+        if answer.choice is not None:
+            raise ValueError(f"Question {idx} does not accept a choice")
+        return
+
+    if answer.choice is None:
+        if not question.allow_other:
+            raise ValueError(f"Question {idx} requires selecting one of the declared options")
+        return
+
+    opt = next((o for o in question.options if o.id == answer.choice), None)
+    if opt is None:
+        valid = ", ".join(o.id for o in question.options)
+        raise ValueError(
+            f"Question {idx}: unknown choice {answer.choice!r}; valid options: {valid}"
+        )
+    if opt.note is NotePolicy.NONE and answer.text is not None:
+        raise ValueError(f"Question {idx}: choice {answer.choice!r} does not accept a note")
+    if opt.note is NotePolicy.REQUIRED and answer.text is None:
+        raise ValueError(f"Question {idx}: choice {answer.choice!r} requires a note")
+
+
+class QuestionsReply(BaseModel):
+    """Human reply to a `QuestionsWait`."""
+
+    model_config = _WAIT_MODEL_CONFIG
+
+    type: Literal["questions"] = "questions"
+    answers: tuple[Answer, ...] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _validate_against_questions(self, info: ValidationInfo) -> QuestionsReply:
         if not isinstance(info.context, Mapping):
             return self
-        options = info.context.get("options")
-        if options is None:
+        questions = info.context.get("questions")
+        if questions is None:
             return self
-        if not isinstance(options, tuple) or not all(isinstance(o, Option) for o in options):
+        if not isinstance(questions, tuple) or not all(isinstance(q, Question) for q in questions):
             raise TypeError(
-                f"Validation context 'options' must be tuple[Option, ...], got {options!r}"
+                f"Validation context 'questions' must be tuple[Question, ...], got {questions!r}"
             )
-        by_id = {opt.id: opt for opt in options}
-        opt = by_id.get(self.choice)
-        if opt is None:
-            valid = ", ".join(o.id for o in options)
-            raise ValueError(f"Unknown choice {self.choice!r}; valid options: {valid}")
-        if opt.note is NotePolicy.NONE and self.note is not None:
-            raise ValueError(f"Choice {self.choice!r} does not accept a note")
-        if opt.note is NotePolicy.REQUIRED and self.note is None:
-            raise ValueError(f"Choice {self.choice!r} requires a note")
+        if len(self.answers) != len(questions):
+            raise ValueError(f"Expected {len(questions)} answer(s), got {len(self.answers)}")
+        for idx, (question, answer) in enumerate(zip(questions, self.answers, strict=True), 1):
+            _validate_question_answer(idx, question, answer)
         return self
 
 
-class CodeReviewReply(BaseModel):
+class _ReviewReplyBase(BaseModel):
+    """Shared approval and feedback fields for structured code and HTML review replies."""
+
+    model_config = _WAIT_MODEL_CONFIG
+
+    approved: StrictBool
+    summary: NonBlankStr | None = None
+    comments: tuple[Any, ...] = ()
+
+    @model_validator(mode="after")
+    def _require_feedback_when_unapproved(self) -> Self:
+        if not self.approved and self.summary is None and not self.comments:
+            raise ValueError("Unapproved review requires a summary or at least one comment")
+        return self
+
+
+class CodeReviewReply(_ReviewReplyBase):
     """Human reply to a `CodeReviewWait`."""
 
-    model_config = _WAIT_MODEL_CONFIG
-
     type: Literal["code_review"] = "code_review"
-    approved: StrictBool
-    summary: NonBlankStr | None = None
     comments: tuple[CodeComment, ...] = ()
 
-    @model_validator(mode="after")
-    def _require_feedback_when_unapproved(self) -> CodeReviewReply:
-        if not self.approved and self.summary is None and not self.comments:
-            raise ValueError("Unapproved code review requires a summary or at least one comment")
-        return self
 
-
-class HtmlReviewReply(BaseModel):
+class HtmlReviewReply(_ReviewReplyBase):
     """Human reply to an `HtmlReviewWait`."""
 
-    model_config = _WAIT_MODEL_CONFIG
-
     type: Literal["html_review"] = "html_review"
-    approved: StrictBool
-    summary: NonBlankStr | None = None
     comments: tuple[HtmlComment, ...] = ()
-
-    @model_validator(mode="after")
-    def _require_feedback_when_unapproved(self) -> HtmlReviewReply:
-        if not self.approved and self.summary is None and not self.comments:
-            raise ValueError("Unapproved HTML review requires a summary or at least one comment")
-        return self
 
 
 type WaitReply = Annotated[
-    TextReply | ChoiceReply | CodeReviewReply | HtmlReviewReply,
+    QuestionsReply | CodeReviewReply | HtmlReviewReply,
     Field(discriminator="type"),
 ]
 
@@ -399,10 +470,8 @@ def parse_wait(raw_json: str) -> Wait:
 def validate_wait_reply(wait: Wait, value: Any) -> WaitReply:
     """Validate raw reply `value` against the concrete reply type for `wait`."""
     match wait:
-        case TextWait():
-            return TextReply.model_validate(value)
-        case ChoiceWait():
-            return ChoiceReply.model_validate(value, context={"options": wait.options})
+        case QuestionsWait():
+            return QuestionsReply.model_validate(value, context={"questions": wait.questions})
         case CodeReviewWait():
             return CodeReviewReply.model_validate(value)
         case HtmlReviewWait():
@@ -412,9 +481,8 @@ def validate_wait_reply(wait: Wait, value: Any) -> WaitReply:
 
 
 __all__ = [
+    "Answer",
     "Artifact",
-    "ChoiceReply",
-    "ChoiceWait",
     "CodeComment",
     "CodeDiff",
     "CodeReviewReply",
@@ -431,9 +499,10 @@ __all__ = [
     "NotePolicy",
     "Option",
     "PatchFile",
+    "Question",
+    "QuestionsReply",
+    "QuestionsWait",
     "Reference",
-    "TextReply",
-    "TextWait",
     "Wait",
     "WaitReply",
     "WorkingTreeDiff",

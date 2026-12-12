@@ -1,10 +1,48 @@
 import { useId, useRef, useState } from "react";
 import { api, safeHref } from "../api";
 import { findWaitAgentLabel, formatAge, formatSessionLabel, waitStepLabel } from "../format";
-import type { JobStatus, PendingWait, ReplyRequest, RunEvent } from "../types";
-import type { DeviceInfo, WaitDraft } from "../view-types";
-import { ExtLinkIcon, RefItem, RefList } from "./Shared";
+import type { Answer, JobStatus, PendingWait, Question, ReplyRequest, RunEvent } from "../types";
+import type { DeviceInfo, QuestionDraft, WaitDraft } from "../view-types";
 import { Markdown } from "./Markdown";
+import { ExtLinkIcon, RefItem, RefList } from "./Shared";
+
+const EMPTY_QUESTION_DRAFT: QuestionDraft = { mode: null, choice: "", text: "" };
+
+function getAnswerDraft(draft: WaitDraft, index: number): QuestionDraft {
+  return draft.answers[index] ?? EMPTY_QUESTION_DRAFT;
+}
+
+function evaluateQuestion(
+  q: Question,
+  ans: QuestionDraft,
+): { valid: boolean; error: string | null; answer: Answer | null } {
+  const options = q.options ?? [];
+  if (options.length === 0) {
+    const text = ans.text.trim();
+    if (!text) return { valid: false, error: "Reply text cannot be empty.", answer: null };
+    return { valid: true, error: null, answer: { text } };
+  }
+  if (ans.mode === "other") {
+    const text = ans.text.trim();
+    if (!text) return { valid: false, error: "Please enter your answer.", answer: null };
+    return { valid: true, error: null, answer: { text } };
+  }
+  if (ans.mode === "option") {
+    const opt = options.find((o) => o.id === ans.choice);
+    if (!opt) return { valid: false, error: "Please choose an option.", answer: null };
+    const policy = opt.note ?? "optional";
+    const note = ans.text.trim();
+    if (policy === "required" && !note) {
+      return { valid: false, error: "Selected option requires a note.", answer: null };
+    }
+    return {
+      valid: true,
+      error: null,
+      answer: policy !== "none" && note ? { choice: opt.id, text: note } : { choice: opt.id },
+    };
+  }
+  return { valid: false, error: "Please choose an option.", answer: null };
+}
 
 export function WaitDock({
   device,
@@ -38,10 +76,8 @@ export function WaitDock({
   const [openingReview, setOpeningReview] = useState(false);
   const [reviewLinks, setReviewLinks] = useState<Record<string, string>>({});
   const activeWaitKeyRef = useRef<string>("");
-  const replyInputId = useId();
-  const noteInputId = useId();
   const summaryInputId = useId();
-  const choiceFormId = useId();
+  const questionsFormId = useId();
 
   if (waits.length === 0) return null;
   const active = waits.find((w) => w.wait_id === selectedWaitId) || waits[0];
@@ -55,43 +91,34 @@ export function WaitDock({
   const sessionLabel = formatSessionLabel(active.session_name);
   const headingText = agentLabel ? `${agentLabel} · ${stepLabel}` : stepLabel;
 
-  const selectedChoice =
-    w.type === "choice"
-      ? w.options.some((o) => o.id === draft.choice)
-        ? draft.choice
-        : w.options[0]?.id || ""
-      : "";
-  const notePolicy =
-    w.type === "choice"
-      ? w.options.find((o) => o.id === selectedChoice)?.note || "none"
-      : "none";
+  const evaluations =
+    w.type === "questions"
+      ? w.questions.map((q, idx) => evaluateQuestion(q, getAnswerDraft(draft, idx)))
+      : [];
+  const validCount = evaluations.filter((item) => item.valid).length;
+  const topPrompt =
+    w.type === "questions" ? (w.questions.length === 1 ? w.questions[0].prompt : null) : w.question;
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const updateQuestionDraft = (index: number, patch: Partial<QuestionDraft>) => {
+    if (w.type !== "questions") return;
+    const count = Math.max(draft.answers.length, w.questions.length);
+    const next = Array.from({ length: count }, (_, i) =>
+      i === index ? { ...getAnswerDraft(draft, i), ...patch } : getAnswerDraft(draft, i),
+    );
+    onUpdateDraft(active.wait_id, { answers: next });
+  };
+
+  const handleSubmitQuestions = (e: React.FormEvent) => {
     e.preventDefault();
-    if (w.type === "text") {
-      const text = draft.text.trim();
-      if (!text) {
-        onSetDockError("Reply text cannot be empty.");
-        return;
-      }
-      void onSubmitReply(active.wait_id, { type: "text", text });
-    } else if (w.type === "choice") {
-      const opt = w.options.find((o) => o.id === selectedChoice);
-      const note = draft.note.trim();
-      if (!opt) {
-        onSetDockError("Please choose an option.");
-        return;
-      }
-      if (opt.note === "required" && !note) {
-        onSetDockError("Selected option requires a note.");
-        return;
-      }
-      void onSubmitReply(active.wait_id, {
-        type: "choice",
-        choice: selectedChoice,
-        ...(opt.note !== "none" && note ? { note } : {}),
-      });
+    if (w.type !== "questions") return;
+    const invalidIdx = evaluations.findIndex((item) => !item.valid);
+    if (invalidIdx !== -1) {
+      const msg = evaluations[invalidIdx].error || "Please complete all questions.";
+      onSetDockError(w.questions.length > 1 ? `Question ${invalidIdx + 1}: ${msg}` : msg);
+      return;
     }
+    const answers = evaluations.map((item) => item.answer!) as [Answer, ...Answer[]];
+    void onSubmitReply(active.wait_id, { type: "questions", answers });
   };
 
   const handleOpenReview = () => {
@@ -138,6 +165,93 @@ export function WaitDock({
     });
   };
 
+  const renderQuestionInput = (q: Question, idx: number, multi: boolean) => {
+    const ans = getAnswerDraft(draft, idx);
+    const options = q.options ?? [];
+    const allowOther = q.allow_other !== false;
+    const radioName = `${questionsFormId}-q-${idx}`;
+    const inputId = `${questionsFormId}-input-${idx}`;
+    const selectedOpt =
+      ans.mode === "option" ? options.find((o) => o.id === ans.choice) : undefined;
+    const notePolicy = selectedOpt ? (selectedOpt.note ?? "optional") : "none";
+
+    const textField =
+      options.length === 0
+        ? {
+            label: multi ? "Answer" : "Reply",
+            rows: multi ? 2 : 3,
+            placeholder: multi ? "Type your answer..." : "Type your reply...",
+          }
+        : ans.mode === "other" && allowOther
+          ? { label: "Other (required)", rows: 2, placeholder: "Type your answer..." }
+          : ans.mode === "option" && notePolicy !== "none"
+            ? {
+                label: notePolicy === "required" ? "Note (required)" : "Note (optional)",
+                rows: 2,
+                placeholder:
+                  notePolicy === "required" ? "Required note..." : "Optional note...",
+              }
+            : null;
+
+    return (
+      <>
+        {options.length > 0 && (
+          <div className="opt-row" role="radiogroup" aria-label={q.prompt}>
+            {options.map((o) => (
+              <label key={o.id} className="opt-label">
+                <input
+                  type="radio"
+                  name={radioName}
+                  value={o.id}
+                  checked={ans.mode === "option" && ans.choice === o.id}
+                  onChange={() =>
+                    updateQuestionDraft(idx, {
+                      mode: "option",
+                      choice: o.id,
+                      ...(ans.mode === "other" ? { text: "" } : {}),
+                    })
+                  }
+                />
+                <span>
+                  {o.label}
+                  {o.note === "required" ? " (note required)" : ""}
+                </span>
+              </label>
+            ))}
+            {allowOther && (
+              <label className="opt-label">
+                <input
+                  type="radio"
+                  name={radioName}
+                  value="__other__"
+                  checked={ans.mode === "other"}
+                  onChange={() =>
+                    updateQuestionDraft(idx, { mode: "other", choice: "", text: "" })
+                  }
+                />
+                <span>Other</span>
+              </label>
+            )}
+          </div>
+        )}
+        {textField && (
+          <div className="field-group">
+            <label className="field-label" htmlFor={inputId}>
+              {textField.label}
+            </label>
+            <textarea
+              id={inputId}
+              rows={textField.rows}
+              placeholder={textField.placeholder}
+              value={ans.text}
+              onChange={(e) => updateQuestionDraft(idx, { text: e.target.value })}
+            />
+          </div>
+        )}
+      </>
+    );
+  };
+
   return (
     <section id="wait-dock" className="wait-dock" tabIndex={-1} aria-label="Reply to open wait">
       <div className="wait-dock-body">
@@ -160,14 +274,19 @@ export function WaitDock({
             {w.is_escalation ? (
               <span className="wait-badge">Escalation</span>
             ) : agentLabel ? (
-              <span className="wait-badge agent-ask">Question</span>
+              <span className="wait-badge agent-ask">
+                {w.type === "questions" && w.questions.length > 1
+                  ? `${w.questions.length} Questions`
+                  : "Question"}
+              </span>
             ) : null}
             <span className="wait-step-label">{headingText}</span>
             {sessionLabel && <span className="tl-chip">{sessionLabel}</span>}
           </span>
           <span className="wait-age">{formatAge(active.opened_at)}</span>
         </div>
-        <Markdown text={w.question} className="wait-dock-prompt" />
+
+        {topPrompt && <Markdown text={topPrompt} className="wait-dock-prompt" />}
         {w.context && <Markdown text={w.context} className="wait-dock-ctx" />}
         {w.links && w.links.length > 0 && (
           <div className="wait-links">
@@ -175,27 +294,26 @@ export function WaitDock({
           </div>
         )}
 
-        {w.type === "choice" && (
-          <div className="opt-row" role="radiogroup" aria-label={headingText}>
-            {w.options.map((o) => (
-              <label key={o.id} className="opt-label">
-                <input
-                  type="radio"
-                  name="waitChoice"
-                  form={choiceFormId}
-                  value={o.id}
-                  checked={o.id === selectedChoice}
-                  onChange={() => onUpdateDraft(active.wait_id, { choice: o.id })}
-                />
-                <span>
-                  {o.label}
-                  {o.note === "required"
-                    ? " (note required)"
-                    : o.note === "optional"
-                      ? " (optional note)"
-                      : ""}
-                </span>
-              </label>
+        {w.type === "questions" && w.questions.length === 1 && (
+          <>
+            {w.questions[0].context && (
+              <Markdown text={w.questions[0].context} className="wait-dock-ctx" />
+            )}
+            {renderQuestionInput(w.questions[0], 0, false)}
+          </>
+        )}
+
+        {w.type === "questions" && w.questions.length > 1 && (
+          <div className="wait-questions">
+            {w.questions.map((q, idx) => (
+              <div key={idx} className="wait-question-block">
+                <div className="wait-question-head">
+                  <span className="wait-question-num">{idx + 1}.</span>
+                  <Markdown text={q.prompt} className="wait-dock-prompt" />
+                </div>
+                {q.context && <Markdown text={q.context} className="wait-dock-ctx" />}
+                {renderQuestionInput(q, idx, true)}
+              </div>
             ))}
           </div>
         )}
@@ -227,48 +345,17 @@ export function WaitDock({
       </div>
 
       <div className="wait-dock-footer">
-        {w.type === "text" && (
-          <form className="wait-form-col" onSubmit={handleSubmit}>
-            <label className="field-label" htmlFor={replyInputId}>
-              Reply
-            </label>
+        {w.type === "questions" && (
+          <form className="wait-form-col" onSubmit={handleSubmitQuestions}>
             <div className="compose-row">
-              <input
-                id={replyInputId}
-                type="text"
-                placeholder="Type your reply..."
-                value={draft.text}
-                autoComplete="off"
-                onChange={(e) => onUpdateDraft(active.wait_id, { text: e.target.value })}
-              />
               <button type="submit" className="primary" disabled={submittingWait}>
-                Send Reply
+                {w.questions.length > 1 ? "Submit Answers" : "Send Reply"}
               </button>
-            </div>
-          </form>
-        )}
-
-        {w.type === "choice" && (
-          <form id={choiceFormId} className="wait-form-col" onSubmit={handleSubmit}>
-            {notePolicy !== "none" && (
-              <label className="field-label" htmlFor={noteInputId}>
-                {notePolicy === "required" ? "Note (required)" : "Note (optional)"}
-              </label>
-            )}
-            <div className="compose-row">
-              {notePolicy !== "none" && (
-                <input
-                  id={noteInputId}
-                  type="text"
-                  placeholder={notePolicy === "required" ? "Required note..." : "Optional note..."}
-                  value={draft.note}
-                  autoComplete="off"
-                  onChange={(e) => onUpdateDraft(active.wait_id, { note: e.target.value })}
-                />
+              {w.questions.length > 1 && (
+                <span className="wait-progress">
+                  {validCount} of {w.questions.length} answered
+                </span>
               )}
-              <button type="submit" className="primary" disabled={submittingWait}>
-                Submit Choice
-              </button>
             </div>
           </form>
         )}

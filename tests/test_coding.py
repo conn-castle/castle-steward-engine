@@ -696,15 +696,15 @@ def test_approval_request_human_approval_and_readiness_changed(
                 assert len({c.handle for c in gate_calls}) == 2
                 w = st.pending_waits[0]
                 assert st.phase == "waiting" and w.node == "ask_pr_decision"
-                assert isinstance(w.wait, waits.ChoiceWait) and w.wait.is_escalation is True
-                eng.reply(jid, w.wait_id, {"choice": "stop"})
+                assert isinstance(w.wait, waits.QuestionsWait) and w.wait.is_escalation is True
+                eng.reply(jid, w.wait_id, {"answers": [{"choice": "stop"}]})
                 aborted = eng.run(jid)
                 assert aborted.phase == "completed"
                 return st, json.loads(gh_file.read_text())
             w = st.pending_waits[0]
             assert st.phase == "waiting" and w.node == "ask_pr_decision"
-            assert isinstance(w.wait, waits.ChoiceWait) and w.wait.is_escalation is False
-            eng.reply(jid, w.wait_id, {"choice": "merge" if approve else "stop"})
+            assert isinstance(w.wait, waits.QuestionsWait) and w.wait.is_escalation is False
+            eng.reply(jid, w.wait_id, {"answers": [{"choice": "merge" if approve else "stop"}]})
             st = eng.run(jid)
             if flip_dirty:
                 # Human Merge fast path skips a 2nd merge_gate and retries cleanly after bounce
@@ -734,7 +734,7 @@ def test_approval_request_human_approval_and_readiness_changed(
     assert gh_esc["state"] == "OPEN"
     esc_wait = st_esc.pending_waits[0]
     assert st_esc.phase == "waiting" and esc_wait.node == "ask_pr_decision"
-    assert isinstance(esc_wait.wait, waits.ChoiceWait) and esc_wait.wait.is_escalation is True
+    assert isinstance(esc_wait.wait, waits.QuestionsWait) and esc_wait.wait.is_escalation is True
     assert st_esc.state is not None
     esc_data = cast(dict[str, Any], st_esc.state)
     assert esc_data["retries"]["readiness_checks"] == 1
@@ -830,14 +830,14 @@ def test_pr_feedback_direct_ship_and_bounded_fix_decision(
         eng.reply(
             jid,
             st.pending_waits[0].wait_id,
-            {"choice": "fix", "note": "add boundary guard"},
+            {"answers": [{"choice": "fix", "text": "add boundary guard"}]},
         )
         st2 = eng.run(jid)
         assert st2.phase == "waiting" and st2.pending_waits[0].node == "ask_pr_decision"
         assert gates == 3
 
         # A second Fix completes and merges without ever re-running local code review
-        eng.reply(jid, st2.pending_waits[0].wait_id, {"choice": "fix"})
+        eng.reply(jid, st2.pending_waits[0].wait_id, {"answers": [{"choice": "fix"}]})
         st3 = eng.run(jid)
         assert st3.phase == "completed" and st3.state is not None
         data = cast(dict[str, Any], st3.state)
@@ -952,7 +952,7 @@ def test_settings_env_checkpoint_immunity_max_repairs_zero_and_bounded_readiness
         monkeypatch.setenv("STEW_ENGINE_CODING_MAX_AUTO_RESOLUTIONS", "99")
         monkeypatch.setenv("STEW_ENGINE_CODING_MAX_READINESS_RETRIES", "99")
         monkeypatch.setenv("STEW_ENGINE_CODING_ARTIFACT_MIRROR_DIR", ".other-cache/steward")
-        eng.reply(jid, st.pending_waits[0].wait_id, {"choice": "fix", "note": "fix"})
+        eng.reply(jid, st.pending_waits[0].wait_id, {"answers": [{"choice": "fix", "text": "fix"}]})
         st = eng.run(jid)
         # After 1 readiness_changed retry (max_readiness_retries=1), the 2nd pauses at decision
         assert st.phase == "waiting" and st.pending_waits[0].node == "ask_pr_decision"
@@ -971,7 +971,9 @@ def test_settings_env_checkpoint_immunity_max_repairs_zero_and_bounded_readiness
         assert latest_mirror.is_file() and stat.S_IMODE(latest_mirror.stat().st_mode) == 0o444
         assert not (repo / ".other-cache").exists()
 
-        eng.reply(jid, st.pending_waits[0].wait_id, {"choice": "fix", "note": "ship"})
+        eng.reply(
+            jid, st.pending_waits[0].wait_id, {"answers": [{"choice": "fix", "text": "ship"}]}
+        )
         done = eng.run(jid)
         assert done.phase == "completed" and json.loads(gh_file.read_text())["state"] == "MERGED"
         assert not (repo / ".custom-cache/steward" / str(jid)).exists()
@@ -1421,7 +1423,7 @@ def test_input_checkout_and_submission_constraints(tmp_path: Path) -> None:
         ).list_tools()
     }
     assert reviewer_tools == {"submit_code_review", "check_done"}
-    builtin = {"ask", "ask_choice", "ask_code_review", "ask_html_review", "check_done"}
+    builtin = {"ask", "ask_code_review", "ask_html_review", "check_done"}
     for role in CODE_AND_SHIP_WORKFLOW.roles.values():
         host = SessionToolHost(tmp_path / f"mcp-{role.name}", role)
         for tool in host.list_tools():
@@ -1549,10 +1551,10 @@ def test_ship_workflow_flows_resume_and_fail_fast_setup(
         paused = eng.run(jid)
         pw = paused.pending_waits[0]
         assert paused.phase == "waiting" and pw.node == "ask_pr_decision"
-        assert isinstance(pw.wait, waits.ChoiceWait) and pw.wait.is_escalation is False
+        assert isinstance(pw.wait, waits.QuestionsWait) and pw.wait.is_escalation is False
         wait_id = pw.wait_id
     with Engine(state_dir=st_dir, agent_layer=al_new, workflows=_WORKFLOWS) as eng2:
-        eng2.reply(jid, wait_id, {"choice": "merge"})
+        eng2.reply(jid, wait_id, {"answers": [{"choice": "merge"}]})
         done = eng2.run(jid)
         assert done.phase == "completed" and done.state is not None
         d1 = cast(dict[str, Any], done.state)
@@ -1778,10 +1780,10 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
             ),
         ).job_id
         limit_msg = "Reached the limit for code review rounds (1)."
-        pwi = {"choice": "proceed_with_instructions", "note": "ship tweak"}
+        pwi = {"answers": [{"choice": "proceed_with_instructions", "text": "ship tweak"}]}
         steps: list[tuple[str, dict[str, Any]]] = [
-            (limit_msg, {"choice": "retry", "note": "note-1"}),
-            (limit_msg, {"choice": "retry"}),
+            (limit_msg, {"answers": [{"choice": "retry", "text": "note-1"}]}),
+            (limit_msg, {"answers": [{"choice": "retry"}]}),
             (limit_msg, pwi),
         ]
         seen_versions: set[str] = set()
@@ -1789,7 +1791,8 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
             p = eng.run(jid)
             w = p.pending_waits[0]
             assert p.phase == "waiting" and w.node == "escalate_code_review_stuck"
-            assert isinstance(w.wait, waits.ChoiceWait) and w.wait.is_escalation is True
+            assert isinstance(w.wait, waits.QuestionsWait) and w.wait.is_escalation is True
+            assert w.wait.questions[0].allow_other is False
             assert w.wait.context is not None and expected_reason in w.wait.context
             assert w.wait.version is not None and w.wait.version not in seen_versions
             seen_versions.add(w.wait.version)
@@ -1800,12 +1803,12 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
         appr = eng.run(jid)
         aw = appr.pending_waits[0]
         assert appr.phase == "waiting" and aw.node == "ask_pr_decision"
-        assert isinstance(aw.wait, waits.ChoiceWait) and aw.wait.is_escalation is False
-        assert "#88" in aw.wait.question and aw.wait.context is not None
+        assert isinstance(aw.wait, waits.QuestionsWait) and aw.wait.is_escalation is False
+        assert "#88" in aw.wait.questions[0].prompt and aw.wait.context is not None
         assert "Human-accepted unresolved findings:" in aw.wait.context
         assert "x — fixed" in aw.wait.context
         assert "Deferred findings:" not in aw.wait.context
-        eng.reply(jid, aw.wait_id, {"choice": "merge"}, version=aw.wait.version)
+        eng.reply(jid, aw.wait_id, {"answers": [{"choice": "merge"}]}, version=aw.wait.version)
         done = eng.run(jid)
         assert done.phase == "completed" and json.loads(gh_file.read_text())["state"] == "MERGED"
         rev = cast(dict[str, Any], done.state)["revisions"][0]
@@ -1835,24 +1838,35 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
     al_ab = _fake_al(h_ab)
     with Engine(state_dir=tmp_path / "st-ab", agent_layer=al_ab, workflows=_WORKFLOWS) as eng:
         raw = _base_input(r_ab, config={"max_code_review_rounds": 1, "simplify_min_lines": 0})
-        for reply, turns_after_reply in (
-            ({"choice": "abort"}, 0),
-            ({"choice": "proceed"}, 1),
-            ({"choice": "proceed_with_instructions", "note": "final touch"}, 2),
+        for choice_id, text_note, turns_after_reply in (
+            ("abort", None, 0),
+            ("proceed", None, 1),
+            ("proceed_with_instructions", "final touch", 2),
         ):
+            reply = {
+                "answers": [{"choice": choice_id, **({"text": text_note} if text_note else {})}]
+            }
             jp = eng.start("code", raw).job_id
             wp = eng.run(jp).pending_waits[0]
-            assert wp.node == "escalate_code_review_stuck" and isinstance(wp.wait, waits.ChoiceWait)
-            assert wp.wait.options[1].label == "Proceed with unresolved findings"
+            assert wp.node == "escalate_code_review_stuck" and isinstance(
+                wp.wait, waits.QuestionsWait
+            )
+            q0 = wp.wait.questions[0]
+            assert (
+                q0.allow_other is False
+                and q0.options[1].label == "Proceed with unresolved findings"
+            )
+            assert q0.options[1].note is waits.NotePolicy.NONE
+            assert q0.options[3].note is waits.NotePolicy.NONE
             n_before = len(al_ab.calls)
             eng.reply(jp, wp.wait_id, reply)
             done_p = eng.run(jp)
             assert done_p.phase == "completed" and len(al_ab.calls) == n_before + turns_after_reply
             state = CodeState.model_validate(done_p.state)
-            assert state.review_escalations[-1].action == reply["choice"]
+            assert state.review_escalations[-1].action == choice_id
             rev = state.revisions[0]
             assert rev.head_sha == h1
-            assert (rev.post_simplify_diff is not None) is (reply["choice"] != "abort")
+            assert (rev.post_simplify_diff is not None) is (choice_id != "abort")
             assert not (r_ab / ".agent-layer/cache/steward-engine" / str(jp)).exists()
 
 
@@ -2046,8 +2060,8 @@ def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
         ).job_id
         assert eng.run(jid).phase == "waiting"
         w1 = eng.inspect(jid).pending_waits[0]
-        assert w1.node == "ask_pr_decision" and isinstance(w1.wait, waits.ChoiceWait)
-        assert w1.wait.is_escalation is False and "#61" in w1.wait.question
+        assert w1.node == "ask_pr_decision" and isinstance(w1.wait, waits.QuestionsWait)
+        assert w1.wait.is_escalation is False and "#61" in w1.wait.questions[0].prompt
         assert w1.wait.context is not None
         assert "g1" in w1.wait.context and "acc-defer" in w1.wait.context
         assert "Disagreed findings:" in w1.wait.context and "no-fix" in w1.wait.context
@@ -2056,13 +2070,13 @@ def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
             isinstance(r, waits.Artifact) and r.name == "merge-context-a1.md" for r in w1.wait.links
         )
         # Flip dirty on the Merge re-check (view 4) -> voids snapshot -> merge_gate escalates
-        eng.reply(jid, w1.wait_id, {"choice": "merge"})
+        eng.reply(jid, w1.wait_id, {"answers": [{"choice": "merge"}]})
         assert eng.run(jid).phase == "waiting"
         w2 = eng.inspect(jid).pending_waits[0]
-        assert w2.node == "ask_pr_decision" and isinstance(w2.wait, waits.ChoiceWait)
-        assert w2.wait.is_escalation is True and "#61" in w2.wait.question
+        assert w2.node == "ask_pr_decision" and isinstance(w2.wait, waits.QuestionsWait)
+        assert w2.wait.is_escalation is True and "#61" in w2.wait.questions[0].prompt
         assert w2.wait.context is not None and "g2" in w2.wait.context
-        eng.reply(jid, w2.wait_id, {"choice": "stop"})
+        eng.reply(jid, w2.wait_id, {"answers": [{"choice": "stop"}]})
         done = eng.run(jid)
         assert done.phase == "completed" and done.state is not None
         reloaded = CodeAndShipState.model_validate(cast(dict[str, Any], done.state))
@@ -2430,12 +2444,12 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
             "submit_pr_resolution"
         ]
 
-        eng.reply(jid, w1.wait_id, {"choice": "merge"})
+        eng.reply(jid, w1.wait_id, {"answers": [{"choice": "merge"}]})
         p2 = eng.run(jid)
         w2 = p2.pending_waits[0]
         assert p2.phase == "waiting" and w2.node == "ask_pr_decision"
         assert "Deferred PR comments" not in (w2.wait.context or "")
-        eng.reply(jid, w2.wait_id, {"choice": "merge"})
+        eng.reply(jid, w2.wait_id, {"answers": [{"choice": "merge"}]})
         done = eng.run(jid)
         assert done.phase == "completed" and done.state is not None
         assert (
@@ -2512,12 +2526,12 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
         eng.reply(
             jid,
             paused.pending_waits[0].wait_id,
-            {"choice": "fix", "note": "keep-scope-tight"},
+            {"answers": [{"choice": "fix", "text": "keep-scope-tight"}]},
         )
         # Fix grants 1 bounded turn, so gate-2 request_changes returns cleanly to ask_pr_decision
         paused2 = eng.run(jid)
         assert paused2.phase == "waiting" and paused2.pending_waits[0].node == "ask_pr_decision"
-        eng.reply(jid, paused2.pending_waits[0].wait_id, {"choice": "fix"})
+        eng.reply(jid, paused2.pending_waits[0].wait_id, {"answers": [{"choice": "fix"}]})
         assert eng.run(jid).phase == "completed" and esc_resolves == 2 and esc_gates == 3
 
 
@@ -2727,7 +2741,7 @@ def test_human_code_review_request_changes_cap_and_zero_commit_loop(tmp_path: Pa
         assert ws.node == "escalate_code_review_stuck" and ws.wait.context is not None
         assert "Reached the limit for code review rounds (2)." in ws.wait.context
         assert "rounds 2/2" in ws.wait.context
-        eng.reply(jid, ws.wait_id, {"choice": "proceed"})
+        eng.reply(jid, ws.wait_id, {"answers": [{"choice": "proceed"}]})
         w2 = eng.run(jid).pending_waits[0]
         assert w2.node == "human_code_review" and isinstance(w2.wait, waits.CodeReviewWait)
         assert isinstance(w2.wait.diff, waits.CommitDiff)
@@ -3067,9 +3081,11 @@ def test_ask_pr_decision_plain_english_summary_and_title(
     w = coding_waits.ask_pr_decision(
         ShipState(input=ShipInput(checkout=repo, difficulty="low", pr_number=42), pr=pr)
     )
-    assert "#42" in w.question and "Fix timeout" in w.question and w.context is not None
+    assert "#42" in w.questions[0].prompt and "Fix timeout" in w.questions[0].prompt
+    assert w.context is not None
     assert "Touches auth." in w.context and head not in w.context and head[:12] in w.context
-    assert w.is_escalation is False and [o.id for o in w.options] == ["merge", "fix", "stop"]
+    assert w.is_escalation is False and w.questions[0].allow_other is False
+    assert [o.id for o in w.questions[0].options] == ["merge", "fix", "stop"]
 
 
 def test_pr_decision_merge_certifies_snapshot_and_handles_pending_timeout(
@@ -3105,15 +3121,18 @@ def test_pr_decision_merge_certifies_snapshot_and_handles_pending_timeout(
             "ship", {"checkout": repo, "difficulty": "low", "pr_number": 55, "config": cfg}
         ).job_id
         w1 = eng.run(jid).pending_waits[0]
-        assert w1.node == "ask_pr_decision" and isinstance(w1.wait, waits.ChoiceWait)
+        assert w1.node == "ask_pr_decision" and isinstance(w1.wait, waits.QuestionsWait)
         assert w1.wait.is_escalation is True
-        assert w1.wait.question == "PR #55 needs a decision: Fix header"
-        assert [o.id for o in w1.wait.options] == ["merge", "fix", "stop"]
-        assert w1.wait.options[0].label == "Recheck and merge if ready"
-        assert w1.wait.options[1].note is waits.NotePolicy.OPTIONAL
+        assert w1.wait.questions[0].prompt == "PR #55 needs a decision: Fix header"
+        q1 = w1.wait.questions[0]
+        assert q1.allow_other is False and [o.id for o in q1.options] == ["merge", "fix", "stop"]
+        assert q1.options[0].label == "Recheck and merge if ready"
+        assert q1.options[0].note is waits.NotePolicy.NONE
+        assert q1.options[1].note is waits.NotePolicy.OPTIONAL
+        assert q1.options[2].note is waits.NotePolicy.NONE
 
         # While still failing, Merge re-checks and returns via merge_gate without launching coder.
-        eng.reply(jid, w1.wait_id, {"choice": "merge"})
+        eng.reply(jid, w1.wait_id, {"answers": [{"choice": "merge"}]})
         w2 = eng.run(jid).pending_waits[0]
         assert w2.node == "ask_pr_decision" and gates == 2
 
@@ -3121,7 +3140,7 @@ def test_pr_decision_merge_certifies_snapshot_and_handles_pending_timeout(
         gh_data = json.loads(gh_file.read_text(encoding="utf-8"))
         gh_data["checks"] = [{"name": "mar", "status": "COMPLETED", "conclusion": "SUCCESS"}]
         gh_file.write_text(json.dumps(gh_data), encoding="utf-8")
-        eng.reply(jid, w2.wait_id, {"choice": "merge"})
+        eng.reply(jid, w2.wait_id, {"answers": [{"choice": "merge"}]})
         assert eng.run(jid).phase == "completed" and gates == 2
         assert json.loads(gh_file.read_text(encoding="utf-8"))["state"] == "MERGED"
 
@@ -3156,20 +3175,22 @@ def test_pr_decision_merge_certifies_snapshot_and_handles_pending_timeout(
         ).job_id
         wp = eng2.run(jid2).pending_waits[0]
         assert (
-            wp.node == "ask_pr_decision" and isinstance(wp.wait, waits.ChoiceWait) and gates2 == 0
+            wp.node == "ask_pr_decision"
+            and isinstance(wp.wait, waits.QuestionsWait)
+            and gates2 == 0
         )
-        assert wp.wait.options[0].label == "Merge PR when checks are green"
+        assert wp.wait.questions[0].options[0].label == "Merge PR when checks are green"
         # Before replying Merge, a new bot comment arrives and checks finish: snapshot must void.
         d = json.loads(gh_p.read_text(encoding="utf-8"))
         d["pending_views"] = 0
         d["review_threads"] = [_gh_thread(_gh_tcomment(701, "new blocker"))]
         gh_p.write_text(json.dumps(d), encoding="utf-8")
-        eng2.reply(jid2, wp.wait_id, {"choice": "merge"})
+        eng2.reply(jid2, wp.wait_id, {"answers": [{"choice": "merge"}]})
         wp2 = eng2.run(jid2).pending_waits[0]
-        assert wp2.node == "ask_pr_decision" and isinstance(wp2.wait, waits.ChoiceWait)
-        assert gates2 == 1 and wp2.wait.options[0].label == "Merge PR"
+        assert wp2.node == "ask_pr_decision" and isinstance(wp2.wait, waits.QuestionsWait)
+        assert gates2 == 1 and wp2.wait.questions[0].options[0].label == "Merge PR"
         # Confirming Merge on the updated snapshot (now containing thread-701) merges cleanly.
-        eng2.reply(jid2, wp2.wait_id, {"choice": "merge"})
+        eng2.reply(jid2, wp2.wait_id, {"answers": [{"choice": "merge"}]})
         assert eng2.run(jid2).phase == "completed" and gates2 == 1
         assert json.loads(gh_p.read_text(encoding="utf-8"))["state"] == "MERGED"
 
@@ -3190,12 +3211,12 @@ def test_pr_decision_merge_certifies_snapshot_and_handles_pending_timeout(
             },
         ).job_id
         w_plan = eng3.run(jid3).pending_waits[0]
-        assert w_plan.node == "ask_pr_decision" and isinstance(w_plan.wait, waits.ChoiceWait)
+        assert w_plan.node == "ask_pr_decision" and isinstance(w_plan.wait, waits.QuestionsWait)
         assert w_plan.wait.is_escalation is False
-        assert w_plan.wait.options[0].label == "Merge PR"
-        assert w_plan.wait.options[1].note is waits.NotePolicy.REQUIRED
+        assert w_plan.wait.questions[0].options[0].label == "Merge PR"
+        assert w_plan.wait.questions[0].options[1].note is waits.NotePolicy.REQUIRED
         with pytest.raises(ValueError, match="note"):
-            eng3.reply(jid3, w_plan.wait_id, {"choice": "fix"})
+            eng3.reply(jid3, w_plan.wait_id, {"answers": [{"choice": "fix"}]})
 
 
 def test_simplify_pass_threshold_and_behavior(tmp_path: Path) -> None:

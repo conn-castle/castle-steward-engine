@@ -14,11 +14,19 @@ from castle_steward_engine.workflow import ASK_TOOL_MODELS, Role
 def test_ask_tool_schemas_include_field_guidance(tmp_path: Path) -> None:
     host = SessionToolHost(tmp_path / "ask-tools", Role(name="lead", can_ask_human=True))
     tools = {t.name: t for t in host.list_tools()}
+    ask_desc = tools["ask"].description or ""
+    assert "options" in ask_desc and "context" in ask_desc and "prose" in ask_desc
     for tool_name in ASK_TOOL_MODELS:
-        props = tools[tool_name].input_schema["properties"]
-        assert props["question"].get("description"), f"{tool_name} missing question guidance"
+        schema = tools[tool_name].input_schema
+        props = schema["properties"]
         assert props["context"].get("description"), f"{tool_name} missing context guidance"
         assert "is_escalation" not in props and "version" not in props
+        if tool_name == "ask":
+            assert props["questions"].get("description")
+            q_props = schema["$defs"]["Question"]["properties"]
+            assert q_props["prompt"].get("description") and q_props["options"].get("description")
+        else:
+            assert props["question"].get("description"), f"{tool_name} missing question guidance"
 
 
 def test_session_dir_forwards_pythonpath_when_set(

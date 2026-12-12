@@ -65,7 +65,7 @@ def _context(summary: str, *sections: tuple[str, Sequence[str]]) -> str:
     return "\n\n".join(parts)
 
 
-def ask_code_review_stuck(state: models.WorkflowState) -> waits.ChoiceWait:
+def ask_code_review_stuck(state: models.WorkflowState) -> waits.QuestionsWait:
     """Prompt the human when local code review hits its round limit."""
     rev = state.current_revision
     assert rev is not None and state.setup is not None
@@ -77,8 +77,35 @@ def ask_code_review_stuck(state: models.WorkflowState) -> waits.ChoiceWait:
         f"Commit: {rev.head_sha} "
         f"(base {rev.base_sha}, rounds {rev.review_rounds}/{max_rounds})"
     )
-    return waits.ChoiceWait(
-        question=f"Code review is stuck at {head_short}. How should the workflow proceed?",
+    return waits.QuestionsWait(
+        questions=(
+            waits.Question(
+                prompt=f"Code review is stuck at {head_short}. How should the workflow proceed?",
+                allow_other=False,
+                options=(
+                    waits.Option(
+                        id=models.ReviewEscalationAction.RETRY,
+                        label="Retry code review",
+                        note=waits.NotePolicy.OPTIONAL,
+                    ),
+                    waits.Option(
+                        id=models.ReviewEscalationAction.PROCEED,
+                        label="Proceed with unresolved findings",
+                        note=waits.NotePolicy.NONE,
+                    ),
+                    waits.Option(
+                        id=models.ReviewEscalationAction.PROCEED_WITH_INSTRUCTIONS,
+                        label="Apply final instructions and proceed",
+                        note=waits.NotePolicy.REQUIRED,
+                    ),
+                    waits.Option(
+                        id=models.ReviewEscalationAction.ABORT,
+                        label="Abort workflow",
+                        note=waits.NotePolicy.NONE,
+                    ),
+                ),
+            ),
+        ),
         context=_context(
             summary,
             (
@@ -96,37 +123,25 @@ def ask_code_review_stuck(state: models.WorkflowState) -> waits.ChoiceWait:
         ),
         is_escalation=True,
         version=f"rev{state.revision}#{len(state.review_escalations) + 1}@{rev.head_sha}",
-        options=(
-            waits.Option(
-                id=models.ReviewEscalationAction.RETRY,
-                label="Retry code review",
-                note=waits.NotePolicy.OPTIONAL,
-            ),
-            waits.Option(
-                id=models.ReviewEscalationAction.PROCEED, label="Proceed with unresolved findings"
-            ),
-            waits.Option(
-                id=models.ReviewEscalationAction.PROCEED_WITH_INSTRUCTIONS,
-                label="Apply final instructions and proceed",
-                note=waits.NotePolicy.REQUIRED,
-            ),
-            waits.Option(id=models.ReviewEscalationAction.ABORT, label="Abort workflow"),
-        ),
     )
 
 
-def on_code_review_stuck(state: models.WorkflowState, reply: waits.ChoiceReply) -> dict[str, Any]:
+def on_code_review_stuck(
+    state: models.WorkflowState, reply: waits.QuestionsReply
+) -> dict[str, Any]:
     """Update workflow state from the code-review escalation reply."""
     rev = state.current_revision
     assert rev is not None
-    action = models.ReviewEscalationAction(reply.choice)
+    answer = reply.answers[0]
+    assert answer.choice is not None
+    action = models.ReviewEscalationAction(answer.choice)
     update: dict[str, Any] = {
         "review_escalations": [
             models.ReviewEscalationRecord(
                 revision=state.revision,
                 head_sha=rev.head_sha,
                 action=action,
-                instructions=reply.note,
+                instructions=answer.text,
             )
         ]
     }
@@ -267,14 +282,36 @@ def _merge_button_label(readiness: github.PrReadiness) -> str:
     return "Recheck and merge if ready"
 
 
-def ask_pr_decision(state: models.ShipStateBase) -> waits.ChoiceWait:
+def ask_pr_decision(state: models.ShipStateBase) -> waits.QuestionsWait:
     """Unified human PR checkpoint covering both planned merge approval and stuck escalations."""
     pr, attempt, readiness = _require_pr_readiness(state)
     cause = state.repair_cause()
     question, summary = _pr_decision_copy(state, pr, attempt, readiness, cause)
     fix_note = waits.NotePolicy.OPTIONAL if cause is not None else waits.NotePolicy.REQUIRED
-    return waits.ChoiceWait(
-        question=question,
+    return waits.QuestionsWait(
+        questions=(
+            waits.Question(
+                prompt=question,
+                allow_other=False,
+                options=(
+                    waits.Option(
+                        id=models.PrDecisionAction.MERGE,
+                        label=_merge_button_label(readiness),
+                        note=waits.NotePolicy.NONE,
+                    ),
+                    waits.Option(
+                        id=models.PrDecisionAction.FIX,
+                        label="Have coder fix or reply (1 turn)",
+                        note=fix_note,
+                    ),
+                    waits.Option(
+                        id=models.PrDecisionAction.STOP,
+                        label="Stop workflow",
+                        note=waits.NotePolicy.NONE,
+                    ),
+                ),
+            ),
+        ),
         context=_context(
             summary,
             (
@@ -305,23 +342,16 @@ def ask_pr_decision(state: models.ShipStateBase) -> waits.ChoiceWait:
         links=_pr_links(state, attempt, readiness),
         is_escalation=cause is not None,
         version=_pr_version(pr, readiness),
-        options=(
-            waits.Option(id=models.PrDecisionAction.MERGE, label=_merge_button_label(readiness)),
-            waits.Option(
-                id=models.PrDecisionAction.FIX,
-                label="Have coder fix or reply (1 turn)",
-                note=fix_note,
-            ),
-            waits.Option(id=models.PrDecisionAction.STOP, label="Stop workflow"),
-        ),
     )
 
 
-def on_pr_decision(state: models.ShipStateBase, reply: waits.ChoiceReply) -> dict[str, Any]:
+def on_pr_decision(state: models.ShipStateBase, reply: waits.QuestionsReply) -> dict[str, Any]:
     """Record the human PR decision and the exact snapshot it certified."""
     pr = _require_pr(state)
     cfg = setup_of(state).config
-    action = models.PrDecisionAction(reply.choice)
+    answer = reply.answers[0]
+    assert answer.choice is not None
+    action = models.PrDecisionAction(answer.choice)
     update: dict[str, Any] = {
         "pr_decisions": [
             models.PrDecisionRecord(
@@ -331,7 +361,7 @@ def on_pr_decision(state: models.ShipStateBase, reply: waits.ChoiceReply) -> dic
                 comment_keys=tuple(c.key for c in state.pr_comments),
                 cause=state.repair_cause(),
                 action=action,
-                instructions=reply.note,
+                instructions=answer.text,
             )
         ]
     }

@@ -139,7 +139,7 @@ def test_open_review_bridges_code_html_external_link_and_errors(
     text_g: Graph[_State] = Graph()
     text_g.wait(
         "tx",
-        ask=lambda _s: waits.TextWait(question="Say hi"),
+        ask=lambda _s: waits.QuestionsWait(questions=(waits.Question(prompt="Say hi"),)),
         then=lambda _s, _r: {},
     ).entry("tx").edge("tx", END)
 
@@ -209,7 +209,7 @@ def test_open_review_bridges_code_html_external_link_and_errors(
             done_h = _wait_for_completed(client, hj["job_id"])
             assert done_h["state"]["approved"] is False and done_h["state"]["comments"] == 1
 
-            # 3. External non-loopback Link returns URL directly; TextWait returns 400
+            # 3. External non-loopback Link returns URL directly; QuestionsWait returns 400
             lj = client.post(
                 "/api/jobs",
                 json={"workflow": "hr", "input": {"target": "https://example.com/demo"}},
