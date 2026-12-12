@@ -1,0 +1,245 @@
+"""Local versioned `uv` wheel installer, atomic symlink switcher, and POSIX launcher."""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import secrets
+import shutil
+import subprocess
+import tempfile
+import zipfile
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
+from email.parser import Parser
+from importlib import resources
+from pathlib import Path, PurePosixPath
+
+from castle_steward_engine.errors import EngineError
+from castle_steward_engine.fsutil import LOCK_FILE_MODE, atomic_write_text
+from castle_steward_engine.version import PACKAGE_NAME, version_dir, version_python
+
+_REQUIREMENTS_MEMBER = "castle_steward_engine/_install_meta/requirements.txt"
+_PYTHON_VERSION_MEMBER = "castle_steward_engine/_install_meta/python-version.txt"
+
+
+def _run_cmd(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    except OSError as exc:
+        raise EngineError(f"Failed to execute {cmd[0]!r}: {exc}") from exc
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
+        raise EngineError(f"Command {' '.join(cmd[:3])!r} failed: {detail}")
+    return proc
+
+
+def _inspect_wheel(wheel_path: Path) -> tuple[str, str, bytes]:
+    if not wheel_path.is_file():
+        raise EngineError(f"Wheel not found: {wheel_path}")
+    try:
+        with zipfile.ZipFile(wheel_path) as zf:
+            metadata_members = [
+                name
+                for name in zf.namelist()
+                if len(PurePosixPath(name).parts) == 2
+                and PurePosixPath(name).parts[0].endswith(".dist-info")
+                and PurePosixPath(name).parts[1] == "METADATA"
+            ]
+            if len(metadata_members) != 1:
+                raise EngineError(
+                    f"Wheel {wheel_path.name} must contain exactly one .dist-info/METADATA entry"
+                )
+            meta = Parser().parsestr(zf.read(metadata_members[0]).decode("utf-8"))
+            version = (meta.get("Version") or "").strip()
+            version_dir(Path(), version)
+            try:
+                requirements_bytes = zf.read(_REQUIREMENTS_MEMBER)
+                python_version = zf.read(_PYTHON_VERSION_MEMBER).decode("utf-8").strip()
+            except KeyError as exc:
+                raise EngineError(
+                    f"Wheel {wheel_path.name} is missing bundled {PACKAGE_NAME} install metadata "
+                    f"({exc}); build wheels with 'make wheel'"
+                ) from exc
+    except (OSError, zipfile.BadZipFile, UnicodeDecodeError) as exc:
+        raise EngineError(f"Failed to read wheel {wheel_path}: {exc}") from exc
+
+    if not requirements_bytes.strip() or not python_version:
+        raise EngineError(f"Wheel {wheel_path.name} contains empty bundled install metadata")
+    return version, python_version, requirements_bytes
+
+
+def _smoke_check_venv(venv_python: Path, expected_version: str, *, uv_executable: str) -> None:
+    _run_cmd([uv_executable, "pip", "check", "--python", str(venv_python)])
+    _run_cmd(
+        [
+            str(venv_python),
+            "-P",
+            "-c",
+            "import castle_steward_engine.serve; "
+            "from importlib import resources; "
+            "assert resources.files('castle_steward_engine').joinpath('ui/index.html').is_file()",
+        ]
+    )
+    proc = _run_cmd([str(venv_python), "-P", "-m", "castle_steward_engine", "version"])
+    try:
+        payload = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise EngineError(f"Staged venv returned invalid version JSON: {exc}") from exc
+    actual = payload.get("version") if isinstance(payload, dict) else None
+    if actual != expected_version:
+        raise EngineError(f"Staged venv reported version {actual!r}, expected {expected_version!r}")
+
+
+def install_wheel(install_dir: Path, *, wheel_path: Path, uv_executable: str = "uv") -> str:
+    """Install `wheel_path` into an immutable `<install_dir>/versions/<ver>/venv/` environment."""
+    resolved_dir = install_dir.resolve()
+    resolved_wheel = wheel_path.resolve()
+    version, python_version, requirements_bytes = _inspect_wheel(resolved_wheel)
+
+    target_dir = version_dir(resolved_dir, version)
+    versions_dir = target_dir.parent
+    if target_dir.exists() or target_dir.is_symlink():
+        raise EngineError(f"Version {version!r} is already installed at {target_dir}")
+
+    versions_dir.mkdir(parents=True, exist_ok=True)
+    staging_dir = versions_dir / f".staging-{version}-{secrets.token_hex(6)}"
+    staging_dir.mkdir(mode=0o755)
+    try:
+        venv_dir = staging_dir / "venv"
+        venv_python = venv_dir / "bin" / "python"
+        _run_cmd(
+            [uv_executable, "venv", "--relocatable", "--python", python_version, str(venv_dir)]
+        )
+        with tempfile.TemporaryDirectory(prefix="stew-engine-install-") as tmp_dir:
+            req_path = Path(tmp_dir) / "requirements.txt"
+            req_path.write_bytes(requirements_bytes)
+            _run_cmd(
+                [
+                    uv_executable,
+                    "pip",
+                    "install",
+                    "--python",
+                    str(venv_python),
+                    "--require-hashes",
+                    "-r",
+                    str(req_path),
+                ]
+            )
+            _run_cmd(
+                [
+                    uv_executable,
+                    "pip",
+                    "install",
+                    "--python",
+                    str(venv_python),
+                    "--no-deps",
+                    str(resolved_wheel),
+                ]
+            )
+        _smoke_check_venv(venv_python, version, uv_executable=uv_executable)
+        if target_dir.exists() or target_dir.is_symlink():
+            raise EngineError(f"Version {version!r} is already installed at {target_dir}")
+        os.rename(staging_dir, target_dir)
+    except BaseException:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
+    return version
+
+
+def _atomic_symlink(link_path: Path, target: str) -> None:
+    link_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_link = link_path.parent / f".{link_path.name}.{secrets.token_hex(6)}.tmp"
+    try:
+        os.symlink(target, tmp_link)
+        os.replace(tmp_link, link_path)
+    except BaseException:
+        with suppress(OSError):
+            tmp_link.unlink()
+        raise
+
+
+def _read_link_version(install_dir: Path, link_name: str) -> str | None:
+    link_path = install_dir / link_name
+    if not link_path.is_symlink():
+        return None
+    resolved = link_path.resolve()
+    versions_dir = (install_dir / "versions").resolve()
+    if resolved.parent != versions_dir or not resolved.is_dir():
+        return None
+    return resolved.name
+
+
+@contextmanager
+def _install_lock(install_dir: Path) -> Iterator[None]:
+    install_dir.mkdir(parents=True, exist_ok=True)
+    fd = os.open(install_dir / ".install.lock", os.O_CREAT | os.O_RDWR, LOCK_FILE_MODE)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        with suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _activate_locked(resolved_dir: Path, version: str) -> str | None:
+    python_path = version_python(resolved_dir, version)
+    if not python_path.is_file():
+        raise EngineError(f"Installed version {version!r} not found at {python_path}")
+    old_version = _read_link_version(resolved_dir, "current")
+    _atomic_symlink(resolved_dir / "current", f"versions/{version}")
+    if old_version is not None and old_version != version:
+        try:
+            _atomic_symlink(resolved_dir / "previous", f"versions/{old_version}")
+        except BaseException:
+            with suppress(OSError):
+                _atomic_symlink(resolved_dir / "current", f"versions/{old_version}")
+            raise
+    return old_version
+
+
+def activate_version(install_dir: Path, version: str) -> str | None:
+    """Atomically point `current` to `versions/<version>`, updating `previous` if changed."""
+    resolved_dir = install_dir.resolve()
+    with _install_lock(resolved_dir):
+        return _activate_locked(resolved_dir, version)
+
+
+def install_and_activate(
+    install_dir: Path, *, wheel_path: Path, uv_executable: str = "uv"
+) -> tuple[str, str | None]:
+    """Install `wheel_path` and activate it, removing the installed dir if activation fails."""
+    resolved_dir = install_dir.resolve()
+    version = install_wheel(resolved_dir, wheel_path=wheel_path, uv_executable=uv_executable)
+    try:
+        previous = activate_version(resolved_dir, version)
+    except BaseException:
+        shutil.rmtree(version_dir(resolved_dir, version), ignore_errors=True)
+        raise
+    return version, previous
+
+
+def rollback_version(install_dir: Path) -> tuple[str, str | None]:
+    """Atomically swap `current` and `previous` so rolling forward again needs no reinstall."""
+    resolved_dir = install_dir.resolve()
+    with _install_lock(resolved_dir):
+        target_version = _read_link_version(resolved_dir, "previous")
+        if target_version is None:
+            raise EngineError(f"No previous version symlink found in {resolved_dir}")
+        if _read_link_version(resolved_dir, "current") == target_version:
+            raise EngineError(f"Current and previous both point to version {target_version!r}")
+        previous = _activate_locked(resolved_dir, target_version)
+        return target_version, previous
+
+
+def install_launcher(bin_dir: Path | None = None) -> Path:
+    """Atomically install the POSIX `stew-engine` launcher script with mode 0755."""
+    target_dir = bin_dir if bin_dir is not None else Path.home() / ".local" / "bin"
+    launcher_path = target_dir / "stew-engine"
+    content = (
+        resources.files("castle_steward_engine").joinpath("launcher.sh").read_text(encoding="utf-8")
+    )
+    atomic_write_text(launcher_path, content, mode=0o755)
+    return launcher_path

@@ -45,6 +45,7 @@ from castle_steward_engine import (
     waits,
 )
 from castle_steward_engine.cli import main as cli_main
+from castle_steward_engine.store import JobRecord
 from castle_steward_engine.testing import (
     FakeAgentLayer,
     FakeTurnContext,
@@ -493,11 +494,10 @@ def test_node_state_update_validation_rejects_unknown_keys_and_invalid_values(
                 eng.run(jid)
             st = eng.inspect(jid)
             assert st.phase == "failed" and st.last_error is not None
-            assert "EngineError" in st.last_error and st.state is not None
-            assert st.state["n"] == 2
-            assert st.state["inner"] == {"count": 0}
-            assert st.state["tagged"] == {"kind": "b"}
-            assert "bogus" not in st.state
+            assert "EngineError" in st.last_error
+            raw = eng.read_checkpoint_state(jid)
+            assert raw is not None and raw["n"] == 2 and raw["inner"] == {"count": 0}
+            assert raw["tagged"] == {"kind": "b"} and "bogus" not in raw
 
 
 def test_check_only_completion_nudge_invalidation_and_inactive_tool(tmp_path: Path) -> None:
@@ -1328,8 +1328,6 @@ def test_check_active_jobs_flags_breaking_changes_without_false_alarms(tmp_path:
         djid = eng.start("steps", {"items": ["a"]}).job_id
         assert eng.run(djid).phase == "completed"
         # Simulate crash right after final checkpoint before `ended_at` was stamped.
-        from castle_steward_engine.store import JobRecord
-
         with eng.store._write_session() as session:
             row = session.get(JobRecord, djid)
             assert row is not None
@@ -1337,7 +1335,7 @@ def test_check_active_jobs_flags_breaking_changes_without_false_alarms(tmp_path:
             session.commit()
         assert eng.check_active_jobs().ok is True
 
-    # Ended job with incompatible checkpoint schema degrades cleanly on inspect & resolve_job_diff.
+    # Ended job with incompatible checkpoint schema inspects via summary and degrades on backfill.
     g_v1: Graph[_V1State] = Graph()
     g_v1.step("set_note", lambda _s, _j: {"note": "not-an-int"})
     g_v1.wait("gate", ask=lambda _s: _q_wait("ok?"), then=lambda _s, _r: {})
@@ -1361,7 +1359,7 @@ def test_check_active_jobs_flags_breaking_changes_without_false_alarms(tmp_path:
         assert eng.abandon(ejid).phase == "abandoned"
     with Engine(state_dir=ended_dir, workflows={"steps": wf_v2}, create=False) as eng:
         status = eng.inspect(ejid)
-        assert status.phase == "abandoned" and status.state is None and status.diff is None
+        assert status.phase == "abandoned" and status.diff is None
         assert eng.resolve_job_diff(ejid) is None
 
 
@@ -1611,3 +1609,65 @@ def test_turn_usage_and_cost_persistence(tmp_path: Path) -> None:
         pytest.raises(EngineError, match=r"AgentSpec\.model"),
     ):
         eng.run(eng.start("nomodel", {"items": ["a"]}).job_id)
+
+
+def test_other_version_job_ownership_gate_summary_and_tolerant_reply(tmp_path: Path) -> None:
+    diff_t = waits.WorkingTreeDiff(repo=tmp_path)
+    mid_seen: list[tuple[list[str], waits.CodeDiff | None]] = []
+    st_dir = tmp_path / "st"
+
+    def _ask_gate(_s: DemoState) -> waits.QuestionsWait:
+        if not mid_seen:
+            with Engine(state_dir=st_dir, workflows={}, create=False) as reader:
+                mid_seen.append((reader.inspect(jid).next_nodes, reader.resolve_job_diff(jid)))
+        return waits.QuestionsWait(questions=(waits.Question(prompt="Ok?"),))
+
+    g: Graph[DemoState] = Graph()
+    g.step("prep", lambda _s, _j: {"note": "prepped"})
+    g.wait("gate", ask=_ask_gate, then=lambda _s, r: {"note": r.answers[0].text or ""})
+    g.entry("prep").edge("prep", "gate").edge("gate", END)
+    wf = Workflow(
+        "pwf",
+        DemoInput,
+        DemoState,
+        g,
+        diff=lambda s: diff_t if s.note else None,
+        stats=lambda _s: FinalReport(summary="ok"),
+    )
+    wfs = {"pwf": wf}
+
+    with Engine(state_dir=st_dir, workflows=wfs, installed_version="1.0.0") as v1:
+        jid = v1.start("pwf", {}).job_id
+        assert v1.store.get_job(jid).engine_version == "1.0.0"
+        wait_id = v1.run(jid).pending_waits[0].wait_id
+    assert mid_seen == [(["gate"], diff_t)]
+
+    with Engine(state_dir=st_dir, workflows={}, create=False, installed_version="2.0.0") as v2:
+        assert v2.check_active_jobs().ok and v2.check_active_jobs().checked == 0
+        st = v2.inspect(jid)
+        assert (st.phase, st.diff, st.next_nodes) == ("waiting", diff_t, ["gate"])
+        assert v2.resolve_job_diff(jid) == diff_t
+        assert v2.stats()[0].workflow_stats == {"summary": "ok"}
+        assert v2.pause(jid).phase == "paused" and v2.resume(jid).phase == "waiting"
+        with pytest.raises(EngineError, match="pinned to engine version"):
+            v2.run(jid)
+        with pytest.raises(EngineError, match="pinned to engine version"):
+            v2.read_checkpoint_state(jid)
+        with pytest.raises(ValidationError):
+            v2.reply(jid, wait_id, {"answers": [{"text": "ok"}], "extra_field": 1})
+        v2.store.record_reply(
+            jid,
+            wait_id,
+            '{"type":"questions","answers":[{"text":"go","future_a":1}],"future":1}',
+        )
+        assert v2.inspect(jid).phase == "queued"
+
+    with Engine(state_dir=st_dir, workflows=wfs, create=False, installed_version="1.0.0") as v1:
+        done = v1.run(jid)
+        assert done.phase == "completed" and done.state and done.state["note"] == "go"
+        jid2 = v1.start("pwf", {}).job_id
+        v1.run(jid2)
+
+    with Engine(state_dir=st_dir, workflows={}, create=False, installed_version="2.0.0") as v2:
+        assert v2.run(jid).phase == "completed"
+        assert v2.abandon(jid2).phase == "abandoned"

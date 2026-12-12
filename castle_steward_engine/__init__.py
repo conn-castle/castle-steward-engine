@@ -83,6 +83,7 @@ if TYPE_CHECKING:
         OpenWait,
         PendingWait,
         Phase,
+        RunResult,
         StartResult,
     )
     from castle_steward_engine.supervisor import Supervisor
@@ -112,6 +113,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "OpenWait": ("castle_steward_engine.status", "OpenWait"),
     "PendingWait": ("castle_steward_engine.status", "PendingWait"),
     "Phase": ("castle_steward_engine.status", "Phase"),
+    "RunResult": ("castle_steward_engine.status", "RunResult"),
     "SchemaVersionError": ("castle_steward_engine.errors", "SchemaVersionError"),
     "ServeSettings": ("castle_steward_engine.serve", "ServeSettings"),
     "StaleWaitError": ("castle_steward_engine.errors", "StaleWaitError"),
@@ -164,6 +166,7 @@ __all__ = [
     "QuotaSnapshot",
     "Role",
     "RunEvent",
+    "RunResult",
     "SchemaVersionError",
     "ServeSettings",
     "StaleWaitError",

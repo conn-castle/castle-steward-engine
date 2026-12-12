@@ -127,7 +127,6 @@ wheels = [
 
 [[package]]
 name = "castle-steward-engine"
-version = "0.0.1"
 source = { editable = "." }
 dependencies = [
     { name = "alembic" },
@@ -136,6 +135,7 @@ dependencies = [
     { name = "mcp" },
     { name = "pydantic" },
     { name = "pydantic-settings" },
+    { name = "pygments" },
     { name = "sqlalchemy" },
     { name = "sqlmodel" },
     { name = "sse-starlette" },
@@ -158,8 +158,9 @@ requires-dist = [
     { name = "langgraph", specifier = ">=1.2.24" },
     { name = "langgraph-checkpoint-sqlite", specifier = ">=2" },
     { name = "mcp", specifier = ">=2.3,<3" },
-    { name = "pydantic", specifier = ">=2.7" },
+    { name = "pydantic", specifier = ">=2.12" },
     { name = "pydantic-settings", specifier = ">=2.0" },
+    { name = "pygments", specifier = ">=2.18" },
     { name = "sqlalchemy", specifier = ">=2.1" },
     { name = "sqlmodel", specifier = ">=0.0.50" },
     { name = "sse-starlette", specifier = ">=3.0" },

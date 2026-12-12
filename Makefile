@@ -1,13 +1,14 @@
 # Developer entry points. CI runs `install`, `check`, then the commit-stage hooks.
 # Match the virtual environment used by the Git hooks and CI.
 override BIN := .venv/bin
+PYTHON_VERSION := 3.15.2
 
-.PHONY: bootstrap install ui-install ui-build ui-check hooks hooks-check fmt check check-python
+.PHONY: bootstrap install ui-install ui-build ui-check wheel hooks hooks-check fmt check check-python
 
 bootstrap: hooks           ## one-time setup in a clone
 
 install: ui-install ui-build  ## create the virtual environment, install dependencies, and build the web UI
-	uv sync --locked --inexact --python $(or $(UV_PYTHON),3.15.2)
+	uv sync --locked --inexact --python $(or $(UV_PYTHON),$(PYTHON_VERSION))
 
 ui-install:                ## install web dashboard dependencies from web/pnpm-lock.yaml
 	pnpm --dir web install --frozen-lockfile
@@ -17,6 +18,14 @@ ui-build:                  ## build the web dashboard into castle_steward_engine
 
 ui-check:                  ## check generated types, type-check, test, and build the web dashboard
 	pnpm --dir web run check
+
+wheel: ui-build            ## build a standalone wheel with bundled UI, requirements lock, and Python pin
+	@set -eu; trap 'rm -rf castle_steward_engine/_install_meta' EXIT; \
+	rm -rf build castle_steward_engine/_install_meta; \
+	mkdir -p castle_steward_engine/_install_meta; \
+	uv export --frozen --no-dev --no-emit-project -o castle_steward_engine/_install_meta/requirements.txt; \
+	printf '%s\n' '$(PYTHON_VERSION)' > castle_steward_engine/_install_meta/python-version.txt; \
+	STEW_ENGINE_BUILD_VERSION="$(or $(STEW_ENGINE_BUILD_VERSION),0.1.0.dev$$(date -u +%Y%m%d%H%M%S))" uv build --wheel
 
 hooks: install             ## install the pre-commit and pre-push git hooks
 	$(BIN)/pre-commit install --install-hooks

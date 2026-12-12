@@ -241,3 +241,26 @@ def test_serve_cross_device_cli_overrides() -> None:
         "allowed_origins": ("https://laptop.example.ts.net",),
         "allowed_origin_regex": r"^https://[a-z0-9-]+\.example\.ts\.net$",
     }
+
+
+def test_cli_start_refuses_to_migrate_existing_behind_db(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import sqlite3
+    from contextlib import closing
+
+    from castle_steward_engine.store import Store
+
+    st = tmp_path / "behind"
+    Store(st).close()
+    with closing(sqlite3.connect(str(st / "engine.db"))) as raw:
+        raw.execute("UPDATE alembic_version SET version_num = 'a7b8c9d0e1f2'")
+        raw.commit()
+    inp = json.dumps({"task": "demo", "checkout": str(tmp_path)})
+    assert main(["--state-dir", str(st), "start", "code", "--input", inp]) == 1
+    err = json.loads(capsys.readouterr().err)
+    assert err["error"] == "SchemaVersionError" and "stew-engine serve" in err["message"]
+    with closing(sqlite3.connect(str(st / "engine.db"))) as raw:
+        assert raw.execute("SELECT version_num FROM alembic_version").fetchone() == (
+            "a7b8c9d0e1f2",
+        )

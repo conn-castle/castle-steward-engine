@@ -8,14 +8,15 @@
 - Never maintain legacy code.
 - Store multi-step history as append-only event records and derive current views from it.
 - Rely on session continuation; pass continued sessions only their current target and genuinely new inputs, keeping independent reviewers isolated.
+- Never symlink `.venv` across linked Git worktrees; run `uv sync --frozen` for an isolated worktree `.venv`.
 
 ## Paved Roads
 
 Default to these established patterns (if you deviate, say why):
 
-- **Persistence:** `SQLModel` table models + Alembic migrations in `store.py` (single `engine.db`; zero sidecar copies).
+- **Persistence:** `SQLModel` tables + Alembic migrations in `store.py` (single `engine.db`); keep control-plane reads and scheduling in SQLite and treat LangGraph checkpoints as private to workflow execution.
 - **Config / env vars:** `pydantic-settings` `BaseSettings`, constructed only in `cli.py` (`EngineSettings`, `ServeSettings`).
-- **Domain & wire schemas:** frozen Pydantic `BaseModel` with `extra="forbid"` (`status.py`, `waits.py`, `events.py`, `serve.py`).
+- **Domain & wire schemas:** frozen Pydantic `BaseModel` with `extra="forbid"` on external boundaries (`status.py`, `waits.py`, `events.py`, `serve.py`); stored DB JSON readers may ignore additive unknown fields for cross-version compatibility.
 - **State machines & enums:** `StrEnum` (`status.py`, `events.py`, `waits.py`).
 - **Errors:** all engine exceptions in `errors.py`, subclassing `EngineError`.
 - **HTTP & SSE:** Starlette + `sse-starlette` + `uvicorn` in `serve.py`, delegating blocking work via `run_in_threadpool`.

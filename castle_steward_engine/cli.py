@@ -2,7 +2,7 @@
 
 Subcommands:
 - `workflows`, `start`, `run`, `inspect`, `events`, `reply`, `pause`, `resume`, `abandon`,
-  `jobs`, `check`, `serve`, `mcp`.
+  `jobs`, `check`, `serve`, `mcp`, `version`, `install-launcher`, `update`, `rollback`.
 
 I/O & exit-code contract:
 - All non-`mcp` subcommands print structured JSON to stdout and exit `0` on success (`check`
@@ -202,7 +202,68 @@ def _build_parser() -> argparse.ArgumentParser:
     mcp_parser.add_argument(
         "--session-dir", type=Path, required=True, help="Session directory path"
     )
+    _add_install_commands(subparsers)
     return parser
+
+
+def _add_install_commands(subparsers: Any) -> None:
+    subparsers.add_parser("version", help="Print installed engine version and schema epoch")
+    subparsers.add_parser(
+        "install-launcher", help="Install ~/.local/bin/stew-engine POSIX launcher"
+    )
+    update_parser = subparsers.add_parser(
+        "update", help="Install a built wheel into a versioned venv and activate it"
+    )
+    update_parser.add_argument(
+        "--wheel", type=Path, required=True, help="Path to a wheel built with 'make wheel'"
+    )
+    subparsers.add_parser(
+        "rollback", help="Swap active and previous installed engine versions atomically"
+    )
+
+
+def _run_install_command(args: argparse.Namespace) -> tuple[str, int] | None:
+    if args.command == "version":
+        from castle_steward_engine.version import (
+            SCHEMA_EPOCH,
+            engine_version,
+            versioned_install_root,
+        )
+
+        root = versioned_install_root()
+        payload = {
+            "version": engine_version(),
+            "schema_epoch": SCHEMA_EPOCH,
+            "install_root": str(root) if root is not None else None,
+        }
+        return json.dumps(payload, indent=2), 0
+    if args.command == "install-launcher":
+        from castle_steward_engine.install import install_launcher
+
+        return json.dumps({"launcher": str(install_launcher())}, indent=2), 0
+    if args.command not in ("update", "rollback"):
+        return None
+
+    from castle_steward_engine.install import install_and_activate, rollback_version
+    from castle_steward_engine.version import default_install_dir, versioned_install_root
+
+    install_dir = versioned_install_root() or default_install_dir()
+    if args.command == "update":
+        version, previous = install_and_activate(install_dir, wheel_path=args.wheel)
+    else:
+        version, previous = rollback_version(install_dir)
+    return (
+        json.dumps(
+            {
+                "version": version,
+                "previous_version": previous,
+                "install_root": str(install_dir.resolve()),
+                "restart_required": True,
+            },
+            indent=2,
+        ),
+        0,
+    )
 
 
 def _dispatch_engine_command(engine: Engine, args: argparse.Namespace) -> tuple[str, int]:
@@ -237,6 +298,9 @@ def _dispatch_engine_command(engine: Engine, args: argparse.Namespace) -> tuple[
 
 
 def _run_command(args: argparse.Namespace) -> tuple[str, int]:
+    if (install_result := _run_install_command(args)) is not None:
+        return install_result
+
     if args.command == "workflows":
         payload = [
             workflow.describe().model_dump(mode="json")
@@ -271,11 +335,13 @@ def _run_command(args: argparse.Namespace) -> tuple[str, int]:
 
     from castle_steward_engine.agent_layer import AgentLayer
     from castle_steward_engine.engine import Engine
+    from castle_steward_engine.version import installed_version
 
     with Engine(
         state_dir=state_dir,
         agent_layer=AgentLayer(settings.agent_layer_executable),
-        create=args.command == "start",
+        create=args.command == "start" and not db_exists,
+        installed_version=installed_version(),
     ) as engine:
         return _dispatch_engine_command(engine, args)
 
@@ -321,6 +387,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             from castle_steward_engine.job_dir import default_state_dir
             from castle_steward_engine.serve import ServeSettings, serve
+            from castle_steward_engine.version import installed_version, versioned_install_root
 
             engine_settings = EngineSettings()
             state_dir = args.state_dir or engine_settings.state_dir or default_state_dir()
@@ -328,6 +395,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 state_dir,
                 settings=ServeSettings(**_serve_overrides(args)),
                 agent_layer_executable=engine_settings.agent_layer_executable,
+                installed_version=installed_version(),
+                install_root=versioned_install_root(),
             )
             return 0
         except Exception as exc:

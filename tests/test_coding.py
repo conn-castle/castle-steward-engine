@@ -2813,8 +2813,9 @@ def test_role_skills_validation_routing_and_fail_fast(
     cfg = {"allowed_skills": {"orchestrator": ["s0"], "coder": ["s1", "s2"], "reviewer": []}}
     with Engine(state_dir=tmp_path / "sc", agent_layer=al_sc, workflows=_WORKFLOWS) as eng:
         jid = eng.start("code", _base_input(repo, config=cfg)).job_id
-        assert eng.run(jid).phase == "completed"
-        state = CodeState.model_validate(eng.inspect(jid).state)
+        done = eng.run(jid)
+        assert done.phase == "completed"
+        state = CodeState.model_validate(done.state)
     assert state.assignment is not None
     cands = {c.profile: c for c in state.assignment.candidates}
     assert cands["grok"].available == no_sec["grok"]

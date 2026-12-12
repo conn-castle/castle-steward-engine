@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from uuid import uuid4
 
@@ -12,9 +14,10 @@ from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
+from pydantic import ValidationError
 from sqlalchemy.engine import URL
 
-from castle_steward_engine import JobNotFoundError, JobStateError, Phase, SchemaVersionError
+from castle_steward_engine import JobNotFoundError, JobStateError, Phase, SchemaVersionError, waits
 from castle_steward_engine.engine import open_checkpointer_conn
 from castle_steward_engine.events import (
     AgentWaitOpenedEvent,
@@ -23,7 +26,7 @@ from castle_steward_engine.events import (
     WaitOpenedEvent,
     parse_run_event,
 )
-from castle_steward_engine.status import DesiredState, TurnStatus
+from castle_steward_engine.status import DesiredState, TurnStatus, parse_checkpoint_summary
 from castle_steward_engine.store import (
     METADATA,
     SQLITE_BUSY_TIMEOUT_SECONDS,
@@ -32,6 +35,7 @@ from castle_steward_engine.store import (
     create_sqlite_engine,
     include_name,
 )
+from castle_steward_engine.version import SCHEMA_EPOCH
 from castle_steward_engine.waits import (
     CodeReviewWait,
     Question,
@@ -69,8 +73,8 @@ def test_alembic_metadata_parity_ignores_langgraph_tables(tmp_path: Path) -> Non
         store.close()
 
 
-def test_populated_prior_revision_migrates_to_head_and_rejects_unknown_revision(
-    tmp_path: Path,
+def test_populated_prior_revision_migrates_to_head_and_enforces_epoch(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     db_path = tmp_path / "engine.db"
     cfg = _alembic_cfg()
@@ -103,7 +107,7 @@ def test_populated_prior_revision_migrates_to_head_and_rejects_unknown_revision(
     with pytest.raises(JobNotFoundError):
         Store(empty_dir, create=False)
     assert not empty_dir.exists()
-    with pytest.raises(SchemaVersionError, match=_PRIOR_REVISION):
+    with pytest.raises(SchemaVersionError, match=f"{_PRIOR_REVISION}.*stew-engine serve"):
         Store(tmp_path, create=False)
 
     # Opening Store with create=True upgrades cleanly to head, replacing `replies` with `waits`.
@@ -131,25 +135,73 @@ def test_populated_prior_revision_migrates_to_head_and_rejects_unknown_revision(
     finally:
         raw.close()
 
-    # Verify irreversible head migration fails loudly on downgrade.
+    # Verify irreversible `a7b8c9d0e1f2` migration fails loudly on downgrade and rolls back cleanly.
     recheck = create_sqlite_engine(URL.create("sqlite", database=str(db_path)))
     try:
-        with recheck.begin() as conn:
+        with pytest.raises(NotImplementedError), recheck.begin() as conn:
             cfg.attributes["connection"] = conn
-            with pytest.raises(NotImplementedError):
-                command.downgrade(cfg, "f6a7b8c9d0e1")
+            command.downgrade(cfg, "f6a7b8c9d0e1")
     finally:
         recheck.dispose()
 
-    raw = sqlite3.connect(str(db_path))
-    try:
-        # Unknown or newer schema revision must fail loudly with SchemaVersionError.
-        raw.execute("UPDATE alembic_version SET version_num = ?", (_UNKNOWN_FUTURE_REVISION,))
-        raw.commit()
-    finally:
-        raw.close()
-    with pytest.raises(SchemaVersionError, match=_UNKNOWN_FUTURE_REVISION):
-        Store(tmp_path)
+    def _exec(*sqls: str) -> None:
+        with closing(sqlite3.connect(str(db_path))) as conn:
+            for sql in sqls:
+                conn.execute(sql)
+            conn.commit()
+
+    with closing(sqlite3.connect(str(db_path))) as raw:
+        assert raw.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_EPOCH
+    _exec(f"UPDATE alembic_version SET version_num = '{_UNKNOWN_FUTURE_REVISION}'")
+    with caplog.at_level(logging.WARNING, logger="castle_steward_engine.store"):
+        Store(tmp_path, create=False).close()
+        Store(tmp_path, create=True).close()
+    assert _UNKNOWN_FUTURE_REVISION in caplog.text
+
+    _exec(f"PRAGMA user_version = {SCHEMA_EPOCH + 1}")
+    for create in (True, False):
+        with pytest.raises(SchemaVersionError, match="schema epoch"):
+            Store(tmp_path, create=create)
+
+    _exec(
+        f"PRAGMA user_version = {SCHEMA_EPOCH}",
+        "UPDATE alembic_version SET version_num = 'a7b8c9d0e1f2'",
+    )
+    with pytest.raises(SchemaVersionError, match=r"a7b8c9d0e1f2.*stew-engine serve"):
+        Store(tmp_path, create=False)
+
+
+def test_tolerant_stored_json_readers_and_strict_external_validation(tmp_path: Path) -> None:
+    repo = json.dumps(str(tmp_path))
+    diff_raw = f'{{"type":"commit_diff","repo":{repo},"base":"a","head":"b","x":2}}'
+    wait_raw = f'{{"type":"code_review","question":"Check?","x":1,"diff":{diff_raw}}}'
+    parsed_wait = parse_wait(wait_raw)
+    assert isinstance(parsed_wait, waits.CodeReviewWait)
+    assert isinstance(parsed_wait.diff, waits.CommitDiff)
+
+    ev_raw = (
+        f'{{"seq":1,"ts":"2026-12-11T00:00:00Z","job_id":"{uuid4()}","type":"wait_opened",'
+        f'"wait_id":"w1","node":"n","x":1,"wait":{wait_raw}}}'
+    )
+    assert parse_run_event(ev_raw).type == "wait_opened"
+
+    summary_raw = (
+        f'{{"next_nodes":["n"],"live_wait_ids":["w1"],"x":9,"diff":{diff_raw},'
+        '"workflow_stats":{"r":2}}'
+    )
+    summary = parse_checkpoint_summary(summary_raw)
+    assert summary.live_wait_ids == ["w1"] and summary.diff and summary.workflow_stats == {"r": 2}
+
+    reply_extra = {
+        "type": "code_review",
+        "approved": True,
+        "x": 1,
+        "comments": [{"body": "ok", "y": 2}],
+    }
+    parsed_reply = validate_wait_reply(parsed_wait, reply_extra, tolerant=True)
+    assert isinstance(parsed_reply, waits.CodeReviewReply) and parsed_reply.approved is True
+    with pytest.raises(ValidationError):
+        validate_wait_reply(parsed_wait, reply_extra)
 
 
 def test_sqlite_connections_use_wal_normal_sync_and_busy_timeout(tmp_path: Path) -> None:

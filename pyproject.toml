@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "castle-steward-engine"
-version = "0.0.1"
+dynamic = ["version"]
 description = "Durable workflow engine driven through the Agent Layer CLI."
 readme = "README.md"
 requires-python = ">=3.14,<3.16"
@@ -13,8 +13,9 @@ dependencies = [
     "langgraph>=1.2.24",
     "langgraph-checkpoint-sqlite>=2",
     "mcp>=2.3,<3",  # stdio server and client APIs from MCP SDK 2.x
-    "pydantic>=2.7",
+    "pydantic>=2.12",
     "pydantic-settings>=2.0",
+    "pygments>=2.18",
     "sqlalchemy>=2.1",
     "sqlmodel>=0.0.50",
     "sse-starlette>=3.0",
@@ -45,7 +46,7 @@ dev = [
 include = ["castle_steward_engine*", "castle_steward_coding*"]
 
 [tool.setuptools.package-data]
-castle_steward_engine = ["ui/**/*"]
+castle_steward_engine = ["ui/**/*", "launcher.sh", "_install_meta/*"]
 
 [tool.alembic]
 script_location = "%(here)s/castle_steward_engine/migrations"

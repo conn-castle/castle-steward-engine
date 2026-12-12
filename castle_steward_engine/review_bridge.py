@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import logging
 import secrets
@@ -317,14 +316,9 @@ class ReviewBridge:
 
     def _code_review_env(self) -> tuple[str, Path, Path]:
         script = _find_script(self._skills_dir, _CODE_SCRIPT)
-        py = (
-            sys.executable
-            if importlib.util.find_spec("pygments") is not None
-            else (shutil.which("python3") or sys.executable)
-        )
         state_dir = self._state_dir / "code"
         state_dir.mkdir(parents=True, exist_ok=True)
-        return py, script, state_dir
+        return sys.executable, script, state_dir
 
     def _start_code_review(
         self,

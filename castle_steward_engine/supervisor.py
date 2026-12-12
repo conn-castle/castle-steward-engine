@@ -20,8 +20,14 @@ from castle_steward_engine.errors import EngineError, ErrorKind, JobBusyError, S
 from castle_steward_engine.events import JobFailedEvent
 from castle_steward_engine.fsutil import LOCK_FILE_MODE
 from castle_steward_engine.job_dir import JobDir
-from castle_steward_engine.status import DesiredState, JobStatus, Phase
-from castle_steward_engine.store import Store
+from castle_steward_engine.status import (
+    DesiredState,
+    JobStatus,
+    Phase,
+    parse_checkpoint_summary,
+)
+from castle_steward_engine.store import JobRecord, Store
+from castle_steward_engine.version import version_python
 from castle_steward_engine.waits import WaitReply
 from castle_steward_engine.workflow import Workflow
 
@@ -40,30 +46,17 @@ class RunHandle(Protocol):
 RunSpawner = Callable[[UUID], RunHandle]
 
 
-def _is_runnable(status: JobStatus) -> bool:
-    if (
-        status.ended_at is not None
-        or status.desired_state != DesiredState.ACTIVE
-        or status.last_error is not None
-    ):
-        return False
-    if status.phase == Phase.QUEUED:
-        return True
-    return status.phase == Phase.WAITING and (
-        any(wait.answered for wait in status.pending_waits) or bool(status.active_turns)
-    )
-
-
 def spawn_job_runner(
     state_dir: Path,
     store: Store,
     job_id: UUID,
     *,
     agent_layer_executable: str | None = None,
+    python_executable: Path | str | None = None,
 ) -> subprocess.Popen[bytes]:
     """Spawn a detached `stew-engine run <job_id>` subprocess that survives daemon restarts."""
     cmd = [
-        sys.executable,
+        str(python_executable) if python_executable is not None else sys.executable,
         "-P",
         "-m",
         "castle_steward_engine",
@@ -101,6 +94,8 @@ class Supervisor:
         agent_layer: AgentLayerClient | None = None,
         workflows: dict[str, Workflow] | None = None,
         spawner: RunSpawner | None = None,
+        installed_version: str | None = None,
+        install_root: Path | None = None,
     ) -> None:
         if max_runners < 1 or poll_interval_seconds <= 0:
             raise ValueError("max_runners must be >= 1 and poll_interval_seconds must be > 0")
@@ -108,26 +103,25 @@ class Supervisor:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self._max_runners = max_runners
         self._poll_interval_seconds = poll_interval_seconds
+        self._agent_layer_executable = agent_layer_executable
+        self._install_root = install_root.resolve() if install_root is not None else None
         self._lock_fd: int | None = self._acquire_lock()
         try:
             al = agent_layer or (
                 AgentLayer(agent_layer_executable) if agent_layer_executable is not None else None
             )
             self.engine = Engine(
-                state_dir=self.state_dir, agent_layer=al, workflows=workflows, create=True
+                state_dir=self.state_dir,
+                agent_layer=al,
+                workflows=workflows,
+                create=True,
+                installed_version=installed_version,
             )
         except BaseException:
             self._release_lock()
             raise
         self.store = self.engine.store
-        self._spawner: RunSpawner = spawner or (
-            lambda job_id: spawn_job_runner(
-                self.state_dir,
-                self.store,
-                job_id,
-                agent_layer_executable=agent_layer_executable,
-            )
-        )
+        self._custom_spawner = spawner
 
         self._cond = threading.Condition(threading.Lock())
         self._sub_lock = threading.Lock()
@@ -229,6 +223,51 @@ class Supervisor:
         except Exception:
             logger.exception("Failed to finalize abandoning job %s", job_id)
 
+    def _is_runnable(self, job: JobRecord) -> bool:
+        """Decide from SQLite alone whether to spawn a runner for `job`.
+
+        Requires an active, non-ended job with no error, then returns True when no unanswered waits
+        exist, active turns exist, no checkpoint summary is saved yet, a live blocking wait was
+        answered, or an unanswered wait is outside `live_wait_ids`.
+        """
+        if job.ended_at is not None or job.desired_state != DesiredState.ACTIVE:
+            return False
+        if job.last_error is not None or self.store.is_running(job.job_id):
+            return False
+        waits = self.store.list_waits(job.job_id)
+        unanswered = [wait for wait in waits if wait.answered_at is None]
+        if not unanswered or self.store.list_active_turns(job.job_id):
+            return True
+        if job.checkpoint_summary_json is None:
+            return True
+        blocking = set(parse_checkpoint_summary(job.checkpoint_summary_json).live_wait_ids)
+        answered_ids = {wait.wait_id for wait in waits if wait.answered_at is not None}
+        unanswered_ids = {wait.wait_id for wait in unanswered}
+        return bool(answered_ids & blocking) or not (unanswered_ids <= blocking)
+
+    def _resolve_runner_python(self, job: JobRecord) -> Path:
+        if self.engine.owns_job_checkpoint(job):
+            return Path(sys.executable)
+        version = job.engine_version
+        assert version is not None
+        if self._install_root is None:
+            raise EngineError(
+                f"Cannot run job {job.job_id} pinned to engine version {version!r} "
+                "without a versioned install root"
+            )
+        return version_python(self._install_root, version)
+
+    def _spawn_runner(self, job: JobRecord) -> RunHandle:
+        if self._custom_spawner is not None:
+            return self._custom_spawner(job.job_id)
+        return spawn_job_runner(
+            self.state_dir,
+            self.store,
+            job.job_id,
+            agent_layer_executable=self._agent_layer_executable,
+            python_executable=self._resolve_runner_python(job),
+        )
+
     def _try_spawn(self, job_id: UUID) -> None:
         with self._cond:
             if self._stopped or job_id in self._active or len(self._active) >= self._max_runners:
@@ -238,15 +277,16 @@ class Supervisor:
                 self._cond.notify_all()
                 return
             try:
-                status = self.engine.inspect(job_id)
+                job = self.store.get_job(job_id)
+                runnable = self._is_runnable(job)
             except Exception:
                 logger.exception("Skipping spawn for uninspectable job %s", job_id)
                 return
-            if not _is_runnable(status):
+            if not runnable:
                 return
             try:
-                self._active[job_id] = self._spawner(job_id)
-            except OSError as exc:
+                self._active[job_id] = self._spawn_runner(job)
+            except (OSError, EngineError) as exc:
                 self._record_runner_crash(job_id, f"Failed to spawn runner: {exc}")
                 return
             self._cond.notify_all()
@@ -271,7 +311,6 @@ class Supervisor:
                 with self._cond:
                     self._active[job.job_id] = None
             else:
-                self.engine.reconcile_stale_waits(job.job_id)
                 self._finalize_if_abandoning(job.job_id)
         self._schedule_runnable()
         self._sync_events_and_notify()

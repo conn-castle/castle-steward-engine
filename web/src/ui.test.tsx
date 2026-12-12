@@ -50,7 +50,6 @@ const jobDefaults = {
   next_nodes: [],
   pending_waits: [],
   active_turns: [],
-  state: null,
 } satisfies Partial<JobStatus>;
 
 const workflowDefaults = { branches: [], fan_outs: [], input_schema: {} };
