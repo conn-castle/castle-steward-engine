@@ -112,6 +112,10 @@ class SupervisorBusyError(EngineError):
     """Raised when another `stew-engine serve` supervisor already holds `supervisor.lock`."""
 
 
+class EngineDrainingError(EngineError):
+    """Raised when job submission is rejected because the daemon is draining for an upgrade."""
+
+
 class DuplicateDeviceError(EngineError):
     """Raised when adding a remote device whose normalized URL is already registered."""
 

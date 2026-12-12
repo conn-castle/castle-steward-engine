@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import fcntl
-import json
 import os
 import secrets
 import shutil
@@ -16,9 +15,11 @@ from email.parser import Parser
 from importlib import resources
 from pathlib import Path, PurePosixPath
 
+from pydantic import ValidationError
+
 from castle_steward_engine.errors import EngineError
 from castle_steward_engine.fsutil import LOCK_FILE_MODE, atomic_write_text
-from castle_steward_engine.version import PACKAGE_NAME, version_dir, version_python
+from castle_steward_engine.version import PACKAGE_NAME, VersionInfo, version_dir, version_python
 
 _REQUIREMENTS_MEMBER = "castle_steward_engine/_install_meta/requirements.txt"
 _PYTHON_VERSION_MEMBER = "castle_steward_engine/_install_meta/python-version.txt"
@@ -70,6 +71,14 @@ def _inspect_wheel(wheel_path: Path) -> tuple[str, str, bytes]:
     return version, python_version, requirements_bytes
 
 
+def _read_venv_version_info(venv_python: Path) -> VersionInfo:
+    proc = _run_cmd([str(venv_python), "-P", "-m", "castle_steward_engine", "version"])
+    try:
+        return VersionInfo.model_validate_json(proc.stdout)
+    except ValidationError as exc:
+        raise EngineError(f"Staged venv returned invalid version JSON: {exc}") from exc
+
+
 def _smoke_check_venv(venv_python: Path, expected_version: str, *, uv_executable: str) -> None:
     _run_cmd([uv_executable, "pip", "check", "--python", str(venv_python)])
     _run_cmd(
@@ -82,14 +91,19 @@ def _smoke_check_venv(venv_python: Path, expected_version: str, *, uv_executable
             "assert resources.files('castle_steward_engine').joinpath('ui/index.html').is_file()",
         ]
     )
-    proc = _run_cmd([str(venv_python), "-P", "-m", "castle_steward_engine", "version"])
-    try:
-        payload = json.loads(proc.stdout)
-    except json.JSONDecodeError as exc:
-        raise EngineError(f"Staged venv returned invalid version JSON: {exc}") from exc
-    actual = payload.get("version") if isinstance(payload, dict) else None
-    if actual != expected_version:
-        raise EngineError(f"Staged venv reported version {actual!r}, expected {expected_version!r}")
+    info = _read_venv_version_info(venv_python)
+    if info.version != expected_version:
+        raise EngineError(
+            f"Staged venv reported version {info.version!r}, expected {expected_version!r}"
+        )
+
+
+def installed_schema_epoch(install_dir: Path, version: str) -> int:
+    """Read `schema_epoch` from `<install_dir>/versions/<version>` via `version` JSON."""
+    python_path = version_python(install_dir.resolve(), version)
+    if not python_path.is_file():
+        raise EngineError(f"Installed version {version!r} not found at {python_path}")
+    return _read_venv_version_info(python_path).schema_epoch
 
 
 def install_wheel(install_dir: Path, *, wheel_path: Path, uv_executable: str = "uv") -> str:
@@ -160,12 +174,14 @@ def _atomic_symlink(link_path: Path, target: str) -> None:
         raise
 
 
-def _read_link_version(install_dir: Path, link_name: str) -> str | None:
-    link_path = install_dir / link_name
+def read_link_version(install_dir: Path, link_name: str) -> str | None:
+    """Return the installed version directory name targeted by `install_dir / link_name`."""
+    resolved_dir = install_dir.resolve()
+    link_path = resolved_dir / link_name
     if not link_path.is_symlink():
         return None
     resolved = link_path.resolve()
-    versions_dir = (install_dir / "versions").resolve()
+    versions_dir = (resolved_dir / "versions").resolve()
     if resolved.parent != versions_dir or not resolved.is_dir():
         return None
     return resolved.name
@@ -188,7 +204,7 @@ def _activate_locked(resolved_dir: Path, version: str) -> str | None:
     python_path = version_python(resolved_dir, version)
     if not python_path.is_file():
         raise EngineError(f"Installed version {version!r} not found at {python_path}")
-    old_version = _read_link_version(resolved_dir, "current")
+    old_version = read_link_version(resolved_dir, "current")
     _atomic_symlink(resolved_dir / "current", f"versions/{version}")
     if old_version is not None and old_version != version:
         try:
@@ -207,20 +223,36 @@ def activate_version(install_dir: Path, version: str) -> str | None:
         return _activate_locked(resolved_dir, version)
 
 
+def _ensure_installed_locked(
+    resolved_dir: Path, *, wheel_path: Path, uv_executable: str
+) -> tuple[str, bool]:
+    version, _, _ = _inspect_wheel(wheel_path)
+    if version_python(resolved_dir, version).is_file():
+        return version, False
+    return install_wheel(resolved_dir, wheel_path=wheel_path, uv_executable=uv_executable), True
+
+
+def ensure_installed(install_dir: Path, *, wheel_path: Path, uv_executable: str = "uv") -> str:
+    """Install `wheel_path` under the install lock if missing, without activating it."""
+    resolved_dir = install_dir.resolve()
+    resolved_wheel = wheel_path.resolve()
+    with _install_lock(resolved_dir):
+        version, _ = _ensure_installed_locked(
+            resolved_dir, wheel_path=resolved_wheel, uv_executable=uv_executable
+        )
+        return version
+
+
 def install_and_activate(
     install_dir: Path, *, wheel_path: Path, uv_executable: str = "uv"
 ) -> tuple[str, str | None]:
     """Install `wheel_path` (if not already present) and activate it."""
     resolved_dir = install_dir.resolve()
     resolved_wheel = wheel_path.resolve()
-    version, _, _ = _inspect_wheel(resolved_wheel)
-    installed = False
     with _install_lock(resolved_dir):
-        if not version_python(resolved_dir, version).is_file():
-            version = install_wheel(
-                resolved_dir, wheel_path=resolved_wheel, uv_executable=uv_executable
-            )
-            installed = True
+        version, installed = _ensure_installed_locked(
+            resolved_dir, wheel_path=resolved_wheel, uv_executable=uv_executable
+        )
         try:
             previous = _activate_locked(resolved_dir, version)
         except BaseException:
@@ -234,13 +266,43 @@ def rollback_version(install_dir: Path) -> tuple[str, str | None]:
     """Atomically swap `current` and `previous` so rolling forward again needs no reinstall."""
     resolved_dir = install_dir.resolve()
     with _install_lock(resolved_dir):
-        target_version = _read_link_version(resolved_dir, "previous")
+        target_version = read_link_version(resolved_dir, "previous")
         if target_version is None:
             raise EngineError(f"No previous version symlink found in {resolved_dir}")
-        if _read_link_version(resolved_dir, "current") == target_version:
+        if read_link_version(resolved_dir, "current") == target_version:
             raise EngineError(f"Current and previous both point to version {target_version!r}")
         previous = _activate_locked(resolved_dir, target_version)
         return target_version, previous
+
+
+def prune_versions(install_dir: Path, keep: set[str]) -> list[str]:
+    """Delete every `versions/<entry>` not in `keep` (or `current`/`previous`) under lock."""
+    resolved_dir = install_dir.resolve()
+    versions_dir = resolved_dir / "versions"
+    removed: list[str] = []
+    with _install_lock(resolved_dir):
+        if not versions_dir.is_dir():
+            return removed
+        protected = set(keep)
+        for link_name in ("current", "previous"):
+            if (linked := read_link_version(resolved_dir, link_name)) is not None:
+                protected.add(linked)
+        for entry in sorted(versions_dir.iterdir(), key=lambda p: p.name):
+            if entry.name in protected:
+                continue
+            if entry.is_symlink() or not entry.is_dir():
+                entry.unlink()
+            else:
+                trash = (
+                    entry
+                    if entry.name.startswith(".trash-")
+                    else versions_dir / f".trash-{secrets.token_hex(6)}"
+                )
+                if trash != entry:
+                    os.rename(entry, trash)
+                shutil.rmtree(trash)
+            removed.append(entry.name)
+    return removed
 
 
 def install_launcher(bin_dir: Path | None = None) -> Path:

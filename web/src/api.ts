@@ -1,6 +1,7 @@
 import type {
   CodingWorkflowStats,
   DiscoveredPeer,
+  HealthResponse,
   JobStats,
   JobStatus,
   JobSummary,
@@ -88,6 +89,14 @@ export async function fetchAllJobs(
     truncated = true;
   }
   return { jobs: [...byId.values()], truncated };
+}
+
+export async function fetchDeviceHealth(baseUrl: string): Promise<HealthResponse | null> {
+  try {
+    return await api<HealthResponse>("GET", "/api/health", undefined, baseUrl);
+  } catch {
+    return null;
+  }
 }
 
 export async function fetchOpenWaits(baseUrl: string): Promise<OpenWait[]> {

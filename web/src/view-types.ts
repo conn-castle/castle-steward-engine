@@ -17,6 +17,7 @@ export interface DeviceInfo {
   openWaits: OpenWait[];
   workflowMap: Map<string, WorkflowDescription>;
   jobsTruncated: boolean;
+  drainingFor: string | null;
 }
 
 export interface JobWithDevice extends JobSummary {

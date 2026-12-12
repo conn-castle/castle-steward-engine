@@ -186,6 +186,11 @@ class ReviewBridge:
         self._diff_sessions: dict[UUID, _Session] = {}
         self._closed = False
 
+    def has_active_sessions(self) -> bool:
+        """Return True while any interactive code/HTML review wait session is open."""
+        with self._lock:
+            return bool(self._sessions)
+
     def _load_wait(self, job_id: UUID, wait_id: str) -> CodeReviewWait | HtmlReviewWait:
         if self._supervisor.store.get_job(job_id).ended_at is not None:
             raise JobStateError(f"Cannot open review for ended job {job_id}")
@@ -252,6 +257,9 @@ class ReviewBridge:
         with self._lock:
             if self._sessions.get(key) is session:
                 self._sessions.pop(key, None)
+            became_idle = not self._sessions
+        if became_idle:
+            self._supervisor.notify()
 
     def _drop_diff(self, job_id: UUID, session: _Session) -> None:
         session.done = True

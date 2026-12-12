@@ -316,19 +316,19 @@ def _compare_schema(
     revision: str | None,
     script_head: str,
     known_revisions: frozenset[str],
-) -> Literal["current", "newer", "older"]:
-    if epoch == 0:
-        if revision is not None and revision not in known_revisions:
-            raise SchemaVersionError(
-                f"Database schema revision {revision!r} is unknown (schema epoch 0, "
-                f"head {script_head!r}). Use a matching or newer engine release."
-            )
-        return "older"
-    if epoch != SCHEMA_EPOCH:
+) -> Literal["current", "newer", "older", "older_epoch"]:
+    if epoch > SCHEMA_EPOCH:
         raise SchemaVersionError(
-            f"Database schema epoch {epoch} != code epoch {SCHEMA_EPOCH} "
+            f"Database schema epoch {epoch} is newer than code epoch {SCHEMA_EPOCH} "
             f"(revision {revision!r}). Use a matching engine release."
         )
+    if epoch < SCHEMA_EPOCH:
+        if revision is not None and revision not in known_revisions:
+            raise SchemaVersionError(
+                f"Database schema revision {revision!r} is unknown (schema epoch {epoch}, "
+                f"head {script_head!r}). Use a matching or newer engine release."
+            )
+        return "older" if epoch == 0 else "older_epoch"
     if revision == script_head:
         return "current"
     if revision is not None and revision not in known_revisions:
@@ -377,7 +377,10 @@ class Store:
         script_head, known_revisions = _migration_script_info()
         with self._read_engine.connect() as conn:
             epoch, revision = _read_schema(conn)
-        if _compare_schema(epoch, revision, script_head, known_revisions) == "older":
+        if _compare_schema(epoch, revision, script_head, known_revisions) in (
+            "older",
+            "older_epoch",
+        ):
             raise SchemaVersionError(
                 f"Database schema (epoch {epoch}, revision {revision!r}) requires migration to "
                 f"epoch {SCHEMA_EPOCH}, head {script_head!r}; start or restart "
@@ -407,6 +410,18 @@ class Store:
                     SCHEMA_EPOCH,
                 )
                 return
+            if state == "older_epoch":
+                open_jobs = int(
+                    conn.exec_driver_sql(
+                        "SELECT COUNT(*) FROM jobs WHERE ended_at IS NULL"
+                    ).scalar_one()
+                )
+                if open_jobs > 0:
+                    raise SchemaVersionError(
+                        f"Cannot migrate database from schema epoch {epoch} to {SCHEMA_EPOCH}: "
+                        f"{open_jobs} open job(s) remain. Finish or abandon open jobs on the "
+                        "previous engine version before upgrading."
+                    )
             config = Config()
             config.set_main_option("script_location", str(_migrations_dir()))
             config.attributes["connection"] = conn

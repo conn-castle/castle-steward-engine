@@ -8,6 +8,8 @@ import re
 import sys
 from pathlib import Path
 
+from pydantic import BaseModel, ConfigDict
+
 from castle_steward_engine.errors import EngineError
 
 PACKAGE_NAME = "castle-steward-engine"
@@ -19,6 +21,16 @@ PACKAGE_NAME = "castle-steward-engine"
 SCHEMA_EPOCH: int = 1
 
 _VERSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
+
+
+class VersionInfo(BaseModel):
+    """Structured JSON payload printed by `stew-engine version`."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    version: str
+    schema_epoch: int
+    install_root: str | None = None
 
 
 def engine_version() -> str:

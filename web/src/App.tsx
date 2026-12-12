@@ -5,6 +5,7 @@ import {
   copyToClipboard,
   fetchAllJobEvents,
   fetchAllJobs,
+  fetchDeviceHealth,
   fetchDeviceWorkflows,
   fetchJobDetail,
   fetchOpenWaits,
@@ -64,6 +65,7 @@ function createDeviceInfo(opts: {
     openWaits: [],
     workflowMap: new Map(),
     jobsTruncated: false,
+    drainingFor: null,
   };
 }
 
@@ -724,9 +726,10 @@ export function App() {
     async (deviceId: string, { autoSelect = false } = {}) => {
       const dev = devicesRef.current.find((d) => d.id === deviceId);
       if (!dev) return;
-      const [{ jobs, truncated }, openWaits] = await Promise.all([
+      const [{ jobs, truncated }, openWaits, health] = await Promise.all([
         fetchAllJobs(dev.baseUrl),
         fetchOpenWaits(dev.baseUrl),
+        fetchDeviceHealth(dev.baseUrl),
       ]);
       if (disposedRef.current) return;
       let workflowMap = dev.workflowMap;
@@ -744,6 +747,7 @@ export function App() {
         jobsTruncated: truncated,
         openWaits,
         workflowMap,
+        drainingFor: health ? (health.draining_for ?? null) : d.drainingFor,
         loaded: true,
       }));
       if (autoSelect) await maybeAutoSelect();
@@ -1312,6 +1316,7 @@ export function App() {
     copyFeedback && selectedJob && copyFeedback.jobId === selectedJob.job_id
       ? copyFeedback.message
       : "";
+  const drainingDevices = activeDevices.filter((d) => d.drainingFor);
 
   return (
     <>
@@ -1383,6 +1388,27 @@ export function App() {
           </div>
         </div>
       </header>
+
+      {drainingDevices.length > 0 && (
+        <div className="drain-banner" role="status">
+          {drainingDevices.map((dev) => {
+            const openCount = dev.jobs.filter((j) => !TERMINAL.has(j.phase)).length;
+            const detail =
+              openCount > 0
+                ? `${openCount} open job${openCount === 1 ? "" : "s"} blocking cutover`
+                : "waiting to restart";
+            const prefix = devices.length > 1 ? `${dev.name}: ` : "";
+            return (
+              <div key={dev.id} className="drain-banner-row">
+                <span className="drain-dot" aria-hidden="true" />
+                <span>
+                  {prefix}Draining for v{dev.drainingFor} — {detail}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      )}
 
       <div
         ref={shellRef}

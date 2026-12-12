@@ -11,16 +11,17 @@ import shutil
 import signal
 import socket
 import subprocess
+import threading
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager, suppress
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
 import uvicorn
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sse_starlette.sse import EventSourceResponse
 from starlette.applications import Starlette
@@ -38,6 +39,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from castle_steward_engine.errors import (
     DuplicateDeviceError,
+    EngineDrainingError,
     EngineError,
     InvalidDeviceError,
     JobBusyError,
@@ -54,7 +56,13 @@ from castle_steward_engine.review_bridge import ReviewBridge
 from castle_steward_engine.status import Phase
 from castle_steward_engine.store import Store
 from castle_steward_engine.supervisor import Supervisor
-from castle_steward_engine.urls import is_loopback_host, normalize_device_url
+from castle_steward_engine.update import (
+    DEFAULT_RELEASE_URL,
+    DEFAULT_UPDATE_INTERVAL_SECONDS,
+    UPDATE_RESTART_EXIT_CODE,
+    Updater,
+)
+from castle_steward_engine.urls import is_loopback_host, normalize_device_url, validate_release_url
 from castle_steward_engine.waits import NonBlankStr, is_safe_artifact_name
 
 logger = logging.getLogger(__name__)
@@ -81,6 +89,25 @@ class ServeSettings(BaseSettings):
     device_name: str | None = None
     allowed_origins: tuple[str, ...] = ()
     allowed_origin_regex: str | None = None
+    auto_update: bool = True
+    release_url: str = DEFAULT_RELEASE_URL
+    update_interval_seconds: float = Field(default=DEFAULT_UPDATE_INTERVAL_SECONDS, gt=0)
+
+    @field_validator("release_url")
+    @classmethod
+    def _validate_release_url(cls, value: str) -> str:
+        return validate_release_url(value)
+
+
+class HealthResponse(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid", frozen=True, json_schema_serialization_defaults_required=True
+    )
+
+    status: Literal["ok"] = "ok"
+    latest_event_id: int
+    version: str
+    draining_for: str | None = None
 
 
 class AddDeviceRequest(BaseModel):
@@ -104,6 +131,7 @@ class CreateJobRequest(BaseModel):
     workflow: NonBlankStr
     input: dict[str, Any]
     job_id: UUID | None = None
+    force: bool = False
 
 
 class ReplyRequest[T = dict[str, Any]](BaseModel):
@@ -372,7 +400,12 @@ class _ApiHandlers:
 
     async def get_health(self, _request: Request) -> Response:
         latest = await run_in_threadpool(self._supervisor.store.latest_event_id)
-        return JSONResponse({"status": "ok", "latest_event_id": latest})
+        payload = HealthResponse(
+            latest_event_id=latest,
+            version=self._supervisor.running_version,
+            draining_for=self._supervisor.draining_for,
+        )
+        return JSONResponse(payload.model_dump(mode="json"))
 
     async def get_devices(self, _request: Request) -> Response:
         rows = await run_in_threadpool(self._supervisor.store.list_devices)
@@ -428,7 +461,11 @@ class _ApiHandlers:
         payload = await _validate_body(CreateJobRequest, request)
         try:
             created = await run_in_threadpool(
-                self._supervisor.create_job, payload.workflow, payload.input, job_id=payload.job_id
+                self._supervisor.create_job,
+                payload.workflow,
+                payload.input,
+                job_id=payload.job_id,
+                force=payload.force,
             )
         except ValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -593,11 +630,16 @@ def create_app(
     supervisor: Supervisor,
     *,
     settings: ServeSettings,
+    review_bridge: ReviewBridge | None = None,
     sse_replay_batch_size: int = _SSE_REPLAY_BATCH_SIZE,
 ) -> Starlette:
     """Construct the Starlette ASGI app backed by a running `Supervisor`."""
     _require_built_ui()
-    bridge = ReviewBridge(supervisor, skills_dir=settings.skills_dir)
+    bridge = (
+        review_bridge
+        if review_bridge is not None
+        else ReviewBridge(supervisor, skills_dir=settings.skills_dir)
+    )
     device_name = (settings.device_name or "").strip() or socket.gethostname().split(".", 1)[0]
     handlers = _ApiHandlers(
         supervisor, bridge, batch_size=sse_replay_batch_size, device_name=device_name
@@ -683,6 +725,7 @@ def create_app(
             WorkflowNotFoundError: _json_error_handler(404),
             UnknownWaitError: _json_error_handler(404),
             DuplicateDeviceError: _json_error_handler(409),
+            EngineDrainingError: _json_error_handler(409),
             JobStateError: _json_error_handler(409),
             JobBusyError: _json_error_handler(409),
             StaleWaitError: _json_error_handler(409),
@@ -695,7 +738,12 @@ def create_app(
 class _GracefulServer(uvicorn.Server):
     """Uvicorn server that exits cleanly (code 0) on SIGTERM without touching detached runners."""
 
+    def __init__(self, config: uvicorn.Config) -> None:
+        super().__init__(config)
+        self.signal_exit = False
+
     def handle_exit(self, sig: int, frame: Any) -> None:
+        self.signal_exit = True
         if sig == signal.SIGTERM:
             self.should_exit = True
             return
@@ -709,13 +757,14 @@ def serve(
     agent_layer_executable: str | None = None,
     installed_version: str | None = None,
     install_root: Path | None = None,
-) -> None:
-    """Start the supervisor and HTTP/SSE daemon until SIGTERM/SIGINT."""
+) -> int:
+    """Start the supervisor and HTTP/SSE daemon; return 75 for update restart or 0 on shutdown."""
     from castle_steward_engine.engine import configure_engine_logging
 
     configure_engine_logging()
     validate_bind_host(settings.host, allow_non_loopback=settings.allow_non_loopback)
     _require_built_ui()
+    restart_requested = threading.Event()
     with Supervisor(
         state_dir,
         max_runners=settings.max_runners,
@@ -724,7 +773,8 @@ def serve(
         installed_version=installed_version,
         install_root=install_root,
     ) as supervisor:
-        app = create_app(supervisor, settings=settings)
+        bridge = ReviewBridge(supervisor, skills_dir=settings.skills_dir)
+        app = create_app(supervisor, settings=settings, review_bridge=bridge)
         config = uvicorn.Config(
             app,
             host=settings.host,
@@ -732,4 +782,27 @@ def serve(
             timeout_graceful_shutdown=_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS,
             log_level="warning",
         )
-        _GracefulServer(config).run()
+        server = _GracefulServer(config)
+
+        def _request_restart() -> None:
+            restart_requested.set()
+            server.should_exit = True
+
+        updater: Updater | None = None
+        if install_root is not None and settings.auto_update:
+            updater = Updater(
+                install_root=install_root,
+                running_version=supervisor.running_version,
+                supervisor=supervisor,
+                review_bridge=bridge,
+                release_url=settings.release_url,
+                interval_seconds=settings.update_interval_seconds,
+                on_restart=_request_restart,
+            )
+            updater.start()
+        try:
+            server.run()
+        finally:
+            if updater is not None:
+                updater.stop()
+    return UPDATE_RESTART_EXIT_CODE if restart_requested.is_set() and not server.signal_exit else 0

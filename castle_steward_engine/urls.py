@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 
 from pydantic import AnyHttpUrl, TypeAdapter, ValidationError
 
-from castle_steward_engine.errors import InvalidDeviceError
+from castle_steward_engine.errors import EngineError, InvalidDeviceError
 
 _HTTP_URL_ADAPTER: TypeAdapter[AnyHttpUrl] = TypeAdapter(AnyHttpUrl)
 
@@ -26,6 +26,16 @@ def is_loopback_host(host: str) -> bool:
 def is_loopback_url(url: str) -> bool:
     """Return True iff `url`'s hostname is a loopback host."""
     return is_loopback_host(urlsplit(url).hostname or "")
+
+
+def validate_release_url(url: str, *, label: str = "release_url") -> str:
+    """Require `https://` for remote hosts; allow `http://` only on loopback."""
+    parts = urlsplit(url)
+    if parts.hostname and (
+        parts.scheme == "https" or (parts.scheme == "http" and is_loopback_url(url))
+    ):
+        return url
+    raise EngineError(f"Invalid {label} (https required outside loopback): {url!r}")
 
 
 def normalize_device_url(raw: str) -> str:

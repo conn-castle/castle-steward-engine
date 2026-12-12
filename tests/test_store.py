@@ -177,6 +177,42 @@ def test_populated_prior_revision_migrates_to_head_and_enforces_epoch(
         Store(tmp_path, create=False)
 
 
+def test_breaking_epoch_migration_requires_zero_open_jobs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import castle_steward_engine.store as store_mod
+
+    store = Store(tmp_path)
+    jid = uuid4()
+    store.create_job(jid, workflow="demo", input_json="{}")
+    store.close()
+
+    monkeypatch.setattr(store_mod, "SCHEMA_EPOCH", SCHEMA_EPOCH + 1)
+    with pytest.raises(SchemaVersionError, match="stew-engine serve"):
+        Store(tmp_path, create=False)
+    with pytest.raises(SchemaVersionError, match=r"1 open job"):
+        Store(tmp_path, create=True)
+
+    # Once every job has ended, an epoch-bump migration is allowed to run.
+    monkeypatch.setattr(store_mod, "SCHEMA_EPOCH", SCHEMA_EPOCH)
+    store = Store(tmp_path)
+    store.mark_ended(jid)
+    store.close()
+
+    monkeypatch.setattr(store_mod, "SCHEMA_EPOCH", SCHEMA_EPOCH + 1)
+    upgraded: list[str] = []
+
+    def _fake_upgrade(cfg: Config, rev: str) -> None:
+        upgraded.append(rev)
+        cfg.attributes["connection"].exec_driver_sql(f"PRAGMA user_version = {SCHEMA_EPOCH + 1}")
+
+    monkeypatch.setattr(command, "upgrade", _fake_upgrade)
+    with closing(Store(tmp_path, create=True)) as migrated:
+        assert upgraded == ["head"]
+        with migrated._read_engine.connect() as conn:
+            assert conn.exec_driver_sql("PRAGMA user_version").scalar_one() == SCHEMA_EPOCH + 1
+
+
 def test_tolerant_stored_json_readers_and_strict_external_validation(tmp_path: Path) -> None:
     repo = json.dumps(str(tmp_path))
     diff_raw = f'{{"type":"commit_diff","repo":{repo},"base":"a","head":"b","x":2}}'

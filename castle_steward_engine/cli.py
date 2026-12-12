@@ -226,17 +226,18 @@ def _run_install_command(args: argparse.Namespace) -> tuple[str, int] | None:
     if args.command == "version":
         from castle_steward_engine.version import (
             SCHEMA_EPOCH,
+            VersionInfo,
             engine_version,
             versioned_install_root,
         )
 
         root = versioned_install_root()
-        payload = {
-            "version": engine_version(),
-            "schema_epoch": SCHEMA_EPOCH,
-            "install_root": str(root) if root is not None else None,
-        }
-        return json.dumps(payload, indent=2), 0
+        info = VersionInfo(
+            version=engine_version(),
+            schema_epoch=SCHEMA_EPOCH,
+            install_root=str(root) if root is not None else None,
+        )
+        return info.model_dump_json(indent=2), 0
     if args.command == "install-launcher":
         from castle_steward_engine.install import install_launcher
 
@@ -391,14 +392,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             engine_settings = EngineSettings()
             state_dir = args.state_dir or engine_settings.state_dir or default_state_dir()
-            serve(
+            return serve(
                 state_dir,
                 settings=ServeSettings(**_serve_overrides(args)),
                 agent_layer_executable=engine_settings.agent_layer_executable,
                 installed_version=installed_version(),
                 install_root=versioned_install_root(),
             )
-            return 0
         except Exception as exc:
             print(json.dumps({"error": type(exc).__name__, "message": str(exc)}), file=sys.stderr)
             return 1

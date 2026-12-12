@@ -57,6 +57,7 @@ if TYPE_CHECKING:
     from castle_steward_engine.errors import (
         AgentLayerError,
         DuplicateDeviceError,
+        EngineDrainingError,
         EngineError,
         IncompleteWorkError,
         JobBusyError,
@@ -96,6 +97,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "CompatibilityIssue": ("castle_steward_engine.status", "CompatibilityIssue"),
     "DuplicateDeviceError": ("castle_steward_engine.errors", "DuplicateDeviceError"),
     "Engine": ("castle_steward_engine.engine", "Engine"),
+    "EngineDrainingError": ("castle_steward_engine.errors", "EngineDrainingError"),
     "EngineError": ("castle_steward_engine.errors", "EngineError"),
     "EngineSettings": ("castle_steward_engine.cli", "EngineSettings"),
     "IncompleteWorkError": ("castle_steward_engine.errors", "IncompleteWorkError"),
@@ -142,6 +144,7 @@ __all__ = [
     "CostKind",
     "DuplicateDeviceError",
     "Engine",
+    "EngineDrainingError",
     "EngineError",
     "EngineSettings",
     "FanOutDescription",
