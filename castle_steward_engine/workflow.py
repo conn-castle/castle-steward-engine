@@ -209,6 +209,8 @@ class JobInfo:
         repr=False, compare=False
     )
     _claim_target_fn: Callable[[Path], None] = field(repr=False, compare=False)
+    _claimed_target_fn: Callable[[], Path | None] = field(repr=False, compare=False)
+    _sync_worktree_fn: Callable[[Path], None] = field(repr=False, compare=False)
 
     def available_agents(self, workdir: Path | None = None) -> dict[str, AvailableAgent]:
         """Return available agents reported by Agent Layer for `workdir`."""
@@ -236,6 +238,14 @@ class JobInfo:
     def claim_target_path(self, path: Path) -> None:
         """Atomically update display `target_path` and exclusively claim `lock_path`."""
         self._claim_target_fn(path)
+
+    def claimed_target_path(self) -> Path | None:
+        """Return the checkout path currently claimed by this job, if any."""
+        return self._claimed_target_fn()
+
+    def sync_worktree_if_unsynced(self, workdir: Path) -> None:
+        """Run Agent Layer's initial sync for `workdir` if needed."""
+        self._sync_worktree_fn(workdir)
 
 
 @dataclass(frozen=True)

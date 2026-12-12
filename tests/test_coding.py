@@ -7,10 +7,12 @@ import json
 import os
 import stat
 import string
+import subprocess
 import sys
 import threading
 import time
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
@@ -34,6 +36,7 @@ from castle_steward_coding import (
     TaskAssessment,
     prompt_templates,
 )
+from castle_steward_coding import ship as coding_ship
 from castle_steward_coding import worktree as coding_worktree
 from castle_steward_coding.github import (
     DiffStats,
@@ -1620,11 +1623,22 @@ def test_ship_workflow_flows_resume_and_fail_fast_setup(
         ctx.call_tool(t, {"decision": "merge", "reason": "ok"})
 
     al_skip = _fake_al(h_skip)
+    write_artifact = coding_ship.atomic_write_text
+    mirrored_writes: list[Path] = []
+
+    def write_after_sync(path: Path, text: str, *, mode: int | None = None) -> None:
+        if path.is_relative_to(r_open):
+            assert al_skip.synced_workdirs == [r_open]
+            mirrored_writes.append(path)
+        write_artifact(path, text, mode=mode)
+
+    monkeypatch.setattr(coding_ship, "atomic_write_text", write_after_sync)
     with Engine(state_dir=tmp_path / "st-open", agent_layer=al_skip, workflows=_WORKFLOWS) as eng:
         st3 = eng.run(
             eng.start("ship", {"checkout": r_open, "difficulty": "medium", "config": cfg}).job_id
         )
         assert st3.phase == "completed" and st3.state is not None
+        assert mirrored_writes
         d3 = cast(dict[str, Any], st3.state)
         assert "coordination" not in d3
         assert [c.role for c in al_skip.calls] == ["orchestrator"] and d3["pr"]["number"] == 77
@@ -3443,8 +3457,9 @@ def test_coding_diff_prefers_full_pr_range_on_ship_and_falls_back_to_working_tre
     assert coding_diff(code_state(**gone)) is None
 
 
+@pytest.mark.parametrize("crash_after_add", [False, True], ids=["before-add", "after-add"])
 def test_worktree_creation_from_dirty_main_and_merge_cleanup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, crash_after_add: bool
 ) -> None:
     repo, origin = _init_repo_with_origin(tmp_path, "main-dirty")
     pusher = tmp_path / "pusher"
@@ -3463,23 +3478,40 @@ def test_worktree_creation_from_dirty_main_and_merge_cleanup(
     )
     base = _make_coding_handler(repo, gh_file=gh_file, branch_name="feat/engine-owned-worktrees")
     seen_workdirs: list[tuple[str, Path]] = []
+    run_git = coding_worktree.run_git
+
+    def interrupted_add(
+        checkout: Path, *args: str, check: bool = True
+    ) -> subprocess.CompletedProcess[str]:
+        if args[:2] == ("worktree", "add"):
+            if crash_after_add:
+                run_git(checkout, *args, check=check)
+            raise RuntimeError("interrupted worktree creation")
+        return run_git(checkout, *args, check=check)
 
     def handler(ctx: FakeTurnContext) -> Any:
         key = ctx.active_turn.expects_tool or ctx.active_turn.expects_check or ""
         seen_workdirs.append((key, ctx.workdir))
         if key == "commit":
+            assert al.synced_workdirs == [expected_wt]
             assert ctx.active_turn.context["safe_worktree"] is True
             assert (ctx.workdir / "upstream.txt").read_text(encoding="utf-8") == "from-origin\n"
             assert not (ctx.workdir / "wip.txt").exists()
         return base(ctx)
 
-    with Engine(
-        state_dir=tmp_path / "st", agent_layer=_fake_al(handler), workflows=_WORKFLOWS
-    ) as eng:
+    al = _fake_al(handler)
+    with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
         cfg = {"allow_unattended_merge": True, "require_human_code_review": True}
         jid = eng.start("code-and-ship", _base_input(repo, config=cfg)).job_id
+        with monkeypatch.context() as patch, pytest.raises(RuntimeError, match="interrupted"):
+            patch.setattr(coding_worktree, "run_git", interrupted_add)
+            eng.run(jid)
+        assert eng.store.get_job(jid).lock_path == str(expected_wt)
+        assert expected_wt.exists() is crash_after_add
+
         paused = eng.run(jid)
         assert paused.phase == "waiting" and paused.target_path == str(expected_wt)
+        assert list(expected_wt.parent.iterdir()) == [expected_wt]
         assert isinstance(paused.diff, waits.CommitDiff) and paused.diff.repo == expected_wt
         assert _git(expected_wt, "rev-parse", "HEAD~1") == origin_head
         assert _git(expected_wt, "symbolic-ref", "--short", "HEAD") == "feat/engine-owned-worktrees"
@@ -3497,6 +3529,51 @@ def test_worktree_creation_from_dirty_main_and_merge_cleanup(
     assert {name: (repo / name).read_text(encoding="utf-8") for name in wip} == wip
 
 
+@pytest.mark.parametrize("failure", ["locked", "prunable", "inspection-error"])
+def test_worktree_retry_checks_registration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    from uuid import uuid4
+
+    repo, _ = _init_repo_with_origin(tmp_path, "retry")
+    claims: list[Path] = []
+    jid = uuid4()
+    create_worktree = partial(
+        coding_worktree.create_linked_worktree,
+        repo,
+        branch_name="feat/retry",
+        job_id=jid,
+        claim_path=claims.append,
+        claimed_path=lambda: claims[-1] if claims else None,
+        check_stop=lambda: None,
+    )
+    claimed = create_worktree()
+    if failure == "inspection-error":
+        run_git = coding_worktree.run_git
+
+        def fail_inspection(
+            checkout: Path, *args: str, check: bool = True
+        ) -> subprocess.CompletedProcess[str]:
+            if checkout == claimed and args[:2] == ("worktree", "list"):
+                raise GitHubError("git worktree list timed out")
+            return run_git(checkout, *args, check=check)
+
+        monkeypatch.setattr(coding_worktree, "run_git", fail_inspection)
+        with pytest.raises(GitHubError, match="timed out"):
+            create_worktree()
+        assert claims == [claimed] and list(claimed.parent.iterdir()) == [claimed]
+        return
+
+    if failure == "locked":
+        _git(repo, "worktree", "lock", "--reason", "initializing", str(claimed))
+    else:
+        git_dir = Path(_git(claimed, "rev-parse", "--absolute-git-dir"))
+        (git_dir / "gitdir").write_text(f"{claimed}/missing/../.git\n", encoding="utf-8")
+    fallback = claimed.with_name(f"{claimed.name}-{jid.hex[:8]}")
+    assert create_worktree() == fallback
+    assert claims == [claimed, fallback]
+
+
 def test_worktree_collisions_and_branch_validation(tmp_path: Path) -> None:
     from uuid import uuid4
 
@@ -3508,15 +3585,16 @@ def test_worktree_collisions_and_branch_validation(tmp_path: Path) -> None:
 
     repo, origin = _init_repo_with_origin(tmp_path, "col")
     noop = lambda *_a: None  # noqa: E731
+    create_worktree = partial(
+        coding_worktree.create_linked_worktree, claim_path=noop, claimed_path=noop, check_stop=noop
+    )
     # 1) local branch collision, 2) directory collision, 3) origin branch collision
     _git(repo, "branch", "fix/local")
     (repo / ".agent-layer/worktrees/fix-dir").mkdir(parents=True)
     _git(repo, "push", str(origin), "HEAD:refs/heads/fix/remote")
     for branch in ("fix/local", "fix/dir", "fix/remote"):
         jid = uuid4()
-        wt = coding_worktree.create_linked_worktree(
-            repo, branch_name=branch, job_id=jid, claim_path=noop, check_stop=noop
-        )
+        wt = create_worktree(repo, branch_name=branch, job_id=jid)
         assert wt.name == f"{branch.replace('/', '-')}-{jid.hex[:8]}"
         assert _git(wt, "symbolic-ref", "--short", "HEAD") == f"{branch}-{jid.hex[:8]}"
 
@@ -3526,17 +3604,13 @@ def test_worktree_collisions_and_branch_validation(tmp_path: Path) -> None:
     wt_dev = tmp_path / "wt-dev"
     _git(dev_repo, "worktree", "add", str(wt_dev), "develop")
     assert coding_worktree.should_create_worktree(wt_dev) is True
-    sib = coding_worktree.create_linked_worktree(
-        wt_dev, branch_name="feat/from-dev", job_id=uuid4(), claim_path=noop, check_stop=noop
-    )
+    sib = create_worktree(wt_dev, branch_name="feat/from-dev", job_id=uuid4())
     assert sib == (dev_repo / ".agent-layer/worktrees/feat-from-dev").resolve()
     assert not (wt_dev / ".agent-layer/worktrees").exists()
 
     no_origin = _init_repo(tmp_path, "no-origin", checkout_branch=None)
     with pytest.raises(GitHubError, match="no 'origin' remote"):
-        coding_worktree.create_linked_worktree(
-            no_origin, branch_name="feat/x", job_id=uuid4(), claim_path=noop, check_stop=noop
-        )
+        create_worktree(no_origin, branch_name="feat/x", job_id=uuid4())
 
 
 def test_concurrent_jobs_share_repo_root_and_lock_effective_worktrees(tmp_path: Path) -> None:

@@ -1,4 +1,4 @@
-"""Thin subprocess client over `al -q dispatch`."""
+"""Thin subprocess client for Agent Layer."""
 
 from __future__ import annotations
 
@@ -45,8 +45,8 @@ _NO_PROVIDER_CONVERSATION_EXIT_CODES: Final[frozenset[int]] = frozenset(
     }
 )
 TERMINAL_DISPATCH_STATES: Final[frozenset[str]] = frozenset({"completed", "failed", "cancelled"})
-# Bounded timeout for short `al dispatch` control commands (never applied to blocking `wait`).
-_DISPATCH_COMMAND_TIMEOUT_SECONDS = 60.0
+# Bounded timeout for Agent Layer commands other than blocking `dispatch wait`.
+_COMMAND_TIMEOUT_SECONDS = 60.0
 # Retry transient local `al dispatch wait` crashes (e.g., brief CLI glitch) before failing;
 # each retry inspects the remote dispatch first so already-terminated runs return immediately.
 _MAX_UNEXPECTED_WAITER_DEATHS = 10
@@ -82,6 +82,8 @@ class DispatchResult(BaseModel):
 
 class AgentLayerClient(Protocol):
     """Protocol implemented by `AgentLayer` and in-process test doubles."""
+
+    def sync_if_unsynced(self, workdir: Path) -> None: ...
 
     def options(self, workdir: Path | None = None) -> dict[str, AvailableAgent]: ...
 
@@ -381,7 +383,7 @@ def _to_quota_snapshot(response: _QuotaResponse) -> QuotaSnapshot:
 
 
 class AgentLayer:
-    """Thin `al -q dispatch` wrapper with instance-scoped tracking for local wait subprocesses."""
+    """Agent Layer CLI wrapper with instance-scoped tracking for local wait subprocesses."""
 
     def __init__(self, executable: str = DEFAULT_AGENT_LAYER_EXECUTABLE) -> None:
         self._executable = executable
@@ -443,7 +445,7 @@ class AgentLayer:
         workdir: Path | None,
         allow_exit_codes: tuple[int, ...] = (),
     ) -> subprocess.CompletedProcess[str]:
-        cmd = [self._executable, "-q", "dispatch", *args]
+        cmd = [self._executable, "-q", *args]
         try:
             proc = subprocess.run(
                 cmd,
@@ -451,11 +453,11 @@ class AgentLayer:
                 capture_output=True,
                 text=True,
                 check=False,
-                timeout=_DISPATCH_COMMAND_TIMEOUT_SECONDS,
+                timeout=_COMMAND_TIMEOUT_SECONDS,
             )
         except subprocess.TimeoutExpired as exc:
             raise AgentLayerError(
-                f"`{' '.join(cmd)}` timed out after {_DISPATCH_COMMAND_TIMEOUT_SECONDS:.0f}s"
+                f"`{' '.join(cmd)}` timed out after {_COMMAND_TIMEOUT_SECONDS:.0f}s"
             ) from exc
         if proc.returncode != 0 and proc.returncode not in allow_exit_codes:
             detail = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
@@ -467,8 +469,11 @@ class AgentLayer:
             )
         return proc
 
+    def sync_if_unsynced(self, workdir: Path) -> None:
+        self._run(["sync", "--if-unsynced"], workdir=workdir)
+
     def options(self, workdir: Path | None = None) -> dict[str, AvailableAgent]:
-        proc = self._run(["options"], workdir=workdir)
+        proc = self._run(["dispatch", "options"], workdir=workdir)
         try:
             response = _OptionsResponse.model_validate_json(proc.stdout)
         except ValidationError as exc:
@@ -495,7 +500,7 @@ class AgentLayer:
     def quota(self, workdir: Path | None = None) -> QuotaSnapshot:
         """Parse `al -q dispatch quota` JSON telemetry into a `QuotaSnapshot`."""
         proc = self._run(
-            ["quota"],
+            ["dispatch", "quota"],
             workdir=workdir,
             allow_exit_codes=(EXIT_QUOTA_PARTIAL, EXIT_QUOTA_NONE),
         )
@@ -511,7 +516,7 @@ class AgentLayer:
         return _to_quota_snapshot(response)
 
     def reserve_start(self, workdir: Path) -> DispatchResult:
-        proc = self._run(["reserve"], workdir=workdir)
+        proc = self._run(["dispatch", "reserve"], workdir=workdir)
         return _parse_dispatch_result(proc.stdout, returncode=proc.returncode, stderr=proc.stderr)
 
     def start(
@@ -527,6 +532,7 @@ class AgentLayer:
         allowed_skills: tuple[str, ...] | None = None,
     ) -> DispatchResult:
         args = [
+            "dispatch",
             "start",
             "--reservation",
             reservation_handle,
@@ -560,7 +566,7 @@ class AgentLayer:
 
     def reserve_continue(self, workdir: Path, handle: str) -> DispatchResult:
         try:
-            proc = self._run(["reserve", "--continue", handle], workdir=workdir)
+            proc = self._run(["dispatch", "reserve", "--continue", handle], workdir=workdir)
         except AgentLayerError as exc:
             if exc.returncode == EXIT_CONTINUATION_ACCEPTANCE_UNKNOWN:
                 raise NoProviderConversationError(
@@ -589,6 +595,7 @@ class AgentLayer:
         prompt_file: Path,
     ) -> DispatchResult:
         args = [
+            "dispatch",
             "continue",
             handle,
             "--reservation",
@@ -641,9 +648,9 @@ class AgentLayer:
             )
 
     def cancel(self, workdir: Path, invocation_id: str) -> DispatchResult:
-        proc = self._run(["cancel", invocation_id], workdir=workdir)
+        proc = self._run(["dispatch", "cancel", invocation_id], workdir=workdir)
         return _parse_dispatch_result(proc.stdout, returncode=proc.returncode, stderr=proc.stderr)
 
     def inspect(self, workdir: Path, invocation_id: str) -> DispatchResult:
-        proc = self._run(["inspect", invocation_id], workdir=workdir)
+        proc = self._run(["dispatch", "inspect", invocation_id], workdir=workdir)
         return _parse_dispatch_result(proc.stdout, returncode=proc.returncode, stderr=proc.stderr)

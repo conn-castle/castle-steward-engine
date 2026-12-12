@@ -57,27 +57,20 @@ def _require_ignored_mirror(checkout: Path, config: models.CodingConfig, job: Jo
 
 
 def prepare_checkout_and_available(
-    checkout: Path, config: models.CodingConfig, job: JobInfo, *, require_mirror: bool = False
+    checkout: Path, job: JobInfo
 ) -> tuple[Path, dict[str, AvailableAgent]]:
     verified_checkout = github.verify_checkout_root(checkout)
-    if require_mirror:
-        _require_ignored_mirror(verified_checkout, config, job)
     return verified_checkout, job.available_agents(verified_checkout)
 
 
 def _resolve_common_setup(
-    state: models.CodeState | models.ShipStateBase,
-    job: JobInfo,
-    *,
-    require_mirror: bool = False,
+    state: models.CodeState | models.ShipStateBase, job: JobInfo
 ) -> tuple[Path, models.CodingConfig, dict[str, AvailableAgent], AgentSpec]:
     base_config = models.CodingSettings().to_config()
     config = (
         state.input.config.apply_to(base_config) if state.input.config is not None else base_config
     )
-    checkout, available = prepare_checkout_and_available(
-        state.input.checkout, config, job, require_mirror=require_mirror
-    )
+    checkout, available = prepare_checkout_and_available(state.input.checkout, job)
     orchestrator = resolve_agent(state.input.orchestrator or config.orchestrator, available)
     require_session_skills(
         ORCHESTRATOR.name, orchestrator, config.allowed_skills.orchestrator, available
@@ -103,11 +96,11 @@ def step_resolve_code_and_ship_setup(state: models.CodeState, job: JobInfo) -> d
 
 
 def step_resolve_ship_setup(state: models.ShipState, job: JobInfo) -> dict[str, Any]:
-    checkout, config, available, orchestrator = _resolve_common_setup(
-        state, job, require_mirror=True
-    )
+    checkout, config, available, orchestrator = _resolve_common_setup(state, job)
     worktree.require_safe_worktree(checkout)
     job.claim_target_path(checkout)
+    job.sync_worktree_if_unsynced(checkout)
+    _require_ignored_mirror(checkout, config, job)
     head = github.head_sha(checkout)
     probed = github.probe_ship_pr(checkout, expected_head=head, expected_pr=state.input.pr_number)
     assignment = routing.assign_agents(
@@ -142,9 +135,11 @@ def _step_prepare_worktree(
             branch_name=state.coordination.branch_name,
             job_id=job.job_id,
             claim_path=job.claim_target_path,
+            claimed_path=job.claimed_target_path,
             check_stop=job.check_stop,
         )
         if require_mirror:
+            job.sync_worktree_if_unsynced(checkout)
             _require_ignored_mirror(checkout, setup_of(state).config, job)
     else:
         job.claim_target_path(checkout)

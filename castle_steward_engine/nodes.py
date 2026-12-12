@@ -521,6 +521,8 @@ def make_step_runner(
                 details=details,
             ),
             _claim_target_fn=lambda path: context.store.claim_target_path(context.job_id, path),
+            _claimed_target_fn=lambda: context.store.claimed_target_path(context.job_id),
+            _sync_worktree_fn=context.agent_layer.sync_if_unsynced,
         )
         update = _validate_state_update(node.name, validators, node.fn(state, job_info))
         context.emit(StepEvent, type="step_completed", node=node.name)
