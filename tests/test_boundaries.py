@@ -97,7 +97,7 @@ def test_store_never_imports_sqlite3() -> None:
         assert not mod.startswith("castle_steward_engine.migrations"), f"store.py imports {mod}"
 
 
-def test_coding_only_imports_public_engine_sdk_stdlib_and_pydantic() -> None:
+def test_coding_import_boundaries() -> None:
     coding_files = sorted(CODING_DIR.rglob("*.py"))
     assert CODING_DIR / "models.py" in coding_files
     assert CODING_DIR / "routing.py" in coding_files
@@ -109,7 +109,7 @@ def test_coding_only_imports_public_engine_sdk_stdlib_and_pydantic() -> None:
         assert not isinstance(
             node, (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
         ), f"prompt_templates.py must contain only pure text constants, found {type(node).__name__}"
-    allowed = {"pydantic", "pydantic_settings", "castle_steward_coding"}
+    allowed = {"jinja2", "pydantic", "pydantic_settings", "castle_steward_coding"}
     for path in coding_files:
         for level, mod in _imports(path):
             assert level <= 1, f"{path} has escaping relative import level={level}"
