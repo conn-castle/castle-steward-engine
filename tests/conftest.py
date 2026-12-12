@@ -63,6 +63,12 @@ WORKER = Role(name="worker", tools={"submit_work": WorkResult}, can_ask_human=Tr
 
 
 @pytest.fixture(autouse=True)
+def isolate_xdg_data_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep tests from touching ~/.local/share/castle-steward-engine."""
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
+
+
+@pytest.fixture(autouse=True)
 def fail_on_unregistered_msgpack_serde() -> Iterator[None]:
     from langgraph.checkpoint.serde.event_hooks import SerdeEvent, register_serde_event_listener
 

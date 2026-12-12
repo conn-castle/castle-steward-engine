@@ -190,7 +190,10 @@ def test_http_api_lifecycle_security_and_sse_replay(tmp_path: Path) -> None:
                 json={"value": {"answers": [{"text": "go"}]}, "version": "v1"},
             )
             assert replied.status_code == 200 and replied.json()["phase"] == "completed"
-            assert replied.json()["state"]["answer"] == "go"
+            assert sup.engine.read_checkpoint_state(UUID(job_id)) == {
+                "input": {"name": "alpha"},
+                "answer": "go",
+            }
             assert replied.json()["target_path"] is None
             assert client.get("/api/waits").json()["waits"] == []
 
@@ -359,12 +362,14 @@ def test_supervisor_max_runners_crash_recording_and_startup_reconcile(tmp_path: 
             ).model_dump_json(),
         )
 
-    # Restart finalizes the dead abandoning job and prunes stale waits so j4 can schedule.
+    # Restart finalizes the dead abandoning job and schedules j4 despite its stale wait.
     with Supervisor(
         st, max_runners=3, poll_interval_seconds=60.0, workflows={"demo": wf}, spawner=_spawner
     ) as sup:
         assert sup.engine.inspect(j3).phase == Phase.ABANDONED
-        assert sup.store.list_unanswered_waits(j4) == [] and j4 in handles
+        assert j4 in handles
+        assert sup.engine.run(j4).phase == Phase.WAITING
+        assert all(w.wait_id != "w-stale" for w in sup.store.list_unanswered_waits(j4))
         # External CLI write (even interleaved with an HTTP call) is scheduled on poll;
         # leaving an active job also seeds the incompatible-workflow startup check below.
         j5 = sup.engine.start("demo", {"name": "active"}).job_id
@@ -745,3 +750,93 @@ def test_get_job_artifact_serves_canonical_and_rejects_unsafe(tmp_path: Path) ->
             assert client.get(f"/api/jobs/{job_id}/artifacts/missing.md").status_code == 404
             assert client.get(f"/api/jobs/{job_id}/artifacts/..%5Csecret.txt").status_code == 400
             assert client.get(f"/api/jobs/{job_id}/artifacts/..%2Fsecret.txt").status_code == 404
+
+
+def test_supervisor_other_version_spawning_and_isolation(tmp_path: Path) -> None:
+    from contextlib import closing
+    from typing import Any
+
+    from castle_steward_engine.status import CheckpointSummary, TurnStatus
+    from castle_steward_engine.store import Store, TurnRecord
+
+    st, wf, spawned = tmp_path / "st", _wait_workflow(), []
+
+    def _mk(s: Store, w: str = "gone", ver: str | None = "1.0.0", inp: str = "{}") -> UUID:
+        return s.create_job(uuid4(), workflow=w, input_json=inp, engine_version=ver).job_id
+
+    def _sup(path: Path, **kw: Any) -> Supervisor:
+        return Supervisor(path, poll_interval_seconds=60.0, workflows={"demo": wf}, **kw)
+
+    def _spawn(job_id: UUID) -> _FakeHandle:
+        spawned.append(job_id)
+        return _FakeHandle()
+
+    with closing(Store(st)) as store:
+        open_j = _mk(store, "demo", "2.0.0", '{"name":"a"}')
+        other_ver = _mk(store)
+
+    with _sup(
+        st, max_runners=16, spawner=_spawn, installed_version="2.0.0", install_root=tmp_path / "i"
+    ) as sup:
+        assert set(spawned) == {open_j, other_ver}
+
+        w_json = waits.QuestionsWait(questions=(waits.Question(prompt="Q?"),)).model_dump_json()
+        for waits_spec, live_ids, has_turn, expected in (
+            ([], None, False, True),
+            ([("w0", True), ("w1", False)], ["w1"], False, False),
+            ([("w1", True), ("w2", False)], ["w1", "w2"], False, True),
+            ([("w1", False), ("w_ghost", False)], ["w1"], False, True),
+            ([("w1", False)], None, False, True),
+            ([("w1", False)], ["w1"], True, True),
+        ):
+            jid = _mk(sup.store)
+            for idx, (wid, answered) in enumerate(waits_spec):
+                sup.store.record_wait(
+                    job_id=jid, wait_id=wid, node="ask", task_id="t", ordinal=idx, wait_json=w_json
+                )
+                if answered:
+                    sup.store.record_reply(
+                        jid, wid, '{"type":"questions","answers":[{"text":"ok"}]}'
+                    )
+            if live_ids is not None:
+                sup.store.save_checkpoint_summary(jid, CheckpointSummary(live_wait_ids=live_ids))
+            if has_turn:
+                turn = TurnRecord.model_validate(
+                    {
+                        "job_id": jid,
+                        "turn_key": "t:0",
+                        "attempt": 1,
+                        "turn_index": 0,
+                        "node": "n",
+                        "session_name": "s",
+                        "al_handle": "h",
+                        "al_invocation_id": "i",
+                        "status": TurnStatus.RUNNING,
+                        "prompt_path": "p",
+                        "created_at": "2026-12-11T00:00:00Z",
+                    }
+                )
+                sup.store.create_turn(turn)
+            spawned.clear()
+            sup._try_spawn(jid)
+            assert (jid in spawned) is expected
+
+    root, invoked, st2 = tmp_path / "install", tmp_path / "invoked.txt", tmp_path / "st2"
+    stub_py = root / "versions/1.0.0/venv/bin/python"
+    stub_py.parent.mkdir(parents=True)
+    stub_py.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{invoked}"\n', encoding="utf-8")
+    stub_py.chmod(0o755)
+    with _sup(st2, max_runners=4, installed_version="2.0.0", install_root=root) as sup:
+        ok_j, miss_j = _mk(sup.store, "old", "1.0.0"), _mk(sup.store, "old", "9.9.9")
+        sup._try_spawn(miss_j)
+        assert sup.store.get_job(miss_j).last_error is not None
+        sup._try_spawn(ok_j)
+        deadline = time.monotonic() + 5.0
+        while not invoked.is_file() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert str(ok_j) in invoked.read_text() and sup.store.get_job(ok_j).last_error is None
+
+    with _sup(st2, max_runners=2) as sup:
+        dev_j = _mk(sup.store, "old", "1.0.0")
+        sup._try_spawn(dev_j)
+        assert "1.0.0" in (sup.store.get_job(dev_j).last_error or "")

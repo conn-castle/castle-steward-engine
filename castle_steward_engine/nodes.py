@@ -299,7 +299,9 @@ def _interrupt_agent_wait(
         ordinal=ordinal,
         session=resolved_session,
     )
-    return _format_wait_reply_prompt(wait_spec, validate_wait_reply(wait_spec, raw_reply))
+    return _format_wait_reply_prompt(
+        wait_spec, validate_wait_reply(wait_spec, raw_reply, tolerant=True)
+    )
 
 
 def _has_non_question_outcome(turn_dir: Path) -> bool:
@@ -564,7 +566,7 @@ def make_wait_runner(
                     f"got {type(wait).__name__}"
                 )
         raw_reply = _interrupt_wait(context, node.name, wait, task_id=task_id, ordinal=0)
-        reply = validate_wait_reply(wait, raw_reply)
+        reply = validate_wait_reply(wait, raw_reply, tolerant=True)
         return _validate_state_update(node.name, validators, node.then(state, reply))
 
     return _run

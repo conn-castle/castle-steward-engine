@@ -194,8 +194,9 @@ def test_open_review_bridges_code_html_external_link_and_errors(
                 "url": "http://127.0.0.1:19991/sess1/"
             }
             gate_file.write_text("go", encoding="utf-8")
-            done_c = _wait_for_completed(client, cj["job_id"])
-            assert done_c["state"]["approved"] is True and done_c["state"]["comments"] == 2
+            _wait_for_completed(client, cj["job_id"])
+            st_c = sup.engine.read_checkpoint_state(UUID(cj["job_id"]))
+            assert st_c is not None and st_c["approved"] is True and st_c["comments"] == 2
 
             # 2. HtmlReviewWait (File): launches html_review.mjs and submits mapped HtmlReviewReply
             hj = client.post(
@@ -206,8 +207,9 @@ def test_open_review_bridges_code_html_external_link_and_errors(
                 f"/api/jobs/{hj['job_id']}/waits/{hwid}/open-review", json={}, headers=headers
             )
             assert hr.status_code == 200 and hr.json()["url"] == "http://127.0.0.1:19992/page.html"
-            done_h = _wait_for_completed(client, hj["job_id"])
-            assert done_h["state"]["approved"] is False and done_h["state"]["comments"] == 1
+            _wait_for_completed(client, hj["job_id"])
+            st_h = sup.engine.read_checkpoint_state(UUID(hj["job_id"]))
+            assert st_h is not None and st_h["approved"] is False and st_h["comments"] == 1
 
             # 3. External non-loopback Link returns URL directly; QuestionsWait returns 400
             lj = client.post(

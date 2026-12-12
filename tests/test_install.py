@@ -1,0 +1,137 @@
+"""Tests for local versioned wheel installation, atomic symlink switching, and POSIX launcher."""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+import pytest
+
+from castle_steward_engine import install as inst
+from castle_steward_engine.cli import main as cli_main
+from castle_steward_engine.errors import EngineError
+from castle_steward_engine.version import SCHEMA_EPOCH, versioned_install_root
+
+_STUB_UV = """\
+import sys
+from pathlib import Path
+fixed, *args = sys.argv[1:]
+if args[:1] == ["venv"]:
+    venv = Path(args[-1])
+    py, vf = venv / "bin/python", venv / "ver.txt"
+    py.parent.mkdir(parents=True, exist_ok=True)
+    sh = '#!/bin/sh\\n[ "$2" = "-c" ] && exit 0\\n'
+    py.write_text(sh + f'printf \\'{{"version":"%s"}}\\\\n\\' "$(cat "{vf}")"\\n')
+    py.chmod(0o755)
+    if fixed:
+        vf.write_text(fixed)
+elif "--no-deps" in args:
+    vf = Path(args[args.index("--python") + 1]).parent.parent / "ver.txt"
+    if not vf.exists():
+        vf.write_text(Path(args[-1]).stem)
+"""
+
+
+def _whl(tmp_path: Path, ver: str, *, meta: bool = True) -> Path:
+    path = tmp_path / f"{ver}.whl"
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr(
+            f"castle_steward_engine-{ver}.dist-info/METADATA",
+            f"Metadata-Version: 2.1\nName: castle-steward-engine\nVersion: {ver}\n",
+        )
+        if meta:
+            zf.writestr("castle_steward_engine/_install_meta/requirements.txt", "pydantic==2.14\n")
+            zf.writestr("castle_steward_engine/_install_meta/python-version.txt", "3.15.2\n")
+    return path
+
+
+def _stub_uv(tmp_path: Path, *, reported: str = "") -> str:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    script, wrapper = tmp_path / "uv.py", tmp_path / "uv"
+    script.write_text(_STUB_UV, encoding="utf-8")
+    wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "{reported}" "$@"\n')
+    wrapper.chmod(0o755)
+    return str(wrapper)
+
+
+def test_install_activate_rollback_launcher_and_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    xdg, home = tmp_path / "xdg", tmp_path / "home"
+    root = xdg / "castle-steward-engine"
+    monkeypatch.setenv("XDG_DATA_HOME", str(xdg))
+    monkeypatch.setenv("HOME", str(home))
+    uv, orig_iw = _stub_uv(tmp_path / "uv"), inst.install_wheel
+    monkeypatch.setattr(
+        inst,
+        "install_wheel",
+        lambda d, *, wheel_path, **_kw: orig_iw(d, wheel_path=wheel_path, uv_executable=uv),
+    )
+
+    assert cli_main(["version"]) == 0
+    assert json.loads(capsys.readouterr().out)["schema_epoch"] == SCHEMA_EPOCH
+    assert cli_main(["install-launcher"]) == 0
+    launcher = Path(json.loads(capsys.readouterr().out)["launcher"])
+    assert launcher == home / ".local/bin/stew-engine"
+    assert stat.S_IMODE(launcher.stat().st_mode) == 0o755
+
+    w1, w2 = _whl(tmp_path, "1.0.0"), _whl(tmp_path, "2.0.0")
+    with pytest.raises(EngineError, match=r"missing bundled .*install metadata"):
+        orig_iw(root, wheel_path=_whl(tmp_path, "3.0.0", meta=False), uv_executable=uv)
+    bad_uv = _stub_uv(tmp_path / "bad_uv", reported="wrong")
+    with pytest.raises(EngineError, match="reported version"):
+        orig_iw(root, wheel_path=_whl(tmp_path, "9.0.0"), uv_executable=bad_uv)
+    assert not [p for p in (root / "versions").iterdir() if p.name.startswith(".staging-")]
+
+    for cmd, exp in (
+        (["update", "--wheel", str(w1)], ("1.0.0", None, True)),
+        (["update", "--wheel", str(w2)], ("2.0.0", "1.0.0", True)),
+        (["rollback"], ("1.0.0", "2.0.0", True)),
+        (["rollback"], ("2.0.0", "1.0.0", True)),
+    ):
+        assert cli_main(cmd) == 0
+        p = json.loads(capsys.readouterr().out)
+        assert (p["version"], p["previous_version"], p["restart_required"]) == exp
+        if exp[0] == "1.0.0" and exp[1] is None:
+            with pytest.raises(EngineError, match="No previous version"):
+                inst.rollback_version(root)
+    assert (root / "current").readlink() == Path("versions/2.0.0")
+    assert (root / "previous").readlink() == Path("versions/1.0.0")
+    with pytest.raises(EngineError, match="already installed"):
+        orig_iw(root, wheel_path=w1, uv_executable=uv)
+
+    # Real POSIX launcher subprocess resolves current -> versions/2.0.0 with zero leaked env vars.
+    stub_py = root / "versions/2.0.0/venv/bin/python"
+    probe = (
+        'import json, os, sys; print(json.dumps({"a0": sys.argv[1], "args": sys.argv[2:], '
+        '"leaked": [k for k in ("INSTALL_DIR", "TARGET") if k in os.environ]}))'
+    )
+    stub_py.write_text(f'#!/bin/sh\nexec "{sys.executable}" -c \'{probe}\' "$0" "$@"\n')
+    env = {k: v for k, v in os.environ.items() if k not in ("INSTALL_DIR", "TARGET")}
+    env["XDG_DATA_HOME"] = str(xdg)
+    cmd = [str(launcher), "version", "--x"]
+    out = json.loads(
+        subprocess.run(cmd, capture_output=True, text=True, env=env, check=True).stdout
+    )
+    assert out["a0"] == str(stub_py.resolve()) and "current" not in Path(out["a0"]).parts
+    assert out["args"] == ["-P", "-m", "castle_steward_engine", "version", "--x"]
+    assert out["leaked"] == []
+
+    # Failed activation cleans up versions/<ver> so retry is not blocked.
+    monkeypatch.setattr(
+        inst, "activate_version", lambda _d, _v: (_ for _ in ()).throw(OSError("x"))
+    )
+    assert cli_main(["update", "--wheel", str(_whl(tmp_path, "4.0.0"))]) == 1
+    capsys.readouterr()
+    assert not (root / "versions/4.0.0").exists()
+
+    assert (
+        versioned_install_root(root / "versions/2.0.0/venv") == root
+        and versioned_install_root(root / "versions/.staging-1/venv") is None
+        and versioned_install_root(tmp_path / ".venv") is None
+    )

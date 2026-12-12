@@ -91,6 +91,10 @@ stew-engine jobs [--phase PHASE] [--group GROUP] [--workflow NAME]
 stew-engine check
 stew-engine serve [--host 127.0.0.1] [--port 8420] [--max-runners 16] [--allow-host HOST] [--allow-non-loopback]
 stew-engine mcp --session-dir <session_dir>
+stew-engine version
+stew-engine install-launcher
+stew-engine update --wheel <path>
+stew-engine rollback
 ```
 
 `stew-engine workflows` also lists `single-agent-code`, a benchmark-only single-agent `code` workflow.
@@ -190,6 +194,7 @@ The web dashboard lives in `web/` (React + Vite + TypeScript) and compiles stati
 ```bash
 make bootstrap    # create .venv, install Python + web deps, build UI, install hooks
 make ui-build     # build web/ into castle_steward_engine/ui/
+make wheel        # build a standalone wheel with bundled UI, lockfile, and Python pin
 make check        # uv lock --check, ruff, ui-check (tsc, vitest, vite build), mypy, pytest
 make hooks-check  # run pre-commit and pre-push hooks across all project files
 ```

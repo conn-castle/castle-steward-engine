@@ -108,7 +108,28 @@ class JobStatus(JobSummary):
     next_nodes: list[str] = Field(default_factory=list)
     pending_waits: list[PendingWait] = Field(default_factory=list)
     active_turns: list[ActiveTurnInfo] = Field(default_factory=list)
+
+
+class RunResult(JobStatus):
+    """Job status returned by `Engine.run()`, including the workflow's checkpoint state."""
+
     state: dict[str, JsonValue] | None = None
+
+
+class CheckpointSummary(BaseModel):
+    """Runner-owned SQLite read cache powering control-plane inspection and scheduling."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    next_nodes: list[str] = Field(default_factory=list)
+    live_wait_ids: list[str] = Field(default_factory=list)
+    diff: CodeDiff | None = None
+    workflow_stats: dict[str, JsonValue] | None = None
+
+
+def parse_checkpoint_summary(raw_json: str) -> CheckpointSummary:
+    """Deserialize a stored `CheckpointSummary` (ignoring additive unknown fields)."""
+    return CheckpointSummary.model_validate_json(raw_json, extra="ignore")
 
 
 class StartResult(BaseModel):

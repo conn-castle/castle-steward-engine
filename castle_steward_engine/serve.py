@@ -707,6 +707,8 @@ def serve(
     *,
     settings: ServeSettings,
     agent_layer_executable: str | None = None,
+    installed_version: str | None = None,
+    install_root: Path | None = None,
 ) -> None:
     """Start the supervisor and HTTP/SSE daemon until SIGTERM/SIGINT."""
     from castle_steward_engine.engine import configure_engine_logging
@@ -719,6 +721,8 @@ def serve(
         max_runners=settings.max_runners,
         poll_interval_seconds=settings.poll_interval_seconds,
         agent_layer_executable=agent_layer_executable,
+        installed_version=installed_version,
+        install_root=install_root,
     ) as supervisor:
         app = create_app(supervisor, settings=settings)
         config = uvicorn.Config(

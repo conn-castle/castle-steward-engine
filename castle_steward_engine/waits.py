@@ -463,19 +463,22 @@ def is_code_diff(value: Any) -> TypeIs[CodeDiff]:
 
 
 def parse_wait(raw_json: str) -> Wait:
-    """Validate and deserialize a JSON-encoded `Wait` payload."""
-    return _WAIT_ADAPTER.validate_json(raw_json)
+    """Validate and deserialize a stored JSON-encoded `Wait` payload (ignoring unknown fields)."""
+    return _WAIT_ADAPTER.validate_json(raw_json, extra="ignore")
 
 
-def validate_wait_reply(wait: Wait, value: Any) -> WaitReply:
+def validate_wait_reply(wait: Wait, value: Any, *, tolerant: bool = False) -> WaitReply:
     """Validate raw reply `value` against the concrete reply type for `wait`."""
+    extra: Literal["ignore", "forbid"] = "ignore" if tolerant else "forbid"
     match wait:
         case QuestionsWait():
-            return QuestionsReply.model_validate(value, context={"questions": wait.questions})
+            return QuestionsReply.model_validate(
+                value, context={"questions": wait.questions}, extra=extra
+            )
         case CodeReviewWait():
-            return CodeReviewReply.model_validate(value)
+            return CodeReviewReply.model_validate(value, extra=extra)
         case HtmlReviewWait():
-            return HtmlReviewReply.model_validate(value)
+            return HtmlReviewReply.model_validate(value, extra=extra)
         case _:
             assert_never(wait)
 

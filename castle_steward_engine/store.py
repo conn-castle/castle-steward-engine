@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from pydantic import ValidationError
@@ -37,6 +38,7 @@ from castle_steward_engine.job_dir import (
     default_state_dir,
 )
 from castle_steward_engine.status import (
+    CheckpointSummary,
     DesiredState,
     JobSummary,
     OpenWait,
@@ -45,8 +47,11 @@ from castle_steward_engine.status import (
     derive_phase,
 )
 from castle_steward_engine.urls import normalize_device_url
+from castle_steward_engine.version import SCHEMA_EPOCH
 from castle_steward_engine.waits import parse_wait
 from castle_steward_engine.workflow import AgentSpec, validate_allowed_skills
+
+logger = logging.getLogger(__name__)
 
 # Allow concurrent readers/writers to wait up to 30s on SQLite WAL busy contention.
 SQLITE_BUSY_TIMEOUT_SECONDS = 30.0
@@ -105,6 +110,8 @@ class JobRecord(_StoreBase, table=True):
     created_at: str
     updated_at: str
     ended_at: str | None = None
+    engine_version: str | None = None
+    checkpoint_summary_json: str | None = None
 
 
 def validate_job_replyable(job: JobRecord) -> None:
@@ -296,6 +303,39 @@ def create_sqlite_engine(url: URL) -> Engine:
     return engine
 
 
+def _read_schema(conn: Connection) -> tuple[int, str | None]:
+    from alembic.runtime.migration import MigrationContext
+
+    epoch = int(conn.exec_driver_sql("PRAGMA user_version").scalar_one())
+    revision = MigrationContext.configure(conn).get_current_revision()
+    return epoch, revision
+
+
+def _compare_schema(
+    epoch: int,
+    revision: str | None,
+    script_head: str,
+    known_revisions: frozenset[str],
+) -> Literal["current", "newer", "older"]:
+    if epoch == 0:
+        if revision is not None and revision not in known_revisions:
+            raise SchemaVersionError(
+                f"Database schema revision {revision!r} is unknown (schema epoch 0, "
+                f"head {script_head!r}). Use a matching or newer engine release."
+            )
+        return "older"
+    if epoch != SCHEMA_EPOCH:
+        raise SchemaVersionError(
+            f"Database schema epoch {epoch} != code epoch {SCHEMA_EPOCH} "
+            f"(revision {revision!r}). Use a matching engine release."
+        )
+    if revision == script_head:
+        return "current"
+    if revision is not None and revision not in known_revisions:
+        return "newer"
+    return "older"
+
+
 class Store:
     """Owns SQLModel engine metadata (separate from SqliteSaver) and delegates layout to JobDir."""
 
@@ -313,7 +353,7 @@ class Store:
             if create:
                 self._migrate()
             else:
-                self._verify_schema_at_head()
+                self._check_schema()
         except BaseException:
             self._engine.dispose()
             raise
@@ -333,54 +373,49 @@ class Store:
     def _read_session(self) -> Session:
         return Session(self._read_engine)
 
-    def _check_revision_supported(
-        self, current: str | None, script_head: str, known_revisions: frozenset[str]
-    ) -> None:
-        if current is not None and current not in known_revisions:
-            raise SchemaVersionError(
-                f"Database schema revision {current!r} is unknown or newer than installed code "
-                f"(head {script_head!r}). Use a matching or newer engine release."
-            )
-
-    def _verify_schema_at_head(self) -> None:
-        from alembic.runtime.migration import MigrationContext
-
+    def _check_schema(self) -> None:
         script_head, known_revisions = _migration_script_info()
-        with self._read_engine.connect() as read_conn:
-            current = MigrationContext.configure(read_conn).get_current_revision()
-        self._check_revision_supported(current, script_head, known_revisions)
-        if current != script_head:
+        with self._read_engine.connect() as conn:
+            epoch, revision = _read_schema(conn)
+        if _compare_schema(epoch, revision, script_head, known_revisions) == "older":
             raise SchemaVersionError(
-                f"Database schema revision {current!r} does not match installed code "
-                f"(head {script_head!r}); refusing to migrate on a non-create open."
+                f"Database schema (epoch {epoch}, revision {revision!r}) requires migration to "
+                f"epoch {SCHEMA_EPOCH}, head {script_head!r}; start or restart "
+                "`stew-engine serve` to migrate."
             )
 
     def _migrate(self) -> None:
         from alembic import command
         from alembic.config import Config
-        from alembic.runtime.migration import MigrationContext
 
         script_head, known_revisions = _migration_script_info()
-
         with self._read_engine.connect() as read_conn:
-            current = MigrationContext.configure(read_conn).get_current_revision()
-        if current == script_head:
-            return
-        self._check_revision_supported(current, script_head, known_revisions)
+            if _compare_schema(*_read_schema(read_conn), script_head, known_revisions) == "current":
+                return
 
         with self._engine.begin() as conn:
-            current = MigrationContext.configure(conn).get_current_revision()
-            if current == script_head:
+            epoch, revision = _read_schema(conn)
+            state = _compare_schema(epoch, revision, script_head, known_revisions)
+            if state == "current":
                 return
-            self._check_revision_supported(current, script_head, known_revisions)
+            if state == "newer":
+                logger.warning(
+                    "Database schema revision %r is ahead of installed code (head %r) "
+                    "within schema epoch %d; opening without migrating",
+                    revision,
+                    script_head,
+                    SCHEMA_EPOCH,
+                )
+                return
             config = Config()
             config.set_main_option("script_location", str(_migrations_dir()))
             config.attributes["connection"] = conn
             command.upgrade(config, "head")
-            after = MigrationContext.configure(conn).get_current_revision()
-            if after != script_head:
-                raise RuntimeError(
-                    f"Database migration left revision at {after!r}, expected {script_head!r}"
+            after_epoch, after_rev = _read_schema(conn)
+            if _compare_schema(after_epoch, after_rev, script_head, known_revisions) != "current":
+                raise SchemaVersionError(
+                    f"Database migration left schema at epoch {after_epoch}, revision "
+                    f"{after_rev!r} (expected epoch {SCHEMA_EPOCH}, head {script_head!r})"
                 )
 
     @contextmanager
@@ -432,6 +467,7 @@ class Store:
         title: str | None = None,
         target_path: str | None = None,
         lock_path: str | None = None,
+        engine_version: str | None = None,
     ) -> JobRecord:
         now = utc_now()
         job = JobRecord(
@@ -445,11 +481,21 @@ class Store:
             desired_state=DesiredState.ACTIVE,
             created_at=now,
             updated_at=now,
+            engine_version=engine_version,
         )
         with self._write_session() as session:
             session.add(job)
             self._commit_job(session, job, conflict=f"Job {job_id} already exists")
         return job
+
+    def save_checkpoint_summary(self, job_id: UUID, summary: CheckpointSummary) -> None:
+        """Persist the runner-owned `CheckpointSummary` for `job_id`."""
+        with self._write_session() as session:
+            job = session.get(JobRecord, job_id)
+            if job is None:
+                raise JobNotFoundError(f"Unknown job: {job_id}")
+            job.checkpoint_summary_json = summary.model_dump_json()
+            session.commit()
 
     def claim_target_path(self, job_id: UUID, path: Path) -> None:
         """Atomically update `target_path` and exclusively claim `lock_path` for `job_id`."""
