@@ -261,7 +261,11 @@ def select_reviewers(
     quota: QuotaSnapshot,
     rng: random.Random | None = None,
 ) -> tuple[AssignedReviewer, ...]:
-    """Select distinct cross-family reviewers with shortfall substitution and >= 2 guarantee."""
+    """Target three distinct cross-family reviewers for high difficulty and two otherwise.
+
+    Return two for high difficulty when only two reviewer families are usable.
+    Raise ValueError if fewer than two can be selected.
+    """
     top_tier, secondary_pool = _reviewer_pools(policy)
     picker = rng if rng is not None else random.Random()
     target = 3 if difficulty == "high" else 2

@@ -381,6 +381,8 @@ def test_routing_policy_validation() -> None:
     for bad in (0.0, float("nan"), float("inf")):
         with pytest.raises(ValidationError):
             RoutingPolicy(medium_codex_max_ratio=bad)
+        with pytest.raises(ValidationError):
+            RoutingPolicy(high_fable_max_ratio=bad)
     with pytest.raises(ValidationError):
         AgentProfiles.model_validate({"unknown_profile": AgentSpec(agent="codex")})
 

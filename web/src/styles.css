@@ -429,6 +429,7 @@ button.primary:disabled, button.secondary:disabled { opacity: 0.45; cursor: not-
 .modal-bg.open { display: flex; }
 .modal { background: var(--canvas); border-radius: var(--radius); max-width: 520px; width: 100%; padding: 18px 20px; border: 1px solid var(--control-border); max-height: 90vh; overflow-y: auto; outline: none; }
 .modal.wide { max-width: 860px; }
+.modal > .drain-banner { margin-bottom: 10px; }
 .modal h3 { margin: 0 0 10px; font-size: 15px; }
 .modal p { margin: 0 0 10px; font-size: 13px; color: var(--text-2); line-height: 1.45; }
 .file-modal-path { margin: -4px 0 10px; font-family: var(--mono); font-size: 11px; color: var(--text-3); word-break: break-all; }

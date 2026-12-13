@@ -92,6 +92,7 @@ from castle_steward_coding.tools import (
 from castle_steward_engine import (
     AgentSpec,
     AvailableAgent,
+    DetailSection,
     Engine,
     JobStateError,
     NodeSummary,
@@ -632,16 +633,16 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
         finding_ids = [f["id"] for r in code_revs[:2] for f in r["blocking_findings"]]
         assert d["coordinate"][0].body == "small" and d["review_code"][0].body == "nit"
         assert d["prepare_worktree"][0].links == (waits.File(path=repo, label="Worktree"),)
-        review_details = [s.details for s in d["review_code"][:2]]
-        assert all(
-            details is not None and details.label == "Findings (1)" for details in review_details
+        # Parallel review events can arrive in a different order from the stored reviews.
+        assert {s.details for s in d["review_code"][:2]} == {
+            DetailSection(label="Findings (1)", body=f"- `{i}` **blocking** — tighten check")
+            for i in finding_ids
+        }
+        assert len(d["address_review"]) == 1
+        assert d["address_review"][0].details == DetailSection(
+            label="Finding dispositions (2)",
+            body="\n".join(f"- `{i}` **fixed**" for i in finding_ids),
         )
-        assert sorted(details.body for details in review_details if details is not None) == sorted(
-            f"- `{i}` **blocking** — tighten check" for i in finding_ids
-        )
-        dispositions = d["address_review"][0].details
-        assert dispositions is not None and dispositions.label == "Finding dispositions (2)"
-        assert dispositions.body == "\n".join(f"- `{i}` **fixed**" for i in finding_ids)
         pr_url = AnyHttpUrl("https://example.test/pr/42")
         assert d["check_readiness"][0].links == (waits.Link(url=pr_url, label="PR #42"),)
         assert d["verify_merge"][0].links == (waits.Link(url=pr_url, label="PR #42 merged"),)
