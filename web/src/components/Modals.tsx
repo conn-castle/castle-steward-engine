@@ -240,6 +240,7 @@ export function ModalHost({
                         type="button"
                         className="text-btn danger"
                         aria-label={`Remove ${dev.name}`}
+                        disabled={submittingModal}
                         onClick={() => void onRemoveDevice(dev.id)}
                       >
                         Remove
@@ -262,6 +263,7 @@ export function ModalHost({
                       key={p.url}
                       type="button"
                       className="discover-btn"
+                      disabled={submittingModal}
                       onClick={() => void onAddDevice(p.name, p.url)}
                     >
                       <span className="nav-label">

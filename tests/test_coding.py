@@ -640,6 +640,7 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
             DetailSection(label="Findings (1)", body=f"- `{i}` **blocking** — tighten check")
             for i in finding_ids
         }
+        assert len(d["address_review"]) == 1
         assert d["address_review"][0].details == DetailSection(
             label="Finding dispositions (2)",
             body="\n".join(f"- `{i}` **fixed**" for i in finding_ids),

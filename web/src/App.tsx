@@ -40,6 +40,9 @@ import type {
 
 interface DeviceRuntime {
   es: EventSource | null;
+  hasOpenedStream: boolean;
+  healthRequestId: number;
+  appliedHealthRequestId: number;
   refreshTimer: number | null;
   reconnectTimer: number | null;
   jobRefreshPending: boolean;
@@ -47,6 +50,15 @@ interface DeviceRuntime {
 }
 
 const EMPTY_DRAFT: WaitDraft = { answers: [], summary: "" };
+
+function hasWaitDraft(draft: WaitDraft | undefined): boolean {
+  return draft !== undefined &&
+    (draft.summary !== "" || draft.answers.some((answer) => answer.mode !== null || answer.text !== ""));
+}
+
+function reloadAttemptKey(version: string): string {
+  return `stew.reloadAttempt:${version}`;
+}
 
 function createDeviceInfo(opts: {
   id: string;
@@ -243,25 +255,6 @@ export function App() {
     setModal(next);
   }, []);
 
-  const hasUnsavedInput =
-    (modal?.kind === "manage_devices" && (modal.name !== "" || modal.url !== "")) ||
-    Object.values(drafts).some(
-      (d) => d.summary !== "" || d.answers.some((a) => a.text !== "" || a.choice !== ""),
-    );
-
-  const reloadForUpdate = useCallback(() => {
-    if (!updateVersion) return;
-    const key = `stew.reloadAttempt:${updateVersion}`;
-    if (sessionStorage.getItem(key) !== null) return;
-    sessionStorage.setItem(key, "1");
-    setUpdateVersion(null);
-    window.location.reload();
-  }, [updateVersion]);
-
-  useEffect(() => {
-    if (!hasUnsavedInput && !submittingWait && !submittingModal) reloadForUpdate();
-  }, [hasUnsavedInput, reloadForUpdate, submittingWait, submittingModal]);
-
   useLayoutEffect(() => {
     document.documentElement.dataset.family = family;
     document.documentElement.dataset.mode = mode;
@@ -343,6 +336,9 @@ export function App() {
     if (!rt) {
       rt = {
         es: null,
+        hasOpenedStream: false,
+        healthRequestId: 0,
+        appliedHealthRequestId: 0,
         refreshTimer: null,
         reconnectTimer: null,
         jobRefreshPending: false,
@@ -744,17 +740,33 @@ export function App() {
   }, [cancelUnlistedLookup, resolveUnlistedJob, selectJob]);
 
   const refreshDeviceHealth = useCallback(async (dev: DeviceInfo) => {
+    const rt = getRuntime(dev.id);
+    const requestId = ++rt.healthRequestId;
     const health = await fetchDeviceHealth(dev.baseUrl);
-    const version = health?.version;
-    if (!disposedRef.current && dev.isLocal && version) {
-      loadedVersion.current ??= version;
-      const shouldReload =
-        version !== loadedVersion.current &&
-        sessionStorage.getItem(`stew.reloadAttempt:${version}`) === null;
-      setUpdateVersion(shouldReload ? version : null);
+    if (
+      !health || disposedRef.current || runtimesRef.current.get(dev.id) !== rt ||
+      requestId < rt.appliedHealthRequestId
+    ) return;
+    rt.appliedHealthRequestId = requestId;
+    const drainingFor = health.draining_for ?? null;
+    if (devicesRef.current.find((d) => d.id === dev.id)?.drainingFor !== drainingFor) {
+      updateDeviceState(dev.id, (d) => ({ ...d, drainingFor }));
     }
-    return health;
-  }, []);
+    const version = health.version;
+    if (!dev.isLocal || !version) return;
+
+    const firstVersion = loadedVersion.current === null;
+    loadedVersion.current ??= version;
+    let pendingVersion = version === loadedVersion.current ? null : version;
+    try {
+      const key = reloadAttemptKey(version);
+      if (firstVersion) sessionStorage.removeItem(key);
+      else if (pendingVersion && sessionStorage.getItem(key) !== null) pendingVersion = null;
+    } catch {
+      // Keep health refreshes working and offer manual reload when storage is blocked.
+    }
+    setUpdateVersion(pendingVersion);
+  }, [getRuntime, updateDeviceState]);
 
   useEffect(() => {
     const onVisibilityChange = () => {
@@ -770,7 +782,7 @@ export function App() {
     async (deviceId: string, { autoSelect = false } = {}) => {
       const dev = devicesRef.current.find((d) => d.id === deviceId);
       if (!dev) return;
-      const [{ jobs, truncated }, openWaits, health] = await Promise.all([
+      const [{ jobs, truncated }, openWaits] = await Promise.all([
         fetchAllJobs(dev.baseUrl),
         fetchOpenWaits(dev.baseUrl),
         refreshDeviceHealth(dev),
@@ -791,7 +803,6 @@ export function App() {
         jobsTruncated: truncated,
         openWaits,
         workflowMap,
-        drainingFor: health ? (health.draining_for ?? null) : d.drainingFor,
         loaded: true,
       }));
       if (autoSelect) await maybeAutoSelect();
@@ -859,13 +870,12 @@ export function App() {
         updateDeviceState(deviceId, (d) => (d.status === next ? d : { ...d, status: next }));
       };
 
-      let opened = false;
       es.onopen = () => {
         if (rt.es !== es || disposedRef.current) return;
         setStatus("live");
         // A resumed stream can continue from its last event ID without sending "ready".
-        if (opened && dev.isLocal) void refreshDeviceHealth(dev);
-        opened = true;
+        if (rt.hasOpenedStream && dev.isLocal) void refreshDeviceHealth(dev);
+        rt.hasOpenedStream = true;
       };
       es.onerror = () => {
         if (rt.es !== es || disposedRef.current) return;
@@ -1005,6 +1015,39 @@ export function App() {
     [devices, deviceFilter],
   );
   const replyableWaits = useMemo(() => getReplyableWaits(selectedJob), [selectedJob]);
+  const hasUnsavedInput =
+    (modal?.kind === "manage_devices" && (modal.name !== "" || modal.url !== "")) ||
+    (selectedDevice && selectedJob &&
+      replyableWaits.some(({ wait_id }) =>
+        hasWaitDraft(drafts[`${selectedDevice.id}:${selectedJob.job_id}:${wait_id}`]),
+      )) ||
+    devices.some((dev) =>
+      dev.openWaits.some(({ job_id, wait_id }) =>
+        (dev.id !== selectedDeviceId || job_id !== selectedJob?.job_id) &&
+        hasWaitDraft(drafts[`${dev.id}:${job_id}:${wait_id}`]),
+      ),
+    );
+  const reloadBlocked = submittingWait || submittingModal || busyAction || openingDiffJobId !== null;
+  const deferAutoReload = hasUnsavedInput || modal?.kind === "abandon" || modal?.kind === "view_artifact";
+
+  const reloadForUpdate = useCallback((automatic: boolean) => {
+    if (!updateVersion || reloadBlocked) return;
+    try {
+      const key = reloadAttemptKey(updateVersion);
+      if (sessionStorage.getItem(key) !== null) return;
+      sessionStorage.setItem(key, "1");
+    } catch {
+      // Automatic reload needs a persistent loop guard.
+      if (automatic) return;
+    }
+    setUpdateVersion(null);
+    window.location.reload();
+  }, [reloadBlocked, updateVersion]);
+
+  useEffect(() => {
+    if (!deferAutoReload) reloadForUpdate(true);
+  }, [deferAutoReload, reloadForUpdate]);
+
   const warnings = useMemo(
     () => selectedEvents.filter((ev): ev is JobWarningEvent => ev.type === "job_warning"),
     [selectedEvents],
@@ -1112,7 +1155,11 @@ export function App() {
         });
         commitDevices([...devicesRef.current, dev]);
         connectDeviceSse(dev.id);
-        setModal((m) => (m?.kind === "manage_devices" ? { ...m, name: "", url: "" } : m));
+        setModal((m) =>
+          m?.kind === "manage_devices" && m.name.trim() === name && m.url.trim() === url
+            ? { ...m, name: "", url: "" }
+            : m,
+        );
       } catch (err) {
         setModalError(err instanceof Error ? err.message : String(err));
       } finally {
@@ -1125,7 +1172,8 @@ export function App() {
   const handleRemoveDevice = useCallback(
     async (deviceId: string) => {
       const dev = devicesRef.current.find((d) => d.id === deviceId);
-      if (!dev || dev.isLocal) return;
+      if (!dev || dev.isLocal || submittingModal) return;
+      setSubmittingModal(true);
       setModalError("");
       try {
         await api("DELETE", `/api/devices/${encodeURIComponent(deviceId)}`);
@@ -1148,9 +1196,11 @@ export function App() {
       } catch (err) {
         const msg = `Failed to remove device: ${err instanceof Error ? err.message : String(err)}`;
         setModalError(msg);
+      } finally {
+        setSubmittingModal(false);
       }
     },
-    [commitDevices, disconnectDevice],
+    [commitDevices, disconnectDevice, submittingModal],
   );
 
   const handleControlAction = useCallback(
@@ -1263,7 +1313,7 @@ export function App() {
   const handleOpenDiff = useCallback(() => {
     const dev = devicesRef.current.find((d) => d.id === selectedDeviceIdRef.current);
     const jobId = selectedJobIdRef.current;
-    if (!dev || !jobId || openingDiffJobId === jobId) return;
+    if (!dev || !jobId || openingDiffJobId !== null) return;
     setOpeningDiffJobId(jobId);
     setErrorBanner(null);
     const popup = window.open("", "_blank");
@@ -1368,12 +1418,17 @@ export function App() {
       ? copyFeedback.message
       : "";
   const drainingDevices = activeDevices.filter((d) => d.drainingFor);
-  const updateBanner = updateVersion && hasUnsavedInput && (
+  const updateBanner = updateVersion && (
     <div className="drain-banner" role="status">
       <div className="drain-banner-row">
         <span className="drain-dot" aria-hidden="true" />
         <span>Updated to v{updateVersion}</span>
-        <button type="button" className="text-btn" onClick={reloadForUpdate}>
+        <button
+          type="button"
+          className="text-btn"
+          disabled={reloadBlocked}
+          onClick={() => reloadForUpdate(false)}
+        >
           Reload
         </button>
       </div>
@@ -1562,7 +1617,7 @@ export function App() {
             selectedWaitId={selectedWaitId}
             activeDraft={activeDraft}
             busyAction={busyAction}
-            openingDiff={selectedJob !== null && openingDiffJobId === selectedJob.job_id}
+            openingDiff={openingDiffJobId !== null}
             submittingWait={submittingWait}
             dockError={dockError}
             copyStatus={copyStatus}
