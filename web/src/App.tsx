@@ -48,10 +48,6 @@ interface DeviceRuntime {
 
 const EMPTY_DRAFT: WaitDraft = { answers: [], summary: "" };
 
-function reloadAttemptKey(version: string): string {
-  return `stew.reloadAttempt:${version}`;
-}
-
 function createDeviceInfo(opts: {
   id: string;
   isLocal: boolean;
@@ -250,13 +246,12 @@ export function App() {
   const hasUnsavedInput =
     (modal?.kind === "manage_devices" && (modal.name !== "" || modal.url !== "")) ||
     Object.values(drafts).some(
-      (draft) =>
-        draft.summary !== "" || draft.answers.some(({ text, choice }) => text !== "" || choice !== ""),
+      (d) => d.summary !== "" || d.answers.some((a) => a.text !== "" || a.choice !== ""),
     );
 
   const reloadForUpdate = useCallback(() => {
     if (!updateVersion) return;
-    const key = reloadAttemptKey(updateVersion);
+    const key = `stew.reloadAttempt:${updateVersion}`;
     if (sessionStorage.getItem(key) !== null) return;
     sessionStorage.setItem(key, "1");
     setUpdateVersion(null);
@@ -755,7 +750,7 @@ export function App() {
       loadedVersion.current ??= version;
       const shouldReload =
         version !== loadedVersion.current &&
-        sessionStorage.getItem(reloadAttemptKey(version)) === null;
+        sessionStorage.getItem(`stew.reloadAttempt:${version}`) === null;
       setUpdateVersion(shouldReload ? version : null);
     }
     return health;
@@ -1117,18 +1112,14 @@ export function App() {
         });
         commitDevices([...devicesRef.current, dev]);
         connectDeviceSse(dev.id);
-        setModal((current) =>
-          current === modal && current?.kind === "manage_devices"
-            ? { ...current, name: "", url: "" }
-            : current,
-        );
+        setModal((m) => (m?.kind === "manage_devices" ? { ...m, name: "", url: "" } : m));
       } catch (err) {
         setModalError(err instanceof Error ? err.message : String(err));
       } finally {
         setSubmittingModal(false);
       }
     },
-    [commitDevices, connectDeviceSse, modal, submittingModal],
+    [commitDevices, connectDeviceSse, submittingModal],
   );
 
   const handleRemoveDevice = useCallback(
@@ -1613,9 +1604,7 @@ export function App() {
         updateBanner={updateBanner}
         onClose={handleCloseModal}
         onEditDevice={(name, url) =>
-          setModal((current) =>
-            current?.kind === "manage_devices" ? { ...current, name, url } : current,
-          )
+          setModal((m) => (m?.kind === "manage_devices" ? { ...m, name, url } : m))
         }
         onAddDevice={handleAddDevice}
         onRemoveDevice={handleRemoveDevice}

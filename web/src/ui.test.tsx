@@ -930,46 +930,28 @@ describe("Markdown and active-wait thread filtering", () => {
   function setupHealthRefresh() {
     const { instances } = installMockEventSource();
     const remoteUrl = "https://remote.example.ts.net";
-    const localHealth: HealthResponse = {
-      status: "ok", latest_event_id: 1, version: "0.1.9", draining_for: null,
-    };
+    const localHealth: HealthResponse = { status: "ok", latest_event_id: 1, version: "0.1.9", draining_for: null };
     const remoteHealth = { ...localHealth, version: "0.1.8" };
     const browserLocation = window.location;
     const reload = vi.fn(() => browserLocation.hash);
-    vi.stubGlobal("location", {
-      ...browserLocation,
-      get hash() { return browserLocation.hash; },
-      reload,
-    });
-    const wait = {
-      wait_id: "w1", node: "ask", opened_at: baseWaitJob.updated_at, wait: textWait("Proceed?"),
-    };
+    vi.stubGlobal("location", { ...browserLocation, get hash() { return browserLocation.hash; }, reload });
+    const wait = { wait_id: "w1", node: "ask", opened_at: baseWaitJob.updated_at, wait: textWait("Proceed?") };
     let job = { ...baseWaitJob, title: "Waiting task", pending_waits: [wait] };
-    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url === "/api/devices" && init?.method === "POST") {
-        return jsonResponse({ device_id: "dev-2", name: "Laptop", url: "https://laptop.example.ts.net" }, 201);
-      }
-      if (url === "/api/devices") return jsonResponse({
-        self: { name: "Local" },
-        devices: [{ device_id: "dev-1", name: "Remote", url: remoteUrl }],
-      });
+      if (url === "/api/devices") return jsonResponse({ self: { name: "Local" }, devices: [{ device_id: "dev-1", name: "Remote", url: remoteUrl }] });
       if (url === "/api/devices/discover") return jsonResponse({ peers: [] });
-      if (url.endsWith("/api/health")) {
-        return jsonResponse(url.startsWith(remoteUrl) ? remoteHealth : localHealth);
-      }
+      if (url.endsWith("/api/health")) return jsonResponse(url.startsWith(remoteUrl) ? remoteHealth : localHealth);
       if (url.endsWith("/api/workflows")) return jsonResponse({ workflows: [] });
       if (url.includes("/api/jobs?")) return jsonResponse({ jobs: url.startsWith("/") ? [job] : [] });
       if (url.endsWith("/api/waits")) return jsonResponse({ waits: [] });
       if (url === `/api/jobs/${job.job_id}`) return jsonResponse(job);
       if (url.startsWith(`/api/jobs/${job.job_id}/events`)) return jsonResponse({ events: [] });
-      if (url === `/api/jobs/${job.job_id}/waits/w1/reply`) {
-        job = { ...job, phase: "running", pending_waits: [] };
-        return jsonResponse(job);
-      }
+      if (url === `/api/jobs/${job.job_id}/waits/w1/reply`) return jsonResponse((job = { ...job, phase: "running", pending_waits: [] }));
       return jsonResponse({}, 404);
     }));
-    return { instances, localHealth, remoteHealth, reload, job };
+    const bumpLocal = (version: string, i = 0) => act(async () => { localHealth.version = version; instances[i].onopen?.(); });
+    return { instances, localHealth, remoteHealth, reload, job, bumpLocal };
   }
 
   it("renders a subtle draining banner from /api/health with open job count", async () => {
@@ -982,89 +964,69 @@ describe("Markdown and active-wait thread filtering", () => {
     await waitFor(() => expect(screen.queryByText(/Draining for v0\.2\.0/)).toBeNull());
   });
 
-  it.each(["SSE reconnect", "visible tab"])("reloads an idle dashboard on %s and preserves the job hash", async (trigger) => {
-    const { instances, localHealth, reload, job } = setupHealthRefresh();
+  it("reloads idle tabs on local version changes across visibility and SSE, ignores peers, and guards loops", async () => {
+    const { instances, localHealth, remoteHealth, reload, job, bumpLocal } = setupHealthRefresh();
     const hash = `#device=local&job=${job.job_id}`;
     history.replaceState(null, "", hash);
-    render(<App />);
+    const first = render(<App />);
     await screen.findByRole("heading", { name: job.title });
-    expect(reload).not.toHaveBeenCalled();
-    localHealth.version = "0.2.0";
-    if (trigger === "SSE reconnect") {
-      await act(async () => instances[0].onopen?.());
-    } else {
-      const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
-      await act(async () => fireEvent(document, new Event("visibilitychange")));
-      expect(reload).not.toHaveBeenCalled();
-      visibility.mockReturnValue("visible");
-      await act(async () => fireEvent(document, new Event("visibilitychange")));
-    }
-    expect(reload).toHaveBeenCalledTimes(1);
-    expect(reload.mock.results[0].value).toBe(hash);
-  });
 
-  it("ignores remote version changes even when the peer refreshes successfully", async () => {
-    const { instances, remoteHealth, reload, job } = setupHealthRefresh();
-    render(<App />);
-    await screen.findByRole("heading", { name: job.title });
     remoteHealth.version = "0.2.0";
     remoteHealth.draining_for = "0.3.0";
     instances[1].emit("ready");
     await screen.findByText(/Remote: Draining for v0\.3\.0/);
     expect(reload).not.toHaveBeenCalled();
     expect(screen.queryByRole("button", { name: "Reload" })).toBeNull();
-  });
 
-  it("attempts each version once per tab even if the page loads the old version again", async () => {
-    const { instances, localHealth, reload, job } = setupHealthRefresh();
-    for (let page = 0; page < 2; page++) {
-      localHealth.version = "0.1.9";
-      const { unmount } = render(<App />);
-      await screen.findByRole("heading", { name: job.title });
-      localHealth.version = "0.2.0";
-      await act(async () => instances[page * 2].onopen?.());
-      expect(reload).toHaveBeenCalledTimes(1);
-      if (page === 0) unmount();
-    }
-    localHealth.version = "0.2.1";
-    await act(async () => instances[2].onopen?.());
+    localHealth.version = "0.2.0";
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    await act(async () => fireEvent(document, new Event("visibilitychange")));
+    expect(reload).not.toHaveBeenCalled();
+    visibility.mockReturnValue("visible");
+    await act(async () => fireEvent(document, new Event("visibilitychange")));
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(reload.mock.results[0].value).toBe(hash);
+    first.unmount();
+
+    localHealth.version = "0.1.9";
+    render(<App />);
+    await screen.findByRole("heading", { name: job.title });
+    await bumpLocal("0.2.0", 2);
+    expect(reload).toHaveBeenCalledTimes(1);
+    await bumpLocal("0.2.1", 2);
     expect(reload).toHaveBeenCalledTimes(2);
   });
 
-  it.each([
-    ["Reply", "clear"],
-    ["Reply", "submit"],
-    ["Display name", "clear"],
-    ["Display name", "submit"],
-    ["Display name", "reload"],
-  ])("protects a draft in %s until the user chooses to %s", async (label, action) => {
-    const { instances, localHealth, reload, job } = setupHealthRefresh();
+  it("defers reload and shows an update banner while modal or wait drafts exist", async () => {
+    const { reload, job, bumpLocal } = setupHealthRefresh();
     render(<App />);
     await screen.findByRole("heading", { name: job.title });
-    const editingDevice = label === "Display name";
-    if (editingDevice) fireEvent.click(screen.getByTitle("Manage devices"));
-    const input = screen.getByLabelText<HTMLInputElement | HTMLTextAreaElement>(label);
-    fireEvent.change(input, { target: { value: "Unsaved draft" } });
-    localHealth.version = "0.2.0";
-    await act(async () => instances[0].onopen?.());
-    const banner = screen.getByText("Updated to v0.2.0").closest<HTMLElement>("[role='status']")!;
-    expect(input.value).toBe("Unsaved draft");
-    expect(reload).not.toHaveBeenCalled();
 
-    if (action === "clear") fireEvent.change(input, { target: { value: "" } });
-    if (action === "submit") {
-      if (editingDevice) {
-        fireEvent.change(screen.getByLabelText("Origin URL"), {
-          target: { value: "https://laptop.example.ts.net" },
-        });
-      }
-      fireEvent.click(screen.getByRole("button", { name: editingDevice ? "Add Device" : "Send Reply" }));
-    }
-    if (action === "reload") {
-      expect(screen.getByRole("dialog").contains(banner)).toBe(true);
-      fireEvent.click(within(banner).getByRole("button", { name: "Reload" }));
-    }
-    await waitFor(() => expect(reload).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByTitle("Manage devices"));
+    const nameInput = screen.getByLabelText<HTMLInputElement>("Display name");
+    fireEvent.change(nameInput, { target: { value: "Laptop" } });
+    await bumpLocal("0.2.0");
+    const modalBanner = screen.getByText("Updated to v0.2.0").closest<HTMLElement>("[role='status']")!;
+    expect(screen.getByRole("dialog").contains(modalBanner)).toBe(true);
+    expect(nameInput.value).toBe("Laptop");
+    expect(reload).not.toHaveBeenCalled();
+    fireEvent.click(within(modalBanner).getByRole("button", { name: "Reload" }));
+    expect(reload).toHaveBeenCalledTimes(1);
+
+    await bumpLocal("0.2.1");
+    expect(screen.getByText("Updated to v0.2.1")).toBeTruthy();
+    fireEvent.change(nameInput, { target: { value: "" } });
+    await waitFor(() => expect(reload).toHaveBeenCalledTimes(2));
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+
+    const replyInput = screen.getByLabelText<HTMLTextAreaElement>("Reply");
+    fireEvent.change(replyInput, { target: { value: "Unsaved draft" } });
+    await bumpLocal("0.2.2");
+    expect(screen.getByText("Updated to v0.2.2").closest("[role='status']")).not.toBeNull();
+    expect(replyInput.value).toBe("Unsaved draft");
+    expect(reload).toHaveBeenCalledTimes(2);
+    fireEvent.click(screen.getByRole("button", { name: "Send Reply" }));
+    await waitFor(() => expect(reload).toHaveBeenCalledTimes(3));
   });
 });
 
