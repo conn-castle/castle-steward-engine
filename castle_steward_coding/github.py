@@ -1163,7 +1163,20 @@ def merge_pr_exact_head(
     args = ("pr", "merge", str(pr), f"--{resolved_method}", "--match-head-commit", head)
 
     def merge() -> tuple[MergeResult, tuple[PrComment, ...] | None]:
-        _run_command(checkout, "gh", args, external=True)
+        proc = _run_command(checkout, "gh", args, check=False, external=True)
+        if proc.returncode:
+            detail = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
+            rejection = GitHubError(f"gh pr merge #{pr} failed in {checkout}: {detail}")
+            # A concurrent change can explain the rejection. An unsuccessful lookup
+            # leaves the rejection in effect, even if the lookup failed transiently.
+            try:
+                view = _view_pr(checkout, pr, job=job, attempts=1)
+                result = _reconcile_pr_view(checkout, view, pr, head, job)
+            except GitHubError as exc:
+                raise rejection from exc
+            if result is not None:
+                return result, None
+            raise rejection
         return MergeResult(status="merged", pr_number=pr, head_sha=head), None
 
     return _retry_command(merge, f"merge PR #{pr}", job, reconcile=check_inputs)

@@ -3627,9 +3627,24 @@ def test_external_backoff_exhaustion_and_stop(
         assert warnings == [(2, 5), (3, 10), (4, 12), (5, 12)]
 
 
-@pytest.mark.parametrize("delivery", ["before", "after", "head-mismatch"])
-def test_merge_reconciles_uncertain_delivery(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delivery: str
+@pytest.mark.parametrize(
+    ("delivery", "live_changes", "expected_status"),
+    [
+        ("before", {}, "merged"),
+        ("after", {}, "merged"),
+        ("rejected", {"state": "MERGED"}, "merged"),
+        ("rejected", {"headRefOid": "def"}, "readiness_changed"),
+        ("rejected", {"mergeStateStatus": "DIRTY"}, "readiness_changed"),
+        ("rejected", {}, None),
+        ("rejected", {"gh_error": "gh: Server Error (HTTP 502)"}, None),
+    ],
+)
+def test_merge_reconciles_failed_writes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    delivery: str,
+    live_changes: dict[str, str],
+    expected_status: str | None,
 ) -> None:
     gh_file = _install_fake_gh(tmp_path / "gh", monkeypatch, _gh_pr_state(7, "abc"))
     real_run = subprocess.run
@@ -3639,8 +3654,10 @@ def test_merge_reconciles_uncertain_delivery(
         nonlocal writes
         if args[:3] == ["gh", "pr", "merge"]:
             writes += 1
-            if delivery == "head-mismatch":
-                return subprocess.CompletedProcess(args, 1, "", "head sha mismatch")
+            if delivery == "rejected":
+                state = json.loads(gh_file.read_text())
+                gh_file.write_text(json.dumps({**state, **live_changes}))
+                return subprocess.CompletedProcess(args, 1, "", "gh: Merge rejected (HTTP 422)")
             if writes == 1:
                 if delivery == "after":
                     assert real_run(args, **kwargs).returncode == 0
@@ -3648,7 +3665,8 @@ def test_merge_reconciles_uncertain_delivery(
         return real_run(args, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", run)
-    monkeypatch.setattr(_retry, "interruptible_sleep", lambda _delay, _stop: None)
+    sleeps: list[float] = []
+    monkeypatch.setattr(_retry, "interruptible_sleep", lambda delay, _stop: sleeps.append(delay))
     merge = partial(
         merge_pr_exact_head,
         tmp_path,
@@ -3657,14 +3675,19 @@ def test_merge_reconciles_uncertain_delivery(
         expected_comment_keys=frozenset(),
         excluded_reply_ids={},
     )
-    if delivery == "head-mismatch":
-        with pytest.raises(GitHubError, match="head sha mismatch"):
+    if expected_status is None:
+        with pytest.raises(GitHubError, match="Merge rejected") as error:
             merge()
-        assert writes == 1
+        if "gh_error" in live_changes:
+            assert "HTTP 502" in str(error.value.__cause__)
     else:
         result, _ = merge()
-        assert result.status == "merged"
-        assert writes == (1 if delivery == "after" else 2)
+        assert result.status == expected_status and result.head_sha == "abc"
+        if live_changes.get("state") == "MERGED":
+            assert result.merge_commit_sha == "deadbeef"
+    assert writes == (2 if delivery == "before" else 1)
+    assert sleeps == ([] if delivery == "rejected" else [5])
+    if delivery != "rejected":
         assert json.loads(gh_file.read_text())["merges"] == 1
 
 
