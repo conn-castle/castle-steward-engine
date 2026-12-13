@@ -954,7 +954,8 @@ describe("Markdown and active-wait thread filtering", () => {
       }
       if (url === "/api/devices") return jsonResponse({ self: { name: "Local" }, devices: [{ device_id: "dev-1", name: "Remote", url: remoteUrl }] });
       if (url === "/api/devices/discover") return jsonResponse({ peers: [] });
-      if (url.endsWith("/api/health")) return jsonResponse(url.startsWith(remoteUrl) ? remoteHealth : localHealth);
+      if (url === "/api/health") return jsonResponse(localHealth);
+      if (url === `${remoteUrl}/api/health`) return jsonResponse(remoteHealth);
       if (url.endsWith("/api/workflows")) return jsonResponse({ workflows: [] });
       if (url.includes("/api/jobs?")) return jsonResponse({ jobs: url.startsWith("/") ? [job] : [] });
       if (url.endsWith("/api/waits")) return jsonResponse({
