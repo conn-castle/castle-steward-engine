@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from uuid import uuid4
 
 from pydantic import (
     BaseModel,
@@ -54,7 +55,8 @@ _HTTP_STATUS = re.compile(
     re.IGNORECASE,
 )
 _NETWORK_ERROR = re.compile(
-    r"\b(?:could not resolve (?:host|proxy)|no such host|temporary failure in name resolution|"
+    r"\b(?:could not resolve (?:host(?:name)?|proxy)|no such host|"
+    r"temporary failure in name resolution|"
     r"failed to connect|couldn't connect to server|connection (?:reset|refused|timed out|closed)|"
     r"connection to [^\n]* timed out|network is unreachable|no route to host|"
     r"i/o timeout|operation timed out|context deadline exceeded|tls handshake timeout|"
@@ -235,8 +237,9 @@ class _ReplyPayload(_WireModel):
 
 
 class _RestReply(_ReplyPayload):
-    body: str
+    body: str | None = None
     in_reply_to_id: _PositiveId | None = None
+    user: _Actor | None = None
 
 
 class _RepoMergeMethods(_WireModel):
@@ -337,6 +340,9 @@ def _run_command(
     command = [program, "-C", str(checkout), *args] if program == "git" else [program, *args]
     # Use the operation name in errors without including request bodies or remote arguments.
     label = " ".join((program, *args[: 2 if program == "gh" and args[0] != "api" else 1]))
+    timeout = _COMMAND_TIMEOUT_SECONDS
+    if external:
+        timeout = min(timeout, max(0.0, _retry.deadline.get() - time.monotonic()))
     try:
         proc = subprocess.run(
             command,
@@ -345,21 +351,20 @@ def _run_command(
             capture_output=True,
             text=True,
             check=False,
-            timeout=_COMMAND_TIMEOUT_SECONDS,
+            timeout=timeout,
         )
     except FileNotFoundError as exc:
         raise GitHubError(f"{program} executable or working directory missing for {label}") from exc
     except subprocess.TimeoutExpired as exc:
         error = _TransientGitHubError if external else GitHubError
-        raise error(
-            f"{label} timed out in {checkout} after {_COMMAND_TIMEOUT_SECONDS:.0f}s"
-        ) from exc
+        raise error(f"{label} timed out in {checkout} after {timeout:g}s") from exc
     if proc.returncode:
-        detail = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
-        if external and _is_transient_cli_failure(detail):
-            raise _TransientGitHubError(f"{label} failed in {checkout}: {detail}")
-        if check:
-            raise GitHubError(f"{label} failed in {checkout}: {detail}")
+        # A failed check can return JSON on stdout. Only stderr carries transport diagnostics.
+        transient = external and _is_transient_cli_failure(proc.stderr.strip())
+        if check or transient:
+            detail = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
+            error = _TransientGitHubError if transient else GitHubError
+            raise error(f"{label} failed in {checkout}: {detail}")
     return proc
 
 
@@ -575,9 +580,7 @@ def verify_shipped_pr(
     except GitHubError as exc:
         raise ValueError(str(exc)) from exc
     try:
-        # Keep the separate stdio completion check bounded.
-        attempts = 2 if _retry.current_job.get() is None else _retry.DEFAULT_ATTEMPTS
-        pr = _view_pr(checkout, expected_pr, attempts=attempts)
+        pr = _view_pr(checkout, expected_pr, attempts=2)
     except GitHubError as exc:
         raise ValueError(f"Could not read pull request via gh: {exc}") from exc
 
@@ -799,15 +802,25 @@ def wait_for_readiness(
     check_stop: Callable[[], None] | None = None,
 ) -> PrReadiness:
     """Poll PR readiness while checks or mergeability are pending, up to timeout."""
-    deadline = time.monotonic() + max(0.0, timeout_seconds)
-    with _retry.stop_check.set(check_stop):
+    if timeout_seconds <= 0:
+        with _retry.stop_check.set(check_stop), _retry.attempt_limit.set(1):
+            return pr_readiness(checkout, head, pr_number=pr_number)
+    deadline = min(_retry.deadline.get(), time.monotonic() + timeout_seconds)
+    with _retry.stop_check.set(check_stop), _retry.deadline.set(deadline):
         readiness = pr_readiness(checkout, head, pr_number=pr_number)
         while readiness.pending:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
             _retry.interruptible_sleep(min(max(0.0, poll_seconds), remaining), check_stop)
-            readiness = pr_readiness(checkout, head, pr_number=pr_number)
+            if time.monotonic() >= deadline:
+                break
+            try:
+                readiness = pr_readiness(checkout, head, pr_number=pr_number)
+            except _TransientGitHubError:
+                if time.monotonic() < deadline:
+                    raise
+                break
         return readiness
 
 
@@ -981,13 +994,27 @@ def post_pr_comment_reply(checkout: Path, pr_number: int, comment: PrComment, bo
     endpoint = f"{comments_endpoint}/{parent_id}/replies" if is_thread else comments_endpoint
     # Identify this exact job and feedback version even after a pause before the checkpoint.
     job = _retry.current_job.get()
-    key = f"{job.job_id if job is not None else ''}:{comment.id}:{comment.version}"
+    key = f"{job.job_id if job is not None else uuid4()}:{comment.id}:{comment.version}"
     marker = f"<!-- castle-steward-reply:{hashlib.sha256(key.encode()).hexdigest()} -->"
 
     def find_reply() -> int | None:
+        login = None
         for reply in _fetch_rest_pages(checkout, comments_endpoint, _REST_REPLY_PAGES_ADAPTER):
-            if reply.in_reply_to_id == parent_id and reply.body.rstrip().endswith(marker):
-                return reply.id
+            author = reply.user.login if reply.user is not None else None
+            if (
+                author
+                and reply.in_reply_to_id == parent_id
+                and (reply.body or "").rstrip().endswith(marker)
+            ):
+                if login is None:
+                    viewer = _parse_model(
+                        _run_gh(checkout, "api", "user").stdout, _Actor, "gh api user"
+                    )
+                    if not viewer.login:
+                        raise GitHubError("Could not identify the authenticated GitHub user")
+                    login = viewer.login.casefold()
+                if author.casefold() == login:
+                    return reply.id
         return None
 
     def post_reply() -> int:
@@ -1081,8 +1108,8 @@ def merge_pr_exact_head(
             # A concurrent change can explain the rejection. An unsuccessful lookup
             # leaves the rejection in effect, even if the lookup failed transiently.
             try:
-                view = _view_pr(checkout, pr, attempts=1)
-                result = _reconcile_pr_view(checkout, view, pr, head)
+                with _retry.attempt_limit.set(1):
+                    result = _reconcile_pr_view(checkout, _view_pr(checkout, pr), pr, head)
             except GitHubError as exc:
                 raise rejection from exc
             if result is not None:

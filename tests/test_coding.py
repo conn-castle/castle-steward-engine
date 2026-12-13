@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import stat
@@ -37,6 +38,7 @@ from castle_steward_coding import (
     TaskAssessment,
     prompt_templates,
 )
+from castle_steward_coding import github as coding_github
 from castle_steward_coding import ship as coding_ship
 from castle_steward_coding import worktree as coding_worktree
 from castle_steward_coding.github import (
@@ -49,6 +51,7 @@ from castle_steward_coding.github import (
     fetch_pr_comments,
     is_ignored,
     merge_pr_exact_head,
+    post_pr_comment_reply,
     pr_readiness,
     run_git,
     verify_commit_lineage,
@@ -124,7 +127,6 @@ _ALL_AGENTS: dict[str, AvailableAgent] = {
     "antigravity": AvailableAgent(agent="antigravity", session_mcp=True),
     "claude": AvailableAgent(agent="claude", default_model="opus", session_mcp=True),
     "codex": AvailableAgent(agent="codex", default_model="gpt-6.2-sol", session_mcp=True),
-    "grok": AvailableAgent(agent="grok", default_model="grok-4.7", session_mcp=True),
     "muse": AvailableAgent(agent="muse", default_model="muse-wonder-1.0", session_mcp=True),
 }
 
@@ -217,6 +219,10 @@ def save(data):
     tmp.write_text(json.dumps(data))
     tmp.replace(sf)
 if args[:2] == ["pr", "view"]:
+    if error := st.pop("gh_error_once", None):
+        save(st)
+        sys.stderr.write(error + "\\n")
+        sys.exit(1)
     if st.get("gh_error"):
         sys.stderr.write(f"{{st['gh_error']}}\\n")
         sys.exit(1)
@@ -307,17 +313,23 @@ elif args[:2] == ["pr", "merge"]:
     save(st)
     print("merged")
 elif args[:2] == ["pr", "checks"]:
+    if error := st.get("checks_error"):
+        sys.stderr.write(error + "\\n")
+        sys.exit(1)
     req = st.get("required_checks")
     if req is None:
         sys.stderr.write("no required checks reported\\n")
         sys.exit(1)
     print(json.dumps(req))
+    sys.exit(st.get("checks_exit", 0))
 elif args[:1] == ["api"]:
     rest = args[1:]
     slurp = "--paginate" in rest and "--slurp" in rest
     rest = [a for a in rest if a not in ("--paginate", "--slurp")]
     endpoint = rest[0]
-    if slurp:
+    if endpoint == "user":
+        print(json.dumps({{"login": "pr-owner"}}))
+    elif slurp:
         if endpoint == "graphql":
             pages = st.get("graphql_pages")
             if pages is None:
@@ -328,10 +340,15 @@ elif args[:1] == ["api"]:
         elif endpoint.endswith("/pulls/" + str(st["number"]) + "/reviews"):
             print(json.dumps(st.get("review_pages", [st.get("reviews", [])])))
         elif endpoint.endswith("/pulls/" + str(st["number"]) + "/comments"):
-            print(json.dumps([[{{
+            replies = [{{
                 "id": p["id"], "body": p["body"],
                 "in_reply_to_id": int(p["endpoint"].split("/")[-2]),
-            }} for p in st.get("posted_replies", []) if p["endpoint"].endswith("/replies")]]))
+                "user": {{"login": "pr-owner"}},
+            }} for p in st.get("posted_replies", []) if p["endpoint"].endswith("/replies")]
+            unrelated = [{{"id": 7, "body": None}}]
+            if replies and st.get("reply_error_after_post"):
+                unrelated.append({{**replies[0], "id": 8, "user": {{"login": "someone-else"}}}})
+            print(json.dumps([[*unrelated, *replies]]))
         elif endpoint.endswith("/issues/" + str(st["number"]) + "/comments"):
             print(json.dumps(st.get("issue_comment_pages", [st.get("issue_comments", [])])))
         else:
@@ -569,7 +586,6 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
             by_agent={
                 "claude": QuotaReading(pace_ratio=0.3),
                 "antigravity": QuotaReading(pace_ratio=0.7),
-                "grok": QuotaReading(pace_ratio=0.2),
                 "muse": QuotaReading(pace_ratio=0.6),
             }
         ),
@@ -586,7 +602,7 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
         data = cast(dict[str, Any], st.state)
         assert data["coordination"]["difficulty"] == "medium"
         assert data["assignment"]["coder_profile"] == "sol_high"
-        assert [r["profile"] for r in data["assignment"]["reviewers"]] == ["opus_high", "grok"]
+        assert [r["profile"] for r in data["assignment"]["reviewers"]] == ["opus_high", "muse"]
         attempt = data["pr"]["attempts"][-1]
         assert attempt["context_ref"] == (
             f".agent-layer/cache/steward-engine/{jid}/merge-context-a1.md"
@@ -635,7 +651,7 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
             "prepare_worktree": ["reused"],
             "assign_agents": [
                 "Coder: sol_high (gpt-6.2-sol high) · Simplifier: fable_high (fable high)"
-                " · Reviewers: opus_high (opus high), grok (grok-4.7 xhigh)"
+                " · Reviewers: opus_high (opus high), muse (muse-wonder-1.0 high)"
             ],
             "record_baseline": [f"base `{baseline_sha[:7]}`"],
             "implement": [f"{first} · `1f +1/-0`"],
@@ -653,10 +669,12 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
         finding_ids = [f["id"] for r in code_revs[:2] for f in r["blocking_findings"]]
         assert d["coordinate"][0].body == "small" and d["review_code"][0].body == "nit"
         assert d["prepare_worktree"][0].links == (waits.File(path=repo, label="Worktree"),)
+        # Parallel review events can arrive in a different order from the stored reviews.
         assert {s.details for s in d["review_code"][:2]} == {
             DetailSection(label="Findings (1)", body=f"- `{i}` **blocking** — tighten check")
             for i in finding_ids
         }
+        assert len(d["address_review"]) == 1
         assert d["address_review"][0].details == DetailSection(
             label="Finding dispositions (2)",
             body="\n".join(f"- `{i}` **fixed**" for i in finding_ids),
@@ -1305,17 +1323,17 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
             CodeReview(
                 revision=0,
                 head_sha=full_sha,
-                reviewer="grok",
+                reviewer="muse",
                 approved=False,
                 summary="fix edge",
-                blocking_findings=(Finding(id="grok-0123456-1", text="check bounds"),),
+                blocking_findings=(Finding(id="muse-0123456-1", text="check bounds"),),
                 non_blocking_findings=("code polish",),
             ),
         ],
     )
 
     ar = address_review_prompt(state)
-    assert all(tok in ar for tok in ("grok-0123456-1", "check bounds", "fix edge"))
+    assert all(tok in ar for tok in ("muse-0123456-1", "check bounds", "fix edge"))
     assert "code polish" not in ar
     rc = review_code_prompt(code_item)
     assert f"Task:\n{code_item.task}\n\nCall `submit_code_review`" in rc
@@ -2527,10 +2545,12 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
         eng.reply(jid, w2.wait_id, {"answers": [{"choice": "merge"}]})
         done = eng.run(jid)
         assert done.phase == "completed" and done.state is not None
-        assert (
-            ShipState.model_validate(cast(dict[str, Any], done.state)).deferred_pr_comments() == ()
-        )
+        final_state = ShipState.model_validate(done.state)
+        assert final_state.deferred_pr_comments() == ()
         posted = json.loads(gh_file.read_text())["posted_replies"]
+        assert [item.reply_id for item in final_state.posted_pr_replies] == [
+            item["id"] for item in posted
+        ]
         assert [p["body"].split("\n\n<!-- castle-steward-reply:")[0] for p in posted] == [
             "Deferred. later",
             "In response to https://example.test/r/201:\n\nDisagreed. clear",
@@ -2934,10 +2954,7 @@ def test_role_skills_validation_routing_and_fail_fast(
     handler = _make_coding_handler(repo)
 
     no_sec = {
-        n: i.model_copy(
-            update={"session_mcp": n != "grok", "session_skills": n not in {"grok", "muse"}}
-        )
-        for n, i in _ALL_AGENTS.items()
+        n: i.model_copy(update={"session_skills": n != "muse"}) for n, i in _ALL_AGENTS.items()
     }
     quota = QuotaSnapshot(
         by_agent={"muse": QuotaReading(status="unavailable", reason="timeout", blocked=False)}
@@ -2951,10 +2968,10 @@ def test_role_skills_validation_routing_and_fail_fast(
         state = CodeState.model_validate(done.state)
     assert state.assignment is not None
     cands = {c.profile: c for c in state.assignment.candidates}
-    assert cands["grok"].available == no_sec["grok"]
+    assert cands["muse"].available == no_sec["muse"]
     assert cands["muse"].quota == QuotaReading(status="unavailable", reason="timeout")
     starts = [(c.role, c.allowed_skills) for c in al_sc.calls if not c.is_continue]
-    assert all(c.agent.agent not in {"grok", "muse"} for c in al_sc.calls)
+    assert all(c.agent.agent != "muse" for c in al_sc.calls)
     assert ("orchestrator", ("s0",)) in starts and ("coder", ("s1", "s2")) in starts
     assert sum(1 for role, sk in starts if role == "reviewer" and sk == ()) == 2
 
@@ -3017,15 +3034,11 @@ def _quota_snap(**entries: tuple[bool, float | None]) -> QuotaSnapshot:
     )
 
 
-def test_mid_run_reviewer_fallback_finding_handoff_drop_and_floor(tmp_path: Path) -> None:
-    # 1) Runtime failure swaps immediately (preserving sibling & burning failed family), and a
-    #    proactive round-2 quota block swaps again while handing off orphaned blocking findings.
+def test_mid_run_reviewer_quota_block_hands_off_findings(tmp_path: Path) -> None:
     repo = _init_worktree(tmp_path, "fallback")
     commits = 0
     seen_prior: list[tuple[str, list[str]]] = []
-    quota = _quota_snap(
-        claude=(False, 0.2), antigravity=(False, 0.3), grok=(False, 0.2), muse=(False, 0.8)
-    )
+    quota = _quota_snap(claude=(False, 0.2), antigravity=(False, 0.3), muse=(False, 0.8))
 
     def on_commit(ctx: FakeTurnContext) -> None:
         nonlocal commits
@@ -3033,17 +3046,14 @@ def test_mid_run_reviewer_fallback_finding_handoff_drop_and_floor(tmp_path: Path
         _commit(repo, "a.py", f"v = {commits}\n", f"a{commits}")
         assert not ctx.call_tool("check_done", {}).is_error
 
-    def on_review(ctx: FakeTurnContext) -> FakeTurnOutcome | None:
-        if ctx.agent.agent == "claude":
-            return FakeTurnOutcome(state="failed", error="API error 429")
+    def on_review(ctx: FakeTurnContext) -> None:
         pids = list(cast(list[str], ctx.active_turn.context.get("open_finding_ids", [])))
         seen_prior.append((ctx.agent.agent, pids))
-        findings = ["fix edge"] if commits == 1 and ctx.agent.agent == "grok" else []
+        findings = ["fix edge"] if commits == 1 and ctx.agent.agent == "muse" else []
         assert not ctx.call_tool(
             "submit_code_review",
             {"approved": not findings, "summary": "ok", "blocking_findings": findings},
         ).is_error
-        return None
 
     def on_response(ctx: FakeTurnContext) -> None:
         nonlocal commits, quota
@@ -3054,9 +3064,7 @@ def test_mid_run_reviewer_fallback_finding_handoff_drop_and_floor(tmp_path: Path
             "submit_review_response",
             {"responses": [{"finding_id": f, "disposition": "fixed"} for f in fids]},
         ).is_error
-        quota = _quota_snap(
-            claude=(False, 0.1), antigravity=(False, 0.3), grok=(True, None), muse=(False, 0.9)
-        )
+        quota = _quota_snap(claude=(False, 0.2), antigravity=(False, 0.3), muse=(True, None))
 
     al = _fake_al(
         _make_coding_handler(
@@ -3076,61 +3084,81 @@ def test_mid_run_reviewer_fallback_finding_handoff_drop_and_floor(tmp_path: Path
         assert st.phase == "completed" and st.state is not None
         reloaded = CodeState.model_validate(cast(dict[str, Any], st.state))
         assert reloaded.assignment is not None
-        assert [r.profile for r in reloaded.assignment.reviewers] == ["neon_high", "muse"]
-        assert reloaded.burned_reviewer_agents() == frozenset({"claude"})
-        assert any(agent == "muse" and pids for agent, pids in seen_prior)
+        assert [r.profile for r in reloaded.assignment.reviewers] == ["opus_high", "neon_high"]
+        assert any(agent == "antigravity" and pids for agent, pids in seen_prior)
         assert any(
             isinstance(e, events.JobWarningEvent) and e.code == "reviewer_reassigned"
             for e in eng.events(jid)
         )
-    assert [c.agent.agent for c in al.calls if c.role == "reviewer"].count("grok") == 1
+    assert [c.agent.agent for c in al.calls if c.role == "reviewer"].count("muse") == 1
 
-    # 2) High difficulty (3 reviewers) degrades 3 -> 2 when no 4th family is usable.
-    repo_b = _init_worktree(tmp_path, "drop")
-    al_b = _fake_al(
-        _make_coding_handler(
-            repo_b,
-            difficulty="high",
-            overrides={
-                "submit_code_review": lambda ctx: (
-                    FakeTurnOutcome(state="failed", error="timeout")
-                    if ctx.agent.agent == "grok"
-                    else ctx.call_tool("submit_code_review", {"approved": True, "summary": "ok"})
-                )
-            },
+
+@pytest.mark.parametrize(
+    ("difficulty", "failed_agent", "quota", "expected_reviewers"),
+    [
+        pytest.param(
+            "medium",
+            "claude",
+            _quota_snap(claude=(False, 0.2), antigravity=(False, 0.3), muse=(False, 0.8)),
+            ("muse", "neon_high"),
+            id="replace-and-retry",
         ),
-        quota=_quota_snap(claude=(False, 0.6), grok=(False, 0.2), muse=(True, None)),
-    )
-    with Engine(state_dir=tmp_path / "st-b", agent_layer=al_b, workflows=_WORKFLOWS) as eng:
-        st_b = eng.run(eng.start("code", _base_input(repo_b)).job_id)
-        assert st_b.phase == "completed" and st_b.state is not None
-        state_b = CodeState.model_validate(cast(dict[str, Any], st_b.state))
-        assert state_b.assignment is not None
-        assert [r.profile for r in state_b.assignment.reviewers] == ["sol_high", "opus_high"]
-
-    # 3) < 2 surviving reviewers fails cleanly with the provider error.
-    repo_c = _init_worktree(tmp_path, "floor")
-    al_c = _fake_al(
+        pytest.param(
+            "high",
+            "muse",
+            _quota_snap(claude=(False, 0.6), muse=(False, 0.2)),
+            ("sol_high", "opus_high"),
+            id="drop-to-two",
+        ),
+        pytest.param(
+            "medium",
+            "claude",
+            _quota_snap(claude=(False, 0.2), antigravity=(True, None), muse=(False, 0.3)),
+            None,
+            id="fail-below-two",
+        ),
+    ],
+)
+def test_runtime_reviewer_failure_recovery(
+    tmp_path: Path,
+    difficulty: str,
+    failed_agent: str,
+    quota: QuotaSnapshot,
+    expected_reviewers: tuple[str, ...] | None,
+) -> None:
+    repo = _init_worktree(tmp_path, "reviewer-failure")
+    al = _fake_al(
         _make_coding_handler(
-            repo_c,
-            difficulty="medium",
+            repo,
+            difficulty=difficulty,
             overrides={
                 "submit_code_review": lambda ctx: (
                     FakeTurnOutcome(state="failed", error="API error 429")
-                    if ctx.agent.agent == "claude"
+                    if ctx.agent.agent == failed_agent
                     else ctx.call_tool("submit_code_review", {"approved": True, "summary": "ok"})
                 )
             },
         ),
-        quota=_quota_snap(
-            claude=(False, 0.2), grok=(False, 0.3), antigravity=(True, None), muse=(True, None)
-        ),
+        quota=quota,
     )
-    with (
-        Engine(state_dir=tmp_path / "st-c", agent_layer=al_c, workflows=_WORKFLOWS) as eng,
-        pytest.raises(TurnFailedError, match="API error 429"),
-    ):
-        eng.run(eng.start("code", _base_input(repo_c)).job_id)
+    with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
+        jid = eng.start("code", _base_input(repo)).job_id
+        if expected_reviewers is None:
+            with pytest.raises(TurnFailedError, match="API error 429"):
+                eng.run(jid)
+            return
+        done = eng.run(jid)
+
+    assert done.phase == "completed"
+    state = CodeState.model_validate(done.state)
+    assert state.assignment is not None
+    assert tuple(r.profile for r in state.assignment.reviewers) == expected_reviewers
+    assert sorted(r.reviewer for r in state.code_reviews) == sorted(expected_reviewers)
+    assert state.burned_reviewer_agents() == frozenset({failed_agent})
+    assert state.revisions[0].review_rounds == 1
+    assert sorted(c.agent.agent for c in al.calls if c.role == "reviewer") == sorted(
+        [failed_agent, *(r.agent.agent for r in state.assignment.reviewers)]
+    )
 
 
 def test_cleanup_merged_branch_detaches_in_linked_worktree(
@@ -3510,6 +3538,11 @@ def test_unstable_readiness_ignores_failing_non_required_checks(
     # 3. Fails closed when no required checks exist or a required check failed.
     for tag, expected_substr, extra in (
         ("no-req", "mergeStateStatus is UNSTABLE", {}),
+        (
+            "nonzero-json",
+            "mergeStateStatus is UNSTABLE",
+            {"checks_exit": 8, "required_checks": [{"name": "HTTP 502 regression"}]},
+        ),
         ("empty-req", "mergeStateStatus is UNSTABLE", {"required_checks": []}),
         (
             "req-fail",
@@ -3538,7 +3571,11 @@ def test_unstable_readiness_ignores_failing_non_required_checks(
         ("gh", "API rate limit exceeded (HTTP 403)", True),
         *[("gh", f"HTTP {code}", False) for code in (400, 401, 403, 404, 422)],
         ("gh", FileNotFoundError(), False),
-        ("ls-remote", "Could not resolve host: github.com", True),
+        (
+            "ls-remote",
+            "ssh: Could not resolve hostname github.com: Name or service not known",
+            True,
+        ),
         ("fetch", subprocess.TimeoutExpired("git", 60), True),
         ("rev-parse", subprocess.TimeoutExpired("git", 60), False),
     ],
@@ -3575,6 +3612,44 @@ def test_external_command_retry(
     assert sleeps == ([5] if retries else [])
 
 
+def test_readiness_retries_use_remaining_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sleeps: list[float] = []
+    timeouts: list[float] = []
+    clock = SimpleNamespace(monotonic=lambda: sum(sleeps), sleep=sleeps.append)
+
+    def fail(
+        args: list[str], *, timeout: float, **_kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        timeouts.append(timeout)
+        return subprocess.CompletedProcess(args, 1, "", "HTTP 503")
+
+    monkeypatch.setattr(subprocess, "run", fail)
+    monkeypatch.setattr(_retry, "time", clock)
+    monkeypatch.setattr(coding_github, "time", clock)
+    with pytest.raises(GitHubError, match="HTTP 503"):
+        wait_for_readiness(tmp_path, head="abc", poll_seconds=1, timeout_seconds=6)
+    assert timeouts == [6, 1] and sleeps == [5, 1]
+
+
+def test_jobless_replies_are_separate_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_fake_gh(tmp_path / "gh", monkeypatch, _gh_pr_state(7, "abc"))
+    comment = PrComment(
+        kind="comment",
+        github_id=12,
+        body="Feedback",
+        author="alice",
+        updated_at="2026-01-01T00:00:00Z",
+        url="",
+        required=False,
+    )
+    first = post_pr_comment_reply(tmp_path, 7, comment, "Thanks")
+    assert post_pr_comment_reply(tmp_path, 7, comment, "Thanks") != first
+
+
 @pytest.mark.parametrize("cancel", [False, True])
 def test_external_backoff(monkeypatch: pytest.MonkeyPatch, cancel: bool) -> None:
     sleeps: list[float] = []
@@ -3606,10 +3681,12 @@ def test_external_backoff(monkeypatch: pytest.MonkeyPatch, cancel: bool) -> None
     [
         (502, {}, "merged", 2),
         (502, {"state": "MERGED"}, "merged", 1),
+        (502, {"state": "MERGED", "gh_error_once": "HTTP 503"}, "merged", 1),
         (422, {"state": "MERGED"}, "merged", 1),
         (422, {"headRefOid": "def"}, "readiness_changed", 1),
         (422, {}, None, 1),
         (422, {"gh_error": "HTTP 502"}, None, 1),
+        (422, {"mergeStateStatus": "UNSTABLE", "checks_error": "HTTP 502"}, None, 1),
     ],
 )
 def test_merge_reconciles_failed_writes(
@@ -3640,7 +3717,10 @@ def test_merge_reconciles_failed_writes(
         result, _ = merge()
         assert result.status == status and result.head_sha == "abc"
     assert json.loads(gh_file.read_text())["merge_attempts"] == attempts
-    assert sleeps == ([5] if code == 502 else [])
+    expected_sleeps = [5] if code == 502 else []
+    if "gh_error_once" in changes:
+        expected_sleeps.append(10)
+    assert sleeps == expected_sleeps
 
 
 def test_merge_pr_exact_head_auto_detects_allowed_merge_methods(
@@ -3891,6 +3971,45 @@ def test_worktree_collisions_and_branch_validation(tmp_path: Path) -> None:
     no_origin = _init_repo(tmp_path, "no-origin", checkout_branch=None)
     with pytest.raises(GitHubError, match="no 'origin' remote"):
         create_worktree(no_origin, branch_name="feat/x", job_id=uuid4())
+
+
+def test_worktree_releases_repo_lock_during_remote_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from uuid import uuid4
+
+    repo, _ = _init_repo_with_origin(tmp_path, "retry-fetch")
+    real_run = subprocess.run
+    fetches = 0
+
+    def run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal fetches
+        if args[0] == "git" and args[3:4] == ["fetch"]:
+            fetches += 1
+            if fetches == 1:
+                return subprocess.CompletedProcess(args, 1, "", "connection reset by peer")
+        return real_run(args, **kwargs)
+
+    def take_lock(_delay: float, _stop: Callable[[], None] | None) -> None:
+        fd = os.open(repo, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _git(repo, "branch", "feat/retrying")
+        finally:
+            os.close(fd)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(_retry, "interruptible_sleep", take_lock)
+    job_id = uuid4()
+    result = coding_worktree.create_linked_worktree(
+        repo,
+        branch_name="feat/retrying",
+        job_id=job_id,
+        claim_path=lambda _: None,
+        claimed_path=lambda: None,
+        check_stop=lambda: None,
+    )
+    assert result.name == f"feat-retrying-{job_id.hex[:8]}" and fetches == 2
 
 
 def test_concurrent_jobs_share_repo_root_and_lock_effective_worktrees(tmp_path: Path) -> None:

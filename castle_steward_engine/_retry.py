@@ -19,6 +19,10 @@ from castle_steward_engine.workflow import JobInfo
 DEFAULT_ATTEMPTS = 17
 current_job: ContextVar[JobInfo | None] = ContextVar("external_retry_job", default=None)
 stop_check: ContextVar[Callable[[], None] | None] = ContextVar("external_retry_stop", default=None)
+attempt_limit: ContextVar[int] = ContextVar(
+    "external_retry_attempt_limit", default=DEFAULT_ATTEMPTS
+)
+deadline: ContextVar[float] = ContextVar("external_retry_deadline", default=float("inf"))
 logger = logging.getLogger(__name__)
 _RATE_LIMIT = re.compile(
     r"\b(?:rate[- ]limit(?:s)? (?:exceeded|reached)|exceeded [^.\n]*rate[- ]limit|"
@@ -65,6 +69,18 @@ def interruptible_sleep(delay: float, check_stop: Callable[[], None] | None) -> 
         time.sleep(min(remaining, 0.2))
 
 
+def _report_retry(job: JobInfo | None, operation: str, attempt: int, wait: float) -> None:
+    message = f"Temporary failure in {operation}. Retrying in {wait:g}s."
+    if job is None:
+        logger.warning("%s", message)
+    else:
+        job.warn(
+            "external_retry",
+            message,
+            details={"operation": operation, "attempt": attempt, "delay_seconds": wait},
+        )
+
+
 def retry_external[T](
     operation: str,
     run: Callable[[], T],
@@ -78,32 +94,36 @@ def retry_external[T](
     """Retry transient failures, optionally checking a write's outcome before replay."""
     job = current_job.get()
     check_stop = check_stop or stop_check.get() or (job.check_stop if job is not None else None)
+    attempts = min(attempts, attempt_limit.get())
     delay = min(initial_delay, max_delay)
+    pending_reconciliation = False
     for attempt in range(1, attempts + 1):
         if check_stop is not None:
             check_stop()
         try:
+            if pending_reconciliation and reconcile is not None:
+                with attempt_limit.set(1):
+                    result = reconcile()
+                if result is not None:
+                    return result
+                pending_reconciliation = False
             return run()
-        except TransientExternalError:
-            last_attempt = attempt == attempts
-            if not last_attempt:
-                message = f"Temporary failure in {operation}. Retrying in {delay:g}s."
-                if job is None:
-                    logger.warning("%s", message)
-                else:
-                    job.warn(
-                        "external_retry",
-                        message,
-                        details={
-                            "operation": operation,
-                            "attempt": attempt + 1,
-                            "delay_seconds": delay,
-                        },
-                    )
-                interruptible_sleep(delay, check_stop)
-                delay = min(delay * 2, max_delay)
-            if reconcile is not None and (result := reconcile()) is not None:
-                return result
-            if last_attempt:
+        except TransientExternalError as exc:
+            remaining = deadline.get() - time.monotonic()
+            if remaining <= 0:
                 raise
+            if attempt == attempts:
+                if not pending_reconciliation and reconcile is not None:
+                    with attempt_limit.set(1):
+                        result = reconcile()
+                    if result is not None:
+                        return result
+                raise
+            pending_reconciliation = reconcile is not None
+            wait = min(max(delay, exc.retry_after), remaining)
+            _report_retry(job, operation, attempt + 1, wait)
+            interruptible_sleep(wait, check_stop)
+            if time.monotonic() >= deadline.get():
+                raise
+            delay = min(delay * 2, max_delay)
     raise ValueError("attempts must be positive")

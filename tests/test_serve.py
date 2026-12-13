@@ -546,9 +546,13 @@ def test_dashboard_static_ui_and_api_404(tmp_path: Path) -> None:
         root = client.get("/")
         assert root.status_code == 200
         assert "text/html" in root.headers["content-type"]
-        assert root.headers["cache-control"] == "no-cache"
+        assert root.headers["cache-control"] == "no-store"
         assert root.headers["x-frame-options"] == "DENY"
         assert "frame-ancestors 'none'" in root.headers["content-security-policy"]
+
+        index = client.get("/index.html", headers={"If-None-Match": root.headers["etag"]})
+        assert index.status_code == 200
+        assert index.headers["cache-control"] == "no-store"
 
         css_paths = re.findall(r'href="(/assets/[^"]+\.css)"', root.text)
         js_paths = re.findall(r'src="(/assets/[^"]+\.js)"', root.text)

@@ -107,6 +107,12 @@ stew-engine rollback
   any non-`None` fields from per-job `input.config` (`CodingConfigOverrides`) on top of those
   defaults (`allowed_skills` merges per role where explicit `null` clears that role; `routing`
   replaces the full `RoutingPolicy`), and checkpoints the resolved `CodingConfig` on the job.
+- **Upgrading routing configuration:** Remove `profiles.grok`, `low_grok_max_ratio`, and
+  `low_codex_min_ratio` from `STEW_ENGINE_CODING_ROUTING` JSON and any per-job `input.config.routing`
+  overrides. Low-difficulty routing now uses the shared on-budget pace threshold of `1.0`.
+  Finish queued and in-progress coding jobs before upgrading an unversioned installation, including
+  an editable checkout. Versioned installations continue active jobs on the engine version recorded
+  when the job started.
 - **Per-role skill scoping:** `CodingConfig.allowed_skills` (`RoleSkills`, configurable via
   `STEW_ENGINE_CODING_ALLOWED_SKILLS` JSON) passes repository skill allowlists through to
   `al dispatch start` for `orchestrator`, `coder`, and `reviewer` with tri-state semantics per role:

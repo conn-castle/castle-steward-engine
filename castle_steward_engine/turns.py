@@ -736,7 +736,16 @@ def execute_turn(
     latest_turn = store.get_latest_turn(job_id, turn_key)
 
     if latest_turn is not None and latest_turn.status == TurnStatus.COMPLETED:
-        return latest_turn.prompt_file.parent, None
+        turn_dir = latest_turn.prompt_file.parent
+        if store.has_turn_completed_event(latest_turn):
+            return turn_dir, None
+        session = require_session(store, job_id, turn.session, turn_key)
+        usage = (
+            TurnUsage.model_validate_json(latest_turn.usage_json)
+            if latest_turn.usage_json
+            else None
+        )
+        return turn_dir, ExecutedTurn(session, latest_turn, usage)
     if latest_turn is not None and latest_turn.status == TurnStatus.RUNNING:
         session = require_session(store, job_id, turn.session, turn_key)
         _cancel_if_inactive(context, session, latest_turn)

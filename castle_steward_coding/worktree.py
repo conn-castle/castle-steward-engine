@@ -193,38 +193,48 @@ def create_linked_worktree(
         (branch, repo_root / _WORKTREES_REL_DIR / branch.replace("/", "-"))
         for branch in (branch_name, f"{branch_name}-{job_id.hex[:8]}")
     ]
-    with _repo_lock(repo_root, check_stop), _retry.stop_check.set(check_stop):
-        if (claimed := claimed_path()) is not None:
-            candidates.sort(key=lambda candidate: candidate[1].resolve() != claimed)
-            branch, path = candidates[0]
-            if (
-                path.exists()
-                and path.resolve() == claimed
-                and _can_reuse_claimed_worktree(path, branch, repo_root)
-            ):
-                return path
 
-        default_branch = _origin_default_branch(repo_root)
-        start_ref = f"refs/remotes/origin/{default_branch}"
-        run_git(repo_root, "fetch", "origin", f"+refs/heads/{default_branch}:{start_ref}")
-        for branch, path in candidates:
-            if (
-                os.path.lexists(path)
-                or _local_branch_exists(repo_root, branch)
-                or _origin_branch_exists(repo_root, branch)
-            ):
-                continue
-            try:
-                claim_path(path)
-            except JobStateError:
-                continue
-            path.parent.mkdir(parents=True, exist_ok=True)
-            run_git(repo_root, "worktree", "add", "--no-track", "-b", branch, str(path), start_ref)
-            return path
-    raise GitHubError(
-        f"Cannot create worktree: branch {branch!r} or directory {path} already exists "
-        "or is locked by another job"
-    )
+    def create() -> Path:
+        with _repo_lock(repo_root, check_stop), _retry.attempt_limit.set(1):
+            ordered = candidates
+            if (claimed := claimed_path()) is not None:
+                ordered = sorted(
+                    candidates, key=lambda candidate: candidate[1].resolve() != claimed
+                )
+                branch, path = ordered[0]
+                if (
+                    path.exists()
+                    and path.resolve() == claimed
+                    and _can_reuse_claimed_worktree(path, branch, repo_root)
+                ):
+                    return path
+
+            default_branch = _origin_default_branch(repo_root)
+            start_ref = f"refs/remotes/origin/{default_branch}"
+            run_git(repo_root, "fetch", "origin", f"+refs/heads/{default_branch}:{start_ref}")
+            for branch, path in ordered:
+                if (
+                    os.path.lexists(path)
+                    or _local_branch_exists(repo_root, branch)
+                    or _origin_branch_exists(repo_root, branch)
+                ):
+                    continue
+                try:
+                    claim_path(path)
+                except JobStateError:
+                    continue
+                path.parent.mkdir(parents=True, exist_ok=True)
+                run_git(
+                    repo_root, "worktree", "add", "--no-track", "-b", branch, str(path), start_ref
+                )
+                return path
+        raise GitHubError(
+            f"Cannot create worktree: branch {branch!r} or directory {path} already exists "
+            "or is locked by another job"
+        )
+
+    with _retry.stop_check.set(check_stop):
+        return _retry.retry_external("prepare linked worktree", create)
 
 
 def _deletable_merged_branch(repo: Path, pr: int) -> str | None:

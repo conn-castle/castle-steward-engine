@@ -13,12 +13,14 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable
 from concurrent.futures import CancelledError
+from contextlib import suppress
+from email.message import Message
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from castle_steward_engine._retry import (
-    is_rate_limit,
     is_transient_http,
     is_transient_network_error,
     retry_external,
@@ -45,6 +47,18 @@ DEFAULT_RELEASE_URL = (
 )
 DEFAULT_UPDATE_INTERVAL_SECONDS = 900.0
 _SHA256_RE = re.compile(r"sha256:([0-9a-fA-F]{64})")
+
+
+def _rate_limit_delay(headers: Message) -> float:
+    if retry_after := headers.get("Retry-After"):
+        with suppress(ValueError, OverflowError):
+            return max(0.0, float(int(retry_after)))
+        with suppress(ValueError, OverflowError, OSError):
+            return max(0.0, parsedate_to_datetime(retry_after).timestamp() - time.time())
+    if headers.get("X-RateLimit-Remaining") == "0":
+        with suppress(ValueError, OverflowError):
+            return max(0.0, int(headers.get("X-RateLimit-Reset", "")) - time.time())
+    return 60.0
 
 
 class _ValidatingRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -144,6 +158,7 @@ class Updater:
         self._rejected_version: str | None = None
         self._restart_signaled = False
         self._stop_event = threading.Event()
+        self._rate_limited_until = 0.0
         self._wake_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._unsub: Callable[[], None] | None = None
@@ -180,17 +195,22 @@ class Updater:
                 with exc:
                     if exc.code == 304 and req.has_header("If-none-match"):
                         return None
-                    rate_limited = exc.code == 403 and (
-                        exc.headers.get("X-RateLimit-Remaining") == "0"
-                        or exc.headers.get("Retry-After") is not None
-                        or is_rate_limit(exc.read(4096).decode(errors="replace"))
+                    headers = exc.headers or Message()
+                    rate_limited = exc.code == 429 or (
+                        exc.code == 403
+                        and (
+                            headers.get("X-RateLimit-Remaining") == "0"
+                            or headers.get("Retry-After") is not None
+                        )
                     )
-                    error = (
-                        TransientExternalError
-                        if is_transient_http(exc.code, rate_limited=rate_limited)
-                        else EngineError
-                    )
-                    raise error(f"{label} failed (HTTP {exc.code}): {exc.reason}") from exc
+                    message = f"{label} failed (HTTP {exc.code}): {exc.reason}"
+                    if rate_limited:
+                        delay = _rate_limit_delay(headers)
+                        self._rate_limited_until = time.monotonic() + delay
+                        raise TransientExternalError(message, retry_after=delay) from exc
+                    if is_transient_http(exc.code):
+                        raise TransientExternalError(message) from exc
+                    raise EngineError(message) from exc
             except (OSError, EOFError, http.client.HTTPException) as exc:
                 error = TransientExternalError if is_transient_network_error(exc) else EngineError
                 raise error(f"{label} failed: {exc}") from exc
@@ -321,6 +341,7 @@ class Updater:
         """Fetch latest release, stage/drain/cutover as needed, and prune unused versions."""
         if self._restart_signaled:
             return True
+        cancelled = False
         try:
             release = self._fetch_release()
             self._check_stop()
@@ -330,8 +351,9 @@ class Updater:
         except CancelledError:
             if not self._stop_event.is_set():
                 raise
+            cancelled = True
         finally:
-            if not self._restart_signaled and not self._stop_event.is_set():
+            if not self._restart_signaled and not cancelled:
                 self._prune()
         return self._restart_signaled
 
@@ -348,7 +370,9 @@ class Updater:
             except Exception:
                 logger.exception("Auto-updater cycle failed")
             if should_poll:
-                next_poll_at = time.monotonic() + self._interval_seconds
+                next_poll_at = max(
+                    time.monotonic() + self._interval_seconds, self._rate_limited_until
+                )
             if self._stop_event.is_set() or self._restart_signaled:
                 return
             self._wake_event.wait(timeout=max(0.0, next_poll_at - time.monotonic()))

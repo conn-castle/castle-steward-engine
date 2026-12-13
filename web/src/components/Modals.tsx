@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 import { fetchDiscoverPeers } from "../api";
 import { jobTitle, shortId } from "../format";
 import type { DiscoveredPeer } from "../types";
@@ -17,7 +17,9 @@ export function ModalHost({
   devices,
   modalError,
   submittingModal,
+  updateBanner,
   onClose,
+  onEditDevice,
   onAddDevice,
   onRemoveDevice,
   onConfirmAbandon,
@@ -26,13 +28,13 @@ export function ModalHost({
   devices: DeviceInfo[];
   modalError: string;
   submittingModal: boolean;
+  updateBanner: ReactNode;
   onClose: () => void;
-  onAddDevice: (name: string, url: string) => Promise<boolean>;
+  onEditDevice: (name: string, url: string) => void;
+  onAddDevice: (name: string, url: string) => Promise<void>;
   onRemoveDevice: (deviceId: string) => Promise<void>;
   onConfirmAbandon: (deviceId: string, jobId: string) => Promise<void>;
 }) {
-  const [deviceName, setDeviceName] = useState("");
-  const [deviceUrl, setDeviceUrl] = useState("");
   const [peers, setPeers] = useState<DiscoveredPeer[] | null>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
   const cancelBtnRef = useRef<HTMLButtonElement>(null);
@@ -114,8 +116,6 @@ export function ModalHost({
   useEffect(() => {
     if (!isManageDevices) {
       setPeers(null);
-      setDeviceName("");
-      setDeviceUrl("");
       return;
     }
     let cancelled = false;
@@ -149,6 +149,7 @@ export function ModalHost({
         aria-labelledby={titleId}
         tabIndex={-1}
       >
+        {updateBanner}
         {modal.kind === "view_artifact" && (
           <>
             <h3 id={titleId}>{modal.label || modal.name}</h3>
@@ -239,6 +240,7 @@ export function ModalHost({
                         type="button"
                         className="text-btn danger"
                         aria-label={`Remove ${dev.name}`}
+                        disabled={submittingModal}
                         onClick={() => void onRemoveDevice(dev.id)}
                       >
                         Remove
@@ -261,14 +263,8 @@ export function ModalHost({
                       key={p.url}
                       type="button"
                       className="discover-btn"
-                      onClick={() =>
-                        void onAddDevice(p.name, p.url).then((ok) => {
-                          if (ok) {
-                            setDeviceName("");
-                            setDeviceUrl("");
-                          }
-                        })
-                      }
+                      disabled={submittingModal}
+                      onClick={() => void onAddDevice(p.name, p.url)}
                     >
                       <span className="nav-label">
                         <span className={`dev-dot ${p.online ? "live" : "offline"}`} />
@@ -287,15 +283,10 @@ export function ModalHost({
               className="wait-form-col"
               onSubmit={(e) => {
                 e.preventDefault();
-                const name = deviceName.trim();
-                const url = deviceUrl.trim();
+                const name = modal.name.trim();
+                const url = modal.url.trim();
                 if (!name || !url) return;
-                void onAddDevice(name, url).then((ok) => {
-                  if (ok) {
-                    setDeviceName("");
-                    setDeviceUrl("");
-                  }
-                });
+                void onAddDevice(name, url);
               }}
             >
               <div className="field-group">
@@ -309,8 +300,8 @@ export function ModalHost({
                   placeholder="Display name (e.g. MacBook)"
                   autoComplete="off"
                   required
-                  value={deviceName}
-                  onChange={(e) => setDeviceName(e.target.value)}
+                  value={modal.name}
+                  onChange={(e) => onEditDevice(e.target.value, modal.url)}
                 />
               </div>
               <div className="field-group">
@@ -323,8 +314,8 @@ export function ModalHost({
                   placeholder="Origin URL (e.g. https://laptop.example.ts.net)"
                   autoComplete="off"
                   required
-                  value={deviceUrl}
-                  onChange={(e) => setDeviceUrl(e.target.value)}
+                  value={modal.url}
+                  onChange={(e) => onEditDevice(modal.name, e.target.value)}
                 />
               </div>
               <div className="dock-error" role="alert">
