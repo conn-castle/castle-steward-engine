@@ -261,7 +261,7 @@ class CodeReview(BaseModel):
 
     revision: int = Field(ge=0)  # Code revision index active during review
     head_sha: NonBlankStr  # Reviewed commit SHA
-    reviewer: NonBlankStr  # Assigned reviewer profile name (e.g., opus_high, grok)
+    reviewer: NonBlankStr  # Assigned reviewer profile name (e.g., opus_high, muse)
     approved: bool  # Whether the reviewer approved without blocking concerns
     summary: NonBlankStr  # Concise code review summary
     blocking_findings: tuple[Finding, ...] = ()  # Carried still-blocking and newly minted findings

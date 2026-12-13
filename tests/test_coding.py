@@ -120,7 +120,6 @@ _ALL_AGENTS: dict[str, AvailableAgent] = {
     "antigravity": AvailableAgent(agent="antigravity", session_mcp=True),
     "claude": AvailableAgent(agent="claude", default_model="opus", session_mcp=True),
     "codex": AvailableAgent(agent="codex", default_model="gpt-6.2-sol", session_mcp=True),
-    "grok": AvailableAgent(agent="grok", default_model="grok-4.7", session_mcp=True),
     "muse": AvailableAgent(agent="muse", default_model="muse-wonder-1.0", session_mcp=True),
 }
 
@@ -550,7 +549,6 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
             by_agent={
                 "claude": QuotaReading(pace_ratio=0.3),
                 "antigravity": QuotaReading(pace_ratio=0.7),
-                "grok": QuotaReading(pace_ratio=0.2),
                 "muse": QuotaReading(pace_ratio=0.6),
             }
         ),
@@ -567,7 +565,7 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
         data = cast(dict[str, Any], st.state)
         assert data["coordination"]["difficulty"] == "medium"
         assert data["assignment"]["coder_profile"] == "sol_high"
-        assert [r["profile"] for r in data["assignment"]["reviewers"]] == ["opus_high", "grok"]
+        assert [r["profile"] for r in data["assignment"]["reviewers"]] == ["opus_high", "muse"]
         attempt = data["pr"]["attempts"][-1]
         assert attempt["context_ref"] == (
             f".agent-layer/cache/steward-engine/{jid}/merge-context-a1.md"
@@ -616,7 +614,7 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
             "prepare_worktree": ["reused"],
             "assign_agents": [
                 "Coder: sol_high (gpt-6.2-sol high) · Simplifier: fable_high (fable high)"
-                " · Reviewers: opus_high (opus high), grok (grok-4.7 xhigh)"
+                " · Reviewers: opus_high (opus high), muse (muse-wonder-1.0 high)"
             ],
             "record_baseline": [f"base `{baseline_sha[:7]}`"],
             "implement": [f"{first} · `1f +1/-0`"],
@@ -634,22 +632,16 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
         finding_ids = [f["id"] for r in code_revs[:2] for f in r["blocking_findings"]]
         assert d["coordinate"][0].body == "small" and d["review_code"][0].body == "nit"
         assert d["prepare_worktree"][0].links == (waits.File(path=repo, label="Worktree"),)
-        assert [
-            s.model_dump(include={"details"}) for s in (d["review_code"][0], *d["address_review"])
-        ] == [
-            {
-                "details": {
-                    "label": "Findings (1)",
-                    "body": f"- `{finding_ids[0]}` **blocking** — tighten check",
-                }
-            },
-            {
-                "details": {
-                    "label": "Finding dispositions (2)",
-                    "body": "\n".join(f"- `{i}` **fixed**" for i in finding_ids),
-                }
-            },
-        ]
+        review_details = [s.details for s in d["review_code"][:2]]
+        assert all(
+            details is not None and details.label == "Findings (1)" for details in review_details
+        )
+        assert sorted(details.body for details in review_details if details is not None) == sorted(
+            f"- `{i}` **blocking** — tighten check" for i in finding_ids
+        )
+        dispositions = d["address_review"][0].details
+        assert dispositions is not None and dispositions.label == "Finding dispositions (2)"
+        assert dispositions.body == "\n".join(f"- `{i}` **fixed**" for i in finding_ids)
         pr_url = AnyHttpUrl("https://example.test/pr/42")
         assert d["check_readiness"][0].links == (waits.Link(url=pr_url, label="PR #42"),)
         assert d["verify_merge"][0].links == (waits.Link(url=pr_url, label="PR #42 merged"),)
@@ -1290,17 +1282,17 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
             CodeReview(
                 revision=0,
                 head_sha=full_sha,
-                reviewer="grok",
+                reviewer="muse",
                 approved=False,
                 summary="fix edge",
-                blocking_findings=(Finding(id="grok-0123456-1", text="check bounds"),),
+                blocking_findings=(Finding(id="muse-0123456-1", text="check bounds"),),
                 non_blocking_findings=("code polish",),
             ),
         ],
     )
 
     ar = address_review_prompt(state)
-    assert all(tok in ar for tok in ("grok-0123456-1", "check bounds", "fix edge"))
+    assert all(tok in ar for tok in ("muse-0123456-1", "check bounds", "fix edge"))
     assert "code polish" not in ar
     rc = review_code_prompt(code_item)
     assert f"Task:\n{code_item.task}\n\nCall `submit_code_review`" in rc
@@ -2910,10 +2902,7 @@ def test_role_skills_validation_routing_and_fail_fast(
     handler = _make_coding_handler(repo)
 
     no_sec = {
-        n: i.model_copy(
-            update={"session_mcp": n != "grok", "session_skills": n not in {"grok", "muse"}}
-        )
-        for n, i in _ALL_AGENTS.items()
+        n: i.model_copy(update={"session_skills": n != "muse"}) for n, i in _ALL_AGENTS.items()
     }
     quota = QuotaSnapshot(
         by_agent={"muse": QuotaReading(status="unavailable", reason="timeout", blocked=False)}
@@ -2927,10 +2916,10 @@ def test_role_skills_validation_routing_and_fail_fast(
         state = CodeState.model_validate(done.state)
     assert state.assignment is not None
     cands = {c.profile: c for c in state.assignment.candidates}
-    assert cands["grok"].available == no_sec["grok"]
+    assert cands["muse"].available == no_sec["muse"]
     assert cands["muse"].quota == QuotaReading(status="unavailable", reason="timeout")
     starts = [(c.role, c.allowed_skills) for c in al_sc.calls if not c.is_continue]
-    assert all(c.agent.agent not in {"grok", "muse"} for c in al_sc.calls)
+    assert all(c.agent.agent != "muse" for c in al_sc.calls)
     assert ("orchestrator", ("s0",)) in starts and ("coder", ("s1", "s2")) in starts
     assert sum(1 for role, sk in starts if role == "reviewer" and sk == ()) == 2
 
@@ -2994,14 +2983,11 @@ def _quota_snap(**entries: tuple[bool, float | None]) -> QuotaSnapshot:
 
 
 def test_mid_run_reviewer_fallback_finding_handoff_drop_and_floor(tmp_path: Path) -> None:
-    # 1) Runtime failure swaps immediately (preserving sibling & burning failed family), and a
-    #    proactive round-2 quota block swaps again while handing off orphaned blocking findings.
+    # 1) A round-2 quota block swaps reviewers and hands off orphaned blocking findings.
     repo = _init_worktree(tmp_path, "fallback")
     commits = 0
     seen_prior: list[tuple[str, list[str]]] = []
-    quota = _quota_snap(
-        claude=(False, 0.2), antigravity=(False, 0.3), grok=(False, 0.2), muse=(False, 0.8)
-    )
+    quota = _quota_snap(claude=(False, 0.2), antigravity=(False, 0.3), muse=(False, 0.8))
 
     def on_commit(ctx: FakeTurnContext) -> None:
         nonlocal commits
@@ -3009,17 +2995,14 @@ def test_mid_run_reviewer_fallback_finding_handoff_drop_and_floor(tmp_path: Path
         _commit(repo, "a.py", f"v = {commits}\n", f"a{commits}")
         assert not ctx.call_tool("check_done", {}).is_error
 
-    def on_review(ctx: FakeTurnContext) -> FakeTurnOutcome | None:
-        if ctx.agent.agent == "claude":
-            return FakeTurnOutcome(state="failed", error="API error 429")
+    def on_review(ctx: FakeTurnContext) -> None:
         pids = list(cast(list[str], ctx.active_turn.context.get("open_finding_ids", [])))
         seen_prior.append((ctx.agent.agent, pids))
-        findings = ["fix edge"] if commits == 1 and ctx.agent.agent == "grok" else []
+        findings = ["fix edge"] if commits == 1 and ctx.agent.agent == "muse" else []
         assert not ctx.call_tool(
             "submit_code_review",
             {"approved": not findings, "summary": "ok", "blocking_findings": findings},
         ).is_error
-        return None
 
     def on_response(ctx: FakeTurnContext) -> None:
         nonlocal commits, quota
@@ -3030,9 +3013,7 @@ def test_mid_run_reviewer_fallback_finding_handoff_drop_and_floor(tmp_path: Path
             "submit_review_response",
             {"responses": [{"finding_id": f, "disposition": "fixed"} for f in fids]},
         ).is_error
-        quota = _quota_snap(
-            claude=(False, 0.1), antigravity=(False, 0.3), grok=(True, None), muse=(False, 0.9)
-        )
+        quota = _quota_snap(claude=(False, 0.2), antigravity=(False, 0.3), muse=(True, None))
 
     al = _fake_al(
         _make_coding_handler(
@@ -3052,16 +3033,15 @@ def test_mid_run_reviewer_fallback_finding_handoff_drop_and_floor(tmp_path: Path
         assert st.phase == "completed" and st.state is not None
         reloaded = CodeState.model_validate(cast(dict[str, Any], st.state))
         assert reloaded.assignment is not None
-        assert [r.profile for r in reloaded.assignment.reviewers] == ["neon_high", "muse"]
-        assert reloaded.burned_reviewer_agents() == frozenset({"claude"})
-        assert any(agent == "muse" and pids for agent, pids in seen_prior)
+        assert [r.profile for r in reloaded.assignment.reviewers] == ["opus_high", "neon_high"]
+        assert any(agent == "antigravity" and pids for agent, pids in seen_prior)
         assert any(
             isinstance(e, events.JobWarningEvent) and e.code == "reviewer_reassigned"
             for e in eng.events(jid)
         )
-    assert [c.agent.agent for c in al.calls if c.role == "reviewer"].count("grok") == 1
+    assert [c.agent.agent for c in al.calls if c.role == "reviewer"].count("muse") == 1
 
-    # 2) High difficulty (3 reviewers) degrades 3 -> 2 when no 4th family is usable.
+    # 2) High difficulty drops from three reviewers to two after a runtime failure.
     repo_b = _init_worktree(tmp_path, "drop")
     al_b = _fake_al(
         _make_coding_handler(
@@ -3070,12 +3050,12 @@ def test_mid_run_reviewer_fallback_finding_handoff_drop_and_floor(tmp_path: Path
             overrides={
                 "submit_code_review": lambda ctx: (
                     FakeTurnOutcome(state="failed", error="timeout")
-                    if ctx.agent.agent == "grok"
+                    if ctx.agent.agent == "muse"
                     else ctx.call_tool("submit_code_review", {"approved": True, "summary": "ok"})
                 )
             },
         ),
-        quota=_quota_snap(claude=(False, 0.6), grok=(False, 0.2), muse=(True, None)),
+        quota=_quota_snap(claude=(False, 0.6), muse=(False, 0.2)),
     )
     with Engine(state_dir=tmp_path / "st-b", agent_layer=al_b, workflows=_WORKFLOWS) as eng:
         st_b = eng.run(eng.start("code", _base_input(repo_b)).job_id)
@@ -3083,6 +3063,7 @@ def test_mid_run_reviewer_fallback_finding_handoff_drop_and_floor(tmp_path: Path
         state_b = CodeState.model_validate(cast(dict[str, Any], st_b.state))
         assert state_b.assignment is not None
         assert [r.profile for r in state_b.assignment.reviewers] == ["sol_high", "opus_high"]
+        assert state_b.burned_reviewer_agents() == frozenset({"muse"})
 
     # 3) < 2 surviving reviewers fails cleanly with the provider error.
     repo_c = _init_worktree(tmp_path, "floor")
@@ -3098,9 +3079,7 @@ def test_mid_run_reviewer_fallback_finding_handoff_drop_and_floor(tmp_path: Path
                 )
             },
         ),
-        quota=_quota_snap(
-            claude=(False, 0.2), grok=(False, 0.3), antigravity=(True, None), muse=(True, None)
-        ),
+        quota=_quota_snap(claude=(False, 0.2), antigravity=(True, None), muse=(False, 0.3)),
     )
     with (
         Engine(state_dir=tmp_path / "st-c", agent_layer=al_c, workflows=_WORKFLOWS) as eng,
