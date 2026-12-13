@@ -41,7 +41,6 @@ class AgentProfiles(BaseModel):
     neon_high: AgentSpec = AgentSpec(agent="antigravity", model="gemini-4-neon-high")
     neon_xhigh: AgentSpec = AgentSpec(agent="antigravity", model="gemini-4-neon-xhigh")
     hydrogen_xhigh: AgentSpec = AgentSpec(agent="antigravity", model="gemini-4-hydrogen-xhigh")
-    grok: AgentSpec = AgentSpec(agent="grok", model="grok-4.7", reasoning_effort="xhigh")
     muse: AgentSpec = AgentSpec(agent="muse", model="muse-wonder-1.0", reasoning_effort="high")
 
 
@@ -51,8 +50,6 @@ class RoutingPolicy(BaseModel):
     model_config = _ROUTING_MODEL_CONFIG
 
     profiles: AgentProfiles = Field(default_factory=AgentProfiles)
-    low_grok_max_ratio: float = Field(default=0.4, gt=0.0, allow_inf_nan=False)
-    low_codex_min_ratio: float = Field(default=1.0, gt=0.0, allow_inf_nan=False)
     medium_codex_max_ratio: float = Field(default=1.2, gt=0.0, allow_inf_nan=False)
     high_fable_max_ratio: float = Field(default=0.5, gt=0.0, allow_inf_nan=False)
 
@@ -117,16 +114,20 @@ def _coder_steps(difficulty: Difficulty, policy: RoutingPolicy) -> tuple[_CoderS
     p = policy.profiles
     if difficulty == "low":
         return (
-            _CoderStep("sol_high", p.sol_high, max_ratio=policy.low_codex_min_ratio),
+            _CoderStep("sol_high", p.sol_high, max_ratio=ON_BUDGET_PACE_RATIO),
             _CoderStep(
-                "grok",
-                p.grok,
-                max_ratio=policy.low_grok_max_ratio,
-                strict=True,
+                "opus_high",
+                p.opus_high,
+                max_ratio=ON_BUDGET_PACE_RATIO,
+                allow_unknown=False,
+            ),
+            _CoderStep(
+                "neon_high",
+                p.neon_high,
+                max_ratio=ON_BUDGET_PACE_RATIO,
                 allow_unknown=False,
             ),
             _CoderStep("sol_high", p.sol_high),
-            _CoderStep("grok", p.grok),
             _CoderStep("opus_high", p.opus_high),
             _CoderStep("neon_high", p.neon_high),
         )
@@ -210,7 +211,6 @@ def _select_primary_reviewers(
     *,
     difficulty: Difficulty,
     coder_agent: str,
-    grok_agent: str,
     top_tier: Sequence[tuple[str, AgentSpec]],
     secondary_pool: Sequence[tuple[str, AgentSpec]],
     available: Mapping[str, AvailableAgent],
@@ -223,12 +223,6 @@ def _select_primary_reviewers(
     def _add(entry: tuple[str, AgentSpec]) -> None:
         chosen.append(entry)
         used_agents.add(entry[1].agent)
-
-    if coder_agent == grok_agent:
-        for entry in top_tier[:2]:
-            if entry[1].agent not in used_agents and is_usable(entry[1], available, quota):
-                _add(entry)
-        return chosen, used_agents
 
     other_top = [entry for entry in top_tier if entry[1].agent not in used_agents]
     if difficulty == "high":
@@ -254,7 +248,7 @@ def _reviewer_pools(
     p = policy.profiles
     return (
         (("sol_high", p.sol_high), ("opus_high", p.opus_high), ("neon_high", p.neon_high)),
-        (("grok", p.grok), ("muse", p.muse)),
+        (("muse", p.muse),),
     )
 
 
@@ -267,7 +261,11 @@ def select_reviewers(
     quota: QuotaSnapshot,
     rng: random.Random | None = None,
 ) -> tuple[AssignedReviewer, ...]:
-    """Select distinct cross-family reviewers with shortfall substitution and >= 2 guarantee."""
+    """Target three distinct cross-family reviewers for high difficulty and two otherwise.
+
+    Return two for high difficulty when only two reviewer families are usable.
+    Raise ValueError if fewer than two can be selected.
+    """
     top_tier, secondary_pool = _reviewer_pools(policy)
     picker = rng if rng is not None else random.Random()
     target = 3 if difficulty == "high" else 2
@@ -275,7 +273,6 @@ def select_reviewers(
     chosen, used_agents = _select_primary_reviewers(
         difficulty=difficulty,
         coder_agent=coder.agent,
-        grok_agent=policy.profiles.grok.agent,
         top_tier=top_tier,
         secondary_pool=secondary_pool,
         available=available,
