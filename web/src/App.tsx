@@ -48,6 +48,10 @@ interface DeviceRuntime {
 
 const EMPTY_DRAFT: WaitDraft = { answers: [], summary: "" };
 
+function reloadAttemptKey(version: string): string {
+  return `stew.reloadAttempt:${version}`;
+}
+
 function createDeviceInfo(opts: {
   id: string;
   isLocal: boolean;
@@ -195,8 +199,10 @@ export function App() {
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [notFound, setNotFound] = useState<NotFoundState | null>(null);
   const [modal, setModal] = useState<ModalState | null>(null);
+  const [updateVersion, setUpdateVersion] = useState<string | null>(null);
   const [copyFeedback, setCopyFeedback] = useState<{ jobId: string; message: string } | null>(null);
 
+  const loadedVersion = useRef<string | null>(null);
   const runtimesRef = useRef<Map<string, DeviceRuntime>>(new Map());
   const disposedRef = useRef(false);
   const detailLoadSeqRef = useRef(0);
@@ -240,6 +246,26 @@ export function App() {
     setModalError("");
     setModal(next);
   }, []);
+
+  const hasUnsavedInput =
+    (modal?.kind === "manage_devices" && (modal.name !== "" || modal.url !== "")) ||
+    Object.values(drafts).some(
+      (draft) =>
+        draft.summary !== "" || draft.answers.some(({ text, choice }) => text !== "" || choice !== ""),
+    );
+
+  const reloadForUpdate = useCallback(() => {
+    if (!updateVersion) return;
+    const key = reloadAttemptKey(updateVersion);
+    if (sessionStorage.getItem(key) !== null) return;
+    sessionStorage.setItem(key, "1");
+    setUpdateVersion(null);
+    window.location.reload();
+  }, [updateVersion]);
+
+  useEffect(() => {
+    if (!hasUnsavedInput && !submittingWait && !submittingModal) reloadForUpdate();
+  }, [hasUnsavedInput, reloadForUpdate, submittingWait, submittingModal]);
 
   useLayoutEffect(() => {
     document.documentElement.dataset.family = family;
@@ -722,6 +748,29 @@ export function App() {
     return () => window.removeEventListener("hashchange", onHashChange);
   }, [cancelUnlistedLookup, resolveUnlistedJob, selectJob]);
 
+  const refreshDeviceHealth = useCallback(async (dev: DeviceInfo) => {
+    const health = await fetchDeviceHealth(dev.baseUrl);
+    const version = health?.version;
+    if (!disposedRef.current && dev.isLocal && version) {
+      loadedVersion.current ??= version;
+      const shouldReload =
+        version !== loadedVersion.current &&
+        sessionStorage.getItem(reloadAttemptKey(version)) === null;
+      setUpdateVersion(shouldReload ? version : null);
+    }
+    return health;
+  }, []);
+
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== "visible") return;
+      const local = devicesRef.current.find((dev) => dev.isLocal);
+      if (local) void refreshDeviceHealth(local);
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, [refreshDeviceHealth]);
+
   const refreshDevice = useCallback(
     async (deviceId: string, { autoSelect = false } = {}) => {
       const dev = devicesRef.current.find((d) => d.id === deviceId);
@@ -729,7 +778,7 @@ export function App() {
       const [{ jobs, truncated }, openWaits, health] = await Promise.all([
         fetchAllJobs(dev.baseUrl),
         fetchOpenWaits(dev.baseUrl),
-        fetchDeviceHealth(dev.baseUrl),
+        refreshDeviceHealth(dev),
       ]);
       if (disposedRef.current) return;
       let workflowMap = dev.workflowMap;
@@ -752,7 +801,7 @@ export function App() {
       }));
       if (autoSelect) await maybeAutoSelect();
     },
-    [maybeAutoSelect, updateDeviceState],
+    [maybeAutoSelect, refreshDeviceHealth, updateDeviceState],
   );
 
   const scheduleDeviceRefresh = useCallback(
@@ -815,7 +864,14 @@ export function App() {
         updateDeviceState(deviceId, (d) => (d.status === next ? d : { ...d, status: next }));
       };
 
-      es.onopen = () => setStatus("live");
+      let opened = false;
+      es.onopen = () => {
+        if (rt.es !== es || disposedRef.current) return;
+        setStatus("live");
+        // A resumed stream can continue from its last event ID without sending "ready".
+        if (opened && dev.isLocal) void refreshDeviceHealth(dev);
+        opened = true;
+      };
       es.onerror = () => {
         if (rt.es !== es || disposedRef.current) return;
         const closed = es.readyState === EventSource.CLOSED;
@@ -886,6 +942,7 @@ export function App() {
       getRuntime,
       maybeAutoSelect,
       refreshDevice,
+      refreshDeviceHealth,
       refreshSelectedJob,
       scheduleDeviceRefresh,
       updateDeviceState,
@@ -1038,11 +1095,11 @@ export function App() {
   }, []);
 
   const handleAddDevice = useCallback(
-    async (name: string, url: string): Promise<boolean> => {
-      if (submittingModal) return false;
+    async (name: string, url: string) => {
+      if (submittingModal) return;
       if (url.replace(/\/+$/, "") === window.location.origin) {
         setModalError("This host is already connected locally.");
-        return false;
+        return;
       }
       setSubmittingModal(true);
       setModalError("");
@@ -1060,15 +1117,18 @@ export function App() {
         });
         commitDevices([...devicesRef.current, dev]);
         connectDeviceSse(dev.id);
-        return true;
+        setModal((current) =>
+          current === modal && current?.kind === "manage_devices"
+            ? { ...current, name: "", url: "" }
+            : current,
+        );
       } catch (err) {
         setModalError(err instanceof Error ? err.message : String(err));
-        return false;
       } finally {
         setSubmittingModal(false);
       }
     },
-    [commitDevices, connectDeviceSse, submittingModal],
+    [commitDevices, connectDeviceSse, modal, submittingModal],
   );
 
   const handleRemoveDevice = useCallback(
@@ -1317,6 +1377,17 @@ export function App() {
       ? copyFeedback.message
       : "";
   const drainingDevices = activeDevices.filter((d) => d.drainingFor);
+  const updateBanner = updateVersion && hasUnsavedInput && (
+    <div className="drain-banner" role="status">
+      <div className="drain-banner-row">
+        <span className="drain-dot" aria-hidden="true" />
+        <span>Updated to v{updateVersion}</span>
+        <button type="button" className="text-btn" onClick={reloadForUpdate}>
+          Reload
+        </button>
+      </div>
+    </div>
+  );
 
   return (
     <>
@@ -1340,7 +1411,7 @@ export function App() {
             type="button"
             className={`live-pill ${livePillClass}`.trim()}
             title="Manage devices"
-            onClick={() => openModalState({ kind: "manage_devices" })}
+            onClick={() => openModalState({ kind: "manage_devices", name: "", url: "" })}
           >
             <span className="live-dot" />
             <span>{livePillText}</span>
@@ -1389,6 +1460,7 @@ export function App() {
         </div>
       </header>
 
+      {!modal && updateBanner}
       {drainingDevices.length > 0 && (
         <div className="drain-banner" role="status">
           {drainingDevices.map((dev) => {
@@ -1538,7 +1610,13 @@ export function App() {
         devices={devices}
         modalError={modalError}
         submittingModal={submittingModal}
+        updateBanner={updateBanner}
         onClose={handleCloseModal}
+        onEditDevice={(name, url) =>
+          setModal((current) =>
+            current?.kind === "manage_devices" ? { ...current, name, url } : current,
+          )
+        }
         onAddDevice={handleAddDevice}
         onRemoveDevice={handleRemoveDevice}
         onConfirmAbandon={handleConfirmAbandon}
