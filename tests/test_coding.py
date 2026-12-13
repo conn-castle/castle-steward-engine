@@ -92,6 +92,7 @@ from castle_steward_coding.tools import (
 from castle_steward_engine import (
     AgentSpec,
     AvailableAgent,
+    DetailSection,
     Engine,
     JobStateError,
     NodeSummary,
@@ -634,22 +635,16 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
         finding_ids = [f["id"] for r in code_revs[:2] for f in r["blocking_findings"]]
         assert d["coordinate"][0].body == "small" and d["review_code"][0].body == "nit"
         assert d["prepare_worktree"][0].links == (waits.File(path=repo, label="Worktree"),)
-        assert [
-            s.model_dump(include={"details"}) for s in (d["review_code"][0], *d["address_review"])
-        ] == [
-            {
-                "details": {
-                    "label": "Findings (1)",
-                    "body": f"- `{finding_ids[0]}` **blocking** — tighten check",
-                }
-            },
-            {
-                "details": {
-                    "label": "Finding dispositions (2)",
-                    "body": "\n".join(f"- `{i}` **fixed**" for i in finding_ids),
-                }
-            },
-        ]
+        # Parallel review events can arrive in a different order from the stored reviews.
+        assert {s.details for s in d["review_code"][:2]} == {
+            DetailSection(label="Findings (1)", body=f"- `{i}` **blocking** — tighten check")
+            for i in finding_ids
+        }
+        assert len(d["address_review"]) == 1
+        assert d["address_review"][0].details == DetailSection(
+            label="Finding dispositions (2)",
+            body="\n".join(f"- `{i}` **fixed**" for i in finding_ids),
+        )
         pr_url = AnyHttpUrl("https://example.test/pr/42")
         assert d["check_readiness"][0].links == (waits.Link(url=pr_url, label="PR #42"),)
         assert d["verify_merge"][0].links == (waits.Link(url=pr_url, label="PR #42 merged"),)

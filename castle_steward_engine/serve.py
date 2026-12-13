@@ -614,11 +614,18 @@ class _ApiHandlers:
 
 
 class _RevalidatingStaticFiles(StaticFiles):
-    """Serve UI assets with `Cache-Control: no-cache` so deploys revalidate via ETag."""
+    """Serve fresh dashboard HTML and revalidate static assets via ETag."""
+
+    def is_not_modified(self, response_headers: Headers, request_headers: Headers) -> bool:
+        if response_headers.get("content-type", "").startswith("text/html"):
+            return False
+        return super().is_not_modified(response_headers, request_headers)
 
     async def get_response(self, path: str, scope: Scope) -> Response:
         response = await super().get_response(path, scope)
-        if response.status_code in (200, 304):
+        if response.headers.get("content-type", "").startswith("text/html"):
+            response.headers["cache-control"] = "no-store"
+        elif response.status_code in (200, 304):
             response.headers["cache-control"] = "no-cache"
         return response
 
