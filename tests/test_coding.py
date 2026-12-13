@@ -13,7 +13,6 @@ from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import Mock
 from uuid import UUID
 
 import pytest
@@ -38,7 +37,6 @@ from castle_steward_coding import (
     prompt_templates,
 )
 from castle_steward_coding import ship as coding_ship
-from castle_steward_coding import summaries as coding_summaries
 from castle_steward_coding import worktree as coding_worktree
 from castle_steward_coding.github import (
     DiffStats,
@@ -95,7 +93,6 @@ from castle_steward_engine import (
     AgentSpec,
     AvailableAgent,
     Engine,
-    JobInfo,
     JobStateError,
     NodeSummary,
     QuotaReading,
@@ -326,13 +323,10 @@ elif args[:1] == ["api"]:
             sys.exit(2)
     elif endpoint == "repos/{{owner}}/{{repo}}/pulls/" + str(st["number"]):
         print(json.dumps({{
-            "merged": st["state"] == "MERGED",
-            "head": {{"sha": st["headRefOid"]}},
+            "merged": st["state"] == "MERGED", "head": {{"sha": st["headRefOid"]}},
             "merge_commit_sha": st.get("mergeCommit", "deadbeef"),
-            "changed_files": st.get("changed_files", 0),
-            "additions": st.get("additions", 0),
-            "deletions": st.get("deletions", 0),
-            "commits": st.get("commits", 0),
+            "changed_files": st.get("changed_files", 0), "commits": st.get("commits", 0),
+            "additions": st.get("additions", 0), "deletions": st.get("deletions", 0),
         }}))
     else:
         if "-F" in rest:
@@ -650,10 +644,8 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
         finding_ids = [f["id"] for r in code_revs[:2] for f in r["blocking_findings"]]
         assert d["coordinate"][0].body == "small" and d["review_code"][0].body == "nit"
         assert d["prepare_worktree"][0].links == (waits.File(path=repo, label="Worktree"),)
-        review_details = [s.details for s in d["review_code"][:2]]
-        assert all(details and details.label == "Findings (1)" for details in review_details)
-        assert {details.body for details in review_details if details} == {
-            f"- `{i}` **blocking** — tighten check" for i in finding_ids
+        assert {(s.details.label, s.details.body) for s in d["review_code"][:2] if s.details} == {
+            ("Findings (1)", f"- `{i}` **blocking** — tighten check") for i in finding_ids
         }
         assert [s.model_dump(include={"details"}) for s in d["address_review"]] == [
             {
@@ -2285,29 +2277,43 @@ def _ship_engine(tmp_path: Path, name: str, handler: Any) -> Engine:
     )
 
 
-@pytest.mark.parametrize("new_commit", [False, True])
-def test_resolve_pr_feedback_summary_without_replies(tmp_path: Path, new_commit: bool) -> None:
-    repo = _init_worktree(tmp_path)
-    prior_head = _git(repo, "rev-parse", "HEAD")
-    state = ShipState(
-        input=ShipInput(checkout=repo, difficulty="low"),
-        revisions=(CodeRevision(base_sha=prior_head, head_sha=prior_head),),
+def test_ship_merge_after_merging_main_and_empty_feedback_summaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, _, gh_file, ship_in = _ship_fixture(
+        tmp_path, monkeypatch, "merge-main", 18, changed_files=1, additions=1, commits=2
     )
-    expected = "no comment replies"
-    if new_commit:
-        head = _commit(repo, "fix.py", "fixed = True\n", "fix CI")
-        expected = f"`{head[:7]}` · `1f +1/-0`"
+    for i in (1, 2):
+        _commit(tmp_path / "merge-main-main", f"m{i}.py", "x = 1\n" * 10, f"m{i}")
+    gates, merges = iter(("request_changes", "request_changes", "merge")), iter((False, True))
 
-    result = PrResolutionSubmission.model_validate(
-        {"responses": []},
-        context={
-            "checkout": str(repo),
-            "baseline": prior_head,
-            "required_comment_ids": [],
-            "known_comment_ids": [],
+    def _on_resolve(ctx: FakeTurnContext) -> None:
+        if next(merges):
+            _git(repo, "merge", "--no-edit", "main")
+        assert not ctx.call_tool("submit_pr_resolution", {"responses": []}).is_error
+
+    handler = _make_coding_handler(
+        repo,
+        gh_file=gh_file,
+        overrides={
+            "submit_gate_decision": lambda c: c.call_tool(
+                "submit_gate_decision", {"decision": next(gates), "reason": "r"}
+            ),
+            "submit_pr_resolution": _on_resolve,
         },
     )
-    assert coding_summaries.resolve_pr_feedback(state, result) == NodeSummary(summary=expected)
+    with _ship_engine(tmp_path, "merge-main", handler) as eng:
+        jid = eng.start("ship", ship_in).job_id
+        assert eng.run(jid).phase == "completed"
+        head = _git(repo, "rev-parse", "HEAD")[:7]
+        ws = CodingWorkflowStats.model_validate(eng.stats()[0].workflow_stats)
+        assert (ws.final_diff, ws.commit_count) == (DiffStats(files=1, added=1, deleted=0), 2)
+        d = _node_summaries(eng, jid)
+        assert [s.summary for s in d["resolve_pr_feedback"]] == [
+            "no comment replies",
+            f"`{head}` · `2f +20/-0`",
+        ]
+        assert d["verify_merge"][0].summary == "`1f +1/-0` · 2 commits"
 
 
 def test_pr_resolution_submission_validation(tmp_path: Path) -> None:
@@ -3170,43 +3176,6 @@ def test_cleanup_merged_branch_detaches_in_linked_worktree(
     assert _git(repo, "branch", "--list", "feat/clean-me") == ""
 
 
-def test_verify_merge_uses_pr_stats_after_branch_merges_main(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repo = _init_worktree(tmp_path)
-    base = _git(repo, "rev-parse", "HEAD")
-    _commit(repo, "feature.py", "feature = True\n", "PR change")
-    _commit(tmp_path / "repo-main", "other.py", "other = True\n" * 10, "concurrent PR")
-    _git(repo, "merge", "--no-edit", "main")
-    head = _git(repo, "rev-parse", "HEAD")
-    _install_fake_gh(
-        tmp_path / "gh",
-        monkeypatch,
-        _gh_pr_state(18, head, state="MERGED", changed_files=1, additions=1, commits=2),
-    )
-    pr = PullRequest.ship(None, number=18, head_sha=head).update_current(
-        readiness=PrReadiness(
-            pr_number=18,
-            url="https://example.test/pr/18",
-            head_sha=head,
-            head_branch="feat/task",
-            base_branch="main",
-            ready=True,
-        )
-    )
-    state = ShipState(
-        input=ShipInput(checkout=repo, difficulty="low"),
-        revisions=(CodeRevision(base_sha=base, head_sha=head),),
-        pr=pr,
-    )
-
-    update = coding_ship._step_verify_merge(state, Mock(spec=JobInfo))
-
-    assert update["final_diff"] == DiffStats(files=1, added=1, deleted=0)
-    assert update["commit_count"] == 2
-    assert coding_summaries.verify_merge(state, update).summary == "`1f +1/-0` · 2 commits"
-
-
 def test_github_wire_validation_fails_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3416,7 +3385,7 @@ def test_simplify_pass_threshold_and_behavior(tmp_path: Path) -> None:
     ) -> tuple[CodingWorkflowStats, int, str, str]:
         repo = _init_worktree(tmp_path, name, gitignore_path=None)
         if deleted:
-            _commit(repo, "obsolete.py", "obsolete = True\n" * deleted, "baseline")
+            _commit(repo, "feat.py", "old\n" * deleted, "baseline")
         reviewed_heads: list[str] = []
         simplify_agents: list[AgentSpec] = []
         pre_simplify_head = ""
@@ -3425,8 +3394,6 @@ def test_simplify_pass_threshold_and_behavior(tmp_path: Path) -> None:
         def _on_commit(ctx: FakeTurnContext) -> None:
             nonlocal pre_simplify_head
             if ctx.active_turn.context["require_new_commit"]:
-                if deleted:
-                    _git(repo, "rm", "obsolete.py")
                 body = "".join(f"x_{i} = {i}\n" for i in range(lines))
                 pre_simplify_head = _commit(repo, "feat.py", body, "impl")
             else:
@@ -3485,7 +3452,7 @@ def test_simplify_pass_threshold_and_behavior(tmp_path: Path) -> None:
         "small", lines=50, deleted=120, simplify_edits=False
     )
     assert small_calls == 0 and small_final == small_pre and small.post_simplify_diff is None
-    assert small.pre_simplify_diff == small.final_diff == DiffStats(files=2, added=50, deleted=120)
+    assert small.pre_simplify_diff == small.final_diff == DiffStats(files=1, added=50, deleted=120)
     assert small.commit_count == 1
 
     # > 50 added lines runs simplify_pass after Stage 1 review.
@@ -3503,7 +3470,7 @@ def test_simplify_pass_threshold_and_behavior(tmp_path: Path) -> None:
     assert (trim.commit_count, trim.stage1_review_rounds) == (3, 2)
     assert (trim.stage1_findings.blocking, trim.stage1_findings.fixed) == (1, 1)
     assert recorded == {
-        "small": ["`2f +50/-120` (50 added vs >50) · skipped"],
+        "small": ["`1f +50/-120` (50 added vs >50) · skipped"],
         "noop": ["`1f +51/-0` (51 added vs >50) · → simplify", "unchanged"],
         "trim": [
             "`2f +60/-0` (60 added vs >50) · → simplify",

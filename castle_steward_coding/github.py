@@ -153,7 +153,7 @@ class _RestPrHead(_WireModel):
 class _RestPullRequest(_WireModel):
     merged: StrictBool
     head: _RestPrHead
-    merge_commit_sha: NonBlankStr | None
+    merge_commit_sha: NonBlankStr | None = None
     changed_files: StrictInt = Field(ge=0)
     additions: StrictInt = Field(ge=0)
     deletions: StrictInt = Field(ge=0)
