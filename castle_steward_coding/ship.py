@@ -145,8 +145,10 @@ def _step_verify_merge(state: models.ShipStateBase, _job: JobInfo) -> dict[str, 
     pr = _pr(state)
     readiness = pr.current.readiness
     assert readiness is not None
-    verified = github.verify_pr_merged(state.workdir, readiness.pr_number, readiness.head_sha)
-    return {"pr": pr.update_current(merge=verified), **final_diff_update(state)}
+    verified, diff, commits = github.verify_pr_merged(
+        state.workdir, readiness.pr_number, readiness.head_sha
+    )
+    return {"pr": pr.update_current(merge=verified), "final_diff": diff, "commit_count": commits}
 
 
 def _step_cleanup(state: models.ShipStateBase, job: JobInfo) -> dict[str, Any]:

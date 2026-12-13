@@ -146,6 +146,20 @@ class _PrView(_WireModel):
         return oid or None
 
 
+class _RestPrHead(_WireModel):
+    sha: NonBlankStr
+
+
+class _RestPullRequest(_WireModel):
+    merged: StrictBool
+    head: _RestPrHead
+    merge_commit_sha: NonBlankStr | None
+    changed_files: StrictInt = Field(ge=0)
+    additions: StrictInt = Field(ge=0)
+    deletions: StrictInt = Field(ge=0)
+    commits: StrictInt = Field(ge=0)
+
+
 class _PageInfo(_WireModel):
     hasNextPage: StrictBool
 
@@ -1031,18 +1045,23 @@ def merge_pr_exact_head(
     return MergeResult(status="merged", pr_number=pr, head_sha=head), None
 
 
-def verify_pr_merged(checkout: Path, pr: int, head: str) -> MergeResult:
-    """Confirm via `gh pr view` that `pr` is MERGED at exact `head`."""
-    pr_view = _view_pr(checkout, pr)
-    state = pr_view.state or ""
-    pr_head = pr_view.headRefOid or ""
-    if state != "MERGED":
-        raise GitHubError(f"PR #{pr} expected state MERGED, got {state!r}")
-    if pr_head != head:
-        raise GitHubError(f"PR #{pr} merged head {pr_head!r} does not match expected {head!r}")
-    return MergeResult(
-        status="merged", pr_number=pr, head_sha=head, merge_commit_sha=pr_view.merge_commit_sha
+def verify_pr_merged(checkout: Path, pr: int, head: str) -> tuple[MergeResult, DiffStats, int]:
+    """Verify the merged PR's exact head and return GitHub's PR diff and commit count."""
+    endpoint = f"repos/{{owner}}/{{repo}}/pulls/{pr}"
+    detail = _parse_model(
+        _run_gh(checkout, "api", endpoint).stdout,
+        _RestPullRequest,
+        f"gh api {endpoint} in {checkout}",
     )
+    if not detail.merged:
+        raise GitHubError(f"PR #{pr} is not merged")
+    if detail.head.sha != head:
+        raise GitHubError(f"PR #{pr} merged head {detail.head.sha!r} does not match {head!r}")
+    merge = MergeResult(
+        status="merged", pr_number=pr, head_sha=head, merge_commit_sha=detail.merge_commit_sha
+    )
+    diff = DiffStats(files=detail.changed_files, added=detail.additions, deleted=detail.deletions)
+    return merge, diff, detail.commits
 
 
 def merged_pr_head(checkout: Path, pr: int) -> tuple[str, str] | None:

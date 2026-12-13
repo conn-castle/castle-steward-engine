@@ -529,7 +529,7 @@ class WorkflowState(BaseModel, ABC):
         default_factory=list
     )  # Human escalations in the code-review loop
 
-    # --- Whole-job diff (first base_sha..head), re-recorded at ship, merge, and local completion
+    # --- Whole-job diff (first base_sha..head), replaced with PR stats after verified merge
     final_diff: DiffStats | None = None
     commit_count: StrictInt | None = Field(default=None, ge=0)
 

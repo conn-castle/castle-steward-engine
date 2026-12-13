@@ -19,7 +19,7 @@ points (`castle_steward_engine.workflows`).
   and cleanup; `code` and `ship` do not chain statefully). Consolidates `coordinate`, `triage_human_follow_up`, and `merge_gate` under a
   fresh-session `orchestrator` role paired with deterministic, quota-aware coder, simplifier, and
   cross-family reviewer routing. On revision 0, a fresh-session `simplify_pass` can run when
-  automated code review ends and `added + removed` exceeds `simplify_min_lines` (default `50`).
+  automated code review ends and added lines exceed `simplify_min_lines` (default `50`).
   It uses `carbon_high` for Claude coders, `fable_high` for Gemini coders, or whichever has the
   lower usage rate otherwise. The package separates internal state (`models.py`), deterministic routing (`routing.py`),
   agent-facing MCP tool contracts (`tools.py`), human wait definitions (`waits.py`), and pure
