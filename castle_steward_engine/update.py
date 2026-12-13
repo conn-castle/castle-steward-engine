@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import logging
 import re
 import tempfile
@@ -11,11 +12,18 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
+from concurrent.futures import CancelledError
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from castle_steward_engine.errors import EngineError
+from castle_steward_engine._retry import (
+    is_rate_limit,
+    is_transient_http,
+    is_transient_network_error,
+    retry_external,
+)
+from castle_steward_engine.errors import EngineError, TransientExternalError
 from castle_steward_engine.install import (
     activate_version,
     ensure_installed,
@@ -157,6 +165,42 @@ class Updater:
         if thread is not None:
             thread.join(timeout=5.0)
 
+    def _check_stop(self) -> None:
+        if self._stop_event.is_set():
+            raise CancelledError()
+
+    def _read_url(
+        self, req: urllib.request.Request, *, label: str, timeout: float
+    ) -> tuple[bytes, str | None] | None:
+        def read() -> tuple[bytes, str | None] | None:
+            try:
+                with _URL_OPENER.open(req, timeout=timeout) as resp:
+                    return resp.read(), resp.headers.get("ETag")
+            except urllib.error.HTTPError as exc:
+                with exc:
+                    if exc.code == 304 and req.has_header("If-none-match"):
+                        return None
+                    rate_limited = exc.code == 403 and (
+                        exc.headers.get("X-RateLimit-Remaining") == "0"
+                        or exc.headers.get("Retry-After") is not None
+                        or is_rate_limit(exc.read(4096).decode(errors="replace"))
+                    )
+                    error = (
+                        TransientExternalError
+                        if is_transient_http(exc.code, rate_limited=rate_limited)
+                        else EngineError
+                    )
+                    raise error(f"{label} failed (HTTP {exc.code}): {exc.reason}") from exc
+            except (OSError, EOFError, http.client.HTTPException) as exc:
+                error = TransientExternalError if is_transient_network_error(exc) else EngineError
+                raise error(f"{label} failed: {exc}") from exc
+
+        def warn(attempt: int, delay: float) -> None:
+            logger.warning("%s temporarily failed; attempt %d in %gs", label, attempt, delay)
+
+        # The regular poll handles longer outages and pending cutovers between polls.
+        return retry_external(read, check_stop=self._check_stop, on_retry=warn, attempts=4)
+
     def _fetch_release(self) -> ReleaseInfo | None:
         headers = {
             "Accept": "application/vnd.github+json",
@@ -165,32 +209,23 @@ class Updater:
         if self._etag is not None:
             headers["If-None-Match"] = self._etag
         req = urllib.request.Request(self._release_url, headers=headers)
-        try:
-            with _URL_OPENER.open(req, timeout=30.0) as resp:
-                release = ReleaseInfo.from_github_json(resp.read())
-                self._etag, self._cached_release = resp.headers.get("ETag"), release
-                return release
-        except urllib.error.HTTPError as exc:
-            with exc:
-                if exc.code == 304:
-                    return self._cached_release
-                raise EngineError(f"Release check failed (HTTP {exc.code}): {exc.reason}") from exc
-        except OSError as exc:
-            raise EngineError(f"Release check failed: {exc}") from exc
+        response = self._read_url(req, label="Release check", timeout=30.0)
+        if response is None:
+            return self._cached_release
+        data, etag = response
+        release = ReleaseInfo.from_github_json(data)
+        self._etag, self._cached_release = etag, release
+        return release
 
     def _download_and_install(self, release: ReleaseInfo) -> None:
         req = urllib.request.Request(
             release.wheel_url,
             headers={"User-Agent": f"castle-steward-engine/{self._running_version}"},
         )
-        try:
-            with _URL_OPENER.open(req, timeout=300.0) as resp:
-                data = resp.read()
-        except urllib.error.HTTPError as exc:
-            with exc:
-                raise EngineError(f"Wheel download failed (HTTP {exc.code}): {exc.reason}") from exc
-        except OSError as exc:
-            raise EngineError(f"Wheel download failed: {exc}") from exc
+        response = self._read_url(req, label="Wheel download", timeout=300.0)
+        assert response is not None  # A wheel request has no conditional headers.
+        data, _etag = response
+        self._check_stop()
 
         actual = hashlib.sha256(data).hexdigest().lower()
         if actual != release.sha256:
@@ -291,11 +326,15 @@ class Updater:
             return True
         try:
             release = self._fetch_release()
+            self._check_stop()
             if release is not None:
                 self._stage_release(release)
                 self._try_cutover()
+        except CancelledError:
+            if not self._stop_event.is_set():
+                raise
         finally:
-            if not self._restart_signaled:
+            if not self._restart_signaled and not self._stop_event.is_set():
                 self._prune()
         return self._restart_signaled
 

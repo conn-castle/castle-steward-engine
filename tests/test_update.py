@@ -6,6 +6,7 @@ import hashlib
 import json
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -14,7 +15,16 @@ import pytest
 from pydantic import ValidationError
 from starlette.testclient import TestClient
 
-from castle_steward_engine import END, Graph, JobLabel, ServeSettings, Supervisor, Workflow, waits
+from castle_steward_engine import (
+    END,
+    Graph,
+    JobLabel,
+    ServeSettings,
+    Supervisor,
+    Workflow,
+    _retry,
+    waits,
+)
 from castle_steward_engine import install as inst
 from castle_steward_engine.errors import EngineDrainingError, EngineError
 from castle_steward_engine.review_bridge import ReviewBridge, _Session
@@ -65,6 +75,50 @@ def _sup(tmp_path: Path, root: Path) -> Supervisor:
         installed_version="1.0.0",
         install_root=root,
     )
+
+
+@pytest.mark.parametrize("stop_during_backoff", [False, True])
+def test_updater_retries_http_failure_and_stops_during_backoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop_during_backoff: bool
+) -> None:
+    server = LocalReleaseServer()
+    sleeping = threading.Event()
+    real_sleep = _retry.interruptible_sleep
+
+    def backoff(delay: float, check_stop: Callable[[], None] | None) -> None:
+        sleeping.set()
+        if stop_during_backoff:
+            real_sleep(delay, check_stop)
+
+    monkeypatch.setattr(_retry, "interruptible_sleep", backoff)
+    try:
+        root = tmp_path / "install"
+        server.publish("1.0.0", *_wheel_with_sha(tmp_path, "1.0.0"))
+        server.fail_next["/releases/latest"] = 503
+        with _sup(tmp_path, root) as sup:
+            updater = Updater(
+                install_root=root,
+                running_version="1.0.0",
+                supervisor=sup,
+                review_bridge=ReviewBridge(sup),
+                release_url=f"{server.base_url}/releases/latest",
+                on_restart=lambda: pytest.fail("the running version must not be reinstalled"),
+            )
+            if stop_during_backoff:
+                updater.start()
+                worker = updater._thread
+                try:
+                    assert sleeping.wait(timeout=2)
+                finally:
+                    updater.stop()
+                assert worker is not None and not worker.is_alive()
+                assert updater._cached_release is None
+            else:
+                assert updater.tick() is False
+                assert sleeping.is_set()
+                assert updater.tick() is False and server.not_modified_count == 1
+    finally:
+        server.close()
 
 
 def test_updater_guardrails_reject_cache_review_wake_and_pruner(

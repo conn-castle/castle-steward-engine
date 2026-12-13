@@ -112,7 +112,9 @@ def step_resolve_ship_setup(state: models.ShipState, job: JobInfo) -> dict[str, 
     job.sync_worktree_if_unsynced(checkout)
     _require_ignored_mirror(checkout, config, job)
     head = github.head_sha(checkout)
-    probed = github.probe_ship_pr(checkout, expected_head=head, expected_pr=state.input.pr_number)
+    probed = github.probe_ship_pr(
+        checkout, expected_head=head, expected_pr=state.input.pr_number, job=job
+    )
     assignment = routing.assign_agents(
         difficulty=state.input.difficulty,
         policy=config.routing,
@@ -147,6 +149,7 @@ def _step_prepare_worktree(
             claim_path=job.claim_target_path,
             claimed_path=job.claimed_target_path,
             check_stop=job.check_stop,
+            job=job,
         )
         if require_mirror:
             job.sync_worktree_if_unsynced(checkout)

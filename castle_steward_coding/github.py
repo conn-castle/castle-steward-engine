@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import subprocess
 import time
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -22,7 +23,7 @@ from pydantic import (
     ValidationError,
 )
 
-from castle_steward_engine import NonBlankStr
+from castle_steward_engine import JobInfo, NonBlankStr, _retry
 
 MergeMethod = Literal["squash", "merge", "rebase"]
 MergeMethodPreference = Literal["auto", "squash", "merge", "rebase"]
@@ -46,10 +47,23 @@ _REPO_LOCAL_GIT_ENV = frozenset(
 # and MergeStateStatus (BLOCKED/UNSTABLE/UNKNOWN remain transient while checks are still pending).
 _PENDING_STATUSES = frozenset({"IN_PROGRESS", "QUEUED", "PENDING", "WAITING", "REQUESTED"})
 _PENDING_MERGE_STATES = frozenset({"BLOCKED", "UNSTABLE", "UNKNOWN"})
-_STOP_CHECK_INTERVAL = 0.2
-# Bounded timeouts so hung git/gh calls fail loudly instead of pinning daemon workers.
-_GIT_COMMAND_TIMEOUT_SECONDS = 60.0
-_GH_COMMAND_TIMEOUT_SECONDS = 60.0
+# Bound individual subprocess attempts.
+_COMMAND_TIMEOUT_SECONDS = 60.0
+_HTTP_STATUS = re.compile(
+    r"(?:\bHTTP(?:/[\d.]+)?[ :]+|\breturned error: |\bstatus code: )([45]\d\d)\b",
+    re.IGNORECASE,
+)
+_NETWORK_ERROR = re.compile(
+    r"\b(?:could not resolve (?:host|proxy)|no such host|temporary failure in name resolution|"
+    r"failed to connect|couldn't connect to server|connection (?:reset|refused|timed out|closed)|"
+    r"connection to [^\n]* timed out|network is unreachable|no route to host|"
+    r"i/o timeout|operation timed out|context deadline exceeded|tls handshake timeout|"
+    r"tls connection was non-properly terminated|tls: bad record mac|"
+    r"unexpected disconnect|remote end hung up unexpectedly|early EOF|unexpected EOF|"
+    r"broken pipe|curl (?:5|6|7|18|28|52|55|56|92)\b|"
+    r"http/2 stream .* was not closed cleanly)\b",
+    re.IGNORECASE,
+)
 # GitHub's REST API and gh pr view do not expose thread resolution or outdated status.
 _PR_THREADS_QUERY = """query($owner: String!, $repo: String!, $pr: Int!, $endCursor: String) {
   repository(owner: $owner, name: $repo) {
@@ -87,6 +101,10 @@ def short_sha(sha: str) -> str:
 
 class GitHubError(RuntimeError):
     """Raised when a git or `gh` CLI operation fails unexpectedly."""
+
+
+class _TransientGitHubError(GitHubError, _retry.TransientExternalError):
+    """A temporary failure contacting a Git remote or GitHub."""
 
 
 def _coerce_positive_int(raw: Any) -> int:
@@ -216,6 +234,11 @@ class _ReplyPayload(_WireModel):
     id: _PositiveId
 
 
+class _RestReply(_ReplyPayload):
+    body: str
+    in_reply_to_id: _PositiveId | None = None
+
+
 class _RepoMergeMethods(_WireModel):
     squashMergeAllowed: StrictBool
     mergeCommitAllowed: StrictBool
@@ -230,6 +253,7 @@ _REQUIRED_CHECKS_ADAPTER = TypeAdapter(tuple[_RequiredCheck, ...])
 _GRAPHQL_PAGES_ADAPTER = TypeAdapter(tuple[_GraphQlPage, ...])
 _REST_REVIEW_PAGES_ADAPTER = TypeAdapter(tuple[tuple[_RestReview, ...], ...])
 _REST_COMMENT_PAGES_ADAPTER = TypeAdapter(tuple[tuple[_RestIssueComment, ...], ...])
+_REST_REPLY_PAGES_ADAPTER = TypeAdapter(tuple[tuple[_RestReply, ...], ...])
 
 
 class PrReadiness(BaseModel):
@@ -290,50 +314,115 @@ def _scrubbed_env() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if k not in _REPO_LOCAL_GIT_ENV}
 
 
+def _is_transient_cli_failure(detail: str) -> bool:
+    # Git and gh report transport failures in their diagnostics, including HTTP status codes.
+    if match := _HTTP_STATUS.search(detail):
+        return _retry.is_transient_http(int(match[1]), rate_limited=_retry.is_rate_limit(detail))
+    return (
+        _retry.is_rate_limit(detail)
+        or detail.lower().endswith((": eof", "\neof"))
+        or detail.lower() == "eof"
+        or _NETWORK_ERROR.search(detail) is not None
+    )
+
+
+def _run_command(
+    checkout: Path,
+    program: Literal["git", "gh"],
+    args: tuple[str, ...],
+    *,
+    check: bool = True,
+    external: bool,
+) -> subprocess.CompletedProcess[str]:
+    command = [program, "-C", str(checkout), *args] if program == "git" else [program, *args]
+    # Use the operation name in errors without including request bodies or remote arguments.
+    label = " ".join((program, *args[: 2 if program == "gh" and args[0] != "api" else 1]))
+    try:
+        proc = subprocess.run(
+            command,
+            cwd=str(checkout) if program == "gh" else None,
+            env=_scrubbed_env(),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=_COMMAND_TIMEOUT_SECONDS,
+        )
+    except FileNotFoundError as exc:
+        raise GitHubError(f"{program} executable or working directory missing for {label}") from exc
+    except subprocess.TimeoutExpired as exc:
+        error = _TransientGitHubError if external else GitHubError
+        raise error(
+            f"{label} timed out in {checkout} after {_COMMAND_TIMEOUT_SECONDS:.0f}s"
+        ) from exc
+    if proc.returncode:
+        detail = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
+        if external and _is_transient_cli_failure(detail):
+            raise _TransientGitHubError(f"{label} failed in {checkout}: {detail}")
+        if check:
+            raise GitHubError(f"{label} failed in {checkout}: {detail}")
+    return proc
+
+
+def _retry_command[T](
+    run: Callable[[], T],
+    operation: str,
+    job: JobInfo | None,
+    *,
+    check_stop: Callable[[], None] | None = None,
+    reconcile: Callable[[], T | None] | None = None,
+    attempts: int = _retry._DEFAULT_ATTEMPTS,
+) -> T:
+    def warn(attempt: int, delay: float) -> None:
+        if job is not None:
+            job.warn(
+                "external_retry",
+                f"Temporary failure in {operation}; retrying in {delay:g}s",
+                details={"operation": operation, "attempt": attempt, "delay_seconds": delay},
+            )
+
+    return _retry.retry_external(
+        run,
+        check_stop=job.check_stop if job is not None else check_stop,
+        on_retry=warn,
+        reconcile=reconcile,
+        attempts=attempts,
+    )
+
+
 def run_git(checkout: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    try:
-        proc = subprocess.run(
-            ["git", "-C", str(checkout), *args],
-            env=_scrubbed_env(),
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=_GIT_COMMAND_TIMEOUT_SECONDS,
-        )
-    except FileNotFoundError as exc:
-        raise GitHubError(f"git executable not found while running `git {' '.join(args)}`") from exc
-    except subprocess.TimeoutExpired as exc:
-        raise GitHubError(
-            f"git {' '.join(args)} timed out in {checkout} after "
-            f"{_GIT_COMMAND_TIMEOUT_SECONDS:.0f}s"
-        ) from exc
-    if check and proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
-        raise GitHubError(f"git {' '.join(args)} failed in {checkout}: {detail}")
-    return proc
+    return _run_command(checkout, "git", args, check=check, external=False)
 
 
-def _run_gh(checkout: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    try:
-        proc = subprocess.run(
-            ["gh", *args],
-            cwd=str(checkout),
-            env=_scrubbed_env(),
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=_GH_COMMAND_TIMEOUT_SECONDS,
-        )
-    except FileNotFoundError as exc:
-        raise GitHubError(f"gh executable not found while running `gh {' '.join(args)}`") from exc
-    except subprocess.TimeoutExpired as exc:
-        raise GitHubError(
-            f"gh {' '.join(args)} timed out in {checkout} after {_GH_COMMAND_TIMEOUT_SECONDS:.0f}s"
-        ) from exc
-    if check and proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
-        raise GitHubError(f"gh {' '.join(args)} failed in {checkout}: {detail}")
-    return proc
+def run_remote_git(
+    checkout: Path,
+    *args: str,
+    check: bool = True,
+    job: JobInfo | None = None,
+    check_stop: Callable[[], None] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    return _retry_command(
+        lambda: _run_command(checkout, "git", args, check=check, external=True),
+        f"git {args[0]}",
+        job,
+        check_stop=check_stop,
+    )
+
+
+def _run_gh(
+    checkout: Path,
+    *args: str,
+    check: bool = True,
+    job: JobInfo | None = None,
+    check_stop: Callable[[], None] | None = None,
+    attempts: int = _retry._DEFAULT_ATTEMPTS,
+) -> subprocess.CompletedProcess[str]:
+    return _retry_command(
+        lambda: _run_command(checkout, "gh", args, check=check, external=True),
+        "gh api" if args[0] == "api" else f"gh {args[0]} {args[1]}",
+        job,
+        check_stop=check_stop,
+        attempts=attempts,
+    )
 
 
 def verify_checkout_root(checkout: Path) -> Path:
@@ -526,7 +615,11 @@ def verify_shipped_pr(
     except GitHubError as exc:
         raise ValueError(str(exc)) from exc
     try:
-        pr = _view_pr(checkout, expected_pr)
+        if (job := _retry.current_agent_check_job()) is None:
+            # The separate stdio tool call cannot observe job stop or record job warnings.
+            pr = _view_pr(checkout, expected_pr, attempts=2)
+        else:
+            pr = _view_pr(checkout, expected_pr, job=job)
     except GitHubError as exc:
         raise ValueError(f"Could not read pull request via gh: {exc}") from exc
 
@@ -548,12 +641,13 @@ def probe_ship_pr(
     *,
     expected_head: str,
     expected_pr: int | None = None,
+    job: JobInfo | None = None,
 ) -> tuple[int, str] | None:
     """Validate branch cleanliness and probe GitHub for an existing ready PR at `expected_head`."""
     _require_clean_checkout(checkout)
     branch = _require_branch(checkout)
     if expected_pr is not None:
-        pr = _view_pr(checkout, expected_pr)
+        pr = _view_pr(checkout, expected_pr, job=job)
     else:
         args = (
             "pr",
@@ -568,7 +662,7 @@ def probe_ship_pr(
             _PR_VIEW_FIELDS,
         )
         items = _parse_json(
-            _run_gh(checkout, *args).stdout,
+            _run_gh(checkout, *args, job=job).stdout,
             _PR_LIST_ADAPTER,
             f"gh {' '.join(args)} in {checkout}",
         )
@@ -587,13 +681,20 @@ def probe_ship_pr(
     return pr_number, remote_head
 
 
-def _view_pr(checkout: Path, pr_number: int | None = None) -> _PrView:
+def _view_pr(
+    checkout: Path,
+    pr_number: int | None = None,
+    *,
+    job: JobInfo | None = None,
+    check_stop: Callable[[], None] | None = None,
+    attempts: int = _retry._DEFAULT_ATTEMPTS,
+) -> _PrView:
     args = ["pr", "view"]
     if pr_number is not None:
         args.append(str(pr_number))
     args.extend(["--json", _PR_VIEW_FIELDS])
     return _parse_model(
-        _run_gh(checkout, *args).stdout,
+        _run_gh(checkout, *args, job=job, check_stop=check_stop, attempts=attempts).stdout,
         _PrView,
         f"gh {' '.join(args)} in {checkout}",
     )
@@ -620,7 +721,12 @@ def _classify_rollup_item(item: _RollupItem) -> tuple[Literal["ok", "pending", "
     return ("failed", f"check {name!r} is missing status/state")
 
 
-def _fetch_required_checks(checkout: Path, pr_number: int) -> tuple[_RequiredCheck, ...] | None:
+def _fetch_required_checks(
+    checkout: Path,
+    pr_number: int,
+    job: JobInfo | None,
+    check_stop: Callable[[], None] | None,
+) -> tuple[_RequiredCheck, ...] | None:
     """Fetch required PR checks via `gh pr checks --required`, or None if unavailable."""
     proc = _run_gh(
         checkout,
@@ -631,6 +737,8 @@ def _fetch_required_checks(checkout: Path, pr_number: int) -> tuple[_RequiredChe
         "--json",
         _REQUIRED_CHECK_FIELDS,
         check=False,
+        job=job,
+        check_stop=check_stop,
     )
     if proc.returncode != 0:
         return None
@@ -713,7 +821,14 @@ def _eval_readiness(
     )
 
 
-def _eval_pr_readiness(checkout: Path, pr: _PrView, head: str) -> PrReadiness:
+def _eval_pr_readiness(
+    checkout: Path,
+    pr: _PrView,
+    head: str,
+    *,
+    job: JobInfo | None,
+    check_stop: Callable[[], None] | None = None,
+) -> PrReadiness:
     """Evaluate PR readiness, allowing `UNSTABLE` when every required check passes."""
     readiness = _eval_readiness(pr, head)
     merge_state = (pr.mergeStateStatus or "").strip().upper()
@@ -725,15 +840,23 @@ def _eval_pr_readiness(checkout: Path, pr: _PrView, head: str) -> PrReadiness:
         and not pr.isDraft
         and (pr.headRefOid or "") == head
     ):
-        required_checks = _fetch_required_checks(checkout, pr.number)
+        required_checks = _fetch_required_checks(checkout, pr.number, job, check_stop)
         if required_checks is not None:
             return _eval_readiness(pr, head, required_checks=required_checks)
     return readiness
 
 
-def pr_readiness(checkout: Path, head: str, pr_number: int | None = None) -> PrReadiness:
+def pr_readiness(
+    checkout: Path,
+    head: str,
+    pr_number: int | None = None,
+    *,
+    job: JobInfo | None = None,
+    check_stop: Callable[[], None] | None = None,
+) -> PrReadiness:
     """Inspect PR state, head SHA, mergeability, and checks via `gh pr view`."""
-    return _eval_pr_readiness(checkout, _view_pr(checkout, pr_number), head)
+    pr = _view_pr(checkout, pr_number, job=job, check_stop=check_stop)
+    return _eval_pr_readiness(checkout, pr, head, job=job, check_stop=check_stop)
 
 
 def wait_for_readiness(
@@ -744,33 +867,29 @@ def wait_for_readiness(
     poll_seconds: float,
     timeout_seconds: float,
     check_stop: Callable[[], None] | None = None,
+    job: JobInfo | None = None,
 ) -> PrReadiness:
     """Poll PR readiness while checks or mergeability are pending, up to timeout."""
     deadline = time.monotonic() + max(0.0, timeout_seconds)
-    if check_stop is not None:
-        check_stop()
-    readiness = pr_readiness(checkout, head, pr_number=pr_number)
+    stop = job.check_stop if job is not None else check_stop
+    readiness = pr_readiness(checkout, head, pr_number=pr_number, check_stop=stop, job=job)
     while readiness.pending:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
-        sleep_until = time.monotonic() + min(max(0.0, poll_seconds), remaining)
-        while True:
-            if check_stop is not None:
-                check_stop()
-            nap = sleep_until - time.monotonic()
-            if nap <= 0:
-                break
-            time.sleep(min(nap, _STOP_CHECK_INTERVAL))
-        readiness = pr_readiness(checkout, head, pr_number=pr_number)
+        _retry.interruptible_sleep(min(max(0.0, poll_seconds), remaining), stop)
+        readiness = pr_readiness(checkout, head, pr_number=pr_number, check_stop=stop, job=job)
     return readiness
 
 
 def _fetch_rest_pages[T](
-    checkout: Path, endpoint: str, adapter: TypeAdapter[tuple[tuple[T, ...], ...]]
+    checkout: Path,
+    endpoint: str,
+    adapter: TypeAdapter[tuple[tuple[T, ...], ...]],
+    job: JobInfo | None,
 ) -> list[T]:
     """Fetch and flatten paginated GitHub REST JSON array pages."""
-    proc = _run_gh(checkout, "api", "--paginate", "--slurp", endpoint)
+    proc = _run_gh(checkout, "api", "--paginate", "--slurp", endpoint, job=job)
     pages = _parse_json(proc.stdout, adapter, f"gh api {endpoint}")
     return [item for page in pages for item in page]
 
@@ -890,6 +1009,7 @@ def fetch_pr_comments(
     pr_number: int,
     *,
     excluded_reply_ids: Mapping[PrCommentKind, Collection[int]],
+    job: JobInfo | None = None,
 ) -> tuple[PrComment, ...]:
     """Fetch open PR review threads, reviews, and human issue comments sorted by (kind, id)."""
     graphql_proc = _run_gh(
@@ -906,6 +1026,7 @@ def fetch_pr_comments(
         f"pr={pr_number}",
         "-f",
         f"query={_PR_THREADS_QUERY}",
+        job=job,
     )
     graphql_pages = _parse_json(graphql_proc.stdout, _GRAPHQL_PAGES_ADAPTER, "gh api graphql")
     threads = _parse_review_threads(graphql_pages, set(excluded_reply_ids.get("thread", ())))
@@ -914,6 +1035,7 @@ def fetch_pr_comments(
             checkout,
             f"repos/{{owner}}/{{repo}}/pulls/{pr_number}/reviews",
             _REST_REVIEW_PAGES_ADAPTER,
+            job,
         )
     )
     issue_comments = _parse_issue_comments(
@@ -921,28 +1043,50 @@ def fetch_pr_comments(
             checkout,
             f"repos/{{owner}}/{{repo}}/issues/{pr_number}/comments",
             _REST_COMMENT_PAGES_ADAPTER,
+            job,
         ),
         set(excluded_reply_ids.get("comment", ())),
     )
     return tuple(sorted([*threads, *reviews, *issue_comments], key=lambda c: (c.kind, c.github_id)))
 
 
-def post_pr_comment_reply(checkout: Path, pr_number: int, comment: PrComment, body: str) -> int:
-    """Post a reply to a PR thread or issue comment stream via `gh api` and return its ID."""
-    endpoint = (
-        f"repos/{{owner}}/{{repo}}/pulls/{pr_number}/comments/{comment.github_id}/replies"
-        if comment.kind == "thread"
-        else f"repos/{{owner}}/{{repo}}/issues/{pr_number}/comments"
-    )
-    reply = _parse_model(
-        _run_gh(checkout, "api", endpoint, "-f", f"body={body}").stdout,
-        _ReplyPayload,
-        f"gh api {endpoint} in {checkout}",
-    )
-    return reply.id
+def post_pr_comment_reply(
+    checkout: Path, pr_number: int, comment: PrComment, body: str, *, job: JobInfo | None = None
+) -> int:
+    """Post a reply or recover its ID after an uncertain write or interrupted step."""
+    is_thread = comment.kind == "thread"
+    parent_id = comment.github_id if is_thread else None
+    stream = "pulls" if is_thread else "issues"
+    comments_endpoint = f"repos/{{owner}}/{{repo}}/{stream}/{pr_number}/comments"
+    endpoint = f"{comments_endpoint}/{parent_id}/replies" if is_thread else comments_endpoint
+    # Identify this exact job and feedback version even after a pause before the checkpoint.
+    key = f"{job.job_id if job is not None else ''}:{comment.id}:{comment.version}"
+    marker = f"<!-- castle-steward-reply:{hashlib.sha256(key.encode()).hexdigest()} -->"
+
+    def find_reply() -> int | None:
+        replies = _fetch_rest_pages(checkout, comments_endpoint, _REST_REPLY_PAGES_ADAPTER, job)
+        return next(
+            (
+                reply.id
+                for reply in replies
+                if reply.in_reply_to_id == parent_id and reply.body.rstrip().endswith(marker)
+            ),
+            None,
+        )
+
+    def post_reply() -> int:
+        args = ("api", endpoint, "-f", f"body={body}\n\n{marker}")
+        proc = _run_command(checkout, "gh", args, external=True)
+        return _parse_model(proc.stdout, _ReplyPayload, f"gh api {endpoint} in {checkout}").id
+
+    if (reply_id := find_reply()) is not None:
+        return reply_id
+    return _retry_command(post_reply, f"post PR #{pr_number} reply", job, reconcile=find_reply)
 
 
-def _reconcile_pr_view(checkout: Path, pr_view: _PrView, pr: int, head: str) -> MergeResult | None:
+def _reconcile_pr_view(
+    checkout: Path, pr_view: _PrView, pr: int, head: str, job: JobInfo | None
+) -> MergeResult | None:
     """Return a merged/readiness_changed MergeResult from `gh pr view`, or None if ready."""
     if pr_view.state == "MERGED" and pr_view.headRefOid == head:
         return MergeResult(
@@ -951,7 +1095,7 @@ def _reconcile_pr_view(checkout: Path, pr_view: _PrView, pr: int, head: str) -> 
             head_sha=head,
             merge_commit_sha=pr_view.merge_commit_sha,
         )
-    readiness = _eval_pr_readiness(checkout, pr_view, head)
+    readiness = _eval_pr_readiness(checkout, pr_view, head, job=job)
     if not readiness.ready:
         return MergeResult(
             status="readiness_changed",
@@ -962,13 +1106,15 @@ def _reconcile_pr_view(checkout: Path, pr_view: _PrView, pr: int, head: str) -> 
     return None
 
 
-def _resolve_merge_method(checkout: Path, preferred: MergeMethodPreference) -> MergeMethod:
+def _resolve_merge_method(
+    checkout: Path, preferred: MergeMethodPreference, job: JobInfo | None
+) -> MergeMethod:
     """Resolve `"auto"` to the first repository-allowed merge method, or return an explicit one."""
     if preferred != "auto":
         return preferred
     args = ("repo", "view", "--json", _REPO_MERGE_FIELDS)
     methods = _parse_model(
-        _run_gh(checkout, *args).stdout,
+        _run_gh(checkout, *args, job=job).stdout,
         _RepoMergeMethods,
         f"gh {' '.join(args)} in {checkout}",
     )
@@ -991,49 +1137,43 @@ def merge_pr_exact_head(
     merge_method: MergeMethodPreference = "auto",
     expected_comment_keys: frozenset[tuple[str, str]],
     excluded_reply_ids: Mapping[PrCommentKind, Collection[int]],
+    job: JobInfo | None = None,
 ) -> tuple[MergeResult, tuple[PrComment, ...] | None]:
     """Idempotently verify readiness and merge exact head via `gh pr merge`."""
-    if result := _reconcile_pr_view(checkout, _view_pr(checkout, pr), pr, head):
-        return result, None
-    comments = fetch_pr_comments(checkout, pr, excluded_reply_ids=excluded_reply_ids)
-    if frozenset(c.key for c in comments) - expected_comment_keys:
-        return (
-            MergeResult(
-                status="readiness_changed",
-                pr_number=pr,
-                head_sha=head,
-                reasons=("PR feedback changed since readiness check",),
-            ),
-            comments,
-        )
 
-    resolved_method = _resolve_merge_method(checkout, merge_method)
-    try:
-        proc = _run_gh(
-            checkout,
-            "pr",
-            "merge",
-            str(pr),
-            f"--{resolved_method}",
-            "--match-head-commit",
-            head,
-            check=False,
-        )
-    except GitHubError:
-        if result := _reconcile_pr_view(checkout, _view_pr(checkout, pr), pr, head):
+    def check_inputs() -> tuple[MergeResult, tuple[PrComment, ...] | None] | None:
+        if result := _reconcile_pr_view(checkout, _view_pr(checkout, pr, job=job), pr, head, job):
             return result, None
-        raise
-    if proc.returncode != 0:
-        if result := _reconcile_pr_view(checkout, _view_pr(checkout, pr), pr, head):
-            return result, None
-        detail = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
-        raise GitHubError(f"gh pr merge #{pr} failed: {detail}")
-    return MergeResult(status="merged", pr_number=pr, head_sha=head), None
+        comments = fetch_pr_comments(checkout, pr, excluded_reply_ids=excluded_reply_ids, job=job)
+        if frozenset(c.key for c in comments) - expected_comment_keys:
+            return (
+                MergeResult(
+                    status="readiness_changed",
+                    pr_number=pr,
+                    head_sha=head,
+                    reasons=("PR feedback changed since readiness check",),
+                ),
+                comments,
+            )
+        return None
+
+    if (result := check_inputs()) is not None:
+        return result
+    resolved_method = _resolve_merge_method(checkout, merge_method, job)
+    args = ("pr", "merge", str(pr), f"--{resolved_method}", "--match-head-commit", head)
+
+    def merge() -> tuple[MergeResult, tuple[PrComment, ...] | None]:
+        _run_command(checkout, "gh", args, external=True)
+        return MergeResult(status="merged", pr_number=pr, head_sha=head), None
+
+    return _retry_command(merge, f"merge PR #{pr}", job, reconcile=check_inputs)
 
 
-def verify_pr_merged(checkout: Path, pr: int, head: str) -> MergeResult:
+def verify_pr_merged(
+    checkout: Path, pr: int, head: str, *, job: JobInfo | None = None
+) -> MergeResult:
     """Confirm via `gh pr view` that `pr` is MERGED at exact `head`."""
-    pr_view = _view_pr(checkout, pr)
+    pr_view = _view_pr(checkout, pr, job=job)
     state = pr_view.state or ""
     pr_head = pr_view.headRefOid or ""
     if state != "MERGED":
@@ -1045,9 +1185,11 @@ def verify_pr_merged(checkout: Path, pr: int, head: str) -> MergeResult:
     )
 
 
-def merged_pr_head(checkout: Path, pr: int) -> tuple[str, str] | None:
+def merged_pr_head(
+    checkout: Path, pr: int, *, job: JobInfo | None = None
+) -> tuple[str, str] | None:
     """Return MERGED `pr`'s `(head_branch, head_sha)`, or None without a separate head branch."""
-    pr_view = _view_pr(checkout, pr)
+    pr_view = _view_pr(checkout, pr, job=job)
     if pr_view.state != "MERGED":
         raise GitHubError(f"Refusing to clean branch: PR #{pr} is not MERGED")
     head_branch = pr_view.headRefName or ""

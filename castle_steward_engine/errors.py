@@ -22,6 +22,10 @@ class EngineError(RuntimeError):
     """Base error for workflow execution issues."""
 
 
+class TransientExternalError(EngineError):
+    """An external operation failed in a way that may clear on retry."""
+
+
 class TurnFailedError(EngineError):
     """Raised when an agent turn terminates with status other than 'completed'."""
 

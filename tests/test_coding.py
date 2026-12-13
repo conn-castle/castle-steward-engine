@@ -12,6 +12,7 @@ import time
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 from uuid import UUID
 
@@ -36,6 +37,7 @@ from castle_steward_coding import (
     TaskAssessment,
     prompt_templates,
 )
+from castle_steward_coding import github as coding_github
 from castle_steward_coding import ship as coding_ship
 from castle_steward_coding import worktree as coding_worktree
 from castle_steward_coding.github import (
@@ -98,6 +100,7 @@ from castle_steward_engine import (
     QuotaReading,
     QuotaSnapshot,
     TurnFailedError,
+    _retry,
     events,
     waits,
 )
@@ -316,6 +319,11 @@ elif args[:1] == ["api"]:
             print(json.dumps(pages))
         elif endpoint.endswith("/pulls/" + str(st["number"]) + "/reviews"):
             print(json.dumps(st.get("review_pages", [st.get("reviews", [])])))
+        elif endpoint.endswith("/pulls/" + str(st["number"]) + "/comments"):
+            print(json.dumps([[{{
+                "id": p["id"], "body": p["body"],
+                "in_reply_to_id": int(p["endpoint"].split("/")[-2]),
+            }} for p in st.get("posted_replies", []) if p["endpoint"].endswith("/replies")]]))
         elif endpoint.endswith("/issues/" + str(st["number"]) + "/comments"):
             print(json.dumps(st.get("issue_comment_pages", [st.get("issue_comments", [])])))
         else:
@@ -348,6 +356,9 @@ elif args[:1] == ["api"]:
                 "created_at": ts, "updated_at": ts, "html_url": f"https://example.test/i/{{rid}}",
             }})
         save(st)
+        if st.get("reply_error_after_post") and len(posted) == 1:
+            sys.stderr.write("gh: Server Error (HTTP 502)\\n")
+            sys.exit(1)
         print(json.dumps({{"id": rid}}))
 else:
     sys.stderr.write(f"unsupported gh args: {{args}}\\n")
@@ -1130,7 +1141,9 @@ def test_readiness_blocked_pending_transition_and_git_failure_validation(
         "headRefName": "feat/task",
     }
     monkeypatch.setattr(
-        coding_github, "_view_pr", lambda _c, _n=None: coding_github._PrView.model_validate(base_pr)
+        coding_github,
+        "_view_pr",
+        lambda _c, _n=None, **_kw: coding_github._PrView.model_validate(base_pr),
     )
     assert verify_shipped_pr(repo, expected_head=sha, expected_pr=11) == (11, sha)
     for override, pattern in (
@@ -1143,14 +1156,16 @@ def test_readiness_blocked_pending_transition_and_git_failure_validation(
         monkeypatch.setattr(
             coding_github,
             "_view_pr",
-            lambda _c, _n=None, o=override: coding_github._PrView.model_validate({**base_pr, **o}),
+            lambda _c, _n=None, o=override, **_kw: coding_github._PrView.model_validate(
+                {**base_pr, **o}
+            ),
         )
         with pytest.raises(ValueError, match=pattern):
             verify_shipped_pr(repo, expected_head=sha, expected_pr=11)
     monkeypatch.setattr(
         coding_github,
         "_view_pr",
-        lambda _c, _n=None: (_ for _ in ()).throw(GitHubError("no pull requests found")),
+        lambda _c, _n=None, **_kw: (_ for _ in ()).throw(GitHubError("no pull requests found")),
     )
     with pytest.raises(ValueError, match="Could not read pull request via gh"):
         verify_shipped_pr(repo, expected_head=sha)
@@ -2420,6 +2435,7 @@ def test_fetch_pr_comments_pagination_grouping_and_filtering(
 def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(_retry, "interruptible_sleep", lambda _delay, _stop: None)
     feedback = "guard zero\n\n```python\ndef first():\n    pass\n\n\ndef second():\n    pass\n```"
     indented_code = "      pass\n\n\n  def second():"
     repo, head0, gh_file, ship_in = _ship_fixture(
@@ -2433,6 +2449,7 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
     )
     st0 = json.loads(gh_file.read_text())
     st0["reviews"] = [_gh_review(201, "CHANGES_REQUESTED", head0, "rename helper")]
+    st0["reply_error_after_post"] = True
     gh_file.write_text(json.dumps(st0))
     resolves = gates = 0
     heads: list[str] = [head0]
@@ -2514,13 +2531,20 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
             ShipState.model_validate(cast(dict[str, Any], done.state)).deferred_pr_comments() == ()
         )
         posted = json.loads(gh_file.read_text())["posted_replies"]
-        assert [p["body"] for p in posted] == [
+        assert [p["body"].split("\n\n<!-- castle-steward-reply:")[0] for p in posted] == [
             "Deferred. later",
             "In response to https://example.test/r/201:\n\nDisagreed. clear",
             f"Fixed in {heads[-1]}.",
         ]
         assert posted[0]["endpoint"].endswith("/pulls/51/comments/101/replies")
         assert posted[1]["endpoint"].endswith("/issues/51/comments")
+        (retry_warning,) = [
+            e
+            for e in eng.events(jid)
+            if isinstance(e, events.JobWarningEvent) and e.code == "external_retry"
+        ]
+        assert retry_warning.node == "post_pr_replies"
+        assert retry_warning.details["delay_seconds"] == 5
 
         (row,) = eng.stats()
         ws = CodingWorkflowStats.model_validate(row.workflow_stats)
@@ -3504,6 +3528,144 @@ def test_unstable_readiness_ignores_failing_non_required_checks(
         res = pr_readiness(repo, sha, pr_number=23)
         assert res.ready is False and res.pending is False
         assert any(expected_substr in r for r in res.reasons)
+
+
+@pytest.mark.parametrize(
+    ("command", "failure", "retried"),
+    [
+        *[("gh", f"gh: Server Error (HTTP {status})", True) for status in (500, 502, 503, 504)],
+        *[
+            ("gh", f"gh: Request failed (HTTP {status})", False)
+            for status in (400, 401, 403, 404, 422)
+        ],
+        ("gh", "gh: You have exceeded a secondary rate limit (HTTP 403)", True),
+        ("gh", "HTTP 429: Too Many Requests", True),
+        ("gh", "Get https://api.github.com: EOF", True),
+        ("gh", "net/http: TLS handshake timeout", True),
+        ("gh", "x509: certificate signed by unknown authority", False),
+        ("gh", FileNotFoundError(), False),
+        ("ls-remote", "fatal: unable to access 'url': Could not resolve host: github.com", True),
+        ("fetch", "error: RPC failed; curl 56 Recv failure: Connection reset by peer", True),
+        ("fetch", "fatal: couldn't find remote ref refs/heads/main", False),
+        ("fetch", subprocess.TimeoutExpired("git", 60), True),
+        ("rev-parse", subprocess.TimeoutExpired("git", 60), False),
+    ],
+)
+def test_external_command_retry_classification(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    failure: str | Exception,
+    retried: bool,
+) -> None:
+    calls = 0
+    sleeps: list[float] = []
+
+    def run(args: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            if isinstance(failure, Exception):
+                raise failure
+            return subprocess.CompletedProcess(args, 1, "", failure)
+        ready_pr = _gh_pr_state(1, "abc", isDraft=False, mergeStateStatus="CLEAN")
+        return subprocess.CompletedProcess(args, 0, json.dumps(ready_pr), "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(_retry, "interruptible_sleep", lambda delay, _stop: sleeps.append(delay))
+
+    def command_result() -> bool:
+        if command == "gh":
+            return pr_readiness(tmp_path, "abc", 1).ready
+        git = coding_github.run_git if command == "rev-parse" else coding_github.run_remote_git
+        return git(tmp_path, command, "origin", check=False).returncode == 0
+
+    if retried:
+        assert command_result()
+    elif command == "fetch":
+        assert not command_result()  # check=False preserves normal Git exit codes.
+    else:
+        with pytest.raises(GitHubError):
+            command_result()
+    assert calls == (2 if retried else 1)
+    assert sleeps == ([5] if retried else [])
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_external_backoff_exhaustion_and_stop(
+    monkeypatch: pytest.MonkeyPatch, cancel: bool
+) -> None:
+    sleeps: list[float] = []
+    warnings: list[tuple[int, float]] = []
+    calls = 0
+
+    def fail() -> None:
+        nonlocal calls
+        calls += 1
+        raise _retry.TransientExternalError("service offline")
+
+    def check_stop() -> None:
+        if cancel and sleeps:
+            raise InterruptedError("paused")
+
+    monkeypatch.setattr(
+        _retry, "time", SimpleNamespace(monotonic=lambda: sum(sleeps), sleep=sleeps.append)
+    )
+    with pytest.raises(InterruptedError if cancel else _retry.TransientExternalError):
+        _retry.retry_external(
+            fail,
+            attempts=5,
+            initial_delay=5,
+            max_delay=12,
+            check_stop=check_stop if cancel else None,
+            on_retry=lambda attempt, delay: warnings.append((attempt, delay)),
+        )
+    if cancel:
+        assert calls == 1 and sleeps == [0.2] and warnings == [(2, 5)]
+    else:
+        assert calls == 5 and sleeps == [5, 10, 12, 12]
+        assert warnings == [(2, 5), (3, 10), (4, 12), (5, 12)]
+
+
+@pytest.mark.parametrize("delivery", ["before", "after", "head-mismatch"])
+def test_merge_reconciles_uncertain_delivery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delivery: str
+) -> None:
+    gh_file = _install_fake_gh(tmp_path / "gh", monkeypatch, _gh_pr_state(7, "abc"))
+    real_run = subprocess.run
+    writes = 0
+
+    def run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal writes
+        if args[:3] == ["gh", "pr", "merge"]:
+            writes += 1
+            if delivery == "head-mismatch":
+                return subprocess.CompletedProcess(args, 1, "", "head sha mismatch")
+            if writes == 1:
+                if delivery == "after":
+                    assert real_run(args, **kwargs).returncode == 0
+                raise subprocess.TimeoutExpired(args, 60)
+        return real_run(args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(_retry, "interruptible_sleep", lambda _delay, _stop: None)
+    merge = partial(
+        merge_pr_exact_head,
+        tmp_path,
+        7,
+        "abc",
+        expected_comment_keys=frozenset(),
+        excluded_reply_ids={},
+    )
+    if delivery == "head-mismatch":
+        with pytest.raises(GitHubError, match="head sha mismatch"):
+            merge()
+        assert writes == 1
+    else:
+        result, _ = merge()
+        assert result.status == "merged"
+        assert writes == (1 if delivery == "after" else 2)
+        assert json.loads(gh_file.read_text())["merges"] == 1
 
 
 def test_merge_pr_exact_head_auto_detects_allowed_merge_methods(
