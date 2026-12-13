@@ -2982,8 +2982,7 @@ def _quota_snap(**entries: tuple[bool, float | None]) -> QuotaSnapshot:
     )
 
 
-def test_mid_run_reviewer_fallback_finding_handoff_drop_and_floor(tmp_path: Path) -> None:
-    # 1) A round-2 quota block swaps reviewers and hands off orphaned blocking findings.
+def test_mid_run_reviewer_quota_block_hands_off_findings(tmp_path: Path) -> None:
     repo = _init_worktree(tmp_path, "fallback")
     commits = 0
     seen_prior: list[tuple[str, list[str]]] = []
@@ -3041,51 +3040,73 @@ def test_mid_run_reviewer_fallback_finding_handoff_drop_and_floor(tmp_path: Path
         )
     assert [c.agent.agent for c in al.calls if c.role == "reviewer"].count("muse") == 1
 
-    # 2) High difficulty drops from three reviewers to two after a runtime failure.
-    repo_b = _init_worktree(tmp_path, "drop")
-    al_b = _fake_al(
-        _make_coding_handler(
-            repo_b,
-            difficulty="high",
-            overrides={
-                "submit_code_review": lambda ctx: (
-                    FakeTurnOutcome(state="failed", error="timeout")
-                    if ctx.agent.agent == "muse"
-                    else ctx.call_tool("submit_code_review", {"approved": True, "summary": "ok"})
-                )
-            },
-        ),
-        quota=_quota_snap(claude=(False, 0.6), muse=(False, 0.2)),
-    )
-    with Engine(state_dir=tmp_path / "st-b", agent_layer=al_b, workflows=_WORKFLOWS) as eng:
-        st_b = eng.run(eng.start("code", _base_input(repo_b)).job_id)
-        assert st_b.phase == "completed" and st_b.state is not None
-        state_b = CodeState.model_validate(cast(dict[str, Any], st_b.state))
-        assert state_b.assignment is not None
-        assert [r.profile for r in state_b.assignment.reviewers] == ["sol_high", "opus_high"]
-        assert state_b.burned_reviewer_agents() == frozenset({"muse"})
 
-    # 3) < 2 surviving reviewers fails cleanly with the provider error.
-    repo_c = _init_worktree(tmp_path, "floor")
-    al_c = _fake_al(
+@pytest.mark.parametrize(
+    ("difficulty", "failed_agent", "quota", "expected_reviewers"),
+    [
+        pytest.param(
+            "medium",
+            "claude",
+            _quota_snap(claude=(False, 0.2), antigravity=(False, 0.3), muse=(False, 0.8)),
+            ("muse", "neon_high"),
+            id="replace-and-retry",
+        ),
+        pytest.param(
+            "high",
+            "muse",
+            _quota_snap(claude=(False, 0.6), muse=(False, 0.2)),
+            ("sol_high", "opus_high"),
+            id="drop-to-two",
+        ),
+        pytest.param(
+            "medium",
+            "claude",
+            _quota_snap(claude=(False, 0.2), antigravity=(True, None), muse=(False, 0.3)),
+            None,
+            id="fail-below-two",
+        ),
+    ],
+)
+def test_runtime_reviewer_failure_recovery(
+    tmp_path: Path,
+    difficulty: str,
+    failed_agent: str,
+    quota: QuotaSnapshot,
+    expected_reviewers: tuple[str, ...] | None,
+) -> None:
+    repo = _init_worktree(tmp_path, "reviewer-failure")
+    al = _fake_al(
         _make_coding_handler(
-            repo_c,
-            difficulty="medium",
+            repo,
+            difficulty=difficulty,
             overrides={
                 "submit_code_review": lambda ctx: (
                     FakeTurnOutcome(state="failed", error="API error 429")
-                    if ctx.agent.agent == "claude"
+                    if ctx.agent.agent == failed_agent
                     else ctx.call_tool("submit_code_review", {"approved": True, "summary": "ok"})
                 )
             },
         ),
-        quota=_quota_snap(claude=(False, 0.2), antigravity=(True, None), muse=(False, 0.3)),
+        quota=quota,
     )
-    with (
-        Engine(state_dir=tmp_path / "st-c", agent_layer=al_c, workflows=_WORKFLOWS) as eng,
-        pytest.raises(TurnFailedError, match="API error 429"),
-    ):
-        eng.run(eng.start("code", _base_input(repo_c)).job_id)
+    with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
+        jid = eng.start("code", _base_input(repo)).job_id
+        if expected_reviewers is None:
+            with pytest.raises(TurnFailedError, match="API error 429"):
+                eng.run(jid)
+            return
+        done = eng.run(jid)
+
+    assert done.phase == "completed"
+    state = CodeState.model_validate(done.state)
+    assert state.assignment is not None
+    assert tuple(r.profile for r in state.assignment.reviewers) == expected_reviewers
+    assert sorted(r.reviewer for r in state.code_reviews) == sorted(expected_reviewers)
+    assert state.burned_reviewer_agents() == frozenset({failed_agent})
+    assert state.revisions[0].review_rounds == 1
+    assert sorted(c.agent.agent for c in al.calls if c.role == "reviewer") == sorted(
+        [failed_agent, *(r.agent.agent for r in state.assignment.reviewers)]
+    )
 
 
 def test_cleanup_merged_branch_detaches_in_linked_worktree(
