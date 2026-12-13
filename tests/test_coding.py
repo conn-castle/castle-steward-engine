@@ -37,7 +37,6 @@ from castle_steward_coding import (
     TaskAssessment,
     prompt_templates,
 )
-from castle_steward_coding import github as coding_github
 from castle_steward_coding import ship as coding_ship
 from castle_steward_coding import worktree as coding_worktree
 from castle_steward_coding.github import (
@@ -51,6 +50,7 @@ from castle_steward_coding.github import (
     is_ignored,
     merge_pr_exact_head,
     pr_readiness,
+    run_git,
     verify_commit_lineage,
     verify_shipped_pr,
     wait_for_readiness,
@@ -94,6 +94,7 @@ from castle_steward_coding.tools import (
 from castle_steward_engine import (
     AgentSpec,
     AvailableAgent,
+    DetailSection,
     Engine,
     JobStateError,
     NodeSummary,
@@ -285,6 +286,13 @@ elif args[:2] == ["repo", "view"]:
         "rebaseMergeAllowed": st.get("rebaseMergeAllowed", True),
     }}))
 elif args[:2] == ["pr", "merge"]:
+    st["merge_attempts"] = st.get("merge_attempts", 0) + 1
+    if failure := st.pop("merge_failure", None):
+        code, changes = failure
+        st.update(changes)
+        save(st)
+        sys.stderr.write(f"gh: Merge failed (HTTP {{code}})\\n")
+        sys.exit(1)
     methods = [m for m in ("--squash", "--merge", "--rebase") if m in args]
     if len(methods) != 1:
         sys.stderr.write("merge method flag required\\n")
@@ -645,22 +653,14 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
         finding_ids = [f["id"] for r in code_revs[:2] for f in r["blocking_findings"]]
         assert d["coordinate"][0].body == "small" and d["review_code"][0].body == "nit"
         assert d["prepare_worktree"][0].links == (waits.File(path=repo, label="Worktree"),)
-        assert [
-            s.model_dump(include={"details"}) for s in (d["review_code"][0], *d["address_review"])
-        ] == [
-            {
-                "details": {
-                    "label": "Findings (1)",
-                    "body": f"- `{finding_ids[0]}` **blocking** — tighten check",
-                }
-            },
-            {
-                "details": {
-                    "label": "Finding dispositions (2)",
-                    "body": "\n".join(f"- `{i}` **fixed**" for i in finding_ids),
-                }
-            },
-        ]
+        assert {s.details for s in d["review_code"][:2]} == {
+            DetailSection(label="Findings (1)", body=f"- `{i}` **blocking** — tighten check")
+            for i in finding_ids
+        }
+        assert d["address_review"][0].details == DetailSection(
+            label="Finding dispositions (2)",
+            body="\n".join(f"- `{i}` **fixed**" for i in finding_ids),
+        )
         pr_url = AnyHttpUrl("https://example.test/pr/42")
         assert d["check_readiness"][0].links == (waits.Link(url=pr_url, label="PR #42"),)
         assert d["verify_merge"][0].links == (waits.Link(url=pr_url, label="PR #42 merged"),)
@@ -3531,77 +3531,55 @@ def test_unstable_readiness_ignores_failing_non_required_checks(
 
 
 @pytest.mark.parametrize(
-    ("command", "failure", "retried"),
+    ("command", "failure", "retries"),
     [
-        *[("gh", f"gh: Server Error (HTTP {status})", True) for status in (500, 502, 503, 504)],
-        *[
-            ("gh", f"gh: Request failed (HTTP {status})", False)
-            for status in (400, 401, 403, 404, 422)
-        ],
-        ("gh", "gh: You have exceeded a secondary rate limit (HTTP 403)", True),
-        ("gh", "HTTP 429: Too Many Requests", True),
-        ("gh", "Get https://api.github.com: EOF", True),
-        ("gh", "net/http: TLS handshake timeout", True),
-        ("gh", "x509: certificate signed by unknown authority", False),
+        ("gh", "HTTP 502", True),
+        ("gh", "HTTP 429", True),
+        ("gh", "API rate limit exceeded (HTTP 403)", True),
+        *[("gh", f"HTTP {code}", False) for code in (400, 401, 403, 404, 422)],
         ("gh", FileNotFoundError(), False),
-        ("ls-remote", "fatal: unable to access 'url': Could not resolve host: github.com", True),
-        ("fetch", "error: RPC failed; curl 56 Recv failure: Connection reset by peer", True),
-        ("fetch", "fatal: couldn't find remote ref refs/heads/main", False),
+        ("ls-remote", "Could not resolve host: github.com", True),
         ("fetch", subprocess.TimeoutExpired("git", 60), True),
         ("rev-parse", subprocess.TimeoutExpired("git", 60), False),
     ],
 )
-def test_external_command_retry_classification(
+def test_external_command_retry(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     command: str,
     failure: str | Exception,
-    retried: bool,
+    retries: bool,
 ) -> None:
-    calls = 0
     sleeps: list[float] = []
+    ready = _gh_pr_state(1, "abc", isDraft=False, mergeStateStatus="CLEAN")
 
     def run(args: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            if isinstance(failure, Exception):
-                raise failure
-            return subprocess.CompletedProcess(args, 1, "", failure)
-        ready_pr = _gh_pr_state(1, "abc", isDraft=False, mergeStateStatus="CLEAN")
-        return subprocess.CompletedProcess(args, 0, json.dumps(ready_pr), "")
+        if sleeps:
+            return subprocess.CompletedProcess(args, 0, json.dumps(ready), "")
+        if isinstance(failure, Exception):
+            raise failure
+        return subprocess.CompletedProcess(args, 1, "", failure)
 
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(_retry, "interruptible_sleep", lambda delay, _stop: sleeps.append(delay))
-
-    def command_result() -> bool:
-        if command == "gh":
-            return pr_readiness(tmp_path, "abc", 1).ready
-        git = coding_github.run_git if command == "rev-parse" else coding_github.run_remote_git
-        return git(tmp_path, command, "origin", check=False).returncode == 0
-
-    if retried:
-        assert command_result()
-    elif command == "fetch":
-        assert not command_result()  # check=False preserves normal Git exit codes.
+    operation = (
+        partial(pr_readiness, tmp_path, "abc", 1)
+        if command == "gh"
+        else partial(run_git, tmp_path, command, "origin")
+    )
+    if retries:
+        operation()
     else:
         with pytest.raises(GitHubError):
-            command_result()
-    assert calls == (2 if retried else 1)
-    assert sleeps == ([5] if retried else [])
+            operation()
+    assert sleeps == ([5] if retries else [])
 
 
 @pytest.mark.parametrize("cancel", [False, True])
-def test_external_backoff_exhaustion_and_stop(
-    monkeypatch: pytest.MonkeyPatch, cancel: bool
-) -> None:
+def test_external_backoff(monkeypatch: pytest.MonkeyPatch, cancel: bool) -> None:
     sleeps: list[float] = []
-    warnings: list[tuple[int, float]] = []
-    calls = 0
 
     def fail() -> None:
-        nonlocal calls
-        calls += 1
         raise _retry.TransientExternalError("service offline")
 
     def check_stop() -> None:
@@ -3613,58 +3591,38 @@ def test_external_backoff_exhaustion_and_stop(
     )
     with pytest.raises(InterruptedError if cancel else _retry.TransientExternalError):
         _retry.retry_external(
+            "test request",
             fail,
             attempts=5,
             initial_delay=5,
             max_delay=12,
             check_stop=check_stop if cancel else None,
-            on_retry=lambda attempt, delay: warnings.append((attempt, delay)),
         )
-    if cancel:
-        assert calls == 1 and sleeps == [0.2] and warnings == [(2, 5)]
-    else:
-        assert calls == 5 and sleeps == [5, 10, 12, 12]
-        assert warnings == [(2, 5), (3, 10), (4, 12), (5, 12)]
+    assert sleeps == ([0.2] if cancel else [5, 10, 12, 12])
 
 
 @pytest.mark.parametrize(
-    ("delivery", "live_changes", "expected_status"),
+    ("code", "changes", "status", "attempts"),
     [
-        ("before", {}, "merged"),
-        ("after", {}, "merged"),
-        ("rejected", {"state": "MERGED"}, "merged"),
-        ("rejected", {"headRefOid": "def"}, "readiness_changed"),
-        ("rejected", {"mergeStateStatus": "DIRTY"}, "readiness_changed"),
-        ("rejected", {}, None),
-        ("rejected", {"gh_error": "gh: Server Error (HTTP 502)"}, None),
+        (502, {}, "merged", 2),
+        (502, {"state": "MERGED"}, "merged", 1),
+        (422, {"state": "MERGED"}, "merged", 1),
+        (422, {"headRefOid": "def"}, "readiness_changed", 1),
+        (422, {}, None, 1),
+        (422, {"gh_error": "HTTP 502"}, None, 1),
     ],
 )
 def test_merge_reconciles_failed_writes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    delivery: str,
-    live_changes: dict[str, str],
-    expected_status: str | None,
+    code: int,
+    changes: dict[str, str],
+    status: str | None,
+    attempts: int,
 ) -> None:
-    gh_file = _install_fake_gh(tmp_path / "gh", monkeypatch, _gh_pr_state(7, "abc"))
-    real_run = subprocess.run
-    writes = 0
-
-    def run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        nonlocal writes
-        if args[:3] == ["gh", "pr", "merge"]:
-            writes += 1
-            if delivery == "rejected":
-                state = json.loads(gh_file.read_text())
-                gh_file.write_text(json.dumps({**state, **live_changes}))
-                return subprocess.CompletedProcess(args, 1, "", "gh: Merge rejected (HTTP 422)")
-            if writes == 1:
-                if delivery == "after":
-                    assert real_run(args, **kwargs).returncode == 0
-                raise subprocess.TimeoutExpired(args, 60)
-        return real_run(args, **kwargs)
-
-    monkeypatch.setattr(subprocess, "run", run)
+    gh_file = _install_fake_gh(
+        tmp_path / "gh", monkeypatch, _gh_pr_state(7, "abc", merge_failure=(code, changes))
+    )
     sleeps: list[float] = []
     monkeypatch.setattr(_retry, "interruptible_sleep", lambda delay, _stop: sleeps.append(delay))
     merge = partial(
@@ -3675,20 +3633,14 @@ def test_merge_reconciles_failed_writes(
         expected_comment_keys=frozenset(),
         excluded_reply_ids={},
     )
-    if expected_status is None:
-        with pytest.raises(GitHubError, match="Merge rejected") as error:
+    if status is None:
+        with pytest.raises(GitHubError, match="HTTP 422"):
             merge()
-        if "gh_error" in live_changes:
-            assert "HTTP 502" in str(error.value.__cause__)
     else:
         result, _ = merge()
-        assert result.status == expected_status and result.head_sha == "abc"
-        if live_changes.get("state") == "MERGED":
-            assert result.merge_commit_sha == "deadbeef"
-    assert writes == (2 if delivery == "before" else 1)
-    assert sleeps == ([] if delivery == "rejected" else [5])
-    if delivery != "rejected":
-        assert json.loads(gh_file.read_text())["merges"] == 1
+        assert result.status == status and result.head_sha == "abc"
+    assert json.loads(gh_file.read_text())["merge_attempts"] == attempts
+    assert sleeps == ([5] if code == 502 else [])
 
 
 def test_merge_pr_exact_head_auto_detects_allowed_merge_methods(

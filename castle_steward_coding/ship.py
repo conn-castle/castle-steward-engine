@@ -62,7 +62,7 @@ def _remove_mirror_dir(checkout: Path, mirror_root: Path, job_id: UUID) -> None:
         shutil.rmtree(mirror_dir)
 
 
-def _step_post_pr_replies(state: models.ShipStateBase, job: JobInfo) -> dict[str, Any]:
+def _step_post_pr_replies(state: models.ShipStateBase, _job: JobInfo) -> dict[str, Any]:
     pending = state.unposted_pr_replies()
     if not pending:
         return {}
@@ -73,7 +73,6 @@ def _step_post_pr_replies(state: models.ShipStateBase, job: JobInfo) -> dict[str
         pr.number,
         item.comment,
         item.reply_body(pr.current.head_sha),
-        job=job,
     )
     return {
         "posted_pr_replies": [
@@ -99,13 +98,12 @@ def _step_check_readiness(state: models.ShipStateBase, job: JobInfo) -> dict[str
         pr_number=pr.number,
         poll_seconds=cfg.readiness_poll_seconds,
         timeout_seconds=cfg.readiness_timeout_seconds,
-        job=job,
+        check_stop=job.check_stop,
     )
     comments = github.fetch_pr_comments(
         checkout,
         pr.number,
         excluded_reply_ids=state.excluded_reply_ids(),
-        job=job,
     )
     updated_pr = pr.update_current(readiness=readiness)
     context_ref = _write_artifact(
@@ -121,7 +119,7 @@ def _step_check_readiness(state: models.ShipStateBase, job: JobInfo) -> dict[str
     }
 
 
-def _step_merge_exact_head(state: models.ShipStateBase, job: JobInfo) -> dict[str, Any]:
+def _step_merge_exact_head(state: models.ShipStateBase, _job: JobInfo) -> dict[str, Any]:
     pr = _pr(state)
     readiness = _readiness(state)
     cfg = setup_of(state).config
@@ -132,7 +130,6 @@ def _step_merge_exact_head(state: models.ShipStateBase, job: JobInfo) -> dict[st
         merge_method=cfg.merge_method,
         expected_comment_keys=frozenset(c.key for c in state.pr_comments),
         excluded_reply_ids=state.excluded_reply_ids(),
-        job=job,
     )
     update: dict[str, Any] = {"pr": pr.update_current(merge=result)}
     if live_comments is not None:
@@ -144,13 +141,11 @@ def _step_merge_exact_head(state: models.ShipStateBase, job: JobInfo) -> dict[st
     return update
 
 
-def _step_verify_merge(state: models.ShipStateBase, job: JobInfo) -> dict[str, Any]:
+def _step_verify_merge(state: models.ShipStateBase, _job: JobInfo) -> dict[str, Any]:
     pr = _pr(state)
     readiness = pr.current.readiness
     assert readiness is not None
-    verified = github.verify_pr_merged(
-        state.workdir, readiness.pr_number, readiness.head_sha, job=job
-    )
+    verified = github.verify_pr_merged(state.workdir, readiness.pr_number, readiness.head_sha)
     return {"pr": pr.update_current(merge=verified), **final_diff_update(state)}
 
 
@@ -165,10 +160,7 @@ def _step_cleanup(state: models.ShipStateBase, job: JobInfo) -> dict[str, Any]:
     # Only `code-and-ship` creates worktrees; `ship` always reuses the one it was given.
     created = isinstance(state, models.CodeAndShipState) and state.worktree_created
     cleaned = worktree.cleanup_merged_branch(
-        checkout,
-        readiness.pr_number,
-        created_from=state.input.checkout if created else None,
-        job=job,
+        checkout, readiness.pr_number, created_from=state.input.checkout if created else None
     )
     updated_merge = models.validated_replace(merge, cleaned_branch=cleaned)
     return {"pr": pr.update_current(merge=updated_merge)}

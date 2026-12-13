@@ -195,11 +195,8 @@ class Updater:
                 error = TransientExternalError if is_transient_network_error(exc) else EngineError
                 raise error(f"{label} failed: {exc}") from exc
 
-        def warn(attempt: int, delay: float) -> None:
-            logger.warning("%s temporarily failed; attempt %d in %gs", label, attempt, delay)
-
         # The regular poll handles longer outages and pending cutovers between polls.
-        return retry_external(read, check_stop=self._check_stop, on_retry=warn, attempts=4)
+        return retry_external(label, read, check_stop=self._check_stop, attempts=4)
 
     def _fetch_release(self) -> ReleaseInfo | None:
         headers = {

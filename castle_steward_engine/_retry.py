@@ -4,34 +4,22 @@ from __future__ import annotations
 
 import errno
 import http.client
+import logging
 import re
 import socket
 import ssl
 import time
 import urllib.error
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable
 from contextvars import ContextVar
 
 from castle_steward_engine.errors import TransientExternalError
 from castle_steward_engine.workflow import JobInfo
 
-_STOP_CHECK_INTERVAL = 0.2
-_DEFAULT_ATTEMPTS = 17
-_AGENT_CHECK_JOB: ContextVar[JobInfo | None] = ContextVar("agent_check_job", default=None)
-_TRANSIENT_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
-_NETWORK_ERRNOS = frozenset(
-    {
-        errno.ECONNABORTED,
-        errno.ECONNREFUSED,
-        errno.ECONNRESET,
-        errno.EHOSTUNREACH,
-        errno.ENETRESET,
-        errno.ENETUNREACH,
-        errno.EPIPE,
-        errno.ETIMEDOUT,
-    }
-)
+DEFAULT_ATTEMPTS = 17
+current_job: ContextVar[JobInfo | None] = ContextVar("external_retry_job", default=None)
+stop_check: ContextVar[Callable[[], None] | None] = ContextVar("external_retry_stop", default=None)
+logger = logging.getLogger(__name__)
 _RATE_LIMIT = re.compile(
     r"\b(?:rate[- ]limit(?:s)? (?:exceeded|reached)|exceeded [^.\n]*rate[- ]limit|"
     r"secondary rate[- ]limit|rate[_ -]limited)\b",
@@ -44,7 +32,7 @@ def is_rate_limit(message: str) -> bool:
 
 
 def is_transient_http(status: int, *, rate_limited: bool = False) -> bool:
-    return status in _TRANSIENT_HTTP_STATUSES or (status == 403 and rate_limited)
+    return status in (429, 500, 502, 503, 504) or (status == 403 and rate_limited)
 
 
 def is_transient_network_error(exc: BaseException) -> bool:
@@ -57,21 +45,11 @@ def is_transient_network_error(exc: BaseException) -> bool:
         (ConnectionError, TimeoutError, EOFError, ssl.SSLEOFError, http.client.IncompleteRead),
     ):
         return True
-    return isinstance(exc, OSError) and exc.errno in _NETWORK_ERRNOS
-
-
-@contextmanager
-def agent_check_job(job: JobInfo) -> Iterator[None]:
-    """Supply runner callbacks to live checks without changing the role check signature."""
-    token = _AGENT_CHECK_JOB.set(job)
-    try:
-        yield
-    finally:
-        _AGENT_CHECK_JOB.reset(token)
-
-
-def current_agent_check_job() -> JobInfo | None:
-    return _AGENT_CHECK_JOB.get()
+    return isinstance(exc, OSError) and exc.errno in (
+        errno.EHOSTUNREACH,
+        errno.ENETRESET,
+        errno.ENETUNREACH,
+    )
 
 
 def interruptible_sleep(delay: float, check_stop: Callable[[], None] | None) -> None:
@@ -84,22 +62,22 @@ def interruptible_sleep(delay: float, check_stop: Callable[[], None] | None) -> 
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return
-        time.sleep(min(remaining, _STOP_CHECK_INTERVAL))
+        time.sleep(min(remaining, 0.2))
 
 
 def retry_external[T](
+    operation: str,
     run: Callable[[], T],
     *,
     check_stop: Callable[[], None] | None = None,
-    on_retry: Callable[[int, float], None] | None = None,
     reconcile: Callable[[], T | None] | None = None,
-    attempts: int = _DEFAULT_ATTEMPTS,
+    attempts: int = DEFAULT_ATTEMPTS,
     initial_delay: float = 5.0,
     max_delay: float = 600.0,
 ) -> T:
     """Retry transient failures, optionally checking a write's outcome before replay."""
-    if attempts < 1 or min(initial_delay, max_delay) < 0:
-        raise ValueError("Retry requires at least one attempt and non-negative delays")
+    job = current_job.get()
+    check_stop = check_stop or stop_check.get() or (job.check_stop if job is not None else None)
     delay = min(initial_delay, max_delay)
     for attempt in range(1, attempts + 1):
         if check_stop is not None:
@@ -109,12 +87,23 @@ def retry_external[T](
         except TransientExternalError:
             last_attempt = attempt == attempts
             if not last_attempt:
-                if on_retry is not None:
-                    on_retry(attempt + 1, delay)
+                message = f"Temporary failure in {operation}. Retrying in {delay:g}s."
+                if job is None:
+                    logger.warning("%s", message)
+                else:
+                    job.warn(
+                        "external_retry",
+                        message,
+                        details={
+                            "operation": operation,
+                            "attempt": attempt + 1,
+                            "delay_seconds": delay,
+                        },
+                    )
                 interruptible_sleep(delay, check_stop)
                 delay = min(delay * 2, max_delay)
             if reconcile is not None and (result := reconcile()) is not None:
                 return result
             if last_attempt:
                 raise
-    raise AssertionError("Retry loop exhausted without returning or raising")
+    raise ValueError("attempts must be positive")

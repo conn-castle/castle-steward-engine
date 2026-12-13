@@ -16,10 +16,9 @@ from castle_steward_coding.github import (
     dirty_status,
     merged_pr_head,
     run_git,
-    run_remote_git,
     verify_checkout_root,
 )
-from castle_steward_engine import JobInfo, JobStateError
+from castle_steward_engine import JobStateError, _retry
 
 _WORKTREES_REL_DIR = Path(".agent-layer/worktrees")
 _DEFAULT_BRANCH_FALLBACKS = ("main", "master")
@@ -129,7 +128,7 @@ def _can_reuse_claimed_worktree(checkout: Path, branch: str, repo_root: Path) ->
     )
 
 
-def _origin_default_branch(repo: Path, check_stop: Callable[[], None], job: JobInfo | None) -> str:
+def _origin_default_branch(repo: Path) -> str:
     if run_git(repo, "remote", "get-url", "origin", check=False).returncode != 0:
         raise GitHubError(
             f"Repository {repo} has no 'origin' remote; "
@@ -137,10 +136,7 @@ def _origin_default_branch(repo: Path, check_stop: Callable[[], None], job: JobI
         )
     if (head := _origin_head_branch(repo)) is not None:
         return head
-    proc = run_remote_git(
-        repo, "ls-remote", "--symref", "origin", "HEAD", check_stop=check_stop, job=job
-    )
-    for line in proc.stdout.splitlines():
+    for line in run_git(repo, "ls-remote", "--symref", "origin", "HEAD").stdout.splitlines():
         if line.startswith("ref: refs/heads/") and line.endswith("\tHEAD"):
             return line.removeprefix("ref: refs/heads/").removesuffix("\tHEAD")
     raise GitHubError(f"Could not determine default branch for origin in {repo}")
@@ -151,19 +147,9 @@ def _local_branch_exists(repo: Path, branch: str) -> bool:
     return run_git(repo, "show-ref", "--verify", "--quiet", ref, check=False).returncode == 0
 
 
-def _origin_branch_exists(
-    repo: Path, branch: str, check_stop: Callable[[], None], job: JobInfo | None
-) -> bool:
-    proc = run_remote_git(
-        repo,
-        "ls-remote",
-        "--exit-code",
-        "--heads",
-        "origin",
-        f"refs/heads/{branch}",
-        check=False,
-        check_stop=check_stop,
-        job=job,
+def _origin_branch_exists(repo: Path, branch: str) -> bool:
+    proc = run_git(
+        repo, "ls-remote", "--exit-code", "--heads", "origin", f"refs/heads/{branch}", check=False
     )
     if proc.returncode not in (0, 2):  # 2: no matching ref on origin
         detail = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
@@ -196,7 +182,6 @@ def create_linked_worktree(
     claim_path: Callable[[Path], None],
     claimed_path: Callable[[], Path | None],
     check_stop: Callable[[], None],
-    job: JobInfo | None = None,
 ) -> Path:
     """Create and claim a worktree on new `branch_name` from freshly fetched origin default.
 
@@ -208,7 +193,7 @@ def create_linked_worktree(
         (branch, repo_root / _WORKTREES_REL_DIR / branch.replace("/", "-"))
         for branch in (branch_name, f"{branch_name}-{job_id.hex[:8]}")
     ]
-    with _repo_lock(repo_root, check_stop):
+    with _repo_lock(repo_root, check_stop), _retry.stop_check.set(check_stop):
         if (claimed := claimed_path()) is not None:
             candidates.sort(key=lambda candidate: candidate[1].resolve() != claimed)
             branch, path = candidates[0]
@@ -219,21 +204,14 @@ def create_linked_worktree(
             ):
                 return path
 
-        default_branch = _origin_default_branch(repo_root, check_stop, job)
+        default_branch = _origin_default_branch(repo_root)
         start_ref = f"refs/remotes/origin/{default_branch}"
-        run_remote_git(
-            repo_root,
-            "fetch",
-            "origin",
-            f"+refs/heads/{default_branch}:{start_ref}",
-            check_stop=check_stop,
-            job=job,
-        )
+        run_git(repo_root, "fetch", "origin", f"+refs/heads/{default_branch}:{start_ref}")
         for branch, path in candidates:
             if (
                 os.path.lexists(path)
                 or _local_branch_exists(repo_root, branch)
-                or _origin_branch_exists(repo_root, branch, check_stop, job)
+                or _origin_branch_exists(repo_root, branch)
             ):
                 continue
             try:
@@ -249,12 +227,12 @@ def create_linked_worktree(
     )
 
 
-def _deletable_merged_branch(repo: Path, pr: int, job: JobInfo | None) -> str | None:
+def _deletable_merged_branch(repo: Path, pr: int) -> str | None:
     """Return merged `pr`'s head branch if it still exists locally.
 
     Refuses unless the local branch tip is exactly the merged PR head.
     """
-    merged = merged_pr_head(repo, pr, job=job)
+    merged = merged_pr_head(repo, pr)
     if merged is None or not _local_branch_exists(repo, merged[0]):
         return None
     head_branch, merged_sha = merged
@@ -268,7 +246,7 @@ def _deletable_merged_branch(repo: Path, pr: int, job: JobInfo | None) -> str | 
 
 
 def cleanup_merged_branch(
-    checkout: Path, pr: int, *, created_from: Path | None = None, job: JobInfo | None = None
+    checkout: Path, pr: int, *, created_from: Path | None = None
 ) -> str | None:
     """Delete merged `pr`'s local branch from linked worktree `checkout`.
 
@@ -286,7 +264,7 @@ def cleanup_merged_branch(
     else:
         raise GitHubError(f"Refusing to clean branch: checkout {checkout} does not exist")
 
-    head_branch = _deletable_merged_branch(repo, pr, job)
+    head_branch = _deletable_merged_branch(repo, pr)
     if head_branch is None:
         return None
     if branch == head_branch:  # Clean and on the verified branch, so HEAD is the merged PR head.

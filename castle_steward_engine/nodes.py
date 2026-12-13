@@ -13,7 +13,7 @@ from langgraph.runtime import Runtime
 from langgraph.types import Interrupt, interrupt
 from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 
-from castle_steward_engine._retry import agent_check_job
+from castle_steward_engine._retry import current_job
 from castle_steward_engine.errors import (
     EngineError,
     ErrorKind,
@@ -452,7 +452,7 @@ def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[RunContext]) -
                 continue
 
         try:
-            with agent_check_job(_job_info(runtime, node.name)):
+            with current_job.set(_job_info(runtime, node.name)):
                 kind, payload = SessionDir.read_outcome(
                     turn_dir, expects=node.expects, context=initial_turn.context, check_fn=check_fn
                 )
@@ -575,9 +575,9 @@ def make_step_runner(
         context = runtime.context
         context.emit(StepEvent, type="step_started", node=node.name)
 
-        update = _validate_state_update(
-            node.name, validators, node.fn(state, _job_info(runtime, node.name))
-        )
+        job = _job_info(runtime, node.name)
+        with current_job.set(job):
+            update = _validate_state_update(node.name, validators, node.fn(state, job))
         summary = _node_summary(context, node.name, node.summary, state, update)
         context.emit(StepEvent, type="step_completed", node=node.name, summary=summary)
         return update
