@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -13,6 +14,7 @@ import tomllib
 import urllib.request
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -54,6 +56,19 @@ WORKFLOW = Workflow(
     name="smoke-wait", input=In, state=St, graph=_g,
     label=lambda i: JobLabel(group="smoke", title=i.name),
 )
+
+def _review_workflow(name, ask):
+    g: Graph[St] = Graph()
+    g.wait(
+        "review", ask=ask, then=lambda _s, r: {"answer": f"{r.approved}:{r.summary}"},
+    ).step("rec", _rec).entry("review").edge("review", "rec").edge("rec", END)
+    label = lambda _i: JobLabel(group="smoke")
+    return Workflow(name=name, input=In, state=St, graph=g, label=label)
+
+CODE_REVIEW = _review_workflow("smoke-code-review", lambda s: waits.CodeReviewWait(
+    question="Review", diff=waits.PatchFile(path=Path(s.input.name))))
+HTML_REVIEW = _review_workflow("smoke-html-review", lambda s: waits.HtmlReviewWait(
+    question="Review", page=waits.File(path=Path(s.input.name))))
 """
 
 
@@ -63,9 +78,13 @@ def _run(cmd: list[str], *, env: dict[str, str], cwd: Path | None = None) -> str
     return proc.stdout
 
 
-def _http(method: str, url: str, body: dict[str, Any] | None = None) -> tuple[int, str]:
+def _http(
+    method: str, url: str, body: dict[str, Any] | None = None, *, origin: str | None = None
+) -> tuple[int, str]:
     data = json.dumps(body).encode("utf-8") if body is not None else None
     headers = {"Content-Type": "application/json"} if data is not None else {}
+    if origin is not None:
+        headers["Origin"] = origin
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     with _OPENER.open(req, timeout=10.0) as resp:
         return int(resp.status), resp.read().decode("utf-8")
@@ -84,6 +103,7 @@ def _write_smoke_plugin(plugin_dir: Path) -> None:
     (di / "METADATA").write_text("Metadata-Version: 2.1\nName: smoke-wf\nVersion: 0.1.0\n")
     (di / "entry_points.txt").write_text(
         "[castle_steward_engine.workflows]\nsmoke-wait = smoke_wf:WORKFLOW\n"
+        "smoke-code-review = smoke_wf:CODE_REVIEW\nsmoke-html-review = smoke_wf:HTML_REVIEW\n"
     )
     (plugin_dir / "smoke_wf.py").write_text(_SMOKE_PLUGIN_PY, encoding="utf-8")
 
@@ -112,6 +132,57 @@ def _wait_phase(base: str, job_id: str, expected: str) -> dict[str, Any]:
     pytest.fail(f"job {job_id} did not reach {expected!r}; last={last!r}")
 
 
+def _write_stale_skills(skills_dir: Path) -> None:
+    """Mimic an outdated external skill copy that must never handle Engine reviews."""
+    for rel, body in (
+        ("request-human-code-review/scripts/code_review.py", "raise SystemExit(3)\n"),
+        ("request-human-html-review/scripts/html_review.mjs", "process.exit(3)\n"),
+    ):
+        (skills_dir / rel).parent.mkdir(parents=True)
+        (skills_dir / rel).write_text(body, encoding="utf-8")
+
+
+def _job_answer(base: str, job_id: str) -> str:
+    _wait_phase(base, job_id, "completed")
+    raw = _http("GET", f"{base}/api/jobs/{job_id}/artifacts/runner.json")[1]
+    return str(json.loads(raw)["answer"])
+
+
+def _open_bundled_review(base: str, workflow: str, target: Path) -> tuple[str, str, str]:
+    """Open a review via the dashboard API; return `(job_id, review_url, review_origin)`."""
+    st, raw = _http(
+        "POST", f"{base}/api/jobs", {"workflow": workflow, "input": {"name": str(target)}}
+    )
+    assert st == 201
+    job_id = json.loads(raw)["job_id"]
+    wait_id = _wait_phase(base, job_id, "waiting")["pending_waits"][0]["wait_id"]
+    open_url = f"{base}/api/jobs/{job_id}/waits/{wait_id}/open-review"
+    url = json.loads(_http("POST", open_url, {}, origin=base)[1])["url"]
+    parts = urlsplit(url)
+    return job_id, url, f"{parts.scheme}://{parts.netloc}"
+
+
+def _review_bundled_tools_end_to_end(base: str, work: Path) -> None:
+    """Submit real code and HTML reviews through the review tools shipped in the wheel."""
+    patch = work / "smoke.patch"
+    patch.write_text("--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-1\n+2\n", encoding="utf-8")
+    job, url, origin = _open_bundled_review(base, "smoke-code-review", patch)
+    assert (
+        _http("POST", f"{url}submit", {"approved": True, "summary": "code"}, origin=origin)[0]
+        == 200
+    )
+    assert _job_answer(base, job) == "True:code"
+
+    page = work / "smoke.html"
+    page.write_text("<html><head></head><body><h1>Smoke</h1></body></html>", encoding="utf-8")
+    job, url, origin = _open_bundled_review(base, "smoke-html-review", page)
+    endpoint = re.search(r'const endpoint = "(/[^"]+)"', _http("GET", url)[1])
+    assert endpoint is not None
+    submit = f"{origin}{endpoint[1]}/submit"
+    assert _http("POST", submit, {"approved": True, "summary": "html"}, origin=origin)[0] == 200
+    assert _job_answer(base, job) == "True:html"
+
+
 def test_packaged_wheel_install_script_cli_and_cross_version_auto_update(tmp_path: Path) -> None:
     smoke_dir_raw = os.environ.get("STEW_ENGINE_SMOKE_DIR")
     if not smoke_dir_raw:
@@ -129,6 +200,7 @@ def test_packaged_wheel_install_script_cli_and_cross_version_auto_update(tmp_pat
     for d in (home, xdg, work, tmp_dir):
         d.mkdir()
     _write_smoke_plugin(plugin_dir)
+    _write_stale_skills(tmp_path / "stale-skills")
     install_root = (xdg / "castle-steward-engine").resolve()
     env = {
         "PATH": os.environ.get("PATH", os.defpath),
@@ -171,6 +243,8 @@ def test_packaged_wheel_install_script_cli_and_cross_version_auto_update(tmp_pat
         "--state-dir",
         str(tmp_path / "state"),
         "serve",
+        "--skills-dir",
+        str(tmp_path / "stale-skills"),
         "--host",
         "127.0.0.1",
         "--port",
@@ -228,6 +302,7 @@ def test_packaged_wheel_install_script_cli_and_cross_version_auto_update(tmp_pat
             assert _http("POST", f"{base}/api/jobs/{jid}/waits/{wid}/reply", reply)[0] == 200
         _wait_phase(base, job_a, "completed")
         _wait_phase(base, job_b, "completed")
+        _review_bundled_tools_end_to_end(base, work)
 
         for jid, ver, ans in ((job_a, ver_n, "from-a"), (job_b, ver_n1, "from-b")):
             info = json.loads(_http("GET", f"{base}/api/jobs/{jid}/artifacts/runner.json")[1])

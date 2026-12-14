@@ -208,6 +208,8 @@ Service templates for running `stew-engine serve` as a background daemon live in
 
 When running from a versioned install, `stew-engine serve` checks GitHub Releases every 15 minutes (`STEW_ENGINE_SERVE_AUTO_UPDATE=true`, `STEW_ENGINE_SERVE_RELEASE_URL`, `STEW_ENGINE_SERVE_UPDATE_INTERVAL_SECONDS`), installs compatible updates automatically, prunes unreferenced versions, and exits with code `75` so systemd/launchd restarts it while active jobs stay pinned to their previous version. Breaking schema-epoch releases enter HTTP drain mode (`409` on `POST /api/jobs` unless `force=true`) until zero open jobs remain, then cut over automatically (`stew-engine start` CLI bypasses HTTP drain, with the database migration refusing to bump epochs while open jobs exist). Set `STEW_ENGINE_SERVE_AUTO_UPDATE=false` when testing a locally installed wheel.
 
+Dashboard code and HTML reviews always run the review tools bundled with the running Engine. `make wheel` copies them from the canonical `.agent-layer/skills-imported/request-human-{code,html}-review/scripts` imports, and source checkouts run those imports in place. External skill directories are never used, and `serve --skills-dir` is accepted but ignored so existing service commands keep working. Runtime prerequisites on the host: `node` on the service `PATH` for HTML reviews, `git` for commit and working-tree code diffs, and the `tailscale` CLI when reviews are opened from a non-loopback dashboard host. If Engine cannot collect a review, it records a `review_collect_failed` warning on the job and leaves the wait pending so the reviewer can reopen the review and submit again.
+
 ## Development
 
 Python 3.14 and 3.15 are supported. `make install` uses `uv.lock` and defaults to Python `3.15.2`. Run `UV_PYTHON=3.14 make install` to use Python 3.14.
@@ -216,8 +218,8 @@ The web dashboard lives in `web/` (React + Vite + TypeScript) and compiles stati
 ```bash
 make bootstrap    # create .venv, install Python + web deps, build UI, install hooks
 make ui-build     # build web/ into castle_steward_engine/ui/
-make wheel        # build a standalone wheel with bundled UI, lockfile, and Python pin
-make wheel-smoke  # build a wheel in a temp dir and smoke-test install, CLI, and HTTP/UI
+make wheel        # build a standalone wheel with bundled UI, review tools, lockfile, and Python pin
+make wheel-smoke  # build wheels in temp dirs and smoke-test install, update, CLI, HTTP/UI, and reviews
 make check        # uv lock --check, ruff, ui-check (tsc, vitest, vite build), mypy, pytest
 make hooks-check  # run pre-commit and pre-push hooks across all project files
 ```
