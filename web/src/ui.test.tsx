@@ -615,9 +615,9 @@ describe("App lifecycle", () => {
     let releaseRemote!: () => void;
     const remoteReady = new Promise<void>((resolve) => (releaseRemote = resolve));
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input);
-      const base = url.startsWith(remoteUrl) ? remoteUrl : "";
-      const path = url.slice(base.length);
+      const parsed = new URL(String(input), window.location.origin);
+      const base = parsed.origin === remoteUrl ? remoteUrl : "";
+      const path = parsed.pathname + parsed.search;
       const job = base ? waiting : failed;
       if (path === "/api/devices") {
         return jsonResponse({ self: { name: "Local" }, devices: [{ device_id: "rem-1", name: "Slow", url: remoteUrl }] });
