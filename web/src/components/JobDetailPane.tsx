@@ -263,7 +263,7 @@ export function JobDetailPane({
                 disabled={busyAction}
                 onClick={() => onControlAction("resume")}
               >
-                Resume
+                {job.phase === "failed" ? "Retry" : "Resume"}
               </button>
             )}
             {!NON_ABANDONABLE.has(job.phase) && (

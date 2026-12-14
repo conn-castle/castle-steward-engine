@@ -1,5 +1,14 @@
-import { TERMINAL } from "../format";
+import { NEEDS_ATTENTION, TERMINAL } from "../format";
+import type { Phase } from "../types";
 import type { ColorMode, DeviceInfo, JobWithDevice, ThemeFamily } from "../view-types";
+
+type NavDot = "failed" | "wait" | null;
+
+// A failed job outranks a waiting one so failures are never masked by the wait dot.
+function worstDot(dot: NavDot, phase: Phase): NavDot {
+  if (dot === "failed" || phase === "failed") return "failed";
+  return dot ?? (phase === "waiting" ? "wait" : null);
+}
 
 export function Rail({
   devices,
@@ -24,13 +33,13 @@ export function Rail({
   onSelectScope: (nextScope: string) => void;
   onToggleDeviceFilter: (deviceId: string) => void;
 }) {
-  const waitingCount = pool.filter((j) => j.phase === "waiting").length;
+  const attentionCount = pool.filter((j) => NEEDS_ATTENTION.has(j.phase)).length;
   const activeCount = pool.filter((j) => !TERMINAL.has(j.phase)).length;
-  const groups = new Map<string, { active: number; waiting: boolean }>();
+  const groups = new Map<string, { active: number; dot: NavDot }>();
   for (const job of pool) {
-    const g = groups.get(job.group) || { active: 0, waiting: false };
+    const g = groups.get(job.group) || { active: 0, dot: null };
     if (!TERMINAL.has(job.phase)) g.active += 1;
-    if (job.phase === "waiting") g.waiting = true;
+    g.dot = worstDot(g.dot, job.phase);
     groups.set(job.group, g);
   }
   const sortedGroups = [...groups.entries()].sort(([a], [b]) => a.localeCompare(b));
@@ -39,7 +48,7 @@ export function Rail({
     targetScope: string,
     label: string,
     count: number,
-    dot = false,
+    dot: NavDot = null,
   ) => (
     <button
       key={targetScope}
@@ -48,7 +57,7 @@ export function Rail({
       onClick={() => onSelectScope(targetScope)}
     >
       <span className="nav-label">
-        {dot && <span className="nav-dot" />}
+        {dot && <span className={`nav-dot ${dot}`} />}
         {label}
       </span>
       <span className="nav-count">{count}</span>
@@ -59,7 +68,12 @@ export function Rail({
     <aside id="nav-rail" className="rail" aria-label="Scopes and groups">
       <div>
         <div className="rail-section-title">Overview</div>
-        {renderNavBtn("waiting", "Waiting on You", waitingCount, waitingCount > 0)}
+        {renderNavBtn(
+          "attention",
+          "Needs Attention",
+          attentionCount,
+          pool.reduce<NavDot>((dot, j) => worstDot(dot, j.phase), null),
+        )}
         {renderNavBtn("active", "All Active Jobs", activeCount)}
         {renderNavBtn("history", "History", pool.length - activeCount)}
       </div>
@@ -67,6 +81,7 @@ export function Rail({
         <div className="rail-section-title">Devices</div>
         {devices.map((dev) => {
           const devActive = dev.jobs.filter((j) => !TERMINAL.has(j.phase)).length;
+          const devFailed = dev.jobs.filter((j) => j.phase === "failed").length;
           const countLabel = dev.status === "offline" ? "off" : !dev.loaded ? "—" : devActive;
           const active = deviceFilter === dev.id;
           const dotClass =
@@ -87,7 +102,14 @@ export function Rail({
                 <span className={`dev-dot ${dotClass}`} />
                 {dev.name}
               </span>
-              <span className="nav-count">{countLabel}</span>
+              <span className="nav-trail">
+                {devFailed > 0 && (
+                  <span className="nav-fail" title={`${devFailed} failed job${devFailed === 1 ? "" : "s"}`}>
+                    {devFailed} failed
+                  </span>
+                )}
+                <span className="nav-count">{countLabel}</span>
+              </span>
             </button>
           );
         })}
@@ -100,7 +122,7 @@ export function Rail({
           </div>
         ) : (
           sortedGroups.map(([name, info]) =>
-            renderNavBtn(`group:${name}`, name, info.active, info.waiting),
+            renderNavBtn(`group:${name}`, name, info.active, info.dot),
           )
         )}
       </div>

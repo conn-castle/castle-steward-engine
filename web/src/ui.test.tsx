@@ -465,10 +465,10 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 describe("App lifecycle", () => {
-  it.each<[Phase, Partial<JobStatus>]>([
-    ["failed", { last_error: "runner failed" }],
-    ["abandoning", { desired_state: "abandoned" }],
-  ])("excludes %s jobs from open-wait badges and hides reply controls", async (phase, fields) => {
+  it.each<[Phase, Partial<JobStatus>, string[]]>([
+    ["failed", { last_error: "runner failed" }, ["Stopped ship"]],
+    ["abandoning", { desired_state: "abandoned" }, []],
+  ])("excludes %s jobs from open-wait badges and hides reply controls", async (phase, fields, attentionTitles) => {
     installMockEventSource();
     const wait = { wait_id: "w1", node: "ask_ok", opened_at: "2026-01-01T00:00:05Z", wait: { ...textWait("Proceed?"), is_escalation: true } };
     const mkJob = (n: number, title: string, phase: Phase): JobStatus => ({
@@ -489,8 +489,12 @@ describe("App lifecycle", () => {
 
     render(<App />);
     await screen.findByRole("heading", { name: closedJob.title! });
-    const list = within(screen.getByRole("region", { name: "Job list" }));
-    expect(screen.getByRole("button", { name: /Waiting on You/i }).querySelector(".nav-count")?.textContent).toBe("0");
+    const listRegion = screen.getByRole("region", { name: "Job list" });
+    const list = within(listRegion);
+    expect(screen.getByRole("button", { name: /Needs Attention/i }).querySelector(".nav-count")?.textContent).toBe(
+      String(attentionTitles.length),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /All Active Jobs/i }));
     expect(list.getByRole("button", { name: /Stopped ship/ }).querySelector(".row-age.urgent")).toBeNull();
     expect(list.getByRole("button", { name: /Paused ship/ }).querySelector(".row-age.urgent")).not.toBeNull();
     expect(screen.queryByRole("region", { name: "Reply to open wait" })).toBeNull();
@@ -499,6 +503,16 @@ describe("App lifecycle", () => {
     await screen.findByRole("heading", { name: "Paused ship" });
     expect(screen.getByRole("region", { name: "Reply to open wait" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Reply ↓" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Resume" })).toBeTruthy();
+
+    // Failed jobs need attention (with red, non-urgent cards); paused jobs stay in All Active Jobs only.
+    fireEvent.click(screen.getByRole("button", { name: /Needs Attention/i }));
+    const rows = [...listRegion.querySelectorAll(".row-item")];
+    expect(rows.map((r) => r.querySelector(".row-title")?.textContent)).toEqual(attentionTitles);
+    for (const row of rows) {
+      expect(row.querySelector(".phase-pill.failed")).not.toBeNull();
+      expect(row.querySelector(".row-age.urgent")).toBeNull();
+    }
   });
 
   it("opens SSE and fetches jobs once on ready, including after adding a remote device", async () => {
@@ -808,7 +822,9 @@ describe("Markdown and active-wait thread filtering", () => {
 
     render(<App />);
     await waitFor(() => expect(screen.getByText("Worker crashed with exit code 2")).toBeTruthy());
-    fireEvent.click(screen.getByRole("button", { name: "Resume" }));
+    expect(screen.queryByRole("button", { name: "Resume" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Abandon" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     await waitFor(() => expect(screen.getByText("Resume failed")).toBeTruthy());
     expect(screen.getByText("Worker crashed with exit code 2")).toBeTruthy();
   });
@@ -982,8 +998,8 @@ describe("Markdown and active-wait thread filtering", () => {
     render(<App />);
     await waitFor(() => expect(screen.getByRole("heading", { name: "Running task" })).toBeTruthy());
 
-    // Explicitly choose empty Waiting on You -> clears detail and stays on Waiting on You after SSE refresh renders new active count.
-    fireEvent.click(screen.getByRole("button", { name: /Waiting on You/i }));
+    // Explicitly choose empty Needs Attention -> clears detail and stays on Needs Attention after SSE refresh renders new active count.
+    fireEvent.click(screen.getByRole("button", { name: /Needs Attention/i }));
     await waitFor(() =>
       expect(screen.getByText(/Select a job to inspect its graph/i)).toBeTruthy(),
     );
@@ -991,7 +1007,7 @@ describe("Markdown and active-wait thread filtering", () => {
     await waitFor(() =>
       expect(screen.getByRole("button", { name: /All Active Jobs\s*2/i })).toBeTruthy(),
     );
-    expect(screen.getByText("Waiting on You", { selector: ".list-heading" })).toBeTruthy();
+    expect(screen.getByText("Needs Attention", { selector: ".list-heading" })).toBeTruthy();
     expect(screen.getByText(/Select a job to inspect its graph/i)).toBeTruthy();
   });
 
@@ -1350,7 +1366,7 @@ describe("Statistics pane", () => {
 });
 
 describe("Rail counts", () => {
-  it("shows active job counts consistently without cross-metric fallbacks", () => {
+  it("shows active job counts and failure-first attention indicators", () => {
     const job = (id: string, group: string, phase: Phase): JobSummary => ({
       ...jobSummaryDefaults,
       job_id: id,
@@ -1382,16 +1398,21 @@ describe("Rail counts", () => {
         name: "Primary",
         jobs: [job("j1", "alpha", "waiting"), job("j2", "alpha", "running"), job("j3", "alpha", "completed")],
       },
-      { ...baseDev, id: "rem-1", name: "Archive", jobs: [job("j4", "beta", "completed"), job("j5", "beta", "abandoned")] },
+      {
+        ...baseDev,
+        id: "rem-1",
+        name: "Archive",
+        jobs: [job("j4", "beta", "completed"), job("j5", "beta", "abandoned"), job("j7", "beta", "failed")],
+      },
       { ...baseDev, id: "rem-2", name: "Loading", status: "connecting", loaded: false },
       { ...baseDev, id: "rem-3", name: "OfflineHost", status: "offline", jobs: [job("j6", "gamma", "running")] },
     ];
-    const pool = devices.flatMap((d) => d.jobs.map((j) => ({ ...j, _device: d })));
+    const poolOf = (devs: DeviceInfo[]) => devs.flatMap((d) => d.jobs.map((j) => ({ ...j, _device: d })));
 
-    render(
+    const renderRail = (devs: DeviceInfo[]) => (
       <Rail
-        devices={devices}
-        pool={pool}
+        devices={devs}
+        pool={poolOf(devs)}
         scope="active"
         deviceFilter={null}
         family="swiss"
@@ -1400,22 +1421,33 @@ describe("Rail counts", () => {
         onSetMode={vi.fn()}
         onSelectScope={vi.fn()}
         onToggleDeviceFilter={vi.fn()}
-      />,
+      />
     );
+    const { rerender } = render(renderRail(devices));
 
     const navBtn = (label: string) => screen.getByText(label).closest("button")!;
     const countOf = (label: string) => navBtn(label).querySelector(".nav-count")?.textContent;
 
+    const dotOf = (label: string) => navBtn(label).querySelector(".nav-dot")?.className ?? null;
+    const failOf = (label: string) => navBtn(label).querySelector(".nav-fail")?.textContent ?? null;
+
     expect([countOf("Primary"), countOf("Archive"), countOf("Loading"), countOf("OfflineHost")]).toEqual([
       "2",
-      "0",
+      "1",
       "—",
       "off",
     ]);
-    expect(countOf("alpha")).toBe("2");
-    expect(navBtn("alpha").querySelector(".nav-dot")).not.toBeNull();
-    expect(countOf("beta")).toBe("0");
-    expect(navBtn("beta").querySelector(".nav-dot")).toBeNull();
+    expect([failOf("Primary"), failOf("Archive")]).toEqual([null, "1 failed"]);
+    expect(navBtn("Archive").querySelector(".dev-dot.live")).not.toBeNull();
+    expect([countOf("Needs Attention"), dotOf("Needs Attention")]).toEqual(["2", "nav-dot failed"]);
+    expect([countOf("alpha"), dotOf("alpha")]).toEqual(["2", "nav-dot wait"]);
+    expect([countOf("beta"), dotOf("beta")]).toEqual(["1", "nav-dot failed"]);
+    expect([countOf("gamma"), dotOf("gamma")]).toEqual(["1", null]);
+
+    // Without failures, Needs Attention falls back to the wait dot.
+    rerender(renderRail(devices.map((d) => ({ ...d, jobs: d.jobs.filter((j) => j.phase !== "failed") }))));
+    expect([countOf("Needs Attention"), dotOf("Needs Attention")]).toEqual(["1", "nav-dot wait"]);
+    expect([failOf("Archive"), dotOf("beta")]).toEqual([null, null]);
   });
 });
 

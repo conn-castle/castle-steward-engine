@@ -17,7 +17,7 @@ import { JobList } from "./components/JobList";
 import { ModalHost } from "./components/Modals";
 import { Rail } from "./components/Rail";
 import { StatsPane } from "./components/StatsPane";
-import { getReplyableWaits, NON_REPLYABLE, SSE_TYPES, TERMINAL } from "./format";
+import { getReplyableWaits, NEEDS_ATTENTION, NON_REPLYABLE, SSE_TYPES, TERMINAL } from "./format";
 import type {
   AddDeviceRequest,
   DeviceRecord,
@@ -137,7 +137,7 @@ function filterAndSortJobs(
   sortBy: SortBy,
 ): JobWithDevice[] {
   const list = pool.filter((j) => {
-    if (scope === "waiting") return j.phase === "waiting";
+    if (scope === "attention") return NEEDS_ATTENTION.has(j.phase);
     if (scope === "active") return !TERMINAL.has(j.phase);
     if (scope === "history") return TERMINAL.has(j.phase);
     if (scope.startsWith("group:")) {
@@ -173,7 +173,7 @@ export function App() {
   const [mode, setMode] = useState<ColorMode>(() =>
     localStorage.getItem("stew.mode") === "dark" ? "dark" : "light",
   );
-  const [scope, setScope] = useState("waiting");
+  const [scope, setScope] = useState("attention");
   const [groupTab, setGroupTab] = useState<GroupTab>("active");
   const [sortBy, setSortBy] = useState<SortBy>("updated");
   const [sortOpen, setSortOpen] = useState(false);
@@ -225,7 +225,7 @@ export function App() {
   const railOpenRef = useRef(railOpen);
   railOpenRef.current = railOpen;
   const wasRailOpenRef = useRef(false);
-  // Only fall back from default empty "waiting" scope once during initial boot.
+  // Only fall back from default empty "attention" scope once during initial boot.
   const bootFallbackDoneRef = useRef(false);
 
   const devicesRef = useRef<DeviceInfo[]>([]);
@@ -606,7 +606,7 @@ export function App() {
     );
     if (allLoaded && !bootFallbackDoneRef.current) {
       bootFallbackDoneRef.current = true;
-      if (visible.length === 0 && currentScope === "waiting" && pool.length > 0) {
+      if (visible.length === 0 && currentScope === "attention" && pool.length > 0) {
         currentScope = pool.some((j) => !TERMINAL.has(j.phase)) ? "active" : "history";
         scopeRef.current = currentScope;
         setScope(currentScope);
@@ -619,7 +619,7 @@ export function App() {
         );
       }
     }
-    if (visible.length > 0 && (allLoaded || currentScope === "waiting")) {
+    if (visible.length > 0 && (allLoaded || currentScope === "attention")) {
       await selectJob(visible[0]._device.id, visible[0].job_id, {
         openMobileDetail: false,
         historyMode: window.innerWidth <= 860 ? "none" : "replace",

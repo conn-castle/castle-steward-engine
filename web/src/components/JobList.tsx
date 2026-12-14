@@ -4,7 +4,7 @@ import type { DeviceInfo, GroupTab, JobWithDevice, SortBy } from "../view-types"
 import { PhasePill, StatsIcon, WarnIcon } from "./Shared";
 
 const SCOPE_HEADINGS: Record<string, string> = {
-  waiting: "Waiting on You",
+  attention: "Needs Attention",
   active: "All Active Jobs",
   history: "History",
 };
