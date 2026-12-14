@@ -119,6 +119,16 @@ def _step_check_readiness(state: models.ShipStateBase, job: JobInfo) -> dict[str
     }
 
 
+def _step_refresh_pr_comments(state: models.ShipStateBase, _job: JobInfo) -> dict[str, Any]:
+    return {
+        "pr_comments": github.fetch_pr_comments(
+            state.workdir,
+            _pr(state).number,
+            excluded_reply_ids=state.excluded_reply_ids(),
+        )
+    }
+
+
 def _step_merge_exact_head(state: models.ShipStateBase, _job: JobInfo) -> dict[str, Any]:
     pr = _pr(state)
     readiness = _readiness(state)
@@ -328,6 +338,7 @@ def add_ship_stage[S: models.ShipStateBase](g: Graph[S]) -> None:
         then=_on_pr_resolution,
         summary=summaries.resolve_pr_feedback,
     )
+    g.step("refresh_pr_comments", _step_refresh_pr_comments, summary=summaries.refresh_pr_comments)
     g.wait(
         "ask_pr_decision",
         ask=coding_waits.ask_pr_decision,
@@ -365,8 +376,9 @@ def add_ship_stage[S: models.ShipStateBase](g: Graph[S]) -> None:
     g.branch(
         "ask_pr_decision",
         _route_pr_decision,
-        {"check": "check_readiness", "fix": "resolve_pr_feedback", "stop": END},
+        {"check": "check_readiness", "fix": "refresh_pr_comments", "stop": END},
     )
+    g.edge("refresh_pr_comments", "resolve_pr_feedback")
     g.branch(
         "merge_exact_head",
         _route_merge_result,
