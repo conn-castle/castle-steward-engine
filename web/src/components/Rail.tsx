@@ -4,6 +4,8 @@ import type { ColorMode, DeviceInfo, JobWithDevice, ThemeFamily } from "../view-
 
 type NavDot = "failed" | "wait" | null;
 
+const DOT_LABELS = { failed: "Has failed jobs", wait: "Has waiting jobs" } as const;
+
 // A failed job outranks a waiting one so failures are never masked by the wait dot.
 function worstDot(dot: NavDot, phase: Phase): NavDot {
   if (dot === "failed" || phase === "failed") return "failed";
@@ -57,7 +59,14 @@ export function Rail({
       onClick={() => onSelectScope(targetScope)}
     >
       <span className="nav-label">
-        {dot && <span className={`nav-dot ${dot}`} />}
+        {dot && (
+          <span
+            className={`nav-dot ${dot}`}
+            role="img"
+            aria-label={DOT_LABELS[dot]}
+            title={DOT_LABELS[dot]}
+          />
+        )}
         {label}
       </span>
       <span className="nav-count">{count}</span>

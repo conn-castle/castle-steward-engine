@@ -603,6 +603,44 @@ describe("App lifecycle", () => {
     expect(screen.getByText("All Active Jobs", { selector: ".list-heading" })).toBeTruthy();
   });
 
+  it("lets only a waiting job claim the detail pane while other devices are still loading", async () => {
+    const remoteUrl = "https://slow.example.ts.net";
+    installMockEventSource();
+    const mk = (id: string, title: string, phase: Phase, updated: string) => ({
+      ...jobDefaults, job_id: id, workflow: "code", group: "repo", title, phase,
+      created_at: "2026-01-01T00:00:00Z", updated_at: updated, warning_count: 0, pending_waits: [],
+    });
+    const failed = mk("77777777-7777-4777-8777-777777777771", "Broken run", "failed", "2026-01-01T00:00:01Z");
+    const waiting = mk("77777777-7777-4777-8777-777777777772", "Needs reply", "waiting", "2026-01-01T00:00:02Z");
+    let releaseRemote!: () => void;
+    const remoteReady = new Promise<void>((resolve) => (releaseRemote = resolve));
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      const base = url.startsWith(remoteUrl) ? remoteUrl : "";
+      const path = url.slice(base.length);
+      const job = base ? waiting : failed;
+      if (path === "/api/devices") {
+        return jsonResponse({ self: { name: "Local" }, devices: [{ device_id: "rem-1", name: "Slow", url: remoteUrl }] });
+      }
+      if (path === "/api/workflows") return jsonResponse({ workflows: [] });
+      if (path.startsWith("/api/jobs?")) {
+        if (base) await remoteReady;
+        return jsonResponse({ jobs: [job] });
+      }
+      if (path === "/api/waits") return jsonResponse({ waits: [] });
+      if (path === `/api/jobs/${job.job_id}`) return jsonResponse(job);
+      if (path.startsWith(`/api/jobs/${job.job_id}/events`)) return jsonResponse({ events: [] });
+      return jsonResponse({}, 404);
+    }));
+
+    render(<App />);
+    const list = within(screen.getByRole("region", { name: "Job list" }));
+    await list.findByRole("button", { name: /Broken run/ });
+    expect(screen.queryByRole("heading", { name: "Broken run" })).toBeNull();
+    releaseRemote();
+    await screen.findByRole("heading", { name: "Needs reply" });
+  });
+
   it("shows Job not found for invalid/missing hash and recovers via Back to dashboard", async () => {
     installMockEventSource();
     const missingId = "99999999-9999-4999-8999-999999999999";
@@ -1402,7 +1440,12 @@ describe("Rail counts", () => {
         ...baseDev,
         id: "rem-1",
         name: "Archive",
-        jobs: [job("j4", "beta", "completed"), job("j5", "beta", "abandoned"), job("j7", "beta", "failed")],
+        jobs: [
+          job("j4", "beta", "completed"),
+          job("j5", "beta", "abandoned"),
+          job("j7", "beta", "failed"),
+          job("j8", "beta", "waiting"),
+        ],
       },
       { ...baseDev, id: "rem-2", name: "Loading", status: "connecting", loaded: false },
       { ...baseDev, id: "rem-3", name: "OfflineHost", status: "offline", jobs: [job("j6", "gamma", "running")] },
@@ -1428,26 +1471,27 @@ describe("Rail counts", () => {
     const navBtn = (label: string) => screen.getByText(label).closest("button")!;
     const countOf = (label: string) => navBtn(label).querySelector(".nav-count")?.textContent;
 
-    const dotOf = (label: string) => navBtn(label).querySelector(".nav-dot")?.className ?? null;
+    const dotOf = (label: string) => within(navBtn(label)).queryByRole("img")?.getAttribute("aria-label") ?? null;
     const failOf = (label: string) => navBtn(label).querySelector(".nav-fail")?.textContent ?? null;
 
     expect([countOf("Primary"), countOf("Archive"), countOf("Loading"), countOf("OfflineHost")]).toEqual([
       "2",
-      "1",
+      "2",
       "—",
       "off",
     ]);
     expect([failOf("Primary"), failOf("Archive")]).toEqual([null, "1 failed"]);
     expect(navBtn("Archive").querySelector(".dev-dot.live")).not.toBeNull();
-    expect([countOf("Needs Attention"), dotOf("Needs Attention")]).toEqual(["2", "nav-dot failed"]);
-    expect([countOf("alpha"), dotOf("alpha")]).toEqual(["2", "nav-dot wait"]);
-    expect([countOf("beta"), dotOf("beta")]).toEqual(["1", "nav-dot failed"]);
+    expect([countOf("Needs Attention"), dotOf("Needs Attention")]).toEqual(["3", "Has failed jobs"]);
+    expect([countOf("alpha"), dotOf("alpha")]).toEqual(["2", "Has waiting jobs"]);
+    // A failure outranks a waiting job in the same group.
+    expect([countOf("beta"), dotOf("beta")]).toEqual(["2", "Has failed jobs"]);
     expect([countOf("gamma"), dotOf("gamma")]).toEqual(["1", null]);
 
     // Without failures, Needs Attention falls back to the wait dot.
     rerender(renderRail(devices.map((d) => ({ ...d, jobs: d.jobs.filter((j) => j.phase !== "failed") }))));
-    expect([countOf("Needs Attention"), dotOf("Needs Attention")]).toEqual(["1", "nav-dot wait"]);
-    expect([failOf("Archive"), dotOf("beta")]).toEqual([null, null]);
+    expect([countOf("Needs Attention"), dotOf("Needs Attention")]).toEqual(["2", "Has waiting jobs"]);
+    expect([failOf("Archive"), dotOf("beta")]).toEqual([null, "Has waiting jobs"]);
   });
 });
 

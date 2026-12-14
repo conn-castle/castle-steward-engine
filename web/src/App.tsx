@@ -619,8 +619,15 @@ export function App() {
         );
       }
     }
-    if (visible.length > 0 && (allLoaded || currentScope === "attention")) {
-      await selectJob(visible[0]._device.id, visible[0].job_id, {
+    // While devices are still loading, only a job awaiting a reply may claim the detail pane early,
+    // so a fast device's failure cannot preempt a slower device's open wait.
+    const target = allLoaded
+      ? visible[0]
+      : currentScope === "attention"
+        ? visible.find((j) => j.phase === "waiting")
+        : undefined;
+    if (target) {
+      await selectJob(target._device.id, target.job_id, {
         openMobileDetail: false,
         historyMode: window.innerWidth <= 860 ? "none" : "replace",
       });

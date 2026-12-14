@@ -101,7 +101,7 @@ aside.rail { background: var(--rail); border-right: 1px solid var(--pane-border)
 .rail-section-title { font-family: var(--mono); font-size: 10px; font-weight: 700; color: var(--text-3); text-transform: uppercase; letter-spacing: 0.08em; padding: 0 8px 6px; }
 .rail-theme-section { display: none; margin-top: auto; padding-top: 12px; border-top: 1px solid var(--line-soft); }
 .rail-theme-controls { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 0 4px; }
-.nav-item { width: 100%; border: none; background: transparent; text-align: left; display: flex; align-items: center; justify-content: space-between; padding: 6px 8px; min-height: 32px; border-radius: var(--radius); cursor: pointer; color: var(--text-2); font-size: 13px; }
+.nav-item { width: 100%; border: none; background: transparent; text-align: left; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px; min-height: 32px; border-radius: var(--radius); cursor: pointer; color: var(--text-2); font-size: 13px; }
 .nav-item:hover { background: var(--hover); color: var(--text); }
 .nav-item.active { background: var(--nav-active-bg); color: var(--nav-active-text); font-weight: 600; }
 .nav-item.active .nav-count { color: var(--nav-active-count); }
