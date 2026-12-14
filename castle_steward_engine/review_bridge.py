@@ -193,14 +193,18 @@ class ReviewBridge:
         self._state_dir = supervisor.store.job_dir.reviews_dir
         self._lock = threading.Lock()
         self._sessions: dict[_SessionKey, _Session] = {}
+        self._launching: set[int] = set()
         self._closing: dict[int, _Session] = {}
         self._diff_sessions: dict[UUID, _Session] = {}
         self._closed = False
 
+    def _is_idle_locked(self) -> bool:
+        return not self._sessions and not self._launching and not self._closing
+
     def has_active_sessions(self) -> bool:
         """Return True while any interactive code/HTML review wait session is open or closing."""
         with self._lock:
-            return bool(self._sessions or self._closing)
+            return not self._is_idle_locked()
 
     def _load_wait(self, job_id: UUID, wait_id: str) -> CodeReviewWait | HtmlReviewWait:
         if self._supervisor.store.get_job(job_id).ended_at is not None:
@@ -253,6 +257,7 @@ class ReviewBridge:
             else:
                 leader, session = True, _Session()
                 self._sessions[key] = session
+                self._launching.add(id(session))
 
         if not leader:
             session.ready.wait(timeout=_START_TIMEOUT + 5.0)
@@ -292,6 +297,15 @@ class ReviewBridge:
             self._drop(key, session)
             session.ready.set()
             raise
+        finally:
+            self._finish_launch(session)
+
+    def _finish_launch(self, session: _Session) -> None:
+        with self._lock:
+            self._launching.discard(id(session))
+            became_idle = self._is_idle_locked()
+        if became_idle:
+            self._supervisor.notify()
 
     def close_wait(self, job_id: UUID, wait_id: str, *, exclude: _Session | None = None) -> None:
         """Cancel and reap any open review sessions for `(job_id, wait_id)`."""
@@ -314,7 +328,7 @@ class ReviewBridge:
             with self._lock:
                 for s in sessions:
                     self._closing.pop(id(s), None)
-                became_idle = not self._sessions and not self._closing
+                became_idle = self._is_idle_locked()
             if became_idle:
                 self._supervisor.notify()
 
@@ -344,7 +358,7 @@ class ReviewBridge:
             session.done = True
             if self._sessions.get(key) is session:
                 self._sessions.pop(key, None)
-            became_idle = not self._sessions and not self._closing
+            became_idle = self._is_idle_locked()
         if became_idle:
             self._supervisor.notify()
 

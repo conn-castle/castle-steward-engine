@@ -385,6 +385,23 @@ describe("WaitDock", () => {
       { alternate: true },
     ]);
 
+    // Blocked popups keep independent per-slot fallback links and clear only the opened slot.
+    vi.spyOn(window, "open").mockReturnValue(null);
+    fireEvent.click(incBtn);
+    await waitFor(() => expect(screen.getByRole("link", { name: "Open Since Last Round" })).toBeTruthy());
+    fireEvent.click(fullBtn);
+    await waitFor(() => expect(screen.getByRole("link", { name: "Open Full Diff" })).toBeTruthy());
+    expect(screen.getByRole("link", { name: "Open Since Last Round" })).toBeTruthy();
+    vi.spyOn(window, "open").mockReturnValue({
+      opener: window,
+      closed: false,
+      location: { href: "" },
+      close: vi.fn(),
+    } as unknown as Window);
+    fireEvent.click(fullBtn);
+    await waitFor(() => expect(screen.queryByRole("link", { name: "Open Full Diff" })).toBeNull());
+    expect(screen.getByRole("link", { name: "Open Since Last Round" })).toBeTruthy();
+
     cleanup();
     renderDock({
       ...baseWaitJob,

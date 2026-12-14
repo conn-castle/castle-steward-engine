@@ -85,7 +85,9 @@ export function WaitDock({
   const [reviewLinks, setReviewLinks] = useState<
     Record<string, { primary?: string; alternate?: string }>
   >({});
-  const [blockedLinks, setBlockedLinks] = useState<Record<string, string>>({});
+  const [blockedLinks, setBlockedLinks] = useState<
+    Record<string, { primary?: string; alternate?: string }>
+  >({});
   const activeWaitKeyRef = useRef<string>("");
   const summaryInputId = useId();
   const questionsFormId = useId();
@@ -101,9 +103,26 @@ export function WaitDock({
   const openLinks = reviewLinks[waitKey];
   const primaryHref = openLinks?.primary ?? null;
   const alternateHref = openLinks?.alternate ?? null;
-  const blockedHref = blockedLinks[waitKey] ?? null;
   const alternateDiff = w.type === "code_review" ? (w.alternate_diff ?? null) : null;
   const bothOpen = Boolean(alternateDiff && primaryHref && alternateHref);
+  const blocked = blockedLinks[waitKey];
+  const blockedEntries = [
+    blocked?.primary
+      ? {
+          href: blocked.primary,
+          label:
+            alternateDiff && w.type === "code_review" && w.diff.label
+              ? `Open ${w.diff.label}`
+              : "Open active review",
+        }
+      : null,
+    blocked?.alternate && alternateDiff
+      ? {
+          href: blocked.alternate,
+          label: alternateDiff.label ? `Open ${alternateDiff.label}` : "Open alternate review",
+        }
+      : null,
+  ].filter((item): item is { href: string; label: string } => item !== null);
 
   const stepLabel = waitStepLabel(active.node);
   const agentLabel = findWaitAgentLabel(events, active.wait_id);
@@ -160,13 +179,13 @@ export function WaitDock({
         if (popup && !popup.closed) {
           popup.location.href = href;
           setBlockedLinks((prev) => {
-            if (!(waitKey in prev)) return prev;
-            const next = { ...prev };
-            delete next[waitKey];
-            return next;
+            const cur = prev[waitKey];
+            if (!cur?.[slot]) return prev;
+            const { [slot]: _, ...rest } = cur;
+            return { ...prev, [waitKey]: rest };
           });
         } else {
-          setBlockedLinks((prev) => ({ ...prev, [waitKey]: href }));
+          setBlockedLinks((prev) => ({ ...prev, [waitKey]: { ...prev[waitKey], [slot]: href } }));
         }
         setReviewLinks((prev) => ({ ...prev, [waitKey]: { ...prev[waitKey], [slot]: href } }));
       })
@@ -447,17 +466,20 @@ export function WaitDock({
             {bothOpen && (
               <span className="review-both-hint">Both open — only the tab you submit is sent</span>
             )}
-            {blockedHref && (
+            {blockedEntries.length > 0 && (
               <span className="wait-links">
-                <a
-                  className="ext-link"
-                  href={blockedHref}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                >
-                  <span>Open active review</span>
-                  <ExtLinkIcon />
-                </a>
+                {blockedEntries.map((item) => (
+                  <a
+                    key={item.label}
+                    className="ext-link"
+                    href={item.href}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    <span>{item.label}</span>
+                    <ExtLinkIcon />
+                  </a>
+                ))}
               </span>
             )}
           </div>
