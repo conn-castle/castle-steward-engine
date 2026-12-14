@@ -20,7 +20,7 @@ points (`castle_steward_engine.workflows`).
   fresh-session `orchestrator` role paired with deterministic, quota-aware coder, simplifier, and
   cross-family reviewer routing. On revision 0, a fresh-session `simplify_pass` can run when
   automated code review ends and `added + removed` exceeds `simplify_min_lines` (default `50`).
-  It uses `carbon_high` for Claude coders, `fable_high` for Gemini coders, or whichever has the
+  It uses `astra_high` for Claude coders, `fable_high` for Codex coders, or whichever has the
   lower usage rate otherwise. The package separates internal state (`models.py`), deterministic routing (`routing.py`),
   agent-facing MCP tool contracts (`tools.py`), human wait definitions (`waits.py`), and pure
   agent-facing prompt templates (`prompt_templates.py`). Imports only top-level
@@ -108,12 +108,15 @@ stew-engine rollback
   any non-`None` fields from per-job `input.config` (`CodingConfigOverrides`) on top of those
   defaults (`allowed_skills` merges per role where explicit `null` clears that role; `routing`
   replaces the full `RoutingPolicy`), and checkpoints the resolved `CodingConfig` on the job.
-- **Upgrading routing configuration:** Remove `profiles.grok`, `low_grok_max_ratio`, and
-  `low_codex_min_ratio` from `STEW_ENGINE_CODING_ROUTING` JSON and any per-job `input.config.routing`
-  overrides. Low-difficulty routing now uses the shared on-budget pace threshold of `1.0`.
-  Finish queued and in-progress coding jobs before upgrading an unversioned installation, including
-  an editable checkout. Versioned installations continue active jobs on the engine version recorded
-  when the job started.
+- **Upgrading routing configuration:** Remove retired keys (`profiles.grok`, `profiles.sol_high`,
+  `profiles.sol_xhigh`, `profiles.carbon_high`, `low_grok_max_ratio`, `low_codex_min_ratio`) from
+  `STEW_ENGINE_CODING_ROUTING` JSON and any per-job `input.config.routing` overrides (Codex profiles
+  are now `profiles.astra_medium` and `profiles.astra_high`). Low-difficulty routing uses the shared
+  on-budget pace threshold of `1.0`. Finish queued and in-progress coding jobs before upgrading an
+  unversioned installation, including an editable checkout. Versioned installations continue active
+  jobs on the engine version recorded when the job started; if you set a shared
+  `STEW_ENGINE_CODING_ROUTING` override, let queued jobs finish setup before switching it to new
+  profile keys.
 - **Per-role skill scoping:** `CodingConfig.allowed_skills` (`RoleSkills`, configurable via
   `STEW_ENGINE_CODING_ALLOWED_SKILLS` JSON) passes repository skill allowlists through to
   `al dispatch start` for `orchestrator`, `coder`, and `reviewer` with tri-state semantics per role:

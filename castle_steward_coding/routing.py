@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import random
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -24,6 +24,7 @@ from castle_steward_engine import (
 )
 
 Difficulty = Literal["low", "medium", "high"]
+ProfileEntry = tuple[str, AgentSpec]
 _ROUTING_MODEL_CONFIG = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
 
 
@@ -32,16 +33,23 @@ class AgentProfiles(BaseModel):
 
     model_config = _ROUTING_MODEL_CONFIG
 
-    sol_high: AgentSpec = AgentSpec(agent="codex", model="gpt-6.2-sol", reasoning_effort="high")
-    sol_xhigh: AgentSpec = AgentSpec(agent="codex", model="gpt-6.2-sol", reasoning_effort="xhigh")
+    astra_medium: AgentSpec = AgentSpec(
+        agent="codex", model="gpt-6.3-astra", reasoning_effort="medium"
+    )
+    astra_high: AgentSpec = AgentSpec(agent="codex", model="gpt-6.3-astra", reasoning_effort="high")
     opus_high: AgentSpec = AgentSpec(agent="claude", model="opus", reasoning_effort="high")
     opus_xhigh: AgentSpec = AgentSpec(agent="claude", model="opus", reasoning_effort="xhigh")
     fable_high: AgentSpec = AgentSpec(agent="claude", model="fable", reasoning_effort="high")
-    carbon_high: AgentSpec = AgentSpec(agent="antigravity", model="gemini-4-carbon-high")
     neon_high: AgentSpec = AgentSpec(agent="antigravity", model="gemini-4-neon-high")
     neon_xhigh: AgentSpec = AgentSpec(agent="antigravity", model="gemini-4-neon-xhigh")
     hydrogen_xhigh: AgentSpec = AgentSpec(agent="antigravity", model="gemini-4-hydrogen-xhigh")
     muse: AgentSpec = AgentSpec(agent="muse", model="muse-wonder-1.0", reasoning_effort="high")
+
+    def entry(self, name: str) -> ProfileEntry:
+        """Return `(profile_name, spec)` for a named profile."""
+        if name not in type(self).model_fields:
+            raise KeyError(f"Unknown agent profile: {name!r}")
+        return name, cast(AgentSpec, getattr(self, name))
 
 
 class RoutingPolicy(BaseModel):
@@ -52,6 +60,47 @@ class RoutingPolicy(BaseModel):
     profiles: AgentProfiles = Field(default_factory=AgentProfiles)
     medium_codex_max_ratio: float = Field(default=1.2, gt=0.0, allow_inf_nan=False)
     high_fable_max_ratio: float = Field(default=0.5, gt=0.0, allow_inf_nan=False)
+
+
+@dataclass(frozen=True, slots=True)
+class _CoderRule:
+    """Declarative coder priority order and pace-ratio gates for one difficulty."""
+
+    order: tuple[str, ...]
+    primary_max_ratio: Callable[[RoutingPolicy], float]
+    spill_max_ratio: float | None
+    retry_over_budget: bool
+    primary_strict: bool = False
+    primary_allow_unknown: bool = True
+
+
+# Single source of truth for role assignments and pace-ratio gates.
+_CODER_RULES: dict[Difficulty, _CoderRule] = {
+    "low": _CoderRule(
+        order=("astra_medium", "opus_high", "neon_high"),
+        primary_max_ratio=lambda _: ON_BUDGET_PACE_RATIO,
+        spill_max_ratio=ON_BUDGET_PACE_RATIO,
+        retry_over_budget=True,
+    ),
+    "medium": _CoderRule(
+        order=("astra_medium", "opus_high", "hydrogen_xhigh"),
+        primary_max_ratio=lambda p: p.medium_codex_max_ratio,
+        spill_max_ratio=ON_BUDGET_PACE_RATIO,
+        retry_over_budget=True,
+    ),
+    "high": _CoderRule(
+        order=("fable_high", "neon_xhigh", "opus_xhigh", "astra_high"),
+        primary_max_ratio=lambda p: p.high_fable_max_ratio,
+        primary_strict=True,
+        primary_allow_unknown=False,
+        spill_max_ratio=None,
+        retry_over_budget=False,
+    ),
+}
+_TOP_TIER_REVIEWERS: tuple[str, ...] = ("astra_medium", "opus_high", "neon_high")
+_SECONDARY_REVIEWERS: tuple[str, ...] = ("muse",)
+_SECONDARY_REVIEWER_MAX_RATIO = ON_BUDGET_PACE_RATIO
+_SIMPLIFIER_PAIR: tuple[str, str] = ("fable_high", "astra_high")
 
 
 class AssignedReviewer(BaseModel):
@@ -111,57 +160,28 @@ class _CoderStep:
 
 
 def _coder_steps(difficulty: Difficulty, policy: RoutingPolicy) -> tuple[_CoderStep, ...]:
+    rule = _CODER_RULES[difficulty]
     p = policy.profiles
-    if difficulty == "low":
-        return (
-            _CoderStep("sol_high", p.sol_high, max_ratio=ON_BUDGET_PACE_RATIO),
-            _CoderStep(
-                "opus_high",
-                p.opus_high,
-                max_ratio=ON_BUDGET_PACE_RATIO,
-                allow_unknown=False,
-            ),
-            _CoderStep(
-                "neon_high",
-                p.neon_high,
-                max_ratio=ON_BUDGET_PACE_RATIO,
-                allow_unknown=False,
-            ),
-            _CoderStep("sol_high", p.sol_high),
-            _CoderStep("opus_high", p.opus_high),
-            _CoderStep("neon_high", p.neon_high),
-        )
-    if difficulty == "medium":
-        return (
-            _CoderStep("sol_high", p.sol_high, max_ratio=policy.medium_codex_max_ratio),
-            _CoderStep(
-                "opus_high",
-                p.opus_high,
-                max_ratio=ON_BUDGET_PACE_RATIO,
-                allow_unknown=False,
-            ),
-            _CoderStep(
-                "hydrogen_xhigh",
-                p.hydrogen_xhigh,
-                max_ratio=ON_BUDGET_PACE_RATIO,
-                allow_unknown=False,
-            ),
-            _CoderStep("sol_high", p.sol_high),
-            _CoderStep("opus_high", p.opus_high),
-            _CoderStep("hydrogen_xhigh", p.hydrogen_xhigh),
-        )
-    return (
+    primary, *rest = rule.order
+    steps: list[_CoderStep] = [
         _CoderStep(
-            "fable_high",
-            p.fable_high,
-            max_ratio=policy.high_fable_max_ratio,
-            strict=True,
-            allow_unknown=False,
+            *p.entry(primary),
+            max_ratio=rule.primary_max_ratio(policy),
+            strict=rule.primary_strict,
+            allow_unknown=rule.primary_allow_unknown,
         ),
-        _CoderStep("neon_xhigh", p.neon_xhigh),
-        _CoderStep("opus_xhigh", p.opus_xhigh),
-        _CoderStep("sol_xhigh", p.sol_xhigh),
-    )
+        *(
+            _CoderStep(
+                *p.entry(name),
+                max_ratio=rule.spill_max_ratio,
+                allow_unknown=rule.spill_max_ratio is None,
+            )
+            for name in rest
+        ),
+    ]
+    if rule.retry_over_budget:
+        steps.extend(_CoderStep(*p.entry(name)) for name in rule.order)
+    return tuple(steps)
 
 
 def _is_step_eligible(
@@ -169,31 +189,14 @@ def _is_step_eligible(
     available: Mapping[str, AvailableAgent],
     quota: QuotaSnapshot,
 ) -> bool:
-    avail = available.get(step.spec.agent)
-    if avail is None or not avail.session_mcp:
-        return False
-    reading = quota.for_spec(step.spec)
-    if reading.blocked:
+    if not is_usable(step.spec, available, quota):
         return False
     if step.max_ratio is None:
         return True
-    ratio = reading.pace_ratio
+    ratio = quota.for_spec(step.spec).pace_ratio
     if ratio is None:
         return step.allow_unknown
     return ratio < step.max_ratio if step.strict else ratio <= step.max_ratio
-
-
-def _select_coder(
-    difficulty: Difficulty,
-    steps: Sequence[_CoderStep],
-    available: Mapping[str, AvailableAgent],
-    quota: QuotaSnapshot,
-) -> tuple[str, AgentSpec]:
-    for step in steps:
-        if _is_step_eligible(step, available, quota):
-            return step.profile, resolve_agent(step.spec, available)
-    tried = ", ".join(dict.fromkeys(step.profile for step in steps))
-    raise ValueError(f"No usable coder available for {difficulty} task (tried {tried})")
 
 
 def select_coder(
@@ -202,25 +205,30 @@ def select_coder(
     policy: RoutingPolicy,
     available: Mapping[str, AvailableAgent],
     quota: QuotaSnapshot,
-) -> tuple[str, AgentSpec]:
+) -> ProfileEntry:
     """Select the coder profile and resolved `AgentSpec`."""
-    return _select_coder(difficulty, _coder_steps(difficulty, policy), available, quota)
+    steps = _coder_steps(difficulty, policy)
+    for step in steps:
+        if _is_step_eligible(step, available, quota):
+            return step.profile, resolve_agent(step.spec, available)
+    tried = ", ".join(dict.fromkeys(step.profile for step in steps))
+    raise ValueError(f"No usable coder available for {difficulty} task (tried {tried})")
 
 
 def _select_primary_reviewers(
     *,
     difficulty: Difficulty,
     coder_agent: str,
-    top_tier: Sequence[tuple[str, AgentSpec]],
-    secondary_pool: Sequence[tuple[str, AgentSpec]],
+    top_tier: Sequence[ProfileEntry],
+    secondary_pool: Sequence[ProfileEntry],
     available: Mapping[str, AvailableAgent],
     quota: QuotaSnapshot,
     picker: random.Random,
-) -> tuple[list[tuple[str, AgentSpec]], set[str]]:
-    chosen: list[tuple[str, AgentSpec]] = []
+) -> tuple[list[ProfileEntry], set[str]]:
+    chosen: list[ProfileEntry] = []
     used_agents: set[str] = {coder_agent}
 
-    def _add(entry: tuple[str, AgentSpec]) -> None:
+    def _add(entry: ProfileEntry) -> None:
         chosen.append(entry)
         used_agents.add(entry[1].agent)
 
@@ -237,18 +245,18 @@ def _select_primary_reviewers(
         ratio = quota.for_spec(pick[1]).pace_ratio
         # Defer over-budget secondary picks to shortfall so lowest_ratio compares them
         # against remaining top-tier candidates (on-budget, unknown, or less over-budget).
-        if ratio is None or ratio <= ON_BUDGET_PACE_RATIO:
+        if ratio is None or ratio <= _SECONDARY_REVIEWER_MAX_RATIO:
             _add(pick)
     return chosen, used_agents
 
 
 def _reviewer_pools(
     policy: RoutingPolicy,
-) -> tuple[tuple[tuple[str, AgentSpec], ...], tuple[tuple[str, AgentSpec], ...]]:
+) -> tuple[tuple[ProfileEntry, ...], tuple[ProfileEntry, ...]]:
     p = policy.profiles
     return (
-        (("sol_high", p.sol_high), ("opus_high", p.opus_high), ("neon_high", p.neon_high)),
-        (("muse", p.muse),),
+        tuple(p.entry(name) for name in _TOP_TIER_REVIEWERS),
+        tuple(p.entry(name) for name in _SECONDARY_REVIEWERS),
     )
 
 
@@ -308,24 +316,20 @@ def select_simplifier(
     available: Mapping[str, AvailableAgent],
     quota: QuotaSnapshot,
     rng: random.Random | None = None,
-) -> tuple[str, AgentSpec] | None:
-    """Select the post-implement simplifier profile and resolved `AgentSpec` (or `None`).
+) -> ProfileEntry | None:
+    """Select a cross-family simplifier from `_SIMPLIFIER_PAIR` (or `None` if both unusable).
 
-    - Claude coder -> prefer `carbon_high` (fallback `fable_high`).
-    - Gemini (`antigravity`) coder -> prefer `fable_high` (fallback `carbon_high`).
-    - Any other coder -> lower usage rate (`pace_ratio` tier) of `fable_high` and `carbon_high`.
+    - Coder matches one family in `_SIMPLIFIER_PAIR` -> prefer the other family, falling back to
+      the matching one.
+    - Any other coder -> lower usage rate (`pace_ratio` tier) of `_SIMPLIFIER_PAIR`.
     """
-    p = policy.profiles
-    fable = ("fable_high", p.fable_high)
-    carbon = ("carbon_high", p.carbon_high)
-    if coder.agent == p.fable_high.agent:
-        ordered: tuple[tuple[str, AgentSpec], ...] = (carbon, fable)
-    elif coder.agent == p.carbon_high.agent:
-        ordered = (fable, carbon)
-    else:
-        pick = lowest_ratio((fable, carbon), available=available, quota=quota, rng=rng)
+    pair = tuple(policy.profiles.entry(name) for name in _SIMPLIFIER_PAIR)
+    same_family = [entry for entry in pair if entry[1].agent == coder.agent]
+    if not same_family:
+        pick = lowest_ratio(pair, available=available, quota=quota, rng=rng)
         return (pick[0], resolve_agent(pick[1], available)) if pick is not None else None
-    for name, spec in ordered:
+    other_family = [entry for entry in pair if entry[1].agent != coder.agent]
+    for name, spec in (*other_family, *same_family):
         if is_usable(spec, available, quota):
             return name, resolve_agent(spec, available)
     return None
@@ -340,6 +344,17 @@ def should_simplify(
 ) -> bool:
     """Return True iff the post-review simplify pass should run."""
     return revision == 0 and has_simplifier and diff_lines is not None and diff_lines > min_lines
+
+
+def _skill_hint_error(
+    exc: ValueError, *, role: str, required: bool, available_count: int, mcp_count: int
+) -> ValueError | None:
+    if not (required and available_count < mcp_count):
+        return None
+    return ValueError(
+        f"{exc}; role {role!r} configures allowed_skills requiring session_skills=True "
+        f"(upgrade agent-layer or leave allowed_skills.{role} unset)"
+    )
 
 
 def assign_agents(
@@ -363,11 +378,14 @@ def assign_agents(
             quota=quota,
         )
     except ValueError as exc:
-        if require_coder_skills and len(coder_available) < mcp_count:
-            raise ValueError(
-                f"{exc}; role 'coder' configures allowed_skills requiring session_skills=True "
-                "(upgrade agent-layer or leave allowed_skills.coder unset)"
-            ) from exc
+        if hint := _skill_hint_error(
+            exc,
+            role="coder",
+            required=require_coder_skills,
+            available_count=len(coder_available),
+            mcp_count=mcp_count,
+        ):
+            raise hint from exc
         raise
     reviewer_available = filter_for_skills(
         "reviewer", available, required=require_reviewer_skills, min_count=2
@@ -382,11 +400,14 @@ def assign_agents(
             rng=rng,
         )
     except ValueError as exc:
-        if require_reviewer_skills and len(reviewer_available) < mcp_count:
-            raise ValueError(
-                f"{exc}; role 'reviewer' configures allowed_skills requiring session_skills=True "
-                "(upgrade agent-layer or leave allowed_skills.reviewer unset)"
-            ) from exc
+        if hint := _skill_hint_error(
+            exc,
+            role="reviewer",
+            required=require_reviewer_skills,
+            available_count=len(reviewer_available),
+            mcp_count=mcp_count,
+        ):
+            raise hint from exc
         raise
     simplifier_pick = select_simplifier(
         coder=coder,
@@ -474,12 +495,5 @@ def reassign_reviewers(
         if i < len(added)
     )
     dropped = tuple(prev.profile for i, prev in enumerate(removed) if i >= len(added))
-    updated = Assignment(
-        coder_profile=assignment.coder_profile,
-        coder=assignment.coder,
-        simplifier_profile=assignment.simplifier_profile,
-        simplifier=assignment.simplifier,
-        reviewers=reviewers,
-        candidates=assignment.candidates,
-    )
+    updated = Assignment.model_validate({**dict(assignment), "reviewers": reviewers})
     return ReassignmentResult(assignment=updated, replaced=replaced, dropped_profiles=dropped)

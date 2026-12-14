@@ -126,7 +126,7 @@ _ASSESS_LOW: dict[str, Any] = {
 _ALL_AGENTS: dict[str, AvailableAgent] = {
     "antigravity": AvailableAgent(agent="antigravity", session_mcp=True),
     "claude": AvailableAgent(agent="claude", default_model="opus", session_mcp=True),
-    "codex": AvailableAgent(agent="codex", default_model="gpt-6.2-sol", session_mcp=True),
+    "codex": AvailableAgent(agent="codex", default_model="gpt-6.3-astra", session_mcp=True),
     "muse": AvailableAgent(agent="muse", default_model="muse-wonder-1.0", session_mcp=True),
 }
 
@@ -546,7 +546,7 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
             ).is_error
         elif check == "commit":
             assert ctx.agent == AgentSpec(
-                agent="codex", model="gpt-6.2-sol", reasoning_effort="high"
+                agent="codex", model="gpt-6.3-astra", reasoning_effort="medium"
             )
             checks_done["dirty"] = True
             (repo / "feature.py").write_text("x = 1\n", encoding="utf-8")
@@ -601,7 +601,7 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
         assert all(checks_done.values())
         data = cast(dict[str, Any], st.state)
         assert data["coordination"]["difficulty"] == "medium"
-        assert data["assignment"]["coder_profile"] == "sol_high"
+        assert data["assignment"]["coder_profile"] == "astra_medium"
         assert [r["profile"] for r in data["assignment"]["reviewers"]] == ["opus_high", "muse"]
         attempt = data["pr"]["attempts"][-1]
         assert attempt["context_ref"] == (
@@ -650,7 +650,7 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
             "coordinate": ["`medium` · `feat/task`"],
             "prepare_worktree": ["reused"],
             "assign_agents": [
-                "Coder: sol_high (gpt-6.2-sol high) · Simplifier: fable_high (fable high)"
+                "Coder: astra_medium (gpt-6.3-astra medium) · Simplifier: fable_high (fable high)"
                 " · Reviewers: opus_high (opus high), muse (muse-wonder-1.0 high)"
             ],
             "record_baseline": [f"base `{baseline_sha[:7]}`"],
@@ -3107,7 +3107,7 @@ def test_mid_run_reviewer_quota_block_hands_off_findings(tmp_path: Path) -> None
             "high",
             "muse",
             _quota_snap(claude=(False, 0.6), muse=(False, 0.2)),
-            ("sol_high", "opus_high"),
+            ("astra_medium", "opus_high"),
             id="drop-to-two",
         ),
         pytest.param(
@@ -3441,7 +3441,7 @@ def test_simplify_pass_threshold_and_behavior(tmp_path: Path) -> None:
             assert state_dict["revisions"][0]["pre_simplify_sha"] == pre_simplify_head
             assert reviewed_heads and reviewed_heads[-1] == pre_simplify_head
             assigned = AgentSpec.model_validate(state_dict["assignment"]["simplifier"])
-            assert assigned in (AgentProfiles().fable_high, AgentProfiles().carbon_high)
+            assert assigned in (AgentProfiles().fable_high, AgentProfiles().astra_high)
             assert all(a == assigned for a in simplify_agents)
             stats = CodingWorkflowStats.model_validate(eng.stats()[0].workflow_stats)
             assert stats.simplifier_model == assigned.model
