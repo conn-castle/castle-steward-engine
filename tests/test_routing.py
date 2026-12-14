@@ -75,8 +75,8 @@ def test_low_difficulty_coder_budget_order_and_fallbacks() -> None:
     policy = RoutingPolicy()
     available = _available()
     for candidates, quota, expected in (
-        (available, _quota(), "sol_high"),
-        (available, _quota({"codex": (False, 1.0), "claude": (False, 0.2)}), "sol_high"),
+        (available, _quota(), "astra_medium"),
+        (available, _quota({"codex": (False, 1.0), "claude": (False, 0.2)}), "astra_medium"),
         (
             available,
             _quota({"codex": (False, 1.01), "claude": (False, 1.0), "antigravity": (False, 0.2)}),
@@ -87,11 +87,11 @@ def test_low_difficulty_coder_budget_order_and_fallbacks() -> None:
             _quota({"codex": (False, 1.01), "claude": (False, 1.2), "antigravity": (False, 1.0)}),
             "neon_high",
         ),
-        (available, _quota({"codex": (False, 1.01)}), "sol_high"),
+        (available, _quota({"codex": (False, 1.01)}), "astra_medium"),
         (
             available,
             _quota({"codex": (False, 1.01), "claude": (False, 1.2), "antigravity": (False, 1.3)}),
-            "sol_high",
+            "astra_medium",
         ),
         (available, _quota({"codex": (True, 0.1), "claude": (False, 1.2)}), "opus_high"),
         (_available("codex"), _quota(), "opus_high"),
@@ -117,7 +117,7 @@ def test_low_difficulty_coder_budget_order_and_fallbacks() -> None:
 
 def test_medium_difficulty_primary_fallbacks_and_exhaustion() -> None:
     policy = RoutingPolicy()
-    chain = ("sol_high", "opus_high", "hydrogen_xhigh")
+    chain = ("astra_medium", "opus_high", "hydrogen_xhigh")
     agent_of = {name: getattr(policy.profiles, name).agent for name in chain}
 
     # Primary
@@ -144,19 +144,19 @@ def test_medium_difficulty_primary_fallbacks_and_exhaustion() -> None:
     )
     assert (profile, coder) == (chain[2], policy.profiles.hydrogen_xhigh)
 
-    # Pace-aware routing: <= 1.2 keeps sol_high; > 1.2 spills to known <= 1.0 opus/hydrogen,
-    # else falls back to sol_high.
+    # Pace-aware routing: <= 1.2 keeps astra_medium; > 1.2 spills to known <= 1.0 opus/hydrogen,
+    # else falls back to astra_medium.
     for snap, expected in (
-        (_quota({"codex": (False, 1.2), "claude": (False, 0.5)}), "sol_high"),
+        (_quota({"codex": (False, 1.2), "claude": (False, 0.5)}), "astra_medium"),
         (_quota({"codex": (False, 1.21), "claude": (False, 0.8)}), "opus_high"),
         (
             _quota({"codex": (False, 1.21), "claude": (False, 1.2), "antigravity": (False, 0.7)}),
             "hydrogen_xhigh",
         ),
-        (_quota({"codex": (False, 1.21)}), "sol_high"),
+        (_quota({"codex": (False, 1.21)}), "astra_medium"),
         (
             _quota({"codex": (False, 1.21), "claude": (False, 1.2), "antigravity": (False, 1.3)}),
-            "sol_high",
+            "astra_medium",
         ),
     ):
         res = assign_agents(difficulty="medium", policy=policy, available=_available(), quota=snap)
@@ -211,11 +211,11 @@ def test_high_difficulty_fable_gate_fallbacks_and_model_pool_granularity() -> No
         ),
     )
     assert opus_res.coder_profile == "opus_xhigh"
-    assert [r.profile for r in opus_res.reviewers] == ["sol_high", "muse"]
+    assert [r.profile for r in opus_res.reviewers] == ["astra_medium", "muse"]
     _assert_assignment_invariants(opus_res, expected_reviewers=2)
 
-    # Final fallback to sol_xhigh when the other coder models are blocked
-    sol_res = assign_agents(
+    # Final fallback to astra_high when the other coder models are blocked
+    astra_res = assign_agents(
         difficulty="high",
         policy=policy,
         available=elig,
@@ -224,9 +224,10 @@ def test_high_difficulty_fable_gate_fallbacks_and_model_pool_granularity() -> No
             models={"antigravity": {"gemini-4-neon-xhigh": (True, None)}},
         ),
     )
-    assert sol_res.coder_profile == "sol_xhigh"
-    assert [r.profile for r in sol_res.reviewers] == ["neon_high", "muse"]
-    _assert_assignment_invariants(sol_res, expected_reviewers=2)
+    assert astra_res.coder_profile == "astra_high"
+    assert astra_res.coder == policy.profiles.astra_high
+    assert [r.profile for r in astra_res.reviewers] == ["neon_high", "muse"]
+    _assert_assignment_invariants(astra_res, expected_reviewers=2)
 
     # Total exhaustion fails loudly
     with pytest.raises(ValueError, match="No usable coder"):
@@ -289,9 +290,9 @@ def test_reviewer_selection_by_difficulty_and_coder_family(difficulty: Difficult
         }
     )
     for coder, expected_top, expected_high in (
-        (policy.profiles.sol_high, "neon_high", ["opus_high", "neon_high"]),
-        (policy.profiles.opus_high, "sol_high", ["sol_high", "neon_high"]),
-        (policy.profiles.neon_high, "sol_high", ["sol_high", "opus_high"]),
+        (policy.profiles.astra_medium, "neon_high", ["opus_high", "neon_high"]),
+        (policy.profiles.opus_high, "astra_medium", ["astra_medium", "neon_high"]),
+        (policy.profiles.neon_high, "astra_medium", ["astra_medium", "opus_high"]),
     ):
         reviewers = select_reviewers(
             difficulty=difficulty, coder=coder, policy=policy, available=_available(), quota=quota
@@ -311,7 +312,7 @@ def test_reviewer_top_tier_ties_use_seeded_randomness(ratio: float | None) -> No
         return [
             select_reviewers(
                 difficulty="medium",
-                coder=policy.profiles.sol_high,
+                coder=policy.profiles.astra_medium,
                 policy=policy,
                 available=_available(),
                 quota=quota,
@@ -339,7 +340,7 @@ def test_reviewer_shortfall_substitution_degradation_and_minimum_guarantee() -> 
     ):
         reviewers = select_reviewers(
             difficulty="medium",
-            coder=policy.profiles.sol_high,
+            coder=policy.profiles.astra_medium,
             policy=policy,
             available=available,
             quota=_quota(
@@ -354,7 +355,7 @@ def test_reviewer_shortfall_substitution_degradation_and_minimum_guarantee() -> 
 
     for blocked, expected_reviewers in (
         ("codex", ["neon_high", "muse"]),
-        ("muse", ["sol_high", "neon_high"]),
+        ("muse", ["astra_medium", "neon_high"]),
     ):
         reviewers = select_reviewers(
             difficulty="high",
@@ -370,7 +371,7 @@ def test_reviewer_shortfall_substitution_degradation_and_minimum_guarantee() -> 
         with pytest.raises(ValueError, match="at least 2"):
             select_reviewers(
                 difficulty=d,
-                coder=policy.profiles.sol_high,
+                coder=policy.profiles.astra_medium,
                 policy=policy,
                 available=_available("antigravity", "muse"),
                 quota=_quota(),
@@ -385,6 +386,8 @@ def test_routing_policy_validation() -> None:
             RoutingPolicy(high_fable_max_ratio=bad)
     with pytest.raises(ValidationError):
         AgentProfiles.model_validate({"unknown_profile": AgentSpec(agent="codex")})
+    with pytest.raises(KeyError):
+        AgentProfiles().entry("unknown_profile")
 
 
 def test_assignment_candidates_and_skill_filter_with_unfiltered_available() -> None:
@@ -440,50 +443,49 @@ def test_simplifier_selection_cross_family_and_usage_rate() -> None:
     p = policy.profiles
     elig = _available()
 
-    # Claude coder -> carbon_high (falls back to fable_high if antigravity unusable)
+    # Claude coder -> astra_high (falls back to fable_high if codex unusable)
     assert select_simplifier(coder=p.opus_high, policy=policy, available=elig, quota=_quota()) == (
-        "carbon_high",
-        p.carbon_high,
+        "astra_high",
+        p.astra_high,
     )
     assert select_simplifier(
         coder=p.fable_high,
         policy=policy,
         available=elig,
-        quota=_quota({"antigravity": (True, None)}),
+        quota=_quota({"codex": (True, None)}),
     ) == ("fable_high", p.fable_high)
 
-    # Gemini (antigravity) coder -> fable_high (falls back to carbon_high if claude unusable)
-    assert select_simplifier(coder=p.neon_high, policy=policy, available=elig, quota=_quota()) == (
-        "fable_high",
-        p.fable_high,
-    )
+    # Codex coder -> fable_high (falls back to astra_high if claude unusable)
+    assert select_simplifier(
+        coder=p.astra_medium, policy=policy, available=elig, quota=_quota()
+    ) == ("fable_high", p.fable_high)
+    assert select_simplifier(
+        coder=p.astra_high,
+        policy=policy,
+        available=elig,
+        quota=_quota({"claude": (True, None)}),
+    ) == ("astra_high", p.astra_high)
+
+    # Neither Claude nor Codex coder -> whichever of fable_high / astra_high has lower usage rate
+    assert select_simplifier(
+        coder=p.neon_high,
+        policy=policy,
+        available=elig,
+        quota=_quota({"claude": (False, 0.3), "codex": (False, 0.8)}),
+    ) == ("fable_high", p.fable_high)
     assert select_simplifier(
         coder=p.hydrogen_xhigh,
         policy=policy,
         available=elig,
-        quota=_quota({"claude": (True, None)}),
-    ) == ("carbon_high", p.carbon_high)
-
-    # Neither Claude nor Gemini coder -> whichever of fable_high / carbon_high has lower usage rate
-    assert select_simplifier(
-        coder=p.sol_high,
-        policy=policy,
-        available=elig,
-        quota=_quota({"claude": (False, 0.3), "antigravity": (False, 0.8)}),
-    ) == ("fable_high", p.fable_high)
-    assert select_simplifier(
-        coder=p.sol_xhigh,
-        policy=policy,
-        available=elig,
-        quota=_quota({"claude": (False, 0.7), "antigravity": (False, 0.2)}),
-    ) == ("carbon_high", p.carbon_high)
+        quota=_quota({"claude": (False, 0.7), "codex": (False, 0.2)}),
+    ) == ("astra_high", p.astra_high)
 
     # Both unavailable/blocked -> None (simplify_pass skipped cleanly)
     assert (
         select_simplifier(
-            coder=p.sol_xhigh,
+            coder=p.neon_xhigh,
             policy=policy,
-            available=_available("antigravity"),
+            available=_available("codex"),
             quota=_quota({"claude": (True, None)}),
         )
         is None
