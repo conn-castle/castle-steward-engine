@@ -480,8 +480,8 @@ def _reserve_existing_session(
     except NoProviderConversationError as exc:
         can_fresh_start = (
             latest_turn is not None
+            and not exc.provider_acceptance_unknown
             and store.is_first_turn_of_session(context.job_id, turn.session, turn_key)
-            and (not exc.provider_acceptance_unknown or latest_turn.status == TurnStatus.CANCELLED)
         )
         if not can_fresh_start:
             raise
