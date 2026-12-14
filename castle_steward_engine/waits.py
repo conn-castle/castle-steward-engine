@@ -331,6 +331,27 @@ class CodeReviewWait(_ReviewWaitBase):
 
     type: Literal["code_review"] = "code_review"
     diff: CodeDiff
+    alternate_diff: CodeDiff | None = Field(
+        default=None,
+        description=(
+            "Optional second diff target the human may open alongside `diff`; "
+            "submitting either review answers the wait and closes the other."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _validate_alternate_diff(self) -> CodeReviewWait:
+        if self.alternate_diff is None:
+            return self
+        if self.diff.label is None or self.alternate_diff.label is None:
+            raise ValueError("CodeReviewWait with alternate_diff requires labels on both diffs")
+        if self.diff.label.casefold() == self.alternate_diff.label.casefold():
+            raise ValueError("CodeReviewWait diff and alternate_diff labels must be distinct")
+        if self.alternate_diff.model_copy(update={"label": None}) == self.diff.model_copy(
+            update={"label": None}
+        ):
+            raise ValueError("CodeReviewWait alternate_diff must differ from diff")
+        return self
 
 
 class HtmlReviewWait(_ReviewWaitBase):

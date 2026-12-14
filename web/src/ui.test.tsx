@@ -343,6 +343,73 @@ describe("WaitDock", () => {
       answers: [{ choice: "pg", text: "v16" }, { text: "mTLS" }, { text: "Line 1\nLine 2" }],
     });
   });
+
+  it("opens primary and alternate code reviews concurrently and shows both-open hint", async () => {
+    const fetchMock = vi.fn().mockImplementation((_url: string, init?: RequestInit) => {
+      const { alternate } = JSON.parse(String(init?.body ?? "{}")) as { alternate?: boolean };
+      const url = alternate ? "https://host/full/" : "https://host/inc/";
+      return Promise.resolve(new Response(JSON.stringify({ url }), { status: 200 }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const popups: Array<{ opener: unknown; closed: boolean; location: { href: string }; close: () => void }> = [];
+    vi.spyOn(window, "open").mockImplementation(() => {
+      const p = { opener: window, closed: false, location: { href: "" }, close: vi.fn() };
+      popups.push(p);
+      return p as unknown as Window;
+    });
+
+    const inc = { type: "commit_diff" as const, repo: "/r", base: "aaa", head: "bbb", label: "Since Last Round" };
+    const full = { type: "commit_diff" as const, repo: "/r", base: "000", head: "bbb", label: "Full Diff" };
+    const wait = { wait_id: "w-code", node: "human_code_review", opened_at: "2026-01-01T00:00:00Z" };
+    renderDock({
+      ...baseWaitJob,
+      pending_waits: [{ ...wait, wait: { type: "code_review", question: "R2", diff: inc, alternate_diff: full } }],
+    });
+
+    const incBtn = screen.getByRole("button", { name: "Review Since Last Round" });
+    const fullBtn = screen.getByRole("button", { name: "Review Full Diff" });
+    expect(incBtn.getAttribute("aria-pressed")).toBeNull();
+    expect(screen.queryByText(/Both open/)).toBeNull();
+
+    fireEvent.click(incBtn);
+    await waitFor(() => expect(incBtn.getAttribute("aria-pressed")).toBe("true"));
+    expect(popups[0].location.href).toBe("https://host/inc/");
+    expect(screen.queryByRole("link", { name: "Open active review" })).toBeNull();
+
+    fireEvent.click(fullBtn);
+    await waitFor(() => expect(fullBtn.getAttribute("aria-pressed")).toBe("true"));
+    expect(popups[1].location.href).toBe("https://host/full/");
+    expect(screen.getByText("Both open — only the tab you submit is sent")).toBeTruthy();
+    expect(fetchMock.mock.calls.map((c) => JSON.parse(String(c[1]?.body)))).toEqual([
+      { alternate: false },
+      { alternate: true },
+    ]);
+
+    // Blocked popups keep independent per-slot fallback links and clear only the opened slot.
+    vi.spyOn(window, "open").mockReturnValue(null);
+    fireEvent.click(incBtn);
+    await waitFor(() => expect(screen.getByRole("link", { name: "Open Since Last Round" })).toBeTruthy());
+    fireEvent.click(fullBtn);
+    await waitFor(() => expect(screen.getByRole("link", { name: "Open Full Diff" })).toBeTruthy());
+    expect(screen.getByRole("link", { name: "Open Since Last Round" })).toBeTruthy();
+    vi.spyOn(window, "open").mockReturnValue({
+      opener: window,
+      closed: false,
+      location: { href: "" },
+      close: vi.fn(),
+    } as unknown as Window);
+    fireEvent.click(fullBtn);
+    await waitFor(() => expect(screen.queryByRole("link", { name: "Open Full Diff" })).toBeNull());
+    expect(screen.getByRole("link", { name: "Open Since Last Round" })).toBeTruthy();
+
+    cleanup();
+    renderDock({
+      ...baseWaitJob,
+      pending_waits: [{ ...wait, wait: { type: "code_review", question: "R1", diff: full } }],
+    });
+    expect(screen.getByRole("button", { name: "Review Full Diff" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Since Last Round/ })).toBeNull();
+  });
 });
 
 function installMockEventSource(opts: { offlinePrefixes?: string[]; omitReconnectReady?: boolean } = {}) {

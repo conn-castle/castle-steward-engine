@@ -174,6 +174,16 @@ class _Session:
     proc: subprocess.Popen[Any] | None = None
 
 
+type _SessionKey = tuple[UUID, str, bool]
+
+
+def _close_session(session: _Session) -> None:
+    if session.kind == "code" and session.url:
+        _cancel_code_review(session.url)
+    if session.proc is not None:
+        _reap(session.proc)
+
+
 class ReviewBridge:
     """Spawn `code_review.py` / `html_review.mjs` on demand and submit replies to `Supervisor`."""
 
@@ -182,14 +192,19 @@ class ReviewBridge:
         self._skills_dir = skills_dir
         self._state_dir = supervisor.store.job_dir.reviews_dir
         self._lock = threading.Lock()
-        self._sessions: dict[tuple[UUID, str], _Session] = {}
+        self._sessions: dict[_SessionKey, _Session] = {}
+        self._launching: set[int] = set()
+        self._closing: dict[int, _Session] = {}
         self._diff_sessions: dict[UUID, _Session] = {}
         self._closed = False
 
+    def _is_idle_locked(self) -> bool:
+        return not self._sessions and not self._launching and not self._closing
+
     def has_active_sessions(self) -> bool:
-        """Return True while any interactive code/HTML review wait session is open."""
+        """Return True while any interactive code/HTML review wait session is open or closing."""
         with self._lock:
-            return bool(self._sessions)
+            return not self._is_idle_locked()
 
     def _load_wait(self, job_id: UUID, wait_id: str) -> CodeReviewWait | HtmlReviewWait:
         if self._supervisor.store.get_job(job_id).ended_at is not None:
@@ -205,19 +220,35 @@ class ReviewBridge:
             raise ReviewRequestError(f"Wait {wait_id!r} is not a code or HTML review wait")
         return wait
 
-    def open_review(
-        self, job_id: UUID, wait_id: str, *, return_url: str | None = None, tailscale: bool = False
-    ) -> str:
-        """Return an active review URL for `(job_id, wait_id)`, launching the skill if needed."""
-        wait = self._load_wait(job_id, wait_id)
-        if (
-            isinstance(wait, HtmlReviewWait)
-            and isinstance(wait.page, Link)
-            and not is_loopback_url(url_str := str(wait.page.url))
-        ):
-            return url_str
+    def _select_code_diff(self, wait: CodeReviewWait, wait_id: str, *, alternate: bool) -> CodeDiff:
+        diff = wait.alternate_diff if alternate else wait.diff
+        if diff is None:
+            raise ReviewRequestError(f"Wait {wait_id!r} has no alternate diff")
+        return diff
 
-        key = (job_id, wait_id)
+    def open_review(
+        self,
+        job_id: UUID,
+        wait_id: str,
+        *,
+        alternate: bool = False,
+        return_url: str | None = None,
+        tailscale: bool = False,
+    ) -> str:
+        """Return an active review URL for `(job_id, wait_id, alternate)`, launching if needed."""
+        wait = self._load_wait(job_id, wait_id)
+        diff = (
+            self._select_code_diff(wait, wait_id, alternate=alternate)
+            if isinstance(wait, CodeReviewWait)
+            else None
+        )
+        if isinstance(wait, HtmlReviewWait):
+            if alternate:
+                raise ReviewRequestError(f"Wait {wait_id!r} has no alternate diff")
+            if isinstance(wait.page, Link) and not is_loopback_url(url_str := str(wait.page.url)):
+                return url_str
+
+        key: _SessionKey = (job_id, wait_id, alternate)
         with self._lock:
             if self._closed:
                 raise ReviewLaunchError("Review bridge is shutting down")
@@ -226,6 +257,7 @@ class ReviewBridge:
             else:
                 leader, session = True, _Session()
                 self._sessions[key] = session
+                self._launching.add(id(session))
 
         if not leader:
             session.ready.wait(timeout=_START_TIMEOUT + 5.0)
@@ -236,13 +268,27 @@ class ReviewBridge:
             return session.url
 
         try:
-            url = (
-                self._launch_code(key, wait, session, return_url=return_url, tailscale=tailscale)
-                if isinstance(wait, CodeReviewWait)
-                else self._launch_html(
-                    key, wait, session, return_url=return_url, tailscale=tailscale
+            # Re-verify pending state after inserting `session` so a concurrent reply+close_wait
+            # cannot slip between the initial DB check and `_sessions[key] = session`.
+            self._load_wait(job_id, wait_id)
+            if isinstance(wait, CodeReviewWait):
+                assert diff is not None
+                url = self._launch_code(
+                    key,
+                    diff,
+                    wait.version,
+                    session,
+                    return_url=return_url,
+                    tailscale=tailscale,
                 )
-            )
+            else:
+                url = self._launch_html(
+                    key,
+                    wait,
+                    session,
+                    return_url=return_url,
+                    tailscale=tailscale,
+                )
             session.url = url
             session.ready.set()
             return url
@@ -251,38 +297,99 @@ class ReviewBridge:
             self._drop(key, session)
             session.ready.set()
             raise
+        finally:
+            self._finish_launch(session)
 
-    def _drop(self, key: tuple[UUID, str], session: _Session) -> None:
-        session.done = True
+    def _finish_launch(self, session: _Session) -> None:
         with self._lock:
+            self._launching.discard(id(session))
+            became_idle = self._is_idle_locked()
+        if became_idle:
+            self._supervisor.notify()
+
+    def close_wait(self, job_id: UUID, wait_id: str, *, exclude: _Session | None = None) -> None:
+        """Cancel and reap any open review sessions for `(job_id, wait_id)`."""
+        with self._lock:
+            keys = [
+                k
+                for k, s in self._sessions.items()
+                if k[0] == job_id and k[1] == wait_id and s is not exclude
+            ]
+            sessions = [self._sessions.pop(k) for k in keys]
+            for s in sessions:
+                s.done = True
+                self._closing[id(s)] = s
+        if not sessions:
+            return
+        try:
+            for s in sessions:
+                _close_session(s)
+        finally:
+            with self._lock:
+                for s in sessions:
+                    self._closing.pop(id(s), None)
+                became_idle = self._is_idle_locked()
+            if became_idle:
+                self._supervisor.notify()
+
+    def _register_session(
+        self,
+        key: _SessionKey,
+        session: _Session,
+        *,
+        kind: str,
+        proc: subprocess.Popen[Any],
+        url: str | None = None,
+    ) -> None:
+        with self._lock:
+            aborted = self._closed or session.done or self._sessions.get(key) is not session
+            if not aborted:
+                session.kind, session.proc = kind, proc
+                if url is not None:
+                    session.url = url
+        if aborted:
+            if kind == "code" and url:
+                _cancel_code_review(url)
+            _reap(proc)
+            raise ReviewLaunchError("Wait is no longer pending or bridge is shutting down")
+
+    def _drop(self, key: _SessionKey, session: _Session) -> None:
+        with self._lock:
+            session.done = True
             if self._sessions.get(key) is session:
                 self._sessions.pop(key, None)
-            became_idle = not self._sessions
+            became_idle = self._is_idle_locked()
         if became_idle:
             self._supervisor.notify()
 
     def _drop_diff(self, job_id: UUID, session: _Session) -> None:
-        session.done = True
         with self._lock:
+            session.done = True
             if self._diff_sessions.get(job_id) is session:
                 self._diff_sessions.pop(job_id, None)
 
     def _spawn_watcher(
         self,
-        key: tuple[UUID, str],
+        key: _SessionKey,
         session: _Session,
         version: str | None,
         collect: Callable[[], WaitReply | None],
     ) -> None:
-        job_id, wait_id = key
+        job_id, wait_id, _ = key
 
         def _watch() -> None:
+            replied = False
             try:
                 if (reply := collect()) is not None:
                     self._supervisor.reply(job_id, wait_id, reply, version=version)
+                    replied = True
+            except UnknownWaitError:
+                logger.info("Review wait %s/%s was already answered", job_id, wait_id)
             except Exception:
                 logger.exception("Failed to record review reply for %s/%s", job_id, wait_id)
             finally:
+                if replied:
+                    self.close_wait(job_id, wait_id, exclude=session)
                 self._drop(key, session)
 
         threading.Thread(target=_watch, daemon=True, name=f"review-{job_id}").start()
@@ -376,8 +483,9 @@ class ReviewBridge:
 
     def _launch_code(
         self,
-        key: tuple[UUID, str],
-        wait: CodeReviewWait,
+        key: _SessionKey,
+        diff: CodeDiff,
+        version: str | None,
         session: _Session,
         *,
         return_url: str | None,
@@ -385,7 +493,7 @@ class ReviewBridge:
     ) -> str:
         py, script, state_dir = self._code_review_env()
         url, review_id = self._start_code_review(
-            wait.diff, read_only=False, return_url=return_url, tailscale=tailscale
+            diff, read_only=False, return_url=return_url, tailscale=tailscale
         )
         try:
             waiter = subprocess.Popen(
@@ -406,17 +514,13 @@ class ReviewBridge:
         except OSError as exc:
             _cancel_code_review(url)
             raise ReviewLaunchError(f"Failed to watch code_review.py: {exc}") from exc
-        with self._lock:
-            if self._closed:
-                _cancel_code_review(url)
-                _reap(waiter)
-                raise ReviewLaunchError("Review bridge is shutting down")
-            session.kind, session.url, session.proc = "code", url, waiter
+        self._register_session(key, session, kind="code", proc=waiter, url=url)
 
         def _collect() -> CodeReviewReply | None:
             stdout, stderr = waiter.communicate()
             if waiter.returncode != 0:
-                logger.warning("code_review.py result --wait failed: %s", stderr.strip())
+                if not session.done:
+                    logger.warning("code_review.py result --wait failed: %s", stderr.strip())
                 return None
             data = json.loads(stdout)
             if data.get("status") != "submitted":
@@ -434,12 +538,12 @@ class ReviewBridge:
                 }
             )
 
-        self._spawn_watcher(key, session, wait.version, _collect)
+        self._spawn_watcher(key, session, version, _collect)
         return url
 
     def _launch_html(
         self,
-        key: tuple[UUID, str],
+        key: _SessionKey,
         wait: HtmlReviewWait,
         session: _Session,
         *,
@@ -476,18 +580,15 @@ class ReviewBridge:
             proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         except OSError as exc:
             raise ReviewLaunchError(f"Failed to launch html_review.mjs: {exc}") from exc
-        with self._lock:
-            if self._closed:
-                _reap(proc)
-                raise ReviewLaunchError("Review bridge is shutting down")
-            session.kind, session.proc = "html", proc
+        self._register_session(key, session, kind="html", proc=proc)
         url = _read_ready_url(proc, ready_path)
+        self._register_session(key, session, kind="html", proc=proc, url=url)
 
         def _collect() -> HtmlReviewReply | None:
             _, stderr_bytes = proc.communicate()
             err = stderr_bytes.decode("utf-8", errors="replace").strip()
             if not output_path.is_file():
-                if proc.returncode not in (0, 2):
+                if not session.done and proc.returncode not in (0, 2):
                     logger.warning("html_review.mjs failed (rc=%s): %s", proc.returncode, err)
                 return None
             if proc.returncode != 0:
@@ -511,12 +612,14 @@ class ReviewBridge:
         """Cancel owned code reviews and reap active subprocesses on daemon shutdown."""
         with self._lock:
             self._closed = True
-            sessions = [*self._sessions.values(), *self._diff_sessions.values()]
+            sessions = [
+                *self._sessions.values(),
+                *self._closing.values(),
+                *self._diff_sessions.values(),
+            ]
+            for session in sessions:
+                session.done = True
             self._sessions.clear()
             self._diff_sessions.clear()
         for session in sessions:
-            session.done = True
-            if session.kind == "code" and session.url:
-                _cancel_code_review(session.url)
-            if session.proc is not None:
-                _reap(session.proc)
+            _close_session(session)

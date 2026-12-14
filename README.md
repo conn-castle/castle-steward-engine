@@ -50,7 +50,8 @@ If you previously imported `Candidate` from `castle_steward_coding`, switch to
 Human waits use a 3-type Input -> Output contract in `castle_steward_engine.waits`:
 `QuestionsWait -> QuestionsReply` (one or more free-text or selectable-option questions, with
 optional per-question context and off-menu "Other" replies), `CodeReviewWait -> CodeReviewReply`
-(`CommitDiff | WorkingTreeDiff | PatchFile`), and `HtmlReviewWait -> HtmlReviewReply`
+(`CommitDiff | WorkingTreeDiff | PatchFile`, plus an optional labeled `alternate_diff` the human can
+open alongside `diff`; submitting either answers the wait and closes the other), and `HtmlReviewWait -> HtmlReviewReply`
 (`File | Link`). Every wait carries shared header fields (`context`, `links`, `is_escalation`,
 `version`); `Graph.wait` statically pairs each wait variant with
 its exact reply type, and roles with `can_ask_human=True` expose three built-in MCP tools
