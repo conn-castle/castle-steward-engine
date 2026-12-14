@@ -143,7 +143,9 @@ def _validate_id_cover(
 class _DispositionResponse(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
 
-    disposition: Disposition
+    disposition: Disposition = Field(
+        description="How you handled this item ('fixed' requires a new commit)."
+    )
     reason: NonBlankStr | None = Field(
         default=None,
         description="Justification (required for 'deferred'/'disagreed'; optional for 'fixed').",
@@ -160,9 +162,6 @@ class FindingResponse(_DispositionResponse):
     """Disposition for one blocking code review finding."""
 
     finding_id: NonBlankStr = Field(description="Finding ID from the review prompt.")
-    disposition: Disposition = Field(
-        description="How you handled this finding ('fixed' requires a new commit)."
-    )
 
 
 class ReviewResponseSubmission(BaseModel):
@@ -198,10 +197,7 @@ class PrCommentResponse(_DispositionResponse):
 
     comment_id: NonBlankStr = Field(description="PR comment ID from the prompt (without brackets).")
     disposition: Disposition = Field(
-        description=(
-            "How you handled this comment ('fixed' means the fix is committed at HEAD, either in "
-            "a new commit or already on the branch; no new commit is required)."
-        )
+        description="Use 'fixed' if HEAD includes the fix. No new commit is required."
     )
 
 
@@ -224,11 +220,9 @@ class PrResolutionSubmission(BaseModel):
             known=ctx.known_comment_ids,
             label="PR comment",
         )
-        require_safe_worktree(Path(ctx.checkout))
-        # 'fixed' may cite a fix already on the PR branch, so HEAD may equal baseline.
-        verify_commit_lineage(
-            Path(ctx.checkout), baseline_sha=ctx.baseline, require_new_commit=False
-        )
+        checkout = Path(ctx.checkout)
+        require_safe_worktree(checkout)
+        verify_commit_lineage(checkout, baseline_sha=ctx.baseline, require_new_commit=False)
         return self
 
 

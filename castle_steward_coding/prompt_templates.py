@@ -218,7 +218,7 @@ Human instructions:
 {{ human_instructions }}
 
 {% endif %}
-Commit code changes on top of `{{ head }}`. Use `fixed` when the fix is committed at `HEAD`, whether in a new commit or already on the branch (do not create an empty commit). For PR-only actions or fixes already on the branch, leave `HEAD` at `{{ head }}`. Do not push, amend, rebase, or rewind `{{ head }}`, and leave the working tree clean. Call `submit_pr_resolution` with one response (`fixed`, `deferred`, or `disagreed`) for every required `[comment_id]` listed above, then call `check_done` before ending your turn.
+Commit code changes on top of `{{ head }}`. If `HEAD` already includes the fix, use `fixed` without creating a new commit. For PR-only actions, leave `HEAD` at `{{ head }}`. Do not push, amend, rebase, or rewind `{{ head }}`, and leave the working tree clean. Call `submit_pr_resolution` with one response (`fixed`, `deferred`, or `disagreed`) for every required `[comment_id]` listed above, then call `check_done` before ending your turn.
 """
 
 # Placeholders:

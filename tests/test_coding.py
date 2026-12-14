@@ -2335,7 +2335,7 @@ def test_pr_resolution_submission_validation(tmp_path: Path) -> None:
         )
 
     repo = _init_worktree(tmp_path, "pr-res-val")
-    base = _git(repo, "rev-parse", "HEAD")
+    base = _commit(repo, "app.py", "x = 1\n", "fix")
     ctx: dict[str, Any] = {
         "checkout": str(repo),
         "baseline": base,
@@ -2350,18 +2350,14 @@ def test_pr_resolution_submission_validation(tmp_path: Path) -> None:
     ):
         with pytest.raises(ValidationError, match=pat):
             PrResolutionSubmission.model_validate({"responses": resps}, context=ctx)
-    # 'fixed' may cite a fix already on the branch (HEAD == baseline), but lineage stays strict.
-    for resps in ([r1], [_pr_resp("thread-1")], [r1, _pr_resp("comment-2")]):
-        PrResolutionSubmission.model_validate({"responses": resps}, context=ctx)
     fixed = {"responses": [_pr_resp("thread-1")]}
+    PrResolutionSubmission.model_validate(fixed, context=ctx)
     (repo / "app.py").write_text("dirty\n", encoding="utf-8")
     with pytest.raises(ValidationError, match="uncommitted changes"):
         PrResolutionSubmission.model_validate(fixed, context=ctx)
-    advanced = _commit(repo, "app.py", "dirty\n", "fix")
-    PrResolutionSubmission.model_validate(fixed, context=ctx)
-    _git(repo, "reset", "--hard", base)  # Rewind HEAD behind the submission baseline.
+    _git(repo, "reset", "--hard", "HEAD^")
     with pytest.raises(ValidationError, match="not a descendant"):
-        PrResolutionSubmission.model_validate(fixed, context={**ctx, "baseline": advanced})
+        PrResolutionSubmission.model_validate(fixed, context=ctx)
 
 
 def test_fetch_pr_comments_pagination_grouping_and_filtering(
@@ -2627,7 +2623,7 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
         )
 
     # Fix instructions expire after a reply-only round, and optional feedback can be deferred.
-    r_esc, _, gh_esc, ship_esc = _ship_fixture(
+    r_esc, esc_head, gh_esc, ship_esc = _ship_fixture(
         tmp_path,
         monkeypatch,
         "reply-only-esc",
@@ -2657,7 +2653,11 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
             payload: dict[str, Any] = {"responses": [_pr_resp("thread-30", "deferred", "later")]}
         else:
             assert "keep-scope-tight" not in ctx.prompt
-            payload = {"responses": [_pr_resp("comment-99", "deferred", "skip")]}
+            assert "[thread-31] (required)" in ctx.prompt and "guard empty input" in ctx.prompt
+            assert ctx.active_turn.context["required_comment_ids"] == ["thread-31"]
+            payload = {
+                "responses": [_pr_resp("comment-99", "deferred", "skip"), _pr_resp("thread-31")]
+            }
         assert not ctx.call_tool("submit_pr_resolution", payload).is_error
 
     h_reply_esc = _make_coding_handler(
@@ -2681,68 +2681,17 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
         # Fix grants 1 bounded turn, so gate-2 request_changes returns cleanly to ask_pr_decision
         paused2 = eng.run(jid)
         assert paused2.phase == "waiting" and paused2.pending_waits[0].node == "ask_pr_decision"
+        # A new thread arrives during the wait. Its fix is already on the branch.
+        live = json.loads(gh_esc.read_text())
+        live["review_threads"].append(_gh_thread(_gh_tcomment(31, "guard empty input")))
+        gh_esc.write_text(json.dumps(live))
         eng.reply(jid, paused2.pending_waits[0].wait_id, {"answers": [{"choice": "fix"}]})
         assert eng.run(jid).phase == "completed" and esc_resolves == 2 and esc_gates == 3
-
-
-def test_pr_fix_decision_refreshes_comments_and_replies_fixed_without_new_commit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repo, head0, gh_file, ship_in = _ship_fixture(
-        tmp_path,
-        monkeypatch,
-        "pr-fix-refresh",
-        57,
-        checks=[{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
-    )
-    gates = 0
-
-    def _gate(ctx: FakeTurnContext) -> None:
-        nonlocal gates
-        gates += 1
-        dec = "request_human_approval" if gates == 1 else "merge"
-        ctx.call_tool("submit_gate_decision", {"decision": dec, "reason": f"g{gates}"})
-
-    def _resolve(ctx: FakeTurnContext) -> None:
-        # The comment posted while ask_pr_decision waited is shown and must be answered.
-        assert "[thread-301] (required)" in ctx.prompt and "guard empty input" in ctx.prompt
-        assert ctx.active_turn.context["required_comment_ids"] == ["thread-301"]
-        missing = ctx.call_tool("submit_pr_resolution", {"responses": []})
-        assert missing.is_error and "thread-301" in missing.text
-        # Already fixed on the branch: no new commit is needed for 'fixed'.
-        payload = {"responses": [_pr_resp("thread-301")]}
-        assert not ctx.call_tool("submit_pr_resolution", payload).is_error
-
-    al = _fake_al(
-        _make_coding_handler(
-            repo,
-            gh_file=gh_file,
-            overrides={"submit_gate_decision": _gate, "submit_pr_resolution": _resolve},
-        )
-    )
-    with Engine(state_dir=tmp_path / "st-fix-refresh", agent_layer=al, workflows=_WORKFLOWS) as eng:
-        jid = eng.start("ship", ship_in).job_id
-        paused = eng.run(jid)
-        w = paused.pending_waits[0]
-        assert paused.phase == "waiting" and w.node == "ask_pr_decision"
-        gh_state = json.loads(gh_file.read_text(encoding="utf-8"))
-        gh_state["review_threads"] = [_gh_thread(_gh_tcomment(301, "guard empty input"))]
-        gh_file.write_text(json.dumps(gh_state), encoding="utf-8")
-        eng.reply(jid, w.wait_id, {"answers": [{"choice": "fix", "text": "reply to new comments"}]})
-        done = eng.run(jid)
-        assert done.phase == "completed" and gates == 2
-        assert _git(repo, "rev-parse", "HEAD") == head0
-        # Reply-only round posts directly without re-running ship_pr.
-        coder_turns = [c.expects_tool or c.expects_check for c in al.calls if c.role == "coder"]
-        assert coder_turns == ["submit_pr_resolution"]
-        posted = json.loads(gh_file.read_text(encoding="utf-8"))["posted_replies"]
-        assert [p["body"].split("\n\n<!-- castle-steward-reply:")[0] for p in posted] == [
-            f"Fixed in {head0}."
-        ]
-        assert posted[0]["endpoint"].endswith("/pulls/57/comments/301/replies")
-        assert [s.summary for s in _node_summaries(eng, jid)["refresh_pr_comments"]] == [
-            "1 open comment"
-        ]
+        assert _git(r_esc, "rev-parse", "HEAD") == esc_head
+        assert "ship_pr" not in _node_summaries(eng, jid)
+        _, _, reply = json.loads(gh_esc.read_text())["posted_replies"]
+        assert reply["endpoint"].endswith("/pulls/53/comments/31/replies")
+        assert reply["body"].startswith(f"Fixed in {esc_head}.\n\n<!-- castle-steward-reply:")
 
 
 def test_human_code_review_skip_approve_and_comments_follow_up(
