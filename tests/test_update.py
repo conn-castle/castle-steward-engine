@@ -14,7 +14,16 @@ import pytest
 from pydantic import ValidationError
 from starlette.testclient import TestClient
 
-from castle_steward_engine import END, Graph, JobLabel, ServeSettings, Supervisor, Workflow, waits
+from castle_steward_engine import (
+    END,
+    Graph,
+    JobLabel,
+    ServeSettings,
+    Supervisor,
+    Workflow,
+    _retry,
+    waits,
+)
 from castle_steward_engine import install as inst
 from castle_steward_engine.errors import EngineDrainingError, EngineError
 from castle_steward_engine.review_bridge import ReviewBridge, _Session
@@ -90,6 +99,8 @@ def test_updater_guardrails_reject_cache_review_wake_and_pruner(
         return _seed(d, ver, epoch=epochs.get(ver, SCHEMA_EPOCH))
 
     monkeypatch.setattr(inst, "install_wheel", _fake_install)
+    sleeps: list[float] = []
+    monkeypatch.setattr(_retry, "interruptible_sleep", lambda delay, _stop: sleeps.append(delay))
     srv = LocalReleaseServer()
     try:
         restarted = threading.Event()
@@ -107,14 +118,21 @@ def test_updater_guardrails_reject_cache_review_wake_and_pruner(
             )
 
             srv.publish("1.1.0", *_wheel_with_sha(whl_dir, "1.1.0"))
+            srv.fail_next["/releases/latest"] = 403
+            with pytest.raises(EngineError, match="HTTP 403"):
+                updater.tick()
+            assert sleeps == []
+            srv.fail_next["/releases/latest"] = 503
             sup.drain("9.9.9")
             assert updater.tick() is False and sup.draining_for is None
             assert {p.name for p in (root / "versions").iterdir()} == {"1.0.0", "1.1.0", "0.8.0"}
 
             w12, sha12 = _wheel_with_sha(whl_dir, "1.2.0")
             srv.publish("1.2.0", w12, "0" * 64, etag='"v1.2.0-bad"')
+            srv.fail_next[f"/wheels/{w12.name}"] = (429, {"Retry-After": "60"})
             with pytest.raises(EngineError, match="SHA-256 mismatch"):
                 updater.tick()
+            assert sleeps == [5, 60]
             assert not (root / "versions/1.2.0").exists()
 
             srv.publish("0.6.0", *_wheel_with_sha(whl_dir, "0.6.0"))

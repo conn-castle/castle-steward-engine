@@ -706,6 +706,21 @@ class Store:
             session.commit()
         return event
 
+    def has_turn_completed_event(self, turn: TurnRecord) -> bool:
+        """Check for the terminal event for this specific attempt."""
+        stmt = (
+            select(EventRecord.id)
+            .where(
+                EventRecord.job_id == turn.job_id,
+                EventRecord.type == "turn_completed",
+                func.json_extract(EventRecord.payload_json, "$.turn_key") == turn.turn_key,
+                func.json_extract(EventRecord.payload_json, "$.attempt") == turn.attempt,
+            )
+            .limit(1)
+        )
+        with self._read_session() as session:
+            return session.exec(stmt).first() is not None
+
     def list_job_events(
         self,
         job_id: UUID,

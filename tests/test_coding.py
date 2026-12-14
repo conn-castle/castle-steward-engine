@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import stat
@@ -12,6 +13,7 @@ import time
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 from uuid import UUID
 
@@ -36,6 +38,7 @@ from castle_steward_coding import (
     TaskAssessment,
     prompt_templates,
 )
+from castle_steward_coding import github as coding_github
 from castle_steward_coding import ship as coding_ship
 from castle_steward_coding import worktree as coding_worktree
 from castle_steward_coding.github import (
@@ -48,7 +51,9 @@ from castle_steward_coding.github import (
     fetch_pr_comments,
     is_ignored,
     merge_pr_exact_head,
+    post_pr_comment_reply,
     pr_readiness,
+    run_git,
     verify_commit_lineage,
     verify_shipped_pr,
     wait_for_readiness,
@@ -99,6 +104,7 @@ from castle_steward_engine import (
     QuotaReading,
     QuotaSnapshot,
     TurnFailedError,
+    _retry,
     events,
     waits,
 )
@@ -213,6 +219,10 @@ def save(data):
     tmp.write_text(json.dumps(data))
     tmp.replace(sf)
 if args[:2] == ["pr", "view"]:
+    if error := st.pop("gh_error_once", None):
+        save(st)
+        sys.stderr.write(error + "\\n")
+        sys.exit(1)
     if st.get("gh_error"):
         sys.stderr.write(f"{{st['gh_error']}}\\n")
         sys.exit(1)
@@ -282,6 +292,13 @@ elif args[:2] == ["repo", "view"]:
         "rebaseMergeAllowed": st.get("rebaseMergeAllowed", True),
     }}))
 elif args[:2] == ["pr", "merge"]:
+    st["merge_attempts"] = st.get("merge_attempts", 0) + 1
+    if failure := st.pop("merge_failure", None):
+        code, changes = failure
+        st.update(changes)
+        save(st)
+        sys.stderr.write(f"gh: Merge failed (HTTP {{code}})\\n")
+        sys.exit(1)
     methods = [m for m in ("--squash", "--merge", "--rebase") if m in args]
     if len(methods) != 1:
         sys.stderr.write("merge method flag required\\n")
@@ -296,17 +313,23 @@ elif args[:2] == ["pr", "merge"]:
     save(st)
     print("merged")
 elif args[:2] == ["pr", "checks"]:
+    if error := st.get("checks_error"):
+        sys.stderr.write(error + "\\n")
+        sys.exit(1)
     req = st.get("required_checks")
     if req is None:
         sys.stderr.write("no required checks reported\\n")
         sys.exit(1)
     print(json.dumps(req))
+    sys.exit(st.get("checks_exit", 0))
 elif args[:1] == ["api"]:
     rest = args[1:]
     slurp = "--paginate" in rest and "--slurp" in rest
     rest = [a for a in rest if a not in ("--paginate", "--slurp")]
     endpoint = rest[0]
-    if slurp:
+    if endpoint == "user":
+        print(json.dumps({{"login": "pr-owner"}}))
+    elif slurp:
         if endpoint == "graphql":
             pages = st.get("graphql_pages")
             if pages is None:
@@ -316,6 +339,16 @@ elif args[:1] == ["api"]:
             print(json.dumps(pages))
         elif endpoint.endswith("/pulls/" + str(st["number"]) + "/reviews"):
             print(json.dumps(st.get("review_pages", [st.get("reviews", [])])))
+        elif endpoint.endswith("/pulls/" + str(st["number"]) + "/comments"):
+            replies = [{{
+                "id": p["id"], "body": p["body"],
+                "in_reply_to_id": int(p["endpoint"].split("/")[-2]),
+                "user": {{"login": "pr-owner"}},
+            }} for p in st.get("posted_replies", []) if p["endpoint"].endswith("/replies")]
+            unrelated = [{{"id": 7, "body": None}}]
+            if replies and st.get("reply_error_after_post"):
+                unrelated.append({{**replies[0], "id": 8, "user": {{"login": "someone-else"}}}})
+            print(json.dumps([[*unrelated, *replies]]))
         elif endpoint.endswith("/issues/" + str(st["number"]) + "/comments"):
             print(json.dumps(st.get("issue_comment_pages", [st.get("issue_comments", [])])))
         else:
@@ -348,6 +381,9 @@ elif args[:1] == ["api"]:
                 "created_at": ts, "updated_at": ts, "html_url": f"https://example.test/i/{{rid}}",
             }})
         save(st)
+        if st.get("reply_error_after_post") and len(posted) == 1:
+            sys.stderr.write("gh: Server Error (HTTP 502)\\n")
+            sys.exit(1)
         print(json.dumps({{"id": rid}}))
 else:
     sys.stderr.write(f"unsupported gh args: {{args}}\\n")
@@ -1123,7 +1159,9 @@ def test_readiness_blocked_pending_transition_and_git_failure_validation(
         "headRefName": "feat/task",
     }
     monkeypatch.setattr(
-        coding_github, "_view_pr", lambda _c, _n=None: coding_github._PrView.model_validate(base_pr)
+        coding_github,
+        "_view_pr",
+        lambda _c, _n=None, **_kw: coding_github._PrView.model_validate(base_pr),
     )
     assert verify_shipped_pr(repo, expected_head=sha, expected_pr=11) == (11, sha)
     for override, pattern in (
@@ -1136,14 +1174,16 @@ def test_readiness_blocked_pending_transition_and_git_failure_validation(
         monkeypatch.setattr(
             coding_github,
             "_view_pr",
-            lambda _c, _n=None, o=override: coding_github._PrView.model_validate({**base_pr, **o}),
+            lambda _c, _n=None, o=override, **_kw: coding_github._PrView.model_validate(
+                {**base_pr, **o}
+            ),
         )
         with pytest.raises(ValueError, match=pattern):
             verify_shipped_pr(repo, expected_head=sha, expected_pr=11)
     monkeypatch.setattr(
         coding_github,
         "_view_pr",
-        lambda _c, _n=None: (_ for _ in ()).throw(GitHubError("no pull requests found")),
+        lambda _c, _n=None, **_kw: (_ for _ in ()).throw(GitHubError("no pull requests found")),
     )
     with pytest.raises(ValueError, match="Could not read pull request via gh"):
         verify_shipped_pr(repo, expected_head=sha)
@@ -2413,6 +2453,7 @@ def test_fetch_pr_comments_pagination_grouping_and_filtering(
 def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(_retry, "interruptible_sleep", lambda _delay, _stop: None)
     feedback = "guard zero\n\n```python\ndef first():\n    pass\n\n\ndef second():\n    pass\n```"
     indented_code = "      pass\n\n\n  def second():"
     repo, head0, gh_file, ship_in = _ship_fixture(
@@ -2426,6 +2467,7 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
     )
     st0 = json.loads(gh_file.read_text())
     st0["reviews"] = [_gh_review(201, "CHANGES_REQUESTED", head0, "rename helper")]
+    st0["reply_error_after_post"] = True
     gh_file.write_text(json.dumps(st0))
     resolves = gates = 0
     heads: list[str] = [head0]
@@ -2503,17 +2545,26 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
         eng.reply(jid, w2.wait_id, {"answers": [{"choice": "merge"}]})
         done = eng.run(jid)
         assert done.phase == "completed" and done.state is not None
-        assert (
-            ShipState.model_validate(cast(dict[str, Any], done.state)).deferred_pr_comments() == ()
-        )
+        final_state = ShipState.model_validate(done.state)
+        assert final_state.deferred_pr_comments() == ()
         posted = json.loads(gh_file.read_text())["posted_replies"]
-        assert [p["body"] for p in posted] == [
+        assert [item.reply_id for item in final_state.posted_pr_replies] == [
+            item["id"] for item in posted
+        ]
+        assert [p["body"].split("\n\n<!-- castle-steward-reply:")[0] for p in posted] == [
             "Deferred. later",
             "In response to https://example.test/r/201:\n\nDisagreed. clear",
             f"Fixed in {heads[-1]}.",
         ]
         assert posted[0]["endpoint"].endswith("/pulls/51/comments/101/replies")
         assert posted[1]["endpoint"].endswith("/issues/51/comments")
+        (retry_warning,) = [
+            e
+            for e in eng.events(jid)
+            if isinstance(e, events.JobWarningEvent) and e.code == "external_retry"
+        ]
+        assert retry_warning.node == "post_pr_replies"
+        assert retry_warning.details["delay_seconds"] == 5
 
         (row,) = eng.stats()
         ws = CodingWorkflowStats.model_validate(row.workflow_stats)
@@ -3487,6 +3538,11 @@ def test_unstable_readiness_ignores_failing_non_required_checks(
     # 3. Fails closed when no required checks exist or a required check failed.
     for tag, expected_substr, extra in (
         ("no-req", "mergeStateStatus is UNSTABLE", {}),
+        (
+            "nonzero-json",
+            "mergeStateStatus is UNSTABLE",
+            {"checks_exit": 8, "required_checks": [{"name": "HTTP 502 regression"}]},
+        ),
         ("empty-req", "mergeStateStatus is UNSTABLE", {"required_checks": []}),
         (
             "req-fail",
@@ -3505,6 +3561,166 @@ def test_unstable_readiness_ignores_failing_non_required_checks(
         res = pr_readiness(repo, sha, pr_number=23)
         assert res.ready is False and res.pending is False
         assert any(expected_substr in r for r in res.reasons)
+
+
+@pytest.mark.parametrize(
+    ("command", "failure", "retries"),
+    [
+        ("gh", "HTTP 502", True),
+        ("gh", "HTTP 429", True),
+        ("gh", "API rate limit exceeded (HTTP 403)", True),
+        *[("gh", f"HTTP {code}", False) for code in (400, 401, 403, 404, 422)],
+        ("gh", FileNotFoundError(), False),
+        (
+            "ls-remote",
+            "ssh: Could not resolve hostname github.com: Name or service not known",
+            True,
+        ),
+        ("fetch", subprocess.TimeoutExpired("git", 60), True),
+        ("rev-parse", subprocess.TimeoutExpired("git", 60), False),
+    ],
+)
+def test_external_command_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    failure: str | Exception,
+    retries: bool,
+) -> None:
+    sleeps: list[float] = []
+    ready = _gh_pr_state(1, "abc", isDraft=False, mergeStateStatus="CLEAN")
+
+    def run(args: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if sleeps:
+            return subprocess.CompletedProcess(args, 0, json.dumps(ready), "")
+        if isinstance(failure, Exception):
+            raise failure
+        return subprocess.CompletedProcess(args, 1, "", failure)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(_retry, "interruptible_sleep", lambda delay, _stop: sleeps.append(delay))
+    operation = (
+        partial(pr_readiness, tmp_path, "abc", 1)
+        if command == "gh"
+        else partial(run_git, tmp_path, command, "origin")
+    )
+    if retries:
+        operation()
+    else:
+        with pytest.raises(GitHubError):
+            operation()
+    assert sleeps == ([5] if retries else [])
+
+
+def test_readiness_retries_use_remaining_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sleeps: list[float] = []
+    timeouts: list[float] = []
+    clock = SimpleNamespace(monotonic=lambda: sum(sleeps), sleep=sleeps.append)
+
+    def fail(
+        args: list[str], *, timeout: float, **_kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        timeouts.append(timeout)
+        return subprocess.CompletedProcess(args, 1, "", "HTTP 503")
+
+    monkeypatch.setattr(subprocess, "run", fail)
+    monkeypatch.setattr(_retry, "time", clock)
+    monkeypatch.setattr(coding_github, "time", clock)
+    with pytest.raises(GitHubError, match="HTTP 503"):
+        wait_for_readiness(tmp_path, head="abc", poll_seconds=1, timeout_seconds=6)
+    assert timeouts == [6, 1] and sleeps == [5, 1]
+
+
+def test_jobless_replies_are_separate_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_fake_gh(tmp_path / "gh", monkeypatch, _gh_pr_state(7, "abc"))
+    comment = PrComment(
+        kind="comment",
+        github_id=12,
+        body="Feedback",
+        author="alice",
+        updated_at="2026-01-01T00:00:00Z",
+        url="",
+        required=False,
+    )
+    first = post_pr_comment_reply(tmp_path, 7, comment, "Thanks")
+    assert post_pr_comment_reply(tmp_path, 7, comment, "Thanks") != first
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_external_backoff(monkeypatch: pytest.MonkeyPatch, cancel: bool) -> None:
+    sleeps: list[float] = []
+
+    def fail() -> None:
+        raise _retry.TransientExternalError("service offline")
+
+    def check_stop() -> None:
+        if cancel and sleeps:
+            raise InterruptedError("paused")
+
+    monkeypatch.setattr(
+        _retry, "time", SimpleNamespace(monotonic=lambda: sum(sleeps), sleep=sleeps.append)
+    )
+    with pytest.raises(InterruptedError if cancel else _retry.TransientExternalError):
+        _retry.retry_external(
+            "test request",
+            fail,
+            attempts=5,
+            initial_delay=5,
+            max_delay=12,
+            check_stop=check_stop if cancel else None,
+        )
+    assert sleeps == ([0.2] if cancel else [5, 10, 12, 12])
+
+
+@pytest.mark.parametrize(
+    ("code", "changes", "status", "attempts"),
+    [
+        (502, {}, "merged", 2),
+        (502, {"state": "MERGED"}, "merged", 1),
+        (502, {"state": "MERGED", "gh_error_once": "HTTP 503"}, "merged", 1),
+        (422, {"state": "MERGED"}, "merged", 1),
+        (422, {"headRefOid": "def"}, "readiness_changed", 1),
+        (422, {}, None, 1),
+        (422, {"gh_error": "HTTP 502"}, None, 1),
+        (422, {"mergeStateStatus": "UNSTABLE", "checks_error": "HTTP 502"}, None, 1),
+    ],
+)
+def test_merge_reconciles_failed_writes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    code: int,
+    changes: dict[str, str],
+    status: str | None,
+    attempts: int,
+) -> None:
+    gh_file = _install_fake_gh(
+        tmp_path / "gh", monkeypatch, _gh_pr_state(7, "abc", merge_failure=(code, changes))
+    )
+    sleeps: list[float] = []
+    monkeypatch.setattr(_retry, "interruptible_sleep", lambda delay, _stop: sleeps.append(delay))
+    merge = partial(
+        merge_pr_exact_head,
+        tmp_path,
+        7,
+        "abc",
+        expected_comment_keys=frozenset(),
+        excluded_reply_ids={},
+    )
+    if status is None:
+        with pytest.raises(GitHubError, match="HTTP 422"):
+            merge()
+    else:
+        result, _ = merge()
+        assert result.status == status and result.head_sha == "abc"
+    assert json.loads(gh_file.read_text())["merge_attempts"] == attempts
+    expected_sleeps = [5] if code == 502 else []
+    if "gh_error_once" in changes:
+        expected_sleeps.append(10)
+    assert sleeps == expected_sleeps
 
 
 def test_merge_pr_exact_head_auto_detects_allowed_merge_methods(
@@ -3796,6 +4012,45 @@ def test_worktree_collisions_and_branch_validation(tmp_path: Path) -> None:
     no_origin = _init_repo(tmp_path, "no-origin", checkout_branch=None)
     with pytest.raises(GitHubError, match="no 'origin' remote"):
         create_worktree(no_origin, branch_name="feat/x", job_id=uuid4())
+
+
+def test_worktree_releases_repo_lock_during_remote_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from uuid import uuid4
+
+    repo, _ = _init_repo_with_origin(tmp_path, "retry-fetch")
+    real_run = subprocess.run
+    fetches = 0
+
+    def run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal fetches
+        if args[0] == "git" and args[3:4] == ["fetch"]:
+            fetches += 1
+            if fetches == 1:
+                return subprocess.CompletedProcess(args, 1, "", "connection reset by peer")
+        return real_run(args, **kwargs)
+
+    def take_lock(_delay: float, _stop: Callable[[], None] | None) -> None:
+        fd = os.open(repo, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _git(repo, "branch", "feat/retrying")
+        finally:
+            os.close(fd)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(_retry, "interruptible_sleep", take_lock)
+    job_id = uuid4()
+    result = coding_worktree.create_linked_worktree(
+        repo,
+        branch_name="feat/retrying",
+        job_id=job_id,
+        claim_path=lambda _: None,
+        claimed_path=lambda: None,
+        check_stop=lambda: None,
+    )
+    assert result.name == f"feat-retrying-{job_id.hex[:8]}" and fetches == 2
 
 
 def test_concurrent_jobs_share_repo_root_and_lock_effective_worktrees(tmp_path: Path) -> None:
