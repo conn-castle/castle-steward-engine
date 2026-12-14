@@ -123,7 +123,7 @@ def test_updater_guardrails_reject_cache_review_wake_and_pruner(
             assert "older than running epoch" in caplog.text and install_calls == 1
 
             # Active review session defers cutover; closing review wakes updater via Supervisor.
-            key, sess = (uuid4(), "w1"), _Session(kind="code")
+            key, sess = (uuid4(), "w1", False), _Session(kind="code")
             bridge._sessions[key] = sess
             srv.publish("1.2.0", w12, sha12)
             updater.start()

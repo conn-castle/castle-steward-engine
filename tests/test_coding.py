@@ -3601,6 +3601,47 @@ def test_coding_diff_prefers_full_pr_range_on_ship_and_falls_back_to_working_tre
     assert coding_diff(code_state(**gone)) is None
 
 
+def test_ask_human_code_review_diff_scope_labels_and_alternate(tmp_path: Path) -> None:
+    from castle_steward_coding.models import HumanCodeReview
+    from castle_steward_coding.waits import ask_human_code_review
+
+    base, h1, h2 = "a" * 40, "b" * 40, "c" * 40
+    # Round 1: single Full Diff, no alternate.
+    s1 = CodeState(
+        input=CodeInput(checkout=tmp_path, task="t"),
+        worktree=tmp_path,
+        revisions=(CodeRevision(base_sha=base, head_sha=h1),),
+    )
+    w1 = ask_human_code_review(s1)
+    assert w1.diff == waits.CommitDiff(repo=tmp_path, base=base, head=h1, label="Full Diff")
+    assert w1.alternate_diff is None
+
+    # Round 2 with new commits: Since Last Round primary + Full Diff alternate.
+    prior = HumanCodeReview(head_sha=h1, reply=waits.CodeReviewReply(approved=False, summary="fix"))
+    s2 = s1.model_copy(
+        update={
+            "revision": 2,
+            "revisions": (*s1.revisions, CodeRevision(base_sha=h1, head_sha=h2)),
+            "human_code_reviews": (prior,),
+        }
+    )
+    w2 = ask_human_code_review(s2)
+    assert w2.diff == waits.CommitDiff(repo=tmp_path, base=h1, head=h2, label="Since Last Round")
+    assert w2.alternate_diff == waits.CommitDiff(
+        repo=tmp_path, base=base, head=h2, label="Full Diff"
+    )
+
+    # Round 2 with no new commits (or prior head == full_base): falls back to single Full Diff.
+    for state in (
+        s1.model_copy(update={"human_code_reviews": (prior,)}),
+        s2.model_copy(
+            update={"human_code_reviews": (prior.model_copy(update={"head_sha": base}),)}
+        ),
+    ):
+        w = ask_human_code_review(state)
+        assert w.diff.label == "Full Diff" and w.alternate_diff is None
+
+
 @pytest.mark.parametrize("crash_after_add", [False, True], ids=["before-add", "after-add"])
 def test_worktree_creation_from_dirty_main_and_merge_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, crash_after_add: bool

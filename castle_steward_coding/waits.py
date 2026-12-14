@@ -158,12 +158,14 @@ def ask_human_code_review(state: models.CodeState) -> waits.CodeReviewWait:
     head = rev.head_sha
     head_short = github.short_sha(head)
     last_review = state.human_code_reviews[-1] if state.human_code_reviews else None
+    full_base = state.revisions[0].base_sha
     no_new_commits = last_review is not None and head == last_review.head_sha
     diff_base = (
-        state.revisions[0].base_sha
-        if last_review is None or no_new_commits
-        else last_review.head_sha
+        last_review.head_sha
+        if last_review is not None and not no_new_commits and last_review.head_sha != full_base
+        else full_base
     )
+    has_delta = diff_base != full_base
     if last_review is None:
         question = f"Review code changes at {head_short}."
     elif no_new_commits:
@@ -183,7 +185,6 @@ def ask_human_code_review(state: models.CodeState) -> waits.CodeReviewWait:
         and rev.human_triage.needs_human_review
     ):
         lines.append(f"Follow-up triage: {rev.human_triage.reason}")
-    diff_base_short = github.short_sha(diff_base)
     return waits.CodeReviewWait(
         question=question,
         context=_context(
@@ -205,7 +206,12 @@ def ask_human_code_review(state: models.CodeState) -> waits.CodeReviewWait:
             repo=state.workdir,
             base=diff_base,
             head=head,
-            label=f"Diff {diff_base_short}..{head_short}",
+            label="Since Last Round" if has_delta else "Full Diff",
+        ),
+        alternate_diff=(
+            waits.CommitDiff(repo=state.workdir, base=full_base, head=head, label="Full Diff")
+            if has_delta
+            else None
         ),
         is_escalation=False,
         version=f"human-review:rev{state.revision}#{len(state.human_code_reviews) + 1}@{head}",
