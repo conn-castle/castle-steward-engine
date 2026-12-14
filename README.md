@@ -114,7 +114,9 @@ stew-engine rollback
   are now `profiles.astra_medium` and `profiles.astra_high`). Low-difficulty routing uses the shared
   on-budget pace threshold of `1.0`. Finish queued and in-progress coding jobs before upgrading an
   unversioned installation, including an editable checkout. Versioned installations continue active
-  jobs on the engine version recorded when the job started.
+  jobs on the engine version recorded when the job started; if you set a shared
+  `STEW_ENGINE_CODING_ROUTING` override, let queued jobs finish setup before switching it to new
+  profile keys.
 - **Per-role skill scoping:** `CodingConfig.allowed_skills` (`RoleSkills`, configurable via
   `STEW_ENGINE_CODING_ALLOWED_SKILLS` JSON) passes repository skill allowlists through to
   `al dispatch start` for `orchestrator`, `coder`, and `reviewer` with tri-state semantics per role:
