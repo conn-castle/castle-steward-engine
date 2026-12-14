@@ -86,6 +86,7 @@ def test_open_review_bridges_code_html_external_link_and_errors(
         "    sid = sys.argv[sys.argv.index('result') + 1]\n"
         "    watch = alt_gate if sid == 'sess-alt' else gate\n"
         "    while not watch.exists(): time.sleep(0.02)\n"
+        "    if watch.read_text() == 'fail': sys.exit('unrecognized arguments: --wait')\n"
         "    print(json.dumps({\n"
         "        'status': 'submitted', 'approved': True, 'summary': 'Clean',\n"
         "        'comments': [\n"
@@ -184,7 +185,7 @@ def test_open_review_bridges_code_html_external_link_and_errors(
         sup_box[0].engine.run(job_id)
         return _DoneHandle()
 
-    settings = ServeSettings()
+    monkeypatch.setattr("castle_steward_engine.review_bridge._TOOLS_DIR", tmp_path)
     with Supervisor(
         tmp_path / "state",
         max_runners=4,
@@ -193,9 +194,9 @@ def test_open_review_bridges_code_html_external_link_and_errors(
         spawner=_spawner,
     ) as sup:
         sup_box.append(sup)
-        bridge = ReviewBridge(sup, tools_dir=tmp_path)
+        bridge = ReviewBridge(sup)
         with TestClient(
-            create_app(sup, settings=settings, review_bridge=bridge),
+            create_app(sup, settings=ServeSettings(), review_bridge=bridge),
             base_url="http://127.0.0.1:8420",
         ) as client:
             headers = {"Origin": "http://127.0.0.1:8420"}
@@ -326,48 +327,27 @@ def test_open_review_bridges_code_html_external_link_and_errors(
             assert not bridge.has_active_sessions()
             assert client.post(f"/api/jobs/{tj['job_id']}/open-diff", json={}).status_code == 400
 
-            # 5. A reviewer submission the tool fails to hand back stays pending as a job warning.
-            fj = client.post(
-                "/api/jobs", json={"workflow": "cr", "input": {"target": str(patch_file)}}
-            ).json()
-            fwid = fj["pending_waits"][0]["wait_id"]
-            fake_code.write_text(
-                "import json, sys\n"
-                "if 'start' in sys.argv:\n"
-                "    print(json.dumps({'url': 'http://127.0.0.1:19994/sf/', 'session': 'sf'}))\n"
-                "else:\n"
-                "    sys.exit('unrecognized arguments: --wait')\n"
-            )
-            assert (
-                client.post(
-                    f"/api/jobs/{fj['job_id']}/waits/{fwid}/open-review", json={}, headers=headers
-                ).status_code
-                == 200
-            )
-            deadline = time.monotonic() + 5.0
-            while bridge.has_active_sessions() and time.monotonic() < deadline:
-                time.sleep(0.02)
-            rows = sup.store.list_job_events(UUID(fj["job_id"]), types=("job_warning",))
-            assert len(rows) == 1
-            warning = JobWarningEvent.model_validate_json(rows[0].payload_json)
-            assert warning.code == "review_collect_failed" and warning.details == {"wait_id": fwid}
-            assert "unrecognized arguments: --wait" in warning.message
-            assert client.get(f"/api/jobs/{fj['job_id']}").json()["pending_waits"][0][
-                "wait_id"
-            ] == (fwid)
-
-            # 6. Failing launcher maps to 502; missing runtime maps to 503.
+            # 5. A failed result --wait warns the reviewer and keeps the wait open for retry.
             cj2 = client.post(
                 "/api/jobs", json={"workflow": "cr", "input": {"target": str(patch_file)}}
             ).json()
             cwid2 = cj2["pending_waits"][0]["wait_id"]
+            open_url = f"/api/jobs/{cj2['job_id']}/waits/{cwid2}/open-review"
+            gate_file.write_text("fail")
+            assert client.post(open_url, json={}, headers=headers).status_code == 200
+            deadline = time.monotonic() + 5.0
+            while bridge.has_active_sessions() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            events = sup.engine.events(UUID(cj2["job_id"]))
+            (warning,) = [e for e in events if isinstance(e, JobWarningEvent)]
+            assert warning.code == "review_collect_failed" and warning.details == {"wait_id": cwid2}
+            assert "unrecognized arguments: --wait" in warning.message
+            job = client.get(f"/api/jobs/{cj2['job_id']}").json()
+            assert job["pending_waits"][0]["wait_id"] == cwid2
+
+            # 6. Failing launcher maps to 502 on retry; missing runtime maps to 503.
             fake_code.write_text("#!/usr/bin/env python3\nimport sys; sys.exit(1)\n")
-            assert (
-                client.post(
-                    f"/api/jobs/{cj2['job_id']}/waits/{cwid2}/open-review", json={}
-                ).status_code
-                == 502
-            )
+            assert client.post(open_url, json={}).status_code == 502
             hj2 = client.post(
                 "/api/jobs", json={"workflow": "hr", "input": {"target": str(html_file)}}
             ).json()

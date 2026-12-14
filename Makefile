@@ -21,14 +21,15 @@ ui-check:                  ## check generated types, type-check, test, and build
 	pnpm --dir web run check
 
 wheel: ui-build            ## build a standalone wheel with bundled UI, review tools, requirements lock, and Python pin
-	@set -eu; trap 'rm -rf build castle_steward_engine/_install_meta castle_steward_engine/_review_tools' EXIT; \
-	rm -rf build castle_steward_engine/_install_meta castle_steward_engine/_review_tools; \
+	@set -eu; tools=castle_steward_engine/_review_tools; \
+	cleanup() { rm -rf build castle_steward_engine/_install_meta "$$tools"; }; \
+	trap cleanup EXIT; cleanup; \
 	mkdir -p castle_steward_engine/_install_meta; \
 	for skill in request-human-code-review request-human-html-review; do \
-		mkdir -p "castle_steward_engine/_review_tools/$$skill"; \
-		cp -R ".agent-layer/skills-imported/$$skill/scripts" "castle_steward_engine/_review_tools/$$skill/"; \
+		mkdir -p "$$tools/$$skill"; \
+		cp -R ".agent-layer/skills-imported/$$skill/scripts" "$$tools/$$skill/"; \
 	done; \
-	find castle_steward_engine/_review_tools -name __pycache__ -prune -exec rm -rf {} +; \
+	find "$$tools" -name __pycache__ -prune -exec rm -rf {} +; \
 	uv export --frozen --no-dev --no-emit-project -o castle_steward_engine/_install_meta/requirements.txt; \
 	printf '%s\n' '$(PYTHON_VERSION)' > castle_steward_engine/_install_meta/python-version.txt; \
 	STEW_ENGINE_BUILD_VERSION="$(or $(STEW_ENGINE_BUILD_VERSION),0.1.0.dev$$(date -u +%Y%m%d%H%M%S))" \
