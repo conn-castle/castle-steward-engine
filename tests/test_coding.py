@@ -1009,8 +1009,8 @@ def test_settings_env_checkpoint_immunity_max_repairs_zero_and_bounded_readiness
     gh_file = _install_fake_gh(
         tmp_path / "gh",
         monkeypatch,
-        # Flip DIRTY on both merge_exact_head views (7 & 9; bounce goes straight to check_readiness)
-        _gh_pr_state(15, flip_dirty_on_views=[7, 9]),
+        # Flip DIRTY on both merge_exact_head views (8 & 10; bounces go to check_readiness)
+        _gh_pr_state(15, flip_dirty_on_views=[8, 10]),
     )
     gates = commits = 0
 
@@ -2692,6 +2692,48 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
         _, _, reply = json.loads(gh_esc.read_text())["posted_replies"]
         assert reply["endpoint"].endswith("/pulls/53/comments/31/replies")
         assert reply["body"].startswith(f"Fixed in {esc_head}.\n\n<!-- castle-steward-reply:")
+
+    # A push during the wait sends the fix decision back to readiness without a coder turn.
+    r_push, push_head, gh_push, ship_push = _ship_fixture(
+        tmp_path,
+        monkeypatch,
+        "fix-head-moved",
+        54,
+        checks=[{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+    )
+    push_gates: list[str] = []
+
+    def _on_push_gate(ctx: FakeTurnContext) -> None:
+        dec = "request_human_approval" if not push_gates else "escalate"
+        push_gates.append(ctx.prompt)
+        ctx.call_tool("submit_gate_decision", {"decision": dec, "reason": "g"})
+
+    al_push = _fake_al(
+        _make_coding_handler(
+            r_push, gh_file=gh_push, overrides={"submit_gate_decision": _on_push_gate}
+        )
+    )
+    with Engine(
+        state_dir=tmp_path / "st-head-moved", agent_layer=al_push, workflows=_WORKFLOWS
+    ) as eng:
+        jid = eng.start("ship", ship_push).job_id
+        w_push = eng.run(jid).pending_waits[0]
+        assert w_push.node == "ask_pr_decision"
+        pushed = "f" * 40
+        _sync_gh_head(gh_push, pushed)
+        live = json.loads(gh_push.read_text())
+        live["review_threads"] = [_gh_thread(_gh_tcomment(40, "regression in new push"))]
+        gh_push.write_text(json.dumps(live))
+        eng.reply(jid, w_push.wait_id, {"answers": [{"choice": "fix", "text": "address it"}]})
+        w_push2 = eng.run(jid).pending_waits[0]
+        assert w_push2.node == "ask_pr_decision" and len(push_gates) == 2
+        assert [c.role for c in al_push.calls] == ["orchestrator", "orchestrator"]
+        assert "posted_replies" not in json.loads(gh_push.read_text())
+        d = _node_summaries(eng, jid)
+        assert [s.summary for s in d["refresh_pr_comments"]] == [
+            f"1 open comment · **PR head changed** to `{pushed[:7]}`"
+        ]
+        assert len(d["check_readiness"]) == 2 and push_head != pushed
 
 
 def test_human_code_review_skip_approve_and_comments_follow_up(

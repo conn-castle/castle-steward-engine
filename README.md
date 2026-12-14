@@ -163,7 +163,8 @@ stew-engine rollback
   non-required checks do not block readiness when every required check passes, failing closed if
   the repo defines no required checks) and fetches live PR review threads, reviews, and human issue
   comments via `gh api --paginate --slurp`, excluding workflow-posted replies by GitHub ID.
-  A human `fix` decision runs `refresh_pr_comments` before `resolve_pr_feedback`. The coder
+  A human `fix` decision runs `refresh_pr_comments` before `resolve_pr_feedback`, returning to
+  `check_readiness` instead if the live PR head no longer matches the decided head. The coder
   submits `fixed`, `deferred`, or `disagreed` for each required comment through `submit_pr_resolution`,
   which validates Git lineage and accepts `fixed` for fixes already committed on the branch.
   `post_pr_replies` posts replies deterministically one per checkpoint (bounding mid-POST crash
