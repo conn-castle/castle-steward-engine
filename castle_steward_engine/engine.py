@@ -710,7 +710,14 @@ class Engine:
                     return _to_run_result(self._mark_completed_locked(job_id), state)
                 return _to_run_result(self._snapshot_status(job_id, running=False), state)
 
-            self.store.set_last_error(job_id, None)
+            if job.last_error is not None:
+                # A direct retry must yield its failed turn just like resume().
+                self.store.transition_desired_state(
+                    job_id,
+                    DesiredState.ACTIVE,
+                    allowed_from=(DesiredState.ACTIVE,),
+                    clear_last_error=True,
+                )
             context = RunContext(
                 store=self.store,
                 agent_layer=self.agent_layer,

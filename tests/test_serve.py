@@ -909,8 +909,12 @@ def test_serialized_steps_park_and_resume_in_fifo_order(
             for jid in reversed(jobs):
                 assert sup.engine.run(jid).phase == Phase.QUEUED
                 assert not any(e.type == "step_started" for e in sup.engine.events(jid))
-            sup.engine.pause(jobs[-1])
-            sup.engine.resume(jobs[-1])
+            if stop == "pause":
+                sup.engine.pause(jobs[-1])
+                sup.engine.resume(jobs[-1])
+            else:
+                # Direct Engine.run retries must also rejoin at the back.
+                sup.store.set_last_error(jobs[-1], "runner failed")
             assert sup.engine.run(jobs[-1]).phase == Phase.QUEUED
             if stop == "pause":
                 sup.engine.pause(first_job)

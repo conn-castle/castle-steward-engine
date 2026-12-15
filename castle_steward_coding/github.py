@@ -107,6 +107,10 @@ class GitHubError(RuntimeError):
     """Raised when a git or `gh` CLI operation fails unexpectedly."""
 
 
+class BranchUpdateRejected(GitHubError):
+    """GitHub refused an update and the branch still needs it."""
+
+
 class BranchChangedError(GitHubError):
     """Unverified branch changes require a new handoff rather than a blind resume."""
 
@@ -163,13 +167,13 @@ class _RequiredCheck(_WireModel):
 class _PrView(_WireModel):
     number: StrictInt = Field(gt=0)
     title: str | None = None
-    url: str | None = None
+    url: NonBlankStr
     state: str | None = None
     isDraft: StrictBool
     mergeStateStatus: str | None = None
     headRefOid: str | None = None
     headRefName: str | None = None
-    baseRefName: str | None = None
+    baseRefName: NonBlankStr
     baseRefOid: str | None = None
     reviewDecision: str | None = None
     mergeable: str | None = None
@@ -292,10 +296,10 @@ class PrReadiness(BaseModel):
 
     pr_number: StrictInt = Field(gt=0)
     title: str = ""
-    url: str
+    url: NonBlankStr
     head_sha: str
     head_branch: str
-    base_branch: str
+    base_branch: NonBlankStr
     base_sha: str = ""
     needs_update: bool = False
     ready: bool
@@ -308,8 +312,6 @@ class PrReadiness(BaseModel):
 
     @property
     def target(self) -> str:
-        if not self.url or not self.base_branch:
-            raise GitHubError("Missing PR URL or base branch")
         return f"{self.url.rsplit('/', 2)[0].lower()}#{self.base_branch}"
 
     def require_same_pr(self, other: PrReadiness) -> None:
@@ -364,11 +366,18 @@ class PrComment(BaseModel):
     @property
     def version(self) -> str:
         digest = hashlib.sha256(self.body.encode("utf-8")).hexdigest()[:12]
-        return f"{self.updated_at}:{digest}:{int(self.required)}"
+        return f"{self.updated_at}:{digest}"
 
     @property
     def key(self) -> tuple[str, str]:
         return (self.id, self.version)
+
+
+def feedback_keys(comments: Sequence[PrComment]) -> tuple[tuple[str, str], ...]:
+    """A cleared requirement removes a key. New content or a renewed objection adds one."""
+    return tuple(c.key for c in comments) + tuple(
+        (c.id, "required") for c in comments if c.required
+    )
 
 
 def _scrubbed_env() -> dict[str, str]:
@@ -714,6 +723,10 @@ def request_base_update(
     number = expected.pr_number
     failure: GitHubError | None = None
     check_stop()
+    live = pr_readiness(checkout, expected.head_sha, number)
+    expected.require_same_pr(live)
+    if not live.needs_update:
+        return live
     try:
         _run_command(
             checkout,
@@ -730,7 +743,8 @@ def request_base_update(
         )
     except GitHubError as exc:
         failure = exc
-    limit = min(_retry.deadline.get(), time.monotonic() + 60)
+    # Reserve one command timeout for reconciliation after the last poll.
+    limit = min(_retry.deadline.get() - _COMMAND_TIMEOUT_SECONDS, time.monotonic() + 60)
     while True:
         view = _view_pr(checkout, number)
         live = _eval_pr_readiness(checkout, view, expected.head_sha)
@@ -742,11 +756,15 @@ def request_base_update(
             or view.mergeable == "CONFLICTING"
         ):
             return live
-        if failure is not None and not isinstance(failure, _TransientGitHubError):
-            raise GitHubError(
+        remaining = limit - time.monotonic()
+        if (
+            failure is not None
+            and not isinstance(failure, _TransientGitHubError)
+            and (view.mergeable != "UNKNOWN" or remaining <= 0)
+        ):
+            raise BranchUpdateRejected(
                 f"PR #{number} update failed at {live.head_sha}: {failure}"
             ) from failure
-        remaining = limit - time.monotonic()
         if remaining <= 0:
             # The merge loop rechecks the head and feedback before a bounded retry.
             return live
@@ -895,14 +913,16 @@ def _collect_check_and_merge_blockers(
         "pending": pending_reasons,
         "failed": failures,
     }
+    # An optional check can fail before required checks even register. Preserve
+    # the failure, but allow the bounded grace period unless review or Git blocks us.
+    registering = after_update and merge_state == "BLOCKED" and not failures
     for item in pr.statusCheckRollup or ():
         kind, reason = _classify_check(item)
         if kind != "ok":
             buckets[kind].append(reason)
 
     has_pending_checks = bool(pending_reasons)
-    # A fast optional check may finish before required checks even register.
-    if after_update and merge_state == "BLOCKED" and not failures and not has_pending_checks:
+    if registering and not has_pending_checks:
         pending_reasons.append("Waiting for checks on updated branch")
     elif merge_state == "UNKNOWN" or (has_pending_checks and merge_state in _PENDING_MERGE_STATES):
         pending_reasons.append(f"PR #{pr.number} mergeStateStatus is {merge_state}")
@@ -948,10 +968,10 @@ def _eval_readiness(
     return PrReadiness(
         pr_number=pr.number,
         title=(pr.title or "").strip(),
-        url=pr.url or "",
+        url=pr.url,
         head_sha=pr_head,
         head_branch=pr.headRefName or "",
-        base_branch=pr.baseRefName or "",
+        base_branch=pr.baseRefName,
         ready=not reasons and not behind,
         needs_update=behind,
         base_sha=pr.baseRefOid or "",
@@ -1238,7 +1258,7 @@ def post_pr_comment_reply(checkout: Path, pr_number: int, comment: PrComment, bo
 type MergeOutcome = MergeResult | PrReadiness | tuple[PrComment, ...]
 
 
-def _merge_readiness(checkout: Path, expected: PrReadiness) -> MergeResult | PrReadiness:
+def merge_readiness(checkout: Path, expected: PrReadiness) -> MergeResult | PrReadiness:
     """Recognize a merge that already succeeded, including after a lost response."""
     pr, head = expected.pr_number, expected.head_sha
     view = _view_pr(checkout, pr)
@@ -1292,13 +1312,13 @@ def merge_pr_exact_head(
     pr, head = expected.pr_number, expected.head_sha
 
     def check_inputs() -> MergeOutcome | None:
-        live = _merge_readiness(checkout, expected)
+        live = merge_readiness(checkout, expected)
         if isinstance(live, MergeResult):
             return live
         # A merge and an automatic branch update both require unchanged feedback.
         if live.eligible:
             comments = fetch_pr_comments(checkout, pr, excluded_reply_ids=excluded_reply_ids)
-            if any(c.key not in expected_comment_keys for c in comments):
+            if not expected_comment_keys.issuperset(feedback_keys(comments)):
                 return comments
         return None if live.ready else live
 
@@ -1309,6 +1329,10 @@ def merge_pr_exact_head(
 
     def merge() -> MergeOutcome:
         _require_local_head(checkout, expected)
+        # The head guard alone cannot detect a retarget during feedback or method lookup.
+        live = merge_readiness(checkout, expected)
+        if isinstance(live, MergeResult) or not live.ready:
+            return live
         proc = _run_command(checkout, "gh", args, check=False, external=True)
         if proc.returncode:
             detail = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"

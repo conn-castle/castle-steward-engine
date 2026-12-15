@@ -539,7 +539,7 @@ class Store:
             if entry is None or entry.task_id in pending_task_ids:
                 return
         with self._write_session() as session:
-            session.delete(entry)
+            session.exec(delete(StepQueueEntry).where(col(StepQueueEntry.id) == entry.id))
             session.commit()
 
     @staticmethod
@@ -949,7 +949,7 @@ class Store:
             session.commit()
             return EndResult(newly_ended=True, ended_at=now)
 
-    def set_last_error(self, job_id: UUID, error: str | None) -> None:
+    def set_last_error(self, job_id: UUID, error: str) -> None:
         with self._write_session() as session:
             job = session.get(JobRecord, job_id)
             if job is None:

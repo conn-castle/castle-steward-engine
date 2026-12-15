@@ -369,7 +369,7 @@ def on_pr_decision(state: models.ShipStateBase, reply: waits.QuestionsReply) -> 
                 head_sha=readiness.head_sha,
                 target=readiness.target,
                 fix_round=state.pr_fix_rounds,
-                comment_keys=tuple(c.key for c in state.pr_comments),
+                comment_keys=github.feedback_keys(state.pr_comments),
                 cause=state.repair_cause(),
                 action=action,
                 instructions=answer.text,

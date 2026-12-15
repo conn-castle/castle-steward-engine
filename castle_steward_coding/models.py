@@ -29,6 +29,7 @@ from castle_steward_coding.github import (
     PrComment,
     PrCommentKind,
     PrReadiness,
+    feedback_keys,
     short_sha,
 )
 from castle_steward_coding.routing import (
@@ -914,7 +915,7 @@ class ShipStateBase(WorkflowState):
             or not self.pr.covers_commit(last.head_sha)
         ):
             return False
-        return {c.key for c in self.pr_comments} <= set(last.comment_keys)
+        return set(last.comment_keys).issuperset(feedback_keys(self.pr_comments))
 
     def repair_instructions(self) -> str | None:
         if (

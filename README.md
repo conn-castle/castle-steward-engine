@@ -226,9 +226,13 @@ stew-engine rollback
   commits from `origin`, verifies each two-parent merge against Git’s conflict-free tree and
   the base history, fast-forwards the checkout and checks CI and feedback again. Allow up to
   60 seconds for checks to appear after an update. Running checks retain the configured CI
-  timeout. Routine retries spend no coder turns. Changed feedback goes back through review.
-  Unverified commits or branch changes stop automation. Existing jobs stay pinned to the
-  version that started them.
+  timeout. A zero timeout permits one update and an immediate check. If checks outlast the
+  budget or GitHub refuses the update, the job yields its turn and asks for a decision.
+  Routine retries spend no coder turns. Changed feedback goes back through review.
+  Divergent history (including a local rebase) or a changed target stops automation.
+  Verify the branch before starting a fresh ship. GitHub guards writes by head SHA, so avoid
+  retargeting a PR during a merge even though the Engine rechecks the target before writing.
+  Existing jobs stay pinned to the version that started them.
 - **Check-only coder completion & submission tools:** `implement`, `simplify_pass`, and `ship_pr` verify live Git
   lineage and GitHub PR state directly inside `check_done` (no `submit_commit` or `submit_ship` MCP
   tools); `address_review` submits via `submit_review_response`, `address_human_review` submits via

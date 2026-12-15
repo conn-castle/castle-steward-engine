@@ -105,8 +105,6 @@ def _refresh_pr(
     prior = next((a.readiness for a in reversed(pr.attempts) if a.readiness), None)
     head = pr.current.head_sha
     updates = pr.updates
-    # Only a head change seen in this turn can still be registering checks.
-    fresh_update = observed is not None and observed.head_sha != head
     # Allow the initial read and one verification of a moved head even with no retries.
     for _ in range(cfg.max_readiness_retries + 2):
         if observed and observed.head_sha != head:
@@ -119,7 +117,7 @@ def _refresh_pr(
             poll_seconds=cfg.readiness_poll_seconds,
             timeout_seconds=max(0, deadline - time.monotonic()),
             check_stop=job.check_stop,
-            after_update=fresh_update,
+            after_update=head != pr.current.head_sha,
         )
         if prior:
             prior.require_same_pr(observed)
@@ -174,8 +172,9 @@ def _merge_in_turn(state: models.ShipStateBase, job: JobInfo, deadline: float) -
     pr = _pr(state)
     cfg = setup_of(state).config
     readiness = _readiness(state)
-    keys = frozenset(c.key for c in state.pr_comments)
-    remaining = 1 + cfg.max_readiness_retries
+    keys = frozenset(github.feedback_keys(state.pr_comments))
+    # Zero disables CI polling, but still permits one update and an immediate check.
+    remaining = 1 + cfg.max_readiness_retries if cfg.readiness_timeout_seconds else 1
     while True:
         job.check_stop()
         outcome = github.merge_pr_exact_head(
@@ -195,8 +194,14 @@ def _merge_in_turn(state: models.ShipStateBase, job: JobInfo, deadline: float) -
         moved = outcome.head_sha != pr.current.head_sha
         if not (moved or outcome.needs_update or outcome.pending):
             return _merge_blocked(state, pr, outcome.reasons)
-        if not remaining or time.monotonic() >= deadline:
+        if not remaining or (cfg.readiness_timeout_seconds > 0 and time.monotonic() >= deadline):
             pr = _refresh_pr(state, job, pr, deadline=0, observed=outcome)
+            # A crash after merging an updated head can leave the checkpoint behind.
+            # Reconcile the verified head without issuing another merge on timeout.
+            assert pr.current.readiness is not None
+            result = github.merge_readiness(state.workdir, pr.current.readiness)
+            if isinstance(result, github.MergeResult):
+                return {"pr": pr.update_current(merge=result)}
             return _merge_blocked(
                 state,
                 pr,
@@ -205,12 +210,15 @@ def _merge_in_turn(state: models.ShipStateBase, job: JobInfo, deadline: float) -
             )
         remaining -= 1
         if outcome.needs_update:
-            outcome = github.request_base_update(
-                state.workdir,
-                outcome,
-                poll_seconds=cfg.readiness_poll_seconds,
-                check_stop=job.check_stop,
-            )
+            try:
+                outcome = github.request_base_update(
+                    state.workdir,
+                    outcome,
+                    poll_seconds=cfg.readiness_poll_seconds,
+                    check_stop=job.check_stop,
+                )
+            except github.BranchUpdateRejected as exc:
+                return _merge_blocked(state, pr, (str(exc),), recheck=True)
         pr = _refresh_pr(state, job, pr, deadline=deadline, observed=outcome)
         assert pr.current.readiness is not None
         readiness = pr.current.readiness

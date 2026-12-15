@@ -1179,13 +1179,7 @@ def test_readiness_blocked_pending_transition_and_git_failure_validation(
     # verify_shipped_pr validates live GitHub PR state, draft flag, PR number, head SHA, and errors
     from castle_steward_coding import github as coding_github
 
-    base_pr = {
-        "number": 11,
-        "state": "OPEN",
-        "isDraft": False,
-        "headRefOid": sha,
-        "headRefName": "feat/task",
-    }
+    base_pr = _gh_pr_state(11, sha, isDraft=False)
     monkeypatch.setattr(
         coding_github,
         "_view_pr",
@@ -2505,11 +2499,28 @@ def test_fetch_pr_comments_pagination_grouping_and_filtering(
     updated = merge_pr_exact_head(
         repo,
         expected=pr_readiness(repo, sha, 19),
-        expected_comment_keys=frozenset(c.key for c in comments),
+        expected_comment_keys=frozenset(coding_github.feedback_keys(comments)),
         excluded_reply_ids={"thread": {11}, "comment": {41}},
     )
     assert isinstance(updated, tuple)
     assert updated[2].key != comments[2].key
+    # An approval with no new text clears a request. Its dismissal restores the blocker.
+    gh_st["review_pages"][0][2]["body"] = "split"
+    approval = gh_st["review_pages"][1].pop()
+    gh_file.write_text(json.dumps(gh_st))
+    merge = partial(
+        merge_pr_exact_head,
+        repo,
+        expected=pr_readiness(repo, sha, 19),
+        excluded_reply_ids={"thread": {11}, "comment": {41}},
+    )
+    reopened = merge(expected_comment_keys=frozenset(coding_github.feedback_keys(comments)))
+    assert isinstance(reopened, tuple) and reopened[3].required
+    gh_st["review_pages"][1].append(approval)
+    gh_file.write_text(json.dumps(gh_st))
+    assert isinstance(
+        merge(expected_comment_keys=frozenset(coding_github.feedback_keys(reopened))), MergeResult
+    )
     # Fail loudly if a review thread exceeds 100 replies rather than truncating silently
     gh_st["graphql_pages"] = [_gql_page(_gh_thread(_gh_tcomment(10, "huge"), has_next=True))]
     gh_file.write_text(json.dumps(gh_st), encoding="utf-8")
@@ -4546,7 +4557,20 @@ def test_manual_setup_runs_exact_team_without_coordination_or_substitution(
 
 @pytest.mark.parametrize(
     "move",
-    ["before_approval", "in_turn", "at_merge", "adopt", "tampered", "retarget", "fix", "replay"],
+    [
+        "before_approval",
+        "in_turn",
+        "at_merge",
+        "adopt",
+        "tampered",
+        "retarget",
+        "fix",
+        "replay",
+        "merged",
+        "registering",
+        "no_poll",
+        "refused",
+    ],
 )
 def test_proven_base_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, move: str) -> None:
     repo, head, file, inputs = _ship_fixture(
@@ -4557,7 +4581,7 @@ def test_proven_base_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mov
         config={
             "allow_unattended_merge": False,
             "max_auto_resolutions": 0,
-            "readiness_timeout_seconds": 5,
+            "readiness_timeout_seconds": 0 if move == "no_poll" else 5,
         },
     )
     main = tmp_path / "update-main"
@@ -4574,8 +4598,10 @@ def test_proven_base_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mov
 
     if move == "adopt":
         change(headRefOid=new)
-    elif move == "in_turn":
+    elif move in ("in_turn", "no_poll", "refused"):
         change(mergeStateStatus="BEHIND", updated_head=new)
+        if move == "refused":
+            change(update_error="HTTP 403: missing permission")
         ready = pr_readiness(repo, head, 42)
         assert ready.needs_update and not ready.ready and not ready.reasons
 
@@ -4598,9 +4624,25 @@ def test_proven_base_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mov
         assert "merges" not in json.loads(file.read_text())
         if move == "at_merge":
             change(merge_failure=[422, {"mergeStateStatus": "BEHIND"}], updated_head=new)
+        elif move == "registering":
+            # First observed while rechecking approval. CI appears on the next poll.
+            change(
+                headRefOid=new,
+                pending_views=json.loads(file.read_text())["views"] + 2,
+                pending_checks=[],
+                pending_merge_state="BLOCKED",
+            )
+        elif move == "merged":
+            # A concurrent merge on an updated head wins as the turn expires.
+            change(merge_failure=[422, {"state": "MERGED", "headRefOid": new, "merges": 1}])
+            monkeypatch.setattr(
+                coding_ship,
+                "time",
+                SimpleNamespace(time=lambda: time.time() + 3600, monotonic=time.monotonic),
+            )
         elif move == "retarget":
             change(baseRefName="release")
-        elif move != "in_turn":
+        elif move not in ("in_turn", "no_poll", "refused"):
             change(headRefOid=new)
         if move == "replay":
             _git(repo, "merge", "--ff-only", new)
@@ -4620,6 +4662,14 @@ def test_proven_base_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mov
             assert json.loads(file.read_text())["state"] == "OPEN"
             return
         done = engine.run(job)
+        if move in ("refused", "no_poll"):
+            assert done.phase == "waiting" and len(gates) == 1
+            assert "merge_attempts" not in json.loads(file.read_text())
+            if move == "refused":
+                assert "HTTP 403: missing permission" in str(done.pending_waits[0].wait)
+            else:
+                assert _git(repo, "rev-parse", "HEAD") == new
+            return
         if move == "fix":
             assert done.phase == "waiting" and len(gates) == 2
             assert new in str(done.pending_waits[0].wait.version)
@@ -4632,12 +4682,14 @@ def test_proven_base_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mov
         assert json.loads(file.read_text())["merges"] == 1
 
 
-@pytest.mark.parametrize("fast_check", [False, True])
+@pytest.mark.parametrize("conclusion", [None, "SUCCESS", "FAILURE"])
 def test_wait_for_checks_to_register_after_branch_update(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fast_check: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, conclusion: str | None
 ) -> None:
     checks = (
-        [{"name": "optional", "status": "COMPLETED", "conclusion": "SUCCESS"}] if fast_check else []
+        [{"name": "optional", "status": "COMPLETED", "conclusion": conclusion}]
+        if conclusion
+        else []
     )
     _install_fake_gh(
         tmp_path, monkeypatch, _gh_pr_state(1, "updated", mergeStateStatus="BLOCKED", checks=checks)
@@ -4668,22 +4720,15 @@ def test_wait_for_checks_to_register_after_branch_update(
     assert not blocked.pending and not blocked.eligible
 
 
-def test_update_refusal_reports_cause_after_reconciliation(
+def test_retarget_before_update_stops_the_write(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo = _init_repo(tmp_path)
     head = _git(repo, "rev-parse", "HEAD")
-    gh = _install_fake_gh(
-        tmp_path / "gh",
-        monkeypatch,
-        _gh_pr_state(
-            1, head, mergeStateStatus="BEHIND", update_error="HTTP 403: missing permission"
-        ),
-    )
+    data = _gh_pr_state(1, head, mergeStateStatus="BEHIND", updated_head="unexpected")
+    gh = _install_fake_gh(tmp_path / "gh", monkeypatch, data)
     expected = pr_readiness(repo, head, 1)
-    monkeypatch.setattr(
-        _retry, "interruptible_sleep", lambda *_: pytest.fail("permanent refusal retried")
-    )
-    with pytest.raises(GitHubError, match="HTTP 403: missing permission"):
+    gh.write_text(json.dumps({**data, "baseRefName": "release"}))
+    with pytest.raises(GitHubError, match="branches changed"):
         coding_github.request_base_update(repo, expected, poll_seconds=1, check_stop=lambda: None)
-    assert json.loads(gh.read_text())["views"] == 2
+    assert json.loads(gh.read_text())["headRefOid"] == head
