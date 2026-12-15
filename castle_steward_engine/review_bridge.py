@@ -30,6 +30,7 @@ from castle_steward_engine.errors import (
     UnknownWaitError,
 )
 from castle_steward_engine.events import JobWarningEvent
+from castle_steward_engine.store import validate_job_replyable
 from castle_steward_engine.supervisor import Supervisor
 from castle_steward_engine.urls import is_loopback_url
 from castle_steward_engine.waits import (
@@ -50,13 +51,13 @@ from castle_steward_engine.waits import (
 logger = logging.getLogger(__name__)
 
 _START_TIMEOUT = 65.0
-# Release wheels bundle the tools. Source checkouts use the canonical imports in place.
+# Source checkouts use the canonical imports in place; release wheels bundle a copy.
 _PACKAGE_DIR = Path(__file__).resolve().parent
-_TOOLS_DIR = _PACKAGE_DIR / "_review_tools"
-if not _TOOLS_DIR.is_dir():
-    _TOOLS_DIR = _PACKAGE_DIR.parent / ".agent-layer/skills-imported"
+_SOURCE_TOOLS_DIR = _PACKAGE_DIR.parent / ".agent-layer/skills-imported"
+_BUNDLED_TOOLS_DIR = _PACKAGE_DIR / "_review_tools"
 _CODE_SCRIPT = "request-human-code-review/scripts/code_review.py"
 _HTML_SCRIPT = "request-human-html-review/scripts/html_review.mjs"
+_KIND_LABELS = {"code": "Code", "html": "HTML"}
 _CODE_COMMENT_KEYS = ("body", "path", "side", "start_line", "end_line", "selected_text")
 
 
@@ -88,12 +89,18 @@ def _cancel_code_review(url: str) -> None:
 
 
 def _find_script(rel: str) -> Path:
-    path = _TOOLS_DIR / rel
+    # Prefer the source imports so a checkout never sees `make wheel`'s transient bundle.
+    tools_dir = _SOURCE_TOOLS_DIR if _SOURCE_TOOLS_DIR.is_dir() else _BUNDLED_TOOLS_DIR
+    path = tools_dir / rel
     if not path.is_file():
         raise ReviewUnavailableError(
             f"Review tool missing at {path}. Reinstall a release wheel built with 'make wheel'."
         )
     return path
+
+
+def _with_output(message: str, output: str) -> str:
+    return f"{message}: {detail}" if (detail := output.strip()) else message
 
 
 def _diff_args(diff: CommitDiff | WorkingTreeDiff | PatchFile) -> list[str]:
@@ -378,24 +385,38 @@ class ReviewBridge:
         job_id, wait_id, _ = key
 
         def _watch() -> None:
-            replied = False
+            settled = False
             try:
                 if (reply := collect()) is not None:
                     self._supervisor.reply(job_id, wait_id, reply, version=version)
-                    replied = True
-            except UnknownWaitError:
-                logger.info("Review wait %s/%s was already answered", job_id, wait_id)
+                    settled = True
             except Exception as exc:
-                if session.done:
+                if session.done or self._closed:
                     logger.info("Closed review %s/%s ended: %s", job_id, wait_id, exc)
-                else:
+                elif self._wait_replyable(job_id, wait_id):
+                    _close_session(session)
                     self._report_collect_failure(job_id, wait_id, session.kind, exc)
+                else:
+                    # Answered, ended, or the reply was recorded before a later error.
+                    settled = True
+                    logger.warning(
+                        "Review %s/%s no longer accepts replies: %s", job_id, wait_id, exc
+                    )
             finally:
-                if replied:
+                if settled:
                     self.close_wait(job_id, wait_id, exclude=session)
                 self._drop(key, session)
 
         threading.Thread(target=_watch, daemon=True, name=f"review-{job_id}").start()
+
+    def _wait_replyable(self, job_id: UUID, wait_id: str) -> bool:
+        store = self._supervisor.store
+        try:
+            validate_job_replyable(store.get_job(job_id))
+        except JobStateError:
+            return False
+        row = store.get_wait(job_id, wait_id)
+        return row is not None and row.answered_at is None
 
     def _report_collect_failure(
         self, job_id: UUID, wait_id: str, kind: str, exc: Exception
@@ -407,7 +428,7 @@ class ReviewBridge:
                 JobWarningEvent,
                 code="review_collect_failed",
                 message=(
-                    f"{kind.capitalize()} review feedback was not recorded ({type(exc).__name__}: "
+                    f"{_KIND_LABELS[kind]} review feedback was not recorded ({type(exc).__name__}: "
                     f"{exc}). The wait is still pending. Reopen the review from the dashboard "
                     "and submit again."
                 ),
@@ -533,6 +554,8 @@ class ReviewBridge:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                # Keep terminal Ctrl-C from killing helpers before `close()` marks sessions done.
+                start_new_session=True,
             )
         except OSError as exc:
             _cancel_code_review(url)
@@ -543,11 +566,14 @@ class ReviewBridge:
             stdout, stderr = waiter.communicate()
             if waiter.returncode != 0:
                 raise ReviewLaunchError(
-                    f"code_review.py result --wait exited {waiter.returncode}: "
-                    f"{stderr.strip() or stdout.strip()}"
+                    _with_output(
+                        f"code_review.py result --wait exited {waiter.returncode}",
+                        stderr or stdout,
+                    )
                 )
             data = json.loads(stdout)
-            if (status := data.get("status")) == "cancelled":
+            # Matches html_review.mjs: cancel and idle expiry end a review with nothing submitted.
+            if (status := data.get("status")) in ("cancelled", "expired"):
                 return None
             if status != "submitted":
                 raise ReviewLaunchError(f"Code review ended with status {status!r}")
@@ -603,7 +629,9 @@ class ReviewBridge:
             cmd.extend(("--return-url", return_url))
 
         try:
-            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True
+            )
         except OSError as exc:
             raise ReviewLaunchError(f"Failed to launch html_review.mjs: {exc}") from exc
         self._register_session(key, session, kind="html", proc=proc)
@@ -614,10 +642,10 @@ class ReviewBridge:
             _, stderr_bytes = proc.communicate()
             err = stderr_bytes.decode("utf-8", errors="replace").strip()
             if not output_path.is_file():
-                if proc.returncode == 2:  # Reviewer cancelled without submitting.
+                if proc.returncode == 2:  # Cancelled or idle timeout with nothing submitted.
                     return None
                 raise ReviewLaunchError(
-                    f"html_review.mjs exited {proc.returncode} without feedback: {err}"
+                    _with_output(f"html_review.mjs exited {proc.returncode} without feedback", err)
                 )
             if proc.returncode != 0:
                 logger.warning(
