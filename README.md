@@ -162,8 +162,11 @@ stew-engine rollback
   status (when `mergeStateStatus` is `UNSTABLE`, checks `gh pr checks --required` so failing
   non-required checks do not block readiness when every required check passes, failing closed if
   the repo defines no required checks) and fetches live PR review threads, reviews, and human issue
-  comments via `gh api --paginate --slurp`, excluding workflow-posted replies by GitHub ID. `resolve_pr_feedback` validates Git lineage and submits per-comment
-  dispositions (`fixed`, `deferred`, `disagreed`) through `submit_pr_resolution`, and
+  comments via `gh api --paginate --slurp`, excluding workflow-posted replies by GitHub ID.
+  A human `fix` decision runs `refresh_pr_comments` before `resolve_pr_feedback`, returning to
+  `check_readiness` instead if the live PR head no longer matches the decided head. The coder
+  submits `fixed`, `deferred`, or `disagreed` for each required comment through `submit_pr_resolution`,
+  which validates Git lineage and accepts `fixed` for fixes already committed on the branch.
   `post_pr_replies` posts replies deterministically one per checkpoint (bounding mid-POST crash
   replays to at most one duplicate). `merge_exact_head` verifies PR feedback has not changed before
   merging and bounces directly to `check_readiness` if readiness or comments change.

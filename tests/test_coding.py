@@ -1009,8 +1009,8 @@ def test_settings_env_checkpoint_immunity_max_repairs_zero_and_bounded_readiness
     gh_file = _install_fake_gh(
         tmp_path / "gh",
         monkeypatch,
-        # Flip DIRTY on both merge_exact_head views (7 & 9; bounce goes straight to check_readiness)
-        _gh_pr_state(15, flip_dirty_on_views=[7, 9]),
+        # Flip DIRTY on both merge_exact_head views (8 & 10; bounces go to check_readiness)
+        _gh_pr_state(15, flip_dirty_on_views=[8, 10]),
     )
     gates = commits = 0
 
@@ -2335,7 +2335,7 @@ def test_pr_resolution_submission_validation(tmp_path: Path) -> None:
         )
 
     repo = _init_worktree(tmp_path, "pr-res-val")
-    base = _git(repo, "rev-parse", "HEAD")
+    base = _commit(repo, "app.py", "x = 1\n", "fix")
     ctx: dict[str, Any] = {
         "checkout": str(repo),
         "baseline": base,
@@ -2347,11 +2347,17 @@ def test_pr_resolution_submission_validation(tmp_path: Path) -> None:
         ([], "Missing disposition"),
         ([r1, _pr_resp("thread-1", "disagreed", "a")], "Duplicate"),
         ([r1, _pr_resp("comment-99", "deferred", "a")], "Unknown"),
-        ([r1, _pr_resp("comment-2")], "equals baseline"),
     ):
         with pytest.raises(ValidationError, match=pat):
             PrResolutionSubmission.model_validate({"responses": resps}, context=ctx)
-    PrResolutionSubmission.model_validate({"responses": [r1]}, context=ctx)
+    fixed = {"responses": [_pr_resp("thread-1")]}
+    PrResolutionSubmission.model_validate(fixed, context=ctx)
+    (repo / "app.py").write_text("dirty\n", encoding="utf-8")
+    with pytest.raises(ValidationError, match="uncommitted changes"):
+        PrResolutionSubmission.model_validate(fixed, context=ctx)
+    _git(repo, "reset", "--hard", "HEAD^")
+    with pytest.raises(ValidationError, match="not a descendant"):
+        PrResolutionSubmission.model_validate(fixed, context=ctx)
 
 
 def test_fetch_pr_comments_pagination_grouping_and_filtering(
@@ -2617,7 +2623,7 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
         )
 
     # Fix instructions expire after a reply-only round, and optional feedback can be deferred.
-    r_esc, _, gh_esc, ship_esc = _ship_fixture(
+    r_esc, esc_head, gh_esc, ship_esc = _ship_fixture(
         tmp_path,
         monkeypatch,
         "reply-only-esc",
@@ -2647,7 +2653,11 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
             payload: dict[str, Any] = {"responses": [_pr_resp("thread-30", "deferred", "later")]}
         else:
             assert "keep-scope-tight" not in ctx.prompt
-            payload = {"responses": [_pr_resp("comment-99", "deferred", "skip")]}
+            assert "[thread-31] (required)" in ctx.prompt and "guard empty input" in ctx.prompt
+            assert ctx.active_turn.context["required_comment_ids"] == ["thread-31"]
+            payload = {
+                "responses": [_pr_resp("comment-99", "deferred", "skip"), _pr_resp("thread-31")]
+            }
         assert not ctx.call_tool("submit_pr_resolution", payload).is_error
 
     h_reply_esc = _make_coding_handler(
@@ -2671,8 +2681,59 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
         # Fix grants 1 bounded turn, so gate-2 request_changes returns cleanly to ask_pr_decision
         paused2 = eng.run(jid)
         assert paused2.phase == "waiting" and paused2.pending_waits[0].node == "ask_pr_decision"
+        # A new thread arrives during the wait. Its fix is already on the branch.
+        live = json.loads(gh_esc.read_text())
+        live["review_threads"].append(_gh_thread(_gh_tcomment(31, "guard empty input")))
+        gh_esc.write_text(json.dumps(live))
         eng.reply(jid, paused2.pending_waits[0].wait_id, {"answers": [{"choice": "fix"}]})
         assert eng.run(jid).phase == "completed" and esc_resolves == 2 and esc_gates == 3
+        assert _git(r_esc, "rev-parse", "HEAD") == esc_head
+        assert "ship_pr" not in _node_summaries(eng, jid)
+        _, _, reply = json.loads(gh_esc.read_text())["posted_replies"]
+        assert reply["endpoint"].endswith("/pulls/53/comments/31/replies")
+        assert reply["body"].startswith(f"Fixed in {esc_head}.\n\n<!-- castle-steward-reply:")
+
+    # A push during the wait sends the fix decision back to readiness without a coder turn.
+    r_push, push_head, gh_push, ship_push = _ship_fixture(
+        tmp_path,
+        monkeypatch,
+        "fix-head-moved",
+        54,
+        checks=[{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+    )
+    push_gates: list[str] = []
+
+    def _on_push_gate(ctx: FakeTurnContext) -> None:
+        dec = "request_human_approval" if not push_gates else "escalate"
+        push_gates.append(ctx.prompt)
+        ctx.call_tool("submit_gate_decision", {"decision": dec, "reason": "g"})
+
+    al_push = _fake_al(
+        _make_coding_handler(
+            r_push, gh_file=gh_push, overrides={"submit_gate_decision": _on_push_gate}
+        )
+    )
+    with Engine(
+        state_dir=tmp_path / "st-head-moved", agent_layer=al_push, workflows=_WORKFLOWS
+    ) as eng:
+        jid = eng.start("ship", ship_push).job_id
+        w_push = eng.run(jid).pending_waits[0]
+        assert w_push.node == "ask_pr_decision"
+        pushed = "f" * 40
+        _sync_gh_head(gh_push, pushed)
+        live = json.loads(gh_push.read_text())
+        live["review_threads"] = [_gh_thread(_gh_tcomment(40, "regression in new push"))]
+        gh_push.write_text(json.dumps(live))
+        eng.reply(jid, w_push.wait_id, {"answers": [{"choice": "fix", "text": "address it"}]})
+        w_push2 = eng.run(jid).pending_waits[0]
+        assert w_push2.node == "ask_pr_decision" and len(push_gates) == 2
+        assert [c.role for c in al_push.calls] == ["orchestrator", "orchestrator"]
+        assert "posted_replies" not in json.loads(gh_push.read_text())
+        d = _node_summaries(eng, jid)
+        assert [s.summary for s in d["refresh_pr_comments"]] == [
+            f"1 open comment · **PR head changed** to `{pushed[:7]}`"
+        ]
+        assert len(d["check_readiness"]) == 2 and push_head != pushed
 
 
 def test_human_code_review_skip_approve_and_comments_follow_up(

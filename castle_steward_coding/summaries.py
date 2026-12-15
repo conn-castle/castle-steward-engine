@@ -247,6 +247,17 @@ def check_readiness(state: models.ShipStateBase, update: dict[str, Any]) -> Node
     )
 
 
+def refresh_pr_comments(state: models.ShipStateBase, update: dict[str, Any]) -> NodeSummary:
+    attempt: models.PrAttempt = update["pr"].current
+    assert attempt.readiness is not None
+    live_head = attempt.readiness.head_sha
+    open_comments = len(state.open_pr_comments(update["pr_comments"]))
+    return _summary(
+        _plural(open_comments, "open comment"),
+        f"**PR head changed** to {_sha(live_head)}" if live_head != attempt.head_sha else None,
+    )
+
+
 def merge_gate(state: models.ShipStateBase, result: tools.MergeGateDecision) -> NodeSummary:
     assert state.pr is not None
     ref = state.pr.current.context_ref

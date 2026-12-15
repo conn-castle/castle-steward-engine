@@ -196,6 +196,9 @@ class PrCommentResponse(_DispositionResponse):
     """Disposition for one GitHub PR comment, review, or review thread."""
 
     comment_id: NonBlankStr = Field(description="PR comment ID from the prompt (without brackets).")
+    disposition: Disposition = Field(
+        description="Use 'fixed' if HEAD includes the fix. No new commit is required."
+    )
 
 
 class PrResolutionSubmission(BaseModel):
@@ -217,12 +220,9 @@ class PrResolutionSubmission(BaseModel):
             known=ctx.known_comment_ids,
             label="PR comment",
         )
-        require_safe_worktree(Path(ctx.checkout))
-        verify_commit_lineage(
-            Path(ctx.checkout),
-            baseline_sha=ctx.baseline,
-            require_new_commit=any(r.disposition == "fixed" for r in self.responses),
-        )
+        checkout = Path(ctx.checkout)
+        require_safe_worktree(checkout)
+        verify_commit_lineage(checkout, baseline_sha=ctx.baseline, require_new_commit=False)
         return self
 
 
