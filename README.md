@@ -19,8 +19,8 @@ points (`castle_steward_engine.workflows`).
   and cleanup; `code` and `ship` do not chain statefully). Consolidates `coordinate`, `triage_human_follow_up`, and `merge_gate` under a
   fresh-session `orchestrator` role paired with deterministic, quota-aware coder, simplifier, and
   cross-family reviewer routing. On revision 0, a fresh-session `simplify_pass` can run when
-  automated code review ends and `added + removed` exceeds `simplify_min_lines` (default `50`).
-  It uses `carbon_high` for Claude coders, `fable_high` for Gemini coders, or whichever has the
+  automated code review ends and added lines exceed `simplify_min_lines` (default `50`).
+  It uses `astra_high` for Claude coders, `fable_high` for Codex coders, or whichever has the
   lower usage rate otherwise. The package separates internal state (`models.py`), deterministic routing (`routing.py`),
   agent-facing MCP tool contracts (`tools.py`), human wait definitions (`waits.py`), and pure
   agent-facing prompt templates (`prompt_templates.py`). Imports only top-level
@@ -50,7 +50,8 @@ If you previously imported `Candidate` from `castle_steward_coding`, switch to
 Human waits use a 3-type Input -> Output contract in `castle_steward_engine.waits`:
 `QuestionsWait -> QuestionsReply` (one or more free-text or selectable-option questions, with
 optional per-question context and off-menu "Other" replies), `CodeReviewWait -> CodeReviewReply`
-(`CommitDiff | WorkingTreeDiff | PatchFile`), and `HtmlReviewWait -> HtmlReviewReply`
+(`CommitDiff | WorkingTreeDiff | PatchFile`, plus an optional labeled `alternate_diff` the human can
+open alongside `diff`; submitting either answers the wait and closes the other), and `HtmlReviewWait -> HtmlReviewReply`
 (`File | Link`). Every wait carries shared header fields (`context`, `links`, `is_escalation`,
 `version`); `Graph.wait` statically pairs each wait variant with
 its exact reply type, and roles with `can_ask_human=True` expose three built-in MCP tools
@@ -107,6 +108,15 @@ stew-engine rollback
   any non-`None` fields from per-job `input.config` (`CodingConfigOverrides`) on top of those
   defaults (`allowed_skills` merges per role where explicit `null` clears that role; `routing`
   replaces the full `RoutingPolicy`), and checkpoints the resolved `CodingConfig` on the job.
+- **Upgrading routing configuration:** Remove retired keys (`profiles.grok`, `profiles.sol_high`,
+  `profiles.sol_xhigh`, `profiles.carbon_high`, `low_grok_max_ratio`, `low_codex_min_ratio`) from
+  `STEW_ENGINE_CODING_ROUTING` JSON and any per-job `input.config.routing` overrides (Codex profiles
+  are now `profiles.astra_medium` and `profiles.astra_high`). Low-difficulty routing uses the shared
+  on-budget pace threshold of `1.0`. Finish queued and in-progress coding jobs before upgrading an
+  unversioned installation, including an editable checkout. Versioned installations continue active
+  jobs on the engine version recorded when the job started; if you set a shared
+  `STEW_ENGINE_CODING_ROUTING` override, let queued jobs finish setup before switching it to new
+  profile keys.
 - **Per-role skill scoping:** `CodingConfig.allowed_skills` (`RoleSkills`, configurable via
   `STEW_ENGINE_CODING_ALLOWED_SKILLS` JSON) passes repository skill allowlists through to
   `al dispatch start` for `orchestrator`, `coder`, and `reviewer` with tri-state semantics per role:
@@ -149,13 +159,15 @@ stew-engine rollback
   plus explicit `AgentSpec` choices for `orchestrator`, `coder`, `reviewers` (at least 2 distinct
   providers, none matching `coder.agent`), and `simplifier` (`AgentSpec` or explicit `null`).
   Every chosen role requires an explicit `model`; `reasoning_effort` is required when
-  `al dispatch options` reports `reasoning_effort.supported=true` and rejected when `false` (for
-  example, `antigravity`). When `manual_setup` is given, `code` and `code-and-ship` skip
+  `al dispatch options` reports `reasoning_effort.supported=true` (or a configured default effort)
+  and rejected when `false` (for example, `antigravity`; if an older Agent Layer omits both, the
+  value is passed through as given). When `manual_setup` is given, `code` and `code-and-ship` skip
   `coordinate` and `assign_agents`, reject conflicting overrides (`orchestrator`,
-  `config.orchestrator`, `config.routing`) and linked-worktree branch mismatches, fail fast in
-  `resolve_setup` on unavailable, capability-/skill-incompatible, or quota-blocked choices before
-  creating a worktree or running any agent, and disable mid-run automatic reviewer substitution so
-  retries/resumes preserve the exact manual team. Example via `stew-engine start`:
+  `config.orchestrator`, `config.routing`) and linked-worktree branch mismatches (newly created
+  worktrees keep the normal `-<job8>` collision suffix if the branch or directory already exists),
+  fail fast in `resolve_setup` on unavailable, capability-/skill-incompatible, or quota-blocked
+  choices before creating a worktree or running any agent, and disable mid-run automatic reviewer
+  substitution so retries/resumes preserve the exact manual team. Example via `stew-engine start`:
 
   ```bash
   stew-engine start code-and-ship --input '{
@@ -186,8 +198,11 @@ stew-engine rollback
   status (when `mergeStateStatus` is `UNSTABLE`, checks `gh pr checks --required` so failing
   non-required checks do not block readiness when every required check passes, failing closed if
   the repo defines no required checks) and fetches live PR review threads, reviews, and human issue
-  comments via `gh api --paginate --slurp`, excluding workflow-posted replies by GitHub ID. `resolve_pr_feedback` validates Git lineage and submits per-comment
-  dispositions (`fixed`, `deferred`, `disagreed`) through `submit_pr_resolution`, and
+  comments via `gh api --paginate --slurp`, excluding workflow-posted replies by GitHub ID.
+  A human `fix` decision runs `refresh_pr_comments` before `resolve_pr_feedback`, returning to
+  `check_readiness` instead if the live PR head no longer matches the decided head. The coder
+  submits `fixed`, `deferred`, or `disagreed` for each required comment through `submit_pr_resolution`,
+  which validates Git lineage and accepts `fixed` for fixes already committed on the branch.
   `post_pr_replies` posts replies deterministically one per checkpoint (bounding mid-POST crash
   replays to at most one duplicate). `merge_exact_head` verifies PR feedback has not changed before
   merging and bounces directly to `check_readiness` if readiness or comments change.
@@ -232,6 +247,8 @@ Service templates for running `stew-engine serve` as a background daemon live in
 
 When running from a versioned install, `stew-engine serve` checks GitHub Releases every 15 minutes (`STEW_ENGINE_SERVE_AUTO_UPDATE=true`, `STEW_ENGINE_SERVE_RELEASE_URL`, `STEW_ENGINE_SERVE_UPDATE_INTERVAL_SECONDS`), installs compatible updates automatically, prunes unreferenced versions, and exits with code `75` so systemd/launchd restarts it while active jobs stay pinned to their previous version. Breaking schema-epoch releases enter HTTP drain mode (`409` on `POST /api/jobs` unless `force=true`) until zero open jobs remain, then cut over automatically (`stew-engine start` CLI bypasses HTTP drain, with the database migration refusing to bump epochs while open jobs exist). Set `STEW_ENGINE_SERVE_AUTO_UPDATE=false` when testing a locally installed wheel.
 
+Dashboard code and HTML reviews always run the review tools bundled with the running Engine. `make wheel` copies them from the canonical `.agent-layer/skills-imported/request-human-{code,html}-review/scripts` imports, and source checkouts run those imports in place. External skill directories are never used, and `serve --skills-dir` is accepted but ignored so existing service commands keep working. Runtime prerequisites on the host: `node` on the service `PATH` for HTML reviews, `git` for commit and working-tree code diffs, and the `tailscale` CLI when reviews are opened from a non-loopback dashboard host. If Engine cannot collect a review, it records a `review_collect_failed` warning on the job and leaves the wait pending so the reviewer can reopen the review and submit again.
+
 ## Development
 
 Python 3.14 and 3.15 are supported. `make install` uses `uv.lock` and defaults to Python `3.15.2`. Run `UV_PYTHON=3.14 make install` to use Python 3.14.
@@ -240,8 +257,8 @@ The web dashboard lives in `web/` (React + Vite + TypeScript) and compiles stati
 ```bash
 make bootstrap    # create .venv, install Python + web deps, build UI, install hooks
 make ui-build     # build web/ into castle_steward_engine/ui/
-make wheel        # build a standalone wheel with bundled UI, lockfile, and Python pin
-make wheel-smoke  # build a wheel in a temp dir and smoke-test install, CLI, and HTTP/UI
+make wheel        # build a standalone wheel with bundled UI, review tools, lockfile, and Python pin
+make wheel-smoke  # build wheels in temp dirs and smoke-test install, update, CLI, HTTP/UI, and reviews
 make check        # uv lock --check, ruff, ui-check (tsc, vitest, vite build), mypy, pytest
 make hooks-check  # run pre-commit and pre-push hooks across all project files
 ```

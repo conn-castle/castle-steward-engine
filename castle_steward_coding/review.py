@@ -18,12 +18,8 @@ from castle_steward_engine import END, Graph, JobInfo, Turn, TurnFailedError
 STUCK_REVIEW_NODE = "escalate_code_review_stuck"
 
 
-def _is_manual(state: models.WorkflowState) -> bool:
-    return isinstance(state.input, models.CodeInput) and state.input.manual_setup is not None
-
-
 def _reconcile_reviewers(state: models.WorkflowState, job: JobInfo) -> dict[str, Any]:
-    if _is_manual(state):  # A manual team is never substituted or dropped.
+    if state.is_manual_setup():  # A manual team is never substituted or dropped.
         return {}
     assignment = state.assignment
     assert isinstance(assignment, routing.Assignment)
@@ -91,6 +87,11 @@ def _step_collect_code_reviews(
     state: models.WorkflowState, job: JobInfo, *, allow_reviewer_fallback: bool = True
 ) -> dict[str, Any]:
     rev = revision_of(state)
+    if state.is_manual_setup():
+        if missing := state.missing_reviewers_for(state.revision, rev.head_sha):
+            names = ", ".join(r.profile for r in missing)
+            raise ValueError(f"Manual code review missing completed reviewer(s): {names}")
+        return replace_latest_revision(state, review_rounds=rev.review_rounds + 1)
     if allow_reviewer_fallback and state.missing_reviewers_for(state.revision, rev.head_sha):
         update = _reconcile_reviewers(state, job)
         updated_assignment = update.get("assignment", state.assignment)
@@ -138,7 +139,7 @@ def _code_review_items(state: models.WorkflowState) -> list[models.CodeReviewIte
             + (orphaned if r.profile == orphan_owner else ()),
             declined_findings=declined,
             allowed_skills=reviewer_skills,
-            allow_fallback=not _is_manual(state),
+            allow_fallback=not state.is_manual_setup(),
         )
         for r in targets
     ]

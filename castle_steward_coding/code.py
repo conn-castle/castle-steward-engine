@@ -133,33 +133,40 @@ def _manual_assignment(
     )
 
 
+def _require_matching_branch(checkout: Path, expected_branch: str) -> None:
+    branch = github.current_branch(checkout)
+    if branch != expected_branch:
+        raise ValueError(
+            f"Manual setup branch_name {expected_branch!r} conflicts with "
+            f"linked worktree branch {branch!r} in {checkout}"
+        )
+
+
 def _resolve_code_setup(
     state: models.CodeState, job: JobInfo, *, require_mirror: bool
 ) -> dict[str, Any]:
     manual = state.input.manual_setup
-    update: dict[str, Any] = {}
     if manual is None:
         checkout, config, _available, orchestrator = _resolve_common_setup(state, job)
-    else:
-        checkout, config, available = _resolve_config(state, job)
-        orchestrator = manual.orchestrator
-        update = {
-            "coordination": manual.assessment,
-            "assignment": _manual_assignment(
-                manual, config.allowed_skills, available, job.agent_quota(checkout)
-            ),
-        }
+        reused = not worktree.should_create_worktree(checkout)  # Also rejects a detached worktree.
+        if require_mirror and reused:
+            _require_ignored_mirror(checkout, config, job)
+        return {"setup": models.RunSetup(config=config, orchestrator=orchestrator)}
+
+    checkout, config, available = _resolve_config(state, job)
     reused = not worktree.should_create_worktree(checkout)  # Also rejects a detached worktree.
-    if manual is not None and reused:
-        branch = github.current_branch(checkout)
-        if branch != manual.assessment.branch_name:
-            raise ValueError(
-                f"Manual setup branch_name {manual.assessment.branch_name!r} conflicts with "
-                f"linked worktree branch {branch!r} in {checkout}"
-            )
-    if require_mirror and reused:
-        _require_ignored_mirror(checkout, config, job)
-    return {"setup": models.RunSetup(config=config, orchestrator=orchestrator), **update}
+    if reused:
+        _require_matching_branch(checkout, manual.assessment.branch_name)
+        if require_mirror:
+            _require_ignored_mirror(checkout, config, job)
+    assignment = _manual_assignment(
+        manual, config.allowed_skills, available, job.agent_quota(checkout)
+    )
+    return {
+        "setup": models.RunSetup(config=config, orchestrator=manual.orchestrator),
+        "coordination": manual.assessment,
+        "assignment": assignment,
+    }
 
 
 def step_resolve_code_setup(state: models.CodeState, job: JobInfo) -> dict[str, Any]:
@@ -217,6 +224,8 @@ def _step_prepare_worktree(
             job.sync_worktree_if_unsynced(checkout)
             _require_ignored_mirror(checkout, setup_of(state).config, job)
     else:
+        if state.is_manual_setup():
+            _require_matching_branch(checkout, state.coordination.branch_name)
         job.claim_target_path(checkout)
     return {"worktree": checkout, "worktree_created": created}
 
@@ -303,13 +312,13 @@ def _step_simplify_gate(state: models.CodeStateBase, _job: JobInfo) -> dict[str,
 
 
 def _route_simplify_gate(state: models.CodeStateBase) -> str:
-    rev = revision_of(state)
+    diff = revision_of(state).pre_simplify_diff
     return (
         "simplify"
         if routing.should_simplify(
             revision=state.revision,
             has_simplifier=state.simplifier_agent() is not None,
-            diff_lines=rev.pre_simplify_diff.total if rev.pre_simplify_diff is not None else None,
+            added_lines=diff.added if diff is not None else None,
             min_lines=setup_of(state).config.simplify_min_lines,
         )
         else "proceed"
@@ -368,7 +377,7 @@ def _address_human_review_turn(state: models.CodeState) -> Turn:
 
 
 def _route_setup(state: models.CodeStateBase) -> str:
-    return "manual" if state.assignment is not None else "auto"
+    return "manual" if state.is_manual_setup() else "auto"
 
 
 def add_code_stage[S: models.CodeStateBase](

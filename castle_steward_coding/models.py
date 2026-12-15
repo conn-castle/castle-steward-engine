@@ -305,7 +305,7 @@ class CodeReview(BaseModel):
 
     revision: int = Field(ge=0)  # Code revision index active during review
     head_sha: NonBlankStr  # Reviewed commit SHA
-    reviewer: NonBlankStr  # Assigned reviewer profile name (e.g., opus_high, grok)
+    reviewer: NonBlankStr  # Assigned reviewer profile name (e.g., opus_high, muse)
     approved: bool  # Whether the reviewer approved without blocking concerns
     summary: NonBlankStr  # Concise code review summary
     blocking_findings: tuple[Finding, ...] = ()  # Carried still-blocking and newly minted findings
@@ -573,7 +573,7 @@ class WorkflowState(BaseModel, ABC):
         default_factory=list
     )  # Human escalations in the code-review loop
 
-    # --- Whole-job diff (first base_sha..head), re-recorded at ship, merge, and local completion
+    # --- Whole-job diff (first base_sha..head), replaced with PR stats after verified merge
     final_diff: DiffStats | None = None
     commit_count: StrictInt | None = Field(default=None, ge=0)
 
@@ -585,6 +585,10 @@ class WorkflowState(BaseModel, ABC):
     def workdir(self) -> Path:
         """Checkout where this job's agents and Git commands run."""
         return self.input.checkout
+
+    def is_manual_setup(self) -> bool:
+        """True iff this job was started with an all-or-nothing `manual_setup` plan."""
+        return isinstance(self.input, CodeInput) and self.input.manual_setup is not None
 
     @property
     def head(self) -> str | None:

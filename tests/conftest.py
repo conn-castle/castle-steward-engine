@@ -185,6 +185,7 @@ class LocalReleaseServer:
         self.etag = '"e0"'
         self.payload: dict[str, Any] = {}
         self.wheels: dict[str, bytes] = {}
+        self.fail_next: dict[str, int | tuple[int, dict[str, str]]] = {}
         self.not_modified_count = 0
         outer = self
 
@@ -196,6 +197,14 @@ class LocalReleaseServer:
                 with outer._lock:
                     etag, payload = outer.etag, outer.payload
                     whl = outer.wheels.get(self.path.removeprefix("/wheels/"))
+                    failure = outer.fail_next.pop(self.path, None)
+                if failure is not None:
+                    status, headers = (failure, {}) if isinstance(failure, int) else failure
+                    self.send_response(status)
+                    for key, value in headers.items():
+                        self.send_header(key, value)
+                    self.end_headers()
+                    return
                 if self.path == "/releases/latest":
                     if self.headers.get("If-None-Match") == etag:
                         with outer._lock:

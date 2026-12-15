@@ -112,12 +112,17 @@ def resolve_setup(state: models.WorkflowState, update: dict[str, Any]) -> NodeSu
     pr_number = pr.number if pr else ships.initial_pr_number if ships else None
     manual: tools.TaskAssessment | None = update.get("coordination")
     on_off = {True: "on", False: "off"}
+    simplify_part = (
+        "Simplify: off"
+        if manual and update["assignment"].simplifier is None
+        else f"Simplify >{config.simplify_min_lines} added lines"
+    )
     return _summary(
         *(("Manual", f"`{manual.difficulty}`", f"`{manual.branch_name}`") if manual else ()),
         f"Orchestrator: {_agent(setup.orchestrator)}",
         f"Human review: {on_off[config.require_human_code_review]}" if reviewed else None,
         f"Auto-merge: {on_off[config.allow_unattended_merge]}" if ships else None,
-        f"Simplify >{config.simplify_min_lines} lines" if reviewed else None,
+        simplify_part if reviewed else None,
         f"PR #{pr_number}" if pr_number else None,
         body=f"{manual.rationale}\n\n{_assignment_summary(update['assignment'])}"
         if manual
@@ -194,10 +199,10 @@ def simplify_gate(state: models.CodeStateBase, update: dict[str, Any]) -> NodeSu
     simplify = routing.should_simplify(
         revision=state.revision,
         has_simplifier=state.simplifier_agent() is not None,
-        diff_lines=diff.total,
+        added_lines=diff.added,
         min_lines=min_lines,
     )
-    measured = f"{_diff(diff)} ({_plural(diff.total, 'line')} vs >{min_lines})"
+    measured = f"{_diff(diff)} ({diff.added} added vs >{min_lines})"
     return _summary(measured, "→ simplify" if simplify else "skipped")
 
 
@@ -257,6 +262,17 @@ def check_readiness(state: models.ShipStateBase, update: dict[str, Any]) -> Node
     )
 
 
+def refresh_pr_comments(state: models.ShipStateBase, update: dict[str, Any]) -> NodeSummary:
+    attempt: models.PrAttempt = update["pr"].current
+    assert attempt.readiness is not None
+    live_head = attempt.readiness.head_sha
+    open_comments = len(state.open_pr_comments(update["pr_comments"]))
+    return _summary(
+        _plural(open_comments, "open comment"),
+        f"**PR head changed** to {_sha(live_head)}" if live_head != attempt.head_sha else None,
+    )
+
+
 def merge_gate(state: models.ShipStateBase, result: tools.MergeGateDecision) -> NodeSummary:
     assert state.pr is not None
     ref = state.pr.current.context_ref
@@ -271,6 +287,13 @@ def merge_gate(state: models.ShipStateBase, result: tools.MergeGateDecision) -> 
 def resolve_pr_feedback(
     state: models.ShipStateBase, result: tools.PrResolutionSubmission
 ) -> NodeSummary | None:
+    if not result.responses:
+        head = github.head_sha(state.workdir)
+        prior_head = revision_of(state).head_sha
+        if head == prior_head:
+            return _summary("no comment replies")
+        return _summary(_sha(head), _diff(github.diff_stats(state.workdir, prior_head, head)))
+
     comments = {c.id: c for c in state.pr_comments}
     rows = []
     for response in result.responses:

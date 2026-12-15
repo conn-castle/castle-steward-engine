@@ -79,8 +79,8 @@ Final proceed decisions to preserve:
 #   baseline           = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
 #   reviewed_head      = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
 #   task               = "Add --dry-run flag to the deploy CLI"
-#   prior_findings     = (FindingStatus(id="grok-a1b2c3d-1", reviewer="grok", text="Check bounds", disposition="fixed"),)
-#   declined_findings  = (FindingStatus(id="grok-a1b2c3d-2", reviewer="grok", text="Rename option", disposition="deferred", reason="Follow-up"),)
+#   prior_findings     = (FindingStatus(id="muse-a1b2c3d-1", reviewer="muse", text="Check bounds", disposition="fixed"),)
+#   declined_findings  = (FindingStatus(id="muse-a1b2c3d-2", reviewer="muse", text="Rename option", disposition="deferred", reason="Follow-up"),)
 #   human_instructions = "Ignore legacy formatting."  # optional, None when unset
 # Renderer callable: finding_line = format_finding_status
 REVIEW_CODE = """
@@ -218,7 +218,7 @@ Human instructions:
 {{ human_instructions }}
 
 {% endif %}
-Commit code changes on top of `{{ head }}`. The `fixed` disposition requires a new commit. For PR-only actions, leave `HEAD` at `{{ head }}`. Do not push, amend, rebase, or rewind `{{ head }}`, and leave the working tree clean. Call `submit_pr_resolution` with one response (`fixed`, `deferred`, or `disagreed`) for every required `[comment_id]` listed above, then call `check_done` before ending your turn.
+Commit code changes on top of `{{ head }}`. If `HEAD` already includes the fix, use `fixed` without creating a new commit. For PR-only actions, leave `HEAD` at `{{ head }}`. Do not push, amend, rebase, or rewind `{{ head }}`, and leave the working tree clean. Call `submit_pr_resolution` with one response (`fixed`, `deferred`, or `disagreed`) for every required `[comment_id]` listed above, then call `check_done` before ending your turn.
 """
 
 # Placeholders:

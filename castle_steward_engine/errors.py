@@ -22,6 +22,14 @@ class EngineError(RuntimeError):
     """Base error for workflow execution issues."""
 
 
+class TransientExternalError(EngineError):
+    """An external operation failed in a way that may clear on retry."""
+
+    def __init__(self, message: str, *, retry_after: float = 0.0) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
 class TurnFailedError(EngineError):
     """Raised when an agent turn terminates with status other than 'completed'."""
 

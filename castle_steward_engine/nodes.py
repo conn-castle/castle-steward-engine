@@ -13,6 +13,7 @@ from langgraph.runtime import Runtime
 from langgraph.types import Interrupt, interrupt
 from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 
+from castle_steward_engine._retry import current_job
 from castle_steward_engine.errors import (
     EngineError,
     ErrorKind,
@@ -176,6 +177,30 @@ def _node_summary(
 def _raise_if_draining(runtime: Runtime[RunContext]) -> None:
     if runtime.drain_requested:
         raise GraphDrained(runtime.drain_reason or DrainReason.PAUSE_REQUESTED)
+
+
+def _job_info(runtime: Runtime[RunContext], node_name: str) -> JobInfo:
+    context = runtime.context
+
+    def _quota_with_warnings(workdir: Path | None) -> QuotaSnapshot:
+        snapshot = context.agent_layer.quota(workdir)
+        with context.quota_warning_lock:
+            _emit_quota_warnings(context, node_name, workdir, snapshot)
+        return snapshot
+
+    return JobInfo(
+        job_id=context.job_id,
+        artifacts_dir=context.artifacts_dir,
+        _options_fn=context.agent_layer.options,
+        _quota_fn=_quota_with_warnings,
+        _check_stop_fn=lambda: _raise_if_draining(runtime),
+        _warn_fn=lambda code, message, provider, details: _emit_job_warning(
+            context, code=code, message=message, node=node_name, provider=provider, details=details
+        ),
+        _claim_target_fn=lambda path: context.store.claim_target_path(context.job_id, path),
+        _claimed_target_fn=lambda: context.store.claimed_target_path(context.job_id),
+        _sync_worktree_fn=context.agent_layer.sync_if_unsynced,
+    )
 
 
 def _missing_outcome_nudge(expects_tool: str | None) -> str:
@@ -427,9 +452,10 @@ def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[RunContext]) -
                 continue
 
         try:
-            kind, payload = SessionDir.read_outcome(
-                turn_dir, expects=node.expects, context=initial_turn.context, check_fn=check_fn
-            )
+            with current_job.set(_job_info(runtime, node.name)):
+                kind, payload = SessionDir.read_outcome(
+                    turn_dir, expects=node.expects, context=initial_turn.context, check_fn=check_fn
+                )
         except (ValueError, ValidationError) as exc:
             detail = format_validation_error(exc) if isinstance(exc, ValidationError) else str(exc)
             atomic_write_text(turn_dir / INVALID_OUTCOME_FILENAME, detail)
@@ -549,31 +575,9 @@ def make_step_runner(
         context = runtime.context
         context.emit(StepEvent, type="step_started", node=node.name)
 
-        def _quota_with_warnings(workdir: Path | None) -> QuotaSnapshot:
-            snapshot = context.agent_layer.quota(workdir)
-            with context.quota_warning_lock:
-                _emit_quota_warnings(context, node.name, workdir, snapshot)
-            return snapshot
-
-        job_info = JobInfo(
-            job_id=context.job_id,
-            artifacts_dir=context.artifacts_dir,
-            _options_fn=context.agent_layer.options,
-            _quota_fn=_quota_with_warnings,
-            _check_stop_fn=lambda: _raise_if_draining(runtime),
-            _warn_fn=lambda code, message, provider, details: _emit_job_warning(
-                context,
-                code=code,
-                message=message,
-                node=node.name,
-                provider=provider,
-                details=details,
-            ),
-            _claim_target_fn=lambda path: context.store.claim_target_path(context.job_id, path),
-            _claimed_target_fn=lambda: context.store.claimed_target_path(context.job_id),
-            _sync_worktree_fn=context.agent_layer.sync_if_unsynced,
-        )
-        update = _validate_state_update(node.name, validators, node.fn(state, job_info))
+        job = _job_info(runtime, node.name)
+        with current_job.set(job):
+            update = _validate_state_update(node.name, validators, node.fn(state, job))
         summary = _node_summary(context, node.name, node.summary, state, update)
         context.emit(StepEvent, type="step_completed", node=node.name, summary=summary)
         return update

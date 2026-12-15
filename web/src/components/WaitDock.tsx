@@ -1,7 +1,15 @@
 import { useId, useRef, useState } from "react";
 import { api, safeHref } from "../api";
 import { findWaitAgentLabel, formatAge, formatSessionLabel, waitStepLabel } from "../format";
-import type { Answer, JobStatus, PendingWait, Question, ReplyRequest, RunEvent } from "../types";
+import type {
+  Answer,
+  JobStatus,
+  OpenReviewRequest,
+  PendingWait,
+  Question,
+  ReplyRequest,
+  RunEvent,
+} from "../types";
 import type { DeviceInfo, QuestionDraft, WaitDraft } from "../view-types";
 import { Markdown } from "./Markdown";
 import { ExtLinkIcon, RefItem, RefList } from "./Shared";
@@ -74,17 +82,47 @@ export function WaitDock({
   onViewArtifact: (name: string, label: string) => void;
 }) {
   const [openingReview, setOpeningReview] = useState(false);
-  const [reviewLinks, setReviewLinks] = useState<Record<string, string>>({});
+  const [reviewLinks, setReviewLinks] = useState<
+    Record<string, { primary?: string; alternate?: string }>
+  >({});
+  const [blockedLinks, setBlockedLinks] = useState<
+    Record<string, { primary?: string; alternate?: string }>
+  >({});
   const activeWaitKeyRef = useRef<string>("");
   const summaryInputId = useId();
   const questionsFormId = useId();
 
-  if (waits.length === 0) return null;
+  if (waits.length === 0) {
+    activeWaitKeyRef.current = "";
+    return null;
+  }
   const active = waits.find((w) => w.wait_id === selectedWaitId) || waits[0];
   const w = active.wait;
   const waitKey = `${device.id}:${job.job_id}:${active.wait_id}`;
   activeWaitKeyRef.current = waitKey;
-  const activeReviewHref = reviewLinks[waitKey] || null;
+  const openLinks = reviewLinks[waitKey];
+  const primaryHref = openLinks?.primary ?? null;
+  const alternateHref = openLinks?.alternate ?? null;
+  const alternateDiff = w.type === "code_review" ? (w.alternate_diff ?? null) : null;
+  const bothOpen = Boolean(alternateDiff && primaryHref && alternateHref);
+  const blocked = blockedLinks[waitKey];
+  const blockedEntries = [
+    blocked?.primary
+      ? {
+          href: blocked.primary,
+          label:
+            alternateDiff && w.type === "code_review" && w.diff.label
+              ? `Open ${w.diff.label}`
+              : "Open active review",
+        }
+      : null,
+    blocked?.alternate && alternateDiff
+      ? {
+          href: blocked.alternate,
+          label: alternateDiff.label ? `Open ${alternateDiff.label}` : "Open alternate review",
+        }
+      : null,
+  ].filter((item): item is { href: string; label: string } => item !== null);
 
   const stepLabel = waitStepLabel(active.node);
   const agentLabel = findWaitAgentLabel(events, active.wait_id);
@@ -121,9 +159,10 @@ export function WaitDock({
     void onSubmitReply(active.wait_id, { type: "questions", answers });
   };
 
-  const handleOpenReview = () => {
+  const handleOpenReview = (alternate: boolean) => {
     const waitId = active.wait_id;
     const jobId = job.job_id;
+    const slot = alternate ? "alternate" : "primary";
     setOpeningReview(true);
     onSetDockError("");
     const popup = window.open("", "_blank");
@@ -131,14 +170,24 @@ export function WaitDock({
     api<{ url?: string }>(
       "POST",
       `/api/jobs/${jobId}/waits/${encodeURIComponent(waitId)}/open-review`,
-      undefined,
+      { alternate } satisfies OpenReviewRequest,
       device.baseUrl,
     )
       .then((res) => {
         const href = safeHref(res.url);
         if (!href) throw new Error("Review launcher returned an invalid URL");
-        if (popup && !popup.closed) popup.location.href = href;
-        setReviewLinks((prev) => ({ ...prev, [waitKey]: href }));
+        if (popup && !popup.closed) {
+          popup.location.href = href;
+          setBlockedLinks((prev) => {
+            const cur = prev[waitKey];
+            if (!cur?.[slot]) return prev;
+            const { [slot]: _, ...rest } = cur;
+            return { ...prev, [waitKey]: rest };
+          });
+        } else {
+          setBlockedLinks((prev) => ({ ...prev, [waitKey]: { ...prev[waitKey], [slot]: href } }));
+        }
+        setReviewLinks((prev) => ({ ...prev, [waitKey]: { ...prev[waitKey], [slot]: href } }));
       })
       .catch((err: unknown) => {
         if (popup && !popup.closed) popup.close();
@@ -327,6 +376,12 @@ export function WaitDock({
                 job={job}
                 onViewArtifact={onViewArtifact}
               />
+              {alternateDiff && (
+                <>
+                  {" or "}
+                  <RefItem refObj={alternateDiff} job={job} onViewArtifact={onViewArtifact} />
+                </>
+              )}
             </div>
             <div className="field-group">
               <label className="field-label" htmlFor={summaryInputId}>
@@ -335,7 +390,7 @@ export function WaitDock({
               <textarea
                 id={summaryInputId}
                 rows={2}
-                placeholder="Add a short summary, or click Open Review below for inline comments..."
+                placeholder="Add a short summary, or open a review below for inline comments..."
                 value={draft.summary}
                 onChange={(e) => onUpdateDraft(active.wait_id, { summary: e.target.value })}
               />
@@ -365,12 +420,33 @@ export function WaitDock({
             <button
               type="button"
               className="primary ext-link"
+              aria-pressed={primaryHref ? true : undefined}
               disabled={submittingWait || openingReview}
-              onClick={handleOpenReview}
+              onClick={() => handleOpenReview(false)}
             >
-              <span>{w.type === "code_review" ? "Open Code Review" : "Open HTML Review"}</span>
+              <span>
+                {w.type === "code_review"
+                  ? w.diff.label
+                    ? `Review ${w.diff.label}`
+                    : "Open Code Review"
+                  : "Open HTML Review"}
+              </span>
               <ExtLinkIcon />
             </button>
+            {alternateDiff && (
+              <button
+                type="button"
+                className="secondary ext-link"
+                aria-pressed={alternateHref ? true : undefined}
+                disabled={submittingWait || openingReview}
+                onClick={() => handleOpenReview(true)}
+              >
+                <span>
+                  {alternateDiff.label ? `Review ${alternateDiff.label}` : "Review Alternate Diff"}
+                </span>
+                <ExtLinkIcon />
+              </button>
+            )}
             <button
               type="button"
               className="secondary"
@@ -387,19 +463,25 @@ export function WaitDock({
             >
               Request Changes
             </button>
-            <span className="wait-links">
-              {activeReviewHref && (
-                <a
-                  className="ext-link"
-                  href={activeReviewHref}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                >
-                  <span>Open active review</span>
-                  <ExtLinkIcon />
-                </a>
-              )}
-            </span>
+            {bothOpen && (
+              <span className="review-both-hint">Both open — only the tab you submit is sent</span>
+            )}
+            {blockedEntries.length > 0 && (
+              <span className="wait-links">
+                {blockedEntries.map((item) => (
+                  <a
+                    key={item.label}
+                    className="ext-link"
+                    href={item.href}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    <span>{item.label}</span>
+                    <ExtLinkIcon />
+                  </a>
+                ))}
+              </span>
+            )}
           </div>
         )}
 

@@ -16,6 +16,7 @@ export const TERMINAL = new Set(["completed", "abandoned"]);
 export const PAUSABLE = new Set(["queued", "running", "waiting"]);
 export const RESUMABLE = new Set(["paused", "failed"]);
 export const NON_ABANDONABLE = new Set(["completed", "abandoned", "abandoning"]);
+export const NEEDS_ATTENTION = new Set<Phase>(["waiting", "failed"]);
 export const NON_REPLYABLE = new Set<Phase>(["completed", "abandoned", "abandoning", "failed"]);
 
 export function getReplyableWaits(job: JobStatus | null): PendingWait[] {
