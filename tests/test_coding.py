@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import stat
@@ -12,6 +13,7 @@ import time
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 from uuid import UUID
 
@@ -36,6 +38,7 @@ from castle_steward_coding import (
     TaskAssessment,
     prompt_templates,
 )
+from castle_steward_coding import github as coding_github
 from castle_steward_coding import ship as coding_ship
 from castle_steward_coding import worktree as coding_worktree
 from castle_steward_coding.github import (
@@ -48,7 +51,9 @@ from castle_steward_coding.github import (
     fetch_pr_comments,
     is_ignored,
     merge_pr_exact_head,
+    post_pr_comment_reply,
     pr_readiness,
+    run_git,
     verify_commit_lineage,
     verify_shipped_pr,
     wait_for_readiness,
@@ -92,12 +97,14 @@ from castle_steward_coding.tools import (
 from castle_steward_engine import (
     AgentSpec,
     AvailableAgent,
+    DetailSection,
     Engine,
     JobStateError,
     NodeSummary,
     QuotaReading,
     QuotaSnapshot,
     TurnFailedError,
+    _retry,
     events,
     waits,
 )
@@ -119,8 +126,7 @@ _ASSESS_LOW: dict[str, Any] = {
 _ALL_AGENTS: dict[str, AvailableAgent] = {
     "antigravity": AvailableAgent(agent="antigravity", session_mcp=True),
     "claude": AvailableAgent(agent="claude", default_model="opus", session_mcp=True),
-    "codex": AvailableAgent(agent="codex", default_model="gpt-6.2-sol", session_mcp=True),
-    "grok": AvailableAgent(agent="grok", default_model="grok-4.7", session_mcp=True),
+    "codex": AvailableAgent(agent="codex", default_model="gpt-6.3-astra", session_mcp=True),
     "muse": AvailableAgent(agent="muse", default_model="muse-wonder-1.0", session_mcp=True),
 }
 
@@ -213,6 +219,10 @@ def save(data):
     tmp.write_text(json.dumps(data))
     tmp.replace(sf)
 if args[:2] == ["pr", "view"]:
+    if error := st.pop("gh_error_once", None):
+        save(st)
+        sys.stderr.write(error + "\\n")
+        sys.exit(1)
     if st.get("gh_error"):
         sys.stderr.write(f"{{st['gh_error']}}\\n")
         sys.exit(1)
@@ -282,6 +292,13 @@ elif args[:2] == ["repo", "view"]:
         "rebaseMergeAllowed": st.get("rebaseMergeAllowed", True),
     }}))
 elif args[:2] == ["pr", "merge"]:
+    st["merge_attempts"] = st.get("merge_attempts", 0) + 1
+    if failure := st.pop("merge_failure", None):
+        code, changes = failure
+        st.update(changes)
+        save(st)
+        sys.stderr.write(f"gh: Merge failed (HTTP {{code}})\\n")
+        sys.exit(1)
     methods = [m for m in ("--squash", "--merge", "--rebase") if m in args]
     if len(methods) != 1:
         sys.stderr.write("merge method flag required\\n")
@@ -296,17 +313,23 @@ elif args[:2] == ["pr", "merge"]:
     save(st)
     print("merged")
 elif args[:2] == ["pr", "checks"]:
+    if error := st.get("checks_error"):
+        sys.stderr.write(error + "\\n")
+        sys.exit(1)
     req = st.get("required_checks")
     if req is None:
         sys.stderr.write("no required checks reported\\n")
         sys.exit(1)
     print(json.dumps(req))
+    sys.exit(st.get("checks_exit", 0))
 elif args[:1] == ["api"]:
     rest = args[1:]
     slurp = "--paginate" in rest and "--slurp" in rest
     rest = [a for a in rest if a not in ("--paginate", "--slurp")]
     endpoint = rest[0]
-    if slurp:
+    if endpoint == "user":
+        print(json.dumps({{"login": "pr-owner"}}))
+    elif slurp:
         if endpoint == "graphql":
             pages = st.get("graphql_pages")
             if pages is None:
@@ -316,6 +339,16 @@ elif args[:1] == ["api"]:
             print(json.dumps(pages))
         elif endpoint.endswith("/pulls/" + str(st["number"]) + "/reviews"):
             print(json.dumps(st.get("review_pages", [st.get("reviews", [])])))
+        elif endpoint.endswith("/pulls/" + str(st["number"]) + "/comments"):
+            replies = [{{
+                "id": p["id"], "body": p["body"],
+                "in_reply_to_id": int(p["endpoint"].split("/")[-2]),
+                "user": {{"login": "pr-owner"}},
+            }} for p in st.get("posted_replies", []) if p["endpoint"].endswith("/replies")]
+            unrelated = [{{"id": 7, "body": None}}]
+            if replies and st.get("reply_error_after_post"):
+                unrelated.append({{**replies[0], "id": 8, "user": {{"login": "someone-else"}}}})
+            print(json.dumps([[*unrelated, *replies]]))
         elif endpoint.endswith("/issues/" + str(st["number"]) + "/comments"):
             print(json.dumps(st.get("issue_comment_pages", [st.get("issue_comments", [])])))
         else:
@@ -355,6 +388,9 @@ elif args[:1] == ["api"]:
                 "created_at": ts, "updated_at": ts, "html_url": f"https://example.test/i/{{rid}}",
             }})
         save(st)
+        if st.get("reply_error_after_post") and len(posted) == 1:
+            sys.stderr.write("gh: Server Error (HTTP 502)\\n")
+            sys.exit(1)
         print(json.dumps({{"id": rid}}))
 else:
     sys.stderr.write(f"unsupported gh args: {{args}}\\n")
@@ -520,7 +556,7 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
             ).is_error
         elif check == "commit":
             assert ctx.agent == AgentSpec(
-                agent="codex", model="gpt-6.2-sol", reasoning_effort="high"
+                agent="codex", model="gpt-6.3-astra", reasoning_effort="medium"
             )
             checks_done["dirty"] = True
             (repo / "feature.py").write_text("x = 1\n", encoding="utf-8")
@@ -560,7 +596,6 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
             by_agent={
                 "claude": QuotaReading(pace_ratio=0.3),
                 "antigravity": QuotaReading(pace_ratio=0.7),
-                "grok": QuotaReading(pace_ratio=0.2),
                 "muse": QuotaReading(pace_ratio=0.6),
             }
         ),
@@ -576,8 +611,8 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
         assert all(checks_done.values())
         data = cast(dict[str, Any], st.state)
         assert data["coordination"]["difficulty"] == "medium"
-        assert data["assignment"]["coder_profile"] == "sol_high"
-        assert [r["profile"] for r in data["assignment"]["reviewers"]] == ["opus_high", "grok"]
+        assert data["assignment"]["coder_profile"] == "astra_medium"
+        assert [r["profile"] for r in data["assignment"]["reviewers"]] == ["opus_high", "muse"]
         attempt = data["pr"]["attempts"][-1]
         assert attempt["context_ref"] == (
             f".agent-layer/cache/steward-engine/{jid}/merge-context-a1.md"
@@ -625,8 +660,8 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
             "coordinate": ["`medium` · `feat/task`"],
             "prepare_worktree": ["reused"],
             "assign_agents": [
-                "Coder: sol_high (gpt-6.2-sol high) · Simplifier: fable_high (fable high)"
-                " · Reviewers: opus_high (opus high), grok (grok-4.7 xhigh)"
+                "Coder: astra_medium (gpt-6.3-astra medium) · Simplifier: fable_high (fable high)"
+                " · Reviewers: opus_high (opus high), muse (muse-wonder-1.0 high)"
             ],
             "record_baseline": [f"base `{baseline_sha[:7]}`"],
             "implement": [f"{first} · `1f +1/-0`"],
@@ -644,17 +679,15 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
         finding_ids = [f["id"] for r in code_revs[:2] for f in r["blocking_findings"]]
         assert d["coordinate"][0].body == "small" and d["review_code"][0].body == "nit"
         assert d["prepare_worktree"][0].links == (waits.File(path=repo, label="Worktree"),)
-        assert {(s.details.label, s.details.body) for s in d["review_code"][:2] if s.details} == {
-            ("Findings (1)", f"- `{i}` **blocking** — tighten check") for i in finding_ids
+        # Parallel review events can arrive in a different order from the stored reviews.
+        assert {s.details for s in d["review_code"][:2]} == {
+            DetailSection(label="Findings (1)", body=f"- `{i}` **blocking** — tighten check")
+            for i in finding_ids
         }
-        assert [s.model_dump(include={"details"}) for s in d["address_review"]] == [
-            {
-                "details": {
-                    "label": "Finding dispositions (2)",
-                    "body": "\n".join(f"- `{i}` **fixed**" for i in finding_ids),
-                }
-            },
-        ]
+        assert d["address_review"][0].details == DetailSection(
+            label="Finding dispositions (2)",
+            body="\n".join(f"- `{i}` **fixed**" for i in finding_ids),
+        )
         pr_url = AnyHttpUrl("https://example.test/pr/42")
         assert d["check_readiness"][0].links == (waits.Link(url=pr_url, label="PR #42"),)
         assert d["verify_merge"][0].links == (waits.Link(url=pr_url, label="PR #42 merged"),)
@@ -985,8 +1018,8 @@ def test_settings_env_checkpoint_immunity_max_repairs_zero_and_bounded_readiness
     gh_file = _install_fake_gh(
         tmp_path / "gh",
         monkeypatch,
-        # Flip DIRTY on both merge_exact_head views (7 & 9; bounce goes straight to check_readiness)
-        _gh_pr_state(15, flip_dirty_on_views=[7, 9]),
+        # Flip DIRTY on both merge_exact_head views (8 & 10; bounces go to check_readiness)
+        _gh_pr_state(15, flip_dirty_on_views=[8, 10]),
     )
     gates = commits = 0
 
@@ -1135,7 +1168,9 @@ def test_readiness_blocked_pending_transition_and_git_failure_validation(
         "headRefName": "feat/task",
     }
     monkeypatch.setattr(
-        coding_github, "_view_pr", lambda _c, _n=None: coding_github._PrView.model_validate(base_pr)
+        coding_github,
+        "_view_pr",
+        lambda _c, _n=None, **_kw: coding_github._PrView.model_validate(base_pr),
     )
     assert verify_shipped_pr(repo, expected_head=sha, expected_pr=11) == (11, sha)
     for override, pattern in (
@@ -1148,14 +1183,16 @@ def test_readiness_blocked_pending_transition_and_git_failure_validation(
         monkeypatch.setattr(
             coding_github,
             "_view_pr",
-            lambda _c, _n=None, o=override: coding_github._PrView.model_validate({**base_pr, **o}),
+            lambda _c, _n=None, o=override, **_kw: coding_github._PrView.model_validate(
+                {**base_pr, **o}
+            ),
         )
         with pytest.raises(ValueError, match=pattern):
             verify_shipped_pr(repo, expected_head=sha, expected_pr=11)
     monkeypatch.setattr(
         coding_github,
         "_view_pr",
-        lambda _c, _n=None: (_ for _ in ()).throw(GitHubError("no pull requests found")),
+        lambda _c, _n=None, **_kw: (_ for _ in ()).throw(GitHubError("no pull requests found")),
     )
     with pytest.raises(ValueError, match="Could not read pull request via gh"):
         verify_shipped_pr(repo, expected_head=sha)
@@ -1295,17 +1332,17 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
             CodeReview(
                 revision=0,
                 head_sha=full_sha,
-                reviewer="grok",
+                reviewer="muse",
                 approved=False,
                 summary="fix edge",
-                blocking_findings=(Finding(id="grok-0123456-1", text="check bounds"),),
+                blocking_findings=(Finding(id="muse-0123456-1", text="check bounds"),),
                 non_blocking_findings=("code polish",),
             ),
         ],
     )
 
     ar = address_review_prompt(state)
-    assert all(tok in ar for tok in ("grok-0123456-1", "check bounds", "fix edge"))
+    assert all(tok in ar for tok in ("muse-0123456-1", "check bounds", "fix edge"))
     assert "code polish" not in ar
     rc = review_code_prompt(code_item)
     assert f"Task:\n{code_item.task}\n\nCall `submit_code_review`" in rc
@@ -2346,7 +2383,7 @@ def test_pr_resolution_submission_validation(tmp_path: Path) -> None:
         )
 
     repo = _init_worktree(tmp_path, "pr-res-val")
-    base = _git(repo, "rev-parse", "HEAD")
+    base = _commit(repo, "app.py", "x = 1\n", "fix")
     ctx: dict[str, Any] = {
         "checkout": str(repo),
         "baseline": base,
@@ -2358,11 +2395,17 @@ def test_pr_resolution_submission_validation(tmp_path: Path) -> None:
         ([], "Missing disposition"),
         ([r1, _pr_resp("thread-1", "disagreed", "a")], "Duplicate"),
         ([r1, _pr_resp("comment-99", "deferred", "a")], "Unknown"),
-        ([r1, _pr_resp("comment-2")], "equals baseline"),
     ):
         with pytest.raises(ValidationError, match=pat):
             PrResolutionSubmission.model_validate({"responses": resps}, context=ctx)
-    PrResolutionSubmission.model_validate({"responses": [r1]}, context=ctx)
+    fixed = {"responses": [_pr_resp("thread-1")]}
+    PrResolutionSubmission.model_validate(fixed, context=ctx)
+    (repo / "app.py").write_text("dirty\n", encoding="utf-8")
+    with pytest.raises(ValidationError, match="uncommitted changes"):
+        PrResolutionSubmission.model_validate(fixed, context=ctx)
+    _git(repo, "reset", "--hard", "HEAD^")
+    with pytest.raises(ValidationError, match="not a descendant"):
+        PrResolutionSubmission.model_validate(fixed, context=ctx)
 
 
 def test_fetch_pr_comments_pagination_grouping_and_filtering(
@@ -2464,6 +2507,7 @@ def test_fetch_pr_comments_pagination_grouping_and_filtering(
 def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(_retry, "interruptible_sleep", lambda _delay, _stop: None)
     feedback = "guard zero\n\n```python\ndef first():\n    pass\n\n\ndef second():\n    pass\n```"
     indented_code = "      pass\n\n\n  def second():"
     repo, head0, gh_file, ship_in = _ship_fixture(
@@ -2481,6 +2525,7 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
     )
     st0 = json.loads(gh_file.read_text())
     st0["reviews"] = [_gh_review(201, "CHANGES_REQUESTED", head0, "rename helper")]
+    st0["reply_error_after_post"] = True
     gh_file.write_text(json.dumps(st0))
     resolves = gates = 0
     heads: list[str] = [head0]
@@ -2558,17 +2603,26 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
         eng.reply(jid, w2.wait_id, {"answers": [{"choice": "merge"}]})
         done = eng.run(jid)
         assert done.phase == "completed" and done.state is not None
-        assert (
-            ShipState.model_validate(cast(dict[str, Any], done.state)).deferred_pr_comments() == ()
-        )
+        final_state = ShipState.model_validate(done.state)
+        assert final_state.deferred_pr_comments() == ()
         posted = json.loads(gh_file.read_text())["posted_replies"]
-        assert [p["body"] for p in posted] == [
+        assert [item.reply_id for item in final_state.posted_pr_replies] == [
+            item["id"] for item in posted
+        ]
+        assert [p["body"].split("\n\n<!-- castle-steward-reply:")[0] for p in posted] == [
             "Deferred. later",
             "In response to https://example.test/r/201:\n\nDisagreed. clear",
             f"Fixed in {heads[-1]}.",
         ]
         assert posted[0]["endpoint"].endswith("/pulls/51/comments/101/replies")
         assert posted[1]["endpoint"].endswith("/issues/51/comments")
+        (retry_warning,) = [
+            e
+            for e in eng.events(jid)
+            if isinstance(e, events.JobWarningEvent) and e.code == "external_retry"
+        ]
+        assert retry_warning.node == "post_pr_replies"
+        assert retry_warning.details["delay_seconds"] == 5
 
         (row,) = eng.stats()
         ws = CodingWorkflowStats.model_validate(row.workflow_stats)
@@ -2621,7 +2675,7 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
         )
 
     # Fix instructions expire after a reply-only round, and optional feedback can be deferred.
-    r_esc, _, gh_esc, ship_esc = _ship_fixture(
+    r_esc, esc_head, gh_esc, ship_esc = _ship_fixture(
         tmp_path,
         monkeypatch,
         "reply-only-esc",
@@ -2651,7 +2705,11 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
             payload: dict[str, Any] = {"responses": [_pr_resp("thread-30", "deferred", "later")]}
         else:
             assert "keep-scope-tight" not in ctx.prompt
-            payload = {"responses": [_pr_resp("comment-99", "deferred", "skip")]}
+            assert "[thread-31] (required)" in ctx.prompt and "guard empty input" in ctx.prompt
+            assert ctx.active_turn.context["required_comment_ids"] == ["thread-31"]
+            payload = {
+                "responses": [_pr_resp("comment-99", "deferred", "skip"), _pr_resp("thread-31")]
+            }
         assert not ctx.call_tool("submit_pr_resolution", payload).is_error
 
     h_reply_esc = _make_coding_handler(
@@ -2675,8 +2733,59 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
         # Fix grants 1 bounded turn, so gate-2 request_changes returns cleanly to ask_pr_decision
         paused2 = eng.run(jid)
         assert paused2.phase == "waiting" and paused2.pending_waits[0].node == "ask_pr_decision"
+        # A new thread arrives during the wait. Its fix is already on the branch.
+        live = json.loads(gh_esc.read_text())
+        live["review_threads"].append(_gh_thread(_gh_tcomment(31, "guard empty input")))
+        gh_esc.write_text(json.dumps(live))
         eng.reply(jid, paused2.pending_waits[0].wait_id, {"answers": [{"choice": "fix"}]})
         assert eng.run(jid).phase == "completed" and esc_resolves == 2 and esc_gates == 3
+        assert _git(r_esc, "rev-parse", "HEAD") == esc_head
+        assert "ship_pr" not in _node_summaries(eng, jid)
+        _, _, reply = json.loads(gh_esc.read_text())["posted_replies"]
+        assert reply["endpoint"].endswith("/pulls/53/comments/31/replies")
+        assert reply["body"].startswith(f"Fixed in {esc_head}.\n\n<!-- castle-steward-reply:")
+
+    # A push during the wait sends the fix decision back to readiness without a coder turn.
+    r_push, push_head, gh_push, ship_push = _ship_fixture(
+        tmp_path,
+        monkeypatch,
+        "fix-head-moved",
+        54,
+        checks=[{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+    )
+    push_gates: list[str] = []
+
+    def _on_push_gate(ctx: FakeTurnContext) -> None:
+        dec = "request_human_approval" if not push_gates else "escalate"
+        push_gates.append(ctx.prompt)
+        ctx.call_tool("submit_gate_decision", {"decision": dec, "reason": "g"})
+
+    al_push = _fake_al(
+        _make_coding_handler(
+            r_push, gh_file=gh_push, overrides={"submit_gate_decision": _on_push_gate}
+        )
+    )
+    with Engine(
+        state_dir=tmp_path / "st-head-moved", agent_layer=al_push, workflows=_WORKFLOWS
+    ) as eng:
+        jid = eng.start("ship", ship_push).job_id
+        w_push = eng.run(jid).pending_waits[0]
+        assert w_push.node == "ask_pr_decision"
+        pushed = "f" * 40
+        _sync_gh_head(gh_push, pushed)
+        live = json.loads(gh_push.read_text())
+        live["review_threads"] = [_gh_thread(_gh_tcomment(40, "regression in new push"))]
+        gh_push.write_text(json.dumps(live))
+        eng.reply(jid, w_push.wait_id, {"answers": [{"choice": "fix", "text": "address it"}]})
+        w_push2 = eng.run(jid).pending_waits[0]
+        assert w_push2.node == "ask_pr_decision" and len(push_gates) == 2
+        assert [c.role for c in al_push.calls] == ["orchestrator", "orchestrator"]
+        assert "posted_replies" not in json.loads(gh_push.read_text())
+        d = _node_summaries(eng, jid)
+        assert [s.summary for s in d["refresh_pr_comments"]] == [
+            f"1 open comment · **PR head changed** to `{pushed[:7]}`"
+        ]
+        assert len(d["check_readiness"]) == 2 and push_head != pushed
 
 
 def test_human_code_review_skip_approve_and_comments_follow_up(
@@ -2958,10 +3067,7 @@ def test_role_skills_validation_routing_and_fail_fast(
     handler = _make_coding_handler(repo)
 
     no_sec = {
-        n: i.model_copy(
-            update={"session_mcp": n != "grok", "session_skills": n not in {"grok", "muse"}}
-        )
-        for n, i in _ALL_AGENTS.items()
+        n: i.model_copy(update={"session_skills": n != "muse"}) for n, i in _ALL_AGENTS.items()
     }
     quota = QuotaSnapshot(
         by_agent={"muse": QuotaReading(status="unavailable", reason="timeout", blocked=False)}
@@ -2975,10 +3081,10 @@ def test_role_skills_validation_routing_and_fail_fast(
         state = CodeState.model_validate(done.state)
     assert state.assignment is not None
     cands = {c.profile: c for c in state.assignment.candidates}
-    assert cands["grok"].available == no_sec["grok"]
+    assert cands["muse"].available == no_sec["muse"]
     assert cands["muse"].quota == QuotaReading(status="unavailable", reason="timeout")
     starts = [(c.role, c.allowed_skills) for c in al_sc.calls if not c.is_continue]
-    assert all(c.agent.agent not in {"grok", "muse"} for c in al_sc.calls)
+    assert all(c.agent.agent != "muse" for c in al_sc.calls)
     assert ("orchestrator", ("s0",)) in starts and ("coder", ("s1", "s2")) in starts
     assert sum(1 for role, sk in starts if role == "reviewer" and sk == ()) == 2
 
@@ -3041,15 +3147,11 @@ def _quota_snap(**entries: tuple[bool, float | None]) -> QuotaSnapshot:
     )
 
 
-def test_mid_run_reviewer_fallback_finding_handoff_drop_and_floor(tmp_path: Path) -> None:
-    # 1) Runtime failure swaps immediately (preserving sibling & burning failed family), and a
-    #    proactive round-2 quota block swaps again while handing off orphaned blocking findings.
+def test_mid_run_reviewer_quota_block_hands_off_findings(tmp_path: Path) -> None:
     repo = _init_worktree(tmp_path, "fallback")
     commits = 0
     seen_prior: list[tuple[str, list[str]]] = []
-    quota = _quota_snap(
-        claude=(False, 0.2), antigravity=(False, 0.3), grok=(False, 0.2), muse=(False, 0.8)
-    )
+    quota = _quota_snap(claude=(False, 0.2), antigravity=(False, 0.3), muse=(False, 0.8))
 
     def on_commit(ctx: FakeTurnContext) -> None:
         nonlocal commits
@@ -3057,17 +3159,14 @@ def test_mid_run_reviewer_fallback_finding_handoff_drop_and_floor(tmp_path: Path
         _commit(repo, "a.py", f"v = {commits}\n", f"a{commits}")
         assert not ctx.call_tool("check_done", {}).is_error
 
-    def on_review(ctx: FakeTurnContext) -> FakeTurnOutcome | None:
-        if ctx.agent.agent == "claude":
-            return FakeTurnOutcome(state="failed", error="API error 429")
+    def on_review(ctx: FakeTurnContext) -> None:
         pids = list(cast(list[str], ctx.active_turn.context.get("open_finding_ids", [])))
         seen_prior.append((ctx.agent.agent, pids))
-        findings = ["fix edge"] if commits == 1 and ctx.agent.agent == "grok" else []
+        findings = ["fix edge"] if commits == 1 and ctx.agent.agent == "muse" else []
         assert not ctx.call_tool(
             "submit_code_review",
             {"approved": not findings, "summary": "ok", "blocking_findings": findings},
         ).is_error
-        return None
 
     def on_response(ctx: FakeTurnContext) -> None:
         nonlocal commits, quota
@@ -3078,9 +3177,7 @@ def test_mid_run_reviewer_fallback_finding_handoff_drop_and_floor(tmp_path: Path
             "submit_review_response",
             {"responses": [{"finding_id": f, "disposition": "fixed"} for f in fids]},
         ).is_error
-        quota = _quota_snap(
-            claude=(False, 0.1), antigravity=(False, 0.3), grok=(True, None), muse=(False, 0.9)
-        )
+        quota = _quota_snap(claude=(False, 0.2), antigravity=(False, 0.3), muse=(True, None))
 
     al = _fake_al(
         _make_coding_handler(
@@ -3100,61 +3197,81 @@ def test_mid_run_reviewer_fallback_finding_handoff_drop_and_floor(tmp_path: Path
         assert st.phase == "completed" and st.state is not None
         reloaded = CodeState.model_validate(cast(dict[str, Any], st.state))
         assert reloaded.assignment is not None
-        assert [r.profile for r in reloaded.assignment.reviewers] == ["neon_high", "muse"]
-        assert reloaded.burned_reviewer_agents() == frozenset({"claude"})
-        assert any(agent == "muse" and pids for agent, pids in seen_prior)
+        assert [r.profile for r in reloaded.assignment.reviewers] == ["opus_high", "neon_high"]
+        assert any(agent == "antigravity" and pids for agent, pids in seen_prior)
         assert any(
             isinstance(e, events.JobWarningEvent) and e.code == "reviewer_reassigned"
             for e in eng.events(jid)
         )
-    assert [c.agent.agent for c in al.calls if c.role == "reviewer"].count("grok") == 1
+    assert [c.agent.agent for c in al.calls if c.role == "reviewer"].count("muse") == 1
 
-    # 2) High difficulty (3 reviewers) degrades 3 -> 2 when no 4th family is usable.
-    repo_b = _init_worktree(tmp_path, "drop")
-    al_b = _fake_al(
-        _make_coding_handler(
-            repo_b,
-            difficulty="high",
-            overrides={
-                "submit_code_review": lambda ctx: (
-                    FakeTurnOutcome(state="failed", error="timeout")
-                    if ctx.agent.agent == "grok"
-                    else ctx.call_tool("submit_code_review", {"approved": True, "summary": "ok"})
-                )
-            },
+
+@pytest.mark.parametrize(
+    ("difficulty", "failed_agent", "quota", "expected_reviewers"),
+    [
+        pytest.param(
+            "medium",
+            "claude",
+            _quota_snap(claude=(False, 0.2), antigravity=(False, 0.3), muse=(False, 0.8)),
+            ("muse", "neon_high"),
+            id="replace-and-retry",
         ),
-        quota=_quota_snap(claude=(False, 0.6), grok=(False, 0.2), muse=(True, None)),
-    )
-    with Engine(state_dir=tmp_path / "st-b", agent_layer=al_b, workflows=_WORKFLOWS) as eng:
-        st_b = eng.run(eng.start("code", _base_input(repo_b)).job_id)
-        assert st_b.phase == "completed" and st_b.state is not None
-        state_b = CodeState.model_validate(cast(dict[str, Any], st_b.state))
-        assert state_b.assignment is not None
-        assert [r.profile for r in state_b.assignment.reviewers] == ["sol_high", "opus_high"]
-
-    # 3) < 2 surviving reviewers fails cleanly with the provider error.
-    repo_c = _init_worktree(tmp_path, "floor")
-    al_c = _fake_al(
+        pytest.param(
+            "high",
+            "muse",
+            _quota_snap(claude=(False, 0.6), muse=(False, 0.2)),
+            ("astra_medium", "opus_high"),
+            id="drop-to-two",
+        ),
+        pytest.param(
+            "medium",
+            "claude",
+            _quota_snap(claude=(False, 0.2), antigravity=(True, None), muse=(False, 0.3)),
+            None,
+            id="fail-below-two",
+        ),
+    ],
+)
+def test_runtime_reviewer_failure_recovery(
+    tmp_path: Path,
+    difficulty: str,
+    failed_agent: str,
+    quota: QuotaSnapshot,
+    expected_reviewers: tuple[str, ...] | None,
+) -> None:
+    repo = _init_worktree(tmp_path, "reviewer-failure")
+    al = _fake_al(
         _make_coding_handler(
-            repo_c,
-            difficulty="medium",
+            repo,
+            difficulty=difficulty,
             overrides={
                 "submit_code_review": lambda ctx: (
                     FakeTurnOutcome(state="failed", error="API error 429")
-                    if ctx.agent.agent == "claude"
+                    if ctx.agent.agent == failed_agent
                     else ctx.call_tool("submit_code_review", {"approved": True, "summary": "ok"})
                 )
             },
         ),
-        quota=_quota_snap(
-            claude=(False, 0.2), grok=(False, 0.3), antigravity=(True, None), muse=(True, None)
-        ),
+        quota=quota,
     )
-    with (
-        Engine(state_dir=tmp_path / "st-c", agent_layer=al_c, workflows=_WORKFLOWS) as eng,
-        pytest.raises(TurnFailedError, match="API error 429"),
-    ):
-        eng.run(eng.start("code", _base_input(repo_c)).job_id)
+    with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
+        jid = eng.start("code", _base_input(repo)).job_id
+        if expected_reviewers is None:
+            with pytest.raises(TurnFailedError, match="API error 429"):
+                eng.run(jid)
+            return
+        done = eng.run(jid)
+
+    assert done.phase == "completed"
+    state = CodeState.model_validate(done.state)
+    assert state.assignment is not None
+    assert tuple(r.profile for r in state.assignment.reviewers) == expected_reviewers
+    assert sorted(r.reviewer for r in state.code_reviews) == sorted(expected_reviewers)
+    assert state.burned_reviewer_agents() == frozenset({failed_agent})
+    assert state.revisions[0].review_rounds == 1
+    assert sorted(c.agent.agent for c in al.calls if c.role == "reviewer") == sorted(
+        [failed_agent, *(r.agent.agent for r in state.assignment.reviewers)]
+    )
 
 
 def test_cleanup_merged_branch_detaches_in_linked_worktree(
@@ -3439,7 +3556,7 @@ def test_simplify_pass_threshold_and_behavior(tmp_path: Path) -> None:
             assert state_dict["revisions"][0]["pre_simplify_sha"] == pre_simplify_head
             assert reviewed_heads and reviewed_heads[-1] == pre_simplify_head
             assigned = AgentSpec.model_validate(state_dict["assignment"]["simplifier"])
-            assert assigned in (AgentProfiles().fable_high, AgentProfiles().carbon_high)
+            assert assigned in (AgentProfiles().fable_high, AgentProfiles().astra_high)
             assert all(a == assigned for a in simplify_agents)
             stats = CodingWorkflowStats.model_validate(eng.stats()[0].workflow_stats)
             assert stats.simplifier_model == assigned.model
@@ -3538,6 +3655,11 @@ def test_unstable_readiness_ignores_failing_non_required_checks(
     # 3. Fails closed when no required checks exist or a required check failed.
     for tag, expected_substr, extra in (
         ("no-req", "mergeStateStatus is UNSTABLE", {}),
+        (
+            "nonzero-json",
+            "mergeStateStatus is UNSTABLE",
+            {"checks_exit": 8, "required_checks": [{"name": "HTTP 502 regression"}]},
+        ),
         ("empty-req", "mergeStateStatus is UNSTABLE", {"required_checks": []}),
         (
             "req-fail",
@@ -3556,6 +3678,166 @@ def test_unstable_readiness_ignores_failing_non_required_checks(
         res = pr_readiness(repo, sha, pr_number=23)
         assert res.ready is False and res.pending is False
         assert any(expected_substr in r for r in res.reasons)
+
+
+@pytest.mark.parametrize(
+    ("command", "failure", "retries"),
+    [
+        ("gh", "HTTP 502", True),
+        ("gh", "HTTP 429", True),
+        ("gh", "API rate limit exceeded (HTTP 403)", True),
+        *[("gh", f"HTTP {code}", False) for code in (400, 401, 403, 404, 422)],
+        ("gh", FileNotFoundError(), False),
+        (
+            "ls-remote",
+            "ssh: Could not resolve hostname github.com: Name or service not known",
+            True,
+        ),
+        ("fetch", subprocess.TimeoutExpired("git", 60), True),
+        ("rev-parse", subprocess.TimeoutExpired("git", 60), False),
+    ],
+)
+def test_external_command_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    failure: str | Exception,
+    retries: bool,
+) -> None:
+    sleeps: list[float] = []
+    ready = _gh_pr_state(1, "abc", isDraft=False, mergeStateStatus="CLEAN")
+
+    def run(args: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if sleeps:
+            return subprocess.CompletedProcess(args, 0, json.dumps(ready), "")
+        if isinstance(failure, Exception):
+            raise failure
+        return subprocess.CompletedProcess(args, 1, "", failure)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(_retry, "interruptible_sleep", lambda delay, _stop: sleeps.append(delay))
+    operation = (
+        partial(pr_readiness, tmp_path, "abc", 1)
+        if command == "gh"
+        else partial(run_git, tmp_path, command, "origin")
+    )
+    if retries:
+        operation()
+    else:
+        with pytest.raises(GitHubError):
+            operation()
+    assert sleeps == ([5] if retries else [])
+
+
+def test_readiness_retries_use_remaining_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sleeps: list[float] = []
+    timeouts: list[float] = []
+    clock = SimpleNamespace(monotonic=lambda: sum(sleeps), sleep=sleeps.append)
+
+    def fail(
+        args: list[str], *, timeout: float, **_kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        timeouts.append(timeout)
+        return subprocess.CompletedProcess(args, 1, "", "HTTP 503")
+
+    monkeypatch.setattr(subprocess, "run", fail)
+    monkeypatch.setattr(_retry, "time", clock)
+    monkeypatch.setattr(coding_github, "time", clock)
+    with pytest.raises(GitHubError, match="HTTP 503"):
+        wait_for_readiness(tmp_path, head="abc", poll_seconds=1, timeout_seconds=6)
+    assert timeouts == [6, 1] and sleeps == [5, 1]
+
+
+def test_jobless_replies_are_separate_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_fake_gh(tmp_path / "gh", monkeypatch, _gh_pr_state(7, "abc"))
+    comment = PrComment(
+        kind="comment",
+        github_id=12,
+        body="Feedback",
+        author="alice",
+        updated_at="2026-01-01T00:00:00Z",
+        url="",
+        required=False,
+    )
+    first = post_pr_comment_reply(tmp_path, 7, comment, "Thanks")
+    assert post_pr_comment_reply(tmp_path, 7, comment, "Thanks") != first
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_external_backoff(monkeypatch: pytest.MonkeyPatch, cancel: bool) -> None:
+    sleeps: list[float] = []
+
+    def fail() -> None:
+        raise _retry.TransientExternalError("service offline")
+
+    def check_stop() -> None:
+        if cancel and sleeps:
+            raise InterruptedError("paused")
+
+    monkeypatch.setattr(
+        _retry, "time", SimpleNamespace(monotonic=lambda: sum(sleeps), sleep=sleeps.append)
+    )
+    with pytest.raises(InterruptedError if cancel else _retry.TransientExternalError):
+        _retry.retry_external(
+            "test request",
+            fail,
+            attempts=5,
+            initial_delay=5,
+            max_delay=12,
+            check_stop=check_stop if cancel else None,
+        )
+    assert sleeps == ([0.2] if cancel else [5, 10, 12, 12])
+
+
+@pytest.mark.parametrize(
+    ("code", "changes", "status", "attempts"),
+    [
+        (502, {}, "merged", 2),
+        (502, {"state": "MERGED"}, "merged", 1),
+        (502, {"state": "MERGED", "gh_error_once": "HTTP 503"}, "merged", 1),
+        (422, {"state": "MERGED"}, "merged", 1),
+        (422, {"headRefOid": "def"}, "readiness_changed", 1),
+        (422, {}, None, 1),
+        (422, {"gh_error": "HTTP 502"}, None, 1),
+        (422, {"mergeStateStatus": "UNSTABLE", "checks_error": "HTTP 502"}, None, 1),
+    ],
+)
+def test_merge_reconciles_failed_writes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    code: int,
+    changes: dict[str, str],
+    status: str | None,
+    attempts: int,
+) -> None:
+    gh_file = _install_fake_gh(
+        tmp_path / "gh", monkeypatch, _gh_pr_state(7, "abc", merge_failure=(code, changes))
+    )
+    sleeps: list[float] = []
+    monkeypatch.setattr(_retry, "interruptible_sleep", lambda delay, _stop: sleeps.append(delay))
+    merge = partial(
+        merge_pr_exact_head,
+        tmp_path,
+        7,
+        "abc",
+        expected_comment_keys=frozenset(),
+        excluded_reply_ids={},
+    )
+    if status is None:
+        with pytest.raises(GitHubError, match="HTTP 422"):
+            merge()
+    else:
+        result, _ = merge()
+        assert result.status == status and result.head_sha == "abc"
+    assert json.loads(gh_file.read_text())["merge_attempts"] == attempts
+    expected_sleeps = [5] if code == 502 else []
+    if "gh_error_once" in changes:
+        expected_sleeps.append(10)
+    assert sleeps == expected_sleeps
 
 
 def test_merge_pr_exact_head_auto_detects_allowed_merge_methods(
@@ -3650,6 +3932,47 @@ def test_coding_diff_prefers_full_pr_range_on_ship_and_falls_back_to_working_tre
     gone = {"worktree": tmp_path / "deleted-wt", "worktree_created": True}
     assert coding_diff(code_state(**gone, revisions=revs)) == commit_diff
     assert coding_diff(code_state(**gone)) is None
+
+
+def test_ask_human_code_review_diff_scope_labels_and_alternate(tmp_path: Path) -> None:
+    from castle_steward_coding.models import HumanCodeReview
+    from castle_steward_coding.waits import ask_human_code_review
+
+    base, h1, h2 = "a" * 40, "b" * 40, "c" * 40
+    # Round 1: single Full Diff, no alternate.
+    s1 = CodeState(
+        input=CodeInput(checkout=tmp_path, task="t"),
+        worktree=tmp_path,
+        revisions=(CodeRevision(base_sha=base, head_sha=h1),),
+    )
+    w1 = ask_human_code_review(s1)
+    assert w1.diff == waits.CommitDiff(repo=tmp_path, base=base, head=h1, label="Full Diff")
+    assert w1.alternate_diff is None
+
+    # Round 2 with new commits: Since Last Round primary + Full Diff alternate.
+    prior = HumanCodeReview(head_sha=h1, reply=waits.CodeReviewReply(approved=False, summary="fix"))
+    s2 = s1.model_copy(
+        update={
+            "revision": 2,
+            "revisions": (*s1.revisions, CodeRevision(base_sha=h1, head_sha=h2)),
+            "human_code_reviews": (prior,),
+        }
+    )
+    w2 = ask_human_code_review(s2)
+    assert w2.diff == waits.CommitDiff(repo=tmp_path, base=h1, head=h2, label="Since Last Round")
+    assert w2.alternate_diff == waits.CommitDiff(
+        repo=tmp_path, base=base, head=h2, label="Full Diff"
+    )
+
+    # Round 2 with no new commits (or prior head == full_base): falls back to single Full Diff.
+    for state in (
+        s1.model_copy(update={"human_code_reviews": (prior,)}),
+        s2.model_copy(
+            update={"human_code_reviews": (prior.model_copy(update={"head_sha": base}),)}
+        ),
+    ):
+        w = ask_human_code_review(state)
+        assert w.diff.label == "Full Diff" and w.alternate_diff is None
 
 
 @pytest.mark.parametrize("crash_after_add", [False, True], ids=["before-add", "after-add"])
@@ -3806,6 +4129,45 @@ def test_worktree_collisions_and_branch_validation(tmp_path: Path) -> None:
     no_origin = _init_repo(tmp_path, "no-origin", checkout_branch=None)
     with pytest.raises(GitHubError, match="no 'origin' remote"):
         create_worktree(no_origin, branch_name="feat/x", job_id=uuid4())
+
+
+def test_worktree_releases_repo_lock_during_remote_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from uuid import uuid4
+
+    repo, _ = _init_repo_with_origin(tmp_path, "retry-fetch")
+    real_run = subprocess.run
+    fetches = 0
+
+    def run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal fetches
+        if args[0] == "git" and args[3:4] == ["fetch"]:
+            fetches += 1
+            if fetches == 1:
+                return subprocess.CompletedProcess(args, 1, "", "connection reset by peer")
+        return real_run(args, **kwargs)
+
+    def take_lock(_delay: float, _stop: Callable[[], None] | None) -> None:
+        fd = os.open(repo, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _git(repo, "branch", "feat/retrying")
+        finally:
+            os.close(fd)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(_retry, "interruptible_sleep", take_lock)
+    job_id = uuid4()
+    result = coding_worktree.create_linked_worktree(
+        repo,
+        branch_name="feat/retrying",
+        job_id=job_id,
+        claim_path=lambda _: None,
+        claimed_path=lambda: None,
+        check_stop=lambda: None,
+    )
+    assert result.name == f"feat-retrying-{job_id.hex[:8]}" and fetches == 2
 
 
 def test_concurrent_jobs_share_repo_root_and_lock_effective_worktrees(tmp_path: Path) -> None:

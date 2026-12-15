@@ -274,35 +274,30 @@ def test_turn_completing_as_cancel_lands_stays_completed_and_emits_event(tmp_pat
         assert turn_events[0].status == "completed" and turn_events[0].outcome == "submission"
 
 
-def test_provider_acceptance_unknown_recovers_only_after_cancelled_first_turn(
+def test_provider_acceptance_unknown_fails_loudly_after_cancelled_or_failed_first_turn(
     tmp_path: Path,
 ) -> None:
     workflow = _make_single_agent_workflow(tmp_path)
 
-    # Case 1: first turn cancelled before provider acceptance -> fresh-start handle succeeds.
-    def cancelled_first_handler(ctx: FakeTurnContext) -> FakeTurnOutcome:
-        if len(cancel_al.calls) == 1:
-            cancel_engine.pause(cancel_job_id)
-            return FakeTurnOutcome(
-                state="cancelled", provider_started=False, provider_acceptance_unknown=True
-            )
-        assert not ctx.call_tool("submit_choice", {"go": True, "note": "fresh-ok"}).is_error
-        return FakeTurnOutcome()
+    # Case 1: first turn cancelled with unknown provider acceptance -> fails loudly.
+    def cancelled_first_handler(_ctx: FakeTurnContext) -> FakeTurnOutcome:
+        cancel_engine.pause(cancel_job_id)
+        return FakeTurnOutcome(
+            state="cancelled", provider_started=False, provider_acceptance_unknown=True
+        )
 
     cancel_al = FakeAgentLayer({"single": workflow}, cancelled_first_handler)
     with Engine(
-        state_dir=tmp_path / "cancel-recover",
+        state_dir=tmp_path / "cancel-loud",
         agent_layer=cancel_al,
         workflows={"single": workflow},
     ) as cancel_engine:
         cancel_job_id = cancel_engine.start("single", {}).job_id
         assert cancel_engine.run(cancel_job_id).phase == "paused"
         cancel_engine.resume(cancel_job_id)
-        done = cancel_engine.run(cancel_job_id)
-        assert done.phase == "completed" and done.state is not None
-        assert done.state["note"] == "fresh-ok"
-        assert [call.is_continue for call in cancel_al.calls] == [False, False]
-        assert cancel_al.calls[0].handle != cancel_al.calls[1].handle
+        with pytest.raises(NoProviderConversationError):
+            cancel_engine.run(cancel_job_id)
+        assert len(cancel_al.calls) == 1
 
     # Case 2: first turn failed/crashed with unknown provider acceptance -> fails loudly.
     def crashed_first_handler(_ctx: FakeTurnContext) -> FakeTurnOutcome:

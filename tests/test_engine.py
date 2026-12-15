@@ -43,6 +43,7 @@ from castle_steward_engine import (
     TurnUsage,
     UnknownWaitError,
     Workflow,
+    _retry,
     events,
     waits,
 )
@@ -504,8 +505,14 @@ def test_node_state_update_validation_rejects_unknown_keys_and_invalid_values(
 
 def test_check_only_completion_nudge_invalidation_and_inactive_tool(tmp_path: Path) -> None:
     live = {"ok": False, "value": "v1"}
+    pause_during_check = False
 
     def _check(ctx: dict[str, Any]) -> WorkResult:
+        nonlocal pause_during_check
+        if pause_during_check and (job := _retry.current_job.get()) is not None:
+            pause_during_check = False
+            eng4.pause(job.job_id)
+            job.check_stop()
         if not live["ok"]:
             raise ValueError(f"not ready for {ctx['tag']}")
         return WorkResult(value=str(live["value"]))
@@ -530,6 +537,7 @@ def test_check_only_completion_nudge_invalidation_and_inactive_tool(tmp_path: Pa
             workdir=tmp_path,
         ),
         then=lambda _s, r: {"summary": r.value},
+        summary=lambda _s, r: NodeSummary(summary=r.value),
     ).entry("do_work").edge("do_work", END)
     wf = Workflow(name="chk", input=DemoInput, state=DemoState, graph=g)
 
@@ -638,6 +646,20 @@ def test_check_only_completion_nudge_invalidation_and_inactive_tool(tmp_path: Pa
         done = eng3.run(j3)
         assert done.phase == "completed" and done.state is not None
         assert done.state["summary"] == "use-human-value"
+
+    def handler_pause(ctx: FakeTurnContext) -> None:
+        assert not ctx.call_tool("check_done", {}).is_error
+
+    al4 = FakeAgentLayer({"chk": wf}, handler_pause)
+    with Engine(state_dir=tmp_path / "s4", agent_layer=al4, workflows={"chk": wf}) as eng4:
+        j4 = eng4.start("chk", {}).job_id
+        pause_during_check = True
+        assert eng4.run(j4).phase == "paused"
+        eng4.resume(j4)
+        assert eng4.run(j4).phase == "completed"
+        assert len(al4.calls) == 1
+        (completed,) = (e for e in eng4.events(j4) if isinstance(e, events.TurnCompletedEvent))
+        assert completed.summary == NodeSummary(summary="use-human-value")
 
 
 class _BranchIn(BaseModel):

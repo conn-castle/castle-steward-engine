@@ -478,6 +478,7 @@ function TimelineRow({
           : nodeLabel;
       const targetRef =
         w.type === "code_review" ? w.diff : w.type === "html_review" ? w.page : null;
+      const alternateRef = w.type === "code_review" ? (w.alternate_diff ?? null) : null;
       const hasLinks = Boolean(w.links && w.links.length > 0);
       return (
         <div className="msg agent">
@@ -517,6 +518,12 @@ function TimelineRow({
             {targetRef && (
               <div className="bubble-detail">
                 <RefItem refObj={targetRef} job={job} onViewArtifact={onViewArtifact} />
+                {alternateRef && (
+                  <>
+                    {" or "}
+                    <RefItem refObj={alternateRef} job={job} onViewArtifact={onViewArtifact} />
+                  </>
+                )}
               </div>
             )}
             {hasLinks && (

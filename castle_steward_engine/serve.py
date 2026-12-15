@@ -143,6 +143,12 @@ class ReplyRequest[T = dict[str, Any]](BaseModel):
     version: str | None = None
 
 
+class OpenReviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    alternate: bool = False
+
+
 class _JobsQuery(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -231,9 +237,14 @@ def _validate_query[M: BaseModel](model_cls: type[M], request: Request) -> M:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
-async def _validate_body[M: BaseModel](model_cls: type[M], request: Request) -> M:
+async def _validate_body[M: BaseModel](
+    model_cls: type[M], request: Request, *, allow_empty: bool = False
+) -> M:
+    raw = await request.body()
     try:
-        return model_cls.model_validate_json(await request.body())
+        if allow_empty and not raw.strip():
+            return model_cls()
+        return model_cls.model_validate_json(raw)
     except (ValidationError, UnicodeDecodeError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -510,6 +521,7 @@ class _ApiHandlers:
             )
         except ValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        await run_in_threadpool(self._bridge.close_wait, job_id, wait_id)
         return JSONResponse(updated.model_dump(mode="json"))
 
     def _review_launch_options(self, request: Request, job_id: UUID) -> tuple[str | None, bool]:
@@ -525,11 +537,13 @@ class _ApiHandlers:
     async def post_open_review(self, request: Request) -> Response:
         job_id: UUID = request.path_params["job_id"]
         wait_id: str = request.path_params["wait_id"]
+        payload = await _validate_body(OpenReviewRequest, request, allow_empty=True)
         return_url, use_tailscale = self._review_launch_options(request, job_id)
         url = await run_in_threadpool(
             self._bridge.open_review,
             job_id,
             wait_id,
+            alternate=payload.alternate,
             return_url=return_url,
             tailscale=use_tailscale,
         )
@@ -614,11 +628,18 @@ class _ApiHandlers:
 
 
 class _RevalidatingStaticFiles(StaticFiles):
-    """Serve UI assets with `Cache-Control: no-cache` so deploys revalidate via ETag."""
+    """Serve fresh dashboard HTML and revalidate static assets via ETag."""
+
+    def is_not_modified(self, response_headers: Headers, request_headers: Headers) -> bool:
+        if response_headers.get("content-type", "").startswith("text/html"):
+            return False
+        return super().is_not_modified(response_headers, request_headers)
 
     async def get_response(self, path: str, scope: Scope) -> Response:
         response = await super().get_response(path, scope)
-        if response.status_code in (200, 304):
+        if response.headers.get("content-type", "").startswith("text/html"):
+            response.headers["cache-control"] = "no-store"
+        elif response.status_code in (200, 304):
             response.headers["cache-control"] = "no-cache"
         return response
 

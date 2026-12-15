@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import logging
 import re
 import tempfile
@@ -11,11 +12,20 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
+from concurrent.futures import CancelledError
+from contextlib import suppress
+from email.message import Message
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from castle_steward_engine.errors import EngineError
+from castle_steward_engine._retry import (
+    is_transient_http,
+    is_transient_network_error,
+    retry_external,
+)
+from castle_steward_engine.errors import EngineError, TransientExternalError
 from castle_steward_engine.install import (
     activate_version,
     ensure_installed,
@@ -37,6 +47,18 @@ DEFAULT_RELEASE_URL = (
 )
 DEFAULT_UPDATE_INTERVAL_SECONDS = 900.0
 _SHA256_RE = re.compile(r"sha256:([0-9a-fA-F]{64})")
+
+
+def _rate_limit_delay(headers: Message) -> float:
+    if retry_after := headers.get("Retry-After"):
+        with suppress(ValueError, OverflowError):
+            return max(0.0, float(int(retry_after)))
+        with suppress(ValueError, OverflowError, OSError):
+            return max(0.0, parsedate_to_datetime(retry_after).timestamp() - time.time())
+    if headers.get("X-RateLimit-Remaining") == "0":
+        with suppress(ValueError, OverflowError):
+            return max(0.0, int(headers.get("X-RateLimit-Reset", "")) - time.time())
+    return 60.0
 
 
 class _ValidatingRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -136,6 +158,7 @@ class Updater:
         self._rejected_version: str | None = None
         self._restart_signaled = False
         self._stop_event = threading.Event()
+        self._rate_limited_until = 0.0
         self._wake_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._unsub: Callable[[], None] | None = None
@@ -157,6 +180,44 @@ class Updater:
         if thread is not None:
             thread.join(timeout=5.0)
 
+    def _check_stop(self) -> None:
+        if self._stop_event.is_set():
+            raise CancelledError()
+
+    def _read_url(
+        self, req: urllib.request.Request, *, label: str, timeout: float
+    ) -> tuple[bytes, str | None] | None:
+        def read() -> tuple[bytes, str | None] | None:
+            try:
+                with _URL_OPENER.open(req, timeout=timeout) as resp:
+                    return resp.read(), resp.headers.get("ETag")
+            except urllib.error.HTTPError as exc:
+                with exc:
+                    if exc.code == 304 and req.has_header("If-none-match"):
+                        return None
+                    headers = exc.headers or Message()
+                    rate_limited = exc.code == 429 or (
+                        exc.code == 403
+                        and (
+                            headers.get("X-RateLimit-Remaining") == "0"
+                            or headers.get("Retry-After") is not None
+                        )
+                    )
+                    message = f"{label} failed (HTTP {exc.code}): {exc.reason}"
+                    if rate_limited:
+                        delay = _rate_limit_delay(headers)
+                        self._rate_limited_until = time.monotonic() + delay
+                        raise TransientExternalError(message, retry_after=delay) from exc
+                    if is_transient_http(exc.code):
+                        raise TransientExternalError(message) from exc
+                    raise EngineError(message) from exc
+            except (OSError, EOFError, http.client.HTTPException) as exc:
+                error = TransientExternalError if is_transient_network_error(exc) else EngineError
+                raise error(f"{label} failed: {exc}") from exc
+
+        # The regular poll handles longer outages and pending cutovers between polls.
+        return retry_external(label, read, check_stop=self._check_stop, attempts=4)
+
     def _fetch_release(self) -> ReleaseInfo | None:
         headers = {
             "Accept": "application/vnd.github+json",
@@ -165,32 +226,23 @@ class Updater:
         if self._etag is not None:
             headers["If-None-Match"] = self._etag
         req = urllib.request.Request(self._release_url, headers=headers)
-        try:
-            with _URL_OPENER.open(req, timeout=30.0) as resp:
-                release = ReleaseInfo.from_github_json(resp.read())
-                self._etag, self._cached_release = resp.headers.get("ETag"), release
-                return release
-        except urllib.error.HTTPError as exc:
-            with exc:
-                if exc.code == 304:
-                    return self._cached_release
-                raise EngineError(f"Release check failed (HTTP {exc.code}): {exc.reason}") from exc
-        except OSError as exc:
-            raise EngineError(f"Release check failed: {exc}") from exc
+        response = self._read_url(req, label="Release check", timeout=30.0)
+        if response is None:
+            return self._cached_release
+        data, etag = response
+        release = ReleaseInfo.from_github_json(data)
+        self._etag, self._cached_release = etag, release
+        return release
 
     def _download_and_install(self, release: ReleaseInfo) -> None:
         req = urllib.request.Request(
             release.wheel_url,
             headers={"User-Agent": f"castle-steward-engine/{self._running_version}"},
         )
-        try:
-            with _URL_OPENER.open(req, timeout=300.0) as resp:
-                data = resp.read()
-        except urllib.error.HTTPError as exc:
-            with exc:
-                raise EngineError(f"Wheel download failed (HTTP {exc.code}): {exc.reason}") from exc
-        except OSError as exc:
-            raise EngineError(f"Wheel download failed: {exc}") from exc
+        response = self._read_url(req, label="Wheel download", timeout=300.0)
+        assert response is not None  # A wheel request has no conditional headers.
+        data, _etag = response
+        self._check_stop()
 
         actual = hashlib.sha256(data).hexdigest().lower()
         if actual != release.sha256:
@@ -289,13 +341,19 @@ class Updater:
         """Fetch latest release, stage/drain/cutover as needed, and prune unused versions."""
         if self._restart_signaled:
             return True
+        cancelled = False
         try:
             release = self._fetch_release()
+            self._check_stop()
             if release is not None:
                 self._stage_release(release)
                 self._try_cutover()
+        except CancelledError:
+            if not self._stop_event.is_set():
+                raise
+            cancelled = True
         finally:
-            if not self._restart_signaled:
+            if not self._restart_signaled and not cancelled:
                 self._prune()
         return self._restart_signaled
 
@@ -312,7 +370,9 @@ class Updater:
             except Exception:
                 logger.exception("Auto-updater cycle failed")
             if should_poll:
-                next_poll_at = time.monotonic() + self._interval_seconds
+                next_poll_at = max(
+                    time.monotonic() + self._interval_seconds, self._rate_limited_until
+                )
             if self._stop_event.is_set() or self._restart_signaled:
                 return
             self._wake_event.wait(timeout=max(0.0, next_poll_at - time.monotonic()))
