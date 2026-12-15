@@ -18,51 +18,14 @@ from castle_steward_engine import END, Graph, JobInfo, Turn, TurnFailedError
 STUCK_REVIEW_NODE = "escalate_code_review_stuck"
 
 
-def _warn_reassigned_reviewers(
-    state: models.WorkflowState,
-    job: JobInfo,
-    reassigned: routing.ReassignmentResult,
-    completed: frozenset[str],
-    head_sha: str,
-) -> None:
-    summary_parts = [
-        *(f"replaced {r.previous}->{r.replacement}" for r in reassigned.replaced),
-        *(f"dropped {p}" for p in reassigned.dropped_profiles),
-    ]
-    job.warn(
-        "reviewer_reassigned",
-        f"Updated reviewers: {', '.join(summary_parts)}",
-        details={
-            "replaced": [
-                {"previous": r.previous, "replacement": r.replacement} for r in reassigned.replaced
-            ],
-            "dropped": list(reassigned.dropped_profiles),
-        },
-    )
-    if any(r.profile not in completed for r in reassigned.assignment.reviewers):
-        return
-    dropped = set(reassigned.dropped_profiles)
-    if dropped and any(
-        f.reviewer in dropped and f.disposition not in ("deferred", "disagreed")
-        for f in state.blocking_findings(exclude_head=head_sha)
-    ):
-        job.warn(
-            "reviewer_dropped_blockers",
-            "Dropped reviewer had prior blocking findings not reviewed by remaining reviewers",
-            details={"dropped": [*sorted(dropped)]},
-        )
-
-
 def _reconcile_reviewers(state: models.WorkflowState, job: JobInfo) -> dict[str, Any]:
     assignment = state.assignment
     assert isinstance(assignment, routing.Assignment)
     rev = revision_of(state)
-    completed = state.completed_reviewer_profiles(state.revision, rev.head_sha)
-    if not any(r.profile not in completed for r in assignment.reviewers):
-        return {}
     checkout = state.workdir
     quota = job.agent_quota(checkout)
-    burned = job.failed_turn_agents("review_code", since_last_resume=True)
+    completed = state.completed_reviewer_profiles(state.revision, rev.head_sha)
+    burned = job.failed_agents_since_resume("review_code")
     setup = setup_of(state)
     try:
         reassigned = routing.reassign_reviewers(
@@ -89,7 +52,31 @@ def _reconcile_reviewers(state: models.WorkflowState, job: JobInfo) -> dict[str,
         raise
     if not reassigned.replaced and not reassigned.dropped_profiles:
         return {}
-    _warn_reassigned_reviewers(state, job, reassigned, completed, rev.head_sha)
+    summary_parts = [
+        *(f"replaced {r.previous}->{r.replacement}" for r in reassigned.replaced),
+        *(f"dropped {p}" for p in reassigned.dropped_profiles),
+    ]
+    job.warn(
+        "reviewer_reassigned",
+        f"Updated reviewers: {', '.join(summary_parts)}",
+        details={
+            "replaced": [
+                {"previous": r.previous, "replacement": r.replacement} for r in reassigned.replaced
+            ],
+            "dropped": list(reassigned.dropped_profiles),
+        },
+    )
+    if not any(r.profile not in completed for r in reassigned.assignment.reviewers):
+        dropped = set(reassigned.dropped_profiles)
+        if dropped and any(
+            f.reviewer in dropped and f.disposition not in ("deferred", "disagreed")
+            for f in state.blocking_findings(exclude_head=rev.head_sha)
+        ):
+            job.warn(
+                "reviewer_dropped_blockers",
+                "Dropped reviewer had prior blocking findings not reviewed by remaining reviewers",
+                details={"dropped": [*sorted(dropped)]},
+            )
     return {"assignment": reassigned.assignment}
 
 

@@ -229,7 +229,9 @@ class JobInfo:
     _claim_target_fn: Callable[[Path], None] = field(repr=False, compare=False)
     _claimed_target_fn: Callable[[], Path | None] = field(repr=False, compare=False)
     _sync_worktree_fn: Callable[[Path], None] = field(repr=False, compare=False)
-    _failed_turn_agents_fn: Callable[[str, bool], frozenset[str]] = field(repr=False, compare=False)
+    _failed_agents_since_resume_fn: Callable[[str], frozenset[str]] = field(
+        repr=False, compare=False
+    )
 
     def available_agents(self, workdir: Path | None = None) -> dict[str, AvailableAgent]:
         """Return available agents reported by Agent Layer for `workdir`."""
@@ -266,18 +268,9 @@ class JobInfo:
         """Run Agent Layer's initial sync for `workdir` if needed."""
         self._sync_worktree_fn(workdir)
 
-    def failed_turn_agents(
-        self,
-        node: str,
-        *,
-        since_last_resume: bool = False,
-    ) -> frozenset[str]:
-        """Return agent names whose `node` turns ended with failed or cancelled outcome.
-
-        When `since_last_resume=True`, considers only turns completed after the latest
-        `job_resumed` event (or all turns if the job has never been explicitly resumed).
-        """
-        return self._failed_turn_agents_fn(node, since_last_resume)
+    def failed_agents_since_resume(self, node: str) -> frozenset[str]:
+        """Return agents whose `node` turns failed or were cancelled since the last resume."""
+        return self._failed_agents_since_resume_fn(node)
 
 
 @dataclass(frozen=True)

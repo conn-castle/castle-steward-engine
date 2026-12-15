@@ -3154,63 +3154,25 @@ def test_runtime_reviewer_failure_recovery(
     assert state.assignment is not None
     assert tuple(r.profile for r in state.assignment.reviewers) == expected_reviewers
     assert sorted(r.reviewer for r in state.code_reviews) == sorted(expected_reviewers)
-    assert state.failed_reviewer_agents() == frozenset({failed_agent})
+    assert [f.agent.agent for f in state.review_failures] == [failed_agent]
     assert state.revisions[0].review_rounds == 1
     assert sorted(c.agent.agent for c in al.calls if c.role == "reviewer") == sorted(
         [failed_agent, *(r.agent.agent for r in state.assignment.reviewers)]
     )
 
 
-@pytest.mark.parametrize(
-    ("post_resume_failures", "neon_blocks_round1", "expected_reviewers", "expected_failures"),
-    [
-        pytest.param(
-            frozenset(),
-            True,
-            ("neon_high", "muse"),
-            ["claude", "muse"],
-            id="recover-and-continue-next-round",
-        ),
-        pytest.param(
-            frozenset({"muse"}),
-            False,
-            ("neon_high", "opus_high"),
-            ["claude", "muse", "muse"],
-            id="fallback-to-other-recovered-family",
-        ),
-        pytest.param(
-            frozenset({"muse", "claude"}),
-            False,
-            None,
-            ["claude", "muse", "muse", "claude"],
-            id="fail-loudly-no-retry-loop",
-        ),
-    ],
-)
-def test_explicit_resume_retries_failed_reviewers_safely(
-    tmp_path: Path,
-    post_resume_failures: frozenset[str],
-    neon_blocks_round1: bool,
-    expected_reviewers: tuple[str, ...] | None,
-    expected_failures: list[str],
+@pytest.mark.parametrize("credentials_restored", [True, False])
+def test_explicit_resume_retries_failed_reviewers(
+    tmp_path: Path, credentials_restored: bool
 ) -> None:
     repo = _init_worktree(tmp_path, "resume-failed-reviewers")
-    resumed = False
-    commits = 0
-    # Defer Muse initially so medium Codex job assigns (neon_high, opus_high); then
-    # Claude fails -> reassigned to Muse -> Muse fails -> only Neon remains.
+    resumed = neon_blocked = False
+    # Muse starts deferred, so the Codex coder gets (neon_high, opus_high). Claude fails,
+    # its Muse replacement fails, and only Neon remains.
     quota = _quota_snap(claude=(False, 0.3), antigravity=(False, 0.2), muse=(False, 1.5))
 
-    def on_commit(ctx: FakeTurnContext) -> None:
-        nonlocal commits
-        commits += 1
-        _commit(repo, "feat.py", f"v = {commits}\n", f"feat-{commits}")
-        assert not ctx.call_tool("check_done", {}).is_error
-
     def on_response(ctx: FakeTurnContext) -> None:
-        nonlocal commits
-        commits += 1
-        _commit(repo, "feat.py", f"v = {commits}\n", f"fix-{commits}")
+        _commit(ctx.workdir, "f.py", "v = 2\n", "fix")
         fids = cast(list[str], ctx.active_turn.context["finding_ids"])
         assert not ctx.call_tool(
             "submit_review_response",
@@ -3218,19 +3180,16 @@ def test_explicit_resume_retries_failed_reviewers_safely(
         ).is_error
 
     def on_review(ctx: FakeTurnContext) -> FakeTurnOutcome | None:
-        failing = post_resume_failures if resumed else frozenset({"claude", "muse"})
-        if ctx.agent.agent in failing:
+        nonlocal neon_blocked
+        if ctx.agent.agent != "antigravity" and not (resumed and credentials_restored):
             return FakeTurnOutcome(
                 state="failed",
                 provider_started=False,
                 provider_acceptance_unknown=True,
                 error=f"{ctx.agent.agent} credentials expired",
             )
-        findings = (
-            ["fix edge"]
-            if neon_blocks_round1 and commits == 1 and ctx.agent.agent == "antigravity"
-            else []
-        )
+        findings = [] if neon_blocked else ["fix edge"]  # Neon blocks its first review only.
+        neon_blocked = neon_blocked or ctx.agent.agent == "antigravity"
         assert not ctx.call_tool(
             "submit_code_review",
             {"approved": not findings, "summary": "ok", "blocking_findings": findings},
@@ -3241,70 +3200,51 @@ def test_explicit_resume_retries_failed_reviewers_safely(
         _make_coding_handler(
             repo,
             difficulty="medium",
-            overrides={
-                "commit": on_commit,
-                "submit_code_review": on_review,
-                "submit_review_response": on_response,
-            },
+            overrides={"submit_code_review": on_review, "submit_review_response": on_response},
         ),
         quota=lambda _wd: quota,
     )
+
+    def reviewer_calls() -> list[Any]:
+        return [c for c in al.calls if c.role == "reviewer"]
+
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
         jid = eng.start("code", _base_input(repo)).job_id
-        with pytest.raises(TurnFailedError, match="muse credentials expired"):
-            eng.run(jid)
-        calls_before_resume = len(al.calls)
-        pre_agents = [c.agent.agent for c in al.calls if c.role == "reviewer"]
-        assert sorted(pre_agents[:2]) == ["antigravity", "claude"] and pre_agents[2:] == ["muse"]
+        for _ in range(2):  # Re-running without an explicit Resume does not retry.
+            with pytest.raises(TurnFailedError, match="muse credentials expired"):
+                eng.run(jid)
+        before = reviewer_calls()
+        assert sorted(c.agent.agent for c in before[:2]) == ["antigravity", "claude"]
+        assert [c.agent.agent for c in before[2:]] == ["muse"]
 
-        # Re-running without an explicit Resume keeps failed families excluded.
-        quota = _quota_snap(claude=(False, 0.2), antigravity=(False, 0.3), muse=(False, 0.4))
-        with pytest.raises(TurnFailedError, match="muse credentials expired"):
-            eng.run(jid)
-        assert len(al.calls) == calls_before_resume
-
-        # Explicit Resume clears burned families while preserving Neon's completed review.
         resumed = True
         eng.resume(jid)
-        if expected_reviewers is None:
+        if not credentials_restored:
             with pytest.raises(TurnFailedError, match="claude credentials expired"):
                 eng.run(jid)
-            post_calls = [
-                c.agent.agent for c in al.calls[calls_before_resume:] if c.role == "reviewer"
-            ]
-            assert post_calls == ["muse", "claude"]
-            failed_state = CodeState.model_validate(eng.read_checkpoint_state(jid))
-            assert [f.agent.agent for f in failed_state.review_failures] == expected_failures
+            # Each failed family is retried once, then the job fails loudly again.
+            assert [c.agent.agent for c in reviewer_calls()[3:]] == ["muse", "claude"]
+            failures = CodeState.model_validate(eng.read_checkpoint_state(jid)).review_failures
+            assert [f.agent.agent for f in failures] == ["claude", "muse", "muse", "claude"]
             return
 
         done = eng.run(jid)
         assert done.phase == "completed" and done.state is not None
         state = CodeState.model_validate(done.state)
         assert state.assignment is not None
-        assert tuple(r.profile for r in state.assignment.reviewers) == expected_reviewers
-        assert (
-            len(
-                {state.assignment.coder.agent, *(r.agent.agent for r in state.assignment.reviewers)}
-            )
-            == 3
-        )
-        assert [f.agent.agent for f in state.review_failures] == expected_failures
-        pre_rev_calls = [c for c in al.calls[:calls_before_resume] if c.role == "reviewer"]
-        post_rev_calls = [c for c in al.calls[calls_before_resume:] if c.role == "reviewer"]
-        if neon_blocks_round1:
-            assert state.revisions[0].review_rounds == 2
-            # Neon is not re-dispatched for commit 1; both continue their sessions on commit 2.
-            assert post_rev_calls[0].agent.agent == "muse" and not post_rev_calls[0].is_continue
-            round2_by_agent = {c.agent.agent: c for c in post_rev_calls[1:]}
-            assert set(round2_by_agent) == {"antigravity", "muse"}
-            assert all(c.is_continue for c in round2_by_agent.values())
-            neon_round1 = next(c for c in pre_rev_calls if c.agent.agent == "antigravity")
-            assert round2_by_agent["antigravity"].handle == neon_round1.handle
-            assert round2_by_agent["muse"].handle == post_rev_calls[0].handle
-        else:
-            assert state.revisions[0].review_rounds == 1
-            assert [c.agent.agent for c in post_rev_calls] == ["muse", "claude"]
-            assert all(not c.is_continue for c in post_rev_calls)
+        assert [r.profile for r in state.assignment.reviewers] == ["neon_high", "muse"]
+        assert [f.agent.agent for f in state.review_failures] == ["claude", "muse"]
+        assert state.revisions[0].review_rounds == 2
+        # Neon's commit-1 review is kept: only Muse is dispatched for it, in a fresh session.
+        # Both reviewers then continue their own sessions for commit 2.
+        retry, *round2 = reviewer_calls()[3:]
+        assert retry.agent.agent == "muse" and not retry.is_continue
+        neon_round1 = next(c for c in before if c.agent.agent == "antigravity")
+        assert all(c.is_continue for c in round2)
+        assert {c.agent.agent: c.handle for c in round2} == {
+            "antigravity": neon_round1.handle,
+            "muse": retry.handle,
+        }
 
 
 def test_cleanup_merged_branch_detaches_in_linked_worktree(

@@ -582,9 +582,6 @@ class WorkflowState(BaseModel, ABC):
     def code_reviews_for(self, revision: int, head_sha: str) -> list[CodeReview]:
         return [r for r in self.code_reviews if r.revision == revision and r.head_sha == head_sha]
 
-    def failed_reviewer_agents(self) -> frozenset[str]:
-        return frozenset(f.agent.agent for f in self.review_failures)
-
     def reviewer_session(self, reviewer: str) -> str:
         """Return the session name for `reviewer`, rotating only before its first review."""
         for review in self.code_reviews:
