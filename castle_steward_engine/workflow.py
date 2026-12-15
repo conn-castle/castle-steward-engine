@@ -230,6 +230,9 @@ class JobInfo:
     _claim_target_fn: Callable[[Path], None] = field(repr=False, compare=False)
     _claimed_target_fn: Callable[[], Path | None] = field(repr=False, compare=False)
     _sync_worktree_fn: Callable[[Path], None] = field(repr=False, compare=False)
+    _failed_agents_since_resume_fn: Callable[[str], frozenset[str]] = field(
+        repr=False, compare=False
+    )
 
     def available_agents(self, workdir: Path | None = None) -> dict[str, AvailableAgent]:
         """Return available agents reported by Agent Layer for `workdir`."""
@@ -265,6 +268,10 @@ class JobInfo:
     def sync_worktree_if_unsynced(self, workdir: Path) -> None:
         """Run Agent Layer's initial sync for `workdir` if needed."""
         self._sync_worktree_fn(workdir)
+
+    def failed_agents_since_resume(self, node: str) -> frozenset[str]:
+        """Return agents whose `node` turns failed or were cancelled since the last resume."""
+        return self._failed_agents_since_resume_fn(node)
 
 
 @dataclass(frozen=True)

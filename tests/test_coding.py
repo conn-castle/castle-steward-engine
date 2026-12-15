@@ -3267,11 +3267,57 @@ def test_runtime_reviewer_failure_recovery(
     assert state.assignment is not None
     assert tuple(r.profile for r in state.assignment.reviewers) == expected_reviewers
     assert sorted(r.reviewer for r in state.code_reviews) == sorted(expected_reviewers)
-    assert state.burned_reviewer_agents() == frozenset({failed_agent})
+    assert [f.agent.agent for f in state.review_failures] == [failed_agent]
     assert state.revisions[0].review_rounds == 1
     assert sorted(c.agent.agent for c in al.calls if c.role == "reviewer") == sorted(
         [failed_agent, *(r.agent.agent for r in state.assignment.reviewers)]
     )
+
+
+def test_explicit_resume_retries_failed_reviewers(tmp_path: Path) -> None:
+    repo = _init_worktree(tmp_path, "resume-failed-reviewers")
+    restored = False
+    # Muse starts deferred so Codex gets (neon_high, opus_high); Claude then Muse fail.
+    quota = _quota_snap(claude=(False, 0.3), antigravity=(False, 0.2), muse=(False, 1.5))
+
+    def on_review(ctx: FakeTurnContext) -> FakeTurnOutcome | None:
+        if ctx.agent.agent != "antigravity" and not restored:
+            return FakeTurnOutcome(
+                state="failed",
+                provider_started=False,
+                provider_acceptance_unknown=True,
+                error=f"{ctx.agent.agent} credentials expired",
+            )
+        assert not ctx.call_tool("submit_code_review", {"approved": True, "summary": "ok"}).is_error
+        return None
+
+    al = _fake_al(
+        _make_coding_handler(
+            repo, difficulty="medium", overrides={"submit_code_review": on_review}
+        ),
+        quota=quota,
+    )
+    with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
+        jid = eng.start("code", _base_input(repo)).job_id
+        for _ in range(2):  # Re-running without an explicit Resume does not retry.
+            with pytest.raises(TurnFailedError, match="muse credentials expired"):
+                eng.run(jid)
+        eng.resume(jid)  # Still broken: retries each failed family once, no loop.
+        with pytest.raises(TurnFailedError, match="claude credentials expired"):
+            eng.run(jid)
+        restored = True
+        eng.resume(jid)  # Restored: recovers missing review while keeping Neon's review.
+        done = eng.run(jid)
+
+    assert done.phase == "completed" and done.state is not None
+    state = CodeState.model_validate(done.state)
+    assert state.assignment is not None
+    assert [r.profile for r in state.assignment.reviewers] == ["neon_high", "opus_high"]
+    assert [f.agent.agent for f in state.review_failures] == ["claude", "muse", "muse", "claude"]
+    assert state.reviewer_session("opus_high") == "reviewer:opus_high:retry-2"
+    rev_agents = [c.agent.agent for c in al.calls if c.role == "reviewer"]
+    assert sorted(rev_agents[:2]) == ["antigravity", "claude"]
+    assert rev_agents[2:] == ["muse", "muse", "claude", "claude"]
 
 
 def test_cleanup_merged_branch_detaches_in_linked_worktree(

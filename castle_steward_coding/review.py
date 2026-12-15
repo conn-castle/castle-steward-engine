@@ -27,12 +27,7 @@ def _reconcile_reviewers(state: models.WorkflowState, job: JobInfo) -> dict[str,
     checkout = state.workdir
     quota = job.agent_quota(checkout)
     completed = state.completed_reviewer_profiles(state.revision, rev.head_sha)
-    burned = state.burned_reviewer_agents()
-    if not any(
-        r.profile not in completed and (r.agent.agent in burned or quota.for_spec(r.agent).blocked)
-        for r in assignment.reviewers
-    ):
-        return {}
+    burned = job.failed_agents_since_resume("review_code")
     setup = setup_of(state)
     try:
         reassigned = routing.reassign_reviewers(
@@ -48,13 +43,17 @@ def _reconcile_reviewers(state: models.WorkflowState, job: JobInfo) -> dict[str,
         recent = [
             f
             for f in state.review_failures
-            if f.revision == state.revision and f.head_sha == rev.head_sha
+            if f.revision == state.revision
+            and f.head_sha == rev.head_sha
+            and f.agent.agent in burned
         ]
         if recent:
             raise TurnFailedError(
                 f"{recent[-1].error} ({exc})", provider=recent[-1].agent.agent
             ) from exc
         raise
+    if not reassigned.replaced and not reassigned.dropped_profiles:
+        return {}
     summary_parts = [
         *(f"replaced {r.previous}->{r.replacement}" for r in reassigned.replaced),
         *(f"dropped {p}" for p in reassigned.dropped_profiles),
@@ -128,6 +127,7 @@ def _code_review_items(state: models.WorkflowState) -> list[models.CodeReviewIte
     return [
         models.CodeReviewItem(
             reviewer=r.profile,
+            session=state.reviewer_session(r.profile),
             agent=r.agent,
             checkout=state.workdir,
             task=prompts.task_summary(state),
@@ -232,7 +232,7 @@ def add_code_review_loop[S: models.WorkflowState](
         role=REVIEWER,
         expects=tools.CodeReviewFindings,
         ask=lambda item: Turn(
-            session=f"reviewer:{item.reviewer}",
+            session=item.session_name,
             prompt=prompts.review_code_prompt(item),
             context={"open_finding_ids": [f.id for f in item.prior_findings]},
             agent=item.agent,
