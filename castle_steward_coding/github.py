@@ -13,6 +13,7 @@ from typing import Annotated, Any, Literal
 from uuid import uuid4
 
 from pydantic import (
+    AliasPath,
     BaseModel,
     BeforeValidator,
     ConfigDict,
@@ -164,6 +165,18 @@ class _PrView(_WireModel):
     def merge_commit_sha(self) -> str | None:
         oid = (self.mergeCommit.oid or "").strip() if self.mergeCommit else ""
         return oid or None
+
+
+class _PullRequestMergeDetails(_WireModel):
+    """Validate the GitHub response fields used to verify a merge and report PR stats."""
+
+    is_merged: StrictBool = Field(validation_alias="merged")
+    head_sha: NonBlankStr = Field(validation_alias=AliasPath("head", "sha"))
+    merge_commit_sha: NonBlankStr | None = None
+    files_changed: StrictInt = Field(ge=0, validation_alias="changed_files")
+    lines_added: StrictInt = Field(ge=0, validation_alias="additions")
+    lines_deleted: StrictInt = Field(ge=0, validation_alias="deletions")
+    commit_count: StrictInt = Field(ge=0, validation_alias="commits")
 
 
 class _PageInfo(_WireModel):
@@ -1120,18 +1133,27 @@ def merge_pr_exact_head(
     return _retry.retry_external(f"merge PR #{pr}", merge, reconcile=check_inputs)
 
 
-def verify_pr_merged(checkout: Path, pr: int, head: str) -> MergeResult:
-    """Confirm via `gh pr view` that `pr` is MERGED at exact `head`."""
-    pr_view = _view_pr(checkout, pr)
-    state = pr_view.state or ""
-    pr_head = pr_view.headRefOid or ""
-    if state != "MERGED":
-        raise GitHubError(f"PR #{pr} expected state MERGED, got {state!r}")
-    if pr_head != head:
-        raise GitHubError(f"PR #{pr} merged head {pr_head!r} does not match expected {head!r}")
-    return MergeResult(
-        status="merged", pr_number=pr, head_sha=head, merge_commit_sha=pr_view.merge_commit_sha
+def verify_pr_merged(checkout: Path, pr: int, head: str) -> tuple[MergeResult, DiffStats, int]:
+    """Verify the merged PR's exact head and return GitHub's PR diff and commit count."""
+    endpoint = f"repos/{{owner}}/{{repo}}/pulls/{pr}"
+    pr_details = _parse_model(
+        _run_gh(checkout, "api", endpoint).stdout,
+        _PullRequestMergeDetails,
+        f"gh api {endpoint} in {checkout}",
     )
+    if not pr_details.is_merged:
+        raise GitHubError(f"PR #{pr} is not merged")
+    if pr_details.head_sha != head:
+        raise GitHubError(f"PR #{pr} merged head {pr_details.head_sha!r} does not match {head!r}")
+    merge = MergeResult(
+        status="merged", pr_number=pr, head_sha=head, merge_commit_sha=pr_details.merge_commit_sha
+    )
+    diff = DiffStats(
+        files=pr_details.files_changed,
+        added=pr_details.lines_added,
+        deleted=pr_details.lines_deleted,
+    )
+    return merge, diff, pr_details.commit_count
 
 
 def merged_pr_head(checkout: Path, pr: int) -> tuple[str, str] | None:

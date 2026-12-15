@@ -238,13 +238,13 @@ def _step_simplify_gate(state: models.CodeStateBase, _job: JobInfo) -> dict[str,
 
 
 def _route_simplify_gate(state: models.CodeStateBase) -> str:
-    rev = revision_of(state)
+    diff = revision_of(state).pre_simplify_diff
     return (
         "simplify"
         if routing.should_simplify(
             revision=state.revision,
             has_simplifier=state.simplifier_agent() is not None,
-            diff_lines=rev.pre_simplify_diff.total if rev.pre_simplify_diff is not None else None,
+            added_lines=diff.added if diff is not None else None,
             min_lines=setup_of(state).config.simplify_min_lines,
         )
         else "proceed"

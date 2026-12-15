@@ -104,7 +104,7 @@ def resolve_setup(state: models.WorkflowState, update: dict[str, Any]) -> NodeSu
         f"Orchestrator: {_agent(setup.orchestrator)}",
         f"Human review: {on_off[config.require_human_code_review]}" if reviewed else None,
         f"Auto-merge: {on_off[config.allow_unattended_merge]}" if ships else None,
-        f"Simplify >{config.simplify_min_lines} lines" if reviewed else None,
+        f"Simplify >{config.simplify_min_lines} added lines" if reviewed else None,
         f"PR #{pr_number}" if pr_number else None,
     )
 
@@ -184,10 +184,10 @@ def simplify_gate(state: models.CodeStateBase, update: dict[str, Any]) -> NodeSu
     simplify = routing.should_simplify(
         revision=state.revision,
         has_simplifier=state.simplifier_agent() is not None,
-        diff_lines=diff.total,
+        added_lines=diff.added,
         min_lines=min_lines,
     )
-    measured = f"{_diff(diff)} ({_plural(diff.total, 'line')} vs >{min_lines})"
+    measured = f"{_diff(diff)} ({diff.added} added vs >{min_lines})"
     return _summary(measured, "→ simplify" if simplify else "skipped")
 
 
@@ -272,6 +272,13 @@ def merge_gate(state: models.ShipStateBase, result: tools.MergeGateDecision) -> 
 def resolve_pr_feedback(
     state: models.ShipStateBase, result: tools.PrResolutionSubmission
 ) -> NodeSummary | None:
+    if not result.responses:
+        head = github.head_sha(state.workdir)
+        prior_head = revision_of(state).head_sha
+        if head == prior_head:
+            return _summary("no comment replies")
+        return _summary(_sha(head), _diff(github.diff_stats(state.workdir, prior_head, head)))
+
     comments = {c.id: c for c in state.pr_comments}
     rows = []
     for response in result.responses:

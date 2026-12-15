@@ -354,6 +354,13 @@ elif args[:1] == ["api"]:
         else:
             sys.stderr.write(f"unsupported gh api endpoint: {{endpoint}}\\n")
             sys.exit(2)
+    elif endpoint == "repos/{{owner}}/{{repo}}/pulls/" + str(st["number"]):
+        print(json.dumps({{
+            "merged": st["state"] == "MERGED", "head": {{"sha": st["headRefOid"]}},
+            "merge_commit_sha": st.get("mergeCommit", "deadbeef"),
+            "changed_files": st.get("changed_files", 0), "commits": st.get("commits", 0),
+            "additions": st.get("additions", 0), "deletions": st.get("deletions", 0),
+        }}))
     else:
         if "-F" in rest:
             sys.stderr.write("must use -f, not -F, for reply body\\n")
@@ -502,6 +509,9 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
             42,
             pending_views=4,
             checks=[{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+            changed_files=1,
+            additions=1,
+            commits=2,
         ),
     )
     checks_done = {
@@ -645,7 +655,7 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
         assert {node: [s.summary for s in recorded] for node, recorded in d.items()} == {
             "resolve_setup": [
                 "Orchestrator: gemini-4-neon-high · Human review: off · Auto-merge: on"
-                " · Simplify >50 lines"
+                " · Simplify >50 added lines"
             ],
             "coordinate": ["`medium` · `feat/task`"],
             "prepare_worktree": ["reused"],
@@ -658,7 +668,7 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
             "review_code": [*["**Changes requested** · 1 blocking"] * 2, *["**Approved**"] * 2],
             "collect_code_reviews": ["0/2 approved · 2 blocking", "2/2 approved"],
             "address_review": ["2 fixed · 0 deferred · 0 disagreed"],
-            "simplify_gate": ["`1f +1/-0` (1 line vs >50) · skipped"],
+            "simplify_gate": ["`1f +1/-0` (1 added vs >50) · skipped"],
             "ship_pr": [f"{head} · PR #42"],  # No readiness check has reported the PR URL yet
             "check_readiness": ["**Ready**"],
             "merge_gate": ["**merge**"],
@@ -674,7 +684,6 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
             DetailSection(label="Findings (1)", body=f"- `{i}` **blocking** — tighten check")
             for i in finding_ids
         }
-        assert len(d["address_review"]) == 1
         assert d["address_review"][0].details == DetailSection(
             label="Finding dispositions (2)",
             body="\n".join(f"- `{i}` **fixed**" for i in finding_ids),
@@ -2305,6 +2314,45 @@ def _ship_engine(tmp_path: Path, name: str, handler: Any) -> Engine:
     )
 
 
+def test_ship_merge_after_merging_main_and_empty_feedback_summaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, _, gh_file, ship_in = _ship_fixture(
+        tmp_path, monkeypatch, "merge-main", 18, changed_files=1, additions=1, commits=2
+    )
+    for i in (1, 2):
+        _commit(tmp_path / "merge-main-main", f"m{i}.py", "x = 1\n" * 10, f"m{i}")
+    gates, merges = iter(("request_changes", "request_changes", "merge")), iter((False, True))
+
+    def _on_resolve(ctx: FakeTurnContext) -> None:
+        if next(merges):
+            _git(repo, "merge", "--no-edit", "main")
+        assert not ctx.call_tool("submit_pr_resolution", {"responses": []}).is_error
+
+    handler = _make_coding_handler(
+        repo,
+        gh_file=gh_file,
+        overrides={
+            "submit_gate_decision": lambda c: c.call_tool(
+                "submit_gate_decision", {"decision": next(gates), "reason": "r"}
+            ),
+            "submit_pr_resolution": _on_resolve,
+        },
+    )
+    with _ship_engine(tmp_path, "merge-main", handler) as eng:
+        jid = eng.start("ship", ship_in).job_id
+        assert eng.run(jid).phase == "completed"
+        head = _git(repo, "rev-parse", "HEAD")[:7]
+        ws = CodingWorkflowStats.model_validate(eng.stats()[0].workflow_stats)
+        assert (ws.final_diff, ws.commit_count) == (DiffStats(files=1, added=1, deleted=0), 2)
+        d = _node_summaries(eng, jid)
+        assert [s.summary for s in d["resolve_pr_feedback"]] == [
+            "no comment replies",
+            f"`{head}` · `2f +20/-0`",
+        ]
+        assert d["verify_merge"][0].summary == "`1f +1/-0` · 2 commits"
+
+
 def test_pr_resolution_submission_validation(tmp_path: Path) -> None:
     for disp in ("deferred", "disagreed"):
         with pytest.raises(ValidationError, match="requires a non-empty reason"):
@@ -2470,6 +2518,10 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
         config={"max_auto_resolutions": 3},
         checks=[{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
         review_threads=[_gh_thread(_gh_tcomment(101, feedback))],
+        changed_files=1,
+        additions=1,
+        deletions=1,
+        commits=1,
     )
     st0 = json.loads(gh_file.read_text())
     st0["reviews"] = [_gh_review(201, "CHANGES_REQUESTED", head0, "rename helper")]
@@ -2890,7 +2942,7 @@ def test_human_code_review_skip_approve_and_comments_follow_up(
             )
             # The simplify gate measures only the initial revision, not the follow-up re-review.
             assert [s.summary for s in d["simplify_gate"]] == [
-                "`1f +1/-0` (1 line vs >50) · skipped",
+                "`1f +1/-0` (1 added vs >50) · skipped",
                 "skipped (initial revision only)",
             ][: 1 + needs_cr]
 
@@ -3446,9 +3498,11 @@ def test_simplify_pass_threshold_and_behavior(tmp_path: Path) -> None:
     recorded: dict[str, list[str | None]] = {}
 
     def _run(
-        name: str, *, lines: int, review_lines: int = 0, simplify_edits: bool
+        name: str, *, lines: int, deleted: int = 0, review_lines: int = 0, simplify_edits: bool
     ) -> tuple[CodingWorkflowStats, int, str, str]:
         repo = _init_worktree(tmp_path, name, gitignore_path=None)
+        if deleted:
+            _commit(repo, "feat.py", "old\n" * deleted, "baseline")
         reviewed_heads: list[str] = []
         simplify_agents: list[AgentSpec] = []
         pre_simplify_head = ""
@@ -3510,13 +3564,15 @@ def test_simplify_pass_threshold_and_behavior(tmp_path: Path) -> None:
             recorded[name] = [s.summary for s in (*d["simplify_gate"], *d.get("simplify_pass", []))]
             return stats, len(simplify_agents), pre_simplify_head, final_head
 
-    # <= 50 net lines skips simplify_pass entirely
-    small, small_calls, small_pre, small_final = _run("small", lines=50, simplify_edits=False)
+    # Deletions do not count toward the threshold.
+    small, small_calls, small_pre, small_final = _run(
+        "small", lines=50, deleted=120, simplify_edits=False
+    )
     assert small_calls == 0 and small_final == small_pre and small.post_simplify_diff is None
-    assert small.pre_simplify_diff == small.final_diff == DiffStats(files=1, added=50, deleted=0)
+    assert small.pre_simplify_diff == small.final_diff == DiffStats(files=1, added=50, deleted=120)
     assert small.commit_count == 1
 
-    # > 50 net lines runs simplify_pass after Stage 1 review (both no-op and simplifying commit)
+    # > 50 added lines runs simplify_pass after Stage 1 review.
     noop, noop_calls, noop_pre, noop_final = _run("noop", lines=51, simplify_edits=False)
     assert noop_calls == 1 and noop_final == noop_pre
     assert noop.post_simplify_diff == noop.pre_simplify_diff
@@ -3531,10 +3587,10 @@ def test_simplify_pass_threshold_and_behavior(tmp_path: Path) -> None:
     assert (trim.commit_count, trim.stage1_review_rounds) == (3, 2)
     assert (trim.stage1_findings.blocking, trim.stage1_findings.fixed) == (1, 1)
     assert recorded == {
-        "small": ["`1f +50/-0` (50 lines vs >50) · skipped"],
-        "noop": ["`1f +51/-0` (51 lines vs >50) · → simplify", "unchanged"],
+        "small": ["`1f +50/-120` (50 added vs >50) · skipped"],
+        "noop": ["`1f +51/-0` (51 added vs >50) · → simplify", "unchanged"],
         "trim": [
-            "`2f +60/-0` (60 lines vs >50) · → simplify",
+            "`2f +60/-0` (60 added vs >50) · → simplify",
             "`2f +60/-0` → `2f +31/-0` (-29 lines)",
         ],
     }
