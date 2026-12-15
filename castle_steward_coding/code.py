@@ -126,6 +126,13 @@ def _resolve_code_setup(
             "assignment": assignment,
         }
     needs_worktree = worktree.should_create_worktree(checkout)
+    if manual is not None and not needs_worktree:
+        actual_branch = github.current_branch(checkout)
+        if actual_branch != manual.assessment.branch_name:
+            raise ValueError(
+                f"Manual setup branch_name {manual.assessment.branch_name!r} conflicts with "
+                f"linked worktree branch {actual_branch!r} in {checkout}"
+            )
     if require_mirror and not needs_worktree:
         _require_ignored_mirror(checkout, config, job)
     return update

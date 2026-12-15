@@ -4087,11 +4087,26 @@ def test_manual_setup_end_to_end_worktree_resume_and_no_fallback(
         quota=lambda _wd: code_quota,
     )
     with Engine(state_dir=tmp_path / "st-code", agent_layer=al_code, workflows=_WORKFLOWS) as eng:
+        bad_branch_jid = eng.start(
+            "code",
+            _base_input(wt, manual_setup=_manual_setup_payload(simplifier=None)),
+        ).job_id
+        with pytest.raises(
+            ValueError,
+            match=(
+                r"branch_name 'feat/manual-job' conflicts with linked worktree branch 'feat/task'"
+            ),
+        ):
+            eng.run(bad_branch_jid)
+        assert al_code.calls == []
+        eng.abandon(bad_branch_jid)
+
+        matching_assessment = {**_manual_setup_payload()["assessment"], "branch_name": "feat/task"}
         jid2 = eng.start(
             "code",
             _base_input(
                 wt,
-                manual_setup=_manual_setup_payload(simplifier=None),
+                manual_setup=_manual_setup_payload(assessment=matching_assessment, simplifier=None),
                 config={"simplify_min_lines": 1},
             ),
         ).job_id

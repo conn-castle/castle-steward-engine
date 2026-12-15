@@ -152,10 +152,10 @@ stew-engine rollback
   `al dispatch options` reports `reasoning_effort.supported=true` and rejected when `false` (for
   example, `antigravity`). When `manual_setup` is given, `code` and `code-and-ship` skip
   `coordinate` and `assign_agents`, reject conflicting overrides (`orchestrator`,
-  `config.orchestrator`, `config.routing`), fail fast in `resolve_setup` on unavailable,
-  capability-/skill-incompatible, or quota-blocked choices before creating a worktree or running
-  any agent, and disable mid-run automatic reviewer substitution so retries/resumes preserve the
-  exact manual team. Example via `stew-engine start`:
+  `config.orchestrator`, `config.routing`) and linked-worktree branch mismatches, fail fast in
+  `resolve_setup` on unavailable, capability-/skill-incompatible, or quota-blocked choices before
+  creating a worktree or running any agent, and disable mid-run automatic reviewer substitution so
+  retries/resumes preserve the exact manual team. Example via `stew-engine start`:
 
   ```bash
   stew-engine start code-and-ship --input '{
