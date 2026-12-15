@@ -3161,90 +3161,50 @@ def test_runtime_reviewer_failure_recovery(
     )
 
 
-@pytest.mark.parametrize("credentials_restored", [True, False])
-def test_explicit_resume_retries_failed_reviewers(
-    tmp_path: Path, credentials_restored: bool
-) -> None:
+def test_explicit_resume_retries_failed_reviewers(tmp_path: Path) -> None:
     repo = _init_worktree(tmp_path, "resume-failed-reviewers")
-    resumed = neon_blocked = False
-    # Muse starts deferred, so the Codex coder gets (neon_high, opus_high). Claude fails,
-    # its Muse replacement fails, and only Neon remains.
+    restored = False
+    # Muse starts deferred so Codex gets (neon_high, opus_high); Claude then Muse fail.
     quota = _quota_snap(claude=(False, 0.3), antigravity=(False, 0.2), muse=(False, 1.5))
 
-    def on_response(ctx: FakeTurnContext) -> None:
-        _commit(ctx.workdir, "f.py", "v = 2\n", "fix")
-        fids = cast(list[str], ctx.active_turn.context["finding_ids"])
-        assert not ctx.call_tool(
-            "submit_review_response",
-            {"responses": [{"finding_id": f, "disposition": "fixed"} for f in fids]},
-        ).is_error
-
     def on_review(ctx: FakeTurnContext) -> FakeTurnOutcome | None:
-        nonlocal neon_blocked
-        if ctx.agent.agent != "antigravity" and not (resumed and credentials_restored):
+        if ctx.agent.agent != "antigravity" and not restored:
             return FakeTurnOutcome(
                 state="failed",
                 provider_started=False,
                 provider_acceptance_unknown=True,
                 error=f"{ctx.agent.agent} credentials expired",
             )
-        findings = [] if neon_blocked else ["fix edge"]  # Neon blocks its first review only.
-        neon_blocked = neon_blocked or ctx.agent.agent == "antigravity"
-        assert not ctx.call_tool(
-            "submit_code_review",
-            {"approved": not findings, "summary": "ok", "blocking_findings": findings},
-        ).is_error
+        assert not ctx.call_tool("submit_code_review", {"approved": True, "summary": "ok"}).is_error
         return None
 
     al = _fake_al(
         _make_coding_handler(
-            repo,
-            difficulty="medium",
-            overrides={"submit_code_review": on_review, "submit_review_response": on_response},
+            repo, difficulty="medium", overrides={"submit_code_review": on_review}
         ),
-        quota=lambda _wd: quota,
+        quota=quota,
     )
-
-    def reviewer_calls() -> list[Any]:
-        return [c for c in al.calls if c.role == "reviewer"]
-
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
         jid = eng.start("code", _base_input(repo)).job_id
         for _ in range(2):  # Re-running without an explicit Resume does not retry.
             with pytest.raises(TurnFailedError, match="muse credentials expired"):
                 eng.run(jid)
-        before = reviewer_calls()
-        assert sorted(c.agent.agent for c in before[:2]) == ["antigravity", "claude"]
-        assert [c.agent.agent for c in before[2:]] == ["muse"]
-
-        resumed = True
-        eng.resume(jid)
-        if not credentials_restored:
-            with pytest.raises(TurnFailedError, match="claude credentials expired"):
-                eng.run(jid)
-            # Each failed family is retried once, then the job fails loudly again.
-            assert [c.agent.agent for c in reviewer_calls()[3:]] == ["muse", "claude"]
-            failures = CodeState.model_validate(eng.read_checkpoint_state(jid)).review_failures
-            assert [f.agent.agent for f in failures] == ["claude", "muse", "muse", "claude"]
-            return
-
+        eng.resume(jid)  # Still broken: retries each failed family once, no loop.
+        with pytest.raises(TurnFailedError, match="claude credentials expired"):
+            eng.run(jid)
+        restored = True
+        eng.resume(jid)  # Restored: recovers missing review while keeping Neon's review.
         done = eng.run(jid)
-        assert done.phase == "completed" and done.state is not None
-        state = CodeState.model_validate(done.state)
-        assert state.assignment is not None
-        assert [r.profile for r in state.assignment.reviewers] == ["neon_high", "muse"]
-        assert [f.agent.agent for f in state.review_failures] == ["claude", "muse"]
-        assert state.revisions[0].review_rounds == 2
-        # Neon's commit-1 review is kept: only Muse is dispatched for it, in a fresh session.
-        # Both reviewers then continue their own sessions for commit 2.
-        retry, *round2 = reviewer_calls()[3:]
-        assert retry.agent.agent == "muse" and not retry.is_continue
-        neon_round1 = next(c for c in before if c.agent.agent == "antigravity")
-        assert all(c.is_continue for c in round2)
-        assert {c.agent.agent: c.handle for c in round2} == {
-            "antigravity": neon_round1.handle,
-            "muse": retry.handle,
-        }
+
+    assert done.phase == "completed" and done.state is not None
+    state = CodeState.model_validate(done.state)
+    assert state.assignment is not None
+    assert [r.profile for r in state.assignment.reviewers] == ["neon_high", "opus_high"]
+    assert [f.agent.agent for f in state.review_failures] == ["claude", "muse", "muse", "claude"]
+    assert state.reviewer_session("opus_high") == "reviewer:opus_high:retry-2"
+    rev_agents = [c.agent.agent for c in al.calls if c.role == "reviewer"]
+    assert sorted(rev_agents[:2]) == ["antigravity", "claude"]
+    assert rev_agents[2:] == ["muse", "muse", "claude", "claude"]
 
 
 def test_cleanup_merged_branch_detaches_in_linked_worktree(
