@@ -18,8 +18,9 @@ from sqlalchemy import Connection, Engine, Index, UniqueConstraint, delete, even
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import URL
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import registry
+from sqlalchemy.orm import aliased, registry
 from sqlmodel import Field, MetaData, Session, SQLModel, col, create_engine, or_, select, update
+from sqlmodel.sql.expression import SelectOfScalar
 from sqlmodel.sql.sqltypes import AutoString
 
 from castle_steward_engine.errors import (
@@ -85,6 +86,25 @@ class DeviceRecord(_StoreBase, table=True):
     url: str
     created_at: str
     updated_at: str
+
+
+class StepQueueEntry(_StoreBase, table=True):
+    """SQLite assigns IDs in insertion order, independent of the wall clock."""
+
+    __tablename__ = "step_queue"
+    __table_args__ = (
+        Index(
+            "uq_step_queue_running",
+            "queue",
+            unique=True,
+            sqlite_where=text("started_at IS NOT NULL"),
+        ),
+    )
+    id: int | None = Field(default=None, primary_key=True)
+    job_id: UUID = Field(unique=True)
+    task_id: str
+    queue: str
+    started_at: str | None = None
 
 
 class JobRecord(_StoreBase, table=True):
@@ -512,6 +532,93 @@ class Store:
             job.checkpoint_summary_json = summary.model_dump_json()
             session.commit()
 
+    def release_completed_step(self, job_id: UUID, pending_task_ids: Collection[str]) -> None:
+        """Under the job lock, release only when the durable checkpoint has advanced."""
+        with self._read_session() as session:
+            entry = self._queue_entry(session, job_id)
+            if entry is None or entry.task_id in pending_task_ids:
+                return
+        with self._write_session() as session:
+            session.exec(delete(StepQueueEntry).where(col(StepQueueEntry.id) == entry.id))
+            session.commit()
+
+    @staticmethod
+    def _queue_entry(session: Session, job_id: UUID) -> StepQueueEntry | None:
+        return session.exec(
+            select(StepQueueEntry).where(StepQueueEntry.job_id == job_id)
+        ).one_or_none()
+
+    @staticmethod
+    def _has_predecessor(session: Session, job_id: UUID) -> bool:
+        earlier = aliased(StepQueueEntry)
+        return (
+            session.exec(
+                select(StepQueueEntry.id)
+                .join(earlier, col(earlier.queue) == StepQueueEntry.queue)
+                .where(StepQueueEntry.job_id == job_id, col(earlier.id) < col(StepQueueEntry.id))
+                .limit(1)
+            ).first()
+            is not None
+        )
+
+    def start_queue_turn(self, job_id: UUID, task_id: str, queue: str) -> datetime | None:
+        """Join the queue and start only if first, in one SQLite write transaction."""
+        with self._write_session() as session:
+            self._remove_stopped(session)
+            row = self._queue_entry(session, job_id)
+            if row is None:
+                row = StepQueueEntry(job_id=job_id, task_id=task_id, queue=queue)
+                session.add(row)
+                session.flush()
+            elif row.queue != queue or row.task_id != task_id:
+                raise JobStateError(f"Job {job_id} already in queue {row.queue}")
+            if row.started_at is None and not self._has_predecessor(session, job_id):
+                row.started_at = utc_now()
+            session.commit()
+            return datetime.fromisoformat(row.started_at) if row.started_at else None
+
+    def waiting_in_queue(self, job_id: UUID) -> bool:
+        with self._read_session() as session:
+            return self._has_predecessor(session, job_id)
+
+    @staticmethod
+    def _stopped_entries() -> SelectOfScalar[StepQueueEntry]:
+        return (
+            select(StepQueueEntry)
+            .join(JobRecord, col(JobRecord.job_id) == StepQueueEntry.job_id)
+            .where(
+                or_(
+                    JobRecord.desired_state != DesiredState.ACTIVE,
+                    col(JobRecord.ended_at).is_not(None),
+                    col(JobRecord.last_error).is_not(None),
+                )
+            )
+        )
+
+    def _remove_stopped(self, session: Session) -> bool:
+        removed = False
+        for row in session.exec(self._stopped_entries()).all():
+            if not self.is_running(row.job_id):
+                session.delete(row)
+                removed = True
+        return removed
+
+    def advance_queues(self) -> bool:
+        """Release stopped jobs after runner exit and recover missed wakeups on any key."""
+        idle = (
+            select(StepQueueEntry.queue)
+            .group_by(StepQueueEntry.queue)
+            .having(func.count(col(StepQueueEntry.started_at)) == 0)
+        )
+        with self._read_session() as session:
+            wake = session.exec(idle.limit(1)).first() is not None
+            if session.exec(self._stopped_entries().limit(1)).first() is None:
+                return wake
+        with self._write_session() as session:
+            removed = self._remove_stopped(session)
+            session.commit()
+        return removed or wake
+
     def claim_target_path(self, job_id: UUID, path: Path) -> None:
         """Atomically update `target_path` and exclusively claim `lock_path` for `job_id`."""
         resolved = str(path.resolve())
@@ -810,6 +917,9 @@ class Store:
             had_error = job.last_error is not None
             job.desired_state = desired_state
             if clear_last_error:
+                # Resume can arrive before the supervisor removes the old queue entry.
+                if previous_state != DesiredState.ACTIVE or had_error:
+                    session.exec(delete(StepQueueEntry).where(col(StepQueueEntry.job_id) == job_id))
                 job.last_error = None
             job.updated_at = utc_now()
             session.commit()
@@ -839,7 +949,7 @@ class Store:
             session.commit()
             return EndResult(newly_ended=True, ended_at=now)
 
-    def set_last_error(self, job_id: UUID, error: str | None) -> None:
+    def set_last_error(self, job_id: UUID, error: str) -> None:
         with self._write_session() as session:
             job = session.get(JobRecord, job_id)
             if job is None:

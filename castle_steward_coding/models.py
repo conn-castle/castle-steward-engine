@@ -22,12 +22,14 @@ from pydantic import (
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from castle_steward_coding.github import (
+    BaseUpdate,
     DiffStats,
     MergeMethodPreference,
     MergeResult,
     PrComment,
     PrCommentKind,
     PrReadiness,
+    feedback_keys,
     short_sha,
 )
 from castle_steward_coding.routing import (
@@ -431,7 +433,7 @@ class PrAttempt(BaseModel):
 
     model_config = _STATE_MODEL_CONFIG
 
-    head_sha: NonBlankStr  # Exact commit SHA pushed by this ship_pr attempt
+    head_sha: NonBlankStr  # Verified PR head, including any clean base updates
     readiness: PrReadiness | None = None  # GitHub check/mergeability snapshot for this shipment
     context_ref: _NonEmptyStr | None = None  # Workspace-relative mirror path for merge-gate context
     verdict: MergeGateDecision | None = None  # merge_gate decision for this shipment
@@ -444,6 +446,7 @@ class PullRequest(BaseModel):
     model_config = _STATE_MODEL_CONFIG
 
     number: StrictInt = Field(gt=0)  # GitHub PR number opened or updated by ship_pr
+    updates: tuple[BaseUpdate, ...] = ()
     attempts: tuple[PrAttempt, ...] = Field(min_length=1)  # Chronological PR shipment attempts
 
     @property
@@ -456,11 +459,22 @@ class PullRequest(BaseModel):
             raise ValueError(f"Cannot change PR number from #{existing.number} to #{number}")
         attempt = PrAttempt(head_sha=head_sha)
         attempts = (attempt,) if existing is None else (*existing.attempts, attempt)
-        return cls(number=number, attempts=attempts)
+        return cls(number=number, attempts=attempts, updates=existing.updates if existing else ())
 
     def update_current(self, **changes: Any) -> PullRequest:
         updated = validated_replace(self.current, **changes)
-        return PullRequest(number=self.number, attempts=(*self.attempts[:-1], updated))
+        return validated_replace(self, attempts=(*self.attempts[:-1], updated))
+
+    def covers_commit(self, commit: str) -> bool:
+        """Does the current PR differ from this commit only by verified base merges?"""
+        head = self.current.head_sha
+        for update in reversed(self.updates):
+            if head == commit:
+                return True
+            if update.head != head:
+                break  # A coder pushed a new revision.
+            head = update.previous
+        return head == commit
 
 
 class RepairCause(BaseModel):
@@ -478,7 +492,8 @@ class PrDecisionRecord(BaseModel):
     model_config = _STATE_MODEL_CONFIG
 
     revision: int = Field(ge=0)  # Revision index active when the human decided
-    attempt: int = Field(ge=0)  # PR attempt count active when the human decided
+    fix_round: int = Field(ge=0)
+    target: NonBlankStr
     head_sha: NonBlankStr  # PR head SHA shown when the human decided
     comment_keys: tuple[tuple[NonBlankStr, NonBlankStr], ...] = ()  # PR comment keys shown
     cause: RepairCause | None = None  # Stuck cause if escalated; None for planned approval
@@ -871,11 +886,11 @@ class ShipStateBase(WorkflowState):
         if self.pr is None:
             return None
         attempt = self.pr.current
-        if attempt.merge and attempt.merge.status == "readiness_changed":
+        if attempt.merge and attempt.merge.status != "merged":
             return RepairCause(kind="readiness_changed", details=attempt.merge.reasons)
         if attempt.verdict and attempt.verdict.decision in ("request_changes", "escalate"):
             return RepairCause(kind="gate_verdict", details=(attempt.verdict.reason,))
-        if attempt.readiness and not attempt.readiness.ready:
+        if attempt.readiness and not attempt.readiness.eligible:
             return RepairCause(kind="pr_not_ready", details=attempt.readiness.reasons)
         if open_req := self.open_required_pr_comments():
             return RepairCause(
@@ -893,19 +908,21 @@ class ShipStateBase(WorkflowState):
         if (
             last.action is not PrDecisionAction.MERGE
             or readiness is None
-            or not readiness.ready
+            or not readiness.eligible
+            or last.target != readiness.target
+            or last.revision != self.revision
             or readiness.head_sha != self.pr.current.head_sha
-            or last.head_sha != self.pr.current.head_sha
+            or not self.pr.covers_commit(last.head_sha)
         ):
             return False
-        return {c.key for c in self.pr_comments} <= set(last.comment_keys)
+        return set(last.comment_keys).issuperset(feedback_keys(self.pr_comments))
 
     def repair_instructions(self) -> str | None:
         if (
             self.pr_decisions
             and (last := self.pr_decisions[-1]).action is PrDecisionAction.FIX
             and last.revision == self.revision
-            and (self.pr is None or last.attempt == len(self.pr.attempts))
+            and last.fix_round == self.pr_fix_rounds
         ):
             return last.instructions
         return None

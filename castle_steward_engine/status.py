@@ -37,6 +37,7 @@ class TurnStatus(StrEnum):
 
 
 class DrainReason(StrEnum):
+    QUEUED = "queued"
     SHUTDOWN = "shutdown"
     PAUSE_REQUESTED = "pause_requested"
     ABANDON_REQUESTED = "abandon_requested"

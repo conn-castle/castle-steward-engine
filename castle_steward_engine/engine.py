@@ -369,6 +369,7 @@ class Engine:
     def _persist_checkpoint_state(
         self, job_id: UUID, workflow: Workflow, snapshot: StateSnapshot
     ) -> None:
+        self.store.release_completed_step(job_id, [t.id for t in snapshot.tasks])
         self._prune_stale_waits(job_id, snapshot)
         summary = _summarize_checkpoint(workflow, snapshot, job_id=job_id)
         self.store.save_checkpoint_summary(job_id, summary)
@@ -709,7 +710,14 @@ class Engine:
                     return _to_run_result(self._mark_completed_locked(job_id), state)
                 return _to_run_result(self._snapshot_status(job_id, running=False), state)
 
-            self.store.set_last_error(job_id, None)
+            if job.last_error is not None:
+                # A direct retry must yield its failed turn just like resume().
+                self.store.transition_desired_state(
+                    job_id,
+                    DesiredState.ACTIVE,
+                    allowed_from=(DesiredState.ACTIVE,),
+                    clear_last_error=True,
+                )
             context = RunContext(
                 store=self.store,
                 agent_layer=self.agent_layer,
@@ -730,6 +738,8 @@ class Engine:
                     control=control,
                     stream_mode="checkpoints",
                 ):
+                    # Queue ownership follows the checkpoint even if the summary fails.
+                    self.store.release_completed_step(job_id, [t["id"] for t in chunk["tasks"]])
                     self._save_streamed_summary(job_id, workflow, chunk)
             except GraphDrained as exc:
                 drain_reason = exc.reason

@@ -258,6 +258,8 @@ if args[:2] == ["pr", "view"]:
         "headRefOid": st["headRefOid"],
         "headRefName": st["headRefName"],
         "baseRefName": st["baseRefName"],
+        "baseRefOid": st.get("baseRefOid"),
+        "reviewDecision": st.get("reviewDecision"),
         "statusCheckRollup": checks,
         "mergeCommit": {{"oid": st.get("mergeCommit", "deadbeef")}},
     }}))
@@ -280,6 +282,8 @@ elif args[:2] == ["pr", "list"]:
             "headRefOid": st["headRefOid"],
             "headRefName": st["headRefName"],
             "baseRefName": st["baseRefName"],
+            "baseRefOid": st.get("baseRefOid"),
+            "reviewDecision": st.get("reviewDecision"),
             "statusCheckRollup": st.get("checks", []),
             "mergeCommit": {{"oid": st.get("mergeCommit", "deadbeef")}},
         }}]))
@@ -327,7 +331,17 @@ elif args[:1] == ["api"]:
     slurp = "--paginate" in rest and "--slurp" in rest
     rest = [a for a in rest if a not in ("--paginate", "--slurp")]
     endpoint = rest[0]
-    if endpoint == "user":
+    if endpoint.endswith("/update-branch"):
+        assert args[args.index("--method") + 1] == "PUT"
+        assert "expected_head_sha=" + st["headRefOid"] in args
+        if rejection := st.get("update_error"):
+            sys.exit(rejection)
+        st.update(
+            headRefOid=st.pop("updated_head"), mergeStateStatus="CLEAN",
+            pending_views=st["views"] + 2, pending_checks=[], pending_merge_state="BLOCKED",
+        )
+        save(st)
+    elif endpoint == "user":
         print(json.dumps({{"login": "pr-owner"}}))
     elif slurp:
         if endpoint == "graphql":
@@ -491,10 +505,15 @@ def test_setup_filters_session_mcp_and_idempotent_already_merged_replay(
     gh_file = _install_fake_gh(
         tmp_path / "gh", monkeypatch, _gh_pr_state(5, sha, state="MERGED", mergeCommit="abc123")
     )
-    res, _ = merge_pr_exact_head(
-        repo, 5, sha, expected_comment_keys=frozenset(), excluded_reply_ids={}
+    res = merge_pr_exact_head(
+        repo,
+        expected=pr_readiness(repo, sha, 5),
+        expected_comment_keys=frozenset(),
+        excluded_reply_ids={},
     )
-    assert res.status == "merged" and res.merge_commit_sha == "abc123"
+    assert (
+        isinstance(res, MergeResult) and res.status == "merged" and res.merge_commit_sha == "abc123"
+    )
     assert json.loads(gh_file.read_text()).get("merges", 0) == 0
 
 
@@ -1160,13 +1179,7 @@ def test_readiness_blocked_pending_transition_and_git_failure_validation(
     # verify_shipped_pr validates live GitHub PR state, draft flag, PR number, head SHA, and errors
     from castle_steward_coding import github as coding_github
 
-    base_pr = {
-        "number": 11,
-        "state": "OPEN",
-        "isDraft": False,
-        "headRefOid": sha,
-        "headRefName": "feat/task",
-    }
+    base_pr = _gh_pr_state(11, sha, isDraft=False)
     monkeypatch.setattr(
         coding_github,
         "_view_pr",
@@ -1379,7 +1392,8 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
     )
     dec = PrDecisionRecord(
         revision=0,
-        attempt=1,
+        fix_round=0,
+        target=readiness_fail.target,
         head_sha=full_sha,
         cause=RepairCause(kind="gate_verdict", details=("fix bug",)),
         action=PrDecisionAction.FIX,
@@ -1476,7 +1490,8 @@ def test_input_checkout_and_submission_constraints(tmp_path: Path) -> None:
     assert (
         PrDecisionRecord(
             revision=0,
-            attempt=1,
+            fix_round=0,
+            target="repo#main",
             head_sha="a",
             cause=RepairCause(kind="gate_verdict", details=("r",)),
             action=PrDecisionAction.FIX,
@@ -1492,7 +1507,8 @@ def test_input_checkout_and_submission_constraints(tmp_path: Path) -> None:
             PrDecisionRecord.model_validate(
                 {
                     "revision": 0,
-                    "attempt": 1,
+                    "fix_round": 0,
+                    "target": "repo#main",
                     "head_sha": "a",
                     "cause": {"kind": "gate_verdict", "details": ["r"]},
                     **bad_dec,
@@ -1662,7 +1678,12 @@ def test_ship_workflow_flows_resume_and_fail_fast_setup(
     gh_rep = _install_fake_gh(
         tmp_path / "gh-rep",
         monkeypatch,
-        {**gh_base, "number": 55, "url": "https://example.test/pr/55", "headRefOid": ""},
+        {
+            **gh_base,
+            "number": 55,
+            "url": "https://example.test/pr/55",
+            "headRefOid": _git(r_rep, "rev-parse", "HEAD^"),
+        },
     )
     ships = gates = rep_commits = 0
 
@@ -2475,15 +2496,31 @@ def test_fetch_pr_comments_pagination_grouping_and_filtering(
     # Editing a review body without changing submitted_at alters key and bounces merge
     gh_st["review_pages"][0][2]["body"] = "split AND rename"
     gh_file.write_text(json.dumps(gh_st), encoding="utf-8")
-    res, updated = merge_pr_exact_head(
+    updated = merge_pr_exact_head(
         repo,
-        19,
-        sha,
-        expected_comment_keys=frozenset(c.key for c in comments),
+        expected=pr_readiness(repo, sha, 19),
+        expected_comment_keys=frozenset(coding_github.feedback_keys(comments)),
         excluded_reply_ids={"thread": {11}, "comment": {41}},
     )
-    assert res.status == "readiness_changed" and updated is not None
+    assert isinstance(updated, tuple)
     assert updated[2].key != comments[2].key
+    # An approval with no new text clears a request. Its dismissal restores the blocker.
+    gh_st["review_pages"][0][2]["body"] = "split"
+    approval = gh_st["review_pages"][1].pop()
+    gh_file.write_text(json.dumps(gh_st))
+    merge = partial(
+        merge_pr_exact_head,
+        repo,
+        expected=pr_readiness(repo, sha, 19),
+        excluded_reply_ids={"thread": {11}, "comment": {41}},
+    )
+    reopened = merge(expected_comment_keys=frozenset(coding_github.feedback_keys(comments)))
+    assert isinstance(reopened, tuple) and reopened[3].required
+    gh_st["review_pages"][1].append(approval)
+    gh_file.write_text(json.dumps(gh_st))
+    assert isinstance(
+        merge(expected_comment_keys=frozenset(coding_github.feedback_keys(reopened))), MergeResult
+    )
     # Fail loudly if a review thread exceeds 100 replies rather than truncating silently
     gh_st["graphql_pages"] = [_gql_page(_gh_thread(_gh_tcomment(10, "huge"), has_next=True))]
     gh_file.write_text(json.dumps(gh_st), encoding="utf-8")
@@ -2745,7 +2782,7 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
         assert reply["endpoint"].endswith("/pulls/53/comments/31/replies")
         assert reply["body"].startswith(f"Fixed in {esc_head}.\n\n<!-- castle-steward-reply:")
 
-    # A push during the wait sends the fix decision back to readiness without a coder turn.
+    # An unverified push during a wait stops automation before any coder turn.
     r_push, push_head, gh_push, ship_push = _ship_fixture(
         tmp_path,
         monkeypatch,
@@ -2771,21 +2808,21 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
         jid = eng.start("ship", ship_push).job_id
         w_push = eng.run(jid).pending_waits[0]
         assert w_push.node == "ask_pr_decision"
-        pushed = "f" * 40
+        main = tmp_path / "fix-head-moved-main"
+        _git(r_push, "remote", "add", "origin", str(main))
+        tree = _git(main, "rev-parse", "HEAD^{tree}")
+        pushed = _git(main, "commit-tree", tree, "-p", push_head, "-m", "external push")
         _sync_gh_head(gh_push, pushed)
         live = json.loads(gh_push.read_text())
+        live["baseRefOid"] = _git(main, "rev-parse", "HEAD")
         live["review_threads"] = [_gh_thread(_gh_tcomment(40, "regression in new push"))]
         gh_push.write_text(json.dumps(live))
         eng.reply(jid, w_push.wait_id, {"answers": [{"choice": "fix", "text": "address it"}]})
-        w_push2 = eng.run(jid).pending_waits[0]
-        assert w_push2.node == "ask_pr_decision" and len(push_gates) == 2
-        assert [c.role for c in al_push.calls] == ["orchestrator", "orchestrator"]
+        with pytest.raises(GitHubError, match=r"Unexpected PR history.*fresh ship"):
+            eng.run(jid)
+        assert [c.role for c in al_push.calls] == ["orchestrator"]
         assert "posted_replies" not in json.loads(gh_push.read_text())
-        d = _node_summaries(eng, jid)
-        assert [s.summary for s in d["refresh_pr_comments"]] == [
-            f"1 open comment · **PR head changed** to `{pushed[:7]}`"
-        ]
-        assert len(d["check_readiness"]) == 2 and push_head != pushed
+        assert _git(r_push, "rev-parse", "HEAD") == push_head
 
 
 def test_human_code_review_skip_approve_and_comments_follow_up(
@@ -3666,15 +3703,14 @@ def test_unstable_readiness_ignores_failing_non_required_checks(
     )
     ok = pr_readiness(repo, sha, pr_number=21)
     assert ok.ready is True and ok.pending is False and ok.reasons == ()
-    merged, _ = merge_pr_exact_head(
+    merged = merge_pr_exact_head(
         repo,
-        21,
-        sha,
+        expected=ok,
         merge_method="squash",
         expected_comment_keys=frozenset(),
         excluded_reply_ids={},
     )
-    assert merged.status == "merged"
+    assert isinstance(merged, MergeResult) and merged.status == "merged"
 
     # 2. Failing non-required check + still-running check -> stays pending instead of failing early.
     _install_fake_gh(
@@ -3860,16 +3896,17 @@ def test_merge_reconciles_failed_writes(
     status: str | None,
     attempts: int,
 ) -> None:
+    repo = _init_repo(tmp_path)
+    sha = _git(repo, "rev-parse", "HEAD")
     gh_file = _install_fake_gh(
-        tmp_path / "gh", monkeypatch, _gh_pr_state(7, "abc", merge_failure=(code, changes))
+        tmp_path / "gh", monkeypatch, _gh_pr_state(7, sha, merge_failure=(code, changes))
     )
     sleeps: list[float] = []
     monkeypatch.setattr(_retry, "interruptible_sleep", lambda delay, _stop: sleeps.append(delay))
     merge = partial(
         merge_pr_exact_head,
-        tmp_path,
-        7,
-        "abc",
+        repo,
+        expected=pr_readiness(repo, sha, 7),
         expected_comment_keys=frozenset(),
         excluded_reply_ids={},
     )
@@ -3877,8 +3914,15 @@ def test_merge_reconciles_failed_writes(
         with pytest.raises(GitHubError, match="HTTP 422"):
             merge()
     else:
-        result, _ = merge()
-        assert result.status == status and result.head_sha == "abc"
+        result = merge()
+        if status == "readiness_changed":
+            assert isinstance(result, PrReadiness) and result.head_sha == "def"
+        else:
+            assert (
+                isinstance(result, MergeResult)
+                and result.status == status
+                and result.head_sha == sha
+            )
     assert json.loads(gh_file.read_text())["merge_attempts"] == attempts
     expected_sleeps = [5] if code == 502 else []
     if "gh_error_once" in changes:
@@ -3895,16 +3939,19 @@ def test_merge_pr_exact_head_auto_detects_allowed_merge_methods(
     for method, views in cases:
         state = {**_gh_pr_state(7, sha), "squashMergeAllowed": False, "rebaseMergeAllowed": False}
         gh = _install_fake_gh(tmp_path / f"gh-{method}", monkeypatch, state)
-        res, _ = merge_pr_exact_head(
+        res = merge_pr_exact_head(
             repo,
-            7,
-            sha,
+            expected=pr_readiness(repo, sha, 7),
             merge_method=method,
             expected_comment_keys=frozenset(),
             excluded_reply_ids={},
         )
         saved = json.loads(gh.read_text(encoding="utf-8"))
-        assert res.status == "merged" and saved["merge_method"] == "--merge"
+        assert (
+            isinstance(res, MergeResult)
+            and res.status == "merged"
+            and saved["merge_method"] == "--merge"
+        )
         assert saved.get("repo_views", 0) == views
 
 
@@ -4506,3 +4553,182 @@ def test_manual_setup_runs_exact_team_without_coordination_or_substitution(
         assert [r.agent.agent for r in state.assignment.reviewers] == ["antigravity", "muse"]
     # The completed sibling review is replayed; only the failed reviewer is retried.
     assert sorted(reviewed_by) == ["antigravity", "muse", "muse"]
+
+
+@pytest.mark.parametrize(
+    "move",
+    [
+        "before_approval",
+        "in_turn",
+        "at_merge",
+        "adopt",
+        "tampered",
+        "retarget",
+        "fix",
+        "replay",
+        "merged",
+        "registering",
+        "no_poll",
+        "refused",
+    ],
+)
+def test_proven_base_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, move: str) -> None:
+    repo, head, file, inputs = _ship_fixture(
+        tmp_path,
+        monkeypatch,
+        "update",
+        42,
+        config={
+            "allow_unattended_merge": False,
+            "max_auto_resolutions": 0,
+            "readiness_timeout_seconds": 0 if move == "no_poll" else 5,
+        },
+    )
+    main = tmp_path / "update-main"
+    _git(repo, "remote", "add", "origin", str(main))
+    base = _commit(main, "other", "base", "advance main")
+    tree = _git(main, "merge-tree", "--write-tree", head, base)
+    if move == "tampered":
+        tree = _git(main, "rev-parse", "main^{tree}")
+    new = _git(main, "commit-tree", tree, "-p", head, "-p", base, "-m", "merge")
+
+    def change(**fields: Any) -> None:
+        data = json.loads(file.read_text())
+        file.write_text(json.dumps({**data, "baseRefOid": base, **fields}))
+
+    if move == "adopt":
+        change(headRefOid=new)
+    elif move in ("in_turn", "no_poll", "refused"):
+        change(mergeStateStatus="BEHIND", updated_head=new)
+        if move == "refused":
+            change(update_error="HTTP 403: missing permission")
+        ready = pr_readiness(repo, head, 42)
+        assert ready.needs_update and not ready.ready and not ready.reasons
+
+    gates = []
+
+    def gate(ctx: FakeTurnContext) -> None:
+        if ctx.active_turn.expects_tool == "submit_pr_resolution":
+            assert "confirm the test coverage" in ctx.prompt and new in ctx.prompt
+            assert _git(repo, "rev-parse", "HEAD") == new
+            ctx.call_tool("submit_pr_resolution", {"responses": []})
+            return
+        assert ctx.active_turn.expects_tool == "submit_gate_decision"
+        gates.append(ctx.prompt)
+        ctx.call_tool("submit_gate_decision", {"decision": "merge", "reason": "approved"})
+
+    al = _fake_al(gate)
+    with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as engine:
+        job = engine.start("ship", inputs).job_id
+        wait = engine.run(job).pending_waits[0]
+        assert "merges" not in json.loads(file.read_text())
+        if move == "at_merge":
+            change(merge_failure=[422, {"mergeStateStatus": "BEHIND"}], updated_head=new)
+        elif move == "registering":
+            # First observed while rechecking approval. CI appears on the next poll.
+            change(
+                headRefOid=new,
+                pending_views=json.loads(file.read_text())["views"] + 2,
+                pending_checks=[],
+                pending_merge_state="BLOCKED",
+            )
+        elif move == "merged":
+            # A concurrent merge on an updated head wins as the turn expires.
+            change(merge_failure=[422, {"state": "MERGED", "headRefOid": new, "merges": 1}])
+            monkeypatch.setattr(
+                coding_ship,
+                "time",
+                SimpleNamespace(time=lambda: time.time() + 3600, monotonic=time.monotonic),
+            )
+        elif move == "retarget":
+            change(baseRefName="release")
+        elif move not in ("in_turn", "no_poll", "refused"):
+            change(headRefOid=new)
+        if move == "replay":
+            _git(repo, "merge", "--ff-only", new)
+        if move == "fix":
+            engine.reply(
+                job,
+                wait.wait_id,
+                {"answers": [{"choice": "fix", "text": "confirm the test coverage"}]},
+            )
+        else:
+            engine.reply(job, wait.wait_id, {"answers": [{"choice": "merge"}]})
+    with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as engine:
+        if move in ("tampered", "retarget"):
+            with pytest.raises(GitHubError, match=r"conflict-free|branches changed"):
+                engine.run(job)
+            assert _git(repo, "rev-parse", "HEAD") == head
+            assert json.loads(file.read_text())["state"] == "OPEN"
+            return
+        done = engine.run(job)
+        if move in ("refused", "no_poll"):
+            assert done.phase == "waiting" and len(gates) == 1
+            assert "merge_attempts" not in json.loads(file.read_text())
+            if move == "refused":
+                assert "HTTP 403: missing permission" in str(done.pending_waits[0].wait)
+            else:
+                assert _git(repo, "rev-parse", "HEAD") == new
+            return
+        if move == "fix":
+            assert done.phase == "waiting" and len(gates) == 2
+            assert new in str(done.pending_waits[0].wait.version)
+            return
+        assert done.phase == "completed" and len(gates) == 1
+        assert _git(repo, "rev-parse", "HEAD") == new
+        data = cast(dict[str, Any], done.state)
+        assert data["retries"]["auto_resolutions"] == 0
+        assert data["pr_decisions"][0]["head_sha"] == (new if move == "adopt" else head)
+        assert json.loads(file.read_text())["merges"] == 1
+
+
+@pytest.mark.parametrize("conclusion", [None, "SUCCESS", "FAILURE"])
+def test_wait_for_checks_to_register_after_branch_update(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, conclusion: str | None
+) -> None:
+    checks = (
+        [{"name": "optional", "status": "COMPLETED", "conclusion": conclusion}]
+        if conclusion
+        else []
+    )
+    _install_fake_gh(
+        tmp_path, monkeypatch, _gh_pr_state(1, "updated", mergeStateStatus="BLOCKED", checks=checks)
+    )
+    result = wait_for_readiness(
+        tmp_path, head="updated", pr_number=1, poll_seconds=1, timeout_seconds=0, after_update=True
+    )
+    assert result.pending and not result.eligible
+    delays: list[float] = []
+    monkeypatch.setattr(coding_github, "time", SimpleNamespace(monotonic=lambda: sum(delays)))
+    monkeypatch.setattr(_retry, "interruptible_sleep", lambda delay, stop: delays.append(delay))
+    blocked = wait_for_readiness(
+        tmp_path,
+        head="updated",
+        pr_number=1,
+        poll_seconds=90,
+        timeout_seconds=1800,
+        after_update=True,
+    )
+    assert sum(delays) == 60 and not blocked.pending and not blocked.eligible
+
+    _install_fake_gh(
+        tmp_path,
+        monkeypatch,
+        _gh_pr_state(1, "updated", mergeStateStatus="BLOCKED", reviewDecision="CHANGES_REQUESTED"),
+    )
+    blocked = pr_readiness(tmp_path, "updated", 1, after_update=True)
+    assert not blocked.pending and not blocked.eligible
+
+
+def test_retarget_before_update_stops_the_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_repo(tmp_path)
+    head = _git(repo, "rev-parse", "HEAD")
+    data = _gh_pr_state(1, head, mergeStateStatus="BEHIND", updated_head="unexpected")
+    gh = _install_fake_gh(tmp_path / "gh", monkeypatch, data)
+    expected = pr_readiness(repo, head, 1)
+    gh.write_text(json.dumps({**data, "baseRefName": "release"}))
+    with pytest.raises(GitHubError, match="branches changed"):
+        coding_github.request_base_update(repo, expected, poll_seconds=1, check_stop=lambda: None)
+    assert json.loads(gh.read_text())["headRefOid"] == head

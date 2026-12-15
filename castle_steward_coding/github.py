@@ -51,6 +51,7 @@ _PENDING_STATUSES = frozenset({"IN_PROGRESS", "QUEUED", "PENDING", "WAITING", "R
 _PENDING_MERGE_STATES = frozenset({"BLOCKED", "UNSTABLE", "UNKNOWN"})
 # Bound individual subprocess attempts.
 _COMMAND_TIMEOUT_SECONDS = 60.0
+_CHECK_REGISTRATION_SECONDS = 60.0
 _HTTP_STATUS = re.compile(
     r"(?:\bHTTP(?:/[\d.]+)?[ :]+|\breturned error: |\bstatus code: )([45]\d\d)\b",
     re.IGNORECASE,
@@ -106,6 +107,21 @@ class GitHubError(RuntimeError):
     """Raised when a git or `gh` CLI operation fails unexpectedly."""
 
 
+class BranchUpdateRejected(GitHubError):
+    """GitHub refused an update and the branch still needs it."""
+
+
+class BranchChangedError(GitHubError):
+    """Unverified branch changes require a new handoff rather than a blind resume."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(
+            f"{detail}. Review the new branch and target. Resume only if the expected "
+            "state is restored. Otherwise abandon this job and start a fresh ship "
+            "from a clean checkout at the reviewed PR head."
+        )
+
+
 class _TransientGitHubError(GitHubError, _retry.TransientExternalError):
     """A temporary failure contacting a Git remote or GitHub."""
 
@@ -151,13 +167,16 @@ class _RequiredCheck(_WireModel):
 class _PrView(_WireModel):
     number: StrictInt = Field(gt=0)
     title: str | None = None
-    url: str | None = None
+    url: NonBlankStr
     state: str | None = None
     isDraft: StrictBool
     mergeStateStatus: str | None = None
     headRefOid: str | None = None
     headRefName: str | None = None
-    baseRefName: str | None = None
+    baseRefName: NonBlankStr
+    baseRefOid: str | None = None
+    reviewDecision: str | None = None
+    mergeable: str | None = None
     statusCheckRollup: tuple[_RollupItem, ...] | None = None
     mergeCommit: _CommitRef | None = None
 
@@ -277,19 +296,47 @@ class PrReadiness(BaseModel):
 
     pr_number: StrictInt = Field(gt=0)
     title: str = ""
-    url: str
+    url: NonBlankStr
     head_sha: str
     head_branch: str
-    base_branch: str
+    base_branch: NonBlankStr
+    base_sha: str = ""
+    needs_update: bool = False
     ready: bool
     pending: bool = False
     reasons: tuple[str, ...] = ()
+
+    @property
+    def eligible(self) -> bool:
+        return self.ready or self.needs_update
+
+    @property
+    def target(self) -> str:
+        return f"{self.url.rsplit('/', 2)[0].lower()}#{self.base_branch}"
+
+    def require_same_pr(self, other: PrReadiness) -> None:
+        if (self.url, self.pr_number, self.base_branch, self.head_branch) != (
+            other.url,
+            other.pr_number,
+            other.base_branch,
+            other.head_branch,
+        ):
+            raise BranchChangedError(
+                f"PR #{self.pr_number} repository or branches changed; review the new target"
+            )
+
+
+class BaseUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    previous: NonBlankStr
+    base: NonBlankStr
+    head: NonBlankStr
 
 
 class MergeResult(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
 
-    status: Literal["merged", "readiness_changed"]
+    status: Literal["merged", "readiness_changed", "recheck_required"]
     pr_number: StrictInt = Field(gt=0)
     head_sha: NonBlankStr
     merge_commit_sha: NonBlankStr | None = None
@@ -324,6 +371,13 @@ class PrComment(BaseModel):
     @property
     def key(self) -> tuple[str, str]:
         return (self.id, self.version)
+
+
+def feedback_keys(comments: Sequence[PrComment]) -> tuple[tuple[str, str], ...]:
+    """A cleared requirement removes a key. New content or a renewed objection adds one."""
+    return tuple(c.key for c in comments) + tuple(
+        (c.id, "required") for c in comments if c.required
+    )
 
 
 def _scrubbed_env() -> dict[str, str]:
@@ -610,12 +664,126 @@ def verify_shipped_pr(
     return pr_number, remote_head
 
 
+def sync_base_updates(checkout: Path, previous: str, live: PrReadiness) -> tuple[BaseUpdate, ...]:
+    """Prove a bounded chain against the GitHub target snapshot before touching HEAD."""
+    head, base = live.head_sha, live.base_sha
+    if previous == head:
+        return ()
+    if not base or not head or not live.head_branch or current_branch(checkout) != live.head_branch:
+        raise BranchChangedError(
+            f"Cannot verify PR #{live.pr_number} branch update from {previous} to {head}"
+        )
+    # Fetch objects only. Linked worktrees need not contend on remote-tracking refs.
+    run_git(
+        checkout, "fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", "origin", base, head
+    )
+    chain: list[BaseUpdate] = []
+    child = head
+    while child != previous:
+        parents = run_git(checkout, "show", "-s", "--format=%T %P", child).stdout.split()
+        if len(parents) != 3 or len(chain) >= 32:
+            raise BranchChangedError(
+                f"Unexpected PR history {previous}..{head}; review the new commits"
+            )
+        tree, first, second = parents
+        if not is_ancestor(checkout, second, base) or is_ancestor(checkout, second, first):
+            raise BranchChangedError(
+                f"Commit {child} does not merge new history from {live.base_branch}"
+            )
+        merged = run_git(
+            checkout, "merge-tree", "--write-tree", "--no-messages", first, second, check=False
+        )
+        if merged.returncode or merged.stdout.strip() != tree:
+            raise BranchChangedError(
+                f"Commit {child} is not an exact conflict-free merge; review required"
+            )
+        chain.append(BaseUpdate(previous=first, base=second, head=child))
+        child = first
+    _require_clean_checkout(checkout)
+    local = head_sha(checkout)
+    if local != head:
+        if (
+            not any(hop.previous == local for hop in chain)
+            or current_branch(checkout) != live.head_branch
+        ):
+            raise BranchChangedError(
+                f"Local checkout diverged from PR #{live.pr_number} at {local}"
+            )
+        run_git(checkout, "merge", "--ff-only", "--no-overwrite-ignore", head)
+    if head_sha(checkout) != head:
+        raise BranchChangedError(f"Checkout did not fast-forward to {head}")
+    return tuple(reversed(chain))
+
+
+def request_base_update(
+    checkout: Path, expected: PrReadiness, *, poll_seconds: float, check_stop: Callable[[], None]
+) -> PrReadiness:
+    """The update is asynchronous. Reconcile even a lost response before any further write."""
+    _require_local_head(checkout, expected)
+    number = expected.pr_number
+    failure: GitHubError | None = None
+    check_stop()
+    live = pr_readiness(checkout, expected.head_sha, number)
+    expected.require_same_pr(live)
+    if not live.needs_update:
+        return live
+    try:
+        _run_command(
+            checkout,
+            "gh",
+            (
+                "api",
+                f"repos/{{owner}}/{{repo}}/pulls/{number}/update-branch",
+                "--method",
+                "PUT",
+                "-f",
+                f"expected_head_sha={expected.head_sha}",
+            ),
+            external=True,
+        )
+    except GitHubError as exc:
+        failure = exc
+    # Reserve one command timeout for reconciliation after the last poll.
+    limit = min(_retry.deadline.get() - _COMMAND_TIMEOUT_SECONDS, time.monotonic() + 60)
+    while True:
+        view = _view_pr(checkout, number)
+        live = _eval_pr_readiness(checkout, view, expected.head_sha)
+        expected.require_same_pr(live)
+        if (
+            live.head_sha != expected.head_sha
+            or view.state != "OPEN"
+            or live.ready
+            or view.mergeable == "CONFLICTING"
+        ):
+            return live
+        remaining = limit - time.monotonic()
+        if (
+            failure is not None
+            and not isinstance(failure, _TransientGitHubError)
+            and (view.mergeable != "UNKNOWN" or remaining <= 0)
+        ):
+            raise BranchUpdateRejected(
+                f"PR #{number} update failed at {live.head_sha}: {failure}"
+            ) from failure
+        if remaining <= 0:
+            # The merge loop rechecks the head and feedback before a bounded retry.
+            return live
+        _retry.interruptible_sleep(min(remaining, max(0.2, poll_seconds)), check_stop)
+
+
+class ExistingPr(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    number: StrictInt
+    head: NonBlankStr
+    updates: tuple[BaseUpdate, ...]
+
+
 def probe_ship_pr(
     checkout: Path,
     *,
     expected_head: str,
     expected_pr: int | None = None,
-) -> tuple[int, str] | None:
+) -> ExistingPr | None:
     """Validate branch cleanliness and probe GitHub for an existing ready PR at `expected_head`."""
     _require_clean_checkout(checkout)
     branch = _require_branch(checkout)
@@ -649,9 +817,14 @@ def probe_ship_pr(
 
     pr_number = _validate_open_branch_pr(pr, branch=branch, expected_pr=expected_pr)
     remote_head = pr.headRefOid or ""
-    if pr.isDraft or remote_head != expected_head:
+    if pr.isDraft:
         return None
-    return pr_number, remote_head
+    updates: tuple[BaseUpdate, ...] = ()
+    if remote_head != expected_head:
+        if is_ancestor(checkout, remote_head, expected_head):
+            return None  # The local branch has unpublished commits.
+        updates = sync_base_updates(checkout, expected_head, _eval_readiness(pr, expected_head))
+    return ExistingPr(number=pr_number, head=remote_head, updates=updates)
 
 
 def _view_pr(
@@ -668,7 +841,7 @@ def _view_pr(
     )
 
 
-def _classify_rollup_item(item: _RollupItem) -> tuple[Literal["ok", "pending", "failed"], str]:
+def _classify_check(item: _RollupItem) -> tuple[Literal["ok", "pending", "failed"], str]:
     """Normalize a GitHub CheckRun or StatusContext rollup entry into `(kind, reason)`."""
     name = item.name or item.context or "check"
     status = (item.status or "").upper()
@@ -713,7 +886,7 @@ def _collect_required_check_reasons(
     pending_reasons: list[str],
 ) -> None:
     for item in pr.statusCheckRollup or ():
-        kind, reason = _classify_rollup_item(item)
+        kind, reason = _classify_check(item)
         if kind == "pending":
             pending_reasons.append(reason)
     for check in required_checks:
@@ -728,11 +901,41 @@ def _collect_required_check_reasons(
             failures.append(f"check {check.name!r} concluded {check.state or bucket.upper()}")
 
 
+def _collect_check_and_merge_blockers(
+    pr: _PrView,
+    merge_state: str,
+    failures: list[str],
+    pending_reasons: list[str],
+    *,
+    after_update: bool,
+) -> None:
+    buckets: dict[Literal["pending", "failed"], list[str]] = {
+        "pending": pending_reasons,
+        "failed": failures,
+    }
+    # An optional check can fail before required checks even register. Preserve
+    # the failure, but allow the bounded grace period unless review or Git blocks us.
+    registering = after_update and merge_state == "BLOCKED" and not failures
+    for item in pr.statusCheckRollup or ():
+        kind, reason = _classify_check(item)
+        if kind != "ok":
+            buckets[kind].append(reason)
+
+    has_pending_checks = bool(pending_reasons)
+    if registering and not has_pending_checks:
+        pending_reasons.append("Waiting for checks on updated branch")
+    elif merge_state == "UNKNOWN" or (has_pending_checks and merge_state in _PENDING_MERGE_STATES):
+        pending_reasons.append(f"PR #{pr.number} mergeStateStatus is {merge_state}")
+    elif merge_state not in ("CLEAN", "HAS_HOOKS", "BEHIND"):
+        failures.append(f"PR #{pr.number} mergeStateStatus is {merge_state or 'MISSING'}")
+
+
 def _eval_readiness(
     pr: _PrView,
     head: str,
     *,
     required_checks: Sequence[_RequiredCheck] | None = None,
+    after_update: bool = False,
 ) -> PrReadiness:
     pr_head = pr.headRefOid or ""
     state = pr.state or ""
@@ -748,48 +951,46 @@ def _eval_readiness(
     if pr_head != head:
         failures.append(f"PR #{pr.number} head {pr_head!r} does not match expected {head!r}")
 
+    if pr.reviewDecision in ("CHANGES_REQUESTED", "REVIEW_REQUIRED"):
+        failures.append(f"PR #{pr.number} review decision: {pr.reviewDecision}")
+    if pr.mergeable == "CONFLICTING":
+        failures.append(f"PR #{pr.number} has merge conflicts")
+    elif pr.mergeable == "UNKNOWN":
+        pending_reasons.append(f"PR #{pr.number} mergeability pending")
     if required_checks is not None:
         _collect_required_check_reasons(pr, required_checks, failures, pending_reasons)
     else:
-        buckets: dict[Literal["pending", "failed"], list[str]] = {
-            "pending": pending_reasons,
-            "failed": failures,
-        }
-        for item in pr.statusCheckRollup or ():
-            kind, reason = _classify_rollup_item(item)
-            if kind != "ok":
-                buckets[kind].append(reason)
-
-        has_pending_checks = bool(pending_reasons)
-        if merge_state == "UNKNOWN" or (
-            has_pending_checks and merge_state in _PENDING_MERGE_STATES
-        ):
-            pending_reasons.append(f"PR #{pr.number} mergeStateStatus is {merge_state}")
-        elif merge_state not in ("CLEAN", "HAS_HOOKS"):
-            failures.append(f"PR #{pr.number} mergeStateStatus is {merge_state or 'MISSING'}")
-
+        _collect_check_and_merge_blockers(
+            pr, merge_state, failures, pending_reasons, after_update=after_update
+        )
+    behind = merge_state == "BEHIND" and not failures and not pending_reasons
     reasons = tuple(failures + pending_reasons)
     return PrReadiness(
         pr_number=pr.number,
         title=(pr.title or "").strip(),
-        url=pr.url or "",
+        url=pr.url,
         head_sha=pr_head,
         head_branch=pr.headRefName or "",
-        base_branch=pr.baseRefName or "",
-        ready=not reasons,
+        base_branch=pr.baseRefName,
+        ready=not reasons and not behind,
+        needs_update=behind,
+        base_sha=pr.baseRefOid or "",
         pending=bool(pending_reasons) and not terminal_pr_issue,
         reasons=reasons,
     )
 
 
-def _eval_pr_readiness(checkout: Path, pr: _PrView, head: str) -> PrReadiness:
+def _eval_pr_readiness(
+    checkout: Path, pr: _PrView, head: str, *, after_update: bool = False
+) -> PrReadiness:
     """Evaluate PR readiness, allowing `UNSTABLE` when every required check passes."""
-    readiness = _eval_readiness(pr, head)
+    readiness = _eval_readiness(pr, head, after_update=after_update)
     merge_state = (pr.mergeStateStatus or "").strip().upper()
     if (
         not readiness.ready
         and not readiness.pending
-        and merge_state == "UNSTABLE"
+        and merge_state in ("UNSTABLE", "BEHIND")
+        and not readiness.needs_update
         and pr.state == "OPEN"
         and not pr.isDraft
         and (pr.headRefOid or "") == head
@@ -800,9 +1001,13 @@ def _eval_pr_readiness(checkout: Path, pr: _PrView, head: str) -> PrReadiness:
     return readiness
 
 
-def pr_readiness(checkout: Path, head: str, pr_number: int | None = None) -> PrReadiness:
+def pr_readiness(
+    checkout: Path, head: str, pr_number: int | None = None, *, after_update: bool = False
+) -> PrReadiness:
     """Inspect PR state, head SHA, mergeability, and checks via `gh pr view`."""
-    return _eval_pr_readiness(checkout, _view_pr(checkout, pr_number), head)
+    return _eval_pr_readiness(
+        checkout, _view_pr(checkout, pr_number), head, after_update=after_update
+    )
 
 
 def wait_for_readiness(
@@ -813,23 +1018,33 @@ def wait_for_readiness(
     poll_seconds: float,
     timeout_seconds: float,
     check_stop: Callable[[], None] | None = None,
+    after_update: bool = False,
 ) -> PrReadiness:
     """Poll PR readiness while checks or mergeability are pending, up to timeout."""
     if timeout_seconds <= 0:
         with _retry.stop_check.set(check_stop), _retry.attempt_limit.set(1):
-            return pr_readiness(checkout, head, pr_number=pr_number)
-    deadline = min(_retry.deadline.get(), time.monotonic() + timeout_seconds)
+            return pr_readiness(checkout, head, pr_number=pr_number, after_update=after_update)
+    now = time.monotonic()
+    deadline = min(_retry.deadline.get(), now + timeout_seconds)
+    registration_end = now + _CHECK_REGISTRATION_SECONDS if after_update else now
     with _retry.stop_check.set(check_stop), _retry.deadline.set(deadline):
-        readiness = pr_readiness(checkout, head, pr_number=pr_number)
+        readiness = pr_readiness(checkout, head, pr_number=pr_number, after_update=after_update)
         while readiness.pending:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            now = time.monotonic()
+            if now >= deadline:
                 break
-            _retry.interruptible_sleep(min(max(0.0, poll_seconds), remaining), check_stop)
+            # Re-evaluate ambiguous BLOCKED once the registration window closes.
+            wake = min(deadline, registration_end) if now < registration_end else deadline
+            _retry.interruptible_sleep(min(max(0.0, poll_seconds), wake - now), check_stop)
             if time.monotonic() >= deadline:
                 break
             try:
-                readiness = pr_readiness(checkout, head, pr_number=pr_number)
+                readiness = pr_readiness(
+                    checkout,
+                    head,
+                    pr_number=pr_number,
+                    after_update=time.monotonic() < registration_end,
+                )
             except _TransientGitHubError:
                 if time.monotonic() < deadline:
                     raise
@@ -1040,24 +1255,20 @@ def post_pr_comment_reply(checkout: Path, pr_number: int, comment: PrComment, bo
     return _retry.retry_external(f"post PR #{pr_number} reply", post_reply, reconcile=find_reply)
 
 
-def _reconcile_pr_view(checkout: Path, pr_view: _PrView, pr: int, head: str) -> MergeResult | None:
-    """Return a merged/readiness_changed MergeResult from `gh pr view`, or None if ready."""
-    if pr_view.state == "MERGED" and pr_view.headRefOid == head:
+type MergeOutcome = MergeResult | PrReadiness | tuple[PrComment, ...]
+
+
+def merge_readiness(checkout: Path, expected: PrReadiness) -> MergeResult | PrReadiness:
+    """Recognize a merge that already succeeded, including after a lost response."""
+    pr, head = expected.pr_number, expected.head_sha
+    view = _view_pr(checkout, pr)
+    live = _eval_pr_readiness(checkout, view, head)
+    expected.require_same_pr(live)
+    if view.state == "MERGED" and live.head_sha == head:
         return MergeResult(
-            status="merged",
-            pr_number=pr,
-            head_sha=head,
-            merge_commit_sha=pr_view.merge_commit_sha,
+            status="merged", pr_number=pr, head_sha=head, merge_commit_sha=view.merge_commit_sha
         )
-    readiness = _eval_pr_readiness(checkout, pr_view, head)
-    if not readiness.ready:
-        return MergeResult(
-            status="readiness_changed",
-            pr_number=pr,
-            head_sha=head,
-            reasons=readiness.reasons,
-        )
-    return None
+    return live
 
 
 def _resolve_merge_method(checkout: Path, preferred: MergeMethodPreference) -> MergeMethod:
@@ -1081,39 +1292,47 @@ def _resolve_merge_method(checkout: Path, preferred: MergeMethodPreference) -> M
     raise GitHubError(f"Repository in {checkout} does not allow squash, merge, or rebase merges")
 
 
+def _require_local_head(checkout: Path, expected: PrReadiness) -> None:
+    _require_clean_checkout(checkout)
+    head = expected.head_sha
+    if head_sha(checkout) != head or current_branch(checkout) != expected.head_branch:
+        raise GitHubError(f"Local branch no longer matches PR #{expected.pr_number} at {head}")
+
+
 def merge_pr_exact_head(
     checkout: Path,
-    pr: int,
-    head: str,
     *,
+    expected: PrReadiness,
     merge_method: MergeMethodPreference = "auto",
     expected_comment_keys: frozenset[tuple[str, str]],
     excluded_reply_ids: Mapping[PrCommentKind, Collection[int]],
-) -> tuple[MergeResult, tuple[PrComment, ...] | None]:
-    """Idempotently verify readiness and merge exact head via `gh pr merge`."""
+) -> MergeOutcome:
+    """Return the merge, the blocking readiness snapshot, or changed feedback."""
 
-    def check_inputs() -> tuple[MergeResult, tuple[PrComment, ...] | None] | None:
-        if result := _reconcile_pr_view(checkout, _view_pr(checkout, pr), pr, head):
-            return result, None
-        comments = fetch_pr_comments(checkout, pr, excluded_reply_ids=excluded_reply_ids)
-        if frozenset(c.key for c in comments) - expected_comment_keys:
-            return (
-                MergeResult(
-                    status="readiness_changed",
-                    pr_number=pr,
-                    head_sha=head,
-                    reasons=("PR feedback changed since readiness check",),
-                ),
-                comments,
-            )
-        return None
+    pr, head = expected.pr_number, expected.head_sha
+
+    def check_inputs() -> MergeOutcome | None:
+        live = merge_readiness(checkout, expected)
+        if isinstance(live, MergeResult):
+            return live
+        # A merge and an automatic branch update both require unchanged feedback.
+        if live.eligible:
+            comments = fetch_pr_comments(checkout, pr, excluded_reply_ids=excluded_reply_ids)
+            if not expected_comment_keys.issuperset(feedback_keys(comments)):
+                return comments
+        return None if live.ready else live
 
     if (result := check_inputs()) is not None:
         return result
     resolved_method = _resolve_merge_method(checkout, merge_method)
     args = ("pr", "merge", str(pr), f"--{resolved_method}", "--match-head-commit", head)
 
-    def merge() -> tuple[MergeResult, tuple[PrComment, ...] | None]:
+    def merge() -> MergeOutcome:
+        _require_local_head(checkout, expected)
+        # The head guard alone cannot detect a retarget during feedback or method lookup.
+        live = merge_readiness(checkout, expected)
+        if isinstance(live, MergeResult) or not live.ready:
+            return live
         proc = _run_command(checkout, "gh", args, check=False, external=True)
         if proc.returncode:
             detail = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
@@ -1122,13 +1341,13 @@ def merge_pr_exact_head(
             # leaves the rejection in effect, even if the lookup failed transiently.
             try:
                 with _retry.attempt_limit.set(1):
-                    result = _reconcile_pr_view(checkout, _view_pr(checkout, pr), pr, head)
+                    result = check_inputs()
             except GitHubError as exc:
                 raise rejection from exc
             if result is not None:
-                return result, None
+                return result
             raise rejection
-        return MergeResult(status="merged", pr_number=pr, head_sha=head), None
+        return MergeResult(status="merged", pr_number=pr, head_sha=head)
 
     return _retry.retry_external(f"merge PR #{pr}", merge, reconcile=check_inputs)
 

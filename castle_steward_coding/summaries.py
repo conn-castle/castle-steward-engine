@@ -250,7 +250,15 @@ def check_readiness(state: models.ShipStateBase, update: dict[str, Any]) -> Node
     pr: models.PullRequest = update["pr"]
     readiness = pr.current.readiness
     assert readiness is not None
-    status = "Ready" if readiness.ready else "Pending" if readiness.pending else "Not ready"
+    status = (
+        "Awaiting branch update"
+        if readiness.needs_update
+        else "Ready"
+        if readiness.ready
+        else "Pending"
+        if readiness.pending
+        else "Not ready"
+    )
     settled = readiness.ready and not readiness.pending
     open_comments = len(state.open_pr_comments(update["pr_comments"]))
     return _pr_summary(
@@ -263,13 +271,14 @@ def check_readiness(state: models.ShipStateBase, update: dict[str, Any]) -> Node
 
 
 def refresh_pr_comments(state: models.ShipStateBase, update: dict[str, Any]) -> NodeSummary:
-    attempt: models.PrAttempt = update["pr"].current
-    assert attempt.readiness is not None
-    live_head = attempt.readiness.head_sha
+    assert state.pr is not None
+    live_head = update["pr"].current.head_sha
     open_comments = len(state.open_pr_comments(update["pr_comments"]))
     return _summary(
         _plural(open_comments, "open comment"),
-        f"**PR head changed** to {_sha(live_head)}" if live_head != attempt.head_sha else None,
+        f"**PR head changed** to {_sha(live_head)}"
+        if live_head != state.pr.current.head_sha
+        else None,
     )
 
 
@@ -289,7 +298,8 @@ def resolve_pr_feedback(
 ) -> NodeSummary | None:
     if not result.responses:
         head = github.head_sha(state.workdir)
-        prior_head = revision_of(state).head_sha
+        assert state.pr is not None
+        prior_head = state.pr.current.head_sha
         if head == prior_head:
             return _summary("no comment replies")
         return _summary(_sha(head), _diff(github.diff_stats(state.workdir, prior_head, head)))
@@ -305,7 +315,11 @@ def resolve_pr_feedback(
 
 def merge_exact_head(_state: models.ShipStateBase, update: dict[str, Any]) -> NodeSummary:
     merge: github.MergeResult = update["pr"].current.merge
-    status = "Merged" if merge.status == "merged" else "Readiness changed"
+    status = {
+        "merged": "Merged",
+        "readiness_changed": "Readiness changed",
+        "recheck_required": "Recheck required",
+    }[merge.status]
     merged_at = merge.merge_commit_sha
     sha = f"`merge {merged_at[:7]}`" if merged_at else _sha(merge.head_sha)
     return _summary(f"**{status}**", sha, **_reasons("Merge details", merge.reasons))
