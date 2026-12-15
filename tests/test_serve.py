@@ -28,6 +28,7 @@ from castle_steward_engine import (
     EngineError,
     Graph,
     JobDir,
+    JobInfo,
     JobLabel,
     JobStateError,
     Phase,
@@ -38,7 +39,7 @@ from castle_steward_engine import (
     waits,
 )
 from castle_steward_engine.serve import build_allowed_hosts, create_app, validate_bind_host
-from castle_steward_engine.status import DesiredState
+from castle_steward_engine.status import CheckpointSummary, DesiredState
 from tests.conftest import init_repo
 
 
@@ -760,7 +761,7 @@ def test_supervisor_other_version_spawning_and_isolation(tmp_path: Path) -> None
     from contextlib import closing
     from typing import Any
 
-    from castle_steward_engine.status import CheckpointSummary, TurnStatus
+    from castle_steward_engine.status import TurnStatus
     from castle_steward_engine.store import Store, TurnRecord
 
     st, wf, spawned = tmp_path / "st", _wait_workflow(), []
@@ -851,3 +852,106 @@ def test_supervisor_other_version_spawning_and_isolation(tmp_path: Path) -> None
         dev_j = _mk(sup.store, "old", "1.0.0")
         sup._try_spawn(dev_j)
         assert "1.0.0" in (sup.store.get_job(dev_j).last_error or "")
+
+
+@pytest.mark.parametrize("stop", ["pause", "failure"])
+def test_serialized_steps_park_and_resume_in_fifo_order(
+    tmp_path: Path, stop: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+
+    def step(state: _DemoState, job: JobInfo) -> dict[str, str]:
+        assert job.step_started_at is not None
+        calls.append(state.input.name)
+        return {"answer": "done"}
+
+    handoff: list[bool] = []
+
+    def summarize(state: _DemoState, _update: dict[str, object]) -> None:
+        if state.input.name == "4":
+            handoff.append(sup.store.waiting_in_queue(jobs[2]))
+
+    def finish(state: _DemoState, _job: JobInfo) -> dict[str, str]:
+        if state.input.name == "4":
+            handoff.append(sup.store.waiting_in_queue(jobs[2]))
+        return {}
+
+    graph: Graph[_DemoState] = Graph()
+    graph.step("publish", step, serialize_by=lambda s: "repo/main", summary=summarize).entry(
+        "publish"
+    ).edge("publish", "finish")
+    graph.step("finish", finish).edge("finish", END)
+    workflow = Workflow(
+        name="demo",
+        input=_DemoInput,
+        state=_DemoState,
+        graph=graph,
+        label=lambda inp: JobLabel(group="group", title=inp.name),
+    )
+
+    def spawn(job_id: UUID) -> _FakeHandle:
+        assert sup.engine.run(job_id).phase == Phase.COMPLETED
+        return _FakeHandle(0)
+
+    sup = Supervisor(
+        tmp_path,
+        max_runners=1,
+        poll_interval_seconds=60,
+        workflows={"demo": workflow},
+        spawner=spawn,
+    )
+    try:
+        first_job = sup.engine.start("demo", {"name": "0"}).job_id
+        with sup.store.job_lock(first_job):
+            assert sup.store.start_queue_turn(first_job, "holder", "repo/main") is not None
+            jobs = [sup.engine.start("demo", {"name": str(i)}).job_id for i in range(1, 6)]
+            # Reach the step in the opposite order to job creation.
+            for jid in reversed(jobs):
+                assert sup.engine.run(jid).phase == Phase.QUEUED
+                assert not any(e.type == "step_started" for e in sup.engine.events(jid))
+            sup.engine.pause(jobs[-1])
+            sup.engine.resume(jobs[-1])
+            assert sup.engine.run(jobs[-1]).phase == Phase.QUEUED
+            if stop == "pause":
+                sup.engine.pause(first_job)
+            else:
+                sup.store.set_last_error(first_job, "runner failed")
+            sup.poll_once()
+            assert not calls
+        if stop == "failure":
+            # A failed status refresh must not keep the turn through the next step.
+            save = sup.store.save_checkpoint_summary
+
+            def unreliable_save(job_id: UUID, summary: CheckpointSummary) -> None:
+                if summary.next_nodes == ["finish"]:
+                    raise RuntimeError("summary unavailable")
+                save(job_id, summary)
+
+            monkeypatch.setattr(sup.store, "save_checkpoint_summary", unreliable_save)
+        for _ in range(5):
+            sup.poll_once()
+        assert calls == ["4", "3", "2", "1", "5"]
+        assert handoff == [True, False]
+    finally:
+        sup.stop()
+
+
+def test_stopping_runner_does_not_mask_wakeup_on_another_key(tmp_path: Path) -> None:
+    from castle_steward_engine.store import Store
+
+    store = Store(tmp_path)
+    try:
+        a, b, c = [
+            store.create_job(uuid4(), workflow="demo", input_json="{}").job_id for _ in range(3)
+        ]
+        with store.job_lock(a):
+            assert store.start_queue_turn(a, "a", "one")
+            assert store.start_queue_turn(b, "b", "two")
+            assert store.start_queue_turn(c, "c", "two") is None
+            store.set_last_error(a, "failed while unwinding")
+            assert not store.advance_queues()
+            store.release_completed_step(b, ())
+            assert store.advance_queues()
+            assert store.start_queue_turn(c, "c", "two")
+    finally:
+        store.close()

@@ -270,6 +270,8 @@ def _pr_decision_copy(
     heading = (
         "Needs your judgment before merging"
         if verdict.decision == "request_human_approval"
+        else "Ready for a branch update"
+        if readiness.needs_update
         else "Ready to merge"
     )
     question = (
@@ -281,6 +283,8 @@ def _pr_decision_copy(
 
 
 def _merge_button_label(readiness: github.PrReadiness) -> str:
+    if readiness.needs_update:
+        return "Update branch and merge when checks pass"
     if readiness.ready:
         return "Merge PR"
     if readiness.pending:
@@ -353,7 +357,7 @@ def ask_pr_decision(state: models.ShipStateBase) -> waits.QuestionsWait:
 
 def on_pr_decision(state: models.ShipStateBase, reply: waits.QuestionsReply) -> dict[str, Any]:
     """Record the human PR decision and the exact snapshot it certified."""
-    pr = _require_pr(state)
+    _, _, readiness = _require_pr_readiness(state)
     cfg = setup_of(state).config
     answer = reply.answers[0]
     assert answer.choice is not None
@@ -362,8 +366,9 @@ def on_pr_decision(state: models.ShipStateBase, reply: waits.QuestionsReply) -> 
         "pr_decisions": [
             models.PrDecisionRecord(
                 revision=state.revision,
-                attempt=len(pr.attempts),
-                head_sha=pr.current.head_sha,
+                head_sha=readiness.head_sha,
+                target=readiness.target,
+                fix_round=state.pr_fix_rounds,
                 comment_keys=tuple(c.key for c in state.pr_comments),
                 cause=state.repair_cause(),
                 action=action,

@@ -369,6 +369,7 @@ class Engine:
     def _persist_checkpoint_state(
         self, job_id: UUID, workflow: Workflow, snapshot: StateSnapshot
     ) -> None:
+        self.store.release_completed_step(job_id, [t.id for t in snapshot.tasks])
         self._prune_stale_waits(job_id, snapshot)
         summary = _summarize_checkpoint(workflow, snapshot, job_id=job_id)
         self.store.save_checkpoint_summary(job_id, summary)
@@ -730,6 +731,8 @@ class Engine:
                     control=control,
                     stream_mode="checkpoints",
                 ):
+                    # Queue ownership follows the checkpoint even if the summary fails.
+                    self.store.release_completed_step(job_id, [t["id"] for t in chunk["tasks"]])
                     self._save_streamed_summary(job_id, workflow, chunk)
             except GraphDrained as exc:
                 drain_reason = exc.reason

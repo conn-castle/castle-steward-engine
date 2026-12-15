@@ -185,6 +185,8 @@ def step_resolve_ship_setup(state: models.ShipState, job: JobInfo) -> dict[str, 
     _require_ignored_mirror(checkout, config, job)
     head = github.head_sha(checkout)
     probed = github.probe_ship_pr(checkout, expected_head=head, expected_pr=state.input.pr_number)
+    if probed is not None:
+        head = probed.head
     assignment = routing.assign_agents(
         difficulty=state.input.difficulty,
         policy=config.routing,
@@ -199,8 +201,11 @@ def step_resolve_ship_setup(state: models.ShipState, job: JobInfo) -> dict[str, 
         "revisions": (models.CodeRevision(base_sha=head, head_sha=head),),
     }
     if probed is not None:
-        pr_num, pr_head = probed
-        update["pr"] = models.PullRequest.ship(None, number=pr_num, head_sha=pr_head)
+        update["pr"] = models.PullRequest(
+            number=probed.number,
+            attempts=(models.PrAttempt(head_sha=head),),
+            updates=probed.updates,
+        )
     return update
 
 

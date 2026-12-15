@@ -250,6 +250,8 @@ class Supervisor:
             return False
         if job.last_error is not None or self.store.is_running(job.job_id):
             return False
+        if self.store.waiting_in_queue(job.job_id):
+            return False
         waits = self.store.list_waits(job.job_id)
         unanswered = [wait for wait in waits if wait.answered_at is None]
         if not unanswered or self.store.list_active_turns(job.job_id):
@@ -394,7 +396,7 @@ class Supervisor:
             self._finalize_if_abandoning(job_id)
 
         latest_event = self.store.latest_event_id()
-        if finished or latest_event > self._scheduled_event_id:
+        if self.store.advance_queues() or finished or latest_event > self._scheduled_event_id:
             self._scheduled_event_id = latest_event
             self._schedule_runnable()
         self._sync_events_and_notify(force=bool(finished) or retired_drained)
