@@ -499,8 +499,6 @@ def require_manual_agent(
     """Reject an explicit agent choice that cannot run exactly as specified."""
     resolve_agent(spec, available)  # Rejects an unavailable agent or one without session_mcp.
     avail = available[spec.agent]
-    if avail.model_supported is False and spec.model is not None:
-        raise ValueError(f"Agent {spec.agent!r} does not support model selection")
     if avail.reasoning_effort_supported is False and spec.reasoning_effort is not None:
         raise ValueError(f"Agent {spec.agent!r} does not support reasoning_effort")
     if avail.reasoning_effort_supported and spec.reasoning_effort is None:

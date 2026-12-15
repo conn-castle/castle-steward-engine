@@ -573,7 +573,6 @@ def test_require_manual_agent_rejects_choices_that_cannot_run_as_specified() -> 
     available = {
         "codex": AvailableAgent(
             agent="codex",
-            model_supported=True,
             reasoning_effort_supported=True,
             session_mcp=True,
             session_skills=True,
@@ -581,7 +580,6 @@ def test_require_manual_agent_rejects_choices_that_cannot_run_as_specified() -> 
         "antigravity": AvailableAgent(
             agent="antigravity", reasoning_effort_supported=False, session_mcp=True
         ),
-        "fixed": AvailableAgent(agent="fixed", model_supported=False, session_mcp=True),
         "no-mcp": AvailableAgent(agent="no-mcp", session_mcp=False),
     }
     codex = AgentSpec(agent="codex", model="gpt-6.2-sol", reasoning_effort="high")
@@ -595,7 +593,6 @@ def test_require_manual_agent_rejects_choices_that_cannot_run_as_specified() -> 
     for spec, quota, needs_skills, pattern in (
         (AgentSpec(agent="grok", model="grok-4.7"), _quota(), False, "'grok' is unavailable"),
         (AgentSpec(agent="no-mcp", model="m"), _quota(), False, "lacks session_mcp"),
-        (AgentSpec(agent="fixed", model="m"), _quota(), False, "does not support model"),
         (
             neon.model_copy(update={"reasoning_effort": "high"}),
             _quota(),

@@ -168,10 +168,10 @@ stew-engine rollback
         "branch_name": "feat/deploy-dry-run"
       },
       "orchestrator": {"agent": "antigravity", "model": "gemini-4-neon-high"},
-      "coder": {"agent": "codex", "model": "gpt-6.2-sol", "reasoning_effort": "high"},
+      "coder": {"agent": "codex", "model": "gpt-6.3-astra", "reasoning_effort": "high"},
       "reviewers": [
         {"agent": "claude", "model": "opus", "reasoning_effort": "high"},
-        {"agent": "grok", "model": "grok-4.7", "reasoning_effort": "xhigh"}
+        {"agent": "antigravity", "model": "gemini-4-neon-high"}
       ],
       "simplifier": null
     }

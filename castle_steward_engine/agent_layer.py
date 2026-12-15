@@ -492,7 +492,6 @@ class AgentLayer:
                 agent=entry.agent,
                 default_model=entry.model.configured.strip() or None,
                 default_reasoning_effort=entry.reasoning_effort.configured.strip() or None,
-                model_supported=entry.model.supported,
                 reasoning_effort_supported=entry.reasoning_effort.supported,
                 session_mcp=entry.session_mcp_servers.supported,
                 session_skills=entry.session_skills.supported,
