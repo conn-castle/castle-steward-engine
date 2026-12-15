@@ -85,7 +85,6 @@ class ServeSettings(BaseSettings):
     poll_interval_seconds: float = Field(default=0.25, gt=0)
     allowed_hosts: tuple[str, ...] = ()
     allow_non_loopback: bool = False
-    skills_dir: Path | None = None
     device_name: str | None = None
     allowed_origins: tuple[str, ...] = ()
     allowed_origin_regex: str | None = None
@@ -661,11 +660,7 @@ def create_app(
 ) -> Starlette:
     """Construct the Starlette ASGI app backed by a running `Supervisor`."""
     _require_built_ui()
-    bridge = (
-        review_bridge
-        if review_bridge is not None
-        else ReviewBridge(supervisor, skills_dir=settings.skills_dir)
-    )
+    bridge = review_bridge if review_bridge is not None else ReviewBridge(supervisor)
     device_name = (settings.device_name or "").strip() or socket.gethostname().split(".", 1)[0]
     handlers = _ApiHandlers(
         supervisor, bridge, batch_size=sse_replay_batch_size, device_name=device_name
@@ -799,7 +794,7 @@ def serve(
         installed_version=installed_version,
         install_root=install_root,
     ) as supervisor:
-        bridge = ReviewBridge(supervisor, skills_dir=settings.skills_dir)
+        bridge = ReviewBridge(supervisor)
         app = create_app(supervisor, settings=settings, review_bridge=bridge)
         config = uvicorn.Config(
             app,

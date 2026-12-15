@@ -225,9 +225,12 @@ def test_real_stdio_mcp_server_smoke(tmp_path: Path) -> None:
 def test_serve_cross_device_cli_overrides() -> None:
     from castle_steward_engine.cli import _build_parser, _serve_overrides
 
+    # `--skills-dir` stays accepted for existing service commands but never reaches settings.
     parsed = _build_parser().parse_args(
         [
             "serve",
+            "--skills-dir",
+            "/stale/skills",
             "--device-name",
             "workstation",
             "--allow-origin",

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -13,6 +14,7 @@ import tomllib
 import urllib.request
 from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin, urlsplit
 
 import pytest
 
@@ -44,11 +46,22 @@ def _rec(s: St, j: JobInfo) -> dict[str, object]:
     }))
     return {}
 
+def _ask(s: St):
+    path = Path(s.input.name)
+    if path.suffix == ".patch":
+        return waits.CodeReviewWait(question="Review", diff=waits.PatchFile(path=path))
+    if path.suffix == ".html":
+        return waits.HtmlReviewWait(question="Review", page=waits.File(path=path))
+    return waits.QuestionsWait(questions=(waits.Question(prompt=s.input.name),))
+
+def _answer(_s, r):
+    if isinstance(r, waits.QuestionsReply):
+        return {"answer": r.answers[0].text}
+    return {"answer": f"{r.approved}:{r.summary}"}
+
 _g: Graph[St] = Graph()
 _g.wait(
-    "ask",
-    ask=lambda s: waits.QuestionsWait(questions=(waits.Question(prompt=s.input.name),)),
-    then=lambda _s, r: {"answer": r.answers[0].text},
+    "ask", ask=_ask, then=_answer,
 ).step("rec", _rec).entry("ask").edge("ask", "rec").edge("rec", END)
 WORKFLOW = Workflow(
     name="smoke-wait", input=In, state=St, graph=_g,
@@ -65,7 +78,10 @@ def _run(cmd: list[str], *, env: dict[str, str], cwd: Path | None = None) -> str
 
 def _http(method: str, url: str, body: dict[str, Any] | None = None) -> tuple[int, str]:
     data = json.dumps(body).encode("utf-8") if body is not None else None
-    headers = {"Content-Type": "application/json"} if data is not None else {}
+    headers = {}
+    if data is not None:
+        parts = urlsplit(url)
+        headers = {"Content-Type": "application/json", "Origin": f"{parts.scheme}://{parts.netloc}"}
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     with _OPENER.open(req, timeout=10.0) as resp:
         return int(resp.status), resp.read().decode("utf-8")
@@ -112,6 +128,27 @@ def _wait_phase(base: str, job_id: str, expected: str) -> dict[str, Any]:
     pytest.fail(f"job {job_id} did not reach {expected!r}; last={last!r}")
 
 
+def _submit_review(base: str, target: Path) -> None:
+    """Submit through the installed tool and verify the workflow received the verdict."""
+    st, raw = _http(
+        "POST", f"{base}/api/jobs", {"workflow": "smoke-wait", "input": {"name": str(target)}}
+    )
+    assert st == 201
+    job_id = json.loads(raw)["job_id"]
+    job_url = f"{base}/api/jobs/{job_id}"
+    wait_id = _wait_phase(base, job_id, "waiting")["pending_waits"][0]["wait_id"]
+    url = json.loads(_http("POST", f"{job_url}/waits/{wait_id}/open-review", {})[1])["url"]
+    if target.suffix == ".html":
+        # The HTML overlay embeds its per-session submission endpoint in the page.
+        endpoint = re.search(r'const endpoint = "(/[^"]+)"', _http("GET", url)[1])
+        assert endpoint is not None
+        url = urljoin(url, endpoint[1] + "/")
+    assert _http("POST", url + "submit", {"approved": True, "summary": target.name})[0] == 200
+    _wait_phase(base, job_id, "completed")
+    raw = _http("GET", f"{job_url}/artifacts/runner.json")[1]
+    assert json.loads(raw)["answer"] == f"True:{target.name}"
+
+
 def test_packaged_wheel_install_script_cli_and_cross_version_auto_update(tmp_path: Path) -> None:
     smoke_dir_raw = os.environ.get("STEW_ENGINE_SMOKE_DIR")
     if not smoke_dir_raw:
@@ -129,6 +166,12 @@ def test_packaged_wheel_install_script_cli_and_cross_version_auto_update(tmp_pat
     for d in (home, xdg, work, tmp_dir):
         d.mkdir()
     _write_smoke_plugin(plugin_dir)
+    # Both tools must work even when the service points at broken external copies.
+    stale = tmp_path / "stale-skills"
+    for kind, script in (("code", "code_review.py"), ("html", "html_review.mjs")):
+        scripts = stale / f"request-human-{kind}-review/scripts"
+        scripts.mkdir(parents=True)
+        (scripts / script).write_text("invalid script")
     install_root = (xdg / "castle-steward-engine").resolve()
     env = {
         "PATH": os.environ.get("PATH", os.defpath),
@@ -171,6 +214,8 @@ def test_packaged_wheel_install_script_cli_and_cross_version_auto_update(tmp_pat
         "--state-dir",
         str(tmp_path / "state"),
         "serve",
+        "--skills-dir",
+        str(stale),
         "--host",
         "127.0.0.1",
         "--port",
@@ -228,6 +273,13 @@ def test_packaged_wheel_install_script_cli_and_cross_version_auto_update(tmp_pat
             assert _http("POST", f"{base}/api/jobs/{jid}/waits/{wid}/reply", reply)[0] == 200
         _wait_phase(base, job_a, "completed")
         _wait_phase(base, job_b, "completed")
+
+        patch = work / "smoke.patch"
+        patch.write_text("--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-1\n+2\n")
+        _submit_review(base, patch)
+        page = work / "smoke.html"
+        page.write_text("<html><head></head><body><h1>Smoke</h1></body></html>")
+        _submit_review(base, page)
 
         for jid, ver, ans in ((job_a, ver_n, "from-a"), (job_b, ver_n1, "from-b")):
             info = json.loads(_http("GET", f"{base}/api/jobs/{jid}/artifacts/runner.json")[1])

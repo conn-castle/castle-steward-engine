@@ -174,7 +174,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--skills-dir",
         type=Path,
         default=None,
-        help="Override directory containing request-human-code-review / request-human-html-review",
+        help="Ignored; Engine always uses the review tools bundled with this release",
     )
     serve_parser.add_argument(
         "--device-name",
@@ -353,7 +353,6 @@ def _serve_overrides(args: argparse.Namespace) -> dict[str, Any]:
         ("port", "port"),
         ("max_runners", "max_runners"),
         ("poll_interval", "poll_interval_seconds"),
-        ("skills_dir", "skills_dir"),
         ("device_name", "device_name"),
         ("allowed_origin_regex", "allowed_origin_regex"),
     )
@@ -385,6 +384,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "serve":
+        if args.skills_dir is not None:
+            print(
+                f"warning: ignoring --skills-dir {args.skills_dir}; "
+                "Engine uses the review tools bundled with this release",
+                file=sys.stderr,
+            )
         try:
             from castle_steward_engine.job_dir import default_state_dir
             from castle_steward_engine.serve import ServeSettings, serve

@@ -20,16 +20,22 @@ ui-build:                  ## build the web dashboard into castle_steward_engine
 ui-check:                  ## check generated types, type-check, test, and build the web dashboard
 	pnpm --dir web run check
 
-wheel: ui-build            ## build a standalone wheel with bundled UI, requirements lock, and Python pin
-	@set -eu; trap 'rm -rf build castle_steward_engine/_install_meta' EXIT; \
-	rm -rf build castle_steward_engine/_install_meta; \
+wheel: ui-build            ## build a standalone wheel with bundled UI, review tools, requirements lock, and Python pin
+	@set -eu; tools=castle_steward_engine/_review_tools; \
+	cleanup() { rm -rf build castle_steward_engine/_install_meta "$$tools"; }; \
+	trap cleanup EXIT; cleanup; \
 	mkdir -p castle_steward_engine/_install_meta; \
+	for skill in request-human-code-review request-human-html-review; do \
+		mkdir -p "$$tools/$$skill"; \
+		cp -R ".agent-layer/skills-imported/$$skill/scripts" "$$tools/$$skill/"; \
+	done; \
+	find "$$tools" -name __pycache__ -prune -exec rm -rf {} +; \
 	uv export --frozen --no-dev --no-emit-project -o castle_steward_engine/_install_meta/requirements.txt; \
 	printf '%s\n' '$(PYTHON_VERSION)' > castle_steward_engine/_install_meta/python-version.txt; \
 	STEW_ENGINE_BUILD_VERSION="$(or $(STEW_ENGINE_BUILD_VERSION),0.1.0.dev$$(date -u +%Y%m%d%H%M%S))" \
 	uv build --wheel --out-dir "$(WHEEL_OUT_DIR)"
 
-wheel-smoke:               ## build N and N+1 wheels in temp dirs and smoke-test install.sh, auto-update, CLI, and HTTP/UI
+wheel-smoke:               ## build N and N+1 wheels in temp dirs and smoke-test install.sh, auto-update, CLI, HTTP/UI, and bundled reviews
 	@set -eu; tmp="$$(mktemp -d)"; tmp_next="$$(mktemp -d)"; trap 'rm -rf "$$tmp" "$$tmp_next"' EXIT; \
 	ts="$$(date -u +%Y%m%d%H%M%S)"; \
 	$(MAKE) wheel WHEEL_OUT_DIR="$$tmp" STEW_ENGINE_BUILD_VERSION="0.1.0.dev$${ts}"; \
