@@ -440,14 +440,17 @@ def reassign_reviewers(
     require_reviewer_skills: bool = False,
     rng: random.Random | None = None,
 ) -> ReassignmentResult:
-    """Replace blocked or burned reviewer slots via `fill_agent_shortfall` (>= 2 guarantee)."""
+    """Replace unusable or burned reviewer slots via `fill_agent_shortfall` (>= 2 guarantee)."""
     burned = set(burned_agents)
     done = set(completed_profiles)
+    reviewer_available = filter_for_skills(
+        "reviewer", available, required=require_reviewer_skills, min_count=0
+    )
     surviving: list[AssignedReviewer] = []
     removed: list[AssignedReviewer] = []
     for rev in assignment.reviewers:
         if rev.profile not in done and (
-            rev.agent.agent in burned or quota.for_spec(rev.agent).blocked
+            rev.agent.agent in burned or not is_usable(rev.agent, reviewer_available, quota)
         ):
             removed.append(rev)
         else:
@@ -455,9 +458,6 @@ def reassign_reviewers(
     if not removed:
         return ReassignmentResult(assignment=assignment)
 
-    reviewer_available = filter_for_skills(
-        "reviewer", available, required=require_reviewer_skills, min_count=0
-    )
     top_tier, secondary_pool = _reviewer_pools(policy)
     used_agents = {
         assignment.coder.agent,
@@ -481,7 +481,7 @@ def reassign_reviewers(
         raise ValueError(
             f"Need at least 2 distinct cross-family reviewers for coder {assignment.coder.agent!r} "
             f"after removing {rem}; found {len(chosen)} ({left}){burned_note} "
-            "(resume once another family is usable, or abandon and run ship)"
+            "(restore credentials or quota and resume to retry, or abandon and run ship)"
         )
 
     replacements = [

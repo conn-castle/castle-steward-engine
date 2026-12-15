@@ -478,10 +478,8 @@ def _reserve_existing_session(
     try:
         reservation = agent_layer.reserve_continue(session.workdir_path, session.al_handle)
     except NoProviderConversationError as exc:
-        can_fresh_start = (
-            latest_turn is not None
-            and not exc.provider_acceptance_unknown
-            and store.is_first_turn_of_session(context.job_id, turn.session, turn_key)
+        can_fresh_start = not exc.provider_acceptance_unknown and store.can_fresh_start_session(
+            context.job_id, turn.session
         )
         if not can_fresh_start:
             raise

@@ -786,6 +786,17 @@ class Store:
             latest = session.exec(select(func.max(EventRecord.id))).one()
             return int(latest or 0)
 
+    def latest_event_seq(self, job_id: UUID, event_type: str) -> int:
+        """Return the highest `seq` for `event_type` on `job_id`, or `0` if none."""
+        with self._read_session() as session:
+            latest = session.exec(
+                select(func.max(EventRecord.seq)).where(
+                    col(EventRecord.job_id) == job_id,
+                    col(EventRecord.type) == event_type,
+                )
+            ).one()
+            return int(latest or 0)
+
     def transition_desired_state(
         self,
         job_id: UUID,
@@ -1002,22 +1013,20 @@ class Store:
         with self._read_session() as session:
             return session.exec(stmt).first() is None
 
-    def is_first_turn_of_session(self, job_id: UUID, session_name: str, turn_key: str) -> bool:
-        """True iff this session has no completed turns and no other turn_key."""
-        stmt = (
-            select(TurnRecord.job_id)
-            .where(
-                col(TurnRecord.job_id) == job_id,
-                col(TurnRecord.session_name) == session_name,
-                or_(
-                    col(TurnRecord.turn_key) != turn_key,
-                    col(TurnRecord.status) == TurnStatus.COMPLETED,
-                ),
-            )
-            .limit(1)
-        )
+    def can_fresh_start_session(self, job_id: UUID, session_name: str) -> bool:
+        """True iff this session has prior turns and none are completed or active."""
         with self._read_session() as session:
-            return session.exec(stmt).first() is None
+            statuses = set(
+                session.exec(
+                    select(TurnRecord.status)
+                    .where(
+                        col(TurnRecord.job_id) == job_id,
+                        col(TurnRecord.session_name) == session_name,
+                    )
+                    .distinct()
+                ).all()
+            )
+        return bool(statuses) and statuses <= {TurnStatus.FAILED, TurnStatus.CANCELLED}
 
     def create_session_and_turn(self, session_record: SessionRecord, turn: TurnRecord) -> None:
         """Atomically record a newly reserved session and its first turn."""

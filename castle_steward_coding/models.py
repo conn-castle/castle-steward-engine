@@ -262,6 +262,7 @@ class CodeReview(BaseModel):
     revision: int = Field(ge=0)  # Code revision index active during review
     head_sha: NonBlankStr  # Reviewed commit SHA
     reviewer: NonBlankStr  # Assigned reviewer profile name (e.g., opus_high, muse)
+    session: NonBlankStr | None = None  # Session name that produced this review (for continuation)
     approved: bool  # Whether the reviewer approved without blocking concerns
     summary: NonBlankStr  # Concise code review summary
     blocking_findings: tuple[Finding, ...] = ()  # Carried still-blocking and newly minted findings
@@ -275,7 +276,7 @@ class CodeReview(BaseModel):
 
 
 class ReviewerFailure(BaseModel):
-    """Recorded runtime failure for one reviewer turn (burns its agent family for this job)."""
+    """Recorded runtime failure for one reviewer turn (excluded until an explicit resume)."""
 
     model_config = _STATE_MODEL_CONFIG
 
@@ -521,7 +522,7 @@ class WorkflowState(BaseModel, ABC):
     code_reviews: AppendList[CodeReview] = Field(default_factory=list)  # Parallel code reviews
     review_failures: AppendList[ReviewerFailure] = Field(
         default_factory=list
-    )  # Runtime reviewer turn failures (burns agent families for this job)
+    )  # Append-only runtime reviewer turn failure history
     finding_responses: AppendList[FindingResponse] = Field(
         default_factory=list
     )  # Coder responses to blocking findings
@@ -581,8 +582,18 @@ class WorkflowState(BaseModel, ABC):
     def code_reviews_for(self, revision: int, head_sha: str) -> list[CodeReview]:
         return [r for r in self.code_reviews if r.revision == revision and r.head_sha == head_sha]
 
-    def burned_reviewer_agents(self) -> frozenset[str]:
+    def failed_reviewer_agents(self) -> frozenset[str]:
         return frozenset(f.agent.agent for f in self.review_failures)
+
+    def reviewer_session(self, reviewer: str) -> str:
+        """Return the session name for `reviewer`, rotating only before its first review."""
+        for review in self.code_reviews:
+            if review.reviewer == reviewer:
+                return review.session or f"reviewer:{reviewer}"
+        prior_failures = sum(1 for f in self.review_failures if f.reviewer == reviewer)
+        if prior_failures:
+            return f"reviewer:{reviewer}:retry-{prior_failures}"
+        return f"reviewer:{reviewer}"
 
     def completed_reviewer_profiles(self, revision: int, head_sha: str) -> frozenset[str]:
         return frozenset(r.reviewer for r in self.code_reviews_for(revision, head_sha))
@@ -882,6 +893,7 @@ class CodeReviewItem(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     reviewer: NonBlankStr  # Assigned reviewer profile name
+    session: NonBlankStr | None = None  # Reviewer session name (None defaults to reviewer:{name})
     agent: AgentSpec  # Reviewer agent configuration
     checkout: Path  # Repository checkout root
     task: NonBlankStr  # Task summary for the reviewer
@@ -894,6 +906,10 @@ class CodeReviewItem(BaseModel):
         FindingStatus, ...
     ] = ()  # Prior deferred/disagreed blockers (read-only)
     allowed_skills: AllowedSkills = None  # Optional reviewer skill allowlist pass-through
+
+    @property
+    def session_name(self) -> str:
+        return self.session or f"reviewer:{self.reviewer}"
 
     def to_review(self, findings: CodeReviewFindings) -> CodeReview:
         prior_by_id = {f.id: f for f in self.prior_findings}
@@ -909,6 +925,7 @@ class CodeReviewItem(BaseModel):
             revision=self.revision,
             head_sha=self.reviewed_head,
             reviewer=self.reviewer,
+            session=self.session_name,
             approved=findings.approved,
             summary=findings.summary,
             blocking_findings=(*carried, *new_findings),

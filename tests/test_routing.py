@@ -420,7 +420,7 @@ def test_assignment_candidates_and_skill_filter_with_unfiltered_available() -> N
             quota=QuotaSnapshot(),
             require_coder_skills=True,
         )
-    # reassign_reviewers keeps original candidates snapshot and returns structured replacements.
+    # reassign_reviewers keeps original candidates snapshot and replaces blocked/unavailable slots.
     reassigned = reassign_reviewers(
         res,
         policy=policy,
@@ -429,6 +429,14 @@ def test_assignment_candidates_and_skill_filter_with_unfiltered_available() -> N
     )
     assert reassigned.assignment.candidates == res.candidates
     assert reassigned.replaced
+    unavail = reassign_reviewers(
+        reassigned.assignment,
+        policy=policy,
+        available=_available("muse"),
+        quota=_quota(),
+        completed_profiles=("neon_high",),
+    )
+    assert [r.profile for r in unavail.assignment.reviewers] == ["neon_high", "opus_high"]
 
     assert "allowed_skills" not in str(exc.value)
     with pytest.raises(ValueError, match="al upgrade"):

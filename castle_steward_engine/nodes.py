@@ -25,6 +25,7 @@ from castle_steward_engine.events import (
     AgentWaitOpenedEvent,
     JobWarningEvent,
     StepEvent,
+    TurnCompletedEvent,
     TurnOutcome,
     WaitOpenedEvent,
 )
@@ -179,6 +180,22 @@ def _raise_if_draining(runtime: Runtime[RunContext]) -> None:
         raise GraphDrained(runtime.drain_reason or DrainReason.PAUSE_REQUESTED)
 
 
+def _failed_turn_agents(
+    context: RunContext, node: str, *, since_last_resume: bool
+) -> frozenset[str]:
+    after_seq = (
+        context.store.latest_event_seq(context.job_id, "job_resumed") if since_last_resume else 0
+    )
+    agents: set[str] = set()
+    for row in context.store.list_job_events(
+        context.job_id, after_seq=after_seq, types=("turn_completed",)
+    ):
+        ev = TurnCompletedEvent.model_validate_json(row.payload_json, extra="ignore")
+        if ev.node == node and ev.outcome in (TurnOutcome.FAILED, TurnOutcome.CANCELLED):
+            agents.add(ev.agent.agent)
+    return frozenset(agents)
+
+
 def _job_info(runtime: Runtime[RunContext], node_name: str) -> JobInfo:
     context = runtime.context
 
@@ -200,6 +217,9 @@ def _job_info(runtime: Runtime[RunContext], node_name: str) -> JobInfo:
         _claim_target_fn=lambda path: context.store.claim_target_path(context.job_id, path),
         _claimed_target_fn=lambda: context.store.claimed_target_path(context.job_id),
         _sync_worktree_fn=context.agent_layer.sync_if_unsynced,
+        _failed_turn_agents_fn=lambda node, since_last_resume: _failed_turn_agents(
+            context, node, since_last_resume=since_last_resume
+        ),
     )
 
 
