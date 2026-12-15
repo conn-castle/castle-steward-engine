@@ -266,10 +266,9 @@ def test_cli_start_refuses_to_migrate_existing_behind_db(
         )
 
 
-def test_cli_start_manual_setup_example_and_rejection(
+def test_cli_start_accepts_readme_manual_setup_example_and_rejects_partial_plan(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    st = tmp_path / "manual-cli"
     manual_setup: dict[str, object] = {
         "assessment": {
             "difficulty": "medium",
@@ -284,25 +283,18 @@ def test_cli_start_manual_setup_example_and_rejection(
         ],
         "simplifier": None,
     }
-    payload = {
-        "task": "Add --dry-run flag to deploy CLI",
-        "checkout": str(tmp_path),
-        "manual_setup": manual_setup,
-    }
-    assert (
-        main(["--state-dir", str(st), "start", "code-and-ship", "--input", json.dumps(payload)])
-        == 0
-    )
-    started = json.loads(capsys.readouterr().out)
-    assert started["workflow"] == "code-and-ship"
 
-    partial = {
-        **payload,
-        "manual_setup": {k: v for k, v in manual_setup.items() if k != "simplifier"},
-    }
-    assert (
-        main(["--state-dir", str(st), "start", "code-and-ship", "--input", json.dumps(partial)])
-        == 1
-    )
+    def _start(manual: dict[str, object]) -> int:
+        payload = {
+            "task": "Add --dry-run flag to deploy CLI",
+            "checkout": str(tmp_path),
+            "manual_setup": manual,
+        }
+        args = ["start", "code-and-ship", "--input", json.dumps(payload)]
+        return main(["--state-dir", str(tmp_path / "st"), *args])
+
+    assert _start(manual_setup) == 0
+    assert json.loads(capsys.readouterr().out)["workflow"] == "code-and-ship"
+    assert _start({k: v for k, v in manual_setup.items() if k != "simplifier"}) == 1
     err = json.loads(capsys.readouterr().err)
     assert err["error"] == "ValidationError" and "simplifier" in err["message"]

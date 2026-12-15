@@ -489,129 +489,27 @@ def reassign_reviewers(
     return ReassignmentResult(assignment=updated, replaced=replaced, dropped_profiles=dropped)
 
 
-def validate_manual_reviewers(coder: AgentSpec, reviewers: Sequence[AgentSpec]) -> None:
-    """Enforce >= 2 distinct cross-family reviewers, none matching `coder.agent`."""
-    if len(reviewers) < 2:
-        raise ValueError(
-            f"manual_setup.reviewers requires at least 2 reviewers, got {len(reviewers)}"
-        )
-    seen: set[str] = set()
-    for idx, reviewer in enumerate(reviewers):
-        if reviewer.agent == coder.agent:
-            raise ValueError(
-                f"manual_setup.reviewers[{idx}] cannot use the same provider as coder "
-                f"({coder.agent!r}); independent cross-family review is required"
-            )
-        if reviewer.agent in seen:
-            raise ValueError(
-                f"Duplicate reviewer provider {reviewer.agent!r} in manual_setup.reviewers; "
-                "every reviewer must use a distinct provider"
-            )
-        seen.add(reviewer.agent)
-
-
-def _check_manual_agent(
-    label: str,
+def require_manual_agent(
     spec: AgentSpec,
-    *,
-    skills_role: str,
-    allowed_skills: tuple[str, ...] | None,
     available: Mapping[str, AvailableAgent],
     quota: QuotaSnapshot,
-) -> list[str]:
-    errors: list[str] = []
-    avail = available.get(spec.agent)
-    if avail is None or not avail.session_mcp:
-        eligible = sorted(k for k, v in available.items() if v.session_mcp)
-        names = ", ".join(eligible) or "(none)"
-        hint = (
-            " — if this repository pins an older Agent Layer (< 1.6.0), run `al upgrade`"
-            if not eligible and available
-            else ""
+    *,
+    needs_skills: bool,
+) -> None:
+    """Reject an explicit agent choice that cannot run exactly as specified."""
+    resolve_agent(spec, available)  # Rejects an unavailable agent or one without session_mcp.
+    avail = available[spec.agent]
+    if avail.model_supported is False and spec.model is not None:
+        raise ValueError(f"Agent {spec.agent!r} does not support model selection")
+    if avail.reasoning_effort_supported is False and spec.reasoning_effort is not None:
+        raise ValueError(f"Agent {spec.agent!r} does not support reasoning_effort")
+    if avail.reasoning_effort_supported and spec.reasoning_effort is None:
+        raise ValueError(f"Agent {spec.agent!r} requires an explicit reasoning_effort")
+    if needs_skills and not avail.session_skills:
+        raise ValueError(
+            f"Agent {spec.agent!r} lacks the session_skills support its role's allowed_skills need"
         )
-        errors.append(
-            f"{label}: agent {spec.agent!r} is unavailable or lacks session_mcp support "
-            f"(eligible: {names}){hint}"
-        )
-        return errors
-
-    if avail.model_supported is False:
-        if spec.model is not None:
-            errors.append(f"{label}: agent {avail.agent!r} does not support model selection")
-    elif spec.model is None:
-        errors.append(f"{label}: agent {avail.agent!r} requires an explicit model")
-
-    requires_reasoning = avail.reasoning_effort_supported is True or (
-        avail.reasoning_effort_supported is None and avail.default_reasoning_effort is not None
-    )
-    if avail.reasoning_effort_supported is False:
-        if spec.reasoning_effort is not None:
-            errors.append(f"{label}: agent {avail.agent!r} does not support reasoning_effort")
-    elif requires_reasoning and spec.reasoning_effort is None:
-        errors.append(
-            f"{label}: agent {avail.agent!r} supports reasoning_effort; "
-            "specify an explicit reasoning_effort"
-        )
-
-    if allowed_skills is not None and not avail.session_skills:
-        errors.append(
-            f"{label}: role {skills_role!r} configures allowed_skills={allowed_skills!r}, "
-            f"but agent {spec.agent!r} does not report session_skills support "
-            "(session_skills=False). Upgrade agent-layer to a version supporting "
-            "per-session skill scoping or leave allowed_skills unset for this role."
-        )
-
     reading = quota.for_spec(spec)
     if reading.blocked:
         reason = f" ({reading.reason})" if reading.reason else ""
-        errors.append(f"{label}: agent {agent_label(spec)!r} is quota-blocked{reason}")
-
-    return errors
-
-
-def resolve_manual_team(
-    *,
-    orchestrator: AgentSpec,
-    coder: AgentSpec,
-    reviewers: Sequence[AgentSpec],
-    simplifier: AgentSpec | None,
-    available: Mapping[str, AvailableAgent],
-    quota: QuotaSnapshot,
-    orchestrator_skills: tuple[str, ...] | None = None,
-    coder_skills: tuple[str, ...] | None = None,
-    reviewer_skills: tuple[str, ...] | None = None,
-) -> tuple[AgentSpec, Assignment]:
-    """Validate every explicit manual agent choice without defaults or substitution."""
-    validate_manual_reviewers(coder, reviewers)
-    checks: list[tuple[str, AgentSpec, str, tuple[str, ...] | None]] = [
-        ("orchestrator", orchestrator, "orchestrator", orchestrator_skills),
-        ("coder", coder, "coder", coder_skills),
-        *([("simplifier", simplifier, "coder", coder_skills)] if simplifier is not None else []),
-        *(
-            (f"reviewers[{idx}]", spec, "reviewer", reviewer_skills)
-            for idx, spec in enumerate(reviewers)
-        ),
-    ]
-    errors = [
-        err
-        for label, spec, skills_role, allowed_skills in checks
-        for err in _check_manual_agent(
-            label,
-            spec,
-            skills_role=skills_role,
-            allowed_skills=allowed_skills,
-            available=available,
-            quota=quota,
-        )
-    ]
-    if errors:
-        raise ValueError("Manual setup invalid: " + "; ".join(errors))
-
-    assignment = Assignment(
-        coder_profile=coder.agent,
-        coder=coder,
-        simplifier_profile=simplifier.agent if simplifier is not None else None,
-        simplifier=simplifier,
-        reviewers=tuple(AssignedReviewer(profile=spec.agent, agent=spec) for spec in reviewers),
-    )
-    return orchestrator, assignment
+        raise ValueError(f"Agent {agent_label(spec)!r} is quota-blocked{reason}")

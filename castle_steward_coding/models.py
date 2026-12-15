@@ -37,7 +37,6 @@ from castle_steward_coding.routing import (
     Difficulty,
     RoutingPolicy,
     _AssignmentBase,
-    validate_manual_reviewers,
 )
 from castle_steward_coding.tools import (
     CodeReviewFindings,
@@ -222,29 +221,33 @@ class _WorkflowInput(_CheckoutInput):
     config: CodingConfigOverrides | None = None
 
 
+def _require_model(spec: AgentSpec) -> AgentSpec:
+    if spec.model is None:
+        raise ValueError("manual setup requires an explicit model")
+    return spec
+
+
+_ManualAgent = Annotated[AgentSpec, AfterValidator(_require_model)]
+
+
 class ManualSetup(BaseModel):
-    """Complete caller-supplied assessment and team bypassing coordination and auto-routing."""
+    """Complete caller-supplied assessment and team, replacing coordination and auto-routing."""
 
     model_config = _STATE_MODEL_CONFIG
 
     assessment: TaskAssessment
-    orchestrator: AgentSpec
-    coder: AgentSpec
-    reviewers: tuple[AgentSpec, ...] = Field(min_length=2)
-    simplifier: AgentSpec | None  # Required (no default): explicit AgentSpec or None
+    orchestrator: _ManualAgent
+    coder: _ManualAgent
+    reviewers: tuple[_ManualAgent, ...] = Field(min_length=2)
+    simplifier: _ManualAgent | None  # Required: an explicit agent or an explicit null
 
     @model_validator(mode="after")
-    def _validate_manual_setup(self) -> ManualSetup:
-        named_specs: list[tuple[str, AgentSpec]] = [
-            ("orchestrator", self.orchestrator),
-            ("coder", self.coder),
-            *([("simplifier", self.simplifier)] if self.simplifier is not None else []),
-            *((f"reviewers[{idx}]", spec) for idx, spec in enumerate(self.reviewers)),
-        ]
-        for label, spec in named_specs:
-            if spec.model is None:
-                raise ValueError(f"manual_setup.{label} must specify an explicit model")
-        validate_manual_reviewers(self.coder, self.reviewers)
+    def _require_independent_reviewers(self) -> ManualSetup:
+        providers = [r.agent for r in self.reviewers]
+        if len(set(providers)) != len(providers) or self.coder.agent in providers:
+            raise ValueError(
+                "reviewers must use distinct providers, none matching the coder's provider"
+            )
         return self
 
 
@@ -254,21 +257,15 @@ class CodeInput(_WorkflowInput, _TaskInput):
     manual_setup: ManualSetup | None = None
 
     @model_validator(mode="after")
-    def _validate_manual_setup_conflicts(self) -> CodeInput:
-        if self.manual_setup is None:
-            return self
-        conflicts: list[str] = []
-        if self.orchestrator is not None:
-            conflicts.append("orchestrator")
-        if self.config is not None:
-            if self.config.orchestrator is not None:
-                conflicts.append("config.orchestrator")
-            if self.config.routing is not None:
-                conflicts.append("config.routing")
-        if conflicts:
-            raise ValueError(
-                f"Cannot combine manual_setup with conflicting override(s): {', '.join(conflicts)}"
-            )
+    def _reject_manual_setup_conflicts(self) -> CodeInput:
+        overrides = {
+            "orchestrator": self.orchestrator,
+            "config.orchestrator": self.config.orchestrator if self.config else None,
+            "config.routing": self.config.routing if self.config else None,
+        }
+        conflicts = [name for name, value in overrides.items() if value is not None]
+        if self.manual_setup is not None and conflicts:
+            raise ValueError(f"manual_setup cannot be combined with: {', '.join(conflicts)}")
         return self
 
 
