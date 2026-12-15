@@ -264,3 +264,45 @@ def test_cli_start_refuses_to_migrate_existing_behind_db(
         assert raw.execute("SELECT version_num FROM alembic_version").fetchone() == (
             "a7b8c9d0e1f2",
         )
+
+
+def test_cli_start_manual_setup_example_and_rejection(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    st = tmp_path / "manual-cli"
+    manual_setup: dict[str, object] = {
+        "assessment": {
+            "difficulty": "medium",
+            "rationale": "Updates CLI flags and tests within one package.",
+            "branch_name": "feat/deploy-dry-run",
+        },
+        "orchestrator": {"agent": "antigravity", "model": "gemini-4-neon-high"},
+        "coder": {"agent": "codex", "model": "gpt-6.2-sol", "reasoning_effort": "high"},
+        "reviewers": [
+            {"agent": "claude", "model": "opus", "reasoning_effort": "high"},
+            {"agent": "grok", "model": "grok-4.7", "reasoning_effort": "xhigh"},
+        ],
+        "simplifier": None,
+    }
+    payload = {
+        "task": "Add --dry-run flag to deploy CLI",
+        "checkout": str(tmp_path),
+        "manual_setup": manual_setup,
+    }
+    assert (
+        main(["--state-dir", str(st), "start", "code-and-ship", "--input", json.dumps(payload)])
+        == 0
+    )
+    started = json.loads(capsys.readouterr().out)
+    assert started["workflow"] == "code-and-ship"
+
+    partial = {
+        **payload,
+        "manual_setup": {k: v for k, v in manual_setup.items() if k != "simplifier"},
+    }
+    assert (
+        main(["--state-dir", str(st), "start", "code-and-ship", "--input", json.dumps(partial)])
+        == 1
+    )
+    err = json.loads(capsys.readouterr().err)
+    assert err["error"] == "ValidationError" and "simplifier" in err["message"]

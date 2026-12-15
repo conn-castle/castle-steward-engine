@@ -92,6 +92,17 @@ def _dispositions(
 # --- Code stage ---
 
 
+def _assignment_summary(a: routing.Assignment) -> str:
+    simplifier = _agent(a.simplifier, a.simplifier_profile) if a.simplifier else "none"
+    return " · ".join(
+        (
+            f"Coder: {_agent(a.coder, a.coder_profile)}",
+            f"Simplifier: {simplifier}",
+            f"Reviewers: {', '.join(_agent(r.agent, r.profile) for r in a.reviewers)}",
+        )
+    )
+
+
 def resolve_setup(state: models.WorkflowState, update: dict[str, Any]) -> NodeSummary:
     setup: models.RunSetup = update["setup"]
     config = setup.config
@@ -99,13 +110,30 @@ def resolve_setup(state: models.WorkflowState, update: dict[str, Any]) -> NodeSu
     ships = state if isinstance(state, models.ShipStateBase) else None
     pr: models.PullRequest | None = update.get("pr")
     pr_number = pr.number if pr else ships.initial_pr_number if ships else None
+    coord: tools.TaskAssessment | None = update.get("coordination")
+    assignment: routing.Assignment | None = update.get("assignment") if coord is not None else None
     on_off = {True: "on", False: "off"}
+    simplify_part: str | None = None
+    if reviewed:
+        if coord is not None and assignment is not None and assignment.simplifier is None:
+            simplify_part = "Simplify: off"
+        else:
+            simplify_part = f"Simplify >{config.simplify_min_lines} lines"
+    body = (
+        f"{coord.rationale}\n\n{_assignment_summary(assignment)}"
+        if coord is not None and assignment is not None
+        else None
+    )
     return _summary(
+        "Manual" if coord is not None else None,
+        f"`{coord.difficulty}`" if coord is not None else None,
+        f"`{coord.branch_name}`" if coord is not None else None,
         f"Orchestrator: {_agent(setup.orchestrator)}",
         f"Human review: {on_off[config.require_human_code_review]}" if reviewed else None,
         f"Auto-merge: {on_off[config.allow_unattended_merge]}" if ships else None,
-        f"Simplify >{config.simplify_min_lines} lines" if reviewed else None,
+        simplify_part,
         f"PR #{pr_number}" if pr_number else None,
+        body=body,
     )
 
 
@@ -119,13 +147,7 @@ def prepare_worktree(_state: models.CodeStateBase, update: dict[str, Any]) -> No
 
 
 def assign_agents(_state: models.CodeStateBase, update: dict[str, Any]) -> NodeSummary:
-    a: routing.Assignment = update["assignment"]
-    simplifier = _agent(a.simplifier, a.simplifier_profile) if a.simplifier else "none"
-    return _summary(
-        f"Coder: {_agent(a.coder, a.coder_profile)}",
-        f"Simplifier: {simplifier}",
-        f"Reviewers: {', '.join(_agent(r.agent, r.profile) for r in a.reviewers)}",
-    )
+    return _summary(_assignment_summary(update["assignment"]))
 
 
 def record_baseline(_state: models.CodeStateBase, update: dict[str, Any]) -> NodeSummary:
@@ -181,14 +203,18 @@ def simplify_gate(state: models.CodeStateBase, update: dict[str, Any]) -> NodeSu
         return _summary("skipped (initial revision only)")
     diff: github.DiffStats = update["revisions"][-1].pre_simplify_diff
     min_lines = setup_of(state).config.simplify_min_lines
+    has_simplifier = state.simplifier_agent() is not None
     simplify = routing.should_simplify(
         revision=state.revision,
-        has_simplifier=state.simplifier_agent() is not None,
+        has_simplifier=has_simplifier,
         diff_lines=diff.total,
         min_lines=min_lines,
     )
     measured = f"{_diff(diff)} ({_plural(diff.total, 'line')} vs >{min_lines})"
-    return _summary(measured, "→ simplify" if simplify else "skipped")
+    outcome = (
+        "→ simplify" if simplify else ("skipped" if has_simplifier else "skipped (no simplifier)")
+    )
+    return _summary(measured, outcome)
 
 
 def simplify_pass(state: models.CodeStateBase, result: models.VerifiedCommit) -> NodeSummary:

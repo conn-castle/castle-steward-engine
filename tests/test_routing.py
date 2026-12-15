@@ -14,6 +14,7 @@ from castle_steward_coding.routing import (
     RoutingPolicy,
     assign_agents,
     reassign_reviewers,
+    resolve_manual_team,
     select_coder,
     select_reviewers,
     select_simplifier,
@@ -566,3 +567,111 @@ def test_simplifier_selection_cross_family_and_usage_rate() -> None:
         )
         is None
     )
+
+
+def test_resolve_manual_team_validation_and_exact_preservation() -> None:
+    elig = {
+        name: AvailableAgent(
+            agent=name,
+            default_model="default-m",
+            default_reasoning_effort="medium" if name != "antigravity" else None,
+            model_supported=True,
+            reasoning_effort_supported=name != "antigravity",
+            session_mcp=True,
+            session_skills=name != "muse",
+        )
+        for name in ("antigravity", "claude", "codex", "grok", "muse")
+    }
+    orch = AgentSpec(agent="antigravity", model="gemini-4-neon-high")
+    coder = AgentSpec(agent="codex", model="gpt-6.2-sol", reasoning_effort="high")
+    revs = (
+        AgentSpec(agent="claude", model="opus", reasoning_effort="high"),
+        AgentSpec(agent="grok", model="grok-4.7", reasoning_effort="xhigh"),
+    )
+    simp = AgentSpec(agent="antigravity", model="gemini-4-carbon-high")
+    muse = AgentSpec(agent="muse", model="muse-wonder-1.0", reasoning_effort="high")
+    bad_ag = AgentSpec(agent="antigravity", model="m", reasoning_effort="high")
+
+    # Exact preservation with and without simplifier, plus model-level quota unblocking.
+    for chosen_simp in (simp, None):
+        got_orch, assignment = resolve_manual_team(
+            orchestrator=orch,
+            coder=coder,
+            reviewers=revs,
+            simplifier=chosen_simp,
+            available=elig,
+            quota=_quota({"claude": (True, None)}, models={"claude": {"opus": (False, 0.5)}}),
+            orchestrator_skills=("s0",),
+            coder_skills=("s1",),
+            reviewer_skills=(),
+        )
+        assert got_orch == orch and assignment.candidates == ()
+        assert assignment.coder == coder and assignment.coder_profile == "codex"
+        assert assignment.simplifier == chosen_simp
+        assert assignment.simplifier_profile == ("antigravity" if chosen_simp else None)
+        assert [(r.profile, r.agent) for r in assignment.reviewers] == [
+            ("claude", revs[0]),
+            ("grok", revs[1]),
+        ]
+
+    # Unknown reasoning capability with no default passes explicit or None through unchanged.
+    minimal = {n: AvailableAgent(agent=n, session_mcp=True) for n in ("p1", "p2", "p3")}
+    _, min_assign = resolve_manual_team(
+        orchestrator=AgentSpec(agent="p1", model="m1"),
+        coder=AgentSpec(agent="p1", model="m1"),
+        reviewers=(
+            AgentSpec(agent="p2", model="m2"),
+            AgentSpec(agent="p3", model="m3", reasoning_effort="high"),
+        ),
+        simplifier=None,
+        available=minimal,
+        quota=_quota(),
+    )
+    assert [r.agent.reasoning_effort for r in min_assign.reviewers] == [None, "high"]
+
+    no_mcp = {k: v.model_copy(update={"session_mcp": False}) for k, v in elig.items()}
+    no_model = {**elig, "codex": elig["codex"].model_copy(update={"model_supported": False})}
+    base_kw: dict[str, object] = {
+        "orchestrator": orch,
+        "coder": coder,
+        "reviewers": revs,
+        "simplifier": simp,
+        "available": elig,
+        "quota": _quota(),
+    }
+    for overrides, pattern in (
+        (
+            {"available": {k: v for k, v in elig.items() if k != "grok"}},
+            r"reviewers\[1\].*unavailable",
+        ),
+        ({"available": no_mcp}, r"al upgrade"),
+        ({"available": no_model}, r"coder:.*does not support model"),
+        ({"coder": AgentSpec(agent="codex", reasoning_effort="high")}, r"coder:.*explicit model"),
+        ({"orchestrator": bad_ag}, r"orchestrator:.*does not support reasoning_effort"),
+        (
+            {"coder": AgentSpec(agent="codex", model="gpt-6.2-sol")},
+            r"coder:.*supports reasoning_effort",
+        ),
+        (
+            {"reviewers": (revs[0], muse), "reviewer_skills": ("s1",)},
+            r"reviewers\[1\]:.*session_skills=False",
+        ),
+        (
+            {"simplifier": muse, "coder_skills": ()},
+            r"simplifier:.*role 'coder'.*session_skills=False",
+        ),
+        (
+            {"quota": _quota({"codex": (True, None)})},
+            r"coder: agent 'codex/gpt-6.2-sol' is quota-blocked",
+        ),
+        (
+            {"quota": _quota(models={"claude": {"opus": (True, None)}})},
+            r"reviewers\[0\]:.*quota-blocked",
+        ),
+        (
+            {"orchestrator": bad_ag, "quota": _quota({"grok": (True, None)})},
+            r"orchestrator:.*reviewers\[1\]:.*quota-blocked",
+        ),
+    ):
+        with pytest.raises(ValueError, match=pattern):
+            resolve_manual_team(**{**base_kw, **overrides})  # type: ignore[arg-type]

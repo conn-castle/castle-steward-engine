@@ -30,6 +30,7 @@ from castle_steward_coding import (
     CodingConfig,
     CodingConfigOverrides,
     CodingSettings,
+    ManualSetup,
     RoleSkills,
     ShipInput,
     ShipState,
@@ -117,11 +118,20 @@ _ASSESS_LOW: dict[str, Any] = {
 }
 
 _ALL_AGENTS: dict[str, AvailableAgent] = {
-    "antigravity": AvailableAgent(agent="antigravity", session_mcp=True),
-    "claude": AvailableAgent(agent="claude", default_model="opus", session_mcp=True),
-    "codex": AvailableAgent(agent="codex", default_model="gpt-6.2-sol", session_mcp=True),
-    "grok": AvailableAgent(agent="grok", default_model="grok-4.7", session_mcp=True),
-    "muse": AvailableAgent(agent="muse", default_model="muse-wonder-1.0", session_mcp=True),
+    name: AvailableAgent(
+        agent=name,
+        default_model=default_model,
+        model_supported=True,
+        reasoning_effort_supported=name != "antigravity",
+        session_mcp=True,
+    )
+    for name, default_model in (
+        ("antigravity", None),
+        ("claude", "opus"),
+        ("codex", "gpt-6.2-sol"),
+        ("grok", "grok-4.7"),
+        ("muse", "muse-wonder-1.0"),
+    )
 }
 
 
@@ -3851,3 +3861,259 @@ def test_worktree_safety_guards_and_cleanup(
     missing = main_wt / ".agent-layer/worktrees/feat-late"
     assert coding_worktree.cleanup_merged_branch(missing, 91, created_from=main_wt) == "feat/late"
     assert _git(main_wt, "branch", "--list", "feat/late") == ""
+
+
+def _manual_setup_payload(**overrides: Any) -> dict[str, Any]:
+    return {
+        "assessment": {
+            "difficulty": "medium",
+            "rationale": "Scoped to two modules.",
+            "branch_name": "feat/manual-job",
+        },
+        "orchestrator": {"agent": "claude", "model": "opus", "reasoning_effort": "high"},
+        "coder": {"agent": "codex", "model": "gpt-6.2-sol", "reasoning_effort": "high"},
+        "reviewers": [
+            {"agent": "antigravity", "model": "gemini-4-neon-high"},
+            {"agent": "grok", "model": "grok-4.7", "reasoning_effort": "xhigh"},
+        ],
+        "simplifier": None,
+        **overrides,
+    }
+
+
+def test_manual_setup_input_validation_and_conflicts(tmp_path: Path) -> None:
+    base = _manual_setup_payload()
+    valid_none = CodeInput.model_validate({"task": "t", "checkout": tmp_path, "manual_setup": base})
+    assert (
+        isinstance(valid_none.manual_setup, ManualSetup)
+        and valid_none.manual_setup.simplifier is None
+    )
+
+    simp = {"agent": "antigravity", "model": "gemini-4-carbon-high"}
+    valid_simp = CodeInput.model_validate(
+        {"task": "t", "checkout": tmp_path, "manual_setup": {**base, "simplifier": simp}}
+    )
+    assert valid_simp.manual_setup is not None and valid_simp.manual_setup.simplifier == AgentSpec(
+        agent="antigravity", model="gemini-4-carbon-high"
+    )
+
+    ag = {"agent": "antigravity", "model": "gemini-4-neon-high"}
+    grok = {"agent": "grok", "model": "grok-4.7", "reasoning_effort": "xhigh"}
+    codex = {"agent": "codex", "model": "gpt-6.2-sol", "reasoning_effort": "high"}
+    claude_op = {"agent": "claude", "model": "opus", "reasoning_effort": "high"}
+    claude_fb = {"agent": "claude", "model": "fable", "reasoning_effort": "high"}
+
+    for key in ("simplifier", "assessment", "orchestrator", "coder", "reviewers"):
+        with pytest.raises(ValidationError, match=key):
+            CodeInput.model_validate(
+                {
+                    "task": "t",
+                    "checkout": tmp_path,
+                    "manual_setup": {k: v for k, v in base.items() if k != key},
+                }
+            )
+
+    bad_cases: list[tuple[dict[str, Any], str]] = [
+        (
+            {"manual_setup": {**base, "coder": {"agent": "codex", "reasoning_effort": "high"}}},
+            "explicit model",
+        ),
+        ({"manual_setup": {**base, "simplifier": {"agent": "antigravity"}}}, "explicit model"),
+        ({"manual_setup": {**base, "reviewers": [grok]}}, "at least 2"),
+        ({"manual_setup": {**base, "reviewers": [codex, grok]}}, "same provider as coder"),
+        (
+            {"manual_setup": {**base, "reviewers": [claude_op, claude_fb]}},
+            "Duplicate reviewer provider",
+        ),
+        (
+            {"manual_setup": {**base, "assessment": {**base["assessment"], "branch_name": "main"}}},
+            "branch_name",
+        ),
+        ({"manual_setup": {**base, "extra": 1}}, "extra"),
+        ({"orchestrator": ag, "manual_setup": base}, "orchestrator"),
+        ({"config": {"orchestrator": ag}, "manual_setup": base}, "config.orchestrator"),
+        ({"config": {"routing": {}}, "manual_setup": base}, "config.routing"),
+    ]
+    for extra, pattern in bad_cases:
+        with pytest.raises(ValidationError, match=pattern):
+            CodeInput.model_validate({"task": "t", "checkout": tmp_path, **extra})
+
+
+def test_manual_setup_end_to_end_worktree_resume_and_no_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1) code-and-ship on dirty primary checkout: fail fast on blocked quota before worktree/agent
+    #    work, survive resume with env routing/orchestrator defaults ignored, skip coordinate &
+    #    assign_agents, and run manual coder/reviewers/simplifier/orchestrator through merge.
+    monkeypatch.setenv("STEW_ENGINE_CODING_ORCHESTRATOR", '{"agent": "grok", "model": "grok-4.7"}')
+    repo, _origin = _init_repo_with_origin(tmp_path, "manual-ship")
+    (repo / "wip.txt").write_text("untracked\n", encoding="utf-8")
+    expected_wt = (repo / ".agent-layer/worktrees/feat-manual-job").resolve()
+    gh_file = _install_fake_gh(
+        tmp_path / "gh-manual", monkeypatch, _gh_pr_state(55, headRefName="feat/manual-job")
+    )
+    manual = _manual_setup_payload(
+        reviewers=[
+            {"agent": "antigravity", "model": "gemini-4-neon-high"},
+            {"agent": "grok", "model": "grok-4.7", "reasoning_effort": "xhigh"},
+            {"agent": "muse", "model": "muse-wonder-1.0", "reasoning_effort": "high"},
+        ],
+        simplifier={"agent": "antigravity", "model": "gemini-4-carbon-high"},
+    )
+    avail = {k: v.model_copy(update={"session_skills": True}) for k, v in _ALL_AGENTS.items()}
+    quota = _quota_snap(grok=(True, None))
+
+    def _on_commit(ctx: FakeTurnContext) -> None:
+        if ctx.active_turn.context["require_new_commit"]:
+            _commit(ctx.workdir, "feat.py", "".join(f"x_{i} = {i}\n" for i in range(6)), "impl")
+        else:
+            _commit(ctx.workdir, "feat.py", "x = 1\n", "simplify")
+        assert not ctx.call_tool("check_done", {}).is_error
+
+    def _on_human_resp(ctx: FakeTurnContext) -> None:
+        _commit(ctx.workdir, "feat.py", "x = 2\n", "human follow-up")
+        assert not ctx.call_tool("submit_human_review_response", {"summary": "updated"}).is_error
+
+    def _on_triage(ctx: FakeTurnContext) -> None:
+        assert not ctx.call_tool(
+            "submit_human_follow_up_triage",
+            {"needs_code_review": False, "needs_human_review": False, "reason": "small"},
+        ).is_error
+
+    base = _make_coding_handler(
+        repo,
+        gh_file=gh_file,
+        overrides={
+            "submit_assessment": lambda _c: (_ for _ in ()).throw(
+                AssertionError("coordinate must be skipped in manual setup")
+            ),
+            "commit": _on_commit,
+            "submit_human_review_response": _on_human_resp,
+            "submit_human_follow_up_triage": _on_triage,
+        },
+    )
+    al = _fake_al(base, available_agents=avail, quota=lambda _wd: quota)
+    with Engine(state_dir=tmp_path / "st-manual", agent_layer=al, workflows=_WORKFLOWS) as eng:
+        jid = eng.start(
+            "code-and-ship",
+            _base_input(
+                repo,
+                manual_setup=manual,
+                config={
+                    "allow_unattended_merge": True,
+                    "require_human_code_review": True,
+                    "simplify_min_lines": 3,
+                    "allowed_skills": {"orchestrator": ["s0"], "coder": ["s1"], "reviewer": []},
+                },
+            ),
+        ).job_id
+        with pytest.raises(ValueError, match=r"reviewers\[1\]:.*quota-blocked"):
+            eng.run(jid)
+        assert al.calls == []
+        assert not (repo / ".agent-layer/worktrees").exists()
+        assert eng.store.get_job(jid).lock_path is None
+
+        quota = QuotaSnapshot()
+        eng.resume(jid)
+        paused = eng.run(jid)
+        assert paused.phase == "waiting" and paused.pending_waits[0].node == "human_code_review"
+        eng.reply(
+            jid,
+            paused.pending_waits[0].wait_id,
+            {"approved": True, "summary": "nit: tweak value"},
+        )
+        done = eng.run(jid)
+        assert done.phase == "completed" and not expected_wt.exists()
+        assert (repo / "wip.txt").read_text(encoding="utf-8") == "untracked\n"
+        summaries = _node_summaries(eng, jid)
+        assert "coordinate" not in summaries and "assign_agents" not in summaries
+        assert summaries["resolve_setup"][0].summary is not None
+        assert summaries["resolve_setup"][0].summary.startswith(
+            "Manual · `medium` · `feat/manual-job`"
+        )
+
+    assert not any(c.expects_tool == "submit_assessment" for c in al.calls)
+    orch_calls = [c for c in al.calls if c.role == "orchestrator"]
+    assert [c.expects_tool for c in orch_calls] == [
+        "submit_human_follow_up_triage",
+        "submit_gate_decision",
+    ]
+    assert all(
+        c.agent == AgentSpec(agent="claude", model="opus", reasoning_effort="high")
+        and c.allowed_skills == ("s0",)
+        for c in orch_calls
+    )
+    coder_starts = [c for c in al.calls if c.role == "coder" and not c.is_continue]
+    assert {(c.agent, c.allowed_skills) for c in coder_starts} == {
+        (AgentSpec(agent="codex", model="gpt-6.2-sol", reasoning_effort="high"), ("s1",)),
+        (AgentSpec(agent="antigravity", model="gemini-4-carbon-high"), ("s1",)),
+    }
+    rev_starts = [c for c in al.calls if c.role == "reviewer" and not c.is_continue]
+    assert {(c.agent, c.allowed_skills) for c in rev_starts} == {
+        (AgentSpec(agent="antigravity", model="gemini-4-neon-high"), ()),
+        (AgentSpec(agent="grok", model="grok-4.7", reasoning_effort="xhigh"), ()),
+        (AgentSpec(agent="muse", model="muse-wonder-1.0", reasoning_effort="high"), ()),
+    }
+
+    # 2) code with simplifier=None and mid-run reviewer failure: never substitutes or drops
+    #    reviewers; resume replays completed sibling review and retries the exact failed reviewer.
+    wt = _init_worktree(tmp_path, "manual-code", gitignore_path=None)
+    grok_attempts = 0
+    seen_reviewers: list[AgentSpec] = []
+
+    def _on_review(ctx: FakeTurnContext) -> FakeTurnOutcome | None:
+        nonlocal grok_attempts
+        seen_reviewers.append(ctx.agent)
+        if ctx.agent.agent == "grok":
+            grok_attempts += 1
+            if grok_attempts == 1:
+                return FakeTurnOutcome(state="failed", error="provider 503")
+        assert not ctx.call_tool("submit_code_review", {"approved": True, "summary": "ok"}).is_error
+        return None
+
+    code_quota = _quota_snap(claude=(False, 0.1), muse=(False, 0.1))
+
+    def _on_code_commit(ctx: FakeTurnContext) -> None:
+        nonlocal code_quota
+        _commit(ctx.workdir, "big.py", "".join(f"v_{i} = {i}\n" for i in range(6)), "c")
+        assert not ctx.call_tool("check_done", {}).is_error
+        # Mid-run quota block must not trigger automatic reviewer substitution.
+        code_quota = _quota_snap(grok=(True, None), claude=(False, 0.1), muse=(False, 0.1))
+
+    al_code = _fake_al(
+        _make_coding_handler(
+            wt, overrides={"commit": _on_code_commit, "submit_code_review": _on_review}
+        ),
+        quota=lambda _wd: code_quota,
+    )
+    with Engine(state_dir=tmp_path / "st-code", agent_layer=al_code, workflows=_WORKFLOWS) as eng:
+        jid2 = eng.start(
+            "code",
+            _base_input(
+                wt,
+                manual_setup=_manual_setup_payload(simplifier=None),
+                config={"simplify_min_lines": 1},
+            ),
+        ).job_id
+        with pytest.raises(TurnFailedError, match="provider 503"):
+            eng.run(jid2)
+        eng.resume(jid2)
+        done2 = eng.run(jid2)
+        assert done2.phase == "completed" and done2.state is not None
+        st2 = CodeState.model_validate(done2.state)
+        assert st2.assignment is not None and st2.assignment.simplifier is None
+        assert [r.agent for r in st2.assignment.reviewers] == [
+            AgentSpec(agent="antigravity", model="gemini-4-neon-high"),
+            AgentSpec(agent="grok", model="grok-4.7", reasoning_effort="xhigh"),
+        ]
+        assert st2.review_failures == []
+        summaries2 = _node_summaries(eng, jid2)
+        assert "simplify_pass" not in summaries2
+        gate_summary = summaries2["simplify_gate"][0].summary
+        assert gate_summary is not None and "skipped (no simplifier)" in gate_summary
+    assert seen_reviewers.count(AgentSpec(agent="antigravity", model="gemini-4-neon-high")) == 1
+    assert (
+        seen_reviewers.count(AgentSpec(agent="grok", model="grok-4.7", reasoning_effort="xhigh"))
+        == 2
+    )
+    assert len([c for c in al_code.calls if c.role == "coder"]) == 1

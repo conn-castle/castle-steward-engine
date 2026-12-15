@@ -81,11 +81,19 @@ def _reconcile_reviewers(state: models.WorkflowState, job: JobInfo) -> dict[str,
     return {"assignment": reassigned.assignment}
 
 
+def _fallback_enabled(state: models.WorkflowState, *, allow_reviewer_fallback: bool) -> bool:
+    return allow_reviewer_fallback and not (
+        isinstance(state.input, models.CodeInput) and state.input.manual_setup is not None
+    )
+
+
 def _step_collect_code_reviews(
     state: models.WorkflowState, job: JobInfo, *, allow_reviewer_fallback: bool = True
 ) -> dict[str, Any]:
     rev = revision_of(state)
-    if allow_reviewer_fallback and state.missing_reviewers_for(state.revision, rev.head_sha):
+    if _fallback_enabled(
+        state, allow_reviewer_fallback=allow_reviewer_fallback
+    ) and state.missing_reviewers_for(state.revision, rev.head_sha):
         update = _reconcile_reviewers(state, job)
         updated_assignment = update.get("assignment", state.assignment)
         assert updated_assignment is not None
@@ -96,7 +104,9 @@ def _step_collect_code_reviews(
     return replace_latest_revision(state, review_rounds=rev.review_rounds + 1)
 
 
-def _code_review_items(state: models.WorkflowState) -> list[models.CodeReviewItem]:
+def _code_review_items(
+    state: models.WorkflowState, *, allow_reviewer_fallback: bool = True
+) -> list[models.CodeReviewItem]:
     assert state.assignment is not None
     rev = revision_of(state)
     blocking = state.blocking_findings(exclude_head=rev.head_sha)
@@ -104,6 +114,7 @@ def _code_review_items(state: models.WorkflowState) -> list[models.CodeReviewIte
     declined = state.declined_findings(revision=state.revision)
     human_instructions = state.review_code_instructions()
     reviewer_skills = setup_of(state).config.allowed_skills.reviewer
+    allow_fallback = _fallback_enabled(state, allow_reviewer_fallback=allow_reviewer_fallback)
     targets = state.missing_reviewers_for(state.revision, rev.head_sha)
     active_profiles = {r.profile for r in state.assignment.reviewers}
     orphaned = tuple(f for f in open_blocking if f.reviewer not in active_profiles)
@@ -132,6 +143,7 @@ def _code_review_items(state: models.WorkflowState) -> list[models.CodeReviewIte
             + (orphaned if r.profile == orphan_owner else ()),
             declined_findings=declined,
             allowed_skills=reviewer_skills,
+            allow_fallback=allow_fallback,
         )
         for r in targets
     ]
@@ -170,6 +182,8 @@ def _on_review_response(
 
 
 def _on_review_failed(item: models.CodeReviewItem, exc: TurnFailedError) -> dict[str, Any]:
+    if not item.allow_fallback:
+        raise exc
     return {
         "review_failures": [
             models.ReviewerFailure(
@@ -215,7 +229,11 @@ def add_code_review_loop[S: models.WorkflowState](
     # Fan-out anchor node; only reconciles blocked/burned reviewers when fallback is enabled.
     g.step(
         "dispatch_code_review",
-        _reconcile_reviewers if allow_reviewer_fallback else (lambda _s, _j: {}),
+        lambda s, j: (
+            _reconcile_reviewers(s, j)
+            if _fallback_enabled(s, allow_reviewer_fallback=allow_reviewer_fallback)
+            else {}
+        ),
     )
     g.agent(
         "review_code",
@@ -248,7 +266,12 @@ def add_code_review_loop[S: models.WorkflowState](
         then=_on_review_response,
         summary=summaries.address_review,
     )
-    g.fan_out("dispatch_code_review", "review_code", models.CodeReviewItem, _code_review_items)
+    g.fan_out(
+        "dispatch_code_review",
+        "review_code",
+        models.CodeReviewItem,
+        lambda s: _code_review_items(s, allow_reviewer_fallback=allow_reviewer_fallback),
+    )
     g.edge("review_code", "collect_code_reviews")
     targets = {"clean": after_review, "address": "address_review", "limit": on_limit}
     if allow_reviewer_fallback:

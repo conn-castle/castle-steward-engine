@@ -143,6 +143,40 @@ stew-engine rollback
   notes them explicitly.
 - **Standalone `ship` input:** `ShipInput` requires `checkout` and `difficulty` (`low` | `medium` |
   `high`); `pr_number` is optional.
+- **All-or-nothing manual setup (`code` & `code-and-ship`):** Omitting `manual_setup` keeps the
+  default automatic path (`coordinate` + `assign_agents`). Supplying `manual_setup` (`ManualSetup`)
+  provides the complete `assessment` (`TaskAssessment`: `difficulty`, `rationale`, `branch_name`)
+  plus explicit `AgentSpec` choices for `orchestrator`, `coder`, `reviewers` (at least 2 distinct
+  providers, none matching `coder.agent`), and `simplifier` (`AgentSpec` or explicit `null`).
+  Every chosen role requires an explicit `model`; `reasoning_effort` is required when
+  `al dispatch options` reports `reasoning_effort.supported=true` and rejected when `false` (for
+  example, `antigravity`). When `manual_setup` is given, `code` and `code-and-ship` skip
+  `coordinate` and `assign_agents`, reject conflicting overrides (`orchestrator`,
+  `config.orchestrator`, `config.routing`), fail fast in `resolve_setup` on unavailable,
+  capability-/skill-incompatible, or quota-blocked choices before creating a worktree or running
+  any agent, and disable mid-run automatic reviewer substitution so retries/resumes preserve the
+  exact manual team. Example via `stew-engine start`:
+
+  ```bash
+  stew-engine start code-and-ship --input '{
+    "task": "Add --dry-run flag to deploy CLI",
+    "checkout": "/path/to/repo",
+    "manual_setup": {
+      "assessment": {
+        "difficulty": "medium",
+        "rationale": "Updates CLI flags and tests within one package.",
+        "branch_name": "feat/deploy-dry-run"
+      },
+      "orchestrator": {"agent": "antigravity", "model": "gemini-4-neon-high"},
+      "coder": {"agent": "codex", "model": "gpt-6.2-sol", "reasoning_effort": "high"},
+      "reviewers": [
+        {"agent": "claude", "model": "opus", "reasoning_effort": "high"},
+        {"agent": "grok", "model": "grok-4.7", "reasoning_effort": "xhigh"}
+      ],
+      "simplifier": null
+    }
+  }'
+  ```
 - **Orchestrator:** Defaults to `antigravity` / `gemini-4-neon-high` on `CodingConfig.orchestrator`;
   per-job `CodeInput.orchestrator` / `ShipInput.orchestrator` overrides `CodingConfig.orchestrator`.
   Runs fresh sessions for `coordinate` (`submit_assessment`), `triage_human_follow_up`

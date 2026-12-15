@@ -92,17 +92,51 @@ def _resolve_common_setup(
     return checkout, config, available, orchestrator
 
 
+def _resolve_code_setup(
+    state: models.CodeState, job: JobInfo, *, require_mirror: bool
+) -> dict[str, Any]:
+    manual = state.input.manual_setup
+    if manual is None:
+        checkout, config, _available, orchestrator = _resolve_common_setup(state, job)
+        update: dict[str, Any] = {
+            "setup": models.RunSetup(config=config, orchestrator=orchestrator)
+        }
+    else:
+        base_config = models.CodingSettings().to_config()
+        config = (
+            state.input.config.apply_to(base_config)
+            if state.input.config is not None
+            else base_config
+        )
+        checkout, available = prepare_checkout_and_available(state.input.checkout, job)
+        orchestrator, assignment = routing.resolve_manual_team(
+            orchestrator=manual.orchestrator,
+            coder=manual.coder,
+            reviewers=manual.reviewers,
+            simplifier=manual.simplifier,
+            available=available,
+            quota=job.agent_quota(checkout),
+            orchestrator_skills=config.allowed_skills.orchestrator,
+            coder_skills=config.allowed_skills.coder,
+            reviewer_skills=config.allowed_skills.reviewer,
+        )
+        update = {
+            "setup": models.RunSetup(config=config, orchestrator=orchestrator),
+            "coordination": manual.assessment,
+            "assignment": assignment,
+        }
+    needs_worktree = worktree.should_create_worktree(checkout)
+    if require_mirror and not needs_worktree:
+        _require_ignored_mirror(checkout, config, job)
+    return update
+
+
 def step_resolve_code_setup(state: models.CodeState, job: JobInfo) -> dict[str, Any]:
-    checkout, config, _available, orchestrator = _resolve_common_setup(state, job)
-    worktree.should_create_worktree(checkout)  # Rejects a detached worktree before any agent runs.
-    return {"setup": models.RunSetup(config=config, orchestrator=orchestrator)}
+    return _resolve_code_setup(state, job, require_mirror=False)
 
 
 def step_resolve_code_and_ship_setup(state: models.CodeState, job: JobInfo) -> dict[str, Any]:
-    checkout, config, _available, orchestrator = _resolve_common_setup(state, job)
-    if not worktree.should_create_worktree(checkout):
-        _require_ignored_mirror(checkout, config, job)
-    return {"setup": models.RunSetup(config=config, orchestrator=orchestrator)}
+    return _resolve_code_setup(state, job, require_mirror=True)
 
 
 def step_resolve_ship_setup(state: models.ShipState, job: JobInfo) -> dict[str, Any]:
@@ -302,6 +336,14 @@ def _address_human_review_turn(state: models.CodeState) -> Turn:
     )
 
 
+def _route_after_setup(state: models.CodeStateBase) -> str:
+    return "manual" if state.coordination is not None else "coordinate"
+
+
+def _route_after_worktree(state: models.CodeStateBase) -> str:
+    return "manual" if state.assignment is not None else "assign"
+
+
 def add_code_stage[S: models.CodeStateBase](
     g: Graph[S],
     *,
@@ -383,11 +425,20 @@ def add_code_stage[S: models.CodeStateBase](
         )
 
     g.entry("resolve_setup")
-    g.edge("resolve_setup", "coordinate")
     if safe_worktree:
+        g.branch(
+            "resolve_setup",
+            _route_after_setup,
+            {"coordinate": "coordinate", "manual": "prepare_worktree"},
+        )
         g.edge("coordinate", "prepare_worktree")
-        g.edge("prepare_worktree", "assign_agents")
+        g.branch(
+            "prepare_worktree",
+            _route_after_worktree,
+            {"assign": "assign_agents", "manual": "record_baseline"},
+        )
     else:
+        g.edge("resolve_setup", "coordinate")
         g.edge("coordinate", "assign_agents")
     g.edge("assign_agents", "record_baseline")
     g.edge("record_baseline", "implement")
