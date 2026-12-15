@@ -225,9 +225,12 @@ def test_real_stdio_mcp_server_smoke(tmp_path: Path) -> None:
 def test_serve_cross_device_cli_overrides() -> None:
     from castle_steward_engine.cli import _build_parser, _serve_overrides
 
+    # `--skills-dir` stays accepted for existing service commands but never reaches settings.
     parsed = _build_parser().parse_args(
         [
             "serve",
+            "--skills-dir",
+            "/stale/skills",
             "--device-name",
             "workstation",
             "--allow-origin",
@@ -264,3 +267,37 @@ def test_cli_start_refuses_to_migrate_existing_behind_db(
         assert raw.execute("SELECT version_num FROM alembic_version").fetchone() == (
             "a7b8c9d0e1f2",
         )
+
+
+def test_cli_start_accepts_readme_manual_setup_example_and_rejects_partial_plan(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manual_setup: dict[str, object] = {
+        "assessment": {
+            "difficulty": "medium",
+            "rationale": "Updates CLI flags and tests within one package.",
+            "branch_name": "feat/deploy-dry-run",
+        },
+        "orchestrator": {"agent": "antigravity", "model": "gemini-4-neon-high"},
+        "coder": {"agent": "codex", "model": "gpt-6.3-astra", "reasoning_effort": "high"},
+        "reviewers": [
+            {"agent": "claude", "model": "opus", "reasoning_effort": "high"},
+            {"agent": "antigravity", "model": "gemini-4-neon-high"},
+        ],
+        "simplifier": None,
+    }
+
+    def _start(manual: dict[str, object]) -> int:
+        payload = {
+            "task": "Add --dry-run flag to deploy CLI",
+            "checkout": str(tmp_path),
+            "manual_setup": manual,
+        }
+        args = ["start", "code-and-ship", "--input", json.dumps(payload)]
+        return main(["--state-dir", str(tmp_path / "st"), *args])
+
+    assert _start(manual_setup) == 0
+    assert json.loads(capsys.readouterr().out)["workflow"] == "code-and-ship"
+    assert _start({k: v for k, v in manual_setup.items() if k != "simplifier"}) == 1
+    err = json.loads(capsys.readouterr().err)
+    assert err["error"] == "ValidationError" and "simplifier" in err["message"]

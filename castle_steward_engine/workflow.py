@@ -153,6 +153,7 @@ class AvailableAgent(BaseModel):
     agent: NonBlankStr
     default_model: NonBlankStr | None = None
     default_reasoning_effort: NonBlankStr | None = None
+    reasoning_effort_supported: bool | None = None
     session_mcp: bool = False
     session_skills: bool = False
 

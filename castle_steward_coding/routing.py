@@ -16,6 +16,7 @@ from castle_steward_engine import (
     Candidate,
     NonBlankStr,
     QuotaSnapshot,
+    agent_label,
     fill_agent_shortfall,
     filter_for_skills,
     is_usable,
@@ -339,11 +340,11 @@ def should_simplify(
     *,
     revision: int,
     has_simplifier: bool,
-    diff_lines: int | None,
+    added_lines: int | None,
     min_lines: int,
 ) -> bool:
     """Return True iff the post-review simplify pass should run."""
-    return revision == 0 and has_simplifier and diff_lines is not None and diff_lines > min_lines
+    return revision == 0 and has_simplifier and added_lines is not None and added_lines > min_lines
 
 
 def _skill_hint_error(
@@ -497,3 +498,32 @@ def reassign_reviewers(
     dropped = tuple(prev.profile for i, prev in enumerate(removed) if i >= len(added))
     updated = Assignment.model_validate({**dict(assignment), "reviewers": reviewers})
     return ReassignmentResult(assignment=updated, replaced=replaced, dropped_profiles=dropped)
+
+
+def require_manual_agent(
+    spec: AgentSpec,
+    available: Mapping[str, AvailableAgent],
+    quota: QuotaSnapshot,
+    *,
+    needs_skills: bool,
+) -> None:
+    """Reject an explicit agent choice that cannot run exactly as specified."""
+    if spec.model is None:
+        raise ValueError(f"Agent {spec.agent!r} requires an explicit model")
+    resolve_agent(spec, available)  # Rejects an unavailable agent or one without session_mcp.
+    avail = available[spec.agent]
+    if avail.reasoning_effort_supported is False and spec.reasoning_effort is not None:
+        raise ValueError(f"Agent {spec.agent!r} does not support reasoning_effort")
+    requires_reasoning = avail.reasoning_effort_supported is True or (
+        avail.reasoning_effort_supported is None and avail.default_reasoning_effort is not None
+    )
+    if requires_reasoning and spec.reasoning_effort is None:
+        raise ValueError(f"Agent {spec.agent!r} requires an explicit reasoning_effort")
+    if needs_skills and not avail.session_skills:
+        raise ValueError(
+            f"Agent {spec.agent!r} lacks the session_skills support its role's allowed_skills need"
+        )
+    reading = quota.for_spec(spec)
+    if reading.blocked:
+        reason = f" ({reading.reason})" if reading.reason else ""
+        raise ValueError(f"Agent {agent_label(spec)!r} is quota-blocked{reason}")

@@ -50,16 +50,16 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
                     {
                         "agent": "codex",
                         "available": True,
-                        "model": {"configured": "gpt-x"},
-                        "reasoning_effort": {"configured": "high"},
+                        "model": {"supported": True, "configured": "gpt-x"},
+                        "reasoning_effort": {"supported": True, "configured": "high"},
                         "session_mcp_servers": {"supported": True},
                         "session_skills": {"supported": True},
                     },
                     {
                         "agent": "legacy",
                         "available": True,
-                        "model": {"configured": "   "},
-                        "reasoning_effort": {"configured": ""},
+                        "model": {"supported": True, "configured": "   "},
+                        "reasoning_effort": {"supported": False, "configured": ""},
                         "session_mcp_servers": {"supported": False},
                         "session_skills": {"supported": False},
                     },
@@ -150,6 +150,11 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
     opts = al.options(tmp_path)
     assert opts["codex"].session_mcp is True and opts["legacy"].session_mcp is False
     assert [opts[k].session_skills for k in ("codex", "legacy", "minimal")] == [True, False, False]
+    assert [opts[k].reasoning_effort_supported for k in ("codex", "legacy", "minimal")] == [
+        True,
+        False,
+        None,
+    ]
     assert opts["legacy"].default_model is None and opts["legacy"].default_reasoning_effort is None
     res = al.reserve_start(tmp_path)
     assert res.handle == "h1" and res.invocation_id == "inv1" and res.state == "reserved"

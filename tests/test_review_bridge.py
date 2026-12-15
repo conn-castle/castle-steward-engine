@@ -21,6 +21,7 @@ from castle_steward_engine import (
     Workflow,
     waits,
 )
+from castle_steward_engine.events import JobWarningEvent
 from castle_steward_engine.review_bridge import ReviewBridge
 from castle_steward_engine.serve import create_app
 
@@ -85,6 +86,9 @@ def test_open_review_bridges_code_html_external_link_and_errors(
         "    sid = sys.argv[sys.argv.index('result') + 1]\n"
         "    watch = alt_gate if sid == 'sess-alt' else gate\n"
         "    while not watch.exists(): time.sleep(0.02)\n"
+        "    if watch.read_text() == 'fail': sys.exit('unrecognized arguments: --wait')\n"
+        "    if watch.read_text() == 'expired': print(json.dumps({'status': 'expired'}))\n"
+        "    if watch.read_text() != 'go': sys.exit(0)\n"
         "    print(json.dumps({\n"
         "        'status': 'submitted', 'approved': True, 'summary': 'Clean',\n"
         "        'comments': [\n"
@@ -183,7 +187,7 @@ def test_open_review_bridges_code_html_external_link_and_errors(
         sup_box[0].engine.run(job_id)
         return _DoneHandle()
 
-    settings = ServeSettings(skills_dir=tmp_path)
+    monkeypatch.setattr("castle_steward_engine.review_bridge._SOURCE_TOOLS_DIR", tmp_path)
     with Supervisor(
         tmp_path / "state",
         max_runners=4,
@@ -192,9 +196,9 @@ def test_open_review_bridges_code_html_external_link_and_errors(
         spawner=_spawner,
     ) as sup:
         sup_box.append(sup)
-        bridge = ReviewBridge(sup, skills_dir=settings.skills_dir)
+        bridge = ReviewBridge(sup)
         with TestClient(
-            create_app(sup, settings=settings, review_bridge=bridge),
+            create_app(sup, settings=ServeSettings(), review_bridge=bridge),
             base_url="http://127.0.0.1:8420",
         ) as client:
             headers = {"Origin": "http://127.0.0.1:8420"}
@@ -325,18 +329,45 @@ def test_open_review_bridges_code_html_external_link_and_errors(
             assert not bridge.has_active_sessions()
             assert client.post(f"/api/jobs/{tj['job_id']}/open-diff", json={}).status_code == 400
 
-            # 5. Failing launcher maps to 502; missing runtime maps to 503.
-            cj2 = client.post(
-                "/api/jobs", json={"workflow": "cr", "input": {"target": str(patch_file)}}
-            ).json()
-            cwid2 = cj2["pending_waits"][0]["wait_id"]
+            # 5. Idle expiry and replies to an abandoned job stay quiet. A failed result --wait
+            # warns, cancels the stale review server, and keeps the wait open for retry.
+            for gate, abandon, warns in (
+                ("expired", False, False),
+                ("go", True, False),
+                ("fail", False, True),
+            ):
+                gate_file.unlink(missing_ok=True)
+                cancelled.clear()
+                fj = client.post(
+                    "/api/jobs", json={"workflow": "cr", "input": {"target": str(patch_file)}}
+                ).json()
+                fwid = fj["pending_waits"][0]["wait_id"]
+                open_url = f"/api/jobs/{fj['job_id']}/waits/{fwid}/open-review"
+                assert client.post(open_url, json={}, headers=headers).status_code == 200
+                if abandon:
+                    abandon_url = f"/api/jobs/{fj['job_id']}/abandon"
+                    assert client.post(abandon_url, json={}).status_code == 200
+                gate_file.write_text(gate)
+                deadline = time.monotonic() + 5.0
+                while bridge.has_active_sessions() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                assert not bridge.has_active_sessions()
+                events = sup.engine.events(UUID(fj["job_id"]))
+                warnings = [e for e in events if isinstance(e, JobWarningEvent)]
+                assert [(w.code, w.details) for w in warnings] == (
+                    [("review_collect_failed", {"wait_id": fwid})] if warns else []
+                ), gate
+                if warns:
+                    assert warnings[0].message.startswith("Code review feedback was not recorded")
+                    assert "unrecognized arguments: --wait" in warnings[0].message
+                    assert cancelled == ["http://127.0.0.1:19991/sess1/"]
+                if not abandon:
+                    job = client.get(f"/api/jobs/{fj['job_id']}").json()
+                    assert job["pending_waits"][0]["wait_id"] == fwid
+
+            # 6. Failing launcher maps to 502 on retry; missing runtime maps to 503.
             fake_code.write_text("#!/usr/bin/env python3\nimport sys; sys.exit(1)\n")
-            assert (
-                client.post(
-                    f"/api/jobs/{cj2['job_id']}/waits/{cwid2}/open-review", json={}
-                ).status_code
-                == 502
-            )
+            assert client.post(open_url, json={}).status_code == 502
             hj2 = client.post(
                 "/api/jobs", json={"workflow": "hr", "input": {"target": str(html_file)}}
             ).json()

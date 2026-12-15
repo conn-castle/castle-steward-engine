@@ -32,6 +32,7 @@ from castle_steward_engine import (
     AvailableAgent,
     Graph,
     JobInfo,
+    QuotaSnapshot,
     Turn,
     filter_for_skills,
     resolve_agent,
@@ -73,14 +74,21 @@ def prepare_checkout_and_available(
     return verified_checkout, job.available_agents(verified_checkout)
 
 
-def _resolve_common_setup(
+def _resolve_config(
     state: models.CodeState | models.ShipStateBase, job: JobInfo
-) -> tuple[Path, models.CodingConfig, dict[str, AvailableAgent], AgentSpec]:
+) -> tuple[Path, models.CodingConfig, dict[str, AvailableAgent]]:
     base_config = models.CodingSettings().to_config()
     config = (
         state.input.config.apply_to(base_config) if state.input.config is not None else base_config
     )
     checkout, available = prepare_checkout_and_available(state.input.checkout, job)
+    return checkout, config, available
+
+
+def _resolve_common_setup(
+    state: models.CodeState | models.ShipStateBase, job: JobInfo
+) -> tuple[Path, models.CodingConfig, dict[str, AvailableAgent], AgentSpec]:
+    checkout, config, available = _resolve_config(state, job)
     orchestrator = resolve_agent(state.input.orchestrator or config.orchestrator, available)
     require_session_skills(
         ORCHESTRATOR.name, orchestrator, config.allowed_skills.orchestrator, available
@@ -92,17 +100,81 @@ def _resolve_common_setup(
     return checkout, config, available, orchestrator
 
 
+def _manual_assignment(
+    manual: models.ManualSetup,
+    skills: models.RoleSkills,
+    available: Mapping[str, AvailableAgent],
+    quota: QuotaSnapshot,
+) -> routing.Assignment:
+    choices = [
+        ("orchestrator", manual.orchestrator, skills.orchestrator),
+        ("coder", manual.coder, skills.coder),
+        *([("simplifier", manual.simplifier, skills.coder)] if manual.simplifier else []),
+        *((f"reviewers[{i}]", r, skills.reviewer) for i, r in enumerate(manual.reviewers)),
+    ]
+    errors: list[str] = []
+    for label, spec, allowed_skills in choices:
+        try:
+            routing.require_manual_agent(
+                spec, available, quota, needs_skills=allowed_skills is not None
+            )
+        except ValueError as exc:
+            errors.append(f"{label}: {exc}")
+    if errors:
+        raise ValueError("Manual setup invalid: " + "; ".join(errors))
+    return routing.Assignment(
+        coder_profile=manual.coder.agent,
+        coder=manual.coder,
+        simplifier_profile=manual.simplifier.agent if manual.simplifier else None,
+        simplifier=manual.simplifier,
+        reviewers=tuple(
+            routing.AssignedReviewer(profile=r.agent, agent=r) for r in manual.reviewers
+        ),
+    )
+
+
+def _require_matching_branch(checkout: Path, expected_branch: str) -> None:
+    branch = github.current_branch(checkout)
+    if branch != expected_branch:
+        raise ValueError(
+            f"Manual setup branch_name {expected_branch!r} conflicts with "
+            f"linked worktree branch {branch!r} in {checkout}"
+        )
+
+
+def _resolve_code_setup(
+    state: models.CodeState, job: JobInfo, *, require_mirror: bool
+) -> dict[str, Any]:
+    manual = state.input.manual_setup
+    if manual is None:
+        checkout, config, _available, orchestrator = _resolve_common_setup(state, job)
+        reused = not worktree.should_create_worktree(checkout)  # Also rejects a detached worktree.
+        if require_mirror and reused:
+            _require_ignored_mirror(checkout, config, job)
+        return {"setup": models.RunSetup(config=config, orchestrator=orchestrator)}
+
+    checkout, config, available = _resolve_config(state, job)
+    reused = not worktree.should_create_worktree(checkout)  # Also rejects a detached worktree.
+    if reused:
+        _require_matching_branch(checkout, manual.assessment.branch_name)
+        if require_mirror:
+            _require_ignored_mirror(checkout, config, job)
+    assignment = _manual_assignment(
+        manual, config.allowed_skills, available, job.agent_quota(checkout)
+    )
+    return {
+        "setup": models.RunSetup(config=config, orchestrator=manual.orchestrator),
+        "coordination": manual.assessment,
+        "assignment": assignment,
+    }
+
+
 def step_resolve_code_setup(state: models.CodeState, job: JobInfo) -> dict[str, Any]:
-    checkout, config, _available, orchestrator = _resolve_common_setup(state, job)
-    worktree.should_create_worktree(checkout)  # Rejects a detached worktree before any agent runs.
-    return {"setup": models.RunSetup(config=config, orchestrator=orchestrator)}
+    return _resolve_code_setup(state, job, require_mirror=False)
 
 
 def step_resolve_code_and_ship_setup(state: models.CodeState, job: JobInfo) -> dict[str, Any]:
-    checkout, config, _available, orchestrator = _resolve_common_setup(state, job)
-    if not worktree.should_create_worktree(checkout):
-        _require_ignored_mirror(checkout, config, job)
-    return {"setup": models.RunSetup(config=config, orchestrator=orchestrator)}
+    return _resolve_code_setup(state, job, require_mirror=True)
 
 
 def step_resolve_ship_setup(state: models.ShipState, job: JobInfo) -> dict[str, Any]:
@@ -152,6 +224,8 @@ def _step_prepare_worktree(
             job.sync_worktree_if_unsynced(checkout)
             _require_ignored_mirror(checkout, setup_of(state).config, job)
     else:
+        if state.is_manual_setup():
+            _require_matching_branch(checkout, state.coordination.branch_name)
         job.claim_target_path(checkout)
     return {"worktree": checkout, "worktree_created": created}
 
@@ -238,13 +312,13 @@ def _step_simplify_gate(state: models.CodeStateBase, _job: JobInfo) -> dict[str,
 
 
 def _route_simplify_gate(state: models.CodeStateBase) -> str:
-    rev = revision_of(state)
+    diff = revision_of(state).pre_simplify_diff
     return (
         "simplify"
         if routing.should_simplify(
             revision=state.revision,
             has_simplifier=state.simplifier_agent() is not None,
-            diff_lines=rev.pre_simplify_diff.total if rev.pre_simplify_diff is not None else None,
+            added_lines=diff.added if diff is not None else None,
             min_lines=setup_of(state).config.simplify_min_lines,
         )
         else "proceed"
@@ -300,6 +374,10 @@ def _address_human_review_turn(state: models.CodeState) -> Turn:
         workdir=checkout,
         allowed_skills=setup_of(state).config.allowed_skills.coder,
     )
+
+
+def _route_setup(state: models.CodeStateBase) -> str:
+    return "manual" if state.is_manual_setup() else "auto"
 
 
 def add_code_stage[S: models.CodeStateBase](
@@ -383,11 +461,16 @@ def add_code_stage[S: models.CodeStateBase](
         )
 
     g.entry("resolve_setup")
-    g.edge("resolve_setup", "coordinate")
     if safe_worktree:
+        g.branch(
+            "resolve_setup", _route_setup, {"auto": "coordinate", "manual": "prepare_worktree"}
+        )
         g.edge("coordinate", "prepare_worktree")
-        g.edge("prepare_worktree", "assign_agents")
+        g.branch(
+            "prepare_worktree", _route_setup, {"auto": "assign_agents", "manual": "record_baseline"}
+        )
     else:
+        g.edge("resolve_setup", "coordinate")
         g.edge("coordinate", "assign_agents")
     g.edge("assign_agents", "record_baseline")
     g.edge("record_baseline", "implement")
