@@ -221,8 +221,52 @@ class _WorkflowInput(_CheckoutInput):
     config: CodingConfigOverrides | None = None
 
 
+def _require_model(spec: AgentSpec) -> AgentSpec:
+    if spec.model is None:
+        raise ValueError("manual setup requires an explicit model")
+    return spec
+
+
+_ManualAgent = Annotated[AgentSpec, AfterValidator(_require_model)]
+
+
+class ManualSetup(BaseModel):
+    """Complete caller-supplied assessment and team, replacing coordination and auto-routing."""
+
+    model_config = _STATE_MODEL_CONFIG
+
+    assessment: TaskAssessment
+    orchestrator: _ManualAgent
+    coder: _ManualAgent
+    reviewers: tuple[_ManualAgent, ...] = Field(min_length=2)
+    simplifier: _ManualAgent | None  # Required: an explicit agent or an explicit null
+
+    @model_validator(mode="after")
+    def _require_independent_reviewers(self) -> ManualSetup:
+        providers = [r.agent for r in self.reviewers]
+        if len(set(providers)) != len(providers) or self.coder.agent in providers:
+            raise ValueError(
+                "reviewers must use distinct providers, none matching the coder's provider"
+            )
+        return self
+
+
 class CodeInput(_WorkflowInput, _TaskInput):
     """Validated input accepted when starting a `code` or `code-and-ship` job."""
+
+    manual_setup: ManualSetup | None = None
+
+    @model_validator(mode="after")
+    def _reject_manual_setup_conflicts(self) -> CodeInput:
+        overrides = {
+            "orchestrator": self.orchestrator,
+            "config.orchestrator": self.config.orchestrator if self.config else None,
+            "config.routing": self.config.routing if self.config else None,
+        }
+        conflicts = [name for name, value in overrides.items() if value is not None]
+        if self.manual_setup is not None and conflicts:
+            raise ValueError(f"manual_setup cannot be combined with: {', '.join(conflicts)}")
+        return self
 
 
 class ShipInput(_WorkflowInput):
@@ -541,6 +585,10 @@ class WorkflowState(BaseModel, ABC):
     def workdir(self) -> Path:
         """Checkout where this job's agents and Git commands run."""
         return self.input.checkout
+
+    def is_manual_setup(self) -> bool:
+        """True iff this job was started with an all-or-nothing `manual_setup` plan."""
+        return isinstance(self.input, CodeInput) and self.input.manual_setup is not None
 
     @property
     def head(self) -> str | None:
@@ -894,6 +942,7 @@ class CodeReviewItem(BaseModel):
         FindingStatus, ...
     ] = ()  # Prior deferred/disagreed blockers (read-only)
     allowed_skills: AllowedSkills = None  # Optional reviewer skill allowlist pass-through
+    allow_fallback: bool = True  # False for manual setup (never substitute or drop reviewers)
 
     def to_review(self, findings: CodeReviewFindings) -> CodeReview:
         prior_by_id = {f.id: f for f in self.prior_findings}

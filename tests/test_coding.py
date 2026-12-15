@@ -4265,3 +4265,198 @@ def test_worktree_safety_guards_and_cleanup(
     missing = main_wt / ".agent-layer/worktrees/feat-late"
     assert coding_worktree.cleanup_merged_branch(missing, 91, created_from=main_wt) == "feat/late"
     assert _git(main_wt, "branch", "--list", "feat/late") == ""
+
+
+def _manual_setup_payload(**overrides: Any) -> dict[str, Any]:
+    return {
+        "assessment": {
+            "difficulty": "medium",
+            "rationale": "Scoped to two modules.",
+            "branch_name": "feat/manual-job",
+        },
+        "orchestrator": {"agent": "claude", "model": "opus", "reasoning_effort": "high"},
+        "coder": {"agent": "codex", "model": "gpt-6.3-astra", "reasoning_effort": "high"},
+        "reviewers": [
+            {"agent": "antigravity", "model": "gemini-4-neon-high"},
+            {"agent": "muse", "model": "muse-wonder-1.0", "reasoning_effort": "high"},
+        ],
+        "simplifier": None,
+        **overrides,
+    }
+
+
+def test_manual_setup_input_rejects_partial_invalid_and_conflicting_plans(tmp_path: Path) -> None:
+    base = _manual_setup_payload()
+    valid = CodeInput.model_validate({"task": "t", "checkout": tmp_path, "manual_setup": base})
+    assert valid.manual_setup is not None and valid.manual_setup.simplifier is None
+
+    neon, muse = base["reviewers"]
+    bad_cases: list[tuple[dict[str, Any], str]] = [
+        *(({"manual_setup": {k: v for k, v in base.items() if k != key}}, key) for key in base),
+        ({"manual_setup": {**base, "extra": 1}}, "extra"),
+        ({"manual_setup": {**base, "coder": {"agent": "codex"}}}, "explicit model"),
+        ({"manual_setup": {**base, "simplifier": {"agent": "muse"}}}, "explicit model"),
+        ({"manual_setup": {**base, "reviewers": [muse]}}, "at least 2"),
+        ({"manual_setup": {**base, "reviewers": [base["coder"], muse]}}, "distinct providers"),
+        ({"manual_setup": {**base, "reviewers": [muse, muse]}}, "distinct providers"),
+        ({"orchestrator": neon, "manual_setup": base}, "combined with: orchestrator"),
+        (
+            {"config": {"orchestrator": neon, "routing": {}}, "manual_setup": base},
+            "combined with: config.orchestrator, config.routing",
+        ),
+    ]
+    for extra, pattern in bad_cases:
+        with pytest.raises(ValidationError, match=pattern):
+            CodeInput.model_validate({"task": "t", "checkout": tmp_path, **extra})
+
+
+def test_manual_setup_runs_exact_team_without_coordination_or_substitution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1) code-and-ship from a primary checkout: a quota-blocked choice fails before any agent or
+    #    worktree work; the resumed job skips coordinate/assign_agents and runs the exact team.
+    monkeypatch.setenv(
+        "STEW_ENGINE_CODING_ORCHESTRATOR", '{"agent": "muse", "model": "muse-wonder-1.0"}'
+    )
+    repo, _origin = _init_repo_with_origin(tmp_path, "manual-ship")
+    gh_file = _install_fake_gh(
+        tmp_path / "gh-manual", monkeypatch, _gh_pr_state(55, headRefName="feat/manual-job")
+    )
+    simplifier = {"agent": "antigravity", "model": "gemini-4-carbon-high"}
+    manual = _manual_setup_payload(simplifier=simplifier)
+    quota = _quota_snap(muse=(True, None))
+
+    al = _fake_al(
+        _make_coding_handler(repo, gh_file=gh_file),
+        available_agents={
+            k: v.model_copy(update={"session_skills": True}) for k, v in _ALL_AGENTS.items()
+        },
+        quota=lambda _wd: quota,
+    )
+    with Engine(state_dir=tmp_path / "st-manual", agent_layer=al, workflows=_WORKFLOWS) as eng:
+        config = {
+            "allow_unattended_merge": True,
+            "simplify_min_lines": 0,
+            "allowed_skills": {"orchestrator": ["s0"], "coder": ["s1"], "reviewer": []},
+        }
+        jid = eng.start(
+            "code-and-ship", _base_input(repo, manual_setup=manual, config=config)
+        ).job_id
+        with pytest.raises(ValueError, match=r"reviewers\[1\]: .*quota-blocked"):
+            eng.run(jid)
+        assert al.calls == [] and not (repo / ".agent-layer/worktrees").exists()
+
+        quota = QuotaSnapshot()
+        eng.resume(jid)
+        assert eng.run(jid).phase == "completed"
+        summaries = _node_summaries(eng, jid)
+        assert "coordinate" not in summaries and "assign_agents" not in summaries
+        setup_summary = summaries["resolve_setup"][0].summary
+        assert setup_summary is not None
+        assert setup_summary.startswith(
+            "Manual · `medium` · `feat/manual-job` · Orchestrator: opus"
+        )
+
+    def _starts(role: str) -> set[tuple[str | None, AgentSpec, tuple[str, ...] | None]]:
+        return {
+            (c.expects_tool, c.agent, c.allowed_skills)
+            for c in al.calls
+            if c.role == role and not c.is_continue
+        }
+
+    assert _starts("orchestrator") == {
+        ("submit_gate_decision", AgentSpec.model_validate(manual["orchestrator"]), ("s0",))
+    }
+    assert {(agent, skills) for _tool, agent, skills in _starts("coder")} == {
+        (AgentSpec.model_validate(manual["coder"]), ("s1",)),
+        (AgentSpec.model_validate(simplifier), ("s1",)),
+    }
+    assert {(agent, skills) for _tool, agent, skills in _starts("reviewer")} == {
+        (AgentSpec.model_validate(r), ()) for r in manual["reviewers"]
+    }
+
+    # 2) code in a linked worktree with simplifier=None: branch mismatches fail before probing
+    #    quota (and again on prepare_worktree retry), and neither a reviewer failure nor a mid-run
+    #    quota block substitutes or drops a reviewer.
+    wt = _init_worktree(tmp_path, "manual-code", gitignore_path=None)
+    reviewed_by: list[str] = []
+    quota_calls = 0
+    code_quota = QuotaSnapshot()
+
+    def _code_quota(_wd: Path | None) -> QuotaSnapshot:
+        nonlocal quota_calls
+        quota_calls += 1
+        return code_quota
+
+    def _on_review(ctx: FakeTurnContext) -> FakeTurnOutcome | None:
+        reviewed_by.append(ctx.agent.agent)
+        if reviewed_by.count("muse") == 1 and ctx.agent.agent == "muse":
+            return FakeTurnOutcome(state="failed", error="provider 503")
+        assert not ctx.call_tool("submit_code_review", {"approved": True, "summary": "ok"}).is_error
+        return None
+
+    def _on_code_commit(ctx: FakeTurnContext) -> None:
+        nonlocal code_quota
+        _commit(ctx.workdir, "f.py", "v = 1\n", "c")
+        assert not ctx.call_tool("check_done", {}).is_error
+        code_quota = _quota_snap(muse=(True, None))  # Blocked mid-run: must not be substituted.
+
+    al_code = _fake_al(
+        _make_coding_handler(
+            wt, overrides={"commit": _on_code_commit, "submit_code_review": _on_review}
+        ),
+        quota=_code_quota,
+    )
+    with Engine(state_dir=tmp_path / "st-code", agent_layer=al_code, workflows=_WORKFLOWS) as eng:
+        mismatched = eng.start("code", _base_input(wt, manual_setup=_manual_setup_payload())).job_id
+        with pytest.raises(ValueError, match="conflicts with linked worktree branch 'feat/task'"):
+            eng.run(mismatched)
+        assert al_code.calls == [] and quota_calls == 0
+        eng.abandon(mismatched)
+
+        assessment = {**_manual_setup_payload()["assessment"], "branch_name": "feat/task"}
+        jid2 = eng.start(
+            "code",
+            _base_input(
+                wt,
+                manual_setup=_manual_setup_payload(assessment=assessment),
+                config={"simplify_min_lines": 0},
+            ),
+        ).job_id
+        # Switch branch after resolve_setup succeeds: prepare_worktree must recheck before running.
+        real_should_create = coding_worktree.should_create_worktree
+        switched = False
+
+        def _switch_before_prepare(path: Path) -> bool:
+            nonlocal switched
+            res = real_should_create(path)
+            if quota_calls == 1 and not switched:
+                switched = True
+                _git(wt, "checkout", "-b", "feat/switched")
+            return res
+
+        with (
+            monkeypatch.context() as patch,
+            pytest.raises(
+                ValueError, match="conflicts with linked worktree branch 'feat/switched'"
+            ),
+        ):
+            patch.setattr(coding_worktree, "should_create_worktree", _switch_before_prepare)
+            eng.run(jid2)
+        assert al_code.calls == []
+        _git(wt, "checkout", "feat/task")
+        eng.resume(jid2)
+
+        with pytest.raises(TurnFailedError, match="provider 503"):
+            eng.run(jid2)
+        eng.resume(jid2)
+        done = eng.run(jid2)
+        summaries2 = _node_summaries(eng, jid2)
+        assert done.phase == "completed" and "simplify_pass" not in summaries2
+        assert summaries2["resolve_setup"][0].summary is not None
+        assert "Simplify: off" in summaries2["resolve_setup"][0].summary
+        state = CodeState.model_validate(done.state)
+        assert state.assignment is not None and state.review_failures == []
+        assert [r.agent.agent for r in state.assignment.reviewers] == ["antigravity", "muse"]
+    # The completed sibling review is replayed; only the failed reviewer is retried.
+    assert sorted(reviewed_by) == ["antigravity", "muse", "muse"]

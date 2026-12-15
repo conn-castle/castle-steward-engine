@@ -14,6 +14,7 @@ from castle_steward_coding.routing import (
     RoutingPolicy,
     assign_agents,
     reassign_reviewers,
+    require_manual_agent,
     select_coder,
     select_reviewers,
     select_simplifier,
@@ -490,3 +491,57 @@ def test_simplifier_selection_cross_family_and_usage_rate() -> None:
         )
         is None
     )
+
+
+def test_require_manual_agent_rejects_choices_that_cannot_run_as_specified() -> None:
+    available = {
+        "codex": AvailableAgent(
+            agent="codex",
+            default_model="gpt-6.3-astra",
+            reasoning_effort_supported=True,
+            session_mcp=True,
+            session_skills=True,
+        ),
+        "legacy-effort": AvailableAgent(
+            agent="legacy-effort", default_reasoning_effort="high", session_mcp=True
+        ),
+        "antigravity": AvailableAgent(
+            agent="antigravity", reasoning_effort_supported=False, session_mcp=True
+        ),
+        "no-mcp": AvailableAgent(agent="no-mcp", session_mcp=False),
+    }
+    codex = AgentSpec(agent="codex", model="gpt-6.3-astra", reasoning_effort="high")
+    neon = AgentSpec(agent="antigravity", model="gemini-4-neon-high")
+
+    # A model-level quota reading overrides a blocked agent-level one.
+    model_ok = _quota({"codex": (True, None)}, models={"codex": {"gpt-6.3-astra": (False, 0.5)}})
+    require_manual_agent(codex, available, model_ok, needs_skills=True)
+    require_manual_agent(neon, available, _quota(), needs_skills=False)
+
+    for spec, quota, needs_skills, pattern in (
+        (AgentSpec(agent="codex"), _quota(), False, "requires an explicit model"),
+        (AgentSpec(agent="missing", model="m"), _quota(), False, "'missing' is unavailable"),
+        (AgentSpec(agent="no-mcp", model="m"), _quota(), False, "lacks session_mcp"),
+        (
+            neon.model_copy(update={"reasoning_effort": "high"}),
+            _quota(),
+            False,
+            "does not support reasoning_effort",
+        ),
+        (
+            AgentSpec(agent="codex", model="gpt-6.3-astra"),
+            _quota(),
+            False,
+            "requires an explicit reasoning_effort",
+        ),
+        (
+            AgentSpec(agent="legacy-effort", model="m"),
+            _quota(),
+            False,
+            "requires an explicit reasoning_effort",
+        ),
+        (neon, _quota(), True, "session_skills"),
+        (codex, _quota({"codex": (True, None)}), False, "'codex/gpt-6.3-astra' is quota-blocked"),
+    ):
+        with pytest.raises(ValueError, match=pattern):
+            require_manual_agent(spec, available, quota, needs_skills=needs_skills)

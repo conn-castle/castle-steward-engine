@@ -92,6 +92,17 @@ def _dispositions(
 # --- Code stage ---
 
 
+def _assignment_summary(a: routing.Assignment) -> str:
+    simplifier = _agent(a.simplifier, a.simplifier_profile) if a.simplifier else "none"
+    return " · ".join(
+        (
+            f"Coder: {_agent(a.coder, a.coder_profile)}",
+            f"Simplifier: {simplifier}",
+            f"Reviewers: {', '.join(_agent(r.agent, r.profile) for r in a.reviewers)}",
+        )
+    )
+
+
 def resolve_setup(state: models.WorkflowState, update: dict[str, Any]) -> NodeSummary:
     setup: models.RunSetup = update["setup"]
     config = setup.config
@@ -99,13 +110,23 @@ def resolve_setup(state: models.WorkflowState, update: dict[str, Any]) -> NodeSu
     ships = state if isinstance(state, models.ShipStateBase) else None
     pr: models.PullRequest | None = update.get("pr")
     pr_number = pr.number if pr else ships.initial_pr_number if ships else None
+    manual: tools.TaskAssessment | None = update.get("coordination")
     on_off = {True: "on", False: "off"}
+    simplify_part = (
+        "Simplify: off"
+        if manual and update["assignment"].simplifier is None
+        else f"Simplify >{config.simplify_min_lines} added lines"
+    )
     return _summary(
+        *(("Manual", f"`{manual.difficulty}`", f"`{manual.branch_name}`") if manual else ()),
         f"Orchestrator: {_agent(setup.orchestrator)}",
         f"Human review: {on_off[config.require_human_code_review]}" if reviewed else None,
         f"Auto-merge: {on_off[config.allow_unattended_merge]}" if ships else None,
-        f"Simplify >{config.simplify_min_lines} added lines" if reviewed else None,
+        simplify_part if reviewed else None,
         f"PR #{pr_number}" if pr_number else None,
+        body=f"{manual.rationale}\n\n{_assignment_summary(update['assignment'])}"
+        if manual
+        else None,
     )
 
 
@@ -119,13 +140,7 @@ def prepare_worktree(_state: models.CodeStateBase, update: dict[str, Any]) -> No
 
 
 def assign_agents(_state: models.CodeStateBase, update: dict[str, Any]) -> NodeSummary:
-    a: routing.Assignment = update["assignment"]
-    simplifier = _agent(a.simplifier, a.simplifier_profile) if a.simplifier else "none"
-    return _summary(
-        f"Coder: {_agent(a.coder, a.coder_profile)}",
-        f"Simplifier: {simplifier}",
-        f"Reviewers: {', '.join(_agent(r.agent, r.profile) for r in a.reviewers)}",
-    )
+    return _summary(_assignment_summary(update["assignment"]))
 
 
 def record_baseline(_state: models.CodeStateBase, update: dict[str, Any]) -> NodeSummary:
