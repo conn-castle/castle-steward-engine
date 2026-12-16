@@ -27,7 +27,7 @@ def agent_label(spec: AgentSpec) -> str:
 
 
 def resolve_agent(spec: AgentSpec, available: Mapping[str, AvailableAgent]) -> AgentSpec:
-    """Validate `spec.agent` is available with `session_mcp=True` and fill omitted defaults."""
+    """Resolve defaults and require an available agent with session MCP and model pricing."""
     avail = available.get(spec.agent)
     if avail is None or not avail.session_mcp:
         eligible = sorted(k for k, v in available.items() if v.session_mcp)
@@ -45,6 +45,19 @@ def resolve_agent(spec: AgentSpec, available: Mapping[str, AvailableAgent]) -> A
     if resolved_model is None:
         raise ValueError(
             f"Agent {avail.agent!r} has no configured default model; specify AgentSpec.model"
+        )
+    if avail.pricing is None:
+        raise ValueError(
+            f"`al dispatch options` did not report pricing coverage for {avail.agent!r}. "
+            "Run `al upgrade` (requires Agent Layer >= 1.9.5, >= 1.9.6 for Muse)."
+        )
+    if not avail.covers_model_pricing(resolved_model):
+        reason = (avail.pricing.reason or "").strip()
+        detail = f": {reason}" if reason else ""
+        raise ValueError(
+            f"No pricing coverage for {avail.agent}/{resolved_model} "
+            f"({avail.pricing.kind}{detail}). "
+            "Update Agent Layer pricing or choose a priced model."
         )
     return AgentSpec(
         agent=avail.agent,

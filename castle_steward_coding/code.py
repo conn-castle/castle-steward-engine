@@ -10,6 +10,7 @@ from castle_steward_coding import (
     github,
     models,
     prompts,
+    retrospective,
     review,
     routing,
     ship,
@@ -83,6 +84,13 @@ def _resolve_config(
         state.input.config.apply_to(base_config) if state.input.config is not None else base_config
     )
     checkout, available = prepare_checkout_and_available(state.input.checkout, job)
+    # Check every potential selection before quota routing or best-effort evaluation.
+    profiles = () if state.is_manual_setup() else config.routing.profiles
+    raters = retrospective.RATERS if isinstance(state, models.ShipStateBase) else ()
+    for _, spec in (*profiles, *raters):
+        agent = available.get(spec.agent)
+        if agent is not None and agent.session_mcp:
+            resolve_agent(spec, available)
     return checkout, config, available
 
 

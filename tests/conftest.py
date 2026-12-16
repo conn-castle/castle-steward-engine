@@ -9,6 +9,7 @@ import subprocess
 import threading
 import zipfile
 from collections.abc import Iterator
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -16,8 +17,13 @@ import pytest
 from pydantic import BaseModel, ConfigDict, Field
 
 import castle_steward_engine  # noqa: F401 — set LANGGRAPH_STRICT_MSGPACK before langgraph loads
-from castle_steward_engine import AgentSpec, AppendList, Role
+from castle_steward_engine import AgentPricing, AgentSpec, AppendList, AvailableAgent, Role
 
+priced_agent = partial(
+    AvailableAgent,
+    session_mcp=True,
+    pricing=AgentPricing(kind="provider_reported", provider_reported=True),
+)
 SPEC = AgentSpec(agent="codex", model="gpt-test")
 
 

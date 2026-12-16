@@ -27,15 +27,15 @@ from castle_steward_engine import (
 from castle_steward_engine.testing import FakeAgentLayer, FakeTurnContext
 from tests.conftest import commit as _commit
 from tests.conftest import init_repo as _init_repo
+from tests.conftest import priced_agent
 
 pytestmark = pytest.mark.usefixtures("isolate_git_env")
 
 _CODEX_ONLY: dict[str, AvailableAgent] = {
-    "codex": AvailableAgent(
+    "codex": priced_agent(
         agent="codex",
         default_model="gpt-6.2-sol",
         default_reasoning_effort="high",
-        session_mcp=True,
         session_skills=True,
     )
 }
@@ -175,9 +175,7 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
 
     # Resolved setup.orchestrator stays pinned if configured defaults change mid-job.
     repo_pin = _init_repo(tmp_path, "repo-pin")
-    current_codex = AvailableAgent(
-        agent="codex", default_model="initial-model", session_mcp=True, session_skills=True
-    )
+    current_codex = priced_agent(agent="codex", default_model="initial-model", session_skills=True)
 
     class _ShiftingFakeAL(FakeAgentLayer):
         def options(self, workdir: Path | None = None) -> dict[str, AvailableAgent]:

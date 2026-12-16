@@ -26,7 +26,13 @@ from castle_steward_engine.errors import (
 )
 from castle_steward_engine.events import TurnUsage
 from castle_steward_engine.waits import NonBlankStr
-from castle_steward_engine.workflow import AgentSpec, AvailableAgent, QuotaReading, QuotaSnapshot
+from castle_steward_engine.workflow import (
+    AgentPricing,
+    AgentSpec,
+    AvailableAgent,
+    QuotaReading,
+    QuotaSnapshot,
+)
 
 DEFAULT_AGENT_LAYER_EXECUTABLE = "al"
 DEFAULT_DISPATCH_MAX_DEPTH = 2
@@ -181,6 +187,7 @@ class _CapabilityOption(_WireModel):
 class _AgentOption(_WireModel):
     agent: NonBlankStr
     available: bool = False
+    pricing: AgentPricing | None = None
     model: _FieldOption = Field(default_factory=_FieldOption)
     reasoning_effort: _FieldOption = Field(default_factory=_FieldOption)
     session_mcp_servers: _CapabilityOption = Field(default_factory=_CapabilityOption)
@@ -476,7 +483,9 @@ class AgentLayer:
     def options(self, workdir: Path | None = None) -> dict[str, AvailableAgent]:
         proc = self._run(["dispatch", "options"], workdir=workdir)
         try:
-            response = _OptionsResponse.model_validate_json(proc.stdout)
+            response = _OptionsResponse.model_validate_json(
+                proc.stdout, strict=True, extra="ignore"
+            )
         except ValidationError as exc:
             raise AgentLayerError(
                 f"Invalid al dispatch options payload: {exc}",
@@ -490,6 +499,7 @@ class AgentLayer:
                 continue
             agent = AvailableAgent(
                 agent=entry.agent,
+                pricing=entry.pricing,
                 default_model=entry.model.configured.strip() or None,
                 default_reasoning_effort=entry.reasoning_effort.configured.strip() or None,
                 reasoning_effort_supported=entry.reasoning_effort.supported,

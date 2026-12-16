@@ -15,6 +15,7 @@ from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import Mock
 from uuid import UUID
 
 import pytest
@@ -99,6 +100,7 @@ from castle_steward_coding.tools import (
 )
 from castle_steward_engine import (
     AgentLayerError,
+    AgentPricing,
     AgentSpec,
     AvailableAgent,
     DetailSection,
@@ -119,6 +121,7 @@ from tests.conftest import git as _git
 from tests.conftest import init_repo as _init_repo
 from tests.conftest import init_repo_with_origin as _init_repo_with_origin
 from tests.conftest import init_worktree as _init_worktree
+from tests.conftest import priced_agent
 
 pytestmark = pytest.mark.usefixtures("isolate_git_env")
 _ASSESS_LOW: dict[str, Any] = {
@@ -128,10 +131,15 @@ _ASSESS_LOW: dict[str, Any] = {
 }
 
 _AGENTS_WITHOUT_SKILLS: dict[str, AvailableAgent] = {
-    "antigravity": AvailableAgent(agent="antigravity", session_mcp=True),
-    "claude": AvailableAgent(agent="claude", default_model="opus", session_mcp=True),
-    "codex": AvailableAgent(agent="codex", default_model="gpt-6.3-astra", session_mcp=True),
-    "muse": AvailableAgent(agent="muse", default_model="muse-wonder-1.0", session_mcp=True),
+    "antigravity": priced_agent(agent="antigravity"),
+    "claude": priced_agent(agent="claude", default_model="opus"),
+    "codex": priced_agent(agent="codex", default_model="gpt-6.3-astra"),
+    "muse": AvailableAgent(
+        agent="muse",
+        default_model="muse-wonder-1.0",
+        session_mcp=True,
+        pricing=AgentPricing(kind="estimated_api_equivalent", models=("muse-wonder-1.0",)),
+    ),
 }
 # Same agents reporting `session_skills=True`, which default-deny skill scoping requires.
 _AGENTS_WITH_SKILLS = {
@@ -500,10 +508,8 @@ def test_setup_filters_session_mcp_and_idempotent_already_merged_replay(
     repo = _init_repo(tmp_path)
     al = _fake_al(
         lambda _c: None,
-        available_agents={
-            "legacy": AvailableAgent(agent="legacy", session_mcp=False),
-            "codex": AvailableAgent(agent="codex", default_model="m1", session_mcp=True),
-        },
+        available_agents={**_AGENTS_WITH_SKILLS, "legacy": AvailableAgent(agent="legacy")},
+        quota=QuotaSnapshot(by_agent={"muse": QuotaReading(blocked=True)}),
     )
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
         jid = eng.start(
@@ -512,9 +518,30 @@ def test_setup_filters_session_mcp_and_idempotent_already_merged_replay(
         with pytest.raises(ValueError, match="session_mcp"):
             eng.run(jid)
 
+        unpriced = AgentSpec(agent="muse", model="muse-wonder-full-1.0")
+        for profile in ("hydrogen_xhigh", "muse"):
+            config = {"routing": {"profiles": {profile: unpriced}}}
+            with pytest.raises(
+                ValueError, match=r"muse/muse-wonder-full-1\.0.*estimated_api_equivalent"
+            ):
+                eng.run(eng.start("code", _base_input(repo, config=config)).job_id)
+        with monkeypatch.context() as patch:
+            rater = AgentSpec(agent="muse", model="openai/muse-wonder-1.0")
+            patch.setattr(coding_retrospective, "RATERS", (("extra", rater),))
+            with pytest.raises(ValueError, match="muse/openai/muse-wonder"):
+                eng.run(eng.start("code-and-ship", _base_input(repo)).job_id)
+    assert al.calls == []
+
     unignored = _init_worktree(tmp_path, "unignored", gitignore_path=None)
+    # Missing Codex and disabled Muse need no pricing, even for shipping.
     al_unignored = _fake_al(
-        lambda _c: (_ for _ in ()).throw(AssertionError("agent must not run on unignored checkout"))
+        available_agents={
+            "antigravity": _AGENTS_WITH_SKILLS["antigravity"],
+            "claude": _AGENTS_WITH_SKILLS["claude"],
+            "other": priced_agent(agent="other", session_skills=True),
+            "muse": AvailableAgent(agent="muse", session_mcp=False),
+        },
+        handler=lambda _c: pytest.fail("agent must not run on unignored checkout"),
     )
     with Engine(
         state_dir=tmp_path / "st-unignored",
@@ -4720,6 +4747,20 @@ def test_ship_pr_retrospective_persists_individual_ratings_and_stays_best_effort
             ("astra_medium", "gpt-6.3-astra", "medium", 8.0),
             ("neon_medium", "gemini-4-neon-medium", None, 9.0),
         ]
+
+    # Pricing can disappear between initial setup and post-merge preparation.
+    job = Mock()
+    job.available_agents.return_value = {
+        **_AGENTS_WITH_SKILLS,
+        "codex": AvailableAgent(agent="codex", session_mcp=True),
+    }
+    job.agent_quota.return_value = QuotaSnapshot()
+    update = coding_retrospective.prepare(ShipState.model_validate(done.state), job)
+    assert [item.rater for item in update["pr_retrospective_targets"]] == ["neon_medium"]
+    code, message = job.warn.call_args.args
+    assert (
+        code == "pr_retrospective_skipped" and "astra_medium" in message and "al upgrade" in message
+    )
 
     # 2. One rater fails with a provider error -> other rater still persists and cleanup runs.
     repo2, _h2, gh2, ship2 = _ship_fixture(tmp_path, monkeypatch, "retro-partial", 82)

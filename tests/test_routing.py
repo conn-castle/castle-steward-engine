@@ -30,12 +30,13 @@ from castle_steward_engine import (
     lowest_ratio,
     resolve_agent,
 )
+from tests.conftest import priced_agent
 
 
 def _available(*excluded: str, no_mcp: tuple[str, ...] = ()) -> dict[str, AvailableAgent]:
     all_agents = ("antigravity", "claude", "codex", "muse")
     return {
-        name: AvailableAgent(agent=name, session_mcp=name not in no_mcp)
+        name: priced_agent(agent=name, session_mcp=name not in no_mcp)
         for name in all_agents
         if name not in excluded
     }
@@ -268,7 +269,7 @@ def test_agent_shortfall_adds_distinct_usable_families_in_pace_order() -> None:
             ("fast", AgentSpec(agent="external", model="fast")),
             ("unknown", AgentSpec(agent="muse")),
         ],
-        available={**_available(), "external": AvailableAgent(agent="external", session_mcp=True)},
+        available={**_available(), "external": priced_agent(agent="external")},
         quota=_quota(
             {"claude": (False, 0.0), "codex": (False, 0.0), "antigravity": (True, 0.0)},
             {"external": {"slow": (False, 0.8), "fast": (False, 0.2)}},
@@ -410,7 +411,7 @@ def test_assignment_candidates_and_skill_filter_with_unfiltered_available() -> N
     with pytest.raises(ValueError, match=r"session_mcp=True and session_skills=True \(found 0\)"):
         filter_for_skills("coder", {"muse": available["muse"]}, required=True)
     only_muse = {
-        "muse": AvailableAgent(agent="muse", session_mcp=True, session_skills=True),
+        "muse": priced_agent(agent="muse", session_skills=True),
         "codex": AvailableAgent(agent="codex", session_mcp=False, session_skills=True),
     }
     with pytest.raises(ValueError, match=r"^No usable coder") as exc:
@@ -503,19 +504,14 @@ def test_simplifier_selection_cross_family_and_usage_rate() -> None:
 
 def test_require_manual_agent_rejects_choices_that_cannot_run_as_specified() -> None:
     available = {
-        "codex": AvailableAgent(
+        "codex": priced_agent(
             agent="codex",
             default_model="gpt-6.3-astra",
             reasoning_effort_supported=True,
-            session_mcp=True,
             session_skills=True,
         ),
-        "legacy-effort": AvailableAgent(
-            agent="legacy-effort", default_reasoning_effort="high", session_mcp=True
-        ),
-        "antigravity": AvailableAgent(
-            agent="antigravity", reasoning_effort_supported=False, session_mcp=True
-        ),
+        "legacy-effort": priced_agent(agent="legacy-effort", default_reasoning_effort="high"),
+        "antigravity": priced_agent(agent="antigravity", reasoning_effort_supported=False),
         "no-mcp": AvailableAgent(agent="no-mcp", session_mcp=False),
     }
     codex = AgentSpec(agent="codex", model="gpt-6.3-astra", reasoning_effort="high")

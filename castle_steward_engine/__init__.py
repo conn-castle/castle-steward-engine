@@ -30,6 +30,7 @@ from castle_steward_engine.routing import (
 from castle_steward_engine.waits import NonBlankStr, Wait
 from castle_steward_engine.workflow import (
     END,
+    AgentPricing,
     AgentSpec,
     AppendList,
     AvailableAgent,
@@ -137,6 +138,7 @@ __all__ = [
     "ActiveTurnInfo",
     "AgentLayer",
     "AgentLayerError",
+    "AgentPricing",
     "AgentSpec",
     "AppendList",
     "AvailableAgent",
