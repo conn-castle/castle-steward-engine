@@ -195,6 +195,20 @@ def test_packaged_wheel_install_script_cli_and_cross_version_auto_update(tmp_pat
     assert {
         w["name"] for w in json.loads(_run([launcher, "workflows"], env=env, cwd=work))
     } >= expected
+    venv_py = str(install_root / "versions" / ver_n / "venv/bin/python")
+    rubric = _run(
+        [
+            venv_py,
+            "-c",
+            (
+                "from castle_steward_coding import retrospective as r; "
+                "ver, body = r.load_skill(); assert ver == 1; print(body)"
+            ),
+        ],
+        env=env,
+        cwd=work,
+    )
+    assert rubric.startswith("# pr-retrospective") and not rubric.startswith("---")
 
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))

@@ -259,6 +259,16 @@ Coder summary:
 Call `submit_human_follow_up_triage`, then confirm with `check_done` before ending your turn.
 """
 
+# Placeholders: pr_number, pr_url, head_sha, merge_commit_sha, rubric
+PR_RETROSPECTIVE = """
+{{ rubric }}
+
+---
+
+Target PR: #{{ pr_number }}{% if pr_url %} ({{ pr_url }}){% endif %} (head `{{ head_sha }}`{% if merge_commit_sha %}, merge commit `{{ merge_commit_sha }}`{% endif %}).
+Do not edit, create, or delete files in the repository or post to GitHub. Call `submit_pr_retrospective`, then confirm with `check_done` before ending your turn.
+"""
+
 
 # --- Shared list and line templates ---
 

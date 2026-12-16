@@ -26,6 +26,18 @@
       "tree_hash": "sha256:245b096f5ecd5e9e124a4e085e2562f848e5dc7d5227cd0e849eae070cd82abd"
     },
     {
+      "name": "pr-retrospective",
+      "repository": "https://github.com/nicholasjconn/skills.git",
+      "selector": "skills/development/pr-retrospective",
+      "selected_path": "skills/development/pr-retrospective",
+      "configured_ref": "",
+      "resolved_ref": "main",
+      "ref_kind": "branch",
+      "tracking": "tracked",
+      "commit": "a7511c69cd416a0a573323ad8a1f6fbeb6891486",
+      "tree_hash": "sha256:e6f1769f4f22b3af210cbc4f5eba27318466631fddff11445632c84ab58f175b"
+    },
+    {
       "name": "request-human-code-review",
       "repository": "https://github.com/nicholasjconn/skills.git",
       "selector": "skills/development/request-human-code-review",

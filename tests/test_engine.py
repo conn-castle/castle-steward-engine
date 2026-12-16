@@ -27,6 +27,7 @@ from castle_steward_engine import (
     DetailSection,
     Engine,
     EngineError,
+    Evaluation,
     Graph,
     IncompleteWorkError,
     JobBusyError,
@@ -1778,3 +1779,52 @@ def test_node_summary_recorded_on_completion_events_and_failures_warn(tmp_path: 
     assert events.parse_run_event(json.dumps(stored)).summary is None  # type: ignore[union-attr]
     stored["summary"] = {"summary": "x", "future_field": 1}
     assert events.parse_run_event(json.dumps(stored)).summary == NodeSummary(summary="x")  # type: ignore[union-attr]
+
+
+def test_fan_out_on_empty_routes_to_fallback_and_persists_evaluations(tmp_path: Path) -> None:
+    g: Graph[DemoState] = Graph()
+    g.step("prep", lambda _s, _j: {})
+    g.step("work", lambda _item, _j: {"note": "ran"})
+    g.step("after", lambda _s, _j: {"note": "fallback"})
+    g.entry("prep")
+    g.fan_out("prep", "work", StepChoice, lambda _s: (), on_empty="after")
+    g.edge("work", "after").edge("after", END)
+    wf = Workflow(
+        name="eval-demo",
+        input=DemoInput,
+        state=DemoState,
+        graph=g,
+        evaluations=lambda s: [
+            Evaluation(
+                kind="demo",
+                rubric_version=1,
+                rater="r1",
+                agent=SPEC,
+                scores={"score": 9},
+                summary=s.note or "ok",
+            )
+        ],
+    )
+    al = FakeAgentLayer({"eval-demo": wf}, lambda _c: None)
+    with Engine(state_dir=tmp_path / "s1", agent_layer=al, workflows={"eval-demo": wf}) as eng:
+        jid = eng.start("eval-demo", {"items": []}).job_id
+        st = eng.run(jid)
+        assert st.phase == "completed" and st.state is not None
+        assert st.state["note"] == "fallback"
+        with eng.store._engine.connect() as conn:
+            rows = conn.exec_driver_sql(
+                "SELECT e.kind, e.rater, e.summary, s.category, s.score "
+                "FROM evaluations e JOIN evaluation_scores s ON s.evaluation_id = e.id"
+            ).all()
+        assert rows == [("demo", "r1", "fallback", "score", 9.0)]
+
+    with pytest.raises(ValueError, match="best_effort"):
+        Graph().agent(
+            "bad",
+            role=LEAD,
+            expects=StepChoice,
+            ask=lambda _s: Turn(session="s", prompt="p", agent=SPEC, workdir=tmp_path),
+            then=lambda _s, _r: {},
+            on_failed=lambda _s, _e: {},
+            best_effort=True,
+        )

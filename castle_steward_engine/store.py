@@ -14,7 +14,19 @@ from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from pydantic import ValidationError
-from sqlalchemy import Connection, Engine, Index, UniqueConstraint, delete, event, func, text
+from sqlalchemy import (
+    Column,
+    Connection,
+    Engine,
+    ForeignKey,
+    Index,
+    Integer,
+    UniqueConstraint,
+    delete,
+    event,
+    func,
+    text,
+)
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import URL
 from sqlalchemy.exc import IntegrityError
@@ -50,13 +62,17 @@ from castle_steward_engine.status import (
 from castle_steward_engine.urls import normalize_device_url
 from castle_steward_engine.version import SCHEMA_EPOCH
 from castle_steward_engine.waits import parse_wait
-from castle_steward_engine.workflow import AgentSpec, validate_allowed_skills
+from castle_steward_engine.workflow import AgentSpec, Evaluation, validate_allowed_skills
 
 logger = logging.getLogger(__name__)
 
 # Allow concurrent readers/writers to wait up to 30s on SQLite WAL busy contention.
 SQLITE_BUSY_TIMEOUT_SECONDS = 30.0
-SQLITE_PRAGMAS: tuple[str, ...] = ("PRAGMA journal_mode=WAL", "PRAGMA synchronous=NORMAL")
+SQLITE_PRAGMAS: tuple[str, ...] = (
+    "PRAGMA journal_mode=WAL",
+    "PRAGMA synchronous=NORMAL",
+    "PRAGMA foreign_keys=ON",
+)
 
 _NAMING_CONVENTION: dict[str, str] = {
     "ix": "ix_%(column_0_label)s",
@@ -231,6 +247,40 @@ class TurnRecord(_StoreBase, table=True):
     @property
     def prompt_file(self) -> Path:
         return Path(self.prompt_path)
+
+
+class EvaluationRecord(_StoreBase, table=True):
+    __tablename__ = "evaluations"
+    __table_args__ = (
+        UniqueConstraint("job_id", "kind", "rater", name="uq_evaluations_job_kind_rater"),
+        {"sqlite_autoincrement": True},
+    )
+
+    id: int | None = Field(default=None, primary_key=True)
+    job_id: UUID = Field(foreign_key="jobs.job_id")
+    kind: str
+    rubric_version: int
+    rater: str
+    agent: str
+    model: str
+    reasoning_effort: str | None = None
+    summary: str
+    created_at: str
+
+
+class EvaluationScoreRecord(_StoreBase, table=True):
+    __tablename__ = "evaluation_scores"
+
+    evaluation_id: int = Field(
+        sa_column=Column(
+            Integer,
+            ForeignKey("evaluations.id"),
+            primary_key=True,
+            nullable=False,
+        )
+    )
+    category: str = Field(primary_key=True)
+    score: float
 
 
 @dataclass(frozen=True)
@@ -416,42 +466,58 @@ class Store:
             if _compare_schema(*_read_schema(read_conn), script_head, known_revisions) == "current":
                 return
 
-        with self._engine.begin() as conn:
-            epoch, revision = _read_schema(conn)
-            state = _compare_schema(epoch, revision, script_head, known_revisions)
-            if state == "current":
-                return
-            if state == "newer":
-                logger.warning(
-                    "Database schema revision %r is ahead of installed code (head %r) "
-                    "within schema epoch %d; opening without migrating",
-                    revision,
-                    script_head,
-                    SCHEMA_EPOCH,
-                )
-                return
-            if state == "older_epoch":
-                open_jobs = int(
-                    conn.exec_driver_sql(
-                        "SELECT COUNT(*) FROM jobs WHERE ended_at IS NULL"
-                    ).scalar_one()
-                )
-                if open_jobs > 0:
-                    raise SchemaVersionError(
-                        f"Cannot migrate database from schema epoch {epoch} to {SCHEMA_EPOCH}: "
-                        f"{open_jobs} open job(s) remain. Finish or abandon open jobs on the "
-                        "previous engine version before upgrading."
-                    )
-            config = Config()
-            config.set_main_option("script_location", str(_migrations_dir()))
-            config.attributes["connection"] = conn
-            command.upgrade(config, "head")
-            after_epoch, after_rev = _read_schema(conn)
-            if _compare_schema(after_epoch, after_rev, script_head, known_revisions) != "current":
-                raise SchemaVersionError(
-                    f"Database migration left schema at epoch {after_epoch}, revision "
-                    f"{after_rev!r} (expected epoch {SCHEMA_EPOCH}, head {script_head!r})"
-                )
+        with self._engine.connect() as conn:
+            cursor = conn.connection.cursor()
+            cursor.execute("PRAGMA foreign_keys=OFF")
+            cursor.close()
+            try:
+                with conn.begin():
+                    epoch, revision = _read_schema(conn)
+                    state = _compare_schema(epoch, revision, script_head, known_revisions)
+                    if state == "current":
+                        return
+                    if state == "newer":
+                        logger.warning(
+                            "Database schema revision %r is ahead of installed code (head %r) "
+                            "within schema epoch %d; opening without migrating",
+                            revision,
+                            script_head,
+                            SCHEMA_EPOCH,
+                        )
+                        return
+                    if state == "older_epoch":
+                        open_jobs = int(
+                            conn.exec_driver_sql(
+                                "SELECT COUNT(*) FROM jobs WHERE ended_at IS NULL"
+                            ).scalar_one()
+                        )
+                        if open_jobs > 0:
+                            raise SchemaVersionError(
+                                f"Cannot migrate database from schema epoch {epoch} to "
+                                f"{SCHEMA_EPOCH}: {open_jobs} open job(s) remain. Finish or "
+                                "abandon open jobs on the previous engine version before upgrading."
+                            )
+                    config = Config()
+                    config.set_main_option("script_location", str(_migrations_dir()))
+                    config.attributes["connection"] = conn
+                    command.upgrade(config, "head")
+                    if violations := conn.exec_driver_sql("PRAGMA foreign_key_check").all():
+                        raise EngineError(
+                            f"Database migration left foreign key violations: {violations[:5]!r}"
+                        )
+                    after_epoch, after_rev = _read_schema(conn)
+                    if (
+                        _compare_schema(after_epoch, after_rev, script_head, known_revisions)
+                        != "current"
+                    ):
+                        raise SchemaVersionError(
+                            f"Database migration left schema at epoch {after_epoch}, revision "
+                            f"{after_rev!r} (expected epoch {SCHEMA_EPOCH}, head {script_head!r})"
+                        )
+            finally:
+                cursor = conn.connection.cursor()
+                cursor.execute("PRAGMA foreign_keys=ON")
+                cursor.close()
 
     @contextmanager
     def job_lock(
@@ -1301,3 +1367,49 @@ class Store:
             session.delete(record)
             session.commit()
             return True
+
+    def sync_evaluations(self, job_id: UUID, evaluations: Sequence[Evaluation]) -> None:
+        """Insert any completed evaluations not yet persisted for `job_id`."""
+        if not evaluations:
+            return
+        with self._write_session() as session:
+            existing = set(
+                session.exec(
+                    select(EvaluationRecord.kind, EvaluationRecord.rater).where(
+                        col(EvaluationRecord.job_id) == job_id
+                    )
+                ).all()
+            )
+            now = utc_now()
+            added = False
+            for item in evaluations:
+                key = (item.kind, item.rater)
+                if key in existing:
+                    continue
+                assert item.agent.model is not None
+                record = EvaluationRecord(
+                    job_id=job_id,
+                    kind=item.kind,
+                    rubric_version=item.rubric_version,
+                    rater=item.rater,
+                    agent=item.agent.agent,
+                    model=item.agent.model,
+                    reasoning_effort=item.agent.reasoning_effort,
+                    summary=item.summary,
+                    created_at=now,
+                )
+                session.add(record)
+                session.flush()
+                assert record.id is not None
+                for category, score in sorted(item.scores.items()):
+                    session.add(
+                        EvaluationScoreRecord(
+                            evaluation_id=record.id,
+                            category=category,
+                            score=float(score),
+                        )
+                    )
+                existing.add(key)
+                added = True
+            if added:
+                session.commit()

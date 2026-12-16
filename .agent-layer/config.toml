@@ -120,6 +120,7 @@ repository = 'https://github.com/nicholasjconn/skills.git'
 selectors = [
   'skills/development/request-human-code-review',
   'skills/tools/request-human-html-review',
+  'skills/development/pr-retrospective',
 ]
 write_policy = 'branch'
 push_branch = 'sync/castle-steward-engine'

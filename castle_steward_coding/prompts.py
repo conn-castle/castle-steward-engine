@@ -20,6 +20,7 @@ from castle_steward_coding.models import (
     CodeStateBase,
     FindingStatus,
     HumanCodeReview,
+    PrRetrospectiveItem,
     PullRequest,
     RepairCause,
     ShipStateBase,
@@ -260,4 +261,15 @@ def triage_human_follow_up_prompt(state: CodeState) -> str:
         task=task_summary(state),
         review=last_review.reply.model_dump_json(indent=2, exclude_none=True),
         coder_summary=last_review.coder_summary,
+    )
+
+
+def pr_retrospective_prompt(item: PrRetrospectiveItem, rubric: str) -> str:
+    return _render(
+        tpl.PR_RETROSPECTIVE,
+        pr_number=item.pr_number,
+        pr_url=item.pr_url,
+        head_sha=item.head_sha,
+        merge_commit_sha=item.merge_commit_sha,
+        rubric=rubric,
     )

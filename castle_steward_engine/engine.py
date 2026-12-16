@@ -348,7 +348,7 @@ class Engine:
     ) -> None:
         next_nodes = list(chunk.get("next") or ())
         values = chunk.get("values")
-        if next_nodes == ["__start__"] and not values:
+        if next_nodes == ["__start__"]:
             return
         try:
             live_wait_ids = _chunk_live_wait_ids(chunk)
@@ -373,6 +373,7 @@ class Engine:
         self._prune_stale_waits(job_id, snapshot)
         summary = _summarize_checkpoint(workflow, snapshot, job_id=job_id)
         self.store.save_checkpoint_summary(job_id, summary)
+        self.store.sync_evaluations(job_id, workflow.resolve_evaluations(snapshot.values))
 
     def _prune_stale_waits(self, job_id: UUID, snapshot: StateSnapshot) -> None:
         """Withdraw unanswered waits missing from the checkpoint (e.g. a rolled-back superstep)."""
