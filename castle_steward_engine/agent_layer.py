@@ -184,14 +184,10 @@ class _CapabilityOption(_WireModel):
     supported: bool = False
 
 
-class _PricingOption(AgentPricing, _WireModel):
-    """Accept additive pricing fields from newer Agent Layer versions."""
-
-
 class _AgentOption(_WireModel):
     agent: NonBlankStr
     available: bool = False
-    pricing: _PricingOption | None = None
+    pricing: AgentPricing | None = None
     model: _FieldOption = Field(default_factory=_FieldOption)
     reasoning_effort: _FieldOption = Field(default_factory=_FieldOption)
     session_mcp_servers: _CapabilityOption = Field(default_factory=_CapabilityOption)
@@ -487,7 +483,9 @@ class AgentLayer:
     def options(self, workdir: Path | None = None) -> dict[str, AvailableAgent]:
         proc = self._run(["dispatch", "options"], workdir=workdir)
         try:
-            response = _OptionsResponse.model_validate_json(proc.stdout)
+            response = _OptionsResponse.model_validate_json(
+                proc.stdout, strict=True, extra="ignore"
+            )
         except ValidationError as exc:
             raise AgentLayerError(
                 f"Invalid al dispatch options payload: {exc}",

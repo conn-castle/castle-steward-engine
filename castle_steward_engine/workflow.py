@@ -179,7 +179,7 @@ class NodeSummary(BaseModel):
 class AgentPricing(BaseModel):
     """Model pricing coverage reported by Agent Layer."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
     kind: NonBlankStr
     provider_reported: bool = False
