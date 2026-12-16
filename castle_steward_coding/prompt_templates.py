@@ -30,7 +30,7 @@ Call `submit_assessment` with your `difficulty`, `rationale`, and `branch_name`,
 #   head = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
 #   task = "Add --dry-run flag to the deploy CLI"
 IMPLEMENT = """
-Implement the task below. Proceed independently whenever the task gives you enough to act responsibly; use `request_human_input` only when human input is genuinely needed (e.g., an unresolved architectural or product tradeoff, or answering a question from the human) rather than to reconfirm settled requirements or routine choices. Keep each request in plain language and focused on one decision at a time.
+Implement the task below. If the task leaves an important tradeoff unanswered (e.g., architecture or user-facing behavior) that would be hard to undo, use `request_human_input` before building on it. If the human asks a question, answer it with `request_human_input` and wait for their reply before continuing. Otherwise, continue independently.
 
 Reuse existing code and established patterns where appropriate, and evolve awkward existing types or boundaries at the source instead of building local workarounds. Keep changes minimal and proportional to the task; do not add speculative fallbacks or abstractions. If tests are required (they may not be), keep them focused and roughly proportional in size to the runtime code they verify — extend existing test files and helpers with table-driven cases rather than creating new test files or duplicating mocks. Run relevant checks for your final changes and fix any failures before committing.
 

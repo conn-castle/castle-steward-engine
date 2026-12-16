@@ -305,7 +305,8 @@ class SessionToolHost:
                         "Blocking: do no further work after calling this tool — call "
                         f"{CHECK_DONE_TOOL_NAME} and end your turn to pause until the human "
                         "replies; the reply arrives in your next turn. "
-                        "The human sees only this request — make it self-contained. "
+                        "The human sees only this request — write in plain language and make it "
+                        "self-contained. "
                         "Replaces any earlier submission in this turn; complete the turn again "
                         "after the reply."
                     ),
