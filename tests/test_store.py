@@ -134,7 +134,6 @@ def test_populated_prior_revision_migrates_to_head_and_enforces_epoch(
         assert migrated.ended_at is None
         assert migrated.target_path is None
         assert migrated.lock_path is None
-        assert migrated.allow_fresh_retry is False
         assert store.list_waits(job_id) == []
     finally:
         store.close()

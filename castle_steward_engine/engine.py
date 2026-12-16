@@ -24,6 +24,7 @@ from castle_steward_engine.errors import (
     EngineError,
     JobBusyError,
     JobStateError,
+    NoProviderConversationError,
     StaleWaitError,
     TurnFailedError,
     UnknownWaitError,
@@ -40,6 +41,7 @@ from castle_steward_engine.events import (
     parse_run_event,
 )
 from castle_steward_engine.graph_builder import build_state_graph
+from castle_steward_engine.mcp_server import SessionDir
 from castle_steward_engine.stats import ACTIVITY_EVENT_TYPES, JobStats, derive_job_stats
 from castle_steward_engine.status import (
     ActiveTurnInfo,
@@ -54,6 +56,7 @@ from castle_steward_engine.status import (
     Phase,
     RunResult,
     StartResult,
+    TurnStatus,
     derive_phase,
     parse_checkpoint_summary,
 )
@@ -61,7 +64,11 @@ from castle_steward_engine.store import (
     SQLITE_BUSY_TIMEOUT_SECONDS,
     SQLITE_PRAGMAS,
     JobRecord,
+    SessionRecord,
+    StateTransition,
     Store,
+    TurnRecord,
+    utc_now,
     validate_job_replyable,
 )
 from castle_steward_engine.turns import (
@@ -501,21 +508,152 @@ class Engine:
             cancel_active_turns(self.store, self.agent_layer, job_id, holds_lock=False)
             return self.inspect(job_id)
 
+    def _resolve_fresh_retry_target(self, job: JobRecord) -> tuple[SessionRecord, TurnRecord]:
+        """Resolve the single unambiguous failed/cancelled initial turn eligible for fresh retry."""
+        job_id = job.job_id
+        failure = self.store.latest_job_failure(job_id)
+        if failure is not None and failure.al_invocation_id is not None:
+            turn = self.store.get_turn_by_invocation_id(job_id, failure.al_invocation_id)
+            if turn is None:
+                raise JobStateError(
+                    f"Cannot fresh-retry job {job_id}: failed invocation "
+                    f"{failure.al_invocation_id!r} was not found in turns"
+                )
+            session = self.store.get_session(job_id, turn.session_name)
+            latest = self.store.get_latest_turn(job_id, turn.turn_key)
+            if (
+                session is None
+                or latest is None
+                or latest.attempt != turn.attempt
+                or latest.al_handle != session.al_handle
+                or latest.status not in (TurnStatus.FAILED, TurnStatus.CANCELLED)
+            ):
+                raise JobStateError(
+                    f"Cannot fresh-retry job {job_id}: session {turn.session_name!r} turn "
+                    f"{turn.turn_key!r} is no longer in a failed or cancelled state"
+                )
+            if not self.store.is_first_turn_of_session(
+                job_id, session.session_name, latest.turn_key
+            ):
+                raise JobStateError(
+                    f"Cannot fresh-retry job {job_id}: fresh retry is only allowed on the first "
+                    f"turn of a session (session {session.session_name!r} already has earlier "
+                    "turns)"
+                )
+            return session, latest
+
+        # Legacy pre-upgrade jobs (no `al_invocation_id` on `job_failed`) or paused jobs after a
+        # cancelled first turn: scope to active `next_nodes` when available and fail closed if
+        # multiple candidates exist.
+        summary = _decode_checkpoint_summary(job)
+        next_nodes = set(summary.next_nodes) if summary is not None and summary.next_nodes else None
+        stopped = [
+            (sess, turn)
+            for sess, turn in self.store.list_latest_session_turns(job_id)
+            if turn.status in (TurnStatus.FAILED, TurnStatus.CANCELLED)
+            and turn.al_handle == sess.al_handle
+            and (next_nodes is None or turn.node in next_nodes)
+        ]
+        first_turns = [
+            (sess, turn)
+            for sess, turn in stopped
+            if self.store.is_first_turn_of_session(job_id, sess.session_name, turn.turn_key)
+        ]
+        if len(first_turns) == 1:
+            return first_turns[0]
+        if len(first_turns) > 1:
+            names = ", ".join(sorted(sess.session_name for sess, _ in first_turns))
+            raise JobStateError(
+                f"Cannot fresh-retry job {job_id}: multiple failed or cancelled first turns are "
+                f"eligible ({names}); run a normal resume first so the failing session is recorded"
+            )
+        if stopped:
+            session_name = stopped[0][0].session_name
+            raise JobStateError(
+                f"Cannot fresh-retry job {job_id}: fresh retry is only allowed on the first turn "
+                f"of a session (session {session_name!r} already has earlier turns)"
+            )
+        raise JobStateError(
+            f"Cannot fresh-retry job {job_id}: no failed or cancelled first turn is eligible"
+        )
+
+    def _prepare_fresh_retry_locked(self, job: JobRecord) -> StateTransition:
+        """Reserve a replacement initial handle in the control plane and resume atomically."""
+        job_id = job.job_id
+        if job.ended_at is not None:
+            raise JobStateError(f"Job {job_id} has already ended")
+        if job.desired_state == DesiredState.ABANDONED:
+            raise JobStateError(f"Cannot transition job {job_id} from 'abandoned' to 'active'")
+        if job.desired_state != DesiredState.PAUSED and job.last_error is None:
+            raise JobStateError(
+                f"Cannot enable fresh retry for job {job_id}: job is not failed or paused"
+            )
+        session, latest_turn = self._resolve_fresh_retry_target(job)
+        try:
+            self.agent_layer.reserve_continue(session.workdir_path, session.al_handle)
+        except NoProviderConversationError:
+            pass
+        else:
+            raise JobStateError(
+                f"Cannot fresh-retry job {job_id}: session {session.session_name!r} can still "
+                "be continued normally; use plain resume instead"
+            )
+        reservation = self.agent_layer.reserve_start(session.workdir_path)
+        prompt = latest_turn.prompt_file.read_text(encoding="utf-8")
+        turn_context = SessionDir.read_turn_context(latest_turn.prompt_file.parent)
+        attempt = latest_turn.attempt + 1
+        session_dir = SessionDir(self.store.session_dir(session.session_id))
+        _, prompt_path = session_dir.prepare_turn_files(
+            turn_key=latest_turn.turn_key,
+            attempt=attempt,
+            context=turn_context,
+            prompt=prompt,
+        )
+        turn_record = TurnRecord(
+            job_id=job_id,
+            turn_key=latest_turn.turn_key,
+            attempt=attempt,
+            turn_index=latest_turn.turn_index,
+            node=latest_turn.node,
+            session_name=session.session_name,
+            al_handle=reservation.handle,
+            al_invocation_id=reservation.invocation_id,
+            status=TurnStatus.RESERVED,
+            prompt_path=str(prompt_path),
+            created_at=utc_now(),
+        )
+        transition = self.store.resume_with_fresh_retry(
+            job_id,
+            session_name=session.session_name,
+            expected_al_handle=session.al_handle,
+            expected_turn_key=latest_turn.turn_key,
+            expected_attempt=latest_turn.attempt,
+            turn=turn_record,
+        )
+        logger.warning(
+            "Job %s replaced session %r handle via confirmed fresh retry (turn %s attempt %d)",
+            job_id,
+            session.session_name,
+            turn_record.turn_key,
+            turn_record.attempt,
+        )
+        return transition
+
     def resume(self, job_id: UUID, *, allow_fresh_retry: bool = False) -> JobStatus:
         """Mark a paused or failed job active again, clear `last_error`, and emit `job_resumed`."""
         try:
             with self.store.job_lock(job_id, retry_attempts=1):
-                transition = self.store.transition_desired_state(
-                    job_id,
-                    DesiredState.ACTIVE,
-                    allowed_from=(DesiredState.ACTIVE, DesiredState.PAUSED),
-                    clear_last_error=True,
-                    allow_fresh_retry=allow_fresh_retry,
-                )
+                if allow_fresh_retry:
+                    transition = self._prepare_fresh_retry_locked(self.store.get_job(job_id))
+                else:
+                    transition = self.store.transition_desired_state(
+                        job_id,
+                        DesiredState.ACTIVE,
+                        allowed_from=(DesiredState.ACTIVE, DesiredState.PAUSED),
+                        clear_last_error=True,
+                    )
                 if transition.previous_state == DesiredState.PAUSED or transition.had_error:
                     self._emit(job_id, JobEvent, type="job_resumed")
-                if allow_fresh_retry:
-                    logger.info("Job %s resumed with allow_fresh_retry=True", job_id)
                 return self._snapshot_status(job_id, running=False)
         except JobBusyError:
             current = self.store.get_job(job_id)
@@ -622,8 +760,6 @@ class Engine:
             return _to_run_result(self._snapshot_status(job_id, running=False), state)
 
         status = self._snapshot_status(job_id, running=False)
-        if drain_reason != DrainReason.QUEUED:
-            self.store.clear_fresh_retry(job_id)
         if status.phase == Phase.PAUSED:
             self._emit(job_id, JobEvent, type="job_paused")
         elif status.phase == Phase.WAITING:
@@ -649,6 +785,9 @@ class Engine:
             al_invocation_id = exc.al_invocation_id
             if exc.error_kind is not None:
                 error_kind = exc.error_kind
+        elif isinstance(exc, NoProviderConversationError):
+            provider = exc.provider
+            al_invocation_id = exc.al_invocation_id
         logger.error(
             "Job %s failed [%s] provider=%s invocation=%s: %s",
             job_id,
@@ -718,7 +857,6 @@ class Engine:
             should_invoke, graph_input = self._plan_run(job, workflow, snapshot)
             if not should_invoke:
                 self._persist_checkpoint_state(job_id, workflow, snapshot)
-                self.store.clear_fresh_retry(job_id)
                 state = _dump_json_state(snapshot.values)
                 if _is_complete(snapshot):
                     return _to_run_result(self._mark_completed_locked(job_id), state)
@@ -742,7 +880,6 @@ class Engine:
             )
             control = _StoreRunControl(self.store, job_id, self.agent_layer)
             drain_reason: str | None = None
-            initial_checkpoint_id = snapshot.config.get("configurable", {}).get("checkpoint_id")
             try:
                 self._emit(job_id, JobEvent, type="job_started")
                 for chunk in graph.stream(
@@ -753,14 +890,6 @@ class Engine:
                     control=control,
                     stream_mode="checkpoints",
                 ):
-                    chunk_checkpoint_id = (
-                        chunk.get("config", {}).get("configurable", {}).get("checkpoint_id")
-                    )
-                    if (
-                        chunk_checkpoint_id is not None
-                        and chunk_checkpoint_id != initial_checkpoint_id
-                    ):
-                        self.store.clear_fresh_retry(job_id)
                     # Queue ownership follows the checkpoint even if the summary fails.
                     self.store.release_completed_step(job_id, [t["id"] for t in chunk["tasks"]])
                     self._save_streamed_summary(job_id, workflow, chunk)

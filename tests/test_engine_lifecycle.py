@@ -33,7 +33,16 @@ from castle_steward_engine.testing import (
     FakeTurnOutcome,
     SimulatedCrash,
 )
-from tests.conftest import LEAD, SPEC, DemoInput, DemoState, StepChoice
+from tests.conftest import (
+    LEAD,
+    SPEC,
+    WORKER,
+    DemoInput,
+    DemoState,
+    StepChoice,
+    WorkItem,
+    WorkResult,
+)
 
 # Upper bound for background worker threads in in-process lifecycle tests.
 _THREAD_TIMEOUT_SECONDS = 5.0
@@ -310,6 +319,8 @@ def test_provider_acceptance_unknown_fails_loudly_after_cancelled_or_failed_firs
             if isinstance(ev, events.JobFailedEvent)
         ]
         assert failed_evs[-1].error_kind == ErrorKind.CONTINUATION_ACCEPTANCE_UNKNOWN
+        assert failed_evs[-1].provider == SPEC.agent
+        assert failed_evs[-1].al_invocation_id == cancel_al.calls[0].invocation_id
 
     # Case 2: first turn failed/crashed with unknown provider acceptance -> fails loudly.
     def crashed_first_handler(_ctx: FakeTurnContext) -> FakeTurnOutcome:
@@ -391,28 +402,32 @@ def test_confirmed_fresh_retry_recovers_exit_87_once_and_guards_multi_turn_sessi
         session_before = engine.store.get_session(job_id, "s1")
         assert session_before is not None
 
-        # Simulate a pre-upgrade failed job whose JobFailedEvent had error_kind="turn_failed".
+        # Simulate a pre-upgrade failed job (error_kind="turn_failed", al_invocation_id=None).
         with engine.store._engine.begin() as conn:
             conn.exec_driver_sql(
-                "UPDATE events SET payload_json = replace(payload_json, "
-                "'continuation_acceptance_unknown', 'turn_failed') WHERE type = 'job_failed'"
+                "UPDATE events SET payload_json = replace(replace(payload_json, "
+                "'continuation_acceptance_unknown', 'turn_failed'), "
+                f"'\"{fake_al.calls[0].invocation_id}\"', 'null') WHERE type = 'job_failed'"
             )
         assert engine.inspect(job_id).last_error_kind == ErrorKind.TURN_FAILED
 
-        # Confirmed fresh retry replaces s1's handle once (immutable session_id), clears the flag,
-        # finishes step1, and fails on s2's first attempt.
-        engine.resume(job_id, allow_fresh_retry=True)
-        assert engine.store.get_job(job_id).allow_fresh_retry is True
-        with pytest.raises(TurnFailedError, match="s2 auth failed"):
-            engine.run(job_id)
-        assert engine.store.get_job(job_id).allow_fresh_retry is False
+        # Confirmed fresh retry pre-reserves s1's replacement immediately in the control plane
+        # (keeping session_id immutable), completes step1, and fails on s2's first attempt.
+        resumed = engine.resume(job_id, allow_fresh_retry=True)
+        assert resumed.phase == "queued" and len(resumed.active_turns) == 1
+        assert resumed.active_turns[0].status == "reserved"
+        assert resumed.active_turns[0].attempt == 2
         session_after = engine.store.get_session(job_id, "s1")
         assert session_after is not None
         assert session_after.session_id == session_before.session_id
         assert session_after.al_handle != session_before.al_handle
+        assert session_after.al_handle == resumed.active_turns[0].al_handle
+
+        with pytest.raises(TurnFailedError, match="s2 auth failed"):
+            engine.run(job_id)
         assert [c.is_continue for c in fake_al.calls[:2]] == [False, False]
 
-        # Normal resume on s2 MUST NOT inherit fresh-retry confirmation.
+        # Normal resume on s2 MUST NOT fresh-start.
         engine.resume(job_id)
         with pytest.raises(NoProviderConversationError):
             engine.run(job_id)
@@ -424,37 +439,36 @@ def test_confirmed_fresh_retry_recovers_exit_87_once_and_guards_multi_turn_sessi
         assert done.phase == "completed" and done.last_error_kind is None
         assert done.state is not None
         assert done.state["note"] == "s1-ok" and done.state["summary"] == "s2-ok"
-        assert engine.store.get_job(job_id).allow_fresh_retry is False
 
-    # Unused allow_fresh_retry clears on checkpoint advance and never leaks to a later exit 87.
-    unused_calls = {"s1": 0, "s2": 0}
+    # Continuable session refuses allow_fresh_retry without replacing handle or clearing error.
+    cont_calls = 0
 
-    def unused_handler(ctx: FakeTurnContext) -> FakeTurnOutcome:
-        key = "s1" if ctx.prompt == "step one" else "s2"
-        unused_calls[key] += 1
-        if key == "s1" and unused_calls[key] == 1:
+    def cont_handler(ctx: FakeTurnContext) -> FakeTurnOutcome:
+        nonlocal cont_calls
+        cont_calls += 1
+        if cont_calls == 1:
             return FakeTurnOutcome(state="failed", provider_started=True, error="transient")
-        if key == "s2" and unused_calls[key] == 1:
-            return FakeTurnOutcome(
-                state="failed",
-                provider_started=False,
-                provider_acceptance_unknown=True,
-                error="s2 handshake lost",
-            )
-        assert not ctx.call_tool("submit_choice", {"go": True, "note": f"{key}-ok"}).is_error
+        assert not ctx.call_tool("submit_choice", {"go": True, "note": "cont-ok"}).is_error
         return FakeTurnOutcome(state="completed")
 
-    unused_al = FakeAgentLayer({"two-step": wf}, unused_handler)
+    single_wf = _make_single_agent_workflow(tmp_path)
+    cont_al = FakeAgentLayer({"single": single_wf}, cont_handler)
     with Engine(
-        state_dir=tmp_path / "unused-clear", agent_layer=unused_al, workflows={"two-step": wf}
+        state_dir=tmp_path / "continuable-refuse",
+        agent_layer=cont_al,
+        workflows={"single": single_wf},
     ) as engine:
-        jid = engine.start("two-step", {}).job_id
+        jid = engine.start("single", {}).job_id
         with pytest.raises(TurnFailedError, match="transient"):
             engine.run(jid)
-        engine.resume(jid, allow_fresh_retry=True)
-        with pytest.raises(TurnFailedError, match="s2 handshake lost"):
-            engine.run(jid)
-        assert engine.store.get_job(jid).allow_fresh_retry is False
+        before_sess = engine.store.get_session(jid, "lead")
+        with pytest.raises(JobStateError, match="can still be continued"):
+            engine.resume(jid, allow_fresh_retry=True)
+        assert engine.store.get_session(jid, "lead") == before_sess
+        assert engine.inspect(jid).phase == "failed"
+        engine.resume(jid)
+        assert engine.run(jid).phase == "completed"
+        assert cont_al.calls[1].is_continue is True
 
     # Safety guard: multi-turn session with a completed earlier turn refuses fresh retry.
     shared_graph: Graph[DemoState] = Graph()
@@ -495,17 +509,204 @@ def test_confirmed_fresh_retry_recovers_exit_87_once_and_guards_multi_turn_sessi
         sjid = engine.start("shared", {}).job_id
         with pytest.raises(TurnFailedError, match="turn 2 broke"):
             engine.run(sjid)
-        # Simulate handle losing provider confirmation after turn 1 already completed.
         session_row = engine.store.get_session(sjid, "shared")
         assert session_row is not None
         shared_al._sessions[session_row.al_handle].provider_started = False
         shared_al._sessions[session_row.al_handle].provider_acceptance_unknown = True
 
-        engine.resume(sjid, allow_fresh_retry=True)
-        with pytest.raises(NoProviderConversationError, match="already has earlier turns"):
-            engine.run(sjid)
-        assert engine.store.get_job(sjid).allow_fresh_retry is False
+        with pytest.raises(JobStateError, match="already has earlier turns"):
+            engine.resume(sjid, allow_fresh_retry=True)
+        assert engine.inspect(sjid).phase == "failed"
         assert engine.store.get_session(sjid, "shared") == session_row
+
+
+def test_fresh_retry_fan_out_binds_target_handle_across_reversed_order_and_legacy_ambiguity(
+    tmp_path: Path,
+) -> None:
+    def _build_fan_workflow() -> Workflow:
+        g: Graph[DemoState] = Graph()
+        g.step("dispatch", lambda _s, _j: {})
+        g.agent(
+            "work",
+            role=WORKER,
+            expects=WorkResult,
+            ask=lambda item: Turn(
+                session=f"worker:{item.label}",
+                prompt=f"work:{item.label}",
+                agent=SPEC,
+                workdir=tmp_path,
+            ),
+            then=lambda _item, reply: {"results": [reply.value]},
+        )
+        g.entry("dispatch").fan_out(
+            "dispatch", "work", WorkItem, lambda s: [WorkItem(label=n) for n in s.input.items]
+        ).edge("work", END)
+        return Workflow(name="fan", input=DemoInput, state=DemoState, graph=g)
+
+    wf = _build_fan_workflow()
+
+    # Case 1: Both parallel branches fail with unknown acceptance. Confirming branch "a" binds
+    # strictly to "a" even when branch "b" reserves first on retry; legacy untargeted failure
+    # with both branches ambiguous fails closed.
+    gate_a_first = threading.Event()
+    gate_b_first = threading.Event()
+    reverse_order = False
+    both_attempts = {"a": 0, "b": 0}
+    handle_a = ""
+    handle_b = ""
+
+    class _OrderedFakeAL(FakeAgentLayer):
+        def reserve_continue(self, workdir: Path, handle: str) -> DispatchResult:
+            if reverse_order and handle == handle_b:
+                gate_b_first.set()
+            elif gate_a_first.is_set() and handle == handle_b:
+                # Delay branch b slightly on the first exit-87 probe so branch a records first.
+                time.sleep(0.05)
+            return super().reserve_continue(workdir, handle)
+
+        def start(self, workdir: Path, **kw: Any) -> DispatchResult:
+            if reverse_order and kw["reservation_handle"] != handle_b:
+                gate_b_first.wait(timeout=_THREAD_TIMEOUT_SECONDS)
+            return super().start(workdir, **kw)
+
+    def both_handler(ctx: FakeTurnContext) -> FakeTurnOutcome:
+        name = ctx.prompt.split(":", 1)[1]
+        both_attempts[name] += 1
+        if both_attempts[name] == 1:
+            return FakeTurnOutcome(
+                state="failed",
+                provider_started=False,
+                provider_acceptance_unknown=True,
+                error=f"{name} failed",
+            )
+        assert not ctx.call_tool("submit_work", {"value": f"{name}-ok"}).is_error
+        return FakeTurnOutcome(state="completed")
+
+    al1 = _OrderedFakeAL({"fan": wf}, both_handler)
+    with Engine(state_dir=tmp_path / "fan-both", agent_layer=al1, workflows={"fan": wf}) as eng:
+        jid = eng.start("fan", {"items": ["a", "b"]}).job_id
+        with pytest.raises(TurnFailedError):
+            eng.run(jid)
+        sess_a = eng.store.get_session(jid, "worker:a")
+        sess_b = eng.store.get_session(jid, "worker:b")
+        assert sess_a is not None and sess_b is not None
+        handle_a, handle_b = sess_a.al_handle, sess_b.al_handle
+
+        # Legacy ambiguous failure (no al_invocation_id on job_failed) MUST fail closed.
+        with eng.store._engine.begin() as conn:
+            conn.exec_driver_sql(
+                "UPDATE events SET payload_json = json_set(payload_json, '$.al_invocation_id', "
+                "NULL) WHERE type = 'job_failed'"
+            )
+        with pytest.raises(JobStateError, match=r"multiple failed.*worker:a, worker:b"):
+            eng.resume(jid, allow_fresh_retry=True)
+        assert eng.store.get_session(jid, "worker:a") == sess_a
+        assert eng.store.get_session(jid, "worker:b") == sess_b
+
+        # Normal resume hits exit 87 on branch "a" first and binds job_failed to a's invocation.
+        gate_a_first.set()
+        eng.resume(jid)
+        with pytest.raises(NoProviderConversationError):
+            eng.run(jid)
+        failure = eng.store.latest_job_failure(jid)
+        assert failure is not None
+        assert failure.error_kind == ErrorKind.CONTINUATION_ACCEPTANCE_UNKNOWN
+        turn_a = eng.store.get_turn_by_invocation_id(jid, failure.al_invocation_id or "")
+        assert turn_a is not None and turn_a.session_name == "worker:a"
+
+        # Confirming fresh retry replaces ONLY worker:a, leaving worker:b untouched.
+        eng.resume(jid, allow_fresh_retry=True)
+        sess_a_new = eng.store.get_session(jid, "worker:a")
+        assert sess_a_new is not None and sess_a_new.al_handle != handle_a
+        assert eng.store.get_session(jid, "worker:b") == sess_b
+
+        # Reverse reservation order: worker:b hits reserve_continue first and MUST NOT steal a's
+        # confirmation; it fails with its own bound invocation ID.
+        reverse_order = True
+        with pytest.raises(NoProviderConversationError):
+            eng.run(jid)
+        assert gate_b_first.is_set()
+        failure_b = eng.store.latest_job_failure(jid)
+        assert failure_b is not None and failure_b.al_invocation_id is not None
+        turn_b = eng.store.get_turn_by_invocation_id(jid, failure_b.al_invocation_id)
+        assert turn_b is not None and turn_b.session_name == "worker:b"
+        assert eng.store.get_session(jid, "worker:b") == sess_b
+
+        # Confirming worker:b now recovers the second branch and finishes both.
+        reverse_order = False
+        eng.resume(jid, allow_fresh_retry=True)
+        done = eng.run(jid)
+        assert done.phase == "completed" and done.state is not None
+        results = done.state["results"]
+        assert isinstance(results, list)
+        assert len(results) == 2 and set(results) == {"a-ok", "b-ok"}
+
+    # Case 2: Branch "a" has unknown acceptance (exit 87) while branch "b" is automatically
+    # replaceable (exit 86). Reversing reservation order so "b" auto-replaces first must NOT
+    # clear or disrupt "a"'s confirmed replacement.
+    mixed_attempts = {"a": 0, "b": 0}
+    mixed_b_replaced = threading.Event()
+    mixed_handle_b = ""
+
+    class _MixedOrderedAL(FakeAgentLayer):
+        def reserve_continue(self, workdir: Path, handle: str) -> DispatchResult:
+            try:
+                return super().reserve_continue(workdir, handle)
+            finally:
+                if handle == mixed_handle_b:
+                    mixed_b_replaced.set()
+
+        def start(self, workdir: Path, **kw: Any) -> DispatchResult:
+            if mixed_handle_b and kw["reservation_handle"] != mixed_handle_b:
+                mixed_b_replaced.wait(timeout=_THREAD_TIMEOUT_SECONDS)
+            return super().start(workdir, **kw)
+
+    def mixed_handler(ctx: FakeTurnContext) -> FakeTurnOutcome:
+        name = ctx.prompt.split(":", 1)[1]
+        mixed_attempts[name] += 1
+        if name == "a" and mixed_attempts["a"] == 1:
+            return FakeTurnOutcome(
+                state="failed",
+                provider_started=False,
+                provider_acceptance_unknown=True,
+                error="a failed",
+            )
+        if name == "b" and mixed_attempts["b"] <= 2:
+            # Delay attempt 2 slightly so branch "a"'s exit 87 is recorded as the superstep error,
+            # while branch "b" still ends FAILED (never committing a completed task write).
+            if mixed_attempts["b"] == 2:
+                time.sleep(0.05)
+            return FakeTurnOutcome(
+                state="failed",
+                provider_started=False,
+                provider_acceptance_unknown=False,
+                error="b failed before provider start",
+            )
+        assert not ctx.call_tool("submit_work", {"value": f"{name}-ok"}).is_error
+        return FakeTurnOutcome(state="completed")
+
+    al2 = _MixedOrderedAL({"fan": wf}, mixed_handler)
+    with Engine(state_dir=tmp_path / "fan-mixed", agent_layer=al2, workflows={"fan": wf}) as eng:
+        jid = eng.start("fan", {"items": ["a", "b"]}).job_id
+        with pytest.raises(TurnFailedError):
+            eng.run(jid)
+        eng.resume(jid)
+        with pytest.raises(NoProviderConversationError):
+            eng.run(jid)
+        failure = eng.store.latest_job_failure(jid)
+        assert failure is not None
+        assert failure.error_kind == ErrorKind.CONTINUATION_ACCEPTANCE_UNKNOWN
+        sess_b2 = eng.store.get_session(jid, "worker:b")
+        assert sess_b2 is not None
+        mixed_handle_b = sess_b2.al_handle
+
+        eng.resume(jid, allow_fresh_retry=True)
+        done = eng.run(jid)
+        assert mixed_b_replaced.is_set()
+        assert done.phase == "completed" and done.state is not None
+        results = done.state["results"]
+        assert isinstance(results, list)
+        assert len(results) == 2 and set(results) == {"a-ok", "b-ok"}
 
 
 def test_abandon_cancels_active_and_reserved_turns_and_preserves_workdir(tmp_path: Path) -> None:

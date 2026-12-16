@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import pytest
 from mcp.client.session import ClientSession
@@ -310,46 +310,172 @@ def test_cli_start_accepts_readme_manual_setup_example_and_rejects_partial_plan(
     assert err["error"] == "ValidationError" and "simplifier" in err["message"]
 
 
-def test_cli_resume_allow_fresh_retry_flag_and_state_guard(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+def test_cli_resume_allow_fresh_retry_recovers_migrated_pinned_job_and_selects_pinned_runner(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from castle_steward_engine.store import Store
+    import sys
+    import time
 
-    state_dir = tmp_path / "fresh-cli"
-    inp = json.dumps({"task": "demo", "checkout": str(tmp_path)})
-    assert main(["--state-dir", str(state_dir), "start", "code", "--input", inp]) == 0
-    job_id = json.loads(capsys.readouterr().out)["job_id"]
+    from alembic import command as alembic_command
+    from alembic.config import Config
+    from sqlalchemy.engine import URL
 
-    # Reject --allow-fresh-retry on an active queued job.
-    assert main(["--state-dir", str(state_dir), "resume", job_id, "--allow-fresh-retry"]) == 1
+    from castle_steward_engine import (
+        NoProviderConversationError,
+        Supervisor,
+        Turn,
+        TurnFailedError,
+    )
+    from castle_steward_engine.agent_layer import DispatchResult
+    from castle_steward_engine.store import Store, create_sqlite_engine
+    from castle_steward_engine.testing import FakeAgentLayer, FakeTurnContext, FakeTurnOutcome
+    from tests.conftest import LEAD, SPEC, DemoInput, DemoState, StepChoice
+
+    # 1. Build a DB at an earlier Alembic revision (c423ef382b57) and migrate it to head.
+    state_dir = tmp_path / "pinned-state"
+    state_dir.mkdir()
+    migrations_dir = Path(__file__).resolve().parent.parent / "castle_steward_engine" / "migrations"
+    cfg = Config()
+    cfg.set_main_option("script_location", str(migrations_dir))
+    sa_eng = create_sqlite_engine(URL.create("sqlite", database=str(state_dir / "engine.db")))
+    try:
+        with sa_eng.begin() as conn:
+            cfg.attributes["connection"] = conn
+            alembic_command.upgrade(cfg, "c423ef382b57")
+    finally:
+        sa_eng.dispose()
+
+    # 2. Seed a job pinned to an older engine version ("0.1.139") that hit exit 87 on its first
+    #    turn (including an earlier failed turn on another node to verify next_nodes scoping).
+    graph: Graph[DemoState] = Graph()
+    graph.agent(
+        "decide",
+        role=LEAD,
+        expects=StepChoice,
+        ask=lambda _s: Turn(
+            session="simplifier", prompt="simplify now", agent=SPEC, workdir=tmp_path
+        ),
+        then=lambda _s, reply: {"note": reply.note},
+    ).entry("decide").edge("decide", END)
+    wf = Workflow(name="pinned-wf", input=DemoInput, state=DemoState, graph=graph)
+
+    def fail_once(ctx: FakeTurnContext) -> FakeTurnOutcome:
+        if ctx.active_turn.attempt == 1:
+            return FakeTurnOutcome(
+                state="failed",
+                provider_started=False,
+                provider_acceptance_unknown=True,
+                error="claude auth expired",
+            )
+        assert not ctx.call_tool("submit_choice", {"go": True, "note": "pinned-ok"}).is_error
+        return FakeTurnOutcome(state="completed")
+
+    fake_al = FakeAgentLayer({"pinned-wf": wf}, fail_once)
+    with Engine(
+        state_dir=state_dir,
+        agent_layer=fake_al,
+        workflows={"pinned-wf": wf},
+        installed_version="0.1.139",
+    ) as old_eng:
+        job_id = old_eng.start("pinned-wf", {}).job_id
+        with pytest.raises(TurnFailedError, match="claude auth expired"):
+            old_eng.run(job_id)
+        old_eng.resume(job_id)
+        with pytest.raises(NoProviderConversationError):
+            old_eng.run(job_id)
+        old_sess = old_eng.store.get_session(job_id, "simplifier")
+        assert old_sess is not None
+        old_handle = old_sess.al_handle
+        # Rewrite job_failed to match pre-upgrade 0.1.139 shape (turn_failed, no al_invocation_id).
+        with old_eng.store._engine.begin() as conn:
+            conn.exec_driver_sql(
+                "UPDATE events SET payload_json = json_set(payload_json, "
+                "'$.error_kind', 'turn_failed', '$.al_invocation_id', NULL) "
+                "WHERE type = 'job_failed'"
+            )
+
+    # 3. Run CLI `resume --allow-fresh-retry` under the upgraded engine ("0.1.140") using a fake
+    #    `al` binary that exits 87 on `--continue <old_handle>` and returns a fresh reservation.
+    al_log = tmp_path / "al.log"
+    fake_al_bin = tmp_path / "fake-al"
+    fake_al_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        f"with Path({str(al_log)!r}).open('a', encoding='utf-8') as fh:\n"
+        "    fh.write(' '.join(args) + '\\n')\n"
+        f"if '--continue' in args and {old_handle!r} in args:\n"
+        "    sys.stderr.write('provider acceptance unknown\\n')\n"
+        "    sys.exit(87)\n"
+        "if args[-2:] == ['dispatch', 'reserve']:\n"
+        "    print(json.dumps({\n"
+        "        'handle': 'h-fresh', 'invocation_id': 'inv-fresh', 'state': 'reserved',\n"
+        "    }))\n"
+        "    sys.exit(0)\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    fake_al_bin.chmod(0o755)
+    monkeypatch.setenv("STEW_ENGINE_AGENT_LAYER_EXECUTABLE", str(fake_al_bin))
+    monkeypatch.setattr("castle_steward_engine.version.installed_version", lambda: "0.1.140")
+
+    assert main(["--state-dir", str(state_dir), "resume", str(job_id), "--allow-fresh-retry"]) == 0
+    resumed = json.loads(capsys.readouterr().out)
+    assert resumed["phase"] == "queued" and resumed["last_error"] is None
+    assert len(resumed["active_turns"]) == 1
+    assert resumed["active_turns"][0]["al_handle"] == "h-fresh"
+    assert resumed["active_turns"][0]["al_invocation_id"] == "inv-fresh"
+    assert resumed["active_turns"][0]["status"] == "reserved"
+    assert resumed["active_turns"][0]["attempt"] == 2
+    assert f"dispatch reserve --continue {old_handle}" in al_log.read_text(encoding="utf-8")
+
+    # Reject --allow-fresh-retry on the now-queued job.
+    assert main(["--state-dir", str(state_dir), "resume", str(job_id), "--allow-fresh-retry"]) == 1
     err = json.loads(capsys.readouterr().err)
     assert err["error"] == "JobStateError" and "not failed or paused" in err["message"]
 
-    # Record a pre-existing failure and confirm --allow-fresh-retry arms the one-shot DB flag.
-    store = Store(state_dir, create=False)
-    try:
-        store.set_last_error(
-            UUID(job_id),
-            "NoProviderConversationError: provider acceptance unknown",
-        )
-    finally:
-        store.close()
+    # 4. Verify upgraded Supervisor ("0.1.140") selects the pinned "0.1.139" runner Python!
+    install_root = tmp_path / "install"
+    invoked_file = tmp_path / "pinned-runner.txt"
+    pinned_py = install_root / "versions/0.1.139/venv/bin/python"
+    pinned_py.parent.mkdir(parents=True)
+    pinned_py.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{invoked_file}"\n', encoding="utf-8")
+    pinned_py.chmod(0o755)
+    with Supervisor(
+        state_dir,
+        max_runners=2,
+        poll_interval_seconds=60.0,
+        workflows={"pinned-wf": wf},
+        installed_version="0.1.140",
+        install_root=install_root,
+    ) as sup:
+        assert sup._resolve_runner_python(sup.store.get_job(job_id)) == pinned_py
+        deadline = time.monotonic() + 5.0
+        while not invoked_file.is_file() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert str(job_id) in invoked_file.read_text(encoding="utf-8")
 
-    assert main(["--state-dir", str(state_dir), "resume", job_id, "--allow-fresh-retry"]) == 0
-    resumed = json.loads(capsys.readouterr().out)
-    assert resumed["phase"] == "queued" and resumed["last_error"] is None
+    # 5. Verify the pinned "0.1.139" runner adopts the pre-reserved attempt 2 via `start()`
+    #    (never calling `reserve_continue` again!) and completes the job.
+    class _NoContinueFakeAL(FakeAgentLayer):
+        def reserve_continue(self, workdir: Path, handle: str) -> DispatchResult:
+            raise AssertionError("Pinned runner must adopt RESERVED turn without reserve_continue")
 
-    store = Store(state_dir, create=False)
-    try:
-        assert store.get_job(UUID(job_id)).allow_fresh_retry is True
-    finally:
-        store.close()
-
-    # Plain resume clears an unused fresh-retry flag.
-    assert main(["--state-dir", str(state_dir), "resume", job_id]) == 0
-    capsys.readouterr()
-    store = Store(state_dir, create=False)
-    try:
-        assert store.get_job(UUID(job_id)).allow_fresh_retry is False
-    finally:
-        store.close()
+    pinned_al = _NoContinueFakeAL({"pinned-wf": wf}, fail_once)
+    with Engine(
+        state_dir=state_dir,
+        agent_layer=pinned_al,
+        workflows={"pinned-wf": wf},
+        installed_version="0.1.139",
+    ) as pinned_eng:
+        done = pinned_eng.run(job_id)
+    assert done.phase == "completed" and done.state is not None
+    assert done.state["note"] == "pinned-ok"
+    assert len(pinned_al.calls) == 1
+    assert pinned_al.calls[0].handle == "h-fresh"
+    assert pinned_al.calls[0].invocation_id == "inv-fresh"
+    assert pinned_al.calls[0].is_continue is False
+    # Verify Store opens cleanly at head without needing any new migration.
+    st = Store(state_dir, create=False)
+    st.close()
