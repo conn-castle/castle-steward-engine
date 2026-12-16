@@ -125,14 +125,16 @@ _ASSESS_LOW: dict[str, Any] = {
     "branch_name": "feat/task",
 }
 
-_ALL_AGENTS: dict[str, AvailableAgent] = {
+_AGENTS_WITHOUT_SKILLS: dict[str, AvailableAgent] = {
     "antigravity": AvailableAgent(agent="antigravity", session_mcp=True),
     "claude": AvailableAgent(agent="claude", default_model="opus", session_mcp=True),
     "codex": AvailableAgent(agent="codex", default_model="gpt-6.3-astra", session_mcp=True),
     "muse": AvailableAgent(agent="muse", default_model="muse-wonder-1.0", session_mcp=True),
 }
-_SKILLED_AGENTS = {
-    name: agent.model_copy(update={"session_skills": True}) for name, agent in _ALL_AGENTS.items()
+# Same agents reporting `session_skills=True`, which default-deny skill scoping requires.
+_AGENTS_WITH_SKILLS = {
+    name: agent.model_copy(update={"session_skills": True})
+    for name, agent in _AGENTS_WITHOUT_SKILLS.items()
 }
 
 
@@ -152,7 +154,7 @@ def _fake_al(
     return FakeAgentLayer(
         _WORKFLOWS,
         handler,
-        available_agents=_SKILLED_AGENTS if available_agents is None else available_agents,
+        available_agents=_AGENTS_WITH_SKILLS if available_agents is None else available_agents,
         quota=quota,
     )
 
@@ -3146,7 +3148,8 @@ def test_role_skills_validation_routing_and_fail_fast(
     handler = _make_coding_handler(repo)
 
     no_sec = {
-        n: i.model_copy(update={"session_skills": n != "muse"}) for n, i in _ALL_AGENTS.items()
+        n: i.model_copy(update={"session_skills": n != "muse"})
+        for n, i in _AGENTS_WITHOUT_SKILLS.items()
     }
     quota = QuotaSnapshot(
         by_agent={"muse": QuotaReading(status="unavailable", reason="timeout", blocked=False)}
@@ -3169,7 +3172,7 @@ def test_role_skills_validation_routing_and_fail_fast(
 
     all_skills = dict.fromkeys(("orchestrator", "coder", "reviewer"))
     for role, skills in (("orchestrator", []), ("coder", ["s1"]), ("reviewer", [])):
-        al_f = _fake_al(handler, available_agents=_ALL_AGENTS)
+        al_f = _fake_al(handler, available_agents=_AGENTS_WITHOUT_SKILLS)
         with (
             Engine(state_dir=tmp_path / f"f-{role}", agent_layer=al_f, workflows=_WORKFLOWS) as eng,
             pytest.raises(ValueError, match=r"session_skills.*agent-layer"),
