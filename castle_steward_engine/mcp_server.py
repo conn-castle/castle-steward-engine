@@ -303,7 +303,8 @@ class SessionToolHost:
                     description=(
                         f"Pause the turn and request human input "
                         f"({' '.join((model.__doc__ or '').split())}). "
-                        "The human sees only this request — make it self-contained."
+                        "The human sees only this request — make it self-contained. "
+                        "Replaces any earlier submission in this turn; re-submit after the reply."
                     ),
                     input_schema=_ask_tool_schema(model),
                 )
@@ -360,12 +361,6 @@ class SessionToolHost:
                 tool=name,
                 msg=f"Tool '{name}' is not enabled for role '{self.role.name}'.",
             )
-        if (turn_dir / SUBMISSION_FILENAME).exists():
-            return self._fail(
-                turn_dir,
-                tool=name,
-                msg=f"This turn is already marked complete; cannot also call '{name}'.",
-            )
         if forbidden := sorted(_AGENT_FORBIDDEN_ASK_FIELDS & args.keys()):
             return self._fail(
                 turn_dir,
@@ -381,17 +376,20 @@ class SessionToolHost:
                 tool=name,
                 msg=f"Invalid '{name}' arguments:\n{format_validation_error(exc)}",
             )
+        submission_path = turn_dir / SUBMISSION_FILENAME
+        cleared_submission = submission_path.exists()
+        submission_path.unlink(missing_ok=True)
         atomic_write_text(turn_dir / QUESTION_FILENAME, asked.model_dump_json(indent=2))
         summary = asked.questions[0].prompt if isinstance(asked, QuestionsWait) else asked.question
-        return self._ok(
-            turn_dir,
-            tool=name,
-            detail=f"{asked.type}: {summary}",
-            text=(
-                f"Question recorded. Call {CHECK_DONE_TOOL_NAME} and end your turn to wait for a "
-                "reply."
-            ),
+        text = (
+            f"Question recorded. Call {CHECK_DONE_TOOL_NAME} and end your turn to wait for a reply."
         )
+        if cleared_submission:
+            text = (
+                "Cleared your previous uncommitted submission for this turn. "
+                f"{text} Re-submit after you receive the reply."
+            )
+        return self._ok(turn_dir, tool=name, detail=f"{asked.type}: {summary}", text=text)
 
     def _handle_submission(
         self, turn: ActiveTurn, turn_dir: Path, name: str, args: dict[str, Any]

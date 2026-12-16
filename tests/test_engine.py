@@ -166,15 +166,16 @@ def test_fanout_parallel_ask_partial_reply_exclusivity_and_loop(tmp_path: Path) 
             assert ctx.call_tool("submit_report", {"summary": "early"}).is_error
             assert "Incomplete" in ctx.call_tool("check_done", {}).text
             assert not ctx.call_tool("submit_choice", {"go": True, "note": "ok"}).is_error
-            assert ctx.call_tool("ask", {"questions": [{"prompt": "too late?"}]}).is_error
+            assert ctx.call_tool("ask", {"questions": []}).is_error
             assert "Complete" in ctx.call_tool("check_done", {}).text
         elif tool == "submit_work":
             label = ctx.prompt if not ctx.is_continue else ("x" if "from-x" in ctx.prompt else "y")
             if ctx.handle not in asked and not ctx.is_continue:
                 asked.add(ctx.handle)
-                assert not ctx.call_tool(
-                    "ask", {"questions": [{"prompt": f"need {label}?"}]}
-                ).is_error
+                assert not ctx.call_tool("submit_work", {"value": label}).is_error
+                ask = ctx.call_tool("ask", {"questions": [{"prompt": f"need {label}?"}]})
+                assert not ask.is_error and "Cleared your previous" in ask.text
+                assert not (Path(ctx.active_turn.turn_dir) / "submission.json").exists()
                 assert ctx.call_tool("submit_work", {"value": "bad"}).is_error
                 assert "Waiting for human input" in ctx.call_tool("check_done", {}).text
                 return
