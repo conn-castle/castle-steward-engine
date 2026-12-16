@@ -174,8 +174,11 @@ def test_fanout_parallel_ask_partial_reply_exclusivity_and_loop(tmp_path: Path) 
                 asked.add(ctx.handle)
                 assert not ctx.call_tool("submit_work", {"value": label}).is_error
                 ask = ctx.call_tool("ask", {"questions": [{"prompt": f"need {label}?"}]})
-                assert not ask.is_error and "Cleared your previous" in ask.text
-                assert not (Path(ctx.active_turn.turn_dir) / "submission.json").exists()
+                assert not ask.is_error and "call 'submit_work' again" in ask.text
+                turn_dir = Path(ctx.active_turn.turn_dir)
+                assert not (turn_dir / "submission.json").exists()
+                history = (turn_dir / "history.jsonl").read_text(encoding="utf-8")
+                assert "(cleared prior submission)" in history.splitlines()[-1]
                 assert ctx.call_tool("submit_work", {"value": "bad"}).is_error
                 assert "Waiting for human input" in ctx.call_tool("check_done", {}).text
                 return
