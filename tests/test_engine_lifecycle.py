@@ -80,7 +80,9 @@ def test_wait_resume_does_not_recall_ask_and_reconciles_stale_waits(tmp_path: Pa
 
     def handler(ctx: FakeTurnContext) -> None:
         if not ctx.is_continue:
-            assert not ctx.call_tool("ask", {"questions": [{"prompt": "clarify?"}]}).is_error
+            assert not ctx.call_tool(
+                "request_human_input", {"questions": [{"prompt": "clarify?"}]}
+            ).is_error
             return
         assert "agent-answer" in ctx.prompt
         assert not ctx.call_tool("submit_choice", {"go": True, "note": "done"}).is_error

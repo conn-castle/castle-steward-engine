@@ -41,6 +41,7 @@ from castle_steward_coding import (
 from castle_steward_coding import github as coding_github
 from castle_steward_coding import retrospective as coding_retrospective
 from castle_steward_coding import ship as coding_ship
+from castle_steward_coding import summaries as coding_summaries
 from castle_steward_coding import worktree as coding_worktree
 from castle_steward_coding.github import (
     DiffStats,
@@ -65,6 +66,7 @@ from castle_steward_coding.models import (
     CodeRevision,
     CodingWorkflowStats,
     Finding,
+    HumanCodeReview,
     PrAttempt,
     PrCommentCounts,
     PrCommentStatus,
@@ -76,6 +78,7 @@ from castle_steward_coding.models import (
     RunSetup,
 )
 from castle_steward_coding.prompts import (
+    address_human_review_prompt,
     address_review_prompt,
     coordinate_prompt,
     implement_prompt,
@@ -87,9 +90,12 @@ from castle_steward_coding.prompts import (
     simplify_prompt,
     task_summary,
 )
+from castle_steward_coding.routing import AssignedReviewer, Assignment
 from castle_steward_coding.tools import (
     CodeReviewFindings,
     FindingResponse,
+    HumanFollowUpTriage,
+    HumanReviewResponse,
     MergeGateDecision,
     PrCommentResponse,
     PrResolutionSubmission,
@@ -1385,12 +1391,28 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
     ar = address_review_prompt(state)
     assert all(tok in ar for tok in ("muse-0123456-1", "check bounds", "fix edge"))
     assert "code polish" not in ar
+    assert "`request_human_input`" in ar and "`ask`" not in ar
+    impl_p = implement_prompt(state)
+    assert "`request_human_input`" in impl_p and "`ask`" not in impl_p
+    assert "type/API skeleton" not in impl_p
     rc = review_code_prompt(code_item)
     assert f"Task:\n{code_item.task}\n\nCall `submit_code_review`" in rc
     assert str(tmp_path) not in rc
     ship_init = ship_pr_prompt(state)
     assert "aaa" in ship_init
-    all_p = (coordinate_prompt(state), implement_prompt(state), ar, ship_init)
+    st_hcr = state.model_copy(
+        update={
+            "human_code_reviews": (
+                HumanCodeReview(
+                    head_sha="aaa",
+                    reply=waits.CodeReviewReply(approved=False, summary="Why this approach?"),
+                ),
+            )
+        }
+    )
+    ahr = address_human_review_prompt(st_hcr)
+    assert "answer it with `request_human_input`" in ahr and "`ask`" not in ahr
+    all_p = (coordinate_prompt(state), impl_p, ar, ahr, ship_init)
     assert all(str(tmp_path) not in p and "\n\n\n" not in p for p in all_p)
 
     # Escalation retry instructions flow to repair + triage and expire on subsequent revisions;
@@ -1452,6 +1474,8 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
 
     rev0_repair = resolve_pr_feedback_prompt(st_rev0)
     assert "retry-note" in rev0_repair and str(tmp_path) not in rev0_repair
+    assert "`request_human_input` (or `request_human_html_review`)" in rev0_repair
+    assert "\n\n\n" not in rev0_repair
 
     revs1 = (
         CodeRevision(base_sha="b0", head_sha=full_sha),
@@ -1460,6 +1484,7 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
     st_rev1 = st_rev0.model_copy(update={"revisions": revs1})
     rev1_repair = resolve_pr_feedback_prompt(st_rev1)
     assert "retry-note" not in rev1_repair and str(tmp_path) not in rev1_repair
+    assert "request_human_input" not in rev1_repair
     assert "Reason:\nPR readiness changed: DIRTY\n\nCommit code changes" in rev1_repair
 
     pr_attempt2 = PullRequest(
@@ -1555,7 +1580,7 @@ def test_input_checkout_and_submission_constraints(tmp_path: Path) -> None:
     with pytest.raises(ValidationError):
         ShipInput.model_validate({"checkout": tmp_path, "difficulty": "low", "pr_number": True})
 
-    # Every custom submission tool exposes non-empty descriptions; reviewer has no ask*/gate tools.
+    # Custom submission tools expose non-empty descriptions; reviewer has no human-input tools.
     reviewer_tools = {
         t.name
         for t in SessionToolHost(
@@ -1563,7 +1588,12 @@ def test_input_checkout_and_submission_constraints(tmp_path: Path) -> None:
         ).list_tools()
     }
     assert reviewer_tools == {"submit_code_review", "check_done"}
-    builtin = {"ask", "ask_code_review", "ask_html_review", "check_done"}
+    builtin = {
+        "request_human_input",
+        "request_human_code_review",
+        "request_human_html_review",
+        "check_done",
+    }
     for role in CODE_AND_SHIP_WORKFLOW.roles.values():
         host = SessionToolHost(tmp_path / f"mcp-{role.name}", role)
         for tool in host.list_tools():
@@ -3090,6 +3120,10 @@ def test_human_code_review_request_changes_cap_and_zero_commit_loop(tmp_path: Pa
         assert "agent tried to waive" not in w2.wait.context
         eng.reply(jid, w2.wait_id, {"approved": True})
         assert eng.run(jid).phase == "completed"
+        d_cap = _node_summaries(eng, jid)
+        assert d_cap["triage_human_follow_up"][0].summary == (
+            "Code review: yes · Human review: required"
+        )
 
     # 2. Request changes + 0 commits: returns to human_code_review with base..head + summary
     r_zero = _init_worktree(tmp_path, "hcr-zero", gitignore_path=None)
@@ -3124,6 +3158,10 @@ def test_human_code_review_request_changes_cap_and_zero_commit_loop(tmp_path: Pa
         assert all(c.allowed_skills is None for c in al_zero.calls)
         eng.reply(jid, w2.wait_id, {"approved": True}, version=w2.wait.version)
         assert eng.run(jid).phase == "completed"
+        d_zero = _node_summaries(eng, jid)
+        assert d_zero["address_human_review"] == [
+            NodeSummary(summary="no code changes", body="Already guarded upstream")
+        ]
 
 
 def test_role_skills_validation_routing_and_fail_fast(
@@ -4920,3 +4958,75 @@ def test_retarget_before_update_stops_the_write(
     with pytest.raises(GitHubError, match="branches changed"):
         coding_github.request_base_update(repo, expected, poll_seconds=1, check_stop=lambda: None)
     assert json.loads(gh.read_text())["headRefOid"] == head
+
+
+@pytest.mark.parametrize(
+    ("approved", "needs_cr", "needs_hr", "expected"),
+    [
+        (True, False, False, "Code review: no · Human review: no"),
+        (True, False, True, "Code review: no · Human review: yes"),
+        (True, True, False, "Code review: yes · Human review: no"),
+        (True, True, True, "Code review: yes · Human review: yes"),
+        (False, False, False, "Code review: no · Human review: required"),
+        (False, False, True, "Code review: no · Human review: required"),
+        (False, True, False, "Code review: yes · Human review: required"),
+        (False, True, True, "Code review: yes · Human review: required"),
+    ],
+)
+def test_triage_human_follow_up_summary_combinations(
+    tmp_path: Path, approved: bool, needs_cr: bool, needs_hr: bool, expected: str
+) -> None:
+    state = CodeState(
+        input=CodeInput(task="Do task", checkout=tmp_path),
+        revisions=(CodeRevision(base_sha="a" * 40, head_sha="b" * 40),),
+        human_code_reviews=(
+            HumanCodeReview(
+                head_sha="a" * 40,
+                reply=waits.CodeReviewReply(
+                    approved=approved, summary=None if approved else "Please fix"
+                ),
+            ),
+        ),
+    )
+    triage = HumanFollowUpTriage(
+        needs_code_review=needs_cr, needs_human_review=needs_hr, reason="triage reason"
+    )
+    assert coding_summaries.triage_human_follow_up(state, triage) == NodeSummary(
+        summary=expected, body="triage reason"
+    )
+
+
+def test_simplify_gate_no_simplifier_and_address_human_review_noop_summary(
+    tmp_path: Path,
+) -> None:
+    repo = _init_worktree(tmp_path, "sum", gitignore_path=None)
+    head = _git(repo, "rev-parse", "HEAD")
+    spec = AgentSpec(agent="codex", model="m")
+    state = CodeState(
+        input=CodeInput(task="Do task", checkout=repo),
+        setup=RunSetup(config=CodingConfig(simplify_min_lines=50), orchestrator=spec),
+        assignment=Assignment(
+            coder_profile="codex",
+            coder=spec,
+            simplifier_profile=None,
+            simplifier=None,
+            reviewers=(
+                AssignedReviewer(profile="claude", agent=AgentSpec(agent="claude")),
+                AssignedReviewer(profile="antigravity", agent=AgentSpec(agent="antigravity")),
+            ),
+        ),
+        revisions=(CodeRevision(base_sha=head, head_sha=head),),
+    )
+    large_diff = DiffStats(files=2, added=80, deleted=5)
+    rev_with_diff = CodeRevision(base_sha=head, head_sha=head, pre_simplify_diff=large_diff)
+    assert coding_summaries.simplify_gate(state, {"revisions": (rev_with_diff,)}) == NodeSummary(
+        summary="`2f +80/-5` · skipped (no simplifier)"
+    )
+
+    resp = HumanReviewResponse.model_validate(
+        {"summary": "Explained invariant"},
+        context={"checkout": str(repo), "baseline": head},
+    )
+    assert coding_summaries.address_human_review(state, resp) == NodeSummary(
+        summary="no code changes", body="Explained invariant"
+    )

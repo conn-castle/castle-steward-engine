@@ -9,8 +9,13 @@ from tests.conftest import WORKER, DemoState, StepChoice, WorkItem, WorkResult
 
 
 def test_role_and_graph_validation() -> None:
-    with pytest.raises(ValueError, match="built-in"):
-        Role(name="r", tools={"ask": StepChoice})
+    for builtin in (
+        "request_human_input",
+        "request_human_code_review",
+        "request_human_html_review",
+    ):
+        with pytest.raises(ValueError, match="built-in"):
+            Role(name="r", tools={builtin: StepChoice})
     with pytest.raises(ValueError, match="multiple tools"):
         Role(name="r", tools={"a": StepChoice, "b": StepChoice})
     with pytest.raises(ValueError, match="Invalid tool name"):

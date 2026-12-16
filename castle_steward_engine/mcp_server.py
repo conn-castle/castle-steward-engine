@@ -301,8 +301,9 @@ class SessionToolHost:
                 mcp_types.Tool(
                     name=tool_name,
                     description=(
-                        f"Pause the turn and request human input "
-                        f"({' '.join((model.__doc__ or '').split())}). "
+                        f"{' '.join((model.__doc__ or '').split())} "
+                        "Blocking: pauses the turn and no further work happens until the human "
+                        f"replies — call {CHECK_DONE_TOOL_NAME} and end your turn to wait. "
                         "The human sees only this request — make it self-contained. "
                         "Replaces any earlier submission in this turn; complete the turn again "
                         "after the reply."
@@ -402,7 +403,7 @@ class SessionToolHost:
         self, turn: ActiveTurn, turn_dir: Path, name: str, args: dict[str, Any]
     ) -> ToolCallResult:
         if name != turn.expects_tool:
-            ask_hint = " or an ask tool" if self.role.can_ask_human else ""
+            ask_hint = " or a request_human_* tool" if self.role.can_ask_human else ""
             if turn.expects_tool is not None:
                 msg = (
                     f"Tool '{name}' is not active for this turn. "
@@ -505,7 +506,7 @@ class SessionToolHost:
                     "You may end your turn now."
                 )
             )
-        ask_hint = " or an ask tool" if self.role.can_ask_human else ""
+        ask_hint = " or a request_human_* tool" if self.role.can_ask_human else ""
         return ToolCallResult(
             text=f"Incomplete: call '{turn.expects_tool}'{ask_hint} before ending your turn."
         )
