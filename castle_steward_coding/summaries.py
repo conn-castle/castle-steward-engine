@@ -229,14 +229,12 @@ def triage_human_follow_up(
     state: models.CodeState, result: tools.HumanFollowUpTriage
 ) -> NodeSummary:
     yes_no = {True: "yes", False: "no"}
-    human_review = (
-        "required"
-        if state.human_code_reviews and not state.human_code_reviews[-1].reply.approved
-        else yes_no[result.needs_human_review]
+    needs_human_review = result.needs_human_review or bool(
+        state.human_code_reviews and not state.human_code_reviews[-1].reply.approved
     )
     return _summary(
-        f"Code review: {yes_no[result.needs_code_review]}",
-        f"Human review: {human_review}",
+        f"Needs code review: {yes_no[result.needs_code_review]}",
+        f"Needs human review: {yes_no[needs_human_review]}",
         body=result.reason,
     )
 

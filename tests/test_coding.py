@@ -3042,7 +3042,7 @@ def test_human_code_review_skip_approve_and_comments_follow_up(
             ]
             yes_no = {True: "yes", False: "no"}
             assert d["triage_human_follow_up"][0].summary == (
-                f"Code review: {yes_no[needs_cr]} · Human review: {yes_no[needs_hr]}"
+                f"Needs code review: {yes_no[needs_cr]} · Needs human review: {yes_no[needs_hr]}"
             )
             # The simplify gate measures only the initial revision, not the follow-up re-review.
             assert [s.summary for s in d["simplify_gate"]] == [
@@ -3122,7 +3122,7 @@ def test_human_code_review_request_changes_cap_and_zero_commit_loop(tmp_path: Pa
         assert eng.run(jid).phase == "completed"
         d_cap = _node_summaries(eng, jid)
         assert d_cap["triage_human_follow_up"][0].summary == (
-            "Code review: yes · Human review: required"
+            "Needs code review: yes · Needs human review: yes"
         )
 
     # 2. Request changes + 0 commits: returns to human_code_review with base..head + summary
@@ -4963,14 +4963,14 @@ def test_retarget_before_update_stops_the_write(
 @pytest.mark.parametrize(
     ("approved", "needs_cr", "needs_hr", "expected"),
     [
-        (True, False, False, "Code review: no · Human review: no"),
-        (True, False, True, "Code review: no · Human review: yes"),
-        (True, True, False, "Code review: yes · Human review: no"),
-        (True, True, True, "Code review: yes · Human review: yes"),
-        (False, False, False, "Code review: no · Human review: required"),
-        (False, False, True, "Code review: no · Human review: required"),
-        (False, True, False, "Code review: yes · Human review: required"),
-        (False, True, True, "Code review: yes · Human review: required"),
+        (True, False, False, "Needs code review: no · Needs human review: no"),
+        (True, False, True, "Needs code review: no · Needs human review: yes"),
+        (True, True, False, "Needs code review: yes · Needs human review: no"),
+        (True, True, True, "Needs code review: yes · Needs human review: yes"),
+        (False, False, False, "Needs code review: no · Needs human review: yes"),
+        (False, False, True, "Needs code review: no · Needs human review: yes"),
+        (False, True, False, "Needs code review: yes · Needs human review: yes"),
+        (False, True, True, "Needs code review: yes · Needs human review: yes"),
     ],
 )
 def test_triage_human_follow_up_summary_combinations(
