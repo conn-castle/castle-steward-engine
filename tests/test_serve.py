@@ -25,7 +25,9 @@ from starlette.testclient import TestClient
 from castle_steward_coding import CODE_WORKFLOW
 from castle_steward_engine import (
     END,
+    AgentSpec,
     EngineError,
+    Evaluation,
     Graph,
     JobDir,
     JobInfo,
@@ -280,6 +282,25 @@ def test_stats_api_reports_rows_and_filters_by_scope_and_time_window(tmp_path: P
             )
             assert (row["planned_wait_count"], row["escalation_wait_count"]) == (1, 0)
             assert cast(float, row["human_wait_seconds"]) > 0
+
+            assert row["evaluations"] == []
+            rating = Evaluation(
+                kind="pr_retrospective",
+                rubric_version=1,
+                rater="astra_medium",
+                agent=AgentSpec(agent="codex", model="gpt-6.3-astra", reasoning_effort="medium"),
+                scores={"value": 8, "verification": 9},
+                summary="Solid fix.",
+            )
+            sup.engine.store.sync_evaluations(job_id, [rating])
+            (saved,) = cast(list[dict[str, object]], _stats()[0]["evaluations"])
+            assert saved.pop("created_at")
+            assert saved == {
+                **rating.model_dump(exclude={"agent"}),
+                "agent": "codex",
+                "model": "gpt-6.3-astra",
+                "reasoning_effort": "medium",
+            }
 
             created_at = cast(str, row["created_at"])
             assert len(_stats(since=created_at)) == 1 and _stats(until=created_at) == []

@@ -790,6 +790,8 @@ class Engine:
     ) -> list[JobStats]:
         """Derive statistics rows, newest first, for jobs created in `[since, until)`."""
         now = datetime.now(UTC)
+        jobs = self.store.list_jobs(group=group, workflow=workflow, since=since, until=until)
+        evaluations = self.store.list_evaluations([job.job_id for job in jobs])
         return [
             derive_job_stats(
                 job,
@@ -799,10 +801,9 @@ class Engine:
                 ),
                 now=now,
                 workflow_stats=self._workflow_stats(job),
+                evaluations=evaluations.get(job.job_id),
             )
-            for job in self.store.list_jobs(
-                group=group, workflow=workflow, since=since, until=until
-            )
+            for job in jobs
         ]
 
     def check_active_jobs(self) -> CheckResult:

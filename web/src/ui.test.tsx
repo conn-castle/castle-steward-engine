@@ -4,6 +4,7 @@ import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 import { App } from "./App";
 import { Markdown } from "./components/Markdown";
 import { Rail } from "./components/Rail";
+import { StatsPane } from "./components/StatsPane";
 import { TimelineThread, WarningsPanel } from "./components/Timeline";
 import { WaitDock } from "./components/WaitDock";
 import { computeDagLayout } from "./dag";
@@ -1280,6 +1281,33 @@ describe("Markdown and active-wait thread filtering", () => {
 });
 
 describe("Statistics pane", () => {
+  const rating = (model: string, n: number) => ({
+    kind: "pr_retrospective", rubric_version: 1, rater: model + "_medium",
+    agent: "agent", model, reasoning_effort: "medium", created_at: baseWaitJob.created_at,
+    scores: { value: n, correctness: n, risk_control: n, reversibility: n,
+      code_health: n, verification: n, strategy: n },
+    summary: `Review by ${model}.`,
+  });
+
+  it.each([
+    { evaluations: {} },
+    { evaluations: null },
+    { evaluations: [null] },
+    { evaluations: [{ ...rating("astra", 8), model: null }] },
+    { evaluations: [{ ...rating("astra", 8), scores: {} }] },
+    { evaluations: [{ ...rating("astra", 8), scores: { value: "8" } }] },
+  ])("isolates malformed peer evaluations ($evaluations) from older peers", async (bad) => {
+    const peer = { ...localDevice, id: "remote", name: "Remote", baseUrl: "https://remote" };
+    const job = { ...baseWaitJob, title: "Older peer job", workflow_stats: null,
+      engine_seconds: 5, human_wait_seconds: 0, planned_wait_count: 0, escalation_wait_count: 0 };
+    vi.stubGlobal("fetch", async (url: string) =>
+      jsonResponse({ stats: [url.startsWith(peer.baseUrl) ? { ...job, ...bad } : job] }));
+    render(<StatsPane devices={[localDevice, peer]} group={null} onSelectJob={vi.fn()} onMobileBack={vi.fn()} />);
+    expect((await screen.findByRole("alert")).textContent).toContain("Remote: Malformed /api/stats evaluations");
+    expect(screen.getByText("Older peer job")).toBeTruthy();
+    expect(screen.getByText("Avg Retro").nextElementSibling?.textContent).toBe("—");
+  });
+
   it("toggles from the list header, scopes /api/stats, derives statuses, and opens a job", async () => {
     installMockEventSource();
     const coding: CodingWorkflowStats = {
@@ -1314,6 +1342,7 @@ describe("Statistics pane", () => {
       planned_wait_count: 2,
       escalation_wait_count: day === 1 ? 1 : 0,
       workflow_stats: ws,
+      evaluations: [],
     });
     // Served oldest-first; the pane must show newest-first.
     const stats = [
@@ -1323,6 +1352,9 @@ describe("Statistics pane", () => {
       stat(4, "Dropped", "abandoned", { ...coding, pr_merged: false }),
       stat(5, "In flight", "running", { unexpected: 1 }),
     ];
+    stats[0].evaluations = [rating("astra", 8), rating("neon", 10)];
+    stats[0].evaluations[0].scores.value = 6;
+    stats[1].evaluations = [rating("astra", 6), { ...rating("other", 1), kind: "other" }];
     const listed = { ...stats[4], pending_waits: [] };
     const statsUrls: string[] = [];
     let failStats = false;
@@ -1336,6 +1368,9 @@ describe("Statistics pane", () => {
         if (url === "/api/waits") return jsonResponse({ waits: [] });
         if (url.startsWith("/api/stats")) {
           statsUrls.push(url);
+          if (!failStats && url.includes("since=")) {
+            return jsonResponse({ stats: stats.map((job) => ({ ...job, evaluations: undefined })) });
+          }
           return failStats ? jsonResponse({ error: "boom" }, 500) : jsonResponse({ stats });
         }
         if (url.endsWith("/events?after_seq=0&limit=2000")) return jsonResponse({ events: [] });
@@ -1369,7 +1404,18 @@ describe("Statistics pane", () => {
     expect(within(shipped).getByRole("link", { name: "#42" }).getAttribute("href")).toBe(coding.pr_url);
     expect(within(rows[3]).queryByRole("link", { name: "#42" })).toBeNull();
     expect(within(rows[3]).getByText("#42")).toBeTruthy();
-    expect(within(rows[2]).getAllByText("\u2014")).toHaveLength(5);
+    expect(within(rows[2]).getAllByText("\u2014")).toHaveLength(6);
+    expect(screen.getByText("7.4 · 2 rated")).toBeTruthy();
+    expect(rows[3].querySelector("summary")?.textContent).toBe("6.0 · 1/2 raters");
+    const details = shipped.querySelector("details")!;
+    details.scrollIntoView = vi.fn();
+    fireEvent.click(within(shipped).getByText("8.9"));
+    expect(details.open).toBe(true);
+    expect(within(shipped).getByText("astra · 7.7")).toBeTruthy();
+    expect(within(shipped).getByText("neon · 10.0")).toBeTruthy();
+    expect(within(shipped).getByText("Review by neon.")).toBeTruthy();
+    expect(shipped.querySelectorAll(".retro-rating .stat-kv")).toHaveLength(14);
+    expect(screen.getByRole("table")).toBeTruthy();
     expect(within(rows[2]).queryByText("Unrecognized stats")).toBeNull();
     expect(within(rows[0]).getByText("Unrecognized stats")).toBeTruthy();
 
@@ -1382,6 +1428,7 @@ describe("Statistics pane", () => {
     expect(params.get("since")).toMatch(/Z$/);
     expect(Math.abs(Date.now() - 24 * 3_600_000 - Date.parse(params.get("since")!))).toBeLessThan(60_000);
 
+    await waitFor(() => expect(screen.getByText("Avg Retro").nextElementSibling?.textContent).toBe("—"));
     failStats = true;
     fireEvent.click(screen.getByRole("button", { name: "7d" }));
     expect((await screen.findByRole("alert")).textContent).toContain("Could not load statistics");

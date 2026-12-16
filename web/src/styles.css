@@ -476,6 +476,12 @@ button.primary:disabled, button.secondary:disabled { opacity: 0.45; cursor: not-
 .stat-meta a { color: var(--accent-ink); }
 .stat-kv { display: flex; align-items: baseline; gap: 8px; }
 .stat-kv .stat-k { flex: 0 0 48px; }
+.stat-retro { cursor: auto; }
+.stat-retro summary { cursor: pointer; color: var(--accent-ink); font-weight: 700; }
+.stat-retro summary:hover { text-decoration: underline; }
+.retro-rating { width: min(260px, 75vw); margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line-soft); white-space: normal; overflow-wrap: anywhere; }
+.retro-rating .stat-k { flex: 1; }
+.retro-rating p { margin: 4px 0 0; font: 13px/1.4 var(--font); color: var(--text); }
 .stat-esc { color: var(--wait-ink); font-weight: 700; }
 
 /* ========= INTERMEDIATE DESKTOP / TABLET LANDSCAPE (861px–1180px) ========= */
