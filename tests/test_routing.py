@@ -20,7 +20,6 @@ from castle_steward_coding.routing import (
     select_simplifier,
 )
 from castle_steward_engine import (
-    AgentPricing,
     AgentSpec,
     AvailableAgent,
     Candidate,
@@ -32,24 +31,6 @@ from castle_steward_engine import (
     resolve_agent,
 )
 from tests.conftest import priced_agent
-
-
-def test_resolve_agent_requires_pricing_for_default_and_explicit_models() -> None:
-    spec = AgentSpec(agent="muse")
-    agent = AvailableAgent(agent="muse", default_model="wonder", session_mcp=True)
-    with pytest.raises(ValueError, match=r"al dispatch options.*muse.*al upgrade.*1.9.5.*1.9.6"):
-        resolve_agent(spec, {"muse": agent})
-    for pricing, message in (
-        (AgentPricing(kind="unavailable", reason="No rates"), "unavailable: No rates"),
-        (AgentPricing(kind="unknown", models=("wonder",)), "unknown"),
-    ):
-        with pytest.raises(ValueError, match=f"muse/wonder.*{message}.*choose a priced model"):
-            resolve_agent(spec, {"muse": agent.model_copy(update={"pricing": pricing})})
-    rates = AgentPricing(kind="estimated_api_equivalent", models=("wonder",))
-    available = {"muse": agent.model_copy(update={"pricing": rates})}
-    assert resolve_agent(spec, available).model == "wonder"
-    with pytest.raises(ValueError, match=r"muse/openai/wonder.*estimated_api_equivalent"):
-        resolve_agent(AgentSpec(agent="muse", model="openai/wonder"), available)
 
 
 def _available(*excluded: str, no_mcp: tuple[str, ...] = ()) -> dict[str, AvailableAgent]:

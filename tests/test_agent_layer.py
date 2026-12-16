@@ -15,7 +15,6 @@ import pytest
 from castle_steward_engine import (
     AgentLayer,
     AgentLayerError,
-    AgentPricing,
     AgentSpec,
     CostKind,
     NoProviderConversationError,
@@ -23,6 +22,7 @@ from castle_steward_engine import (
     QuotaSnapshot,
     TurnUsage,
     WaitDetachedError,
+    resolve_agent,
 )
 from castle_steward_engine.agent_layer import (
     EXIT_QUOTA_NONE,
@@ -59,6 +59,7 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
                     },
                     {
                         "agent": "legacy",
+                        "pricing": {"kind": "provider_reported", "provider_reported": True},
                         "available": True,
                         "model": {"supported": True, "configured": "   "},
                         "reasoning_effort": {"supported": False, "configured": ""},
@@ -66,16 +67,16 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
                         "session_skills": {"supported": False},
                     },
                     {
-                        "agent": "claude",
-                        "available": True,
-                        "pricing": {"kind": "provider_reported", "provider_reported": True},
-                    },
-                    {
                         "agent": "muse",
                         "available": True,
+                        "session_mcp_servers": {"supported": True},
                         "pricing": {"kind": "unavailable", "reason": "No rates"},
                     },
-                    {"agent": "minimal", "available": True},
+                    {
+                        "agent": "minimal",
+                        "available": True,
+                        "session_mcp_servers": {"supported": True},
+                    },
                 ]
             },
         ),
@@ -168,14 +169,15 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
         None,
     ]
     assert opts["legacy"].default_model is None and opts["legacy"].default_reasoning_effort is None
-    assert opts["minimal"].pricing is None
-    assert opts["claude"].covers_model_pricing("any-alias")
-    assert opts["muse"].pricing == AgentPricing(kind="unavailable", reason="No rates")
-    assert not opts["muse"].covers_model_pricing("muse-wonder-full-1.0")
-    for model in ("gpt-x", "openai/gpt-x"):
-        assert opts["codex"].covers_model_pricing(model)
-    for model in ("openai/openai/gpt-x", "gpt-X", "gpt-x-new"):
-        assert not opts["codex"].covers_model_pricing(model)
+    assert opts["legacy"].covers_model_pricing("any-alias")
+    assert resolve_agent(AgentSpec(agent="codex"), opts).model == "gpt-x"
+    assert opts["codex"].covers_model_pricing("openai/gpt-x")
+    assert not opts["codex"].covers_model_pricing("openai/openai/gpt-x")
+    assert not opts["codex"].covers_model_pricing("gpt-X")
+    with pytest.raises(ValueError, match=r"al dispatch options.*minimal.*al upgrade"):
+        resolve_agent(AgentSpec(agent="minimal", model="x"), opts)
+    with pytest.raises(ValueError, match=r"muse/x.*unavailable: No rates.*choose a priced model"):
+        resolve_agent(AgentSpec(agent="muse", model="x"), opts)
     res = al.reserve_start(tmp_path)
     assert res.handle == "h1" and res.invocation_id == "inv1" and res.state == "reserved"
     start_kw: dict[str, Any] = {

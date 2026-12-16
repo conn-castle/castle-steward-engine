@@ -494,38 +494,14 @@ def _node_summaries(eng: Engine, jid: UUID) -> dict[str, list[NodeSummary]]:
     return recorded
 
 
-@pytest.mark.parametrize("profile", ["hydrogen_xhigh", "muse", "retrospective"])
-def test_setup_rejects_unpriced_profiles_before_coordination(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profile: str
-) -> None:
-    repo = _init_repo(tmp_path)
-    unpriced = AgentSpec(agent="muse", model="muse-wonder-full-1.0")
-    if profile == "retrospective":
-        monkeypatch.setattr(coding_retrospective, "RATERS", (("extra", unpriced),))
-        workflow, inputs = "code-and-ship", _base_input(repo)
-    else:
-        config = {"routing": {"profiles": {profile: unpriced}}}
-        workflow, inputs = "code", _base_input(repo, config=config)
-    al = _fake_al(
-        lambda _: None, quota=QuotaSnapshot(by_agent={"muse": QuotaReading(blocked=True)})
-    )
-    with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
-        jid = eng.start(workflow, inputs).job_id
-        with pytest.raises(ValueError, match=r"muse/muse-wonder-full-1\.0"):
-            eng.run(jid)
-    assert al.calls == []
-
-
 def test_setup_filters_session_mcp_and_idempotent_already_merged_replay(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo = _init_repo(tmp_path)
     al = _fake_al(
         lambda _c: None,
-        available_agents={
-            "legacy": AvailableAgent(agent="legacy", session_mcp=False),
-            "codex": _ALL_AGENTS["codex"],
-        },
+        available_agents={**_ALL_AGENTS, "legacy": AvailableAgent(agent="legacy")},
+        quota=QuotaSnapshot(by_agent={"muse": QuotaReading(blocked=True)}),
     )
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
         jid = eng.start(
@@ -533,6 +509,20 @@ def test_setup_filters_session_mcp_and_idempotent_already_merged_replay(
         ).job_id
         with pytest.raises(ValueError, match="session_mcp"):
             eng.run(jid)
+
+        unpriced = AgentSpec(agent="muse", model="muse-wonder-full-1.0")
+        for profile in ("hydrogen_xhigh", "muse"):
+            config = {"routing": {"profiles": {profile: unpriced}}}
+            with pytest.raises(
+                ValueError, match=r"muse/muse-wonder-full-1\.0.*estimated_api_equivalent"
+            ):
+                eng.run(eng.start("code", _base_input(repo, config=config)).job_id)
+        with monkeypatch.context() as patch:
+            rater = AgentSpec(agent="muse", model="openai/muse-wonder-1.0")
+            patch.setattr(coding_retrospective, "RATERS", (("extra", rater),))
+            with pytest.raises(ValueError, match="muse/openai/muse-wonder"):
+                eng.run(eng.start("code-and-ship", _base_input(repo)).job_id)
+    assert al.calls == []
 
     unignored = _init_worktree(tmp_path, "unignored", gitignore_path=None)
     # Missing Codex and disabled Muse need no pricing, even for shipping.
