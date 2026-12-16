@@ -58,8 +58,7 @@ def test_open_review_bridges_code_html_external_link_and_errors(
 ) -> None:
     patch_file = tmp_path / "demo.patch"
     patch_file.write_text("--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-1\n+2\n", encoding="utf-8")
-    alt_patch = tmp_path / "full.patch"
-    alt_patch.write_text("--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-0\n+2\n", encoding="utf-8")
+    full = waits.CommitDiff(repo=tmp_path, base="main", head="topic", label="Full Diff")
     html_file = tmp_path / "page.html"
     html_file.write_text("<h1>Hello</h1>", encoding="utf-8")
     gate_file = tmp_path / "release.gate"
@@ -71,15 +70,19 @@ def test_open_review_bridges_code_html_external_link_and_errors(
         "import json, secrets, sys, time\n"
         "from pathlib import Path\n"
         f"gate, alt_gate = Path({str(gate_file)!r}), Path({str(alt_gate)!r})\n"
-        f"alt_p = {str(alt_patch)!r}\n"
         "if 'start' in sys.argv:\n"
         "    assert '--return-url=http://127.0.0.1:8420/#job=' in ' '.join(sys.argv)\n"
+        "    job = next(a.split('#job=')[1] for a in sys.argv if a.startswith('--return-url='))\n"
+        "    commit = '--head=topic' in sys.argv\n"
+        "    sequence = [a for a in sys.argv if a.startswith('--review-sequence')]\n"
+        "    interactive = commit and '--read-only' not in sys.argv\n"
+        "    assert sequence == ([f'--review-sequence={job}'] if interactive else [])\n"
         "    if '--read-only' in sys.argv:\n"
         "        sid = f'ro-{secrets.token_hex(4)}'\n"
         "        print(json.dumps({'url': f'http://127.0.0.1:19993/{sid}/', "
         "'session': sid, 'files': 1}))\n"
         "    else:\n"
-        "        sid = 'sess-alt' if alt_p in sys.argv else 'sess1'\n"
+        "        sid = 'sess-alt' if commit else 'sess1'\n"
         "        print(json.dumps({'url': f'http://127.0.0.1:19991/{sid}/', "
         "'session': sid, 'files': 1}))\n"
         "elif 'result' in sys.argv and '--wait' in sys.argv:\n"
@@ -135,11 +138,7 @@ def test_open_review_bridges_code_html_external_link_and_errors(
                 path=patch_file if s.input.target == "dual" else Path(s.input.target),
                 label="Since Last Round" if s.input.target == "dual" else None,
             ),
-            alternate_diff=(
-                waits.PatchFile(path=alt_patch, label="Full Diff")
-                if s.input.target == "dual"
-                else None
-            ),
+            alternate_diff=full if s.input.target == "dual" else None,
             version="v1",
         ),
         then=lambda _s, r: {"approved": r.approved, "comments": len(r.comments)},
@@ -172,7 +171,9 @@ def test_open_review_bridges_code_html_external_link_and_errors(
             state=_State,
             graph=code_g,
             label=lambda _: JobLabel(group="g"),
-            diff=lambda s: waits.PatchFile(path=Path(s.input.target)),
+            diff=lambda s: (
+                full if s.input.target == "dual" else waits.PatchFile(path=Path(s.input.target))
+            ),
         ),
         "hr": Workflow(
             name="hr", input=_Input, state=_State, graph=html_g, label=lambda _: JobLabel(group="g")
@@ -326,6 +327,8 @@ def test_open_review_bridges_code_html_external_link_and_errors(
             assert d1.status_code == 200 and d2.status_code == 200
             u1, u2 = d1.json()["url"], d2.json()["url"]
             assert u1.startswith("http://127.0.0.1:19993/ro-") and u2 != u1
+            readonly = client.post(f"/api/jobs/{dj['job_id']}/open-diff", json={}, headers=headers)
+            assert readonly.json()["url"].startswith("http://127.0.0.1:19993/ro-")
             assert not bridge.has_active_sessions()
             assert client.post(f"/api/jobs/{tj['job_id']}/open-diff", json={}).status_code == 400
 

@@ -45,7 +45,13 @@ and `comments` as submitted feedback using the steps above. Otherwise, report
 `unsubmitted_comments` as drafts and wait for the user to decide how to use
 them.
 
-For follow-up rounds of the same review, reuse the same comparison scope (and
+For commit reviews with changing head SHAs, pass the same nonblank
+`--review-sequence ID` with `--head` and reuse the same state directory across
+rounds. Linked worktrees share marks for unchanged files. Fixed bases keep
+incremental and full reviews separate. With `--merge-base`, marks can carry
+over when the merge base moves. Use a distinct ID for each review sequence.
+
+Without a sequence ID, reuse the same comparison scope (and
 `--state-dir`, if set) so unchanged files keep their reviewed checkmarks: update
 the same `--patch` path in place, or stay on the same branch with the same
 `--repo`, stable `--base`, `--head`, and `--merge-base` arguments (omit `--head`
