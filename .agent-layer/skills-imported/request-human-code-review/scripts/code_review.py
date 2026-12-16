@@ -510,9 +510,11 @@ def git_snapshot(args):
         # Git has no batch form of this diff, so each untracked file costs one process.
         with ThreadPoolExecutor() as pool:
             files.extend(pool.map(added, untracked))
-    if head and args.review_sequence:
-        # A new head starts another round. A different base starts a different comparison.
-        scope = json.dumps([str(repo), args.review_sequence, base, args.merge_base])
+    if head and args.review_sequence is not None:
+        common_dir = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        # Fixed bases distinguish incremental and full diffs. A PR's merge base can move.
+        scope = json.dumps([os.fsdecode(common_dir.removesuffix(b"\n")), args.review_sequence,
+                            None if args.merge_base else base])
     else:
         scope = json.dumps([
             str(repo), args.base, args.head, args.merge_base,
@@ -982,6 +984,11 @@ def validate_return_url(value):
 
 
 def start(args):
+    if args.review_sequence is not None:
+        if not args.review_sequence.strip():
+            raise ValueError("--review-sequence must not be blank")
+        if args.patch or not args.head:
+            raise ValueError("--review-sequence requires --head and cannot be used with --patch")
     if args.merge_base and not args.head:
         raise ValueError("--merge-base requires --head")
     if args.patch and (args.base != "HEAD" or args.head or args.merge_base):
@@ -997,7 +1004,7 @@ def start(args):
         command.extend(("--repo", str(args.repo or Path.cwd()), f"--base={args.base}"))
     if args.head:
         command.append(f"--head={args.head}")
-    if args.review_sequence:
+    if args.review_sequence is not None:
         command.append(f"--review-sequence={args.review_sequence}")
     if args.merge_base:
         command.append("--merge-base")
@@ -1075,7 +1082,7 @@ def main():
         source.add_argument("--patch", type=Path, help="Standalone unified diff or Git patch file")
         command.add_argument("--base", default="HEAD", help="Baseline Git revision (default: HEAD)")
         command.add_argument("--head", help="Compare this Git revision instead of the working tree")
-        command.add_argument("--review-sequence", help="Share reviewed marks across heads for this sequence and Git base")
+        command.add_argument("--review-sequence", help="Share reviewed marks across heads for this sequence (requires --head)")
         command.add_argument("--merge-base", action="store_true", help="Compare from the merge base of --base and --head")
         command.add_argument("--tailscale", action="store_true", help="Share privately on the tailnet over HTTPS using Tailscale Serve")
         command.add_argument("--read-only", action="store_true", help="Open a view-only diff without comments, reviewed marks, or review submission")

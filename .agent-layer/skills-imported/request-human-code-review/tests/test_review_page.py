@@ -282,6 +282,35 @@ class ReviewPage(unittest.TestCase):
             self.assertEqual(len(self.side(rows, "new", hidden)), 12001)
             self.assertEqual([len(lines["html"]) for lines in hidden], [row["count"] for row in rows if row["kind"] == "gap"])
 
+    def test_invalid_review_sequences(self):
+        for args in (("--head", "HEAD", "--review-sequence="),
+                     ("--head", "HEAD", "--review-sequence", "  "),
+                     ("--review-sequence", "job"),
+                     ("--patch", "example.patch", "--review-sequence", "job")):
+            with self.subTest(args=args):
+                result = self.tool("start", *args)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("--review-sequence", result.stderr)
+
+    def test_sequence_across_worktrees_and_moving_merge_base(self):
+        (self.repo / "base").write_text("original")
+        self.commit()
+        target = self.repo.parent / "target"
+        self.git("worktree", "add", "-b", "target", str(target))
+        (self.repo / "feature").write_text("change")
+        self.commit()
+        self.git("tag", "first")
+        args = ("--base", "target", "--merge-base", "--review-sequence", "job")
+        first = self.start(*args, "--head", "first", source=("--repo", str(target)))
+        self.post(first["url"], "reviewed", {"file": "0", "reviewed": True})
+        self.assertEqual(self.page(self.start(*args, "--head", "first")["url"])[1]["reviewed"], [True])
+
+        (target / "base").write_text("updated")
+        self.git("-C", str(target), "commit", "-am", "advance target")
+        self.git("merge", "--no-edit", "target")
+        second = self.start(*args, "--head", "HEAD")
+        self.assertEqual(self.page(second["url"])[1]["reviewed"], [True])
+
     def test_review_sequence_keeps_only_unchanged_full_diff_marks(self):
         (self.repo / "a").write_text("original")
         self.commit()
