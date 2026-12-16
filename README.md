@@ -26,7 +26,7 @@ points (`castle_steward_engine.workflows`).
   agent-facing prompt templates (`prompt_templates.py`). Imports only top-level
   `castle_steward_engine` public exports.
 - Every agent turn completes either by submitting a validated Pydantic payload through a
-  per-session MCP tool (or `ask` / `ask_code_review` / `ask_html_review`)
+  per-session MCP tool (or `request_human_input` / `request_human_code_review` / `request_human_html_review`)
   verified by `check_done`, or via a check-only `check_done` callback that verifies live
   external state (such as Git commits and GitHub PRs); agent text output is never parsed.
 
@@ -61,7 +61,7 @@ open alongside `diff`; submitting either answers the wait and closes the other),
 (`File | Link`). Every wait carries shared header fields (`context`, `links`, `is_escalation`,
 `version`); `Graph.wait` statically pairs each wait variant with
 its exact reply type, and roles with `can_ask_human=True` expose three built-in MCP tools
-(`ask`, `ask_code_review`, `ask_html_review`). Engine callers can pass an
+(`request_human_input`, `request_human_code_review`, `request_human_html_review`). Engine callers can pass an
 optional `version` consistency guard to `Engine.reply()` (raising `StaleWaitError` on mismatch)
 or `--wait-version` on `stew-engine reply`.
 
@@ -241,8 +241,8 @@ stew-engine rollback
   tools); `address_review` submits via `submit_review_response`, `address_human_review` submits via
   `submit_human_review_response`, and `resolve_pr_feedback` submits
   via `submit_pr_resolution`. The `coder` role exposes `submit_review_response`,
-  `submit_human_review_response`, `submit_pr_resolution`, `ask`, `ask_code_review`,
-  `ask_html_review`, and `check_done`.
+  `submit_human_review_response`, `submit_pr_resolution`, `request_human_input`,
+  `request_human_code_review`, `request_human_html_review`, and `check_done`.
 - **Immutable artifact mirrors:** Merge-gate context files (`merge-context-aN.md`) are written
   canonically under `<state_dir>/artifacts/<job_id>/` and mirrored read-only (`0o444`) under
   `CodingConfig.artifact_mirror_dir` (configurable via `STEW_ENGINE_CODING_ARTIFACT_MIRROR_DIR`,

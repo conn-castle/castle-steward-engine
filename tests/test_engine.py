@@ -167,14 +167,16 @@ def test_fanout_parallel_ask_partial_reply_exclusivity_and_loop(tmp_path: Path) 
             assert ctx.call_tool("submit_report", {"summary": "early"}).is_error
             assert "Incomplete" in ctx.call_tool("check_done", {}).text
             assert not ctx.call_tool("submit_choice", {"go": True, "note": "ok"}).is_error
-            assert ctx.call_tool("ask", {"questions": []}).is_error
+            assert ctx.call_tool("request_human_input", {"questions": []}).is_error
             assert "Complete" in ctx.call_tool("check_done", {}).text
         elif tool == "submit_work":
             label = ctx.prompt if not ctx.is_continue else ("x" if "from-x" in ctx.prompt else "y")
             if ctx.handle not in asked and not ctx.is_continue:
                 asked.add(ctx.handle)
                 assert not ctx.call_tool("submit_work", {"value": label}).is_error
-                ask = ctx.call_tool("ask", {"questions": [{"prompt": f"need {label}?"}]})
+                ask = ctx.call_tool(
+                    "request_human_input", {"questions": [{"prompt": f"need {label}?"}]}
+                )
                 assert not ask.is_error and "call 'submit_work' again" in ask.text
                 turn_dir = Path(ctx.active_turn.turn_dir)
                 assert not (turn_dir / "submission.json").exists()
@@ -232,9 +234,9 @@ def test_fanout_parallel_ask_partial_reply_exclusivity_and_loop(tmp_path: Path) 
         assert lead_tools == [
             "submit_choice",
             "submit_report",
-            "ask",
-            "ask_code_review",
-            "ask_html_review",
+            "request_human_input",
+            "request_human_code_review",
+            "request_human_html_review",
             "check_done",
         ]
 
@@ -554,9 +556,9 @@ def test_check_only_completion_nudge_invalidation_and_inactive_tool(tmp_path: Pa
         turn_idx += 1
         assert ctx.list_tools() == [
             "submit_work",
-            "ask",
-            "ask_code_review",
-            "ask_html_review",
+            "request_human_input",
+            "request_human_code_review",
+            "request_human_html_review",
             "check_done",
         ]
         if turn_idx == 1:
@@ -634,7 +636,9 @@ def test_check_only_completion_nudge_invalidation_and_inactive_tool(tmp_path: Pa
         elif ask_round == 2:
             assert "invalid state after check_done" in ctx.prompt
             live["value"] = "r0"  # Restored to round-0 value; stale submission must NOT replay!
-            assert not ctx.call_tool("ask", {"questions": [{"prompt": "confirm value?"}]}).is_error
+            assert not ctx.call_tool(
+                "request_human_input", {"questions": [{"prompt": "confirm value?"}]}
+            ).is_error
         else:
             assert "use-human-value" in ctx.prompt
             live["value"] = "use-human-value"
@@ -771,7 +775,9 @@ def test_ask_session_payload_and_cli_inspect_waits(
         if ctx.active_turn.expects_tool == "submit_work":
             assert not ctx.call_tool("submit_work", {"value": "ok"}).is_error
         elif not ctx.is_continue:
-            assert not ctx.call_tool("ask", {"questions": [{"prompt": "clarify?"}]}).is_error
+            assert not ctx.call_tool(
+                "request_human_input", {"questions": [{"prompt": "clarify?"}]}
+            ).is_error
         else:
             assert "yes" in ctx.prompt
             assert not ctx.call_tool("submit_choice", {"go": True, "note": "ok"}).is_error
@@ -1077,20 +1083,25 @@ def test_agent_ask_all_wait_types(tmp_path: Path) -> None:
     ]
     cases: list[tuple[str, dict[str, Any], type[Any], dict[str, Any]]] = [
         (
-            "ask",
+            "request_human_input",
             {"context": "Ctx", "questions": [{"prompt": "DB?"}]},
             waits.QuestionsWait,
             {"answers": [{"text": "pg"}]},
         ),
-        ("ask", {"questions": multi_q}, waits.QuestionsWait, {"answers": multi_a}),
         (
-            "ask_code_review",
+            "request_human_input",
+            {"questions": multi_q},
+            waits.QuestionsWait,
+            {"answers": multi_a},
+        ),
+        (
+            "request_human_code_review",
             {"question": "Diff?", "diff": diff},
             waits.CodeReviewWait,
             {"approved": False, "summary": "Fix"},
         ),
         (
-            "ask_html_review",
+            "request_human_html_review",
             {"question": "UI?", "page": page},
             waits.HtmlReviewWait,
             {"approved": True},
@@ -1108,9 +1119,9 @@ def test_agent_ask_all_wait_types(tmp_path: Path) -> None:
                 {"questions": [{"prompt": "x"}], "version": "v1"},
             )
             for bad in bad_asks:
-                assert ctx.call_tool("ask", bad).is_error
+                assert ctx.call_tool("request_human_input", bad).is_error
             assert ctx.call_tool(
-                "ask_code_review",
+                "request_human_code_review",
                 {"question": "x", "diff": {"type": "working_tree_diff", "repo": "rel"}},
             ).is_error
         if idx < len(cases):
@@ -1163,7 +1174,9 @@ def test_run_feed_lifecycle_and_pagination(tmp_path: Path) -> None:
         elif tool == "submit_work":
             if ctx.handle not in asked and not ctx.is_continue:
                 asked.add(ctx.handle)
-                ctx.call_tool("ask", {"questions": [{"prompt": f"need {ctx.prompt}?"}]})
+                ctx.call_tool(
+                    "request_human_input", {"questions": [{"prompt": f"need {ctx.prompt}?"}]}
+                )
                 return
             ctx.call_tool("submit_work", {"value": ctx.prompt.splitlines()[-1]})
         else:
@@ -1463,7 +1476,7 @@ def test_structured_warnings_and_turn_errors(tmp_path: Path) -> None:
             if calls["decide"] == 1:
                 return FakeTurnOutcome()  # trigger missing-submission nudge warning
             if calls["decide"] == 2:
-                ctx.call_tool("ask", {"questions": [{"prompt": "continue?"}]})
+                ctx.call_tool("request_human_input", {"questions": [{"prompt": "continue?"}]})
                 return FakeTurnOutcome()
             return FakeTurnOutcome(
                 state="failed",
@@ -1745,7 +1758,7 @@ def test_node_summary_recorded_on_completion_events_and_failures_warn(tmp_path: 
         nonlocal asked
         if not asked:
             asked = True
-            ctx.call_tool("ask", {"questions": [{"prompt": "ok?"}]})
+            ctx.call_tool("request_human_input", {"questions": [{"prompt": "ok?"}]})
         else:
             ctx.call_tool("submit_choice", {"go": True, "note": "finish"})
         return FakeTurnOutcome(usage=usage)

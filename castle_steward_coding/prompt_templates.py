@@ -30,7 +30,7 @@ Call `submit_assessment` with your `difficulty`, `rationale`, and `branch_name`,
 #   head = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
 #   task = "Add --dry-run flag to the deploy CLI"
 IMPLEMENT = """
-Implement the task below. Before editing files, use `ask` if the task leaves a genuine architectural or product tradeoff where a wrong choice would be costly to undo, or if it requires an unspecified new public module or contract (include a short ~15-line type/API skeleton to confirm); otherwise implement directly.
+Implement the task below. If the task leaves an important decision unanswered where a wrong choice would be costly to undo (e.g., architecture, user-facing behavior, or a new public API), use `request_human_input` before building on it. If the human asks a question, answer it with `request_human_input` and wait for their reply before continuing. Otherwise, continue independently.
 
 Reuse existing code and established patterns where appropriate, and evolve awkward existing types or boundaries at the source instead of building local workarounds. Keep changes minimal and proportional to the task; do not add speculative fallbacks or abstractions. If tests are required (they may not be), keep them focused and roughly proportional in size to the runtime code they verify — extend existing test files and helpers with table-driven cases rather than creating new test files or duplicating mocks. Run relevant checks for your final changes and fix any failures before committing.
 
@@ -131,7 +131,7 @@ Evaluate the blocking code review findings below against the task and current co
 - You may defer worthwhile new features, pre-existing issues, or unrelated refactors, but never defer a defect introduced by your changes.
 - You may disagree with unsupported, harmful, or out-of-scope findings, or changes whose complexity outweighs their benefit. Do not expand scope into unrelated subsystems or new contracts to satisfy a finding — decline it with a reason instead.
 - Declined findings (`deferred` or `disagreed`) are final for this review loop and surfaced to the merge gate and human reviewer.
-- If an explicit task requirement would force disproportionate complexity, use `ask` before editing to confirm the tradeoff.
+- If an explicit task requirement would force disproportionate complexity, use `request_human_input` before editing to confirm the tradeoff.
 - If you edit files, run appropriate checks and fix failures before committing (reuse valid results when the tree has not changed).
 
 Review findings:
@@ -217,6 +217,8 @@ Open PR comments:
 Human instructions:
 {{ human_instructions }}
 
+When the human instructions need input or approval before you proceed (e.g., answering a question or reviewing a preview), use the matching tool (`request_human_input`, `request_human_code_review`, or `request_human_html_review`) and wait for their reply before calling `submit_pr_resolution`.
+
 {% endif %}
 Commit code changes on top of `{{ head }}`. If `HEAD` already includes the fix, use `fixed` without creating a new commit. For PR-only actions, leave `HEAD` at `{{ head }}`. Do not push, amend, rebase, or rewind `{{ head }}`, and leave the working tree clean. Call `submit_pr_resolution` with one response (`fixed`, `deferred`, or `disagreed`) for every required `[comment_id]` listed above, then call `check_done` before ending your turn.
 """
@@ -228,6 +230,7 @@ ADDRESS_HUMAN_REVIEW = """
 Address the human code review feedback below for commit `{{ head }}`.
 
 - Implement valid requested changes and fix defects identified by the human. If you edit files, verify your changes and commit them locally (do not push, amend, rebase, or rewind); otherwise leave `HEAD` at `{{ head }}`. Either way, finish with a clean working tree.
+- When feedback needs a reply before you proceed (e.g., the human asked a question or asked to confirm something before editing), use `request_human_input` and wait for their reply.
 - Explain what you changed — or why no change was needed — in `summary`.
 
 Human code review (JSON):

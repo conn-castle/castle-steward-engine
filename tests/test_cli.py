@@ -179,13 +179,13 @@ def test_real_stdio_mcp_server_smoke(tmp_path: Path) -> None:
                 "submit_review_response",
                 "submit_human_review_response",
                 "submit_pr_resolution",
-                "ask",
-                "ask_code_review",
-                "ask_html_review",
+                "request_human_input",
+                "request_human_code_review",
+                "request_human_html_review",
                 "check_done",
             ]
             for tool in listed:
-                if tool.name.startswith("ask"):
+                if tool.name.startswith("request_human_"):
                     assert not ({"is_escalation", "version"} & set(tool.input_schema["properties"]))
             before = await client.call_tool("check_done", {})
             assert "Incomplete" in before.content[0].text  # type: ignore[union-attr]
@@ -198,12 +198,14 @@ def test_real_stdio_mcp_server_smoke(tmp_path: Path) -> None:
                 },
             )
             assert not ok.is_error
-            invalid_ask = await client.call_tool("ask", {"questions": []})
+            invalid_ask = await client.call_tool("request_human_input", {"questions": []})
             assert invalid_ask.is_error
             after = await client.call_tool("check_done", {})
             assert not after.is_error
             assert "Complete" in after.content[0].text  # type: ignore[union-attr]
-            ask = await client.call_tool("ask", {"questions": [{"prompt": "pause?"}]})
+            ask = await client.call_tool(
+                "request_human_input", {"questions": [{"prompt": "pause?"}]}
+            )
             assert not ask.is_error
             assert "Cleared your previous" in ask.content[0].text  # type: ignore[union-attr]
             waiting = await client.call_tool("check_done", {})
