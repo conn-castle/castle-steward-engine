@@ -51,6 +51,7 @@ from castle_steward_engine.turns import (
     require_session,
 )
 from castle_steward_engine.waits import (
+    NonBlankStr,
     QuestionsReply,
     QuestionsWait,
     Wait,
@@ -71,6 +72,7 @@ from castle_steward_engine.workflow import (
 )
 
 logger = logging.getLogger(__name__)
+_STEP_KEY = TypeAdapter(NonBlankStr)
 
 
 def _emit_job_warning(
@@ -589,9 +591,19 @@ def make_step_runner(
     def _run(state: Any, runtime: Runtime[RunContext]) -> dict[str, Any]:
         _raise_if_draining(runtime)
         context = runtime.context
-        context.emit(StepEvent, type="step_started", node=node.name)
-
         job = _job_info(runtime, node.name)
+        if node.serialize_by is not None:
+            assert runtime.execution_info is not None
+            started_at = context.store.start_queue_turn(
+                context.job_id,
+                runtime.execution_info.task_id,
+                _STEP_KEY.validate_python(node.serialize_by(state), strict=True),
+            )
+            if started_at is None:
+                raise GraphDrained(DrainReason.QUEUED)
+            job = replace(job, step_started_at=started_at)
+            _raise_if_draining(runtime)
+        context.emit(StepEvent, type="step_started", node=node.name)
         with current_job.set(job):
             update = _validate_state_update(node.name, validators, node.fn(state, job))
         summary = _node_summary(context, node.name, node.summary, state, update)

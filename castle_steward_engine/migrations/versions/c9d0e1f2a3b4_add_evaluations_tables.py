@@ -1,7 +1,7 @@
 """add_evaluations_tables
 
 Revision ID: c9d0e1f2a3b4
-Revises: b8c9d0e1f2a3
+Revises: c423ef382b57
 Create Date: 2026-12-15 17:15:00.000000
 """
 
@@ -15,7 +15,7 @@ from alembic import op
 
 # revision identifiers, used by Alembic.
 revision: str = "c9d0e1f2a3b4"
-down_revision: str | Sequence[str] | None = "b8c9d0e1f2a3"
+down_revision: str | Sequence[str] | None = "c423ef382b57"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import operator
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from importlib.metadata import EntryPoint, entry_points
 from pathlib import Path
 from types import MappingProxyType
@@ -264,6 +265,9 @@ class JobInfo:
         repr=False, compare=False
     )
 
+    # Original start time of the serialized step, including on replay.
+    step_started_at: datetime | None = None
+
     def available_agents(self, workdir: Path | None = None) -> dict[str, AvailableAgent]:
         """Return available agents reported by Agent Layer for `workdir`."""
         return self._options_fn(workdir)
@@ -445,9 +449,13 @@ class Graph[S: BaseModel]:
         fn: Callable[[S, JobInfo], dict[str, Any]],
         *,
         summary: Callable[[S, dict[str, Any]], NodeSummary | None] | None = None,
+        serialize_by: Callable[[S], str] | None = None,
     ) -> Self:
-        """Add a step; `summary(state, update)` is recorded on its `step_completed` event."""
-        self._register_node(StepNode(name=name, fn=fn, summary=summary))
+        """Add a step. Steps sharing a `serialize_by(state)` key run one at a time in FIFO order.
+
+        The `step_completed` event records `summary(state, update)`.
+        """
+        self._register_node(StepNode(name=name, fn=fn, summary=summary, serialize_by=serialize_by))
         return self
 
     def agent[R: BaseModel](
@@ -591,6 +599,9 @@ class Graph[S: BaseModel]:
             _claim(fo.src, "fan_out")
             if fo.dst not in nodes:
                 raise ValueError(f"Fan-out target {fo.dst!r} is not a registered node")
+            target = nodes[fo.dst]
+            if isinstance(target, StepNode) and target.serialize_by is not None:
+                raise ValueError(f"Serialized step {fo.dst!r} cannot be a fan-out target")
             if fan_out_types.setdefault(fo.dst, fo.item_type) is not fo.item_type:
                 raise ValueError(f"Conflicting fan_out item_type for {fo.dst!r}")
             adjacency[fo.src].add(fo.dst)
@@ -789,6 +800,7 @@ class StepNode:
     name: str
     fn: Callable[[Any, JobInfo], dict[str, Any]]
     summary: Callable[[Any, dict[str, Any]], NodeSummary | None] | None = None
+    serialize_by: Callable[[Any], str] | None = None
 
 
 @dataclass(frozen=True)

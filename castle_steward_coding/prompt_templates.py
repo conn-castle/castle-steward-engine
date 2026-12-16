@@ -174,7 +174,7 @@ Call `check_done` before ending your turn.
 MERGE_GATE = """
 Decide the next action for PR #{{ pr_number }} at commit `{{ pr_head_sha }}`. Inspect live PR checks and mergeability on GitHub via `gh` (read-only), and read the context file below for local review findings, PR feedback, prior merge gate verdicts, and any human PR decisions and instructions (human instructions outrank earlier verdicts and reviews). Do not edit, create, or delete any files in the repository.
 
-- `merge` — The PR is mergeable at its exact current head, every required check and repository gate is green, any repo-specific PR policy criteria are met, the task and any human instructions are satisfied, and no valid in-scope blocking review finding remains unaddressed (non-blocking findings do not block merging).
+- `merge` — Approve this exact head when all required checks pass, repository policy and human instructions are satisfied, the task is complete, and no valid in-scope blocking finding remains. The Engine handles clean base updates and rechecks CI.
 - `request_human_approval` — Technically ready to merge, but involves judgment or risk the agent cannot responsibly approve on the user's behalf (such as architectural choices with lasting consequences, subjective end-user changes, security/data/operational risk, or irreversible actions).
 - `request_changes` — Another coder turn can plausibly unblock the PR. That holds whether the fix is in the code (e.g., a defect, merge conflict, or unmet requirement) or on the PR itself (e.g., rerunning a clearly transient CI failure, updating the PR title, body, or verification notes, or resolving review threads when repository policy requires it or the human asks).
 - `escalate` — Progress needs human judgment or authority, or another coder turn is unlikely to help (e.g., an external gate blocks merging, the approach is unsound, or repeated repairs have stalled).
@@ -341,7 +341,7 @@ MERGE_CONTEXT = """
 - PR: #{{ pr_number }}{% if readiness and readiness.url %} ({{ readiness.url }}){% endif +%}
 - Head commit: `{{ pr_head_sha }}`
 {% if readiness %}
-- Readiness snapshot: {% if readiness.ready %}Ready to merge{% elif readiness.pending %}Pending (checks or mergeability still in progress){% else %}Not ready{% endif +%}
+- Readiness snapshot: {% if readiness.needs_update %}Awaiting automatic base update{% elif readiness.ready %}Ready to merge{% elif readiness.pending %}Pending (checks or mergeability still in progress){% else %}Not ready{% endif +%}
 {% if readiness.reasons %}
 - Blocking or pending reasons:
 {% for reason in readiness.reasons %}

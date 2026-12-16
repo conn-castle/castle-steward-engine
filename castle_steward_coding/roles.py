@@ -96,6 +96,8 @@ def final_diff_update(state: models.WorkflowState, *, head: str | None = None) -
     """Measure the whole job so far, from its first baseline to `head` (or latest revision head)."""
     checkout = state.workdir
     base = state.revisions[0].base_sha
+    if isinstance(state, models.ShipStateBase) and state.pr and state.pr.updates:
+        base = state.pr.updates[-1].base
     target = head or revision_of(state).head_sha
     return {
         "final_diff": github.diff_stats(checkout, base, target),

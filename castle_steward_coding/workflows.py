@@ -136,13 +136,21 @@ def coding_diff(state: models.CodeStateBase | models.ShipState) -> waits.CodeDif
     commit_repo = checkout if worktree_present else state.input.checkout
     if not commit_repo.is_dir():
         return None
-    if isinstance(state, models.ShipState) and state.pr and state.pr.current.readiness:
+    if (
+        isinstance(state, (models.ShipState, models.CodeAndShipState))
+        and state.pr
+        and state.pr.current.readiness
+        and (isinstance(state, models.ShipState) or state.pr.updates)
+    ):
         readiness = state.pr.current.readiness
-        head = state.revisions[-1].head_sha if state.revisions else readiness.head_sha
-        if readiness.base_branch and head:
+        head = state.head
+        if not head or state.pr.covers_commit(head):
+            head = readiness.head_sha
+        base = state.pr.updates[-1].base if state.pr.updates else readiness.base_branch
+        if base and head:
             return waits.CommitDiff(
                 repo=commit_repo,
-                base=readiness.base_branch,
+                base=base,
                 head=head,
                 merge_base=True,
                 label=f"Diff {readiness.base_branch}..{github.short_sha(head)}",

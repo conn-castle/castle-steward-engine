@@ -37,6 +37,12 @@ Workflows import exclusively from `castle_steward_engine`:
 `AgentSpec`, `AvailableAgent`, `QuotaReading`, `QuotaSnapshot`, `AppendList`, `END`,
 `load_workflows`, `load_workflow`.
 
+For exclusive access, use `g.step("publish", publish, serialize_by=lambda s: s.target)`.
+Steps with the same nonblank key in one Engine database run one at a time in the
+order they reach the queue. A step keeps its place and original UTC start time
+(`job.step_started_at`) across restarts until its result is checkpointed. External
+writes still need to be safe to replay. Fan-out targets cannot be serialized.
+
 The SDK also exports agent routing primitives for workflow-defined profiles. `resolve_agent`
 checks session MCP support and fills model and reasoning defaults, `agent_label` formats the
 target, and `filter_for_skills` narrows the available pool for roles that scope skills.
@@ -117,6 +123,9 @@ stew-engine rollback
   jobs on the engine version recorded when the job started; if you set a shared
   `STEW_ENGINE_CODING_ROUTING` override, let queued jobs finish setup before switching it to new
   profile keys.
+- **Rollback with waiting jobs.** Let serialized steps finish before rolling back to a version
+  without this feature. An older supervisor repeatedly starts waiting jobs until their turn,
+  wasting workers and adding extra events to the job history.
 - **Per-role skill scoping:** `CodingConfig.allowed_skills` (`RoleSkills`, configurable via
   `STEW_ENGINE_CODING_ALLOWED_SKILLS` JSON) passes repository skill allowlists through to
   `al dispatch start` for `orchestrator`, `coder`, and `reviewer` with tri-state semantics per role:
@@ -199,13 +208,31 @@ stew-engine rollback
   non-required checks do not block readiness when every required check passes, failing closed if
   the repo defines no required checks) and fetches live PR review threads, reviews, and human issue
   comments via `gh api --paginate --slurp`, excluding workflow-posted replies by GitHub ID.
-  A human `fix` decision runs `refresh_pr_comments` before `resolve_pr_feedback`, returning to
-  `check_readiness` instead if the live PR head no longer matches the decided head. The coder
+  A human `fix` decision refreshes feedback and reconciles the branch before the next
+  `resolve_pr_feedback` turn. Instructions survive rechecks until that turn completes. The coder
   submits `fixed`, `deferred`, or `disagreed` for each required comment through `submit_pr_resolution`,
   which validates Git lineage and accepts `fixed` for fixes already committed on the branch.
   `post_pr_replies` posts replies deterministically one per checkpoint (bounding mid-POST crash
   replays to at most one duplicate). `merge_exact_head` verifies PR feedback has not changed before
   merging and bounces directly to `check_readiness` if readiness or comments change.
+- **Merge order.** Each Engine database serializes final updates and merges per GitHub repository
+  and base branch. Eligible jobs take turns in the order they reach the merge step.
+  Development, review and initial CI stay parallel. A queued job frees its worker. Repair,
+  intervention, pause and failure yield the turn. Jobs returning from a blocker rejoin at
+  the back. Other hosts and external merges can still move the base during a turn.
+  Keep the checkout clean and on the PR branch through merge. The Engine requests an update
+  only when GitHub reports `BEHIND`. Enable the up-to-date branch requirement to enforce fresh
+  CI against the latest base. A PR can be approved before that update. The Engine fetches
+  commits from `origin`, verifies each two-parent merge against Git’s conflict-free tree and
+  the base history, fast-forwards the checkout and checks CI and feedback again. Allow up to
+  60 seconds for checks to appear after an update. Running checks retain the configured CI
+  timeout. A zero timeout permits one update and an immediate check. If checks outlast the
+  budget or GitHub refuses the update, the job yields its turn and asks for a decision.
+  Routine retries spend no coder turns. Changed feedback goes back through review.
+  Divergent history (including a local rebase) or a changed target stops automation.
+  Verify the branch before starting a fresh ship. GitHub guards writes by head SHA, so avoid
+  retargeting a PR during a merge even though the Engine rechecks the target before writing.
+  Existing jobs stay pinned to the version that started them.
 - **Check-only coder completion & submission tools:** `implement`, `simplify_pass`, and `ship_pr` verify live Git
   lineage and GitHub PR state directly inside `check_done` (no `submit_commit` or `submit_ship` MCP
   tools); `address_review` submits via `submit_review_response`, `address_human_review` submits via
