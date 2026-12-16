@@ -125,11 +125,16 @@ _ASSESS_LOW: dict[str, Any] = {
     "branch_name": "feat/task",
 }
 
-_ALL_AGENTS: dict[str, AvailableAgent] = {
+_AGENTS_WITHOUT_SKILLS: dict[str, AvailableAgent] = {
     "antigravity": AvailableAgent(agent="antigravity", session_mcp=True),
     "claude": AvailableAgent(agent="claude", default_model="opus", session_mcp=True),
     "codex": AvailableAgent(agent="codex", default_model="gpt-6.3-astra", session_mcp=True),
     "muse": AvailableAgent(agent="muse", default_model="muse-wonder-1.0", session_mcp=True),
+}
+# Same agents reporting `session_skills=True`, which default-deny skill scoping requires.
+_AGENTS_WITH_SKILLS = {
+    name: agent.model_copy(update={"session_skills": True})
+    for name, agent in _AGENTS_WITHOUT_SKILLS.items()
 }
 
 
@@ -149,7 +154,7 @@ def _fake_al(
     return FakeAgentLayer(
         _WORKFLOWS,
         handler,
-        available_agents=_ALL_AGENTS if available_agents is None else available_agents,
+        available_agents=_AGENTS_WITH_SKILLS if available_agents is None else available_agents,
         quota=quota,
     )
 
@@ -1029,7 +1034,7 @@ def test_settings_env_checkpoint_immunity_max_repairs_zero_and_bounded_readiness
     assert cfg.artifact_mirror_dir == Path(".custom-cache/steward")
     assert set(CodingConfigOverrides.model_fields) == set(CodingConfig.model_fields)
     # Partial per-job override survives JSON round-trip, preserves unset env defaults,
-    # and merges allowed_skills per role (explicit null clears only that role).
+    # and merges allowed_skills per role (explicit null loads all repository skills for that role).
     monkeypatch.setenv(
         "STEW_ENGINE_CODING_ALLOWED_SKILLS", '{"orchestrator": [], "reviewer": ["r"]}'
     )
@@ -1046,6 +1051,8 @@ def test_settings_env_checkpoint_immunity_max_repairs_zero_and_bounded_readiness
         ).model_dump_json()
     )
     assert partial_in.config is not None
+    assert cfg.allowed_skills == RoleSkills(orchestrator=(), coder=(), reviewer=())
+    assert partial_in.config.apply_to(cfg).allowed_skills == RoleSkills(coder=("x",))
     merged = partial_in.config.apply_to(CodingSettings().to_config())
     assert merged.require_human_code_review is True
     assert merged.allow_unattended_merge is True
@@ -3121,7 +3128,7 @@ def test_human_code_review_request_changes_cap_and_zero_commit_loop(tmp_path: Pa
         assert w2.wait.version != w1.wait.version and w2.wait.context is not None
         assert "No new commits" in w2.wait.context and "Already guarded upstream" in w2.wait.context
         assert all(c.expects_tool != "submit_human_follow_up_triage" for c in al_zero.calls)
-        assert all(c.allowed_skills is None for c in al_zero.calls)
+        assert all(c.allowed_skills == (None if c.is_continue else ()) for c in al_zero.calls)
         eng.reply(jid, w2.wait_id, {"approved": True}, version=w2.wait.version)
         assert eng.run(jid).phase == "completed"
 
@@ -3141,7 +3148,8 @@ def test_role_skills_validation_routing_and_fail_fast(
     handler = _make_coding_handler(repo)
 
     no_sec = {
-        n: i.model_copy(update={"session_skills": n != "muse"}) for n, i in _ALL_AGENTS.items()
+        n: i.model_copy(update={"session_skills": n != "muse"})
+        for n, i in _AGENTS_WITHOUT_SKILLS.items()
     }
     quota = QuotaSnapshot(
         by_agent={"muse": QuotaReading(status="unavailable", reason="timeout", blocked=False)}
@@ -3162,18 +3170,36 @@ def test_role_skills_validation_routing_and_fail_fast(
     assert ("orchestrator", ("s0",)) in starts and ("coder", ("s1", "s2")) in starts
     assert sum(1 for role, sk in starts if role == "reviewer" and sk == ()) == 2
 
-    for role, skills in (("orchestrator", []), ("coder", ["s1"]), ("reviewer", [])):
-        al_f = _fake_al(handler, available_agents=_ALL_AGENTS)
+    all_skills = dict.fromkeys(("orchestrator", "coder", "reviewer"))
+    two_capable = {
+        n: i.model_copy(update={"session_skills": n in ("claude", "codex")})
+        for n, i in _AGENTS_WITHOUT_SKILLS.items()
+    }
+    fail_cases = [
+        (role, _AGENTS_WITHOUT_SKILLS, all_skills | {role: skills}, r"session_skills.*agent-layer")
+        for role, skills in (("orchestrator", []), ("coder", ["s1"]), ("reviewer", []))
+    ]
+    # Default-scoped coder and reviewers share one pool: 1 coder + 2 distinct reviewers.
+    fail_cases.append(("pool", two_capable, {"orchestrator": None}, r"at least 3 .*\(found 2\)"))
+    for name, agents, allowed_skills, pattern in fail_cases:
+        al_f = _fake_al(handler, available_agents=agents)
         with (
-            Engine(state_dir=tmp_path / f"f-{role}", agent_layer=al_f, workflows=_WORKFLOWS) as eng,
-            pytest.raises(ValueError, match=r"session_skills.*agent-layer"),
+            Engine(state_dir=tmp_path / f"f-{name}", agent_layer=al_f, workflows=_WORKFLOWS) as eng,
+            pytest.raises(ValueError, match=pattern),
         ):
-            eng.run(
-                eng.start(
-                    "code", _base_input(repo, config={"allowed_skills": {role: skills}})
-                ).job_id
-            )
+            config = {"allowed_skills": allowed_skills}
+            eng.run(eng.start("code", _base_input(repo, config=config)).job_id)
         assert al_f.calls == []
+
+    # Explicit null for every role opts out of scoping and runs on agents without skill support.
+    null_repo = _init_worktree(tmp_path, "skills-null", gitignore_path=None)
+    al_null = _fake_al(_make_coding_handler(null_repo), available_agents=_AGENTS_WITHOUT_SKILLS)
+    with Engine(state_dir=tmp_path / "null", agent_layer=al_null, workflows=_WORKFLOWS) as eng:
+        config = {"allowed_skills": all_skills}
+        assert eng.run(eng.start("code", _base_input(null_repo, config=config)).job_id).phase == (
+            "completed"
+        )
+    assert al_null.calls and all(c.allowed_skills is None for c in al_null.calls)
 
 
 @pytest.mark.usefixtures("isolate_git_env")
@@ -4464,9 +4490,6 @@ def test_manual_setup_runs_exact_team_without_coordination_or_substitution(
 
     al = _fake_al(
         _make_coding_handler(repo, gh_file=gh_file),
-        available_agents={
-            k: v.model_copy(update={"session_skills": True}) for k, v in _ALL_AGENTS.items()
-        },
         quota=lambda _wd: quota,
     )
     with Engine(state_dir=tmp_path / "st-manual", agent_layer=al, workflows=_WORKFLOWS) as eng:

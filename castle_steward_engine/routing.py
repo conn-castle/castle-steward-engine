@@ -167,9 +167,10 @@ def filter_for_skills(
     if len(capable) < min_count:
         need = f"at least {min_count} agents" if min_count > 1 else "an agent"
         raise ValueError(
-            f"Role {role_name!r} configures allowed_skills, which requires {need} with "
-            f"session_mcp=True and session_skills=True (found {len(capable)}). Upgrade "
-            f"agent-layer to a version supporting per-session skill scoping or leave "
-            f"allowed_skills unset for this role."
+            f"Role {role_name!r} scopes repository skills (allowed_skills is not null), which "
+            f"requires {need} with session_mcp=True and session_skills=True "
+            f"(found {len(capable)}). Upgrade agent-layer to a version supporting per-session "
+            f"skill scoping or set allowed_skills.{role_name} to null to load all repository "
+            f"skills."
         )
     return capable

@@ -36,6 +36,7 @@ _CODEX_ONLY: dict[str, AvailableAgent] = {
         default_model="gpt-6.2-sol",
         default_reasoning_effort="high",
         session_mcp=True,
+        session_skills=True,
     )
 }
 
@@ -105,22 +106,22 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
         assert reloaded.assignment.reviewers[0].agent == expected
         assert [r.reviewer for r in reloaded.code_reviews] == ["single_reviewer"]
 
-    assert all(c.agent == expected and c.allowed_skills is None for c in al.calls)
+    assert all(c.agent == expected and c.allowed_skills == () for c in al.calls)
     assert {c.role for c in al.calls} == {"orchestrator", "coder", "reviewer"}
     assert len({c.handle for c in al.calls}) == 3
     assert not (repo / ".agent-layer/worktrees").exists()
 
     job_in = {"task": "Add feature", "checkout": repo, "agent": AgentSpec(agent="codex")}
-    monkeypatch.setenv("STEW_ENGINE_CODING_ALLOWED_SKILLS", '{"coder": ["s1"], "reviewer": []}')
-    al_no = FakeAgentLayer(workflows, handler, available_agents=_CODEX_ONLY)
+    monkeypatch.setenv("STEW_ENGINE_CODING_ALLOWED_SKILLS", '{"orchestrator":null,"coder":["s1"]}')
+    codex_no_sk = {"codex": _CODEX_ONLY["codex"].model_copy(update={"session_skills": False})}
+    al_no = FakeAgentLayer(workflows, handler, available_agents=codex_no_sk)
     with (
         Engine(state_dir=tmp_path / "no-sk", agent_layer=al_no, workflows=workflows) as eng,
         pytest.raises(ValueError, match=r"session_skills.*agent-layer"),
     ):
         eng.run(eng.start("single-agent-code", job_in).job_id)
     assert al_no.calls == []
-    codex_sk = {"codex": _CODEX_ONLY["codex"].model_copy(update={"session_skills": True})}
-    al_sk = FakeAgentLayer(workflows, handler, available_agents=codex_sk)
+    al_sk = FakeAgentLayer(workflows, handler, available_agents=_CODEX_ONLY)
     with Engine(state_dir=tmp_path / "sk", agent_layer=al_sk, workflows=workflows) as eng:
         assert eng.run(eng.start("single-agent-code", job_in).job_id).phase == "completed"
     expected_sk = [("orchestrator", None), ("coder", ("s1",)), ("reviewer", ())]
@@ -174,7 +175,9 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
 
     # Resolved setup.orchestrator stays pinned if configured defaults change mid-job.
     repo_pin = _init_repo(tmp_path, "repo-pin")
-    current_codex = AvailableAgent(agent="codex", default_model="initial-model", session_mcp=True)
+    current_codex = AvailableAgent(
+        agent="codex", default_model="initial-model", session_mcp=True, session_skills=True
+    )
 
     class _ShiftingFakeAL(FakeAgentLayer):
         def options(self, workdir: Path | None = None) -> dict[str, AvailableAgent]:
@@ -187,9 +190,7 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
             ctx.call_tool(
                 t, {"difficulty": "low", "rationale": "quick", "branch_name": "fix/quick"}
             )
-            current_codex = AvailableAgent(
-                agent="codex", default_model="later-model", session_mcp=True
-            )
+            current_codex = current_codex.model_copy(update={"default_model": "later-model"})
         elif chk == "commit":
             _commit(repo_pin, "pin.py", "x = 1\n", "pin")
             assert not ctx.call_tool("check_done", {}).is_error
