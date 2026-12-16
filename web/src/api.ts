@@ -164,7 +164,8 @@ export async function fetchStats(
     signal,
   );
   if (!Array.isArray(res?.stats)) throw new Error("Malformed /api/stats response");
-  return res.stats;
+  // Older peers omit evaluations.
+  return res.stats.map((job) => ({ ...job, evaluations: job.evaluations ?? [] }));
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> =>

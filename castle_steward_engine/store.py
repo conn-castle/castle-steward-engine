@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import lru_cache
+from itertools import batched, groupby
 from pathlib import Path
 from typing import Any, Literal
 from uuid import UUID, uuid4
@@ -50,6 +51,7 @@ from castle_steward_engine.job_dir import (
     JobDir,
     default_state_dir,
 )
+from castle_steward_engine.stats import EvaluationStats
 from castle_steward_engine.status import (
     CheckpointSummary,
     DesiredState,
@@ -1413,3 +1415,23 @@ class Store:
                 added = True
             if added:
                 session.commit()
+
+    def list_evaluations(self, job_ids: Sequence[UUID]) -> dict[UUID, list[EvaluationStats]]:
+        """Load ratings and scores together, below SQLite's host parameter limit."""
+        result: dict[UUID, list[EvaluationStats]] = {}
+        with self._read_session() as session:
+            for batch in batched(job_ids, 900, strict=False):
+                rows = session.exec(
+                    select(EvaluationRecord, EvaluationScoreRecord)
+                    .join(EvaluationScoreRecord)
+                    .where(col(EvaluationRecord.job_id).in_(batch))
+                    .order_by(col(EvaluationRecord.id), col(EvaluationScoreRecord.category))
+                )
+                for record, scores in groupby(rows, key=lambda row: row[0]):
+                    result.setdefault(record.job_id, []).append(
+                        EvaluationStats(
+                            **record.model_dump(exclude={"id", "job_id"}),
+                            scores={score.category: score.score for _, score in scores},
+                        )
+                    )
+        return result

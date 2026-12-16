@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Final
 
-from pydantic import Field, JsonValue
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from castle_steward_engine.events import (
     AgentWaitOpenedEvent,
@@ -38,9 +38,26 @@ ACTIVITY_EVENT_TYPES: Final[frozenset[str]] = frozenset(
 )
 
 
+class EvaluationStats(BaseModel):
+    """One persisted workflow rating, including its individual scores."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    kind: str
+    rubric_version: int
+    rater: str
+    agent: str
+    model: str
+    reasoning_effort: str | None
+    scores: dict[str, float]
+    summary: str
+    created_at: str
+
+
 class JobStats(JobSummary):
     """One job's row in the statistics dashboard."""
 
+    evaluations: list[EvaluationStats]
     engine_seconds: float = Field(ge=0.0)
     human_wait_seconds: float = Field(ge=0.0)
     planned_wait_count: int = Field(ge=0)
@@ -96,6 +113,7 @@ def derive_job_stats(
     events: Iterable[RunEvent],
     *,
     now: datetime,
+    evaluations: list[EvaluationStats] | None = None,
     workflow_stats: dict[str, JsonValue] | None = None,
 ) -> JobStats:
     """Derive a job's dashboard statistics from its summary, activity events, and workflow stats.
@@ -121,6 +139,7 @@ def derive_job_stats(
     escalations = sum(clock.wait_is_escalation.values())
     return JobStats(
         **dict(job),
+        evaluations=evaluations or [],
         engine_seconds=clock.engine_seconds,
         human_wait_seconds=clock.human_wait_seconds,
         planned_wait_count=len(clock.wait_is_escalation) - escalations,

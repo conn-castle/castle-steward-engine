@@ -25,6 +25,44 @@ interface StatsRow {
   job: JobStats;
   coding: CodingWorkflowStats | null;
   status: StatsStatus;
+  retro: ReturnType<typeof retrospective>;
+}
+
+const mean = (values: number[]) => values.reduce((sum, n) => sum + n, 0) / values.length;
+
+function retrospective(job: JobStats) {
+  const ratings = job.evaluations
+    .filter((e) => e.kind === "pr_retrospective")
+    .map((e) => ({ ...e, average: mean(Object.values(e.scores)) }));
+  return ratings.length ? { ratings, average: mean(ratings.map((r) => r.average)) } : null;
+}
+
+function Retrospective({ retro }: Pick<StatsRow, "retro">) {
+  if (!retro) return DASH;
+  return (
+    <details
+      className="stat-retro"
+      onClick={(e) => e.stopPropagation()}
+      onToggle={({ currentTarget }) => {
+        if (currentTarget.open) currentTarget.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }}
+    >
+      <summary>
+        {retro.average.toFixed(1)}
+        {retro.ratings.length === 1 && <span className="stat-esc"> · 1/2 raters</span>}
+      </summary>
+      {retro.ratings.map((rating) => (
+        <div key={rating.rater} className="retro-rating">
+          <strong>{rating.model} · {rating.average.toFixed(1)}</strong>
+          <div>{rating.rater}</div>
+          {Object.entries(rating.scores).map(([axis, score]) => (
+            <Kv key={axis} k={axis.replaceAll("_", " ")}>{score}</Kv>
+          ))}
+          <p>{rating.summary}</p>
+        </div>
+      ))}
+    </details>
+  );
 }
 
 const formatDispositions = (c: { fixed: number; deferred: number; disagreed: number }) =>
@@ -163,6 +201,7 @@ export function StatsPane({
             deviceId: dev.id,
             job,
             coding,
+            retro: retrospective(job),
             status: statsStatus(job.phase, Boolean(coding?.pr_merged)),
           });
         }
@@ -178,9 +217,11 @@ export function StatsPane({
     (sum, { job }) => (job.cost_usd === null ? sum : (sum ?? 0) + job.cost_usd),
     null,
   );
+  const rated = rows.flatMap(({ retro }) => retro ? [retro.average] : []);
   const summaryTiles = [
     ["Jobs", String(rows.length)],
     ["Cost", formatCost(totalCost)],
+    ["Avg Retro", rated.length ? `${mean(rated).toFixed(1)} · ${rated.length} rated` : DASH],
     ["Engine time", formatSeconds(rows.reduce((acc, r) => acc + r.job.engine_seconds, 0))],
     ["Human wait", formatSeconds(rows.reduce((acc, r) => acc + r.job.human_wait_seconds, 0))],
   ] as const;
@@ -256,6 +297,7 @@ export function StatsPane({
                     <th>Job</th>
                     <th>Timing &amp; Waits</th>
                     <th>Cost</th>
+                    <th>Retrospective</th>
                     <th>Difficulty &amp; Models</th>
                     <th>S1 Review</th>
                     <th>S3 PR</th>
@@ -263,7 +305,7 @@ export function StatsPane({
                   </tr>
                 </thead>
                 <tbody>
-                  {rows.map(({ deviceId, job, coding, status }) => (
+                  {rows.map(({ deviceId, job, coding, status, retro }) => (
                     <tr
                       key={`${deviceId}:${job.job_id}`}
                       onClick={() => onSelectJob(deviceId, job.job_id)}
@@ -306,6 +348,7 @@ export function StatsPane({
                         </Kv>
                       </td>
                       <td>{formatCost(job.cost_usd)}</td>
+                      <td><Retrospective retro={retro} /></td>
                       <CodingCells coding={coding} />
                     </tr>
                   ))}
