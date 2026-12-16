@@ -16,6 +16,7 @@ import {
   formatTurnCost,
   formatTurnTokens,
   humanizeNode,
+  latestFailureErrorKind,
   SSE_TYPES,
   waitStepLabel,
 } from "./format";
@@ -53,6 +54,7 @@ const jobSummaryDefaults = {
 
 const jobDefaults = {
   ...jobSummaryDefaults,
+  last_error_kind: null,
   target_path: null,
   diff: null,
   next_nodes: [],
@@ -862,10 +864,94 @@ describe("Markdown and active-wait thread filtering", () => {
     render(<App />);
     await waitFor(() => expect(screen.getByText("Worker crashed with exit code 2")).toBeTruthy());
     expect(screen.queryByRole("button", { name: "Resume" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Retry Fresh Session" })).toBeNull();
     expect(screen.getByRole("button", { name: "Abandon" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     await waitFor(() => expect(screen.getByText("Resume failed")).toBeTruthy());
     expect(screen.getByText("Worker crashed with exit code 2")).toBeTruthy();
+  });
+
+  it("offers confirmed fresh-session recovery only for continuation_acceptance_unknown failures", async () => {
+    installMockEventSource();
+    const jobId = "77777777-7777-4777-8777-777777777777";
+    const deadlockedJob: JobStatus = {
+      ...jobDefaults,
+      job_id: jobId,
+      workflow: "code-and-ship",
+      group: "agent-panel",
+      title: "Simplify auth deadlock",
+      phase: "failed",
+      last_error: "NoProviderConversationError: provider acceptance is unknown (exit 87)",
+      last_error_kind: "continuation_acceptance_unknown",
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+      warning_count: 0,
+    };
+    const resumedJob: JobStatus = {
+      ...deadlockedJob,
+      phase: "queued",
+      last_error: null,
+      last_error_kind: null,
+    };
+    const resumeBodies: unknown[] = [];
+    let currentJob: JobStatus = deadlockedJob;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/api/devices") return jsonResponse({ self: { name: "Local" }, devices: [] });
+        if (url === "/api/workflows") return jsonResponse({ workflows: [] });
+        if (url.startsWith("/api/jobs?")) return jsonResponse({ jobs: [currentJob] });
+        if (url === "/api/waits") return jsonResponse({ waits: [] });
+        if (url === `/api/jobs/${jobId}` && init?.method !== "POST") return jsonResponse(currentJob);
+        if (url === `/api/jobs/${jobId}/resume`) {
+          resumeBodies.push(init?.body ? JSON.parse(String(init.body)) : null);
+          currentJob = resumedJob;
+          return jsonResponse(resumedJob);
+        }
+        if (url.startsWith(`/api/jobs/${jobId}/events`)) return jsonResponse({ events: [] });
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    // latestFailureErrorKind also resolves from events when job.last_error_kind is absent,
+    // and stops at job_resumed so stale failures never trigger recovery.
+    const fallbackJob: JobStatus = { ...deadlockedJob, last_error_kind: null };
+    const failEvent: RunEvent = {
+      seq: 1,
+      ts: "2026-01-01T00:00:00Z",
+      job_id: jobId,
+      type: "job_failed",
+      error: "exit 87",
+      error_kind: "continuation_acceptance_unknown",
+    };
+    const resumeEvent: RunEvent = {
+      seq: 2,
+      ts: "2026-01-01T00:00:01Z",
+      job_id: jobId,
+      type: "job_resumed",
+    };
+    expect(latestFailureErrorKind(fallbackJob, [failEvent])).toBe("continuation_acceptance_unknown");
+    expect(latestFailureErrorKind(fallbackJob, [failEvent, resumeEvent])).toBeNull();
+    expect(latestFailureErrorKind(resumedJob, [failEvent])).toBeNull();
+
+    render(<App />);
+    const recovery = await screen.findByRole("region", { name: "Fresh session recovery" });
+    expect(recovery.textContent).toContain("Cannot safely continue the previous session");
+    // Normal Retry button stays available alongside the secondary recovery action.
+    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+
+    fireEvent.click(within(recovery).getByRole("button", { name: "Retry Fresh Session" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog.textContent).toContain("Verify that no partial work ran");
+    expect(document.activeElement).toBe(within(dialog).getByRole("button", { name: "Cancel" }));
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Retry Fresh Session" }));
+    await waitFor(() => expect(resumeBodies).toEqual([{ allow_fresh_retry: true }]));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() =>
+      expect(screen.queryByRole("region", { name: "Fresh session recovery" })).toBeNull(),
+    );
   });
 
   it("marks failed and cancelled DAG turns accurately even with checkpointed next_nodes", () => {

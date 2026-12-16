@@ -1487,7 +1487,11 @@ def test_structured_warnings_and_turn_errors(tmp_path: Path) -> None:
 
     quota = QuotaSnapshot(
         by_agent={
-            "claude": QuotaReading(status="credentials_unavailable", reason="missing_credentials"),
+            "claude": QuotaReading(
+                status="credentials_unavailable",
+                reason="missing_credentials",
+                reauth_required=True,
+            ),
             "grok": QuotaReading(status="ok", blocked=True),
         }
     )

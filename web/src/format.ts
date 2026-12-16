@@ -2,6 +2,7 @@ import type {
   AgentSpec,
   CodeComment,
   DiffStats,
+  ErrorKind,
   JobStatus,
   JobSummary,
   NodeSummary,
@@ -23,6 +24,20 @@ export function getReplyableWaits(job: JobStatus | null): PendingWait[] {
   return job && !NON_REPLYABLE.has(job.phase)
     ? (job.pending_waits || []).filter((wait) => !wait.answered)
     : [];
+}
+
+export function latestFailureErrorKind(
+  job: JobStatus | null,
+  events: RunEvent[],
+): ErrorKind | null {
+  if (!job || job.phase !== "failed") return null;
+  if (job.last_error_kind) return job.last_error_kind;
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const ev = events[i];
+    if (ev.type === "job_resumed" || ev.type === "job_started") return null;
+    if (ev.type === "job_failed") return ev.error_kind ?? null;
+  }
+  return null;
 }
 
 export const SSE_TYPES = [

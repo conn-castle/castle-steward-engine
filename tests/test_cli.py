@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from mcp.client.session import ClientSession
@@ -308,3 +308,48 @@ def test_cli_start_accepts_readme_manual_setup_example_and_rejects_partial_plan(
     assert _start({k: v for k, v in manual_setup.items() if k != "simplifier"}) == 1
     err = json.loads(capsys.readouterr().err)
     assert err["error"] == "ValidationError" and "simplifier" in err["message"]
+
+
+def test_cli_resume_allow_fresh_retry_flag_and_state_guard(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from castle_steward_engine.store import Store
+
+    state_dir = tmp_path / "fresh-cli"
+    inp = json.dumps({"task": "demo", "checkout": str(tmp_path)})
+    assert main(["--state-dir", str(state_dir), "start", "code", "--input", inp]) == 0
+    job_id = json.loads(capsys.readouterr().out)["job_id"]
+
+    # Reject --allow-fresh-retry on an active queued job.
+    assert main(["--state-dir", str(state_dir), "resume", job_id, "--allow-fresh-retry"]) == 1
+    err = json.loads(capsys.readouterr().err)
+    assert err["error"] == "JobStateError" and "not failed or paused" in err["message"]
+
+    # Record a pre-existing failure and confirm --allow-fresh-retry arms the one-shot DB flag.
+    store = Store(state_dir, create=False)
+    try:
+        store.set_last_error(
+            UUID(job_id),
+            "NoProviderConversationError: provider acceptance unknown",
+        )
+    finally:
+        store.close()
+
+    assert main(["--state-dir", str(state_dir), "resume", job_id, "--allow-fresh-retry"]) == 0
+    resumed = json.loads(capsys.readouterr().out)
+    assert resumed["phase"] == "queued" and resumed["last_error"] is None
+
+    store = Store(state_dir, create=False)
+    try:
+        assert store.get_job(UUID(job_id)).allow_fresh_retry is True
+    finally:
+        store.close()
+
+    # Plain resume clears an unused fresh-retry flag.
+    assert main(["--state-dir", str(state_dir), "resume", job_id]) == 0
+    capsys.readouterr()
+    store = Store(state_dir, create=False)
+    try:
+        assert store.get_job(UUID(job_id)).allow_fresh_retry is False
+    finally:
+        store.close()

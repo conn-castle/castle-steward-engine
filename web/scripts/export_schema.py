@@ -14,6 +14,7 @@ from castle_steward_engine.serve import (
     HealthResponse,
     OpenReviewRequest,
     ReplyRequest,
+    ResumeRequest,
 )
 from castle_steward_engine.stats import JobStats
 from castle_steward_engine.status import JobStatus, JobSummary, OpenWait
@@ -59,7 +60,7 @@ if __name__ == "__main__":
         OpenWait,
         WorkflowDescription,
     )
-    requests = (AddDeviceRequest, OpenReviewRequest, ReplyRequest[WaitReply])
+    requests = (AddDeviceRequest, OpenReviewRequest, ReplyRequest[WaitReply], ResumeRequest)
     roots, schema = TypeAdapter.json_schemas(
         [
             ("RunEvent", "serialization", TypeAdapter(RunEvent)),

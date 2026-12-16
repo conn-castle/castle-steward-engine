@@ -148,6 +148,12 @@ class OpenReviewRequest(BaseModel):
     alternate: bool = False
 
 
+class ResumeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    allow_fresh_retry: bool = False
+
+
 class _JobsQuery(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -563,6 +569,14 @@ class _ApiHandlers:
         )
         return JSONResponse({"url": url})
 
+    async def post_resume(self, request: Request) -> Response:
+        job_id: UUID = request.path_params["job_id"]
+        payload = await _validate_body(ResumeRequest, request, allow_empty=True)
+        updated = await run_in_threadpool(
+            self._supervisor.resume, job_id, allow_fresh_retry=payload.allow_fresh_retry
+        )
+        return JSONResponse(updated.model_dump(mode="json"))
+
     async def post_control(self, request: Request, *, action: str) -> Response:
         job_id: UUID = request.path_params["job_id"]
         updated = await run_in_threadpool(getattr(self._supervisor, action), job_id)
@@ -692,13 +706,14 @@ def create_app(
             handlers.post_open_diff,
             methods=["POST"],
         ),
+        Route("/api/jobs/{job_id:uuid}/resume", handlers.post_resume, methods=["POST"]),
         *(
             Route(
                 f"/api/jobs/{{job_id:uuid}}/{action}",
                 partial(handlers.post_control, action=action),
                 methods=["POST"],
             )
-            for action in ("pause", "resume", "abandon")
+            for action in ("pause", "abandon")
         ),
         Route("/api/waits", handlers.get_waits, methods=["GET"]),
         Route("/api/stats", handlers.get_stats, methods=["GET"]),

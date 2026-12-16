@@ -24,6 +24,7 @@ import type {
   JobStatus,
   JobWarningEvent,
   ReplyRequest,
+  ResumeRequest,
   RunEvent,
 } from "./types";
 import type {
@@ -1035,7 +1036,11 @@ export function App() {
       ),
     );
   const reloadBlocked = submittingWait || submittingModal || busyAction || openingDiffJobId !== null;
-  const deferAutoReload = hasUnsavedInput || modal?.kind === "abandon" || modal?.kind === "view_artifact";
+  const deferAutoReload =
+    hasUnsavedInput ||
+    modal?.kind === "abandon" ||
+    modal?.kind === "fresh_retry" ||
+    modal?.kind === "view_artifact";
 
   const reloadForUpdate = useCallback((automatic: boolean) => {
     if (!updateVersion || reloadBlocked) return;
@@ -1211,11 +1216,11 @@ export function App() {
   );
 
   const handleControlAction = useCallback(
-    async (action: "pause" | "resume" | "abandon") => {
+    async (action: "pause" | "resume" | "abandon" | "fresh_retry") => {
       const dev = devicesRef.current.find((d) => d.id === selectedDeviceIdRef.current);
       if (!dev || !selectedJob || busyAction) return;
-      if (action === "abandon") {
-        openModalState({ kind: "abandon", deviceId: dev.id, job: selectedJob });
+      if (action === "abandon" || action === "fresh_retry") {
+        openModalState({ kind: action, deviceId: dev.id, job: selectedJob });
         return;
       }
       const jobId = selectedJob.job_id;
@@ -1255,6 +1260,37 @@ export function App() {
           "POST",
           `/api/jobs/${jobId}/abandon`,
           undefined,
+          dev.baseUrl,
+        );
+        setModal(null);
+        if (selectedDeviceIdRef.current === dev.id && selectedJobIdRef.current === jobId) {
+          setSelectedJob(updated);
+        }
+        await refreshDevice(dev.id);
+        if (selectedDeviceIdRef.current === dev.id && selectedJobIdRef.current === jobId) {
+          await refreshSelectedJob(true);
+        }
+      } catch (err) {
+        setModalError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setSubmittingModal(false);
+      }
+    },
+    [refreshDevice, refreshSelectedJob, submittingModal],
+  );
+
+  const handleConfirmFreshRetry = useCallback(
+    async (deviceId: string, jobId: string) => {
+      if (submittingModal) return;
+      const dev = devicesRef.current.find((d) => d.id === deviceId);
+      if (!dev) return;
+      setSubmittingModal(true);
+      setModalError("");
+      try {
+        const updated = await api<JobStatus>(
+          "POST",
+          `/api/jobs/${jobId}/resume`,
+          { allow_fresh_retry: true } satisfies ResumeRequest,
           dev.baseUrl,
         );
         setModal(null);
@@ -1671,6 +1707,7 @@ export function App() {
         onAddDevice={handleAddDevice}
         onRemoveDevice={handleRemoveDevice}
         onConfirmAbandon={handleConfirmAbandon}
+        onConfirmFreshRetry={handleConfirmFreshRetry}
       />
     </>
   );

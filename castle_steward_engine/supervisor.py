@@ -517,9 +517,9 @@ class Supervisor:
         finally:
             self._sync_events_and_notify()
 
-    def resume(self, job_id: UUID) -> JobStatus:
+    def resume(self, job_id: UUID, *, allow_fresh_retry: bool = False) -> JobStatus:
         with self._cond:
-            status = self.engine.resume(job_id)
+            status = self.engine.resume(job_id, allow_fresh_retry=allow_fresh_retry)
             # If resume acquired the job lock (not RUNNING), retire any stale handle so its exit
             # code cannot overwrite the freshly resumed job and a fresh runner spawns immediately.
             if status.phase != Phase.RUNNING:

@@ -7,6 +7,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
+from castle_steward_engine.errors import ErrorKind
 from castle_steward_engine.waits import CodeDiff, NonBlankStr, Wait
 
 
@@ -120,6 +121,7 @@ class JobSummary(BaseModel):
 
 
 class JobStatus(JobSummary):
+    last_error_kind: ErrorKind | None = None
     target_path: str | None = None
     diff: CodeDiff | None = None
     next_nodes: list[str] = Field(default_factory=list)

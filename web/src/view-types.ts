@@ -38,4 +38,5 @@ export interface WaitDraft {
 export type ModalState =
   | { kind: "manage_devices"; name: string; url: string }
   | { kind: "abandon"; deviceId: string; job: JobStatus }
+  | { kind: "fresh_retry"; deviceId: string; job: JobStatus }
   | { kind: "view_artifact"; name: string; label: string; content: string; loading: boolean };

@@ -435,7 +435,24 @@ def test_agent_layer_quota_parsing(tmp_path: Path, monkeypatch: pytest.MonkeyPat
                 "agent": "muse",
                 "status": "unavailable",
                 "reason": "timeout",
+                "reauth_required": False,
                 "observed_at": QUOTA_NOW,
+            },
+            {
+                "agent": "needs_login",
+                "status": "credentials_unavailable",
+                "reason": "missing_credentials",
+                "reauth_required": True,
+                "blocked": None,
+                "observed_at": QUOTA_NOW,
+            },
+            {
+                "agent": "ok_reauth",
+                "status": "ok",
+                "reauth_required": True,
+                "observed_at": QUOTA_NOW,
+                "pools": [_pool("all", [_win(10, starts_at=QUOTA_WEEK_START)], "all")],
+                "models": [{"id": "m1", "pools": ["all"], "blocked": False}],
             },
             {"agent": "unblk", "status": "error", "observed_at": QUOTA_NOW, "blocked": False},
             {"agent": "grok", "status": "error", "observed_at": QUOTA_NOW, "blocked": True},
@@ -493,8 +510,17 @@ def test_agent_layer_quota_parsing(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert unlisted.status == "ok" and unlisted.blocked is True
     assert snap.by_agent["nil"] == QuotaReading(status="ok", blocked=False, observed_at=obs)
     assert snap.by_agent["muse"] == QuotaReading(
-        status="unavailable", reason="timeout", observed_at=obs
+        status="unavailable", reason="timeout", reauth_required=False, observed_at=obs
     )
+    assert snap.by_agent["needs_login"] == QuotaReading(
+        status="credentials_unavailable",
+        reason="missing_credentials",
+        blocked=False,
+        reauth_required=True,
+        observed_at=obs,
+    )
+    assert snap.for_spec(AgentSpec(agent="needs_login", model="fable")).reauth_required is True
+    assert snap.for_spec(AgentSpec(agent="ok_reauth", model="m1")).reauth_required is True
     assert snap.by_agent["unblk"] == QuotaReading(status="error", observed_at=obs)
     assert snap.for_spec(AgentSpec(agent="grok")) == QuotaReading(
         status="error", blocked=True, observed_at=obs

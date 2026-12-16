@@ -327,6 +327,9 @@ class Engine:
             phase=phase,
             desired_state=job.desired_state,
             last_error=job.last_error,
+            last_error_kind=(
+                self.store.latest_job_error_kind(job_id) if job.last_error is not None else None
+            ),
             warning_count=self.store.count_job_warnings(job_id),
             cost_usd=self.store.sum_job_cost_usd(job_id),
             next_nodes=list(summary.next_nodes) if summary is not None else [],
@@ -498,7 +501,7 @@ class Engine:
             cancel_active_turns(self.store, self.agent_layer, job_id, holds_lock=False)
             return self.inspect(job_id)
 
-    def resume(self, job_id: UUID) -> JobStatus:
+    def resume(self, job_id: UUID, *, allow_fresh_retry: bool = False) -> JobStatus:
         """Mark a paused or failed job active again, clear `last_error`, and emit `job_resumed`."""
         try:
             with self.store.job_lock(job_id, retry_attempts=1):
@@ -507,9 +510,12 @@ class Engine:
                     DesiredState.ACTIVE,
                     allowed_from=(DesiredState.ACTIVE, DesiredState.PAUSED),
                     clear_last_error=True,
+                    allow_fresh_retry=allow_fresh_retry,
                 )
                 if transition.previous_state == DesiredState.PAUSED or transition.had_error:
                     self._emit(job_id, JobEvent, type="job_resumed")
+                if allow_fresh_retry:
+                    logger.info("Job %s resumed with allow_fresh_retry=True", job_id)
                 return self._snapshot_status(job_id, running=False)
         except JobBusyError:
             current = self.store.get_job(job_id)
@@ -519,6 +525,10 @@ class Engine:
                 raise JobStateError(f"Cannot resume job {job_id} while it is pausing") from None
             if current.desired_state == DesiredState.ABANDONED:
                 raise JobStateError(f"Cannot resume abandoned job {job_id}") from None
+            if allow_fresh_retry:
+                raise JobStateError(
+                    f"Cannot enable fresh retry while job {job_id} is running"
+                ) from None
             return self.inspect(job_id)
 
     def abandon(self, job_id: UUID) -> JobStatus:
@@ -612,6 +622,8 @@ class Engine:
             return _to_run_result(self._snapshot_status(job_id, running=False), state)
 
         status = self._snapshot_status(job_id, running=False)
+        if drain_reason != DrainReason.QUEUED:
+            self.store.clear_fresh_retry(job_id)
         if status.phase == Phase.PAUSED:
             self._emit(job_id, JobEvent, type="job_paused")
         elif status.phase == Phase.WAITING:
@@ -706,6 +718,7 @@ class Engine:
             should_invoke, graph_input = self._plan_run(job, workflow, snapshot)
             if not should_invoke:
                 self._persist_checkpoint_state(job_id, workflow, snapshot)
+                self.store.clear_fresh_retry(job_id)
                 state = _dump_json_state(snapshot.values)
                 if _is_complete(snapshot):
                     return _to_run_result(self._mark_completed_locked(job_id), state)
@@ -729,6 +742,7 @@ class Engine:
             )
             control = _StoreRunControl(self.store, job_id, self.agent_layer)
             drain_reason: str | None = None
+            initial_checkpoint_id = snapshot.config.get("configurable", {}).get("checkpoint_id")
             try:
                 self._emit(job_id, JobEvent, type="job_started")
                 for chunk in graph.stream(
@@ -739,6 +753,14 @@ class Engine:
                     control=control,
                     stream_mode="checkpoints",
                 ):
+                    chunk_checkpoint_id = (
+                        chunk.get("config", {}).get("configurable", {}).get("checkpoint_id")
+                    )
+                    if (
+                        chunk_checkpoint_id is not None
+                        and chunk_checkpoint_id != initial_checkpoint_id
+                    ):
+                        self.store.clear_fresh_retry(job_id)
                     # Queue ownership follows the checkpoint even if the summary fails.
                     self.store.release_completed_step(job_id, [t["id"] for t in chunk["tasks"]])
                     self._save_streamed_summary(job_id, workflow, chunk)

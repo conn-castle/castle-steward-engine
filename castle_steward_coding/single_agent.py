@@ -63,6 +63,8 @@ def _check_single_agent(
     reading = quota.for_spec(spec)
     if reading.blocked:
         raise ValueError(f"Single-agent target {agent_label(spec)!r} is quota-blocked")
+    if reading.reauth_required:
+        raise ValueError(f"Single-agent target {agent_label(spec)!r} requires re-authentication")
     return reading
 
 

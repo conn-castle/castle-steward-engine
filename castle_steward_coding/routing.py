@@ -529,3 +529,6 @@ def require_manual_agent(
     if reading.blocked:
         reason = f" ({reading.reason})" if reading.reason else ""
         raise ValueError(f"Agent {agent_label(spec)!r} is quota-blocked{reason}")
+    if reading.reauth_required:
+        reason = f" ({reading.reason})" if reading.reason else ""
+        raise ValueError(f"Agent {agent_label(spec)!r} requires re-authentication{reason}")

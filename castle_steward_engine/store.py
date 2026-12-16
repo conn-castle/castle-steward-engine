@@ -25,6 +25,7 @@ from sqlalchemy import (
     UniqueConstraint,
     delete,
     event,
+    false,
     func,
     text,
 )
@@ -39,6 +40,7 @@ from sqlmodel.sql.sqltypes import AutoString
 from castle_steward_engine.errors import (
     DuplicateDeviceError,
     EngineError,
+    ErrorKind,
     InvalidDeviceError,
     JobNotFoundError,
     JobStateError,
@@ -145,6 +147,7 @@ class JobRecord(_StoreBase, table=True):
     input_json: str
     desired_state: DesiredState = Field(default=DesiredState.ACTIVE, sa_type=AutoString)
     last_error: str | None = None
+    allow_fresh_retry: bool = Field(default=False, sa_column_kwargs={"server_default": false()})
     created_at: str
     updated_at: str
     ended_at: str | None = None
@@ -961,6 +964,32 @@ class Store:
             latest = session.exec(select(func.max(EventRecord.id))).one()
             return int(latest or 0)
 
+    def latest_job_error_kind(self, job_id: UUID) -> ErrorKind | None:
+        """Return the structured `ErrorKind` of the latest failure since last start/resume."""
+        stmt = (
+            select(EventRecord.type, EventRecord.payload_json)
+            .where(
+                col(EventRecord.job_id) == job_id,
+                col(EventRecord.type).in_(("job_failed", "job_resumed", "job_started")),
+            )
+            .order_by(col(EventRecord.seq).desc())
+            .limit(1)
+        )
+        with self._read_session() as session:
+            row = session.exec(stmt).first()
+        if row is None or row[0] != "job_failed":
+            return None
+        try:
+            raw_kind = json.loads(row[1]).get("error_kind")
+        except ValueError, AttributeError:
+            return None
+        if not isinstance(raw_kind, str):
+            return None
+        try:
+            return ErrorKind(raw_kind)
+        except ValueError:
+            return None
+
     def transition_desired_state(
         self,
         job_id: UUID,
@@ -968,6 +997,7 @@ class Store:
         *,
         allowed_from: tuple[DesiredState, ...],
         clear_last_error: bool = False,
+        allow_fresh_retry: bool = False,
     ) -> StateTransition:
         """Atomically validate and update `desired_state` inside a single write transaction."""
         with self._write_session() as session:
@@ -983,15 +1013,37 @@ class Store:
                 )
             previous_state = job.desired_state
             had_error = job.last_error is not None
+            if allow_fresh_retry:
+                if desired_state != DesiredState.ACTIVE or not clear_last_error:
+                    raise ValueError("allow_fresh_retry requires resuming to DesiredState.ACTIVE")
+                if previous_state != DesiredState.PAUSED and not had_error:
+                    raise JobStateError(
+                        f"Cannot enable fresh retry for job {job_id}: job is not failed or paused"
+                    )
             job.desired_state = desired_state
             if clear_last_error:
                 # Resume can arrive before the supervisor removes the old queue entry.
                 if previous_state != DesiredState.ACTIVE or had_error:
                     session.exec(delete(StepQueueEntry).where(col(StepQueueEntry.job_id) == job_id))
                 job.last_error = None
+            job.allow_fresh_retry = allow_fresh_retry
             job.updated_at = utc_now()
             session.commit()
             return StateTransition(previous_state=previous_state, had_error=had_error, job=job)
+
+    def clear_fresh_retry(self, job_id: UUID) -> None:
+        """Clear any unused one-shot fresh-retry confirmation for `job_id`."""
+        with self._read_session() as session:
+            job = session.get(JobRecord, job_id)
+            if job is None or not job.allow_fresh_retry:
+                return
+        with self._write_session() as session:
+            session.exec(
+                update(JobRecord)
+                .where(col(JobRecord.job_id) == job_id, col(JobRecord.allow_fresh_retry).is_(True))
+                .values(allow_fresh_retry=False)
+            )
+            session.commit()
 
     def mark_ended(
         self,
@@ -1013,6 +1065,7 @@ class Store:
             if job.desired_state not in expected_desired_states:
                 return EndResult(newly_ended=False, ended_at=None)
             job.ended_at = now
+            job.allow_fresh_retry = False
             job.updated_at = now
             session.commit()
             return EndResult(newly_ended=True, ended_at=now)
@@ -1023,6 +1076,7 @@ class Store:
             if job is None:
                 raise JobNotFoundError(f"Unknown job: {job_id}")
             job.last_error = error
+            job.allow_fresh_retry = False
             job.updated_at = utc_now()
             session.commit()
 
@@ -1204,13 +1258,29 @@ class Store:
             session.commit()
 
     def update_session_handle_and_create_turn(
-        self, job_id: UUID, session_name: str, al_handle: str, turn: TurnRecord
+        self,
+        job_id: UUID,
+        session_name: str,
+        al_handle: str,
+        turn: TurnRecord,
+        *,
+        consume_fresh_retry: bool = False,
     ) -> SessionRecord:
         """Atomically replace a dead initial handle (keeping session_id immutable) and add turn."""
         with self._write_session() as session:
             record = session.get(SessionRecord, (job_id, session_name))
             if record is None:
                 raise LookupError(f"Unknown session {session_name!r} for job {job_id}")
+            job = session.get(JobRecord, job_id)
+            if job is not None:
+                if consume_fresh_retry and not job.allow_fresh_retry:
+                    raise JobStateError(
+                        f"Fresh-retry confirmation for job {job_id} is no longer available"
+                    )
+                if job.allow_fresh_retry:
+                    job.allow_fresh_retry = False
+            elif consume_fresh_retry:
+                raise JobNotFoundError(f"Unknown job: {job_id}")
             record.al_handle = al_handle
             session.add(turn)
             session.commit()

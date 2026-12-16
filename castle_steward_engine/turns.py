@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -22,6 +23,7 @@ from castle_steward_engine.errors import (
     EngineError,
     ErrorKind,
     IncompleteWorkError,
+    JobStateError,
     NoProviderConversationError,
     TurnFailedError,
     TurnTerminalStatus,
@@ -47,6 +49,8 @@ from castle_steward_engine.status import (
 from castle_steward_engine.store import SessionRecord, Store, TurnRecord, utc_now
 from castle_steward_engine.workflow import AgentNode, NodeSummary, Turn, Workflow
 
+logger = logging.getLogger(__name__)
+
 
 def make_turn_key(task_id: str, turn_index: int) -> str:
     """Build the canonical per-task turn key for `(task_id, turn_index)`."""
@@ -57,6 +61,8 @@ def error_kind_for(exc: BaseException) -> ErrorKind:
     """Map an engine or workflow exception directly to its canonical `ErrorKind`."""
     if isinstance(exc, IncompleteWorkError):
         return ErrorKind.INCOMPLETE
+    if isinstance(exc, NoProviderConversationError) and exc.provider_acceptance_unknown:
+        return ErrorKind.CONTINUATION_ACCEPTANCE_UNKNOWN
     if isinstance(exc, (TurnFailedError, AgentLayerError)):
         return ErrorKind.TURN_FAILED
     return ErrorKind.WORKFLOW_ERROR
@@ -475,16 +481,31 @@ def _reserve_existing_session(
         attempt = latest_turn.attempt + 1
         turn_prompt = latest_turn.prompt_file.read_text(encoding="utf-8")
     replaced_handle = False
+    consumed_fresh_retry = False
+    continuation_error: NoProviderConversationError | None = None
     try:
         reservation = agent_layer.reserve_continue(session.workdir_path, session.al_handle)
     except NoProviderConversationError as exc:
-        can_fresh_start = (
-            latest_turn is not None
-            and not exc.provider_acceptance_unknown
-            and store.is_first_turn_of_session(context.job_id, turn.session, turn_key)
+        allow_fresh_retry = store.get_job(context.job_id).allow_fresh_retry
+        first_turn = latest_turn is not None and store.is_first_turn_of_session(
+            context.job_id, turn.session, turn_key
         )
-        if not can_fresh_start:
+        if not first_turn:
+            if exc.provider_acceptance_unknown and allow_fresh_retry:
+                raise NoProviderConversationError(
+                    f"{exc} (fresh retry is only allowed on the first turn of a session; "
+                    f"session {turn.session!r} already has earlier turns)",
+                    returncode=exc.returncode,
+                    stdout=exc.stdout,
+                    stderr=exc.stderr,
+                    provider_acceptance_unknown=True,
+                ) from exc
             raise
+        if exc.provider_acceptance_unknown:
+            if not allow_fresh_retry:
+                raise
+            consumed_fresh_retry = True
+            continuation_error = exc
         reservation = agent_layer.reserve_start(session.workdir_path)
         replaced_handle = True
     session_dir = SessionDir(store.session_dir(session.session_id))
@@ -501,9 +522,26 @@ def _reserve_existing_session(
         al_invocation_id=reservation.invocation_id,
     )
     if replaced_handle:
-        updated_session = store.update_session_handle_and_create_turn(
-            context.job_id, turn.session, reservation.handle, turn_record
-        )
+        try:
+            updated_session = store.update_session_handle_and_create_turn(
+                context.job_id,
+                turn.session,
+                reservation.handle,
+                turn_record,
+                consume_fresh_retry=consumed_fresh_retry,
+            )
+        except JobStateError:
+            if continuation_error is not None:
+                raise continuation_error from None
+            raise
+        if consumed_fresh_retry:
+            logger.warning(
+                "Job %s replaced session %r handle via confirmed fresh retry (turn %s attempt %d)",
+                context.job_id,
+                turn.session,
+                turn_key,
+                attempt,
+            )
         return updated_session, turn_record
     store.create_turn(turn_record)
     return session, turn_record

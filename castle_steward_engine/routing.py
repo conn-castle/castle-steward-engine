@@ -75,9 +75,12 @@ def is_usable(
     available: Mapping[str, AvailableAgent],
     quota: QuotaSnapshot,
 ) -> bool:
-    """Return True iff `spec.agent` is available with `session_mcp=True` and not quota-blocked."""
+    """Return True iff `spec.agent` has `session_mcp=True`, valid auth, and is not quota-blocked."""
     avail = available.get(spec.agent)
-    return avail is not None and avail.session_mcp and not quota.for_spec(spec).blocked
+    if avail is None or not avail.session_mcp:
+        return False
+    reading = quota.for_spec(spec)
+    return not reading.blocked and not reading.reauth_required
 
 
 ON_BUDGET_PACE_RATIO = 1.0  # 1.0x = spending at exact linear weekly budget pace

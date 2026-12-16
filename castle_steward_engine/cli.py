@@ -83,11 +83,23 @@ def _add_job_commands(subparsers: Any) -> None:
 
     for name, help_text in (
         ("pause", "Immediately pause a job and cancel active turns"),
-        ("resume", "Resume a paused or failed job (clears last_error)"),
         ("abandon", "Terminally abandon a job and cancel active turns"),
     ):
         parser = subparsers.add_parser(name, help=help_text)
         parser.add_argument("job_id", help="Job UUID")
+
+    resume_parser = subparsers.add_parser(
+        "resume", help="Resume a paused or failed job (clears last_error)"
+    )
+    resume_parser.add_argument("job_id", help="Job UUID")
+    resume_parser.add_argument(
+        "--allow-fresh-retry",
+        action="store_true",
+        help=(
+            "Allow replacing an unconfirmed initial session handle once on the next turn retry "
+            "after an exit-87 failure; confirm no partial work ran first"
+        ),
+    )
 
     inspect_parser = subparsers.add_parser("inspect", help="Inspect job status without blocking")
     inspect_parser.add_argument("job_id", help="Job UUID")
@@ -281,7 +293,14 @@ def _dispatch_engine_command(engine: Engine, args: argparse.Namespace) -> tuple[
         value = _load_json_arg(args.value_json, args.value_file)
         engine.reply(UUID(args.job_id), args.wait_id, value, version=args.wait_version)
         return json.dumps({"ok": True, "job_id": args.job_id, "wait_id": args.wait_id}, indent=2), 0
-    if args.command in ("pause", "resume", "abandon"):
+    if args.command == "resume":
+        return (
+            engine.resume(
+                UUID(args.job_id), allow_fresh_retry=args.allow_fresh_retry
+            ).model_dump_json(indent=2),
+            0,
+        )
+    if args.command in ("pause", "abandon"):
         method = getattr(engine, args.command)
         return method(UUID(args.job_id)).model_dump_json(indent=2), 0
     if args.command == "inspect":

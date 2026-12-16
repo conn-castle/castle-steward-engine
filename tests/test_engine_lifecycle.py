@@ -25,6 +25,7 @@ from castle_steward_engine import (
     waits,
 )
 from castle_steward_engine.agent_layer import DispatchResult
+from castle_steward_engine.errors import ErrorKind
 from castle_steward_engine.mcp_server import SessionDir
 from castle_steward_engine.testing import (
     FakeAgentLayer,
@@ -300,6 +301,15 @@ def test_provider_acceptance_unknown_fails_loudly_after_cancelled_or_failed_firs
         with pytest.raises(NoProviderConversationError):
             cancel_engine.run(cancel_job_id)
         assert len(cancel_al.calls) == 1
+        status = cancel_engine.inspect(cancel_job_id)
+        assert status.phase == "failed"
+        assert status.last_error_kind == ErrorKind.CONTINUATION_ACCEPTANCE_UNKNOWN
+        failed_evs = [
+            ev
+            for ev in cancel_engine.events(cancel_job_id)
+            if isinstance(ev, events.JobFailedEvent)
+        ]
+        assert failed_evs[-1].error_kind == ErrorKind.CONTINUATION_ACCEPTANCE_UNKNOWN
 
     # Case 2: first turn failed/crashed with unknown provider acceptance -> fails loudly.
     def crashed_first_handler(_ctx: FakeTurnContext) -> FakeTurnOutcome:
@@ -317,9 +327,185 @@ def test_provider_acceptance_unknown_fails_loudly_after_cancelled_or_failed_firs
         crash_job_id = crash_engine.start("single", {}).job_id
         with pytest.raises(TurnFailedError, match="worker died mid-handshake"):
             crash_engine.run(crash_job_id)
+        assert crash_engine.inspect(crash_job_id).last_error_kind == ErrorKind.TURN_FAILED
         crash_engine.resume(crash_job_id)
         with pytest.raises(NoProviderConversationError):
             crash_engine.run(crash_job_id)
+        assert (
+            crash_engine.inspect(crash_job_id).last_error_kind
+            == ErrorKind.CONTINUATION_ACCEPTANCE_UNKNOWN
+        )
+
+
+def test_confirmed_fresh_retry_recovers_exit_87_once_and_guards_multi_turn_sessions(
+    tmp_path: Path,
+) -> None:
+    graph: Graph[DemoState] = Graph()
+    graph.agent(
+        "first",
+        role=LEAD,
+        expects=StepChoice,
+        ask=lambda _s: Turn(session="s1", prompt="step one", agent=SPEC, workdir=tmp_path),
+        then=lambda _s, reply: {"note": reply.note},
+    )
+    graph.agent(
+        "second",
+        role=LEAD,
+        expects=StepChoice,
+        ask=lambda _s: Turn(session="s2", prompt="step two", agent=SPEC, workdir=tmp_path),
+        then=lambda _s, reply: {"summary": reply.note},
+    )
+    graph.entry("first").edge("first", "second").edge("second", END)
+    wf = Workflow(name="two-step", input=DemoInput, state=DemoState, graph=graph)
+
+    attempts = {"s1": 0, "s2": 0}
+
+    def handler(ctx: FakeTurnContext) -> FakeTurnOutcome:
+        key = "s1" if ctx.prompt == "step one" else "s2"
+        attempts[key] += 1
+        if attempts[key] == 1:
+            return FakeTurnOutcome(
+                state="failed",
+                provider_started=False,
+                provider_acceptance_unknown=True,
+                error=f"{key} auth failed",
+            )
+        assert not ctx.call_tool("submit_choice", {"go": True, "note": f"{key}-ok"}).is_error
+        return FakeTurnOutcome(state="completed")
+
+    fake_al = FakeAgentLayer({"two-step": wf}, handler)
+    with Engine(
+        state_dir=tmp_path / "fresh-retry", agent_layer=fake_al, workflows={"two-step": wf}
+    ) as engine:
+        job_id = engine.start("two-step", {}).job_id
+        with pytest.raises(JobStateError, match="not failed or paused"):
+            engine.resume(job_id, allow_fresh_retry=True)
+
+        # Turn 0 on s1 fails with unknown acceptance -> normal resume deadlocks with exit 87.
+        with pytest.raises(TurnFailedError, match="s1 auth failed"):
+            engine.run(job_id)
+        engine.resume(job_id)
+        with pytest.raises(NoProviderConversationError):
+            engine.run(job_id)
+        assert engine.inspect(job_id).last_error_kind == ErrorKind.CONTINUATION_ACCEPTANCE_UNKNOWN
+        session_before = engine.store.get_session(job_id, "s1")
+        assert session_before is not None
+
+        # Simulate a pre-upgrade failed job whose JobFailedEvent had error_kind="turn_failed".
+        with engine.store._engine.begin() as conn:
+            conn.exec_driver_sql(
+                "UPDATE events SET payload_json = replace(payload_json, "
+                "'continuation_acceptance_unknown', 'turn_failed') WHERE type = 'job_failed'"
+            )
+        assert engine.inspect(job_id).last_error_kind == ErrorKind.TURN_FAILED
+
+        # Confirmed fresh retry replaces s1's handle once (immutable session_id), clears the flag,
+        # finishes step1, and fails on s2's first attempt.
+        engine.resume(job_id, allow_fresh_retry=True)
+        assert engine.store.get_job(job_id).allow_fresh_retry is True
+        with pytest.raises(TurnFailedError, match="s2 auth failed"):
+            engine.run(job_id)
+        assert engine.store.get_job(job_id).allow_fresh_retry is False
+        session_after = engine.store.get_session(job_id, "s1")
+        assert session_after is not None
+        assert session_after.session_id == session_before.session_id
+        assert session_after.al_handle != session_before.al_handle
+        assert [c.is_continue for c in fake_al.calls[:2]] == [False, False]
+
+        # Normal resume on s2 MUST NOT inherit fresh-retry confirmation.
+        engine.resume(job_id)
+        with pytest.raises(NoProviderConversationError):
+            engine.run(job_id)
+        assert engine.inspect(job_id).last_error_kind == ErrorKind.CONTINUATION_ACCEPTANCE_UNKNOWN
+
+        # Explicit confirmation recovers s2 and completes the job.
+        engine.resume(job_id, allow_fresh_retry=True)
+        done = engine.run(job_id)
+        assert done.phase == "completed" and done.last_error_kind is None
+        assert done.state is not None
+        assert done.state["note"] == "s1-ok" and done.state["summary"] == "s2-ok"
+        assert engine.store.get_job(job_id).allow_fresh_retry is False
+
+    # Unused allow_fresh_retry clears on checkpoint advance and never leaks to a later exit 87.
+    unused_calls = {"s1": 0, "s2": 0}
+
+    def unused_handler(ctx: FakeTurnContext) -> FakeTurnOutcome:
+        key = "s1" if ctx.prompt == "step one" else "s2"
+        unused_calls[key] += 1
+        if key == "s1" and unused_calls[key] == 1:
+            return FakeTurnOutcome(state="failed", provider_started=True, error="transient")
+        if key == "s2" and unused_calls[key] == 1:
+            return FakeTurnOutcome(
+                state="failed",
+                provider_started=False,
+                provider_acceptance_unknown=True,
+                error="s2 handshake lost",
+            )
+        assert not ctx.call_tool("submit_choice", {"go": True, "note": f"{key}-ok"}).is_error
+        return FakeTurnOutcome(state="completed")
+
+    unused_al = FakeAgentLayer({"two-step": wf}, unused_handler)
+    with Engine(
+        state_dir=tmp_path / "unused-clear", agent_layer=unused_al, workflows={"two-step": wf}
+    ) as engine:
+        jid = engine.start("two-step", {}).job_id
+        with pytest.raises(TurnFailedError, match="transient"):
+            engine.run(jid)
+        engine.resume(jid, allow_fresh_retry=True)
+        with pytest.raises(TurnFailedError, match="s2 handshake lost"):
+            engine.run(jid)
+        assert engine.store.get_job(jid).allow_fresh_retry is False
+
+    # Safety guard: multi-turn session with a completed earlier turn refuses fresh retry.
+    shared_graph: Graph[DemoState] = Graph()
+    shared_graph.agent(
+        "one",
+        role=LEAD,
+        expects=StepChoice,
+        ask=lambda _s: Turn(session="shared", prompt="turn 1", agent=SPEC, workdir=tmp_path),
+        then=lambda _s, reply: {"note": reply.note},
+    )
+    shared_graph.agent(
+        "two",
+        role=LEAD,
+        expects=StepChoice,
+        ask=lambda _s: Turn(session="shared", prompt="turn 2", agent=SPEC, workdir=tmp_path),
+        then=lambda _s, reply: {"summary": reply.note},
+    )
+    shared_graph.entry("one").edge("one", "two").edge("two", END)
+    shared_wf = Workflow(name="shared", input=DemoInput, state=DemoState, graph=shared_graph)
+
+    def shared_handler(ctx: FakeTurnContext) -> FakeTurnOutcome:
+        if ctx.prompt == "turn 1":
+            assert not ctx.call_tool("submit_choice", {"go": True, "note": "t1"}).is_error
+            return FakeTurnOutcome(state="completed")
+        return FakeTurnOutcome(
+            state="failed",
+            provider_started=False,
+            provider_acceptance_unknown=True,
+            error="turn 2 broke",
+        )
+
+    shared_al = FakeAgentLayer({"shared": shared_wf}, shared_handler)
+    with Engine(
+        state_dir=tmp_path / "multi-turn-guard",
+        agent_layer=shared_al,
+        workflows={"shared": shared_wf},
+    ) as engine:
+        sjid = engine.start("shared", {}).job_id
+        with pytest.raises(TurnFailedError, match="turn 2 broke"):
+            engine.run(sjid)
+        # Simulate handle losing provider confirmation after turn 1 already completed.
+        session_row = engine.store.get_session(sjid, "shared")
+        assert session_row is not None
+        shared_al._sessions[session_row.al_handle].provider_started = False
+        shared_al._sessions[session_row.al_handle].provider_acceptance_unknown = True
+
+        engine.resume(sjid, allow_fresh_retry=True)
+        with pytest.raises(NoProviderConversationError, match="already has earlier turns"):
+            engine.run(sjid)
+        assert engine.store.get_job(sjid).allow_fresh_retry is False
+        assert engine.store.get_session(sjid, "shared") == session_row
 
 
 def test_abandon_cancels_active_and_reserved_turns_and_preserves_workdir(tmp_path: Path) -> None:

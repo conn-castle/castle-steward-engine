@@ -166,6 +166,7 @@ class _QuotaResult(_WireModel):
     attempted_at: AwareDatetime | None = None
     observed_at: AwareDatetime | None = None
     blocked: bool | None = None
+    reauth_required: bool | None = None
     pools: list[_QuotaPool] | None = None
     models: list[_QuotaModel] | None = None
 
@@ -351,6 +352,7 @@ def _to_quota_snapshot(response: _QuotaResponse) -> QuotaSnapshot:
                 status=res.status,
                 reason=reason,
                 blocked=res.blocked is True,
+                reauth_required=res.reauth_required is True,
                 observed_at=obs,
             )
             continue
@@ -369,6 +371,7 @@ def _to_quota_snapshot(response: _QuotaResponse) -> QuotaSnapshot:
             status=res.status,
             reason=reason,
             blocked=agent_blocked,
+            reauth_required=res.reauth_required is True,
             pace_ratio=max(all_paces) if all_paces else None,
             observed_at=obs,
         )

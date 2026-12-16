@@ -981,3 +981,83 @@ def test_stopping_runner_does_not_mask_wakeup_on_another_key(tmp_path: Path) -> 
             assert store.start_queue_turn(c, "c", "two")
     finally:
         store.close()
+
+
+def test_http_resume_allow_fresh_retry_and_backwards_compatibility(tmp_path: Path) -> None:
+    from castle_steward_engine import NoProviderConversationError, Turn, TurnFailedError
+    from castle_steward_engine.errors import ErrorKind
+    from castle_steward_engine.testing import FakeAgentLayer, FakeTurnContext, FakeTurnOutcome
+    from tests.conftest import LEAD, SPEC, DemoInput, DemoState, StepChoice
+
+    graph: Graph[DemoState] = Graph()
+    graph.agent(
+        "decide",
+        role=LEAD,
+        expects=StepChoice,
+        ask=lambda _s: Turn(session="lead", prompt="go", agent=SPEC, workdir=tmp_path),
+        then=lambda _s, reply: {"note": reply.note},
+    ).entry("decide").edge("decide", END)
+    wf = Workflow(name="single", input=DemoInput, state=DemoState, graph=graph)
+
+    attempts = 0
+
+    def handler(ctx: FakeTurnContext) -> FakeTurnOutcome:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return FakeTurnOutcome(
+                state="failed",
+                provider_started=False,
+                provider_acceptance_unknown=True,
+                error="auth failed",
+            )
+        assert not ctx.call_tool("submit_choice", {"go": True, "note": "recovered"}).is_error
+        return FakeTurnOutcome(state="completed")
+
+    fake_al = FakeAgentLayer({"single": wf}, handler)
+
+    def _inline_spawner(job_id: UUID) -> _FakeHandle:
+        with suppress(TurnFailedError, NoProviderConversationError):
+            sup.engine.run(job_id)
+        return _FakeHandle(rc=0)
+
+    with (
+        Supervisor(
+            tmp_path / "st",
+            max_runners=2,
+            poll_interval_seconds=60.0,
+            agent_layer=fake_al,
+            workflows={"single": wf},
+            spawner=_inline_spawner,
+        ) as sup,
+        TestClient(
+            create_app(sup, settings=ServeSettings()), base_url="http://127.0.0.1"
+        ) as client,
+    ):
+        created = client.post("/api/jobs", json={"workflow": "single", "input": {}})
+        assert created.status_code == 201
+        job_id = created.json()["job_id"]
+        assert created.json()["phase"] == "failed"
+        assert created.json()["last_error_kind"] == ErrorKind.TURN_FAILED
+
+        # Empty-body POST /resume remains backwards compatible and refuses silent fresh-start.
+        empty_resume = client.post(
+            f"/api/jobs/{job_id}/resume", headers={"content-type": "application/json"}
+        )
+        assert empty_resume.status_code == 200
+        assert empty_resume.json()["phase"] == "failed"
+        assert empty_resume.json()["last_error_kind"] == ErrorKind.CONTINUATION_ACCEPTANCE_UNKNOWN
+
+        # Unknown body fields are rejected with 422.
+        bad_body = client.post(f"/api/jobs/{job_id}/resume", json={"unexpected": True})
+        assert bad_body.status_code == 422
+
+        # Explicit allow_fresh_retry=true recovers and completes the job.
+        fresh = client.post(f"/api/jobs/{job_id}/resume", json={"allow_fresh_retry": True})
+        assert fresh.status_code == 200
+        assert fresh.json()["phase"] == "completed"
+        assert fresh.json()["last_error_kind"] is None
+
+        # Ended job rejects allow_fresh_retry with 409.
+        ended = client.post(f"/api/jobs/{job_id}/resume", json={"allow_fresh_retry": True})
+        assert ended.status_code == 409
