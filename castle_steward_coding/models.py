@@ -174,7 +174,7 @@ class CodingConfigOverrides(BaseModel):
         """Overlay non-None fields onto `base` and return a validated `CodingConfig`.
 
         `allowed_skills` merges per role so scoping one role preserves other roles'
-        allowlists from `base` (explicit `None` for a role clears that role).
+        allowlists from `base` (explicit `None` for a role loads all repository skills for it).
         """
         updates: dict[str, Any] = {}
         for name in type(self).model_fields:

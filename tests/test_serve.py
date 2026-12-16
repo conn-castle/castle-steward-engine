@@ -418,7 +418,7 @@ def test_live_sse_wake_real_spawned_runner_and_sigterm_survival(tmp_path: Path) 
         "if 'options' in args:\n"
         "    print(json.dumps({'agents': [{'agent': name, 'available': True, "
         "'session_mcp_servers': {'supported': True}, 'session_skills': {'supported': True}} "
-        "for name in ('antigravity', 'codex')]}))\n"
+        "for name in ('antigravity', 'claude', 'codex')]}))\n"
         "    sys.exit(0)\n"
         "if 'quota' in args:\n"
         "    print(json.dumps({'agents': []}))\n"

@@ -50,10 +50,10 @@ def require_session_skills(
     avail = available.get(spec.agent)
     if avail is None or not avail.session_skills:
         raise ValueError(
-            f"Role {role_name!r} configures allowed_skills={allowed_skills!r}, "
-            f"but agent {spec.agent!r} does not report session_skills support "
-            f"(session_skills=False). Upgrade agent-layer to a version supporting "
-            f"per-session skill scoping or set allowed_skills to null for this role "
+            f"Role {role_name!r} scopes repository skills (allowed_skills={allowed_skills!r}; "
+            f"the default () disables them), but agent {spec.agent!r} does not report "
+            f"session_skills support (session_skills=False). Upgrade agent-layer to a version "
+            f"supporting per-session skill scoping or set allowed_skills.{role_name} to null "
             f"to load all repository skills."
         )
 
@@ -94,9 +94,14 @@ def _resolve_common_setup(
     require_session_skills(
         ORCHESTRATOR.name, orchestrator, config.allowed_skills.orchestrator, available
     )
-    filter_for_skills(CODER.name, available, required=config.allowed_skills.coder is not None)
+    coder_scoped = config.allowed_skills.coder is not None
+    filter_for_skills(CODER.name, available, required=coder_scoped)
+    # Reviewers must differ from the coder, so a shared skill-scoped pool needs 1 + 2 agents.
     filter_for_skills(
-        REVIEWER.name, available, required=config.allowed_skills.reviewer is not None, min_count=2
+        REVIEWER.name,
+        available,
+        required=config.allowed_skills.reviewer is not None,
+        min_count=3 if coder_scoped else 2,
     )
     return checkout, config, available, orchestrator
 

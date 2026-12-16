@@ -112,8 +112,8 @@ stew-engine rollback
   environment variables (e.g., `STEW_ENGINE_CODING_ALLOW_UNATTENDED_MERGE`,
   `STEW_ENGINE_CODING_MAX_AUTO_RESOLUTIONS`) once in `resolve_setup` / `resolve_ship_setup`, merges
   any non-`None` fields from per-job `input.config` (`CodingConfigOverrides`) on top of those
-  defaults (`allowed_skills` merges per role where explicit `null` clears that role; `routing`
-  replaces the full `RoutingPolicy`), and checkpoints the resolved `CodingConfig` on the job.
+  defaults (`allowed_skills` merges per role, where explicit `null` loads all repository skills
+  for that role; `routing` replaces the full `RoutingPolicy`), and checkpoints the resolved `CodingConfig` on the job.
 - **Upgrading routing configuration:** Remove retired keys (`profiles.grok`, `profiles.sol_high`,
   `profiles.sol_xhigh`, `profiles.carbon_high`, `low_grok_max_ratio`, `low_codex_min_ratio`) from
   `STEW_ENGINE_CODING_ROUTING` JSON and any per-job `input.config.routing` overrides (Codex profiles
@@ -131,8 +131,11 @@ stew-engine rollback
   `al dispatch start` for `orchestrator`, `coder`, and `reviewer`. Each role defaults to `()`
   (JSON `[]`), which passes `--no-skills`. An allowlist such as `{"coder": ["playwright"]}`
   passes one `--allow-skill` flag per skill for that role. Set a role to `None` (JSON `null`) to
-  load all repository skills. Otherwise, even by default, setup fails if too few agents report
-  `session_skills=True` for that role.
+  load all repository skills. Every non-`null` role, including the default `()`, needs agents
+  reporting `session_skills=True`: the orchestrator must support it, and coder, simplifier, and
+  reviewer routing only considers agents that do (others are skipped). Setup fails fast when the
+  orchestrator lacks support or too few agents qualify: at least 1 coder and 2 reviewers, or 3
+  distinct agents when both `coder` and `reviewer` are scoped.
 - **Bounded code-review loop:** Code reviews iterate up to `CodingConfig.max_code_review_rounds`
   (`STEW_ENGINE_CODING_MAX_CODE_REVIEW_ROUNDS`, default `3`) per revision, re-reviewing after each
   `address_review` commit. Code reviewers classify issues into `blocking_findings` (which gate

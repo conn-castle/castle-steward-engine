@@ -1034,7 +1034,7 @@ def test_settings_env_checkpoint_immunity_max_repairs_zero_and_bounded_readiness
     assert cfg.artifact_mirror_dir == Path(".custom-cache/steward")
     assert set(CodingConfigOverrides.model_fields) == set(CodingConfig.model_fields)
     # Partial per-job override survives JSON round-trip, preserves unset env defaults,
-    # and merges allowed_skills per role (explicit null clears only that role).
+    # and merges allowed_skills per role (explicit null loads all repository skills for that role).
     monkeypatch.setenv(
         "STEW_ENGINE_CODING_ALLOWED_SKILLS", '{"orchestrator": [], "reviewer": ["r"]}'
     )
@@ -3171,15 +3171,35 @@ def test_role_skills_validation_routing_and_fail_fast(
     assert sum(1 for role, sk in starts if role == "reviewer" and sk == ()) == 2
 
     all_skills = dict.fromkeys(("orchestrator", "coder", "reviewer"))
-    for role, skills in (("orchestrator", []), ("coder", ["s1"]), ("reviewer", [])):
-        al_f = _fake_al(handler, available_agents=_AGENTS_WITHOUT_SKILLS)
+    two_capable = {
+        n: i.model_copy(update={"session_skills": n in ("claude", "codex")})
+        for n, i in _AGENTS_WITHOUT_SKILLS.items()
+    }
+    fail_cases = [
+        (role, _AGENTS_WITHOUT_SKILLS, all_skills | {role: skills}, r"session_skills.*agent-layer")
+        for role, skills in (("orchestrator", []), ("coder", ["s1"]), ("reviewer", []))
+    ]
+    # Default-scoped coder and reviewers share one pool: 1 coder + 2 distinct reviewers.
+    fail_cases.append(("pool", two_capable, {"orchestrator": None}, r"at least 3 .*\(found 2\)"))
+    for name, agents, allowed_skills, pattern in fail_cases:
+        al_f = _fake_al(handler, available_agents=agents)
         with (
-            Engine(state_dir=tmp_path / f"f-{role}", agent_layer=al_f, workflows=_WORKFLOWS) as eng,
-            pytest.raises(ValueError, match=r"session_skills.*agent-layer"),
+            Engine(state_dir=tmp_path / f"f-{name}", agent_layer=al_f, workflows=_WORKFLOWS) as eng,
+            pytest.raises(ValueError, match=pattern),
         ):
-            config = {"allowed_skills": all_skills | {role: skills}}
+            config = {"allowed_skills": allowed_skills}
             eng.run(eng.start("code", _base_input(repo, config=config)).job_id)
         assert al_f.calls == []
+
+    # Explicit null for every role opts out of scoping and runs on agents without skill support.
+    null_repo = _init_worktree(tmp_path, "skills-null", gitignore_path=None)
+    al_null = _fake_al(_make_coding_handler(null_repo), available_agents=_AGENTS_WITHOUT_SKILLS)
+    with Engine(state_dir=tmp_path / "null", agent_layer=al_null, workflows=_WORKFLOWS) as eng:
+        config = {"allowed_skills": all_skills}
+        assert eng.run(eng.start("code", _base_input(null_repo, config=config)).job_id).phase == (
+            "completed"
+        )
+    assert al_null.calls and all(c.allowed_skills is None for c in al_null.calls)
 
 
 @pytest.mark.usefixtures("isolate_git_env")
