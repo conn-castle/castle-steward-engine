@@ -537,7 +537,9 @@ def test_post_epoch_migrations_enforce_schema_epoch_guard(tmp_path: Path) -> Non
     assert _breaking_schema_changes(tmp_path / "break.db", "b8a9d6c7e4f2", "d4e5f6a7b8c9")
 
 
-def test_store_sync_evaluations_persists_typed_scores_idempotently(tmp_path: Path) -> None:
+def test_store_sync_evaluations_persists_typed_scores_idempotently(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     store = Store(tmp_path / "st")
     try:
         jid = uuid4()
@@ -578,5 +580,26 @@ def test_store_sync_evaluations_persists_typed_scores_idempotently(tmp_path: Pat
                 "INSERT INTO evaluation_scores (evaluation_id, category, score) "
                 "VALUES (999999, 'value', 8.0)"
             )
+
+        # Future batch_alter_table("jobs") migrations succeed with existing evaluation FKs.
+        from alembic import command
+        from alembic.operations import Operations
+        from alembic.runtime.migration import MigrationContext
+
+        with store._engine.begin() as conn:
+            conn.exec_driver_sql("UPDATE alembic_version SET version_num = 'c423ef382b57'")
+
+        def _fake_batch_upgrade(cfg: Any, _rev: str) -> None:
+            conn = cfg.attributes["connection"]
+            assert conn.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 0
+            ops = Operations(MigrationContext.configure(conn, opts={"render_as_batch": True}))
+            with ops.batch_alter_table("jobs") as batch_op:
+                batch_op.add_column(sa.Column("extra_col", sa.String(), nullable=True))
+            conn.exec_driver_sql("UPDATE alembic_version SET version_num = 'c9d0e1f2a3b4'")
+
+        monkeypatch.setattr(command, "upgrade", _fake_batch_upgrade)
+        store._migrate()
+        with store._engine.connect() as conn:
+            assert conn.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
     finally:
         store.close()

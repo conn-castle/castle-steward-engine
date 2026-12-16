@@ -1817,3 +1817,14 @@ def test_fan_out_on_empty_routes_to_fallback_and_persists_evaluations(tmp_path: 
                 "FROM evaluations e JOIN evaluation_scores s ON s.evaluation_id = e.id"
             ).all()
         assert rows == [("demo", "r1", "fallback", "score", 9.0)]
+
+    with pytest.raises(ValueError, match="best_effort"):
+        Graph().agent(
+            "bad",
+            role=LEAD,
+            expects=StepChoice,
+            ask=lambda _s: Turn(session="s", prompt="p", agent=SPEC, workdir=tmp_path),
+            then=lambda _s, _r: {},
+            on_failed=lambda _s, _e: {},
+            best_effort=True,
+        )

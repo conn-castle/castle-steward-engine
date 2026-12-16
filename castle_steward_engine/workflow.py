@@ -472,6 +472,8 @@ class Graph[S: BaseModel]:
         summary: Callable[[Any, R], NodeSummary | None] | None = None,
     ) -> Self:
         """Add an agent; `summary(state, result)` is recorded on its `turn_completed` event."""
+        if best_effort and on_failed is not None:
+            raise ValueError(f"Agent node {name!r} cannot combine best_effort=True with on_failed")
         self._register_node(
             AgentNode(
                 name=name,

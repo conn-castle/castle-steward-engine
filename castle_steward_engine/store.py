@@ -466,42 +466,58 @@ class Store:
             if _compare_schema(*_read_schema(read_conn), script_head, known_revisions) == "current":
                 return
 
-        with self._engine.begin() as conn:
-            epoch, revision = _read_schema(conn)
-            state = _compare_schema(epoch, revision, script_head, known_revisions)
-            if state == "current":
-                return
-            if state == "newer":
-                logger.warning(
-                    "Database schema revision %r is ahead of installed code (head %r) "
-                    "within schema epoch %d; opening without migrating",
-                    revision,
-                    script_head,
-                    SCHEMA_EPOCH,
-                )
-                return
-            if state == "older_epoch":
-                open_jobs = int(
-                    conn.exec_driver_sql(
-                        "SELECT COUNT(*) FROM jobs WHERE ended_at IS NULL"
-                    ).scalar_one()
-                )
-                if open_jobs > 0:
-                    raise SchemaVersionError(
-                        f"Cannot migrate database from schema epoch {epoch} to {SCHEMA_EPOCH}: "
-                        f"{open_jobs} open job(s) remain. Finish or abandon open jobs on the "
-                        "previous engine version before upgrading."
-                    )
-            config = Config()
-            config.set_main_option("script_location", str(_migrations_dir()))
-            config.attributes["connection"] = conn
-            command.upgrade(config, "head")
-            after_epoch, after_rev = _read_schema(conn)
-            if _compare_schema(after_epoch, after_rev, script_head, known_revisions) != "current":
-                raise SchemaVersionError(
-                    f"Database migration left schema at epoch {after_epoch}, revision "
-                    f"{after_rev!r} (expected epoch {SCHEMA_EPOCH}, head {script_head!r})"
-                )
+        with self._engine.connect() as conn:
+            cursor = conn.connection.cursor()
+            cursor.execute("PRAGMA foreign_keys=OFF")
+            cursor.close()
+            try:
+                with conn.begin():
+                    epoch, revision = _read_schema(conn)
+                    state = _compare_schema(epoch, revision, script_head, known_revisions)
+                    if state == "current":
+                        return
+                    if state == "newer":
+                        logger.warning(
+                            "Database schema revision %r is ahead of installed code (head %r) "
+                            "within schema epoch %d; opening without migrating",
+                            revision,
+                            script_head,
+                            SCHEMA_EPOCH,
+                        )
+                        return
+                    if state == "older_epoch":
+                        open_jobs = int(
+                            conn.exec_driver_sql(
+                                "SELECT COUNT(*) FROM jobs WHERE ended_at IS NULL"
+                            ).scalar_one()
+                        )
+                        if open_jobs > 0:
+                            raise SchemaVersionError(
+                                f"Cannot migrate database from schema epoch {epoch} to "
+                                f"{SCHEMA_EPOCH}: {open_jobs} open job(s) remain. Finish or "
+                                "abandon open jobs on the previous engine version before upgrading."
+                            )
+                    config = Config()
+                    config.set_main_option("script_location", str(_migrations_dir()))
+                    config.attributes["connection"] = conn
+                    command.upgrade(config, "head")
+                    if violations := conn.exec_driver_sql("PRAGMA foreign_key_check").all():
+                        raise EngineError(
+                            f"Database migration left foreign key violations: {violations[:5]!r}"
+                        )
+                    after_epoch, after_rev = _read_schema(conn)
+                    if (
+                        _compare_schema(after_epoch, after_rev, script_head, known_revisions)
+                        != "current"
+                    ):
+                        raise SchemaVersionError(
+                            f"Database migration left schema at epoch {after_epoch}, revision "
+                            f"{after_rev!r} (expected epoch {SCHEMA_EPOCH}, head {script_head!r})"
+                        )
+            finally:
+                cursor = conn.connection.cursor()
+                cursor.execute("PRAGMA foreign_keys=ON")
+                cursor.close()
 
     @contextmanager
     def job_lock(

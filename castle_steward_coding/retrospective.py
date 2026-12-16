@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from castle_steward_coding import models, prompts
 from castle_steward_engine import (
+    AgentLayerError,
     AgentSpec,
     DetailSection,
     Evaluation,
@@ -157,8 +158,12 @@ def prepare(state: models.ShipStateBase, job: JobInfo) -> dict[str, Any]:
         raise ValueError(
             f"Refusing to run PR retrospective before PR #{state.pr.number} is verified merged"
         )
-    available = job.available_agents(state.workdir)
-    quota = job.agent_quota(state.workdir)
+    try:
+        available = job.available_agents(state.workdir)
+        quota = job.agent_quota(state.workdir)
+    except AgentLayerError as exc:
+        job.warn("pr_retrospective_skipped", f"Skipped PR retrospective: {exc}")
+        return {"pr_retrospective_targets": ()}
     pr_url = (
         (state.pr.current.readiness.url.strip() or None) if state.pr.current.readiness else None
     )

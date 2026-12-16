@@ -647,6 +647,13 @@ def make_agent_runner(
             update = _run_agent_node(node, state, runtime)
         except (TurnFailedError, IncompleteWorkError) as exc:
             if node.best_effort:
+                _emit_job_warning(
+                    runtime.context,
+                    code="best_effort_failed",
+                    message=f"Best-effort node {node.name!r} failed: {exc}",
+                    node=node.name,
+                    provider=exc.provider if isinstance(exc, TurnFailedError) else None,
+                )
                 update = {}
             elif isinstance(exc, TurnFailedError) and node.on_failed is not None:
                 update = node.on_failed(state, exc)

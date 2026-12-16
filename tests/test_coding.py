@@ -96,6 +96,7 @@ from castle_steward_coding.tools import (
     ReviewResponseSubmission,
 )
 from castle_steward_engine import (
+    AgentLayerError,
     AgentSpec,
     AvailableAgent,
     DetailSection,
@@ -4680,6 +4681,12 @@ def test_ship_pr_retrospective_persists_individual_ratings_and_stays_best_effort
         assert done2.phase == "completed" and done2.active_turns == []
         assert "cleanup" in _node_summaries(eng2, jid2)
         assert _eval_rows(eng2) == [("neon_medium", "gemini-4-neon-medium", None, 9.0)]
+        assert any(
+            isinstance(e, events.JobWarningEvent)
+            and e.code == "best_effort_failed"
+            and e.node == "pr_retrospective"
+            for e in eng2.events(jid2)
+        )
 
     # 3. Both raters quota-blocked -> warn, skip fan-out via on_empty, still run cleanup.
     repo3, _h3, gh3, ship3 = _ship_fixture(tmp_path, monkeypatch, "retro-empty", 83)
@@ -4702,12 +4709,35 @@ def test_ship_pr_retrospective_persists_individual_ratings_and_stays_best_effort
             for e in eng3.events(jid3)
         )
 
-    # 4. Programmatic merge guard refuses unmerged PR.
+    # 4. Programmatic merge guard refuses unmerged PR; quota AgentLayerError warns and skips.
     unmerged = ShipState(input=ShipInput(checkout=repo3, difficulty="low")).model_copy(
         update={"pr": PullRequest.ship(None, number=83, head_sha="a" * 40)}
     )
     with pytest.raises(ValueError, match="verified merged"):
         coding_retrospective.prepare(unmerged, cast(Any, None))
+
+    repo4, _h4, gh4, ship4 = _ship_fixture(tmp_path, monkeypatch, "retro-qerr", 84)
+    al_err = _fake_al(_make_coding_handler(repo4, gh_file=gh4))
+    real_quota = al_err.quota
+    quota_calls = 0
+
+    def _flaky_quota(wd: Path | None = None) -> QuotaSnapshot:
+        nonlocal quota_calls
+        quota_calls += 1
+        if quota_calls > 1:
+            raise AgentLayerError("quota timeout")
+        return real_quota(wd)
+
+    monkeypatch.setattr(al_err, "quota", _flaky_quota)
+    with Engine(state_dir=tmp_path / "st-qerr", agent_layer=al_err, workflows=_WORKFLOWS) as eng4:
+        jid4 = eng4.start("ship", ship4).job_id
+        assert eng4.run(jid4).phase == "completed" and "cleanup" in _node_summaries(eng4, jid4)
+        assert any(
+            isinstance(e, events.JobWarningEvent)
+            and e.code == "pr_retrospective_skipped"
+            and "quota timeout" in e.message
+            for e in eng4.events(jid4)
+        )
 
 
 @pytest.mark.parametrize(
