@@ -112,10 +112,7 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
     assert not (repo / ".agent-layer/worktrees").exists()
 
     job_in = {"task": "Add feature", "checkout": repo, "agent": AgentSpec(agent="codex")}
-    monkeypatch.setenv(
-        "STEW_ENGINE_CODING_ALLOWED_SKILLS",
-        '{"orchestrator": null, "coder": ["s1"], "reviewer": []}',
-    )
+    monkeypatch.setenv("STEW_ENGINE_CODING_ALLOWED_SKILLS", '{"orchestrator":null,"coder":["s1"]}')
     codex_no_sk = {"codex": _CODEX_ONLY["codex"].model_copy(update={"session_skills": False})}
     al_no = FakeAgentLayer(workflows, handler, available_agents=codex_no_sk)
     with (
@@ -193,9 +190,7 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
             ctx.call_tool(
                 t, {"difficulty": "low", "rationale": "quick", "branch_name": "fix/quick"}
             )
-            current_codex = AvailableAgent(
-                agent="codex", default_model="later-model", session_mcp=True, session_skills=True
-            )
+            current_codex = current_codex.model_copy(update={"default_model": "later-model"})
         elif chk == "commit":
             _commit(repo_pin, "pin.py", "x = 1\n", "pin")
             assert not ctx.call_tool("check_done", {}).is_error
