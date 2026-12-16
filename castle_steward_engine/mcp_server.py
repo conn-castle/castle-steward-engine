@@ -302,8 +302,9 @@ class SessionToolHost:
                     name=tool_name,
                     description=(
                         f"{' '.join((model.__doc__ or '').split())} "
-                        "Blocking: pauses the turn and no further work happens until the human "
-                        f"replies — call {CHECK_DONE_TOOL_NAME} and end your turn to wait. "
+                        "Blocking: do no further work after calling this tool — call "
+                        f"{CHECK_DONE_TOOL_NAME} and end your turn to pause until the human "
+                        "replies; the reply arrives in your next turn. "
                         "The human sees only this request — make it self-contained. "
                         "Replaces any earlier submission in this turn; complete the turn again "
                         "after the reply."

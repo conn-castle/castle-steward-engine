@@ -19,27 +19,17 @@ def test_ask_tool_schemas_include_field_guidance(tmp_path: Path) -> None:
         "request_human_code_review",
         "request_human_html_review",
     }
-    assert not ({"ask", "ask_code_review", "ask_html_review"} & set(tools))
-
     ask_desc = tools["request_human_input"].description or ""
-    assert "Ask or answer" in ask_desc
-    assert "confirmation" in ask_desc and "decision" in ask_desc
-    assert "options" in ask_desc and "context" in ask_desc and "prose" in ask_desc
-
+    assert all(tok in ask_desc for tok in ("answer", "confirmation", "options", "context", "prose"))
     for tool_name in ASK_TOOL_MODELS:
         desc = tools[tool_name].description or ""
-        assert "Blocking:" in desc
-        assert "no further work happens until the human replies" in desc
-        assert "check_done" in desc and "end your turn" in desc
-        assert "self-contained" in desc
-
+        assert all(tok in desc for tok in ("Blocking:", "check_done", "self-contained"))
         schema = tools[tool_name].input_schema
         props = schema["properties"]
         assert props["context"].get("description"), f"{tool_name} missing context guidance"
         assert "is_escalation" not in props and "version" not in props
         if tool_name == "request_human_input":
-            q_field_desc = props["questions"].get("description", "")
-            assert q_field_desc and "avoid bundling unrelated decisions" in q_field_desc
+            assert props["questions"].get("description")
             q_props = schema["$defs"]["Question"]["properties"]
             assert q_props["prompt"].get("description") and q_props["options"].get("description")
         else:

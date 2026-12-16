@@ -193,10 +193,10 @@ def address_review(
 
 def simplify_gate(state: models.CodeStateBase, update: dict[str, Any]) -> NodeSummary:
     if state.revision != 0:
-        return _summary("skipped (initial revision only)")
+        return _summary("skipped (runs only on the first revision)")
     diff: github.DiffStats = update["revisions"][-1].pre_simplify_diff
     if state.simplifier_agent() is None:
-        return _summary(_diff(diff), "skipped (no simplifier)")
+        return _summary(_diff(diff), "skipped (no simplifier assigned)")
     min_lines = setup_of(state).config.simplify_min_lines
     simplify = routing.should_simplify(
         revision=state.revision,
@@ -222,7 +222,7 @@ def simplify_pass(state: models.CodeStateBase, result: models.VerifiedCommit) ->
 
 def address_human_review(state: models.CodeState, result: tools.HumanReviewResponse) -> NodeSummary:
     head = github.head_sha(state.workdir)
-    return _summary(_sha(head) if head != state.head else "no code changes", body=result.summary)
+    return _summary(_sha(head) if head != state.head else "no new commits", body=result.summary)
 
 
 def triage_human_follow_up(
@@ -233,7 +233,7 @@ def triage_human_follow_up(
         state.human_code_reviews and not state.human_code_reviews[-1].reply.approved
     )
     return _summary(
-        f"Needs code review: {yes_no[result.needs_code_review]}",
+        f"Needs automated code review: {yes_no[result.needs_code_review]}",
         f"Needs human review: {yes_no[needs_human_review]}",
         body=result.reason,
     )
