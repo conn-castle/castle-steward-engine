@@ -148,10 +148,12 @@ stew-engine rollback
   with a required note for one final `address_review` turn, and Abort workflow. Both proceed choices
   exit through the same `simplify_gate` as a clean review. On revision 0, `simplify_pass` can add a
   commit before optional human review or PR shipment. `single-agent-code` exits cleanly at the
-  limit without escalating. PR-stage waits use one unified checkpoint,
-  `ask_pr_decision` (`QuestionsWait` with `merge`, `fix` with optional note for one bounded turn, or
-  `stop`; sets `is_escalation=True` when stopped by a failure or open feedback, `False` for planned
-  approval).
+  limit without escalating. PR-stage waits use `ask_ci_wait` when readiness polling times out
+  while checks are still pending (`QuestionsWait` with `wait` to keep waiting, `fix` with optional
+  note for one bounded turn, or `stop`; never offers merge before `merge_gate` runs) and
+  `ask_pr_decision` for planned merge approval or blocked PR escalations (`QuestionsWait` with
+  `merge`, `fix` with optional note for one bounded turn, or `stop`; sets `is_escalation=True` when
+  stopped by a failure or open feedback, `False` for planned approval).
 - **Optional pre-PR human code review (`code` & `code-and-ship`):** Set
   `CodingConfig.require_human_code_review=True` (`STEW_ENGINE_CODING_REQUIRE_HUMAN_CODE_REVIEW`,
   default `False`) to pause at a `CodeReviewWait` (`human_code_review`) after automated code review

@@ -165,7 +165,7 @@ section.list-pane { background: var(--list); border-right: 1px solid var(--pane-
 .row-age { flex-shrink: 0; }
 .row-top { text-transform: var(--caps); }
 .row-age.urgent { color: var(--wait-ink); font-weight: 700; }
-.row-title, .stat-title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
+.row-title, .stat-title > span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
 .row-title { font-weight: 600; font-size: 13.5px; color: var(--text); line-height: 1.35; }
 [data-family="classic"] .row-title { font-weight: 500; }
 
@@ -292,7 +292,8 @@ section.detail-pane { display: flex; flex-direction: column; min-height: 0; min-
 .tl-card-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding-left: 24px; min-width: 0; }
 .tl-chip { display: inline-flex; align-items: center; max-width: 100%; padding: 1px 7px; border-radius: var(--radius-pill); border: 1px solid var(--line-soft); background: var(--canvas); font-family: var(--mono); font-size: 10.5px; color: var(--text-2); overflow-wrap: anywhere; }
 .tl-chip.model { color: var(--text); font-weight: 500; }
-.tl-chip.cost { cursor: help; border-style: dotted; color: var(--text); font-variant-numeric: tabular-nums; }
+.tl-chip.cost { cursor: pointer; gap: 4px; color: var(--text); font-variant-numeric: tabular-nums; }
+.usage-details { white-space: pre-line; }
 .tl-chip.round { background: var(--accent-soft); color: var(--accent-ink); border-color: color-mix(in srgb, var(--accent) 35%, transparent); font-weight: 700; }
 .tl-chip.warn { background: var(--wait-bg); color: var(--wait-ink); border-color: color-mix(in srgb, var(--wait) 38%, transparent); font-weight: 600; }
 .tl-chip.danger, .tl-chip.outcome.failed { background: var(--danger-bg); color: var(--danger); border-color: color-mix(in srgb, var(--danger) 38%, transparent); font-weight: 600; }
@@ -472,7 +473,8 @@ button.primary:disabled, button.secondary:disabled { opacity: 0.45; cursor: not-
 .stats-table tbody tr { cursor: pointer; }
 .stats-table tbody tr:hover { background: var(--hover); }
 .stats-table td.stat-job { min-width: 200px; max-width: 320px; white-space: normal; }
-.stat-title { padding: 0; border: none; background: transparent; text-align: left; font-family: var(--font); font-size: 13px; font-weight: 600; line-height: 1.35; color: var(--text); cursor: pointer; overflow-wrap: anywhere; }
+.stat-title { padding: 0; border: none; background: transparent; text-align: left; font-family: var(--font); font-size: 13px; font-weight: 600; line-height: 1.35; color: var(--text); cursor: pointer; }
+.stat-title:focus-visible > span { display: block; }
 .stat-title:hover { text-decoration: underline; }
 .stat-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; margin-top: 2px; color: var(--text-3); }
 .stat-meta a { color: var(--accent-ink); }

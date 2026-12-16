@@ -6,6 +6,7 @@ agent's submission).
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,8 @@ from pydantic import AnyHttpUrl
 from castle_steward_coding import github, models, routing, tools
 from castle_steward_coding.roles import replace_latest_revision, revision_of, setup_of
 from castle_steward_engine import AgentSpec, DetailSection, NodeSummary, waits
+
+logger = logging.getLogger(__name__)
 
 
 def _summary(*parts: str | None, **fields: Any) -> NodeSummary:
@@ -30,10 +33,19 @@ def _diff(diff: github.DiffStats) -> str:
     return f"`{_plural(diff.files, 'file')}, +{diff.added} / -{diff.deleted}`"
 
 
-def _changes(state: models.WorkflowState, base: str, head: str) -> str | None:
-    if base == head:
-        return None
-    return _diff(github.diff_stats(state.workdir, base, head))
+def _changes(
+    state: models.WorkflowState, base: str, head: str | None = None, *, show_head: bool = False
+) -> str | None:
+    try:
+        if head is None:
+            head = github.head_sha(state.workdir)
+        if base == head:
+            return None
+        diff = _diff(github.diff_stats(state.workdir, base, head))
+    except github.GitHubError as exc:
+        logger.warning("Cannot summarize changes from %s in %s: %s", base, state.workdir, exc)
+        diff = "diff unavailable"
+    return f"{_sha(head)} · {diff}" if show_head and head else diff
 
 
 def _count(count: int, noun: str) -> str | None:
@@ -152,8 +164,7 @@ def record_baseline(_state: models.CodeStateBase, update: dict[str, Any]) -> Nod
 
 
 def implement(state: models.CodeStateBase, result: models.VerifiedCommit) -> NodeSummary:
-    diff = github.diff_stats(state.workdir, state.revisions[0].base_sha, result.head_sha)
-    return _summary(_sha(result.head_sha), _diff(diff))
+    return _summary(_changes(state, state.revisions[0].base_sha, result.head_sha, show_head=True))
 
 
 def review_code(item: models.CodeReviewItem, result: tools.CodeReviewFindings) -> NodeSummary:
@@ -192,7 +203,7 @@ def address_review(
     state: models.WorkflowState, result: tools.ReviewResponseSubmission
 ) -> NodeSummary | None:
     rows = [(f"`{response.finding_id}`", response) for response in result.responses]
-    changes = _changes(state, revision_of(state).head_sha, github.head_sha(state.workdir))
+    changes = _changes(state, revision_of(state).head_sha)
     return _dispositions("Finding dispositions", rows, changes)
 
 
@@ -219,9 +230,8 @@ def simplify_pass(state: models.CodeStateBase, result: models.VerifiedCommit) ->
 
 
 def address_human_review(state: models.CodeState, result: tools.HumanReviewResponse) -> NodeSummary:
-    head = github.head_sha(state.workdir)
-    changes = _changes(state, revision_of(state).head_sha, head)
-    return _summary(_sha(head) if changes else "no new commits", changes, body=result.summary)
+    changes = _changes(state, revision_of(state).head_sha, show_head=True)
+    return _summary(changes or "no new commits", body=result.summary)
 
 
 def triage_human_follow_up(
@@ -258,7 +268,7 @@ def check_readiness(state: models.ShipStateBase, update: dict[str, Any]) -> Node
         if readiness.needs_update
         else "Ready"
         if readiness.ready
-        else "Pending"
+        else "Timed out waiting for checks"
         if readiness.pending
         else "Not ready"
     )
@@ -300,10 +310,9 @@ def resolve_pr_feedback(
     state: models.ShipStateBase, result: tools.PrResolutionSubmission
 ) -> NodeSummary | None:
     assert state.pr is not None
-    head = github.head_sha(state.workdir)
-    changes = _changes(state, state.pr.current.head_sha, head)
+    changes = _changes(state, state.pr.current.head_sha, show_head=not result.responses)
     if not result.responses:
-        return _summary(_sha(head) if changes else "no comment replies", changes)
+        return _summary(changes or "no comment replies")
 
     comments = {c.id: c for c in state.pr_comments}
     rows = []

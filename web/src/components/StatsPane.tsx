@@ -302,7 +302,7 @@ export function StatsPane({
                       <td className="stat-job">
                         {/* Keyboard entry point; its click bubbles to the row handler. */}
                         <button type="button" className="stat-title" title={jobTitle(job)}>
-                          {jobTitle(job)}
+                          <span>{jobTitle(job)}</span>
                         </button>
                         <div className="stat-meta">
                           <span>{shortId(job.job_id)}</span>

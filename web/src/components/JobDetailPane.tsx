@@ -292,10 +292,10 @@ export function JobDetailPane({
         <div className="detail-meta">
           <PhasePill phase={job.phase} />
           {job.cost_usd != null && (
-            <span className="job-cost" title="Total cost">{formatCost(job.cost_usd)}</span>
+            <span className="job-cost" title="Tracked cost for priced turns only. May include API-equivalent estimates.">{formatCost(job.cost_usd)}</span>
           )}
           {coding && <PrLink coding={coding} />}
-          <span title={job.workflow}>{job.group}</span>
+          <span title={`Workflow: ${job.workflow}`}>{job.group}</span>
           <span className="device-tag" title={`Running on ${device.name} (${device.status})`}>
             <span className={`dev-dot ${devDotClass}`} />
             {device.name}

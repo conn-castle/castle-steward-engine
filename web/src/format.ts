@@ -147,12 +147,12 @@ export function formatTurnCost(
   const estimated = usage.cost_kind === "estimated_api_equivalent";
   const label = formatCost(usage.cost_usd);
   const kindLabel = estimated
-    ? "API-equivalent cost"
+    ? "Estimated API-equivalent cost"
     : usage.cost_kind === "provider_reported"
       ? "Provider-reported cost"
       : usage.cost_kind || "Reported cost";
   const exact = usage.cost_usd > 0 && usage.cost_usd < 0.01 ? ` ($${usage.cost_usd.toFixed(4)})` : "";
-  return { label, title: `${kindLabel}${exact} · model: ${usage.model}` };
+  return { label, title: `${kindLabel}${exact}` };
 }
 
 export function formatTurnTokens(

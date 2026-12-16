@@ -1577,7 +1577,7 @@ describe("Timeline richness", () => {
       }),
     ).toEqual({
       label: "$0.00",
-      title: "API-equivalent cost ($0.0042) · model: opus",
+      title: "Estimated API-equivalent cost ($0.0042)",
     });
     expect(formatCodeCommentLocation({ path: "src/a.ts", start_line: 10, end_line: 12, side: "new", body: "x" })).toBe(
       "src/a.ts:10-12 (new)",
@@ -1676,13 +1676,19 @@ describe("Timeline richness", () => {
     expect(readiness.querySelector(".tl-node-body .tl-node-text code")?.textContent).toBe("ci");
     // Turn: cost and tokens, headline, body, artifact link, and a collapsible Markdown section.
     const gate = row("Merge gate");
-    expect(within(gate).getByText("$0.12").title).toContain("1k in (80% cached) · 100 out");
-    expect(gate.textContent).not.toContain("cached");
+    const cost = within(gate).getByText("$0.12");
+    expect(cost.title).toContain("1k in (80% cached) · 100 out");
+    expect(cost.title.match(/opus/g)).toHaveLength(1);
+    const disclosure = cost.closest("details")!;
+    expect(disclosure.open).toBe(false);
+    fireEvent.click(cost);
+    expect(disclosure.open).toBe(true);
+    expect(disclosure.textContent).toContain("800 cached");
     expect(gate.querySelector(".tl-card-meta .tl-inline-md strong")?.textContent).toBe("request changes");
     expect(gate.querySelector(".tl-node-text code")?.textContent).toBe("head");
     fireEvent.click(within(gate).getByRole("button", { name: "Merge gate context" }));
     expect(onViewArtifact).toHaveBeenCalledWith("merge-context-a1.md", "Merge gate context");
-    const section = gate.querySelector<HTMLElement>("details.tl-details")!;
+    const section = within(gate).getByText("PR comment dispositions (2)").closest("details")!;
     expect(section.querySelector("summary")?.textContent).toBe("PR comment dispositions (2)");
     expect(section.querySelectorAll(".tl-details-body li")).toHaveLength(2);
     expect(within(section).getByRole("link", { name: "thread-1" }).getAttribute("href")).toBe("https://github.com/o/r/pull/7#r1");

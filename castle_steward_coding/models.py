@@ -70,9 +70,10 @@ class ReviewEscalationAction(StrEnum):
 
 
 class PrDecisionAction(StrEnum):
-    """Unified human decision for a pull request (merge, fix once, or stop)."""
+    """Unified human decision for a pull request (merge, wait, fix once, or stop)."""
 
     MERGE = "merge"
+    WAIT = "wait"
     FIX = "fix"
     STOP = "stop"
 
@@ -137,7 +138,7 @@ class CodingConfig(BaseModel):
     max_readiness_retries: int = Field(default=3, ge=0)
     merge_method: MergeMethodPreference = "auto"
     readiness_poll_seconds: float = Field(default=5.0, ge=0.0)
-    readiness_timeout_seconds: float = Field(default=1800.0, ge=0.0)
+    readiness_timeout_seconds: float = Field(default=3600.0, ge=0.0)
 
     @field_validator("artifact_mirror_dir")
     @classmethod
@@ -935,23 +936,39 @@ class ShipStateBase(WorkflowState):
             )
         return None
 
-    def merge_certified_for_current_snapshot(self) -> bool:
-        """True when the latest human decision is MERGE for the current head & comments."""
-        if self.pr is None or not self.pr_decisions:
+    def has_merge_approval_for_current_head(self) -> bool:
+        """True when a prior MERGE decision certifies the gated current head & comments."""
+        if self.pr is None:
             return False
-        last = self.pr_decisions[-1]
+        last = next(
+            (d for d in reversed(self.pr_decisions) if d.action is not PrDecisionAction.WAIT),
+            None,
+        )
         readiness = self.pr.current.readiness
         if (
-            last.action is not PrDecisionAction.MERGE
+            last is None
+            or last.action is not PrDecisionAction.MERGE
             or readiness is None
-            or not readiness.eligible
             or last.target != readiness.target
             or last.revision != self.revision
             or readiness.head_sha != self.pr.current.head_sha
             or not self.pr.covers_commit(last.head_sha)
+            or not any(
+                a.verdict is not None and self.pr.covers_commit(a.head_sha)
+                for a in self.pr.attempts
+            )
         ):
             return False
         return set(last.comment_keys).issuperset(feedback_keys(self.pr_comments))
+
+    def merge_certified_for_current_snapshot(self) -> bool:
+        """True when the current eligible snapshot is certified by a prior MERGE decision."""
+        return (
+            self.pr is not None
+            and self.pr.current.readiness is not None
+            and self.pr.current.readiness.eligible
+            and self.has_merge_approval_for_current_head()
+        )
 
     def repair_instructions(self) -> str | None:
         if (
