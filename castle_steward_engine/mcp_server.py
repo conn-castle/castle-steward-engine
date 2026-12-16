@@ -301,12 +301,14 @@ class SessionToolHost:
                 mcp_types.Tool(
                     name=tool_name,
                     description=(
+                        "Pause the turn and request human input. "
                         f"{' '.join((model.__doc__ or '').split())} "
-                        "Blocking: do no further work after calling this tool — call "
-                        f"{CHECK_DONE_TOOL_NAME} and end your turn to pause until the human "
-                        "replies; the reply arrives in your next turn. "
                         "The human sees only this request — write in plain language and make it "
                         "self-contained. "
+                        "If the call is rejected, fix the arguments and call it again. "
+                        "Blocking: once the request is recorded, do no further work — call "
+                        f"{CHECK_DONE_TOOL_NAME} and end your turn to pause until the human "
+                        "replies; the reply arrives in your next turn. "
                         "Replaces any earlier submission in this turn; complete the turn again "
                         "after the reply."
                     ),

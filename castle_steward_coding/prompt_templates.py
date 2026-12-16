@@ -30,7 +30,7 @@ Call `submit_assessment` with your `difficulty`, `rationale`, and `branch_name`,
 #   head = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
 #   task = "Add --dry-run flag to the deploy CLI"
 IMPLEMENT = """
-Implement the task below. If the task leaves an important decision unanswered where a wrong choice would be costly to undo (e.g., architecture, user-facing behavior, or a new public API), use `request_human_input` before building on it. If the human asks a question, answer it with `request_human_input` and wait for their reply before continuing. Otherwise, continue independently.
+Implement the task below. If the task leaves an important decision unanswered where a wrong choice would be costly to undo (e.g., architecture, user-facing behavior, or a new public API), use `request_human_input` before editing files; for a new public API, include a short type/API skeleton to confirm. If the human asks a question, answer it with `request_human_input` and wait for their reply before continuing. Otherwise, continue independently.
 
 Reuse existing code and established patterns where appropriate, and evolve awkward existing types or boundaries at the source instead of building local workarounds. Keep changes minimal and proportional to the task; do not add speculative fallbacks or abstractions. If tests are required (they may not be), keep them focused and roughly proportional in size to the runtime code they verify — extend existing test files and helpers with table-driven cases rather than creating new test files or duplicating mocks. Run relevant checks for your final changes and fix any failures before committing.
 
@@ -217,7 +217,7 @@ Open PR comments:
 Human instructions:
 {{ human_instructions }}
 
-When the human instructions need input or approval before you proceed (e.g., answering a question or reviewing a preview), use the matching `request_human_*` tool and wait for their reply before calling `submit_pr_resolution`.
+When the human instructions need input or approval before you proceed (e.g., answering a question or reviewing a preview), use the matching tool (`request_human_input`, `request_human_code_review`, or `request_human_html_review`) and wait for their reply before calling `submit_pr_resolution`.
 
 {% endif %}
 Commit code changes on top of `{{ head }}`. If `HEAD` already includes the fix, use `fixed` without creating a new commit. For PR-only actions, leave `HEAD` at `{{ head }}`. Do not push, amend, rebase, or rewind `{{ head }}`, and leave the working tree clean. Call `submit_pr_resolution` with one response (`fixed`, `deferred`, or `disagreed`) for every required `[comment_id]` listed above, then call `check_done` before ending your turn.

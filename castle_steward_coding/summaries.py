@@ -13,7 +13,7 @@ from typing import Any
 from pydantic import AnyHttpUrl
 
 from castle_steward_coding import github, models, routing, tools
-from castle_steward_coding.roles import revision_of, setup_of
+from castle_steward_coding.roles import replace_latest_revision, revision_of, setup_of
 from castle_steward_engine import AgentSpec, DetailSection, NodeSummary, waits
 
 
@@ -229,9 +229,8 @@ def triage_human_follow_up(
     state: models.CodeState, result: tools.HumanFollowUpTriage
 ) -> NodeSummary:
     yes_no = {True: "yes", False: "no"}
-    needs_human_review = result.needs_human_review or bool(
-        state.human_code_reviews and not state.human_code_reviews[-1].reply.approved
-    )
+    triaged = models.validated_replace(state, **replace_latest_revision(state, human_triage=result))
+    needs_human_review = triaged.needs_human_code_review()
     return _summary(
         f"Needs automated code review: {yes_no[result.needs_code_review]}",
         f"Needs human review: {yes_no[needs_human_review]}",

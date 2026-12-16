@@ -1469,7 +1469,7 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
 
     rev0_repair = resolve_pr_feedback_prompt(st_rev0)
     assert "retry-note" in rev0_repair and str(tmp_path) not in rev0_repair
-    assert "`request_human_*`" in rev0_repair and "\n\n\n" not in rev0_repair
+    assert "`request_human_html_review`" in rev0_repair and "\n\n\n" not in rev0_repair
 
     revs1 = (
         CodeRevision(base_sha="b0", head_sha=full_sha),
@@ -1478,7 +1478,7 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
     st_rev1 = st_rev0.model_copy(update={"revisions": revs1})
     rev1_repair = resolve_pr_feedback_prompt(st_rev1)
     assert "retry-note" not in rev1_repair and str(tmp_path) not in rev1_repair
-    assert "request_human_*" not in rev1_repair
+    assert "request_human_html_review" not in rev1_repair
     assert "Reason:\nPR readiness changed: DIRTY\n\nCommit code changes" in rev1_repair
 
     pr_attempt2 = PullRequest(

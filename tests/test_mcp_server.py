@@ -23,7 +23,10 @@ def test_ask_tool_schemas_include_field_guidance(tmp_path: Path) -> None:
     assert all(tok in ask_desc for tok in ("answer", "confirmation", "options", "context", "prose"))
     for tool_name in ASK_TOOL_MODELS:
         desc = tools[tool_name].description or ""
-        assert all(tok in desc for tok in ("Blocking:", "check_done", "self-contained"))
+        assert all(
+            tok in desc
+            for tok in ("Blocking:", "check_done", "plain language", "self-contained", "rejected")
+        )
         schema = tools[tool_name].input_schema
         props = schema["properties"]
         assert props["context"].get("description"), f"{tool_name} missing context guidance"
