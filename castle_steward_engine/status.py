@@ -82,6 +82,22 @@ class ActiveTurnInfo(BaseModel):
     status: TurnStatus
 
 
+class EvaluationStats(BaseModel):
+    """One persisted workflow rating, including its individual scores."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    kind: str
+    rubric_version: int
+    rater: str
+    agent: str
+    model: str
+    reasoning_effort: str | None
+    scores: dict[str, float]
+    summary: str
+    created_at: str
+
+
 class JobSummary(BaseModel):
     """Canonical job summary derived directly from `engine.db` and per-job lock state."""
 

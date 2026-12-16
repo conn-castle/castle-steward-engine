@@ -1828,12 +1828,13 @@ def test_fan_out_on_empty_routes_to_fallback_and_persists_evaluations(tmp_path: 
         st = eng.run(jid)
         assert st.phase == "completed" and st.state is not None
         assert st.state["note"] == "fallback"
-        with eng.store._engine.connect() as conn:
-            rows = conn.exec_driver_sql(
-                "SELECT e.kind, e.rater, e.summary, s.category, s.score "
-                "FROM evaluations e JOIN evaluation_scores s ON s.evaluation_id = e.id"
-            ).all()
-        assert rows == [("demo", "r1", "fallback", "score", 9.0)]
+        (rating,) = eng.stats()[0].evaluations
+        assert (rating.kind, rating.rater, rating.summary, rating.scores) == (
+            "demo",
+            "r1",
+            "fallback",
+            {"score": 9},
+        )
 
     with pytest.raises(ValueError, match="best_effort"):
         Graph().agent(
