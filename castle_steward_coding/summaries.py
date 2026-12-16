@@ -259,7 +259,7 @@ def check_readiness(state: models.ShipStateBase, update: dict[str, Any]) -> Node
         if readiness.needs_update
         else "Ready"
         if readiness.ready
-        else "Pending"
+        else "Timed out waiting for checks"
         if readiness.pending
         else "Not ready"
     )

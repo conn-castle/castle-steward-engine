@@ -282,13 +282,98 @@ def _pr_decision_copy(
     return question, f"{heading} — {branch_range} ({short})\n\n{verdict.reason}"
 
 
+def _format_timeout_duration(seconds: float) -> str:
+    total = round(seconds)
+    if total <= 0:
+        return f"{seconds:g}s"
+    if total % 3600 == 0:
+        hrs = total // 3600
+        return f"{hrs} hour" if hrs == 1 else f"{hrs} hours"
+    if total % 60 == 0:
+        mins = total // 60
+        return f"{mins} minute" if mins == 1 else f"{mins} minutes"
+    return f"{total} second" if total == 1 else f"{total} seconds"
+
+
+def ask_ci_wait(state: models.ShipStateBase) -> waits.QuestionsWait:
+    """Pause when readiness polling stops while PR checks are still pending."""
+    pr, attempt, readiness = _require_pr_readiness(state)
+    branch_range = f"{readiness.head_branch} -> {readiness.base_branch}"
+    short = github.short_sha(readiness.head_sha)
+    timeout_s = setup_of(state).config.readiness_timeout_seconds
+    stopped = (
+        "Checks were still pending when the Engine paused (CI polling is disabled)."
+        if timeout_s <= 0
+        else (
+            "Checks were still pending when the "
+            f"{_format_timeout_duration(timeout_s)} wait limit expired."
+        )
+    )
+    next_step = (
+        "Your earlier merge approval is preserved — rechecking will merge once checks pass "
+        "(if no new feedback arrives)."
+        if state.has_merge_approval_for_current_head()
+        else "Rechecking will run the merge gate once checks settle."
+    )
+    question = (
+        f"PR #{readiness.pr_number} timed out waiting for CI: {readiness.title}"
+        if readiness.title
+        else f"PR #{readiness.pr_number} ({readiness.head_branch}) timed out waiting for CI"
+    )
+    recheck_label = (
+        "Recheck PR status"
+        if timeout_s <= 0
+        else f"Recheck PR status (wait up to {_format_timeout_duration(timeout_s)})"
+    )
+    summary = "\n\n".join(
+        (
+            stopped,
+            next_step,
+            (
+                f"Branch: {branch_range} "
+                f"({short}, revision {state.revision}, attempt {len(pr.attempts)})"
+            ),
+        )
+    )
+    return waits.QuestionsWait(
+        questions=(
+            waits.Question(
+                prompt=question,
+                allow_other=False,
+                options=(
+                    waits.Option(
+                        id=models.PrDecisionAction.WAIT,
+                        label=recheck_label,
+                        note=waits.NotePolicy.NONE,
+                    ),
+                    waits.Option(
+                        id=models.PrDecisionAction.FIX,
+                        label="Send back to the coding agent (1 turn)",
+                        note=waits.NotePolicy.OPTIONAL,
+                    ),
+                    waits.Option(
+                        id=models.PrDecisionAction.STOP,
+                        label="Stop workflow",
+                        note=waits.NotePolicy.NONE,
+                    ),
+                ),
+            ),
+        ),
+        context=_context(
+            summary,
+            ("Pending or blocking reasons", [f"- {r}" for r in readiness.reasons]),
+        ),
+        links=_pr_links(state, attempt, readiness),
+        is_escalation=True,
+        version=_pr_version(pr, readiness),
+    )
+
+
 def _merge_button_label(readiness: github.PrReadiness) -> str:
     if readiness.needs_update:
         return "Update branch and merge when checks pass"
     if readiness.ready:
         return "Merge PR"
-    if readiness.pending:
-        return "Merge PR when checks are green"
     return "Recheck and merge if ready"
 
 

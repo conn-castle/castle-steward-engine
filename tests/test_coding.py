@@ -1279,7 +1279,7 @@ def test_repair_after_address_review_and_stop_interrupts_ci_polling(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo = _init_worktree(tmp_path)
-    assert CodingConfig().readiness_timeout_seconds == 1800.0
+    assert CodingConfig().readiness_timeout_seconds == 3600.0
 
     gh_file = _install_fake_gh(
         tmp_path / "gh",
@@ -3628,9 +3628,9 @@ def test_pr_decision_merge_certifies_snapshot_and_handles_pending_timeout(
         assert eng.run(jid).phase == "completed" and gates == 2
         assert json.loads(gh_file.read_text(encoding="utf-8"))["state"] == "MERGED"
 
-    # Pending readiness timeout routes directly to ask_pr_decision (0 coder turns, 0 gate turns);
-    # a brand-new bot comment invalidates Merge snapshot certification and enters merge_gate.
-    repo2 = _init_worktree(tmp_path, "pending-and-new-cmt")
+    # Pending readiness timeout routes to ask_ci_wait (0 coder turns, 0 gate turns, no Merge);
+    # Keep waiting runs merge_gate once checks settle, without leaking WAIT into gate history.
+    repo2 = _init_worktree(tmp_path, "pending-and-wait")
     head2 = _git(repo2, "rev-parse", "HEAD")
     gh_p = _install_fake_gh(
         tmp_path / "gh-pending",
@@ -3638,6 +3638,7 @@ def test_pr_decision_merge_certifies_snapshot_and_handles_pending_timeout(
         {**_gh_pr_state(56, head2), "pending_views": 2},
     )
     gates2 = 0
+    gate_contexts: list[str] = []
 
     def handler2(ctx: FakeTurnContext) -> None:
         nonlocal gates2
@@ -3646,6 +3647,10 @@ def test_pr_decision_merge_certifies_snapshot_and_handles_pending_timeout(
             return
         assert ctx.active_turn.expects_tool == "submit_gate_decision"
         gates2 += 1
+        ctx_line = next(
+            line for line in ctx.prompt.splitlines() if "merge-context-a" in line
+        ).strip()
+        gate_contexts.append((ctx.workdir / ctx_line).read_text(encoding="utf-8"))
         ctx.call_tool("submit_gate_decision", {"decision": "merge", "reason": "ok"})
 
     with Engine(
@@ -3661,25 +3666,80 @@ def test_pr_decision_merge_certifies_snapshot_and_handles_pending_timeout(
             "ship", {"checkout": repo2, "difficulty": "low", "pr_number": 56, "config": cfg2}
         ).job_id
         wp = eng2.run(jid2).pending_waits[0]
-        assert (
-            wp.node == "ask_pr_decision"
-            and isinstance(wp.wait, waits.QuestionsWait)
-            and gates2 == 0
-        )
-        assert wp.wait.questions[0].options[0].label == "Merge PR when checks are green"
-        # Before replying Merge, a new bot comment arrives and checks finish: snapshot must void.
+        assert wp.node == "ask_ci_wait" and isinstance(wp.wait, waits.QuestionsWait) and gates2 == 0
+        assert [o.id for o in wp.wait.questions[0].options] == ["wait", "fix", "stop"]
+        assert wp.wait.questions[0].options[0].label == "Recheck PR status"
+        assert wp.wait.questions[0].options[1].label == "Send back to the coding agent (1 turn)"
+        assert wp.wait.context is not None and "merge gate" in wp.wait.context
+        # Checks settle with no new comments: Keep waiting still enters merge_gate first.
         d = json.loads(gh_p.read_text(encoding="utf-8"))
         d["pending_views"] = 0
-        d["review_threads"] = [_gh_thread(_gh_tcomment(701, "new blocker"))]
         gh_p.write_text(json.dumps(d), encoding="utf-8")
-        eng2.reply(jid2, wp.wait_id, {"answers": [{"choice": "merge"}]})
+        eng2.reply(jid2, wp.wait_id, {"answers": [{"choice": "wait"}]})
         wp2 = eng2.run(jid2).pending_waits[0]
         assert wp2.node == "ask_pr_decision" and isinstance(wp2.wait, waits.QuestionsWait)
         assert gates2 == 1 and wp2.wait.questions[0].options[0].label == "Merge PR"
-        # Confirming Merge on the updated snapshot (now containing thread-701) merges cleanly.
+        assert "Human PR Decision History" not in gate_contexts[0]
+        # A brand-new comment before Merge voids snapshot certification and re-enters merge_gate.
+        d["review_threads"] = [_gh_thread(_gh_tcomment(701, "new blocker"))]
+        gh_p.write_text(json.dumps(d), encoding="utf-8")
         eng2.reply(jid2, wp2.wait_id, {"answers": [{"choice": "merge"}]})
-        assert eng2.run(jid2).phase == "completed" and gates2 == 1
+        wp3 = eng2.run(jid2).pending_waits[0]
+        assert wp3.node == "ask_pr_decision" and gates2 == 2
+        # Confirming Merge on the updated snapshot (now containing thread-701) merges cleanly.
+        eng2.reply(jid2, wp3.wait_id, {"answers": [{"choice": "merge"}]})
+        assert eng2.run(jid2).phase == "completed" and gates2 == 2
         assert json.loads(gh_p.read_text(encoding="utf-8"))["state"] == "MERGED"
+
+    # An un-gated MERGE decision cannot certify merge until a covered attempt has a verdict.
+    ready_snap = PrReadiness(
+        pr_number=58,
+        title="t",
+        url="https://github.com/o/r/pull/58",
+        head_sha=head2,
+        head_branch="feat",
+        base_branch="main",
+        ready=True,
+    )
+    ungated_state = ShipState(
+        input=ShipInput(checkout=repo2, difficulty="low", pr_number=58),
+        pr=PullRequest(number=58, attempts=(PrAttempt(head_sha=head2, readiness=ready_snap),)),
+        pr_decisions=[
+            PrDecisionRecord(
+                revision=0,
+                head_sha=head2,
+                target=ready_snap.target,
+                fix_round=0,
+                action=PrDecisionAction.MERGE,
+            )
+        ],
+    )
+    assert not ungated_state.merge_certified_for_current_snapshot()
+    gated_state = ungated_state.model_copy(
+        update={
+            "pr": PullRequest(
+                number=58,
+                attempts=(
+                    PrAttempt(
+                        head_sha=head2,
+                        verdict=MergeGateDecision(decision="merge", reason="ok"),
+                    ),
+                    PrAttempt(head_sha=head2, readiness=ready_snap),
+                ),
+            ),
+            "pr_decisions": [
+                *ungated_state.pr_decisions,
+                PrDecisionRecord(
+                    revision=0,
+                    head_sha=head2,
+                    target=ready_snap.target,
+                    fix_round=0,
+                    action=PrDecisionAction.WAIT,
+                ),
+            ],
+        }
+    )
+    assert gated_state.merge_certified_for_current_snapshot()
 
     # Planned approval (ready PR, no repair cause) requires a note when choosing Fix.
     repo3 = _init_worktree(tmp_path, "planned-fix-note")
@@ -4954,9 +5014,18 @@ def test_proven_base_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mov
             assert done.phase == "waiting" and len(gates) == 1
             assert "merge_attempts" not in json.loads(file.read_text())
             if move == "refused":
+                assert done.pending_waits[0].node == "ask_pr_decision"
                 assert "HTTP 403: missing permission" in str(done.pending_waits[0].wait)
             else:
+                wait_ci = done.pending_waits[0]
+                assert wait_ci.node == "ask_ci_wait"
+                assert "merge approval is preserved" in str(wait_ci.wait)
                 assert _git(repo, "rev-parse", "HEAD") == new
+                # Once post-update checks pass, Keep waiting merges without re-gating or re-asking.
+                change(mergeStateStatus="CLEAN", headRefOid=new)
+                engine.reply(job, wait_ci.wait_id, {"answers": [{"choice": "wait"}]})
+                assert engine.run(job).phase == "completed" and len(gates) == 1
+                assert json.loads(file.read_text())["merges"] == 1
             return
         if move == "fix":
             assert done.phase == "waiting" and len(gates) == 2
