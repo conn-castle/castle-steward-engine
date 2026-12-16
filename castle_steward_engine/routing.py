@@ -169,7 +169,7 @@ def filter_for_skills(
         raise ValueError(
             f"Role {role_name!r} configures allowed_skills, which requires {need} with "
             f"session_mcp=True and session_skills=True (found {len(capable)}). Upgrade "
-            f"agent-layer to a version supporting per-session skill scoping or leave "
-            f"allowed_skills unset for this role."
+            f"agent-layer to a version supporting per-session skill scoping or set "
+            f"allowed_skills to null for this role to load all repository skills."
         )
     return capable

@@ -92,13 +92,17 @@ RoleName = Literal["orchestrator", "coder", "reviewer"]
 
 
 class RoleSkills(BaseModel):
-    """Per-role repository skill allowlists passed through to Agent Layer."""
+    """Per-role repository skill allowlists passed through to Agent Layer.
+
+    Each role defaults to `()` (default-deny: `--no-skills`); a non-empty tuple whitelists
+    skills via `--allow-skill`, and explicit `None` loads all repository skills.
+    """
 
     model_config = _STATE_MODEL_CONFIG
 
-    orchestrator: AllowedSkills = None
-    coder: AllowedSkills = None
-    reviewer: AllowedSkills = None
+    orchestrator: AllowedSkills = ()
+    coder: AllowedSkills = ()
+    reviewer: AllowedSkills = ()
 
     def items(self) -> tuple[tuple[str, tuple[str, ...] | None], ...]:
         """Return `(role_name, allowed_skills)` pairs for every configured role."""

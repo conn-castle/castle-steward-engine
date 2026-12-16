@@ -128,11 +128,12 @@ stew-engine rollback
   wasting workers and adding extra events to the job history.
 - **Per-role skill scoping:** `CodingConfig.allowed_skills` (`RoleSkills`, configurable via
   `STEW_ENGINE_CODING_ALLOWED_SKILLS` JSON) passes repository skill allowlists through to
-  `al dispatch start` for `orchestrator`, `coder`, and `reviewer` with tri-state semantics per role:
-  omitted/`null` loads all repository skills, `[]` passes `--no-skills`, and `["a", "b"]` passes
-  repeatable `--allow-skill` flags. Roles with an explicit allowlist filter routing to agents
-  reporting `session_skills=True` (failing fast in setup if unavailable); unscoped (`null`) roles
-  continue working without it.
+  `al dispatch start` for `orchestrator`, `coder`, and `reviewer` with tri-state semantics per role.
+  Skills are default-deny: an omitted role defaults to `[]`, which passes `--no-skills`;
+  `["a", "b"]` whitelists skills via repeatable `--allow-skill` flags (for example,
+  `{"coder": ["playwright"]}`); and explicit `null` loads all repository skills. Scoped roles
+  (`[]` or a list, including the default) filter routing to agents reporting `session_skills=True`
+  (failing fast in setup if unavailable); only roles explicitly set to `null` work without it.
 - **Bounded code-review loop:** Code reviews iterate up to `CodingConfig.max_code_review_rounds`
   (`STEW_ENGINE_CODING_MAX_CODE_REVIEW_ROUNDS`, default `3`) per revision, re-reviewing after each
   `address_review` commit. Code reviewers classify issues into `blocking_findings` (which gate

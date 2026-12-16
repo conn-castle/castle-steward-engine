@@ -354,7 +354,7 @@ def _skill_hint_error(
         return None
     return ValueError(
         f"{exc}; role {role!r} configures allowed_skills requiring session_skills=True "
-        f"(upgrade agent-layer or leave allowed_skills.{role} unset)"
+        f"(upgrade agent-layer or set allowed_skills.{role} to null to load all repository skills)"
     )
 
 

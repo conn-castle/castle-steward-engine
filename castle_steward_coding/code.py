@@ -53,7 +53,8 @@ def require_session_skills(
             f"Role {role_name!r} configures allowed_skills={allowed_skills!r}, "
             f"but agent {spec.agent!r} does not report session_skills support "
             f"(session_skills=False). Upgrade agent-layer to a version supporting "
-            f"per-session skill scoping or leave allowed_skills unset for this role."
+            f"per-session skill scoping or set allowed_skills to null for this role "
+            f"to load all repository skills."
         )
 
 
