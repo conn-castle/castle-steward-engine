@@ -813,6 +813,33 @@ class CodeState(CodeStateBase):
         )
 
 
+class PrRetrospectiveRating(BaseModel):
+    """One completed PR retrospective rating emitted by a fixed rater."""
+
+    model_config = _STATE_MODEL_CONFIG
+
+    rater: NonBlankStr
+    agent: AgentSpec
+    rubric_version: StrictInt = Field(ge=1)
+    scores: dict[NonBlankStr, Annotated[StrictInt, Field(ge=1, le=10)]] = Field(min_length=1)
+    summary: NonBlankStr
+
+
+class PrRetrospectiveItem(BaseModel):
+    """Per-rater fan-out item passed into `pr_retrospective`."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    rater: NonBlankStr
+    agent: AgentSpec
+    checkout: Path
+    pr_number: StrictInt = Field(gt=0)
+    pr_url: NonBlankStr | None = None
+    head_sha: NonBlankStr
+    merge_commit_sha: NonBlankStr | None = None
+    allowed_skills: AllowedSkills = None
+
+
 class ShipStateBase(WorkflowState):
     """Shared PR, feedback, escalation, and retry channels for `ship` and `code-and-ship`."""
 
@@ -829,6 +856,8 @@ class ShipStateBase(WorkflowState):
     pr_decisions: AppendList[PrDecisionRecord] = Field(default_factory=list)  # Human PR decisions
     retries: RetryCounters = Field(default_factory=RetryCounters)  # Resolution & readiness counts
     pr_fix_rounds: StrictInt = Field(default=0, ge=0)  # Completed resolve_pr_feedback turns
+    pr_retrospective_targets: tuple[PrRetrospectiveItem, ...] = ()
+    pr_retrospectives: AppendList[PrRetrospectiveRating] = Field(default_factory=list)
 
     @property
     def initial_pr_number(self) -> int | None:

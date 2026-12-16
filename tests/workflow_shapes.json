@@ -41,6 +41,8 @@
       "merge_exact_head",
       "merge_gate",
       "post_pr_replies",
+      "pr_retrospective",
+      "prepare_pr_retrospective",
       "prepare_worktree",
       "record_baseline",
       "refresh_pr_comments",
@@ -53,7 +55,7 @@
       "triage_human_follow_up",
       "verify_merge"
     ],
-    "state_schema_sha256": "d658cd5cb23922a9"
+    "state_schema_sha256": "1efb7de56d34b2e3"
   },
   "ship": {
     "input_schema_sha256": "7d0322eafc9b0ff3",
@@ -64,13 +66,15 @@
       "merge_exact_head",
       "merge_gate",
       "post_pr_replies",
+      "pr_retrospective",
+      "prepare_pr_retrospective",
       "refresh_pr_comments",
       "resolve_pr_feedback",
       "resolve_ship_setup",
       "ship_pr",
       "verify_merge"
     ],
-    "state_schema_sha256": "38923c2248002b03"
+    "state_schema_sha256": "af9215f2f539db65"
   },
   "single-agent-code": {
     "input_schema_sha256": "cc3eb9821e8eaf0f",

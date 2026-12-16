@@ -7,7 +7,16 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from castle_steward_coding import code, github, models, review, ship, summaries, worktree
+from castle_steward_coding import (
+    code,
+    github,
+    models,
+    retrospective,
+    review,
+    ship,
+    summaries,
+    worktree,
+)
 from castle_steward_engine import END, Graph, JobInfo, JobLabel, Workflow, waits
 
 
@@ -230,6 +239,7 @@ CODE_AND_SHIP_WORKFLOW = Workflow(
     label=coding_label,
     diff=coding_diff,
     stats=coding_stats,
+    evaluations=retrospective.coding_evaluations,
 )
 CODE_WORKFLOW = Workflow(
     name="code",
@@ -248,4 +258,5 @@ SHIP_WORKFLOW = Workflow(
     label=coding_label,
     diff=coding_diff,
     stats=coding_stats,
+    evaluations=retrospective.coding_evaluations,
 )

@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from castle_steward_coding import github, models, prompts, summaries, tools, worktree
+from castle_steward_coding import github, models, prompts, retrospective, summaries, tools, worktree
 from castle_steward_coding import waits as coding_waits
 from castle_steward_coding.roles import (
     CODER,
@@ -352,6 +352,16 @@ def add_ship_stage[S: models.ShipStateBase](g: Graph[S]) -> None:
     )
     g.step("merge_exact_head", _step_merge_exact_head, summary=summaries.merge_exact_head)
     g.step("verify_merge", _step_verify_merge, summary=summaries.verify_merge)
+    g.step("prepare_pr_retrospective", retrospective.prepare)
+    g.agent(
+        "pr_retrospective",
+        role=retrospective.ROLE,
+        expects=retrospective.PrRetrospectiveSubmission,
+        ask=retrospective.make_turn,
+        then=retrospective.on_submission,
+        best_effort=True,
+        summary=retrospective.summarize,
+    )
     g.step("cleanup", _step_cleanup, summary=summaries.cleanup)
 
     g.edge("ship_pr", "post_pr_replies")
@@ -398,5 +408,13 @@ def add_ship_stage[S: models.ShipStateBase](g: Graph[S]) -> None:
             "ask": "ask_pr_decision",
         },
     )
-    g.edge("verify_merge", "cleanup")
+    g.edge("verify_merge", "prepare_pr_retrospective")
+    g.fan_out(
+        "prepare_pr_retrospective",
+        "pr_retrospective",
+        models.PrRetrospectiveItem,
+        lambda s: s.pr_retrospective_targets,
+        on_empty="cleanup",
+    )
+    g.edge("pr_retrospective", "cleanup")
     g.edge("cleanup", END)

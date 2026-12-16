@@ -21,7 +21,15 @@ from alembic.script import ScriptDirectory
 from pydantic import ValidationError
 from sqlalchemy.engine import URL
 
-from castle_steward_engine import JobNotFoundError, JobStateError, Phase, SchemaVersionError, waits
+from castle_steward_engine import (
+    AgentSpec,
+    Evaluation,
+    JobNotFoundError,
+    JobStateError,
+    Phase,
+    SchemaVersionError,
+    waits,
+)
 from castle_steward_engine.engine import open_checkpointer_conn
 from castle_steward_engine.events import (
     AgentWaitOpenedEvent,
@@ -527,3 +535,48 @@ def test_post_epoch_migrations_enforce_schema_epoch_guard(tmp_path: Path) -> Non
     assert not _breaking_schema_changes(tmp_path / "head.db", _EPOCH_INTRO_REVISION, "head")
     assert not _breaking_schema_changes(tmp_path / "add.db", "e1f2a3b4c5d6", "b8a9d6c7e4f2")
     assert _breaking_schema_changes(tmp_path / "break.db", "b8a9d6c7e4f2", "d4e5f6a7b8c9")
+
+
+def test_store_sync_evaluations_persists_typed_scores_idempotently(tmp_path: Path) -> None:
+    store = Store(tmp_path / "st")
+    try:
+        jid = uuid4()
+        store.create_job(jid, workflow="ship", input_json="{}")
+        astra = Evaluation(
+            kind="pr_retrospective",
+            rubric_version=1,
+            rater="astra_medium",
+            agent=AgentSpec(agent="codex", model="gpt-6.3-astra", reasoning_effort="medium"),
+            scores={"value": 8, "correctness": 8},
+            summary="Solid fix.",
+        )
+        neon = Evaluation(
+            kind="pr_retrospective",
+            rubric_version=1,
+            rater="neon_medium",
+            agent=AgentSpec(agent="antigravity", model="gemini-4-neon-medium"),
+            scores={"value": 8, "correctness": 9},
+            summary="Clean change.",
+        )
+        store.sync_evaluations(jid, [astra, neon])
+        store.sync_evaluations(jid, [astra, neon])
+
+        with store._engine.connect() as conn:
+            rows = conn.exec_driver_sql(
+                "SELECT e.rater, e.model, e.reasoning_effort, s.category, s.score "
+                "FROM evaluations e JOIN evaluation_scores s ON s.evaluation_id = e.id "
+                "ORDER BY e.rater, s.category"
+            ).all()
+        assert rows == [
+            ("astra_medium", "gpt-6.3-astra", "medium", "correctness", 8.0),
+            ("astra_medium", "gpt-6.3-astra", "medium", "value", 8.0),
+            ("neon_medium", "gemini-4-neon-medium", None, "correctness", 9.0),
+            ("neon_medium", "gemini-4-neon-medium", None, "value", 8.0),
+        ]
+        with pytest.raises(sa.exc.IntegrityError), store._engine.begin() as conn:
+            conn.exec_driver_sql(
+                "INSERT INTO evaluation_scores (evaluation_id, category, score) "
+                "VALUES (999999, 'value', 8.0)"
+            )
+    finally:
+        store.close()

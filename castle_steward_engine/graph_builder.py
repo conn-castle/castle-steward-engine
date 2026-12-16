@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from typing import Any, cast
 
 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -19,7 +19,7 @@ from castle_steward_engine.nodes import (
     make_wait_runner,
 )
 from castle_steward_engine.turns import RunContext
-from castle_steward_engine.workflow import END, BranchEdge, StepNode, WaitNode, Workflow
+from castle_steward_engine.workflow import END, BranchEdge, FanOutEdge, StepNode, WaitNode, Workflow
 
 
 def _make_branch_router(branch: BranchEdge) -> Callable[[Any], str]:
@@ -37,14 +37,14 @@ def _make_branch_router(branch: BranchEdge) -> Callable[[Any], str]:
     return _route
 
 
-def _make_fan_out_router(
-    source_node: str, target_node: str, items_fn: Callable[[Any], Sequence[Any]]
-) -> Callable[[Any], list[Send]]:
-    def _route(state: Any) -> list[Send]:
-        items = list(items_fn(state))
+def _make_fan_out_router(fan_out: FanOutEdge) -> Callable[[Any], list[Send] | str]:
+    def _route(state: Any) -> list[Send] | str:
+        items = list(fan_out.items(state))
         if not items:
-            raise EngineError(f"Fan-out from {source_node!r} to {target_node!r} produced no items")
-        return [Send(target_node, item) for item in items]
+            if fan_out.on_empty is not None:
+                return LANGGRAPH_END if fan_out.on_empty == END else fan_out.on_empty
+            raise EngineError(f"Fan-out from {fan_out.src!r} to {fan_out.dst!r} produced no items")
+        return [Send(fan_out.dst, item) for item in items]
 
     return _route
 
@@ -86,10 +86,9 @@ def build_state_graph(
         builder.add_conditional_edges(branch.src, _make_branch_router(branch), cast(Any, path_map))
 
     for fan_out in graph.fan_outs:
-        builder.add_conditional_edges(
-            fan_out.src,
-            _make_fan_out_router(fan_out.src, fan_out.dst, fan_out.items),
-            [fan_out.dst],
-        )
+        targets = [fan_out.dst]
+        if fan_out.on_empty is not None:
+            targets.append(LANGGRAPH_END if fan_out.on_empty == END else fan_out.on_empty)
+        builder.add_conditional_edges(fan_out.src, _make_fan_out_router(fan_out), targets)
 
     return builder.compile(checkpointer=checkpointer)

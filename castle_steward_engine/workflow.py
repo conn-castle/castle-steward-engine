@@ -11,7 +11,15 @@ from types import MappingProxyType
 from typing import Annotated, Any, Final, Literal, Self, TypeVar, overload
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    StrictFloat,
+    StrictInt,
+    field_validator,
+)
 
 from castle_steward_engine.errors import TurnFailedError, WorkflowNotFoundError
 from castle_steward_engine.waits import (
@@ -123,6 +131,28 @@ class AgentSpec(BaseModel):
     agent: NonBlankStr
     model: NonBlankStr | None = None
     reasoning_effort: NonBlankStr | None = None
+
+
+class Evaluation(BaseModel):
+    """One completed semi-quantitative evaluation emitted by a workflow."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    kind: NonBlankStr
+    rubric_version: StrictInt = Field(ge=1)
+    rater: NonBlankStr
+    agent: AgentSpec
+    scores: dict[NonBlankStr, Annotated[StrictInt | StrictFloat, Field(allow_inf_nan=False)]] = (
+        Field(min_length=1)
+    )
+    summary: NonBlankStr
+
+    @field_validator("agent")
+    @classmethod
+    def _require_resolved_model(cls, value: AgentSpec) -> AgentSpec:
+        if value.model is None:
+            raise ValueError("Evaluation agent must include a resolved model")
+        return value
 
 
 class DetailSection(BaseModel):
@@ -430,6 +460,7 @@ class Graph[S: BaseModel]:
         then: Callable[[Any, R], dict[str, Any]],
         check: str | None = None,
         on_failed: Callable[[Any, TurnFailedError], dict[str, Any]] | None = None,
+        best_effort: bool = False,
         summary: Callable[[Any, R], NodeSummary | None] | None = None,
     ) -> Self:
         """Add an agent; `summary(state, result)` is recorded on its `turn_completed` event."""
@@ -442,6 +473,7 @@ class Graph[S: BaseModel]:
                 then=then,
                 check=check,
                 on_failed=on_failed,
+                best_effort=best_effort,
                 summary=summary,
             )
         )
@@ -503,8 +535,12 @@ class Graph[S: BaseModel]:
         dst: str,
         item_type: type[ItemT],
         items: Callable[[S], Sequence[ItemT]],
+        *,
+        on_empty: str | None = None,
     ) -> Self:
-        self.fan_outs.append(FanOutEdge(src=src, dst=dst, item_type=item_type, items=items))
+        self.fan_outs.append(
+            FanOutEdge(src=src, dst=dst, item_type=item_type, items=items, on_empty=on_empty)
+        )
         return self
 
     def _validate_roles(self) -> None:
@@ -558,6 +594,13 @@ class Graph[S: BaseModel]:
             if fan_out_types.setdefault(fo.dst, fo.item_type) is not fo.item_type:
                 raise ValueError(f"Conflicting fan_out item_type for {fo.dst!r}")
             adjacency[fo.src].add(fo.dst)
+            if fo.on_empty is not None and fo.on_empty != END:
+                if fo.on_empty not in nodes:
+                    raise ValueError(
+                        f"Fan-out on_empty target {fo.on_empty!r} is not a registered node or END"
+                    )
+                adjacency[fo.src].add(fo.on_empty)
+                plain_targets.add(fo.on_empty)
 
         routes: list[tuple[str, str, Sequence[str]]] = [
             *((src, "edge", (dst,)) for src, dst in self.edges),
@@ -607,6 +650,7 @@ class Workflow:
     label: Callable[[Any], JobLabel] | None = None
     diff: Callable[[Any], CodeDiff | None] | None = None
     stats: Callable[[Any], BaseModel] | None = None
+    evaluations: Callable[[Any], Sequence[Evaluation]] | None = None
 
     def __post_init__(self) -> None:
         if not self.name or not self.name.strip():
@@ -673,6 +717,12 @@ class Workflow:
                 f"got {type(derived).__name__}"
             )
         return derived.model_dump(mode="json")
+
+    def resolve_evaluations(self, raw_state: BaseModel | dict[str, Any] | None) -> list[Evaluation]:
+        """Derive completed workflow evaluations for `raw_state` (empty before first checkpoint)."""
+        if self.evaluations is None or not raw_state:
+            return []
+        return list(self.evaluations(self._validated_state(raw_state)))
 
     def describe(self) -> WorkflowDescription:
         """Return static graph topology and input JSON schema for this workflow."""
@@ -750,6 +800,7 @@ class AgentNode:
     then: Callable[[Any, Any], dict[str, Any]]
     check: str | None = None
     on_failed: Callable[[Any, TurnFailedError], dict[str, Any]] | None = None
+    best_effort: bool = False
     summary: Callable[[Any, Any], NodeSummary | None] | None = None
 
 
@@ -776,3 +827,4 @@ class FanOutEdge:
     dst: str
     item_type: type[BaseModel]
     items: Callable[[Any], Sequence[Any]]
+    on_empty: str | None = None

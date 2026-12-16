@@ -20,15 +20,16 @@ ui-build:                  ## build the web dashboard into castle_steward_engine
 ui-check:                  ## check generated types, type-check, test, and build the web dashboard
 	pnpm --dir web run check
 
-wheel: ui-build            ## build a standalone wheel with bundled UI, review tools, requirements lock, and Python pin
-	@set -eu; tools=castle_steward_engine/_review_tools; \
-	cleanup() { rm -rf build castle_steward_engine/_install_meta "$$tools"; }; \
+wheel: ui-build            ## build a standalone wheel with bundled UI, review tools, skills, requirements lock, and Python pin
+	@set -eu; tools=castle_steward_engine/_review_tools; skills=castle_steward_coding/_skills; \
+	cleanup() { rm -rf build castle_steward_engine/_install_meta "$$tools" "$$skills"; }; \
 	trap cleanup EXIT; cleanup; \
-	mkdir -p castle_steward_engine/_install_meta; \
+	mkdir -p castle_steward_engine/_install_meta "$$skills/pr-retrospective"; \
 	for skill in request-human-code-review request-human-html-review; do \
 		mkdir -p "$$tools/$$skill"; \
 		cp -R ".agent-layer/skills-imported/$$skill/scripts" "$$tools/$$skill/"; \
 	done; \
+	cp ".agent-layer/skills-imported/pr-retrospective/SKILL.md" "$$skills/pr-retrospective/SKILL.md"; \
 	find "$$tools" -name __pycache__ -prune -exec rm -rf {} +; \
 	uv export --frozen --no-dev --no-emit-project -o castle_steward_engine/_install_meta/requirements.txt; \
 	printf '%s\n' '$(PYTHON_VERSION)' > castle_steward_engine/_install_meta/python-version.txt; \

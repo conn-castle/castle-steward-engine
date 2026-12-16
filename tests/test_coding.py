@@ -39,6 +39,7 @@ from castle_steward_coding import (
     prompt_templates,
 )
 from castle_steward_coding import github as coding_github
+from castle_steward_coding import retrospective as coding_retrospective
 from castle_steward_coding import ship as coding_ship
 from castle_steward_coding import worktree as coding_worktree
 from castle_steward_coding.github import (
@@ -152,6 +153,22 @@ def _fake_al(
     )
 
 
+_RETRO_PAYLOAD: dict[str, Any] = {
+    "value": 8,
+    "correctness": 8,
+    "risk_control": 8,
+    "reversibility": 9,
+    "code_health": 8,
+    "verification": 8,
+    "strategy": 9,
+    "summary": "Clean merged PR.",
+}
+
+
+def _submit_retro(ctx: FakeTurnContext, **overrides: Any) -> None:
+    assert not ctx.call_tool("submit_pr_retrospective", {**_RETRO_PAYLOAD, **overrides}).is_error
+
+
 def _make_coding_handler(
     repo: Path,
     *,
@@ -193,6 +210,8 @@ def _make_coding_handler(
             assert not ctx.call_tool("check_done", {}).is_error
         elif key == "submit_gate_decision":
             ctx.call_tool(key, {"decision": "merge", "reason": "clean"})
+        elif key == "submit_pr_retrospective":
+            _submit_retro(ctx)
         return None
 
     return handler
@@ -589,6 +608,8 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
             assert not ctx.call_tool(
                 "submit_gate_decision", {"decision": "merge", "reason": "ready"}
             ).is_error
+        elif tool == "submit_pr_retrospective":
+            _submit_retro(ctx)
 
     al = _fake_al(
         handler,
@@ -652,7 +673,12 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
         # Each node that ran recorded its summary on its own completion event.
         d = _node_summaries(eng, jid)
         first, head = f"`{code_revs[0]['head_sha'][:7]}`", f"`{attempt['head_sha'][:7]}`"
-        assert {node: [s.summary for s in recorded] for node, recorded in d.items()} == {
+        assert {
+            node: sorted(s.summary or "" for s in recorded)
+            if node == "pr_retrospective"
+            else [s.summary for s in recorded]
+            for node, recorded in d.items()
+        } == {
             "resolve_setup": [
                 "Orchestrator: gemini-4-neon-high · Human review: off · Auto-merge: on"
                 " · Simplify >50 added lines"
@@ -674,6 +700,7 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
             "merge_gate": ["**merge**"],
             "merge_exact_head": [f"**Merged** · {head}"],
             "verify_merge": ["`1f +1/-0` · 2 commits"],
+            "pr_retrospective": ["**astra_medium**", "**neon_medium**"],
             "cleanup": ["cleaned `feat/task`"],
         }
         finding_ids = [f["id"] for r in code_revs[:2] for f in r["blocking_findings"]]
@@ -1685,6 +1712,8 @@ def test_ship_workflow_flows_resume_and_fail_fast_setup(
             rep_commits += 1
             _commit(r_rep, "auth.py", f"ok = {rep_commits + 1}\n", f"fix {rep_commits}")
             assert not ctx.call_tool(t, {"responses": []}).is_error
+        elif t == "submit_pr_retrospective":
+            _submit_retro(ctx)
 
     al_rep = _fake_al(h_rep)
     ship_in = {"checkout": r_rep, "difficulty": "low", "pr_number": 55, "config": cfg}
@@ -1717,6 +1746,9 @@ def test_ship_workflow_flows_resume_and_fail_fast_setup(
 
     def h_skip(ctx: FakeTurnContext) -> None:
         t = ctx.active_turn.expects_tool
+        if t == "submit_pr_retrospective":
+            _submit_retro(ctx)
+            return
         assert t == "submit_gate_decision" and prompt_templates.SHIP_DEFAULT_TASK in ctx.prompt
         ctx.call_tool(t, {"decision": "merge", "reason": "ok"})
 
@@ -1739,7 +1771,11 @@ def test_ship_workflow_flows_resume_and_fail_fast_setup(
         assert mirrored_writes
         d3 = cast(dict[str, Any], st3.state)
         assert "coordination" not in d3
-        assert [c.role for c in al_skip.calls] == ["orchestrator"] and d3["pr"]["number"] == 77
+        assert [c.role for c in al_skip.calls] == [
+            "orchestrator",
+            "retrospective",
+            "retrospective",
+        ] and d3["pr"]["number"] == 77
         assert d3["pr"]["attempts"][0]["merge"]["status"] == "merged"
         r3 = ShipState.model_validate(d3)
         assert r3.task_text is None and task_summary(r3) == prompt_templates.SHIP_DEFAULT_TASK
@@ -3424,6 +3460,9 @@ def test_pr_decision_merge_certifies_snapshot_and_handles_pending_timeout(
 
     def handler(ctx: FakeTurnContext) -> None:
         nonlocal gates
+        if ctx.active_turn.expects_tool == "submit_pr_retrospective":
+            _submit_retro(ctx)
+            return
         assert ctx.active_turn.expects_tool == "submit_gate_decision"
         gates += 1
         decision = "request_changes" if gates < 3 else "merge"
@@ -3478,6 +3517,9 @@ def test_pr_decision_merge_certifies_snapshot_and_handles_pending_timeout(
 
     def handler2(ctx: FakeTurnContext) -> None:
         nonlocal gates2
+        if ctx.active_turn.expects_tool == "submit_pr_retrospective":
+            _submit_retro(ctx)
+            return
         assert ctx.active_turn.expects_tool == "submit_gate_decision"
         gates2 += 1
         ctx.call_tool("submit_gate_decision", {"decision": "merge", "reason": "ok"})
@@ -4506,3 +4548,116 @@ def test_manual_setup_runs_exact_team_without_coordination_or_substitution(
         assert [r.agent.agent for r in state.assignment.reviewers] == ["antigravity", "muse"]
     # The completed sibling review is replayed; only the failed reviewer is retried.
     assert sorted(reviewed_by) == ["antigravity", "muse", "muse"]
+
+
+def _eval_rows(eng: Engine) -> list[tuple[str, str, str | None, float]]:
+    with eng.store._engine.connect() as conn:
+        return [
+            (r, m, e, s)
+            for r, m, e, s in conn.exec_driver_sql(
+                "SELECT e.rater, e.model, e.reasoning_effort, s.score "
+                "FROM evaluations e JOIN evaluation_scores s ON s.evaluation_id = e.id "
+                "WHERE s.category = 'correctness' ORDER BY e.rater"
+            ).all()
+        ]
+
+
+def test_pr_retrospective_skill_frontmatter_and_submission_validation() -> None:
+    version, body = coding_retrospective.load_skill()
+    assert version == 1 and body.startswith("# pr-retrospective") and not body.startswith("---")
+    with pytest.raises(ValueError, match="rubric_version"):
+        coding_retrospective._parse_skill("---\nname: x\n---\n# body\n")
+
+    schema = coding_retrospective.PrRetrospectiveSubmission.model_json_schema()
+    assert "higher is better" in schema["description"].lower()
+    for axis in (
+        "value",
+        "correctness",
+        "risk_control",
+        "reversibility",
+        "code_health",
+        "verification",
+        "strategy",
+    ):
+        assert "higher is better" in schema["properties"][axis]["description"].lower()
+    for bad in (0, 11, True, 8.5):
+        with pytest.raises(ValidationError):
+            coding_retrospective.PrRetrospectiveSubmission.model_validate(
+                {**_RETRO_PAYLOAD, "value": bad}
+            )
+
+
+def test_ship_pr_retrospective_persists_individual_ratings_and_stays_best_effort(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Both raters succeed -> individual rows persisted and cleanup runs.
+    repo, _h1, gh_file, ship_in = _ship_fixture(tmp_path, monkeypatch, "retro-ok", 81)
+    by_model = {
+        "gpt-6.3-astra": {**_RETRO_PAYLOAD, "correctness": 8, "summary": "Astra view."},
+        "gemini-4-neon-medium": {**_RETRO_PAYLOAD, "correctness": 9, "summary": "Neon view."},
+    }
+
+    def _on_retro(ctx: FakeTurnContext) -> None:
+        assert "rubric_version:" not in ctx.prompt and "check_done" in ctx.prompt
+        _submit_retro(ctx, **by_model[ctx.agent.model or ""])
+
+    h_ok = _make_coding_handler(
+        repo, gh_file=gh_file, overrides={"submit_pr_retrospective": _on_retro}
+    )
+    with _ship_engine(tmp_path, "retro-ok", h_ok) as eng:
+        jid = eng.start("ship", ship_in).job_id
+        done = eng.run(jid)
+        assert done.phase == "completed" and done.warning_count == 0
+        assert "cleanup" in _node_summaries(eng, jid)
+        assert _eval_rows(eng) == [
+            ("astra_medium", "gpt-6.3-astra", "medium", 8.0),
+            ("neon_medium", "gemini-4-neon-medium", None, 9.0),
+        ]
+
+    # 2. One rater fails with a provider error -> other rater still persists and cleanup runs.
+    repo2, _h2, gh2, ship2 = _ship_fixture(tmp_path, monkeypatch, "retro-partial", 82)
+    h_partial = _make_coding_handler(
+        repo2,
+        gh_file=gh2,
+        overrides={
+            "submit_pr_retrospective": lambda ctx: (
+                FakeTurnOutcome(state="failed", error="provider 503")
+                if ctx.agent.agent == "codex"
+                else _submit_retro(ctx, correctness=9, summary="Neon only.")
+            )
+        },
+    )
+    with _ship_engine(tmp_path, "retro-partial", h_partial) as eng2:
+        jid2 = eng2.start("ship", ship2).job_id
+        done2 = eng2.run(jid2)
+        assert done2.phase == "completed" and done2.active_turns == []
+        assert "cleanup" in _node_summaries(eng2, jid2)
+        assert _eval_rows(eng2) == [("neon_medium", "gemini-4-neon-medium", None, 9.0)]
+
+    # 3. Both raters quota-blocked -> warn, skip fan-out via on_empty, still run cleanup.
+    repo3, _h3, gh3, ship3 = _ship_fixture(tmp_path, monkeypatch, "retro-empty", 83)
+    blocked = QuotaSnapshot(
+        by_model={
+            "codex": {"gpt-6.3-astra": QuotaReading(blocked=True)},
+            "antigravity": {"gemini-4-neon-medium": QuotaReading(blocked=True)},
+        }
+    )
+    with Engine(
+        state_dir=tmp_path / "st-empty",
+        agent_layer=_fake_al(_make_coding_handler(repo3, gh_file=gh3), quota=blocked),
+        workflows=_WORKFLOWS,
+    ) as eng3:
+        jid3 = eng3.start("ship", ship3).job_id
+        assert eng3.run(jid3).phase == "completed" and "cleanup" in _node_summaries(eng3, jid3)
+        assert _eval_rows(eng3) == []
+        assert any(
+            isinstance(e, events.JobWarningEvent) and e.code == "pr_retrospective_skipped"
+            for e in eng3.events(jid3)
+        )
+
+    # 4. Programmatic merge guard refuses unmerged PR.
+    unmerged = ShipState(input=ShipInput(checkout=repo3, difficulty="low")).model_copy(
+        update={"pr": PullRequest.ship(None, number=83, head_sha="a" * 40)}
+    )
+    with pytest.raises(ValueError, match="verified merged"):
+        coding_retrospective.prepare(unmerged, cast(Any, None))

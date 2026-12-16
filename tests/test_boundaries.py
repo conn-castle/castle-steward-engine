@@ -195,3 +195,11 @@ def test_serve_settings_only_constructed_in_cli() -> None:
                 raise AssertionError(
                     f"{node.func.id}() must only be constructed in cli.py, not {path.name}"
                 )
+
+
+def test_registered_workflow_models_are_pydantic_complete_at_import() -> None:
+    from castle_steward_engine import load_workflows
+
+    for name, wf in sorted(load_workflows().items()):
+        assert wf.input.__pydantic_complete__, f"{name}.input has unresolved forward refs"
+        assert wf.state.__pydantic_complete__, f"{name}.state has unresolved forward refs"

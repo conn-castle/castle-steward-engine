@@ -633,10 +633,13 @@ def make_agent_runner(
         _raise_if_draining(runtime)
         try:
             update = _run_agent_node(node, state, runtime)
-        except TurnFailedError as exc:
-            if node.on_failed is None:
+        except (TurnFailedError, IncompleteWorkError) as exc:
+            if node.best_effort:
+                update = {}
+            elif isinstance(exc, TurnFailedError) and node.on_failed is not None:
+                update = node.on_failed(state, exc)
+            else:
                 raise
-            update = node.on_failed(state, exc)
         return _validate_state_update(node.name, validators, update)
 
     return _run
