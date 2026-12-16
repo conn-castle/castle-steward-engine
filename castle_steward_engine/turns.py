@@ -486,16 +486,8 @@ def _reserve_existing_session(
             and store.is_first_turn_of_session(context.job_id, turn.session, turn_key)
         )
         if not can_fresh_start:
-            if exc.provider_acceptance_unknown:
-                raise NoProviderConversationError(
-                    str(exc),
-                    returncode=exc.returncode,
-                    stdout=exc.stdout,
-                    stderr=exc.stderr,
-                    provider_acceptance_unknown=True,
-                    provider=session.agent.agent,
-                    al_invocation_id=latest_turn.al_invocation_id if latest_turn else None,
-                ) from exc
+            exc.provider = session.agent.agent
+            exc.al_invocation_id = latest_turn.al_invocation_id if latest_turn else None
             raise
         reservation = agent_layer.reserve_start(session.workdir_path)
         replaced_handle = True

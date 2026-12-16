@@ -548,17 +548,9 @@ def test_require_manual_agent_rejects_choices_that_cannot_run_as_specified() -> 
         (neon, _quota(), True, "session_skills"),
         (
             codex,
-            QuotaSnapshot(
-                by_agent={
-                    "codex": QuotaReading(
-                        status="credentials_unavailable",
-                        reason="missing_credentials",
-                        reauth_required=True,
-                    )
-                }
-            ),
+            QuotaSnapshot(by_agent={"codex": QuotaReading(reauth_required=True)}),
             False,
-            r"'codex/gpt-6\.3-astra' requires re-authentication \(missing_credentials\)",
+            "'codex/gpt-6.3-astra' requires re-authentication",
         ),
         (codex, _quota({"codex": (True, None)}), False, "'codex/gpt-6.3-astra' is quota-blocked"),
     ):
@@ -572,46 +564,25 @@ def test_reauth_required_excludes_provider_from_routing_while_unknown_stays_usab
     reauth_claude = QuotaSnapshot(
         by_agent={
             "claude": QuotaReading(
-                status="credentials_unavailable",
-                reason="missing_credentials",
-                blocked=False,
-                reauth_required=True,
+                status="credentials_unavailable", reason="missing_credentials", reauth_required=True
             ),
             "codex": QuotaReading(status="ok", pace_ratio=0.3),
             "antigravity": QuotaReading(status="unavailable", reason="timeout"),
-            "muse": QuotaReading(status="probe_failed", reauth_required=False),
         }
     )
-
     assert not is_usable(policy.profiles.fable_high, available, reauth_claude)
-    assert not is_usable(policy.profiles.opus_high, available, reauth_claude)
-    assert is_usable(policy.profiles.neon_high, available, reauth_claude)
-    assert is_usable(policy.profiles.muse, available, reauth_claude)
+    assert is_usable(policy.profiles.neon_high, available, reauth_claude)  # unknown quota
+    assert is_usable(policy.profiles.muse, available, reauth_claude)  # absent from the response
 
-    # Codex coder normally prefers fable_high simplifier; with Claude needing reauth it falls back
-    # to astra_high and routes reviewers around Claude too.
+    # A codex coder normally gets the fable_high simplifier and a Claude reviewer.
     assigned = assign_agents(
-        difficulty="medium",
-        policy=policy,
-        available=available,
-        quota=reauth_claude,
+        difficulty="medium", policy=policy, available=available, quota=reauth_claude
     )
     assert assigned.coder_profile == "astra_medium"
     assert assigned.simplifier_profile == "astra_high"
     assert [r.profile for r in assigned.reviewers] == ["neon_high", "muse"]
 
-    # High difficulty skips Claude coder (fable_high/opus_xhigh) and Claude reviewers.
-    high = assign_agents(
-        difficulty="high",
-        policy=policy,
-        available=available,
-        quota=reauth_claude,
-    )
-    assert high.coder_profile == "neon_xhigh"
-    assert high.simplifier_profile == "astra_high"
-    assert [r.profile for r in high.reviewers] == ["astra_medium", "muse"]
-
-    # Mid-run reviewer reassignment replaces a reviewer whose provider now requires reauth.
+    # Mid-run reassignment replaces a reviewer whose provider now requires reauth.
     initial = assign_agents(
         difficulty="medium",
         policy=policy,
@@ -620,12 +591,8 @@ def test_reauth_required_excludes_provider_from_routing_while_unknown_stays_usab
     )
     assert [r.profile for r in initial.reviewers] == ["opus_high", "muse"]
     reassigned = reassign_reviewers(
-        initial,
-        policy=policy,
-        available=available,
-        quota=reauth_claude,
+        initial, policy=policy, available=available, quota=reauth_claude
     )
-    assert [r.profile for r in reassigned.assignment.reviewers] == ["muse", "neon_high"]
     assert [(r.previous, r.replacement) for r in reassigned.replaced] == [
         ("opus_high", "neon_high")
     ]

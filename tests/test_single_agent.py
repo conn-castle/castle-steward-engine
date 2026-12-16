@@ -58,19 +58,15 @@ def test_assign_single_agent_resolves_defaults_and_rejects_unavailable_or_blocke
         with pytest.raises(ValueError, match="session_mcp"):
             assign_single_agent(bad_spec, available=available, quota=QuotaSnapshot())
 
-    for bad_quota, pattern in (
-        (QuotaSnapshot(by_agent={"codex": QuotaReading(blocked=True)}), "quota-blocked"),
-        (
-            QuotaSnapshot(by_model={"codex": {"gpt-6.2-sol": QuotaReading(blocked=True)}}),
-            "quota-blocked",
-        ),
-        (
-            QuotaSnapshot(by_agent={"codex": QuotaReading(reauth_required=True)}),
-            "re-authentication",
-        ),
+    for blocked_quota in (
+        QuotaSnapshot(by_agent={"codex": QuotaReading(blocked=True)}),
+        QuotaSnapshot(by_model={"codex": {"gpt-6.2-sol": QuotaReading(blocked=True)}}),
     ):
-        with pytest.raises(ValueError, match=pattern):
-            assign_single_agent(AgentSpec(agent="codex"), available=available, quota=bad_quota)
+        with pytest.raises(ValueError, match="quota-blocked"):
+            assign_single_agent(AgentSpec(agent="codex"), available=available, quota=blocked_quota)
+    needs_login = QuotaSnapshot(by_agent={"codex": QuotaReading(reauth_required=True)})
+    with pytest.raises(ValueError, match="re-authentication"):
+        assign_single_agent(AgentSpec(agent="codex"), available=available, quota=needs_login)
 
 
 def test_single_agent_code_workflow_end_to_end_and_quota_gates(

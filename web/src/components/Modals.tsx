@@ -22,8 +22,7 @@ export function ModalHost({
   onEditDevice,
   onAddDevice,
   onRemoveDevice,
-  onConfirmAbandon,
-  onConfirmFreshRetry,
+  onConfirmJobAction,
 }: {
   modal: ModalState | null;
   devices: DeviceInfo[];
@@ -34,8 +33,11 @@ export function ModalHost({
   onEditDevice: (name: string, url: string) => void;
   onAddDevice: (name: string, url: string) => Promise<void>;
   onRemoveDevice: (deviceId: string) => Promise<void>;
-  onConfirmAbandon: (deviceId: string, jobId: string) => Promise<void>;
-  onConfirmFreshRetry: (deviceId: string, jobId: string) => Promise<void>;
+  onConfirmJobAction: (
+    kind: "abandon" | "fresh_retry",
+    deviceId: string,
+    jobId: string,
+  ) => Promise<void>;
 }) {
   const [peers, setPeers] = useState<DiscoveredPeer[] | null>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -198,7 +200,7 @@ export function ModalHost({
                 type="button"
                 className="primary danger-fill"
                 disabled={submittingModal}
-                onClick={() => void onConfirmAbandon(modal.deviceId, modal.job.job_id)}
+                onClick={() => void onConfirmJobAction("abandon", modal.deviceId, modal.job.job_id)}
               >
                 Abandon Job
               </button>
@@ -226,7 +228,7 @@ export function ModalHost({
                 type="button"
                 className="primary"
                 disabled={submittingModal}
-                onClick={() => void onConfirmFreshRetry(modal.deviceId, modal.job.job_id)}
+                onClick={() => void onConfirmJobAction(modal.kind, modal.deviceId, modal.job.job_id)}
               >
                 Retry Fresh Session
               </button>

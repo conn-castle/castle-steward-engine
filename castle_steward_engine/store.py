@@ -39,14 +39,13 @@ from sqlmodel.sql.sqltypes import AutoString
 from castle_steward_engine.errors import (
     DuplicateDeviceError,
     EngineError,
-    ErrorKind,
     InvalidDeviceError,
     JobNotFoundError,
     JobStateError,
     SchemaVersionError,
     TurnTerminalStatus,
 )
-from castle_steward_engine.events import EventBase, TurnUsage
+from castle_steward_engine.events import EventBase, JobFailedEvent, TurnUsage, parse_run_event
 from castle_steward_engine.job_dir import (
     DEFAULT_JOB_LOCK_RETRY_ATTEMPTS,
     JobDir,
@@ -293,14 +292,6 @@ class StateTransition:
     previous_state: DesiredState
     had_error: bool
     job: JobRecord
-
-
-@dataclass(frozen=True)
-class JobFailureInfo:
-    """Structured metadata from the latest `job_failed` event since last start/resume."""
-
-    error_kind: ErrorKind | None
-    al_invocation_id: str | None
 
 
 @dataclass(frozen=True)
@@ -970,10 +961,10 @@ class Store:
             latest = session.exec(select(func.max(EventRecord.id))).one()
             return int(latest or 0)
 
-    def latest_job_failure(self, job_id: UUID) -> JobFailureInfo | None:
-        """Return structured metadata for the latest `job_failed` event since last start/resume."""
+    def latest_job_failure(self, job_id: UUID) -> JobFailedEvent | None:
+        """Return the latest `job_failed` event unless a later start/resume superseded it."""
         stmt = (
-            select(EventRecord.type, EventRecord.payload_json)
+            select(EventRecord.payload_json)
             .where(
                 col(EventRecord.job_id) == job_id,
                 col(EventRecord.type).in_(("job_failed", "job_resumed", "job_started")),
@@ -982,30 +973,9 @@ class Store:
             .limit(1)
         )
         with self._read_session() as session:
-            row = session.exec(stmt).first()
-        if row is None or row[0] != "job_failed":
-            return None
-        try:
-            payload = json.loads(row[1])
-        except ValueError:
-            return JobFailureInfo(error_kind=None, al_invocation_id=None)
-        if not isinstance(payload, dict):
-            return JobFailureInfo(error_kind=None, al_invocation_id=None)
-        raw_kind = payload.get("error_kind")
-        error_kind: ErrorKind | None = None
-        if isinstance(raw_kind, str):
-            try:
-                error_kind = ErrorKind(raw_kind)
-            except ValueError:
-                error_kind = None
-        raw_inv = payload.get("al_invocation_id")
-        al_invocation_id = raw_inv if isinstance(raw_inv, str) and raw_inv.strip() else None
-        return JobFailureInfo(error_kind=error_kind, al_invocation_id=al_invocation_id)
-
-    def latest_job_error_kind(self, job_id: UUID) -> ErrorKind | None:
-        """Return the structured `ErrorKind` of the latest failure since last start/resume."""
-        failure = self.latest_job_failure(job_id)
-        return failure.error_kind if failure is not None else None
+            payload = session.exec(stmt).first()
+        event = parse_run_event(payload) if payload is not None else None
+        return event if isinstance(event, JobFailedEvent) else None
 
     def transition_desired_state(
         self,
@@ -1014,8 +984,12 @@ class Store:
         *,
         allowed_from: tuple[DesiredState, ...],
         clear_last_error: bool = False,
+        fresh_retry_turn: TurnRecord | None = None,
     ) -> StateTransition:
-        """Atomically validate and update `desired_state` inside a single write transaction."""
+        """Atomically validate and update `desired_state` inside a single write transaction.
+
+        `fresh_retry_turn` also rebinds its session to that reserved turn's replacement handle.
+        """
         with self._write_session() as session:
             job = session.get(JobRecord, job_id)
             if job is None:
@@ -1035,6 +1009,16 @@ class Store:
                 if previous_state != DesiredState.ACTIVE or had_error:
                     session.exec(delete(StepQueueEntry).where(col(StepQueueEntry.job_id) == job_id))
                 job.last_error = None
+            if fresh_retry_turn is not None:
+                session.exec(
+                    update(SessionRecord)
+                    .where(
+                        col(SessionRecord.job_id) == job_id,
+                        col(SessionRecord.session_name) == fresh_retry_turn.session_name,
+                    )
+                    .values(al_handle=fresh_retry_turn.al_handle)
+                )
+                session.add(fresh_retry_turn)
             job.updated_at = utc_now()
             session.commit()
             return StateTransition(previous_state=previous_state, had_error=had_error, job=job)
@@ -1197,43 +1181,22 @@ class Store:
                 .limit(1)
             ).one_or_none()
 
-    def get_turn_by_invocation_id(self, job_id: UUID, al_invocation_id: str) -> TurnRecord | None:
-        """Return the turn row matching `(job_id, al_invocation_id)`, if any."""
-        stmt = (
-            select(TurnRecord)
-            .where(
-                col(TurnRecord.job_id) == job_id,
-                col(TurnRecord.al_invocation_id) == al_invocation_id,
-            )
-            .limit(1)
-        )
-        with self._read_session() as session:
-            return session.exec(stmt).first()
-
     def list_latest_session_turns(self, job_id: UUID) -> list[tuple[SessionRecord, TurnRecord]]:
-        """Return `(session, latest_turn)` for the latest attempt of each turn_key on `job_id`."""
+        """Return `(session, turn)` for the latest attempt of each turn_key on `job_id`."""
         with self._read_session() as session:
-            sessions_by_name = {
+            sessions = {
                 row.session_name: row
                 for row in session.exec(
                     select(SessionRecord).where(col(SessionRecord.job_id) == job_id)
                 ).all()
             }
-            turns = list(
-                session.exec(
-                    select(TurnRecord)
-                    .where(col(TurnRecord.job_id) == job_id)
-                    .order_by(col(TurnRecord.turn_key).asc(), col(TurnRecord.attempt).desc())
-                ).all()
-            )
-        latest_by_key: dict[str, TurnRecord] = {}
-        for turn in turns:
-            latest_by_key.setdefault(turn.turn_key, turn)
-        return [
-            (sess, turn)
-            for turn in latest_by_key.values()
-            if (sess := sessions_by_name.get(turn.session_name)) is not None
-        ]
+            turns = session.exec(
+                select(TurnRecord)
+                .where(col(TurnRecord.job_id) == job_id)
+                .order_by(col(TurnRecord.attempt).asc())
+            ).all()
+        latest = {turn.turn_key: turn for turn in turns}
+        return [(sessions[turn.session_name], turn) for turn in latest.values()]
 
     def list_active_turns(self, job_id: UUID) -> list[TurnRecord]:
         with self._read_session() as session:
@@ -1299,87 +1262,6 @@ class Store:
             session.add(turn)
             session.commit()
             return record
-
-    def resume_with_fresh_retry(
-        self,
-        job_id: UUID,
-        *,
-        session_name: str,
-        expected_al_handle: str,
-        expected_turn_key: str,
-        expected_attempt: int,
-        turn: TurnRecord,
-    ) -> StateTransition:
-        """Atomically replace one bound initial handle, reserve its fresh retry turn, and resume."""
-        with self._write_session() as session:
-            job = session.get(JobRecord, job_id)
-            if job is None:
-                raise JobNotFoundError(f"Unknown job: {job_id}")
-            if job.ended_at is not None:
-                raise JobStateError(f"Job {job_id} has already ended")
-            if job.desired_state not in (DesiredState.ACTIVE, DesiredState.PAUSED):
-                raise JobStateError(
-                    f"Cannot transition job {job_id} from {str(job.desired_state)!r} to 'active'"
-                )
-            previous_state = job.desired_state
-            had_error = job.last_error is not None
-            if previous_state != DesiredState.PAUSED and not had_error:
-                raise JobStateError(
-                    f"Cannot enable fresh retry for job {job_id}: job is not failed or paused"
-                )
-            record = session.get(SessionRecord, (job_id, session_name))
-            if record is None or record.al_handle != expected_al_handle:
-                raise JobStateError(
-                    f"Session {session_name!r} handle changed before fresh retry could be recorded"
-                )
-            latest = session.exec(
-                select(TurnRecord)
-                .where(
-                    col(TurnRecord.job_id) == job_id,
-                    col(TurnRecord.turn_key) == expected_turn_key,
-                )
-                .order_by(col(TurnRecord.attempt).desc())
-                .limit(1)
-            ).one_or_none()
-            if (
-                latest is None
-                or latest.attempt != expected_attempt
-                or latest.session_name != session_name
-                or latest.al_handle != expected_al_handle
-                or latest.status not in (TurnStatus.FAILED, TurnStatus.CANCELLED)
-            ):
-                raise JobStateError(
-                    f"Turn {expected_turn_key!r} is no longer eligible for fresh retry on job "
-                    f"{job_id}"
-                )
-            has_earlier = (
-                session.exec(
-                    select(TurnRecord.job_id)
-                    .where(
-                        col(TurnRecord.job_id) == job_id,
-                        col(TurnRecord.session_name) == session_name,
-                        or_(
-                            col(TurnRecord.turn_key) != expected_turn_key,
-                            col(TurnRecord.status) == TurnStatus.COMPLETED,
-                        ),
-                    )
-                    .limit(1)
-                ).first()
-                is not None
-            )
-            if has_earlier:
-                raise JobStateError(
-                    f"Cannot fresh-retry job {job_id}: fresh retry is only allowed on the first "
-                    f"turn of a session (session {session_name!r} already has earlier turns)"
-                )
-            record.al_handle = turn.al_handle
-            session.add(turn)
-            session.exec(delete(StepQueueEntry).where(col(StepQueueEntry.job_id) == job_id))
-            job.desired_state = DesiredState.ACTIVE
-            job.last_error = None
-            job.updated_at = utc_now()
-            session.commit()
-            return StateTransition(previous_state=previous_state, had_error=had_error, job=job)
 
     def create_turn(self, turn: TurnRecord) -> None:
         with self._write_session() as session:

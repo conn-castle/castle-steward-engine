@@ -238,8 +238,8 @@ class QuotaSnapshot(BaseModel):
         Model-specific entries in `by_model` are authoritative for `blocked` (e.g., a model
         covered by credits while the included pool is exhausted stays unblocked), while unlisted
         models inherit `by_agent`. Probe `status`, `reason`, and `reauth_required` come from
-        `by_agent` when present (`reauth_required` is ORed with any model-level flag);
-        `pace_ratio` and `observed_at` fall back to `by_agent` when omitted on the model entry.
+        `by_agent` when present; `pace_ratio` and `observed_at` fall back to `by_agent` when
+        omitted on the model entry.
         """
         agent_reading = self.by_agent.get(spec.agent)
         model_reading = (
@@ -255,7 +255,7 @@ class QuotaSnapshot(BaseModel):
             status=agent_reading.status,
             reason=agent_reading.reason,
             blocked=model_reading.blocked,
-            reauth_required=agent_reading.reauth_required or model_reading.reauth_required,
+            reauth_required=agent_reading.reauth_required,
             pace_ratio=(
                 model_reading.pace_ratio
                 if model_reading.pace_ratio is not None

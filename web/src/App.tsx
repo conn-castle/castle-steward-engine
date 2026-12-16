@@ -1248,8 +1248,8 @@ export function App() {
     [busyAction, openModalState, refreshDevice, selectedJob],
   );
 
-  const handleConfirmAbandon = useCallback(
-    async (deviceId: string, jobId: string) => {
+  const handleConfirmJobAction = useCallback(
+    async (kind: "abandon" | "fresh_retry", deviceId: string, jobId: string) => {
       if (submittingModal) return;
       const dev = devicesRef.current.find((d) => d.id === deviceId);
       if (!dev) return;
@@ -1258,39 +1258,8 @@ export function App() {
       try {
         const updated = await api<JobStatus>(
           "POST",
-          `/api/jobs/${jobId}/abandon`,
-          undefined,
-          dev.baseUrl,
-        );
-        setModal(null);
-        if (selectedDeviceIdRef.current === dev.id && selectedJobIdRef.current === jobId) {
-          setSelectedJob(updated);
-        }
-        await refreshDevice(dev.id);
-        if (selectedDeviceIdRef.current === dev.id && selectedJobIdRef.current === jobId) {
-          await refreshSelectedJob(true);
-        }
-      } catch (err) {
-        setModalError(err instanceof Error ? err.message : String(err));
-      } finally {
-        setSubmittingModal(false);
-      }
-    },
-    [refreshDevice, refreshSelectedJob, submittingModal],
-  );
-
-  const handleConfirmFreshRetry = useCallback(
-    async (deviceId: string, jobId: string) => {
-      if (submittingModal) return;
-      const dev = devicesRef.current.find((d) => d.id === deviceId);
-      if (!dev) return;
-      setSubmittingModal(true);
-      setModalError("");
-      try {
-        const updated = await api<JobStatus>(
-          "POST",
-          `/api/jobs/${jobId}/resume`,
-          { allow_fresh_retry: true } satisfies ResumeRequest,
+          `/api/jobs/${jobId}/${kind === "abandon" ? "abandon" : "resume"}`,
+          kind === "abandon" ? undefined : ({ allow_fresh_retry: true } satisfies ResumeRequest),
           dev.baseUrl,
         );
         setModal(null);
@@ -1706,8 +1675,7 @@ export function App() {
         }
         onAddDevice={handleAddDevice}
         onRemoveDevice={handleRemoveDevice}
-        onConfirmAbandon={handleConfirmAbandon}
-        onConfirmFreshRetry={handleConfirmFreshRetry}
+        onConfirmJobAction={handleConfirmJobAction}
       />
     </>
   );

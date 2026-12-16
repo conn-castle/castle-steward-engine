@@ -44,7 +44,6 @@ from castle_steward_engine.store import (
     SQLITE_BUSY_TIMEOUT_SECONDS,
     Store,
     TurnRecord,
-    _migration_script_info,
     create_sqlite_engine,
     include_name,
 )
@@ -590,15 +589,13 @@ def test_store_sync_evaluations_persists_typed_scores_idempotently(
         with store._engine.begin() as conn:
             conn.exec_driver_sql("UPDATE alembic_version SET version_num = 'c423ef382b57'")
 
-        head_rev = _migration_script_info()[0]
-
         def _fake_batch_upgrade(cfg: Any, _rev: str) -> None:
             conn = cfg.attributes["connection"]
             assert conn.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 0
             ops = Operations(MigrationContext.configure(conn, opts={"render_as_batch": True}))
             with ops.batch_alter_table("jobs") as batch_op:
                 batch_op.add_column(sa.Column("extra_col", sa.String(), nullable=True))
-            conn.exec_driver_sql(f"UPDATE alembic_version SET version_num = '{head_rev}'")
+            conn.exec_driver_sql("UPDATE alembic_version SET version_num = 'c9d0e1f2a3b4'")
 
         monkeypatch.setattr(command, "upgrade", _fake_batch_upgrade)
         store._migrate()

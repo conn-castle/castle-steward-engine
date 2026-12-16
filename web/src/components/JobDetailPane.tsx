@@ -4,7 +4,6 @@ import {
   formatAge,
   humanizeNode,
   jobTitle,
-  latestFailureErrorKind,
   NON_ABANDONABLE,
   PAUSABLE,
   RESUMABLE,
@@ -199,7 +198,7 @@ export function JobDetailPane({
   const jobError = job.last_error || null;
   const transientError = errorBanner && errorBanner !== jobError ? errorBanner : null;
   const needsFreshRetry =
-    latestFailureErrorKind(job, events) === "continuation_acceptance_unknown";
+    job.phase === "failed" && job.last_error_kind === "continuation_acceptance_unknown";
 
   return (
     <section className="detail-pane" aria-label="Job detail">

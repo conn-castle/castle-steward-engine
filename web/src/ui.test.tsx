@@ -16,7 +16,6 @@ import {
   formatTurnCost,
   formatTurnTokens,
   humanizeNode,
-  latestFailureErrorKind,
   SSE_TYPES,
   waitStepLabel,
 } from "./format";
@@ -913,27 +912,6 @@ describe("Markdown and active-wait thread filtering", () => {
         return jsonResponse({}, 404);
       }),
     );
-
-    // latestFailureErrorKind also resolves from events when job.last_error_kind is absent,
-    // and stops at job_resumed so stale failures never trigger recovery.
-    const fallbackJob: JobStatus = { ...deadlockedJob, last_error_kind: null };
-    const failEvent: RunEvent = {
-      seq: 1,
-      ts: "2026-01-01T00:00:00Z",
-      job_id: jobId,
-      type: "job_failed",
-      error: "exit 87",
-      error_kind: "continuation_acceptance_unknown",
-    };
-    const resumeEvent: RunEvent = {
-      seq: 2,
-      ts: "2026-01-01T00:00:01Z",
-      job_id: jobId,
-      type: "job_resumed",
-    };
-    expect(latestFailureErrorKind(fallbackJob, [failEvent])).toBe("continuation_acceptance_unknown");
-    expect(latestFailureErrorKind(fallbackJob, [failEvent, resumeEvent])).toBeNull();
-    expect(latestFailureErrorKind(resumedJob, [failEvent])).toBeNull();
 
     render(<App />);
     const recovery = await screen.findByRole("region", { name: "Fresh session recovery" });

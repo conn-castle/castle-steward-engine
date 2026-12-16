@@ -108,13 +108,12 @@ class NoProviderConversationError(AgentLayerError):
         stdout: str = "",
         stderr: str = "",
         provider_acceptance_unknown: bool = False,
-        provider: str | None = None,
-        al_invocation_id: str | None = None,
     ) -> None:
         super().__init__(message, returncode=returncode, stdout=stdout, stderr=stderr)
         self.provider_acceptance_unknown = provider_acceptance_unknown
-        self.provider = provider
-        self.al_invocation_id = al_invocation_id
+        # Set by turn reservation to bind the failure to the turn that could not be continued.
+        self.provider: str | None = None
+        self.al_invocation_id: str | None = None
 
 
 class WaitDetachedError(EngineError):
