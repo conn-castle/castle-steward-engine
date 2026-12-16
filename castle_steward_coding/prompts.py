@@ -20,6 +20,7 @@ from castle_steward_coding.models import (
     CodeStateBase,
     FindingStatus,
     HumanCodeReview,
+    PrDecisionAction,
     PrRetrospectiveItem,
     PullRequest,
     RepairCause,
@@ -121,7 +122,7 @@ def render_merge_gate_context(
         attempt=len(pr.attempts),
         pr_head_sha=readiness.head_sha if readiness else pr.current.head_sha,
         readiness=readiness,
-        pr_decisions=state.pr_decisions,
+        pr_decisions=[d for d in state.pr_decisions if d.action is not PrDecisionAction.WAIT],
         repair_cause=format_repair_cause,
         prior_verdicts=[
             (index, prior)
