@@ -1,5 +1,5 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
-import { fetchStats, parseCodingStats, safeHref } from "../api";
+import { fetchStats, parseCodingStats } from "../api";
 import {
   formatCost,
   formatDiffStats,
@@ -13,7 +13,7 @@ import {
 } from "../format";
 import type { CodingWorkflowStats, JobStats } from "../types";
 import type { DeviceInfo } from "../view-types";
-import { ExtLinkIcon, WarnIcon } from "./Shared";
+import { PrLink, WarnIcon } from "./Shared";
 
 const WINDOW_HOURS = { "24h": 24, "7d": 24 * 7, "30d": 24 * 30, All: null } as const;
 type WindowKey = keyof typeof WINDOW_HOURS;
@@ -122,25 +122,6 @@ function CodingCells({ coding }: { coding: CodingWorkflowStats | null }) {
   );
 }
 
-function PrLink({ coding }: { coding: CodingWorkflowStats }) {
-  if (coding.pr_url === null && coding.pr_number === null) return null;
-  const label = coding.pr_number === null ? "PR" : `#${coding.pr_number}`;
-  const href = coding.pr_url === null ? null : safeHref(coding.pr_url);
-  if (!href) return <span>{label}</span>;
-  return (
-    <a
-      className="ext-link"
-      href={href}
-      target="_blank"
-      rel="noopener noreferrer"
-      onClick={(e) => e.stopPropagation()}
-    >
-      {label}
-      <ExtLinkIcon />
-    </a>
-  );
-}
-
 export function StatsPane({
   devices,
   group,
@@ -221,7 +202,7 @@ export function StatsPane({
   const summaryTiles = [
     ["Jobs", String(rows.length)],
     ["Cost", formatCost(totalCost)],
-    ["Avg Retro", rated.length ? `${mean(rated).toFixed(1)} · ${rated.length} rated` : DASH],
+    ["Avg Retro", rated.length ? `${mean(rated).toFixed(1)} (N=${rated.length})` : DASH],
     ["Engine time", formatSeconds(rows.reduce((acc, r) => acc + r.job.engine_seconds, 0))],
     ["Human wait", formatSeconds(rows.reduce((acc, r) => acc + r.job.human_wait_seconds, 0))],
   ] as const;
@@ -320,7 +301,7 @@ export function StatsPane({
                       </td>
                       <td className="stat-job">
                         {/* Keyboard entry point; its click bubbles to the row handler. */}
-                        <button type="button" className="stat-title">
+                        <button type="button" className="stat-title" title={jobTitle(job)}>
                           {jobTitle(job)}
                         </button>
                         <div className="stat-meta">

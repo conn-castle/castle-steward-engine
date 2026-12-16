@@ -38,13 +38,12 @@ def _check_commit(context: dict[str, JsonValue]) -> models.VerifiedCommit:
     return models.VerifiedCommit(head_sha=head)
 
 
-def _check_pr(context: dict[str, JsonValue]) -> models.VerifiedPr:
+def _check_pr(context: dict[str, JsonValue]) -> github.ExistingPr:
     ctx = _PrCheckContext.model_validate(context)
     worktree.require_safe_worktree(Path(ctx.checkout))
-    pr_number, head = github.verify_shipped_pr(
+    return github.verify_shipped_pr(
         Path(ctx.checkout), expected_head=ctx.expected_head, expected_pr=ctx.expected_pr
     )
-    return models.VerifiedPr(pr_number=pr_number, head_sha=head)
 
 
 ORCHESTRATOR = Role(

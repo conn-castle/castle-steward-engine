@@ -438,6 +438,7 @@ class PrAttempt(BaseModel):
     model_config = _STATE_MODEL_CONFIG
 
     head_sha: NonBlankStr  # Verified PR head, including any clean base updates
+    url: NonBlankStr | None = None
     readiness: PrReadiness | None = None  # GitHub check/mergeability snapshot for this shipment
     context_ref: _NonEmptyStr | None = None  # Workspace-relative mirror path for merge-gate context
     verdict: MergeGateDecision | None = None  # merge_gate decision for this shipment
@@ -457,11 +458,22 @@ class PullRequest(BaseModel):
     def current(self) -> PrAttempt:
         return self.attempts[-1]
 
+    @property
+    def url(self) -> str | None:
+        for attempt in reversed(self.attempts):
+            if attempt.readiness:
+                return attempt.readiness.url
+            if attempt.url:
+                return attempt.url
+        return None
+
     @classmethod
-    def ship(cls, existing: PullRequest | None, *, number: int, head_sha: str) -> PullRequest:
+    def ship(
+        cls, existing: PullRequest | None, *, number: int, head_sha: str, url: str | None = None
+    ) -> PullRequest:
         if existing is not None and existing.number != number:
             raise ValueError(f"Cannot change PR number from #{existing.number} to #{number}")
-        attempt = PrAttempt(head_sha=head_sha)
+        attempt = PrAttempt(head_sha=head_sha, url=url)
         attempts = (attempt,) if existing is None else (*existing.attempts, attempt)
         return cls(number=number, attempts=attempts, updates=existing.updates if existing else ())
 
@@ -558,15 +570,6 @@ class VerifiedCommit(BaseModel):
 
     model_config = _STATE_MODEL_CONFIG
 
-    head_sha: NonBlankStr
-
-
-class VerifiedPr(BaseModel):
-    """Verified open non-draft GitHub PR captured by the `pr` completion check."""
-
-    model_config = _STATE_MODEL_CONFIG
-
-    pr_number: StrictInt = Field(gt=0)
     head_sha: NonBlankStr
 
 

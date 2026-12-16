@@ -636,7 +636,7 @@ def verify_shipped_pr(
     *,
     expected_head: str,
     expected_pr: int | None = None,
-) -> tuple[int, str]:
+) -> ExistingPr:
     """Verify clean checkout at `expected_head` and an open non-draft PR on GitHub at that SHA."""
     try:
         _require_clean_checkout(checkout)
@@ -661,7 +661,7 @@ def verify_shipped_pr(
             f"PR #{pr_number} head {remote_head!r} does not match expected commit "
             f"{expected_head!r}; push {expected_head} to the PR branch"
         )
-    return pr_number, remote_head
+    return ExistingPr(number=pr_number, head=remote_head, url=pr.url, updates=())
 
 
 def sync_base_updates(checkout: Path, previous: str, live: PrReadiness) -> tuple[BaseUpdate, ...]:
@@ -773,7 +773,8 @@ def request_base_update(
 
 class ExistingPr(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
-    number: StrictInt
+    number: StrictInt = Field(gt=0)
+    url: NonBlankStr
     head: NonBlankStr
     updates: tuple[BaseUpdate, ...]
 
@@ -824,7 +825,7 @@ def probe_ship_pr(
         if is_ancestor(checkout, remote_head, expected_head):
             return None  # The local branch has unpublished commits.
         updates = sync_base_updates(checkout, expected_head, _eval_readiness(pr, expected_head))
-    return ExistingPr(number=pr_number, head=remote_head, updates=updates)
+    return ExistingPr(number=pr_number, head=remote_head, url=pr.url, updates=updates)
 
 
 def _view_pr(

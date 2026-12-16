@@ -410,11 +410,11 @@ def add_ship_stage[S: models.ShipStateBase](g: Graph[S]) -> None:
     g.agent(
         "ship_pr",
         role=CODER,
-        expects=models.VerifiedPr,
+        expects=github.ExistingPr,
         check="pr",
         ask=_ship_pr_turn,
         then=lambda s, r: {
-            "pr": models.PullRequest.ship(s.pr, number=r.pr_number, head_sha=r.head_sha),
+            "pr": models.PullRequest.ship(s.pr, number=r.number, head_sha=r.head, url=r.url),
             **final_diff_update(s),
         },
         summary=summaries.ship_pr,

@@ -1,7 +1,36 @@
 import { Fragment } from "react";
-import { safeHref } from "../api";
-import { relativeDisplayPath } from "../format";
-import type { JobStatus, Reference } from "../types";
+import { parseCodingStats, safeHref } from "../api";
+import { formatCost, relativeDisplayPath } from "../format";
+import type { CodingWorkflowStats, JobSummary, JobStatus, Reference } from "../types";
+
+export function JobCostAndPr({ job }: { job: JobSummary }) {
+  const coding = parseCodingStats(job.workflow_stats);
+  return (
+    <>
+      {job.cost_usd != null && <span className="job-cost" title="Total cost">{formatCost(job.cost_usd)}</span>}
+      {coding && <PrLink coding={coding} />}
+    </>
+  );
+}
+
+export function PrLink({ coding }: { coding: CodingWorkflowStats }) {
+  if (coding.pr_url === null && coding.pr_number === null) return null;
+  const label = coding.pr_number === null ? "PR" : `#${coding.pr_number}`;
+  const href = coding.pr_url === null ? null : safeHref(coding.pr_url);
+  if (!href) return <span>{label}</span>;
+  return (
+    <a
+      className="ext-link"
+      href={href}
+      target="_blank"
+      rel="noopener noreferrer"
+      onClick={(e) => e.stopPropagation()}
+    >
+      {label}
+      <ExtLinkIcon />
+    </a>
+  );
+}
 
 export function ExtLinkIcon() {
   return (

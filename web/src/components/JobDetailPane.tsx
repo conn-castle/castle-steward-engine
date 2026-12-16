@@ -7,7 +7,6 @@ import {
   NON_ABANDONABLE,
   PAUSABLE,
   RESUMABLE,
-  shortId,
 } from "../format";
 import type {
   JobStatus,
@@ -19,7 +18,7 @@ import type {
 } from "../types";
 import type { DeviceInfo, WaitDraft } from "../view-types";
 import { DagSvg } from "./DagSvg";
-import { CopyIcon, PhasePill, WarnIcon } from "./Shared";
+import { CopyIcon, JobCostAndPr, PhasePill, WarnIcon } from "./Shared";
 import { TimelineThread, WarningsPanel } from "./Timeline";
 import { WaitDock } from "./WaitDock";
 
@@ -289,18 +288,17 @@ export function JobDetailPane({
         </div>
         <div className="detail-meta">
           <PhasePill phase={job.phase} />
-          <span>{job.group}</span>
+          <JobCostAndPr job={job} />
+          <span title={job.workflow}>{job.group}</span>
           <span className="device-tag" title={`Running on ${device.name} (${device.status})`}>
             <span className={`dev-dot ${devDotClass}`} />
             {device.name}
           </span>
-          <span>{job.workflow}</span>
           {showCheckout && (
             <span className="detail-checkout" title={checkoutPath}>
               {checkoutName}
             </span>
           )}
-          <span className="detail-id">{shortId(job.job_id)}</span>
           {warnCount > 0 && (
             <button
               type="button"
@@ -311,7 +309,7 @@ export function JobDetailPane({
               <WarnIcon /> {warnCount} warning{warnCount === 1 ? "" : "s"}
             </button>
           )}
-          <span>updated {formatAge(job.updated_at)}</span>
+          <span title={job.updated_at}>{formatAge(job.updated_at)}</span>
         </div>
         <div className="copy-id-status" role="status">
           {copyStatus}

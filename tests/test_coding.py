@@ -744,16 +744,16 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
                 " · Reviewers: opus_high (opus high), muse (muse-wonder-1.0 high)"
             ],
             "record_baseline": [f"base `{baseline_sha[:7]}`"],
-            "implement": [f"{first} · `1f +1/-0`"],
+            "implement": [f"{first} · `1 file, +1 / -0`"],
             "review_code": [*["**Changes requested** · 1 blocking"] * 2, *["**Approved**"] * 2],
             "collect_code_reviews": ["0/2 approved · 2 blocking", "2/2 approved"],
-            "address_review": ["2 fixed · 0 deferred · 0 disagreed"],
-            "simplify_gate": ["`1f +1/-0` (1 added vs >50) · skipped"],
-            "ship_pr": [f"{head} · PR #42"],  # No readiness check has reported the PR URL yet
+            "address_review": ["2 fixed · 0 deferred · 0 disagreed · `1 file, +1 / -1`"],
+            "simplify_gate": ["`1 file, +1 / -0` (1 added vs >50) · skipped"],
+            "ship_pr": [head],
             "check_readiness": ["**Ready**"],
             "merge_gate": ["**merge**"],
             "merge_exact_head": [f"**Merged** · {head}"],
-            "verify_merge": ["`1f +1/-0` · 2 commits"],
+            "verify_merge": ["`1 file, +1 / -0` · 2 commits"],
             "pr_retrospective": ["**astra_medium**", "**neon_medium**"],
             "cleanup": ["cleaned `feat/task`"],
         }
@@ -769,8 +769,15 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
             label="Finding dispositions (2)",
             body="\n".join(f"- `{i}` **fixed**" for i in finding_ids),
         )
+        for job in (eng.inspect(jid), eng.store.list_jobs()[0]):
+            stats = CodingWorkflowStats.model_validate(job.workflow_stats)
+            assert (stats.pr_number, stats.pr_url) == (42, "https://example.test/pr/42")
         pr_url = AnyHttpUrl("https://example.test/pr/42")
-        assert d["check_readiness"][0].links == (waits.Link(url=pr_url, label="PR #42"),)
+        assert (
+            d["ship_pr"][0].links
+            == d["check_readiness"][0].links
+            == (waits.Link(url=pr_url, label="PR #42"),)
+        )
         assert d["verify_merge"][0].links == (waits.Link(url=pr_url, label="PR #42 merged"),)
         assert d["merge_gate"][0] == NodeSummary(
             summary="**merge**",
@@ -1249,7 +1256,8 @@ def test_readiness_blocked_pending_transition_and_git_failure_validation(
         "_view_pr",
         lambda _c, _n=None, **_kw: coding_github._PrView.model_validate(base_pr),
     )
-    assert verify_shipped_pr(repo, expected_head=sha, expected_pr=11) == (11, sha)
+    verified = verify_shipped_pr(repo, expected_head=sha, expected_pr=11)
+    assert (verified.number, verified.head, verified.url) == (11, sha, base_pr["url"])
     for override, pattern in (
         ({"isDraft": True}, "draft"),
         ({"state": "CLOSED"}, "expected OPEN"),
@@ -2464,9 +2472,9 @@ def test_ship_merge_after_merging_main_and_empty_feedback_summaries(
         d = _node_summaries(eng, jid)
         assert [s.summary for s in d["resolve_pr_feedback"]] == [
             "no comment replies",
-            f"`{head}` · `2f +20/-0`",
+            f"`{head}` · `2 files, +20 / -0`",
         ]
-        assert d["verify_merge"][0].summary == "`1f +1/-0` · 2 commits"
+        assert d["verify_merge"][0].summary == "`1 file, +1 / -0` · 2 commits"
 
 
 def test_pr_resolution_submission_validation(tmp_path: Path) -> None:
@@ -2791,7 +2799,7 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
                 },
             },
             {
-                "summary": "1 fixed · 0 deferred · 0 disagreed",
+                "summary": "1 fixed · 0 deferred · 0 disagreed · `1 file, +1 / -1`",
                 "details": {
                     "label": "PR comment dispositions (1)",
                     "body": f"- {thread} **fixed**",
@@ -3066,7 +3074,9 @@ def test_human_code_review_skip_approve_and_comments_follow_up(
             assert all(not c.is_continue for c in orch_calls)
             d = _node_summaries(eng, jid)
             assert d["address_human_review"] == [
-                NodeSummary(summary=f"`{heads[1][:7]}`", body="Renamed variable")
+                NodeSummary(
+                    summary=f"`{heads[1][:7]}` · `1 file, +1 / -1`", body="Renamed variable"
+                )
             ]
             yes_no = {True: "yes", False: "no"}
             assert d["triage_human_follow_up"][0].summary == (
@@ -3075,7 +3085,7 @@ def test_human_code_review_skip_approve_and_comments_follow_up(
             )
             # The simplify gate measures only the initial revision, not the follow-up re-review.
             assert [s.summary for s in d["simplify_gate"]] == [
-                "`1f +1/-0` (1 added vs >50) · skipped",
+                "`1 file, +1 / -0` (1 added vs >50) · skipped",
                 "skipped (runs only on the first revision)",
             ][: 1 + needs_cr]
 
@@ -3799,11 +3809,11 @@ def test_simplify_pass_threshold_and_behavior(tmp_path: Path) -> None:
     assert (trim.commit_count, trim.stage1_review_rounds) == (3, 2)
     assert (trim.stage1_findings.blocking, trim.stage1_findings.fixed) == (1, 1)
     assert recorded == {
-        "small": ["`1f +50/-120` (50 added vs >50) · skipped"],
-        "noop": ["`1f +51/-0` (51 added vs >50) · → simplify", "unchanged"],
+        "small": ["`1 file, +50 / -120` (50 added vs >50) · skipped"],
+        "noop": ["`1 file, +51 / -0` (51 added vs >50) · → simplify", "unchanged"],
         "trim": [
-            "`2f +60/-0` (60 added vs >50) · → simplify",
-            "`2f +60/-0` → `2f +31/-0` (-29 lines)",
+            "`2 files, +60 / -0` (60 added vs >50) · → simplify",
+            "`1 file, +1 / -30`",
         ],
     }
 
@@ -4675,7 +4685,7 @@ def test_manual_setup_runs_exact_team_without_coordination_or_substitution(
         assert summaries2["resolve_setup"][0].summary is not None
         assert "Simplify: off" in summaries2["resolve_setup"][0].summary
         assert summaries2["simplify_gate"] == [
-            NodeSummary(summary="`1f +1/-0` · skipped (no simplifier assigned)")
+            NodeSummary(summary="`1 file, +1 / -0` · skipped (no simplifier assigned)")
         ]
         state = CodeState.model_validate(done.state)
         assert state.assignment is not None and state.review_failures == []

@@ -381,14 +381,14 @@ function TimelineRow({
           )}
           <span className="tl-chip model">{formatAgentModel(item.agent)}</span>
           <span className={`tl-chip outcome ${tone}`}>{outcomeText}</span>
-          {costInfo && (
-            <span className="tl-chip cost" title={costInfo.title}>
-              {costInfo.label}
-            </span>
-          )}
           {tokenInfo && (
-            <span className="tl-chip tokens" title={tokenInfo.title}>
-              {tokenInfo.label}
+            <span
+              className="tl-chip cost"
+              title={`${costInfo?.title ?? "Cost unavailable"}
+${tokenInfo.label}
+${tokenInfo.title}`}
+            >
+              {costInfo?.label ?? "Cost unavailable"}
             </span>
           )}
           <NodeSummaryView summary={item.summary} job={job} onViewArtifact={onViewArtifact} />
