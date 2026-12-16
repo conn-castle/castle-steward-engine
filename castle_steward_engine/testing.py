@@ -116,25 +116,18 @@ class FakeAgentLayer:
     ) -> None:
         self._workflows = workflows
         self._handler = handler
-        pricing = AgentPricing(kind="provider_reported", provider_reported=True)
         self._available = (
             dict(available_agents)
             if available_agents is not None
             else {
-                "codex": AvailableAgent(
-                    agent="codex",
-                    pricing=pricing,
-                    default_model="gpt-test",
+                name: AvailableAgent(
+                    agent=name,
+                    default_model=model,
+                    pricing=AgentPricing(kind="provider_reported", provider_reported=True),
                     session_mcp=True,
                     session_skills=True,
-                ),
-                "claude": AvailableAgent(
-                    agent="claude",
-                    pricing=pricing,
-                    default_model="opus-test",
-                    session_mcp=True,
-                    session_skills=True,
-                ),
+                )
+                for name, model in (("codex", "gpt-test"), ("claude", "opus-test"))
             }
         )
         self._quota = quota

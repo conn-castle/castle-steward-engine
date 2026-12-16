@@ -84,15 +84,9 @@ def _resolve_config(
     )
     checkout, available = prepare_checkout_and_available(state.input.checkout, job)
     # Check every potential selection before quota routing or best-effort evaluation.
-    profiles = config.routing.profiles
-    candidates = (
-        []
-        if state.is_manual_setup()
-        else [profiles.entry(name) for name in type(profiles).model_fields]
-    )
-    if isinstance(state, models.ShipStateBase):
-        candidates.extend(retrospective.RATERS)
-    for _, spec in candidates:
+    profiles = () if state.is_manual_setup() else config.routing.profiles
+    raters = retrospective.RATERS if isinstance(state, models.ShipStateBase) else ()
+    for _, spec in (*profiles, *raters):
         agent = available.get(spec.agent)
         if agent is not None and agent.session_mcp:
             resolve_agent(spec, available)

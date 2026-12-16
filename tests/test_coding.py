@@ -113,12 +113,12 @@ from castle_steward_engine import (
 )
 from castle_steward_engine.mcp_server import SessionToolHost
 from castle_steward_engine.testing import FakeAgentLayer, FakeTurnContext, FakeTurnOutcome
-from tests.conftest import REPORTED_PRICING
 from tests.conftest import commit as _commit
 from tests.conftest import git as _git
 from tests.conftest import init_repo as _init_repo
 from tests.conftest import init_repo_with_origin as _init_repo_with_origin
 from tests.conftest import init_worktree as _init_worktree
+from tests.conftest import priced_agent
 
 pytestmark = pytest.mark.usefixtures("isolate_git_env")
 _ASSESS_LOW: dict[str, Any] = {
@@ -128,15 +128,14 @@ _ASSESS_LOW: dict[str, Any] = {
 }
 
 _ALL_AGENTS: dict[str, AvailableAgent] = {
-    "antigravity": AvailableAgent(pricing=REPORTED_PRICING, agent="antigravity", session_mcp=True),
-    "claude": AvailableAgent(
-        pricing=REPORTED_PRICING, agent="claude", default_model="opus", session_mcp=True
-    ),
-    "codex": AvailableAgent(
-        pricing=REPORTED_PRICING, agent="codex", default_model="gpt-6.3-astra", session_mcp=True
-    ),
+    "antigravity": priced_agent(agent="antigravity"),
+    "claude": priced_agent(agent="claude", default_model="opus"),
+    "codex": priced_agent(agent="codex", default_model="gpt-6.3-astra"),
     "muse": AvailableAgent(
-        pricing=REPORTED_PRICING, agent="muse", default_model="muse-wonder-1.0", session_mcp=True
+        agent="muse",
+        default_model="muse-wonder-1.0",
+        session_mcp=True,
+        pricing=AgentPricing(kind="estimated_api_equivalent", models=("muse-wonder-1.0",)),
     ),
 }
 
@@ -507,13 +506,8 @@ def test_setup_rejects_unpriced_profiles_before_coordination(
     else:
         config = {"routing": {"profiles": {profile: unpriced}}}
         workflow, inputs = "code", _base_input(repo, config=config)
-    pricing = AgentPricing(kind="estimated_api_equivalent", models=("muse-wonder-1.0",))
-    agents = dict(_ALL_AGENTS)
-    agents["muse"] = agents["muse"].model_copy(update={"pricing": pricing})
     al = _fake_al(
-        lambda _: None,
-        available_agents=agents,
-        quota=QuotaSnapshot(by_agent={"muse": QuotaReading(blocked=True)}),
+        lambda _: None, quota=QuotaSnapshot(by_agent={"muse": QuotaReading(blocked=True)})
     )
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
         jid = eng.start(workflow, inputs).job_id
@@ -530,9 +524,7 @@ def test_setup_filters_session_mcp_and_idempotent_already_merged_replay(
         lambda _c: None,
         available_agents={
             "legacy": AvailableAgent(agent="legacy", session_mcp=False),
-            "codex": AvailableAgent(
-                pricing=REPORTED_PRICING, agent="codex", default_model="m1", session_mcp=True
-            ),
+            "codex": _ALL_AGENTS["codex"],
         },
     )
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
