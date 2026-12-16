@@ -6,6 +6,7 @@ agent's submission).
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,8 @@ from pydantic import AnyHttpUrl
 from castle_steward_coding import github, models, routing, tools
 from castle_steward_coding.roles import replace_latest_revision, revision_of, setup_of
 from castle_steward_engine import AgentSpec, DetailSection, NodeSummary, waits
+
+logger = logging.getLogger(__name__)
 
 
 def _summary(*parts: str | None, **fields: Any) -> NodeSummary:
@@ -27,7 +30,22 @@ def _sha(sha: str) -> str:
 
 
 def _diff(diff: github.DiffStats) -> str:
-    return f"`{diff.files}f +{diff.added}/-{diff.deleted}`"
+    return f"`{_plural(diff.files, 'file')}, +{diff.added} / -{diff.deleted}`"
+
+
+def _changes(
+    state: models.WorkflowState, base: str, head: str | None = None, *, show_head: bool = False
+) -> str | None:
+    try:
+        if head is None:
+            head = github.head_sha(state.workdir)
+        if base == head:
+            return None
+        diff = _diff(github.diff_stats(state.workdir, base, head))
+    except github.GitHubError as exc:
+        logger.warning("Cannot summarize changes from %s in %s: %s", base, state.workdir, exc)
+        diff = "diff unavailable"
+    return f"{_sha(head)} · {diff}" if show_head and head else diff
 
 
 def _count(count: int, noun: str) -> str | None:
@@ -58,27 +76,25 @@ def _reasons(label: str, reasons: Sequence[str]) -> dict[str, Any]:
     return {"body": _bullets(reasons) or None}
 
 
-def _pr_summary(
-    pr: models.PullRequest | None, label: str, *parts: str | None, **fields: Any
-) -> NodeSummary:
+def _pr_summary(url: str | None, label: str, *parts: str | None, **fields: Any) -> NodeSummary:
     """Summarize with the PR as a link when its URL is known, else as headline text."""
-    attempts = pr.attempts if pr is not None else ()
-    urls = (a.readiness.url for a in reversed(attempts) if a.readiness and a.readiness.url)
-    url = next(urls, "")
     # `Link.url` accepts nothing else, and a malformed URL must not cost the node its summary.
-    if not url.startswith(("http://", "https://")):
+    if not url or not url.startswith(("http://", "https://")):
         return _summary(*parts, label, **fields)
     return _summary(*parts, links=(waits.Link(url=AnyHttpUrl(url), label=label),), **fields)
 
 
 def _dispositions(
-    label: str, rows: Sequence[tuple[str, tools.FindingResponse | tools.PrCommentResponse]]
+    label: str,
+    rows: Sequence[tuple[str, tools.FindingResponse | tools.PrCommentResponse]],
+    changes: str | None,
 ) -> NodeSummary | None:
     if not rows:
-        return None
+        return _summary(changes) if changes else None
     given = [response.disposition for _, response in rows]
     return _summary(
         *(f"{given.count(d)} {d}" for d in ("fixed", "deferred", "disagreed")),
+        changes,
         details=_section(
             label,
             [
@@ -148,8 +164,7 @@ def record_baseline(_state: models.CodeStateBase, update: dict[str, Any]) -> Nod
 
 
 def implement(state: models.CodeStateBase, result: models.VerifiedCommit) -> NodeSummary:
-    diff = github.diff_stats(state.workdir, state.revisions[0].base_sha, result.head_sha)
-    return _summary(_sha(result.head_sha), _diff(diff))
+    return _summary(_changes(state, state.revisions[0].base_sha, result.head_sha, show_head=True))
 
 
 def review_code(item: models.CodeReviewItem, result: tools.CodeReviewFindings) -> NodeSummary:
@@ -185,10 +200,11 @@ def collect_code_reviews(state: models.WorkflowState, _update: dict[str, Any]) -
 
 
 def address_review(
-    _state: models.WorkflowState, result: tools.ReviewResponseSubmission
+    state: models.WorkflowState, result: tools.ReviewResponseSubmission
 ) -> NodeSummary | None:
     rows = [(f"`{response.finding_id}`", response) for response in result.responses]
-    return _dispositions("Finding dispositions", rows)
+    changes = _changes(state, revision_of(state).head_sha)
+    return _dispositions("Finding dispositions", rows, changes)
 
 
 def simplify_gate(state: models.CodeStateBase, update: dict[str, Any]) -> NodeSummary:
@@ -209,20 +225,13 @@ def simplify_gate(state: models.CodeStateBase, update: dict[str, Any]) -> NodeSu
 
 
 def simplify_pass(state: models.CodeStateBase, result: models.VerifiedCommit) -> NodeSummary:
-    rev = state.revisions[0]
-    before = rev.pre_simplify_diff
-    assert before is not None
-    if result.head_sha == rev.pre_simplify_sha:
-        return _summary("unchanged")
-    after = github.diff_stats(state.workdir, rev.base_sha, result.head_sha)
-    delta = after.total - before.total
-    sign = "+" if delta > 0 else ""
-    return _summary(f"{_diff(before)} → {_diff(after)} ({sign}{_plural(delta, 'line')})")
+    changes = _changes(state, revision_of(state).head_sha, result.head_sha)
+    return _summary(changes or "unchanged")
 
 
 def address_human_review(state: models.CodeState, result: tools.HumanReviewResponse) -> NodeSummary:
-    head = github.head_sha(state.workdir)
-    return _summary(_sha(head) if head != state.head else "no new commits", body=result.summary)
+    changes = _changes(state, revision_of(state).head_sha, show_head=True)
+    return _summary(changes or "no new commits", body=result.summary)
 
 
 def triage_human_follow_up(
@@ -241,8 +250,8 @@ def triage_human_follow_up(
 # --- Ship stage ---
 
 
-def ship_pr(state: models.ShipStateBase, result: models.VerifiedPr) -> NodeSummary:
-    return _pr_summary(state.pr, f"PR #{result.pr_number}", _sha(result.head_sha))
+def ship_pr(_state: models.ShipStateBase, result: github.ExistingPr) -> NodeSummary:
+    return _pr_summary(result.url, f"PR #{result.number}", _sha(result.head))
 
 
 def post_pr_replies(_state: models.ShipStateBase, update: dict[str, Any]) -> NodeSummary:
@@ -266,7 +275,7 @@ def check_readiness(state: models.ShipStateBase, update: dict[str, Any]) -> Node
     settled = readiness.ready and not readiness.pending
     open_comments = len(state.open_pr_comments(update["pr_comments"]))
     return _pr_summary(
-        pr,
+        pr.url,
         f"PR #{readiness.pr_number}",
         f"**{status}**",
         _plural(open_comments, "open comment") if open_comments else None,
@@ -300,13 +309,10 @@ def merge_gate(state: models.ShipStateBase, result: tools.MergeGateDecision) -> 
 def resolve_pr_feedback(
     state: models.ShipStateBase, result: tools.PrResolutionSubmission
 ) -> NodeSummary | None:
+    assert state.pr is not None
+    changes = _changes(state, state.pr.current.head_sha, show_head=not result.responses)
     if not result.responses:
-        head = github.head_sha(state.workdir)
-        assert state.pr is not None
-        prior_head = state.pr.current.head_sha
-        if head == prior_head:
-            return _summary("no comment replies")
-        return _summary(_sha(head), _diff(github.diff_stats(state.workdir, prior_head, head)))
+        return _summary(changes or "no comment replies")
 
     comments = {c.id: c for c in state.pr_comments}
     rows = []
@@ -314,7 +320,7 @@ def resolve_pr_feedback(
         c = comments[response.comment_id]
         ident = f"[{c.id}]({c.url})" if c.url else f"`{c.id}`"
         rows.append((f"{ident} @{c.author}" + (f" `{c.location}`" if c.location else ""), response))
-    return _dispositions("PR comment dispositions", rows)
+    return _dispositions("PR comment dispositions", rows, changes)
 
 
 def merge_exact_head(_state: models.ShipStateBase, update: dict[str, Any]) -> NodeSummary:
@@ -332,7 +338,7 @@ def merge_exact_head(_state: models.ShipStateBase, update: dict[str, Any]) -> No
 def verify_merge(_state: models.ShipStateBase, update: dict[str, Any]) -> NodeSummary:
     pr: models.PullRequest = update["pr"]
     commits = _plural(update["commit_count"], "commit")
-    return _pr_summary(pr, f"PR #{pr.number} merged", _diff(update["final_diff"]), commits)
+    return _pr_summary(pr.url, f"PR #{pr.number} merged", _diff(update["final_diff"]), commits)
 
 
 def cleanup(_state: models.ShipStateBase, update: dict[str, Any]) -> NodeSummary | None:

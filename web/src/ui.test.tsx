@@ -53,6 +53,7 @@ const jobSummaryDefaults = {
 
 const jobDefaults = {
   ...jobSummaryDefaults,
+  workflow_stats: null,
   target_path: null,
   diff: null,
   next_nodes: [],
@@ -1355,7 +1356,7 @@ describe("Statistics pane", () => {
     stats[0].evaluations = [rating("astra", 8), rating("neon", 10)];
     stats[0].evaluations[0].scores.value = 6;
     stats[1].evaluations = [rating("astra", 6), { ...rating("other", 1), kind: "other" }];
-    const listed = { ...stats[4], pending_waits: [] };
+    const listed = { ...stats[4], pending_waits: [], cost_usd: 3.25, workflow_stats: { ...coding } };
     const statsUrls: string[] = [];
     let failStats = false;
     vi.stubGlobal(
@@ -1374,13 +1375,20 @@ describe("Statistics pane", () => {
           return failStats ? jsonResponse({ error: "boom" }, 500) : jsonResponse({ stats });
         }
         if (url.endsWith("/events?after_seq=0&limit=2000")) return jsonResponse({ events: [] });
-        const job = stats.find((s) => url === `/api/jobs/${s.job_id}`);
-        return job ? jsonResponse({ ...listed, ...job }) : jsonResponse({}, 404);
+        const job = [listed, ...stats].find((s) => url === `/api/jobs/${s.job_id}`);
+        return job ? jsonResponse({ ...job, pending_waits: [] }) : jsonResponse({}, 404);
       }),
     );
 
     render(<App />);
     await waitFor(() => expect(screen.getByRole("heading", { name: "In flight" })).toBeTruthy());
+    const list = within(screen.getByRole("region", { name: "Job list" }));
+    expect(list.getByText("code · 00000005")).toBeTruthy();
+    expect(list.queryByText("$3.25")).toBeNull();
+    expect(list.queryByText("#42")).toBeNull();
+    const detail = within(screen.getByRole("region", { name: "Job detail" }));
+    expect(detail.getByText("$3.25")).toBeTruthy();
+    expect(detail.getByRole("link", { name: "#42" }).getAttribute("href")).toBe(coding.pr_url);
     const toggle = screen.getByRole("button", { name: "Statistics" });
     expect(toggle.getAttribute("aria-pressed")).toBe("false");
     fireEvent.click(toggle);
@@ -1395,6 +1403,7 @@ describe("Statistics pane", () => {
     expect(screen.getByText("Failed", { selector: ".stats-count" }).textContent).toBe("Failed1");
 
     const shipped = rows[4];
+    expect(within(shipped).getByRole("button", { name: "Shipped" }).title).toBe("Shipped");
     for (const text of [
       "2m 5s", "1h", "2 planned · 1 esc", "$1.50", "high", "gpt-6.2-sol",
       "3 blk / 1 non-blk", "2 fix · 1 def · 0 dis · 1 open", "3f +120/-4",
@@ -1405,7 +1414,7 @@ describe("Statistics pane", () => {
     expect(within(rows[3]).queryByRole("link", { name: "#42" })).toBeNull();
     expect(within(rows[3]).getByText("#42")).toBeTruthy();
     expect(within(rows[2]).getAllByText("\u2014")).toHaveLength(6);
-    expect(screen.getByText("7.4 · 2 rated")).toBeTruthy();
+    expect(screen.getByText("7.4 (N=2)")).toBeTruthy();
     expect(rows[3].querySelector("summary")?.textContent).toBe("6.0 · 1/2 raters");
     const details = shipped.querySelector("details")!;
     details.scrollIntoView = vi.fn();
@@ -1567,8 +1576,8 @@ describe("Timeline richness", () => {
         cost_kind: "estimated_api_equivalent",
       }),
     ).toEqual({
-      label: "~$0.00",
-      title: "Estimated API-equivalent cost ($0.0042) · model: opus",
+      label: "$0.00",
+      title: "Estimated API-equivalent cost ($0.0042)",
     });
     expect(formatCodeCommentLocation({ path: "src/a.ts", start_line: 10, end_line: 12, side: "new", body: "x" })).toBe(
       "src/a.ts:10-12 (new)",
@@ -1595,6 +1604,7 @@ describe("Timeline richness", () => {
       push({ type: "step_completed", node, summary });
     };
 
+    step("implement", { summary: "`abc1234` · `2 files, +12 / -4`" });
     step("check_readiness", {
       summary: "**Not ready** · 2 open comments",
       body: "- check `ci` failed",
@@ -1658,6 +1668,7 @@ describe("Timeline richness", () => {
     const row = (label: string) => screen.getByText(label).closest<HTMLElement>(".tl-step, .tl-card")!;
 
     // Step: inline Markdown headline, sanitized links beside it, and a Markdown body below.
+    expect(within(row("Implement")).getByText("2 files, +12 / -4")).toBeTruthy();
     const readiness = row("Check readiness");
     expect(readiness.querySelector(".tl-inline-md strong")?.textContent).toBe("Not ready");
     expect(within(readiness).getByRole("link", { name: "PR #7" }).getAttribute("href")).toBe("https://github.com/o/r/pull/7");
@@ -1665,13 +1676,19 @@ describe("Timeline richness", () => {
     expect(readiness.querySelector(".tl-node-body .tl-node-text code")?.textContent).toBe("ci");
     // Turn: cost and tokens, headline, body, artifact link, and a collapsible Markdown section.
     const gate = row("Merge gate");
-    expect(within(gate).getByText("$0.12")).toBeTruthy();
-    expect(within(gate).getByText("1k in (80% cached) · 100 out")).toBeTruthy();
+    const cost = within(gate).getByText("$0.12");
+    expect(cost.title).toContain("1k in (80% cached) · 100 out");
+    expect(cost.title.match(/opus/g)).toHaveLength(1);
+    const disclosure = cost.closest("details")!;
+    expect(disclosure.open).toBe(false);
+    fireEvent.click(cost);
+    expect(disclosure.open).toBe(true);
+    expect(disclosure.textContent).toContain("800 cached");
     expect(gate.querySelector(".tl-card-meta .tl-inline-md strong")?.textContent).toBe("request changes");
     expect(gate.querySelector(".tl-node-text code")?.textContent).toBe("head");
     fireEvent.click(within(gate).getByRole("button", { name: "Merge gate context" }));
     expect(onViewArtifact).toHaveBeenCalledWith("merge-context-a1.md", "Merge gate context");
-    const section = gate.querySelector<HTMLElement>("details.tl-details")!;
+    const section = within(gate).getByText("PR comment dispositions (2)").closest("details")!;
     expect(section.querySelector("summary")?.textContent).toBe("PR comment dispositions (2)");
     expect(section.querySelectorAll(".tl-details-body li")).toHaveLength(2);
     expect(within(section).getByRole("link", { name: "thread-1" }).getAttribute("href")).toBe("https://github.com/o/r/pull/7#r1");

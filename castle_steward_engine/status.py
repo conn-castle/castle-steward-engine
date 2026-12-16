@@ -120,6 +120,7 @@ class JobSummary(BaseModel):
 
 
 class JobStatus(JobSummary):
+    workflow_stats: dict[str, JsonValue] | None = None
     target_path: str | None = None
     diff: CodeDiff | None = None
     next_nodes: list[str] = Field(default_factory=list)

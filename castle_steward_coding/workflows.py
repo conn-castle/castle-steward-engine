@@ -211,14 +211,6 @@ def coding_stats(state: models.WorkflowState) -> models.CodingWorkflowStats:
     stage1 = state.revisions[0] if state.revisions else None
     ship_state = state if isinstance(state, models.ShipStateBase) else None
     pr = ship_state.pr if ship_state is not None else None
-    pr_url = next(
-        (
-            a.readiness.url
-            for a in (reversed(pr.attempts) if pr else ())
-            if a.readiness and a.readiness.url.strip()
-        ),
-        None,
-    )
     return models.CodingWorkflowStats(
         difficulty=difficulty,
         coder_model=state.assignment.coder.model if state.assignment else None,
@@ -227,7 +219,7 @@ def coding_stats(state: models.WorkflowState) -> models.CodingWorkflowStats:
         stage1_findings=_finding_counts(state),
         stage3_fix_rounds=ship_state.pr_fix_rounds if ship_state is not None else 0,
         pr_number=pr.number if pr is not None else None,
-        pr_url=pr_url,
+        pr_url=pr.url if pr else None,
         pr_merged=bool(pr and pr.current.merge and pr.current.merge.status == "merged"),
         pr_comments=_pr_comment_counts(ship_state)
         if ship_state is not None

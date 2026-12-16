@@ -358,6 +358,11 @@ function TimelineRow({
     const showErr = Boolean(item.error && item.status !== "cancelled");
     const costInfo = formatTurnCost(item.usage);
     const tokenInfo = formatTurnTokens(item.usage);
+    const usageDetails = tokenInfo && [
+      costInfo?.title ?? "Cost unavailable",
+      tokenInfo.label,
+      tokenInfo.title,
+    ].join("\n");
     return (
       <div className={`tl-card ${tone}`} title={item.node}>
         <div className="tl-card-head">
@@ -381,15 +386,14 @@ function TimelineRow({
           )}
           <span className="tl-chip model">{formatAgentModel(item.agent)}</span>
           <span className={`tl-chip outcome ${tone}`}>{outcomeText}</span>
-          {costInfo && (
-            <span className="tl-chip cost" title={costInfo.title}>
-              {costInfo.label}
-            </span>
-          )}
-          {tokenInfo && (
-            <span className="tl-chip tokens" title={tokenInfo.title}>
-              {tokenInfo.label}
-            </span>
+          {usageDetails && (
+            <details className="tl-details">
+              <summary className="tl-chip cost" title={usageDetails}>
+                {costInfo?.label ?? "Tokens"}
+                <span className="tl-group-caret" aria-hidden="true" />
+              </summary>
+              <div className="tl-details-body usage-details">{usageDetails}</div>
+            </details>
           )}
           <NodeSummaryView summary={item.summary} job={job} onViewArtifact={onViewArtifact} />
         </div>

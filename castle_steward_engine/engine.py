@@ -328,6 +328,7 @@ class Engine:
             desired_state=job.desired_state,
             last_error=job.last_error,
             warning_count=self.store.count_job_warnings(job_id),
+            workflow_stats=summary.workflow_stats if summary else None,
             cost_usd=self.store.sum_job_cost_usd(job_id),
             next_nodes=list(summary.next_nodes) if summary is not None else [],
             pending_waits=pending_waits,

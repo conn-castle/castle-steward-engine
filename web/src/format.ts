@@ -145,14 +145,14 @@ export function formatTurnCost(
 ): { label: string; title: string } | null {
   if (!usage || usage.cost_usd == null || !Number.isFinite(usage.cost_usd)) return null;
   const estimated = usage.cost_kind === "estimated_api_equivalent";
-  const label = `${estimated ? "~" : ""}$${usage.cost_usd.toFixed(2)}`;
+  const label = formatCost(usage.cost_usd);
   const kindLabel = estimated
     ? "Estimated API-equivalent cost"
     : usage.cost_kind === "provider_reported"
       ? "Provider-reported cost"
       : usage.cost_kind || "Reported cost";
   const exact = usage.cost_usd > 0 && usage.cost_usd < 0.01 ? ` ($${usage.cost_usd.toFixed(4)})` : "";
-  return { label, title: `${kindLabel}${exact} · model: ${usage.model}` };
+  return { label, title: `${kindLabel}${exact}` };
 }
 
 export function formatTurnTokens(
