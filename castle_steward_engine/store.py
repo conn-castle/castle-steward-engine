@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
-from pydantic import JsonValue, ValidationError
+from pydantic import ValidationError
 from sqlalchemy import (
     Column,
     Connection,
@@ -60,7 +60,6 @@ from castle_steward_engine.status import (
     Phase,
     TurnStatus,
     derive_phase,
-    parse_checkpoint_summary,
 )
 from castle_steward_engine.urls import normalize_device_url
 from castle_steward_engine.version import SCHEMA_EPOCH
@@ -151,22 +150,6 @@ class JobRecord(_StoreBase, table=True):
     ended_at: str | None = None
     engine_version: str | None = None
     checkpoint_summary_json: str | None = None
-
-    def checkpoint_summary(self) -> CheckpointSummary | None:
-        if self.checkpoint_summary_json is None:
-            return None
-        try:
-            return parse_checkpoint_summary(self.checkpoint_summary_json)
-        except ValidationError as exc:
-            raise EngineError(f"Corrupt checkpoint summary on job {self.job_id}: {exc}") from exc
-
-    def workflow_stats(self) -> dict[str, JsonValue] | None:
-        try:
-            summary = self.checkpoint_summary()
-        except EngineError as exc:
-            logger.warning("Job %s workflow stats unavailable: %s", self.job_id, exc)
-            return None
-        return summary.workflow_stats if summary else None
 
 
 def validate_job_replyable(job: JobRecord) -> None:
@@ -821,7 +804,6 @@ class Store:
                     desired_state=row.desired_state,
                     last_error=row.last_error,
                     warning_count=int(warning_counts.get(row.job_id, 0)),
-                    workflow_stats=row.workflow_stats(),
                     cost_usd=float(raw_cost) if raw_cost is not None else None,
                     created_at=row.created_at,
                     updated_at=row.updated_at,

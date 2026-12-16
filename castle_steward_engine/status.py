@@ -114,13 +114,13 @@ class JobSummary(BaseModel):
     last_error: str | None = None
     warning_count: int = 0
     cost_usd: float | None = None
-    workflow_stats: dict[str, JsonValue] | None = None
     created_at: str
     updated_at: str
     ended_at: str | None = None
 
 
 class JobStatus(JobSummary):
+    workflow_stats: dict[str, JsonValue] | None = None
     target_path: str | None = None
     diff: CodeDiff | None = None
     next_nodes: list[str] = Field(default_factory=list)

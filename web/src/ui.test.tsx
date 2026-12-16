@@ -49,11 +49,11 @@ const jobSummaryDefaults = {
   last_error: null,
   ended_at: null,
   cost_usd: null,
-  workflow_stats: null,
 } satisfies Partial<JobSummary>;
 
 const jobDefaults = {
   ...jobSummaryDefaults,
+  workflow_stats: null,
   target_path: null,
   diff: null,
   next_nodes: [],
@@ -1382,10 +1382,13 @@ describe("Statistics pane", () => {
 
     render(<App />);
     await waitFor(() => expect(screen.getByRole("heading", { name: "In flight" })).toBeTruthy());
-    expect(screen.getAllByText("$3.25")).toHaveLength(2);
-    const links = screen.getAllByRole("link", { name: "#42" });
-    expect(links.map((a) => a.getAttribute("href"))).toEqual([coding.pr_url, coding.pr_url]);
-    expect(links[0].closest("button")).toBeNull();
+    const list = within(screen.getByRole("region", { name: "Job list" }));
+    expect(list.getByText("code · 00000005")).toBeTruthy();
+    expect(list.queryByText("$3.25")).toBeNull();
+    expect(list.queryByText("#42")).toBeNull();
+    const detail = within(screen.getByRole("region", { name: "Job detail" }));
+    expect(detail.getByText("$3.25")).toBeTruthy();
+    expect(detail.getByRole("link", { name: "#42" }).getAttribute("href")).toBe(coding.pr_url);
     const toggle = screen.getByRole("button", { name: "Statistics" });
     expect(toggle.getAttribute("aria-pressed")).toBe("false");
     fireEvent.click(toggle);

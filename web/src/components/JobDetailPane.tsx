@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef } from "react";
+import { parseCodingStats } from "../api";
 import { computeDagLayout } from "../dag";
 import {
   formatAge,
+  formatCost,
   humanizeNode,
   jobTitle,
   NON_ABANDONABLE,
@@ -18,7 +20,7 @@ import type {
 } from "../types";
 import type { DeviceInfo, WaitDraft } from "../view-types";
 import { DagSvg } from "./DagSvg";
-import { CopyIcon, JobCostAndPr, PhasePill, WarnIcon } from "./Shared";
+import { CopyIcon, PhasePill, PrLink, WarnIcon } from "./Shared";
 import { TimelineThread, WarningsPanel } from "./Timeline";
 import { WaitDock } from "./WaitDock";
 
@@ -190,6 +192,7 @@ export function JobDetailPane({
   const checkoutPath = typeof job.target_path === "string" ? job.target_path.trim() : "";
   const checkoutName = formatCheckoutName(checkoutPath);
   const showCheckout = Boolean(checkoutName && checkoutName !== job.group);
+  const coding = parseCodingStats(job.workflow_stats);
   const copyLabel = `Copy job ID: ${job.job_id}`;
   const warnCount = warnings.length;
   const devDotClass =
@@ -288,7 +291,10 @@ export function JobDetailPane({
         </div>
         <div className="detail-meta">
           <PhasePill phase={job.phase} />
-          <JobCostAndPr job={job} />
+          {job.cost_usd != null && (
+            <span className="job-cost" title="Total cost">{formatCost(job.cost_usd)}</span>
+          )}
+          {coding && <PrLink coding={coding} />}
           <span title={job.workflow}>{job.group}</span>
           <span className="device-tag" title={`Running on ${device.name} (${device.status})`}>
             <span className={`dev-dot ${devDotClass}`} />

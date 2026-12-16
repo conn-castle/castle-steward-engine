@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Final
 
-from pydantic import Field
+from pydantic import Field, JsonValue
 
 from castle_steward_engine.events import (
     AgentWaitOpenedEvent,
@@ -46,6 +46,7 @@ class JobStats(JobSummary):
     human_wait_seconds: float = Field(ge=0.0)
     planned_wait_count: int = Field(ge=0)
     escalation_wait_count: int = Field(ge=0)
+    workflow_stats: dict[str, JsonValue] | None = None
 
 
 @dataclass
@@ -97,6 +98,7 @@ def derive_job_stats(
     *,
     now: datetime,
     evaluations: list[EvaluationStats] | None = None,
+    workflow_stats: dict[str, JsonValue] | None = None,
 ) -> JobStats:
     """Derive a job's dashboard statistics from its summary, activity events, and workflow stats.
 
@@ -126,4 +128,5 @@ def derive_job_stats(
         human_wait_seconds=clock.human_wait_seconds,
         planned_wait_count=len(clock.wait_is_escalation) - escalations,
         escalation_wait_count=escalations,
+        workflow_stats=workflow_stats,
     )

@@ -1,17 +1,7 @@
 import { Fragment } from "react";
-import { parseCodingStats, safeHref } from "../api";
-import { formatCost, relativeDisplayPath } from "../format";
-import type { CodingWorkflowStats, JobSummary, JobStatus, Reference } from "../types";
-
-export function JobCostAndPr({ job }: { job: JobSummary }) {
-  const coding = parseCodingStats(job.workflow_stats);
-  return (
-    <>
-      {job.cost_usd != null && <span className="job-cost" title="Total cost">{formatCost(job.cost_usd)}</span>}
-      {coding && <PrLink coding={coding} />}
-    </>
-  );
-}
+import { safeHref } from "../api";
+import { relativeDisplayPath } from "../format";
+import type { CodingWorkflowStats, JobStatus, Reference } from "../types";
 
 export function PrLink({ coding }: { coding: CodingWorkflowStats }) {
   if (coding.pr_url === null && coding.pr_number === null) return null;

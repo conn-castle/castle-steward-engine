@@ -49,11 +49,13 @@ from castle_steward_engine.status import (
     DesiredState,
     DrainReason,
     JobStatus,
+    JobSummary,
     PendingWait,
     Phase,
     RunResult,
     StartResult,
     derive_phase,
+    parse_checkpoint_summary,
 )
 from castle_steward_engine.store import (
     SQLITE_BUSY_TIMEOUT_SECONDS,
@@ -118,6 +120,15 @@ def _decode_stored_wait(job_id: UUID, wait_id: str, raw_json: str) -> Wait:
         return parse_wait(raw_json)
     except ValidationError as exc:
         raise EngineError(f"Corrupt stored wait {wait_id!r} on job {job_id}: {exc}") from exc
+
+
+def _decode_checkpoint_summary(job: JobRecord) -> CheckpointSummary | None:
+    if job.checkpoint_summary_json is None:
+        return None
+    try:
+        return parse_checkpoint_summary(job.checkpoint_summary_json)
+    except ValidationError as exc:
+        raise EngineError(f"Corrupt checkpoint summary on job {job.job_id}: {exc}") from exc
 
 
 def _summarize_values(
@@ -329,7 +340,9 @@ class Engine:
 
     def _snapshot_status(self, job_id: UUID, *, running: bool) -> JobStatus:
         job = self.store.get_job(job_id)
-        return self._status_from_summary(job, running=running, summary=job.checkpoint_summary())
+        return self._status_from_summary(
+            job, running=running, summary=_decode_checkpoint_summary(job)
+        )
 
     def _save_streamed_summary(
         self, job_id: UUID, workflow: Workflow, chunk: Mapping[str, Any]
@@ -341,7 +354,7 @@ class Engine:
         try:
             live_wait_ids = _chunk_live_wait_ids(chunk)
             if not live_wait_ids:
-                prior = self.store.get_job(job_id).checkpoint_summary()
+                prior = _decode_checkpoint_summary(self.store.get_job(job_id))
                 live_wait_ids = list(prior.live_wait_ids) if prior is not None else []
             summary = _summarize_values(
                 workflow,
@@ -672,7 +685,7 @@ class Engine:
             except (ValidationError, WorkflowNotFoundError) as exc:
                 logger.warning("Ended job %s checkpoint state unavailable: %s", job.job_id, exc)
         return _to_run_result(
-            self._status_from_summary(job, running=False, summary=job.checkpoint_summary()),
+            self._status_from_summary(job, running=False, summary=_decode_checkpoint_summary(job)),
             state,
         )
 
@@ -757,8 +770,16 @@ class Engine:
 
     def resolve_job_diff(self, job_id: UUID) -> CodeDiff | None:
         """Resolve the view-only `CodeDiff` target for `job_id`, or None if unavailable."""
-        summary = self.store.get_job(job_id).checkpoint_summary()
+        summary = _decode_checkpoint_summary(self.store.get_job(job_id))
         return summary.diff if summary is not None else None
+
+    def _workflow_stats(self, job: JobSummary) -> dict[str, JsonValue] | None:
+        try:
+            summary = _decode_checkpoint_summary(self.store.get_job(job.job_id))
+        except EngineError as exc:
+            logger.warning("Job %s workflow stats unavailable: %s", job.job_id, exc)
+            return None
+        return summary.workflow_stats if summary is not None else None
 
     def stats(
         self,
@@ -780,6 +801,7 @@ class Engine:
                     for e in self.store.list_job_events(job.job_id, types=ACTIVITY_EVENT_TYPES)
                 ),
                 now=now,
+                workflow_stats=self._workflow_stats(job),
                 evaluations=evaluations.get(job.job_id),
             )
             for job in jobs

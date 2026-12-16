@@ -769,9 +769,8 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
             label="Finding dispositions (2)",
             body="\n".join(f"- `{i}` **fixed**" for i in finding_ids),
         )
-        for job in (eng.inspect(jid), eng.store.list_jobs()[0]):
-            stats = CodingWorkflowStats.model_validate(job.workflow_stats)
-            assert (stats.pr_number, stats.pr_url) == (42, "https://example.test/pr/42")
+        stats = CodingWorkflowStats.model_validate(eng.inspect(jid).workflow_stats)
+        assert (stats.pr_number, stats.pr_url) == (42, "https://example.test/pr/42")
         pr_url = AnyHttpUrl("https://example.test/pr/42")
         assert (
             d["ship_pr"][0].links

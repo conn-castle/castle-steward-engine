@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import { formatAge, jobTitle, shortId, SORT_LABELS } from "../format";
 import type { DeviceInfo, GroupTab, JobWithDevice, SortBy } from "../view-types";
-import { JobCostAndPr, PhasePill, StatsIcon, WarnIcon } from "./Shared";
+import { PhasePill, StatsIcon, WarnIcon } from "./Shared";
 
 const SCOPE_HEADINGS: Record<string, string> = {
   attention: "Needs Attention",
@@ -145,21 +145,19 @@ export function JobList({
             const selected =
               job._device.id === selectedDeviceId && job.job_id === selectedJobId;
             return (
-              <div key={key} className={`row-item ${selected ? "selected" : ""}`}>
-                <button
-                  type="button"
-                  className="row-select"
-                  title={`${job.workflow} · ${shortId(job.job_id)}`}
-                  onClick={() => onSelectJob(job._device.id, job.job_id)}
-                >
-                  <span className="row-top">
-                    <span className="row-group">{job.group}</span>
-                    <span className={`row-age ${waitTs !== undefined ? "urgent" : ""}`}>
-                      {formatAge(ageIso)}
-                    </span>
+              <button
+                key={key}
+                type="button"
+                className={`row-item ${selected ? "selected" : ""}`}
+                onClick={() => onSelectJob(job._device.id, job.job_id)}
+              >
+                <div className="row-top">
+                  <span className="row-group">{job.group}</span>
+                  <span className={`row-age ${waitTs !== undefined ? "urgent" : ""}`}>
+                    {formatAge(ageIso)}
                   </span>
-                  <span className="row-title">{jobTitle(job)}</span>
-                </button>
+                </div>
+                <div className="row-title">{jobTitle(job)}</div>
                 <div className="row-meta">
                   <span className="row-meta-left">
                     <PhasePill phase={job.phase} />
@@ -173,10 +171,10 @@ export function JobList({
                     )}
                   </span>
                   <span className="row-meta-right">
-                    <JobCostAndPr job={job} />
+                    {job.workflow} · {shortId(job.job_id)}
                   </span>
                 </div>
-              </div>
+              </button>
             );
           })
         )}

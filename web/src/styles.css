@@ -153,16 +153,13 @@ section.list-pane { background: var(--list); border-right: 1px solid var(--pane-
 
 .list-scroll { overflow-y: auto; flex: 1; }
 .empty-list, .empty-detail { padding: 28px 16px; color: var(--text-3); font-size: 13px; }
-.row-item { position: relative; width: 100%; border: none; text-align: left; padding: 10px 14px; border-bottom: 1px solid var(--line-soft); display: flex; flex-direction: column; gap: 5px; border-left: var(--selected-border-w) solid transparent; background: var(--canvas); color: var(--text); }
+.row-item { cursor: pointer; width: 100%; border: none; text-align: left; padding: 10px 14px; border-bottom: 1px solid var(--line-soft); display: flex; flex-direction: column; gap: 5px; border-left: var(--selected-border-w) solid transparent; background: var(--canvas); color: var(--text); }
 .row-item:hover { background: var(--hover); }
 .row-item.selected { background: var(--accent-soft); border-left-color: var(--accent); }
 .row-top, .row-meta { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-family: var(--mono); font-size: 11px; color: var(--text-3); }
 .row-meta-left { display: inline-flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap; }
-.row-select { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; border: none; background: transparent; padding: 0; text-align: left; }
-.row-select::after { content: ""; position: absolute; inset: 0; cursor: pointer; }
-.row-meta-right { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px; }
-.row-meta-right a { position: relative; }
-.row-meta-right a, .detail-meta a { color: var(--accent-ink); }
+.row-meta-right { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.detail-meta a { color: var(--accent-ink); }
 .job-cost { color: var(--text); font-variant-numeric: tabular-nums; }
 .row-group { font-weight: 600; color: var(--text-2); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row-age { flex-shrink: 0; }
