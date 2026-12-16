@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Final
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from pydantic import Field, JsonValue
 
 from castle_steward_engine.events import (
     AgentWaitOpenedEvent,
@@ -18,7 +18,7 @@ from castle_steward_engine.events import (
     WaitOpenedEvent,
     WaitWithdrawnEvent,
 )
-from castle_steward_engine.status import JobSummary, Phase
+from castle_steward_engine.status import EvaluationStats, JobSummary, Phase
 
 ACTIVITY_EVENT_TYPES: Final[frozenset[str]] = frozenset(
     {
@@ -36,22 +36,6 @@ ACTIVITY_EVENT_TYPES: Final[frozenset[str]] = frozenset(
         "reply_recorded",
     }
 )
-
-
-class EvaluationStats(BaseModel):
-    """One persisted workflow rating, including its individual scores."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    kind: str
-    rubric_version: int
-    rater: str
-    agent: str
-    model: str
-    reasoning_effort: str | None
-    scores: dict[str, float]
-    summary: str
-    created_at: str
 
 
 class JobStats(JobSummary):

@@ -32,7 +32,7 @@ const mean = (values: number[]) => values.reduce((sum, n) => sum + n, 0) / value
 
 function retrospective(job: JobStats) {
   const ratings = job.evaluations
-    .filter((e) => e.kind === "pr_retrospective")
+    .filter((e) => e.kind === "pr_retrospective" && Object.keys(e.scores).length > 0)
     .map((e) => ({ ...e, average: mean(Object.values(e.scores)) }));
   return ratings.length ? { ratings, average: mean(ratings.map((r) => r.average)) } : null;
 }

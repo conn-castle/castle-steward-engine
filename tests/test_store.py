@@ -566,7 +566,8 @@ def test_store_sync_evaluations_persists_typed_scores_idempotently(
         other = uuid4()
         store.create_job(other, workflow="ship", input_json="{}")
         store.sync_evaluations(other, [neon])
-        ratings = store.list_evaluations([jid, *(uuid4() for _ in range(1000)), other])
+        assert store.list_evaluations([]) == {}
+        ratings = store.list_evaluations([jid, *(uuid4() for _ in range(1000)), other, jid])
         assert [(r.rater, r.model, r.reasoning_effort, r.scores) for r in ratings[jid]] == [
             ("astra_medium", "gpt-6.3-astra", "medium", astra.scores),
             ("neon_medium", "gemini-4-neon-medium", None, neon.scores),

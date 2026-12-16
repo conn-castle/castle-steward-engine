@@ -4,6 +4,7 @@ import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 import { App } from "./App";
 import { Markdown } from "./components/Markdown";
 import { Rail } from "./components/Rail";
+import { StatsPane } from "./components/StatsPane";
 import { TimelineThread, WarningsPanel } from "./components/Timeline";
 import { WaitDock } from "./components/WaitDock";
 import { computeDagLayout } from "./dag";
@@ -1280,6 +1281,33 @@ describe("Markdown and active-wait thread filtering", () => {
 });
 
 describe("Statistics pane", () => {
+  const rating = (model: string, n: number) => ({
+    kind: "pr_retrospective", rubric_version: 1, rater: model + "_medium",
+    agent: "agent", model, reasoning_effort: "medium", created_at: baseWaitJob.created_at,
+    scores: { value: n, correctness: n, risk_control: n, reversibility: n,
+      code_health: n, verification: n, strategy: n },
+    summary: `Review by ${model}.`,
+  });
+
+  it.each([
+    { evaluations: {} },
+    { evaluations: null },
+    { evaluations: [null] },
+    { evaluations: [{ ...rating("astra", 8), model: null }] },
+    { evaluations: [{ ...rating("astra", 8), scores: {} }] },
+    { evaluations: [{ ...rating("astra", 8), scores: { value: "8" } }] },
+  ])("isolates malformed peer evaluations ($evaluations) from older peers", async (bad) => {
+    const peer = { ...localDevice, id: "remote", name: "Remote", baseUrl: "https://remote" };
+    const job = { ...baseWaitJob, title: "Older peer job", workflow_stats: null,
+      engine_seconds: 5, human_wait_seconds: 0, planned_wait_count: 0, escalation_wait_count: 0 };
+    vi.stubGlobal("fetch", async (url: string) =>
+      jsonResponse({ stats: [url.startsWith(peer.baseUrl) ? { ...job, ...bad } : job] }));
+    render(<StatsPane devices={[localDevice, peer]} group={null} onSelectJob={vi.fn()} onMobileBack={vi.fn()} />);
+    expect((await screen.findByRole("alert")).textContent).toContain("Remote: Malformed /api/stats evaluations");
+    expect(screen.getByText("Older peer job")).toBeTruthy();
+    expect(screen.getByText("Avg Retro").nextElementSibling?.textContent).toBe("—");
+  });
+
   it("toggles from the list header, scopes /api/stats, derives statuses, and opens a job", async () => {
     installMockEventSource();
     const coding: CodingWorkflowStats = {
@@ -1324,13 +1352,6 @@ describe("Statistics pane", () => {
       stat(4, "Dropped", "abandoned", { ...coding, pr_merged: false }),
       stat(5, "In flight", "running", { unexpected: 1 }),
     ];
-    const rating = (model: string, n: number) => ({
-      kind: "pr_retrospective", rubric_version: 1, rater: model + "_medium",
-      agent: "agent", model, reasoning_effort: "medium", created_at: stats[0].created_at,
-      scores: { value: n, correctness: n, risk_control: n, reversibility: n,
-        code_health: n, verification: n, strategy: n },
-      summary: `Review by ${model}.`,
-    });
     stats[0].evaluations = [rating("astra", 8), rating("neon", 10)];
     stats[0].evaluations[0].scores.value = 6;
     stats[1].evaluations = [rating("astra", 6), { ...rating("other", 1), kind: "other" }];

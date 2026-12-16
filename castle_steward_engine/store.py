@@ -51,10 +51,10 @@ from castle_steward_engine.job_dir import (
     JobDir,
     default_state_dir,
 )
-from castle_steward_engine.stats import EvaluationStats
 from castle_steward_engine.status import (
     CheckpointSummary,
     DesiredState,
+    EvaluationStats,
     JobSummary,
     OpenWait,
     Phase,
@@ -1418,16 +1418,21 @@ class Store:
 
     def list_evaluations(self, job_ids: Sequence[UUID]) -> dict[UUID, list[EvaluationStats]]:
         """Load ratings and scores together, below SQLite's host parameter limit."""
+        if not job_ids:
+            return {}
         result: dict[UUID, list[EvaluationStats]] = {}
         with self._read_session() as session:
-            for batch in batched(job_ids, 900, strict=False):
+            for batch in batched(dict.fromkeys(job_ids), 900, strict=False):
+                # Evaluation requires scores and sync_evaluations commits them with the rating.
                 rows = session.exec(
                     select(EvaluationRecord, EvaluationScoreRecord)
                     .join(EvaluationScoreRecord)
                     .where(col(EvaluationRecord.job_id).in_(batch))
                     .order_by(col(EvaluationRecord.id), col(EvaluationScoreRecord.category))
                 )
-                for record, scores in groupby(rows, key=lambda row: row[0]):
+                for _, group in groupby(rows, key=lambda row: row[0].id):
+                    scores = list(group)
+                    record = scores[0][0]
                     result.setdefault(record.job_id, []).append(
                         EvaluationStats(
                             **record.model_dump(exclude={"id", "job_id"}),
