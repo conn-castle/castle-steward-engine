@@ -510,10 +510,14 @@ def git_snapshot(args):
         # Git has no batch form of this diff, so each untracked file costs one process.
         with ThreadPoolExecutor() as pool:
             files.extend(pool.map(added, untracked))
-    scope = json.dumps([
-        str(repo), args.base, args.head, args.merge_base,
-        (branch or current) if args.head in (None, "HEAD") or args.base == "HEAD" else None,
-    ])
+    if head and args.review_sequence:
+        # A new head starts another round. A different base starts a different comparison.
+        scope = json.dumps([str(repo), args.review_sequence, base, args.merge_base])
+    else:
+        scope = json.dumps([
+            str(repo), args.base, args.head, args.merge_base,
+            (branch or current) if args.head in (None, "HEAD") or args.base == "HEAD" else None,
+        ])
     comparison = {
         "repo": str(repo), "base": args.base, "base_commit": base,
         "head": args.head, "head_commit": head, "merge_base": args.merge_base,
@@ -993,6 +997,8 @@ def start(args):
         command.extend(("--repo", str(args.repo or Path.cwd()), f"--base={args.base}"))
     if args.head:
         command.append(f"--head={args.head}")
+    if args.review_sequence:
+        command.append(f"--review-sequence={args.review_sequence}")
     if args.merge_base:
         command.append("--merge-base")
     if args.tailscale:
@@ -1069,6 +1075,7 @@ def main():
         source.add_argument("--patch", type=Path, help="Standalone unified diff or Git patch file")
         command.add_argument("--base", default="HEAD", help="Baseline Git revision (default: HEAD)")
         command.add_argument("--head", help="Compare this Git revision instead of the working tree")
+        command.add_argument("--review-sequence", help="Share reviewed marks across heads for this sequence and Git base")
         command.add_argument("--merge-base", action="store_true", help="Compare from the merge base of --base and --head")
         command.add_argument("--tailscale", action="store_true", help="Share privately on the tailnet over HTTPS using Tailscale Serve")
         command.add_argument("--read-only", action="store_true", help="Open a view-only diff without comments, reviewed marks, or review submission")

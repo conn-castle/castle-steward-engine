@@ -459,7 +459,7 @@ class ReviewBridge:
             _cancel_code_review(prev.url)
         try:
             url, _ = self._start_code_review(
-                diff, read_only=True, return_url=return_url, tailscale=tailscale
+                job_id, diff, read_only=True, return_url=return_url, tailscale=tailscale
             )
             with self._lock:
                 if self._closed or self._diff_sessions.get(job_id) is not session:
@@ -481,6 +481,7 @@ class ReviewBridge:
 
     def _start_code_review(
         self,
+        job_id: UUID,
         diff: CodeDiff,
         *,
         read_only: bool,
@@ -499,6 +500,8 @@ class ReviewBridge:
         ]
         if read_only:
             cmd.append("--read-only")
+        elif isinstance(diff, CommitDiff):
+            cmd.append(f"--review-sequence={job_id}")
         if tailscale:
             cmd.append("--tailscale")
         if return_url:
@@ -537,7 +540,7 @@ class ReviewBridge:
     ) -> str:
         py, script, state_dir = self._code_review_env()
         url, review_id = self._start_code_review(
-            diff, read_only=False, return_url=return_url, tailscale=tailscale
+            key[0], diff, read_only=False, return_url=return_url, tailscale=tailscale
         )
         try:
             waiter = subprocess.Popen(
