@@ -48,9 +48,9 @@ WORKFLOW_ENTRY_POINT_GROUP: Final[str] = "castle_steward_engine.workflows"
 ASK_TOOL_MODELS: Final[Mapping[str, type[QuestionsWait | CodeReviewWait | HtmlReviewWait]]] = (
     MappingProxyType(
         {
-            "ask": QuestionsWait,
-            "ask_code_review": CodeReviewWait,
-            "ask_html_review": HtmlReviewWait,
+            "request_human_input": QuestionsWait,
+            "request_human_code_review": CodeReviewWait,
+            "request_human_html_review": HtmlReviewWait,
         }
     )
 )

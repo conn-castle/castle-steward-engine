@@ -563,18 +563,18 @@ def test_store_sync_evaluations_persists_typed_scores_idempotently(
         store.sync_evaluations(jid, [astra, neon])
         store.sync_evaluations(jid, [astra, neon])
 
-        with store._engine.connect() as conn:
-            rows = conn.exec_driver_sql(
-                "SELECT e.rater, e.model, e.reasoning_effort, s.category, s.score "
-                "FROM evaluations e JOIN evaluation_scores s ON s.evaluation_id = e.id "
-                "ORDER BY e.rater, s.category"
-            ).all()
-        assert rows == [
-            ("astra_medium", "gpt-6.3-astra", "medium", "correctness", 8.0),
-            ("astra_medium", "gpt-6.3-astra", "medium", "value", 8.0),
-            ("neon_medium", "gemini-4-neon-medium", None, "correctness", 9.0),
-            ("neon_medium", "gemini-4-neon-medium", None, "value", 8.0),
+        other = uuid4()
+        store.create_job(other, workflow="ship", input_json="{}")
+        store.sync_evaluations(other, [neon])
+        assert store.list_evaluations([]) == {}
+        ratings = store.list_evaluations([jid, *(uuid4() for _ in range(1000)), other, jid])
+        assert [(r.rater, r.model, r.reasoning_effort, r.scores) for r in ratings[jid]] == [
+            ("astra_medium", "gpt-6.3-astra", "medium", astra.scores),
+            ("neon_medium", "gemini-4-neon-medium", None, neon.scores),
         ]
+        assert [r.rater for r in ratings[other]] == [neon.rater]
+        assert store.list_evaluations([uuid4()]) == {}
+
         with pytest.raises(sa.exc.IntegrityError), store._engine.begin() as conn:
             conn.exec_driver_sql(
                 "INSERT INTO evaluation_scores (evaluation_id, category, score) "

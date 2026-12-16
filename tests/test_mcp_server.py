@@ -14,14 +14,24 @@ from castle_steward_engine.workflow import ASK_TOOL_MODELS, Role
 def test_ask_tool_schemas_include_field_guidance(tmp_path: Path) -> None:
     host = SessionToolHost(tmp_path / "ask-tools", Role(name="lead", can_ask_human=True))
     tools = {t.name: t for t in host.list_tools()}
-    ask_desc = tools["ask"].description or ""
-    assert "options" in ask_desc and "context" in ask_desc and "prose" in ask_desc
+    assert set(ASK_TOOL_MODELS) == {
+        "request_human_input",
+        "request_human_code_review",
+        "request_human_html_review",
+    }
+    ask_desc = tools["request_human_input"].description or ""
+    assert all(tok in ask_desc for tok in ("answer", "confirmation", "options", "context", "prose"))
     for tool_name in ASK_TOOL_MODELS:
+        desc = tools[tool_name].description or ""
+        assert all(
+            tok in desc
+            for tok in ("Blocking:", "check_done", "plain language", "self-contained", "rejected")
+        )
         schema = tools[tool_name].input_schema
         props = schema["properties"]
         assert props["context"].get("description"), f"{tool_name} missing context guidance"
         assert "is_escalation" not in props and "version" not in props
-        if tool_name == "ask":
+        if tool_name == "request_human_input":
             assert props["questions"].get("description")
             q_props = schema["$defs"]["Question"]["properties"]
             assert q_props["prompt"].get("description") and q_props["options"].get("description")

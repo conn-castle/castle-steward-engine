@@ -1,6 +1,7 @@
 import type {
   CodingWorkflowStats,
   DiscoveredPeer,
+  EvaluationStats,
   HealthResponse,
   JobStats,
   JobStatus,
@@ -164,7 +165,15 @@ export async function fetchStats(
     signal,
   );
   if (!Array.isArray(res?.stats)) throw new Error("Malformed /api/stats response");
-  return res.stats;
+  return res.stats.map((job) => {
+    if (!isObj(job)) throw new Error("Malformed /api/stats row");
+    // Older peers omit evaluations. Explicit null or invalid ratings are peer errors.
+    const { evaluations = [] } = job;
+    if (!Array.isArray(evaluations) || !evaluations.every(isEvaluation)) {
+      throw new Error("Malformed /api/stats evaluations");
+    }
+    return { ...job, evaluations };
+  });
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> =>
@@ -175,6 +184,24 @@ const hasInts = (keys: readonly string[]) => (v: unknown) =>
 const isDiffOrNull = (v: unknown) => v === null || hasInts(["files", "added", "deleted"])(v);
 const isOptStr = (v: unknown) => v === null || typeof v === "string";
 const isOptInt = (v: unknown) => v === null || isNonNegInt(v);
+
+const nonBlank = (v: unknown) => typeof v === "string" && v.trim().length > 0;
+const EVALUATION_SHAPE: Record<keyof EvaluationStats, (v: unknown) => boolean> = {
+  kind: nonBlank,
+  rubric_version: (v) => isNonNegInt(v) && v !== 0,
+  rater: nonBlank,
+  agent: nonBlank,
+  model: nonBlank,
+  reasoning_effort: isOptStr,
+  scores: (v) => isObj(v) && Object.keys(v).length > 0 &&
+    Object.entries(v).every(([axis, score]) => nonBlank(axis) && Number.isFinite(score)),
+  summary: nonBlank,
+  created_at: nonBlank,
+};
+
+function isEvaluation(raw: unknown): raw is EvaluationStats {
+  return isObj(raw) && Object.entries(EVALUATION_SHAPE).every(([k, check]) => check(raw[k]));
+}
 
 const CODING_STATS_SHAPE: Record<keyof CodingWorkflowStats, (v: unknown) => boolean> = {
   difficulty: (v) => v === null || v === "low" || v === "medium" || v === "high",

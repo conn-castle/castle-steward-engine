@@ -26,7 +26,7 @@ points (`castle_steward_engine.workflows`).
   agent-facing prompt templates (`prompt_templates.py`). Imports only top-level
   `castle_steward_engine` public exports.
 - Every agent turn completes either by submitting a validated Pydantic payload through a
-  per-session MCP tool (or `ask` / `ask_code_review` / `ask_html_review`)
+  per-session MCP tool (or `request_human_input` / `request_human_code_review` / `request_human_html_review`)
   verified by `check_done`, or via a check-only `check_done` callback that verifies live
   external state (such as Git commits and GitHub PRs); agent text output is never parsed.
 
@@ -61,7 +61,7 @@ open alongside `diff`; submitting either answers the wait and closes the other),
 (`File | Link`). Every wait carries shared header fields (`context`, `links`, `is_escalation`,
 `version`); `Graph.wait` statically pairs each wait variant with
 its exact reply type, and roles with `can_ask_human=True` expose three built-in MCP tools
-(`ask`, `ask_code_review`, `ask_html_review`). Engine callers can pass an
+(`request_human_input`, `request_human_code_review`, `request_human_html_review`). Engine callers can pass an
 optional `version` consistency guard to `Engine.reply()` (raising `StaleWaitError` on mismatch)
 or `--wait-version` on `stew-engine reply`.
 
@@ -112,8 +112,8 @@ stew-engine rollback
   environment variables (e.g., `STEW_ENGINE_CODING_ALLOW_UNATTENDED_MERGE`,
   `STEW_ENGINE_CODING_MAX_AUTO_RESOLUTIONS`) once in `resolve_setup` / `resolve_ship_setup`, merges
   any non-`None` fields from per-job `input.config` (`CodingConfigOverrides`) on top of those
-  defaults (`allowed_skills` merges per role where explicit `null` clears that role; `routing`
-  replaces the full `RoutingPolicy`), and checkpoints the resolved `CodingConfig` on the job.
+  defaults (`allowed_skills` merges per role, where explicit `null` loads all repository skills
+  for that role; `routing` replaces the full `RoutingPolicy`), and checkpoints the resolved `CodingConfig` on the job.
 - **Upgrading routing configuration:** Remove retired keys (`profiles.grok`, `profiles.sol_high`,
   `profiles.sol_xhigh`, `profiles.carbon_high`, `low_grok_max_ratio`, `low_codex_min_ratio`) from
   `STEW_ENGINE_CODING_ROUTING` JSON and any per-job `input.config.routing` overrides (Codex profiles
@@ -128,11 +128,14 @@ stew-engine rollback
   wasting workers and adding extra events to the job history.
 - **Per-role skill scoping:** `CodingConfig.allowed_skills` (`RoleSkills`, configurable via
   `STEW_ENGINE_CODING_ALLOWED_SKILLS` JSON) passes repository skill allowlists through to
-  `al dispatch start` for `orchestrator`, `coder`, and `reviewer` with tri-state semantics per role:
-  omitted/`null` loads all repository skills, `[]` passes `--no-skills`, and `["a", "b"]` passes
-  repeatable `--allow-skill` flags. Roles with an explicit allowlist filter routing to agents
-  reporting `session_skills=True` (failing fast in setup if unavailable); unscoped (`null`) roles
-  continue working without it.
+  `al dispatch start` for `orchestrator`, `coder`, and `reviewer`. Each role defaults to `()`
+  (JSON `[]`), which passes `--no-skills`. An allowlist such as `{"coder": ["playwright"]}`
+  passes one `--allow-skill` flag per skill for that role. Set a role to `None` (JSON `null`) to
+  load all repository skills. Every non-`null` role, including the default `()`, needs agents
+  reporting `session_skills=True`: the orchestrator must support it, and coder, simplifier, and
+  reviewer routing only considers agents that do (others are skipped). Setup fails fast when the
+  orchestrator lacks support or too few agents qualify: at least 1 coder and 2 reviewers, or 3
+  distinct agents when both `coder` and `reviewer` are scoped.
 - **Bounded code-review loop:** Code reviews iterate up to `CodingConfig.max_code_review_rounds`
   (`STEW_ENGINE_CODING_MAX_CODE_REVIEW_ROUNDS`, default `3`) per revision, re-reviewing after each
   `address_review` commit. Code reviewers classify issues into `blocking_findings` (which gate
@@ -238,8 +241,8 @@ stew-engine rollback
   tools); `address_review` submits via `submit_review_response`, `address_human_review` submits via
   `submit_human_review_response`, and `resolve_pr_feedback` submits
   via `submit_pr_resolution`. The `coder` role exposes `submit_review_response`,
-  `submit_human_review_response`, `submit_pr_resolution`, `ask`, `ask_code_review`,
-  `ask_html_review`, and `check_done`.
+  `submit_human_review_response`, `submit_pr_resolution`, `request_human_input`,
+  `request_human_code_review`, `request_human_html_review`, and `check_done`.
 - **Immutable artifact mirrors:** Merge-gate context files (`merge-context-aN.md`) are written
   canonically under `<state_dir>/artifacts/<job_id>/` and mirrored read-only (`0o444`) under
   `CodingConfig.artifact_mirror_dir` (configurable via `STEW_ENGINE_CODING_ARTIFACT_MIRROR_DIR`,

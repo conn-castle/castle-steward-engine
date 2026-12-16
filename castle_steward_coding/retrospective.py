@@ -174,10 +174,15 @@ def prepare(state: models.ShipStateBase, job: JobInfo) -> dict[str, Any]:
         if not is_usable(spec, available, quota):
             skipped.append(rater)
             continue
+        try:
+            agent = resolve_agent(spec, available)
+        except ValueError as exc:
+            skipped.append(f"{rater} ({exc})")
+            continue
         targets.append(
             models.PrRetrospectiveItem(
                 rater=rater,
-                agent=resolve_agent(spec, available),
+                agent=agent,
                 checkout=state.workdir,
                 pr_number=state.pr.number,
                 pr_url=pr_url,

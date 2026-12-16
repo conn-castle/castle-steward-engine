@@ -353,8 +353,9 @@ def _skill_hint_error(
     if not (required and available_count < mcp_count):
         return None
     return ValueError(
-        f"{exc}; role {role!r} configures allowed_skills requiring session_skills=True "
-        f"(upgrade agent-layer or leave allowed_skills.{role} unset)"
+        f"{exc}; role {role!r} scopes repository skills (allowed_skills is not null; the default "
+        f"[] disables them), so only agents with session_skills=True qualify (upgrade "
+        f"agent-layer or set allowed_skills.{role} to null to load all repository skills)"
     )
 
 
@@ -521,7 +522,8 @@ def require_manual_agent(
         raise ValueError(f"Agent {spec.agent!r} requires an explicit reasoning_effort")
     if needs_skills and not avail.session_skills:
         raise ValueError(
-            f"Agent {spec.agent!r} lacks the session_skills support its role's allowed_skills need"
+            f"Agent {spec.agent!r} lacks session_skills support, which its role needs because "
+            f"it scopes repository skills (allowed_skills is not null)"
         )
     reading = quota.for_spec(spec)
     if reading.blocked:

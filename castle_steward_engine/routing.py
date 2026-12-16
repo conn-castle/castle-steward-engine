@@ -27,7 +27,7 @@ def agent_label(spec: AgentSpec) -> str:
 
 
 def resolve_agent(spec: AgentSpec, available: Mapping[str, AvailableAgent]) -> AgentSpec:
-    """Validate `spec.agent` is available with `session_mcp=True` and fill omitted defaults."""
+    """Resolve defaults and require an available agent with session MCP and model pricing."""
     avail = available.get(spec.agent)
     if avail is None or not avail.session_mcp:
         eligible = sorted(k for k, v in available.items() if v.session_mcp)
@@ -52,10 +52,11 @@ def resolve_agent(spec: AgentSpec, available: Mapping[str, AvailableAgent]) -> A
             "Run `al upgrade` (requires Agent Layer >= 1.9.5, >= 1.9.6 for Muse)."
         )
     if not avail.covers_model_pricing(resolved_model):
-        reason = f": {avail.pricing.reason}" if avail.pricing.reason else ""
+        reason = (avail.pricing.reason or "").strip()
+        detail = f": {reason}" if reason else ""
         raise ValueError(
             f"No pricing coverage for {avail.agent}/{resolved_model} "
-            f"({avail.pricing.kind}{reason}). "
+            f"({avail.pricing.kind}{detail}). "
             "Update Agent Layer pricing or choose a priced model."
         )
     return AgentSpec(
@@ -179,9 +180,10 @@ def filter_for_skills(
     if len(capable) < min_count:
         need = f"at least {min_count} agents" if min_count > 1 else "an agent"
         raise ValueError(
-            f"Role {role_name!r} configures allowed_skills, which requires {need} with "
-            f"session_mcp=True and session_skills=True (found {len(capable)}). Upgrade "
-            f"agent-layer to a version supporting per-session skill scoping or leave "
-            f"allowed_skills unset for this role."
+            f"Role {role_name!r} scopes repository skills (allowed_skills is not null), which "
+            f"requires {need} with session_mcp=True and session_skills=True "
+            f"(found {len(capable)}). Upgrade agent-layer to a version supporting per-session "
+            f"skill scoping or set allowed_skills.{role_name} to null to load all repository "
+            f"skills."
         )
     return capable

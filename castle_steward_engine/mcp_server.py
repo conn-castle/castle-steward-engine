@@ -301,9 +301,14 @@ class SessionToolHost:
                 mcp_types.Tool(
                     name=tool_name,
                     description=(
-                        f"Pause the turn and request human input "
-                        f"({' '.join((model.__doc__ or '').split())}). "
-                        "The human sees only this request — make it self-contained. "
+                        "Pause the turn and request human input. "
+                        f"{' '.join((model.__doc__ or '').split())} "
+                        "The human sees only this request — write in plain language and make it "
+                        "self-contained. "
+                        "If the call is rejected, fix the arguments and call it again. "
+                        "Blocking: once the request is recorded, do no further work — call "
+                        f"{CHECK_DONE_TOOL_NAME} and end your turn to pause until the human "
+                        "replies; the reply arrives in your next turn. "
                         "Replaces any earlier submission in this turn; complete the turn again "
                         "after the reply."
                     ),
@@ -402,7 +407,7 @@ class SessionToolHost:
         self, turn: ActiveTurn, turn_dir: Path, name: str, args: dict[str, Any]
     ) -> ToolCallResult:
         if name != turn.expects_tool:
-            ask_hint = " or an ask tool" if self.role.can_ask_human else ""
+            ask_hint = " or a request_human_* tool" if self.role.can_ask_human else ""
             if turn.expects_tool is not None:
                 msg = (
                     f"Tool '{name}' is not active for this turn. "
@@ -505,7 +510,7 @@ class SessionToolHost:
                     "You may end your turn now."
                 )
             )
-        ask_hint = " or an ask tool" if self.role.can_ask_human else ""
+        ask_hint = " or a request_human_* tool" if self.role.can_ask_human else ""
         return ToolCallResult(
             text=f"Incomplete: call '{turn.expects_tool}'{ask_hint} before ending your turn."
         )

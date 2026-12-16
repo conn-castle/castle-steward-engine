@@ -50,7 +50,11 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
                 "agents": [
                     {
                         "agent": "codex",
-                        "pricing": {"kind": "estimated_api_equivalent", "models": ["gpt-x"]},
+                        "pricing": {
+                            "kind": "estimated_api_equivalent",
+                            "models": ["gpt-x"],
+                            "currency": "USD",
+                        },
                         "available": True,
                         "model": {"supported": True, "configured": "gpt-x"},
                         "reasoning_effort": {"supported": True, "configured": "high"},
@@ -70,7 +74,7 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
                         "agent": "muse",
                         "available": True,
                         "session_mcp_servers": {"supported": True},
-                        "pricing": {"kind": "unavailable", "reason": "No rates"},
+                        "pricing": {"kind": "unavailable", "reason": "  No rates  "},
                     },
                     {
                         "agent": "minimal",

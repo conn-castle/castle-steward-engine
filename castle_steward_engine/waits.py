@@ -295,7 +295,7 @@ class _WaitBase(BaseModel):
     )
     links: tuple[Reference, ...] = Field(
         default=(),
-        description="Optional URLs, local files, or Git diffs relevant to the ask.",
+        description="Optional URLs, local files, or Git diffs relevant to the request.",
     )
     is_escalation: bool = False
     version: NonBlankStr | None = None
@@ -313,7 +313,8 @@ class _ReviewWaitBase(_WaitBase):
 
 
 class QuestionsWait(_WaitBase):
-    """Ask the human one or more structured questions.
+    """Ask the human a question, answer one they asked (put your answer in `context`, then ask
+    the confirmation or follow-up in `questions`), get confirmation, or get a decision.
 
     Pass structured `options` whenever picking between alternatives (never list numbered options
     in prose) and put tradeoffs, pros/cons, and your recommendation in `context`.
@@ -322,12 +323,15 @@ class QuestionsWait(_WaitBase):
     type: Literal["questions"] = "questions"
     questions: tuple[Question, ...] = Field(
         min_length=1,
-        description="One or more questions for the human to answer.",
+        description=(
+            "One or more focused questions or confirmation prompts for the human; "
+            "raise substantive tradeoffs one at a time rather than bundling them."
+        ),
     )
 
 
 class CodeReviewWait(_ReviewWaitBase):
-    """Wait expecting a structured `CodeReviewReply` for a Git diff or patch file."""
+    """Ask the human to review a Git diff or patch file and return approval plus comments."""
 
     type: Literal["code_review"] = "code_review"
     diff: CodeDiff
@@ -355,7 +359,7 @@ class CodeReviewWait(_ReviewWaitBase):
 
 
 class HtmlReviewWait(_ReviewWaitBase):
-    """Wait expecting a structured `HtmlReviewReply` for a local HTML file or URL."""
+    """Ask the human to review a local HTML file or web page and return approval plus comments."""
 
     type: Literal["html_review"] = "html_review"
     page: HtmlTarget
