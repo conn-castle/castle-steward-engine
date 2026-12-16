@@ -30,7 +30,7 @@ Call `submit_assessment` with your `difficulty`, `rationale`, and `branch_name`,
 #   head = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
 #   task = "Add --dry-run flag to the deploy CLI"
 IMPLEMENT = """
-Implement the task below. Before editing files, use `request_human_input` only when the task leaves a genuine, unanswered architectural or product tradeoff where a wrong choice would be costly to undo — never to reconfirm requirements already stated in the task or routine implementation choices. Frame questions in plain language (avoid internal code jargon unless needed), and raise substantive tradeoffs one at a time rather than bundling multiple multi-option decisions together. Otherwise implement directly.
+Implement the task below. Proceed independently whenever the task gives you enough to act responsibly; use `request_human_input` only when human input is genuinely needed (e.g., an unresolved architectural or product tradeoff, or answering a question from the human) rather than to reconfirm settled requirements or routine choices. Keep each request in plain language and focused on one decision at a time.
 
 Reuse existing code and established patterns where appropriate, and evolve awkward existing types or boundaries at the source instead of building local workarounds. Keep changes minimal and proportional to the task; do not add speculative fallbacks or abstractions. If tests are required (they may not be), keep them focused and roughly proportional in size to the runtime code they verify — extend existing test files and helpers with table-driven cases rather than creating new test files or duplicating mocks. Run relevant checks for your final changes and fix any failures before committing.
 
@@ -217,7 +217,7 @@ Open PR comments:
 Human instructions:
 {{ human_instructions }}
 
-If the human instructions ask a question or ask to inspect or approve something before you proceed, use the matching `request_human_*` tool and wait for their reply before calling `submit_pr_resolution`.
+When the human instructions need input or approval before you proceed (e.g., answering a question or reviewing a preview), use the matching `request_human_*` tool and wait for their reply before calling `submit_pr_resolution`.
 
 {% endif %}
 Commit code changes on top of `{{ head }}`. If `HEAD` already includes the fix, use `fixed` without creating a new commit. For PR-only actions, leave `HEAD` at `{{ head }}`. Do not push, amend, rebase, or rewind `{{ head }}`, and leave the working tree clean. Call `submit_pr_resolution` with one response (`fixed`, `deferred`, or `disagreed`) for every required `[comment_id]` listed above, then call `check_done` before ending your turn.
@@ -229,8 +229,8 @@ Commit code changes on top of `{{ head }}`. If `HEAD` already includes the fix, 
 ADDRESS_HUMAN_REVIEW = """
 Address the human code review feedback below for commit `{{ head }}`.
 
-- Implement valid requested changes and fix defects identified by the human directly. If you edit files, verify your changes and commit them locally (do not push, amend, rebase, or rewind); otherwise leave `HEAD` at `{{ head }}`. Either way, finish with a clean working tree.
-- If a comment asks a question or asks for confirmation before editing, put your answer in `context` and call `request_human_input` to wait for the human's reply before continuing.
+- Implement valid requested changes and fix defects identified by the human. If you edit files, verify your changes and commit them locally (do not push, amend, rebase, or rewind); otherwise leave `HEAD` at `{{ head }}`. Either way, finish with a clean working tree.
+- When feedback needs a reply before you proceed (e.g., the human asked a question or asked to confirm something before editing), use `request_human_input` and wait for their reply.
 - Explain what you changed — or why no change was needed — in `summary`.
 
 Human code review (JSON):
