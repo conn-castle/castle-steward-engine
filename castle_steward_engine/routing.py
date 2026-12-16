@@ -46,6 +46,18 @@ def resolve_agent(spec: AgentSpec, available: Mapping[str, AvailableAgent]) -> A
         raise ValueError(
             f"Agent {avail.agent!r} has no configured default model; specify AgentSpec.model"
         )
+    if avail.pricing is None:
+        raise ValueError(
+            f"`al dispatch options` did not report pricing coverage for {avail.agent!r}. "
+            "Run `al upgrade` (requires Agent Layer >= 1.9.5, >= 1.9.6 for Muse)."
+        )
+    if not avail.covers_model_pricing(resolved_model):
+        reason = f": {avail.pricing.reason}" if avail.pricing.reason else ""
+        raise ValueError(
+            f"No pricing coverage for {avail.agent}/{resolved_model} "
+            f"({avail.pricing.kind}{reason}). "
+            "Update Agent Layer pricing or choose a priced model."
+        )
     return AgentSpec(
         agent=avail.agent,
         model=resolved_model,

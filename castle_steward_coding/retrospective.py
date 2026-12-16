@@ -20,6 +20,7 @@ from castle_steward_engine import (
     Role,
     Turn,
     is_usable,
+    resolve_agent,
 )
 
 KIND = "pr_retrospective"
@@ -176,7 +177,7 @@ def prepare(state: models.ShipStateBase, job: JobInfo) -> dict[str, Any]:
         targets.append(
             models.PrRetrospectiveItem(
                 rater=rater,
-                agent=spec,
+                agent=resolve_agent(spec, available),
                 checkout=state.workdir,
                 pr_number=state.pr.number,
                 pr_url=pr_url,

@@ -31,7 +31,13 @@ from castle_steward_engine.mcp_server import (
     SessionToolHost,
     ToolCallResult,
 )
-from castle_steward_engine.workflow import AgentSpec, AvailableAgent, QuotaSnapshot, Workflow
+from castle_steward_engine.workflow import (
+    AgentPricing,
+    AgentSpec,
+    AvailableAgent,
+    QuotaSnapshot,
+    Workflow,
+)
 
 
 class SimulatedCrash(RuntimeError):
@@ -110,15 +116,21 @@ class FakeAgentLayer:
     ) -> None:
         self._workflows = workflows
         self._handler = handler
+        pricing = AgentPricing(kind="provider_reported", provider_reported=True)
         self._available = (
             dict(available_agents)
             if available_agents is not None
             else {
                 "codex": AvailableAgent(
-                    agent="codex", default_model="gpt-test", session_mcp=True, session_skills=True
+                    agent="codex",
+                    pricing=pricing,
+                    default_model="gpt-test",
+                    session_mcp=True,
+                    session_skills=True,
                 ),
                 "claude": AvailableAgent(
                     agent="claude",
+                    pricing=pricing,
                     default_model="opus-test",
                     session_mcp=True,
                     session_skills=True,

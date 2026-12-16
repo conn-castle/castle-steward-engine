@@ -16,8 +16,9 @@ import pytest
 from pydantic import BaseModel, ConfigDict, Field
 
 import castle_steward_engine  # noqa: F401 — set LANGGRAPH_STRICT_MSGPACK before langgraph loads
-from castle_steward_engine import AgentSpec, AppendList, Role
+from castle_steward_engine import AgentPricing, AgentSpec, AppendList, Role
 
+REPORTED_PRICING = AgentPricing(kind="provider_reported", provider_reported=True)
 SPEC = AgentSpec(agent="codex", model="gpt-test")
 
 

@@ -176,6 +176,17 @@ class NodeSummary(BaseModel):
     links: tuple[Reference, ...] = ()
 
 
+class AgentPricing(BaseModel):
+    """Model pricing coverage reported by Agent Layer."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
+
+    kind: NonBlankStr
+    provider_reported: bool = False
+    models: tuple[NonBlankStr, ...] = ()
+    reason: str | None = None
+
+
 class AvailableAgent(BaseModel):
     """Agent availability reported by Agent Layer."""
 
@@ -187,6 +198,17 @@ class AvailableAgent(BaseModel):
     reasoning_effort_supported: bool | None = None
     session_mcp: bool = False
     session_skills: bool = False
+    pricing: AgentPricing | None = None
+
+    def covers_model_pricing(self, model: str) -> bool:
+        """Whether Agent Layer can report a USD cost for this model."""
+        if self.pricing is None:
+            return False
+        if self.pricing.provider_reported:
+            return True
+        if self.agent == "codex":
+            model = model.removeprefix("openai/")
+        return self.pricing.kind == "estimated_api_equivalent" and model in self.pricing.models
 
 
 class QuotaReading(BaseModel):

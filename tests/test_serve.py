@@ -418,6 +418,7 @@ def test_live_sse_wake_real_spawned_runner_and_sigterm_survival(tmp_path: Path) 
         "if 'options' in args:\n"
         "    print(json.dumps({'agents': [{'agent': 'antigravity', 'available': True, "
         "'model': {'suggestions': ['gemini-4-neon-high']}, "
+        "'pricing': {'kind': 'provider_reported', 'provider_reported': True}, "
         "'session_mcp_servers': {'supported': True}}]}))\n"
         "    sys.exit(0)\n"
         "if 'quota' in args:\n"

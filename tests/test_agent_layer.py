@@ -15,6 +15,7 @@ import pytest
 from castle_steward_engine import (
     AgentLayer,
     AgentLayerError,
+    AgentPricing,
     AgentSpec,
     CostKind,
     NoProviderConversationError,
@@ -49,6 +50,7 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
                 "agents": [
                     {
                         "agent": "codex",
+                        "pricing": {"kind": "estimated_api_equivalent", "models": ["gpt-x"]},
                         "available": True,
                         "model": {"supported": True, "configured": "gpt-x"},
                         "reasoning_effort": {"supported": True, "configured": "high"},
@@ -62,6 +64,16 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
                         "reasoning_effort": {"supported": False, "configured": ""},
                         "session_mcp_servers": {"supported": False},
                         "session_skills": {"supported": False},
+                    },
+                    {
+                        "agent": "claude",
+                        "available": True,
+                        "pricing": {"kind": "provider_reported", "provider_reported": True},
+                    },
+                    {
+                        "agent": "muse",
+                        "available": True,
+                        "pricing": {"kind": "unavailable", "reason": "No rates"},
                     },
                     {"agent": "minimal", "available": True},
                 ]
@@ -156,6 +168,14 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
         None,
     ]
     assert opts["legacy"].default_model is None and opts["legacy"].default_reasoning_effort is None
+    assert opts["minimal"].pricing is None
+    assert opts["claude"].covers_model_pricing("any-alias")
+    assert opts["muse"].pricing == AgentPricing(kind="unavailable", reason="No rates")
+    assert not opts["muse"].covers_model_pricing("muse-wonder-full-1.0")
+    for model in ("gpt-x", "openai/gpt-x"):
+        assert opts["codex"].covers_model_pricing(model)
+    for model in ("openai/openai/gpt-x", "gpt-X", "gpt-x-new"):
+        assert not opts["codex"].covers_model_pricing(model)
     res = al.reserve_start(tmp_path)
     assert res.handle == "h1" and res.invocation_id == "inv1" and res.state == "reserved"
     start_kw: dict[str, Any] = {

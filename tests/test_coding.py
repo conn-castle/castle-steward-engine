@@ -97,6 +97,7 @@ from castle_steward_coding.tools import (
 )
 from castle_steward_engine import (
     AgentLayerError,
+    AgentPricing,
     AgentSpec,
     AvailableAgent,
     DetailSection,
@@ -112,6 +113,7 @@ from castle_steward_engine import (
 )
 from castle_steward_engine.mcp_server import SessionToolHost
 from castle_steward_engine.testing import FakeAgentLayer, FakeTurnContext, FakeTurnOutcome
+from tests.conftest import REPORTED_PRICING
 from tests.conftest import commit as _commit
 from tests.conftest import git as _git
 from tests.conftest import init_repo as _init_repo
@@ -126,10 +128,16 @@ _ASSESS_LOW: dict[str, Any] = {
 }
 
 _ALL_AGENTS: dict[str, AvailableAgent] = {
-    "antigravity": AvailableAgent(agent="antigravity", session_mcp=True),
-    "claude": AvailableAgent(agent="claude", default_model="opus", session_mcp=True),
-    "codex": AvailableAgent(agent="codex", default_model="gpt-6.3-astra", session_mcp=True),
-    "muse": AvailableAgent(agent="muse", default_model="muse-wonder-1.0", session_mcp=True),
+    "antigravity": AvailableAgent(pricing=REPORTED_PRICING, agent="antigravity", session_mcp=True),
+    "claude": AvailableAgent(
+        pricing=REPORTED_PRICING, agent="claude", default_model="opus", session_mcp=True
+    ),
+    "codex": AvailableAgent(
+        pricing=REPORTED_PRICING, agent="codex", default_model="gpt-6.3-astra", session_mcp=True
+    ),
+    "muse": AvailableAgent(
+        pricing=REPORTED_PRICING, agent="muse", default_model="muse-wonder-1.0", session_mcp=True
+    ),
 }
 
 
@@ -487,6 +495,33 @@ def _node_summaries(eng: Engine, jid: UUID) -> dict[str, list[NodeSummary]]:
     return recorded
 
 
+@pytest.mark.parametrize("profile", ["hydrogen_xhigh", "muse", "retrospective"])
+def test_setup_rejects_unpriced_profiles_before_coordination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profile: str
+) -> None:
+    repo = _init_repo(tmp_path)
+    unpriced = AgentSpec(agent="muse", model="muse-wonder-full-1.0")
+    if profile == "retrospective":
+        monkeypatch.setattr(coding_retrospective, "RATERS", (("extra", unpriced),))
+        workflow, inputs = "code-and-ship", _base_input(repo)
+    else:
+        config = {"routing": {"profiles": {profile: unpriced}}}
+        workflow, inputs = "code", _base_input(repo, config=config)
+    pricing = AgentPricing(kind="estimated_api_equivalent", models=("muse-wonder-1.0",))
+    agents = dict(_ALL_AGENTS)
+    agents["muse"] = agents["muse"].model_copy(update={"pricing": pricing})
+    al = _fake_al(
+        lambda _: None,
+        available_agents=agents,
+        quota=QuotaSnapshot(by_agent={"muse": QuotaReading(blocked=True)}),
+    )
+    with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
+        jid = eng.start(workflow, inputs).job_id
+        with pytest.raises(ValueError, match=r"muse/muse-wonder-full-1\.0"):
+            eng.run(jid)
+    assert al.calls == []
+
+
 def test_setup_filters_session_mcp_and_idempotent_already_merged_replay(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -495,7 +530,9 @@ def test_setup_filters_session_mcp_and_idempotent_already_merged_replay(
         lambda _c: None,
         available_agents={
             "legacy": AvailableAgent(agent="legacy", session_mcp=False),
-            "codex": AvailableAgent(agent="codex", default_model="m1", session_mcp=True),
+            "codex": AvailableAgent(
+                pricing=REPORTED_PRICING, agent="codex", default_model="m1", session_mcp=True
+            ),
         },
     )
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
@@ -506,8 +543,14 @@ def test_setup_filters_session_mcp_and_idempotent_already_merged_replay(
             eng.run(jid)
 
     unignored = _init_worktree(tmp_path, "unignored", gitignore_path=None)
+    # Missing Codex and disabled Muse need no pricing, even for shipping.
     al_unignored = _fake_al(
-        lambda _c: (_ for _ in ()).throw(AssertionError("agent must not run on unignored checkout"))
+        available_agents={
+            "antigravity": _ALL_AGENTS["antigravity"],
+            "claude": _ALL_AGENTS["claude"],
+            "muse": AvailableAgent(agent="muse", session_mcp=False),
+        },
+        handler=lambda _c: pytest.fail("agent must not run on unignored checkout"),
     )
     with Engine(
         state_dir=tmp_path / "st-unignored",
