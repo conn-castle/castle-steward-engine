@@ -198,11 +198,16 @@ def test_real_stdio_mcp_server_smoke(tmp_path: Path) -> None:
                 },
             )
             assert not ok.is_error
-            conflict = await client.call_tool("ask", {"questions": [{"prompt": "too late?"}]})
-            assert conflict.is_error
+            invalid_ask = await client.call_tool("ask", {"questions": []})
+            assert invalid_ask.is_error
             after = await client.call_tool("check_done", {})
             assert not after.is_error
             assert "Complete" in after.content[0].text  # type: ignore[union-attr]
+            ask = await client.call_tool("ask", {"questions": [{"prompt": "pause?"}]})
+            assert not ask.is_error
+            assert "Cleared your previous" in ask.content[0].text  # type: ignore[union-attr]
+            waiting = await client.call_tool("check_done", {})
+            assert "Waiting for human input" in waiting.content[0].text  # type: ignore[union-attr]
 
             # Switching the session to a check-only turn rejects submission tools cleanly
             session.prepare_turn(

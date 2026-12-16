@@ -303,7 +303,9 @@ class SessionToolHost:
                     description=(
                         f"Pause the turn and request human input "
                         f"({' '.join((model.__doc__ or '').split())}). "
-                        "The human sees only this request — make it self-contained."
+                        "The human sees only this request — make it self-contained. "
+                        "Replaces any earlier submission in this turn; complete the turn again "
+                        "after the reply."
                     ),
                     input_schema=_ask_tool_schema(model),
                 )
@@ -345,7 +347,7 @@ class SessionToolHost:
         if name == CHECK_DONE_TOOL_NAME:
             return self._handle_check_done(turn, turn_dir, args)
         if name in ASK_TOOL_MODELS:
-            return self._handle_ask(turn_dir, name, args)
+            return self._handle_ask(turn, turn_dir, name, args)
         if name in self._models_by_tool:
             return self._handle_submission(turn, turn_dir, name, args)
         valid = ", ".join(tool.name for tool in self._tools)
@@ -353,18 +355,14 @@ class SessionToolHost:
             turn_dir, tool=name, msg=f"Unknown tool '{name}'. Available tools: {valid}."
         )
 
-    def _handle_ask(self, turn_dir: Path, name: str, args: dict[str, Any]) -> ToolCallResult:
+    def _handle_ask(
+        self, turn: ActiveTurn, turn_dir: Path, name: str, args: dict[str, Any]
+    ) -> ToolCallResult:
         if not self.role.can_ask_human:
             return self._fail(
                 turn_dir,
                 tool=name,
                 msg=f"Tool '{name}' is not enabled for role '{self.role.name}'.",
-            )
-        if (turn_dir / SUBMISSION_FILENAME).exists():
-            return self._fail(
-                turn_dir,
-                tool=name,
-                msg=f"This turn is already marked complete; cannot also call '{name}'.",
             )
         if forbidden := sorted(_AGENT_FORBIDDEN_ASK_FIELDS & args.keys()):
             return self._fail(
@@ -381,17 +379,24 @@ class SessionToolHost:
                 tool=name,
                 msg=f"Invalid '{name}' arguments:\n{format_validation_error(exc)}",
             )
+        submission_path = turn_dir / SUBMISSION_FILENAME
+        cleared_submission = submission_path.exists()
+        # Write the question first: outcome readers prefer it, so no crash window loses both.
         atomic_write_text(turn_dir / QUESTION_FILENAME, asked.model_dump_json(indent=2))
+        submission_path.unlink(missing_ok=True)
         summary = asked.questions[0].prompt if isinstance(asked, QuestionsWait) else asked.question
-        return self._ok(
-            turn_dir,
-            tool=name,
-            detail=f"{asked.type}: {summary}",
-            text=(
-                f"Question recorded. Call {CHECK_DONE_TOOL_NAME} and end your turn to wait for a "
-                "reply."
-            ),
+        detail = f"{asked.type}: {summary}"
+        text = (
+            f"Question recorded. Call {CHECK_DONE_TOOL_NAME} and end your turn to wait for a reply."
         )
+        if cleared_submission:
+            detail += " (cleared prior submission)"
+            redo = turn.expects_tool or CHECK_DONE_TOOL_NAME
+            text = (
+                "Cleared your previous uncommitted submission for this turn. "
+                f"{text} After you receive the reply, call '{redo}' again."
+            )
+        return self._ok(turn_dir, tool=name, detail=detail, text=text)
 
     def _handle_submission(
         self, turn: ActiveTurn, turn_dir: Path, name: str, args: dict[str, Any]
