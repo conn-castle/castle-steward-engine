@@ -45,7 +45,7 @@ from castle_steward_engine.errors import (
     SchemaVersionError,
     TurnTerminalStatus,
 )
-from castle_steward_engine.events import EventBase, TurnUsage
+from castle_steward_engine.events import EventBase, JobFailedEvent, TurnUsage, parse_run_event
 from castle_steward_engine.job_dir import (
     DEFAULT_JOB_LOCK_RETRY_ATTEMPTS,
     JobDir,
@@ -961,6 +961,22 @@ class Store:
             latest = session.exec(select(func.max(EventRecord.id))).one()
             return int(latest or 0)
 
+    def latest_job_failure(self, job_id: UUID) -> JobFailedEvent | None:
+        """Return the latest `job_failed` event unless a later start/resume superseded it."""
+        stmt = (
+            select(EventRecord.payload_json)
+            .where(
+                col(EventRecord.job_id) == job_id,
+                col(EventRecord.type).in_(("job_failed", "job_resumed", "job_started")),
+            )
+            .order_by(col(EventRecord.seq).desc())
+            .limit(1)
+        )
+        with self._read_session() as session:
+            payload = session.exec(stmt).first()
+        event = parse_run_event(payload) if payload is not None else None
+        return event if isinstance(event, JobFailedEvent) else None
+
     def transition_desired_state(
         self,
         job_id: UUID,
@@ -968,8 +984,12 @@ class Store:
         *,
         allowed_from: tuple[DesiredState, ...],
         clear_last_error: bool = False,
+        fresh_retry_turn: TurnRecord | None = None,
     ) -> StateTransition:
-        """Atomically validate and update `desired_state` inside a single write transaction."""
+        """Atomically validate and update `desired_state` inside a single write transaction.
+
+        `fresh_retry_turn` also rebinds its session to that reserved turn's replacement handle.
+        """
         with self._write_session() as session:
             job = session.get(JobRecord, job_id)
             if job is None:
@@ -989,6 +1009,14 @@ class Store:
                 if previous_state != DesiredState.ACTIVE or had_error:
                     session.exec(delete(StepQueueEntry).where(col(StepQueueEntry.job_id) == job_id))
                 job.last_error = None
+            if fresh_retry_turn is not None:
+                record = session.get(SessionRecord, (job_id, fresh_retry_turn.session_name))
+                if record is None:
+                    raise EngineError(
+                        f"Missing session row {fresh_retry_turn.session_name!r} for job {job_id}"
+                    )
+                record.al_handle = fresh_retry_turn.al_handle
+                session.add(fresh_retry_turn)
             job.updated_at = utc_now()
             session.commit()
             return StateTransition(previous_state=previous_state, had_error=had_error, job=job)
@@ -1150,6 +1178,32 @@ class Store:
                 .order_by(col(TurnRecord.attempt).desc())
                 .limit(1)
             ).one_or_none()
+
+    def list_latest_session_turns(self, job_id: UUID) -> list[tuple[SessionRecord, TurnRecord]]:
+        """Return `(session, turn)` for the latest attempt of each turn_key on `job_id`."""
+        with self._read_session() as session:
+            sessions = {
+                row.session_name: row
+                for row in session.exec(
+                    select(SessionRecord).where(col(SessionRecord.job_id) == job_id)
+                ).all()
+            }
+            turns = session.exec(
+                select(TurnRecord)
+                .where(col(TurnRecord.job_id) == job_id)
+                .order_by(col(TurnRecord.attempt).asc())
+            ).all()
+        latest = {turn.turn_key: turn for turn in turns}
+        result: list[tuple[SessionRecord, TurnRecord]] = []
+        for turn in latest.values():
+            record = sessions.get(turn.session_name)
+            if record is None:
+                raise EngineError(
+                    f"Missing session row {turn.session_name!r} for turn {turn.turn_key!r} "
+                    f"on job {job_id}"
+                )
+            result.append((record, turn))
+        return result
 
     def list_active_turns(self, job_id: UUID) -> list[TurnRecord]:
         with self._read_session() as session:

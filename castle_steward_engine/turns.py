@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -13,6 +15,7 @@ from uuid import UUID, uuid4
 from langgraph.errors import GraphDrained
 
 from castle_steward_engine.agent_layer import (
+    EXIT_RESERVATION_EXPIRED,
     AgentLayerClient,
     DispatchResult,
     resolve_turn_usage,
@@ -22,6 +25,7 @@ from castle_steward_engine.errors import (
     EngineError,
     ErrorKind,
     IncompleteWorkError,
+    JobStateError,
     NoProviderConversationError,
     TurnFailedError,
     TurnTerminalStatus,
@@ -44,8 +48,10 @@ from castle_steward_engine.status import (
     DrainReason,
     TurnStatus,
 )
-from castle_steward_engine.store import SessionRecord, Store, TurnRecord, utc_now
+from castle_steward_engine.store import JobRecord, SessionRecord, Store, TurnRecord, utc_now
 from castle_steward_engine.workflow import AgentNode, NodeSummary, Turn, Workflow
+
+logger = logging.getLogger(__name__)
 
 
 def make_turn_key(task_id: str, turn_index: int) -> str:
@@ -365,6 +371,175 @@ def cancel_active_turns(
         raise first_error
 
 
+def cancel_untracked_reservation(
+    agent_layer: AgentLayerClient,
+    workdir: Path,
+    invocation_id: str,
+    *,
+    job_id: UUID,
+    session_name: str,
+) -> None:
+    """Best-effort cancel and confirm termination for a reservation not persisted in SQLite."""
+    try:
+        signalled = _signal_cancel(agent_layer, workdir, invocation_id)
+        if not signalled.is_confirmed_terminal:
+            agent_layer.wait(workdir, invocation_id)
+    except AgentLayerError, WaitDetachedError:
+        logger.warning(
+            "Job %s: failed to cancel reservation %s for session %r",
+            job_id,
+            invocation_id,
+            session_name,
+        )
+
+
+def _fresh_retry_target(
+    store: Store,
+    job: JobRecord,
+    *,
+    next_nodes: Sequence[str],
+    session_name: str | None = None,
+) -> tuple[SessionRecord, TurnRecord]:
+    """Resolve the single failed or cancelled first turn eligible for a fresh retry."""
+    job_id = job.job_id
+    failure = store.latest_job_failure(job_id)
+    invocation_id = (
+        None
+        if session_name is not None
+        else (failure.al_invocation_id if failure is not None else None)
+    )
+    # Failures recorded without an invocation (pre-upgrade or paused jobs) fall back to the
+    # pending nodes and fail closed when more than one stopped turn is present.
+    stopped = [
+        (session, turn)
+        for session, turn in store.list_latest_session_turns(job_id)
+        if turn.status in (TurnStatus.FAILED, TurnStatus.CANCELLED)
+        and turn.al_handle == session.al_handle
+        and (session_name is None or session.session_name == session_name)
+        and (
+            turn.al_invocation_id == invocation_id
+            if invocation_id is not None
+            else not next_nodes or turn.node in next_nodes
+        )
+    ]
+    if len(stopped) > 1:
+        names = ", ".join(sorted({session.session_name for session, _ in stopped}))
+        raise JobStateError(
+            f"Cannot fresh-retry job {job_id}: multiple failed or cancelled turns are "
+            f"eligible ({names}); pass --session <name> or run a normal resume first"
+        )
+    if not stopped:
+        detail = (
+            f"session {session_name!r} has no failed or cancelled turn eligible"
+            if session_name is not None
+            else "no failed or cancelled first turn is eligible"
+        )
+        raise JobStateError(f"Cannot fresh-retry job {job_id}: {detail}")
+    session, turn = stopped[0]
+    if not store.is_first_turn_of_session(job_id, session.session_name, turn.turn_key):
+        raise JobStateError(
+            f"Cannot fresh-retry job {job_id}: fresh retry is only allowed on the first turn "
+            f"of a session (session {session.session_name!r} already has earlier turns)"
+        )
+    return session, turn
+
+
+def reserve_fresh_retry_turn(
+    store: Store,
+    agent_layer: AgentLayerClient,
+    job: JobRecord,
+    *,
+    next_nodes: Sequence[str],
+    session_name: str | None = None,
+) -> tuple[Path, TurnRecord]:
+    """Reserve a replacement first-turn handle so any runner version adopts it on resume."""
+    job_id = job.job_id
+    if (
+        job.ended_at is not None
+        or job.desired_state == DesiredState.ABANDONED
+        or (job.desired_state != DesiredState.PAUSED and job.last_error is None)
+    ):
+        raise JobStateError(f"Cannot fresh-retry job {job_id}: job is not failed or paused")
+    session, failed_turn = _fresh_retry_target(
+        store, job, next_nodes=next_nodes, session_name=session_name
+    )
+    # Read local prompt/context before touching external reservations.
+    turn_context = SessionDir.read_turn_context(failed_turn.prompt_file.parent)
+    prompt = failed_turn.prompt_file.read_text(encoding="utf-8")
+    try:
+        probe = agent_layer.reserve_continue(session.workdir_path, session.al_handle)
+    except NoProviderConversationError:
+        pass
+    else:
+        cancel_untracked_reservation(
+            agent_layer,
+            session.workdir_path,
+            probe.invocation_id,
+            job_id=job_id,
+            session_name=session.session_name,
+        )
+        raise JobStateError(
+            f"Cannot fresh-retry job {job_id}: session {session.session_name!r} can still "
+            "be continued normally; use plain resume instead"
+        )
+    if failed_turn.al_invocation_id:
+        prior = agent_layer.inspect(session.workdir_path, failed_turn.al_invocation_id)
+        if prior.state == "reserved":
+            cancel_untracked_reservation(
+                agent_layer,
+                session.workdir_path,
+                failed_turn.al_invocation_id,
+                job_id=job_id,
+                session_name=session.session_name,
+            )
+        elif prior.state != "expired" and not prior.is_confirmed_terminal:
+            raise JobStateError(
+                f"Cannot fresh-retry job {job_id}: previous invocation "
+                f"{failed_turn.al_invocation_id} for session {session.session_name!r} "
+                "has not confirmed termination"
+            )
+    reservation = agent_layer.reserve_start(session.workdir_path)
+    attempt = failed_turn.attempt + 1
+    try:
+        _, prompt_path = SessionDir(store.session_dir(session.session_id)).prepare_turn(
+            turn_key=failed_turn.turn_key,
+            attempt=attempt,
+            context=turn_context,
+            prompt=prompt,
+            activate=False,
+        )
+    except Exception:
+        cancel_untracked_reservation(
+            agent_layer,
+            session.workdir_path,
+            reservation.invocation_id,
+            job_id=job_id,
+            session_name=session.session_name,
+        )
+        raise
+    logger.warning(
+        "Job %s: confirmed fresh retry reserved a replacement handle for session %r "
+        "(turn %s attempt %d)",
+        job_id,
+        session.session_name,
+        failed_turn.turn_key,
+        attempt,
+    )
+    return session.workdir_path, TurnRecord(
+        job_id=job_id,
+        turn_key=failed_turn.turn_key,
+        attempt=attempt,
+        turn_index=failed_turn.turn_index,
+        node=failed_turn.node,
+        session_name=session.session_name,
+        al_handle=reservation.handle,
+        al_invocation_id=reservation.invocation_id,
+        status=TurnStatus.RESERVED,
+        prompt_path=str(prompt_path),
+        created_at=utc_now(),
+    )
+
+
 def _prepare_reserved_turn(
     context: RunContext,
     node: AgentNode,
@@ -484,6 +659,8 @@ def _reserve_existing_session(
             and store.is_first_turn_of_session(context.job_id, turn.session, turn_key)
         )
         if not can_fresh_start:
+            exc.provider = session.agent.agent
+            exc.al_invocation_id = latest_turn.al_invocation_id if latest_turn else None
             raise
         reservation = agent_layer.reserve_start(session.workdir_path)
         replaced_handle = True
@@ -781,7 +958,35 @@ def execute_turn(
 
     _claim_before_launch(context, session, node.name, turn_record, newly_reserved=newly_reserved)
 
-    invocation = _launch_turn_invocation(context, node, session, turn_record)
+    try:
+        invocation = _launch_turn_invocation(context, node, session, turn_record)
+    except AgentLayerError as exc:
+        if newly_reserved or exc.returncode != EXIT_RESERVATION_EXPIRED:
+            raise
+        # An adopted reservation confirmed expired before launch never started; finalize it and
+        # re-reserve once so pre-reserved retries do not stay stuck in RESERVED.
+        if store.finalize_turn(
+            job_id, turn_record.turn_key, turn_record.attempt, TurnTerminalStatus.CANCELLED
+        ):
+            emit_turn_completed(
+                context,
+                node.name,
+                ExecutedTurn(session, turn_record),
+                status=TurnTerminalStatus.CANCELLED,
+                outcome=TurnOutcome.CANCELLED,
+            )
+        expired_turn = store.get_latest_turn(job_id, turn_key)
+        session, turn_record = _reserve_turn(
+            context,
+            node,
+            turn,
+            turn_key=turn_key,
+            turn_index=turn_index,
+            prompt=prompt,
+            latest_turn=expired_turn,
+        )
+        _claim_before_launch(context, session, node.name, turn_record, newly_reserved=True)
+        invocation = _launch_turn_invocation(context, node, session, turn_record)
     running = store.mark_turn_running(
         job_id,
         turn_record.turn_key,

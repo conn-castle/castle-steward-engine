@@ -12,8 +12,10 @@ import pytest
 
 from castle_steward_engine import (
     END,
+    AgentLayerError,
     CostKind,
     Engine,
+    EngineError,
     Graph,
     JobStateError,
     NoProviderConversationError,
@@ -24,15 +26,27 @@ from castle_steward_engine import (
     events,
     waits,
 )
-from castle_steward_engine.agent_layer import DispatchResult
+from castle_steward_engine.agent_layer import EXIT_RESERVATION_EXPIRED, DispatchResult
+from castle_steward_engine.errors import ErrorKind
 from castle_steward_engine.mcp_server import SessionDir
+from castle_steward_engine.status import TurnStatus
+from castle_steward_engine.store import TurnRecord
 from castle_steward_engine.testing import (
     FakeAgentLayer,
     FakeTurnContext,
     FakeTurnOutcome,
     SimulatedCrash,
 )
-from tests.conftest import LEAD, SPEC, DemoInput, DemoState, StepChoice
+from tests.conftest import (
+    LEAD,
+    SPEC,
+    WORKER,
+    DemoInput,
+    DemoState,
+    StepChoice,
+    WorkItem,
+    WorkResult,
+)
 
 # Upper bound for background worker threads in in-process lifecycle tests.
 _THREAD_TIMEOUT_SECONDS = 5.0
@@ -320,6 +334,328 @@ def test_provider_acceptance_unknown_fails_loudly_after_cancelled_or_failed_firs
         crash_engine.resume(crash_job_id)
         with pytest.raises(NoProviderConversationError):
             crash_engine.run(crash_job_id)
+
+
+def _unknown_acceptance(error: str) -> FakeTurnOutcome:
+    return FakeTurnOutcome(
+        state="failed", provider_started=False, provider_acceptance_unknown=True, error=error
+    )
+
+
+def _submit_choice(ctx: FakeTurnContext) -> FakeTurnOutcome:
+    assert not ctx.call_tool("submit_choice", {"go": True, "note": f"{ctx.prompt}-ok"}).is_error
+    return FakeTurnOutcome(state="completed")
+
+
+_FORGET_FAILED_INVOCATION = (
+    "UPDATE events SET payload_json = json_set(payload_json, '$.error_kind', 'turn_failed', "
+    "'$.al_invocation_id', NULL) WHERE type = 'job_failed'"
+)
+
+
+def test_confirmed_fresh_retry_recovers_exit_87_once_and_keeps_safety_guards(
+    tmp_path: Path,
+) -> None:
+    def two_step(second_session: str) -> Workflow:
+        graph: Graph[DemoState] = Graph()
+
+        def add(node: str, session: str, field: str) -> None:
+            graph.agent(
+                node,
+                role=LEAD,
+                expects=StepChoice,
+                ask=lambda _s: Turn(session=session, prompt=node, agent=SPEC, workdir=tmp_path),
+                then=lambda _s, reply: {field: reply.note},
+            )
+
+        add("first", "s1", "note")
+        add("second", second_session, "summary")
+        graph.entry("first").edge("first", "second").edge("second", END)
+        return Workflow(name="two-step", input=DemoInput, state=DemoState, graph=graph)
+
+    def fail_first_attempt(ctx: FakeTurnContext) -> FakeTurnOutcome:
+        if ctx.active_turn.attempt == 1:
+            return _unknown_acceptance(f"{ctx.prompt} auth failed")
+        return _submit_choice(ctx)
+
+    wf = two_step("s2")
+    fake_al = FakeAgentLayer({"two-step": wf}, fail_first_attempt)
+    with Engine(
+        state_dir=tmp_path / "fresh-retry", agent_layer=fake_al, workflows={"two-step": wf}
+    ) as engine:
+        job_id = engine.start("two-step", {}).job_id
+        with pytest.raises(JobStateError, match="not failed or paused"):
+            engine.resume(job_id, allow_fresh_retry=True)
+
+        # The first turn of s1 fails with unknown acceptance; a normal resume hits exit 87.
+        with pytest.raises(TurnFailedError, match="first auth failed"):
+            engine.run(job_id)
+        engine.resume(job_id)
+        with pytest.raises(NoProviderConversationError):
+            engine.run(job_id)
+        failed = [e for e in engine.events(job_id) if isinstance(e, events.JobFailedEvent)][-1]
+        assert failed.error_kind == ErrorKind.TURN_FAILED
+        assert failed.provider == SPEC.agent
+        assert failed.al_invocation_id == fake_al.calls[0].invocation_id
+        before = engine.store.get_session(job_id, "s1")
+        assert before is not None
+
+        # Rewrite the failure to its pre-upgrade shape (no al_invocation_id).
+        with engine.store._engine.begin() as conn:
+            conn.exec_driver_sql(_FORGET_FAILED_INVOCATION)
+
+        # Confirmed fresh retry reserves s1's replacement turn on a new handle without activating
+        # active_turn.json before the runner adopts it, while keeping session_id immutable.
+        resumed = engine.resume(job_id, allow_fresh_retry=True)
+        after = engine.store.get_session(job_id, "s1")
+        assert after is not None and after.session_id == before.session_id
+        assert resumed.phase == "queued"
+        [reserved] = resumed.active_turns
+        assert (reserved.status, reserved.attempt) == ("reserved", 2)
+        assert reserved.al_handle == after.al_handle != before.al_handle
+        s1_dir = SessionDir(engine.store.session_dir(after.session_id))
+        assert s1_dir.read_active_turn().attempt == 1
+
+        # The confirmation does not leak: s2's own exit 87 needs its own confirmation.
+        with pytest.raises(TurnFailedError, match="second auth failed"):
+            engine.run(job_id)
+        engine.resume(job_id)
+        with pytest.raises(NoProviderConversationError):
+            engine.run(job_id)
+        engine.resume(job_id, allow_fresh_retry=True)
+        done = engine.run(job_id)
+        assert done.phase == "completed"
+        assert done.state is not None
+        assert (done.state["note"], done.state["summary"]) == ("first-ok", "second-ok")
+        assert [call.is_continue for call in fake_al.calls] == [False] * 4
+
+    # A session that can still be continued refuses fresh retry and resumes normally afterwards.
+    def transient_first_attempt(ctx: FakeTurnContext) -> FakeTurnOutcome:
+        if ctx.active_turn.attempt == 1:
+            return FakeTurnOutcome(state="failed", provider_started=True, error="transient")
+        return _submit_choice(ctx)
+
+    single_wf = _make_single_agent_workflow(tmp_path)
+    cont_al = FakeAgentLayer({"single": single_wf}, transient_first_attempt)
+    with Engine(
+        state_dir=tmp_path / "continuable", agent_layer=cont_al, workflows={"single": single_wf}
+    ) as engine:
+        job_id = engine.start("single", {}).job_id
+        with pytest.raises(TurnFailedError, match="transient"):
+            engine.run(job_id)
+        lead = engine.store.get_session(job_id, "lead")
+        with pytest.raises(JobStateError, match="can still be continued"):
+            engine.resume(job_id, allow_fresh_retry=True)
+        assert len(cont_al.cancelled) == 1
+        assert engine.store.get_session(job_id, "lead") == lead
+        assert engine.inspect(job_id).phase == "failed"
+        engine.resume(job_id)
+        assert engine.run(job_id).phase == "completed"
+        assert cont_al.calls[1].is_continue is True
+
+    # A session with an earlier completed turn refuses fresh retry.
+    def second_turn_fails(ctx: FakeTurnContext) -> FakeTurnOutcome:
+        return (
+            _unknown_acceptance("second broke") if ctx.prompt == "second" else _submit_choice(ctx)
+        )
+
+    shared_wf = two_step("s1")
+    shared_al = FakeAgentLayer({"two-step": shared_wf}, second_turn_fails)
+    with Engine(
+        state_dir=tmp_path / "multi-turn", agent_layer=shared_al, workflows={"two-step": shared_wf}
+    ) as engine:
+        job_id = engine.start("two-step", {}).job_id
+        with pytest.raises(TurnFailedError, match="second broke"):
+            engine.run(job_id)
+        shared = engine.store.get_session(job_id, "s1")
+        with pytest.raises(JobStateError, match="already has earlier turns"):
+            engine.resume(job_id, allow_fresh_retry=True)
+        assert engine.store.get_session(job_id, "s1") == shared
+        assert engine.inspect(job_id).phase == "failed"
+
+
+def test_fresh_retry_in_fan_out_replaces_only_the_recorded_failing_branch(tmp_path: Path) -> None:
+    graph: Graph[DemoState] = Graph()
+    graph.step("dispatch", lambda _s, _j: {})
+    graph.agent(
+        "work",
+        role=WORKER,
+        expects=WorkResult,
+        ask=lambda item: Turn(
+            session=f"worker:{item.label}", prompt=item.label, agent=SPEC, workdir=tmp_path
+        ),
+        then=lambda _item, reply: {"results": [reply.value]},
+    )
+    graph.entry("dispatch").fan_out(
+        "dispatch", "work", WorkItem, lambda s: [WorkItem(label=n) for n in s.input.items]
+    ).edge("work", END)
+    wf = Workflow(name="fan", input=DemoInput, state=DemoState, graph=graph)
+
+    def fail_first_attempt(ctx: FakeTurnContext) -> FakeTurnOutcome:
+        if ctx.active_turn.attempt == 1:
+            return _unknown_acceptance(f"{ctx.prompt} failed")
+        assert not ctx.call_tool("submit_work", {"value": ctx.prompt}).is_error
+        return FakeTurnOutcome(state="completed")
+
+    fake_al = FakeAgentLayer({"fan": wf}, fail_first_attempt)
+    with Engine(state_dir=tmp_path / "fan", agent_layer=fake_al, workflows={"fan": wf}) as engine:
+
+        def handles() -> dict[str, str]:
+            return {
+                name: session.al_handle
+                for name in ("worker:a", "worker:b")
+                if (session := engine.store.get_session(job_id, name)) is not None
+            }
+
+        job_id = engine.start("fan", {"items": ["a", "b"]}).job_id
+        with pytest.raises(TurnFailedError):
+            engine.run(job_id)
+        original = handles()
+        assert len(original) == 2
+
+        # A failure recorded without an invocation is ambiguous across branches: fail closed.
+        with engine.store._engine.begin() as conn:
+            conn.exec_driver_sql(_FORGET_FAILED_INVOCATION)
+        with pytest.raises(JobStateError, match=r"multiple failed.*worker:a, worker:b"):
+            engine.resume(job_id, allow_fresh_retry=True)
+        assert handles() == original
+
+        # Even if one stopped branch is a later turn, legacy ambiguity still fails closed instead
+        # of applying confirmation to the other branch, and explicit --session disambiguates while
+        # still enforcing the first-turn guard on the multi-turn branch.
+        engine.store.create_turn(
+            TurnRecord(
+                job_id=job_id,
+                turn_key="earlier:0",
+                attempt=1,
+                turn_index=0,
+                node="prior",
+                session_name="worker:b",
+                al_handle=original["worker:b"],
+                al_invocation_id="inv-prior",
+                status=TurnStatus.COMPLETED,
+                prompt_path=str(tmp_path / "prior.md"),
+                created_at="2026-01-01T00:00:00+00:00",
+            )
+        )
+        with pytest.raises(JobStateError, match=r"multiple failed.*worker:a, worker:b"):
+            engine.resume(job_id, allow_fresh_retry=True)
+        with pytest.raises(JobStateError, match="already has earlier turns"):
+            engine.resume(job_id, allow_fresh_retry=True, session_name="worker:b")
+        with engine.store._engine.begin() as conn:
+            conn.exec_driver_sql("DELETE FROM turns WHERE turn_key = 'earlier:0'")
+
+        # Explicit session_name recovers one branch on a legacy/pinned ambiguous fan-out.
+        engine.resume(job_id, allow_fresh_retry=True, session_name="worker:a")
+        first_retry = handles()
+        assert first_retry["worker:a"] != original["worker:a"]
+        assert first_retry["worker:b"] == original["worker:b"]
+
+        # The unconfirmed sibling branch still hits exit 87 and records its own invocation.
+        with pytest.raises(NoProviderConversationError):
+            engine.run(job_id)
+        assert handles() == first_retry
+        failure = engine.store.latest_job_failure(job_id)
+        assert failure is not None and failure.al_invocation_id is not None
+        engine.resume(job_id, allow_fresh_retry=True)
+        assert all(handle != original[name] for name, handle in handles().items())
+        done = engine.run(job_id)
+        assert done.phase == "completed" and done.state is not None
+        assert done.state["results"] in (["a", "b"], ["b", "a"])
+
+
+def test_fresh_retry_edge_guards_rollback_and_expired_reservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wf = _make_single_agent_workflow(tmp_path)
+
+    def fail_first_unknown(ctx: FakeTurnContext) -> FakeTurnOutcome:
+        if ctx.active_turn.attempt == 1:
+            return _unknown_acceptance("auth expired")
+        return _submit_choice(ctx)
+
+    # 1. Expired pre-reserved retry (exit 81 on start) finalizes and re-reserves cleanly.
+    expired_once = {"done": False}
+
+    class _ExpireOnceAL(FakeAgentLayer):
+        def start(self, workdir: Path, **kw: Any) -> DispatchResult:
+            if (
+                first_handle
+                and kw["reservation_handle"] != first_handle
+                and not expired_once["done"]
+            ):
+                expired_once["done"] = True
+                raise AgentLayerError("reservation expired", returncode=EXIT_RESERVATION_EXPIRED)
+            return super().start(workdir, **kw)
+
+    exp_al = _ExpireOnceAL({"single": wf}, fail_first_unknown)
+    first_handle = ""
+    with Engine(
+        state_dir=tmp_path / "expire", agent_layer=exp_al, workflows={"single": wf}
+    ) as engine:
+        job_id = engine.start("single", {}).job_id
+        with pytest.raises(TurnFailedError, match="auth expired"):
+            engine.run(job_id)
+        lead = engine.store.get_session(job_id, "lead")
+        assert lead is not None
+        first_handle = lead.al_handle
+
+        # Busy lock on a failed job reports lock busy rather than claiming the job is running.
+        with (
+            engine.store.job_lock(job_id),
+            pytest.raises(JobStateError, match="job lock is busy; retry"),
+        ):
+            engine.resume(job_id, allow_fresh_retry=True)
+
+        # Unconfirmed prior termination blocks fresh retry before reserving a replacement handle.
+        first_inv = exp_al.calls[0].invocation_id
+        orig_outcome = exp_al._outcomes[first_inv]
+        exp_al._outcomes[first_inv] = orig_outcome.model_copy(
+            update={"termination_confirmed": False}
+        )
+        before_res = len(exp_al._reservations)
+        with pytest.raises(JobStateError, match="has not confirmed termination"):
+            engine.resume(job_id, allow_fresh_retry=True)
+        assert len(exp_al._reservations) == before_res
+        exp_al._outcomes[first_inv] = orig_outcome
+
+        # Missing local prompt fails before allocating a replacement reservation.
+        [turn] = [t for _, t in engine.store.list_latest_session_turns(job_id)]
+        saved_prompt = turn.prompt_file.read_text(encoding="utf-8")
+        turn.prompt_file.unlink()
+        with pytest.raises(FileNotFoundError):
+            engine.resume(job_id, allow_fresh_retry=True)
+        assert len(exp_al._reservations) == before_res
+        turn.prompt_file.write_text(saved_prompt, encoding="utf-8")
+
+        # DB commit failure cancels the uncommitted replacement reservation cleanly.
+        orig_transition = engine.store.transition_desired_state
+
+        def boom(*_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError("db commit failed")
+
+        monkeypatch.setattr(engine.store, "transition_desired_state", boom)
+        with pytest.raises(RuntimeError, match="db commit failed"):
+            engine.resume(job_id, allow_fresh_retry=True)
+        assert len(exp_al.cancelled) == 1
+        assert SessionDir(engine.store.session_dir(lead.session_id)).read_active_turn().attempt == 1
+        monkeypatch.setattr(engine.store, "transition_desired_state", orig_transition)
+
+        # Confirmed retry reserves attempt 2, hits exit 81 on start, finalizes it, re-reserves
+        # attempt 3 automatically, and completes.
+        engine.resume(job_id, allow_fresh_retry=True)
+        done = engine.run(job_id)
+        assert done.phase == "completed" and done.state is not None
+        assert done.state["note"] == "decide once-ok"
+        assert expired_once["done"] is True
+        assert exp_al.calls[-1].attempt == 3
+
+        # Missing session row raises EngineError rather than bare KeyError.
+        with engine.store._engine.begin() as conn:
+            conn.exec_driver_sql("PRAGMA foreign_keys = OFF")
+            conn.exec_driver_sql("DELETE FROM sessions WHERE job_id = ?", (job_id.hex,))
+        with pytest.raises(EngineError, match="Missing session row 'lead'"):
+            engine.store.list_latest_session_turns(job_id)
 
 
 def test_abandon_cancels_active_and_reserved_turns_and_preserves_workdir(tmp_path: Path) -> None:

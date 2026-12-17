@@ -308,3 +308,121 @@ def test_cli_start_accepts_readme_manual_setup_example_and_rejects_partial_plan(
     assert _start({k: v for k, v in manual_setup.items() if k != "simplifier"}) == 1
     err = json.loads(capsys.readouterr().err)
     assert err["error"] == "ValidationError" and "simplifier" in err["message"]
+
+
+def test_cli_resume_allow_fresh_retry_recovers_pre_upgrade_exit_87_job(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    from castle_steward_engine import NoProviderConversationError, Turn, TurnFailedError
+    from castle_steward_engine.agent_layer import DispatchResult
+    from castle_steward_engine.testing import FakeAgentLayer, FakeTurnContext, FakeTurnOutcome
+    from tests.conftest import LEAD, SPEC, DemoInput, DemoState, StepChoice
+
+    graph: Graph[DemoState] = Graph()
+    graph.agent(
+        "decide",
+        role=LEAD,
+        expects=StepChoice,
+        ask=lambda _s: Turn(session="simplifier", prompt="simplify", agent=SPEC, workdir=tmp_path),
+        then=lambda _s, reply: {"note": reply.note},
+    ).entry("decide").edge("decide", END)
+    wf = Workflow(name="single", input=DemoInput, state=DemoState, graph=graph)
+
+    def fail_once(ctx: FakeTurnContext) -> FakeTurnOutcome:
+        if ctx.active_turn.attempt == 1:
+            return FakeTurnOutcome(
+                state="failed",
+                provider_started=False,
+                provider_acceptance_unknown=True,
+                error="claude auth expired",
+            )
+        assert not ctx.call_tool("submit_choice", {"go": True, "note": "recovered"}).is_error
+        return FakeTurnOutcome(state="completed")
+
+    class _NoContinueFakeAL(FakeAgentLayer):
+        def reserve_continue(self, workdir: Path, handle: str) -> DispatchResult:
+            raise AssertionError("runner must adopt the reserved turn without reserve_continue")
+
+    # Seed a failed job whose `job_failed` event has the pre-upgrade shape.
+    state_dir = tmp_path / "state"
+    seed_al = FakeAgentLayer({"single": wf}, fail_once)
+    with Engine(state_dir=state_dir, agent_layer=seed_al, workflows={"single": wf}) as seed:
+        job_id = seed.start("single", {}).job_id
+        with pytest.raises(TurnFailedError, match="claude auth expired"):
+            seed.run(job_id)
+        seed.resume(job_id)
+        with pytest.raises(NoProviderConversationError):
+            seed.run(job_id)
+        old_session = seed.store.get_session(job_id, "simplifier")
+        assert old_session is not None
+        with seed.store._engine.begin() as conn:
+            conn.exec_driver_sql(
+                "UPDATE events SET payload_json = json_set(payload_json, '$.error_kind', "
+                "'turn_failed', '$.al_invocation_id', NULL) WHERE type = 'job_failed'"
+            )
+
+    # Fake `al`: exit 87 on `reserve --continue <old handle>`, confirmed terminal on `inspect`,
+    # and reserve a fresh handle on `dispatch reserve`.
+    fake_al_bin = tmp_path / "fake-al"
+    fake_al_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        f"if '--continue' in sys.argv and {old_session.al_handle!r} in sys.argv:\n"
+        "    sys.exit(87)\n"
+        "if 'inspect' in sys.argv:\n"
+        "    print(json.dumps({\n"
+        f"        'handle': {old_session.al_handle!r},\n"
+        "        'invocation_id': sys.argv[-1],\n"
+        "        'state': 'failed',\n"
+        "        'termination_confirmed': True,\n"
+        "    }))\n"
+        "    sys.exit(0)\n"
+        "if sys.argv[-2:] != ['dispatch', 'reserve']:\n"
+        "    sys.exit(1)\n"
+        "print(json.dumps("
+        "{'handle': 'h-fresh', 'invocation_id': 'inv-fresh', 'state': 'reserved'}))\n",
+        encoding="utf-8",
+    )
+    fake_al_bin.chmod(0o755)
+    monkeypatch.setenv("STEW_ENGINE_AGENT_LAYER_EXECUTABLE", str(fake_al_bin))
+
+    assert (
+        main(["--state-dir", str(state_dir), "resume", str(job_id), "--session", "simplifier"]) == 1
+    )
+    assert "--session requires allow_fresh_retry" in json.loads(capsys.readouterr().err)["message"]
+
+    assert (
+        main(
+            [
+                "--state-dir",
+                str(state_dir),
+                "resume",
+                str(job_id),
+                "--allow-fresh-retry",
+                "--session",
+                "simplifier",
+            ]
+        )
+        == 0
+    )
+    resumed = json.loads(capsys.readouterr().out)
+    assert resumed["phase"] == "queued" and resumed["last_error"] is None
+    [reserved] = resumed["active_turns"]
+    assert (reserved["al_handle"], reserved["al_invocation_id"]) == ("h-fresh", "inv-fresh")
+    assert (reserved["status"], reserved["attempt"]) == ("reserved", 2)
+
+    # active_turn.json stays on attempt 1 until the runner adopts the RESERVED turn.
+    from castle_steward_engine.mcp_server import SessionDir
+
+    session_dir = SessionDir(state_dir / "sessions" / old_session.session_id)
+    assert session_dir.read_active_turn().attempt == 1
+
+    runner_al = _NoContinueFakeAL({"single": wf}, fail_once)
+    with Engine(state_dir=state_dir, agent_layer=runner_al, workflows={"single": wf}) as runner:
+        done = runner.run(job_id)
+    assert done.phase == "completed" and done.state is not None
+    assert done.state["note"] == "recovered"
+    [call] = runner_al.calls
+    assert (call.handle, call.invocation_id, call.is_continue) == ("h-fresh", "inv-fresh", False)
