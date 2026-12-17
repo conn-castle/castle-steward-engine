@@ -4482,34 +4482,65 @@ def test_pr_decision_open_comments_render_structured_links(tmp_path: Path) -> No
 
 def test_coding_diff_prefers_full_pr_range_on_ship_and_falls_back_to_working_tree(
     tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from castle_steward_coding.waits import ask_pr_decision
     from castle_steward_coding.workflows import coding_diff
 
-    b, h1, h2 = "a" * 40, "b" * 40, "c" * 40
-    r = PrReadiness(
-        pr_number=9,
-        title="Fix",
-        url="https://x/9",
-        head_sha=h1,
-        head_branch="f",
-        base_branch="main",
-        ready=True,
+    upstream = _init_repo(tmp_path, checkout_branch=None)
+    repo, worktree = tmp_path / "clone", tmp_path / "feature"
+    _git(tmp_path, "clone", str(upstream), str(repo))
+    tracked = _commit(upstream, "merged", "merged", "Already merged")
+    _git(repo, "fetch", "origin")  # Local main stays behind origin/main.
+    _git(repo, "worktree", "add", "-b", "feat/task", str(worktree), "origin/main")
+    pushed = _commit(worktree, "feature", "one", "PR change")
+    local = _commit(worktree, "feature", "two", "Local follow-up")
+    live = _commit(upstream, "later", "later", "Main advanced")
+    gh = _install_fake_gh(
+        tmp_path / "gh", monkeypatch, _gh_pr_state(9, pushed, baseRefOid=live.upper())
     )
-    ship_state = ShipState(
-        input=ShipInput(checkout=tmp_path, difficulty="low"),
-        revisions=(CodeRevision(base_sha=b, head_sha=h2),),
-        pr=PullRequest(number=9, attempts=(PrAttempt(head_sha=h1, readiness=r),)),
-    )
-    assert coding_diff(ship_state) == waits.CommitDiff(
-        repo=tmp_path, base="main", head=h2, merge_base=True, label=f"Diff main..{h2[:12]}"
-    )
+    refs = _git(repo, "show-ref")
+    readiness = pr_readiness(worktree, pushed, 9)
+    assert _git(repo, "cat-file", "-t", live) == "commit"
+    assert _git(repo, "show-ref") == refs
+
+    # The server cannot supply this object. Readiness and local diffs still work.
+    gh.write_text(json.dumps(_gh_pr_state(9, pushed, baseRefOid="f" * 40)))
+    unavailable = pr_readiness(worktree, pushed, 9)
+    assert unavailable.ready and unavailable.base_sha == "f" * 40
+    assert "Could not prefetch diff base" in caplog.text
+    caplog.clear()
+    gh.write_text(json.dumps(_gh_pr_state(9, pushed, baseRefOid="f" * 40, state="MERGED")))
+    assert isinstance(coding_github.merge_readiness(worktree, unavailable), MergeResult)
+    assert "Could not prefetch diff base" not in caplog.text
+
+    for snapshot, expected in [(readiness, live), (unavailable, tracked)]:
+        attempt = PrAttempt(
+            head_sha=pushed,
+            readiness=snapshot,
+            verdict=MergeGateDecision(decision="merge", reason="Ready."),
+        )
+        state = ShipState(
+            input=ShipInput(checkout=worktree, difficulty="low"),
+            revisions=(CodeRevision(base_sha=tracked, head_sha=local),),
+            pr=PullRequest(number=9, attempts=(attempt,)),
+        )
+        assert coding_diff(state) == waits.CommitDiff(
+            repo=worktree,
+            base=expected,
+            head=local,
+            merge_base=True,
+            label=f"Diff {expected[:12]}..{local[:12]}",
+        )
+        assert any(s.label == "1 commit" for s in ask_pr_decision(state).stats)
 
     def code_state(**fields: Any) -> CodeState:
         return CodeState(input=CodeInput(checkout=tmp_path, task="t"), **fields)
 
-    revs = (CodeRevision(base_sha=b, head_sha=h1),)
+    revs = (CodeRevision(base_sha=tracked, head_sha=pushed),)
     commit_diff = waits.CommitDiff(
-        repo=tmp_path, base=b, head=h1, label=f"Diff {b[:12]}..{h1[:12]}"
+        repo=tmp_path, base=tracked, head=pushed, label=f"Diff {tracked[:12]}..{pushed[:12]}"
     )
     assert coding_diff(code_state(worktree=tmp_path, revisions=revs)) == commit_diff
     assert coding_diff(code_state(worktree=tmp_path)) == waits.WorkingTreeDiff(
