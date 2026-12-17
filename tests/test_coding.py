@@ -760,7 +760,7 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
         }
         finding_ids = [f["id"] for r in code_revs[:2] for f in r["blocking_findings"]]
         assert d["coordinate"][0].body == "small" and d["review_code"][0].body == "nit"
-        assert d["prepare_worktree"][0].links == (waits.File(path=repo, label="Worktree"),)
+        assert d["prepare_worktree"][0].body == f"Worktree: `{repo}`"
         # Parallel review events can arrive in a different order from the stored reviews.
         assert {s.details for s in d["review_code"][:2]} == {
             DetailSection(label="Findings (1)", body=f"- `{i}` **blocking** — tighten check")
@@ -2016,8 +2016,8 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
             assert w.wait.context is not None and expected_reason in w.wait.context
             assert w.wait.version is not None and w.wait.version not in seen_versions
             seen_versions.add(w.wait.version)
-            assert len(w.wait.links) == 1 and isinstance(w.wait.links[0], waits.CommitDiff)
-            assert w.wait.links[0].repo == r_esc
+            assert not w.wait.links
+            assert w.wait.meta[0].endswith(f"..{heads[-1][:12]}")
             eng.reply(jid, w.wait_id, reply_val, version=w.wait.version)
         # After direct PR repair (no Stage 1 re-review), ask_pr_decision carries rev-0 findings
         appr = eng.run(jid)

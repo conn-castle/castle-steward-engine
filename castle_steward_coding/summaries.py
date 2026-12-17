@@ -151,8 +151,10 @@ def coordinate(_state: models.CodeStateBase, result: tools.TaskAssessment) -> No
 
 
 def prepare_worktree(_state: models.CodeStateBase, update: dict[str, Any]) -> NodeSummary:
-    worktree = waits.File(path=update["worktree"], label="Worktree")
-    return _summary("created" if update["worktree_created"] else "reused", links=(worktree,))
+    return _summary(
+        "created" if update["worktree_created"] else "reused",
+        body=f"Worktree: `{update['worktree']}`",
+    )
 
 
 def assign_agents(_state: models.CodeStateBase, update: dict[str, Any]) -> NodeSummary:

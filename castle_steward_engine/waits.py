@@ -127,10 +127,22 @@ class PatchFile(BaseModel):
     label: NonBlankStr | None = None
 
 
-type Reference = Annotated[
-    Link | File | Artifact | CommitDiff | WorkingTreeDiff | PatchFile,
-    Field(discriminator="type"),
-]
+type WaitLink = Annotated[Link | Artifact, Field(discriminator="type")]
+
+
+def _read_links(value: Any, info: ValidationInfo) -> Any:
+    # Older waits and node summaries also stored review targets in their links.
+    if info.context and info.context.get("stored") and isinstance(value, list):
+        return [
+            item
+            for item in value
+            if not isinstance(item, dict)
+            or item.get("type") not in ("file", "commit_diff", "working_tree_diff", "patch")
+        ]
+    return value
+
+
+WaitLinks = Annotated[tuple[WaitLink, ...], BeforeValidator(_read_links)]
 type CodeDiff = Annotated[CommitDiff | WorkingTreeDiff | PatchFile, Field(discriminator="type")]
 type HtmlTarget = Annotated[File | Link, Field(discriminator="type")]
 
@@ -328,10 +340,7 @@ class _WaitBase(BaseModel):
         default=None,
         description="Optional shared background details, tradeoffs, or code snippets in Markdown.",
     )
-    links: tuple[Reference, ...] = Field(
-        default=(),
-        description="Optional URLs, local files, or Git diffs relevant to the request.",
-    )
+    links: WaitLinks = ()
     is_escalation: bool = False
     version: NonBlankStr | None = None
     badge: WaitBadge | None = None
@@ -399,7 +408,10 @@ class CodeReviewWait(_ReviewWaitBase):
 
 
 class HtmlReviewWait(_ReviewWaitBase):
-    """Ask the human to review a local HTML file or web page and return approval plus comments."""
+    """Ask the human to review a rendered local HTML file or a web page and return approval plus
+    comments. Local reviews serve the entire directory tree containing the HTML file,
+    including sibling assets.
+    """
 
     type: Literal["html_review"] = "html_review"
     page: HtmlTarget
@@ -529,7 +541,7 @@ def is_code_diff(value: Any) -> TypeIs[CodeDiff]:
 
 def parse_wait(raw_json: str) -> Wait:
     """Validate and deserialize a stored JSON-encoded `Wait` payload (ignoring unknown fields)."""
-    return _WAIT_ADAPTER.validate_json(raw_json, extra="ignore")
+    return _WAIT_ADAPTER.validate_json(raw_json, extra="ignore", context={"stored": True})
 
 
 def validate_wait_reply(wait: Wait, value: Any, *, tolerant: bool = False) -> WaitReply:
@@ -571,9 +583,10 @@ __all__ = [
     "Question",
     "QuestionsReply",
     "QuestionsWait",
-    "Reference",
     "Wait",
     "WaitBadge",
+    "WaitLink",
+    "WaitLinks",
     "WaitReply",
     "WaitStat",
     "WaitStatTone",

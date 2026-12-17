@@ -1,7 +1,7 @@
 import { Fragment } from "react";
 import { safeHref } from "../api";
 import { relativeDisplayPath } from "../format";
-import type { CodingWorkflowStats, JobStatus, Reference } from "../types";
+import type { CodingWorkflowStats, JobStatus, CodeDiff, HtmlTarget, WaitLink } from "../types";
 
 export function PrLink({ coding }: { coding: CodingWorkflowStats }) {
   if (coding.pr_url === null && coding.pr_number === null) return null;
@@ -187,7 +187,7 @@ export function RefItem({
   job,
   onViewArtifact,
 }: {
-  refObj: Reference | null | undefined;
+  refObj: WaitLink | CodeDiff | HtmlTarget | null | undefined;
   job: JobStatus | null;
   onViewArtifact: (name: string, label: string) => void;
 }) {
@@ -241,17 +241,9 @@ export function RefItem({
   return null;
 }
 
-function isRenderableRef(refObj: Reference | null | undefined): refObj is Reference {
-  return Boolean(
-    refObj &&
-      typeof refObj === "object" &&
-      (refObj.type === "link" ||
-        refObj.type === "artifact" ||
-        refObj.type === "file" ||
-        refObj.type === "patch" ||
-        refObj.type === "commit_diff" ||
-        refObj.type === "working_tree_diff"),
-  );
+// Historical timeline events can include local files and diffs in links.
+export function isWaitLink(ref: WaitLink | CodeDiff | HtmlTarget) {
+  return ref?.type === "link" || ref?.type === "artifact";
 }
 
 export function RefList({
@@ -259,11 +251,11 @@ export function RefList({
   job,
   onViewArtifact,
 }: {
-  refs: Reference[] | undefined;
+  refs: WaitLink[] | undefined;
   job: JobStatus | null;
   onViewArtifact: (name: string, label: string) => void;
 }) {
-  const valid = (refs || []).filter(isRenderableRef);
+  const valid = (refs ?? []).filter(isWaitLink);
   if (valid.length === 0) return null;
   return (
     <>

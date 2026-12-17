@@ -28,7 +28,7 @@ import type {
   Wait,
 } from "../types";
 import { Markdown } from "./Markdown";
-import { ExtLinkIcon, RefItem, RefList, WarnIcon } from "./Shared";
+import { ExtLinkIcon, isWaitLink, RefItem, RefList, WarnIcon } from "./Shared";
 
 const STEP_ICONS: Record<string, string> = {
   done: "\u2713",
@@ -508,7 +508,7 @@ function TimelineRow({
       const alternateRef = w.type === "code_review" ? (w.alternate_diff ?? null) : null;
       const subjectHref = w.subject ? safeHref(w.subject.url) : null;
       const details = w.details ?? [];
-      const hasLinks = Boolean(w.links && w.links.length > 0);
+      const hasLinks = w.links?.some(isWaitLink);
       const recordedReply = replyByWaitId?.get(ev.wait_id);
       const answeredLabel = recordedReply ? summarizeRecordedReply(recordedReply, w) : null;
       const prefix = w.badge ? `${w.badge.label} · ` : w.is_escalation ? "Escalation · " : "";
