@@ -1237,11 +1237,15 @@ describe("Markdown and active-wait thread filtering", () => {
     expect(screen.getByText(/Workflow graph/)).toBeTruthy();
     first.unmount();
 
-    render(<App />);
+    const second = render(<App />);
     expect(await screen.findByText(/Workflow graph/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "DAG" }));
     expect(screen.queryByText(/Workflow graph/)).toBeNull();
-    expect(localStorage.getItem("stew.dagOpen")).toBe("0");
+    second.unmount();
+
+    render(<App />);
+    await screen.findByRole("button", { name: "DAG" });
+    expect(screen.queryByText(/Workflow graph/)).toBeNull();
   });
 
   it("renders a subtle draining banner from /api/health with open job count", async () => {

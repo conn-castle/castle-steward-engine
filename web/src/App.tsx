@@ -286,8 +286,12 @@ export function App() {
     savePreference("stew.mode", mode);
   }, [family, mode]);
 
-  useEffect(() => savePreference("stew.railPinned", railPinned ? "1" : "0"), [railPinned]);
-  useEffect(() => savePreference("stew.dagOpen", dagOpen ? "1" : "0"), [dagOpen]);
+  useEffect(() => {
+    savePreference("stew.railPinned", railPinned ? "1" : "0");
+  }, [railPinned]);
+  useEffect(() => {
+    savePreference("stew.dagOpen", dagOpen ? "1" : "0");
+  }, [dagOpen]);
 
   useEffect(() => {
     if (typeof window.matchMedia === "function") {
