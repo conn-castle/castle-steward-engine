@@ -180,46 +180,43 @@ def _commit_delta(
     baseline: str | None,
     head: str,
     *,
-    exclude_bases: Iterable[str] | None = None,
+    pr_bases: Iterable[str] | None = None,
     exclude_shas: Sequence[str] = (),
     use_merge_base_diff: bool = False,
 ) -> tuple[int, github.DiffStats | None, tuple[tuple[str, str], ...]]:
     if not head:
         return 0, None, ()
     try:
-        existing_bases = tuple(dict.fromkeys(exclude_bases or ()))
-        primary_base = existing_bases[0] if existing_bases else None
-        effective_base = primary_base if use_merge_base_diff and primary_base else baseline
-        if not effective_base or effective_base == head:
+        bases = tuple(pr_bases or ())
+        merge_base = use_merge_base_diff and bool(bases)
+        base = bases[0] if merge_base else baseline
+        if not base or base == head:
             return 0, None, ()
-        has_merges = exclude_bases is not None and github.has_merges(
-            state.workdir, effective_base, head
+        has_merges = (
+            pr_bases is not None and not merge_base and github.has_merges(state.workdir, base, head)
         )
-        if has_merges and not existing_bases:
+        if has_merges and not bases:
             logger.warning(
                 "Skipping commit delta %s..%s: merges present but no base ref exists locally",
-                effective_base[:12],
+                base[:12],
                 head[:12],
             )
             return 0, None, ()
-        extra_excludes = tuple(ref for ref in existing_bases if ref != effective_base)
         count, subjects = github.list_commits(
             state.workdir,
-            effective_base,
+            base,
             head,
-            exclude_refs=extra_excludes,
+            exclude_refs=set(bases) - {base},
             exclude_shas=exclude_shas,
         )
         if count <= 0:
             return 0, None, ()
-        if use_merge_base_diff and primary_base:
-            diff: github.DiffStats | None = github.merge_base_diff_stats(
-                state.workdir, primary_base, head
-            )
+        if merge_base:
+            diff: github.DiffStats | None = github.merge_base_diff_stats(state.workdir, base, head)
         elif has_merges:
             diff = None
         else:
-            diff = github.diff_stats(state.workdir, effective_base, head)
+            diff = github.diff_stats(state.workdir, base, head)
         return count, diff, subjects
     except github.GitHubError as exc:
         ref = baseline or head
@@ -881,13 +878,12 @@ def ask_pr_decision(state: models.ShipStateBase) -> waits.QuestionsWait:
         else None
     )
     delta_base = prior_approval.head_sha if prior_approval is not None else fallback_base
-    auto_update_shas = tuple(u.head for u in pr.updates)
     commit_count, diff, subjects = _commit_delta(
         state,
         delta_base,
         readiness.head_sha,
-        exclude_bases=github.pr_base_commits(state.workdir, readiness, pr.updates),
-        exclude_shas=auto_update_shas,
+        pr_bases=github.pr_base_commits(state.workdir, readiness, pr.updates),
+        exclude_shas=tuple(u.head for u in pr.updates),
         use_merge_base_diff=prior_approval is None,
     )
 
