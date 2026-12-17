@@ -263,12 +263,14 @@ def check_readiness(state: models.ShipStateBase, update: dict[str, Any]) -> Node
     pr: models.PullRequest = update["pr"]
     readiness = pr.current.readiness
     assert readiness is not None
+    timeout_s = setup_of(state).config.readiness_timeout_seconds
+    pending_label = "Checks still pending" if timeout_s <= 0 else "Timed out waiting for checks"
     status = (
-        "Awaiting branch update"
+        "Ready (behind base)"
         if readiness.needs_update
         else "Ready"
         if readiness.ready
-        else "Timed out waiting for checks"
+        else pending_label
         if readiness.pending
         else "Not ready"
     )

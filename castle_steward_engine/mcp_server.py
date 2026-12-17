@@ -76,7 +76,38 @@ class ActiveTurn(BaseModel):
 
 
 _CONTEXT_ADAPTER: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue])
-_AGENT_FORBIDDEN_ASK_FIELDS: Final[frozenset[str]] = frozenset({"is_escalation", "version"})
+_AGENT_FORBIDDEN_ASK_FIELDS: Final[frozenset[str]] = frozenset(
+    {"is_escalation", "version", "badge", "subject", "stats", "meta", "details"}
+)
+
+
+def _collect_refs(node: Any) -> list[str]:
+    if isinstance(node, dict):
+        refs = [node["$ref"]] if isinstance(node.get("$ref"), str) else []
+        for key, val in node.items():
+            if key != "$defs":
+                refs.extend(_collect_refs(val))
+        return refs
+    if isinstance(node, list):
+        return [ref for item in node for ref in _collect_refs(item)]
+    return []
+
+
+def _prune_unused_defs(schema: dict[str, Any]) -> None:
+    defs = schema.get("$defs")
+    if not isinstance(defs, dict):
+        return
+    used: set[str] = set()
+    queue = _collect_refs(schema)
+    while queue:
+        name = queue.pop().removeprefix("#/$defs/")
+        if name in defs and name not in used:
+            used.add(name)
+            queue.extend(_collect_refs(defs[name]))
+    for name in set(defs) - used:
+        defs.pop(name, None)
+    if not defs:
+        schema.pop("$defs", None)
 
 
 def _ask_tool_schema(model: type[BaseModel]) -> dict[str, Any]:
@@ -85,6 +116,7 @@ def _ask_tool_schema(model: type[BaseModel]) -> dict[str, Any]:
     if isinstance(props, dict):
         for field in _AGENT_FORBIDDEN_ASK_FIELDS:
             props.pop(field, None)
+    _prune_unused_defs(schema)
     return schema
 
 

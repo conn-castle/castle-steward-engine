@@ -27,6 +27,7 @@ from castle_steward_engine.waits import (
     CodeDiff,
     CodeReviewReply,
     CodeReviewWait,
+    DetailSection,
     HtmlReviewReply,
     HtmlReviewWait,
     NonBlankStr,
@@ -154,15 +155,6 @@ class Evaluation(BaseModel):
         if value.model is None:
             raise ValueError("Evaluation agent must include a resolved model")
         return value
-
-
-class DetailSection(BaseModel):
-    """Collapsible Markdown section of a node summary."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    label: NonBlankStr
-    body: NonBlankStr
 
 
 class NodeSummary(BaseModel):

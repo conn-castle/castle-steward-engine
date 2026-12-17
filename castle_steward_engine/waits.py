@@ -187,7 +187,8 @@ class Question(BaseModel):
     options: tuple[Option, ...] = Field(
         default=(),
         description=(
-            "Selectable options whenever the answer is a pick between alternatives; leave empty "
+            "Selectable options whenever the answer is a pick between alternatives "
+            "(present genuine alternatives fairly, without strawman options); leave empty "
             "for a free-text question."
         ),
     )
@@ -281,6 +282,40 @@ class HtmlComment(BaseModel):
         return self
 
 
+# --- Shared wait presentation types ---
+
+
+WaitTone = Literal["ready", "input", "warning", "blocked"]
+WaitStatTone = Literal["neutral", "ok", "info", "warning", "blocked"]
+
+
+class DetailSection(BaseModel):
+    """Collapsible Markdown section."""
+
+    model_config = _WAIT_MODEL_CONFIG
+
+    label: NonBlankStr
+    body: NonBlankStr
+
+
+class WaitBadge(BaseModel):
+    """Primary status flag and semantic color tone for a human wait."""
+
+    model_config = _WAIT_MODEL_CONFIG
+
+    label: NonBlankStr
+    tone: WaitTone
+
+
+class WaitStat(BaseModel):
+    """Compact status counter shown beside the primary wait badge."""
+
+    model_config = _WAIT_MODEL_CONFIG
+
+    label: NonBlankStr
+    tone: WaitStatTone = "neutral"
+
+
 # --- Concrete human wait inputs (shared header + exact per-type input) ---
 
 
@@ -299,6 +334,11 @@ class _WaitBase(BaseModel):
     )
     is_escalation: bool = False
     version: NonBlankStr | None = None
+    badge: WaitBadge | None = None
+    subject: Link | None = None
+    stats: tuple[WaitStat, ...] = ()
+    meta: tuple[NonBlankStr, ...] = ()
+    details: tuple[DetailSection, ...] = ()
 
 
 class _ReviewWaitBase(_WaitBase):
@@ -516,6 +556,7 @@ __all__ = [
     "CodeReviewReply",
     "CodeReviewWait",
     "CommitDiff",
+    "DetailSection",
     "DiffSide",
     "File",
     "HtmlComment",
@@ -532,7 +573,11 @@ __all__ = [
     "QuestionsWait",
     "Reference",
     "Wait",
+    "WaitBadge",
     "WaitReply",
+    "WaitStat",
+    "WaitStatTone",
+    "WaitTone",
     "WorkingTreeDiff",
     "is_code_diff",
     "parse_wait",

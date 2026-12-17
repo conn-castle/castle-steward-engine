@@ -483,14 +483,30 @@ function TimelineRow({
       const targetRef =
         w.type === "code_review" ? w.diff : w.type === "html_review" ? w.page : null;
       const alternateRef = w.type === "code_review" ? (w.alternate_diff ?? null) : null;
+      const subjectHref = w.subject ? safeHref(w.subject.url) : null;
+      const details = w.details ?? [];
       const hasLinks = Boolean(w.links && w.links.length > 0);
+      const prefix = w.badge ? `${w.badge.label} · ` : w.is_escalation ? "Escalation · " : "";
       return (
         <div className="msg agent">
           <div className="msg-by">
-            {w.is_escalation ? "Escalation · " : ""}
+            {prefix}
             {who} · {time}
           </div>
           <div className="bubble">
+            {subjectHref && w.subject && (
+              <div className="bubble-subject">
+                <a
+                  className="wait-subject-link"
+                  href={subjectHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  <ExtLinkIcon />
+                  <span className="wait-subject-text">{w.subject.label || w.subject.url}</span>
+                </a>
+              </div>
+            )}
             {w.type === "questions" ? (
               w.questions.length === 1 ? (
                 <>
@@ -518,6 +534,19 @@ function TimelineRow({
                 <Markdown text={w.question} />
                 {w.context && <Markdown text={w.context} className="bubble-detail" />}
               </>
+            )}
+            {details.length > 0 && (
+              <div className="bubble-details">
+                {details.map((sec, idx) => (
+                  <details key={idx} className="tl-details">
+                    <summary className="tl-details-summary">
+                      <span className="tl-group-caret" aria-hidden="true" />
+                      <span>{sec.label}</span>
+                    </summary>
+                    <Markdown text={sec.body} className="tl-details-body" />
+                  </details>
+                ))}
+              </div>
             )}
             {targetRef && (
               <div className="bubble-detail">

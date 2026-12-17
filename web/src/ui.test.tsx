@@ -291,6 +291,64 @@ describe("WaitDock", () => {
     expect(onSubmitReply).not.toHaveBeenCalled();
   });
 
+  it("renders D1 tone badge, status metrics, left-icon subject link, and inline details", () => {
+    const wait: QuestionsWait = {
+      type: "questions",
+      badge: { label: "CI Timeout", tone: "warning" },
+      subject: {
+        type: "link",
+        url: "https://github.com/org/repo/pull/6",
+        label: "PR #6: Allow unknown Protobuf fields",
+      },
+      stats: [
+        { label: "7 passed", tone: "ok" },
+        { label: "1 pending", tone: "warning" },
+      ],
+      meta: ["feat/proto", "→ main", "511a9c2"],
+      details: [{ label: "Checks", body: "- `Analyze (swift)` — in progress" }],
+      context: "**Why it paused:** `Analyze (swift)` was still running.",
+      questions: [
+        {
+          prompt: "Should the Engine keep waiting for CI?",
+          allow_other: false,
+          options: [{ id: "wait", label: "Recheck PR status (wait up to 1 hour)", note: "none" }],
+        },
+      ],
+    };
+    const job: JobStatus = {
+      ...baseWaitJob,
+      pending_waits: [{ wait_id: "w-ci", node: "ask_ci_wait", opened_at: "2026-01-01T00:00:00Z", wait }],
+    };
+    renderDock(job);
+    const dock = document.getElementById("wait-dock")!;
+    expect(dock.className).toContain("tone-warning");
+    expect(screen.getByText("CI Timeout").className).toContain("tone-warning");
+    expect(screen.getByText("7 passed")).toBeTruthy();
+    expect(screen.getByText("1 pending")).toBeTruthy();
+    const link = screen.getByRole("link", { name: "PR #6: Allow unknown Protobuf fields" });
+    expect(link.getAttribute("href")).toBe("https://github.com/org/repo/pull/6");
+    expect(link.firstElementChild?.classList.contains("ext-link-icon")).toBe(true);
+    expect(screen.getByText("Checks").closest("details")).toBeTruthy();
+
+    // Historical wait in Timeline renders badge prefix, subject link, and collapsible details.
+    const events: RunEvent[] = [
+      { seq: 1, job_id: "j1", ts: "2026-01-01T00:00:00Z", type: "wait_opened", wait_id: "w-old", node: "ask_ci_wait", wait },
+    ];
+    const { container } = render(
+      <TimelineThread
+        events={events}
+        job={{ ...job, pending_waits: [] }}
+        nodeFilter={null}
+        eventsTruncated={false}
+        scrollForceSeq={0}
+        onViewArtifact={vi.fn()}
+      />,
+    );
+    expect(container.textContent).toContain("CI Timeout · CI wait");
+    expect(within(container).getByRole("link", { name: "PR #6: Allow unknown Protobuf fields" })).toBeTruthy();
+    expect(within(container).getByText("Checks").closest("details")).toBeTruthy();
+  });
+
   it("validates multi-question forms, clears text on Other toggle, and submits", () => {
     const job: JobStatus = {
       ...baseWaitJob,
