@@ -179,7 +179,7 @@ Decide the next action for PR #{{ pr_number }} at commit `{{ pr_head_sha }}`. In
 - `request_changes` — Another coder turn can plausibly unblock the PR. That holds whether the fix is in the code (e.g., a defect, merge conflict, or unmet requirement) or on the PR itself (e.g., rerunning a clearly transient CI failure, updating the PR title, body, or verification notes, or resolving review threads when repository policy requires it or the human asks).
 - `escalate` — Progress needs human judgment or authority, or another coder turn is unlikely to help (e.g., an external gate blocks merging, the approach is unsound, or repeated repairs have stalled).
 
-For `escalate` or `request_human_approval`, the dashboard shows your `reason` directly above the decision buttons (**Merge / Recheck**, **Have coder fix or reply**, **Stop workflow**). Write 2-4 plain-English sentences for a human deciding between them: what blocks merging or needs judgment, and what clicking **Have coder fix or reply** (one coder turn with their instructions) vs. **Merge / Recheck** (rechecks the PR and merges if ready) will do.
+Write `reason` in 1-3 concise, plain-English sentences (or short bullets) for a human deciding whether to approve merging or send the PR back to the coder. State only what needs judgment or blocks merging; do not mention internal config flags (such as `allow_unattended_merge`), button labels, or raw check lists already shown in the dashboard.
 
 Task:
 {{ task }}

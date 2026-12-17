@@ -59,7 +59,8 @@ optional per-question context and off-menu "Other" replies), `CodeReviewWait -> 
 (`CommitDiff | WorkingTreeDiff | PatchFile`, plus an optional labeled `alternate_diff` the human can
 open alongside `diff`; submitting either answers the wait and closes the other), and `HtmlReviewWait -> HtmlReviewReply`
 (`File | Link`). Every wait carries shared header fields (`context`, `links`, `is_escalation`,
-`version`); `Graph.wait` statically pairs each wait variant with
+`version`, plus workflow-only presentation fields `badge`, `subject`, `stats`, `meta`, and
+`details`); `Graph.wait` statically pairs each wait variant with
 its exact reply type, and roles with `can_ask_human=True` expose three built-in MCP tools
 (`request_human_input`, `request_human_code_review`, `request_human_html_review`). Engine callers can pass an
 optional `version` consistency guard to `Engine.reply()` (raising `StaleWaitError` on mismatch)
@@ -152,7 +153,8 @@ stew-engine rollback
   while checks are still pending (`QuestionsWait` with `wait` to keep waiting, `fix` with optional
   note for one bounded turn, or `stop`; never offers merge before `merge_gate` runs) and
   `ask_pr_decision` for planned merge approval or blocked PR escalations (`QuestionsWait` with
-  `merge`, `fix` with optional note for one bounded turn, or `stop`; sets `is_escalation=True` when
+  `merge`, `fix`, or `stop` when eligible to merge, or `fix`, `wait` to recheck status, or `stop`
+  when blocked by failed checks or other non-eligible blockers; sets `is_escalation=True` when
   stopped by a failure or open feedback, `False` for planned approval).
 - **Optional pre-PR human code review (`code` & `code-and-ship`):** Set
   `CodingConfig.require_human_code_review=True` (`STEW_ENGINE_CODING_REQUIRE_HUMAN_CODE_REVIEW`,

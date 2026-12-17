@@ -30,7 +30,9 @@ def test_ask_tool_schemas_include_field_guidance(tmp_path: Path) -> None:
         schema = tools[tool_name].input_schema
         props = schema["properties"]
         assert props["context"].get("description"), f"{tool_name} missing context guidance"
-        assert "is_escalation" not in props and "version" not in props
+        forbidden = {"is_escalation", "version", "badge", "subject", "stats", "meta", "details"}
+        assert not (forbidden & set(props))
+        assert not ({"WaitBadge", "WaitStat", "DetailSection"} & set(schema.get("$defs", {})))
         if tool_name == "request_human_input":
             assert props["questions"].get("description")
             q_props = schema["$defs"]["Question"]["properties"]

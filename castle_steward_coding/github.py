@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import re
 import subprocess
@@ -10,6 +11,7 @@ import time
 from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from urllib.parse import quote
 from uuid import uuid4
 
 from pydantic import (
@@ -26,6 +28,8 @@ from pydantic import (
 )
 
 from castle_steward_engine import NonBlankStr, _retry
+
+logger = logging.getLogger(__name__)
 
 MergeMethod = Literal["squash", "merge", "rebase"]
 MergeMethodPreference = Literal["auto", "squash", "merge", "rebase"]
@@ -280,6 +284,20 @@ class _RepoMergeMethods(_WireModel):
     rebaseMergeAllowed: StrictBool
 
 
+class _CompareCommitInner(_WireModel):
+    message: str | None = None
+
+
+class _CompareCommit(_WireModel):
+    sha: str | None = None
+    commit: _CompareCommitInner | None = None
+
+
+class _ComparePayload(_WireModel):
+    ahead_by: StrictInt | None = None
+    commits: tuple[_CompareCommit, ...] = ()
+
+
 _PR_VIEW_FIELDS = ",".join(_PrView.model_fields)
 _REQUIRED_CHECK_FIELDS = ",".join(_RequiredCheck.model_fields)
 _REPO_MERGE_FIELDS = ",".join(_RepoMergeMethods.model_fields)
@@ -289,6 +307,16 @@ _GRAPHQL_PAGES_ADAPTER = TypeAdapter(tuple[_GraphQlPage, ...])
 _REST_REVIEW_PAGES_ADAPTER = TypeAdapter(tuple[tuple[_RestReview, ...], ...])
 _REST_COMMENT_PAGES_ADAPTER = TypeAdapter(tuple[tuple[_RestIssueComment, ...], ...])
 _REST_REPLY_PAGES_ADAPTER = TypeAdapter(tuple[tuple[_RestReply, ...], ...])
+
+
+class PrCheck(BaseModel):
+    """Normalized status of one GitHub PR check or status context."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
+
+    name: NonBlankStr
+    status: Literal["passed", "pending", "failed"]
+    detail: str = ""
 
 
 class PrReadiness(BaseModel):
@@ -305,6 +333,8 @@ class PrReadiness(BaseModel):
     ready: bool
     pending: bool = False
     reasons: tuple[str, ...] = ()
+    checks: tuple[PrCheck, ...] = ()
+    blockers: tuple[str, ...] = ()
 
     @property
     def eligible(self) -> bool:
@@ -558,9 +588,118 @@ def diff_stats(checkout: Path, base_sha: str, head_sha: str) -> DiffStats:
     return DiffStats(files=files, added=added, deleted=deleted)
 
 
-def commit_count(checkout: Path, base_sha: str, head_sha: str) -> int:
-    """Return the number of commits in `base_sha..head_sha`."""
-    return int(run_git(checkout, "rev-list", "--count", f"{base_sha}..{head_sha}").stdout)
+def commit_exists(checkout: Path, ref: str) -> bool:
+    """Return whether `ref` resolves to a local commit object."""
+    return (
+        bool(ref)
+        and run_git(checkout, "rev-parse", "--verify", f"{ref}^{{commit}}", check=False).returncode
+        == 0
+    )
+
+
+def has_merges(checkout: Path, base_sha: str, head_sha: str) -> bool:
+    """Return whether `base_sha..head_sha` contains any merge commits."""
+    return bool(
+        run_git(checkout, "rev-list", "--merges", "-n1", f"{base_sha}..{head_sha}").stdout.strip()
+    )
+
+
+def commit_count(
+    checkout: Path, base_sha: str, head_sha: str, *, exclude_ref: str | None = None
+) -> int:
+    """Return the number of commits in `base_sha..head_sha` (optionally excluding `exclude_ref`)."""
+    args = ["rev-list", "--count"]
+    if exclude_ref and commit_exists(checkout, exclude_ref):
+        args.extend(["--no-merges", head_sha, f"^{base_sha}", f"^{exclude_ref}"])
+    else:
+        args.append(f"{base_sha}..{head_sha}")
+    return int(run_git(checkout, *args).stdout)
+
+
+def merge_base_diff_stats(checkout: Path, base_sha: str, head_sha: str) -> DiffStats:
+    """Return diff stats from merge-base(`base_sha`, `head_sha`) to `head_sha`."""
+    mb = run_git(checkout, "merge-base", base_sha, head_sha).stdout.strip()
+    return diff_stats(checkout, mb, head_sha)
+
+
+def commit_subjects(
+    checkout: Path,
+    base_sha: str,
+    head_sha: str,
+    *,
+    exclude_ref: str | None = None,
+    limit: int = 10,
+) -> tuple[tuple[str, str], ...]:
+    """Return up to `limit` `(short_sha, subject)` pairs in `base_sha..head_sha` (newest first)."""
+    if not base_sha or not head_sha or base_sha == head_sha:
+        return ()
+    rev_args = (
+        ["--no-merges", head_sha, f"^{base_sha}", f"^{exclude_ref}"]
+        if exclude_ref and commit_exists(checkout, exclude_ref)
+        else [f"{base_sha}..{head_sha}"]
+    )
+    proc = run_git(
+        checkout,
+        "log",
+        f"-n{limit}",
+        "--format=%h%x00%s",
+        *rev_args,
+        check=False,
+    )
+    if proc.returncode != 0:
+        logger.warning("git log failed for %s..%s in %s", base_sha[:12], head_sha[:12], checkout)
+        return ()
+    out: list[tuple[str, str]] = []
+    for line in proc.stdout.splitlines():
+        if "\x00" not in line:
+            continue
+        sha, subject = line.split("\x00", 1)
+        if sha.strip() and subject.strip():
+            out.append((sha.strip(), subject.strip()))
+    return tuple(out)
+
+
+def newer_base_commits(
+    checkout: Path, head_sha: str, base_branch: str, *, limit: int = 5
+) -> tuple[int, tuple[tuple[str, str], ...]]:
+    """Return `(total_ahead, recent_commits)` on `base_branch` ahead of `head_sha`."""
+    if not head_sha or not base_branch:
+        return 0, ()
+    encoded_base = quote(base_branch, safe="")
+    try:
+        proc = _run_gh(
+            checkout,
+            "api",
+            f"repos/{{owner}}/{{repo}}/compare/{head_sha}...{encoded_base}",
+            check=False,
+            attempts=1,
+        )
+    except GitHubError as exc:
+        logger.warning("gh compare failed for %s...%s: %s", head_sha[:12], base_branch, exc)
+        return 0, ()
+    if proc.returncode != 0 or not proc.stdout.strip():
+        logger.warning(
+            "gh compare returned %d for %s...%s", proc.returncode, head_sha[:12], base_branch
+        )
+        return 0, ()
+    try:
+        payload = _ComparePayload.model_validate_json(proc.stdout)
+    except ValidationError as exc:
+        logger.warning(
+            "Invalid gh compare payload for %s...%s: %s", head_sha[:12], base_branch, exc
+        )
+        return 0, ()
+    entries: list[tuple[str, str]] = []
+    for item in payload.commits:
+        sha = short_sha(item.sha or "")
+        msg = (item.commit.message or "").splitlines()[0].strip() if item.commit else ""
+        if sha and msg:
+            entries.append((sha, msg))
+    ahead = payload.ahead_by
+    total = ahead if ahead is not None and ahead > 0 else len(entries)
+    # GitHub compare caps `commits` at 250 (oldest first); only list them when complete.
+    recent = tuple(reversed(entries[-limit:])) if total <= len(entries) else ()
+    return total, recent
 
 
 def _require_clean_checkout(checkout: Path) -> None:
@@ -842,25 +981,79 @@ def _view_pr(
     )
 
 
-def _classify_check(item: _RollupItem) -> tuple[Literal["ok", "pending", "failed"], str]:
-    """Normalize a GitHub CheckRun or StatusContext rollup entry into `(kind, reason)`."""
-    name = item.name or item.context or "check"
+_CHECK_DETAIL_LABELS: dict[str, str] = {
+    "IN_PROGRESS": "in progress",
+    "QUEUED": "queued",
+    "PENDING": "pending",
+    "WAITING": "waiting",
+    "REQUESTED": "requested",
+    "EXPECTED": "expected",
+    "SUCCESS": "passed",
+    "NEUTRAL": "neutral",
+    "SKIPPED": "skipped",
+    "FAILURE": "failed",
+    "TIMED_OUT": "timed out",
+    "CANCELLED": "cancelled",
+    "ACTION_REQUIRED": "action required",
+    "STALE": "stale",
+    "ERROR": "error",
+}
+
+
+def _human_check_detail(raw: str) -> str:
+    key = raw.strip().upper()
+    return _CHECK_DETAIL_LABELS.get(key, key.lower().replace("_", " ") if key else "")
+
+
+def _classify_check(item: _RollupItem) -> tuple[Literal["ok", "pending", "failed"], str, PrCheck]:
+    """Normalize a GitHub CheckRun or StatusContext rollup entry into `(kind, reason, check)`."""
+    name = (item.name or item.context or "check").strip() or "check"
     status = (item.status or "").upper()
     conclusion = (item.conclusion or "").upper()
     check_state = (item.state or "").upper()
     if status in _PENDING_STATUSES or check_state in ("PENDING", "EXPECTED"):
-        return ("pending", f"check {name!r} is {status or check_state}")
+        raw = status or check_state
+        return (
+            "pending",
+            f"check {name!r} is {raw}",
+            PrCheck(name=name, status="pending", detail=_human_check_detail(raw)),
+        )
     if status:
         if status != "COMPLETED":
-            return ("failed", f"check {name!r} is {status}")
+            return (
+                "failed",
+                f"check {name!r} is {status}",
+                PrCheck(name=name, status="failed", detail=_human_check_detail(status)),
+            )
         if conclusion not in ("SUCCESS", "NEUTRAL", "SKIPPED"):
-            return ("failed", f"check {name!r} concluded {conclusion or 'MISSING'}")
-        return ("ok", "")
+            raw = conclusion or "MISSING"
+            return (
+                "failed",
+                f"check {name!r} concluded {raw}",
+                PrCheck(name=name, status="failed", detail=_human_check_detail(raw)),
+            )
+        return (
+            "ok",
+            "",
+            PrCheck(name=name, status="passed", detail=_human_check_detail(conclusion)),
+        )
     if check_state:
         if check_state != "SUCCESS":
-            return ("failed", f"status {name!r} is {check_state}")
-        return ("ok", "")
-    return ("failed", f"check {name!r} is missing status/state")
+            return (
+                "failed",
+                f"status {name!r} is {check_state}",
+                PrCheck(name=name, status="failed", detail=_human_check_detail(check_state)),
+            )
+        return (
+            "ok",
+            "",
+            PrCheck(name=name, status="passed", detail="passed"),
+        )
+    return (
+        "failed",
+        f"check {name!r} is missing status/state",
+        PrCheck(name=name, status="failed", detail="missing status"),
+    )
 
 
 def _fetch_required_checks(checkout: Path, pr_number: int) -> tuple[_RequiredCheck, ...] | None:
@@ -885,21 +1078,40 @@ def _collect_required_check_reasons(
     required_checks: Sequence[_RequiredCheck],
     failures: list[str],
     pending_reasons: list[str],
+    checks: list[PrCheck],
 ) -> None:
-    for item in pr.statusCheckRollup or ():
-        kind, reason = _classify_check(item)
-        if kind == "pending":
-            pending_reasons.append(reason)
+    seen_names: set[str] = set()
     for check in required_checks:
         bucket = check.bucket.strip().lower()
+        name = check.name.strip() or "check"
+        seen_names.add(name)
         if bucket in ("pass", "skipping"):
+            checks.append(
+                PrCheck(
+                    name=name,
+                    status="passed",
+                    detail="skipped" if bucket == "skipping" else "passed",
+                )
+            )
             continue
         if bucket == "pending":
-            msg = f"check {check.name!r} is {check.state or 'PENDING'}"
+            raw = check.state or "PENDING"
+            checks.append(PrCheck(name=name, status="pending", detail=_human_check_detail(raw)))
+            msg = f"check {check.name!r} is {raw}"
             if msg not in pending_reasons:
                 pending_reasons.append(msg)
         else:
-            failures.append(f"check {check.name!r} concluded {check.state or bucket.upper()}")
+            raw = check.state or bucket.upper()
+            checks.append(PrCheck(name=name, status="failed", detail=_human_check_detail(raw)))
+            failures.append(f"check {check.name!r} concluded {raw}")
+    for item in pr.statusCheckRollup or ():
+        kind, reason, parsed = _classify_check(item)
+        if kind == "pending":
+            if reason not in pending_reasons:
+                pending_reasons.append(reason)
+            if parsed.name not in seen_names:
+                checks.append(parsed)
+                seen_names.add(parsed.name)
 
 
 def _collect_check_and_merge_blockers(
@@ -907,6 +1119,8 @@ def _collect_check_and_merge_blockers(
     merge_state: str,
     failures: list[str],
     pending_reasons: list[str],
+    checks: list[PrCheck],
+    non_check_blockers: list[str],
     *,
     after_update: bool,
 ) -> None:
@@ -917,18 +1131,30 @@ def _collect_check_and_merge_blockers(
     # An optional check can fail before required checks even register. Preserve
     # the failure, but allow the bounded grace period unless review or Git blocks us.
     registering = after_update and merge_state == "BLOCKED" and not failures
+    failed_check_found = False
     for item in pr.statusCheckRollup or ():
-        kind, reason = _classify_check(item)
+        kind, reason, parsed = _classify_check(item)
+        checks.append(parsed)
         if kind != "ok":
             buckets[kind].append(reason)
+            if kind == "failed":
+                failed_check_found = True
 
     has_pending_checks = bool(pending_reasons)
     if registering and not has_pending_checks:
         pending_reasons.append("Waiting for checks on updated branch")
-    elif merge_state == "UNKNOWN" or (has_pending_checks and merge_state in _PENDING_MERGE_STATES):
+    elif has_pending_checks and merge_state in _PENDING_MERGE_STATES:
+        # Pending checks already explain UNSTABLE/BLOCKED/UNKNOWN mergeStateStatus.
+        return
+    elif merge_state == "UNKNOWN":
         pending_reasons.append(f"PR #{pr.number} mergeStateStatus is {merge_state}")
     elif merge_state not in ("CLEAN", "HAS_HOOKS", "BEHIND"):
-        failures.append(f"PR #{pr.number} mergeStateStatus is {merge_state or 'MISSING'}")
+        msg = f"PR #{pr.number} mergeStateStatus is {merge_state or 'MISSING'}"
+        failures.append(msg)
+        # Keep real branch-protection/merge blockers (like BLOCKED or DIRTY) visible,
+        # while omitting redundant UNSTABLE when a failed check already explains it.
+        if not (merge_state == "UNSTABLE" and failed_check_found):
+            non_check_blockers.append(msg)
 
 
 def _eval_readiness(
@@ -944,25 +1170,43 @@ def _eval_readiness(
 
     failures: list[str] = []
     pending_reasons: list[str] = []
+    checks: list[PrCheck] = []
+    non_check_blockers: list[str] = []
     terminal_pr_issue = state != "OPEN" or bool(pr.isDraft) or pr_head != head
     if state != "OPEN":
-        failures.append(f"PR #{pr.number} state is {state or 'UNKNOWN'}, expected OPEN")
+        msg = f"PR #{pr.number} state is {state or 'UNKNOWN'}, expected OPEN"
+        failures.append(msg)
+        non_check_blockers.append(msg)
     if pr.isDraft:
-        failures.append(f"PR #{pr.number} is still a draft")
+        msg = f"PR #{pr.number} is still a draft"
+        failures.append(msg)
+        non_check_blockers.append(msg)
     if pr_head != head:
-        failures.append(f"PR #{pr.number} head {pr_head!r} does not match expected {head!r}")
+        msg = f"PR #{pr.number} head {pr_head!r} does not match expected {head!r}"
+        failures.append(msg)
+        non_check_blockers.append(msg)
 
     if pr.reviewDecision in ("CHANGES_REQUESTED", "REVIEW_REQUIRED"):
-        failures.append(f"PR #{pr.number} review decision: {pr.reviewDecision}")
+        msg = f"PR #{pr.number} review decision: {pr.reviewDecision}"
+        failures.append(msg)
+        non_check_blockers.append(msg)
     if pr.mergeable == "CONFLICTING":
-        failures.append(f"PR #{pr.number} has merge conflicts")
+        msg = f"PR #{pr.number} has merge conflicts"
+        failures.append(msg)
+        non_check_blockers.append(msg)
     elif pr.mergeable == "UNKNOWN":
         pending_reasons.append(f"PR #{pr.number} mergeability pending")
     if required_checks is not None:
-        _collect_required_check_reasons(pr, required_checks, failures, pending_reasons)
+        _collect_required_check_reasons(pr, required_checks, failures, pending_reasons, checks)
     else:
         _collect_check_and_merge_blockers(
-            pr, merge_state, failures, pending_reasons, after_update=after_update
+            pr,
+            merge_state,
+            failures,
+            pending_reasons,
+            checks,
+            non_check_blockers,
+            after_update=after_update,
         )
     behind = merge_state == "BEHIND" and not failures and not pending_reasons
     reasons = tuple(failures + pending_reasons)
@@ -978,6 +1222,8 @@ def _eval_readiness(
         base_sha=pr.baseRefOid or "",
         pending=bool(pending_reasons) and not terminal_pr_issue,
         reasons=reasons,
+        checks=tuple(checks),
+        blockers=tuple(non_check_blockers),
     )
 
 

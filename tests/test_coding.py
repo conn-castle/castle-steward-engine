@@ -937,7 +937,7 @@ def test_approval_request_human_approval_and_readiness_changed(
     assert "architecture mismatch" in esc_wait.wait.context
     assert "PR readiness changed" not in esc_wait.wait.context
     assert esc_wait.wait.version is not None and esc_wait.wait.version.startswith("pr#7@attempt2:")
-    assert any(isinstance(r, waits.Link) and "/pr/7" in str(r.url) for r in esc_wait.wait.links)
+    assert esc_wait.wait.subject is not None and "/pr/7" in str(esc_wait.wait.subject.url)
     assert any(
         isinstance(r, waits.Artifact) and r.name == "merge-context-a2.md"
         for r in esc_wait.wait.links
@@ -1152,7 +1152,7 @@ def test_settings_env_checkpoint_immunity_max_repairs_zero_and_bounded_readiness
         st = eng.run(jid)
         # After 1 readiness_changed retry (max_readiness_retries=1), the 2nd pauses at decision
         assert st.phase == "waiting" and st.pending_waits[0].node == "ask_pr_decision"
-        assert "PR readiness changed" in (st.pending_waits[0].wait.context or "")
+        assert "mergeStateStatus is DIRTY" in (st.pending_waits[0].wait.context or "")
         assert st.state is not None
         env_data = cast(dict[str, Any], st.state)
         persisted_cfg = env_data["setup"]["config"]
@@ -1999,7 +1999,7 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
                 },
             ),
         ).job_id
-        limit_msg = "Reached the limit for code review rounds (1)."
+        limit_msg = "Local review reached its 1-round limit."
         pwi = {"answers": [{"choice": "proceed_with_instructions", "text": "ship tweak"}]}
         steps: list[tuple[str, dict[str, Any]]] = [
             (limit_msg, {"answers": [{"choice": "retry", "text": "note-1"}]}),
@@ -2024,10 +2024,12 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
         aw = appr.pending_waits[0]
         assert appr.phase == "waiting" and aw.node == "ask_pr_decision"
         assert isinstance(aw.wait, waits.QuestionsWait) and aw.wait.is_escalation is False
-        assert "#88" in aw.wait.questions[0].prompt and aw.wait.context is not None
-        assert "Human-accepted unresolved findings:" in aw.wait.context
-        assert "x — fixed" in aw.wait.context
-        assert "Deferred findings:" not in aw.wait.context
+        assert aw.wait.subject is not None and "#88" in (aw.wait.subject.label or "")
+        assert aw.wait.context is not None
+        detail_map = {d.label: d.body for d in aw.wait.details}
+        assert "Unresolved findings" in detail_map
+        assert "x — fixed" in detail_map["Unresolved findings"]
+        assert "Deferred" not in detail_map
         eng.reply(jid, aw.wait_id, {"answers": [{"choice": "merge"}]}, version=aw.wait.version)
         done = eng.run(jid)
         assert done.phase == "completed" and json.loads(gh_file.read_text())["state"] == "MERGED"
@@ -2281,11 +2283,13 @@ def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
         assert eng.run(jid).phase == "waiting"
         w1 = eng.inspect(jid).pending_waits[0]
         assert w1.node == "ask_pr_decision" and isinstance(w1.wait, waits.QuestionsWait)
-        assert w1.wait.is_escalation is False and "#61" in w1.wait.questions[0].prompt
-        assert w1.wait.context is not None
-        assert "g1" in w1.wait.context and "acc-defer" in w1.wait.context
-        assert "Disagreed findings:" in w1.wait.context and "no-fix" in w1.wait.context
-        assert any(isinstance(r, waits.Link) and "/pr/61" in str(r.url) for r in w1.wait.links)
+        assert w1.wait.is_escalation is False
+        assert w1.wait.subject is not None and "#61" in (w1.wait.subject.label or "")
+        assert "/pr/61" in str(w1.wait.subject.url)
+        assert w1.wait.context is not None and "g1" in w1.wait.context
+        d1 = {d.label: d.body for d in w1.wait.details}
+        assert "Deferred" in d1 and "acc-defer" in d1["Deferred"]
+        assert "Disagreements" in d1 and "no-fix" in d1["Disagreements"]
         assert any(
             isinstance(r, waits.Artifact) and r.name == "merge-context-a1.md" for r in w1.wait.links
         )
@@ -2294,7 +2298,8 @@ def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
         assert eng.run(jid).phase == "waiting"
         w2 = eng.inspect(jid).pending_waits[0]
         assert w2.node == "ask_pr_decision" and isinstance(w2.wait, waits.QuestionsWait)
-        assert w2.wait.is_escalation is True and "#61" in w2.wait.questions[0].prompt
+        assert w2.wait.is_escalation is True
+        assert w2.wait.subject is not None and "#61" in (w2.wait.subject.label or "")
         assert w2.wait.context is not None and "g2" in w2.wait.context
         eng.reply(jid, w2.wait_id, {"answers": [{"choice": "stop"}]})
         done = eng.run(jid)
@@ -2333,8 +2338,9 @@ def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
         ).job_id
         w_h = eng.run(jid_d).pending_waits[0]
         assert w_h.node == "human_code_review" and isinstance(w_h.wait, waits.CodeReviewWait)
-        assert w_h.wait.context is not None and "Disagreed findings:" in w_h.wait.context
-        assert "not a bug" in w_h.wait.context
+        detail_map = {d.label: d.body for d in w_h.wait.details}
+        assert "Disagreed findings" in detail_map
+        assert "not a bug" in detail_map["Disagreed findings"]
         eng.reply(jid_d, w_h.wait_id, {"approved": True})
         assert eng.run(jid_d).phase == "completed"
 
@@ -2737,8 +2743,9 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
         w1 = p1.pending_waits[0]
         assert p1.phase == "waiting" and w1.node == "ask_pr_decision"
         assert w1.wait.context is not None
-        assert "Deferred PR comments:\n- [thread-101]" in w1.wait.context
-        assert "Disagreed PR comments:\n- [review-201]" in w1.wait.context
+        d1 = {d.label: d.body for d in w1.wait.details}
+        assert "Deferred" in d1 and "thread-101" in d1["Deferred"]
+        assert "Disagreements" in d1 and "review-201" in d1["Disagreements"]
         assert [c.expects_tool or c.expects_check for c in al.calls if c.role == "coder"] == [
             "submit_pr_resolution"
         ]
@@ -2747,7 +2754,7 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
         p2 = eng.run(jid)
         w2 = p2.pending_waits[0]
         assert p2.phase == "waiting" and w2.node == "ask_pr_decision"
-        assert "Deferred PR comments" not in (w2.wait.context or "")
+        assert "Deferred" not in {d.label for d in w2.wait.details}
         eng.reply(jid, w2.wait_id, {"answers": [{"choice": "merge"}]})
         done = eng.run(jid)
         assert done.phase == "completed" and done.state is not None
@@ -3156,8 +3163,8 @@ def test_human_code_review_request_changes_cap_and_zero_commit_loop(tmp_path: Pa
         eng.reply(jid, w1.wait_id, {"approved": False, "summary": "add guard"})
         ws = eng.run(jid).pending_waits[0]
         assert ws.node == "escalate_code_review_stuck" and ws.wait.context is not None
-        assert "Reached the limit for code review rounds (2)." in ws.wait.context
-        assert "rounds 2/2" in ws.wait.context
+        assert "Local review reached its 2-round limit." in ws.wait.context
+        assert any(s.label == "2/2 rounds" for s in ws.wait.stats)
         eng.reply(jid, ws.wait_id, {"answers": [{"choice": "proceed"}]})
         w2 = eng.run(jid).pending_waits[0]
         assert w2.node == "human_code_review" and isinstance(w2.wait, waits.CodeReviewWait)
@@ -3580,11 +3587,175 @@ def test_ask_pr_decision_plain_english_summary_and_title(
     w = coding_waits.ask_pr_decision(
         ShipState(input=ShipInput(checkout=repo, difficulty="low", pr_number=42), pr=pr)
     )
-    assert "#42" in w.questions[0].prompt and "Fix timeout" in w.questions[0].prompt
+    assert w.badge == waits.WaitBadge(label="Needs Judgment", tone="input")
+    assert w.subject is not None and w.subject.label == "PR #42: Fix timeout"
+    assert w.questions[0].prompt == "Approve merging this PR?"
     assert w.context is not None
-    assert "Touches auth." in w.context and head not in w.context and head[:12] in w.context
+    assert "Touches auth." in w.context and head not in w.context
+    assert head[:12] in w.meta
     assert w.is_escalation is False and w.questions[0].allow_other is False
     assert [o.id for o in w.questions[0].options] == ["merge", "fix", "stop"]
+    assert w.questions[0].options[0].label == "Approve & merge PR"
+
+    # Behind-main PR keeps merge framing and names concrete newer commits from compare API.
+    behind_r = readiness.model_copy(update={"ready": False, "needs_update": True})
+    behind_pr = PullRequest.ship(None, number=42, head_sha=head).update_current(
+        readiness=behind_r,
+        verdict=MergeGateDecision(decision="merge", reason="All checks passed."),
+    )
+    cmp_payload = json.dumps(
+        {
+            "ahead_by": 2,
+            "commits": [
+                {"sha": "1111111111111111", "commit": {"message": "First base commit\n\nBody"}},
+                {"sha": "2222222222222222", "commit": {"message": "Second base commit"}},
+            ],
+        }
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            github,
+            "_run_gh",
+            lambda *_a, **_kw: subprocess.CompletedProcess(["gh"], 0, cmp_payload, ""),
+        )
+        wb = coding_waits.ask_pr_decision(
+            ShipState(input=ShipInput(checkout=repo, difficulty="low", pr_number=42), pr=behind_pr)
+        )
+    assert wb.badge == waits.WaitBadge(label="Ready to Merge", tone="ready")
+    assert wb.questions[0].options[0].label == "Approve & merge PR"
+    assert wb.context is not None
+    assert "`main` moved ahead by 2 commits" in wb.context
+    assert "Second base commit" in wb.context
+    assert "rerun CI, and merge once checks pass" in wb.context
+
+    # Real BLOCKED mergeStateStatus stays in structured blockers alongside a failed check,
+    # whereas UNSTABLE with pending checks does not add redundant mergeStateStatus noise.
+    _install_fake_gh(
+        tmp_path / "gh-blocked",
+        monkeypatch,
+        _gh_pr_state(
+            42,
+            head,
+            mergeStateStatus="BLOCKED",
+            checks=[{"name": "ci", "status": "COMPLETED", "conclusion": "FAILURE"}],
+        ),
+    )
+    blocked_r = github.pr_readiness(repo, head, pr_number=42)
+    assert any("mergeStateStatus is BLOCKED" in b for b in blocked_r.blockers)
+    _install_fake_gh(
+        tmp_path / "gh-pending",
+        monkeypatch,
+        _gh_pr_state(
+            42,
+            head,
+            mergeStateStatus="UNSTABLE",
+            checks=[{"name": "ci", "status": "IN_PROGRESS", "conclusion": None}],
+        ),
+    )
+    pending_r = github.pr_readiness(repo, head, pr_number=42)
+    assert pending_r.pending is True and pending_r.blockers == ()
+    assert not any("mergeStateStatus" in r for r in pending_r.reasons)
+
+    # Latest MERGE approval covering current head must not fall back to an older approval's delta.
+    older_head = "0" * 40
+    re_ask = ShipState(
+        input=ShipInput(checkout=repo, difficulty="low", pr_number=42),
+        pr=pr,
+        pr_decisions=[
+            PrDecisionRecord(
+                revision=0,
+                fix_round=0,
+                target=readiness.target,
+                head_sha=older_head,
+                action=PrDecisionAction.MERGE,
+            ),
+            PrDecisionRecord(
+                revision=0,
+                fix_round=0,
+                target=readiness.target,
+                head_sha=head,
+                action=PrDecisionAction.MERGE,
+            ),
+        ],
+    )
+    wr = coding_waits.ask_pr_decision(re_ask)
+    assert wr.questions[0].prompt == "Approve merging this PR?"
+
+    # Base-branch merge followed by main moving ahead excludes main's commits and keeps exact diffs.
+    base_branch = _git(repo, "rev-parse", "--abbrev-ref", "HEAD")
+    m0 = head
+    _git(repo, "checkout", "-b", "feat/delta-test")
+    (repo / "pr1.txt").write_text("one\n", encoding="utf-8")
+    _git(repo, "add", "pr1.txt")
+    _git(repo, "commit", "-m", "PR initial change")
+    approved_sha = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", base_branch)
+    for name in ("m1", "m2"):
+        (repo / f"{name}.txt").write_text(f"{name}\n", encoding="utf-8")
+        _git(repo, "add", f"{name}.txt")
+        _git(repo, "commit", "-m", f"Main commit {name}")
+    m1 = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "feat/delta-test")
+    _git(repo, "merge", "--no-ff", "-m", "Merge base", m1)
+    (repo / "pr2.txt").write_text("two\n", encoding="utf-8")
+    _git(repo, "add", "pr2.txt")
+    _git(repo, "commit", "-m", "Coder follow-up fix")
+    new_head = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", base_branch)
+    (repo / "m3.txt").write_text("m3\n", encoding="utf-8")
+    _git(repo, "add", "m3.txt")
+    _git(repo, "commit", "-m", "Main moved ahead")
+    m2 = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "feat/delta-test")
+
+    moved_r = readiness.model_copy(
+        update={
+            "head_sha": new_head,
+            "head_branch": "feat/delta-test",
+            "base_branch": base_branch,
+            "base_sha": m2,
+        }
+    )
+    moved_pr = PullRequest.ship(None, number=42, head_sha=new_head).update_current(
+        readiness=moved_r,
+        verdict=MergeGateDecision(decision="merge", reason="Ready."),
+    )
+    with_prior = coding_waits.ask_pr_decision(
+        ShipState(
+            input=ShipInput(checkout=repo, difficulty="low", pr_number=42),
+            pr=moved_pr,
+            pr_decisions=[
+                PrDecisionRecord(
+                    revision=0,
+                    fix_round=0,
+                    target=moved_r.target,
+                    head_sha=approved_sha,
+                    action=PrDecisionAction.MERGE,
+                )
+            ],
+        )
+    )
+    assert with_prior.context is not None
+    assert "Since your approval, 1 new commit landed." in with_prior.context
+    assert "changed" not in with_prior.context
+    commits_sec = next(d for d in with_prior.details if d.label == "Commit")
+    assert "Coder follow-up fix" in commits_sec.body
+    assert "Main commit" not in commits_sec.body and "Merge base" not in commits_sec.body
+
+    # Without prior approval, merge-base diff counts only PR files (2 files, not main's files).
+    without_prior = coding_waits.ask_pr_decision(
+        ShipState(
+            input=ShipInput(checkout=repo, difficulty="low", pr_number=42),
+            pr=moved_pr,
+            revisions=(CodeRevision(base_sha=m0, head_sha=new_head),),
+        )
+    )
+    assert any(s.label == "2 commits" for s in without_prior.stats)
+    no_prior_sec = next(d for d in without_prior.details if d.label == "Commits")
+    assert "2 files (`+2/-0`)" in no_prior_sec.body
+    assert "Coder follow-up fix" in no_prior_sec.body
+    assert "PR initial change" in no_prior_sec.body
+    assert "Main commit" not in no_prior_sec.body and "Merge base" not in no_prior_sec.body
 
 
 def test_pr_decision_merge_certifies_snapshot_and_handles_pending_timeout(
@@ -3625,25 +3796,31 @@ def test_pr_decision_merge_certifies_snapshot_and_handles_pending_timeout(
         w1 = eng.run(jid).pending_waits[0]
         assert w1.node == "ask_pr_decision" and isinstance(w1.wait, waits.QuestionsWait)
         assert w1.wait.is_escalation is True
-        assert w1.wait.questions[0].prompt == "PR #55 needs a decision: Fix header"
+        assert w1.wait.badge == waits.WaitBadge(label="Blocked", tone="blocked")
+        assert w1.wait.subject is not None and w1.wait.subject.label == "PR #55: Fix header"
+        assert w1.wait.questions[0].prompt == "How should the Engine proceed?"
         q1 = w1.wait.questions[0]
-        assert q1.allow_other is False and [o.id for o in q1.options] == ["merge", "fix", "stop"]
-        assert q1.options[0].label == "Recheck and merge if ready"
-        assert q1.options[0].note is waits.NotePolicy.NONE
-        assert q1.options[1].note is waits.NotePolicy.OPTIONAL
+        assert q1.allow_other is False and [o.id for o in q1.options] == ["fix", "wait", "stop"]
+        assert q1.options[1].label == "Recheck PR status"
+        assert q1.options[0].note is waits.NotePolicy.OPTIONAL
+        assert q1.options[1].note is waits.NotePolicy.NONE
         assert q1.options[2].note is waits.NotePolicy.NONE
 
-        # While still failing, Merge re-checks and returns via merge_gate without launching coder.
-        eng.reply(jid, w1.wait_id, {"answers": [{"choice": "merge"}]})
+        # While still failing, Recheck re-checks via merge_gate without launching coder.
+        eng.reply(jid, w1.wait_id, {"answers": [{"choice": "wait"}]})
         w2 = eng.run(jid).pending_waits[0]
         assert w2.node == "ask_pr_decision" and gates == 2
 
-        # Once green with the same snapshot, Merge fast-paths straight to merge (skips merge_gate!).
+        # Once green, Recheck enters merge_gate and surfaces planned Ready to Merge approval.
         gh_data = json.loads(gh_file.read_text(encoding="utf-8"))
         gh_data["checks"] = [{"name": "mar", "status": "COMPLETED", "conclusion": "SUCCESS"}]
         gh_file.write_text(json.dumps(gh_data), encoding="utf-8")
-        eng.reply(jid, w2.wait_id, {"answers": [{"choice": "merge"}]})
-        assert eng.run(jid).phase == "completed" and gates == 2
+        eng.reply(jid, w2.wait_id, {"answers": [{"choice": "wait"}]})
+        w3 = eng.run(jid).pending_waits[0]
+        assert w3.node == "ask_pr_decision" and gates == 3
+        assert w3.wait.badge == waits.WaitBadge(label="Ready to Merge", tone="ready")
+        eng.reply(jid, w3.wait_id, {"answers": [{"choice": "merge"}]})
+        assert eng.run(jid).phase == "completed" and gates == 3
         assert json.loads(gh_file.read_text(encoding="utf-8"))["state"] == "MERGED"
 
     # Pending readiness timeout routes to ask_ci_wait (0 coder turns, 0 gate turns, no Merge);
@@ -3696,7 +3873,7 @@ def test_pr_decision_merge_certifies_snapshot_and_handles_pending_timeout(
         eng2.reply(jid2, wp.wait_id, {"answers": [{"choice": "wait"}]})
         wp2 = eng2.run(jid2).pending_waits[0]
         assert wp2.node == "ask_pr_decision" and isinstance(wp2.wait, waits.QuestionsWait)
-        assert gates2 == 1 and wp2.wait.questions[0].options[0].label == "Merge PR"
+        assert gates2 == 1 and wp2.wait.questions[0].options[0].label == "Approve & merge PR"
         assert "Human PR Decision History" not in gate_contexts[0]
         # A brand-new comment before Merge voids snapshot certification and re-enters merge_gate.
         d["review_threads"] = [_gh_thread(_gh_tcomment(701, "new blocker"))]
@@ -3778,7 +3955,7 @@ def test_pr_decision_merge_certifies_snapshot_and_handles_pending_timeout(
         w_plan = eng3.run(jid3).pending_waits[0]
         assert w_plan.node == "ask_pr_decision" and isinstance(w_plan.wait, waits.QuestionsWait)
         assert w_plan.wait.is_escalation is False
-        assert w_plan.wait.questions[0].options[0].label == "Merge PR"
+        assert w_plan.wait.questions[0].options[0].label == "Approve & merge PR"
         assert w_plan.wait.questions[0].options[1].note is waits.NotePolicy.REQUIRED
         with pytest.raises(ValueError, match="note"):
             eng3.reply(jid3, w_plan.wait_id, {"answers": [{"choice": "fix"}]})
@@ -4187,9 +4364,11 @@ def test_pr_decision_open_comments_render_structured_links(tmp_path: Path) -> No
     pr = PullRequest(number=9, attempts=(PrAttempt(head_sha="a" * 40, readiness=r),))
     state = ShipState(input=ShipInput(checkout=tmp_path, difficulty="low"), pr=pr, pr_comments=(c,))
     w = ask_pr_decision(state)
-    ctx = w.context or ""
+    detail_map = {d.label: d.body for d in w.details}
     assert w.is_escalation is True
-    assert "https://example.test/t/1" in ctx and "a.py:9" in ctx and "Codex" not in ctx
+    assert "Open comment" in detail_map
+    body = detail_map["Open comment"]
+    assert "https://example.test/t/1" in body and "a.py:9" in body and "Codex" not in body
 
 
 def test_coding_diff_prefers_full_pr_range_on_ship_and_falls_back_to_working_tree(
