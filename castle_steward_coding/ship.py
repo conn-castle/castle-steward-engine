@@ -194,22 +194,11 @@ def _merge_in_turn(state: models.ShipStateBase, job: JobInfo, deadline: float) -
         moved = outcome.head_sha != pr.current.head_sha
         if not (moved or outcome.needs_update or outcome.pending):
             return _merge_blocked(state, pr, outcome.reasons)
-        if not remaining or (cfg.readiness_timeout_seconds > 0 and time.monotonic() >= deadline):
-            pr = _refresh_pr(state, job, pr, deadline=0, observed=outcome)
-            # A crash after merging an updated head can leave the checkpoint behind.
-            # Reconcile the verified head without issuing another merge on timeout.
-            assert pr.current.readiness is not None
-            result = github.merge_readiness(state.workdir, pr.current.readiness)
-            if isinstance(result, github.MergeResult):
-                return {"pr": pr.update_current(merge=result)}
-            return _merge_blocked(
-                state,
-                pr,
-                ("Merge turn expired or branch kept moving. Recheck the latest head.",),
-                recheck=True,
-            )
+        expired = not remaining or (
+            cfg.readiness_timeout_seconds > 0 and time.monotonic() >= deadline
+        )
         remaining -= 1
-        if outcome.needs_update:
+        if not expired and outcome.needs_update:
             try:
                 outcome = github.request_base_update(
                     state.workdir,
@@ -219,13 +208,22 @@ def _merge_in_turn(state: models.ShipStateBase, job: JobInfo, deadline: float) -
                 )
             except github.BranchUpdateRejected as exc:
                 return _merge_blocked(state, pr, (str(exc),), recheck=True)
-        pr = _refresh_pr(state, job, pr, deadline=deadline, observed=outcome)
+        pr = _refresh_pr(state, job, pr, deadline=0 if expired else deadline, observed=outcome)
         assert pr.current.readiness is not None
         readiness = pr.current.readiness
-        if readiness.pending:
-            return _merge_blocked(state, pr, readiness.reasons, recheck=True)
-        if not readiness.eligible:
-            return _merge_blocked(state, pr, readiness.reasons)
+        if not expired and readiness.eligible:
+            continue
+        # Another actor may have merged the verified head during polling, or a
+        # crash after merging an updated head may have left the checkpoint behind.
+        result = github.merge_readiness(state.workdir, readiness)
+        if isinstance(result, github.MergeResult):
+            return {"pr": pr.update_current(merge=result)}
+        reasons = (
+            ("Merge turn expired or branch kept moving. Recheck the latest head.",)
+            if expired
+            else readiness.reasons
+        )
+        return _merge_blocked(state, pr, reasons, recheck=expired or readiness.pending)
 
 
 def _merge_blocked(
@@ -245,7 +243,7 @@ def _merge_blocked(
     update: dict[str, Any] = {"pr": pr.update_current(merge=result)}
     if comments is not None:
         update["pr_comments"] = comments
-    if not recheck:
+    if not recheck and not (pr.current.readiness and pr.current.readiness.idle_pending_status):
         update["retries"] = models.validated_replace(
             state.retries, readiness_checks=state.retries.readiness_checks + 1
         )

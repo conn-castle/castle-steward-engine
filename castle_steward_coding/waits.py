@@ -655,8 +655,9 @@ def _blocked_bullets(
         verb = "needs" if len(open_req) == 1 else "need"
         bullets.append(f"{_plural(len(open_req), 'open review comment')} still {verb} a reply.")
     if cause.kind == "readiness_changed":
+        covered = {github.pending_check_reason(name, "PENDING") for name in pending_names}
         for detail in cause.details:
-            if detail not in bullets:
+            if detail not in bullets and detail not in covered:
                 bullets.append(detail)
     return bullets
 

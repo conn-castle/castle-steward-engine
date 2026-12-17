@@ -334,6 +334,7 @@ class PrReadiness(BaseModel):
     needs_update: bool = False
     ready: bool
     pending: bool = False
+    idle_pending_status: bool = False
     reasons: tuple[str, ...] = ()
     checks: tuple[PrCheck, ...] = ()
     blockers: tuple[str, ...] = ()
@@ -1009,6 +1010,10 @@ def _human_check_detail(raw: str) -> str:
     return _CHECK_DETAIL_LABELS.get(key, key.lower().replace("_", " ") if key else "")
 
 
+def pending_check_reason(name: str, state: str) -> str:
+    return f"check {name!r} is {state}"
+
+
 def _classify_check(item: _RollupItem) -> tuple[Literal["ok", "pending", "failed"], str, PrCheck]:
     """Normalize a GitHub CheckRun or StatusContext rollup entry into `(kind, reason, check)`."""
     name = (item.name or item.context or "check").strip() or "check"
@@ -1019,7 +1024,7 @@ def _classify_check(item: _RollupItem) -> tuple[Literal["ok", "pending", "failed
         raw = status or check_state
         return (
             "pending",
-            f"check {name!r} is {raw}",
+            pending_check_reason(name, raw),
             PrCheck(name=name, status="pending", detail=_human_check_detail(raw)),
         )
     if status:
@@ -1101,7 +1106,7 @@ def _collect_required_check_reasons(
         if bucket == "pending":
             raw = check.state or "PENDING"
             checks.append(PrCheck(name=name, status="pending", detail=_human_check_detail(raw)))
-            msg = f"check {check.name!r} is {raw}"
+            msg = pending_check_reason(name, raw)
             if msg not in pending_reasons:
                 pending_reasons.append(msg)
         else:
@@ -1268,7 +1273,10 @@ def _is_idle_pending_status(pr: _PrView, readiness: PrReadiness, *, after_update
         status = (item.status or "").upper()
         if status in _PENDING_STATUSES:
             return False
-        if not status and (item.state or "").upper() in ("PENDING", "EXPECTED"):
+        state = (item.state or "").upper()
+        if state == "EXPECTED":
+            return False
+        if not status and state == "PENDING":
             has_pending_status = True
     return has_pending_status
 
@@ -1369,7 +1377,7 @@ def wait_for_readiness(
                 now=time.monotonic(),
             )
             if settled:
-                return readiness.model_copy(update={"pending": False})
+                return readiness.model_copy(update={"pending": False, "idle_pending_status": True})
         return readiness
 
 
