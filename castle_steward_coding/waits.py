@@ -822,13 +822,13 @@ def _planned_pr_decision(
         bullets = [delta_line] if delta_line else []
         comment_bits: list[str] = []
         if fixed_comments:
-            comment_bits.append(f"{_plural(fixed_comments, 'comment')} fixed")
+            comment_bits.append(f"{fixed_comments} fixed")
         if disagreed_comments:
             comment_bits.append(f"**{len(disagreed_comments)} disagreed**")
         if deferred_comments:
             comment_bits.append(f"{len(deferred_comments)} deferred")
         if comment_bits:
-            bullets.append(f"{', '.join(comment_bits)}.")
+            bullets.append(f"Review comments: {', '.join(comment_bits)}.")
         parts.extend(_pause_reason_parts(bullets, verdict.reason))
     else:
         if delta_line:

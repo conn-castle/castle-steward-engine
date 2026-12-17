@@ -306,13 +306,16 @@ type ReplyRecordedEvent = Extract<RunEvent, { type: "reply_recorded" }>;
 function summarizeRecordedReply(replyEv: ReplyRecordedEvent, wait: Wait): string {
   const r = replyEv.reply;
   if (r.type === "questions") {
+    if (r.answers.length === 0) return "Answered";
     if (r.answers.length === 1) {
       const ans = r.answers[0];
       if (ans.choice) {
         const q = wait.type === "questions" ? wait.questions[0] : undefined;
         return q?.options?.find((o) => o.id === ans.choice)?.label ?? ans.choice;
       }
-      return ans.text ? ans.text.slice(0, 80) : "Answered";
+      const trimmed = ans.text?.trim() ?? "";
+      if (!trimmed) return "Answered";
+      return trimmed.length > 80 ? `${trimmed.slice(0, 79)}\u2026` : trimmed;
     }
     return `${r.answers.length} answers recorded`;
   }
@@ -669,7 +672,7 @@ export function TimelineThread({
   const threadRef = useRef<HTMLDivElement>(null);
   const nearBottomRef = useRef(true);
   const lastJobIdRef = useRef<string | null>(null);
-  const lastActiveWaitKeyRef = useRef<string>("");
+  const lastActiveWaitIdsRef = useRef<ReadonlySet<string>>(new Set());
 
   const { activeWaitIds, activeWaitNodes, activeWaitKey } = useMemo(() => {
     const ids = new Set<string>();
@@ -738,20 +741,27 @@ export function TimelineThread({
     const el = threadRef.current;
     if (!el) return;
     const scroller = getDetailScrollContainer(el);
+    if (scroller.clientHeight === 0) return;
     const detailScroll = el.closest<HTMLElement>(".detail-scroll");
     const isMobilePaneScroll =
       detailScroll !== null && window.getComputedStyle(detailScroll).overflowY === "visible";
     const currentJobId = job?.job_id ?? null;
     const jobChanged = currentJobId !== lastJobIdRef.current;
-    const waitAppeared =
-      Boolean(activeWaitKey) && activeWaitKey !== lastActiveWaitKeyRef.current;
+    const prevIds = lastActiveWaitIdsRef.current;
+    let waitAppeared = false;
+    for (const id of activeWaitIds) {
+      if (!prevIds.has(id)) {
+        waitAppeared = true;
+        break;
+      }
+    }
     lastJobIdRef.current = currentJobId;
-    lastActiveWaitKeyRef.current = activeWaitKey;
+    lastActiveWaitIdsRef.current = activeWaitIds;
 
     const scrollToActiveWaitOrBottom = () => {
       if (activeWaitKey) {
         const dock = scroller.querySelector<HTMLElement>("#wait-dock");
-        if (dock && scroller.clientHeight > 0 && dock.offsetHeight > scroller.clientHeight) {
+        if (dock && dock.offsetHeight > scroller.clientHeight) {
           const dockTop =
             dock.getBoundingClientRect().top -
             scroller.getBoundingClientRect().top +
@@ -786,7 +796,7 @@ export function TimelineThread({
     if (nearBottomRef.current) {
       scroller.scrollTop = scroller.scrollHeight;
     }
-  }, [filtered, job?.job_id, activeWaitKey]);
+  }, [filtered, job?.job_id, activeWaitKey, activeWaitIds]);
 
   return (
     <div className="thread" ref={threadRef}>

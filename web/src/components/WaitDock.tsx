@@ -370,7 +370,8 @@ export function WaitDock({
   const showStepLabel =
     !subjectHref &&
     (Boolean(agentLabel) || !badge || stepLabel.toLowerCase() !== badge.label.toLowerCase());
-  const showFullDetails = headerClipped && Boolean(subjectLabel || meta.length > 0);
+  const visibleSubjectLabel = subjectHref && subjectLabel ? subjectLabel : null;
+  const showFullDetails = headerClipped && Boolean(visibleSubjectLabel || meta.length > 0);
   const hasMetaRow = meta.length > 0 || showFullDetails;
   const singleQuestion = w.type === "questions" && w.questions.length === 1 ? w.questions[0] : null;
   const topContext = singleQuestion ? singleQuestionContext : w.context || null;
@@ -456,10 +457,10 @@ export function WaitDock({
                 </span>
               ))}
               {showFullDetails && (
-                <details className="wait-details wait-full-details">
+                <details key={waitIdentity} className="wait-details wait-full-details">
                   <summary>Full details</summary>
                   <ul className="wait-details-body wait-full-list">
-                    {subjectLabel && <li>{subjectLabel}</li>}
+                    {visibleSubjectLabel && <li>{visibleSubjectLabel}</li>}
                     {meta.map((item, idx) => (
                       <li key={idx}>
                         <code>{item}</code>

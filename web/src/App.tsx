@@ -285,14 +285,22 @@ export function App() {
   }, [railPinned]);
 
   useEffect(() => {
-    if (typeof window.matchMedia !== "function") return;
-    const mq = window.matchMedia("(max-width: 1180px)");
-    const onChange = (e: MediaQueryListEvent) => {
-      setIsNarrowViewport(e.matches);
-      if (!e.matches) setRailOpen(false);
+    if (typeof window.matchMedia === "function") {
+      const mq = window.matchMedia("(max-width: 1180px)");
+      const onChange = (e: MediaQueryListEvent) => {
+        setIsNarrowViewport(e.matches);
+        if (!e.matches) setRailOpen(false);
+      };
+      mq.addEventListener("change", onChange);
+      return () => mq.removeEventListener("change", onChange);
+    }
+    const onResize = () => {
+      const narrow = window.innerWidth <= 1180;
+      setIsNarrowViewport(narrow);
+      if (!narrow) setRailOpen(false);
     };
-    mq.addEventListener("change", onChange);
-    return () => mq.removeEventListener("change", onChange);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
   }, []);
 
   useEffect(() => {
