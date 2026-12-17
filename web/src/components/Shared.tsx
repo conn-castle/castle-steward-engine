@@ -96,6 +96,62 @@ export function StatsIcon() {
   );
 }
 
+export function SidebarToggleIcon({ open }: { open: boolean }) {
+  return (
+    <svg
+      width={18}
+      height={18}
+      viewBox="0 0 18 18"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.5}
+      aria-hidden="true"
+    >
+      <rect x={2} y={3} width={14} height={12} rx={1} />
+      {open && (
+        <rect
+          x={2.75}
+          y={3.75}
+          width={4.25}
+          height={10.5}
+          fill="currentColor"
+          fillOpacity={0.28}
+          stroke="none"
+        />
+      )}
+      <line x1={7} y1={3} x2={7} y2={15} />
+    </svg>
+  );
+}
+
+export function MenuIcon({ open }: { open: boolean }) {
+  return (
+    <svg
+      width={18}
+      height={18}
+      viewBox="0 0 18 18"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.5}
+      strokeLinecap="square"
+      aria-hidden="true"
+    >
+      {open ? (
+        <>
+          <line x1={4} y1={4} x2={14} y2={14} />
+          <line x1={14} y1={4} x2={4} y2={14} />
+        </>
+      ) : (
+        <>
+          <line x1={2.5} y1={4.75} x2={15.5} y2={4.75} />
+          <line x1={2.5} y1={9} x2={15.5} y2={9} />
+          <line x1={2.5} y1={13.25} x2={15.5} y2={13.25} />
+        </>
+      )}
+    </svg>
+  );
+}
+
 export function WarnIcon() {
   return (
     <svg

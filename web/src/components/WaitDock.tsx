@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 import { api, safeHref } from "../api";
 import { findWaitAgentLabel, formatAge, formatSessionLabel, waitStepLabel } from "../format";
 import type {
@@ -12,106 +12,8 @@ import type {
   WaitBadge,
 } from "../types";
 import type { DeviceInfo, QuestionDraft, WaitDraft } from "../view-types";
-import { Markdown } from "./Markdown";
+import { BreakableText, Markdown } from "./Markdown";
 import { ExtLinkIcon, RefItem, RefList } from "./Shared";
-
-function TruncatedText({
-  text,
-  onPeek,
-}: {
-  text: string;
-  onPeek: (label: string, text: string) => void;
-}) {
-  const wrapRef = useRef<HTMLSpanElement>(null);
-  const spanRef = useRef<HTMLSpanElement>(null);
-  const [clipped, setClipped] = useState(false);
-
-  useEffect(() => {
-    const wrap = wrapRef.current;
-    const span = spanRef.current;
-    if (!wrap || !span) return;
-    const measure = () => {
-      const avail = wrap.clientWidth;
-      setClipped(avail > 0 && span.scrollWidth > avail + 1);
-    };
-    measure();
-    if (typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(measure);
-    ro.observe(wrap);
-    return () => ro.disconnect();
-  }, [text]);
-
-  return (
-    <span ref={wrapRef} className="wait-peek-wrap">
-      <span ref={spanRef} className="wait-peek-text" title={clipped ? text : undefined}>
-        {text}
-      </span>
-      <button
-        type="button"
-        className="wait-peek-btn"
-        hidden={!clipped}
-        aria-label={`Show full text: ${text}`}
-        onClick={() => onPeek("Details", text)}
-      >
-        ⌄
-      </button>
-    </span>
-  );
-}
-
-function SubjectLinkRow({
-  href,
-  label,
-  onPeek,
-}: {
-  href: string;
-  label: string;
-  onPeek: (label: string, text: string) => void;
-}) {
-  const rowRef = useRef<HTMLDivElement>(null);
-  const textRef = useRef<HTMLSpanElement>(null);
-  const [clipped, setClipped] = useState(false);
-
-  useEffect(() => {
-    const row = rowRef.current;
-    const text = textRef.current;
-    if (!row || !text) return;
-    const measure = () => {
-      setClipped(text.clientWidth > 0 && text.scrollWidth > text.clientWidth + 1);
-    };
-    measure();
-    if (typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(measure);
-    ro.observe(row);
-    return () => ro.disconnect();
-  }, [label]);
-
-  return (
-    <div ref={rowRef} className="wait-subject-row">
-      <a
-        className="wait-subject-link"
-        href={href}
-        target="_blank"
-        rel="noopener noreferrer"
-        title={clipped ? label : undefined}
-      >
-        <ExtLinkIcon />
-        <span ref={textRef} className="wait-subject-text">
-          {label}
-        </span>
-      </a>
-      <button
-        type="button"
-        className="wait-peek-btn"
-        hidden={!clipped}
-        aria-label="Show full text"
-        onClick={() => onPeek("Full text", label)}
-      >
-        ⌄
-      </button>
-    </div>
-  );
-}
 
 const EMPTY_QUESTION_DRAFT: QuestionDraft = { mode: null, choice: "", text: "" };
 
@@ -187,38 +89,48 @@ export function WaitDock({
   const [blockedLinks, setBlockedLinks] = useState<
     Record<string, { primary?: string; alternate?: string }>
   >({});
-  const [peekModal, setPeekModal] = useState<{ label: string; text: string } | null>(null);
-  const peekCloseRef = useRef<HTMLButtonElement>(null);
+  const [headerClipped, setHeaderClipped] = useState(false);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const subjectTextRef = useRef<HTMLSpanElement>(null);
+  const metaRef = useRef<HTMLDivElement>(null);
   const activeWaitKeyRef = useRef<string>("");
   const summaryInputId = useId();
   const questionsFormId = useId();
-  const waitIdentity =
-    waits.length > 0
-      ? `${device.id}:${job.job_id}:${(waits.find((w) => w.wait_id === selectedWaitId) || waits[0]).wait_id}`
-      : "";
+  const activeForMeasure = waits.length > 0 ? waits.find((w) => w.wait_id === selectedWaitId) || waits[0] : null;
+  const waitIdentity = activeForMeasure
+    ? `${device.id}:${job.job_id}:${activeForMeasure.wait_id}`
+    : "";
+  const waitSubjectLabel = activeForMeasure?.wait.subject
+    ? activeForMeasure.wait.subject.label || activeForMeasure.wait.subject.url
+    : "";
+  const waitMetaKey = (activeForMeasure?.wait.meta ?? []).join("\0");
 
-  useEffect(() => {
-    setPeekModal(null);
-  }, [waitIdentity]);
-
-  useEffect(() => {
-    if (!peekModal) return;
-    const prev = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    peekCloseRef.current?.focus();
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setPeekModal(null);
-      } else if (e.key === "Tab") {
-        e.preventDefault();
-        peekCloseRef.current?.focus();
+  useLayoutEffect(() => {
+    const body = bodyRef.current;
+    if (!body) return;
+    const measure = () => {
+      const sub = subjectTextRef.current;
+      const isSubClipped = Boolean(
+        sub && sub.clientHeight > 0 && sub.scrollHeight > sub.clientHeight + 2,
+      );
+      let isMetaClipped = false;
+      const metaEl = metaRef.current;
+      if (metaEl) {
+        for (const item of metaEl.querySelectorAll<HTMLElement>(".wait-meta-item")) {
+          if (item.clientWidth > 0 && item.scrollWidth > item.clientWidth + 1) {
+            isMetaClipped = true;
+            break;
+          }
+        }
       }
+      setHeaderClipped(isSubClipped || isMetaClipped);
     };
-    window.addEventListener("keydown", onKey);
-    return () => {
-      window.removeEventListener("keydown", onKey);
-      if (prev && document.contains(prev)) prev.focus();
-    };
-  }, [peekModal]);
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(body);
+    return () => ro.disconnect();
+  }, [waitIdentity, waitSubjectLabel, waitMetaKey]);
 
   if (waits.length === 0) {
     activeWaitKeyRef.current = "";
@@ -455,6 +367,14 @@ export function WaitDock({
     );
   };
 
+  const showStepLabel =
+    !subjectHref &&
+    (Boolean(agentLabel) || !badge || stepLabel.toLowerCase() !== badge.label.toLowerCase());
+  const showFullDetails = headerClipped && Boolean(subjectLabel || meta.length > 0);
+  const hasMetaRow = meta.length > 0 || showFullDetails;
+  const singleQuestion = w.type === "questions" && w.questions.length === 1 ? w.questions[0] : null;
+  const topContext = singleQuestion ? singleQuestionContext : w.context || null;
+
   return (
     <section
       id="wait-dock"
@@ -462,7 +382,7 @@ export function WaitDock({
       tabIndex={-1}
       aria-label="Reply to open wait"
     >
-      <div className="wait-dock-body">
+      <div ref={bodyRef} className="wait-dock-body">
         {waits.length > 1 && (
           <div className="wait-tabs">
             {waits.map((it, i) => (
@@ -479,12 +399,14 @@ export function WaitDock({
         )}
         <div
           className={`wait-dock-head${
-            hasStructuredHeader ? ` has-structured${subjectHref ? "" : " no-line"}` : ""
+            hasStructuredHeader
+              ? ` has-structured${subjectHref ? "" : " no-line"}${hasMetaRow ? "" : " no-meta"}`
+              : ""
           }`}
         >
           <span className="wait-dock-title">
             {badge && <span className={`wait-badge tone-${badge.tone}`}>{badge.label}</span>}
-            {!subjectHref && <span className="wait-step-label">{headingText}</span>}
+            {showStepLabel && <span className="wait-step-label">{headingText}</span>}
             {sessionLabel && <span className="tl-chip">{sessionLabel}</span>}
           </span>
           {stats.length > 0 && (
@@ -502,47 +424,56 @@ export function WaitDock({
               })}
             </div>
           )}
-          {meta.length > 0 && (
-            <div className="wait-meta">
-              {stats.length > 0 && <span className="wait-sep-bar" aria-hidden="true" />}
-              {meta.map((item, idx) => {
-                const isSha = /^[0-9a-f]{7,40}$/i.test(item);
-                const showDot = idx > 0 && !item.startsWith("→");
-                return (
-                  <span key={idx} className={`wait-meta-item${isSha ? " sha" : " shrink"}`}>
-                    {showDot && <span className="wait-sep-dot"> · </span>}
-                    {isSha ? (
-                      item
-                    ) : (
-                      <TruncatedText
-                        text={item}
-                        onPeek={(label, text) => setPeekModal({ label, text })}
-                      />
-                    )}
-                  </span>
-                );
-              })}
-            </div>
-          )}
           <span className="wait-age">{formatAge(active.opened_at)}</span>
           {subjectHref && subjectLabel && (
-            <SubjectLinkRow
-              href={subjectHref}
-              label={subjectLabel}
-              onPeek={(label, text) => setPeekModal({ label, text })}
-            />
+            <div className="wait-subject-row">
+              <a
+                className="wait-subject-link"
+                href={subjectHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                title={subjectLabel}
+              >
+                <ExtLinkIcon />
+                <span ref={subjectTextRef} className="wait-subject-text">
+                  <BreakableText text={subjectLabel} />
+                </span>
+              </a>
+            </div>
+          )}
+          {hasMetaRow && (
+            <div ref={metaRef} className="wait-meta">
+              {meta.map((item, idx) => (
+                <span key={idx} className="wait-meta-group">
+                  {idx > 0 && (
+                    <span className="wait-sep-dot" aria-hidden="true">
+                      ·
+                    </span>
+                  )}
+                  <span className="wait-meta-item" title={item}>
+                    {item}
+                  </span>
+                </span>
+              ))}
+              {showFullDetails && (
+                <details className="wait-details wait-full-details">
+                  <summary>Full details</summary>
+                  <ul className="wait-details-body wait-full-list">
+                    {subjectLabel && <li>{subjectLabel}</li>}
+                    {meta.map((item, idx) => (
+                      <li key={idx}>
+                        <code>{item}</code>
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              )}
+            </div>
           )}
         </div>
 
         {topPrompt && <Markdown text={topPrompt} className="wait-dock-prompt" />}
-
-        {w.type === "questions" && w.questions.length === 1 ? (
-          singleQuestionContext && (
-            <Markdown text={singleQuestionContext} className="wait-dock-ctx" />
-          )
-        ) : (
-          w.context && <Markdown text={w.context} className="wait-dock-ctx" />
-        )}
+        {topContext && <Markdown text={topContext} className="wait-dock-ctx" />}
 
         {(details.length > 0 || links.length > 0) && (
           <div className="wait-tools">
@@ -560,7 +491,7 @@ export function WaitDock({
           </div>
         )}
 
-        {w.type === "questions" && w.questions.length === 1 && renderQuestionInput(w.questions[0], 0, false)}
+        {singleQuestion && renderQuestionInput(singleQuestion, 0, false)}
 
         {w.type === "questions" && w.questions.length > 1 && (
           <div className="wait-questions">
@@ -579,7 +510,7 @@ export function WaitDock({
 
         {(w.type === "code_review" || w.type === "html_review") && (
           <>
-            <div className="wait-dock-ctx">
+            <div className="wait-target-line">
               Target:{" "}
               <RefItem
                 refObj={w.type === "code_review" ? w.diff : w.page}
@@ -588,7 +519,7 @@ export function WaitDock({
               />
               {alternateDiff && (
                 <>
-                  {" or "}
+                  {" · "}
                   <RefItem refObj={alternateDiff} job={job} onViewArtifact={onViewArtifact} />
                 </>
               )}
@@ -626,7 +557,7 @@ export function WaitDock({
         )}
 
         {(w.type === "code_review" || w.type === "html_review") && (
-          <div className="compose-row">
+          <div className="compose-row review-actions">
             <button
               type="button"
               className="primary ext-link"
@@ -699,33 +630,6 @@ export function WaitDock({
           {dockError}
         </div>
       </div>
-
-      {peekModal && (
-        <div
-          className="modal-bg open"
-          role="dialog"
-          aria-modal="true"
-          aria-label={peekModal.label}
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setPeekModal(null);
-          }}
-        >
-          <div className="modal">
-            <h3>{peekModal.label}</h3>
-            <p>{peekModal.text}</p>
-            <div className="modal-foot">
-              <button
-                ref={peekCloseRef}
-                type="button"
-                className="secondary"
-                onClick={() => setPeekModal(null)}
-              >
-                Close
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </section>
   );
 }

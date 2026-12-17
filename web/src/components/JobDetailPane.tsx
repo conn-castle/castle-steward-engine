@@ -21,7 +21,7 @@ import type {
 import type { DeviceInfo, WaitDraft } from "../view-types";
 import { DagSvg } from "./DagSvg";
 import { CopyIcon, PhasePill, PrLink, WarnIcon } from "./Shared";
-import { TimelineThread, WarningsPanel } from "./Timeline";
+import { getDetailScrollContainer, TimelineThread, WarningsPanel } from "./Timeline";
 import { WaitDock } from "./WaitDock";
 
 export interface NotFoundState {
@@ -48,7 +48,6 @@ export function JobDetailPane({
   workflow,
   events,
   eventsTruncated,
-  scrollForceSeq,
   warnings,
   warningsOpen,
   dagOpen,
@@ -85,7 +84,6 @@ export function JobDetailPane({
   workflow: WorkflowDescription | undefined;
   events: RunEvent[];
   eventsTruncated: boolean;
-  scrollForceSeq: number;
   warnings: JobWarningEvent[];
   warningsOpen: boolean;
   dagOpen: boolean;
@@ -216,11 +214,16 @@ export function JobDetailPane({
             {replyableWaits.length > 0 && (
               <button
                 type="button"
-                className="text-btn mobile-reply-jump"
+                className="text-btn reply-jump-btn"
                 onClick={() => {
                   const dock = document.getElementById("wait-dock");
                   if (dock) {
-                    dock.scrollIntoView({ behavior: "smooth", block: "end" });
+                    const scroller = getDetailScrollContainer(dock);
+                    const block =
+                      scroller.clientHeight > 0 && dock.offsetHeight > scroller.clientHeight
+                        ? "start"
+                        : "end";
+                    dock.scrollIntoView({ behavior: "smooth", block });
                     dock.focus({ preventScroll: true });
                   }
                 }}
@@ -379,30 +382,31 @@ export function JobDetailPane({
 
       <WarningsPanel warnings={warnings} open={warningsOpen} onToggle={onToggleWarnings} />
 
-      <TimelineThread
-        events={events}
-        job={job}
-        nodeFilter={nodeFilter}
-        eventsTruncated={eventsTruncated}
-        scrollForceSeq={scrollForceSeq}
-        onViewArtifact={onViewArtifact}
-      />
+      <div className="detail-scroll">
+        <TimelineThread
+          events={events}
+          job={job}
+          nodeFilter={nodeFilter}
+          eventsTruncated={eventsTruncated}
+          onViewArtifact={onViewArtifact}
+        />
 
-      <WaitDock
-        device={device}
-        job={job}
-        events={events}
-        waits={replyableWaits}
-        selectedWaitId={selectedWaitId}
-        draft={activeDraft}
-        submittingWait={submittingWait}
-        dockError={dockError}
-        onSelectWait={onSelectWait}
-        onUpdateDraft={onUpdateDraft}
-        onSetDockError={onSetDockError}
-        onSubmitReply={onSubmitReply}
-        onViewArtifact={onViewArtifact}
-      />
+        <WaitDock
+          device={device}
+          job={job}
+          events={events}
+          waits={replyableWaits}
+          selectedWaitId={selectedWaitId}
+          draft={activeDraft}
+          submittingWait={submittingWait}
+          dockError={dockError}
+          onSelectWait={onSelectWait}
+          onUpdateDraft={onUpdateDraft}
+          onSetDockError={onSetDockError}
+          onSubmitReply={onSubmitReply}
+          onViewArtifact={onViewArtifact}
+        />
+      </div>
     </section>
   );
 }

@@ -16,6 +16,7 @@ import { JobDetailPane, type NotFoundState } from "./components/JobDetailPane";
 import { JobList } from "./components/JobList";
 import { ModalHost } from "./components/Modals";
 import { Rail } from "./components/Rail";
+import { MenuIcon, SidebarToggleIcon } from "./components/Shared";
 import { StatsPane } from "./components/StatsPane";
 import { getReplyableWaits, NEEDS_ATTENTION, NON_REPLYABLE, SSE_TYPES, TERMINAL } from "./format";
 import type {
@@ -166,6 +167,12 @@ function clearTransientRefreshError(prev: string | null): string | null {
   return prev;
 }
 
+function queryNarrowViewport(): boolean {
+  return typeof window.matchMedia === "function"
+    ? window.matchMedia("(max-width: 1180px)").matches
+    : window.innerWidth <= 1180;
+}
+
 export function App() {
   const [family, setFamily] = useState<ThemeFamily>(() =>
     localStorage.getItem("stew.family") === "classic" ? "classic" : "swiss",
@@ -188,12 +195,19 @@ export function App() {
   const [selectedEvents, setSelectedEvents] = useState<RunEvent[]>([]);
   const [selectedWaitId, setSelectedWaitId] = useState<string | null>(null);
   const [eventsTruncated, setEventsTruncated] = useState(false);
-  const [scrollForceSeq, setScrollForceSeq] = useState(0);
 
   const [dagOpen, setDagOpen] = useState(() => window.innerWidth > 1180);
   const [warningsOpen, setWarningsOpen] = useState(false);
   const [nodeFilter, setNodeFilter] = useState<string | null>(null);
   const [railOpen, setRailOpen] = useState(false);
+  const [isNarrowViewport, setIsNarrowViewport] = useState<boolean>(queryNarrowViewport);
+  const [railPinned, setRailPinned] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("stew.railPinned") !== "0";
+    } catch {
+      return true;
+    }
+  });
   const [showMobileDetail, setShowMobileDetail] = useState(false);
   const [statsOpen, setStatsOpen] = useState(false);
 
@@ -263,9 +277,18 @@ export function App() {
   }, [family, mode]);
 
   useEffect(() => {
+    try {
+      localStorage.setItem("stew.railPinned", railPinned ? "1" : "0");
+    } catch {
+      // ignore storage failures (e.g. private browsing restrictions)
+    }
+  }, [railPinned]);
+
+  useEffect(() => {
     if (typeof window.matchMedia !== "function") return;
     const mq = window.matchMedia("(max-width: 1180px)");
     const onChange = (e: MediaQueryListEvent) => {
+      setIsNarrowViewport(e.matches);
       if (!e.matches) setRailOpen(false);
     };
     mq.addEventListener("change", onChange);
@@ -276,11 +299,7 @@ export function App() {
     const shell = shellRef.current;
     if (!shell) return;
     const backgroundPanes = shell.querySelectorAll<HTMLElement>("section.list-pane, section.detail-pane");
-    const isDrawerMode =
-      typeof window.matchMedia === "function"
-        ? window.matchMedia("(max-width: 1180px)").matches
-        : window.innerWidth <= 1180;
-    const activeDrawer = railOpen && isDrawerMode;
+    const activeDrawer = railOpen && isNarrowViewport;
     for (const pane of backgroundPanes) {
       pane.inert = activeDrawer;
     }
@@ -306,7 +325,7 @@ export function App() {
         pane.inert = false;
       }
     };
-  }, [railOpen, statsOpen]);
+  }, [railOpen, isNarrowViewport, statsOpen]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -401,7 +420,6 @@ export function App() {
       }
       selectedWaitIdRef.current = nextWaitId;
       setSelectedWaitId(nextWaitId);
-      if (reloadEvents) setScrollForceSeq((n) => n + 1);
     } catch (err) {
       if (
         !disposedRef.current &&
@@ -1062,26 +1080,22 @@ export function App() {
 
   // Live pill calculation
   let livePillClass = "";
-  let livePillText = "Devices · connecting";
+  let livePillPrefix = "Devices · ";
+  let livePillStatus = "connecting";
   if (bootError) {
     livePillClass = "offline";
-    livePillText = "Error";
+    livePillPrefix = "";
+    livePillStatus = "Error";
   } else if (devices.length <= 1) {
-    const status = devices[0]?.status || "connecting";
-    const labels: Record<DeviceStatus, string> = {
-      live: "Devices · live",
-      reconnecting: "Devices · reconnecting",
-      offline: "Devices · offline",
-      connecting: "Devices · connecting",
-    };
+    const status: DeviceStatus = devices[0]?.status || "connecting";
     if (status !== "connecting") livePillClass = status;
-    livePillText = labels[status];
+    livePillStatus = status;
   } else {
     const liveCount = devices.filter((d) => d.status === "live").length;
     if (liveCount === devices.length) livePillClass = "live";
     else if (liveCount > 0) livePillClass = "reconnecting";
     else livePillClass = "offline";
-    livePillText = `Devices · ${liveCount}/${devices.length} live`;
+    livePillStatus = `${liveCount}/${devices.length} live`;
   }
 
   // Action handlers
@@ -1442,6 +1456,14 @@ export function App() {
     </div>
   );
 
+  const navToggleLabel = isNarrowViewport
+    ? railOpen
+      ? "Close navigation"
+      : "Open navigation"
+    : railPinned
+      ? "Hide sidebar"
+      : "Show sidebar";
+
   return (
     <>
       <header className="top-bar">
@@ -1449,13 +1471,21 @@ export function App() {
           <button
             ref={menuBtnRef}
             type="button"
-            className="mobile-menu-btn"
-            aria-label="Toggle navigation"
-            aria-expanded={railOpen}
+            className="nav-toggle-btn"
+            title={navToggleLabel}
+            aria-label={navToggleLabel}
+            aria-expanded={isNarrowViewport ? railOpen : railPinned}
             aria-controls="nav-rail"
-            onClick={() => setRailOpen((v) => !v)}
+            onClick={() => {
+              if (isNarrowViewport) {
+                setRailOpen((v) => !v);
+              } else {
+                setRailPinned((v) => !v);
+                setRailOpen(false);
+              }
+            }}
           >
-            Menu
+            {isNarrowViewport ? <MenuIcon open={railOpen} /> : <SidebarToggleIcon open={railPinned} />}
           </button>
           <span className="top-brand">Steward Engine</span>
         </div>
@@ -1467,7 +1497,10 @@ export function App() {
             onClick={() => openModalState({ kind: "manage_devices", name: "", url: "" })}
           >
             <span className="live-dot" />
-            <span>{livePillText}</span>
+            <span>
+              {livePillPrefix && <span className="live-pill-prefix">{livePillPrefix}</span>}
+              {livePillStatus}
+            </span>
             <span className="live-caret" aria-hidden="true">
               {"\u25BE"}
             </span>
@@ -1537,7 +1570,7 @@ export function App() {
 
       <div
         ref={shellRef}
-        className={`shell ${railOpen ? "rail-open" : ""} ${showMobileDetail || (statsOpen && !bootError) ? "show-detail" : ""}`.trim()}
+        className={`shell ${railOpen ? "rail-open" : ""} ${railPinned ? "" : "rail-collapsed"} ${showMobileDetail || (statsOpen && !bootError) ? "show-detail" : ""}`.trim()}
       >
         {railOpen && (
           <div
@@ -1615,7 +1648,6 @@ export function App() {
             workflow={wf}
             events={selectedEvents}
             eventsTruncated={eventsTruncated}
-            scrollForceSeq={scrollForceSeq}
             warnings={warnings}
             warningsOpen={warningsOpen}
             dagOpen={dagOpen}

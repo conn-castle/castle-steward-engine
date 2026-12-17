@@ -315,9 +315,24 @@ describe("WaitDock", () => {
         },
       ],
     };
+    const longMeta = "feat/very-long-branch-name-that-truncates-cleanly → main";
+    const waitWithLongBranch: typeof wait = {
+      ...wait,
+      meta: [longMeta, "511a9c28678d"],
+      questions: [
+        {
+          prompt: "Should the Engine keep waiting for CI?",
+          allow_other: false,
+          options: [
+            { id: "wait", label: "Recheck PR status", note: "none" },
+            { id: "stop", label: "Stop workflow", note: "none" },
+          ],
+        },
+      ],
+    };
     const job: JobStatus = {
       ...baseWaitJob,
-      pending_waits: [{ wait_id: "w-ci", node: "ask_ci_wait", opened_at: "2026-01-01T00:00:00Z", wait }],
+      pending_waits: [{ wait_id: "w-ci", node: "ask_ci_wait", opened_at: "2026-01-01T00:00:00Z", wait: waitWithLongBranch }],
     };
     renderDock(job);
     const dock = document.getElementById("wait-dock")!;
@@ -328,11 +343,16 @@ describe("WaitDock", () => {
     const link = screen.getByRole("link", { name: "PR #6: Allow unknown Protobuf fields" });
     expect(link.getAttribute("href")).toBe("https://github.com/org/repo/pull/6");
     expect(link.firstElementChild?.classList.contains("ext-link-icon")).toBe(true);
-    expect(screen.getByText("Checks").closest("details")).toBeTruthy();
+    expect(screen.getByText(longMeta).getAttribute("title")).toBe(longMeta);
+    expect(screen.getByText("511a9c28678d")).toBeTruthy();
+    const checksDetails = screen.getByText("Checks").closest("details")!;
+    const radioGroup = screen.getByRole("radiogroup");
+    expect(checksDetails.compareDocumentPosition(radioGroup) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
-    // Historical wait in Timeline renders badge prefix, subject link, and collapsible details.
+    // Historical answered wait in Timeline renders Decision summary, subject link, and details.
     const events: RunEvent[] = [
-      { seq: 1, job_id: "j1", ts: "2026-01-01T00:00:00Z", type: "wait_opened", wait_id: "w-old", node: "ask_ci_wait", wait },
+      { seq: 1, job_id: "j1", ts: "2026-01-01T00:00:00Z", type: "wait_opened", wait_id: "w-old", node: "ask_ci_wait", wait: waitWithLongBranch },
+      { seq: 2, job_id: "j1", ts: "2026-01-01T00:01:00Z", type: "reply_recorded", wait_id: "w-old", node: "ask_ci_wait", reply: { type: "questions", answers: [{ choice: "wait" }] } },
     ];
     const { container } = render(
       <TimelineThread
@@ -340,11 +360,11 @@ describe("WaitDock", () => {
         job={{ ...job, pending_waits: [] }}
         nodeFilter={null}
         eventsTruncated={false}
-        scrollForceSeq={0}
         onViewArtifact={vi.fn()}
       />,
     );
-    expect(container.textContent).toContain("CI Timeout · CI wait");
+    expect(container.textContent).toContain("Answered · CI Timeout · CI wait");
+    expect(container.querySelector(".bubble-answered")?.textContent).toContain("Recheck PR status");
     expect(within(container).getByRole("link", { name: "PR #6: Allow unknown Protobuf fields" })).toBeTruthy();
     expect(within(container).getByText("Checks").closest("details")).toBeTruthy();
   });
@@ -575,6 +595,42 @@ describe("App lifecycle", () => {
     }
   });
 
+  it("toggles desktop sidebar directly and opens drawer on narrow viewports", async () => {
+    installMockEventSource();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/devices") return jsonResponse({ self: { name: "Local" }, devices: [] });
+      if (url === "/api/workflows") return jsonResponse({ workflows: [] });
+      if (url.startsWith("/api/jobs?")) return jsonResponse({ jobs: [] });
+      if (url === "/api/waits") return jsonResponse({ waits: [] });
+      return jsonResponse({});
+    }));
+
+    const origWidth = window.innerWidth;
+    try {
+      Object.defineProperty(window, "innerWidth", { value: 1440, configurable: true });
+      const { unmount } = render(<App />);
+      const shell = document.querySelector(".shell")!;
+      fireEvent.click(screen.getByRole("button", { name: "Hide sidebar" }));
+      expect(shell.className).toContain("rail-collapsed");
+      expect(localStorage.getItem("stew.railPinned")).toBe("0");
+      fireEvent.click(screen.getByRole("button", { name: "Show sidebar" }));
+      expect(shell.className).not.toContain("rail-collapsed");
+      expect(localStorage.getItem("stew.railPinned")).toBe("1");
+      unmount();
+
+      Object.defineProperty(window, "innerWidth", { value: 900, configurable: true });
+      render(<App />);
+      const narrowShell = document.querySelector(".shell")!;
+      fireEvent.click(screen.getByRole("button", { name: "Open navigation" }));
+      expect(narrowShell.className).toContain("rail-open");
+      fireEvent.click(screen.getByRole("button", { name: "Close navigation" }));
+      expect(narrowShell.className).not.toContain("rail-open");
+    } finally {
+      Object.defineProperty(window, "innerWidth", { value: origWidth, configurable: true });
+    }
+  });
+
   it("opens SSE and fetches jobs once on ready, including after adding a remote device", async () => {
     const { openedUrls: openedSse, instances } = installMockEventSource();
     const remoteUrl = "https://laptop.example.ts.net";
@@ -750,7 +806,9 @@ describe("Markdown and active-wait thread filtering", () => {
       <Markdown text="**Bold** `code` git checkout <branch> [ok](https://example.com) [bad](javascript:alert(1)) <script>evil()</script> ![alt text](https://example.com/x.png)" />,
     );
     expect(container.querySelector("strong")?.textContent).toBe("Bold");
-    expect(container.querySelector("code")?.textContent).toBe("code");
+    const inlineCode = container.querySelector("code")!;
+    expect(inlineCode.textContent).toBe("code");
+    expect(inlineCode.hasAttribute("node")).toBe(false);
     expect(container.textContent).toContain("git checkout <branch>");
     expect(container.textContent).toContain("alt text");
     const link = container.querySelector("a");
@@ -760,6 +818,13 @@ describe("Markdown and active-wait thread filtering", () => {
     expect(container.querySelectorAll("a")).toHaveLength(1);
     expect(container.querySelector("script")).toBeNull();
     expect(container.querySelector("img")).toBeNull();
+
+    const longTok = "castle_steward_coding.github.collect_required_check_reasons";
+    const { container: c2 } = render(<Markdown text={`Check \`${longTok}\``} />);
+    const longCode = c2.querySelector("code")!;
+    expect(longCode.textContent).toBe(longTok);
+    expect(longCode.hasAttribute("node")).toBe(false);
+    expect(longCode.querySelectorAll("wbr").length).toBeGreaterThan(0);
   });
 
   it("hides active waits while rendering answered multi-question bubbles and label fallbacks", () => {
@@ -824,7 +889,6 @@ describe("Markdown and active-wait thread filtering", () => {
         job={j}
         nodeFilter={nodeFilter}
         eventsTruncated={false}
-        scrollForceSeq={0}
         onViewArtifact={vi.fn()}
       />
     );
@@ -875,7 +939,6 @@ describe("Markdown and active-wait thread filtering", () => {
         job={job}
         nodeFilter={null}
         eventsTruncated={false}
-        scrollForceSeq={0}
         onViewArtifact={vi.fn()}
       />,
     );
@@ -1721,7 +1784,7 @@ describe("Timeline richness", () => {
     });
 
     const { container } = render(
-      <TimelineThread events={events} job={job} nodeFilter={null} eventsTruncated={false} scrollForceSeq={0} onViewArtifact={onViewArtifact} />,
+      <TimelineThread events={events} job={job} nodeFilter={null} eventsTruncated={false} onViewArtifact={onViewArtifact} />,
     );
     const row = (label: string) => screen.getByText(label).closest<HTMLElement>(".tl-step, .tl-card")!;
 
