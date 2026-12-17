@@ -448,7 +448,8 @@ button.ref-link:hover { text-decoration: underline; }
 .wait-stat-dot.tone-info { background: var(--running); }
 .wait-stat-dot.tone-blocked { background: var(--danger); }
 .wait-meta { grid-area: meta; display: flex; align-items: center; gap: 5px; min-width: 0; font: 11px/1.4 var(--mono); color: var(--text-3); }
-.wait-meta-item { flex: none; white-space: nowrap; }
+.wait-meta-item { display: inline-flex; align-items: center; flex: none; white-space: nowrap; min-width: 0; }
+.wait-meta-item.shrink { flex: 0 1 auto; }
 .wait-meta-item.sha { color: var(--text-2); }
 .wait-sep-bar { width: 1px; height: 12px; background: var(--line-soft); flex: none; }
 .wait-sep-dot { color: var(--text-3); flex: none; }
@@ -491,6 +492,9 @@ button.ref-link:hover { text-decoration: underline; }
 .wait-links { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-family: var(--mono); font-size: 11px; line-height: 22px; }
 .wait-links button.ref-link, .wait-links a { min-height: 22px; }
 .bubble-subject { margin-bottom: 6px; }
+.bubble-subject .wait-subject-link { align-items: flex-start; }
+.bubble-subject .wait-subject-link .ext-link-icon { margin-top: 3px; }
+.bubble-subject .wait-subject-text { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
 .bubble-details { margin-top: 6px; display: flex; flex-direction: column; gap: 4px; }
 .opt-row, .wait-form-col, .field-group { display: flex; flex-direction: column; gap: 6px; }
 .field-group { gap: 4px; }
@@ -521,7 +525,7 @@ button.primary:disabled, button.secondary:disabled { opacity: 0.45; cursor: not-
 .modal.wide { max-width: 860px; }
 .modal > .drain-banner { margin-bottom: 10px; }
 .modal h3 { margin: 0 0 10px; font-size: 15px; }
-.modal p { margin: 0 0 10px; font-size: 13px; color: var(--text-2); line-height: 1.45; }
+.modal p { margin: 0 0 10px; font-size: 13px; color: var(--text-2); line-height: 1.45; overflow-wrap: anywhere; }
 .file-modal-path { margin: -4px 0 10px; font-family: var(--mono); font-size: 11px; color: var(--text-3); word-break: break-all; }
 .file-modal-body { margin: 0; padding: 12px 14px; background: var(--list); border: 1px solid var(--line-soft); border-radius: var(--radius-ctl); font-family: var(--mono); font-size: 12px; line-height: 1.5; color: var(--text); max-height: 62vh; overflow-y: auto; }
 .file-modal-body:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

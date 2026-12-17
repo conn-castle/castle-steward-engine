@@ -3605,10 +3605,11 @@ def test_ask_pr_decision_plain_english_summary_and_title(
     )
     cmp_payload = json.dumps(
         {
-            "ahead_by": 2,
+            "ahead_by": 3,
             "commits": [
                 {"sha": "1111111111111111", "commit": {"message": "First base commit\n\nBody"}},
-                {"sha": "2222222222222222", "commit": {"message": "Second base commit"}},
+                {"sha": "2222222222222222", "commit": {"message": ""}},
+                {"sha": "3333333333333333", "commit": {"message": "Second base commit"}},
             ],
         }
     )
@@ -3624,8 +3625,9 @@ def test_ask_pr_decision_plain_english_summary_and_title(
     assert wb.badge == waits.WaitBadge(label="Ready to Merge", tone="ready")
     assert wb.questions[0].options[0].label == "Approve & merge PR"
     assert wb.context is not None
-    assert "`main` moved ahead by 2 commits" in wb.context
+    assert "`main` moved ahead by 3 commits" in wb.context
     assert "Second base commit" in wb.context
+    assert "(no commit message)" in wb.context
     assert "rerun CI, and merge once checks pass" in wb.context
 
     # Real BLOCKED mergeStateStatus stays in structured blockers alongside a failed check,
@@ -3683,7 +3685,6 @@ def test_ask_pr_decision_plain_english_summary_and_title(
 
     # Base-branch merge followed by main moving ahead excludes main's commits and keeps exact diffs.
     base_branch = _git(repo, "rev-parse", "--abbrev-ref", "HEAD")
-    m0 = head
     _git(repo, "checkout", "-b", "feat/delta-test")
     (repo / "pr1.txt").write_text("one\n", encoding="utf-8")
     _git(repo, "add", "pr1.txt")
@@ -3697,6 +3698,7 @@ def test_ask_pr_decision_plain_english_summary_and_title(
     m1 = _git(repo, "rev-parse", "HEAD")
     _git(repo, "checkout", "feat/delta-test")
     _git(repo, "merge", "--no-ff", "-m", "Merge base", m1)
+    auto_merge_sha = _git(repo, "rev-parse", "HEAD")
     (repo / "pr2.txt").write_text("two\n", encoding="utf-8")
     _git(repo, "add", "pr2.txt")
     _git(repo, "commit", "-m", "Coder follow-up fix")
@@ -3716,9 +3718,16 @@ def test_ask_pr_decision_plain_english_summary_and_title(
             "base_sha": m2,
         }
     )
-    moved_pr = PullRequest.ship(None, number=42, head_sha=new_head).update_current(
-        readiness=moved_r,
-        verdict=MergeGateDecision(decision="merge", reason="Ready."),
+    moved_pr = PullRequest(
+        number=42,
+        updates=(github.BaseUpdate(previous=approved_sha, base=m1, head=auto_merge_sha),),
+        attempts=(
+            PrAttempt(
+                head_sha=new_head,
+                readiness=moved_r,
+                verdict=MergeGateDecision(decision="merge", reason="Ready."),
+            ),
+        ),
     )
     with_prior = coding_waits.ask_pr_decision(
         ShipState(
@@ -3742,12 +3751,31 @@ def test_ask_pr_decision_plain_english_summary_and_title(
     assert "Coder follow-up fix" in commits_sec.body
     assert "Main commit" not in commits_sec.body and "Merge base" not in commits_sec.body
 
-    # Without prior approval, merge-base diff counts only PR files (2 files, not main's files).
+    # Manual conflict-resolution merge (not in pr.updates) stays visible in the delta.
+    manual_merge_pr = moved_pr.model_copy(update={"updates": ()})
+    with_manual = coding_waits.ask_pr_decision(
+        ShipState(
+            input=ShipInput(checkout=repo, difficulty="low", pr_number=42),
+            pr=manual_merge_pr,
+            pr_decisions=[
+                PrDecisionRecord(
+                    revision=0,
+                    fix_round=0,
+                    target=moved_r.target,
+                    head_sha=approved_sha,
+                    action=PrDecisionAction.MERGE,
+                )
+            ],
+        )
+    )
+    assert with_manual.context is not None and "2 new commits landed." in with_manual.context
+
+    # Standalone ship (revisions[0].base_sha == head) still shows PR commits and merge-base diff.
     without_prior = coding_waits.ask_pr_decision(
         ShipState(
             input=ShipInput(checkout=repo, difficulty="low", pr_number=42),
             pr=moved_pr,
-            revisions=(CodeRevision(base_sha=m0, head_sha=new_head),),
+            revisions=(CodeRevision(base_sha=new_head, head_sha=new_head),),
         )
     )
     assert any(s.label == "2 commits" for s in without_prior.stats)
@@ -3756,6 +3784,32 @@ def test_ask_pr_decision_plain_english_summary_and_title(
     assert "Coder follow-up fix" in no_prior_sec.body
     assert "PR initial change" in no_prior_sec.body
     assert "Main commit" not in no_prior_sec.body and "Merge base" not in no_prior_sec.body
+
+    # Pending CI wait surfaces coexisting blockers and formats 4+ pending checks cleanly.
+    cfg = CodingConfig(readiness_timeout_seconds=3600)
+    ci_r = moved_r.model_copy(
+        update={
+            "ready": False,
+            "pending": True,
+            "checks": tuple(
+                github.PrCheck(name=f"job-{i}", status="pending", detail="in progress")
+                for i in range(4)
+            ),
+            "blockers": ("PR #42 has merge conflicts",),
+        }
+    )
+    ci_w = coding_waits.ask_ci_wait(
+        ShipState(
+            input=ShipInput(checkout=repo, difficulty="low", pr_number=42),
+            setup=RunSetup(config=cfg, orchestrator=AgentSpec(agent="codex", model="gpt-test")),
+            pr=PullRequest.ship(None, number=42, head_sha=new_head).update_current(readiness=ci_r),
+        )
+    )
+    assert ci_w.context is not None
+    assert "and and" not in ci_w.context
+    assert "and 1 more" in ci_w.context
+    assert "PR #42 has merge conflicts" in ci_w.context
+    assert any(d.label == "Blockers" for d in ci_w.details)
 
 
 def test_pr_decision_merge_certifies_snapshot_and_handles_pending_timeout(

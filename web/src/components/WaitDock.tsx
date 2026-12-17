@@ -505,25 +505,23 @@ export function WaitDock({
           {meta.length > 0 && (
             <div className="wait-meta">
               {stats.length > 0 && <span className="wait-sep-bar" aria-hidden="true" />}
-              {meta.length >= 2 ? (
-                <>
-                  <TruncatedText
-                    text={meta[0]}
-                    onPeek={(label, text) => setPeekModal({ label, text })}
-                  />
-                  {meta.slice(1).map((item, idx) => (
-                    <span
-                      key={idx}
-                      className={`wait-meta-item${idx === meta.length - 2 ? " sha" : ""}`}
-                    >
-                      {idx > 0 && <span className="wait-sep-dot"> · </span>}
-                      {item}
-                    </span>
-                  ))}
-                </>
-              ) : (
-                <span className="wait-meta-item sha">{meta[0]}</span>
-              )}
+              {meta.map((item, idx) => {
+                const isSha = /^[0-9a-f]{7,40}$/i.test(item);
+                const showDot = idx > 0 && !item.startsWith("→");
+                return (
+                  <span key={idx} className={`wait-meta-item${isSha ? " sha" : " shrink"}`}>
+                    {showDot && <span className="wait-sep-dot"> · </span>}
+                    {isSha ? (
+                      item
+                    ) : (
+                      <TruncatedText
+                        text={item}
+                        onPeek={(label, text) => setPeekModal({ label, text })}
+                      />
+                    )}
+                  </span>
+                );
+              })}
             </div>
           )}
           <span className="wait-age">{formatAge(active.opened_at)}</span>

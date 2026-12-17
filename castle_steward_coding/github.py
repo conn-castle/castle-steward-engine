@@ -317,6 +317,7 @@ class PrCheck(BaseModel):
     name: NonBlankStr
     status: Literal["passed", "pending", "failed"]
     detail: str = ""
+    required: StrictBool = True
 
 
 class PrReadiness(BaseModel):
@@ -604,16 +605,9 @@ def has_merges(checkout: Path, base_sha: str, head_sha: str) -> bool:
     )
 
 
-def commit_count(
-    checkout: Path, base_sha: str, head_sha: str, *, exclude_ref: str | None = None
-) -> int:
-    """Return the number of commits in `base_sha..head_sha` (optionally excluding `exclude_ref`)."""
-    args = ["rev-list", "--count"]
-    if exclude_ref and commit_exists(checkout, exclude_ref):
-        args.extend(["--no-merges", head_sha, f"^{base_sha}", f"^{exclude_ref}"])
-    else:
-        args.append(f"{base_sha}..{head_sha}")
-    return int(run_git(checkout, *args).stdout)
+def commit_count(checkout: Path, base_sha: str, head_sha: str) -> int:
+    """Return the number of commits in `base_sha..head_sha`."""
+    return int(run_git(checkout, "rev-list", "--count", f"{base_sha}..{head_sha}").stdout)
 
 
 def merge_base_diff_stats(checkout: Path, base_sha: str, head_sha: str) -> DiffStats:
@@ -622,41 +616,46 @@ def merge_base_diff_stats(checkout: Path, base_sha: str, head_sha: str) -> DiffS
     return diff_stats(checkout, mb, head_sha)
 
 
-def commit_subjects(
+def list_commits(
     checkout: Path,
     base_sha: str,
     head_sha: str,
     *,
-    exclude_ref: str | None = None,
+    exclude_refs: Collection[str] = (),
+    exclude_shas: Collection[str] = (),
     limit: int = 10,
-) -> tuple[tuple[str, str], ...]:
-    """Return up to `limit` `(short_sha, subject)` pairs in `base_sha..head_sha` (newest first)."""
+) -> tuple[int, tuple[tuple[str, str], ...]]:
+    """Return `(total_count, recent_subjects)` for `base_sha..head_sha` (newest first)."""
     if not base_sha or not head_sha or base_sha == head_sha:
-        return ()
-    rev_args = (
-        ["--no-merges", head_sha, f"^{base_sha}", f"^{exclude_ref}"]
-        if exclude_ref and commit_exists(checkout, exclude_ref)
-        else [f"{base_sha}..{head_sha}"]
-    )
+        return 0, ()
+    rev_args = [head_sha, f"^{base_sha}", *(f"^{ref}" for ref in exclude_refs if ref)]
     proc = run_git(
         checkout,
         "log",
-        f"-n{limit}",
-        "--format=%h%x00%s",
+        "--format=%H%x00%h%x00%s",
         *rev_args,
         check=False,
     )
     if proc.returncode != 0:
         logger.warning("git log failed for %s..%s in %s", base_sha[:12], head_sha[:12], checkout)
-        return ()
-    out: list[tuple[str, str]] = []
+        return 0, ()
+    excluded = set(exclude_shas)
+    total = 0
+    recent: list[tuple[str, str]] = []
     for line in proc.stdout.splitlines():
-        if "\x00" not in line:
+        parts = line.split("\x00", 2)
+        if len(parts) != 3:
             continue
-        sha, subject = line.split("\x00", 1)
-        if sha.strip() and subject.strip():
-            out.append((sha.strip(), subject.strip()))
-    return tuple(out)
+        full_sha, short, subject = parts[0].strip(), parts[1].strip(), parts[2].strip()
+        if not full_sha or full_sha in excluded:
+            continue
+        total += 1
+        if len(recent) < limit:
+            recent.append((short or short_sha(full_sha), subject or "(no commit message)"))
+    return total, tuple(recent)
+
+
+_COMPARE_TIMEOUT_SECONDS = 8.0
 
 
 def newer_base_commits(
@@ -667,13 +666,16 @@ def newer_base_commits(
         return 0, ()
     encoded_base = quote(base_branch, safe="")
     try:
-        proc = _run_gh(
-            checkout,
-            "api",
-            f"repos/{{owner}}/{{repo}}/compare/{head_sha}...{encoded_base}",
-            check=False,
-            attempts=1,
-        )
+        with _retry.deadline.set(
+            min(_retry.deadline.get(), time.monotonic() + _COMPARE_TIMEOUT_SECONDS)
+        ):
+            proc = _run_gh(
+                checkout,
+                "api",
+                f"repos/{{owner}}/{{repo}}/compare/{head_sha}...{encoded_base}",
+                check=False,
+                attempts=1,
+            )
     except GitHubError as exc:
         logger.warning("gh compare failed for %s...%s: %s", head_sha[:12], base_branch, exc)
         return 0, ()
@@ -692,9 +694,10 @@ def newer_base_commits(
     entries: list[tuple[str, str]] = []
     for item in payload.commits:
         sha = short_sha(item.sha or "")
-        msg = (item.commit.message or "").splitlines()[0].strip() if item.commit else ""
-        if sha and msg:
-            entries.append((sha, msg))
+        lines = (item.commit.message or "").splitlines() if item.commit else []
+        msg = lines[0].strip() if lines else "(no commit message)"
+        if sha:
+            entries.append((sha, msg or "(no commit message)"))
     ahead = payload.ahead_by
     total = ahead if ahead is not None and ahead > 0 else len(entries)
     # GitHub compare caps `commits` at 250 (oldest first); only list them when complete.
@@ -1106,12 +1109,11 @@ def _collect_required_check_reasons(
             failures.append(f"check {check.name!r} concluded {raw}")
     for item in pr.statusCheckRollup or ():
         kind, reason, parsed = _classify_check(item)
-        if kind == "pending":
-            if reason not in pending_reasons:
-                pending_reasons.append(reason)
-            if parsed.name not in seen_names:
-                checks.append(parsed)
-                seen_names.add(parsed.name)
+        if kind == "pending" and reason not in pending_reasons:
+            pending_reasons.append(reason)
+        if parsed.name not in seen_names:
+            checks.append(parsed.model_copy(update={"required": False}))
+            seen_names.add(parsed.name)
 
 
 def _collect_check_and_merge_blockers(
