@@ -173,12 +173,28 @@ function queryNarrowViewport(): boolean {
     : window.innerWidth <= 1180;
 }
 
+function readPreference(key: string) {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function savePreference(key: string, value: string) {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Keep preferences in memory when browser storage is unavailable.
+  }
+}
+
 export function App() {
   const [family, setFamily] = useState<ThemeFamily>(() =>
-    localStorage.getItem("stew.family") === "classic" ? "classic" : "swiss",
+    readPreference("stew.family") === "classic" ? "classic" : "swiss",
   );
   const [mode, setMode] = useState<ColorMode>(() =>
-    localStorage.getItem("stew.mode") === "dark" ? "dark" : "light",
+    readPreference("stew.mode") === "dark" ? "dark" : "light",
   );
   const [scope, setScope] = useState("attention");
   const [groupTab, setGroupTab] = useState<GroupTab>("active");
@@ -196,24 +212,12 @@ export function App() {
   const [selectedWaitId, setSelectedWaitId] = useState<string | null>(null);
   const [eventsTruncated, setEventsTruncated] = useState(false);
 
-  const [dagOpen, setDagOpen] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem("stew.dagOpen") === "1";
-    } catch {
-      return false;
-    }
-  });
+  const [dagOpen, setDagOpen] = useState(() => readPreference("stew.dagOpen") === "1");
   const [warningsOpen, setWarningsOpen] = useState(false);
   const [nodeFilter, setNodeFilter] = useState<string | null>(null);
   const [railOpen, setRailOpen] = useState(false);
   const [isNarrowViewport, setIsNarrowViewport] = useState<boolean>(queryNarrowViewport);
-  const [railPinned, setRailPinned] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem("stew.railPinned") !== "0";
-    } catch {
-      return true;
-    }
-  });
+  const [railPinned, setRailPinned] = useState(() => readPreference("stew.railPinned") !== "0");
   const [showMobileDetail, setShowMobileDetail] = useState(false);
   const [statsOpen, setStatsOpen] = useState(false);
 
@@ -278,25 +282,12 @@ export function App() {
   useLayoutEffect(() => {
     document.documentElement.dataset.family = family;
     document.documentElement.dataset.mode = mode;
-    localStorage.setItem("stew.family", family);
-    localStorage.setItem("stew.mode", mode);
+    savePreference("stew.family", family);
+    savePreference("stew.mode", mode);
   }, [family, mode]);
 
-  useEffect(() => {
-    try {
-      localStorage.setItem("stew.railPinned", railPinned ? "1" : "0");
-    } catch {
-      // ignore storage failures (e.g. private browsing restrictions)
-    }
-  }, [railPinned]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem("stew.dagOpen", dagOpen ? "1" : "0");
-    } catch {
-      // ignore storage failures (e.g. private browsing restrictions)
-    }
-  }, [dagOpen]);
+  useEffect(() => savePreference("stew.railPinned", railPinned ? "1" : "0"), [railPinned]);
+  useEffect(() => savePreference("stew.dagOpen", dagOpen ? "1" : "0"), [dagOpen]);
 
   useEffect(() => {
     if (typeof window.matchMedia === "function") {
