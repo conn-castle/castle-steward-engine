@@ -489,7 +489,7 @@ def add_ship_stage[S: models.ShipStateBase](g: Graph[S]) -> None:
         _route_merge_gate,
         {
             "merge": "merge_exact_head",
-            "resolve": "resolve_pr_feedback",
+            "resolve": "refresh_pr_comments",
             "ask": "ask_pr_decision",
         },
     )

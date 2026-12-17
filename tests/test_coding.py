@@ -2484,6 +2484,41 @@ def test_ship_merge_after_merging_main_and_empty_feedback_summaries(
         assert d["verify_merge"][0].summary == "`1 file, +1 / -0` · 2 commits"
 
 
+def test_merge_gate_repair_refreshes_late_feedback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, _, gh_file, ship_in = _ship_fixture(
+        tmp_path, monkeypatch, "late-feedback", 7, config={"max_auto_resolutions": 1}
+    )
+
+    def gate(ctx: FakeTurnContext) -> None:
+        live = json.loads(gh_file.read_text())
+        if not live.get("review_threads"):
+            live["review_threads"] = [_gh_thread(_gh_tcomment(101, "guard zero"))]
+            live["mergeStateStatus"] = "DIRTY"
+            gh_file.write_text(json.dumps(live))
+        ctx.call_tool("submit_gate_decision", {"decision": "request_changes", "reason": "review"})
+
+    def resolve(ctx: FakeTurnContext) -> None:
+        assert "[thread-101] (required)" in ctx.prompt and "guard zero" in ctx.prompt
+        payload = {"responses": [_pr_resp("thread-101")]}
+        assert not ctx.call_tool("submit_pr_resolution", payload).is_error
+
+    handler = _make_coding_handler(
+        repo,
+        gh_file=gh_file,
+        overrides={"submit_gate_decision": gate, "submit_pr_resolution": resolve},
+    )
+    with _ship_engine(tmp_path, "late-feedback", handler) as eng:
+        result = eng.run(eng.start("ship", ship_in).job_id)
+        assert result.phase == "waiting"
+        state = ShipState.model_validate(result.state)
+        assert state.pr is not None
+        first = state.pr.attempts[0].readiness
+        assert first is not None and not first.ready
+        assert state.posted_pr_replies
+
+
 def test_pr_resolution_submission_validation(tmp_path: Path) -> None:
     for disp in ("deferred", "disagreed"):
         with pytest.raises(ValidationError, match="requires a non-empty reason"):
