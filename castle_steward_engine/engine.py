@@ -68,6 +68,7 @@ from castle_steward_engine.store import (
 from castle_steward_engine.turns import (
     RunContext,
     cancel_active_turns,
+    cancel_untracked_reservation,
     drain_reason_for_desired_state,
     error_kind_for,
     reserve_fresh_retry_turn,
@@ -500,30 +501,57 @@ class Engine:
             cancel_active_turns(self.store, self.agent_layer, job_id, holds_lock=False)
             return self.inspect(job_id)
 
-    def resume(self, job_id: UUID, *, allow_fresh_retry: bool = False) -> JobStatus:
+    def _resume_locked(
+        self, job_id: UUID, *, allow_fresh_retry: bool, session_name: str | None
+    ) -> JobStatus:
+        reserved_fresh = None
+        if allow_fresh_retry:
+            job = self.store.get_job(job_id)
+            summary = _decode_checkpoint_summary(job)
+            reserved_fresh = reserve_fresh_retry_turn(
+                self.store,
+                self.agent_layer,
+                job,
+                next_nodes=summary.next_nodes if summary is not None else (),
+                session_name=session_name,
+            )
+        try:
+            transition = self.store.transition_desired_state(
+                job_id,
+                DesiredState.ACTIVE,
+                allowed_from=(DesiredState.ACTIVE, DesiredState.PAUSED),
+                clear_last_error=True,
+                fresh_retry_turn=reserved_fresh[1] if reserved_fresh is not None else None,
+            )
+        except Exception:
+            if reserved_fresh is not None:
+                cancel_untracked_reservation(
+                    self.agent_layer,
+                    reserved_fresh[0],
+                    reserved_fresh[1].al_invocation_id,
+                    job_id=job_id,
+                    session_name=reserved_fresh[1].session_name,
+                )
+            raise
+        if transition.previous_state == DesiredState.PAUSED or transition.had_error:
+            self._emit(job_id, JobEvent, type="job_resumed")
+        return self._snapshot_status(job_id, running=False)
+
+    def resume(
+        self,
+        job_id: UUID,
+        *,
+        allow_fresh_retry: bool = False,
+        session_name: str | None = None,
+    ) -> JobStatus:
         """Mark a paused or failed job active again, clear `last_error`, and emit `job_resumed`."""
+        if session_name is not None and not allow_fresh_retry:
+            raise JobStateError("--session requires allow_fresh_retry=True")
         try:
             with self.store.job_lock(job_id, retry_attempts=1):
-                fresh_retry_turn = None
-                if allow_fresh_retry:
-                    job = self.store.get_job(job_id)
-                    summary = _decode_checkpoint_summary(job)
-                    fresh_retry_turn = reserve_fresh_retry_turn(
-                        self.store,
-                        self.agent_layer,
-                        job,
-                        next_nodes=summary.next_nodes if summary is not None else (),
-                    )
-                transition = self.store.transition_desired_state(
-                    job_id,
-                    DesiredState.ACTIVE,
-                    allowed_from=(DesiredState.ACTIVE, DesiredState.PAUSED),
-                    clear_last_error=True,
-                    fresh_retry_turn=fresh_retry_turn,
+                return self._resume_locked(
+                    job_id, allow_fresh_retry=allow_fresh_retry, session_name=session_name
                 )
-                if transition.previous_state == DesiredState.PAUSED or transition.had_error:
-                    self._emit(job_id, JobEvent, type="job_resumed")
-                return self._snapshot_status(job_id, running=False)
         except JobBusyError:
             current = self.store.get_job(job_id)
             if current.ended_at is not None:
@@ -533,9 +561,12 @@ class Engine:
             if current.desired_state == DesiredState.ABANDONED:
                 raise JobStateError(f"Cannot resume abandoned job {job_id}") from None
             if allow_fresh_retry:
-                raise JobStateError(
-                    f"Cannot enable fresh retry while job {job_id} is running"
-                ) from None
+                reason = (
+                    f"Cannot enable fresh retry for job {job_id}: job lock is busy; retry"
+                    if current.last_error is not None
+                    else f"Cannot enable fresh retry while job {job_id} is running"
+                )
+                raise JobStateError(reason) from None
             return self.inspect(job_id)
 
     def abandon(self, job_id: UUID) -> JobStatus:

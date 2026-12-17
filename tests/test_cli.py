@@ -363,13 +363,22 @@ def test_cli_resume_allow_fresh_retry_recovers_pre_upgrade_exit_87_job(
                 "'turn_failed', '$.al_invocation_id', NULL) WHERE type = 'job_failed'"
             )
 
-    # Fake `al`: exit 87 on `reserve --continue <old handle>`, otherwise reserve a fresh handle.
+    # Fake `al`: exit 87 on `reserve --continue <old handle>`, confirmed terminal on `inspect`,
+    # and reserve a fresh handle on `dispatch reserve`.
     fake_al_bin = tmp_path / "fake-al"
     fake_al_bin.write_text(
         f"#!{sys.executable}\n"
         "import json, sys\n"
         f"if '--continue' in sys.argv and {old_session.al_handle!r} in sys.argv:\n"
         "    sys.exit(87)\n"
+        "if 'inspect' in sys.argv:\n"
+        "    print(json.dumps({\n"
+        f"        'handle': {old_session.al_handle!r},\n"
+        "        'invocation_id': sys.argv[-1],\n"
+        "        'state': 'failed',\n"
+        "        'termination_confirmed': True,\n"
+        "    }))\n"
+        "    sys.exit(0)\n"
         "if sys.argv[-2:] != ['dispatch', 'reserve']:\n"
         "    sys.exit(1)\n"
         "print(json.dumps("
@@ -379,12 +388,36 @@ def test_cli_resume_allow_fresh_retry_recovers_pre_upgrade_exit_87_job(
     fake_al_bin.chmod(0o755)
     monkeypatch.setenv("STEW_ENGINE_AGENT_LAYER_EXECUTABLE", str(fake_al_bin))
 
-    assert main(["--state-dir", str(state_dir), "resume", str(job_id), "--allow-fresh-retry"]) == 0
+    assert (
+        main(["--state-dir", str(state_dir), "resume", str(job_id), "--session", "simplifier"]) == 1
+    )
+    assert "--session requires allow_fresh_retry" in json.loads(capsys.readouterr().err)["message"]
+
+    assert (
+        main(
+            [
+                "--state-dir",
+                str(state_dir),
+                "resume",
+                str(job_id),
+                "--allow-fresh-retry",
+                "--session",
+                "simplifier",
+            ]
+        )
+        == 0
+    )
     resumed = json.loads(capsys.readouterr().out)
     assert resumed["phase"] == "queued" and resumed["last_error"] is None
     [reserved] = resumed["active_turns"]
     assert (reserved["al_handle"], reserved["al_invocation_id"]) == ("h-fresh", "inv-fresh")
     assert (reserved["status"], reserved["attempt"]) == ("reserved", 2)
+
+    # active_turn.json stays on attempt 1 until the runner adopts the RESERVED turn.
+    from castle_steward_engine.mcp_server import SessionDir
+
+    session_dir = SessionDir(state_dir / "sessions" / old_session.session_id)
+    assert session_dir.read_active_turn().attempt == 1
 
     runner_al = _NoContinueFakeAL({"single": wf}, fail_once)
     with Engine(state_dir=state_dir, agent_layer=runner_al, workflows={"single": wf}) as runner:

@@ -167,8 +167,9 @@ class SessionDir:
         expects_check: str | None = None,
         context: dict[str, JsonValue],
         prompt: str,
+        activate: bool = True,
     ) -> tuple[Path, Path]:
-        """Create turn directory, write `prompt.md` + `context.json`, and activate turn."""
+        """Create turn directory, write `prompt.md` + `context.json`, and optionally activate."""
         turn_dir = self.path / _TURNS_DIRNAME / _safe_turn_dirname(turn_key, attempt)
         turn_dir.mkdir(parents=True, exist_ok=True)
         prompt_path = turn_dir / _PROMPT_FILENAME
@@ -177,14 +178,15 @@ class SessionDir:
             turn_dir / _CONTEXT_FILENAME,
             _CONTEXT_ADAPTER.dump_json(context).decode("utf-8"),
         )
-        self.activate_turn(
-            turn_key=turn_key,
-            attempt=attempt,
-            expects_tool=expects_tool,
-            expects_check=expects_check,
-            context=context,
-            turn_dir=turn_dir,
-        )
+        if activate:
+            self.activate_turn(
+                turn_key=turn_key,
+                attempt=attempt,
+                expects_tool=expects_tool,
+                expects_check=expects_check,
+                context=context,
+                turn_dir=turn_dir,
+            )
         return turn_dir, prompt_path
 
     def activate_turn(

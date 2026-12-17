@@ -1010,14 +1010,12 @@ class Store:
                     session.exec(delete(StepQueueEntry).where(col(StepQueueEntry.job_id) == job_id))
                 job.last_error = None
             if fresh_retry_turn is not None:
-                session.exec(
-                    update(SessionRecord)
-                    .where(
-                        col(SessionRecord.job_id) == job_id,
-                        col(SessionRecord.session_name) == fresh_retry_turn.session_name,
+                record = session.get(SessionRecord, (job_id, fresh_retry_turn.session_name))
+                if record is None:
+                    raise EngineError(
+                        f"Missing session row {fresh_retry_turn.session_name!r} for job {job_id}"
                     )
-                    .values(al_handle=fresh_retry_turn.al_handle)
-                )
+                record.al_handle = fresh_retry_turn.al_handle
                 session.add(fresh_retry_turn)
             job.updated_at = utc_now()
             session.commit()
@@ -1196,7 +1194,16 @@ class Store:
                 .order_by(col(TurnRecord.attempt).asc())
             ).all()
         latest = {turn.turn_key: turn for turn in turns}
-        return [(sessions[turn.session_name], turn) for turn in latest.values()]
+        result: list[tuple[SessionRecord, TurnRecord]] = []
+        for turn in latest.values():
+            record = sessions.get(turn.session_name)
+            if record is None:
+                raise EngineError(
+                    f"Missing session row {turn.session_name!r} for turn {turn.turn_key!r} "
+                    f"on job {job_id}"
+                )
+            result.append((record, turn))
+        return result
 
     def list_active_turns(self, job_id: UUID) -> list[TurnRecord]:
         with self._read_session() as session:
