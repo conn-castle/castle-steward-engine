@@ -236,7 +236,7 @@ def resolve_pr_feedback_prompt(state: ShipStateBase) -> str:
     return _render(
         tpl.RESOLVE_PR_FEEDBACK,
         pr_number=state.pr.number,
-        head=state.pr.current.head_sha,
+        head=state.pr.current.live_head,
         reason=format_repair_reason(state, default=fallback_reason),
         pr_comments=_render_pr_comments(state.open_pr_comments()),
         human_instructions=state.repair_instructions(),

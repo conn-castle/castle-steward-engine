@@ -2484,22 +2484,37 @@ def test_ship_merge_after_merging_main_and_empty_feedback_summaries(
         assert d["verify_merge"][0].summary == "`1 file, +1 / -0` · 2 commits"
 
 
+@pytest.mark.parametrize(
+    ("decision", "late_comment"),
+    [("request_changes", True), ("merge", True), ("merge", False)],
+)
 def test_merge_gate_repair_refreshes_late_feedback(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, decision: str, late_comment: bool
 ) -> None:
+    # A merge verdict only enters repair if the original snapshot was blocked.
+    blocked = decision == "merge"
     repo, _, gh_file, ship_in = _ship_fixture(
-        tmp_path, monkeypatch, "late-feedback", 7, config={"max_auto_resolutions": 1}
+        tmp_path,
+        monkeypatch,
+        "late-feedback",
+        7,
+        config={"max_auto_resolutions": 1},
+        mergeStateStatus="DIRTY" if blocked else "CLEAN",
     )
+    decisions = iter((decision, "escalate"))
 
     def gate(ctx: FakeTurnContext) -> None:
-        live = json.loads(gh_file.read_text())
-        if not live.get("review_threads"):
-            live["review_threads"] = [_gh_thread(_gh_tcomment(101, "guard zero"))]
-            live["mergeStateStatus"] = "DIRTY"
+        verdict = next(decisions)
+        if verdict != "escalate":
+            live = json.loads(gh_file.read_text())
+            if late_comment:
+                live["review_threads"] = [_gh_thread(_gh_tcomment(101, "guard zero"))]
+            live["mergeStateStatus"] = "CLEAN" if blocked else "DIRTY"
             gh_file.write_text(json.dumps(live))
-        ctx.call_tool("submit_gate_decision", {"decision": "request_changes", "reason": "review"})
+        ctx.call_tool("submit_gate_decision", {"decision": verdict, "reason": "review"})
 
     def resolve(ctx: FakeTurnContext) -> None:
+        assert late_comment
         assert "[thread-101] (required)" in ctx.prompt and "guard zero" in ctx.prompt
         payload = {"responses": [_pr_resp("thread-101")]}
         assert not ctx.call_tool("submit_pr_resolution", payload).is_error
@@ -2514,9 +2529,11 @@ def test_merge_gate_repair_refreshes_late_feedback(
         assert result.phase == "waiting"
         state = ShipState.model_validate(result.state)
         assert state.pr is not None
-        first = state.pr.attempts[0].readiness
-        assert first is not None and not first.ready
-        assert state.posted_pr_replies
+        first = state.pr.attempts[0]
+        assert first.readiness and first.readiness.ready != blocked
+        assert first.repair_readiness and first.repair_readiness.ready == blocked
+        assert state.retries.auto_resolutions == int(late_comment)
+        assert bool(state.posted_pr_replies) == late_comment
 
 
 def test_pr_resolution_submission_validation(tmp_path: Path) -> None:
@@ -5197,6 +5214,8 @@ def test_ship_pr_retrospective_persists_individual_ratings_and_stays_best_effort
         "at_merge",
         "adopt",
         "tampered",
+        "unexpected_push",
+        "gate_update",
         "retarget",
         "fix",
         "replay",
@@ -5214,7 +5233,7 @@ def test_proven_base_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mov
         42,
         config={
             "allow_unattended_merge": False,
-            "max_auto_resolutions": 0,
+            "max_auto_resolutions": int(move in ("unexpected_push", "gate_update")),
             "readiness_timeout_seconds": 0 if move == "no_poll" else 5,
         },
     )
@@ -5243,7 +5262,9 @@ def test_proven_base_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mov
 
     def gate(ctx: FakeTurnContext) -> None:
         if ctx.active_turn.expects_tool == "submit_pr_resolution":
-            assert "confirm the test coverage" in ctx.prompt and new in ctx.prompt
+            assert new in ctx.prompt
+            if move == "fix":
+                assert "confirm the test coverage" in ctx.prompt
             assert _git(repo, "rev-parse", "HEAD") == new
             ctx.call_tool("submit_pr_resolution", {"responses": []})
             return
@@ -5252,12 +5273,34 @@ def test_proven_base_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mov
             return
         assert ctx.active_turn.expects_tool == "submit_gate_decision"
         gates.append(ctx.prompt)
+        if len(gates) == 1 and move in ("unexpected_push", "gate_update"):
+            change(headRefOid=base if move == "unexpected_push" else new)
+            ctx.call_tool("submit_gate_decision", {"decision": "request_changes", "reason": "fix"})
+            return
         ctx.call_tool("submit_gate_decision", {"decision": "merge", "reason": "approved"})
 
     al = _fake_al(gate)
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as engine:
         job = engine.start("ship", inputs).job_id
-        wait = engine.run(job).pending_waits[0]
+        if move == "unexpected_push":
+            with pytest.raises(coding_github.BranchChangedError, match="Unexpected PR history"):
+                engine.run(job)
+            assert _git(repo, "rev-parse", "HEAD") == head
+            return
+        result = engine.run(job)
+        if move == "gate_update":
+            state = ShipState.model_validate(result.state)
+            assert state.pr and len(gates) == 2
+            first = state.pr.attempts[0]
+            assert (
+                first.head_sha == head
+                and first.verdict
+                and first.verdict.decision == "request_changes"
+            )
+            assert first.readiness and first.readiness.head_sha == head
+            assert first.repair_readiness and first.repair_readiness.head_sha == new
+            return
+        wait = result.pending_waits[0]
         assert "merges" not in json.loads(file.read_text())
         if move == "at_merge":
             change(merge_failure=[422, {"mergeStateStatus": "BEHIND"}], updated_head=new)

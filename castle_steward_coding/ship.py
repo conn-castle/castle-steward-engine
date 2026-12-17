@@ -72,7 +72,7 @@ def _step_post_pr_replies(state: models.ShipStateBase, _job: JobInfo) -> dict[st
         state.workdir,
         pr.number,
         item.comment,
-        item.reply_body(pr.current.head_sha),
+        item.reply_body(pr.current.live_head),
     )
     return {
         "posted_pr_replies": [
@@ -98,6 +98,7 @@ def _refresh_pr(
     pr: models.PullRequest,
     *,
     deadline: float,
+    for_repair: bool = False,
     observed: github.PrReadiness | None = None,
 ) -> models.PullRequest:
     """Follow verified base updates and record readiness for the resulting commit."""
@@ -110,21 +111,31 @@ def _refresh_pr(
         if observed and observed.head_sha != head:
             updates += github.sync_base_updates(state.workdir, head, observed)
             head = observed.head_sha
-        observed = github.wait_for_readiness(
-            state.workdir,
-            head=head,
-            pr_number=pr.number,
-            poll_seconds=cfg.readiness_poll_seconds,
-            timeout_seconds=max(0, deadline - time.monotonic()),
-            check_stop=job.check_stop,
-            after_update=head != pr.current.head_sha,
-        )
+        after_update = head != pr.current.head_sha
+        if for_repair:
+            # Take one snapshot with normal GitHub retries, without polling pending CI.
+            with _retry.stop_check.set(job.check_stop):
+                observed = github.pr_readiness(
+                    state.workdir, head, pr.number, after_update=after_update
+                )
+        else:
+            observed = github.wait_for_readiness(
+                state.workdir,
+                head=head,
+                pr_number=pr.number,
+                poll_seconds=cfg.readiness_poll_seconds,
+                timeout_seconds=max(0, deadline - time.monotonic()),
+                check_stop=job.check_stop,
+                after_update=after_update,
+            )
         if prior:
             prior.require_same_pr(observed)
         if observed.head_sha == head:
-            return models.validated_replace(
-                pr.update_current(head_sha=head, readiness=observed), updates=updates
-            )
+            if for_repair:
+                pr = pr.update_current(repair_readiness=observed)
+            else:
+                pr = pr.update_current(head_sha=head, readiness=observed)
+            return models.validated_replace(pr, updates=updates)
         prior = observed
     raise github.GitHubError(f"PR #{pr.number} kept moving while checking readiness")
 
@@ -134,7 +145,7 @@ def _step_check_readiness(state: models.ShipStateBase, job: JobInfo) -> dict[str
     checkout = state.workdir
     pr = _pr(state)
     if pr.current.readiness is not None:
-        pr = models.PullRequest.ship(pr, number=pr.number, head_sha=pr.current.head_sha)
+        pr = models.PullRequest.ship(pr, number=pr.number, head_sha=pr.current.live_head)
     deadline = time.monotonic() + cfg.readiness_timeout_seconds
     updated_pr = _refresh_pr(state, job, pr, deadline=deadline)
     comments = _fetch_pr_comments(state)
@@ -153,7 +164,7 @@ def _step_check_readiness(state: models.ShipStateBase, job: JobInfo) -> dict[str
 
 def _step_refresh_pr_comments(state: models.ShipStateBase, job: JobInfo) -> dict[str, Any]:
     comments = _fetch_pr_comments(state)
-    pr = _refresh_pr(state, job, _pr(state), deadline=0)
+    pr = _refresh_pr(state, job, _pr(state), deadline=0, for_repair=True)
     return {"pr": pr, "pr_comments": comments}
 
 
@@ -289,6 +300,12 @@ def _route_check_readiness(state: models.ShipStateBase) -> str:
     return "gate"
 
 
+def _route_refresh_pr_comments(state: models.ShipStateBase) -> str:
+    if state.pending_fix() or state.repair_cause():
+        return "resolve"
+    return "check"
+
+
 def _route_resolve_pr_feedback(state: models.ShipStateBase) -> str:
     assert state.head is not None
     return "post_replies" if _pr(state).covers_commit(state.head) else "ship"
@@ -365,7 +382,7 @@ def _resolve_pr_feedback_turn(state: models.ShipStateBase) -> Turn:
         prompt=prompts.resolve_pr_feedback_prompt(state),
         context={
             "checkout": str(checkout),
-            "baseline": _pr(state).current.head_sha,
+            "baseline": _pr(state).current.live_head,
             "required_comment_ids": [c.id for c in shown if c.required],
             "known_comment_ids": [c.id for c in shown],
         },
@@ -396,7 +413,7 @@ def _on_pr_resolution(
     }
     if statuses:
         update["pr_comment_responses"] = statuses
-    baseline = _pr(state).current.head_sha
+    baseline = _pr(state).current.live_head
     if head != baseline:
         update["revisions"] = (
             *state.revisions,
@@ -508,7 +525,11 @@ def add_ship_stage[S: models.ShipStateBase](g: Graph[S]) -> None:
         _route_pr_decision,
         {"check": "check_readiness", "fix": "refresh_pr_comments", "stop": END},
     )
-    g.edge("refresh_pr_comments", "resolve_pr_feedback")
+    g.branch(
+        "refresh_pr_comments",
+        _route_refresh_pr_comments,
+        {"resolve": "resolve_pr_feedback", "check": "check_readiness"},
+    )
     g.branch(
         "merge_exact_head",
         _route_merge_result,
