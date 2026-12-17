@@ -867,7 +867,7 @@ def test_wait_types_validation_and_subclass_rejection(tmp_path: Path) -> None:
         ask=lambda _s: waits.QuestionsWait(
             is_escalation=True,
             version="v1",
-            links=(waits.File(path=Path("/tmp/spec.md"), label="Spec"),),
+            links=(waits.Artifact(name="spec.md", label="Spec"),),
             questions=(
                 waits.Question(prompt="Summary?"),
                 waits.Question(
@@ -1070,7 +1070,8 @@ def test_agent_ask_all_wait_types(tmp_path: Path) -> None:
         {"id": "sq", "label": "SQLite", "note": "required"},
     ]
     diff = {"type": "working_tree_diff", "repo": str(tmp_path)}
-    page = {"type": "link", "url": "https://preview.example/ui.html"}
+    link = {"url": "https://preview.example/ui.html", "label": "Preview"}
+    page = {"type": "link", **link}
     multi_q = [
         {"prompt": "Primary DB?", "context": "Tradeoffs", "options": opts},
         {"prompt": "Cache?", "options": [{"id": "redis", "label": "Redis"}]},
@@ -1084,7 +1085,7 @@ def test_agent_ask_all_wait_types(tmp_path: Path) -> None:
     cases: list[tuple[str, dict[str, Any], type[Any], dict[str, Any]]] = [
         (
             "request_human_input",
-            {"context": "Ctx", "questions": [{"prompt": "DB?"}]},
+            {"context": "Ctx", "questions": [{"prompt": "DB?"}], "links": [link]},
             waits.QuestionsWait,
             {"answers": [{"text": "pg"}]},
         ),
@@ -1118,6 +1119,17 @@ def test_agent_ask_all_wait_types(tmp_path: Path) -> None:
                 {"questions": [{"prompt": "x"}], "is_escalation": True},
                 {"questions": [{"prompt": "x"}], "version": "v1"},
             )
+            for bad_link in (
+                page,
+                {"type": "artifact", "name": "log"},
+                {"type": "file", "path": "/tmp/a.png"},
+                {"url": "file:///tmp/a.png", "label": "Image"},
+                {"url": link["url"]},
+                {**link, "label": " "},
+            ):
+                assert ctx.call_tool(
+                    "request_human_input", {"questions": multi_q, "links": [bad_link]}
+                ).is_error
             for bad in bad_asks:
                 assert ctx.call_tool("request_human_input", bad).is_error
             assert ctx.call_tool(
@@ -1137,6 +1149,8 @@ def test_agent_ask_all_wait_types(tmp_path: Path) -> None:
             assert isinstance(pw.wait, wait_cls)
             assert pw.session_name == "w"
             assert pw.wait.context == ("Ctx" if case_idx == 0 else None)
+            if case_idx == 0:
+                assert pw.wait.links == (waits.Link.model_validate(page),)
             if case_idx == 1:
                 with pytest.raises(ValidationError):
                     eng.reply(jid, pw.wait_id, {"answers": [{"choice": "x"}]})
@@ -1794,7 +1808,11 @@ def test_node_summary_recorded_on_completion_events_and_failures_warn(tmp_path: 
     # Records written by another engine version replay without a summary or with unknown fields.
     stored = submission.model_dump(mode="json", exclude={"summary"}) | {"future_field": 1}
     assert events.parse_run_event(json.dumps(stored)).summary is None  # type: ignore[union-attr]
-    stored["summary"] = {"summary": "x", "future_field": 1}
+    stored["summary"] = {
+        "summary": "x",
+        "future_field": 1,
+        "links": [{"type": "file", "path": "/tmp/worktree"}],
+    }
     assert events.parse_run_event(json.dumps(stored)).summary == NodeSummary(summary="x")  # type: ignore[union-attr]
 
 

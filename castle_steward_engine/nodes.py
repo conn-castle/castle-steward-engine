@@ -28,6 +28,7 @@ from castle_steward_engine.events import (
     TurnCompletedEvent,
     TurnOutcome,
     WaitOpenedEvent,
+    parse_run_event,
 )
 from castle_steward_engine.fsutil import atomic_write_text
 from castle_steward_engine.mcp_server import (
@@ -190,7 +191,8 @@ def _failed_agents_since_resume(context: RunContext, node: str) -> frozenset[str
         if row.type == "job_resumed":
             agents.clear()
             continue
-        ev = TurnCompletedEvent.model_validate_json(row.payload_json, extra="ignore")
+        ev = parse_run_event(row.payload_json)
+        assert isinstance(ev, TurnCompletedEvent)
         if ev.node == node and ev.outcome in (TurnOutcome.FAILED, TurnOutcome.CANCELLED):
             agents.add(ev.agent.agent)
     return frozenset(agents)

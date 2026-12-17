@@ -59,7 +59,7 @@ def _pr_meta(readiness: github.PrReadiness) -> tuple[str, ...]:
     return (short,) if short else ()
 
 
-def _pr_links(attempt: models.PrAttempt) -> tuple[waits.Reference, ...]:
+def _pr_links(attempt: models.PrAttempt) -> tuple[waits.Artifact, ...]:
     if attempt.context_ref is None:
         return ()
     return (
@@ -373,17 +373,9 @@ def ask_code_review_stuck(state: models.WorkflowState) -> waits.QuestionsWait:
             ),
         ),
         context=summary,
-        links=(
-            waits.CommitDiff(
-                repo=state.workdir,
-                base=rev.base_sha,
-                head=rev.head_sha,
-                label=f"Diff {base_short}..{head_short}",
-            ),
-        ),
         badge=waits.WaitBadge(label="Blocked", tone="blocked"),
         stats=tuple(stats),
-        meta=(head_short,) if head_short else (),
+        meta=(f"{base_short}..{head_short}",),
         details=details,
         is_escalation=True,
         version=f"rev{state.revision}#{len(state.review_escalations) + 1}@{rev.head_sha}",

@@ -263,7 +263,7 @@ describe("WaitDock", () => {
             is_escalation: true,
             links: [
               { type: "artifact", name: "merge-context-a3.md", label: "Merge context" },
-              { type: "file", path: "/work/repos/demo/src/app.py", label: "Changed" },
+              { type: "link", url: "https://example.test/pr/4", label: "PR #4" },
             ],
             questions: [
               {
@@ -282,7 +282,7 @@ describe("WaitDock", () => {
     });
     expect(screen.getByText("Escalation")).toBeTruthy();
     expect(screen.getByText("orchestrator · ship pr")).toBeTruthy();
-    expect(screen.getByText("Changed: src/app.py")).toBeTruthy();
+    expect(screen.getByRole("link", { name: "PR #4" }).getAttribute("href")).toBe("https://example.test/pr/4");
     expect(screen.queryByText("Other")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Merge context" }));
     expect(onViewArtifact).toHaveBeenCalledWith("merge-context-a3.md", "Merge context");
