@@ -39,6 +39,7 @@ afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  localStorage.clear();
   sessionStorage.clear();
   window.history.replaceState(null, "", "/");
 });
@@ -1205,7 +1206,9 @@ describe("Markdown and active-wait thread filtering", () => {
       if (url === "/api/devices/discover") return jsonResponse({ peers: [] });
       if (url === "/api/health") return jsonResponse(localHealth);
       if (url === `${remoteUrl}/api/health`) return jsonResponse(remoteHealth);
-      if (url.endsWith("/api/workflows")) return jsonResponse({ workflows: [] });
+      if (url.endsWith("/api/workflows")) return jsonResponse({ workflows: [
+        { ...workflowDefaults, name: job.workflow, entry_node: "ask", nodes: [{ name: "ask", kind: "wait" }], edges: [] },
+      ] });
       if (url.includes("/api/jobs?")) return jsonResponse({ jobs: url.startsWith("/") ? [job] : [] });
       if (url.endsWith("/api/waits")) return jsonResponse({
         waits: url.startsWith("/") ? job.pending_waits.map((w) => ({ ...w, job_id: job.job_id })) : [],
@@ -1223,6 +1226,27 @@ describe("Markdown and active-wait thread filtering", () => {
     });
     return { instances, localHealth, remoteHealth, reload, job, bumpLocal, holdRequest };
   }
+
+  it("hides the DAG by default on desktop and remembers both toggle states", async () => {
+    vi.stubGlobal("innerWidth", 1440);
+    setupHealthRefresh();
+    const first = render(<App />);
+    const toggle = await screen.findByRole("button", { name: "DAG" });
+    expect(screen.queryByText(/Workflow graph/)).toBeNull();
+    fireEvent.click(toggle);
+    expect(screen.getByText(/Workflow graph/)).toBeTruthy();
+    first.unmount();
+
+    const second = render(<App />);
+    expect(await screen.findByText(/Workflow graph/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "DAG" }));
+    expect(screen.queryByText(/Workflow graph/)).toBeNull();
+    second.unmount();
+
+    render(<App />);
+    await screen.findByRole("button", { name: "DAG" });
+    expect(screen.queryByText(/Workflow graph/)).toBeNull();
+  });
 
   it("renders a subtle draining banner from /api/health with open job count", async () => {
     const { instances, localHealth } = setupHealthRefresh();
