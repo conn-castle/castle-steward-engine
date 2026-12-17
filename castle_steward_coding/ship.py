@@ -224,6 +224,8 @@ def _merge_in_turn(state: models.ShipStateBase, job: JobInfo, deadline: float) -
         readiness = pr.current.readiness
         if readiness.pending:
             return _merge_blocked(state, pr, readiness.reasons, recheck=True)
+        if not readiness.eligible:
+            return _merge_blocked(state, pr, readiness.reasons)
 
 
 def _merge_blocked(

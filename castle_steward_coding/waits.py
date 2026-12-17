@@ -643,6 +643,11 @@ def _blocked_bullets(
         )
         noun = "CI check" if len(failed_names) == 1 else "CI checks"
         bullets.append(f"{noun} {_format_check_names(failed_names)} failed{suffix}.")
+    pending_names = [c.name for c in readiness.checks if c.status == "pending" and c.required]
+    if pending_names:
+        noun = "CI check" if len(pending_names) == 1 else "CI checks"
+        verb = "is" if len(pending_names) == 1 else "are"
+        bullets.append(f"{noun} {_format_check_names(pending_names)} {verb} still pending.")
     for blocker in readiness.blockers:
         bullets.append(blocker)
     open_req = state.open_required_pr_comments()

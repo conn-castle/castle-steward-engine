@@ -5343,3 +5343,74 @@ def test_retarget_before_update_stops_the_write(
     with pytest.raises(GitHubError, match="branches changed"):
         coding_github.request_base_update(repo, expected, poll_seconds=1, check_stop=lambda: None)
     assert json.loads(gh.read_text())["headRefOid"] == head
+
+
+def test_idle_pending_status_settles_to_merge_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_worktree(tmp_path, "idle-status")
+    head = _git(repo, "rev-parse", "HEAD")
+    parked = [
+        {"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"},
+        {"context": "ready-for-merge", "state": "PENDING"},
+    ]
+    gh = _install_fake_gh(
+        tmp_path / "gh",
+        monkeypatch,
+        _gh_pr_state(61, head, mergeStateStatus="BLOCKED", checks=parked),
+    )
+    delays: list[float] = []
+    monkeypatch.setattr(coding_github, "time", SimpleNamespace(monotonic=lambda: sum(delays)))
+    monkeypatch.setattr(_retry, "interruptible_sleep", lambda delay, stop: delays.append(delay))
+
+    # Active CheckRun keeps waiting to timeout; StatusContext-only settles at 60s.
+    active = [*parked, {"name": "e2e", "status": "IN_PROGRESS"}]
+    gh.write_text(json.dumps(_gh_pr_state(61, head, mergeStateStatus="BLOCKED", checks=active)))
+    still_running = wait_for_readiness(
+        repo, head=head, pr_number=61, poll_seconds=90, timeout_seconds=120
+    )
+    assert still_running.pending and sum(delays) == 120
+
+    # Parked status routes to merge_gate -> resolve_pr_feedback -> check_readiness -> merge.
+    delays.clear()
+    gh.write_text(json.dumps(_gh_pr_state(61, head, mergeStateStatus="BLOCKED", checks=parked)))
+    seen: list[str] = []
+
+    def handler(ctx: FakeTurnContext) -> None:
+        tool = ctx.active_turn.expects_tool
+        assert tool is not None
+        seen.append(tool)
+        if tool == "submit_gate_decision":
+            if len(seen) == 1:
+                ctx.call_tool(
+                    "submit_gate_decision",
+                    {"decision": "request_changes", "reason": "Apply ready-for-merge label"},
+                )
+            else:
+                ctx.call_tool(
+                    "submit_gate_decision", {"decision": "merge", "reason": "All checks green"}
+                )
+        elif tool == "submit_pr_resolution":
+            passed = [parked[0], {"context": "ready-for-merge", "state": "SUCCESS"}]
+            gh.write_text(
+                json.dumps(_gh_pr_state(61, head, mergeStateStatus="CLEAN", checks=passed))
+            )
+            ctx.call_tool("submit_pr_resolution", {"responses": []})
+        elif tool == "submit_pr_retrospective":
+            _submit_retro(ctx)
+
+    with Engine(
+        state_dir=tmp_path / "st", agent_layer=_fake_al(handler), workflows=_WORKFLOWS
+    ) as eng:
+        cfg = {
+            "allow_unattended_merge": True,
+            "readiness_poll_seconds": 90.0,
+            "readiness_timeout_seconds": 1800.0,
+        }
+        jid = eng.start(
+            "ship", {"checkout": repo, "difficulty": "low", "pr_number": 61, "config": cfg}
+        ).job_id
+        assert eng.run(jid).phase == "completed"
+    assert sum(delays) == 60
+    assert seen[:3] == ["submit_gate_decision", "submit_pr_resolution", "submit_gate_decision"]
+    assert json.loads(gh.read_text())["state"] == "MERGED"

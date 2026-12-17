@@ -176,8 +176,8 @@ Decide the next action for PR #{{ pr_number }} at commit `{{ pr_head_sha }}`. In
 
 - `merge` — Approve this exact head when all required checks pass, repository policy and human instructions are satisfied, the task is complete, and no valid in-scope blocking finding remains. The Engine handles clean base updates and rechecks CI.
 - `request_human_approval` — Technically ready to merge, but involves judgment or risk the agent cannot responsibly approve on the user's behalf (such as architectural choices with lasting consequences, subjective end-user changes, security/data/operational risk, or irreversible actions).
-- `request_changes` — Another coder turn can plausibly unblock the PR. That holds whether the fix is in the code (e.g., a defect, merge conflict, or unmet requirement) or on the PR itself (e.g., rerunning a clearly transient CI failure, updating the PR title, body, or verification notes, or resolving review threads when repository policy requires it or the human asks).
-- `escalate` — Progress needs human judgment or authority, or another coder turn is unlikely to help (e.g., an external gate blocks merging, the approach is unsound, or repeated repairs have stalled).
+- `request_changes` — Another coder turn can plausibly unblock the PR. That holds whether the fix is in the code (e.g., a defect, merge conflict, or unmet requirement) or on the PR itself (e.g., rerunning a clearly transient CI failure, completing a status-advancing step documented in repository instructions, updating the PR title, body, or verification notes, or resolving review threads when repository policy requires it or the human asks).
+- `escalate` — Progress needs human judgment or authority, or another coder turn is unlikely to help (e.g., an external or human-only policy gate blocks merging, an external check is still running, the approach is unsound, or repeated repairs have stalled).
 
 Write `reason` in 1-3 concise, plain-English sentences for a human deciding whether to approve merging or send the PR back to the coder. State only what needs judgment or blocks merging.
 
@@ -200,6 +200,7 @@ RESOLVE_PR_FEEDBACK = """
 Address what is keeping PR #{{ pr_number }} from merging (blocking issues, failing checks, or open PR comments).
 
 - If you rerun a failed CI check, confirm it shows queued or in progress before submitting so the next readiness check does not read the stale failure.
+- Follow any repository-specific PR policy defined in the target repo.
 - If the branch has merge conflicts, fetch and merge the PR's base branch rather than rebasing so `{{ head }}` stays an ancestor.
 - For open PR comments listed below: fix valid in-scope bugs and worthwhile nits cleanly without over-engineering; defer out-of-scope, pre-existing, or disproportionate refactors; disagree when a request is wrong or harmful.
 - Do not post PR comments on GitHub — your `submit_pr_resolution` responses are posted automatically.
