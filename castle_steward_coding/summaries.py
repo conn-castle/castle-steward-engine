@@ -274,8 +274,6 @@ def check_readiness(state: models.ShipStateBase, update: dict[str, Any]) -> Node
         if readiness.ready
         else pending_label
         if readiness.pending
-        else "Commit status still pending after idle wait"
-        if readiness.idle_pending_status
         else "Not ready"
     )
     settled = readiness.ready and not readiness.pending

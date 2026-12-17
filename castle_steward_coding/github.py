@@ -345,7 +345,6 @@ class PrReadiness(BaseModel):
     needs_update: bool = False
     ready: bool
     pending: bool = False
-    idle_pending_status: bool = False
     reasons: tuple[str, ...] = ()
     checks: tuple[PrCheck, ...] = ()
     blockers: tuple[str, ...] = ()
@@ -1428,7 +1427,7 @@ def wait_for_readiness(
                 now=time.monotonic(),
             )
             if settled:
-                return readiness.model_copy(update={"pending": False, "idle_pending_status": True})
+                return readiness.model_copy(update={"pending": False})
         return readiness
 
 

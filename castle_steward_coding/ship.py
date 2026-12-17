@@ -254,7 +254,7 @@ def _merge_blocked(
     update: dict[str, Any] = {"pr": pr.update_current(merge=result)}
     if comments is not None:
         update["pr_comments"] = comments
-    if not recheck and not (pr.current.readiness and pr.current.readiness.idle_pending_status):
+    if not recheck:
         update["retries"] = models.validated_replace(
             state.retries, readiness_checks=state.retries.readiness_checks + 1
         )

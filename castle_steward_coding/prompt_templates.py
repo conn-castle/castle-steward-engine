@@ -174,12 +174,10 @@ Call `check_done` before ending your turn.
 MERGE_GATE = """
 Decide the next action for PR #{{ pr_number }} at commit `{{ pr_head_sha }}`. Inspect live PR checks and mergeability on GitHub via `gh` (read-only), and read the context file below for local review findings, PR feedback, prior merge gate verdicts, and any human PR decisions and instructions (human instructions outrank earlier verdicts and reviews). Do not edit, create, or delete any files in the repository.
 
-For a pending commit status, inspect its live description and target URL when available. An unchanged status alone does not prove that CI has stopped. Check repository instructions before requesting a policy action.
-
 - `merge` — Approve this exact head when all required checks pass, repository policy and human instructions are satisfied, the task is complete, and no valid in-scope blocking finding remains. The Engine handles clean base updates and rechecks CI.
 - `request_human_approval` — Technically ready to merge, but involves judgment or risk the agent cannot responsibly approve on the user's behalf (such as architectural choices with lasting consequences, subjective end-user changes, security/data/operational risk, or irreversible actions).
-- `request_changes` — Another coder turn can plausibly unblock the PR. That holds whether the fix is in the code (e.g., a defect, merge conflict, or unmet requirement) or on the PR itself (e.g., rerunning a clearly transient CI failure, completing a status-advancing step documented in repository instructions, updating the PR title, body, or verification notes, or resolving review threads when repository policy requires it or the human asks).
-- `escalate` — Progress needs human judgment or authority, or another coder turn is unlikely to help (e.g., an external or human-only policy gate blocks merging, an external check is still running, the approach is unsound, or repeated repairs have stalled).
+- `request_changes` — Another coder turn can plausibly unblock the PR. That holds whether the fix is in the code (e.g., a defect, merge conflict, or unmet requirement) or on the PR itself (e.g., rerunning a clearly transient CI failure, updating the PR title, body, or verification notes, or resolving review threads when repository policy requires it or the human asks).
+- `escalate` — Progress needs human judgment or authority, or another coder turn is unlikely to help (e.g., an external gate blocks merging, the approach is unsound, or repeated repairs have stalled).
 
 Write `reason` in 1-3 concise, plain-English sentences for a human deciding whether to approve merging or send the PR back to the coder. State only what needs judgment or blocks merging.
 
@@ -347,7 +345,7 @@ MERGE_CONTEXT = """
 - PR: #{{ pr_number }}{% if readiness and readiness.url %} ({{ readiness.url }}){% endif +%}
 - Head commit: `{{ pr_head_sha }}`
 {% if readiness %}
-- Readiness snapshot: {% if readiness.needs_update %}Awaiting automatic base update{% elif readiness.ready %}Ready to merge{% elif readiness.pending %}Pending (checks or mergeability still in progress){% elif readiness.idle_pending_status %}Commit status still pending after idle wait{% else %}Not ready{% endif +%}
+- Readiness snapshot: {% if readiness.needs_update %}Awaiting automatic base update{% elif readiness.ready %}Ready to merge{% elif readiness.pending %}Pending (checks or mergeability still in progress){% else %}Not ready{% endif +%}
 {% if readiness.reasons %}
 - Blocking or pending reasons:
 {% for reason in readiness.reasons %}

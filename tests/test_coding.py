@@ -3715,7 +3715,6 @@ def test_ask_pr_decision_plain_english_summary_and_title(
     parked = pending_r.model_copy(
         update={
             "pending": False,
-            "idle_pending_status": True,
             "checks": (github.PrCheck(name="policy", status="pending"),),
             "reasons": ("check 'policy' is PENDING",),
         }
@@ -5421,7 +5420,7 @@ def test_proven_base_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mov
             assert done.phase == "waiting" and len(gates) == 2
             assert done.pending_waits[0].node == "ask_pr_decision"
             assert "CI check `policy` is still pending." in str(done.pending_waits[0].wait)
-            assert cast(dict[str, Any], done.state)["retries"]["readiness_checks"] == 0
+            assert cast(dict[str, Any], done.state)["retries"]["readiness_checks"] == 1
             assert sum(delays) == 180  # Registration, idle window, then gate refresh.
             assert json.loads(file.read_text())["merge_attempts"] == 1
             return
@@ -5524,21 +5523,17 @@ def test_idle_pending_status_settles_to_merge_gate(
     monkeypatch.setattr(coding_github, "time", SimpleNamespace(monotonic=lambda: sum(delays)))
     monkeypatch.setattr(_retry, "interruptible_sleep", lambda delay, stop: delays.append(delay))
 
-    # Active CheckRun keeps waiting to timeout; StatusContext-only settles at 60s.
-    active = [*parked, {"name": "e2e", "status": "IN_PROGRESS"}]
-    gh.write_text(json.dumps(_gh_pr_state(61, head, mergeStateStatus="BLOCKED", checks=active)))
-    still_running = wait_for_readiness(
-        repo, head=head, pr_number=61, poll_seconds=90, timeout_seconds=120
-    )
-    assert still_running.pending and sum(delays) == 120
-
-    delays.clear()
-    expected = [*parked, {"context": "deploy", "state": "EXPECTED"}]
-    gh.write_text(json.dumps(_gh_pr_state(61, head, mergeStateStatus="BLOCKED", checks=expected)))
-    registering = wait_for_readiness(
-        repo, head=head, pr_number=61, poll_seconds=90, timeout_seconds=120
-    )
-    assert registering.pending and sum(delays) == 120
+    for extra in (
+        {"name": "e2e", "status": "IN_PROGRESS"},
+        {"context": "deploy", "state": "EXPECTED"},
+    ):
+        delays.clear()
+        state = _gh_pr_state(61, head, mergeStateStatus="BLOCKED", checks=[*parked, extra])
+        gh.write_text(json.dumps(state))
+        waiting = wait_for_readiness(
+            repo, head=head, pr_number=61, poll_seconds=90, timeout_seconds=120
+        )
+        assert waiting.pending and sum(delays) == 120
 
     delays.clear()
     gh.write_text(
@@ -5557,7 +5552,7 @@ def test_idle_pending_status_settles_to_merge_gate(
     changed = wait_for_readiness(
         repo, head=head, pr_number=61, poll_seconds=30, timeout_seconds=120
     )
-    assert changed.idle_pending_status and sum(delays) == 90
+    assert not changed.pending and not changed.ready and sum(delays) == 90
 
     # Parked status routes to merge_gate -> resolve_pr_feedback -> check_readiness -> merge.
     delays.clear()
@@ -5599,8 +5594,6 @@ def test_idle_pending_status_settles_to_merge_gate(
             "ship", {"checkout": repo, "difficulty": "low", "pr_number": 61, "config": cfg}
         ).job_id
         assert eng.run(jid).phase == "completed"
-        summary = _node_summaries(eng, jid)["check_readiness"][0]
-        assert "Commit status still pending after idle wait" in (summary.summary or "")
     assert sum(delays) == 60
     assert seen[:3] == ["submit_gate_decision", "submit_pr_resolution", "submit_gate_decision"]
     assert json.loads(gh.read_text())["state"] == "MERGED"
