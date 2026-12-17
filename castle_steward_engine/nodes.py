@@ -190,7 +190,9 @@ def _failed_agents_since_resume(context: RunContext, node: str) -> frozenset[str
         if row.type == "job_resumed":
             agents.clear()
             continue
-        ev = TurnCompletedEvent.model_validate_json(row.payload_json, extra="ignore")
+        ev = TurnCompletedEvent.model_validate_json(
+            row.payload_json, extra="ignore", context={"stored": True}
+        )
         if ev.node == node and ev.outcome in (TurnOutcome.FAILED, TurnOutcome.CANCELLED):
             agents.add(ev.agent.agent)
     return frozenset(agents)

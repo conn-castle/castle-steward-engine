@@ -56,7 +56,7 @@
       "triage_human_follow_up",
       "verify_merge"
     ],
-    "state_schema_sha256": "3cdcb5e162ac8b87"
+    "state_schema_sha256": "f6f6a38090b836ea"
   },
   "ship": {
     "input_schema_sha256": "7d0322eafc9b0ff3",
@@ -76,7 +76,7 @@
       "ship_pr",
       "verify_merge"
     ],
-    "state_schema_sha256": "1ee4bf188b49ec96"
+    "state_schema_sha256": "ffb6366e9a814d8c"
   },
   "single-agent-code": {
     "input_schema_sha256": "cc3eb9821e8eaf0f",

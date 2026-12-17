@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -59,7 +59,7 @@ def _pr_meta(readiness: github.PrReadiness) -> tuple[str, ...]:
     return (short,) if short else ()
 
 
-def _pr_links(attempt: models.PrAttempt) -> tuple[waits.Reference, ...]:
+def _pr_links(attempt: models.PrAttempt) -> tuple[waits.Artifact, ...]:
     if attempt.context_ref is None:
         return ()
     return (
@@ -180,48 +180,43 @@ def _commit_delta(
     baseline: str | None,
     head: str,
     *,
-    exclude_bases: Sequence[str] = (),
+    pr_bases: Iterable[str] | None = None,
     exclude_shas: Sequence[str] = (),
     use_merge_base_diff: bool = False,
 ) -> tuple[int, github.DiffStats | None, tuple[tuple[str, str], ...]]:
     if not head:
         return 0, None, ()
     try:
-        existing_bases = tuple(
-            ref
-            for ref in dict.fromkeys(exclude_bases)
-            if ref and github.commit_exists(state.workdir, ref)
-        )
-        primary_base = existing_bases[0] if existing_bases else None
-        effective_base = primary_base if use_merge_base_diff and primary_base else baseline
-        if not effective_base or effective_base == head:
+        bases = tuple(pr_bases or ())
+        merge_base = use_merge_base_diff and bool(bases)
+        base = bases[0] if merge_base else baseline
+        if not base or base == head:
             return 0, None, ()
-        has_merges = bool(exclude_bases) and github.has_merges(state.workdir, effective_base, head)
-        if has_merges and not existing_bases:
+        has_merges = (
+            pr_bases is not None and not merge_base and github.has_merges(state.workdir, base, head)
+        )
+        if has_merges and not bases:
             logger.warning(
                 "Skipping commit delta %s..%s: merges present but no base ref exists locally",
-                effective_base[:12],
+                base[:12],
                 head[:12],
             )
             return 0, None, ()
-        extra_excludes = tuple(ref for ref in existing_bases if ref != effective_base)
         count, subjects = github.list_commits(
             state.workdir,
-            effective_base,
+            base,
             head,
-            exclude_refs=extra_excludes,
+            exclude_refs=set(bases) - {base},
             exclude_shas=exclude_shas,
         )
         if count <= 0:
             return 0, None, ()
-        if use_merge_base_diff and primary_base:
-            diff: github.DiffStats | None = github.merge_base_diff_stats(
-                state.workdir, primary_base, head
-            )
+        if merge_base:
+            diff: github.DiffStats | None = github.merge_base_diff_stats(state.workdir, base, head)
         elif has_merges:
             diff = None
         else:
-            diff = github.diff_stats(state.workdir, effective_base, head)
+            diff = github.diff_stats(state.workdir, base, head)
         return count, diff, subjects
     except github.GitHubError as exc:
         ref = baseline or head
@@ -373,17 +368,9 @@ def ask_code_review_stuck(state: models.WorkflowState) -> waits.QuestionsWait:
             ),
         ),
         context=summary,
-        links=(
-            waits.CommitDiff(
-                repo=state.workdir,
-                base=rev.base_sha,
-                head=rev.head_sha,
-                label=f"Diff {base_short}..{head_short}",
-            ),
-        ),
         badge=waits.WaitBadge(label="Blocked", tone="blocked"),
         stats=tuple(stats),
-        meta=(head_short,) if head_short else (),
+        meta=(f"{base_short}..{head_short}",),
         details=details,
         is_escalation=True,
         version=f"rev{state.revision}#{len(state.review_escalations) + 1}@{rev.head_sha}",
@@ -889,23 +876,12 @@ def ask_pr_decision(state: models.ShipStateBase) -> waits.QuestionsWait:
         else None
     )
     delta_base = prior_approval.head_sha if prior_approval is not None else fallback_base
-    exclude_bases = tuple(
-        ref
-        for ref in (
-            readiness.base_sha,
-            f"origin/{readiness.base_branch}" if readiness.base_branch else "",
-            readiness.base_branch,
-            *(u.base for u in reversed(pr.updates)),
-        )
-        if ref
-    )
-    auto_update_shas = tuple(u.head for u in pr.updates)
     commit_count, diff, subjects = _commit_delta(
         state,
         delta_base,
         readiness.head_sha,
-        exclude_bases=exclude_bases,
-        exclude_shas=auto_update_shas,
+        pr_bases=github.pr_base_commits(state.workdir, readiness, pr.updates),
+        exclude_shas=tuple(u.head for u in pr.updates),
         use_merge_base_diff=prior_approval is None,
     )
 

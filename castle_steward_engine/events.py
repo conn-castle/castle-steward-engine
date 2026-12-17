@@ -189,7 +189,9 @@ _RUN_EVENT_ADAPTER: TypeAdapter[RunEvent] = TypeAdapter(RunEvent)
 def parse_run_event(payload_json: str) -> RunEvent:
     """Deserialize a stored JSON-encoded `RunEvent` record (ignoring unknown fields)."""
     try:
-        return _RUN_EVENT_ADAPTER.validate_json(payload_json, extra="ignore")
+        return _RUN_EVENT_ADAPTER.validate_json(
+            payload_json, extra="ignore", context={"stored": True}
+        )
     except ValidationError as exc:
         raise ValueError(f"Invalid event record: {exc}") from exc
 

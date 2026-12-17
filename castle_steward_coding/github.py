@@ -8,7 +8,7 @@ import os
 import re
 import subprocess
 import time
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import quote
@@ -25,6 +25,7 @@ from pydantic import (
     StringConstraints,
     TypeAdapter,
     ValidationError,
+    field_validator,
 )
 
 from castle_steward_engine import NonBlankStr, _retry
@@ -184,6 +185,16 @@ class _PrView(_WireModel):
     mergeable: str | None = None
     statusCheckRollup: tuple[_RollupItem, ...] | None = None
     mergeCommit: _CommitRef | None = None
+
+    @field_validator("baseRefOid")
+    @classmethod
+    def normalize_base_oid(cls, oid: str | None) -> str | None:
+        if not oid:
+            return None
+        if len(oid) not in (40, 64) or not re.fullmatch(r"[0-9a-fA-F]+", oid):
+            logger.warning("Ignoring invalid PR base object ID")
+            return None
+        return oid.lower()
 
     @property
     def merge_commit_sha(self) -> str | None:
@@ -443,11 +454,15 @@ def _run_command(
     timeout = _COMMAND_TIMEOUT_SECONDS
     if external:
         timeout = min(timeout, max(0.0, _retry.deadline.get() - time.monotonic()))
+    env = _scrubbed_env()
+    if program == "git" and args[:1] == ("rev-parse",):
+        # Older Git ignores GIT_NO_LAZY_FETCH. Block transport there too.
+        env.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
     try:
         proc = subprocess.run(
             command,
             cwd=str(checkout) if program == "gh" else None,
-            env=_scrubbed_env(),
+            env=env,
             capture_output=True,
             text=True,
             check=False,
@@ -591,13 +606,40 @@ def diff_stats(checkout: Path, base_sha: str, head_sha: str) -> DiffStats:
     return DiffStats(files=files, added=added, deleted=deleted)
 
 
-def commit_exists(checkout: Path, ref: str) -> bool:
-    """Return whether `ref` resolves to a local commit object."""
-    return (
-        bool(ref)
-        and run_git(checkout, "rev-parse", "--verify", f"{ref}^{{commit}}", check=False).returncode
-        == 0
+def _local_commit(checkout: Path, ref: str) -> str | None:
+    proc = run_git(
+        checkout,
+        "rev-parse",
+        "--verify",
+        "--end-of-options",
+        f"{ref}^{{commit}}",
+        check=False,
     )
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def pr_base_commits(
+    checkout: Path, readiness: PrReadiness, updates: Sequence[BaseUpdate]
+) -> Iterator[str]:
+    """Yield locally available PR bases in preference order, newest updates first."""
+    branch = readiness.base_branch
+    refs = (
+        readiness.base_sha,
+        *(update.base for update in reversed(updates)),
+        f"refs/remotes/origin/{branch}",
+        f"refs/heads/{branch}",
+    )
+    seen: set[str] = set()
+    try:
+        for ref in refs:
+            if not ref or ref in seen:
+                continue
+            sha = _local_commit(checkout, ref)
+            if sha and sha not in seen:
+                seen.add(sha)
+                yield sha
+    except GitHubError as exc:
+        logger.warning("Could not resolve base for PR #%s: %s", readiness.pr_number, exc)
 
 
 def has_merges(checkout: Path, base_sha: str, head_sha: str) -> bool:
@@ -808,6 +850,11 @@ def verify_shipped_pr(
     return ExistingPr(number=pr_number, head=remote_head, url=pr.url, updates=())
 
 
+def _fetch_objects(checkout: Path, *shas: str) -> None:
+    # Fetch objects only. Linked worktrees need not contend on remote-tracking refs.
+    run_git(checkout, "fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", "origin", *shas)
+
+
 def sync_base_updates(checkout: Path, previous: str, live: PrReadiness) -> tuple[BaseUpdate, ...]:
     """Prove a bounded chain against the GitHub target snapshot before touching HEAD."""
     head, base = live.head_sha, live.base_sha
@@ -817,10 +864,7 @@ def sync_base_updates(checkout: Path, previous: str, live: PrReadiness) -> tuple
         raise BranchChangedError(
             f"Cannot verify PR #{live.pr_number} branch update from {previous} to {head}"
         )
-    # Fetch objects only. Linked worktrees need not contend on remote-tracking refs.
-    run_git(
-        checkout, "fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", "origin", base, head
-    )
+    _fetch_objects(checkout, base, head)
     chain: list[BaseUpdate] = []
     child = head
     while child != previous:
@@ -1244,6 +1288,13 @@ def _eval_pr_readiness(
 ) -> PrReadiness:
     """Evaluate PR readiness, allowing `UNSTABLE` when every required check passes."""
     readiness = _eval_readiness(pr, head, after_update=after_update)
+    if pr.state == "OPEN" and readiness.base_sha:
+        try:
+            if not _local_commit(checkout, readiness.base_sha):
+                with _retry.attempt_limit.set(1):
+                    _fetch_objects(checkout, readiness.base_sha)
+        except GitHubError as exc:
+            logger.warning("Could not prefetch diff base for PR #%s: %s", pr.number, exc)
     merge_state = (pr.mergeStateStatus or "").strip().upper()
     if (
         not readiness.ready

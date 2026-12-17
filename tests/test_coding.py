@@ -760,7 +760,7 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
         }
         finding_ids = [f["id"] for r in code_revs[:2] for f in r["blocking_findings"]]
         assert d["coordinate"][0].body == "small" and d["review_code"][0].body == "nit"
-        assert d["prepare_worktree"][0].links == (waits.File(path=repo, label="Worktree"),)
+        assert d["prepare_worktree"][0].body == f"Worktree: `{repo}`"
         # Parallel review events can arrive in a different order from the stored reviews.
         assert {s.details for s in d["review_code"][:2]} == {
             DetailSection(label="Findings (1)", body=f"- `{i}` **blocking** — tighten check")
@@ -2016,8 +2016,8 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
             assert w.wait.context is not None and expected_reason in w.wait.context
             assert w.wait.version is not None and w.wait.version not in seen_versions
             seen_versions.add(w.wait.version)
-            assert len(w.wait.links) == 1 and isinstance(w.wait.links[0], waits.CommitDiff)
-            assert w.wait.links[0].repo == r_esc
+            assert not w.wait.links
+            assert w.wait.meta[0].endswith(f"..{heads[-1][:12]}")
             eng.reply(jid, w.wait_id, reply_val, version=w.wait.version)
         # After direct PR repair (no Stage 1 re-review), ask_pr_decision carries rev-0 findings
         appr = eng.run(jid)
@@ -2482,6 +2482,58 @@ def test_ship_merge_after_merging_main_and_empty_feedback_summaries(
             f"`{head}` · `2 files, +20 / -0`",
         ]
         assert d["verify_merge"][0].summary == "`1 file, +1 / -0` · 2 commits"
+
+
+@pytest.mark.parametrize(
+    ("decision", "late_comment"),
+    [("request_changes", True), ("merge", True), ("merge", False)],
+)
+def test_merge_gate_repair_refreshes_late_feedback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, decision: str, late_comment: bool
+) -> None:
+    # A merge verdict only enters repair if the original snapshot was blocked.
+    blocked = decision == "merge"
+    repo, _, gh_file, ship_in = _ship_fixture(
+        tmp_path,
+        monkeypatch,
+        "late-feedback",
+        7,
+        config={"max_auto_resolutions": 1},
+        mergeStateStatus="DIRTY" if blocked else "CLEAN",
+    )
+    decisions = iter((decision, "escalate"))
+
+    def gate(ctx: FakeTurnContext) -> None:
+        verdict = next(decisions)
+        if verdict != "escalate":
+            live = json.loads(gh_file.read_text())
+            if late_comment:
+                live["review_threads"] = [_gh_thread(_gh_tcomment(101, "guard zero"))]
+            live["mergeStateStatus"] = "CLEAN" if blocked else "DIRTY"
+            gh_file.write_text(json.dumps(live))
+        ctx.call_tool("submit_gate_decision", {"decision": verdict, "reason": "review"})
+
+    def resolve(ctx: FakeTurnContext) -> None:
+        assert late_comment
+        assert "[thread-101] (required)" in ctx.prompt and "guard zero" in ctx.prompt
+        payload = {"responses": [_pr_resp("thread-101")]}
+        assert not ctx.call_tool("submit_pr_resolution", payload).is_error
+
+    handler = _make_coding_handler(
+        repo,
+        gh_file=gh_file,
+        overrides={"submit_gate_decision": gate, "submit_pr_resolution": resolve},
+    )
+    with _ship_engine(tmp_path, "late-feedback", handler) as eng:
+        result = eng.run(eng.start("ship", ship_in).job_id)
+        assert result.phase == "waiting"
+        state = ShipState.model_validate(result.state)
+        assert state.pr is not None
+        first = state.pr.attempts[0]
+        assert first.readiness and first.readiness.ready != blocked
+        assert first.repair_readiness and first.repair_readiness.ready == blocked
+        assert state.retries.auto_resolutions == int(late_comment)
+        assert bool(state.posted_pr_replies) == late_comment
 
 
 def test_pr_resolution_submission_validation(tmp_path: Path) -> None:
@@ -4453,34 +4505,65 @@ def test_pr_decision_open_comments_render_structured_links(tmp_path: Path) -> No
 
 def test_coding_diff_prefers_full_pr_range_on_ship_and_falls_back_to_working_tree(
     tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from castle_steward_coding.waits import ask_pr_decision
     from castle_steward_coding.workflows import coding_diff
 
-    b, h1, h2 = "a" * 40, "b" * 40, "c" * 40
-    r = PrReadiness(
-        pr_number=9,
-        title="Fix",
-        url="https://x/9",
-        head_sha=h1,
-        head_branch="f",
-        base_branch="main",
-        ready=True,
+    upstream = _init_repo(tmp_path, checkout_branch=None)
+    repo, worktree = tmp_path / "clone", tmp_path / "feature"
+    _git(tmp_path, "clone", str(upstream), str(repo))
+    tracked = _commit(upstream, "merged", "merged", "Already merged")
+    _git(repo, "fetch", "origin")  # Local main stays behind origin/main.
+    _git(repo, "worktree", "add", "-b", "feat/task", str(worktree), "origin/main")
+    pushed = _commit(worktree, "feature", "one", "PR change")
+    local = _commit(worktree, "feature", "two", "Local follow-up")
+    live = _commit(upstream, "later", "later", "Main advanced")
+    gh = _install_fake_gh(
+        tmp_path / "gh", monkeypatch, _gh_pr_state(9, pushed, baseRefOid=live.upper())
     )
-    ship_state = ShipState(
-        input=ShipInput(checkout=tmp_path, difficulty="low"),
-        revisions=(CodeRevision(base_sha=b, head_sha=h2),),
-        pr=PullRequest(number=9, attempts=(PrAttempt(head_sha=h1, readiness=r),)),
-    )
-    assert coding_diff(ship_state) == waits.CommitDiff(
-        repo=tmp_path, base="main", head=h2, merge_base=True, label=f"Diff main..{h2[:12]}"
-    )
+    refs = _git(repo, "show-ref")
+    readiness = pr_readiness(worktree, pushed, 9)
+    assert _git(repo, "cat-file", "-t", live) == "commit"
+    assert _git(repo, "show-ref") == refs
+
+    # The server cannot supply this object. Readiness and local diffs still work.
+    gh.write_text(json.dumps(_gh_pr_state(9, pushed, baseRefOid="f" * 40)))
+    unavailable = pr_readiness(worktree, pushed, 9)
+    assert unavailable.ready and unavailable.base_sha == "f" * 40
+    assert "Could not prefetch diff base" in caplog.text
+    caplog.clear()
+    gh.write_text(json.dumps(_gh_pr_state(9, pushed, baseRefOid="f" * 40, state="MERGED")))
+    assert isinstance(coding_github.merge_readiness(worktree, unavailable), MergeResult)
+    assert "Could not prefetch diff base" not in caplog.text
+
+    for snapshot, expected in [(readiness, live), (unavailable, tracked)]:
+        attempt = PrAttempt(
+            head_sha=pushed,
+            readiness=snapshot,
+            verdict=MergeGateDecision(decision="merge", reason="Ready."),
+        )
+        state = ShipState(
+            input=ShipInput(checkout=worktree, difficulty="low"),
+            revisions=(CodeRevision(base_sha=tracked, head_sha=local),),
+            pr=PullRequest(number=9, attempts=(attempt,)),
+        )
+        assert coding_diff(state) == waits.CommitDiff(
+            repo=worktree,
+            base=expected,
+            head=local,
+            merge_base=True,
+            label=f"Diff {expected[:12]}..{local[:12]}",
+        )
+        assert any(s.label == "1 commit" for s in ask_pr_decision(state).stats)
 
     def code_state(**fields: Any) -> CodeState:
         return CodeState(input=CodeInput(checkout=tmp_path, task="t"), **fields)
 
-    revs = (CodeRevision(base_sha=b, head_sha=h1),)
+    revs = (CodeRevision(base_sha=tracked, head_sha=pushed),)
     commit_diff = waits.CommitDiff(
-        repo=tmp_path, base=b, head=h1, label=f"Diff {b[:12]}..{h1[:12]}"
+        repo=tmp_path, base=tracked, head=pushed, label=f"Diff {tracked[:12]}..{pushed[:12]}"
     )
     assert coding_diff(code_state(worktree=tmp_path, revisions=revs)) == commit_diff
     assert coding_diff(code_state(worktree=tmp_path)) == waits.WorkingTreeDiff(
@@ -5185,6 +5268,8 @@ def test_ship_pr_retrospective_persists_individual_ratings_and_stays_best_effort
         "at_merge",
         "adopt",
         "tampered",
+        "unexpected_push",
+        "gate_update",
         "retarget",
         "fix",
         "replay",
@@ -5204,7 +5289,7 @@ def test_proven_base_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mov
         42,
         config={
             "allow_unattended_merge": False,
-            "max_auto_resolutions": 0,
+            "max_auto_resolutions": int(move in ("unexpected_push", "gate_update")),
             "readiness_timeout_seconds": 0 if move == "no_poll" else 300 if move == "parked" else 5,
             "readiness_poll_seconds": 90 if move == "parked" else 0.01,
         },
@@ -5234,7 +5319,9 @@ def test_proven_base_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mov
 
     def gate(ctx: FakeTurnContext) -> None:
         if ctx.active_turn.expects_tool == "submit_pr_resolution":
-            assert "confirm the test coverage" in ctx.prompt and new in ctx.prompt
+            assert new in ctx.prompt
+            if move == "fix":
+                assert "confirm the test coverage" in ctx.prompt
             assert _git(repo, "rev-parse", "HEAD") == new
             ctx.call_tool("submit_pr_resolution", {"responses": []})
             return
@@ -5243,12 +5330,34 @@ def test_proven_base_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mov
             return
         assert ctx.active_turn.expects_tool == "submit_gate_decision"
         gates.append(ctx.prompt)
+        if len(gates) == 1 and move in ("unexpected_push", "gate_update"):
+            change(headRefOid=base if move == "unexpected_push" else new)
+            ctx.call_tool("submit_gate_decision", {"decision": "request_changes", "reason": "fix"})
+            return
         ctx.call_tool("submit_gate_decision", {"decision": "merge", "reason": "approved"})
 
     al = _fake_al(gate)
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as engine:
         job = engine.start("ship", inputs).job_id
-        wait = engine.run(job).pending_waits[0]
+        if move == "unexpected_push":
+            with pytest.raises(coding_github.BranchChangedError, match="Unexpected PR history"):
+                engine.run(job)
+            assert _git(repo, "rev-parse", "HEAD") == head
+            return
+        result = engine.run(job)
+        if move == "gate_update":
+            state = ShipState.model_validate(result.state)
+            assert state.pr and len(gates) == 2
+            first = state.pr.attempts[0]
+            assert (
+                first.head_sha == head
+                and first.verdict
+                and first.verdict.decision == "request_changes"
+            )
+            assert first.readiness and first.readiness.head_sha == head
+            assert first.repair_readiness and first.repair_readiness.head_sha == new
+            return
+        wait = result.pending_waits[0]
         assert "merges" not in json.loads(file.read_text())
         if move == "at_merge":
             change(merge_failure=[422, {"mergeStateStatus": "BEHIND"}], updated_head=new)

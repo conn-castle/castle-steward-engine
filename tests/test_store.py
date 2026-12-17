@@ -225,7 +225,16 @@ def test_tolerant_stored_json_readers_and_strict_external_validation(tmp_path: P
     repo = json.dumps(str(tmp_path))
     diff_raw = f'{{"type":"commit_diff","repo":{repo},"base":"a","head":"b","x":2}}'
     wait_raw = f'{{"type":"code_review","question":"Check?","x":1,"diff":{diff_raw}}}'
+    links = [
+        json.loads(diff_raw),
+        {"type": "artifact", "name": "spec.md"},
+        {"type": "file", "path": "/tmp/spec"},
+    ]
+    wait_raw = json.dumps({**json.loads(wait_raw), "links": links})
     parsed_wait = parse_wait(wait_raw)
+    assert parsed_wait.links == (waits.Artifact(name="spec.md"),)
+    with pytest.raises(ValidationError):
+        waits.QuestionsWait.model_validate({"questions": [{"prompt": "OK?"}], "links": links})
     assert isinstance(parsed_wait, waits.CodeReviewWait)
     assert isinstance(parsed_wait.diff, waits.CommitDiff)
 
@@ -233,7 +242,8 @@ def test_tolerant_stored_json_readers_and_strict_external_validation(tmp_path: P
         f'{{"seq":1,"ts":"2026-12-11T00:00:00Z","job_id":"{uuid4()}","type":"wait_opened",'
         f'"wait_id":"w1","node":"n","x":1,"wait":{wait_raw}}}'
     )
-    assert parse_run_event(ev_raw).type == "wait_opened"
+    event = parse_run_event(ev_raw)
+    assert isinstance(event, WaitOpenedEvent) and event.wait == parsed_wait
 
     summary_raw = (
         f'{{"next_nodes":["n"],"live_wait_ids":["w1"],"x":9,"diff":{diff_raw},'

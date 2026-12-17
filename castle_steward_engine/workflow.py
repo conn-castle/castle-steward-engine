@@ -33,8 +33,8 @@ from castle_steward_engine.waits import (
     NonBlankStr,
     QuestionsReply,
     QuestionsWait,
-    Reference,
     Wait,
+    WaitLinks,
     is_code_diff,
 )
 
@@ -165,7 +165,7 @@ class NodeSummary(BaseModel):
     summary: NonBlankStr | None = None  # Short inline headline
     body: NonBlankStr | None = None  # Prose shown below the headline
     details: DetailSection | None = None
-    links: tuple[Reference, ...] = ()
+    links: WaitLinks = ()
 
 
 class AgentPricing(BaseModel):

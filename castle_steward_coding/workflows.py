@@ -146,14 +146,14 @@ def coding_diff(state: models.CodeStateBase | models.ShipState) -> waits.CodeDif
         head = state.head
         if not head or state.pr.covers_commit(head):
             head = readiness.head_sha
-        base = state.pr.updates[-1].base if state.pr.updates else readiness.base_branch
+        base = next(github.pr_base_commits(commit_repo, readiness, state.pr.updates), None)
         if base and head:
             return waits.CommitDiff(
                 repo=commit_repo,
                 base=base,
                 head=head,
                 merge_base=True,
-                label=f"Diff {readiness.base_branch}..{github.short_sha(head)}",
+                label=f"Diff {github.short_sha(base)}..{github.short_sha(head)}",
             )
     if state.revisions:
         base = state.revisions[0].base_sha

@@ -151,8 +151,10 @@ def coordinate(_state: models.CodeStateBase, result: tools.TaskAssessment) -> No
 
 
 def prepare_worktree(_state: models.CodeStateBase, update: dict[str, Any]) -> NodeSummary:
-    worktree = waits.File(path=update["worktree"], label="Worktree")
-    return _summary("created" if update["worktree_created"] else "reused", links=(worktree,))
+    return _summary(
+        "created" if update["worktree_created"] else "reused",
+        body=f"Worktree: `{update['worktree']}`",
+    )
 
 
 def assign_agents(_state: models.CodeStateBase, update: dict[str, Any]) -> NodeSummary:
@@ -289,12 +291,12 @@ def check_readiness(state: models.ShipStateBase, update: dict[str, Any]) -> Node
 
 def refresh_pr_comments(state: models.ShipStateBase, update: dict[str, Any]) -> NodeSummary:
     assert state.pr is not None
-    live_head = update["pr"].current.head_sha
+    live_head = update["pr"].current.live_head
     open_comments = len(state.open_pr_comments(update["pr_comments"]))
     return _summary(
         _plural(open_comments, "open comment"),
         f"**PR head changed** to {_sha(live_head)}"
-        if live_head != state.pr.current.head_sha
+        if live_head != state.pr.current.live_head
         else None,
     )
 
@@ -314,7 +316,7 @@ def resolve_pr_feedback(
     state: models.ShipStateBase, result: tools.PrResolutionSubmission
 ) -> NodeSummary | None:
     assert state.pr is not None
-    changes = _changes(state, state.pr.current.head_sha, show_head=not result.responses)
+    changes = _changes(state, state.pr.current.live_head, show_head=not result.responses)
     if not result.responses:
         return _summary(changes or "no comment replies")
 

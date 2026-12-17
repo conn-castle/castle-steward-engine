@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import re
+import stat
 import sys
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -16,6 +17,7 @@ from mcp import types as mcp_types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from pydantic import (
+    AnyHttpUrl,
     BaseModel,
     ConfigDict,
     Field,
@@ -23,11 +25,20 @@ from pydantic import (
     StringConstraints,
     TypeAdapter,
     ValidationError,
+    create_model,
     model_validator,
 )
 
 from castle_steward_engine.fsutil import atomic_write_text
-from castle_steward_engine.waits import NonBlankStr, QuestionsWait, Wait, parse_wait
+from castle_steward_engine.waits import (
+    File,
+    HtmlReviewWait,
+    Link,
+    NonBlankStr,
+    QuestionsWait,
+    Wait,
+    parse_wait,
+)
 from castle_steward_engine.workflow import (
     ASK_TOOL_MODELS,
     CHECK_DONE_TOOL_NAME,
@@ -81,43 +92,32 @@ _AGENT_FORBIDDEN_ASK_FIELDS: Final[frozenset[str]] = frozenset(
 )
 
 
-def _collect_refs(node: Any) -> list[str]:
-    if isinstance(node, dict):
-        refs = [node["$ref"]] if isinstance(node.get("$ref"), str) else []
-        for key, val in node.items():
-            if key != "$defs":
-                refs.extend(_collect_refs(val))
-        return refs
-    if isinstance(node, list):
-        return [ref for item in node for ref in _collect_refs(item)]
-    return []
+class _AgentLink(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    url: AnyHttpUrl
+    label: NonBlankStr = Field(description="Human-readable link text.")
 
 
-def _prune_unused_defs(schema: dict[str, Any]) -> None:
-    defs = schema.get("$defs")
-    if not isinstance(defs, dict):
-        return
-    used: set[str] = set()
-    queue = _collect_refs(schema)
-    while queue:
-        name = queue.pop().removeprefix("#/$defs/")
-        if name in defs and name not in used:
-            used.add(name)
-            queue.extend(_collect_refs(defs[name]))
-    for name in set(defs) - used:
-        defs.pop(name, None)
-    if not defs:
-        schema.pop("$defs", None)
+class _AskArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    links: tuple[_AgentLink, ...] = Field(
+        default=(), description="HTTP(S) URLs relevant to the request."
+    )
 
 
-def _ask_tool_schema(model: type[BaseModel]) -> dict[str, Any]:
-    schema = model.model_json_schema()
-    props = schema.get("properties")
-    if isinstance(props, dict):
-        for field in _AGENT_FORBIDDEN_ASK_FIELDS:
-            props.pop(field, None)
-    _prune_unused_defs(schema)
-    return schema
+def _ask_args_model(model: type[BaseModel]) -> type[_AskArgs]:
+    """Expose only agent-supplied wait fields, with URL-only links."""
+    fields: dict[str, Any] = {
+        name: (field.annotation, field)
+        for name, field in model.model_fields.items()
+        if name not in _AGENT_FORBIDDEN_ASK_FIELDS and name != "links"
+    }
+    return create_model(model.__name__, __base__=_AskArgs, **fields)
+
+
+_ASK_ARGS = {name: _ask_args_model(model) for name, model in ASK_TOOL_MODELS.items()}
 
 
 class _EmptyArgs(BaseModel):
@@ -346,7 +346,7 @@ class SessionToolHost:
                         "Replaces any earlier submission in this turn; complete the turn again "
                         "after the reply."
                     ),
-                    input_schema=_ask_tool_schema(model),
+                    input_schema=_ASK_ARGS[tool_name].model_json_schema(),
                 )
                 for tool_name, model in ASK_TOOL_MODELS.items()
             )
@@ -403,21 +403,35 @@ class SessionToolHost:
                 tool=name,
                 msg=f"Tool '{name}' is not enabled for role '{self.role.name}'.",
             )
-        if forbidden := sorted(_AGENT_FORBIDDEN_ASK_FIELDS & args.keys()):
-            return self._fail(
-                turn_dir,
-                tool=name,
-                msg=f"Invalid '{name}' arguments: disallowed field(s): {', '.join(forbidden)}",
-            )
-        model = ASK_TOOL_MODELS[name]
         try:
-            asked = model.model_validate(args)
+            request = _ASK_ARGS[name].model_validate(args)
+            asked = ASK_TOOL_MODELS[name].model_validate(
+                {
+                    **request.model_dump(exclude={"links"}),
+                    "links": tuple(Link(url=item.url, label=item.label) for item in request.links),
+                }
+            )
         except ValidationError as exc:
             return self._fail(
                 turn_dir,
                 tool=name,
                 msg=f"Invalid '{name}' arguments:\n{format_validation_error(exc)}",
             )
+        if isinstance(asked, HtmlReviewWait) and isinstance(asked.page, File):
+            # Match the launcher's path.resolve: collapse ".." without following symlinks.
+            path = Path(os.path.normpath(asked.page.path))
+            try:
+                regular = stat.S_ISREG(path.stat().st_mode)
+            except FileNotFoundError, NotADirectoryError:
+                regular = False
+            except (OSError, ValueError) as exc:
+                reason = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+                return self._fail(turn_dir, tool=name, msg=f"Cannot inspect {path}: {reason}")
+            if not regular:
+                return self._fail(turn_dir, tool=name, msg=f"No regular file at {path}")
+            if path.suffix.lower() not in (".html", ".htm"):
+                return self._fail(turn_dir, tool=name, msg=f"Not an .html or .htm file: {path}")
+            asked = asked.model_copy(update={"page": asked.page.model_copy(update={"path": path})})
         submission_path = turn_dir / SUBMISSION_FILENAME
         cleared_submission = submission_path.exists()
         # Write the question first: outcome readers prefer it, so no crash window loses both.
