@@ -441,9 +441,14 @@ class PrAttempt(BaseModel):
     head_sha: NonBlankStr  # Verified PR head, including any clean base updates
     url: NonBlankStr | None = None
     readiness: PrReadiness | None = None  # GitHub check/mergeability snapshot for this shipment
+    repair_readiness: PrReadiness | None = None  # Live snapshot after the gate or human decision
     context_ref: _NonEmptyStr | None = None  # Workspace-relative mirror path for merge-gate context
     verdict: MergeGateDecision | None = None  # merge_gate decision for this shipment
     merge: MergeResult | None = None  # merge_exact_head / verify_merge / cleanup outcome
+
+    @property
+    def live_head(self) -> str:
+        return self.repair_readiness.head_sha if self.repair_readiness else self.head_sha
 
 
 class PullRequest(BaseModel):
@@ -484,7 +489,7 @@ class PullRequest(BaseModel):
 
     def covers_commit(self, commit: str) -> bool:
         """Does the current PR differ from this commit only by verified base merges?"""
-        head = self.current.head_sha
+        head = self.current.live_head
         for update in reversed(self.updates):
             if head == commit:
                 return True
@@ -927,8 +932,9 @@ class ShipStateBase(WorkflowState):
             return RepairCause(kind="readiness_changed", details=attempt.merge.reasons)
         if attempt.verdict and attempt.verdict.decision in ("request_changes", "escalate"):
             return RepairCause(kind="gate_verdict", details=(attempt.verdict.reason,))
-        if attempt.readiness and not attempt.readiness.eligible:
-            return RepairCause(kind="pr_not_ready", details=attempt.readiness.reasons)
+        readiness = attempt.repair_readiness or attempt.readiness
+        if readiness and not readiness.eligible:
+            return RepairCause(kind="pr_not_ready", details=readiness.reasons)
         if open_req := self.open_required_pr_comments():
             return RepairCause(
                 kind="pr_comments",
@@ -970,15 +976,19 @@ class ShipStateBase(WorkflowState):
             and self.has_merge_approval_for_current_head()
         )
 
-    def repair_instructions(self) -> str | None:
+    def pending_fix(self) -> PrDecisionRecord | None:
         if (
             self.pr_decisions
             and (last := self.pr_decisions[-1]).action is PrDecisionAction.FIX
             and last.revision == self.revision
             and last.fix_round == self.pr_fix_rounds
         ):
-            return last.instructions
+            return last
         return None
+
+    def repair_instructions(self) -> str | None:
+        fix = self.pending_fix()
+        return fix.instructions if fix else None
 
 
 class ShipState(ShipStateBase):
