@@ -4428,6 +4428,49 @@ def test_pr_decision_open_comments_render_structured_links(tmp_path: Path) -> No
     assert "https://example.test/t/1" in body and "a.py:9" in body and "Codex" not in body
 
 
+def test_ship_diff_and_wait_ignore_stale_local_main(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from castle_steward_coding.waits import ask_pr_decision
+    from castle_steward_coding.workflows import coding_diff
+
+    repo, origin = _init_repo_with_origin(tmp_path)
+    upstream, worktree = tmp_path / "upstream", tmp_path / "feature"
+    _git(repo, "clone", str(origin), str(upstream))
+    tracked = _commit(upstream, "merged", "merged", "Already merged")
+    _git(upstream, "push")
+    _git(repo, "fetch", "origin")
+    _git(repo, "worktree", "add", "-b", "feat/task", str(worktree), "origin/main")
+    head = _commit(worktree, "feature", "feature", "PR change")
+    live = _commit(upstream, "later", "later", "Main advanced")
+    _git(upstream, "push")
+    refs = _git(repo, "show-ref")
+    _install_fake_gh(tmp_path / "gh", monkeypatch, _gh_pr_state(47, head, baseRefOid=live))
+    assert run_git(repo, "cat-file", "-e", live, check=False).returncode != 0
+    readiness = pr_readiness(worktree, head, 47)
+    assert _git(repo, "cat-file", "-t", live) == "commit"
+    assert _git(repo, "show-ref") == refs
+
+    for sha, expected in [(live, live), ("", tracked)]:
+        attempt = PrAttempt(
+            head_sha=head,
+            readiness=readiness.model_copy(update={"base_sha": sha}),
+            verdict=MergeGateDecision(decision="merge", reason="Ready."),
+        )
+        state = ShipState(
+            input=ShipInput(checkout=worktree, difficulty="low"),
+            pr=PullRequest(number=47, attempts=(attempt,)),
+        )
+        diff = coding_diff(state)
+        assert isinstance(diff, waits.CommitDiff) and diff.base == expected
+        assert (
+            _git(diff.repo, "diff", "--name-only", "--merge-base", diff.base, diff.head)
+            == "feature"
+        )
+        assert any(s.label == "1 commit" for s in ask_pr_decision(state).stats)
+
+
 def test_coding_diff_prefers_full_pr_range_on_ship_and_falls_back_to_working_tree(
     tmp_path: Path,
 ) -> None:
@@ -4443,13 +4486,18 @@ def test_coding_diff_prefers_full_pr_range_on_ship_and_falls_back_to_working_tre
         base_branch="main",
         ready=True,
     )
+    repo = _init_repo(tmp_path)
     ship_state = ShipState(
-        input=ShipInput(checkout=tmp_path, difficulty="low"),
+        input=ShipInput(checkout=repo, difficulty="low"),
         revisions=(CodeRevision(base_sha=b, head_sha=h2),),
         pr=PullRequest(number=9, attempts=(PrAttempt(head_sha=h1, readiness=r),)),
     )
     assert coding_diff(ship_state) == waits.CommitDiff(
-        repo=tmp_path, base="main", head=h2, merge_base=True, label=f"Diff main..{h2[:12]}"
+        repo=repo,
+        base=_git(repo, "rev-parse", "main"),
+        head=h2,
+        merge_base=True,
+        label=f"Diff main..{h2[:12]}",
     )
 
     def code_state(**fields: Any) -> CodeState:

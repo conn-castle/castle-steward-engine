@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -180,23 +180,21 @@ def _commit_delta(
     baseline: str | None,
     head: str,
     *,
-    exclude_bases: Sequence[str] = (),
+    exclude_bases: Iterable[str] | None = None,
     exclude_shas: Sequence[str] = (),
     use_merge_base_diff: bool = False,
 ) -> tuple[int, github.DiffStats | None, tuple[tuple[str, str], ...]]:
     if not head:
         return 0, None, ()
     try:
-        existing_bases = tuple(
-            ref
-            for ref in dict.fromkeys(exclude_bases)
-            if ref and github.commit_exists(state.workdir, ref)
-        )
+        existing_bases = tuple(dict.fromkeys(exclude_bases or ()))
         primary_base = existing_bases[0] if existing_bases else None
         effective_base = primary_base if use_merge_base_diff and primary_base else baseline
         if not effective_base or effective_base == head:
             return 0, None, ()
-        has_merges = bool(exclude_bases) and github.has_merges(state.workdir, effective_base, head)
+        has_merges = exclude_bases is not None and github.has_merges(
+            state.workdir, effective_base, head
+        )
         if has_merges and not existing_bases:
             logger.warning(
                 "Skipping commit delta %s..%s: merges present but no base ref exists locally",
@@ -883,22 +881,12 @@ def ask_pr_decision(state: models.ShipStateBase) -> waits.QuestionsWait:
         else None
     )
     delta_base = prior_approval.head_sha if prior_approval is not None else fallback_base
-    exclude_bases = tuple(
-        ref
-        for ref in (
-            readiness.base_sha,
-            f"origin/{readiness.base_branch}" if readiness.base_branch else "",
-            readiness.base_branch,
-            *(u.base for u in reversed(pr.updates)),
-        )
-        if ref
-    )
     auto_update_shas = tuple(u.head for u in pr.updates)
     commit_count, diff, subjects = _commit_delta(
         state,
         delta_base,
         readiness.head_sha,
-        exclude_bases=exclude_bases,
+        exclude_bases=github.pr_base_commits(state.workdir, readiness, pr.updates),
         exclude_shas=auto_update_shas,
         use_merge_base_diff=prior_approval is None,
     )

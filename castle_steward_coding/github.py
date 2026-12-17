@@ -8,7 +8,7 @@ import os
 import re
 import subprocess
 import time
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import quote
@@ -178,7 +178,7 @@ class _PrView(_WireModel):
     headRefOid: str | None = None
     headRefName: str | None = None
     baseRefName: NonBlankStr
-    baseRefOid: str | None = None
+    baseRefOid: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
     reviewDecision: str | None = None
     mergeable: str | None = None
     statusCheckRollup: tuple[_RollupItem, ...] | None = None
@@ -589,13 +589,33 @@ def diff_stats(checkout: Path, base_sha: str, head_sha: str) -> DiffStats:
     return DiffStats(files=files, added=added, deleted=deleted)
 
 
-def commit_exists(checkout: Path, ref: str) -> bool:
-    """Return whether `ref` resolves to a local commit object."""
-    return (
-        bool(ref)
-        and run_git(checkout, "rev-parse", "--verify", f"{ref}^{{commit}}", check=False).returncode
-        == 0
+def _local_commit(checkout: Path, ref: str) -> str | None:
+    proc = run_git(
+        checkout,
+        "--no-lazy-fetch",
+        "rev-parse",
+        "--verify",
+        "--end-of-options",
+        f"{ref}^{{commit}}",
+        check=False,
     )
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def pr_base_commits(
+    checkout: Path, readiness: PrReadiness, updates: Sequence[BaseUpdate]
+) -> Iterator[str]:
+    """Yield locally available PR bases in preference order, newest updates first."""
+    branch = readiness.base_branch
+    refs = (
+        readiness.base_sha,
+        f"refs/remotes/origin/{branch}",
+        *(update.base for update in reversed(updates)),
+        f"refs/heads/{branch}",
+    )
+    for ref in dict.fromkeys(refs):
+        if ref and (sha := _local_commit(checkout, ref)):
+            yield sha
 
 
 def has_merges(checkout: Path, base_sha: str, head_sha: str) -> bool:
@@ -806,6 +826,11 @@ def verify_shipped_pr(
     return ExistingPr(number=pr_number, head=remote_head, url=pr.url, updates=())
 
 
+def _fetch_objects(checkout: Path, *shas: str) -> None:
+    # Fetch objects only. Linked worktrees need not contend on remote-tracking refs.
+    run_git(checkout, "fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", "origin", *shas)
+
+
 def sync_base_updates(checkout: Path, previous: str, live: PrReadiness) -> tuple[BaseUpdate, ...]:
     """Prove a bounded chain against the GitHub target snapshot before touching HEAD."""
     head, base = live.head_sha, live.base_sha
@@ -815,10 +840,7 @@ def sync_base_updates(checkout: Path, previous: str, live: PrReadiness) -> tuple
         raise BranchChangedError(
             f"Cannot verify PR #{live.pr_number} branch update from {previous} to {head}"
         )
-    # Fetch objects only. Linked worktrees need not contend on remote-tracking refs.
-    run_git(
-        checkout, "fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", "origin", base, head
-    )
+    _fetch_objects(checkout, base, head)
     chain: list[BaseUpdate] = []
     child = head
     while child != previous:
@@ -1238,6 +1260,8 @@ def _eval_pr_readiness(
 ) -> PrReadiness:
     """Evaluate PR readiness, allowing `UNSTABLE` when every required check passes."""
     readiness = _eval_readiness(pr, head, after_update=after_update)
+    if readiness.base_sha and not _local_commit(checkout, readiness.base_sha):
+        _fetch_objects(checkout, readiness.base_sha)
     merge_state = (pr.mergeStateStatus or "").strip().upper()
     if (
         not readiness.ready
