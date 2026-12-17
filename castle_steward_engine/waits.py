@@ -409,7 +409,8 @@ class CodeReviewWait(_ReviewWaitBase):
 
 class HtmlReviewWait(_ReviewWaitBase):
     """Ask the human to review a rendered local HTML file or a web page and return approval plus
-    comments. Local reviews serve the HTML file and any sibling assets in its directory.
+    comments. Local reviews serve the entire directory tree containing the HTML file,
+    including sibling assets.
     """
 
     type: Literal["html_review"] = "html_review"

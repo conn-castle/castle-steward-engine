@@ -241,6 +241,11 @@ export function RefItem({
   return null;
 }
 
+// Historical timeline events can include local files and diffs in links.
+export function isWaitLink(ref: WaitLink | CodeDiff | HtmlTarget) {
+  return ref?.type === "link" || ref?.type === "artifact";
+}
+
 export function RefList({
   refs,
   job,
@@ -250,8 +255,7 @@ export function RefList({
   job: JobStatus | null;
   onViewArtifact: (name: string, label: string) => void;
 }) {
-  // Historical timeline events can include local files and diffs in links.
-  const valid = (refs ?? []).filter((ref) => ref?.type === "link" || ref?.type === "artifact");
+  const valid = (refs ?? []).filter(isWaitLink);
   if (valid.length === 0) return null;
   return (
     <>

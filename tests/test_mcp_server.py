@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -55,7 +56,9 @@ def test_ask_tool_schemas_include_field_guidance(tmp_path: Path) -> None:
         ("missing.html", "No regular file"),
         ("dir.html", "No regular file"),
         ("image.png", "Not an .html or .htm file"),
-        ("index.html", None),
+        ("build/../index.html", None),
+        ("loop.html", "Cannot inspect"),
+        ("alias/../preview.html", None),
         ("page.HTM", None),
     ],
 )
@@ -63,8 +66,14 @@ def test_local_html_review(tmp_path: Path, name: str, error: str | None) -> None
     path = tmp_path / name
     if name == "dir.html":
         path.mkdir()
+    elif name == "loop.html":
+        path.symlink_to(path)
     elif name != "missing.html":
-        path.touch()
+        (tmp_path / path.name).touch()
+    if name.startswith("alias/"):
+        target = tmp_path / "other" / "build"
+        target.mkdir(parents=True)
+        (tmp_path / "alias").symlink_to(target)
     turn, _ = SessionDir(tmp_path).prepare_turn(
         turn_key="test", attempt=1, expects_tool="submit", context={}, prompt="Review"
     )
@@ -77,6 +86,24 @@ def test_local_html_review(tmp_path: Path, name: str, error: str | None) -> None
     assert (turn / "question.json").exists() == (error is None)
     if error:
         assert error in result.text and str(path) in result.text
+    else:
+        recorded = json.loads((turn / "question.json").read_text())["page"]["path"]
+        assert recorded == str(tmp_path / path.name)
+        subprocess.run(
+            [
+                "node",
+                "--input-type=module",
+                "-e",
+                "import {parseSource} from './.agent-layer/skills-imported/"
+                "request-human-html-review/scripts/html_review.mjs';"
+                "import assert from 'node:assert/strict';"
+                "assert.equal(parseSource(process.argv[1]).path,"
+                "parseSource(process.argv[2]).path);",
+                str(path),
+                recorded,
+            ],
+            check=True,
+        )
 
 
 def test_session_dir_forwards_pythonpath_when_set(

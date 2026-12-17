@@ -349,9 +349,13 @@ describe("WaitDock", () => {
     const radioGroup = screen.getByRole("radiogroup");
     expect(checksDetails.compareDocumentPosition(radioGroup) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
-    // Historical answered wait in Timeline renders Decision summary, subject link, and details.
+    // Raw historical events can still contain unsupported links.
+    const historicalWait = {
+      ...waitWithLongBranch,
+      links: JSON.parse('[{"type":"file","path":"/tmp/report"}]'),
+    };
     const events: RunEvent[] = [
-      { seq: 1, job_id: "j1", ts: "2026-01-01T00:00:00Z", type: "wait_opened", wait_id: "w-old", node: "ask_ci_wait", wait: waitWithLongBranch },
+      { seq: 1, job_id: "j1", ts: "2026-01-01T00:00:00Z", type: "wait_opened", wait_id: "w-old", node: "ask_ci_wait", wait: historicalWait },
       { seq: 2, job_id: "j1", ts: "2026-01-01T00:01:00Z", type: "reply_recorded", wait_id: "w-old", node: "ask_ci_wait", reply: { type: "questions", answers: [{ choice: "wait" }] } },
     ];
     const { container } = render(
@@ -364,6 +368,7 @@ describe("WaitDock", () => {
       />,
     );
     expect(container.textContent).toContain("Answered · CI Timeout · CI wait");
+    expect(container.querySelector(".bubble-foot")).toBeNull();
     expect(container.querySelector(".bubble-answered")?.textContent).toContain("Recheck PR status");
     expect(within(container).getByRole("link", { name: "PR #6: Allow unknown Protobuf fields" })).toBeTruthy();
     expect(within(container).getByText("Checks").closest("details")).toBeTruthy();

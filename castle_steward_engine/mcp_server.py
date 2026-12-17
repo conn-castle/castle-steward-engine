@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import re
+import stat
 import sys
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -417,11 +418,20 @@ class SessionToolHost:
                 msg=f"Invalid '{name}' arguments:\n{format_validation_error(exc)}",
             )
         if isinstance(asked, HtmlReviewWait) and isinstance(asked.page, File):
-            path = asked.page.path
-            if not path.is_file():
+            # Match the launcher's path.resolve: collapse ".." without following symlinks.
+            path = Path(os.path.normpath(asked.page.path))
+            try:
+                regular = stat.S_ISREG(path.stat().st_mode)
+            except FileNotFoundError, NotADirectoryError:
+                regular = False
+            except (OSError, ValueError) as exc:
+                reason = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+                return self._fail(turn_dir, tool=name, msg=f"Cannot inspect {path}: {reason}")
+            if not regular:
                 return self._fail(turn_dir, tool=name, msg=f"No regular file at {path}")
             if path.suffix.lower() not in (".html", ".htm"):
                 return self._fail(turn_dir, tool=name, msg=f"Not an .html or .htm file: {path}")
+            asked = asked.model_copy(update={"page": asked.page.model_copy(update={"path": path})})
         submission_path = turn_dir / SUBMISSION_FILENAME
         cleared_submission = submission_path.exists()
         # Write the question first: outcome readers prefer it, so no crash window loses both.
