@@ -10,7 +10,6 @@ class ErrorKind(StrEnum):
     INCOMPLETE = "incomplete"
     CANCELLED = "cancelled"
     WORKFLOW_ERROR = "workflow_error"
-    CONTINUATION_ACCEPTANCE_UNKNOWN = "continuation_acceptance_unknown"
 
 
 class TurnTerminalStatus(StrEnum):

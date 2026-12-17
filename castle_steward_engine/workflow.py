@@ -212,14 +212,13 @@ class AvailableAgent(BaseModel):
 
 
 class QuotaReading(BaseModel):
-    """Point-in-time probe status, block/auth flags, and weekly burn-rate pace."""
+    """Point-in-time probe status, block flag, and weekly burn-rate pace for an agent or pool."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
 
     status: NonBlankStr | None = None  # None when agent was absent from the quota response
     reason: NonBlankStr | None = None
     blocked: bool = False
-    reauth_required: bool = False
     pace_ratio: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
     observed_at: NonBlankStr | None = None
 
@@ -237,9 +236,8 @@ class QuotaSnapshot(BaseModel):
 
         Model-specific entries in `by_model` are authoritative for `blocked` (e.g., a model
         covered by credits while the included pool is exhausted stays unblocked), while unlisted
-        models inherit `by_agent`. Probe `status`, `reason`, and `reauth_required` come from
-        `by_agent` when present; `pace_ratio` and `observed_at` fall back to `by_agent` when
-        omitted on the model entry.
+        models inherit `by_agent`. Probe `status` and `reason` come from `by_agent` when present;
+        `pace_ratio` and `observed_at` fall back to `by_agent` when omitted on the model entry.
         """
         agent_reading = self.by_agent.get(spec.agent)
         model_reading = (
@@ -255,7 +253,6 @@ class QuotaSnapshot(BaseModel):
             status=agent_reading.status,
             reason=agent_reading.reason,
             blocked=model_reading.blocked,
-            reauth_required=agent_reading.reauth_required,
             pace_ratio=(
                 model_reading.pace_ratio
                 if model_reading.pace_ratio is not None

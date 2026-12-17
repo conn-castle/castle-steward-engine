@@ -158,25 +158,6 @@ class SessionDir:
         atomic_write_text(self.meta_path, meta.model_dump_json(indent=2))
         return self.write_mcp_config()
 
-    def prepare_turn_files(
-        self,
-        *,
-        turn_key: str,
-        attempt: int,
-        context: dict[str, JsonValue],
-        prompt: str,
-    ) -> tuple[Path, Path]:
-        """Create turn directory and write immutable `prompt.md` + `context.json`."""
-        turn_dir = self.path / _TURNS_DIRNAME / _safe_turn_dirname(turn_key, attempt)
-        turn_dir.mkdir(parents=True, exist_ok=True)
-        prompt_path = turn_dir / _PROMPT_FILENAME
-        atomic_write_text(prompt_path, prompt)
-        atomic_write_text(
-            turn_dir / _CONTEXT_FILENAME,
-            _CONTEXT_ADAPTER.dump_json(context).decode("utf-8"),
-        )
-        return turn_dir, prompt_path
-
     def prepare_turn(
         self,
         *,
@@ -188,11 +169,13 @@ class SessionDir:
         prompt: str,
     ) -> tuple[Path, Path]:
         """Create turn directory, write `prompt.md` + `context.json`, and activate turn."""
-        turn_dir, prompt_path = self.prepare_turn_files(
-            turn_key=turn_key,
-            attempt=attempt,
-            context=context,
-            prompt=prompt,
+        turn_dir = self.path / _TURNS_DIRNAME / _safe_turn_dirname(turn_key, attempt)
+        turn_dir.mkdir(parents=True, exist_ok=True)
+        prompt_path = turn_dir / _PROMPT_FILENAME
+        atomic_write_text(prompt_path, prompt)
+        atomic_write_text(
+            turn_dir / _CONTEXT_FILENAME,
+            _CONTEXT_ADAPTER.dump_json(context).decode("utf-8"),
         )
         self.activate_turn(
             turn_key=turn_key,

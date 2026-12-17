@@ -22,7 +22,7 @@ export function ModalHost({
   onEditDevice,
   onAddDevice,
   onRemoveDevice,
-  onConfirmJobAction,
+  onConfirmAbandon,
 }: {
   modal: ModalState | null;
   devices: DeviceInfo[];
@@ -33,11 +33,7 @@ export function ModalHost({
   onEditDevice: (name: string, url: string) => void;
   onAddDevice: (name: string, url: string) => Promise<void>;
   onRemoveDevice: (deviceId: string) => Promise<void>;
-  onConfirmJobAction: (
-    kind: "abandon" | "fresh_retry",
-    deviceId: string,
-    jobId: string,
-  ) => Promise<void>;
+  onConfirmAbandon: (deviceId: string, jobId: string) => Promise<void>;
 }) {
   const [peers, setPeers] = useState<DiscoveredPeer[] | null>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -57,7 +53,7 @@ export function ModalHost({
     const prev = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const dialog = dialogRef.current;
     if (dialog) {
-      if ((modalKind === "abandon" || modalKind === "fresh_retry") && cancelBtnRef.current) {
+      if (modalKind === "abandon" && cancelBtnRef.current) {
         cancelBtnRef.current.focus();
       } else if (modalKind === "manage_devices" && deviceNameRef.current) {
         deviceNameRef.current.focus();
@@ -200,37 +196,9 @@ export function ModalHost({
                 type="button"
                 className="primary danger-fill"
                 disabled={submittingModal}
-                onClick={() => void onConfirmJobAction("abandon", modal.deviceId, modal.job.job_id)}
+                onClick={() => void onConfirmAbandon(modal.deviceId, modal.job.job_id)}
               >
                 Abandon Job
-              </button>
-            </div>
-          </>
-        )}
-
-        {modal.kind === "fresh_retry" && (
-          <>
-            <h3 id={titleId}>Start a fresh session?</h3>
-            <p>
-              This discards the unconfirmed initial session handle for{" "}
-              <strong>{jobTitle(modal.job)}</strong> ({shortId(modal.job.job_id)}) and retries the
-              first turn once in a new session. Verify that no partial work ran during the failed
-              attempt before continuing.
-            </p>
-            <div className="dock-error" role="alert">
-              {modalError}
-            </div>
-            <div className="modal-foot">
-              <button ref={cancelBtnRef} type="button" className="secondary" onClick={onClose}>
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="primary"
-                disabled={submittingModal}
-                onClick={() => void onConfirmJobAction(modal.kind, modal.deviceId, modal.job.job_id)}
-              >
-                Retry Fresh Session
               </button>
             </div>
           </>

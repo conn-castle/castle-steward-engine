@@ -310,8 +310,6 @@ def test_provider_acceptance_unknown_fails_loudly_after_cancelled_or_failed_firs
         with pytest.raises(NoProviderConversationError):
             cancel_engine.run(cancel_job_id)
         assert len(cancel_al.calls) == 1
-        status = cancel_engine.inspect(cancel_job_id)
-        assert status.last_error_kind == ErrorKind.CONTINUATION_ACCEPTANCE_UNKNOWN
 
     # Case 2: first turn failed/crashed with unknown provider acceptance -> fails loudly.
     def crashed_first_handler(_ctx: FakeTurnContext) -> FakeTurnOutcome:
@@ -391,18 +389,16 @@ def test_confirmed_fresh_retry_recovers_exit_87_once_and_keeps_safety_guards(
         engine.resume(job_id)
         with pytest.raises(NoProviderConversationError):
             engine.run(job_id)
-        assert engine.inspect(job_id).last_error_kind == ErrorKind.CONTINUATION_ACCEPTANCE_UNKNOWN
         failed = [e for e in engine.events(job_id) if isinstance(e, events.JobFailedEvent)][-1]
-        assert failed.error_kind == ErrorKind.CONTINUATION_ACCEPTANCE_UNKNOWN
+        assert failed.error_kind == ErrorKind.TURN_FAILED
         assert failed.provider == SPEC.agent
         assert failed.al_invocation_id == fake_al.calls[0].invocation_id
         before = engine.store.get_session(job_id, "s1")
         assert before is not None
 
-        # Rewrite the failure to its pre-upgrade shape (turn_failed, no al_invocation_id).
+        # Rewrite the failure to its pre-upgrade shape (no al_invocation_id).
         with engine.store._engine.begin() as conn:
             conn.exec_driver_sql(_FORGET_FAILED_INVOCATION)
-        assert engine.inspect(job_id).last_error_kind == ErrorKind.TURN_FAILED
 
         # Confirmed fresh retry reserves s1's replacement turn on a new handle, keeping session_id.
         resumed = engine.resume(job_id, allow_fresh_retry=True)
@@ -421,7 +417,7 @@ def test_confirmed_fresh_retry_recovers_exit_87_once_and_keeps_safety_guards(
             engine.run(job_id)
         engine.resume(job_id, allow_fresh_retry=True)
         done = engine.run(job_id)
-        assert done.phase == "completed" and done.last_error_kind is None
+        assert done.phase == "completed"
         assert done.state is not None
         assert (done.state["note"], done.state["summary"]) == ("first-ok", "second-ok")
         assert [call.is_continue for call in fake_al.calls] == [False] * 4

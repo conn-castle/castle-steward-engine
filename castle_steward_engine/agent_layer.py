@@ -347,12 +347,12 @@ def _to_quota_snapshot(response: _QuotaResponse) -> QuotaSnapshot:
     for res in response.results:
         obs = res.observed_at.isoformat() if res.observed_at is not None else None
         reason = res.reason or None
+        reauth_required = res.reauth_required is True
         if res.status != "ok":
             by_agent[res.agent] = QuotaReading(
                 status=res.status,
                 reason=reason,
-                blocked=res.blocked is True,
-                reauth_required=res.reauth_required is True,
+                blocked=res.blocked is True or reauth_required,
                 observed_at=obs,
             )
             continue
@@ -362,7 +362,7 @@ def _to_quota_snapshot(response: _QuotaResponse) -> QuotaSnapshot:
         by_id = {p.id: pace for p, pace in paces if p.id and pace is not None}
         blocked_by_id = {p.id: _pool_blocked(p) for p in pools if p.id}
         all_paces = [pace for p, pace in paces if p.scope == "all" and pace is not None]
-        agent_blocked = (
+        agent_blocked = reauth_required or (
             res.blocked
             if res.blocked is not None
             else any(_pool_blocked(p) for p in pools if p.scope == "all")
@@ -371,14 +371,13 @@ def _to_quota_snapshot(response: _QuotaResponse) -> QuotaSnapshot:
             status=res.status,
             reason=reason,
             blocked=agent_blocked,
-            reauth_required=res.reauth_required is True,
             pace_ratio=max(all_paces) if all_paces else None,
             observed_at=obs,
         )
         models: dict[str, QuotaReading] = {}
         for m in res.models or []:
             m_paces = [by_id[pid] for pid in (m.pools or []) if pid in by_id]
-            m_blocked = (
+            m_blocked = reauth_required or (
                 m.blocked
                 if m.blocked is not None
                 else agent_blocked or any(blocked_by_id.get(pid, False) for pid in (m.pools or []))

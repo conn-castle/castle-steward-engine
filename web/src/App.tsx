@@ -24,7 +24,6 @@ import type {
   JobStatus,
   JobWarningEvent,
   ReplyRequest,
-  ResumeRequest,
   RunEvent,
 } from "./types";
 import type {
@@ -1036,11 +1035,7 @@ export function App() {
       ),
     );
   const reloadBlocked = submittingWait || submittingModal || busyAction || openingDiffJobId !== null;
-  const deferAutoReload =
-    hasUnsavedInput ||
-    modal?.kind === "abandon" ||
-    modal?.kind === "fresh_retry" ||
-    modal?.kind === "view_artifact";
+  const deferAutoReload = hasUnsavedInput || modal?.kind === "abandon" || modal?.kind === "view_artifact";
 
   const reloadForUpdate = useCallback((automatic: boolean) => {
     if (!updateVersion || reloadBlocked) return;
@@ -1216,11 +1211,11 @@ export function App() {
   );
 
   const handleControlAction = useCallback(
-    async (action: "pause" | "resume" | "abandon" | "fresh_retry") => {
+    async (action: "pause" | "resume" | "abandon") => {
       const dev = devicesRef.current.find((d) => d.id === selectedDeviceIdRef.current);
       if (!dev || !selectedJob || busyAction) return;
-      if (action === "abandon" || action === "fresh_retry") {
-        openModalState({ kind: action, deviceId: dev.id, job: selectedJob });
+      if (action === "abandon") {
+        openModalState({ kind: "abandon", deviceId: dev.id, job: selectedJob });
         return;
       }
       const jobId = selectedJob.job_id;
@@ -1248,8 +1243,8 @@ export function App() {
     [busyAction, openModalState, refreshDevice, selectedJob],
   );
 
-  const handleConfirmJobAction = useCallback(
-    async (kind: "abandon" | "fresh_retry", deviceId: string, jobId: string) => {
+  const handleConfirmAbandon = useCallback(
+    async (deviceId: string, jobId: string) => {
       if (submittingModal) return;
       const dev = devicesRef.current.find((d) => d.id === deviceId);
       if (!dev) return;
@@ -1258,8 +1253,8 @@ export function App() {
       try {
         const updated = await api<JobStatus>(
           "POST",
-          `/api/jobs/${jobId}/${kind === "abandon" ? "abandon" : "resume"}`,
-          kind === "abandon" ? undefined : ({ allow_fresh_retry: true } satisfies ResumeRequest),
+          `/api/jobs/${jobId}/abandon`,
+          undefined,
           dev.baseUrl,
         );
         setModal(null);
@@ -1675,7 +1670,7 @@ export function App() {
         }
         onAddDevice={handleAddDevice}
         onRemoveDevice={handleRemoveDevice}
-        onConfirmJobAction={handleConfirmJobAction}
+        onConfirmAbandon={handleConfirmAbandon}
       />
     </>
   );

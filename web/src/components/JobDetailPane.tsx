@@ -105,7 +105,7 @@ export function JobDetailPane({
   onToggleNode: (nodeName: string) => void;
   onClearNodeFilter: () => void;
   onOpenDiff: () => void;
-  onControlAction: (action: "pause" | "resume" | "abandon" | "fresh_retry") => void;
+  onControlAction: (action: "pause" | "resume" | "abandon") => void;
   onCopyJobId: (jobId: string) => void;
   onViewArtifact: (name: string, label: string) => void;
   onSelectWait: (waitId: string) => void;
@@ -197,8 +197,6 @@ export function JobDetailPane({
     device.status === "live" ? "live" : device.status === "offline" ? "offline" : "reconnecting";
   const jobError = job.last_error || null;
   const transientError = errorBanner && errorBanner !== jobError ? errorBanner : null;
-  const needsFreshRetry =
-    job.phase === "failed" && job.last_error_kind === "continuation_acceptance_unknown";
 
   return (
     <section className="detail-pane" aria-label="Job detail">
@@ -372,28 +370,6 @@ export function JobDetailPane({
       {jobError && (
         <div className="error-banner" role="alert">
           {jobError}
-        </div>
-      )}
-      {needsFreshRetry && (
-        <div className="recovery-banner" role="region" aria-label="Fresh session recovery">
-          <div className="recovery-banner-copy">
-            <strong>Cannot safely continue the previous session</strong>
-            <p>
-              The initial turn exited before confirming whether the provider started work, so
-              automatic retry is blocked to avoid duplicating work. Check that no partial work ran,
-              then start a fresh session.
-            </p>
-          </div>
-          <div className="recovery-banner-actions">
-            <button
-              type="button"
-              className="secondary"
-              disabled={busyAction}
-              onClick={() => onControlAction("fresh_retry")}
-            >
-              Retry Fresh Session
-            </button>
-          </div>
         </div>
       )}
 
