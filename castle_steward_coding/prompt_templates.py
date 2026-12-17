@@ -30,7 +30,7 @@ Call `submit_assessment` with your `difficulty`, `rationale`, and `branch_name`,
 #   head = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
 #   task = "Add --dry-run flag to the deploy CLI"
 IMPLEMENT = """
-Implement the task below. If the task leaves an important decision unanswered where a wrong choice would be costly to undo (e.g., architecture, user-facing behavior, or a new public API), use `request_human_input` before building on it. If the human asks a question, answer it with `request_human_input` and wait for their reply before continuing. Otherwise, continue independently.
+Implement the task below. Use `request_human_input` before building if the task leaves an important decision unanswered where a wrong choice would be costly to undo (e.g., architecture, user-facing behavior, or a new public API), conflicts with a documented repository constraint, or appears flawed (e.g., a mistaken premise, suboptimal design, bad idea, or security risk). If the human asks a question, answer it with `request_human_input` and wait for their reply before continuing. Otherwise, continue independently.
 
 Reuse existing code and established patterns where appropriate, and evolve awkward existing types or boundaries at the source instead of building local workarounds. Keep changes minimal and proportional to the task; do not add speculative fallbacks or abstractions. If tests are required (they may not be), keep them focused and roughly proportional in size to the runtime code they verify — extend existing test files and helpers with table-driven cases rather than creating new test files or duplicating mocks. Run relevant checks for your final changes and fix any failures before committing.
 
