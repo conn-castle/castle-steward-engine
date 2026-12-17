@@ -1188,12 +1188,16 @@ def _eval_readiness(
         failures.append(msg)
         non_check_blockers.append(msg)
 
-    if pr.reviewDecision in ("CHANGES_REQUESTED", "REVIEW_REQUIRED"):
-        msg = f"PR #{pr.number} review decision: {pr.reviewDecision}"
+    if pr.reviewDecision == "CHANGES_REQUESTED":
+        msg = "Changes requested by reviewers"
+        failures.append(msg)
+        non_check_blockers.append(msg)
+    elif pr.reviewDecision == "REVIEW_REQUIRED":
+        msg = "Review approval required"
         failures.append(msg)
         non_check_blockers.append(msg)
     if pr.mergeable == "CONFLICTING":
-        msg = f"PR #{pr.number} has merge conflicts"
+        msg = "Merge conflicts must be resolved"
         failures.append(msg)
         non_check_blockers.append(msg)
     elif pr.mergeable == "UNKNOWN":

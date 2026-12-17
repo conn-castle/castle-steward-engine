@@ -2027,9 +2027,9 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
         assert aw.wait.subject is not None and "#88" in (aw.wait.subject.label or "")
         assert aw.wait.context is not None
         detail_map = {d.label: d.body for d in aw.wait.details}
-        assert "Unresolved findings" in detail_map
-        assert "x — fixed" in detail_map["Unresolved findings"]
-        assert "Deferred" not in detail_map
+        assert "Unresolved findings (2)" in detail_map
+        assert "x — fixed" in detail_map["Unresolved findings (2)"]
+        assert not any(k.startswith("Deferred") for k in detail_map)
         eng.reply(jid, aw.wait_id, {"answers": [{"choice": "merge"}]}, version=aw.wait.version)
         done = eng.run(jid)
         assert done.phase == "completed" and json.loads(gh_file.read_text())["state"] == "MERGED"
@@ -2288,8 +2288,8 @@ def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
         assert "/pr/61" in str(w1.wait.subject.url)
         assert w1.wait.context is not None and "g1" in w1.wait.context
         d1 = {d.label: d.body for d in w1.wait.details}
-        assert "Deferred" in d1 and "acc-defer" in d1["Deferred"]
-        assert "Disagreements" in d1 and "no-fix" in d1["Disagreements"]
+        assert "Deferred (1)" in d1 and "acc-defer" in d1["Deferred (1)"]
+        assert "Disagreements (1)" in d1 and "no-fix" in d1["Disagreements (1)"]
         assert any(
             isinstance(r, waits.Artifact) and r.name == "merge-context-a1.md" for r in w1.wait.links
         )
@@ -2338,9 +2338,10 @@ def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
         ).job_id
         w_h = eng.run(jid_d).pending_waits[0]
         assert w_h.node == "human_code_review" and isinstance(w_h.wait, waits.CodeReviewWait)
-        detail_map = {d.label: d.body for d in w_h.wait.details}
-        assert "Disagreed findings" in detail_map
-        assert "not a bug" in detail_map["Disagreed findings"]
+        disagreed_sec = next(
+            d for d in w_h.wait.details if d.label.startswith("Disagreed findings (")
+        )
+        assert "not a bug" in disagreed_sec.body
         eng.reply(jid_d, w_h.wait_id, {"approved": True})
         assert eng.run(jid_d).phase == "completed"
 
@@ -2744,8 +2745,8 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
         assert p1.phase == "waiting" and w1.node == "ask_pr_decision"
         assert w1.wait.context is not None
         d1 = {d.label: d.body for d in w1.wait.details}
-        assert "Deferred" in d1 and "thread-101" in d1["Deferred"]
-        assert "Disagreements" in d1 and "review-201" in d1["Disagreements"]
+        assert "Deferred (1)" in d1 and "thread-101" in d1["Deferred (1)"]
+        assert "Disagreements (1)" in d1 and "review-201" in d1["Disagreements (1)"]
         assert [c.expects_tool or c.expects_check for c in al.calls if c.role == "coder"] == [
             "submit_pr_resolution"
         ]
@@ -2754,7 +2755,7 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
         p2 = eng.run(jid)
         w2 = p2.pending_waits[0]
         assert p2.phase == "waiting" and w2.node == "ask_pr_decision"
-        assert "Deferred" not in {d.label for d in w2.wait.details}
+        assert not any(d.label.startswith("Deferred") for d in w2.wait.details)
         eng.reply(jid, w2.wait_id, {"answers": [{"choice": "merge"}]})
         done = eng.run(jid)
         assert done.phase == "completed" and done.state is not None
@@ -3626,9 +3627,10 @@ def test_ask_pr_decision_plain_english_summary_and_title(
     assert wb.questions[0].options[0].label == "Approve & merge PR"
     assert wb.context is not None
     assert "`main` moved ahead by 3 commits" in wb.context
-    assert "Second base commit" in wb.context
-    assert "(no commit message)" in wb.context
     assert "rerun CI, and merge once checks pass" in wb.context
+    base_sec = next(d for d in wb.details if d.label == "Base commits (3)")
+    assert "Second base commit" in base_sec.body
+    assert "(no commit message)" in base_sec.body
 
     # Real BLOCKED mergeStateStatus stays in structured blockers alongside a failed check,
     # whereas UNSTABLE with pending checks does not add redundant mergeStateStatus noise.
@@ -3745,9 +3747,9 @@ def test_ask_pr_decision_plain_english_summary_and_title(
         )
     )
     assert with_prior.context is not None
-    assert "Since your approval, 1 new commit landed." in with_prior.context
+    assert "1 new commit landed since approval." in with_prior.context
     assert "changed" not in with_prior.context
-    commits_sec = next(d for d in with_prior.details if d.label == "Commit")
+    commits_sec = next(d for d in with_prior.details if d.label == "Commit (1)")
     assert "Coder follow-up fix" in commits_sec.body
     assert "Main commit" not in commits_sec.body and "Merge base" not in commits_sec.body
 
@@ -3768,7 +3770,8 @@ def test_ask_pr_decision_plain_english_summary_and_title(
             ],
         )
     )
-    assert with_manual.context is not None and "2 new commits landed." in with_manual.context
+    assert with_manual.context is not None
+    assert "2 new commits landed since approval." in with_manual.context
 
     # Standalone ship (revisions[0].base_sha == head) still shows PR commits and merge-base diff.
     without_prior = coding_waits.ask_pr_decision(
@@ -3779,13 +3782,13 @@ def test_ask_pr_decision_plain_english_summary_and_title(
         )
     )
     assert any(s.label == "2 commits" for s in without_prior.stats)
-    no_prior_sec = next(d for d in without_prior.details if d.label == "Commits")
+    no_prior_sec = next(d for d in without_prior.details if d.label == "Commits (2)")
     assert "2 files (`+2/-0`)" in no_prior_sec.body
     assert "Coder follow-up fix" in no_prior_sec.body
     assert "PR initial change" in no_prior_sec.body
     assert "Main commit" not in no_prior_sec.body and "Merge base" not in no_prior_sec.body
 
-    # Pending CI wait surfaces coexisting blockers and formats 4+ pending checks cleanly.
+    # Pending CI wait summarizes 3+ pending checks concisely and surfaces blockers directly.
     cfg = CodingConfig(readiness_timeout_seconds=3600)
     ci_r = moved_r.model_copy(
         update={
@@ -3795,7 +3798,7 @@ def test_ask_pr_decision_plain_english_summary_and_title(
                 github.PrCheck(name=f"job-{i}", status="pending", detail="in progress")
                 for i in range(4)
             ),
-            "blockers": ("PR #42 has merge conflicts",),
+            "blockers": ("Merge conflicts must be resolved",),
         }
     )
     ci_w = coding_waits.ask_ci_wait(
@@ -3806,10 +3809,10 @@ def test_ask_pr_decision_plain_english_summary_and_title(
         )
     )
     assert ci_w.context is not None
-    assert "and and" not in ci_w.context
-    assert "and 1 more" in ci_w.context
-    assert "PR #42 has merge conflicts" in ci_w.context
-    assert any(d.label == "Blockers" for d in ci_w.details)
+    assert "4 checks were still running at the 1 hour wait limit" in ci_w.context
+    assert "Merge conflicts must be resolved" in ci_w.context
+    assert any(d.label == "Checks (4)" for d in ci_w.details)
+    assert not any(d.label.startswith("Blockers") for d in ci_w.details)
 
 
 def test_pr_decision_merge_certifies_snapshot_and_handles_pending_timeout(
@@ -4420,8 +4423,8 @@ def test_pr_decision_open_comments_render_structured_links(tmp_path: Path) -> No
     w = ask_pr_decision(state)
     detail_map = {d.label: d.body for d in w.details}
     assert w.is_escalation is True
-    assert "Open comment" in detail_map
-    body = detail_map["Open comment"]
+    assert "Open comment (1)" in detail_map
+    body = detail_map["Open comment (1)"]
     assert "https://example.test/t/1" in body and "a.py:9" in body and "Codex" not in body
 
 

@@ -301,15 +301,38 @@ function renderAnswerContent(ans: Answer, question?: Question) {
   );
 }
 
+type ReplyRecordedEvent = Extract<RunEvent, { type: "reply_recorded" }>;
+
+function summarizeRecordedReply(replyEv: ReplyRecordedEvent, wait: Wait): string {
+  const r = replyEv.reply;
+  if (r.type === "questions") {
+    if (r.answers.length === 0) return "Answered";
+    if (r.answers.length === 1) {
+      const ans = r.answers[0];
+      if (ans.choice) {
+        const q = wait.type === "questions" ? wait.questions[0] : undefined;
+        return q?.options?.find((o) => o.id === ans.choice)?.label ?? ans.choice;
+      }
+      const trimmed = ans.text?.trim() ?? "";
+      if (!trimmed) return "Answered";
+      return trimmed.length > 80 ? `${trimmed.slice(0, 79)}\u2026` : trimmed;
+    }
+    return `${r.answers.length} answers recorded`;
+  }
+  return r.approved ? "Approved" : "Changes requested";
+}
+
 function TimelineRow({
   item,
   job,
   waitById,
+  replyByWaitId,
   onViewArtifact,
 }: {
   item: TimelineItem;
   job: JobStatus | null;
   waitById?: ReadonlyMap<string, Wait>;
+  replyByWaitId?: ReadonlyMap<string, ReplyRecordedEvent>;
   onViewArtifact: (name: string, label: string) => void;
 }) {
   if (item.kind === "step-group") {
@@ -486,14 +509,24 @@ function TimelineRow({
       const subjectHref = w.subject ? safeHref(w.subject.url) : null;
       const details = w.details ?? [];
       const hasLinks = Boolean(w.links && w.links.length > 0);
+      const recordedReply = replyByWaitId?.get(ev.wait_id);
+      const answeredLabel = recordedReply ? summarizeRecordedReply(recordedReply, w) : null;
       const prefix = w.badge ? `${w.badge.label} · ` : w.is_escalation ? "Escalation · " : "";
       return (
         <div className="msg agent">
           <div className="msg-by">
+            {recordedReply ? "Answered · " : ""}
             {prefix}
             {who} · {time}
           </div>
           <div className="bubble">
+            {recordedReply && (
+              <div className="bubble-answered">
+                <span className="bubble-answered-k">Decision</span>
+                <span className="bubble-answered-v">{answeredLabel}</span>
+                <span className="bubble-answered-t">{formatClock(recordedReply.ts)}</span>
+              </div>
+            )}
             {subjectHref && w.subject && (
               <div className="bubble-subject">
                 <a
@@ -615,43 +648,55 @@ function TimelineRow({
   }
 }
 
+export function getDetailScrollContainer(el: HTMLElement): HTMLElement {
+  const detailScroll = el.closest<HTMLElement>(".detail-scroll");
+  if (detailScroll && window.getComputedStyle(detailScroll).overflowY !== "visible") {
+    return detailScroll;
+  }
+  return el.closest<HTMLElement>(".detail-pane") || detailScroll || el;
+}
+
 export function TimelineThread({
   events,
   job,
   nodeFilter,
   eventsTruncated,
-  scrollForceSeq,
   onViewArtifact,
 }: {
   events: RunEvent[];
   job: JobStatus | null;
   nodeFilter: string | null;
   eventsTruncated: boolean;
-  scrollForceSeq: number;
   onViewArtifact: (name: string, label: string) => void;
 }) {
   const threadRef = useRef<HTMLDivElement>(null);
   const nearBottomRef = useRef(true);
-  const lastForceSeqRef = useRef(scrollForceSeq);
-  const lastSingleScrollJobRef = useRef<string | null>(null);
+  const lastJobIdRef = useRef<string | null>(null);
+  const lastActiveWaitIdsRef = useRef<ReadonlySet<string>>(new Set());
 
-  const { activeWaitIds, activeWaitNodes } = useMemo(() => {
+  const { activeWaitIds, activeWaitNodes, activeWaitKey } = useMemo(() => {
     const ids = new Set<string>();
     const nodes = new Set<string>();
+    const sortedIds: string[] = [];
     for (const w of getReplyableWaits(job)) {
       ids.add(w.wait_id);
       nodes.add(w.node);
+      sortedIds.push(w.wait_id);
     }
-    return { activeWaitIds: ids, activeWaitNodes: nodes };
+    sortedIds.sort();
+    return { activeWaitIds: ids, activeWaitNodes: nodes, activeWaitKey: sortedIds.join(",") };
   }, [job]);
-  const waitById = useMemo(() => {
-    const map = new Map<string, Wait>();
+  const { waitById, replyByWaitId } = useMemo(() => {
+    const waitsMap = new Map<string, Wait>();
+    const repliesMap = new Map<string, ReplyRecordedEvent>();
     for (const ev of events) {
       if (ev.type === "wait_opened" || ev.type === "agent_wait_opened") {
-        map.set(ev.wait_id, ev.wait);
+        waitsMap.set(ev.wait_id, ev.wait);
+      } else if (ev.type === "reply_recorded") {
+        repliesMap.set(ev.wait_id, ev);
       }
     }
-    return map;
+    return { waitById: waitsMap, replyByWaitId: repliesMap };
   }, [events]);
   const items = useMemo(() => {
     const built = buildTimelineItems(events);
@@ -670,64 +715,91 @@ export function TimelineThread({
     [items, nodeFilter],
   );
 
-  const getScrollContainer = (el: HTMLDivElement): HTMLElement => {
-    if (window.getComputedStyle(el).overflowY === "visible") {
-      return el.closest<HTMLElement>(".detail-pane") || el;
-    }
-    return el;
-  };
-
   useEffect(() => {
     const el = threadRef.current;
-    const pane = el?.closest<HTMLElement>(".detail-pane");
-    if (!el || !pane) return;
-    const onPaneScroll = () => {
-      if (window.getComputedStyle(el).overflowY === "visible") {
-        nearBottomRef.current = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 64;
+    if (!el) return;
+    const detailScroll = el.closest<HTMLElement>(".detail-scroll");
+    const pane = el.closest<HTMLElement>(".detail-pane");
+    const targets = [detailScroll, pane].filter((t): t is HTMLElement => Boolean(t));
+    const onScroll = (e: Event) => {
+      const target = e.currentTarget as HTMLElement;
+      if (target === getDetailScrollContainer(el)) {
+        nearBottomRef.current = target.scrollHeight - target.scrollTop - target.clientHeight < 64;
       }
     };
-    pane.addEventListener("scroll", onPaneScroll, { passive: true });
-    return () => pane.removeEventListener("scroll", onPaneScroll);
+    for (const target of targets) {
+      target.addEventListener("scroll", onScroll, { passive: true });
+    }
+    return () => {
+      for (const target of targets) {
+        target.removeEventListener("scroll", onScroll);
+      }
+    };
   }, []);
 
   useLayoutEffect(() => {
     const el = threadRef.current;
     if (!el) return;
-    const isSingleScroll = window.getComputedStyle(el).overflowY === "visible";
-    const scroller = getScrollContainer(el);
-    const forced = scrollForceSeq !== lastForceSeqRef.current;
-    lastForceSeqRef.current = scrollForceSeq;
+    const scroller = getDetailScrollContainer(el);
+    if (scroller.clientHeight === 0) return;
+    const detailScroll = el.closest<HTMLElement>(".detail-scroll");
+    const isMobilePaneScroll =
+      detailScroll !== null && window.getComputedStyle(detailScroll).overflowY === "visible";
     const currentJobId = job?.job_id ?? null;
-    if (isSingleScroll) {
-      if (currentJobId !== lastSingleScrollJobRef.current) {
-        // On mobile/tablet single-scroll layout, land at the top when opening a
-        // job so the header, back button, and Reply jump remain visible.
-        lastSingleScrollJobRef.current = currentJobId;
+    const jobChanged = currentJobId !== lastJobIdRef.current;
+    const prevIds = lastActiveWaitIdsRef.current;
+    let waitAppeared = false;
+    for (const id of activeWaitIds) {
+      if (!prevIds.has(id)) {
+        waitAppeared = true;
+        break;
+      }
+    }
+    lastJobIdRef.current = currentJobId;
+    lastActiveWaitIdsRef.current = activeWaitIds;
+
+    const scrollToActiveWaitOrBottom = () => {
+      if (activeWaitKey) {
+        const dock = scroller.querySelector<HTMLElement>("#wait-dock");
+        if (dock && dock.offsetHeight > scroller.clientHeight) {
+          const dockTop =
+            dock.getBoundingClientRect().top -
+            scroller.getBoundingClientRect().top +
+            scroller.scrollTop;
+          scroller.scrollTop = Math.max(0, dockTop);
+          nearBottomRef.current = false;
+          return;
+        }
+      }
+      scroller.scrollTop = scroller.scrollHeight;
+      nearBottomRef.current = true;
+    };
+
+    if (jobChanged) {
+      if (activeWaitKey) {
+        scrollToActiveWaitOrBottom();
+      } else if (isMobilePaneScroll) {
         scroller.scrollTop = 0;
         nearBottomRef.current = false;
-      } else if (nearBottomRef.current) {
+      } else {
         scroller.scrollTop = scroller.scrollHeight;
+        nearBottomRef.current = true;
       }
       return;
     }
-    lastSingleScrollJobRef.current = currentJobId;
-    if (forced || nearBottomRef.current) {
-      scroller.scrollTop = scroller.scrollHeight;
-      nearBottomRef.current = true;
+
+    if (waitAppeared && nearBottomRef.current) {
+      scrollToActiveWaitOrBottom();
+      return;
     }
-  }, [filtered, scrollForceSeq, job?.job_id]);
+
+    if (nearBottomRef.current) {
+      scroller.scrollTop = scroller.scrollHeight;
+    }
+  }, [filtered, job?.job_id, activeWaitKey, activeWaitIds]);
 
   return (
-    <div
-      className="thread"
-      ref={threadRef}
-      onScroll={() => {
-        const el = threadRef.current;
-        if (el && window.getComputedStyle(el).overflowY !== "visible") {
-          nearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
-        }
-      }}
-    >
+    <div className="thread" ref={threadRef}>
       {filtered.length === 0 ? (
         <div className="sys-note">
           {nodeFilter
@@ -744,6 +816,7 @@ export function TimelineThread({
               item={item}
               job={job}
               waitById={waitById}
+              replyByWaitId={replyByWaitId}
               onViewArtifact={onViewArtifact}
             />
           ))}

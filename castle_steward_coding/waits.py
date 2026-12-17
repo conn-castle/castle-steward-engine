@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -49,10 +50,12 @@ def _pr_subject(readiness: github.PrReadiness) -> waits.Link | None:
 def _pr_meta(readiness: github.PrReadiness) -> tuple[str, ...]:
     short = github.short_sha(readiness.head_sha)
     if readiness.head_branch:
-        parts = [readiness.head_branch, f"→ {readiness.base_branch}"]
-        if short:
-            parts.append(short)
-        return tuple(parts)
+        branch_pair = (
+            f"{readiness.head_branch} → {readiness.base_branch}"
+            if readiness.base_branch
+            else readiness.head_branch
+        )
+        return (branch_pair, short) if short else (branch_pair,)
     return (short,) if short else ()
 
 
@@ -95,8 +98,13 @@ def _format_finding_detail(item: models.FindingStatus) -> str:
     return "- " + "\n  ".join(lines)
 
 
-def _detail_section(label: str, lines: Sequence[str]) -> waits.DetailSection | None:
-    return waits.DetailSection(label=label, body="\n".join(lines)) if lines else None
+def _detail_section(
+    label: str, lines: Sequence[str], *, count: int | None = None
+) -> waits.DetailSection | None:
+    if not lines:
+        return None
+    full_label = f"{label} ({count})" if count is not None else label
+    return waits.DetailSection(label=full_label, body="\n".join(lines))
 
 
 def _check_counts(readiness: github.PrReadiness) -> tuple[int, int, int, int]:
@@ -129,7 +137,7 @@ def _checks_detail(readiness: github.PrReadiness) -> waits.DetailSection | None:
             f"- `{c.name}` — {c.detail or c.status}" + ("" if c.required else " (optional)")
             for c in ordered
         ]
-        return _detail_section("Checks", lines)
+        return _detail_section("Checks", lines, count=len(ordered))
     if readiness.reasons:
         return _detail_section("Readiness details", [f"- {r}" for r in readiness.reasons])
     return None
@@ -242,30 +250,39 @@ def _commits_detail(
     lines.extend(f"- `{sha}` — {subject}" for sha, subject in subjects)
     if total_count > len(subjects):
         lines.append(f"- … and {total_count - len(subjects)} more")
-    return _detail_section(label, lines)
+    return _detail_section(label, lines, count=total_count)
 
 
-def _behind_base_section(state: models.ShipStateBase, readiness: github.PrReadiness) -> str | None:
+def _behind_base_info(
+    state: models.ShipStateBase,
+    readiness: github.PrReadiness,
+) -> tuple[str | None, waits.DetailSection | None]:
     if not readiness.needs_update:
-        return None
+        return None, None
     total, commits = github.newer_base_commits(
         state.workdir, readiness.head_sha, readiness.base_branch
     )
     follow_up = (
-        "If you approve, the Engine will bring these changes into your branch, "
-        "rerun CI, and merge once checks pass."
+        "If you approve, the Engine will update the branch, rerun CI, and merge once checks pass."
     )
+    if commits and total > 2:
+        lines = [f"- `{sha}` — {subject}" for sha, subject in commits]
+        if total > len(commits):
+            lines.append(f"- … and {total - len(commits)} more")
+        summary = (
+            f"**`{readiness.base_branch}` moved ahead by {_plural(total, 'commit')}.** {follow_up}"
+        )
+        return summary, _detail_section("Base commits", lines, count=total)
     if commits:
         heading = f"**`{readiness.base_branch}` moved ahead by {_plural(total, 'commit')}**"
         bullets = "\n".join(f"- `{sha}` — {subject}" for sha, subject in commits)
-        if total > len(commits):
-            bullets += f"\n- … and {total - len(commits)} more"
-        return f"{heading}\n{bullets}\n\n{follow_up}"
-    if total > 0:
-        return (
-            f"**`{readiness.base_branch}` moved ahead by {_plural(total, 'commit')}.** {follow_up}"
-        )
-    return f"**`{readiness.base_branch}` has newer commits.** {follow_up}"
+        return f"{heading}\n{bullets}\n\n{follow_up}", None
+    lead = (
+        f"`{readiness.base_branch}` moved ahead by {_plural(total, 'commit')}."
+        if total > 0
+        else f"`{readiness.base_branch}` has newer commits."
+    )
+    return f"**{lead}** {follow_up}", None
 
 
 def _fixed_pr_comment_count(state: models.ShipStateBase) -> int:
@@ -457,9 +474,21 @@ def ask_human_code_review(state: models.CodeState) -> waits.CodeReviewWait:
     details = tuple(
         d
         for d in (
-            _detail_section("Unresolved findings", [_format_finding_detail(f) for f in unresolved]),
-            _detail_section("Disagreed findings", [_format_finding_detail(f) for f in disagreed]),
-            _detail_section("Deferred findings", [_format_finding_detail(f) for f in deferred]),
+            _detail_section(
+                "Unresolved findings",
+                [_format_finding_detail(f) for f in unresolved],
+                count=len(unresolved),
+            ),
+            _detail_section(
+                "Disagreed findings",
+                [_format_finding_detail(f) for f in disagreed],
+                count=len(disagreed),
+            ),
+            _detail_section(
+                "Deferred findings",
+                [_format_finding_detail(f) for f in deferred],
+                count=len(deferred),
+            ),
         )
         if d is not None
     )
@@ -512,21 +541,32 @@ def ask_ci_wait(state: models.ShipStateBase) -> waits.QuestionsWait:
         else f"at the {_format_timeout_duration(timeout_s)} wait limit"
     )
     if pending_names:
-        verb = "was" if len(pending_names) == 1 else "were"
-        tally = ""
-        if failed_names:
-            tally = (
-                f" ({_plural(passed, 'other check')} passed, "
-                f"{_plural(len(failed_names), 'check')} failed)"
-                if passed
-                else f" ({_plural(len(failed_names), 'check')} failed)"
+        if len(pending_names) <= 2:
+            tally = ""
+            if failed_names:
+                tally = (
+                    f" ({_plural(passed, 'other check')} passed, "
+                    f"{_plural(len(failed_names), 'check')} failed)"
+                    if passed
+                    else f" ({_plural(len(failed_names), 'check')} failed)"
+                )
+            elif passed:
+                tally = f" ({_plural(passed, 'other check')} passed, 0 failed)"
+            verb = "was" if len(pending_names) == 1 else "were"
+            stopped = (
+                f"**Why it paused:** {_format_check_names(pending_names)} {verb} still running "
+                f"{when_stopped}{tally}."
             )
-        elif passed:
-            tally = f" ({_plural(passed, 'other check')} passed, 0 failed)"
-        stopped = (
-            f"**Why it paused:** {_format_check_names(pending_names)} {verb} still running "
-            f"{when_stopped}{tally}."
-        )
+        else:
+            count_tally = (
+                f" ({passed} passed, {len(failed_names)} failed)"
+                if failed_names
+                else (f" ({passed} passed, 0 failed)" if passed else "")
+            )
+            stopped = (
+                f"**Why it paused:** {_plural(len(pending_names), 'check')} were still running "
+                f"{when_stopped}{count_tally}."
+            )
     else:
         stopped = f"**Why it paused:** Checks were still pending {when_stopped}."
 
@@ -547,14 +587,8 @@ def ask_ci_wait(state: models.ShipStateBase) -> waits.QuestionsWait:
         else f"Recheck PR status (wait up to {_format_timeout_duration(timeout_s)})"
     )
     subject = _pr_subject(readiness)
-    details = tuple(
-        d
-        for d in (
-            _checks_detail(readiness),
-            _detail_section("Blockers", [f"- {b}" for b in readiness.blockers]),
-        )
-        if d is not None
-    )
+    checks_detail = _checks_detail(readiness)
+    details = (checks_detail,) if checks_detail is not None else ()
     return waits.QuestionsWait(
         questions=(
             waits.Question(
@@ -622,14 +656,6 @@ def _blocked_bullets(
     return bullets
 
 
-def _join_clauses(parts: Sequence[str]) -> str:
-    if len(parts) == 1:
-        return parts[0]
-    if len(parts) == 2:
-        return f"{parts[0]} and {parts[1]}"
-    return ", ".join(parts[:-1]) + f", and {parts[-1]}"
-
-
 def _pause_reason_parts(bullets: Sequence[str], reason: str) -> list[str]:
     clean_reason = reason.strip()
     parts: list[str] = []
@@ -642,13 +668,23 @@ def _pause_reason_parts(bullets: Sequence[str], reason: str) -> list[str]:
     return parts
 
 
+@dataclass(frozen=True, slots=True)
+class _PrDecisionSpec:
+    badge: waits.WaitBadge
+    prompt: str
+    stats: tuple[waits.WaitStat, ...]
+    context: str
+    options: tuple[waits.Option, ...]
+    behind_detail: waits.DetailSection | None = None
+
+
 def _blocked_pr_decision(
     state: models.ShipStateBase,
     attempt: models.PrAttempt,
     readiness: github.PrReadiness,
     cause: models.RepairCause,
     open_req: Sequence[github.PrComment],
-) -> tuple[waits.WaitBadge, str, list[waits.WaitStat], str, tuple[waits.Option, ...]]:
+) -> _PrDecisionSpec:
     badge = waits.WaitBadge(label="Blocked", tone="blocked")
     stats = _check_stats(readiness)
     if open_req:
@@ -658,8 +694,11 @@ def _blocked_pr_decision(
     if not bullets and not verdict_reason:
         bullets.append(prompts.format_repair_cause(cause))
     parts = _pause_reason_parts(bullets, verdict_reason)
-    if readiness.eligible and (behind_text := _behind_base_section(state, readiness)):
-        parts.append(behind_text)
+    behind_detail: waits.DetailSection | None = None
+    if readiness.eligible:
+        behind_text, behind_detail = _behind_base_info(state, readiness)
+        if behind_text:
+            parts.append(behind_text)
     context = "\n\n".join(parts)
     if readiness.eligible:
         options = (
@@ -697,7 +736,14 @@ def _blocked_pr_decision(
                 note=waits.NotePolicy.NONE,
             ),
         )
-    return badge, "How should the Engine proceed?", stats, context, options
+    return _PrDecisionSpec(
+        badge=badge,
+        prompt="How should the Engine proceed?",
+        stats=tuple(stats),
+        context=context,
+        options=options,
+        behind_detail=behind_detail,
+    )
 
 
 def _planned_pr_stats(
@@ -739,7 +785,7 @@ def _planned_pr_decision(
     deferred_comments: Sequence[models.PrCommentStatus],
     disagreed_findings: Sequence[models.FindingStatus],
     deferred_findings: Sequence[models.FindingStatus],
-) -> tuple[waits.WaitBadge, str, list[waits.WaitStat], str, tuple[waits.Option, ...]]:
+) -> _PrDecisionSpec:
     verdict = attempt.verdict
     assert verdict is not None
     needs_judgment = verdict.decision == "request_human_approval"
@@ -766,29 +812,30 @@ def _planned_pr_decision(
     if prior_approval is not None and commit_count > 0:
         if diff is not None:
             delta_line = (
-                f"Since your approval, {_plural(commit_count, 'commit')} changed "
-                f"{_plural(diff.files, 'file')} (`+{diff.added}/-{diff.deleted}`)."
+                f"{_plural(commit_count, 'commit')} changed {_plural(diff.files, 'file')} "
+                f"since approval (`+{diff.added}/-{diff.deleted}`)."
             )
         else:
-            delta_line = f"Since your approval, {_plural(commit_count, 'new commit')} landed."
+            delta_line = f"{_plural(commit_count, 'new commit')} landed since approval."
     parts: list[str] = []
     if needs_judgment:
         bullets = [delta_line] if delta_line else []
         comment_bits: list[str] = []
         if fixed_comments:
-            comment_bits.append(f"fixed {_plural(fixed_comments, 'comment')}")
+            comment_bits.append(f"{fixed_comments} fixed")
         if disagreed_comments:
-            comment_bits.append(f"**disagreed with {len(disagreed_comments)}**")
+            comment_bits.append(f"**{len(disagreed_comments)} disagreed**")
         if deferred_comments:
-            comment_bits.append(f"deferred {len(deferred_comments)}")
+            comment_bits.append(f"{len(deferred_comments)} deferred")
         if comment_bits:
-            bullets.append(f"The coder {_join_clauses(comment_bits)}.")
+            bullets.append(f"Review comments: {', '.join(comment_bits)}.")
         parts.extend(_pause_reason_parts(bullets, verdict.reason))
     else:
         if delta_line:
             parts.append(delta_line)
         parts.append(verdict.reason)
-    if behind_text := _behind_base_section(state, readiness):
+    behind_text, behind_detail = _behind_base_info(state, readiness)
+    if behind_text:
         parts.append(behind_text)
     options = (
         waits.Option(
@@ -807,7 +854,14 @@ def _planned_pr_decision(
             note=waits.NotePolicy.NONE,
         ),
     )
-    return badge, prompt, stats, "\n\n".join(parts), options
+    return _PrDecisionSpec(
+        badge=badge,
+        prompt=prompt,
+        stats=tuple(stats),
+        context="\n\n".join(parts),
+        options=options,
+        behind_detail=behind_detail,
+    )
 
 
 def ask_pr_decision(state: models.ShipStateBase) -> waits.QuestionsWait:
@@ -850,11 +904,9 @@ def ask_pr_decision(state: models.ShipStateBase) -> waits.QuestionsWait:
     )
 
     if cause is not None:
-        badge, prompt, stats, context, options = _blocked_pr_decision(
-            state, attempt, readiness, cause, open_req
-        )
+        spec = _blocked_pr_decision(state, attempt, readiness, cause, open_req)
     else:
-        badge, prompt, stats, context, options = _planned_pr_decision(
+        spec = _planned_pr_decision(
             state,
             attempt,
             readiness,
@@ -875,17 +927,23 @@ def ask_pr_decision(state: models.ShipStateBase) -> waits.QuestionsWait:
         *(_format_pr_comment(c) for c in deferred_comments),
         *(_format_finding_detail(f) for f in deferred_findings),
     ]
-    commit_label = "Commit" if commit_count == 1 else "Commits"
+    commit_label = "Commits" if commit_count != 1 else "Commit"
     details = tuple(
         d
         for d in (
-            _detail_section("Disagreements", disagreement_lines),
-            _detail_section("Deferred", deferred_lines),
-            _detail_section("Unresolved findings", [_format_finding_detail(f) for f in unresolved]),
+            _detail_section("Disagreements", disagreement_lines, count=len(disagreement_lines)),
+            _detail_section("Deferred", deferred_lines, count=len(deferred_lines)),
             _detail_section(
-                "Open comment" if len(open_req) == 1 else "Open comments",
-                [_format_open_pr_comment(c) for c in open_req],
+                "Unresolved findings",
+                [_format_finding_detail(f) for f in unresolved],
+                count=len(unresolved),
             ),
+            _detail_section(
+                "Open comments" if len(open_req) != 1 else "Open comment",
+                [_format_open_pr_comment(c) for c in open_req],
+                count=len(open_req),
+            ),
+            spec.behind_detail,
             _commits_detail(
                 commit_label,
                 baseline=delta_base,
@@ -902,16 +960,16 @@ def ask_pr_decision(state: models.ShipStateBase) -> waits.QuestionsWait:
     return waits.QuestionsWait(
         questions=(
             waits.Question(
-                prompt=prompt,
+                prompt=spec.prompt,
                 allow_other=False,
-                options=options,
+                options=spec.options,
             ),
         ),
-        context=context,
+        context=spec.context,
         links=_pr_links(attempt),
-        badge=badge,
+        badge=spec.badge,
         subject=subject,
-        stats=tuple(stats),
+        stats=spec.stats,
         meta=_pr_meta(readiness),
         details=details,
         is_escalation=cause is not None,

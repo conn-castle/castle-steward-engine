@@ -179,7 +179,7 @@ Decide the next action for PR #{{ pr_number }} at commit `{{ pr_head_sha }}`. In
 - `request_changes` — Another coder turn can plausibly unblock the PR. That holds whether the fix is in the code (e.g., a defect, merge conflict, or unmet requirement) or on the PR itself (e.g., rerunning a clearly transient CI failure, updating the PR title, body, or verification notes, or resolving review threads when repository policy requires it or the human asks).
 - `escalate` — Progress needs human judgment or authority, or another coder turn is unlikely to help (e.g., an external gate blocks merging, the approach is unsound, or repeated repairs have stalled).
 
-Write `reason` in 1-3 concise, plain-English sentences for a human deciding whether to approve merging or send the PR back to the coder. State only what needs judgment or blocks merging; do not mention internal config flags (such as `allow_unattended_merge`), button labels, or raw check lists already shown in the dashboard.
+Write `reason` in 1-3 concise, plain-English sentences for a human deciding whether to approve merging or send the PR back to the coder. State only what needs judgment or blocks merging.
 
 Task:
 {{ task }}
