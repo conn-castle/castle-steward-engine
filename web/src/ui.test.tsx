@@ -636,6 +636,58 @@ describe("App lifecycle", () => {
     }
   });
 
+  it("hides the workflow DAG by default and restores the saved toggle on reload", async () => {
+    installMockEventSource();
+    const wf: WorkflowDescription = {
+      ...workflowDefaults, name: "ship", entry_node: "ask_ok", nodes: [{ name: "ask_ok", kind: "wait" }], edges: [],
+    };
+    const wait = { wait_id: "w1", node: "ask_ok", opened_at: "2026-01-01T00:00:05Z", wait: textWait("Proceed?") };
+    const job: JobStatus = {
+      ...jobDefaults, job_id: "11111111-1111-4111-8111-111111111111", workflow: "ship", group: "repo",
+      title: "Ship it", phase: "waiting", created_at: "2026-01-01T00:00:00Z", updated_at: wait.opened_at,
+      warning_count: 0, pending_waits: [wait],
+    };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/devices") return jsonResponse({ self: { name: "Local" }, devices: [] });
+      if (url === "/api/workflows") return jsonResponse({ workflows: [wf] });
+      if (url.startsWith("/api/jobs?")) return jsonResponse({ jobs: [job] });
+      if (url === "/api/waits") return jsonResponse({ waits: [{ ...wait, job_id: job.job_id }] });
+      if (url.includes("/events?")) return jsonResponse({ events: [] });
+      return jsonResponse(job);
+    }));
+    const renderJob = async () => {
+      const view = render(<App />);
+      await screen.findByRole("heading", { name: "Ship it" });
+      return view;
+    };
+
+    const origWidth = window.innerWidth;
+    localStorage.removeItem("stew.dagOpen");
+    try {
+      Object.defineProperty(window, "innerWidth", { value: 1440, configurable: true });
+      const first = await renderJob();
+      expect(document.querySelector(".dag-panel")).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "DAG" }));
+      expect(document.querySelector(".dag-panel")).not.toBeNull();
+      expect(localStorage.getItem("stew.dagOpen")).toBe("1");
+      first.unmount();
+
+      const second = await renderJob();
+      expect(document.querySelector(".dag-panel")).not.toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "DAG" }));
+      expect(document.querySelector(".dag-panel")).toBeNull();
+      expect(localStorage.getItem("stew.dagOpen")).toBe("0");
+      second.unmount();
+
+      await renderJob();
+      expect(document.querySelector(".dag-panel")).toBeNull();
+    } finally {
+      Object.defineProperty(window, "innerWidth", { value: origWidth, configurable: true });
+      localStorage.removeItem("stew.dagOpen");
+    }
+  });
+
   it("opens SSE and fetches jobs once on ready, including after adding a remote device", async () => {
     const { openedUrls: openedSse, instances } = installMockEventSource();
     const remoteUrl = "https://laptop.example.ts.net";

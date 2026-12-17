@@ -196,7 +196,13 @@ export function App() {
   const [selectedWaitId, setSelectedWaitId] = useState<string | null>(null);
   const [eventsTruncated, setEventsTruncated] = useState(false);
 
-  const [dagOpen, setDagOpen] = useState(() => window.innerWidth > 1180);
+  const [dagOpen, setDagOpen] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("stew.dagOpen") === "1";
+    } catch {
+      return false;
+    }
+  });
   const [warningsOpen, setWarningsOpen] = useState(false);
   const [nodeFilter, setNodeFilter] = useState<string | null>(null);
   const [railOpen, setRailOpen] = useState(false);
@@ -283,6 +289,14 @@ export function App() {
       // ignore storage failures (e.g. private browsing restrictions)
     }
   }, [railPinned]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("stew.dagOpen", dagOpen ? "1" : "0");
+    } catch {
+      // ignore storage failures (e.g. private browsing restrictions)
+    }
+  }, [dagOpen]);
 
   useEffect(() => {
     if (typeof window.matchMedia === "function") {
