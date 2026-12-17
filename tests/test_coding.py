@@ -4430,6 +4430,7 @@ def test_pr_decision_open_comments_render_structured_links(tmp_path: Path) -> No
 
 def test_coding_diff_prefers_full_pr_range_on_ship_and_falls_back_to_working_tree(
     tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from castle_steward_coding.waits import ask_pr_decision
@@ -4444,14 +4445,25 @@ def test_coding_diff_prefers_full_pr_range_on_ship_and_falls_back_to_working_tre
     pushed = _commit(worktree, "feature", "one", "PR change")
     local = _commit(worktree, "feature", "two", "Local follow-up")
     live = _commit(upstream, "later", "later", "Main advanced")
-    _install_fake_gh(tmp_path / "gh", monkeypatch, _gh_pr_state(9, pushed, baseRefOid=live))
+    gh = _install_fake_gh(
+        tmp_path / "gh", monkeypatch, _gh_pr_state(9, pushed, baseRefOid=live.upper())
+    )
     refs = _git(repo, "show-ref")
     readiness = pr_readiness(worktree, pushed, 9)
     assert _git(repo, "cat-file", "-t", live) == "commit"
     assert _git(repo, "show-ref") == refs
 
-    without_sha = readiness.model_copy(update={"base_sha": ""})
-    for snapshot, expected in [(readiness, live), (without_sha, tracked)]:
+    # The server cannot supply this object. Readiness and local diffs still work.
+    gh.write_text(json.dumps(_gh_pr_state(9, pushed, baseRefOid="f" * 40)))
+    unavailable = pr_readiness(worktree, pushed, 9)
+    assert unavailable.ready and unavailable.base_sha == "f" * 40
+    assert "Could not prefetch diff base" in caplog.text
+    caplog.clear()
+    gh.write_text(json.dumps(_gh_pr_state(9, pushed, baseRefOid="f" * 40, state="MERGED")))
+    assert isinstance(coding_github.merge_readiness(worktree, unavailable), MergeResult)
+    assert "Could not prefetch diff base" not in caplog.text
+
+    for snapshot, expected in [(readiness, live), (unavailable, tracked)]:
         attempt = PrAttempt(
             head_sha=pushed,
             readiness=snapshot,
@@ -4467,7 +4479,7 @@ def test_coding_diff_prefers_full_pr_range_on_ship_and_falls_back_to_working_tre
             base=expected,
             head=local,
             merge_base=True,
-            label=f"Diff main..{local[:12]}",
+            label=f"Diff {expected[:12]}..{local[:12]}",
         )
         assert any(s.label == "1 commit" for s in ask_pr_decision(state).stats)
 

@@ -153,7 +153,7 @@ def coding_diff(state: models.CodeStateBase | models.ShipState) -> waits.CodeDif
                 base=base,
                 head=head,
                 merge_base=True,
-                label=f"Diff {readiness.base_branch}..{github.short_sha(head)}",
+                label=f"Diff {github.short_sha(base)}..{github.short_sha(head)}",
             )
     if state.revisions:
         base = state.revisions[0].base_sha

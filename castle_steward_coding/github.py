@@ -25,6 +25,7 @@ from pydantic import (
     StringConstraints,
     TypeAdapter,
     ValidationError,
+    field_validator,
 )
 
 from castle_steward_engine import NonBlankStr, _retry
@@ -178,11 +179,21 @@ class _PrView(_WireModel):
     headRefOid: str | None = None
     headRefName: str | None = None
     baseRefName: NonBlankStr
-    baseRefOid: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
+    baseRefOid: str | None = None
     reviewDecision: str | None = None
     mergeable: str | None = None
     statusCheckRollup: tuple[_RollupItem, ...] | None = None
     mergeCommit: _CommitRef | None = None
+
+    @field_validator("baseRefOid")
+    @classmethod
+    def normalize_base_oid(cls, oid: str | None) -> str | None:
+        if not oid:
+            return None
+        if len(oid) not in (40, 64) or not re.fullmatch(r"[0-9a-fA-F]+", oid):
+            logger.warning("Ignoring invalid PR base object ID")
+            return None
+        return oid.lower()
 
     @property
     def merge_commit_sha(self) -> str | None:
@@ -441,11 +452,15 @@ def _run_command(
     timeout = _COMMAND_TIMEOUT_SECONDS
     if external:
         timeout = min(timeout, max(0.0, _retry.deadline.get() - time.monotonic()))
+    env = _scrubbed_env()
+    if program == "git" and args[:1] == ("rev-parse",):
+        # Older Git ignores GIT_NO_LAZY_FETCH. Block transport there too.
+        env.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
     try:
         proc = subprocess.run(
             command,
             cwd=str(checkout) if program == "gh" else None,
-            env=_scrubbed_env(),
+            env=env,
             capture_output=True,
             text=True,
             check=False,
@@ -592,7 +607,6 @@ def diff_stats(checkout: Path, base_sha: str, head_sha: str) -> DiffStats:
 def _local_commit(checkout: Path, ref: str) -> str | None:
     proc = run_git(
         checkout,
-        "--no-lazy-fetch",
         "rev-parse",
         "--verify",
         "--end-of-options",
@@ -609,13 +623,21 @@ def pr_base_commits(
     branch = readiness.base_branch
     refs = (
         readiness.base_sha,
-        f"refs/remotes/origin/{branch}",
         *(update.base for update in reversed(updates)),
+        f"refs/remotes/origin/{branch}",
         f"refs/heads/{branch}",
     )
-    for ref in dict.fromkeys(refs):
-        if ref and (sha := _local_commit(checkout, ref)):
-            yield sha
+    seen: set[str] = set()
+    try:
+        for ref in refs:
+            if not ref or ref in seen:
+                continue
+            sha = _local_commit(checkout, ref)
+            if sha and sha not in seen:
+                seen.add(sha)
+                yield sha
+    except GitHubError as exc:
+        logger.warning("Could not resolve base for PR #%s: %s", readiness.pr_number, exc)
 
 
 def has_merges(checkout: Path, base_sha: str, head_sha: str) -> bool:
@@ -1260,8 +1282,13 @@ def _eval_pr_readiness(
 ) -> PrReadiness:
     """Evaluate PR readiness, allowing `UNSTABLE` when every required check passes."""
     readiness = _eval_readiness(pr, head, after_update=after_update)
-    if readiness.base_sha and not _local_commit(checkout, readiness.base_sha):
-        _fetch_objects(checkout, readiness.base_sha)
+    if pr.state == "OPEN" and readiness.base_sha:
+        try:
+            if not _local_commit(checkout, readiness.base_sha):
+                with _retry.attempt_limit.set(1):
+                    _fetch_objects(checkout, readiness.base_sha)
+        except GitHubError as exc:
+            logger.warning("Could not prefetch diff base for PR #%s: %s", pr.number, exc)
     merge_state = (pr.mergeStateStatus or "").strip().upper()
     if (
         not readiness.ready
