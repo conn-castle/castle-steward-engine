@@ -256,6 +256,23 @@ class SessionDir:
         )
         atomic_write_text(self.active_turn_path, active.model_dump_json(indent=2))
 
+    def _reroute_update_path(self, task_id: str) -> Path:
+        safe = re.sub(r"[^A-Za-z0-9_.-]", "_", task_id)
+        return self.path / _TURNS_DIRNAME / f"{safe}_reroute.json"
+
+    def write_reroute_update(self, task_id: str, payload_json: str) -> None:
+        """Atomically persist a validated per-task reroute state update for replay."""
+        path = self._reroute_update_path(task_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(path, payload_json)
+
+    def read_reroute_update(self, task_id: str) -> str | None:
+        """Read a persisted per-task reroute state update JSON payload, if present."""
+        path = self._reroute_update_path(task_id)
+        if not path.is_file():
+            return None
+        return path.read_text(encoding="utf-8")
+
     def read_meta(self) -> SessionMeta:
         """Read and validate `session.json`."""
         return SessionMeta.model_validate_json(self.meta_path.read_text(encoding="utf-8"))

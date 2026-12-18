@@ -24,6 +24,7 @@ from castle_steward_coding.roles import (
     ORCHESTRATOR,
     final_diff_update,
     replace_latest_revision,
+    reroute_orchestrator,
     revision_of,
     setup_of,
 )
@@ -33,9 +34,11 @@ from castle_steward_engine import (
     Graph,
     JobInfo,
     QuotaSnapshot,
+    RerouteResult,
     Turn,
     Wait,
     WaitGatekeeper,
+    filter_for_skills,
     resolve_agent,
 )
 
@@ -434,6 +437,65 @@ def _route_setup(state: models.CodeStateBase) -> str:
     return "manual" if state.is_manual_setup() else "auto"
 
 
+def _reroute_coder(
+    state: models.CodeStateBase, _failed: AgentSpec, job: JobInfo
+) -> RerouteResult | None:
+    if not isinstance(state, models.CodeState) or state.is_manual_setup():
+        return None
+    setup = setup_of(state)
+    coord = state.coordination
+    assert coord is not None
+    checkout = state.workdir
+    try:
+        assignment = routing.assign_agents(
+            difficulty=coord.difficulty,
+            policy=setup.config.routing,
+            available=job.available_agents(checkout),
+            quota=job.agent_quota(checkout),
+            require_coder_skills=setup.config.allowed_skills.coder is not None,
+            require_reviewer_skills=setup.config.allowed_skills.reviewer is not None,
+        )
+    except ValueError:
+        return None
+    return RerouteResult(agent=assignment.coder, state_update={"assignment": assignment})
+
+
+def _reroute_simplifier(
+    state: models.CodeStateBase, _failed: AgentSpec, job: JobInfo
+) -> RerouteResult | None:
+    if not isinstance(state, models.CodeState) or state.is_manual_setup():
+        return None
+    setup = setup_of(state)
+    assignment = state.assignment
+    assert assignment is not None
+    checkout = state.workdir
+    try:
+        coder_available = filter_for_skills(
+            "coder",
+            job.available_agents(checkout),
+            required=setup.config.allowed_skills.coder is not None,
+        )
+        pick = routing.select_simplifier(
+            coder=assignment.coder,
+            policy=setup.config.routing,
+            available=coder_available,
+            quota=job.agent_quota(checkout),
+        )
+    except ValueError:
+        return None
+    if pick is None:
+        return None
+    profile, spec = pick
+    return RerouteResult(
+        agent=spec,
+        state_update={
+            "assignment": models.validated_replace(
+                assignment, simplifier_profile=profile, simplifier=spec
+            )
+        },
+    )
+
+
 def add_code_stage[S: models.CodeStateBase](
     g: Graph[S],
     *,
@@ -459,6 +521,7 @@ def add_code_stage[S: models.CodeStateBase](
             allowed_skills=setup_of(s).config.allowed_skills.orchestrator,
         ),
         then=lambda _s, r: {"coordination": r},
+        reroute=reroute_orchestrator,
         summary=summaries.coordinate,
     )
     if safe_worktree:
@@ -483,6 +546,7 @@ def add_code_stage[S: models.CodeStateBase](
             safe_worktree=safe_worktree,
         ),
         then=lambda s, r: replace_latest_revision(s, head_sha=r.head_sha),
+        reroute=_reroute_coder,
         summary=summaries.implement,
     )
     review_exit = "simplify_gate" if enable_simplify else after_review
@@ -511,6 +575,7 @@ def add_code_stage[S: models.CodeStateBase](
                 safe_worktree=safe_worktree,
             ),
             then=_on_simplified,
+            reroute=_reroute_simplifier,
             summary=summaries.simplify_pass,
         )
 
@@ -567,6 +632,7 @@ def add_human_code_review_stage[S: models.CodeState](
             allowed_skills=setup_of(s).config.allowed_skills.orchestrator,
         ),
         then=lambda s, r: replace_latest_revision(s, human_triage=r),
+        reroute=reroute_orchestrator,
         summary=summaries.triage_human_follow_up,
     )
     g.branch(

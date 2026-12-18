@@ -8,15 +8,35 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from castle_steward_coding import github, models, prompts, retrospective, summaries, tools, worktree
+from castle_steward_coding import (
+    github,
+    models,
+    prompts,
+    retrospective,
+    routing,
+    summaries,
+    tools,
+    worktree,
+)
 from castle_steward_coding import waits as coding_waits
 from castle_steward_coding.roles import (
     CODER,
     ORCHESTRATOR,
     final_diff_update,
+    reroute_orchestrator,
     setup_of,
 )
-from castle_steward_engine import END, Graph, JobInfo, Turn, _retry, atomic_write_text
+from castle_steward_engine import (
+    END,
+    AgentSpec,
+    Graph,
+    JobInfo,
+    RerouteResult,
+    Turn,
+    _retry,
+    atomic_write_text,
+    filter_for_skills,
+)
 
 _READ_ONLY_FILE_MODE = 0o444
 PROBE_ARTIFACT_NAME = "probe.md"
@@ -423,6 +443,37 @@ def _on_pr_resolution(
     return update
 
 
+def _reroute_ship_coder(
+    state: models.ShipStateBase, _failed: AgentSpec, job: JobInfo
+) -> RerouteResult | None:
+    if not isinstance(state, models.ShipState):
+        return None
+    setup = setup_of(state)
+    assignment = state.assignment
+    assert assignment is not None
+    checkout = state.workdir
+    try:
+        coder_available = filter_for_skills(
+            "coder",
+            job.available_agents(checkout),
+            required=setup.config.allowed_skills.coder is not None,
+        )
+        profile, spec = routing.select_coder(
+            difficulty=state.input.difficulty,
+            policy=setup.config.routing,
+            available=coder_available,
+            quota=job.agent_quota(checkout),
+        )
+    except ValueError:
+        return None
+    return RerouteResult(
+        agent=spec,
+        state_update={
+            "assignment": models.validated_replace(assignment, coder_profile=profile, coder=spec)
+        },
+    )
+
+
 def add_ship_stage[S: models.ShipStateBase](g: Graph[S]) -> None:
     g.agent(
         "ship_pr",
@@ -434,6 +485,7 @@ def add_ship_stage[S: models.ShipStateBase](g: Graph[S]) -> None:
             "pr": models.PullRequest.ship(s.pr, number=r.number, head_sha=r.head, url=r.url),
             **final_diff_update(s),
         },
+        reroute=_reroute_ship_coder,
         summary=summaries.ship_pr,
     )
     g.step("post_pr_replies", _step_post_pr_replies, summary=summaries.post_pr_replies)
@@ -450,6 +502,7 @@ def add_ship_stage[S: models.ShipStateBase](g: Graph[S]) -> None:
             allowed_skills=setup_of(s).config.allowed_skills.orchestrator,
         ),
         then=lambda s, r: {"pr": _pr(s).update_current(verdict=r)},
+        reroute=reroute_orchestrator,
         summary=summaries.merge_gate,
     )
     g.agent(
@@ -458,6 +511,7 @@ def add_ship_stage[S: models.ShipStateBase](g: Graph[S]) -> None:
         expects=tools.PrResolutionSubmission,
         ask=_resolve_pr_feedback_turn,
         then=_on_pr_resolution,
+        reroute=_reroute_ship_coder,
         summary=summaries.resolve_pr_feedback,
     )
     g.step("refresh_pr_comments", _step_refresh_pr_comments, summary=summaries.refresh_pr_comments)

@@ -38,6 +38,7 @@ from castle_steward_engine import (
     NodeSummary,
     QuotaReading,
     QuotaSnapshot,
+    RerouteResult,
     Role,
     StaleWaitError,
     Turn,
@@ -1513,40 +1514,60 @@ def test_structured_warnings_and_turn_errors(tmp_path: Path) -> None:
                 state="failed",
                 provider_started=True,
                 error="API error 429: Subscription quota exhausted.",
+                failure_kind="rate_limited",
+                prompt_delivery="delivered",
             )
         return FakeTurnOutcome()
 
     quota = QuotaSnapshot(
         by_agent={
-            "claude": QuotaReading(status="credentials_unavailable", reason="missing_credentials"),
+            "claude": QuotaReading(
+                status="credentials_unavailable", reason="missing_credentials", reauth_required=True
+            ),
+            "codex": QuotaReading(status="login_expired", blocked=True, reauth_required=True),
             "grok": QuotaReading(status="ok", blocked=True),
+            "muse": QuotaReading(status="unsupported"),
+            "reauth_ok": QuotaReading(status="ok", blocked=True, reauth_required=True),
         }
     )
     al = FakeAgentLayer({"demo": wf}, handler, quota=quota)
     with Engine(state_dir=tmp_path, agent_layer=al, workflows={"demo": wf}) as eng:
         jid = eng.start("demo", {"items": ["a"]}).job_id
         st_wait = eng.run(jid)
-        assert st_wait.phase == "waiting" and st_wait.warning_count == 4
+        assert st_wait.phase == "waiting" and st_wait.warning_count == 7
 
         # Replying replays the agent node; nudge warning must NOT duplicate on replay.
         eng.reply(jid, st_wait.pending_waits[0].wait_id, {"answers": [{"text": "go"}]})
-        with pytest.raises(TurnFailedError, match="429"):
+        with pytest.raises(TurnFailedError, match="429") as failed_exc:
             eng.run(jid)
+        assert failed_exc.value.failure_kind == "rate_limited"
+        assert failed_exc.value.prompt_delivery == "delivered"
+        assert failed_exc.value.termination_confirmed is True
 
         st = eng.inspect(jid)
-        assert st.phase == "failed" and st.warning_count == 4
-        assert eng.store.list_jobs()[0].warning_count == 4
+        assert st.phase == "failed" and st.warning_count == 7
+        assert eng.store.list_jobs()[0].warning_count == 7
 
         evs = eng.events(jid)
         warnings = [e for e in evs if isinstance(e, JobWarningEvent)]
         assert [w.code for w in warnings] == [
             "quota_unavailable",
+            "quota_unavailable",
+            "quota_blocked",
+            "quota_unavailable",
             "quota_blocked",
             "custom_note",
             "turn_nudge",
         ]
-        assert warnings[0].provider == "claude"
-        assert f"run `al claude` in {tmp_path} to sign in" in warnings[0].message
+        by_prov = {
+            w.provider: w.message
+            for w in warnings
+            if w.code.startswith("quota_") and w.provider is not None
+        }
+        for agent in ("claude", "codex", "reauth_ok"):
+            assert f"run `al {agent}` in {tmp_path} to sign in" in by_prov[agent]
+        assert "to sign in" not in by_prov["muse"]
+        assert "to sign in" not in by_prov["grok"]
 
         failed_turns = [
             e for e in evs if isinstance(e, TurnCompletedEvent) and e.status == "failed"
@@ -2012,3 +2033,114 @@ def test_wait_gatekeeper_revises_bypasses_code_review_and_isolates_counters(
         with pytest.raises(EngineError, match=r"Wait gatekeeper failed.*provider outage"):
             eng.run(jid)
         assert eng.inspect(jid).phase == "failed"
+
+
+@pytest.mark.parametrize(
+    ("delivery", "confirmed", "established", "has_fallback", "expect_reroute", "action"),
+    [
+        pytest.param("not_delivered", True, False, True, True, "retry", id="safe-reroute"),
+        pytest.param("delivered", True, False, True, False, "retry", id="delivered-no-reroute"),
+        pytest.param("unknown", True, False, True, False, "retry", id="unknown-no-reroute"),
+        pytest.param("not_delivered", False, False, True, False, "retry", id="unconfirmed-wait"),
+        pytest.param("not_delivered", True, True, True, False, "retry", id="established-wait"),
+        pytest.param("not_delivered", True, False, False, False, "stop", id="no-fallback-stop"),
+    ],
+)
+def test_auth_required_reroute_and_signin_wait(
+    tmp_path: Path,
+    delivery: str,
+    confirmed: bool,
+    established: bool,
+    has_fallback: bool,
+    expect_reroute: bool,
+    action: str,
+) -> None:
+    alt = AgentSpec(agent="claude", model="opus-test")
+    post_quota: list[QuotaSnapshot] = []
+
+    def reroute(_s: DemoState, _failed: AgentSpec, job: JobInfo) -> RerouteResult | None:
+        assert "codex" in job.auth_failed_agents()
+        assert job.agent_quota(tmp_path).for_spec(SPEC).reauth_required is True
+        return RerouteResult(agent=alt, state_update={"note": "rerouted"}) if has_fallback else None
+
+    g: Graph[DemoState] = Graph()
+    g.agent(
+        "decide",
+        role=LEAD,
+        expects=StepChoice,
+        ask=lambda _s: Turn(session="lead", prompt="go", agent=SPEC, workdir=tmp_path),
+        then=lambda _s, r: {"summary": r.note},
+        reroute=reroute,
+    )
+
+    def _record_after(_s: DemoState, info: JobInfo) -> dict[str, Any]:
+        post_quota.append(info.agent_quota(tmp_path))
+        return {}
+
+    g.step("after", _record_after)
+    g.entry("decide").edge("decide", "after").edge("after", END)
+    wf = Workflow(name="auth-demo", input=DemoInput, state=DemoState, graph=g)
+
+    failed_once = False
+    asked = False
+
+    def handler(ctx: FakeTurnContext) -> FakeTurnOutcome:
+        nonlocal failed_once, asked
+        if established and not ctx.is_continue and not asked:
+            asked = True
+            ctx.call_tool("request_human_input", {"questions": [{"prompt": "continue?"}]})
+            return FakeTurnOutcome()
+        if ctx.agent.agent == "codex" and not failed_once:
+            failed_once = True
+            return FakeTurnOutcome(
+                state="failed",
+                provider_started=(delivery == "delivered"),
+                error="login expired",
+                failure_kind="auth_required",
+                prompt_delivery=delivery,
+                termination_confirmed=confirmed,
+            )
+        if expect_reroute and not asked:
+            asked = True
+            ctx.call_tool("request_human_input", {"questions": [{"prompt": "confirm?"}]})
+            return FakeTurnOutcome()
+        ctx.call_tool("submit_choice", {"go": True, "note": ctx.agent.agent})
+        return FakeTurnOutcome()
+
+    al = FakeAgentLayer({"auth-demo": wf}, handler)
+    with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows={"auth-demo": wf}) as eng:
+        jid = eng.start("auth-demo", {"items": []}).job_id
+        st = eng.run(jid)
+        if established:
+            assert st.phase == "waiting"
+            eng.reply(jid, st.pending_waits[0].wait_id, {"answers": [{"text": "yes"}]})
+            st = eng.run(jid)
+
+        if expect_reroute:
+            # Reroute survives an intervening human wait and preserves state_update + burned quota.
+            assert st.phase == "waiting" and st.pending_waits[0].session_name == "lead"
+            eng.reply(jid, st.pending_waits[0].wait_id, {"answers": [{"text": "ok"}]})
+            done = eng.run(jid)
+            assert done.phase == "completed" and done.state is not None
+            assert done.state["note"] == "rerouted" and done.state["summary"] == "claude"
+            assert post_quota[0].for_spec(SPEC).blocked is True
+            assert any(
+                isinstance(e, events.JobWarningEvent)
+                and e.code == "auth_rerouted"
+                and e.provider == "codex"
+                for e in eng.events(jid)
+            )
+            return
+
+        assert st.phase == "waiting" and len(st.pending_waits) == 1
+        wait = st.pending_waits[0].wait
+        assert isinstance(wait, waits.QuestionsWait) and wait.is_escalation is True
+        assert wait.context is not None and f"al codex` in `{tmp_path}" in wait.context
+        eng.reply(jid, st.pending_waits[0].wait_id, {"answers": [{"choice": action}]})
+        final = eng.run(jid)
+        if action == "stop":
+            assert final.phase == "abandoned"
+        else:
+            assert final.phase == "completed" and final.state is not None
+            assert final.state["summary"] == "codex"
+            assert post_quota[0].for_spec(SPEC).blocked is False

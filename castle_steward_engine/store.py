@@ -1273,6 +1273,42 @@ class Store:
             session.commit()
             return record
 
+    def rebind_session_for_reroute(
+        self,
+        job_id: UUID,
+        session_name: str,
+        *,
+        agent: AgentSpec,
+        al_handle: str,
+        turn: TurnRecord,
+    ) -> SessionRecord:
+        """Atomically rebind an unstarted session to a replacement agent/handle and add its turn."""
+        with self._write_session() as session:
+            record = session.get(SessionRecord, (job_id, session_name))
+            if record is None:
+                raise LookupError(f"Unknown session {session_name!r} for job {job_id}")
+            has_prior = session.exec(
+                select(TurnRecord.job_id)
+                .where(
+                    col(TurnRecord.job_id) == job_id,
+                    col(TurnRecord.session_name) == session_name,
+                    or_(
+                        col(TurnRecord.turn_key) != turn.turn_key,
+                        col(TurnRecord.status) == TurnStatus.COMPLETED,
+                    ),
+                )
+                .limit(1)
+            ).first()
+            if has_prior is not None:
+                raise EngineError(
+                    f"Cannot reroute established session {session_name!r} for job {job_id}"
+                )
+            record.agent_json = agent.model_dump_json()
+            record.al_handle = al_handle
+            session.add(turn)
+            session.commit()
+            return record
+
     def create_turn(self, turn: TurnRecord) -> None:
         with self._write_session() as session:
             session.add(turn)

@@ -49,7 +49,7 @@ from castle_steward_engine.status import (
     TurnStatus,
 )
 from castle_steward_engine.store import JobRecord, SessionRecord, Store, TurnRecord, utc_now
-from castle_steward_engine.workflow import AgentNode, NodeSummary, Turn, Workflow
+from castle_steward_engine.workflow import AgentNode, AgentSpec, NodeSummary, Turn, Workflow
 
 logger = logging.getLogger(__name__)
 
@@ -78,7 +78,9 @@ class ExecutedTurn:
 
 
 type QuotaWarningState = (
-    tuple[Literal["unavailable"], str, str | None] | tuple[Literal["blocked", "ok"]]
+    tuple[Literal["unavailable"], str, str | None, bool]
+    | tuple[Literal["blocked"], bool]
+    | tuple[Literal["ok"]]
 )
 
 
@@ -100,12 +102,14 @@ class RunContext:
             warning = JobWarningEvent.model_validate_json(row.payload_json)
             if warning.provider is None:
                 continue
+            reauth = bool(warning.details.get("reauth_required", False))
             if warning.code == "quota_blocked":
-                states[warning.provider] = ("blocked",)
+                states[warning.provider] = ("blocked", reauth)
             elif warning.code == "quota_unavailable":
                 status, reason = warning.details.get("status"), warning.details.get("reason")
                 if isinstance(status, str) and (reason is None or isinstance(reason, str)):
-                    states[warning.provider] = ("unavailable", status, reason)
+                    needs_signin = status in ("credentials_unavailable", "login_expired") or reauth
+                    states[warning.provider] = ("unavailable", status, reason, needs_signin)
         return states
 
     def emit(self, event_cls: type[Any], **fields: Any) -> None:
@@ -782,6 +786,10 @@ def _wait_and_finalize(
             provider=session.agent.agent,
             al_invocation_id=turn_record.al_invocation_id,
             error_kind=error_kind,
+            failure_kind=outcome.failure_kind,
+            prompt_delivery=outcome.prompt_delivery,
+            termination_confirmed=outcome.termination_confirmed,
+            workdir=session.workdir_path,
         )
     return turn_record.prompt_file.parent, usage
 
@@ -1018,6 +1026,56 @@ def execute_turn(
     _cancel_if_inactive(context, session, running.turn, desired_state=running.desired_state)
     turn_dir, usage = _wait_and_finalize(context, session, node.name, running.turn)
     return turn_dir, ExecutedTurn(session, running.turn, usage)
+
+
+def reserve_rerouted_turn(
+    context: RunContext,
+    node: AgentNode,
+    turn: Turn,
+    *,
+    session: SessionRecord,
+    failed_turn: TurnRecord,
+    prompt: str,
+    replacement_agent: AgentSpec,
+) -> tuple[SessionRecord, TurnRecord]:
+    """Reserve a fresh handle and rebind an unstarted session to `replacement_agent`."""
+    if replacement_agent.model is None:
+        raise EngineError(
+            f"Rerouted session {session.session_name!r} on node {node.name!r} "
+            "requires AgentSpec.model"
+        )
+    reservation = context.agent_layer.reserve_start(session.workdir_path)
+    session_dir = SessionDir(context.store.session_dir(session.session_id))
+    try:
+        turn_record = _prepare_reserved_turn(
+            context,
+            node,
+            turn,
+            session_dir=session_dir,
+            turn_key=failed_turn.turn_key,
+            turn_index=failed_turn.turn_index,
+            attempt=failed_turn.attempt + 1,
+            prompt=prompt,
+            al_handle=reservation.handle,
+            al_invocation_id=reservation.invocation_id,
+        )
+        updated_session = context.store.rebind_session_for_reroute(
+            context.job_id,
+            session.session_name,
+            agent=replacement_agent,
+            al_handle=reservation.handle,
+            turn=turn_record,
+        )
+    except Exception:
+        cancel_untracked_reservation(
+            context.agent_layer,
+            session.workdir_path,
+            reservation.invocation_id,
+            job_id=context.job_id,
+            session_name=session.session_name,
+        )
+        raise
+    return updated_session, turn_record
 
 
 def mark_turn_failed(context: RunContext, turn_key: str) -> None:

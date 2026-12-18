@@ -50,6 +50,9 @@ class FakeTurnOutcome:
     provider_started: bool = True
     provider_acceptance_unknown: bool = False
     error: str | None = None
+    failure_kind: str | None = None
+    prompt_delivery: str | None = None
+    termination_confirmed: bool = True
     usage: TurnUsage | None = None
 
 
@@ -328,8 +331,10 @@ class FakeAgentLayer:
                 invocation_id=invocation_id,
                 state=spec.state,
                 condition_met=True,
-                termination_confirmed=True,
+                termination_confirmed=spec.termination_confirmed,
                 error=spec.error,
+                failure_kind=spec.failure_kind,
+                prompt_delivery=spec.prompt_delivery,
                 usage=spec.usage,
             )
 

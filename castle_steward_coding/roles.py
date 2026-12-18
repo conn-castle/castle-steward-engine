@@ -7,8 +7,8 @@ from typing import Any
 
 from pydantic import BaseModel, Field, JsonValue, StrictBool, StrictInt
 
-from castle_steward_coding import github, models, tools, worktree
-from castle_steward_engine import NonBlankStr, Role
+from castle_steward_coding import github, models, routing, tools, worktree
+from castle_steward_engine import AgentSpec, JobInfo, NonBlankStr, RerouteResult, Role
 
 
 class _CommitCheckContext(BaseModel):
@@ -75,6 +75,31 @@ REVIEWER = Role(
 def setup_of(state: models.WorkflowState) -> models.RunSetup:
     assert state.setup is not None
     return state.setup
+
+
+def reroute_orchestrator(
+    state: models.WorkflowState, _failed: AgentSpec, job: JobInfo
+) -> RerouteResult | None:
+    """Select an eligible replacement orchestrator from the routing policy, or None."""
+    if not isinstance(state, (models.CodeState, models.ShipState)) or state.is_manual_setup():
+        return None
+    setup = setup_of(state)
+    if state.input.orchestrator is not None or setup.config.orchestrator is not None:
+        return None
+    workdir = state.workdir
+    try:
+        _, replacement = routing.select_orchestrator(
+            policy=setup.config.routing,
+            available=job.available_agents(workdir),
+            quota=job.agent_quota(workdir),
+            require_skills=setup.config.allowed_skills.orchestrator is not None,
+        )
+    except ValueError:
+        return None
+    return RerouteResult(
+        agent=replacement,
+        state_update={"setup": models.validated_replace(setup, orchestrator=replacement)},
+    )
 
 
 def revision_of(state: models.WorkflowState) -> models.CodeRevision:

@@ -13,7 +13,14 @@ from castle_steward_coding.roles import (
     revision_of,
     setup_of,
 )
-from castle_steward_engine import END, Graph, JobInfo, Turn, TurnFailedError
+from castle_steward_engine import (
+    END,
+    FAILURE_KIND_AUTH_REQUIRED,
+    Graph,
+    JobInfo,
+    Turn,
+    TurnFailedError,
+)
 
 STUCK_REVIEW_NODE = "escalate_code_review_stuck"
 
@@ -27,7 +34,8 @@ def _reconcile_reviewers(state: models.WorkflowState, job: JobInfo) -> dict[str,
     checkout = state.workdir
     quota = job.agent_quota(checkout)
     completed = state.completed_reviewer_profiles(state.revision, rev.head_sha)
-    burned = job.failed_agents_since_resume("review_code")
+    auth_failed = job.auth_failed_agents()
+    burned = job.failed_agents_since_resume("review_code") | auth_failed
     setup = setup_of(state)
     try:
         reassigned = routing.reassign_reviewers(
@@ -48,8 +56,29 @@ def _reconcile_reviewers(state: models.WorkflowState, job: JobInfo) -> dict[str,
             and f.agent.agent in burned
         ]
         if recent:
+            last = recent[-1]
             raise TurnFailedError(
-                f"{recent[-1].error} ({exc})", provider=recent[-1].agent.agent
+                f"{last.error} ({exc})",
+                provider=last.agent.agent,
+                failure_kind=(
+                    FAILURE_KIND_AUTH_REQUIRED if last.agent.agent in auth_failed else None
+                ),
+                workdir=checkout,
+            ) from exc
+        reauth_reviewer = next(
+            (
+                r
+                for r in assignment.reviewers
+                if r.profile not in completed and quota.for_spec(r.agent).reauth_required
+            ),
+            None,
+        )
+        if reauth_reviewer is not None:
+            raise TurnFailedError(
+                str(exc),
+                provider=reauth_reviewer.agent.agent,
+                failure_kind=FAILURE_KIND_AUTH_REQUIRED,
+                workdir=checkout,
             ) from exc
         raise
     if not reassigned.replaced and not reassigned.dropped_profiles:

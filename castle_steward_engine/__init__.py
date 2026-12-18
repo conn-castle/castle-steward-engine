@@ -15,7 +15,11 @@ from typing import TYPE_CHECKING, Any
 os.environ.setdefault("LANGGRAPH_STRICT_MSGPACK", "true")
 
 from castle_steward_engine import events, waits
-from castle_steward_engine.errors import WorkflowNotFoundError
+from castle_steward_engine.errors import (
+    FAILURE_KIND_AUTH_REQUIRED,
+    PROMPT_DELIVERY_NOT_DELIVERED,
+    WorkflowNotFoundError,
+)
 from castle_steward_engine.events import CostKind, RunEvent, TurnUsage
 from castle_steward_engine.routing import (
     ON_BUDGET_PACE_RATIO,
@@ -45,6 +49,7 @@ from castle_steward_engine.workflow import (
     NodeSummary,
     QuotaReading,
     QuotaSnapshot,
+    RerouteResult,
     Role,
     Turn,
     WaitGatekeeper,
@@ -135,7 +140,9 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 
 __all__ = [
     "END",
+    "FAILURE_KIND_AUTH_REQUIRED",
     "ON_BUDGET_PACE_RATIO",
+    "PROMPT_DELIVERY_NOT_DELIVERED",
     "ActiveTurnInfo",
     "AgentLayer",
     "AgentLayerError",
@@ -176,6 +183,7 @@ __all__ = [
     "Phase",
     "QuotaReading",
     "QuotaSnapshot",
+    "RerouteResult",
     "Role",
     "RunEvent",
     "RunResult",

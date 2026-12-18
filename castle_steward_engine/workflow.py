@@ -213,6 +213,7 @@ class QuotaReading(BaseModel):
     status: NonBlankStr | None = None  # None when agent was absent from the quota response
     reason: NonBlankStr | None = None
     blocked: bool = False
+    reauth_required: bool = False
     pace_ratio: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
     observed_at: NonBlankStr | None = None
 
@@ -243,10 +244,12 @@ class QuotaSnapshot(BaseModel):
             return agent_reading if agent_reading is not None else QuotaReading()
         if agent_reading is None:
             return model_reading
+        reauth_required = agent_reading.reauth_required or model_reading.reauth_required
         return QuotaReading(
             status=agent_reading.status,
             reason=agent_reading.reason,
-            blocked=model_reading.blocked,
+            blocked=reauth_required or model_reading.blocked,
+            reauth_required=reauth_required,
             pace_ratio=(
                 model_reading.pace_ratio
                 if model_reading.pace_ratio is not None
@@ -279,6 +282,9 @@ class JobInfo:
     _sync_worktree_fn: Callable[[Path], None] = field(repr=False, compare=False)
     _failed_agents_since_resume_fn: Callable[[str], frozenset[str]] = field(
         repr=False, compare=False
+    )
+    _auth_failed_agents_fn: Callable[[], frozenset[str]] = field(
+        default=lambda: frozenset(), repr=False, compare=False
     )
 
     # Original start time of the serialized step, including on replay.
@@ -322,6 +328,10 @@ class JobInfo:
     def failed_agents_since_resume(self, node: str) -> frozenset[str]:
         """Return agents whose `node` turns failed or were cancelled since the last resume."""
         return self._failed_agents_since_resume_fn(node)
+
+    def auth_failed_agents(self) -> frozenset[str]:
+        """Return providers marked auth-failed for this job since the last resume or retry."""
+        return self._auth_failed_agents_fn()
 
 
 @dataclass(frozen=True)
@@ -420,6 +430,14 @@ def validate_allowed_skills(skills: Sequence[str] | None) -> tuple[str, ...] | N
         seen.add(raw)
         validated.append(raw)
     return tuple(validated)
+
+
+@dataclass(frozen=True)
+class RerouteResult:
+    """Replacement agent and optional durable state update returned by an auth reroute callback."""
+
+    agent: AgentSpec
+    state_update: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -529,12 +547,15 @@ class Graph[S: BaseModel]:
         then: Callable[[Any, R], dict[str, Any]],
         check: str | None = None,
         on_failed: Callable[[Any, TurnFailedError], dict[str, Any]] | None = None,
+        reroute: Callable[[Any, AgentSpec, JobInfo], RerouteResult | None] | None = None,
         best_effort: bool = False,
         summary: Callable[[Any, R], NodeSummary | None] | None = None,
     ) -> Self:
         """Add an agent; `summary(state, result)` is recorded on its `turn_completed` event."""
-        if best_effort and on_failed is not None:
-            raise ValueError(f"Agent node {name!r} cannot combine best_effort=True with on_failed")
+        if best_effort and (on_failed is not None or reroute is not None):
+            raise ValueError(
+                f"Agent node {name!r} cannot combine best_effort=True with on_failed or reroute"
+            )
         self._register_node(
             AgentNode(
                 name=name,
@@ -544,6 +565,7 @@ class Graph[S: BaseModel]:
                 then=then,
                 check=check,
                 on_failed=on_failed,
+                reroute=reroute,
                 best_effort=best_effort,
                 summary=summary,
             )
@@ -886,6 +908,7 @@ class AgentNode:
     then: Callable[[Any, Any], dict[str, Any]]
     check: str | None = None
     on_failed: Callable[[Any, TurnFailedError], dict[str, Any]] | None = None
+    reroute: Callable[[Any, AgentSpec, JobInfo], RerouteResult | None] | None = None
     best_effort: bool = False
     summary: Callable[[Any, Any], NodeSummary | None] | None = None
 

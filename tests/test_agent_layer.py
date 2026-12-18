@@ -111,6 +111,19 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
                 "termination_confirmed": True,
             },
         ),
+        (
+            0,
+            {
+                "handle": "h1",
+                "invocation_id": "inv2",
+                "state": "failed",
+                "error": "auth expired",
+                "failure_kind": "auth_required",
+                "prompt_delivery": "not_delivered",
+                "termination_confirmed": True,
+                "future_field": 123,
+            },
+        ),
         (0, {"handle": "h1", "invocation_id": "inv2"}),  # missing required `state`
     ]
     wait_responses: list[tuple[int, dict[str, Any]]] = [
@@ -243,6 +256,10 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
     )
     assert unpaired is None and unpaired_warn is not None and "cost_usd" in unpaired_warn
     assert calls[-1] == ["al", "-q", "dispatch", "cancel", "inv2"]
+    failed = al.inspect(tmp_path, "inv2")
+    assert failed.failure_kind == "auth_required"
+    assert failed.prompt_delivery == "not_delivered"
+    assert failed.termination_confirmed is True
     with pytest.raises(AgentLayerError):
         al.inspect(tmp_path, "inv2")
     assert not responses and not wait_responses
@@ -448,6 +465,21 @@ def test_agent_layer_quota_parsing(tmp_path: Path, monkeypatch: pytest.MonkeyPat
                 "observed_at": QUOTA_NOW,
             },
             {
+                "agent": "expired",
+                "status": "login_expired",
+                "reason": "refresh_failed",
+                "reauth_required": True,
+                "blocked": None,
+                "observed_at": QUOTA_NOW,
+            },
+            {
+                "agent": "no_telemetry",
+                "status": "unsupported",
+                "reauth_required": None,
+                "blocked": None,
+                "observed_at": QUOTA_NOW,
+            },
+            {
                 "agent": "reauth_ok",
                 "status": "ok",
                 "reauth_required": True,
@@ -488,13 +520,16 @@ def test_agent_layer_quota_parsing(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         (0, "not-json"),
         (0, '{"schema_version": 2, "results": []}'),
     ]
-    monkeypatch.setattr(
-        subprocess,
-        "run",
-        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, *responses.pop(0), stderr=""),
-    )
+    quota_cmds: list[list[str]] = []
+
+    def _run_quota(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        quota_cmds.append(cmd)
+        return subprocess.CompletedProcess(cmd, *responses.pop(0), stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _run_quota)
     al = AgentLayer("al")
     snap = al.quota(tmp_path)
+    assert quota_cmds[-1] == ["al", "-q", "dispatch", "quota", "--timeout", "45s"]
     obs = "2026-11-27T12:00:00+00:00"
 
     assert snap.for_spec(AgentSpec(agent="claude", model="fable")).pace_ratio == pytest.approx(0.9)
@@ -517,15 +552,30 @@ def test_agent_layer_quota_parsing(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         status="credentials_unavailable",
         reason="missing_credentials",
         blocked=True,
+        reauth_required=True,
         observed_at=obs,
     )
+    assert snap.by_agent["expired"] == QuotaReading(
+        status="login_expired",
+        reason="refresh_failed",
+        blocked=True,
+        reauth_required=True,
+        observed_at=obs,
+    )
+    assert snap.by_agent["no_telemetry"] == QuotaReading(
+        status="unsupported", blocked=False, reauth_required=False, observed_at=obs
+    )
     assert snap.by_agent["reauth_ok"].blocked is True
+    assert snap.by_agent["reauth_ok"].reauth_required is True
     assert snap.for_spec(AgentSpec(agent="reauth_ok", model="m1")).blocked is True
+    assert snap.for_spec(AgentSpec(agent="reauth_ok", model="m1")).reauth_required is True
     avail = {
         name: AvailableAgent(agent=name, session_mcp=True)
-        for name in ("needs_login", "reauth_ok", "muse")
+        for name in ("needs_login", "expired", "no_telemetry", "reauth_ok", "muse")
     }
     assert is_usable(AgentSpec(agent="needs_login"), avail, snap) is False
+    assert is_usable(AgentSpec(agent="expired"), avail, snap) is False
+    assert is_usable(AgentSpec(agent="no_telemetry"), avail, snap) is True
     assert is_usable(AgentSpec(agent="reauth_ok", model="m1"), avail, snap) is False
     assert is_usable(AgentSpec(agent="muse"), avail, snap) is True
     assert snap.by_agent["unblk"] == QuotaReading(status="error", observed_at=obs)
