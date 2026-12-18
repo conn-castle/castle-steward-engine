@@ -57,6 +57,7 @@ _PENDING_MERGE_STATES = frozenset({"BLOCKED", "UNSTABLE", "UNKNOWN"})
 # Bound individual subprocess attempts.
 _COMMAND_TIMEOUT_SECONDS = 60.0
 _CHECK_REGISTRATION_SECONDS = 60.0
+_IDLE_PENDING_STATUS_SECONDS = 60.0
 _HTTP_STATUS = re.compile(
     r"(?:\bHTTP(?:/[\d.]+)?[ :]+|\breturned error: |\bstatus code: )([45]\d\d)\b",
     re.IGNORECASE,
@@ -1052,6 +1053,10 @@ def _human_check_detail(raw: str) -> str:
     return _CHECK_DETAIL_LABELS.get(key, key.lower().replace("_", " ") if key else "")
 
 
+def pending_check_reason(name: str, state: str) -> str:
+    return f"check {name!r} is {state}"
+
+
 def _classify_check(item: _RollupItem) -> tuple[Literal["ok", "pending", "failed"], str, PrCheck]:
     """Normalize a GitHub CheckRun or StatusContext rollup entry into `(kind, reason, check)`."""
     name = (item.name or item.context or "check").strip() or "check"
@@ -1062,7 +1067,7 @@ def _classify_check(item: _RollupItem) -> tuple[Literal["ok", "pending", "failed
         raw = status or check_state
         return (
             "pending",
-            f"check {name!r} is {raw}",
+            pending_check_reason(name, raw),
             PrCheck(name=name, status="pending", detail=_human_check_detail(raw)),
         )
     if status:
@@ -1144,7 +1149,7 @@ def _collect_required_check_reasons(
         if bucket == "pending":
             raw = check.state or "PENDING"
             checks.append(PrCheck(name=name, status="pending", detail=_human_check_detail(raw)))
-            msg = f"check {check.name!r} is {raw}"
+            msg = pending_check_reason(name, raw)
             if msg not in pending_reasons:
                 pending_reasons.append(msg)
         else:
@@ -1305,13 +1310,56 @@ def _eval_pr_readiness(
     return readiness
 
 
+def _is_idle_pending_status(pr: _PrView, readiness: PrReadiness, *, after_update: bool) -> bool:
+    """Return True when only StatusContext entry(s) remain pending and no CheckRun is active."""
+    if after_update or not readiness.pending:
+        return False
+    if (pr.mergeable or "").strip().upper() == "UNKNOWN":
+        return False
+    if (pr.mergeStateStatus or "").strip().upper() == "UNKNOWN":
+        return False
+    has_pending_status = False
+    for item in pr.statusCheckRollup or ():
+        status = (item.status or "").upper()
+        if status in _PENDING_STATUSES:
+            return False
+        state = (item.state or "").upper()
+        if state == "EXPECTED":
+            return False
+        if not status and state == "PENDING":
+            has_pending_status = True
+    return has_pending_status
+
+
+def _next_idle_window(
+    readiness: PrReadiness,
+    *,
+    idle_pending: bool,
+    prev_sig: tuple[str, tuple[str, ...], tuple[PrCheck, ...]] | None,
+    prev_end: float | None,
+    now: float,
+) -> tuple[tuple[str, tuple[str, ...], tuple[PrCheck, ...]] | None, float | None, bool]:
+    if not idle_pending:
+        return None, None, False
+    sig = (readiness.head_sha, readiness.reasons, readiness.checks)
+    if sig != prev_sig or prev_end is None:
+        return sig, now + _IDLE_PENDING_STATUS_SECONDS, False
+    return sig, prev_end, now >= prev_end
+
+
+def _poll_readiness(
+    checkout: Path, head: str, pr_number: int | None = None, *, after_update: bool = False
+) -> tuple[PrReadiness, bool]:
+    view = _view_pr(checkout, pr_number)
+    readiness = _eval_pr_readiness(checkout, view, head, after_update=after_update)
+    return readiness, _is_idle_pending_status(view, readiness, after_update=after_update)
+
+
 def pr_readiness(
     checkout: Path, head: str, pr_number: int | None = None, *, after_update: bool = False
 ) -> PrReadiness:
     """Inspect PR state, head SHA, mergeability, and checks via `gh pr view`."""
-    return _eval_pr_readiness(
-        checkout, _view_pr(checkout, pr_number), head, after_update=after_update
-    )
+    return _poll_readiness(checkout, head, pr_number=pr_number, after_update=after_update)[0]
 
 
 def wait_for_readiness(
@@ -1332,27 +1380,54 @@ def wait_for_readiness(
     deadline = min(_retry.deadline.get(), now + timeout_seconds)
     registration_end = now + _CHECK_REGISTRATION_SECONDS if after_update else now
     with _retry.stop_check.set(check_stop), _retry.deadline.set(deadline):
-        readiness = pr_readiness(checkout, head, pr_number=pr_number, after_update=after_update)
+        readiness, idle_pending = _poll_readiness(
+            checkout, head, pr_number=pr_number, after_update=after_update
+        )
+        idle_sig, idle_end, _ = _next_idle_window(
+            readiness,
+            idle_pending=idle_pending,
+            prev_sig=None,
+            prev_end=None,
+            now=time.monotonic(),
+        )
         while readiness.pending:
             now = time.monotonic()
             if now >= deadline:
                 break
-            # Re-evaluate ambiguous BLOCKED once the registration window closes.
-            wake = min(deadline, registration_end) if now < registration_end else deadline
-            _retry.interruptible_sleep(min(max(0.0, poll_seconds), wake - now), check_stop)
-            if time.monotonic() >= deadline:
+            # Re-evaluate ambiguous BLOCKED once registration closes, or parked status contexts
+            # once no CheckRuns are active and the pending status stops changing.
+            candidates = [deadline]
+            if now < registration_end:
+                candidates.append(registration_end)
+            if idle_end is not None:
+                candidates.append(idle_end)
+            wake = min(candidates)
+            _retry.interruptible_sleep(
+                min(max(0.0, poll_seconds), max(0.0, wake - now)), check_stop
+            )
+            now = time.monotonic()
+            if now >= deadline:
                 break
             try:
-                readiness = pr_readiness(
+                readiness, idle_pending = _poll_readiness(
                     checkout,
                     head,
                     pr_number=pr_number,
-                    after_update=time.monotonic() < registration_end,
+                    after_update=now < registration_end,
                 )
             except _TransientGitHubError:
                 if time.monotonic() < deadline:
                     raise
                 break
+            idle_sig, idle_end, settled = _next_idle_window(
+                readiness,
+                idle_pending=idle_pending,
+                prev_sig=idle_sig,
+                prev_end=idle_end,
+                now=time.monotonic(),
+            )
+            if settled:
+                return readiness.model_copy(update={"pending": False})
         return readiness
 
 

@@ -630,6 +630,11 @@ def _blocked_bullets(
         )
         noun = "CI check" if len(failed_names) == 1 else "CI checks"
         bullets.append(f"{noun} {_format_check_names(failed_names)} failed{suffix}.")
+    pending_names = [c.name for c in readiness.checks if c.status == "pending" and c.required]
+    if pending_names:
+        noun = "CI check" if len(pending_names) == 1 else "CI checks"
+        verb = "is" if len(pending_names) == 1 else "are"
+        bullets.append(f"{noun} {_format_check_names(pending_names)} {verb} still pending.")
     for blocker in readiness.blockers:
         bullets.append(blocker)
     open_req = state.open_required_pr_comments()
@@ -637,8 +642,9 @@ def _blocked_bullets(
         verb = "needs" if len(open_req) == 1 else "need"
         bullets.append(f"{_plural(len(open_req), 'open review comment')} still {verb} a reply.")
     if cause.kind == "readiness_changed":
+        covered = {github.pending_check_reason(name, "PENDING") for name in pending_names}
         for detail in cause.details:
-            if detail not in bullets:
+            if detail not in bullets and detail not in covered:
                 bullets.append(detail)
     return bullets
 

@@ -3712,6 +3712,28 @@ def test_ask_pr_decision_plain_english_summary_and_title(
     assert pending_r.pending is True and pending_r.blockers == ()
     assert not any("mergeStateStatus" in r for r in pending_r.reasons)
 
+    parked = pending_r.model_copy(
+        update={
+            "pending": False,
+            "checks": (github.PrCheck(name="policy", status="pending"),),
+            "reasons": ("check 'policy' is PENDING",),
+        }
+    )
+    blocked_pr = pr.update_current(
+        readiness=parked,
+        merge=MergeResult(
+            status="readiness_changed",
+            pr_number=42,
+            head_sha=head,
+            reasons=(*parked.reasons, "Other blocker"),
+        ),
+    )
+    blocked = coding_waits.ask_pr_decision(
+        ShipState(input=ShipInput(checkout=repo, difficulty="low", pr_number=42), pr=blocked_pr)
+    )
+    assert blocked.context and "CI check `policy` is still pending." in blocked.context
+    assert blocked.context.count("policy") == 1 and "Other blocker" in blocked.context
+
     # Latest MERGE approval covering current head must not fall back to an older approval's delta.
     older_head = "0" * 40
     re_ask = ShipState(
@@ -5251,6 +5273,8 @@ def test_ship_pr_retrospective_persists_individual_ratings_and_stays_best_effort
         "fix",
         "replay",
         "merged",
+        "merged_in_turn",
+        "parked",
         "registering",
         "no_poll",
         "refused",
@@ -5265,7 +5289,8 @@ def test_proven_base_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mov
         config={
             "allow_unattended_merge": False,
             "max_auto_resolutions": int(move in ("unexpected_push", "gate_update")),
-            "readiness_timeout_seconds": 0 if move == "no_poll" else 5,
+            "readiness_timeout_seconds": 0 if move == "no_poll" else 300 if move == "parked" else 5,
+            "readiness_poll_seconds": 90 if move == "parked" else 0.01,
         },
     )
     main = tmp_path / "update-main"
@@ -5343,14 +5368,32 @@ def test_proven_base_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mov
                 pending_checks=[],
                 pending_merge_state="BLOCKED",
             )
-        elif move == "merged":
-            # A concurrent merge on an updated head wins as the turn expires.
-            change(merge_failure=[422, {"state": "MERGED", "headRefOid": new, "merges": 1}])
+        elif move == "parked":
+            delays: list[float] = []
             monkeypatch.setattr(
-                coding_ship,
-                "time",
-                SimpleNamespace(time=lambda: time.time() + 3600, monotonic=time.monotonic),
+                coding_github, "time", SimpleNamespace(monotonic=lambda: sum(delays))
             )
+            monkeypatch.setattr(
+                _retry, "interruptible_sleep", lambda delay, stop: delays.append(delay)
+            )
+            change(
+                merge_failure=[
+                    422,
+                    {
+                        "headRefOid": new,
+                        "mergeStateStatus": "BLOCKED",
+                        "checks": [{"context": "policy", "state": "PENDING"}],
+                    },
+                ]
+            )
+        elif move in ("merged", "merged_in_turn"):
+            change(merge_failure=[422, {"state": "MERGED", "headRefOid": new, "merges": 1}])
+            if move == "merged":
+                monkeypatch.setattr(
+                    coding_ship,
+                    "time",
+                    SimpleNamespace(time=lambda: time.time() + 3600, monotonic=time.monotonic),
+                )
         elif move == "retarget":
             change(baseRefName="release")
         elif move not in ("in_turn", "no_poll", "refused"):
@@ -5373,6 +5416,14 @@ def test_proven_base_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mov
             assert json.loads(file.read_text())["state"] == "OPEN"
             return
         done = engine.run(job)
+        if move == "parked":
+            assert done.phase == "waiting" and len(gates) == 2
+            assert done.pending_waits[0].node == "ask_pr_decision"
+            assert "CI check `policy` is still pending." in str(done.pending_waits[0].wait)
+            assert cast(dict[str, Any], done.state)["retries"]["readiness_checks"] == 1
+            assert sum(delays) == 180  # Registration, idle window, then gate refresh.
+            assert json.loads(file.read_text())["merge_attempts"] == 1
+            return
         if move in ("refused", "no_poll"):
             assert done.phase == "waiting" and len(gates) == 1
             assert "merge_attempts" not in json.loads(file.read_text())
@@ -5452,3 +5503,97 @@ def test_retarget_before_update_stops_the_write(
     with pytest.raises(GitHubError, match="branches changed"):
         coding_github.request_base_update(repo, expected, poll_seconds=1, check_stop=lambda: None)
     assert json.loads(gh.read_text())["headRefOid"] == head
+
+
+def test_idle_pending_status_settles_to_merge_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_worktree(tmp_path, "idle-status")
+    head = _git(repo, "rev-parse", "HEAD")
+    parked = [
+        {"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"},
+        {"context": "ready-for-merge", "state": "PENDING"},
+    ]
+    gh = _install_fake_gh(
+        tmp_path / "gh",
+        monkeypatch,
+        _gh_pr_state(61, head, mergeStateStatus="BLOCKED", checks=parked),
+    )
+    delays: list[float] = []
+    monkeypatch.setattr(coding_github, "time", SimpleNamespace(monotonic=lambda: sum(delays)))
+    monkeypatch.setattr(_retry, "interruptible_sleep", lambda delay, stop: delays.append(delay))
+
+    for extra in (
+        {"name": "e2e", "status": "IN_PROGRESS"},
+        {"context": "deploy", "state": "EXPECTED"},
+    ):
+        delays.clear()
+        state = _gh_pr_state(61, head, mergeStateStatus="BLOCKED", checks=[*parked, extra])
+        gh.write_text(json.dumps(state))
+        waiting = wait_for_readiness(
+            repo, head=head, pr_number=61, poll_seconds=90, timeout_seconds=120
+        )
+        assert waiting.pending and sum(delays) == 120
+
+    delays.clear()
+    gh.write_text(
+        json.dumps(
+            _gh_pr_state(
+                61,
+                head,
+                mergeStateStatus="BLOCKED",
+                checks=parked,
+                pending_views=1,
+                pending_merge_state="BLOCKED",
+                pending_checks=[{"context": "other", "state": "PENDING"}],
+            )
+        )
+    )
+    changed = wait_for_readiness(
+        repo, head=head, pr_number=61, poll_seconds=30, timeout_seconds=120
+    )
+    assert not changed.pending and not changed.ready and sum(delays) == 90
+
+    # Parked status routes to merge_gate -> resolve_pr_feedback -> check_readiness -> merge.
+    delays.clear()
+    gh.write_text(json.dumps(_gh_pr_state(61, head, mergeStateStatus="BLOCKED", checks=parked)))
+    seen: list[str] = []
+
+    def handler(ctx: FakeTurnContext) -> None:
+        tool = ctx.active_turn.expects_tool
+        assert tool is not None
+        seen.append(tool)
+        if tool == "submit_gate_decision":
+            if len(seen) == 1:
+                ctx.call_tool(
+                    "submit_gate_decision",
+                    {"decision": "request_changes", "reason": "Apply ready-for-merge label"},
+                )
+            else:
+                ctx.call_tool(
+                    "submit_gate_decision", {"decision": "merge", "reason": "All checks green"}
+                )
+        elif tool == "submit_pr_resolution":
+            passed = [parked[0], {"context": "ready-for-merge", "state": "SUCCESS"}]
+            gh.write_text(
+                json.dumps(_gh_pr_state(61, head, mergeStateStatus="CLEAN", checks=passed))
+            )
+            ctx.call_tool("submit_pr_resolution", {"responses": []})
+        elif tool == "submit_pr_retrospective":
+            _submit_retro(ctx)
+
+    with Engine(
+        state_dir=tmp_path / "st", agent_layer=_fake_al(handler), workflows=_WORKFLOWS
+    ) as eng:
+        cfg = {
+            "allow_unattended_merge": True,
+            "readiness_poll_seconds": 90.0,
+            "readiness_timeout_seconds": 1800.0,
+        }
+        jid = eng.start(
+            "ship", {"checkout": repo, "difficulty": "low", "pr_number": 61, "config": cfg}
+        ).job_id
+        assert eng.run(jid).phase == "completed"
+    assert sum(delays) == 60
+    assert seen[:3] == ["submit_gate_decision", "submit_pr_resolution", "submit_gate_decision"]
+    assert json.loads(gh.read_text())["state"] == "MERGED"

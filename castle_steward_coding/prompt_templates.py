@@ -200,6 +200,7 @@ RESOLVE_PR_FEEDBACK = """
 Address what is keeping PR #{{ pr_number }} from merging (blocking issues, failing checks, or open PR comments).
 
 - If you rerun a failed CI check, confirm it shows queued or in progress before submitting so the next readiness check does not read the stale failure.
+- Follow any repository-specific PR policy defined in the target repo.
 - If the branch has merge conflicts, fetch and merge the PR's base branch rather than rebasing so `{{ head }}` stays an ancestor.
 - For open PR comments listed below: fix valid in-scope bugs and worthwhile nits cleanly without over-engineering; defer out-of-scope, pre-existing, or disproportionate refactors; disagree when a request is wrong or harmful.
 - Do not post PR comments on GitHub — your `submit_pr_resolution` responses are posted automatically.
