@@ -1509,16 +1509,12 @@ def test_structured_warnings_and_turn_errors(tmp_path: Path) -> None:
             if calls["decide"] == 2:
                 ctx.call_tool("request_human_input", {"questions": [{"prompt": "continue?"}]})
                 return FakeTurnOutcome()
-            return FakeTurnOutcome(
-                state="failed",
-                provider_started=True,
-                error="API error 429: Subscription quota exhausted.",
-            )
+            return FakeTurnOutcome(state="failed", error="401", auth_required=True)
         return FakeTurnOutcome()
 
     quota = QuotaSnapshot(
         by_agent={
-            "claude": QuotaReading(status="credentials_unavailable", reason="missing_credentials"),
+            "claude": QuotaReading(status="login_expired"),
             "grok": QuotaReading(status="ok", blocked=True),
         }
     )
@@ -1530,7 +1526,7 @@ def test_structured_warnings_and_turn_errors(tmp_path: Path) -> None:
 
         # Replying replays the agent node; nudge warning must NOT duplicate on replay.
         eng.reply(jid, st_wait.pending_waits[0].wait_id, {"answers": [{"text": "go"}]})
-        with pytest.raises(TurnFailedError, match="429"):
+        with pytest.raises(TurnFailedError, match="401 — run `al codex`"):
             eng.run(jid)
 
         st = eng.inspect(jid)
@@ -1553,7 +1549,7 @@ def test_structured_warnings_and_turn_errors(tmp_path: Path) -> None:
         ]
         assert len(failed_turns) == 1
         assert failed_turns[0].error_kind == ErrorKind.TURN_FAILED
-        assert failed_turns[0].error is not None and "429" in failed_turns[0].error
+        assert failed_turns[0].error == f"401 — run `al codex` in {tmp_path} to sign in"
         assert failed_turns[0].al_invocation_id is not None
 
         db_turn = eng.store.get_latest_turn(jid, failed_turns[0].turn_key)

@@ -111,6 +111,8 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
                 "termination_confirmed": True,
             },
         ),
+        (0, dict(handle="h", invocation_id="i", state="failed", failure_kind="auth_required")),
+        (0, {"schema_version": 1, "results": []}),
         (0, {"handle": "h1", "invocation_id": "inv2"}),  # missing required `state`
     ]
     wait_responses: list[tuple[int, dict[str, Any]]] = [
@@ -243,6 +245,9 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
     )
     assert unpaired is None and unpaired_warn is not None and "cost_usd" in unpaired_warn
     assert calls[-1] == ["al", "-q", "dispatch", "cancel", "inv2"]
+    assert al.inspect(tmp_path, "i").auth_required
+    al.quota(tmp_path)
+    assert calls[-1][-4:] == ["dispatch", "quota", "--timeout", "45s"]
     with pytest.raises(AgentLayerError):
         al.inspect(tmp_path, "inv2")
     assert not responses and not wait_responses

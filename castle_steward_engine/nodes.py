@@ -122,7 +122,7 @@ def _emit_quota_warnings(
         if state[0] == "unavailable":
             _, status, reason = state
             reason_suffix = f" ({reason})" if reason else ""
-            if status == "credentials_unavailable":
+            if status in ("credentials_unavailable", "login_expired"):
                 where = f"in {target_dir}" if target_dir is not None else "in this repository"
                 hint = f" — run `al {agent}` {where} to sign in"
             else:

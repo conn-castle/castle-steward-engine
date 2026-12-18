@@ -735,10 +735,12 @@ def _wait_and_finalize(
             f"Turn {turn_record.turn_key} ({turn_record.al_invocation_id}) "
             "did not confirm termination"
         )
-    turn_error: str | None = None
+    failure_detail = (outcome.error or "").strip()
     error_kind: ErrorKind | None = None
     if final_status != TurnTerminalStatus.COMPLETED:
-        turn_error = (outcome.error or "").strip() or f"Turn ended with status {final_status.value}"
+        if outcome.auth_required:
+            guidance = f"run `al {session.agent.agent}` in {session.workdir_path} to sign in"
+            failure_detail = f"{failure_detail} — {guidance}" if failure_detail else guidance
         error_kind = (
             ErrorKind.CANCELLED
             if final_status == TurnTerminalStatus.CANCELLED
@@ -769,13 +771,13 @@ def _wait_and_finalize(
                 ExecutedTurn(session, turn_record, usage),
                 status=final_status,
                 outcome=TurnOutcome(final_status),
-                error=turn_error,
+                error=failure_detail or f"Turn ended with status {final_status.value}",
                 error_kind=error_kind,
             )
         desired_state = context.store.get_job(context.job_id).desired_state
         if desired_state != DesiredState.ACTIVE:
             raise GraphDrained(drain_reason_for_desired_state(desired_state))
-        detail = f": {outcome.error}" if outcome.error else ""
+        detail = f": {failure_detail}" if failure_detail else ""
         raise TurnFailedError(
             f"Turn {turn_record.turn_key} on node {node_name!r} ended with status "
             f"{str(final_status)!r}{detail}",

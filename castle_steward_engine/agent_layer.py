@@ -75,6 +75,7 @@ class DispatchResult(BaseModel):
     invocation_id: NonBlankStr
     state: NonBlankStr
     error: str | None = None
+    auth_required: bool = False
     termination_confirmed: bool = False
     condition_met: bool | None = None
     usage: TurnUsage | None = None
@@ -220,6 +221,7 @@ class _DispatchResultWire(BaseModel):
     invocation_id: NonBlankStr
     state: NonBlankStr
     error: str | None = None
+    failure_kind: str | None = None
     termination_confirmed: bool = False
     condition_met: bool | None = None
     usage: Any = None
@@ -282,6 +284,7 @@ def _parse_dispatch_result(
         invocation_id=wire.invocation_id,
         state=wire.state,
         error=wire.error,
+        auth_required=wire.failure_kind == "auth_required",
         termination_confirmed=wire.termination_confirmed,
         condition_met=wire.condition_met,
         usage=usage,
@@ -535,7 +538,7 @@ class AgentLayer:
     def quota(self, workdir: Path | None = None) -> QuotaSnapshot:
         """Parse `al -q dispatch quota` JSON telemetry into a `QuotaSnapshot`."""
         proc = self._run(
-            ["dispatch", "quota"],
+            ["dispatch", "quota", "--timeout", "45s"],
             workdir=workdir,
             allow_exit_codes=(EXIT_QUOTA_PARTIAL, EXIT_QUOTA_NONE),
         )

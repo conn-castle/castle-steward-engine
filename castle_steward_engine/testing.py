@@ -52,6 +52,7 @@ class FakeTurnOutcome:
     provider_acceptance_unknown: bool = False
     error: str | None = None
     usage: TurnUsage | None = None
+    auth_required: bool = False
 
 
 @dataclass(frozen=True)
@@ -338,6 +339,7 @@ class FakeAgentLayer:
                 condition_met=True,
                 termination_confirmed=True,
                 error=spec.error,
+                auth_required=spec.auth_required,
                 usage=spec.usage,
             )
 
