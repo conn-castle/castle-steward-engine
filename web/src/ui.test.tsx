@@ -249,6 +249,24 @@ function renderDock(
 }
 
 describe("WaitDock", () => {
+  it("keeps advice separate from the chosen answer in the dock and history", () => {
+    const wait: QuestionsWait = { type: "questions", questions: [{
+      prompt: "Report frequency?",
+      options: [
+        { id: "daily", label: "Daily", pros: ["Quiet"], cons: ["Delayed"] },
+        { id: "live", label: "Live", pros: ["Timely"], cons: ["Noisy"] },
+      ],
+      recommendation: { option_id: "daily", rationale: "Reports can wait." },
+    }] };
+    const event = { job_id: baseWaitJob.job_id, wait_id: "w", node: "implement", ts: baseWaitJob.created_at };
+    renderDock({ ...baseWaitJob, pending_waits: [{ ...event, opened_at: event.ts, wait }] });
+    expect(screen.getByRole<HTMLInputElement>("radio", { name: /Daily.*Recommended/ }).checked).toBe(false);
+    render(<TimelineThread job={baseWaitJob} nodeFilter={null} eventsTruncated={false} onViewArtifact={vi.fn()}
+      events={[{ ...event, seq: 1, type: "wait_opened", wait },
+        { ...event, seq: 2, type: "reply_recorded", reply: { type: "questions", answers: [{ choice: "live" }] } }]} />);
+    for (const text of ["Quiet", "Delayed", "Reports can wait."]) expect(screen.getAllByText(text)).toHaveLength(2);
+  });
+
   it("renders escalation badge, artifact ref button, and validates required choice note", () => {
     const job: JobStatus = {
       ...baseWaitJob,

@@ -278,7 +278,7 @@ def pr_retrospective_prompt(item: PrRetrospectiveItem, rubric: str) -> str:
 
 
 def gatekeeper_prompt(state: WorkflowState, wait: Wait) -> str:
-    request_json = wait.model_dump_json(indent=2, exclude_none=True)
+    request_json = wait.model_dump_json(indent=2, exclude_none=True, exclude_defaults=True)
     if isinstance(wait, waits.QuestionsWait):
         return _render(tpl.GATEKEEPER_QUESTIONS, request_json=request_json)
     if isinstance(wait, waits.HtmlReviewWait):

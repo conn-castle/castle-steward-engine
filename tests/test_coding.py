@@ -5556,6 +5556,8 @@ def test_coding_wait_gatekeeper_reviews_questions_and_html_waits(tmp_path: Path)
             "Pick a layout?" in gate_calls[0][1]
             and "Do not inspect repository files" in gate_calls[0][1]
         )
+        for field in ("links", "stats", "meta", "details", "is_escalation"):
+            assert f'"{field}"' not in gate_calls[0][1]
         assert gate_calls[0][0].agent in ("codex", "antigravity")
         assert gate_calls[0][0].agent != coder_agent
         eng.reply(jid, p1.pending_waits[0].wait_id, {"answers": [{"text": "Compact"}]})
@@ -5563,7 +5565,7 @@ def test_coding_wait_gatekeeper_reviews_questions_and_html_waits(tmp_path: Path)
         p2 = eng.run(jid)
         assert p2.phase == "waiting" and len(gate_calls) == 2
         assert str(preview) in gate_calls[1][1] and "Check mobile layout" in gate_calls[1][1]
-        assert '"type": "html_review"' in gate_calls[1][1] and '"type": "file"' in gate_calls[1][1]
+        assert '"page"' in gate_calls[1][1] and '"path"' in gate_calls[1][1]
         assert gate_calls[1][0].agent in ("codex", "antigravity")
         assert gate_calls[1][0].agent != coder_agent
         eng.reply(jid, p2.pending_waits[0].wait_id, {"approved": True})

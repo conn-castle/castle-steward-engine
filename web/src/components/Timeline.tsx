@@ -28,7 +28,7 @@ import type {
   Wait,
 } from "../types";
 import { Markdown } from "./Markdown";
-import { ExtLinkIcon, isWaitLink, RefItem, RefList, WarnIcon } from "./Shared";
+import { DecisionOptions, ExtLinkIcon, isWaitLink, RefItem, RefList, WarnIcon } from "./Shared";
 
 const STEP_ICONS: Record<string, string> = {
   done: "\u2713",
@@ -548,6 +548,7 @@ function TimelineRow({
                   {w.questions[0].context && (
                     <Markdown text={w.questions[0].context} className="bubble-detail" />
                   )}
+                  <DecisionOptions question={w.questions[0]} />
                 </>
               ) : (
                 <>
@@ -557,6 +558,7 @@ function TimelineRow({
                       <li key={idx} className="bubble-question-item">
                         <Markdown text={q.prompt} />
                         {q.context && <Markdown text={q.context} className="bubble-detail" />}
+                        <DecisionOptions question={q} />
                       </li>
                     ))}
                   </ol>

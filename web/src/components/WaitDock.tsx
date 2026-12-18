@@ -13,7 +13,7 @@ import type {
 } from "../types";
 import type { DeviceInfo, QuestionDraft, WaitDraft } from "../view-types";
 import { BreakableText, Markdown } from "./Markdown";
-import { ExtLinkIcon, RefItem, RefList } from "./Shared";
+import { ExtLinkIcon, OptionContent, RefItem, RefList } from "./Shared";
 
 const EMPTY_QUESTION_DRAFT: QuestionDraft = { mode: null, choice: "", text: "" };
 
@@ -327,10 +327,7 @@ export function WaitDock({
                     })
                   }
                 />
-                <span>
-                  {o.label}
-                  {o.note === "required" ? " (note required)" : ""}
-                </span>
+                <OptionContent option={o} question={q} interactive />
               </label>
             ))}
             {allowOther && (
