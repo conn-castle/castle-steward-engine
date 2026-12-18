@@ -27,15 +27,7 @@ from castle_steward_engine.errors import (
 from castle_steward_engine.events import TurnUsage
 from castle_steward_engine.waits import NonBlankStr
 from castle_steward_engine.workflow import (
-    AgentLayerEntry as AgentLayerEntry,
-)
-from castle_steward_engine.workflow import (
-    AgentLayerShow as AgentLayerShow,
-)
-from castle_steward_engine.workflow import (
-    AgentLayerUserConfig as AgentLayerUserConfig,
-)
-from castle_steward_engine.workflow import (
+    AgentLayerShow,
     AgentPricing,
     AgentSpec,
     AvailableAgent,
@@ -501,8 +493,6 @@ class AgentLayer:
             raise AgentLayerError(
                 f"{exc} {hint}", returncode=exc.returncode, stdout=exc.stdout, stderr=exc.stderr
             ) from exc
-        except OSError as exc:
-            raise AgentLayerError(f"Cannot run al show --json: {exc}. {hint}") from exc
         try:
             return AgentLayerShow.model_validate_json(proc.stdout, strict=True)
         except ValidationError as exc:

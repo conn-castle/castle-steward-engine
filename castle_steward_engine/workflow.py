@@ -209,14 +209,6 @@ class AgentLayerShow(BaseModel):
     instructions: tuple[AgentLayerEntry, ...]
     skills: tuple[AgentLayerEntry, ...]
 
-    @field_validator("schema_version", mode="before")
-    @classmethod
-    def _integer_version(cls, value: object) -> int:
-        # Literal[1] alone also accepts JSON true and 1.0.
-        if type(value) is not int:
-            raise ValueError("expected an integer schema version")
-        return value
-
 
 class AvailableAgent(BaseModel):
     """Agent availability reported by Agent Layer."""

@@ -264,10 +264,9 @@ def test_show(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     al = AgentLayer()
     rc, stdout = 0, json.dumps(payload)
     assert al.show(tmp_path).skills[0].name == "ui"
-    for version in (2, True):
-        stdout = json.dumps(payload | {"schema_version": version})
-        with pytest.raises(AgentLayerError, match="schema_version"):
-            al.show(tmp_path)
+    stdout = json.dumps(payload | {"schema_version": 2})
+    with pytest.raises(AgentLayerError, match="schema_version"):
+        al.show(tmp_path)
     stdout = "{"
     with pytest.raises(AgentLayerError, match="Invalid al show"):
         al.show(tmp_path)

@@ -29,7 +29,6 @@ from castle_steward_coding.roles import (
     setup_of,
 )
 from castle_steward_engine import (
-    AgentLayerEntry,
     AgentLayerShow,
     AgentSpec,
     AvailableAgent,
@@ -82,25 +81,15 @@ def _require_agent_layer_setup(
     problems: list[str] = []
     if show.user_config.status != "active":
         problems.append("enable Agent Layer User Config")
-
-    def require_active(
-        name: str, entries: tuple[AgentLayerEntry, ...], *, instruction: bool
-    ) -> None:
-        matches = [entry for entry in entries if entry.name == name]
-        if any(e.status == "active" and (not instruction or e.scope == "user") for e in matches):
-            return
-        found = ", ".join(f"{e.scope} {e.status}" for e in matches) or "missing"
-        kind = "user instruction" if instruction else "skill"
-        problems.append(f"required active {kind} {name}: {found}")
-
-    for name in REQUIRED_USER_INSTRUCTIONS:
-        require_active(name, show.instructions, instruction=True)
-    skills = {REQUIRED_SKILL}
-    for _, allowed in allowed_skills.items():
-        if allowed is not None:
-            skills.update(allowed)
-    for name in sorted(skills):
-        require_active(name, show.skills, instruction=False)
+    skills = {REQUIRED_SKILL}.union(*(allowed or () for _, allowed in allowed_skills.items()))
+    required = [("user instruction", n, show.instructions) for n in REQUIRED_USER_INSTRUCTIONS]
+    required += [("skill", n, show.skills) for n in sorted(skills)]
+    for kind, name, entries in required:
+        matches = [e for e in entries if e.name == name]
+        ok = any(e.status == "active" and (kind == "skill" or e.scope == "user") for e in matches)
+        if not ok:
+            found = ", ".join(f"{e.scope} {e.status}" for e in matches) or "missing"
+            problems.append(f"required active {kind} {name}: {found}")
     if problems:
         raise ValueError(
             f"Agent Layer preflight failed in {checkout} "
