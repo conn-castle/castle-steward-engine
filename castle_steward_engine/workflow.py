@@ -181,6 +181,35 @@ class AgentPricing(BaseModel):
     reason: str | None = None
 
 
+class AgentLayerUserConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    path: str | None = None
+    status: NonBlankStr
+
+
+class AgentLayerEntry(BaseModel):
+    """An instruction or skill reported by Agent Layer, including inactive copies."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    name: NonBlankStr
+    scope: NonBlankStr
+    source: NonBlankStr
+    status: NonBlankStr
+
+
+class AgentLayerInspect(BaseModel):
+    """Effective configuration reported by `al inspect --json`."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    schema_version: Literal[1]
+    user_config: AgentLayerUserConfig
+    instructions: tuple[AgentLayerEntry, ...]
+    skills: tuple[AgentLayerEntry, ...]
+
+
 class AvailableAgent(BaseModel):
     """Agent availability reported by Agent Layer."""
 
@@ -266,6 +295,7 @@ class JobInfo:
 
     job_id: UUID
     artifacts_dir: Path
+    _inspect_fn: Callable[[Path], AgentLayerInspect] = field(repr=False, compare=False)
     _options_fn: Callable[[Path | None], dict[str, AvailableAgent]] = field(
         repr=False, compare=False
     )
@@ -283,6 +313,10 @@ class JobInfo:
 
     # Original start time of the serialized step, including on replay.
     step_started_at: datetime | None = None
+
+    def agent_layer_inspect(self, workdir: Path) -> AgentLayerInspect:
+        """Inspect Agent Layer configuration in the given checkout."""
+        return self._inspect_fn(workdir)
 
     def available_agents(self, workdir: Path | None = None) -> dict[str, AvailableAgent]:
         """Return available agents reported by Agent Layer for `workdir`."""

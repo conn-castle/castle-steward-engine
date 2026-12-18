@@ -28,6 +28,7 @@ from castle_steward_coding.roles import (
     setup_of,
 )
 from castle_steward_engine import (
+    AgentLayerInspect,
     AgentSpec,
     AvailableAgent,
     Graph,
@@ -38,6 +39,9 @@ from castle_steward_engine import (
     WaitGatekeeper,
     resolve_agent,
 )
+
+REQUIRED_USER_INSTRUCTIONS = ("rules.md", "rules-personal.md")
+REQUIRED_SKILL = "playwright"
 
 
 def require_session_skills(
@@ -69,11 +73,39 @@ def _require_ignored_mirror(checkout: Path, config: models.CodingConfig, job: Jo
     )
 
 
-def prepare_checkout_and_available(
-    checkout: Path, job: JobInfo
-) -> tuple[Path, dict[str, AvailableAgent]]:
-    verified_checkout = github.verify_checkout_root(checkout)
-    return verified_checkout, job.available_agents(verified_checkout)
+def _require_agent_layer_setup(
+    checkout: Path, report: AgentLayerInspect, allowed_skills: models.RoleSkills
+) -> None:
+    problems: list[str] = []
+    if report.user_config.status != "active":
+        problems.append("enable Agent Layer User Config")
+    skills = {REQUIRED_SKILL}.union(*(allowed or () for _, allowed in allowed_skills.items()))
+    required = [("user instruction", n, report.instructions) for n in REQUIRED_USER_INSTRUCTIONS]
+    required += [("skill", n, report.skills) for n in sorted(skills)]
+    for kind, name, entries in required:
+        matches = [e for e in entries if e.name == name]
+        ok = any(
+            e.status == "active"
+            and (e.scope == "user" or (kind == "skill" and e.scope == "project"))
+            for e in matches
+        )
+        if not ok:
+            found = ", ".join(f"{e.scope} {e.status}" for e in matches) or "missing"
+            problems.append(f"required active {kind} {name}: {found}")
+    if problems:
+        path = (report.user_config.path or "").strip()
+        location = f", {path}" if path else ""
+        raise ValueError(
+            f"Agent Layer preflight failed in {checkout} "
+            f"(user_config.status={report.user_config.status}{location}): " + "; ".join(problems)
+        )
+
+
+def checked_available_agents(
+    checkout: Path, job: JobInfo, config: models.CodingConfig
+) -> dict[str, AvailableAgent]:
+    _require_agent_layer_setup(checkout, job.agent_layer_inspect(checkout), config.allowed_skills)
+    return job.available_agents(checkout)
 
 
 def _resolve_config(
@@ -83,7 +115,12 @@ def _resolve_config(
     config = (
         state.input.config.apply_to(base_config) if state.input.config is not None else base_config
     )
-    checkout, available = prepare_checkout_and_available(state.input.checkout, job)
+    checkout = github.verify_checkout_root(state.input.checkout)
+    if isinstance(state, models.ShipState):
+        worktree.require_safe_worktree(checkout)
+        job.claim_target_path(checkout)
+        job.sync_worktree_if_unsynced(checkout)
+    available = checked_available_agents(checkout, job, config)
     # Check every potential selection before quota routing or best-effort evaluation.
     profiles = () if state.is_manual_setup() else config.routing.profiles
     raters = retrospective.RATERS if isinstance(state, models.ShipStateBase) else ()
@@ -202,9 +239,6 @@ def step_resolve_code_and_ship_setup(state: models.CodeState, job: JobInfo) -> d
 
 def step_resolve_ship_setup(state: models.ShipState, job: JobInfo) -> dict[str, Any]:
     checkout, config, available = _resolve_config(state, job)
-    worktree.require_safe_worktree(checkout)
-    job.claim_target_path(checkout)
-    job.sync_worktree_if_unsynced(checkout)
     _require_ignored_mirror(checkout, config, job)
     head = github.head_sha(checkout)
     probed = github.probe_ship_pr(checkout, expected_head=head, expected_pr=state.input.pr_number)
@@ -253,6 +287,9 @@ def _step_prepare_worktree(
         if require_mirror:
             job.sync_worktree_if_unsynced(checkout)
             _require_ignored_mirror(checkout, setup_of(state).config, job)
+        _require_agent_layer_setup(
+            checkout, job.agent_layer_inspect(checkout), setup_of(state).config.allowed_skills
+        )
     else:
         if state.is_manual_setup():
             _require_matching_branch(checkout, state.coordination.branch_name)

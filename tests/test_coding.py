@@ -118,13 +118,17 @@ from castle_steward_engine import (
     waits,
 )
 from castle_steward_engine.mcp_server import SessionToolHost
-from castle_steward_engine.testing import FakeAgentLayer, FakeTurnContext, FakeTurnOutcome
+from castle_steward_engine.testing import (
+    FakeAgentLayer,
+    FakeTurnContext,
+    FakeTurnOutcome,
+)
 from tests.conftest import commit as _commit
+from tests.conftest import fake_inspect, priced_agent
 from tests.conftest import git as _git
 from tests.conftest import init_repo as _init_repo
 from tests.conftest import init_repo_with_origin as _init_repo_with_origin
 from tests.conftest import init_worktree as _init_worktree
-from tests.conftest import priced_agent
 
 pytestmark = pytest.mark.usefixtures("isolate_git_env")
 _ASSESS_LOW: dict[str, Any] = {
@@ -161,12 +165,14 @@ _WORKFLOWS = {
 def _fake_al(
     handler: Any,
     *,
+    project_skills: tuple[str, ...] = (),
     available_agents: dict[str, AvailableAgent] | None = None,
     quota: QuotaSnapshot | Callable[[Path | None], QuotaSnapshot] | None = None,
 ) -> FakeAgentLayer:
     return FakeAgentLayer(
         _WORKFLOWS,
         handler,
+        inspect=fake_inspect(*project_skills),
         available_agents=_AGENTS_WITH_SKILLS if available_agents is None else available_agents,
         quota=quota,
     )
@@ -1843,6 +1849,12 @@ def test_ship_workflow_flows_resume_and_fail_fast_setup(
         ctx.call_tool(t, {"decision": "merge", "reason": "ok"})
 
     al_skip = _fake_al(h_skip)
+
+    def inspect_synced(path: Path) -> Any:
+        assert al_skip.synced_workdirs == [path] == [r_open]
+        return fake_inspect()
+
+    monkeypatch.setattr(al_skip, "inspect_config", inspect_synced)
     write_artifact = coding_ship.atomic_write_text
     mirrored_writes: list[Path] = []
 
@@ -3274,6 +3286,44 @@ def test_human_code_review_request_changes_cap_and_zero_commit_loop(tmp_path: Pa
         ]
 
 
+def test_agent_layer_preflight(tmp_path: Path) -> None:
+    repo = _init_worktree(tmp_path, "preflight", gitignore_path=None)
+    base = fake_inspect("lint")
+    rules, personal = base.instructions
+    project = rules.model_copy(update={"scope": "project"})
+    shadowed = rules.model_copy(update={"status": "shadowed"})
+    excluded = rules.model_copy(update={"status": "excluded"})
+    without_skills = tuple(e.model_copy(update={"status": "excluded"}) for e in base.skills)
+    cases: list[tuple[dict[str, Any], str]] = [
+        ({"instructions": (rules,)}, "rules-personal.md: missing"),
+        (
+            {"instructions": (project, shadowed, personal)},
+            "rules.md: project active, user shadowed",
+        ),
+        ({"instructions": (excluded, personal)}, "rules.md: user excluded"),
+        ({"instructions": (project, personal)}, "rules.md: project active"),
+        ({"skills": ()}, "lint: missing.*playwright: missing"),
+        ({"skills": without_skills}, "lint: project excluded.*playwright: user excluded"),
+    ]
+    for status in ("missing", "disabled_by_env", "disabled_by_project"):
+        config = base.user_config.model_copy(update={"status": status, "path": None})
+        cases.append(
+            (
+                {"user_config": config},
+                rf"user_config.status={status}\): enable Agent Layer User Config",
+            )
+        )
+    job = _base_input(repo, config={"allowed_skills": {"reviewer": ["lint"]}})
+    for i, (changes, pattern) in enumerate(cases):
+        al = FakeAgentLayer(_WORKFLOWS, Mock(), inspect=base.model_copy(update=changes))
+        with (
+            Engine(state_dir=tmp_path / str(i), agent_layer=al, workflows=_WORKFLOWS) as eng,
+            pytest.raises(ValueError, match=pattern),
+        ):
+            eng.run(eng.start("code", job).job_id)
+        assert not al.calls
+
+
 @pytest.mark.parametrize("ship", [False, True])
 def test_resolve_setup_requires_a_routable_team(tmp_path: Path, ship: bool) -> None:
     repo = _init_repo(tmp_path)
@@ -3285,6 +3335,7 @@ def test_resolve_setup_requires_a_routable_team(tmp_path: Path, ship: bool) -> N
     state_type = CodeAndShipState if ship else CodeState
     state = state_type(input=CodeInput(task="Add feature", checkout=repo))
     job = Mock()
+    job.agent_layer_inspect.return_value = fake_inspect()
     agents = {n: a for n, a in _AGENTS_WITH_SKILLS.items() if n != "muse"}
     job.available_agents.return_value = agents
     blocked = QuotaReading(blocked=True, status="unavailable", reason="missing_credentials")
@@ -3339,7 +3390,9 @@ def test_role_skills_validation_routing_and_fail_fast(
     quota = QuotaSnapshot(
         by_agent={"muse": QuotaReading(status="unavailable", reason="timeout", blocked=False)}
     )
-    al_sc = _fake_al(handler, available_agents=no_sec, quota=quota)
+    al_sc = _fake_al(
+        handler, project_skills=("s0", "s1", "s2"), available_agents=no_sec, quota=quota
+    )
     cfg = {"allowed_skills": {"orchestrator": ["s0"], "coder": ["s1", "s2"], "reviewer": []}}
     with Engine(state_dir=tmp_path / "sc", agent_layer=al_sc, workflows=_WORKFLOWS) as eng:
         jid = eng.start("code", _base_input(repo, config=cfg)).job_id
@@ -3374,7 +3427,7 @@ def test_role_skills_validation_routing_and_fail_fast(
         )
     )
     for name, agents, allowed_skills, pattern in fail_cases:
-        al_f = _fake_al(handler, available_agents=agents)
+        al_f = _fake_al(handler, project_skills=("s1",), available_agents=agents)
         with (
             Engine(state_dir=tmp_path / f"f-{name}", agent_layer=al_f, workflows=_WORKFLOWS) as eng,
             pytest.raises(ValueError, match=pattern),
@@ -4824,6 +4877,8 @@ def test_worktree_creation_from_dirty_main_and_merge_cleanup(
         return base(ctx)
 
     al = _fake_al(handler)
+    inspections = Mock(wraps=al.inspect_config)
+    monkeypatch.setattr(al, "inspect_config", inspections)
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
         cfg = {"allow_unattended_merge": True, "require_human_code_review": True}
         jid = eng.start("code-and-ship", _base_input(repo, config=cfg)).job_id
@@ -4834,6 +4889,7 @@ def test_worktree_creation_from_dirty_main_and_merge_cleanup(
         assert expected_wt.exists() is crash_after_add
 
         paused = eng.run(jid)
+        inspections.assert_called_with(expected_wt)
         assert paused.phase == "waiting" and paused.target_path == str(expected_wt)
         assert list(expected_wt.parent.iterdir()) == [expected_wt]
         assert isinstance(paused.diff, waits.CommitDiff) and paused.diff.repo == expected_wt
@@ -5137,6 +5193,7 @@ def test_manual_setup_runs_exact_team_without_coordination_or_substitution(
 
     al = _fake_al(
         _make_coding_handler(repo, gh_file=gh_file),
+        project_skills=("s0", "s1"),
         quota=lambda _wd: quota,
     )
     with Engine(state_dir=tmp_path / "st-manual", agent_layer=al, workflows=_WORKFLOWS) as eng:

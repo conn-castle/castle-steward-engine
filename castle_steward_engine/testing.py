@@ -32,6 +32,7 @@ from castle_steward_engine.mcp_server import (
     ToolCallResult,
 )
 from castle_steward_engine.workflow import (
+    AgentLayerInspect,
     AgentPricing,
     AgentSpec,
     AvailableAgent,
@@ -106,6 +107,7 @@ class FakeAgentLayer:
         workflows: dict[str, Workflow],
         handler: Callable[[FakeTurnContext], FakeTurnOutcome | str | None],
         *,
+        inspect: AgentLayerInspect | Callable[[Path], AgentLayerInspect] | None = None,
         available_agents: dict[str, AvailableAgent] | None = None,
         quota: QuotaSnapshot | Callable[[Path | None], QuotaSnapshot] | None = None,
         crash_before_launch: Callable[[str, bool], bool] | None = None,
@@ -130,6 +132,7 @@ class FakeAgentLayer:
                 for name, model in (("codex", "gpt-test"), ("claude", "opus-test"))
             }
         )
+        self._inspect = inspect
         self._quota = quota
         self._crash_before_launch = crash_before_launch
         self._crash_after_launch = crash_after_launch
@@ -162,6 +165,11 @@ class FakeAgentLayer:
     def sync_if_unsynced(self, workdir: Path) -> None:
         with self._lock:
             self.synced_workdirs.append(workdir)
+
+    def inspect_config(self, workdir: Path) -> AgentLayerInspect:
+        if self._inspect is None:
+            raise AssertionError("Configure an inspection report with inspect=")
+        return self._inspect(workdir) if callable(self._inspect) else self._inspect
 
     def options(self, workdir: Path | None = None) -> dict[str, AvailableAgent]:
         return dict(self._available)

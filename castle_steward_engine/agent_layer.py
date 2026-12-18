@@ -27,6 +27,7 @@ from castle_steward_engine.errors import (
 from castle_steward_engine.events import TurnUsage
 from castle_steward_engine.waits import NonBlankStr
 from castle_steward_engine.workflow import (
+    AgentLayerInspect,
     AgentPricing,
     AgentSpec,
     AvailableAgent,
@@ -90,6 +91,8 @@ class AgentLayerClient(Protocol):
     """Protocol implemented by `AgentLayer` and in-process test doubles."""
 
     def sync_if_unsynced(self, workdir: Path) -> None: ...
+
+    def inspect_config(self, workdir: Path) -> AgentLayerInspect: ...
 
     def options(self, workdir: Path | None = None) -> dict[str, AvailableAgent]: ...
 
@@ -481,6 +484,24 @@ class AgentLayer:
 
     def sync_if_unsynced(self, workdir: Path) -> None:
         self._run(["sync", "--if-unsynced"], workdir=workdir)
+
+    def inspect_config(self, workdir: Path) -> AgentLayerInspect:
+        hint = f"Check Agent Layer configuration in {workdir} and upgrade Agent Layer if needed."
+        try:
+            proc = self._run(["inspect", "--json"], workdir=workdir)
+        except AgentLayerError as exc:
+            raise AgentLayerError(
+                f"{exc} {hint}", returncode=exc.returncode, stdout=exc.stdout, stderr=exc.stderr
+            ) from exc
+        try:
+            return AgentLayerInspect.model_validate_json(proc.stdout, strict=True)
+        except ValidationError as exc:
+            raise AgentLayerError(
+                f"Invalid al inspect --json payload: {exc}. {hint}",
+                returncode=proc.returncode,
+                stdout=proc.stdout,
+                stderr=proc.stderr,
+            ) from exc
 
     def options(self, workdir: Path | None = None) -> dict[str, AvailableAgent]:
         proc = self._run(["dispatch", "options"], workdir=workdir)

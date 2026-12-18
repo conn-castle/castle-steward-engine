@@ -213,6 +213,7 @@ def _job_info(runtime: Runtime[RunContext], node_name: str) -> JobInfo:
     return JobInfo(
         job_id=context.job_id,
         artifacts_dir=context.artifacts_dir,
+        _inspect_fn=context.agent_layer.inspect_config,
         _options_fn=context.agent_layer.options,
         _quota_fn=_quota_with_warnings,
         _check_stop_fn=lambda: _raise_if_draining(runtime),

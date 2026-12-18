@@ -17,6 +17,7 @@ from castle_steward_coding.single_agent import (
     assign_single_agent,
 )
 from castle_steward_engine import (
+    AgentLayerError,
     AgentSpec,
     AvailableAgent,
     Engine,
@@ -26,8 +27,8 @@ from castle_steward_engine import (
 )
 from castle_steward_engine.testing import FakeAgentLayer, FakeTurnContext
 from tests.conftest import commit as _commit
+from tests.conftest import fake_inspect, priced_agent
 from tests.conftest import init_repo as _init_repo
-from tests.conftest import priced_agent
 
 pytestmark = pytest.mark.usefixtures("isolate_git_env")
 
@@ -90,7 +91,7 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
             _commit(repo, "feat.py", f"v = {commits}\n", f"feat-{commits}")
             assert not ctx.call_tool("check_done", {}).is_error
 
-    al = FakeAgentLayer(workflows, handler, available_agents=_CODEX_ONLY)
+    al = FakeAgentLayer(workflows, handler, inspect=fake_inspect(), available_agents=_CODEX_ONLY)
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=workflows) as eng:
         jid = eng.start(
             "single-agent-code",
@@ -112,16 +113,33 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
     assert not (repo / ".agent-layer/worktrees").exists()
 
     job_in = {"task": "Add feature", "checkout": repo, "agent": AgentSpec(agent="codex")}
+
+    def fail_inspect(path: Path) -> Any:
+        assert path == repo
+        raise AgentLayerError("al inspect failed")
+
+    failed = FakeAgentLayer(workflows, handler, inspect=fail_inspect)
+    with (
+        Engine(state_dir=tmp_path / "inspect", agent_layer=failed, workflows=workflows) as eng,
+        pytest.raises(AgentLayerError, match="al inspect failed"),
+    ):
+        eng.run(eng.start("single-agent-code", job_in).job_id)
+    assert not failed.calls
+
     monkeypatch.setenv("STEW_ENGINE_CODING_ALLOWED_SKILLS", '{"orchestrator":null,"coder":["s1"]}')
     codex_no_sk = {"codex": _CODEX_ONLY["codex"].model_copy(update={"session_skills": False})}
-    al_no = FakeAgentLayer(workflows, handler, available_agents=codex_no_sk)
+    al_no = FakeAgentLayer(
+        workflows, handler, inspect=fake_inspect("s1"), available_agents=codex_no_sk
+    )
     with (
         Engine(state_dir=tmp_path / "no-sk", agent_layer=al_no, workflows=workflows) as eng,
         pytest.raises(ValueError, match=r"session_skills.*agent-layer"),
     ):
         eng.run(eng.start("single-agent-code", job_in).job_id)
     assert al_no.calls == []
-    al_sk = FakeAgentLayer(workflows, handler, available_agents=_CODEX_ONLY)
+    al_sk = FakeAgentLayer(
+        workflows, handler, inspect=fake_inspect("s1"), available_agents=_CODEX_ONLY
+    )
     with Engine(state_dir=tmp_path / "sk", agent_layer=al_sk, workflows=workflows) as eng:
         assert eng.run(eng.start("single-agent-code", job_in).job_id).phase == "completed"
     expected_sk = [("orchestrator", None), ("coder", ("s1",)), ("reviewer", ())]
@@ -132,6 +150,7 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
     al_blocked = FakeAgentLayer(
         workflows,
         lambda _c: (_ for _ in ()).throw(AssertionError("must fail fast before coordinate")),
+        inspect=fake_inspect(),
         available_agents=_CODEX_ONLY,
         quota=QuotaSnapshot(by_agent={"codex": QuotaReading(blocked=True)}),
     )
@@ -161,6 +180,7 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
     al_mid = FakeAgentLayer(
         workflows,
         flip_after_coordinate,
+        inspect=fake_inspect(),
         available_agents=_CODEX_ONLY,
         quota=lambda _wd: current_quota,
     )
@@ -195,7 +215,9 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
         elif t == "submit_code_review":
             ctx.call_tool(t, {"approved": True, "summary": "ok", "blocking_findings": []})
 
-    al_pin = _ShiftingFakeAL(workflows, pin_handler, available_agents={"codex": current_codex})
+    al_pin = _ShiftingFakeAL(
+        workflows, pin_handler, inspect=fake_inspect(), available_agents={"codex": current_codex}
+    )
     with Engine(state_dir=tmp_path / "st-pin", agent_layer=al_pin, workflows=workflows) as eng:
         jid_p = eng.start(
             "single-agent-code",
@@ -275,7 +297,9 @@ def test_single_agent_code_exits_at_review_cap_and_stall_without_escalating(
                     }
                 assert not ctx.call_tool(t, resp).is_error
 
-        al = FakeAgentLayer(workflows, handler, available_agents=_CODEX_ONLY)
+        al = FakeAgentLayer(
+            workflows, handler, inspect=fake_inspect(), available_agents=_CODEX_ONLY
+        )
         with Engine(state_dir=tmp_path / f"st-{name}", agent_layer=al, workflows=workflows) as eng:
             jid = eng.start(
                 "single-agent-code",

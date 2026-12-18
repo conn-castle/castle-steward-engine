@@ -127,12 +127,17 @@ stew-engine rollback
 - **Rollback with waiting jobs.** Let serialized steps finish before rolling back to a version
   without this feature. An older supervisor repeatedly starts waiting jobs until their turn,
   wasting workers and adding extra events to the job history.
+- **Coding prerequisites.** For `code`, `code-and-ship`, `ship`, and `single-agent-code`, use
+  Agent Layer v1.10.0 or newer in the target checkout. Run `al inspect --json` there to verify
+  that User Config is active and both `rules.md` and `rules-personal.md` are active at user scope.
+  Project instructions with the same names shadow the required user copies. The `playwright`
+  skill and every skill listed in a role allowlist must be active at user or project scope.
 - **Per-role skill scoping:** `CodingConfig.allowed_skills` (`RoleSkills`, configurable via
-  `STEW_ENGINE_CODING_ALLOWED_SKILLS` JSON) passes repository skill allowlists through to
+  `STEW_ENGINE_CODING_ALLOWED_SKILLS` JSON) passes skill allowlists through to
   `al dispatch start` for `orchestrator`, `coder`, and `reviewer`. Each role defaults to `()`
   (JSON `[]`), which passes `--no-skills`. An allowlist such as `{"coder": ["playwright"]}`
   passes one `--allow-skill` flag per skill for that role. Set a role to `None` (JSON `null`) to
-  load all repository skills. Every non-`null` role, including the default `()`, needs agents
+  load all active skills. Every non-`null` role, including the default `()`, needs agents
   reporting `session_skills=True`: the orchestrator must support it, and coder, simplifier, and
   reviewer routing only considers agents that do (others are skipped). Setup fails fast when the
   orchestrator lacks support or too few agents qualify: at least 1 coder and 2 reviewers, or 3
