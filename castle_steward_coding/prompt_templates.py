@@ -92,7 +92,7 @@ Classify each finding into one of two lists (do not expand the task's scope):
 Do not demand changes whose added complexity outweighs their benefit.
 Approve (`approved=true`) only when no blocking findings remain; non-blocking findings may remain.
 
-Do not edit, create, or delete any files in the repository.
+The worktree is already checked out at {{ reviewed_head }}. Do not edit, create, or delete any files in the repository, and do not change Git state.
 
 Task:
 {{ task }}
