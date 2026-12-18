@@ -51,9 +51,9 @@ class FakeTurnOutcome:
     provider_started: bool = True
     provider_acceptance_unknown: bool = False
     error: str | None = None
+    usage: TurnUsage | None = None
     failure_kind: str | None = None
     prompt_delivery: str | None = None
-    usage: TurnUsage | None = None
 
 
 @dataclass(frozen=True)

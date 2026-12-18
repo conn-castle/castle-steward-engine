@@ -1542,7 +1542,8 @@ def test_structured_warnings_and_turn_errors(tmp_path: Path, status: str, auth: 
             exc = caught.value
             assert (exc.failure_kind, exc.prompt_delivery) == ("auth_required", "unknown")
             assert exc.termination_confirmed and exc.workdir == tmp_path
-            assert f"run `al codex` in {tmp_path} to sign in, then resume" in str(exc)
+            assert f"run `al codex` in {tmp_path} to sign in" in str(exc)
+            assert "then resume" not in str(exc) and "Inspect invocation" in str(exc)
             assert "Prompt delivery was uncertain" in str(exc)
 
         st = eng.inspect(jid)
@@ -1559,6 +1560,10 @@ def test_structured_warnings_and_turn_errors(tmp_path: Path, status: str, auth: 
         ]
         assert warnings[0].provider == "claude"
         assert f"run `al claude` in {tmp_path} to sign in" in warnings[0].message
+
+        if auth:
+            assert "requires sign-in" in warnings[0].message
+            assert warnings[0].details.get("reauth_required") is True
 
         failed_turns = [
             e for e in evs if isinstance(e, TurnCompletedEvent) and e.status == "failed"
@@ -1578,7 +1583,10 @@ def test_structured_warnings_and_turn_errors(tmp_path: Path, status: str, auth: 
         assert job_failed[0].al_invocation_id == failed_turns[0].al_invocation_id
 
 
-def test_agent_on_failed_commits_validated_recovery_update(tmp_path: Path) -> None:
+@pytest.mark.parametrize("delivery", ["not_delivered", "delivered", "unknown", None])
+def test_agent_on_failed_commits_validated_recovery_update(
+    tmp_path: Path, delivery: str | None
+) -> None:
     g: Graph[DemoState] = Graph()
     g.agent(
         "decide",
@@ -1597,10 +1605,8 @@ def test_agent_on_failed_commits_validated_recovery_update(tmp_path: Path) -> No
         cost_usd=0.05,
         cost_kind=CostKind.ESTIMATED_API_EQUIVALENT,
     )
-    al = FakeAgentLayer(
-        {"recover": wf},
-        lambda _c: FakeTurnOutcome(state="failed", error="429", usage=failed_usage),
-    )
+    failed = FakeTurnOutcome("failed", True, False, None, failed_usage, "auth_required", delivery)
+    al = FakeAgentLayer({"recover": wf}, lambda _c: failed)
     with Engine(state_dir=tmp_path, agent_layer=al, workflows={"recover": wf}) as eng:
         jid = eng.start("recover", {"items": ["a"]}).job_id
         st = eng.run(jid)
@@ -1609,6 +1615,10 @@ def test_agent_on_failed_commits_validated_recovery_update(tmp_path: Path) -> No
         assert st.cost_usd == pytest.approx(0.05)
         failed_ev = next(e for e in eng.events(jid) if isinstance(e, events.TurnCompletedEvent))
         assert failed_ev.status == "failed" and failed_ev.usage == failed_usage
+        assert failed_ev.error and f"run `al codex` in {tmp_path} to sign in" in failed_ev.error
+        assert ("then resume" in failed_ev.error) == (delivery == "not_delivered")
+        if delivery != "not_delivered":
+            assert f"Inspect invocation {failed_ev.al_invocation_id}" in failed_ev.error
 
 
 def test_turn_usage_and_cost_persistence(tmp_path: Path) -> None:
