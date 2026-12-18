@@ -534,16 +534,11 @@ def current_branch(checkout: Path) -> str:
     raise GitHubError(f"git symbolic-ref HEAD failed in {checkout}: {detail}")
 
 
-def dirty_status(checkout: Path) -> list[str]:
+def dirty_status(checkout: Path, *, strict: bool = False) -> list[str]:
+    flags = ("--untracked-files=normal", "--ignore-submodules=none") if strict else ()
     return [
         line
-        for line in run_git(
-            checkout,
-            "status",
-            "--porcelain",
-            "--untracked-files=normal",
-            "--ignore-submodules=none",
-        ).stdout.splitlines()
+        for line in run_git(checkout, "status", "--porcelain", *flags).stdout.splitlines()
         if line.strip()
     ]
 
@@ -754,7 +749,7 @@ def newer_base_commits(
     return total, recent
 
 
-def require_clean_checkout(checkout: Path) -> None:
+def _require_clean_checkout(checkout: Path) -> None:
     dirty = dirty_status(checkout)
     if dirty:
         preview = ", ".join(dirty[:5])
@@ -772,7 +767,7 @@ def verify_commit_lineage(
 ) -> str:
     """Validate clean checkout and descendant Git lineage from `baseline_sha`."""
     try:
-        require_clean_checkout(checkout)
+        _require_clean_checkout(checkout)
         head = head_sha(checkout)
         if not is_ancestor(checkout, baseline_sha, head):
             raise ValueError(
@@ -830,7 +825,7 @@ def verify_shipped_pr(
 ) -> ExistingPr:
     """Verify clean checkout at `expected_head` and an open non-draft PR on GitHub at that SHA."""
     try:
-        require_clean_checkout(checkout)
+        _require_clean_checkout(checkout)
         head = head_sha(checkout)
         if head != expected_head:
             raise ValueError(f"Expected HEAD {expected_head!r}, but checkout HEAD is {head!r}.")
@@ -892,7 +887,7 @@ def sync_base_updates(checkout: Path, previous: str, live: PrReadiness) -> tuple
             )
         chain.append(BaseUpdate(previous=first, base=second, head=child))
         child = first
-    require_clean_checkout(checkout)
+    _require_clean_checkout(checkout)
     local = head_sha(checkout)
     if local != head:
         if (
@@ -979,7 +974,7 @@ def probe_ship_pr(
     expected_pr: int | None = None,
 ) -> ExistingPr | None:
     """Validate branch cleanliness and probe GitHub for an existing ready PR at `expected_head`."""
-    require_clean_checkout(checkout)
+    _require_clean_checkout(checkout)
     branch = _require_branch(checkout)
     if expected_pr is not None:
         pr = _view_pr(checkout, expected_pr)
@@ -1678,7 +1673,7 @@ def _resolve_merge_method(checkout: Path, preferred: MergeMethodPreference) -> M
 
 
 def _require_local_head(checkout: Path, expected: PrReadiness) -> None:
-    require_clean_checkout(checkout)
+    _require_clean_checkout(checkout)
     head = expected.head_sha
     if head_sha(checkout) != head or current_branch(checkout) != expected.head_branch:
         raise GitHubError(f"Local branch no longer matches PR #{expected.pr_number} at {head}")

@@ -4100,6 +4100,10 @@ def test_pr_decision_merge_certifies_snapshot_and_handles_pending_timeout(
         (False, "commit", "expected"),
         (False, "detach", "detached HEAD"),
         (False, "modified", "uncommitted"),
+        (False, "merge", "Unfinished Git operation"),
+        (True, "merge", "Unfinished Git operation"),
+        (True, "default", "default branch"),
+        (True, "busy", "Cannot restore review branch 'feat/task'"),
         (True, "different", "expected"),
         (True, "modified", "uncommitted"),
         (True, "staged", "uncommitted"),
@@ -4121,16 +4125,29 @@ def test_review_rejects_changed_checkout(
             ),
         ),
     )
-    if collect or mutation == "detach":
+    if (collect and mutation != "merge") or mutation == "detach":
         _git(repo, "switch", "--detach", "HEAD^" if mutation == "different" else "HEAD")
     if mutation == "commit":
         _commit(repo, "file", "new", "new")
+    elif mutation == "busy":
+        _git(repo, "worktree", "add", str(tmp_path / "busy"), "feat/task")
+    elif mutation == "default":
+        _git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/feat/task")
+    elif mutation == "merge":
+        _git(repo, "switch", "-c", "empty")
+        _git(repo, "commit", "--allow-empty", "-m", "empty")
+        _git(repo, "switch", "-")
+        _git(repo, "merge", "--no-commit", "--no-ff", "empty")
+        assert not _git(repo, "status", "--porcelain")
     elif mutation == "moved":
         _git(repo, "branch", "-f", "feat/task", "HEAD^")
     elif mutation == "other":
         _git(repo, "switch", "-c", "other")
     elif mutation in ("modified", "staged", "untracked"):
         (repo / ("new" if mutation == "untracked" else "file")).write_text("changed")
+        if mutation == "untracked":
+            _git(repo, "config", "status.showUntrackedFiles", "no")
+            assert not coding_github.dirty_status(repo)
         if mutation == "staged":
             _git(repo, "add", "file")
     step = review._step_collect_code_reviews if collect else review._step_dispatch_code_review
@@ -4138,6 +4155,44 @@ def test_review_rejects_changed_checkout(
     with pytest.raises(ValueError, match=error):
         step(state, Mock(), safe_worktree=True, allow_reviewer_fallback=False)
     assert _git(repo, "status", "--porcelain", "--branch") == before
+
+
+def test_review_checkout_failure_requires_fresh_verdicts_on_resume(tmp_path: Path) -> None:
+    repo = _init_worktree(tmp_path)
+    restored = False
+
+    def on_review(ctx: FakeTurnContext) -> None:
+        if not restored:
+            (repo / "scratch").touch()
+        ctx.call_tool(
+            "submit_code_review", {"approved": True, "summary": "fresh" if restored else "suspect"}
+        )
+
+    al = _fake_al(_make_coding_handler(repo, overrides={"submit_code_review": on_review}))
+    with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
+        jid = eng.start("code", _base_input(repo)).job_id
+        with pytest.raises(ValueError, match="uncommitted"):
+            eng.run(jid)
+        (repo / "scratch").unlink()
+        restored = True
+        eng.resume(jid)
+        done = eng.run(jid)
+    assert done.phase == "completed"
+    state = CodeState.model_validate(done.state)
+    assert {r.summary for r in state.code_reviews} == {"suspect", "fresh"}
+    assert {
+        r.summary for r in state.code_reviews_for(state.revision, state.revisions[-1].head_sha)
+    } == {"fresh"}
+    assert state.code_reviews_clean(head_sha=state.head)
+
+
+def test_review_checkout_without_recorded_branch(tmp_path: Path) -> None:
+    repo = _init_worktree(tmp_path)
+    head = coding_github.head_sha(repo)
+    assert not coding_worktree.verify_review_checkout(repo, head, None)
+    _git(repo, "switch", "--detach", head)
+    with pytest.raises(ValueError, match="detached HEAD"):
+        coding_worktree.verify_review_checkout(repo, head, None)
 
 
 def test_simplify_pass_threshold_and_behavior(tmp_path: Path) -> None:

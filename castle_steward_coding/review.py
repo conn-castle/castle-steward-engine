@@ -88,7 +88,10 @@ def _step_dispatch_code_review(
     update: dict[str, Any] = {}
     if safe_worktree:
         branch = worktree.require_safe_worktree(state.workdir)
-        worktree.require_clean_head(state.workdir, revision_of(state).head_sha)
+        rev = revision_of(state)
+        if rev.review_branch is not None and branch != rev.review_branch:
+            raise ValueError(f"Worktree is on {branch!r}, expected {rev.review_branch!r}.")
+        worktree.require_clean_head(state.workdir, rev.head_sha)
         update = replace_latest_revision(state, review_branch=branch)
     if allow_reviewer_fallback:
         update.update(_reconcile_reviewers(state, job))
@@ -99,13 +102,31 @@ def _step_collect_code_reviews(
     state: models.WorkflowState, job: JobInfo, *, safe_worktree: bool, allow_reviewer_fallback: bool
 ) -> dict[str, Any]:
     rev = revision_of(state)
-    if safe_worktree and worktree.verify_review_checkout(
-        state.workdir, rev.head_sha, rev.review_branch
-    ):
-        job.warn(
-            "review_worktree_reattached",
-            f"HEAD detached during review. Reattached {rev.review_branch!r} at {rev.head_sha}.",
-        )
+    if safe_worktree:
+        try:
+            restored = worktree.verify_review_checkout(
+                state.workdir, rev.head_sha, rev.review_branch
+            )
+        except ValueError as exc:
+            if not state.code_reviews_for(state.revision, rev.head_sha):
+                raise
+            # Raising here would replay collection with the same suspect verdicts.
+            # Checkpoint their invalidation first. Dispatch blocks until the checkout is safe.
+            return {
+                "review_invalidations": [
+                    models.ReviewInvalidation(
+                        revision=state.revision,
+                        head_sha=rev.head_sha,
+                        review_count=len(state.code_reviews),
+                        reason=str(exc),
+                    )
+                ]
+            }
+        if restored:
+            job.warn(
+                "review_worktree_reattached",
+                f"HEAD detached during review. Reattached {rev.review_branch!r} at {rev.head_sha}.",
+            )
     if state.is_manual_setup():
         if missing := state.missing_reviewers_for(state.revision, rev.head_sha):
             names = ", ".join(r.profile for r in missing)
@@ -282,7 +303,7 @@ def add_code_review_loop[S: models.WorkflowState](
     g.fan_out("dispatch_code_review", "review_code", models.CodeReviewItem, _code_review_items)
     g.edge("review_code", "collect_code_reviews")
     targets = {"clean": after_review, "address": "address_review", "limit": on_limit}
-    if allow_reviewer_fallback:
+    if allow_reviewer_fallback or safe_worktree:
         targets["retry"] = "dispatch_code_review"
     g.branch("collect_code_reviews", _route_code_reviews, targets)
     g.branch(

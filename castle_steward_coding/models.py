@@ -325,6 +325,17 @@ class CodeReview(BaseModel):
         return self
 
 
+class ReviewInvalidation(BaseModel):
+    """Discard verdicts for this target through a position in the append-only review history."""
+
+    model_config = _STATE_MODEL_CONFIG
+
+    revision: int = Field(ge=0)
+    head_sha: NonBlankStr
+    review_count: int = Field(ge=1)
+    reason: NonBlankStr
+
+
 class ReviewerFailure(BaseModel):
     """Recorded runtime failure for one reviewer turn (excluded until an explicit resume)."""
 
@@ -592,6 +603,7 @@ class WorkflowState(BaseModel, ABC):
     # --- Append-only revision & review records ---
     revisions: tuple[CodeRevision, ...] = ()  # Git revisions (base..head + optional triage)
     code_reviews: AppendList[CodeReview] = Field(default_factory=list)  # Parallel code reviews
+    review_invalidations: AppendList[ReviewInvalidation] = Field(default_factory=list)
     review_failures: AppendList[ReviewerFailure] = Field(
         default_factory=list
     )  # Append-only runtime reviewer turn failure history
@@ -643,20 +655,27 @@ class WorkflowState(BaseModel, ABC):
         assert self.assignment is not None
         return self.assignment.simplifier
 
+    @property
+    def valid_code_reviews(self) -> list[CodeReview]:
+        cutoffs = {(r.revision, r.head_sha): r.review_count for r in self.review_invalidations}
+        return [
+            r
+            for i, r in enumerate(self.code_reviews)
+            if i >= cutoffs.get((r.revision, r.head_sha), 0)
+        ]
+
     def code_reviews_clean(self, *, head_sha: str | None) -> bool:
         assert self.assignment is not None
         reviewers = {r.profile for r in self.assignment.reviewers}
         if not reviewers or head_sha is None:
             return False
-        latest = {
-            r.reviewer: r
-            for r in self.code_reviews
-            if r.revision == self.revision and r.head_sha == head_sha
-        }
+        latest = {r.reviewer: r for r in self.code_reviews_for(self.revision, head_sha)}
         return reviewers.issubset(latest) and all(latest[name].approved for name in reviewers)
 
     def code_reviews_for(self, revision: int, head_sha: str) -> list[CodeReview]:
-        return [r for r in self.code_reviews if r.revision == revision and r.head_sha == head_sha]
+        return [
+            r for r in self.valid_code_reviews if r.revision == revision and r.head_sha == head_sha
+        ]
 
     def reviewer_session(self, reviewer: str) -> str:
         """Return the session name for `reviewer`, rotating only before its first review."""
@@ -677,7 +696,7 @@ class WorkflowState(BaseModel, ABC):
         return tuple(r for r in self.assignment.reviewers if r.profile not in completed)
 
     def latest_code_review_head(self, *, exclude_head: str | None = None) -> str | None:
-        for r in reversed(self.code_reviews):
+        for r in reversed(self.valid_code_reviews):
             if r.revision == self.revision and r.head_sha != exclude_head:
                 return r.head_sha
         return None
@@ -707,7 +726,7 @@ class WorkflowState(BaseModel, ABC):
         responses = self.latest_finding_responses()
         seen: set[str] = set()
         matched: list[FindingStatus] = []
-        for rec in self.code_reviews:
+        for rec in self.valid_code_reviews:
             if revision is not None and rec.revision != revision:
                 continue
             for finding in rec.blocking_findings:

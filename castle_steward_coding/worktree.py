@@ -16,7 +16,6 @@ from castle_steward_coding.github import (
     dirty_status,
     head_sha,
     merged_pr_head,
-    require_clean_checkout,
     run_git,
     verify_checkout_root,
 )
@@ -82,8 +81,25 @@ def require_clean_head(checkout: Path, expected: str) -> None:
     try:
         head = head_sha(checkout)
         if head != expected:
-            raise ValueError(f"Review worktree {checkout} is at HEAD {head}, expected {expected}.")
-        require_clean_checkout(checkout)
+            raise ValueError(f"Worktree {checkout} is at HEAD {head}, expected {expected}.")
+        git_dir = Path(run_git(checkout, "rev-parse", "--absolute-git-dir").stdout.strip())
+        for marker in (
+            "MERGE_HEAD",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+            "REBASE_HEAD",
+            "rebase-merge",
+            "rebase-apply",
+            "sequencer",
+            "BISECT_START",
+        ):
+            if (git_dir / marker).exists():
+                raise ValueError(f"Unfinished Git operation ({marker}) in {checkout}.")
+        if dirty := dirty_status(checkout, strict=True):
+            raise ValueError(
+                f"Worktree {checkout} has uncommitted changes: {', '.join(dirty[:5])}. "
+                "Inspect the changes before resuming review."
+            )
     except GitHubError as exc:
         raise ValueError(str(exc)) from exc
 
@@ -100,6 +116,8 @@ def verify_review_checkout(checkout: Path, head: str, expected_branch: str | Non
             return False
         if branch != "HEAD":
             raise ValueError(f"Review worktree is on {branch!r}, expected {expected_branch!r}.")
+        if _is_default_branch(checkout, expected_branch):
+            raise ValueError(f"Refusing to reattach default branch {expected_branch!r}.")
         ref = run_git(
             checkout, "show-ref", "--verify", "--hash", f"refs/heads/{expected_branch}", check=False
         )
@@ -107,7 +125,7 @@ def verify_review_checkout(checkout: Path, head: str, expected_branch: str | Non
             raise ValueError(f"Review branch {expected_branch!r} no longer points to {head}.")
         run_git(checkout, "switch", "--no-guess", "--", expected_branch)
     except GitHubError as exc:
-        raise ValueError(str(exc)) from exc
+        raise ValueError(f"Cannot restore review branch {expected_branch!r}: {exc}") from exc
     if require_safe_worktree(checkout) != expected_branch:
         raise ValueError(f"Failed to reattach review branch {expected_branch!r}.")
     require_clean_head(checkout, head)
