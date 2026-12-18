@@ -283,14 +283,14 @@ export function OptionContent({ option, question, interactive = false }: {
     <span className="option-content">
       {option.label}
       {interactive && option.note === "required" && " (note required)"}
-      {recommendation?.option_id === option.id && (
-        <span className="option-advice"><strong>Recommended</strong> {recommendation.rationale}</span>
-      )}
       {(["pros", "cons"] as const).map((kind) => option[kind]?.map((point, i) => (
         <span key={kind + i} className="option-point">
-          <strong>{kind === "pros" ? "Pro" : "Con"}</strong> {point}
+          <strong>{kind === "pros" ? "Pro:" : "Con:"}</strong> {point}
         </span>
       )))}
+      {recommendation?.option_id === option.id && (
+        <span className="option-advice"><strong>Recommended:</strong> {recommendation.rationale}</span>
+      )}
     </span>
   );
 }

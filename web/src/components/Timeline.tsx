@@ -14,6 +14,7 @@ import {
   humanizeNode,
   type TimelineItem,
   type TimelineStepGroupItem,
+  waitBadge,
   waitStepLabel,
 } from "../format";
 import type {
@@ -511,12 +512,12 @@ function TimelineRow({
       const hasLinks = w.links?.some(isWaitLink);
       const recordedReply = replyByWaitId?.get(ev.wait_id);
       const answeredLabel = recordedReply ? summarizeRecordedReply(recordedReply, w) : null;
-      const prefix = w.badge ? `${w.badge.label} · ` : w.is_escalation ? "Escalation · " : "";
+      const badge = waitBadge(w, ev.type === "agent_wait_opened");
       return (
         <div className="msg agent">
           <div className="msg-by">
             {recordedReply ? "Answered · " : ""}
-            {prefix}
+            {badge && `${badge.label} · `}
             {who} · {time}
           </div>
           <div className="bubble">

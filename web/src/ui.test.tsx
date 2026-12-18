@@ -259,11 +259,13 @@ describe("WaitDock", () => {
       recommendation: { option_id: "daily", rationale: "Reports can wait." },
     }] };
     const event = { job_id: baseWaitJob.job_id, wait_id: "w", node: "implement", ts: baseWaitJob.created_at };
-    renderDock({ ...baseWaitJob, pending_waits: [{ ...event, opened_at: event.ts, wait }] });
-    expect(screen.getByRole<HTMLInputElement>("radio", { name: /Daily.*Recommended/ }).checked).toBe(false);
+    renderDock({ ...baseWaitJob, pending_waits: [{ ...event, session_name: "coder", opened_at: event.ts, wait }] });
+    expect(screen.getByText("Question").classList.contains("tone-input")).toBe(true);
+    expect(screen.getByRole<HTMLInputElement>("radio", { name: /Daily.*Pro:.*Con:.*Recommended/ }).checked).toBe(false);
     render(<TimelineThread job={baseWaitJob} nodeFilter={null} eventsTruncated={false} onViewArtifact={vi.fn()}
-      events={[{ ...event, seq: 1, type: "wait_opened", wait },
+      events={[{ ...event, seq: 1, type: "agent_wait_opened", session_name: "coder", agent: { agent: "codex" }, wait },
         { ...event, seq: 2, type: "reply_recorded", reply: { type: "questions", answers: [{ choice: "live" }] } }]} />);
+    expect(screen.getByText(/Answered · Question · Implement/)).toBeTruthy();
     for (const text of ["Quiet", "Delayed", "Reports can wait."]) expect(screen.getAllByText(text)).toHaveLength(2);
   });
 
