@@ -6199,3 +6199,120 @@ def test_coding_auth_burned_assignment_pause_and_preassigned_simplifier(tmp_path
 
     _run_preassigned_simplifier(False)
     _run_preassigned_simplifier(True)
+
+
+def test_ship_gatekeeper_auth_exclusion_pauses_and_preserves_question(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_worktree(tmp_path, "ship-gk-auth")
+    head = _commit(repo, "a.py", "a = 1\n", "init")
+    gh = _install_fake_gh(
+        tmp_path / "bin-gk",
+        monkeypatch,
+        _gh_pr_state(88, no_pr=True, mergeStateStatus="CLEAN"),
+    )
+    no_agy = {k: v for k, v in _AGENTS_WITH_SKILLS.items() if k != "antigravity"}
+    ship_failed = False
+    asked = False
+    seen_reply: list[str] = []
+
+    def on_pr(ctx: FakeTurnContext) -> FakeTurnOutcome | None:
+        nonlocal ship_failed, asked
+        if ctx.agent.agent == "codex" and not ship_failed:
+            ship_failed = True
+            return FakeTurnOutcome(
+                state="failed",
+                provider_started=False,
+                error="codex login expired",
+                failure_kind="auth_required",
+                prompt_delivery="not_delivered",
+                termination_confirmed=True,
+            )
+        if not asked:
+            asked = True
+            assert not ctx.call_tool(
+                "request_human_input", {"questions": [{"prompt": "Ship as draft?"}]}
+            ).is_error
+            return None
+        seen_reply.append(ctx.prompt)
+        _sync_gh_head(gh, head)
+        assert not ctx.call_tool("check_done", {}).is_error
+        return None
+
+    def handler(ctx: FakeTurnContext) -> FakeTurnOutcome | None:
+        if ctx.role == "wait_gatekeeper":
+            assert ctx.agent.agent == "codex"
+            assert not ctx.call_tool("submit_wait_review", {"approved": True}).is_error
+            return None
+        return _make_coding_handler(repo, difficulty="low", gh_file=gh, overrides={"pr": on_pr})(
+            ctx
+        )
+
+    quota = _quota_snap(codex=(False, 0.1), claude=(False, 0.2), muse=(False, 0.3))
+    al = _fake_al(handler, available_agents=no_agy, quota=quota)
+    with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
+        jid = eng.start(
+            "ship",
+            {"checkout": repo, "difficulty": "low", "config": {"allow_unattended_merge": True}},
+        ).job_id
+        # 1) Codex burned on ship_pr -> Claude takes over and asks -> gatekeeper pauses for codex.
+        w_auth = eng.run(jid)
+        assert w_auth.phase == "waiting" and w_auth.pending_waits[0].node == "ship_pr"
+        auth_wait = w_auth.pending_waits[0].wait
+        assert isinstance(auth_wait, waits.QuestionsWait) and auth_wait.context is not None
+        assert f"al codex` in `{repo}" in auth_wait.context
+        eng.reply(jid, w_auth.pending_waits[0].wait_id, {"answers": [{"choice": "retry"}]})
+
+        # 2) Signed-in codex approves gatekeeper review -> Claude's original question opens.
+        w_q = eng.run(jid)
+        assert w_q.phase == "waiting" and len(w_q.pending_waits) == 1
+        q_wait = w_q.pending_waits[0].wait
+        assert isinstance(q_wait, waits.QuestionsWait)
+        assert q_wait.questions[0].prompt == "Ship as draft?"
+        eng.reply(jid, w_q.pending_waits[0].wait_id, {"answers": [{"text": "No, mark ready"}]})
+
+        # 3) Claude receives the reply and finishes ship_pr -> merge completes cleanly.
+        done = eng.run(jid)
+        assert done.phase == "completed" and done.state is not None
+        state = ShipState.model_validate(done.state)
+        assert state.assignment is not None and state.assignment.coder.agent == "claude"
+    assert any("No, mark ready" in text for text in seen_reply)
+    assert any(c.role == "wait_gatekeeper" and c.agent.agent == "codex" for c in al.calls)
+
+    # Unrelated gatekeeper selection error (no auth exclusion) still raises ValueError visibly.
+    repo2 = _init_worktree(tmp_path, "ship-gk-no-skills")
+    _commit(repo2, "b.py", "b = 1\n", "init")
+    gh2 = _install_fake_gh(
+        tmp_path / "bin-gk2",
+        monkeypatch,
+        _gh_pr_state(89, no_pr=True, mergeStateStatus="CLEAN"),
+    )
+    no_gk_skills = {
+        **no_agy,
+        "codex": no_agy["codex"].model_copy(update={"session_skills": False}),
+    }
+
+    def on_pr_ask(ctx: FakeTurnContext) -> None:
+        assert not ctx.call_tool(
+            "request_human_input", {"questions": [{"prompt": "Need input?"}]}
+        ).is_error
+
+    al2 = _fake_al(
+        _make_coding_handler(repo2, difficulty="low", gh_file=gh2, overrides={"pr": on_pr_ask}),
+        available_agents=no_gk_skills,
+        quota=quota,
+    )
+    with Engine(state_dir=tmp_path / "st2", agent_layer=al2, workflows=_WORKFLOWS) as eng:
+        jid = eng.start(
+            "ship",
+            {
+                "checkout": repo2,
+                "difficulty": "low",
+                "config": {
+                    "allowed_skills": {"orchestrator": None, "coder": None, "reviewer": None}
+                },
+            },
+        ).job_id
+        with pytest.raises(ValueError, match="No usable wait gatekeeper available"):
+            eng.run(jid)
+    assert any(c.agent.agent == "codex" for c in al2.calls)

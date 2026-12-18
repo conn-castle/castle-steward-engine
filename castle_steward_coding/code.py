@@ -505,18 +505,70 @@ def _address_human_review_turn(state: models.CodeState) -> Turn:
     )
 
 
+def _auth_blocking_gatekeeper(
+    *,
+    caller: AgentSpec,
+    policy: routing.RoutingPolicy,
+    available: Mapping[str, AvailableAgent],
+    quota: QuotaSnapshot,
+    auth_failed: frozenset[str],
+) -> str | None:
+    """Return an auth-excluded provider whose sign-in restores a usable gatekeeper, or None."""
+    specs = tuple(policy.profiles.entry(name)[1] for name in routing.GATEKEEPER_PAIR)
+    agents = {spec.agent for spec in specs}
+    candidates = list(
+        dict.fromkeys(
+            [
+                *sorted(auth_failed & agents),
+                *(spec.agent for spec in specs if quota.for_spec(spec).reauth_required),
+            ]
+        )
+    )
+    if not candidates:
+        return None
+    try:
+        _, spec = routing.select_gatekeeper(
+            caller=caller,
+            policy=policy,
+            available=available,
+            quota=_unblock_auth_providers(quota, candidates),
+        )
+    except ValueError:
+        return None
+    return spec.agent
+
+
 def gatekeeper_turn(
     state: models.WorkflowState, wait: Wait, caller: AgentSpec, job: JobInfo
 ) -> Turn:
     """Build a fresh-context gatekeeper turn for an agent-authored wait."""
     workdir = state.workdir
+    policy = setup_of(state).config.routing
     available = job.available_agents(workdir)
-    _, spec = routing.select_gatekeeper(
-        caller=caller,
-        policy=setup_of(state).config.routing,
-        available=available,
-        quota=job.agent_quota(workdir),
-    )
+    quota = job.agent_quota(workdir)
+    try:
+        _, spec = routing.select_gatekeeper(
+            caller=caller,
+            policy=policy,
+            available=available,
+            quota=quota,
+        )
+    except ValueError as exc:
+        provider = _auth_blocking_gatekeeper(
+            caller=caller,
+            policy=policy,
+            available=available,
+            quota=quota,
+            auth_failed=job.auth_failed_agents(),
+        )
+        if provider is not None:
+            raise TurnFailedError(
+                str(exc),
+                provider=provider,
+                failure_kind=FAILURE_KIND_AUTH_REQUIRED,
+                workdir=workdir,
+            ) from exc
+        raise
     return Turn(
         session="gatekeeper",
         prompt=prompts.gatekeeper_prompt(state, wait),

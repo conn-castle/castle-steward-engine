@@ -94,6 +94,7 @@ _STEP_KEY = TypeAdapter(NonBlankStr)
 _REROUTE_JSON: TypeAdapter[dict[str, Any]] = TypeAdapter(dict[str, Any])
 _AUTH_WAIT_VERSION_PREFIX = "auth:"
 _AUTH_WAIT_TURN_MARKER = "#auth:"
+_AUTH_WAIT_ASK_MARKER = "#auth_ask:"
 
 
 class _AuthSignInAction(StrEnum):
@@ -1092,6 +1093,47 @@ def _replay_existing_agent_wait(
     return "replayed", prompt
 
 
+def _resolve_initial_turn_with_auth_wait(
+    context: RunContext, node: AgentNode, state: Any, task_id: str
+) -> tuple[Turn, int, bool]:
+    """Resolve the initial turn, pausing for sign-in if `ask()` fails due to auth exclusion."""
+    first_turn_key = make_turn_key(task_id, 0)
+    wait_ordinal, had_wait = _replay_auth_waits(
+        context,
+        node.name,
+        task_id=task_id,
+        wait_ordinal=0,
+        turn_key_prefix=f"{first_turn_key}{_AUTH_WAIT_ASK_MARKER}",
+    )
+    while True:
+        try:
+            return _resolve_initial_turn(context, node, state, task_id), wait_ordinal, had_wait
+        except TurnFailedError as exc:
+            if (
+                node.best_effort
+                or exc.failure_kind != FAILURE_KIND_AUTH_REQUIRED
+                or not exc.provider
+            ):
+                raise
+            wait = _build_auth_signin_wait(
+                provider=exc.provider,
+                workdir=exc.workdir or context.default_workdir,
+                node_name=node.name,
+                reason="No eligible replacement provider remained in the routing policy.",
+                version=f"auth:{exc.provider}:{first_turn_key}:ask:{wait_ordinal}",
+            )
+            _interrupt_auth_signin_wait(
+                context,
+                node.name,
+                wait,
+                task_id=task_id,
+                ordinal=wait_ordinal,
+                turn_key=f"{first_turn_key}{_AUTH_WAIT_ASK_MARKER}{wait_ordinal}",
+            )
+            wait_ordinal += 1
+            had_wait = True
+
+
 def _run_wait_gatekeeper(
     runtime: Runtime[RunContext],
     node_name: str,
@@ -1116,7 +1158,7 @@ def _run_wait_gatekeeper(
     def _reroute(current_state: Any, _failed: AgentSpec, job: JobInfo) -> RerouteResult | None:
         try:
             raw = gatekeeper.ask(current_state, wait, caller_session.agent, job)
-        except ValueError:
+        except ValueError, TurnFailedError:
             return None
         return RerouteResult(agent=raw.agent) if raw.agent is not None else None
 
@@ -1294,7 +1336,9 @@ def _run_agent_turns(
 ) -> Any:
     context = runtime.context
 
-    initial_turn = _resolve_initial_turn(context, node, state, task_id)
+    initial_turn, wait_ordinal, had_ask_auth_wait = _resolve_initial_turn_with_auth_wait(
+        context, node, state, task_id
+    )
     reroute_update = _load_reroute_update(
         context, node.name, initial_turn.session, task_id, validators
     )
@@ -1303,7 +1347,6 @@ def _run_agent_turns(
     target = expects_tool or CHECK_DONE_TOOL_NAME
 
     round_index = 0
-    wait_ordinal = 0
     prompt = initial_turn.prompt
     nudged = False
     gate_rejections = 0
@@ -1311,13 +1354,14 @@ def _run_agent_turns(
     while True:
         _raise_if_draining(runtime)
         turn_key = make_turn_key(task_id, round_index)
-        wait_ordinal, had_auth_wait = _replay_auth_waits(
+        wait_ordinal, had_turn_auth_wait = _replay_auth_waits(
             context,
             node.name,
             task_id=task_id,
             wait_ordinal=wait_ordinal,
             turn_key_prefix=f"{turn_key}{_AUTH_WAIT_TURN_MARKER}",
         )
+        had_auth_wait = had_turn_auth_wait or (round_index == 0 and had_ask_auth_wait)
         initial_turn, reroute_update, wait_ordinal = _prepare_burned_fresh_turn(
             context,
             runtime,
