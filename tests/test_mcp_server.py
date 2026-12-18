@@ -50,6 +50,32 @@ def test_ask_tool_schemas_include_field_guidance(tmp_path: Path) -> None:
             assert props["question"].get("description"), f"{tool_name} missing question guidance"
 
 
+def test_agent_decisions(tmp_path: Path) -> None:
+    turn, _ = SessionDir(tmp_path).prepare_turn(
+        turn_key="test", attempt=1, expects_tool="submit", context={}, prompt="Ask"
+    )
+    host = SessionToolHost(tmp_path, Role(name="lead", can_ask_human=True))
+    daily = dict(id="daily", label="Daily", pros=["Quiet"], cons=["Delayed"])
+    live = dict(id="live", label="Live", pros=["Timely"], cons=["Noisy"])
+    advice = dict(option_id="daily", rationale="Reports can wait.")
+    for options, recommendation, error in (
+        ([daily, live], None, True),
+        ([daily, dict(live, pros=[])], advice, True),
+        ([daily, dict(live, cons=[" "])], advice, True),
+        ([daily, live], dict(advice, option_id="other"), True),
+        ([daily, live], dict(advice, rationale=" "), True),
+        ([], None, False),
+        ([dict(id="ok", label="Confirm")], None, False),
+        ([daily, live], advice, False),
+    ):
+        question = dict(prompt="Report frequency?", options=options, recommendation=recommendation)
+        result = host.call_tool("request_human_input", {"questions": [question]})
+        assert result.is_error == error, result.text
+    assert (
+        json.loads((turn / "question.json").read_text())["questions"][0]["recommendation"] == advice
+    )
+
+
 @pytest.mark.parametrize(
     ("name", "error"),
     [

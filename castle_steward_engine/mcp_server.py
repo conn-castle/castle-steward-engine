@@ -17,6 +17,7 @@ from mcp import types as mcp_types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from pydantic import (
+    AfterValidator,
     AnyHttpUrl,
     BaseModel,
     ConfigDict,
@@ -35,6 +36,7 @@ from castle_steward_engine.waits import (
     HtmlReviewWait,
     Link,
     NonBlankStr,
+    Question,
     QuestionsWait,
     Wait,
     parse_wait,
@@ -107,6 +109,15 @@ class _AskArgs(BaseModel):
     )
 
 
+def _validate_agent_question(question: Question) -> Question:
+    if len(question.options) > 1 and (
+        question.recommendation is None
+        or any(not opt.pros or not opt.cons for opt in question.options)
+    ):
+        raise ValueError("Multiple options require pros and cons for each and a recommendation")
+    return question
+
+
 def _ask_args_model(model: type[BaseModel]) -> type[_AskArgs]:
     """Expose only agent-supplied wait fields, with URL-only links."""
     fields: dict[str, Any] = {
@@ -114,6 +125,9 @@ def _ask_args_model(model: type[BaseModel]) -> type[_AskArgs]:
         for name, field in model.model_fields.items()
         if name not in _AGENT_FORBIDDEN_ASK_FIELDS and name != "links"
     }
+    if model is QuestionsWait:
+        agent_question = Annotated[Question, AfterValidator(_validate_agent_question)]
+        fields["questions"] = (tuple[agent_question, ...], model.model_fields["questions"])
     return create_model(model.__name__, __base__=_AskArgs, **fields)
 
 

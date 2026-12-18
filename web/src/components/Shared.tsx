@@ -1,7 +1,7 @@
 import { Fragment } from "react";
 import { safeHref } from "../api";
 import { relativeDisplayPath } from "../format";
-import type { CodingWorkflowStats, JobStatus, CodeDiff, HtmlTarget, WaitLink } from "../types";
+import type { ChoiceOption, Question, CodingWorkflowStats, JobStatus, CodeDiff, HtmlTarget, WaitLink } from "../types";
 
 export function PrLink({ coding }: { coding: CodingWorkflowStats }) {
   if (coding.pr_url === null && coding.pr_number === null) return null;
@@ -270,5 +270,42 @@ export function RefList({
         </Fragment>
       ))}
     </>
+  );
+}
+
+export function OptionContent({ option, question, interactive = false }: {
+  option: ChoiceOption;
+  question: Question;
+  interactive?: boolean;
+}) {
+  const recommendation = question.recommendation;
+  return (
+    <span className="option-content">
+      {option.label}
+      {interactive && option.note === "required" && " (note required)"}
+      {(["pros", "cons"] as const).map((kind) => option[kind]?.map((point, i) => (
+        <span key={kind + i} className="option-point">
+          <strong>{kind === "pros" ? "Pro:" : "Con:"}</strong> {point}
+        </span>
+      )))}
+      {recommendation?.option_id === option.id && (
+        <span className="option-advice"><strong>Recommended:</strong> {recommendation.rationale}</span>
+      )}
+    </span>
+  );
+}
+
+export function hasDecisionDetails(question: Question) {
+  return Boolean(question.recommendation || question.options?.some(o => o.pros?.length || o.cons?.length));
+}
+
+export function DecisionOptions({ question }: { question: Question }) {
+  if (!hasDecisionDetails(question)) return null;
+  return (
+    <ul className="decision-options">
+      {question.options?.map(option => (
+        <li key={option.id}><OptionContent option={option} question={question} /></li>
+      ))}
+    </ul>
   );
 }

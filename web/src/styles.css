@@ -512,6 +512,18 @@ button.ref-link:hover { text-decoration: underline; }
 .field-label { font-family: var(--mono); font-size: 10.5px; font-weight: 600; text-transform: var(--caps); letter-spacing: 0.03em; color: var(--text-2); }
 .opt-label { display: flex; align-items: flex-start; gap: 8px; padding: 4px 2px; min-height: 28px; cursor: pointer; font-size: 13px; line-height: 1.38; }
 .opt-label span { min-width: 0; overflow-wrap: anywhere; }
+ul.decision-options { list-style: none; margin: 0; padding: 0; }
+.decision-options .option-content {
+  display: block; flex: 1; margin: 6px 0; padding: 8px 10px; overflow-wrap: anywhere;
+  border: 1px solid var(--line); border-radius: var(--radius-ctl); background: var(--canvas);
+  font: 600 13px/1.45 var(--font); color: var(--text);
+}
+[data-mode="light"] .decision-options .option-content { background: #fff; }
+.opt-label .option-content { margin: 0; }
+.decision-options .opt-label { align-items: center; }
+.option-point, .option-advice { display: block; margin-top: 3px; font-weight: 400; color: var(--text-2); }
+.option-point strong, .option-advice strong { margin-right: 4px; color: var(--text); }
+.option-advice strong { color: var(--accent-ink); }
 .opt-label input[type="radio"] { width: 15px; height: 15px; margin: 2px 0 0; flex-shrink: 0; accent-color: var(--accent); }
 .compose-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 input[type="text"], textarea { flex: 1; min-width: 180px; width: 100%; font-family: var(--font); font-size: 13px; padding: 8px 10px; border: 1px solid var(--control-border); border-radius: var(--radius-ctl); background: var(--canvas); color: var(--text); }

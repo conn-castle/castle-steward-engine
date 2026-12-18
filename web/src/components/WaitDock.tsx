@@ -1,6 +1,6 @@
 import { useId, useLayoutEffect, useRef, useState } from "react";
 import { api, safeHref } from "../api";
-import { findWaitAgentLabel, formatAge, formatSessionLabel, waitStepLabel } from "../format";
+import { findWaitAgentLabel, formatAge, formatSessionLabel, waitBadge, waitStepLabel } from "../format";
 import type {
   Answer,
   JobStatus,
@@ -9,11 +9,10 @@ import type {
   Question,
   ReplyRequest,
   RunEvent,
-  WaitBadge,
 } from "../types";
 import type { DeviceInfo, QuestionDraft, WaitDraft } from "../view-types";
 import { BreakableText, Markdown } from "./Markdown";
-import { ExtLinkIcon, RefItem, RefList } from "./Shared";
+import { ExtLinkIcon, hasDecisionDetails, OptionContent, RefItem, RefList } from "./Shared";
 
 const EMPTY_QUESTION_DRAFT: QuestionDraft = { mode: null, choice: "", text: "" };
 
@@ -169,19 +168,7 @@ export function WaitDock({
   const sessionLabel = formatSessionLabel(active.session_name);
   const headingText = agentLabel ? `${agentLabel} · ${stepLabel}` : stepLabel;
 
-  const badge: WaitBadge | null =
-    w.badge ??
-    (w.is_escalation
-      ? { label: "Escalation", tone: "blocked" }
-      : agentLabel
-        ? {
-            label:
-              w.type === "questions" && w.questions.length > 1
-                ? `${w.questions.length} Questions`
-                : "Question",
-            tone: "input",
-          }
-        : null);
+  const badge = waitBadge(w, Boolean(active.session_name));
   const dockTone = badge?.tone ?? null;
   const subjectHref = w.subject ? safeHref(w.subject.url) : null;
   const subjectLabel = w.subject ? w.subject.label || w.subject.url : null;
@@ -311,7 +298,7 @@ export function WaitDock({
     return (
       <>
         {options.length > 0 && (
-          <div className="opt-row" role="radiogroup" aria-label={q.prompt}>
+          <div className={hasDecisionDetails(q) ? "opt-row decision-options" : "opt-row"} role="radiogroup" aria-label={q.prompt}>
             {options.map((o) => (
               <label key={o.id} className="opt-label">
                 <input
@@ -327,10 +314,7 @@ export function WaitDock({
                     })
                   }
                 />
-                <span>
-                  {o.label}
-                  {o.note === "required" ? " (note required)" : ""}
-                </span>
+                <OptionContent option={o} question={q} interactive />
               </label>
             ))}
             {allowOther && (

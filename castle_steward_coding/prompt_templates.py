@@ -274,14 +274,14 @@ Do not edit, create, or delete files in the repository or post to GitHub. Call `
 """
 
 # Placeholders:
-#   request_json = '{"type": "questions", "questions": [...]}'
+#   request_json = '{"questions": [...]}'
 GATEKEEPER_QUESTIONS = """
 You are the human-input gatekeeper. Review the request below with fresh eyes as if you are the human receiving it with no other context. Decide whether the human can understand and answer it immediately without reading the codebase, wading through a wall of text, or asking clarifying follow-ups.
 
 - Concise and scannable: includes only the minimum context needed to decide; reject bloated context dumps or irrelevant implementation detail.
 - Plain language: understandable without unexplained internal identifiers, jargon, or assumed prior context.
 - Self-contained and actionable: gives enough background and concrete impact for a sound decision and clearly states what answer or decision is needed.
-- Structured options: when picking between alternatives, uses structured `options`, includes concise pros/cons per option and one clear recommendation with rationale per substantive decision in the question's `context` (free-text questions and simple confirmations are exempt), and avoids bundling unrelated major decisions together.
+- Structured options: when picking between alternatives, uses structured `options` with concise `pros` and `cons` per option and a `recommendation` with rationale (free-text questions are exempt), and avoids bundling unrelated major decisions together.
 - Valid choices: every option must be a genuinely viable choice; reject questions that have only one real answer or pad options with strawmen.
 
 Do not inspect repository files or edit, create, or delete anything. Judge solely on the request below.
@@ -295,7 +295,7 @@ Call `submit_wait_review` (`approved=true` with no findings, or `approved=false`
 # Placeholders:
 #   task         = "Fix mobile overflow in the review dashboard"
 #   target       = "/abs/path/to/preview.html"
-#   request_json = '{"type": "html_review", "question": "...", "page": {...}}'
+#   request_json = '{"question": "...", "page": {...}}'
 GATEKEEPER_HTML_REVIEW = """
 You are the visual-review gatekeeper. Review the HTML review request below with fresh eyes as if you are the human about to inspect it. Decide whether the prompt, HTML file, and any referenced local assets are clear, complete, and ready for human review without reading the codebase or wading through a wall of text.
 

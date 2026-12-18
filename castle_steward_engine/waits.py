@@ -165,10 +165,23 @@ class Option(BaseModel):
 
     id: NonBlankStr = Field(description="Short stable identifier returned when selected.")
     label: NonBlankStr = Field(description="Human-readable option label shown in the UI.")
+    pros: tuple[NonBlankStr, ...] = Field(
+        default=(), description="Concise benefits, one per bullet."
+    )
+    cons: tuple[NonBlankStr, ...] = Field(
+        default=(), description="Concise drawbacks, one per bullet."
+    )
     note: NotePolicy = Field(
         default=NotePolicy.OPTIONAL,
         description="Whether the human can attach a free-text note when choosing this option.",
     )
+
+
+class Recommendation(BaseModel):
+    model_config = _WAIT_MODEL_CONFIG
+
+    option_id: NonBlankStr = Field(description="ID of the recommended option.")
+    rationale: NonBlankStr = Field(description="Brief reason to prefer this option.")
 
 
 def _duplicates(values: Iterable[str], *, key: Callable[[str], str] | None = None) -> list[str]:
@@ -191,11 +204,11 @@ class Question(BaseModel):
     prompt: NonBlankStr = Field(description="Concise question shown directly to the human.")
     context: NonBlankStr | None = Field(
         default=None,
-        description=(
-            "Tradeoffs, concise pros/cons per option, and one clear recommendation with rationale "
-            "in Markdown next to this question when choosing between substantive alternatives "
-            "(optional for free-text questions and simple confirmations)."
-        ),
+        description="Optional background for this question in Markdown.",
+    )
+    recommendation: Recommendation | None = Field(
+        default=None,
+        description="Required with pros and cons per option for multi-option decisions.",
     )
     options: tuple[Option, ...] = Field(
         default=(),
@@ -215,6 +228,10 @@ class Question(BaseModel):
 
     @model_validator(mode="after")
     def _validate_options(self) -> Question:
+        if self.recommendation and not any(
+            opt.id == self.recommendation.option_id for opt in self.options
+        ):
+            raise ValueError("recommendation.option_id must reference an option in this question")
         if not self.options:
             if not self.allow_other:
                 raise ValueError("allow_other=False requires at least one option")
@@ -369,10 +386,7 @@ class QuestionsWait(_WaitBase):
     """Ask the human a question, answer one they asked (put your answer in `context`, then ask
     the confirmation or follow-up in `questions`), get confirmation, or get a decision.
 
-    State clearly what decision or answer is needed. Pass structured `options` whenever picking
-    between alternatives, include concise pros/cons per option and one clear recommendation with
-    rationale per substantive decision in each question's `context` (free-text questions and
-    simple confirmations are exempt), and avoid bundling unrelated major decisions together.
+    Use structured `options` when choosing between alternatives.
     """
 
     review_before_human: ClassVar[bool] = True
@@ -603,6 +617,7 @@ __all__ = [
     "Question",
     "QuestionsReply",
     "QuestionsWait",
+    "Recommendation",
     "Wait",
     "WaitBadge",
     "WaitLink",

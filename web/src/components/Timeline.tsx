@@ -14,6 +14,7 @@ import {
   humanizeNode,
   type TimelineItem,
   type TimelineStepGroupItem,
+  waitBadge,
   waitStepLabel,
 } from "../format";
 import type {
@@ -28,7 +29,7 @@ import type {
   Wait,
 } from "../types";
 import { Markdown } from "./Markdown";
-import { ExtLinkIcon, isWaitLink, RefItem, RefList, WarnIcon } from "./Shared";
+import { DecisionOptions, ExtLinkIcon, isWaitLink, RefItem, RefList, WarnIcon } from "./Shared";
 
 const STEP_ICONS: Record<string, string> = {
   done: "\u2713",
@@ -511,12 +512,12 @@ function TimelineRow({
       const hasLinks = w.links?.some(isWaitLink);
       const recordedReply = replyByWaitId?.get(ev.wait_id);
       const answeredLabel = recordedReply ? summarizeRecordedReply(recordedReply, w) : null;
-      const prefix = w.badge ? `${w.badge.label} · ` : w.is_escalation ? "Escalation · " : "";
+      const badge = waitBadge(w, ev.type === "agent_wait_opened");
       return (
         <div className="msg agent">
           <div className="msg-by">
             {recordedReply ? "Answered · " : ""}
-            {prefix}
+            {badge && `${badge.label} · `}
             {who} · {time}
           </div>
           <div className="bubble">
@@ -548,6 +549,7 @@ function TimelineRow({
                   {w.questions[0].context && (
                     <Markdown text={w.questions[0].context} className="bubble-detail" />
                   )}
+                  <DecisionOptions question={w.questions[0]} />
                 </>
               ) : (
                 <>
@@ -557,6 +559,7 @@ function TimelineRow({
                       <li key={idx} className="bubble-question-item">
                         <Markdown text={q.prompt} />
                         {q.context && <Markdown text={q.context} className="bubble-detail" />}
+                        <DecisionOptions question={q} />
                       </li>
                     ))}
                   </ol>
