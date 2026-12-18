@@ -40,6 +40,7 @@ from castle_steward_coding import (
     prompt_templates,
     summaries,
 )
+from castle_steward_coding import code as coding_code
 from castle_steward_coding import github as coding_github
 from castle_steward_coding import retrospective as coding_retrospective
 from castle_steward_coding import ship as coding_ship
@@ -3272,6 +3273,55 @@ def test_human_code_review_request_changes_cap_and_zero_commit_loop(tmp_path: Pa
         ]
 
 
+@pytest.mark.parametrize("ship", [False, True])
+def test_resolve_setup_requires_a_routable_team(tmp_path: Path, ship: bool) -> None:
+    repo = _init_repo(tmp_path)
+    resolve = (
+        coding_code.step_resolve_code_and_ship_setup
+        if ship
+        else coding_code.step_resolve_code_setup
+    )
+    state_type = CodeAndShipState if ship else CodeState
+    state = state_type(input=CodeInput(task="Add feature", checkout=repo))
+    job = Mock()
+    agents = {n: a for n, a in _AGENTS_WITH_SKILLS.items() if n != "muse"}
+    job.available_agents.return_value = agents
+    blocked = QuotaReading(blocked=True, status="unavailable", reason="missing_credentials")
+    job.agent_quota.return_value = QuotaSnapshot(by_agent={"antigravity": blocked})
+    with pytest.raises(ValueError, match="2 distinct cross-family reviewers") as exc:
+        resolve(state, job)
+    job.agent_quota.assert_called_once_with(repo)
+    for detail in (
+        "codex: usable",
+        "claude: usable",
+        "muse: disabled",
+        "antigravity: quota-blocked (unavailable, missing_credentials)",
+    ):
+        assert detail in str(exc.value)
+
+    job.agent_quota.return_value = QuotaSnapshot()
+    assert resolve(state, job)["setup"].orchestrator
+
+    # Manual choices can use a model outside the blocked automatic routing pools.
+    manual = _manual_setup_payload()
+    carbon = {"agent": "antigravity", "model": "gemini-4-carbon-high"}
+    manual["reviewers"] = [manual["orchestrator"], carbon]
+    job.agent_quota.return_value = QuotaSnapshot(
+        by_agent={"antigravity": blocked},
+        by_model={"antigravity": {carbon["model"]: QuotaReading()}},
+    )
+    state = state_type.model_validate({"input": _base_input(repo, manual_setup=manual)})
+    assert resolve(state, job)["assignment"].reviewers[1].agent.model == carbon["model"]
+
+    # Only high difficulty picks Claude, leaving two skill-capable reviewers.
+    agents["claude"] = _AGENTS_WITHOUT_SKILLS["claude"]
+    job.agent_quota.return_value = _quota_snap(claude=(False, 0.1))
+    state = state_type.model_validate(
+        {"input": _base_input(repo, config={"allowed_skills": {"coder": None}})}
+    )
+    assert resolve(state, job)["setup"].orchestrator
+
+
 def test_role_skills_validation_routing_and_fail_fast(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3319,7 +3369,14 @@ def test_role_skills_validation_routing_and_fail_fast(
         for role, skills in (("orchestrator", []), ("coder", ["s1"]), ("reviewer", []))
     ]
     # Default-scoped coder and reviewers share one pool: 1 coder + 2 distinct reviewers.
-    fail_cases.append(("pool", two_capable, {"orchestrator": None}, r"at least 3 .*\(found 2\)"))
+    fail_cases.append(
+        (
+            "pool",
+            two_capable,
+            {"orchestrator": None},
+            r"antigravity: missing session_skills.*muse: missing session_skills",
+        )
+    )
     for name, agents, allowed_skills, pattern in fail_cases:
         al_f = _fake_al(handler, available_agents=agents)
         with (

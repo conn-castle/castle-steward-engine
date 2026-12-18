@@ -481,6 +481,68 @@ def assign_agents(
     )
 
 
+def require_coding_team(
+    *,
+    policy: RoutingPolicy,
+    available: Mapping[str, AvailableAgent],
+    quota: QuotaSnapshot,
+    require_coder_skills: bool,
+    require_reviewer_skills: bool,
+) -> None:
+    """Before coordination, reject only setups that fail at every difficulty."""
+    for difficulty in _CODER_RULES:
+        try:
+            assign_agents(
+                difficulty=difficulty,
+                policy=policy,
+                available=available,
+                quota=quota,
+                require_coder_skills=require_coder_skills,
+                require_reviewer_skills=require_reviewer_skills,
+            )
+        except ValueError as exc:
+            failure = exc
+        else:
+            return
+
+    scoped = [
+        role
+        for role, required in (
+            ("coder", require_coder_skills),
+            ("reviewer", require_reviewer_skills),
+        )
+        if required
+    ]
+    providers: dict[str, dict[str, list[str]]] = {}
+    for profile, spec in policy.profiles:
+        agent = available.get(spec.agent)
+        if agent is None:
+            status = "disabled"
+        elif not agent.session_mcp:
+            status = "missing session_mcp"
+        elif not is_usable(spec, available, quota):
+            reading = quota.for_spec(spec)
+            details = ", ".join(filter(None, (reading.status, reading.reason)))
+            status = f"quota-blocked ({details})" if details else "quota-blocked"
+        elif scoped and not agent.session_skills:
+            status = f"missing session_skills for {', '.join(scoped)}"
+        else:
+            status = "usable"
+        providers.setdefault(spec.agent, {}).setdefault(status, []).append(profile)
+
+    summary = []
+    for name, groups in providers.items():
+        labels = [
+            status if len(groups) == 1 else f"{status} ({', '.join(profiles)})"
+            for status, profiles in groups.items()
+        ]
+        summary.append(f"{name}: {', '.join(labels)}")
+    raise ValueError(
+        "Need a usable coder and at least 2 distinct cross-family reviewers. "
+        f"Check routing and provider availability: {'; '.join(summary)}. {failure}"
+    ) from failure
+
+
 def reassign_reviewers(
     assignment: Assignment,
     *,
