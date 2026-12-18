@@ -509,7 +509,7 @@ def require_coding_team(
 
     reasons = "; ".join(f"{', '.join(levels)}: {reason}" for reason, levels in failures.items())
     summary = _team_availability(
-        policy, available, quota, require_coder_skills, require_reviewer_skills
+        policy, available, quota, require_skills=require_coder_skills or require_reviewer_skills
     )
     raise ValueError(
         "Need a usable coder and at least 2 distinct cross-family reviewers. "
@@ -517,74 +517,31 @@ def require_coding_team(
     )
 
 
-def _role_status(
-    profile: str,
-    spec: AgentSpec,
-    steps: Sequence[_CoderStep],
-    reviewer_profiles: set[str],
-    coders: Mapping[str, AvailableAgent],
-    reviewers: Mapping[str, AvailableAgent],
-    quota: QuotaSnapshot,
-) -> str:
-    labels = []
-    roles = []
-    missing = []
-    if coder_steps := [step for step in steps if step.profile == profile]:
-        if spec.agent not in coders:
-            missing.append("coder")
-        elif any(_is_step_eligible(step, coders, quota) for step in coder_steps):
-            roles.append("coder")
-        else:
-            ratio = quota.for_spec(spec).pace_ratio
-            labels.append(
-                f"ineligible as coder (pace_ratio={ratio if ratio is not None else 'unknown'})"
-            )
-    if profile in reviewer_profiles:
-        (roles if spec.agent in reviewers else missing).append("reviewer")
-    if missing:
-        labels.append(f"missing session_skills for {', '.join(missing)}")
-    if roles:
-        labels.append(f"usable as {'/'.join(roles)}")
-    return ", ".join(labels)
-
-
 def _team_availability(
     policy: RoutingPolicy,
     available: Mapping[str, AvailableAgent],
     quota: QuotaSnapshot,
-    require_coder_skills: bool,
-    require_reviewer_skills: bool,
+    *,
+    require_skills: bool,
 ) -> str:
-    coders = filter_for_skills("coder", available, required=require_coder_skills, min_count=0)
-    reviewers = filter_for_skills(
-        "reviewer", available, required=require_reviewer_skills, min_count=0
-    )
-    reviewer_profiles = {name for pool in _reviewer_pools(policy) for name, _ in pool}
-    steps = [step for level in _CODER_RULES for step in _coder_steps(level, policy)]
-
-    providers: dict[str, dict[str, list[str]]] = {}
-    for profile, spec in policy.profiles:
+    providers: dict[str, set[str]] = {}
+    for _, spec in policy.profiles:
         agent = available.get(spec.agent)
         if agent is None:
             status = "disabled"
         elif not agent.session_mcp:
             status = "missing session_mcp"
-        elif not is_usable(spec, available, quota):
-            reading = quota.for_spec(spec)
+        elif (reading := quota.for_spec(spec)).blocked:
             details = ", ".join(filter(None, (reading.status, reading.reason)))
             status = f"quota-blocked ({details})" if details else "quota-blocked"
+        elif require_skills and not agent.session_skills:
+            status = "missing session_skills"
         else:
-            status = _role_status(profile, spec, steps, reviewer_profiles, coders, reviewers, quota)
-        providers.setdefault(spec.agent, {}).setdefault(status, []).append(profile)
-
-    summary = []
-    for name, groups in providers.items():
-        labels = [
-            status if len(groups) == 1 else f"{status} ({', '.join(profiles)})"
-            for status, profiles in groups.items()
-        ]
-        summary.append(f"{name}: {', '.join(labels)}")
-    return "; ".join(summary)
+            status = "usable"
+        providers.setdefault(spec.agent, set()).add(status)
+    return "; ".join(
+        f"{name}: {', '.join(sorted(statuses))}" for name, statuses in providers.items()
+    )
 
 
 def reassign_reviewers(

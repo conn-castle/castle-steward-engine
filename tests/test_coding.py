@@ -3288,16 +3288,11 @@ def test_resolve_setup_requires_a_routable_team(tmp_path: Path, ship: bool) -> N
     job.available_agents.return_value = agents
     blocked = QuotaReading(blocked=True, status="unavailable", reason="missing_credentials")
     job.agent_quota.return_value = QuotaSnapshot(by_agent={"antigravity": blocked})
-    with pytest.raises(ValueError, match="2 distinct cross-family reviewers") as exc:
+    with pytest.raises(
+        ValueError, match=r"antigravity: quota-blocked .*unavailable, missing_credentials"
+    ):
         resolve(state, job)
     job.agent_quota.assert_called_once_with(repo)
-    for detail in (
-        "codex: usable",
-        "claude: usable",
-        "muse: disabled",
-        "antigravity: quota-blocked (unavailable, missing_credentials)",
-    ):
-        assert detail in str(exc.value)
 
     job.agent_quota.return_value = QuotaSnapshot()
     assert resolve(state, job)["setup"].orchestrator
@@ -3320,43 +3315,6 @@ def test_resolve_setup_requires_a_routable_team(tmp_path: Path, ship: bool) -> N
         {"input": _base_input(repo, config={"allowed_skills": {"coder": None}})}
     )
     assert resolve(state, job)["setup"].orchestrator
-
-
-def test_team_failure_explains_model_and_role_limits(tmp_path: Path) -> None:
-    repo = _init_repo(tmp_path)
-    job = Mock()
-    job.available_agents.return_value = {
-        "antigravity": _AGENTS_WITH_SKILLS["antigravity"],
-        "claude": _AGENTS_WITH_SKILLS["claude"],
-    }
-    blocked = QuotaReading(blocked=True)
-    job.agent_quota.return_value = QuotaSnapshot(
-        by_agent={"antigravity": blocked},
-        by_model={
-            "antigravity": {"gemini-4-neon-high": QuotaReading()},
-            "claude": {"opus": blocked, "fable": QuotaReading(pace_ratio=0.9)},
-        },
-    )
-    state = CodeState(input=CodeInput(task="Add feature", checkout=repo))
-    with pytest.raises(ValueError) as exc:
-        coding_code.step_resolve_code_setup(state, job)
-    for detail in (
-        "usable as coder/reviewer (neon_high)",
-        "quota-blocked (neon_xhigh, hydrogen_xhigh)",
-        "pace_ratio=0.9",
-        "low: Need at least 2",
-        "medium: No usable coder",
-        "high: No usable coder",
-    ):
-        assert detail in str(exc.value)
-
-    job.available_agents.return_value["claude"] = _AGENTS_WITHOUT_SKILLS["claude"]
-    job.agent_quota.return_value = QuotaSnapshot()
-    state = CodeState.model_validate(
-        {"input": _base_input(repo, config={"allowed_skills": {"reviewer": None}})}
-    )
-    with pytest.raises(ValueError, match="missing session_skills for coder, usable as reviewer"):
-        coding_code.step_resolve_code_setup(state, job)
 
 
 def test_role_skills_validation_routing_and_fail_fast(

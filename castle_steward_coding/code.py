@@ -22,7 +22,6 @@ from castle_steward_coding import waits as coding_waits
 from castle_steward_coding.roles import (
     CODER,
     ORCHESTRATOR,
-    REVIEWER,
     final_diff_update,
     replace_latest_revision,
     revision_of,
@@ -37,7 +36,6 @@ from castle_steward_engine import (
     Turn,
     Wait,
     WaitGatekeeper,
-    filter_for_skills,
     resolve_agent,
 )
 
@@ -214,15 +212,6 @@ def step_resolve_ship_setup(state: models.ShipState, job: JobInfo) -> dict[str, 
         head = probed.head
     quota = job.agent_quota(checkout)
     orchestrator = _resolve_orchestrator(state, config, available, quota)
-    coder_scoped = config.allowed_skills.coder is not None
-    filter_for_skills(CODER.name, available, required=coder_scoped)
-    # Reviewers must differ from the coder, so a shared skill-scoped pool needs 1 + 2 agents.
-    filter_for_skills(
-        REVIEWER.name,
-        available,
-        required=config.allowed_skills.reviewer is not None,
-        min_count=3 if coder_scoped else 2,
-    )
     assignment = routing.assign_agents(
         difficulty=state.input.difficulty,
         policy=config.routing,
