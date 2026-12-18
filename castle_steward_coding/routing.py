@@ -490,6 +490,7 @@ def require_coding_team(
     require_reviewer_skills: bool,
 ) -> None:
     """Before coordination, reject only setups that fail at every difficulty."""
+    failures: dict[str, list[Difficulty]] = {}
     for difficulty in _CODER_RULES:
         try:
             assign_agents(
@@ -497,22 +498,70 @@ def require_coding_team(
                 policy=policy,
                 available=available,
                 quota=quota,
+                rng=random.Random(0),
                 require_coder_skills=require_coder_skills,
                 require_reviewer_skills=require_reviewer_skills,
             )
         except ValueError as exc:
-            failure = exc
+            failures.setdefault(str(exc), []).append(difficulty)
         else:
             return
 
-    scoped = [
-        role
-        for role, required in (
-            ("coder", require_coder_skills),
-            ("reviewer", require_reviewer_skills),
-        )
-        if required
-    ]
+    reasons = "; ".join(f"{', '.join(levels)}: {reason}" for reason, levels in failures.items())
+    summary = _team_availability(
+        policy, available, quota, require_coder_skills, require_reviewer_skills
+    )
+    raise ValueError(
+        "Need a usable coder and at least 2 distinct cross-family reviewers. "
+        f"Check routing and provider availability: {summary}. {reasons}"
+    )
+
+
+def _role_status(
+    profile: str,
+    spec: AgentSpec,
+    steps: Sequence[_CoderStep],
+    reviewer_profiles: set[str],
+    coders: Mapping[str, AvailableAgent],
+    reviewers: Mapping[str, AvailableAgent],
+    quota: QuotaSnapshot,
+) -> str:
+    labels = []
+    roles = []
+    missing = []
+    if coder_steps := [step for step in steps if step.profile == profile]:
+        if spec.agent not in coders:
+            missing.append("coder")
+        elif any(_is_step_eligible(step, coders, quota) for step in coder_steps):
+            roles.append("coder")
+        else:
+            ratio = quota.for_spec(spec).pace_ratio
+            labels.append(
+                f"ineligible as coder (pace_ratio={ratio if ratio is not None else 'unknown'})"
+            )
+    if profile in reviewer_profiles:
+        (roles if spec.agent in reviewers else missing).append("reviewer")
+    if missing:
+        labels.append(f"missing session_skills for {', '.join(missing)}")
+    if roles:
+        labels.append(f"usable as {'/'.join(roles)}")
+    return ", ".join(labels)
+
+
+def _team_availability(
+    policy: RoutingPolicy,
+    available: Mapping[str, AvailableAgent],
+    quota: QuotaSnapshot,
+    require_coder_skills: bool,
+    require_reviewer_skills: bool,
+) -> str:
+    coders = filter_for_skills("coder", available, required=require_coder_skills, min_count=0)
+    reviewers = filter_for_skills(
+        "reviewer", available, required=require_reviewer_skills, min_count=0
+    )
+    reviewer_profiles = {name for pool in _reviewer_pools(policy) for name, _ in pool}
+    steps = [step for level in _CODER_RULES for step in _coder_steps(level, policy)]
+
     providers: dict[str, dict[str, list[str]]] = {}
     for profile, spec in policy.profiles:
         agent = available.get(spec.agent)
@@ -524,10 +573,8 @@ def require_coding_team(
             reading = quota.for_spec(spec)
             details = ", ".join(filter(None, (reading.status, reading.reason)))
             status = f"quota-blocked ({details})" if details else "quota-blocked"
-        elif scoped and not agent.session_skills:
-            status = f"missing session_skills for {', '.join(scoped)}"
         else:
-            status = "usable"
+            status = _role_status(profile, spec, steps, reviewer_profiles, coders, reviewers, quota)
         providers.setdefault(spec.agent, {}).setdefault(status, []).append(profile)
 
     summary = []
@@ -537,10 +584,7 @@ def require_coding_team(
             for status, profiles in groups.items()
         ]
         summary.append(f"{name}: {', '.join(labels)}")
-    raise ValueError(
-        "Need a usable coder and at least 2 distinct cross-family reviewers. "
-        f"Check routing and provider availability: {'; '.join(summary)}. {failure}"
-    ) from failure
+    return "; ".join(summary)
 
 
 def reassign_reviewers(
