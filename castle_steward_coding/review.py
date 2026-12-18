@@ -34,8 +34,7 @@ def _reconcile_reviewers(state: models.WorkflowState, job: JobInfo) -> dict[str,
     checkout = state.workdir
     quota = job.agent_quota(checkout)
     completed = state.completed_reviewer_profiles(state.revision, rev.head_sha)
-    auth_failed = job.auth_failed_agents()
-    burned = job.failed_agents_since_resume("review_code") | auth_failed
+    burned = job.failed_agents_since_resume("review_code")
     setup = setup_of(state)
     try:
         reassigned = routing.reassign_reviewers(
@@ -61,7 +60,9 @@ def _reconcile_reviewers(state: models.WorkflowState, job: JobInfo) -> dict[str,
                 f"{last.error} ({exc})",
                 provider=last.agent.agent,
                 failure_kind=(
-                    FAILURE_KIND_AUTH_REQUIRED if last.agent.agent in auth_failed else None
+                    FAILURE_KIND_AUTH_REQUIRED
+                    if quota.for_spec(last.agent).reauth_required
+                    else None
                 ),
                 workdir=checkout,
             ) from exc

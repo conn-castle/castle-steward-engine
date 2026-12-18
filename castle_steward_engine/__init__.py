@@ -17,7 +17,6 @@ os.environ.setdefault("LANGGRAPH_STRICT_MSGPACK", "true")
 from castle_steward_engine import events, waits
 from castle_steward_engine.errors import (
     FAILURE_KIND_AUTH_REQUIRED,
-    PROMPT_DELIVERY_NOT_DELIVERED,
     WorkflowNotFoundError,
 )
 from castle_steward_engine.events import CostKind, RunEvent, TurnUsage
@@ -142,7 +141,6 @@ __all__ = [
     "END",
     "FAILURE_KIND_AUTH_REQUIRED",
     "ON_BUDGET_PACE_RATIO",
-    "PROMPT_DELIVERY_NOT_DELIVERED",
     "ActiveTurnInfo",
     "AgentLayer",
     "AgentLayerError",

@@ -103,7 +103,7 @@ _SECONDARY_REVIEWERS: tuple[str, ...] = ("muse",)
 _SECONDARY_REVIEWER_MAX_RATIO = ON_BUDGET_PACE_RATIO
 _SIMPLIFIER_PAIR: tuple[str, str] = ("fable_high", "astra_high")
 _ORCHESTRATOR_PAIR: tuple[str, str] = ("astra_high", "neon_high")
-GATEKEEPER_PAIR: tuple[str, str] = ("astra_high", "neon_high")
+_GATEKEEPER_PAIR: tuple[str, str] = ("astra_high", "neon_high")
 
 
 class AssignedReviewer(BaseModel):
@@ -338,10 +338,10 @@ def select_gatekeeper(
     quota: QuotaSnapshot,
     rng: random.Random | None = None,
 ) -> ProfileEntry:
-    """Select a fresh-eyes gatekeeper from `GATEKEEPER_PAIR`, preferring a cross-family model."""
+    """Select a fresh-eyes gatekeeper from `_GATEKEEPER_PAIR`, preferring a cross-family model."""
     pair = tuple(
         (name, spec)
-        for name, spec in map(policy.profiles.entry, GATEKEEPER_PAIR)
+        for name, spec in map(policy.profiles.entry, _GATEKEEPER_PAIR)
         if (agent := available.get(spec.agent)) is not None
         and agent.session_skills
         and (model := spec.model or agent.default_model) is not None
@@ -352,7 +352,7 @@ def select_gatekeeper(
         pair, available=available, quota=quota, rng=rng
     )
     if pick is None:
-        names = ", ".join(GATEKEEPER_PAIR)
+        names = ", ".join(_GATEKEEPER_PAIR)
         raise ValueError(
             f"No usable wait gatekeeper available in ({names}). "
             "Check session_mcp, session_skills, model pricing and quota."

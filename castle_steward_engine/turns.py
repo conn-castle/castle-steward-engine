@@ -13,6 +13,7 @@ from typing import Any, Literal, NoReturn
 from uuid import UUID, uuid4
 
 from langgraph.errors import GraphDrained
+from pydantic import BaseModel, ConfigDict
 
 from castle_steward_engine.agent_layer import (
     EXIT_RESERVATION_EXPIRED,
@@ -38,10 +39,10 @@ from castle_steward_engine.events import (
     TurnStartedEvent,
     TurnUsage,
 )
+from castle_steward_engine.fsutil import atomic_write_text
 from castle_steward_engine.mcp_server import (
     QUESTION_FILENAME,
     SUBMISSION_FILENAME,
-    PersistedRerouteUpdate,
     SessionDir,
 )
 from castle_steward_engine.status import (
@@ -53,6 +54,7 @@ from castle_steward_engine.store import JobRecord, SessionRecord, Store, TurnRec
 from castle_steward_engine.workflow import AgentNode, AgentSpec, NodeSummary, Turn, Workflow
 
 logger = logging.getLogger(__name__)
+_REROUTE_FILENAME = "reroute.json"
 
 
 def make_turn_key(task_id: str, turn_index: int) -> str:
@@ -79,9 +81,7 @@ class ExecutedTurn:
 
 
 type QuotaWarningState = (
-    tuple[Literal["unavailable"], str, str | None, bool]
-    | tuple[Literal["blocked"], bool]
-    | tuple[Literal["ok"]]
+    tuple[Literal["unavailable"], str, str | None] | tuple[Literal["blocked", "ok"]]
 )
 
 
@@ -103,14 +103,12 @@ class RunContext:
             warning = JobWarningEvent.model_validate_json(row.payload_json)
             if warning.provider is None:
                 continue
-            reauth = bool(warning.details.get("reauth_required", False))
             if warning.code == "quota_blocked":
-                states[warning.provider] = ("blocked", reauth)
+                states[warning.provider] = ("blocked",)
             elif warning.code == "quota_unavailable":
                 status, reason = warning.details.get("status"), warning.details.get("reason")
                 if isinstance(status, str) and (reason is None or isinstance(reason, str)):
-                    needs_signin = status in ("credentials_unavailable", "login_expired") or reauth
-                    states[warning.provider] = ("unavailable", status, reason, needs_signin)
+                    states[warning.provider] = ("unavailable", status, reason)
         return states
 
     def emit(self, event_cls: type[Any], **fields: Any) -> None:
@@ -790,7 +788,6 @@ def _wait_and_finalize(
             failure_kind=outcome.failure_kind,
             prompt_delivery=outcome.prompt_delivery,
             termination_confirmed=outcome.termination_confirmed,
-            workdir=session.workdir_path,
         )
     return turn_record.prompt_file.parent, usage
 
@@ -1029,146 +1026,107 @@ def execute_turn(
     return turn_dir, ExecutedTurn(session, running.turn, usage)
 
 
+class _PersistedReroute(BaseModel):
+    """State update stored in a rerouted turn's directory, bound to its handle and agent."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    al_handle: str
+    agent: AgentSpec
+    update: dict[str, Any]
+
+
 def reserve_rerouted_turn(
     context: RunContext,
     node: AgentNode,
     turn: Turn,
     *,
-    session: SessionRecord,
-    failed_turn: TurnRecord,
-    task_id: str,
-    prompt: str,
-    replacement_agent: AgentSpec,
-    reroute_update_json: dict[str, Any] | None = None,
-) -> tuple[SessionRecord, TurnRecord]:
-    """Reserve a fresh handle and rebind an unstarted session to `replacement_agent`."""
-    if replacement_agent.model is None:
-        raise EngineError(
-            f"Rerouted session {session.session_name!r} on node {node.name!r} "
-            "requires AgentSpec.model"
-        )
-    reservation = context.agent_layer.reserve_start(session.workdir_path)
-    session_dir = SessionDir(context.store.session_dir(session.session_id))
-    update_path: Path | None = None
-    try:
-        attempt = failed_turn.attempt + 1
-        turn_record = _prepare_reserved_turn(
-            context,
-            node,
-            turn,
-            session_dir=session_dir,
-            turn_key=failed_turn.turn_key,
-            turn_index=failed_turn.turn_index,
-            attempt=attempt,
-            prompt=prompt,
-            al_handle=reservation.handle,
-            al_invocation_id=reservation.invocation_id,
-        )
-        if reroute_update_json:
-            update_path = session_dir.write_reroute_update(
-                task_id,
-                PersistedRerouteUpdate(
-                    turn_key=failed_turn.turn_key,
-                    attempt=attempt,
-                    al_handle=reservation.handle,
-                    agent=replacement_agent,
-                    update=reroute_update_json,
-                ),
-            )
-        updated_session = context.store.rebind_session_for_reroute(
-            context.job_id,
-            session.session_name,
-            agent=replacement_agent,
-            al_handle=reservation.handle,
-            turn=turn_record,
-        )
-    except Exception:
-        if update_path is not None:
-            update_path.unlink(missing_ok=True)
-        cancel_untracked_reservation(
-            context.agent_layer,
-            session.workdir_path,
-            reservation.invocation_id,
-            job_id=context.job_id,
-            session_name=session.session_name,
-        )
-        raise
-    return updated_session, turn_record
-
-
-def reserve_new_rerouted_session(
-    context: RunContext,
-    node: AgentNode,
-    turn: Turn,
-    *,
-    task_id: str,
+    session: SessionRecord | None,
     turn_key: str,
-    turn_index: int,
+    attempt: int,
     prompt: str,
-    replacement_agent: AgentSpec,
-    reroute_update_json: dict[str, Any] | None = None,
-) -> tuple[SessionRecord, TurnRecord]:
-    """Reserve a brand-new session directly on `replacement_agent` with bound reroute state."""
-    if replacement_agent.model is None:
+    state_update: dict[str, Any],
+) -> None:
+    """Reserve a first turn on replacement `turn.agent`, rebinding unstarted `session` if any."""
+    agent = turn.agent
+    if agent is None or agent.model is None:
         raise EngineError(
             f"Rerouted session {turn.session!r} on node {node.name!r} requires AgentSpec.model"
         )
-    assert turn.workdir is not None
-    reservation = context.agent_layer.reserve_start(turn.workdir)
-    session_id = str(uuid4())
-    session_dir = SessionDir(context.store.session_dir(session_id))
-    update_path: Path | None = None
+    workdir = session.workdir_path if session is not None else turn.workdir
+    assert workdir is not None
+    store = context.store
+    reservation = context.agent_layer.reserve_start(workdir)
+    session_id = session.session_id if session is not None else str(uuid4())
+    session_dir = SessionDir(store.session_dir(session_id))
+    reroute_path: Path | None = None
     try:
-        session_dir.init(workflow=context.workflow.name, role=node.role.name)
-        now = utc_now()
-        session = SessionRecord(
-            job_id=context.job_id,
-            session_name=turn.session,
-            session_id=session_id,
-            role_name=node.role.name,
-            al_handle=reservation.handle,
-            agent_json=replacement_agent.model_dump_json(),
-            workdir=str(turn.workdir),
-            allowed_skills_json=SessionRecord.encode_allowed_skills(turn.allowed_skills),
-            created_at=now,
-        )
+        if session is None:
+            session_dir.init(workflow=context.workflow.name, role=node.role.name)
         turn_record = _prepare_reserved_turn(
             context,
             node,
             turn,
             session_dir=session_dir,
             turn_key=turn_key,
-            turn_index=turn_index,
-            attempt=1,
+            turn_index=0,
+            attempt=attempt,
             prompt=prompt,
             al_handle=reservation.handle,
             al_invocation_id=reservation.invocation_id,
-            created_at=now,
         )
-        if reroute_update_json:
-            update_path = session_dir.write_reroute_update(
-                task_id,
-                PersistedRerouteUpdate(
-                    turn_key=turn_key,
-                    attempt=1,
-                    al_handle=reservation.handle,
-                    agent=replacement_agent,
-                    update=reroute_update_json,
-                ),
+        if state_update:
+            # Written before the DB commit so a rebound session never loses its state update.
+            reroute_path = turn_record.prompt_file.parent / _REROUTE_FILENAME
+            persisted = _PersistedReroute(
+                al_handle=reservation.handle, agent=agent, update=state_update
             )
-        context.store.create_session_and_turn(session, turn_record)
+            atomic_write_text(reroute_path, persisted.model_dump_json())
+        if session is not None:
+            store.update_session_handle_and_create_turn(
+                context.job_id, session.session_name, reservation.handle, turn_record, agent=agent
+            )
+        else:
+            store.create_session_and_turn(
+                SessionRecord(
+                    job_id=context.job_id,
+                    session_name=turn.session,
+                    session_id=session_id,
+                    role_name=node.role.name,
+                    al_handle=reservation.handle,
+                    agent_json=agent.model_dump_json(),
+                    workdir=str(workdir),
+                    allowed_skills_json=SessionRecord.encode_allowed_skills(turn.allowed_skills),
+                    created_at=turn_record.created_at,
+                ),
+                turn_record,
+            )
     except Exception:
-        if update_path is not None:
-            update_path.unlink(missing_ok=True)
+        if reroute_path is not None:
+            reroute_path.unlink(missing_ok=True)
         cancel_untracked_reservation(
             context.agent_layer,
-            turn.workdir,
+            workdir,
             reservation.invocation_id,
             job_id=context.job_id,
             session_name=turn.session,
         )
         raise
-    return session, turn_record
+
+
+def load_reroute_update(context: RunContext, turn_key: str) -> dict[str, Any]:
+    """Return the JSON state update persisted by the reroute that bound `turn_key`'s session."""
+    store = context.store
+    latest = store.get_latest_turn(context.job_id, turn_key)
+    for attempt in range(latest.attempt if latest is not None else 0, 0, -1):
+        turn = store.get_turn(context.job_id, turn_key, attempt)
+        if turn is None or not (path := turn.prompt_file.parent / _REROUTE_FILENAME).exists():
+            continue
+        persisted = _PersistedReroute.model_validate_json(path.read_text(encoding="utf-8"))
+        session = require_session(store, context.job_id, turn.session_name, turn_key)
+        if persisted.al_handle == turn.al_handle and persisted.agent == session.agent:
+            return persisted.update
+    return {}
 
 
 def mark_turn_failed(context: RunContext, turn_key: str) -> None:

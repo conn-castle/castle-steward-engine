@@ -7,7 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
-from typing import Annotated, Any, Literal, NoReturn, cast
+from typing import Annotated, Any, cast
 
 from langgraph.errors import GraphDrained, GraphInterrupt
 from langgraph.runtime import Runtime
@@ -44,7 +44,7 @@ from castle_steward_engine.mcp_server import (
 )
 from castle_steward_engine.routing import agent_label
 from castle_steward_engine.status import DesiredState, DrainReason
-from castle_steward_engine.store import SessionRecord, TurnRecord
+from castle_steward_engine.store import SessionRecord
 from castle_steward_engine.turns import (
     ExecutedTurn,
     QuotaWarningState,
@@ -52,10 +52,10 @@ from castle_steward_engine.turns import (
     emit_turn_completed,
     execute_turn,
     expected_turn_outcome,
+    load_reroute_update,
     make_turn_key,
     mark_turn_failed,
     require_session,
-    reserve_new_rerouted_session,
     reserve_rerouted_turn,
 )
 from castle_steward_engine.waits import (
@@ -93,8 +93,9 @@ logger = logging.getLogger(__name__)
 _STEP_KEY = TypeAdapter(NonBlankStr)
 _REROUTE_JSON: TypeAdapter[dict[str, Any]] = TypeAdapter(dict[str, Any])
 _AUTH_WAIT_VERSION_PREFIX = "auth:"
-_AUTH_WAIT_TURN_MARKER = "#auth:"
-_AUTH_WAIT_ASK_MARKER = "#auth_ask:"
+# Wait-row turn keys that keep sign-in waits apart from the turn's own agent wait.
+_AUTH_WAIT_TURN_SUFFIX = "#auth"
+_AUTH_WAIT_ASK_SUFFIX = "#auth_ask"
 
 
 class _AuthSignInAction(StrEnum):
@@ -129,11 +130,6 @@ def _emit_job_warning(
     )
 
 
-def _signin_hint(agent: str, target_dir: Path | None) -> str:
-    where = f"in {target_dir}" if target_dir is not None else "in this repository"
-    return f" — run `al {agent}` {where} to sign in"
-
-
 def _emit_quota_warnings(
     context: RunContext, node_name: str, workdir: Path | None, snapshot: QuotaSnapshot
 ) -> None:
@@ -142,22 +138,22 @@ def _emit_quota_warnings(
     for agent, reading in sorted(snapshot.by_agent.items()):
         state: QuotaWarningState
         if reading.status is not None and reading.status != "ok":
-            needs_signin = (
-                reading.status in ("credentials_unavailable", "login_expired")
-                or reading.reauth_required
-            )
-            state = ("unavailable", reading.status, reading.reason, needs_signin)
-        elif reading.blocked:
-            state = ("blocked", reading.reauth_required)
+            state = ("unavailable", reading.status, reading.reason)
         else:
-            state = ("ok",)
+            state = ("blocked",) if reading.blocked else ("ok",)
         if states.get(agent) == state:
             continue
 
+        hint = ""
+        if reading.reauth_required or reading.status in (
+            "credentials_unavailable",
+            "login_expired",
+        ):
+            where = f"in {target_dir}" if target_dir is not None else "in this repository"
+            hint = f" — run `al {agent}` {where} to sign in"
         if state[0] == "unavailable":
-            _, status, reason, needs_signin = state
+            _, status, reason = state
             reason_suffix = f" ({reason})" if reason else ""
-            hint = _signin_hint(agent, target_dir) if needs_signin else ""
             _emit_job_warning(
                 context,
                 code="quota_unavailable",
@@ -167,35 +163,22 @@ def _emit_quota_warnings(
                 details={
                     "status": status,
                     **({"reason": reason} if reason else {}),
-                    **({"reauth_required": True} if reading.reauth_required else {}),
                     **({"workdir": str(target_dir)} if target_dir is not None else {}),
                 },
             )
         elif state[0] == "blocked":
-            _, reauth_required = state
-            message = (
-                f"{agent} requires re-authentication{_signin_hint(agent, target_dir)}"
-                if reauth_required
-                else (
-                    f"{agent} subscription quota reports blocked "
-                    "(model-specific overrides may still be eligible)"
-                )
-            )
             _emit_job_warning(
                 context,
                 code="quota_blocked",
-                message=message,
+                message=(
+                    f"{agent} requires re-authentication{hint}"
+                    if hint
+                    else f"{agent} subscription quota reports blocked "
+                    "(model-specific overrides may still be eligible)"
+                ),
                 node=node_name,
                 provider=agent,
-                details={
-                    "blocked": True,
-                    **({"reauth_required": True} if reauth_required else {}),
-                    **(
-                        {"workdir": str(target_dir)}
-                        if reauth_required and target_dir is not None
-                        else {}
-                    ),
-                },
+                details={"blocked": True},
             )
         states[agent] = state
 
@@ -232,10 +215,10 @@ def _raise_if_draining(runtime: Runtime[RunContext]) -> None:
 
 
 def _auth_wait_provider(wait: Wait) -> str | None:
-    if wait.version is None or not wait.version.startswith(_AUTH_WAIT_VERSION_PREFIX):
+    version = wait.version or ""
+    if not version.startswith(_AUTH_WAIT_VERSION_PREFIX):
         return None
-    parts = wait.version.split(":", 2)
-    return parts[1] if len(parts) >= 2 and parts[1] else None
+    return version.removeprefix(_AUTH_WAIT_VERSION_PREFIX)
 
 
 def _auth_retry_provider(
@@ -248,19 +231,16 @@ def _auth_retry_provider(
         )
         if (provider := _auth_wait_provider(wait_ev.wait)) is not None:
             auth_waits[wait_ev.wait_id] = provider
-        return None
-    if row_type == "reply_recorded":
+    elif row_type == "reply_recorded":
         reply_ev = ReplyRecordedEvent.model_validate_json(
             payload_json, extra="ignore", context={"stored": True}
         )
-        provider = auth_waits.get(reply_ev.wait_id)
         if (
-            provider is not None
-            and isinstance(reply_ev.reply, QuestionsReply)
+            isinstance(reply_ev.reply, QuestionsReply)
             and reply_ev.reply.answers
             and reply_ev.reply.answers[0].choice == _AuthSignInAction.RETRY
         ):
-            return provider
+            return auth_waits.get(reply_ev.wait_id)
     return None
 
 
@@ -300,7 +280,7 @@ def _failed_agents_since_resume(context: RunContext, node: str) -> frozenset[str
         if row.type == "job_resumed":
             agents.clear()
             continue
-        if row.type in ("wait_opened", "reply_recorded"):
+        if row.type != "turn_completed":
             if (
                 cleared := _auth_retry_provider(row.type, row.payload_json, auth_waits)
             ) is not None:
@@ -314,52 +294,21 @@ def _failed_agents_since_resume(context: RunContext, node: str) -> frozenset[str
     return frozenset(agents)
 
 
-def _overlay_auth_failed_quota(snapshot: QuotaSnapshot, burned: frozenset[str]) -> QuotaSnapshot:
-    if not burned:
-        return snapshot
-    by_agent = dict(snapshot.by_agent)
-    by_model = {agent: dict(models) for agent, models in snapshot.by_model.items()}
-    for provider in burned:
-        existing = by_agent.get(provider)
-        by_agent[provider] = QuotaReading(
-            status=(existing.status if existing else None) or "login_expired",
-            reason=(existing.reason if existing else None) or "auth_required",
-            blocked=True,
-            reauth_required=True,
-            pace_ratio=existing.pace_ratio if existing else None,
-            observed_at=existing.observed_at if existing else None,
-        )
-        if provider in by_model:
-            by_model[provider] = {
-                mid: QuotaReading(
-                    status=reading.status,
-                    reason=reading.reason,
-                    blocked=True,
-                    reauth_required=True,
-                    pace_ratio=reading.pace_ratio,
-                    observed_at=reading.observed_at,
-                )
-                for mid, reading in by_model[provider].items()
-            }
-    return QuotaSnapshot(by_agent=by_agent, by_model=by_model)
-
-
 def _job_info(
-    runtime: Runtime[RunContext],
-    node_name: str,
-    *,
-    extra_burned: frozenset[str] = frozenset(),
+    runtime: Runtime[RunContext], node_name: str, *, extra_burned: frozenset[str] = frozenset()
 ) -> JobInfo:
     context = runtime.context
-
-    def _auth_failed() -> frozenset[str]:
-        return _auth_failed_agents(context) | extra_burned
 
     def _quota_with_warnings(workdir: Path | None) -> QuotaSnapshot:
         snapshot = context.agent_layer.quota(workdir)
         with context.quota_warning_lock:
             _emit_quota_warnings(context, node_name, workdir, snapshot)
-        return _overlay_auth_failed_quota(snapshot, _auth_failed())
+        # Providers auth-failed on this job read as blocked so routing excludes them.
+        burned = {"blocked": True, "reauth_required": True}
+        by_agent = dict(snapshot.by_agent)
+        for provider in _auth_failed_agents(context) | extra_burned:
+            by_agent[provider] = by_agent.get(provider, QuotaReading()).model_copy(update=burned)
+        return QuotaSnapshot(by_agent=by_agent, by_model=snapshot.by_model)
 
     return JobInfo(
         job_id=context.job_id,
@@ -374,7 +323,6 @@ def _job_info(
         _claimed_target_fn=lambda: context.store.claimed_target_path(context.job_id),
         _sync_worktree_fn=context.agent_layer.sync_if_unsynced,
         _failed_agents_since_resume_fn=lambda node: _failed_agents_since_resume(context, node),
-        _auth_failed_agents_fn=_auth_failed,
     )
 
 
@@ -616,65 +564,14 @@ def _gatekeeper_summary(verdict: WaitGateVerdict) -> NodeSummary:
 
 
 @dataclass(frozen=True)
-class _AuthRecovery:
-    action: Literal["retry", "return"]
+class _Launched:
+    """One executed turn round plus the turn-loop state auth recovery may have changed."""
+
     turn: Turn
     reroute_update: dict[str, Any]
     wait_ordinal: int
-    return_value: Any = None
-
-
-def _build_auth_signin_wait(
-    *,
-    provider: str,
-    workdir: Path | None,
-    node_name: str,
-    reason: str | None = None,
-    version: str,
-) -> QuestionsWait:
-    where = f"`{workdir}`" if workdir is not None else "this repository"
-    lines = [
-        f"Provider `{provider}` requires sign-in before `{node_name}` can continue.",
-        f"Run `al {provider}` in {where} to sign in, then choose **Retry after signing in**.",
-    ]
-    if reason:
-        lines.append(f"**Details:** {reason}")
-    return QuestionsWait(
-        questions=(
-            Question(
-                prompt=f"Sign in to `{provider}` and retry `{node_name}`?",
-                allow_other=False,
-                options=(
-                    Option(
-                        id=_AuthSignInAction.RETRY,
-                        label="Retry after signing in",
-                        note=NotePolicy.NONE,
-                    ),
-                    Option(
-                        id=_AuthSignInAction.STOP,
-                        label="Stop job",
-                        note=NotePolicy.NONE,
-                    ),
-                ),
-            ),
-        ),
-        context="\n\n".join(lines),
-        badge=WaitBadge(label="Sign-in Required", tone="blocked"),
-        meta=(provider, str(workdir)) if workdir is not None else (provider,),
-        is_escalation=True,
-        version=version,
-    )
-
-
-def _abandon_from_wait(context: RunContext) -> NoReturn:
-    transition = context.store.transition_desired_state(
-        context.job_id,
-        DesiredState.ABANDONED,
-        allowed_from=(DesiredState.ACTIVE, DesiredState.PAUSED, DesiredState.ABANDONED),
-    )
-    if transition.previous_state != DesiredState.ABANDONED:
-        context.emit(JobEvent, type="job_abandon_requested")
-    raise GraphDrained(DrainReason.ABANDON_REQUESTED)
+    turn_dir: Path
+    executed_turn: ExecutedTurn | None
 
 
 def _interrupt_auth_signin_wait(
@@ -685,20 +582,63 @@ def _interrupt_auth_signin_wait(
     task_id: str,
     ordinal: int,
     turn_key: str | None,
-) -> _AuthSignInAction:
+) -> None:
+    """Pause on a sign-in wait; return on a retry reply and abandon the job on a stop reply."""
     raw_reply = _interrupt_wait(
-        context,
-        node_name,
-        wait,
-        task_id=task_id,
-        ordinal=ordinal,
-        turn_key=turn_key,
+        context, node_name, wait, task_id=task_id, ordinal=ordinal, turn_key=turn_key
     )
     reply = validate_wait_reply(wait, raw_reply, tolerant=True)
     assert isinstance(reply, QuestionsReply)
-    if reply.answers[0].choice == _AuthSignInAction.STOP:
-        _abandon_from_wait(context)
-    return _AuthSignInAction.RETRY
+    if reply.answers[0].choice != _AuthSignInAction.STOP:
+        return
+    transition = context.store.transition_desired_state(
+        context.job_id,
+        DesiredState.ABANDONED,
+        allowed_from=(DesiredState.ACTIVE, DesiredState.PAUSED, DesiredState.ABANDONED),
+    )
+    if transition.previous_state != DesiredState.ABANDONED:
+        context.emit(JobEvent, type="job_abandon_requested")
+    raise GraphDrained(DrainReason.ABANDON_REQUESTED)
+
+
+def _open_auth_signin_wait(
+    context: RunContext,
+    node_name: str,
+    *,
+    provider: str,
+    workdir: Path | None,
+    task_id: str,
+    ordinal: int,
+    turn_key: str | None,
+) -> None:
+    where = f"`{workdir}`" if workdir is not None else "this repository"
+    wait = QuestionsWait(
+        questions=(
+            Question(
+                prompt=f"Sign in to `{provider}` and retry `{node_name}`?",
+                allow_other=False,
+                options=(
+                    Option(
+                        id=_AuthSignInAction.RETRY,
+                        label="Retry after signing in",
+                        note=NotePolicy.NONE,
+                    ),
+                    Option(id=_AuthSignInAction.STOP, label="Stop job", note=NotePolicy.NONE),
+                ),
+            ),
+        ),
+        context=(
+            f"Provider `{provider}` requires sign-in before `{node_name}` can continue.\n\n"
+            f"Run `al {provider}` in {where} to sign in, then choose **Retry after signing in**."
+        ),
+        badge=WaitBadge(label="Sign-in Required", tone="blocked"),
+        meta=(provider, str(workdir)) if workdir is not None else (provider,),
+        is_escalation=True,
+        version=f"{_AUTH_WAIT_VERSION_PREFIX}{provider}",
+    )
+    _interrupt_auth_signin_wait(
+        context, node_name, wait, task_id=task_id, ordinal=ordinal, turn_key=turn_key
+    )
 
 
 def _replay_auth_waits(
@@ -706,32 +646,25 @@ def _replay_auth_waits(
     node_name: str,
     *,
     task_id: str,
-    wait_ordinal: int = 0,
-    turn_key_prefix: str | None = None,
-) -> tuple[int, bool]:
-    """Replay recorded auth sign-in waits for `task_id` in ordinal order."""
-    had_wait = False
+    ordinal: int = 0,
+    turn_key: str | None = None,
+) -> int:
+    """Replay recorded sign-in waits for `task_id` from `ordinal`; return the next ordinal."""
     while (
-        existing := context.store.get_wait_by_task(context.job_id, task_id, wait_ordinal)
+        existing := context.store.get_wait_by_task(context.job_id, task_id, ordinal)
     ) is not None:
-        if turn_key_prefix is not None and (
-            existing.turn_key is None or not existing.turn_key.startswith(turn_key_prefix)
+        wait = parse_wait(existing.wait_json)
+        if (
+            (turn_key is not None and existing.turn_key != turn_key)
+            or not isinstance(wait, QuestionsWait)
+            or _auth_wait_provider(wait) is None
         ):
             break
-        wait = parse_wait(existing.wait_json)
-        if not isinstance(wait, QuestionsWait) or _auth_wait_provider(wait) is None:
-            break
         _interrupt_auth_signin_wait(
-            context,
-            node_name,
-            wait,
-            task_id=task_id,
-            ordinal=wait_ordinal,
-            turn_key=existing.turn_key,
+            context, node_name, wait, task_id=task_id, ordinal=ordinal, turn_key=existing.turn_key
         )
-        wait_ordinal += 1
-        had_wait = True
-    return wait_ordinal, had_wait
+        ordinal += 1
+    return ordinal
 
 
 def _effective_state(state: Any, reroute_update: dict[str, Any]) -> Any:
@@ -740,374 +673,221 @@ def _effective_state(state: Any, reroute_update: dict[str, Any]) -> Any:
     return state
 
 
-def _validate_reroute_update(
-    node_name: str,
-    validators: dict[str, TypeAdapter[Any]] | None,
-    raw_update: dict[str, Any],
-) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    if not raw_update or validators is None:
-        return {}, None
-    validated = _validate_state_update(node_name, validators, raw_update)
-    return validated, _REROUTE_JSON.dump_python(validated, mode="json")
-
-
-def _load_reroute_update(
+def _reroute_turn(
     context: RunContext,
-    node_name: str,
-    session_name: str,
-    task_id: str,
-    validators: dict[str, TypeAdapter[Any]] | None,
-) -> dict[str, Any]:
-    if validators is None:
-        return {}
-    session = context.store.get_session(context.job_id, session_name)
-    if session is None:
-        return {}
-    entries = SessionDir(context.store.session_dir(session.session_id)).list_reroute_updates(
-        task_id
-    )
-    matched = [
-        entry
-        for entry in entries
-        if (turn := context.store.get_turn(context.job_id, entry.turn_key, entry.attempt))
-        is not None
-        and turn.session_name == session.session_name
-        and turn.al_handle == entry.al_handle
-        and entry.agent == session.agent
-    ]
-    if not matched:
-        return {}
-    latest = max(matched, key=lambda entry: entry.attempt)
-    return _validate_state_update(node_name, validators, latest.update)
-
-
-def _emit_auth_rerouted_warning(
-    context: RunContext,
+    runtime: Runtime[RunContext],
+    node: AgentNode,
+    state: Any,
+    turn: Turn,
     *,
-    node_name: str,
-    failed_provider: str,
-    replacement: AgentSpec,
-) -> None:
+    session: SessionRecord | None,
+    reroute_update: dict[str, Any],
+    validators: dict[str, TypeAdapter[Any]] | None,
+    turn_key: str,
+    attempt: int,
+    prompt: str,
+) -> tuple[Turn, dict[str, Any]] | None:
+    """Reserve the unstarted first turn on a replacement provider, or None when none is eligible."""
+    failed = session.agent if session is not None else turn.agent
+    if node.reroute is None or failed is None:
+        return None
+    job = _job_info(runtime, node.name, extra_burned=frozenset({failed.agent}))
+    rerouted = node.reroute(_effective_state(state, reroute_update), failed, job)
+    if rerouted is None:
+        return None
+    update: dict[str, Any] = {}
+    if validators is not None:
+        update = _validate_state_update(
+            node.name, validators, {**reroute_update, **rerouted.state_update}
+        )
+    replacement = replace(turn, agent=rerouted.agent)
+    reserve_rerouted_turn(
+        context,
+        node,
+        replacement,
+        session=session,
+        turn_key=turn_key,
+        attempt=attempt,
+        prompt=prompt,
+        state_update=_REROUTE_JSON.dump_python(update, mode="json"),
+    )
     _emit_job_warning(
         context,
         code="auth_rerouted",
         message=(
-            f"Provider {failed_provider} requires sign-in; rerouting {node_name} "
-            f"to {agent_label(replacement)}"
+            f"Provider {failed.agent} requires sign-in; rerouting {node.name} "
+            f"to {agent_label(rerouted.agent)}"
         ),
-        node=node_name,
-        provider=failed_provider,
+        node=node.name,
+        provider=failed.agent,
         details={
             "failure_kind": FAILURE_KIND_AUTH_REQUIRED,
-            "replacement": replacement.model_dump(mode="json"),
+            "replacement": rerouted.agent.model_dump(mode="json"),
         },
     )
+    return replacement, update
 
 
-def _prepare_burned_fresh_turn(
+def _recover_auth(
     context: RunContext,
     runtime: Runtime[RunContext],
     node: AgentNode,
     state: Any,
+    turn: Turn,
+    exc: TurnFailedError | None,
     *,
-    initial_turn: Turn,
+    may_reroute: bool,
     reroute_update: dict[str, Any],
     validators: dict[str, TypeAdapter[Any]] | None,
     task_id: str,
     turn_key: str,
-    round_index: int,
-    wait_ordinal: int,
-    had_auth_wait: bool,
-    prompt: str,
-) -> tuple[Turn, dict[str, Any], int]:
-    """Reroute or pause before launching a fresh session preassigned to an auth-burned provider."""
-    if (
-        round_index != 0
-        or node.best_effort
-        or had_auth_wait
-        or initial_turn.agent is None
-        or context.store.get_session(context.job_id, initial_turn.session) is not None
-    ):
-        return initial_turn, reroute_update, wait_ordinal
-    burned_provider = initial_turn.agent.agent
-    if burned_provider not in _auth_failed_agents(context):
-        return initial_turn, reroute_update, wait_ordinal
-
-    if node.reroute is not None:
-        job = _job_info(runtime, node.name)
-        rerouted = node.reroute(_effective_state(state, reroute_update), initial_turn.agent, job)
-        if rerouted is not None:
-            validated, payload = _validate_reroute_update(
-                node.name, validators, {**reroute_update, **rerouted.state_update}
-            )
-            updated_session, _ = reserve_new_rerouted_session(
-                context,
-                node,
-                initial_turn,
-                task_id=task_id,
-                turn_key=turn_key,
-                turn_index=round_index,
-                prompt=prompt,
-                replacement_agent=rerouted.agent,
-                reroute_update_json=payload,
-            )
-            _emit_auth_rerouted_warning(
-                context,
-                node_name=node.name,
-                failed_provider=burned_provider,
-                replacement=updated_session.agent,
-            )
-            return replace(initial_turn, agent=updated_session.agent), validated, wait_ordinal
-
-    reason = (
-        "No eligible replacement provider remained in the routing policy."
-        if node.reroute is not None
-        else "Automatic provider rerouting is disabled for this step."
-    )
-    wait = _build_auth_signin_wait(
-        provider=burned_provider,
-        workdir=initial_turn.workdir or context.default_workdir,
-        node_name=node.name,
-        reason=reason,
-        version=f"auth:{burned_provider}:{turn_key}:a0",
-    )
-    _interrupt_auth_signin_wait(
-        context,
-        node.name,
-        wait,
-        task_id=task_id,
-        ordinal=wait_ordinal,
-        turn_key=f"{turn_key}{_AUTH_WAIT_TURN_MARKER}0",
-    )
-    return initial_turn, reroute_update, wait_ordinal + 1
-
-
-def _can_safe_auth_reroute(
-    context: RunContext,
-    exc: TurnFailedError,
-    *,
-    session_name: str,
-    turn_key: str,
-    round_index: int,
-    had_auth_wait_on_turn: bool,
-    failed_turn: TurnRecord,
-) -> bool:
-    return (
-        exc.prompt_delivery == PROMPT_DELIVERY_NOT_DELIVERED
-        and exc.termination_confirmed
-        and round_index == 0
-        and not had_auth_wait_on_turn
-        and context.store.is_first_turn_of_session(context.job_id, session_name, turn_key)
-        and context.store.is_initial_session_turn(
-            context.job_id, failed_turn.al_handle, turn_key, failed_turn.attempt
-        )
-    )
-
-
-def _auth_wait_reason(*, can_reroute: bool, exc: TurnFailedError, has_fallback: bool) -> str:
-    if not can_reroute:
-        if exc.prompt_delivery != PROMPT_DELIVERY_NOT_DELIVERED or not exc.termination_confirmed:
-            return (
-                "The failed turn was not confirmed as undelivered with confirmed termination, "
-                "so automatic rerouting was skipped."
-            )
-        return "This session already has prior turns on this provider, so it was not rerouted."
-    if has_fallback:
-        return "No eligible replacement provider remained in the routing policy."
-    return "Automatic provider rerouting is disabled for this step."
-
-
-def _try_auth_reroute(
-    context: RunContext,
-    runtime: Runtime[RunContext],
-    node: AgentNode,
-    state: Any,
-    exc: TurnFailedError,
-    *,
-    session: SessionRecord,
-    failed_turn: TurnRecord,
-    initial_turn: Turn,
-    reroute_update: dict[str, Any],
-    validators: dict[str, TypeAdapter[Any]] | None,
-    task_id: str,
     wait_ordinal: int,
     prompt: str,
-) -> _AuthRecovery | None:
-    failed_provider = exc.provider or session.agent.agent
-    if node.reroute is not None:
-        job = _job_info(runtime, node.name, extra_burned=frozenset({failed_provider}))
-        rerouted = node.reroute(_effective_state(state, reroute_update), session.agent, job)
-        if rerouted is None:
-            return None
-        merged_update, payload = _validate_reroute_update(
-            node.name, validators, {**reroute_update, **rerouted.state_update}
-        )
-        updated_session, _ = reserve_rerouted_turn(
-            context,
-            node,
-            initial_turn,
-            session=session,
-            failed_turn=failed_turn,
-            task_id=task_id,
-            prompt=prompt,
-            replacement_agent=rerouted.agent,
-            reroute_update_json=payload,
-        )
-        _emit_auth_rerouted_warning(
-            context,
-            node_name=node.name,
-            failed_provider=failed_provider,
-            replacement=updated_session.agent,
-        )
-        return _AuthRecovery(
-            action="retry",
-            turn=replace(initial_turn, agent=updated_session.agent),
-            reroute_update=merged_update,
-            wait_ordinal=wait_ordinal,
-        )
-    if node.on_failed is not None:
-        try:
-            fallback_update = node.on_failed(state, exc)
-        except TurnFailedError:
-            return None
-        _emit_job_warning(
-            context,
-            code="provider_auth_failed",
-            message=f"Provider {failed_provider} requires sign-in on {node.name}",
-            node=node.name,
-            provider=failed_provider,
-            details={"failure_kind": FAILURE_KIND_AUTH_REQUIRED},
-        )
-        return _AuthRecovery(
-            action="return",
-            turn=initial_turn,
-            reroute_update=reroute_update,
-            wait_ordinal=wait_ordinal,
-            return_value=fallback_update,
-        )
-    return None
+) -> tuple[Turn, dict[str, Any], int] | dict[str, Any]:
+    """Reroute a provably unstarted fresh turn, else pause for sign-in.
 
-
-def _handle_auth_failure(
-    context: RunContext,
-    runtime: Runtime[RunContext],
-    node: AgentNode,
-    state: Any,
-    exc: TurnFailedError,
-    *,
-    initial_turn: Turn,
-    reroute_update: dict[str, Any],
-    validators: dict[str, TypeAdapter[Any]] | None,
-    task_id: str,
-    turn_key: str,
-    round_index: int,
-    wait_ordinal: int,
-    had_auth_wait_on_turn: bool,
-    prompt: str,
-) -> _AuthRecovery:
-    session = require_session(context.store, context.job_id, initial_turn.session, turn_key)
-    failed_turn = context.store.get_latest_turn(context.job_id, turn_key)
-    assert failed_turn is not None
-    can_reroute = _can_safe_auth_reroute(
-        context,
-        exc,
-        session_name=session.session_name,
-        turn_key=turn_key,
-        round_index=round_index,
-        had_auth_wait_on_turn=had_auth_wait_on_turn,
-        failed_turn=failed_turn,
-    )
-    if can_reroute:
-        recovered = _try_auth_reroute(
+    `exc` is None for a fresh session preassigned to an auth-burned provider, which is never
+    launched. Returns the next `(turn, reroute_update, wait_ordinal)`, or the node's `on_failed`
+    update when that fallback absorbs the failure.
+    """
+    store = context.store
+    session = store.get_session(context.job_id, turn.session)
+    if session is None:
+        assert turn.agent is not None
+        provider, workdir, attempt = turn.agent.agent, turn.workdir, 1
+    else:
+        failed_turn = store.get_latest_turn(context.job_id, turn_key)
+        assert exc is not None and failed_turn is not None
+        provider, workdir, attempt = (
+            session.agent.agent,
+            session.workdir_path,
+            failed_turn.attempt + 1,
+        )
+        may_reroute = (
+            may_reroute
+            and exc.prompt_delivery == PROMPT_DELIVERY_NOT_DELIVERED
+            and exc.termination_confirmed
+            and store.is_first_turn_of_session(context.job_id, session.session_name, turn_key)
+            and store.is_initial_session_turn(
+                context.job_id, failed_turn.al_handle, turn_key, failed_turn.attempt
+            )
+        )
+    if may_reroute:
+        rerouted = _reroute_turn(
             context,
             runtime,
             node,
             state,
-            exc,
+            turn,
             session=session,
-            failed_turn=failed_turn,
-            initial_turn=initial_turn,
+            reroute_update=reroute_update,
+            validators=validators,
+            turn_key=turn_key,
+            attempt=attempt,
+            prompt=prompt,
+        )
+        if rerouted is not None:
+            return (*rerouted, wait_ordinal)
+        if exc is not None and node.reroute is None and node.on_failed is not None:
+            try:
+                fallback = node.on_failed(state, exc)
+            except TurnFailedError:
+                pass
+            else:
+                _emit_job_warning(
+                    context,
+                    code="provider_auth_failed",
+                    message=f"Provider {provider} requires sign-in on {node.name}",
+                    node=node.name,
+                    provider=provider,
+                    details={"failure_kind": FAILURE_KIND_AUTH_REQUIRED},
+                )
+                return fallback
+    _open_auth_signin_wait(
+        context,
+        node.name,
+        provider=provider,
+        workdir=workdir,
+        task_id=task_id,
+        ordinal=wait_ordinal,
+        turn_key=turn_key + _AUTH_WAIT_TURN_SUFFIX,
+    )
+    return turn, reroute_update, wait_ordinal + 1
+
+
+def _launch_turn(
+    context: RunContext,
+    runtime: Runtime[RunContext],
+    node: AgentNode,
+    state: Any,
+    turn: Turn,
+    *,
+    reroute_update: dict[str, Any],
+    validators: dict[str, TypeAdapter[Any]] | None,
+    task_id: str,
+    round_index: int,
+    wait_ordinal: int,
+    prompt: str,
+) -> _Launched | dict[str, Any]:
+    """Execute one turn round, recovering from structured `auth_required` failures."""
+    turn_key = make_turn_key(task_id, round_index)
+    while True:
+        wait_ordinal = _replay_auth_waits(
+            context,
+            node.name,
+            task_id=task_id,
+            ordinal=wait_ordinal,
+            turn_key=turn_key + _AUTH_WAIT_TURN_SUFFIX,
+        )
+        # Only a first turn the operator has not already been asked to retry may be rerouted.
+        may_reroute = round_index == 0 and wait_ordinal == 0
+        exc: TurnFailedError | None = None
+        if not (
+            may_reroute
+            and not node.best_effort
+            and turn.agent is not None
+            and context.store.get_session(context.job_id, turn.session) is None
+            and turn.agent.agent in _auth_failed_agents(context)
+        ):
+            try:
+                turn_dir, executed_turn = execute_turn(
+                    context, node, turn, turn_key=turn_key, turn_index=round_index, prompt=prompt
+                )
+            except TurnFailedError as failed:
+                if failed.failure_kind != FAILURE_KIND_AUTH_REQUIRED or node.best_effort:
+                    raise
+                exc = failed
+            else:
+                return _Launched(turn, reroute_update, wait_ordinal, turn_dir, executed_turn)
+        recovered = _recover_auth(
+            context,
+            runtime,
+            node,
+            state,
+            turn,
+            exc,
+            may_reroute=may_reroute,
             reroute_update=reroute_update,
             validators=validators,
             task_id=task_id,
+            turn_key=turn_key,
             wait_ordinal=wait_ordinal,
             prompt=prompt,
         )
-        if recovered is not None:
+        if isinstance(recovered, dict):
             return recovered
-    failed_provider = exc.provider or session.agent.agent
-    wait = _build_auth_signin_wait(
-        provider=failed_provider,
-        workdir=exc.workdir or session.workdir_path,
-        node_name=node.name,
-        reason=_auth_wait_reason(
-            can_reroute=can_reroute,
-            exc=exc,
-            has_fallback=node.reroute is not None or node.on_failed is not None,
-        ),
-        version=f"auth:{failed_provider}:{turn_key}:a{failed_turn.attempt}",
-    )
-    _interrupt_auth_signin_wait(
-        context,
-        node.name,
-        wait,
-        task_id=task_id,
-        ordinal=wait_ordinal,
-        turn_key=f"{turn_key}{_AUTH_WAIT_TURN_MARKER}{failed_turn.attempt}",
-    )
-    return _AuthRecovery(
-        action="retry",
-        turn=initial_turn,
-        reroute_update=reroute_update,
-        wait_ordinal=wait_ordinal + 1,
-    )
-
-
-def _replay_existing_agent_wait(
-    context: RunContext,
-    node_name: str,
-    *,
-    session_name: str,
-    task_id: str,
-    turn_key: str,
-    wait_ordinal: int,
-) -> tuple[Literal["none", "skip_round", "replayed"], str | None]:
-    existing = context.store.get_wait_by_task(context.job_id, task_id, wait_ordinal)
-    if existing is None:
-        return "none", None
-    # Replay any gatekeeper auth sign-in waits opened for this turn before its caller wait.
-    _replay_auth_waits(context, node_name, task_id=f"{turn_key}:gatekeeper")
-    # Earlier drafts were rejected. Only the recorded turn consumes the reply.
-    # Waits predating gatekeeping have no turn key and no rejected drafts.
-    if existing.turn_key is not None and existing.turn_key != turn_key:
-        return "skip_round", None
-    prompt = _interrupt_agent_wait(
-        context,
-        node_name,
-        parse_wait(existing.wait_json),
-        session_name=session_name,
-        task_id=task_id,
-        turn_key=turn_key,
-        ordinal=wait_ordinal,
-    )
-    return "replayed", prompt
+        turn, reroute_update, wait_ordinal = recovered
 
 
 def _resolve_initial_turn_with_auth_wait(
     context: RunContext, node: AgentNode, state: Any, task_id: str
-) -> tuple[Turn, int, bool]:
-    """Resolve the initial turn, pausing for sign-in if `ask()` fails due to auth exclusion."""
-    first_turn_key = make_turn_key(task_id, 0)
-    wait_ordinal, had_wait = _replay_auth_waits(
-        context,
-        node.name,
-        task_id=task_id,
-        wait_ordinal=0,
-        turn_key_prefix=f"{first_turn_key}{_AUTH_WAIT_ASK_MARKER}",
-    )
+) -> tuple[Turn, int]:
+    """Resolve the initial turn, pausing for sign-in when `ask()` fails on an auth exclusion."""
+    wait_turn_key = make_turn_key(task_id, 0) + _AUTH_WAIT_ASK_SUFFIX
+    ordinal = _replay_auth_waits(context, node.name, task_id=task_id, turn_key=wait_turn_key)
     while True:
         try:
-            return _resolve_initial_turn(context, node, state, task_id), wait_ordinal, had_wait
+            return _resolve_initial_turn(context, node, state, task_id), ordinal
         except TurnFailedError as exc:
             if (
                 node.best_effort
@@ -1115,23 +895,16 @@ def _resolve_initial_turn_with_auth_wait(
                 or not exc.provider
             ):
                 raise
-            wait = _build_auth_signin_wait(
-                provider=exc.provider,
-                workdir=exc.workdir or context.default_workdir,
-                node_name=node.name,
-                reason="No eligible replacement provider remained in the routing policy.",
-                version=f"auth:{exc.provider}:{first_turn_key}:ask:{wait_ordinal}",
-            )
-            _interrupt_auth_signin_wait(
+            _open_auth_signin_wait(
                 context,
                 node.name,
-                wait,
+                provider=exc.provider,
+                workdir=exc.workdir or context.default_workdir,
                 task_id=task_id,
-                ordinal=wait_ordinal,
-                turn_key=f"{first_turn_key}{_AUTH_WAIT_ASK_MARKER}{wait_ordinal}",
+                ordinal=ordinal,
+                turn_key=wait_turn_key,
             )
-            wait_ordinal += 1
-            had_wait = True
+            ordinal += 1
 
 
 def _run_wait_gatekeeper(
@@ -1225,107 +998,6 @@ def _review_or_open_agent_wait(
     return True, reply_prompt
 
 
-def _finish_submission(
-    context: RunContext,
-    node: AgentNode,
-    state: Any,
-    reroute_update: dict[str, Any],
-    executed_turn: ExecutedTurn | None,
-    payload: Any,
-) -> Any:
-    effective = _effective_state(state, reroute_update)
-    # Emitted before `then` so a crash there never loses the turn's cost record.
-    emit_turn_completed(
-        context,
-        node.name,
-        executed_turn,
-        status=TurnTerminalStatus.COMPLETED,
-        outcome=TurnOutcome.SUBMISSION,
-        summary=(
-            _node_summary(context, node.name, node.summary, effective, payload)
-            if executed_turn is not None
-            else None
-        ),
-    )
-    result = node.then(effective, payload)
-    if reroute_update and isinstance(result, dict):
-        return {**reroute_update, **result}
-    return result
-
-
-def _read_turn_outcome_or_nudge(
-    context: RunContext,
-    runtime: Runtime[RunContext],
-    node: AgentNode,
-    *,
-    turn_dir: Path,
-    turn_context: dict[str, Any],
-    turn_key: str,
-    executed_turn: ExecutedTurn | None,
-    expects_tool: str | None,
-    check_fn: Callable[[dict[str, JsonValue]], BaseModel] | None,
-    target: str,
-    nudged: bool,
-) -> tuple[str | None, Any]:
-    """Read turn outcome; return `(kind, payload)` or `(None, nudge_prompt)` on validation error."""
-    try:
-        with current_job.set(_job_info(runtime, node.name)):
-            return SessionDir.read_outcome(
-                turn_dir, expects=node.expects, context=turn_context, check_fn=check_fn
-            )
-    except (ValueError, ValidationError) as exc:
-        detail = format_validation_error(exc) if isinstance(exc, ValidationError) else str(exc)
-        atomic_write_text(turn_dir / INVALID_OUTCOME_FILENAME, detail)
-        (turn_dir / SUBMISSION_FILENAME).unlink(missing_ok=True)
-        nudge_prompt = _handle_incomplete_outcome(
-            context,
-            node_name=node.name,
-            turn_key=turn_key,
-            executed_turn=executed_turn,
-            nudged=nudged,
-            outcome=TurnOutcome.INVALID,
-            event_error=detail,
-            warning_message=(
-                f"Agent submission on {node.name} was invalid; nudging to retry ({detail})"
-            ),
-            failure_message=(
-                f"Node {node.name!r} ended with invalid state after {target} nudge: {detail}"
-            ),
-            nudge_prompt=_invalid_outcome_nudge(expects_tool, detail),
-            cause=exc,
-        )
-        return None, nudge_prompt
-
-
-def _handle_missing_outcome(
-    context: RunContext,
-    *,
-    node_name: str,
-    turn_dir: Path,
-    turn_key: str,
-    executed_turn: ExecutedTurn | None,
-    expects_tool: str | None,
-    target: str,
-    nudged: bool,
-) -> str:
-    if not nudged:
-        atomic_write_text(turn_dir / MISSING_OUTCOME_FILENAME, "")
-    return _handle_incomplete_outcome(
-        context,
-        node_name=node_name,
-        turn_key=turn_key,
-        executed_turn=executed_turn,
-        nudged=nudged,
-        outcome=TurnOutcome.MISSING,
-        event_error=f"Turn ended without calling {target}",
-        warning_message=(
-            f"Agent finished {node_name} without calling {target}; nudging to complete"
-        ),
-        failure_message=f"Node {node_name!r} ended without calling {target} after nudge.",
-        nudge_prompt=_missing_outcome_nudge(expects_tool),
-    )
-
-
 def _run_agent_turns(
     node: AgentNode,
     state: Any,
@@ -1336,11 +1008,13 @@ def _run_agent_turns(
 ) -> Any:
     context = runtime.context
 
-    initial_turn, wait_ordinal, had_ask_auth_wait = _resolve_initial_turn_with_auth_wait(
-        context, node, state, task_id
-    )
-    reroute_update = _load_reroute_update(
-        context, node.name, initial_turn.session, task_id, validators
+    initial_turn, wait_ordinal = _resolve_initial_turn_with_auth_wait(context, node, state, task_id)
+    reroute_update = (
+        _validate_state_update(
+            node.name, validators, load_reroute_update(context, make_turn_key(task_id, 0))
+        )
+        if validators is not None
+        else {}
     )
     expects_tool, expects_check = expected_turn_outcome(node)
     check_fn = node.role.check_fn(expects_check) if expects_check is not None else None
@@ -1354,97 +1028,79 @@ def _run_agent_turns(
     while True:
         _raise_if_draining(runtime)
         turn_key = make_turn_key(task_id, round_index)
-        wait_ordinal, had_turn_auth_wait = _replay_auth_waits(
-            context,
-            node.name,
-            task_id=task_id,
-            wait_ordinal=wait_ordinal,
-            turn_key_prefix=f"{turn_key}{_AUTH_WAIT_TURN_MARKER}",
-        )
-        had_auth_wait = had_turn_auth_wait or (round_index == 0 and had_ask_auth_wait)
-        initial_turn, reroute_update, wait_ordinal = _prepare_burned_fresh_turn(
+        launched = _launch_turn(
             context,
             runtime,
             node,
             state,
-            initial_turn=initial_turn,
+            initial_turn,
             reroute_update=reroute_update,
             validators=validators,
             task_id=task_id,
-            turn_key=turn_key,
             round_index=round_index,
             wait_ordinal=wait_ordinal,
-            had_auth_wait=had_auth_wait,
             prompt=prompt,
         )
-        try:
-            turn_dir, executed_turn = execute_turn(
-                context,
-                node,
-                initial_turn,
-                turn_key=turn_key,
-                turn_index=round_index,
-                prompt=prompt,
-            )
-        except TurnFailedError as exc:
-            if exc.failure_kind != FAILURE_KIND_AUTH_REQUIRED or node.best_effort:
-                raise
-            recovery = _handle_auth_failure(
-                context,
-                runtime,
-                node,
-                state,
-                exc,
-                initial_turn=initial_turn,
-                reroute_update=reroute_update,
-                validators=validators,
-                task_id=task_id,
-                turn_key=turn_key,
-                round_index=round_index,
-                wait_ordinal=wait_ordinal,
-                had_auth_wait_on_turn=had_auth_wait,
-                prompt=prompt,
-            )
-            if recovery.action == "return":
-                return recovery.return_value
-            initial_turn = recovery.turn
-            reroute_update = recovery.reroute_update
-            wait_ordinal = recovery.wait_ordinal
-            continue
+        if isinstance(launched, dict):
+            return launched
+        initial_turn, reroute_update, wait_ordinal = (
+            launched.turn,
+            launched.reroute_update,
+            launched.wait_ordinal,
+        )
+        turn_dir, executed_turn = launched.turn_dir, launched.executed_turn
+        effective_state = _effective_state(state, reroute_update)
 
         if executed_turn is None and not _has_non_question_outcome(turn_dir):
-            replay_status, replayed_prompt = _replay_existing_agent_wait(
-                context,
-                node.name,
-                session_name=initial_turn.session,
-                task_id=task_id,
-                turn_key=turn_key,
-                wait_ordinal=wait_ordinal,
-            )
-            if replay_status != "none":
-                if replay_status == "replayed":
-                    assert replayed_prompt is not None
-                    prompt = replayed_prompt
-                    gate_rejections = 0
-                    wait_ordinal += 1
+            existing = context.store.get_wait_by_task(context.job_id, task_id, wait_ordinal)
+            if existing is not None:
+                # Sign-in waits the gatekeeper opened for this turn precede its caller wait.
+                _replay_auth_waits(context, node.name, task_id=f"{turn_key}:gatekeeper")
+                # Earlier drafts were rejected. Only the recorded turn consumes the reply.
+                # Waits predating gatekeeping have no turn key and no rejected drafts.
+                if existing.turn_key is not None and existing.turn_key != turn_key:
+                    round_index += 1
+                    continue
+                prompt = _interrupt_agent_wait(
+                    context,
+                    node.name,
+                    parse_wait(existing.wait_json),
+                    session_name=initial_turn.session,
+                    task_id=task_id,
+                    turn_key=turn_key,
+                    ordinal=wait_ordinal,
+                )
+                gate_rejections = 0
+                wait_ordinal += 1
                 round_index += 1
                 continue
 
-        kind, payload = _read_turn_outcome_or_nudge(
-            context,
-            runtime,
-            node,
-            turn_dir=turn_dir,
-            turn_context=initial_turn.context,
-            turn_key=turn_key,
-            executed_turn=executed_turn,
-            expects_tool=expects_tool,
-            check_fn=check_fn,
-            target=target,
-            nudged=nudged,
-        )
-        if kind is None:
-            prompt = payload
+        try:
+            with current_job.set(_job_info(runtime, node.name)):
+                kind, payload = SessionDir.read_outcome(
+                    turn_dir, expects=node.expects, context=initial_turn.context, check_fn=check_fn
+                )
+        except (ValueError, ValidationError) as exc:
+            detail = format_validation_error(exc) if isinstance(exc, ValidationError) else str(exc)
+            atomic_write_text(turn_dir / INVALID_OUTCOME_FILENAME, detail)
+            (turn_dir / SUBMISSION_FILENAME).unlink(missing_ok=True)
+            prompt = _handle_incomplete_outcome(
+                context,
+                node_name=node.name,
+                turn_key=turn_key,
+                executed_turn=executed_turn,
+                nudged=nudged,
+                outcome=TurnOutcome.INVALID,
+                event_error=detail,
+                warning_message=(
+                    f"Agent submission on {node.name} was invalid; nudging to retry ({detail})"
+                ),
+                failure_message=(
+                    f"Node {node.name!r} ended with invalid state after {target} nudge: {detail}"
+                ),
+                nudge_prompt=_invalid_outcome_nudge(expects_tool, detail),
+                cause=exc,
+            )
             nudged = True
             round_index += 1
             continue
@@ -1467,7 +1123,7 @@ def _run_agent_turns(
                 context,
                 runtime,
                 node.name,
-                _effective_state(state, reroute_update),
+                effective_state,
                 payload,
                 caller_session=caller_session,
                 task_id=task_id,
@@ -1475,22 +1131,45 @@ def _run_agent_turns(
                 wait_ordinal=wait_ordinal,
                 gate_rejections=gate_rejections,
             )
-            gate_rejections = 0 if opened else gate_rejections + 1
-            wait_ordinal += int(opened)
+            if opened:
+                gate_rejections = 0
+                wait_ordinal += 1
+            else:
+                gate_rejections += 1
             round_index += 1
             continue
         if kind == "submission":
-            return _finish_submission(context, node, state, reroute_update, executed_turn, payload)
+            # Emitted before `then` so a crash there never loses the turn's cost record.
+            emit_turn_completed(
+                context,
+                node.name,
+                executed_turn,
+                status=TurnTerminalStatus.COMPLETED,
+                outcome=TurnOutcome.SUBMISSION,
+                summary=(
+                    _node_summary(context, node.name, node.summary, effective_state, payload)
+                    if executed_turn is not None
+                    else None
+                ),
+            )
+            result = node.then(effective_state, payload)
+            return {**reroute_update, **result} if reroute_update else result
 
-        prompt = _handle_missing_outcome(
+        if not nudged:
+            atomic_write_text(turn_dir / MISSING_OUTCOME_FILENAME, "")
+        prompt = _handle_incomplete_outcome(
             context,
             node_name=node.name,
-            turn_dir=turn_dir,
             turn_key=turn_key,
             executed_turn=executed_turn,
-            expects_tool=expects_tool,
-            target=target,
             nudged=nudged,
+            outcome=TurnOutcome.MISSING,
+            event_error=f"Turn ended without calling {target}",
+            warning_message=(
+                f"Agent finished {node.name} without calling {target}; nudging to complete"
+            ),
+            failure_message=f"Node {node.name!r} ended without calling {target} after nudge.",
+            nudge_prompt=_missing_outcome_nudge(expects_tool),
         )
         nudged = True
         round_index += 1
@@ -1547,7 +1226,7 @@ def make_step_runner(
         context = runtime.context
         assert runtime.execution_info is not None
         task_id = runtime.execution_info.task_id
-        wait_ordinal, _ = _replay_auth_waits(context, node.name, task_id=task_id)
+        wait_ordinal = _replay_auth_waits(context, node.name, task_id=task_id)
         job = _job_info(runtime, node.name)
         if node.serialize_by is not None:
             started_at = context.store.start_queue_turn(
@@ -1566,19 +1245,14 @@ def make_step_runner(
                     update = _validate_state_update(node.name, validators, node.fn(state, job))
                 break
             except TurnFailedError as exc:
+                # A step that cannot route around an auth-failed provider pauses for sign-in.
                 if exc.failure_kind != FAILURE_KIND_AUTH_REQUIRED or not exc.provider:
                     raise
-                wait = _build_auth_signin_wait(
-                    provider=exc.provider,
-                    workdir=exc.workdir or context.default_workdir,
-                    node_name=node.name,
-                    reason="No eligible replacement provider remained in the routing policy.",
-                    version=f"auth:{exc.provider}:{task_id}:o{wait_ordinal}",
-                )
-                _interrupt_auth_signin_wait(
+                _open_auth_signin_wait(
                     context,
                     node.name,
-                    wait,
+                    provider=exc.provider,
+                    workdir=exc.workdir or context.default_workdir,
                     task_id=task_id,
                     ordinal=wait_ordinal,
                     turn_key=None,

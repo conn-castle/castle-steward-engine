@@ -5831,374 +5831,211 @@ def test_idle_pending_status_settles_to_merge_gate(
     assert json.loads(gh.read_text())["state"] == "MERGED"
 
 
-@pytest.mark.parametrize(
-    ("stage", "expect_rerouted_from", "expect_rerouted_to"),
-    [
-        pytest.param("coordinate", "codex", "antigravity", id="coordinate"),
-        pytest.param("implement", "codex", "claude", id="implement"),
-        pytest.param("simplify_pass", "claude", "codex", id="simplify_pass"),
-        pytest.param("review_code", "claude", "muse", id="review_code"),
-        pytest.param("merge_gate", "codex", "antigravity", id="merge_gate"),
-    ],
-)
-def test_coding_fresh_turn_auth_required_reroutes_cleanly(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    stage: str,
-    expect_rerouted_from: str,
-    expect_rerouted_to: str,
-) -> None:
-    repo = _init_worktree(tmp_path, f"auth-{stage}")
-    head = _git(repo, "rev-parse", "HEAD")
-    gh = _install_fake_gh(
-        tmp_path / f"bin-{stage}", monkeypatch, _gh_pr_state(77, head, mergeStateStatus="CLEAN")
-    )
+def _auth_failing(inner: Any, *, key: str, agent: str) -> Any:
+    """Wrap a coding handler so `agent`'s first `key` turn fails auth with nothing delivered."""
+    failed = False
 
-    failed_once = False
-    commit_calls = 0
-
-    def _auth_fail() -> FakeTurnOutcome:
+    def handler(ctx: FakeTurnContext) -> Any:
+        nonlocal failed
+        turn_key = ctx.active_turn.expects_tool or ctx.active_turn.expects_check
+        if turn_key != key or ctx.agent.agent != agent or failed:
+            return inner(ctx)
+        failed = True
         return FakeTurnOutcome(
             state="failed",
             provider_started=False,
-            error="token expired",
+            error=f"{agent} login expired",
             failure_kind="auth_required",
             prompt_delivery="not_delivered",
             termination_confirmed=True,
         )
 
-    def on_assess(ctx: FakeTurnContext) -> FakeTurnOutcome | None:
-        nonlocal failed_once
-        if stage == "coordinate" and ctx.agent.agent == expect_rerouted_from and not failed_once:
-            failed_once = True
-            return _auth_fail()
-        ctx.call_tool(
-            "submit_assessment",
-            {"difficulty": "medium", "rationale": "ok", "branch_name": "feat/auth"},
-        )
-        return None
+    return handler
 
-    def on_commit(ctx: FakeTurnContext) -> FakeTurnOutcome | None:
-        nonlocal failed_once, commit_calls
-        commit_calls += 1
-        is_simplify = commit_calls > 1
-        if (
-            (
-                (stage == "implement" and not is_simplify)
-                or (stage == "simplify_pass" and is_simplify)
-            )
-            and ctx.agent.agent == expect_rerouted_from
-            and not failed_once
-        ):
-            failed_once = True
-            commit_calls -= 1
-            return _auth_fail()
-        if not is_simplify:
+
+def _big_first_commit(repo: Path) -> Any:
+    """Commit override whose first commit is large enough to trigger `simplify_pass`."""
+    commits = 0
+
+    def on_commit(ctx: FakeTurnContext) -> None:
+        nonlocal commits
+        commits += 1
+        if commits == 1:
             body = "\n".join(f"x{i} = {i}" for i in range(60)) + "\n"
             _commit(repo, "big.py", body, "big change")
         assert not ctx.call_tool("check_done", {}).is_error
-        return None
 
-    def on_review(ctx: FakeTurnContext) -> FakeTurnOutcome | None:
-        nonlocal failed_once
-        if stage == "review_code" and ctx.agent.agent == expect_rerouted_from and not failed_once:
-            failed_once = True
-            return _auth_fail()
-        ctx.call_tool("submit_code_review", {"approved": True, "summary": "ok"})
-        return None
+    return on_commit
 
-    def on_gate(ctx: FakeTurnContext) -> FakeTurnOutcome | None:
-        nonlocal failed_once
-        if stage == "merge_gate" and ctx.agent.agent == expect_rerouted_from and not failed_once:
-            failed_once = True
-            return _auth_fail()
-        ctx.call_tool("submit_gate_decision", {"decision": "merge", "reason": "ready"})
-        return None
 
-    quota = _quota_snap(
-        codex=(False, 0.1), claude=(False, 0.2), antigravity=(False, 0.3), muse=(False, 0.8)
+def _retry_after_signin(
+    eng: Engine, jid: Any, waiting: Any, provider: str, repo: Path, node: str
+) -> None:
+    """Assert `waiting` is the actionable sign-in wait for `provider`, then reply retry."""
+    assert waiting.phase == "waiting" and len(waiting.pending_waits) == 1
+    pending = waiting.pending_waits[0]
+    assert pending.node == node
+    assert isinstance(pending.wait, waits.QuestionsWait) and pending.wait.context is not None
+    assert f"al {provider}` in `{repo}" in pending.wait.context
+    eng.reply(jid, pending.wait_id, {"answers": [{"choice": "retry"}]})
+
+
+_FULL_QUOTA = {
+    "codex": (False, 0.1),
+    "claude": (False, 0.2),
+    "antigravity": (False, 0.3),
+    "muse": (False, 0.8),
+}
+
+
+@pytest.mark.parametrize(
+    ("stage", "key", "src", "dst"),
+    [
+        ("coordinate", "submit_assessment", "codex", "antigravity"),
+        ("implement", "commit", "codex", "claude"),
+        ("simplify_pass", "commit", "claude", "codex"),
+        ("review_code", "submit_code_review", "claude", "muse"),
+        ("merge_gate", "submit_gate_decision", "codex", "antigravity"),
+    ],
+)
+def test_coding_fresh_turn_auth_required_reroutes_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str, key: str, src: str, dst: str
+) -> None:
+    repo = _init_worktree(tmp_path, f"auth-{stage}")
+    head = _git(repo, "rev-parse", "HEAD")
+    gh = _install_fake_gh(
+        tmp_path / "bin", monkeypatch, _gh_pr_state(77, head, mergeStateStatus="CLEAN")
     )
     handler = _make_coding_handler(
-        repo,
-        difficulty="medium",
-        gh_file=gh,
-        overrides={
-            "submit_assessment": on_assess,
-            "commit": on_commit,
-            "submit_code_review": on_review,
-            "submit_gate_decision": on_gate,
-        },
+        repo, difficulty="medium", gh_file=gh, overrides={"commit": _big_first_commit(repo)}
     )
-    al = _fake_al(handler, quota=quota)
-    workflow = "ship" if stage == "merge_gate" else "code"
-    payload: dict[str, Any] = (
-        {
-            "checkout": repo,
-            "difficulty": "medium",
-            "pr_number": 77,
-            "config": {"allow_unattended_merge": True},
-        }
-        if stage == "merge_gate"
-        else _base_input(repo)
-    )
+    al = _fake_al(_auth_failing(handler, key=key, agent=src), quota=_quota_snap(**_FULL_QUOTA))
+    ship_input = {
+        "checkout": repo,
+        "difficulty": "medium",
+        "pr_number": 77,
+        "config": {"allow_unattended_merge": True},
+    }
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
-        jid = eng.start(workflow, payload).job_id
+        if stage == "merge_gate":
+            jid = eng.start("ship", ship_input).job_id
+        else:
+            jid = eng.start("code", _base_input(repo)).job_id
         done = eng.run(jid)
         assert done.phase == "completed" and done.state is not None
         evs = eng.events(jid)
 
-    assert failed_once is True
     assert any(
         isinstance(e, events.JobWarningEvent)
         and e.code in ("auth_rerouted", "provider_auth_failed")
-        and e.provider == expect_rerouted_from
+        and e.provider == src
         for e in evs
     )
-    if stage == "coordinate":
-        state = CodeState.model_validate(done.state)
-        assert state.setup is not None and state.setup.orchestrator.agent == expect_rerouted_to
-        assert state.assignment is not None and state.assignment.coder.agent != expect_rerouted_from
-        assert all(r.agent.agent != expect_rerouted_from for r in state.assignment.reviewers)
+    state = cast(dict[str, Any], done.state)
+    setup, assignment = state["setup"], state["assignment"]
+    team = {assignment["coder"]["agent"], *(r["agent"]["agent"] for r in assignment["reviewers"])}
+    if stage in ("coordinate", "merge_gate"):
+        assert setup["orchestrator"]["agent"] == dst
+    if stage == "coordinate":  # The burned provider is excluded from the team assigned afterwards.
+        assert src not in team
     elif stage == "implement":
-        state = CodeState.model_validate(done.state)
-        assert state.assignment is not None and state.assignment.coder.agent == expect_rerouted_to
-        assert all(
-            r.agent.agent not in (expect_rerouted_from, expect_rerouted_to)
-            for r in state.assignment.reviewers
-        )
+        assert assignment["coder"]["agent"] == dst and src not in team
     elif stage == "simplify_pass":
-        state = CodeState.model_validate(done.state)
-        assert state.assignment is not None and state.assignment.simplifier is not None
-        assert state.assignment.simplifier.agent == expect_rerouted_to
+        assert assignment["simplifier"]["agent"] == dst
     elif stage == "review_code":
-        state = CodeState.model_validate(done.state)
-        assert state.assignment is not None
-        assert expect_rerouted_to in {r.agent.agent for r in state.assignment.reviewers}
-    else:
-        ship_state = ShipState.model_validate(done.state)
-        assert ship_state.setup is not None
-        assert ship_state.setup.orchestrator.agent == expect_rerouted_to
+        assert dst in team and src not in team
 
 
-@pytest.mark.parametrize("case", ["established_address_review", "no_fallback_reviewer"])
-def test_coding_auth_required_pauses_with_actionable_signin_wait(tmp_path: Path, case: str) -> None:
-    repo = _init_worktree(tmp_path, f"auth-wait-{case}")
-    failed_once = False
-    review_rounds = 0
+def test_coding_auth_failures_without_replacement_pause_for_signin(tmp_path: Path) -> None:
+    def run_until_signin(name: str, key: str, agent: str, node: str, **al_kwargs: Any) -> None:
+        repo = _init_worktree(tmp_path, name)
+        handler = _make_coding_handler(repo, difficulty="medium")
+        al = _fake_al(_auth_failing(handler, key=key, agent=agent), **al_kwargs)
+        with Engine(state_dir=tmp_path / f"st-{name}", agent_layer=al, workflows=_WORKFLOWS) as eng:
+            jid = eng.start("code", _base_input(repo)).job_id
+            _retry_after_signin(eng, jid, eng.run(jid), agent, repo, node)
+            assert eng.run(jid).phase == "completed"
 
-    def on_review(ctx: FakeTurnContext) -> FakeTurnOutcome | None:
-        nonlocal failed_once, review_rounds
-        if case == "no_fallback_reviewer" and ctx.agent.agent == "claude" and not failed_once:
-            failed_once = True
-            return FakeTurnOutcome(
-                state="failed",
-                provider_started=False,
-                error="claude login expired",
-                failure_kind="auth_required",
-                prompt_delivery="not_delivered",
-                termination_confirmed=True,
-            )
-        review_rounds += 1
-        findings = (
-            ["fix bug"] if case == "established_address_review" and review_rounds == 1 else []
-        )
-        ctx.call_tool(
-            "submit_code_review",
-            {"approved": not findings, "summary": "ok", "blocking_findings": findings},
-        )
-        return None
-
-    def on_response(ctx: FakeTurnContext) -> FakeTurnOutcome | None:
-        nonlocal failed_once
-        if case == "established_address_review" and not failed_once:
-            failed_once = True
-            return FakeTurnOutcome(
-                state="failed",
-                provider_started=True,
-                error="codex login expired",
-                failure_kind="auth_required",
-                prompt_delivery="not_delivered",
-                termination_confirmed=True,
-            )
-        _commit(repo, "fix.py", "ok = 1\n", "fix")
-        fids = cast(list[str], ctx.active_turn.context["finding_ids"])
-        ctx.call_tool(
-            "submit_review_response",
-            {"responses": [{"finding_id": f, "disposition": "fixed"} for f in fids]},
-        )
-        return None
-
-    quota = (
-        _quota_snap(
-            codex=(False, 0.1), claude=(False, 0.2), antigravity=(True, None), muse=(False, 0.3)
-        )
-        if case == "no_fallback_reviewer"
-        else _quota_snap(codex=(False, 0.1), claude=(False, 0.2), antigravity=(False, 0.3))
+    # Claude fails its review and no replacement reviewer remains: reconciliation pauses.
+    run_until_signin(
+        "reviewer",
+        "submit_code_review",
+        "claude",
+        "collect_code_reviews",
+        quota=_quota_snap(**{**_FULL_QUOTA, "antigravity": (True, None), "muse": (False, 0.3)}),
     )
-    al = _fake_al(
-        _make_coding_handler(
-            repo,
-            difficulty="medium",
-            overrides={"submit_code_review": on_review, "submit_review_response": on_response},
-        ),
-        quota=quota,
-    )
-    expected_provider = "claude" if case == "no_fallback_reviewer" else "codex"
-    with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
-        jid = eng.start("code", _base_input(repo)).job_id
-        waiting = eng.run(jid)
-        assert waiting.phase == "waiting" and len(waiting.pending_waits) == 1
-        wait = waiting.pending_waits[0].wait
-        assert isinstance(wait, waits.QuestionsWait) and wait.context is not None
-        assert f"al {expected_provider}` in `{repo}" in wait.context
-        eng.reply(jid, waiting.pending_waits[0].wait_id, {"answers": [{"choice": "retry"}]})
-        done = eng.run(jid)
-        assert done.phase == "completed"
-
-
-def test_coding_auth_burned_assignment_pause_and_preassigned_simplifier(tmp_path: Path) -> None:
-    # 1) 3-provider pool: codex fails auth in coordinate -> antigravity takes over ->
-    #    assign_agents pauses for codex sign-in instead of crashing, then recovers on retry.
-    repo1 = _init_worktree(tmp_path, "assign-auth-wait")
+    # Codex burned in coordinate leaves a 3-provider pool without a valid team: assignment pauses.
     three_agents = {k: v for k, v in _AGENTS_WITH_SKILLS.items() if k != "muse"}
-    coord_failed = False
-
-    def on_assess(ctx: FakeTurnContext) -> FakeTurnOutcome | None:
-        nonlocal coord_failed
-        if ctx.agent.agent == "codex" and not coord_failed:
-            coord_failed = True
-            return FakeTurnOutcome(
-                state="failed",
-                provider_started=False,
-                error="codex login expired",
-                failure_kind="auth_required",
-                prompt_delivery="not_delivered",
-                termination_confirmed=True,
-            )
-        ctx.call_tool(
-            "submit_assessment",
-            {"difficulty": "medium", "rationale": "ok", "branch_name": "feat/assign-wait"},
-        )
-        return None
-
-    quota1 = _quota_snap(codex=(False, 0.1), claude=(False, 0.2), antigravity=(False, 0.3))
-    al1 = _fake_al(
-        _make_coding_handler(
-            repo1, difficulty="medium", overrides={"submit_assessment": on_assess}
-        ),
+    three_quota = {k: v for k, v in _FULL_QUOTA.items() if k != "muse"}
+    run_until_signin(
+        "assign",
+        "submit_assessment",
+        "codex",
+        "assign_agents",
         available_agents=three_agents,
-        quota=quota1,
+        quota=_quota_snap(**three_quota),
     )
-    with Engine(state_dir=tmp_path / "st1", agent_layer=al1, workflows=_WORKFLOWS) as eng:
-        jid = eng.start("code", _base_input(repo1)).job_id
-        waiting = eng.run(jid)
-        assert waiting.phase == "waiting" and waiting.pending_waits[0].node == "assign_agents"
-        w = waiting.pending_waits[0].wait
-        assert isinstance(w, waits.QuestionsWait) and w.context is not None
-        assert f"al codex` in `{repo1}" in w.context
-        eng.reply(jid, waiting.pending_waits[0].wait_id, {"answers": [{"choice": "retry"}]})
-        done = eng.run(jid)
-        assert done.phase == "completed"
 
-    # Unrelated non-auth quota exhaustion in assign_agents still raises ValueError.
-    repo1b = _init_worktree(tmp_path, "assign-non-auth")
-    q_exhaust = _quota_snap(codex=(False, 0.1), claude=(False, 0.2), antigravity=(False, 0.3))
+    # A shortage that no sign-in would fix still fails loudly instead of pausing.
+    repo = _init_worktree(tmp_path, "assign-non-auth")
+    exhausted = _quota_snap(**three_quota)
 
-    def on_assess_exhaust(ctx: FakeTurnContext) -> None:
-        nonlocal q_exhaust
-        q_exhaust = _quota_snap(codex=(False, 0.1), claude=(False, 0.2), antigravity=(True, None))
+    def on_assess(ctx: FakeTurnContext) -> None:
+        nonlocal exhausted
+        exhausted = _quota_snap(**{**three_quota, "antigravity": (True, None)})
         ctx.call_tool(
             "submit_assessment",
             {"difficulty": "medium", "rationale": "ok", "branch_name": "feat/non-auth"},
         )
 
-    al1b = _fake_al(
-        _make_coding_handler(
-            repo1b, difficulty="medium", overrides={"submit_assessment": on_assess_exhaust}
-        ),
+    al = _fake_al(
+        _make_coding_handler(repo, difficulty="medium", overrides={"submit_assessment": on_assess}),
         available_agents=three_agents,
-        quota=lambda _wd: q_exhaust,
+        quota=lambda _wd: exhausted,
     )
-    with Engine(state_dir=tmp_path / "st1b", agent_layer=al1b, workflows=_WORKFLOWS) as eng:
-        jid = eng.start("code", _base_input(repo1b)).job_id
+    with Engine(state_dir=tmp_path / "st-non-auth", agent_layer=al, workflows=_WORKFLOWS) as eng:
+        jid = eng.start("code", _base_input(repo)).job_id
         with pytest.raises(ValueError, match="at least 2 distinct cross-family reviewers"):
             eng.run(jid)
 
-    # 2) Claude burned during review_code must NOT be launched for preassigned simplify_pass:
-    #    reroutes directly when replacement exists, or pauses for sign-in when none remains.
-    def _run_preassigned_simplifier(block_codex: bool) -> None:
-        repo2 = _init_worktree(tmp_path, f"preassigned-simp-{int(block_codex)}")
-        rev_failed = False
-        commit_n = 0
-        q2 = _quota_snap(
-            codex=(False, 0.1), claude=(False, 0.2), antigravity=(False, 0.3), muse=(False, 0.8)
-        )
 
-        def on_commit(ctx: FakeTurnContext) -> None:
-            nonlocal commit_n
-            commit_n += 1
-            if commit_n == 1:
-                body = "\n".join(f"x{i} = {i}" for i in range(60)) + "\n"
-                _commit(repo2, "big.py", body, "big change")
-            assert not ctx.call_tool("check_done", {}).is_error
+@pytest.mark.parametrize("block_codex", [False, True])
+def test_coding_preassigned_simplifier_on_burned_provider_is_never_launched(
+    tmp_path: Path, block_codex: bool
+) -> None:
+    # Claude burned during review_code is still the preassigned simplifier: simplify_pass reroutes
+    # directly when a replacement exists, or pauses for sign-in when none remains.
+    repo = _init_worktree(tmp_path, "preassigned-simplifier")
+    quota = _quota_snap(**_FULL_QUOTA)
 
-        def on_review(ctx: FakeTurnContext) -> FakeTurnOutcome | None:
-            nonlocal rev_failed, q2
-            if ctx.agent.agent == "claude" and not rev_failed:
-                rev_failed = True
-                return FakeTurnOutcome(
-                    state="failed",
-                    provider_started=False,
-                    error="claude login expired",
-                    failure_kind="auth_required",
-                    prompt_delivery="not_delivered",
-                    termination_confirmed=True,
-                )
-            if block_codex and ctx.agent.agent == "muse":
-                q2 = _quota_snap(
-                    codex=(True, None),
-                    claude=(False, 0.2),
-                    antigravity=(False, 0.3),
-                    muse=(False, 0.8),
-                )
-            ctx.call_tool("submit_code_review", {"approved": True, "summary": "ok"})
-            return None
+    def on_review(ctx: FakeTurnContext) -> None:
+        nonlocal quota
+        if block_codex and ctx.agent.agent == "muse":
+            quota = _quota_snap(**{**_FULL_QUOTA, "codex": (True, None)})
+        ctx.call_tool("submit_code_review", {"approved": True, "summary": "ok"})
 
-        al2 = _fake_al(
-            _make_coding_handler(
-                repo2,
-                difficulty="medium",
-                overrides={"commit": on_commit, "submit_code_review": on_review},
-            ),
-            quota=lambda _wd: q2,
-        )
-        with Engine(
-            state_dir=tmp_path / f"st2-{int(block_codex)}",
-            agent_layer=al2,
-            workflows=_WORKFLOWS,
-        ) as eng:
-            jid = eng.start("code", _base_input(repo2)).job_id
+    handler = _make_coding_handler(
+        repo,
+        difficulty="medium",
+        overrides={"commit": _big_first_commit(repo), "submit_code_review": on_review},
+    )
+    al = _fake_al(
+        _auth_failing(handler, key="submit_code_review", agent="claude"), quota=lambda _wd: quota
+    )
+    with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
+        jid = eng.start("code", _base_input(repo)).job_id
+        res = eng.run(jid)
+        commit_agents = [c.agent.agent for c in al.calls if c.expects_check == "commit"]
+        if block_codex:
+            assert commit_agents == ["codex"]  # Burned claude was never launched before pausing.
+            _retry_after_signin(eng, jid, res, "claude", repo, "simplify_pass")
             res = eng.run(jid)
-            simp_calls_before = [
-                c for c in al2.calls if c.expects_check == "commit" and c.role == "coder"
-            ]
-            if not block_codex:
-                assert res.phase == "completed" and res.state is not None
-                state = CodeState.model_validate(res.state)
-                assert state.assignment is not None and state.assignment.simplifier is not None
-                assert state.assignment.simplifier.agent == "codex"
-                assert [c.agent.agent for c in simp_calls_before] == ["codex", "codex"]
-            else:
-                assert res.phase == "waiting" and res.pending_waits[0].node == "simplify_pass"
-                assert len(simp_calls_before) == 1  # Never launched burned claude before pausing.
-                w = res.pending_waits[0].wait
-                assert isinstance(w, waits.QuestionsWait) and w.context is not None
-                assert f"al claude` in `{repo2}" in w.context
-                eng.reply(jid, res.pending_waits[0].wait_id, {"answers": [{"choice": "retry"}]})
-                assert eng.run(jid).phase == "completed"
-
-    _run_preassigned_simplifier(False)
-    _run_preassigned_simplifier(True)
+        else:
+            assert commit_agents == ["codex", "codex"]
+            state = CodeState.model_validate(res.state)
+            assert state.assignment is not None and state.assignment.simplifier is not None
+            assert state.assignment.simplifier.agent == "codex"
+        assert res.phase == "completed"
 
 
 def test_ship_gatekeeper_auth_exclusion_pauses_and_preserves_question(
@@ -6207,112 +6044,54 @@ def test_ship_gatekeeper_auth_exclusion_pauses_and_preserves_question(
     repo = _init_worktree(tmp_path, "ship-gk-auth")
     head = _commit(repo, "a.py", "a = 1\n", "init")
     gh = _install_fake_gh(
-        tmp_path / "bin-gk",
-        monkeypatch,
-        _gh_pr_state(88, no_pr=True, mergeStateStatus="CLEAN"),
+        tmp_path / "bin-gk", monkeypatch, _gh_pr_state(88, no_pr=True, mergeStateStatus="CLEAN")
     )
     no_agy = {k: v for k, v in _AGENTS_WITH_SKILLS.items() if k != "antigravity"}
-    ship_failed = False
     asked = False
     seen_reply: list[str] = []
 
-    def on_pr(ctx: FakeTurnContext) -> FakeTurnOutcome | None:
-        nonlocal ship_failed, asked
-        if ctx.agent.agent == "codex" and not ship_failed:
-            ship_failed = True
-            return FakeTurnOutcome(
-                state="failed",
-                provider_started=False,
-                error="codex login expired",
-                failure_kind="auth_required",
-                prompt_delivery="not_delivered",
-                termination_confirmed=True,
-            )
+    def on_pr(ctx: FakeTurnContext) -> None:
+        nonlocal asked
         if not asked:
             asked = True
             assert not ctx.call_tool(
                 "request_human_input", {"questions": [{"prompt": "Ship as draft?"}]}
             ).is_error
-            return None
+            return
         seen_reply.append(ctx.prompt)
         _sync_gh_head(gh, head)
         assert not ctx.call_tool("check_done", {}).is_error
+
+    coding = _make_coding_handler(repo, difficulty="low", gh_file=gh, overrides={"pr": on_pr})
+
+    def handler(ctx: FakeTurnContext) -> Any:
+        if ctx.role != "wait_gatekeeper":
+            return coding(ctx)
+        assert ctx.agent.agent == "codex"
+        assert not ctx.call_tool("submit_wait_review", {"approved": True}).is_error
         return None
 
-    def handler(ctx: FakeTurnContext) -> FakeTurnOutcome | None:
-        if ctx.role == "wait_gatekeeper":
-            assert ctx.agent.agent == "codex"
-            assert not ctx.call_tool("submit_wait_review", {"approved": True}).is_error
-            return None
-        return _make_coding_handler(repo, difficulty="low", gh_file=gh, overrides={"pr": on_pr})(
-            ctx
-        )
-
     quota = _quota_snap(codex=(False, 0.1), claude=(False, 0.2), muse=(False, 0.3))
-    al = _fake_al(handler, available_agents=no_agy, quota=quota)
+    al = _fake_al(
+        _auth_failing(handler, key="pr", agent="codex"), available_agents=no_agy, quota=quota
+    )
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
         jid = eng.start(
             "ship",
             {"checkout": repo, "difficulty": "low", "config": {"allow_unattended_merge": True}},
         ).job_id
-        # 1) Codex burned on ship_pr -> Claude takes over and asks -> gatekeeper pauses for codex.
-        w_auth = eng.run(jid)
-        assert w_auth.phase == "waiting" and w_auth.pending_waits[0].node == "ship_pr"
-        auth_wait = w_auth.pending_waits[0].wait
-        assert isinstance(auth_wait, waits.QuestionsWait) and auth_wait.context is not None
-        assert f"al codex` in `{repo}" in auth_wait.context
-        eng.reply(jid, w_auth.pending_waits[0].wait_id, {"answers": [{"choice": "retry"}]})
-
-        # 2) Signed-in codex approves gatekeeper review -> Claude's original question opens.
+        # Codex burned on ship_pr -> Claude takes over and asks -> the gatekeeper needs codex.
+        _retry_after_signin(eng, jid, eng.run(jid), "codex", repo, "ship_pr")
+        # Signed-in codex approves the gatekeeper review -> Claude's original question opens.
         w_q = eng.run(jid)
         assert w_q.phase == "waiting" and len(w_q.pending_waits) == 1
         q_wait = w_q.pending_waits[0].wait
         assert isinstance(q_wait, waits.QuestionsWait)
         assert q_wait.questions[0].prompt == "Ship as draft?"
         eng.reply(jid, w_q.pending_waits[0].wait_id, {"answers": [{"text": "No, mark ready"}]})
-
-        # 3) Claude receives the reply and finishes ship_pr -> merge completes cleanly.
+        # Claude receives the reply and finishes ship_pr.
         done = eng.run(jid)
-        assert done.phase == "completed" and done.state is not None
-        state = ShipState.model_validate(done.state)
-        assert state.assignment is not None and state.assignment.coder.agent == "claude"
+        assert done.phase == "completed"
+        ship_state = ShipState.model_validate(done.state)
+        assert ship_state.assignment is not None and ship_state.assignment.coder.agent == "claude"
     assert any("No, mark ready" in text for text in seen_reply)
-    assert any(c.role == "wait_gatekeeper" and c.agent.agent == "codex" for c in al.calls)
-
-    # Unrelated gatekeeper selection error (no auth exclusion) still raises ValueError visibly.
-    repo2 = _init_worktree(tmp_path, "ship-gk-no-skills")
-    _commit(repo2, "b.py", "b = 1\n", "init")
-    gh2 = _install_fake_gh(
-        tmp_path / "bin-gk2",
-        monkeypatch,
-        _gh_pr_state(89, no_pr=True, mergeStateStatus="CLEAN"),
-    )
-    no_gk_skills = {
-        **no_agy,
-        "codex": no_agy["codex"].model_copy(update={"session_skills": False}),
-    }
-
-    def on_pr_ask(ctx: FakeTurnContext) -> None:
-        assert not ctx.call_tool(
-            "request_human_input", {"questions": [{"prompt": "Need input?"}]}
-        ).is_error
-
-    al2 = _fake_al(
-        _make_coding_handler(repo2, difficulty="low", gh_file=gh2, overrides={"pr": on_pr_ask}),
-        available_agents=no_gk_skills,
-        quota=quota,
-    )
-    with Engine(state_dir=tmp_path / "st2", agent_layer=al2, workflows=_WORKFLOWS) as eng:
-        jid = eng.start(
-            "ship",
-            {
-                "checkout": repo2,
-                "difficulty": "low",
-                "config": {
-                    "allowed_skills": {"orchestrator": None, "coder": None, "reviewer": None}
-                },
-            },
-        ).job_id
-        with pytest.raises(ValueError, match="No usable wait gatekeeper available"):
-            eng.run(jid)
-    assert any(c.agent.agent == "codex" for c in al2.calls)

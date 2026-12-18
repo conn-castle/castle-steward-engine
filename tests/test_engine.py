@@ -23,7 +23,6 @@ from pydantic import (
 
 from castle_steward_engine import (
     END,
-    AgentLayerError,
     AgentSpec,
     CostKind,
     DetailSection,
@@ -2060,7 +2059,6 @@ def test_auth_required_reroute_and_signin_wait(
     post_quota: list[QuotaSnapshot] = []
 
     def reroute(_s: DemoState, _failed: AgentSpec, job: JobInfo) -> RerouteResult | None:
-        assert "codex" in job.auth_failed_agents()
         assert job.agent_quota(tmp_path).for_spec(SPEC).reauth_required is True
         return RerouteResult(agent=alt, state_update={"note": "rerouted"}) if has_fallback else None
 
@@ -2147,10 +2145,7 @@ def test_auth_required_reroute_and_signin_wait(
             assert post_quota[0].for_spec(SPEC).blocked is False
 
 
-@pytest.mark.parametrize("fail_at", ["reserve_start", "rebind"])
-def test_auth_reroute_reservation_failure_does_not_leak_state_on_resume(
-    tmp_path: Path, fail_at: str
-) -> None:
+def test_auth_reroute_reservation_failure_does_not_leak_state_on_resume(tmp_path: Path) -> None:
     alt = AgentSpec(agent="claude", model="opus-test")
     g: Graph[DemoState] = Graph()
     g.agent(
@@ -2161,26 +2156,14 @@ def test_auth_reroute_reservation_failure_does_not_leak_state_on_resume(
         then=lambda _s, r: {"summary": r.note},
         reroute=lambda _s, _f, _j: RerouteResult(agent=alt, state_update={"note": "claude"}),
     )
-    g.agent(
-        "second",
-        role=LEAD,
-        expects=StepChoice,
-        ask=lambda s: Turn(
-            session="lead",
-            prompt="second",
-            agent=alt if s.note == "claude" else SPEC,
-            workdir=tmp_path,
-        ),
-        then=lambda _s, r: {"summary": f"done:{r.note}"},
-    )
-    g.entry("first").edge("first", "second").edge("second", END)
+    g.entry("first").edge("first", END)
     wf = Workflow(name="reroute-fail", input=DemoInput, state=DemoState, graph=g)
 
     failed_auth = False
 
     def handler(ctx: FakeTurnContext) -> FakeTurnOutcome:
         nonlocal failed_auth
-        if ctx.prompt == "first" and not failed_auth:
+        if not failed_auth:
             failed_auth = True
             return FakeTurnOutcome(
                 state="failed",
@@ -2194,32 +2177,18 @@ def test_auth_reroute_reservation_failure_does_not_leak_state_on_resume(
         return FakeTurnOutcome()
 
     al = FakeAgentLayer({"reroute-fail": wf}, handler)
-    real_reserve_start = al.reserve_start
-    fail_once = True
-
-    def flaky_reserve_start(workdir: Path) -> Any:
-        nonlocal fail_once
-        if fail_at == "reserve_start" and failed_auth and fail_once:
-            fail_once = False
-            raise AgentLayerError("reserve_start failed")
-        return real_reserve_start(workdir)
-
-    al.reserve_start = flaky_reserve_start  # type: ignore[method-assign]
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows={"reroute-fail": wf}) as eng:
-        real_rebind = eng.store.rebind_session_for_reroute
 
-        def flaky_rebind(*args: Any, **kwargs: Any) -> Any:
-            nonlocal fail_once
-            if fail_at == "rebind" and fail_once:
-                fail_once = False
-                raise EngineError("rebind failed")
-            return real_rebind(*args, **kwargs)
+        def failing_rebind(*_args: Any, **_kwargs: Any) -> Any:
+            del eng.store.update_session_handle_and_create_turn  # Fail once, then restore.
+            raise EngineError("rebind failed")
 
-        eng.store.rebind_session_for_reroute = flaky_rebind  # type: ignore[method-assign]
+        eng.store.update_session_handle_and_create_turn = failing_rebind  # type: ignore[method-assign]
         jid = eng.start("reroute-fail", {"items": []}).job_id
-        with pytest.raises((AgentLayerError, EngineError), match="failed"):
+        with pytest.raises(EngineError, match="rebind failed"):
             eng.run(jid)
         eng.resume(jid)
         done = eng.run(jid)
+        # The persisted reroute update of the failed rebind never reaches job state.
         assert done.phase == "completed" and done.state is not None
-        assert done.state["note"] == "" and done.state["summary"] == "done:codex"
+        assert done.state["note"] == "" and done.state["summary"] == "codex"

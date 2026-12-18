@@ -283,9 +283,6 @@ class JobInfo:
     _failed_agents_since_resume_fn: Callable[[str], frozenset[str]] = field(
         repr=False, compare=False
     )
-    _auth_failed_agents_fn: Callable[[], frozenset[str]] = field(
-        default=lambda: frozenset(), repr=False, compare=False
-    )
 
     # Original start time of the serialized step, including on replay.
     step_started_at: datetime | None = None
@@ -328,10 +325,6 @@ class JobInfo:
     def failed_agents_since_resume(self, node: str) -> frozenset[str]:
         """Return agents whose `node` turns failed or were cancelled since the last resume."""
         return self._failed_agents_since_resume_fn(node)
-
-    def auth_failed_agents(self) -> frozenset[str]:
-        """Return providers marked auth-failed for this job since the last resume or retry."""
-        return self._auth_failed_agents_fn()
 
 
 @dataclass(frozen=True)

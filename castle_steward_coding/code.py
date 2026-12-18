@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -266,115 +266,60 @@ def _step_prepare_worktree(
     return {"worktree": checkout, "worktree_created": created}
 
 
-def _unblock_auth_providers(quota: QuotaSnapshot, providers: Collection[str]) -> QuotaSnapshot:
-    """Return a copy of `quota` with auth-blocked entries for `providers` cleared."""
-    by_agent = {
-        agent: (
-            QuotaReading(
-                status="ok",
-                blocked=False,
-                reauth_required=False,
-                pace_ratio=reading.pace_ratio,
-                observed_at=reading.observed_at,
-            )
-            if agent in providers and reading.reauth_required
-            else reading
-        )
-        for agent, reading in quota.by_agent.items()
-    }
-    by_model = {
-        agent: (
-            {
-                mid: QuotaReading(
-                    status=reading.status,
-                    reason=reading.reason,
-                    blocked=False,
-                    reauth_required=False,
-                    pace_ratio=reading.pace_ratio,
-                    observed_at=reading.observed_at,
-                )
-                for mid, reading in models.items()
-            }
-            if agent in providers and any(r.reauth_required for r in models.values())
-            else models
-        )
-        for agent, models in quota.by_model.items()
-    }
-    return QuotaSnapshot(by_agent=by_agent, by_model=by_model)
+def _retry_signed_in[T](quota: QuotaSnapshot, select: Callable[[QuotaSnapshot], T]) -> T | None:
+    """Re-run a failed routing `select` as if every provider needing sign-in had signed in."""
 
+    def _clear(reading: QuotaReading) -> QuotaReading:
+        if not reading.reauth_required:
+            return reading
+        return reading.model_copy(update={"blocked": False, "reauth_required": False})
 
-def _auth_blocking_provider(
-    *,
-    difficulty: routing.Difficulty,
-    setup: models.RunSetup,
-    available: Mapping[str, AvailableAgent],
-    quota: QuotaSnapshot,
-    auth_failed: frozenset[str],
-) -> str | None:
-    """Return an auth-excluded provider whose sign-in restores a valid coding team, or None."""
-    policy = setup.config.routing
-    policy_agents = {spec.agent for _, spec in policy.profiles}
-    candidates = list(
-        dict.fromkeys(
-            [
-                *sorted(auth_failed & policy_agents),
-                *(
-                    spec.agent
-                    for _, spec in policy.profiles
-                    if quota.for_spec(spec).reauth_required
-                ),
-            ]
-        )
+    signed_in = QuotaSnapshot(
+        by_agent={agent: _clear(r) for agent, r in quota.by_agent.items()},
+        by_model={
+            agent: {model: _clear(r) for model, r in pools.items()}
+            for agent, pools in quota.by_model.items()
+        },
     )
-    if not candidates:
-        return None
     try:
-        routing.assign_agents(
-            difficulty=difficulty,
-            policy=policy,
-            available=available,
-            quota=_unblock_auth_providers(quota, candidates),
-            require_coder_skills=setup.config.allowed_skills.coder is not None,
-            require_reviewer_skills=setup.config.allowed_skills.reviewer is not None,
-        )
+        return select(signed_in)
     except ValueError:
         return None
-    return candidates[0]
 
 
-def step_assign_agents(state: models.CodeState, job: JobInfo) -> dict[str, Any]:
+def _assign_agents(
+    state: models.CodeState, available: Mapping[str, AvailableAgent], quota: QuotaSnapshot
+) -> routing.Assignment:
     setup = setup_of(state)
     coord = state.coordination
     assert coord is not None
+    return routing.assign_agents(
+        difficulty=coord.difficulty,
+        policy=setup.config.routing,
+        available=available,
+        quota=quota,
+        require_coder_skills=setup.config.allowed_skills.coder is not None,
+        require_reviewer_skills=setup.config.allowed_skills.reviewer is not None,
+    )
+
+
+def step_assign_agents(state: models.CodeState, job: JobInfo) -> dict[str, Any]:
     checkout = state.workdir
     available = job.available_agents(checkout)
     quota = job.agent_quota(checkout)
     try:
-        assignment = routing.assign_agents(
-            difficulty=coord.difficulty,
-            policy=setup.config.routing,
-            available=available,
-            quota=quota,
-            require_coder_skills=setup.config.allowed_skills.coder is not None,
-            require_reviewer_skills=setup.config.allowed_skills.reviewer is not None,
-        )
+        return {"assignment": _assign_agents(state, available, quota)}
     except ValueError as exc:
-        provider = _auth_blocking_provider(
-            difficulty=coord.difficulty,
-            setup=setup,
-            available=available,
-            quota=quota,
-            auth_failed=job.auth_failed_agents(),
-        )
-        if provider is not None:
-            raise TurnFailedError(
-                str(exc),
-                provider=provider,
-                failure_kind=FAILURE_KIND_AUTH_REQUIRED,
-                workdir=checkout,
-            ) from exc
-        raise
-    return {"assignment": assignment}
+        # Pause for sign-in only when signing in would restore a valid team.
+        if _retry_signed_in(quota, lambda q: _assign_agents(state, available, q)) is None:
+            raise
+        profiles = setup_of(state).config.routing.profiles
+        raise TurnFailedError(
+            str(exc),
+            provider=next(s.agent for _, s in profiles if quota.for_spec(s).reauth_required),
+            failure_kind=FAILURE_KIND_AUTH_REQUIRED,
+            workdir=checkout,
+        ) from exc
 
 
 def _step_record_baseline(state: models.CodeStateBase, _job: JobInfo) -> dict[str, Any]:
@@ -505,70 +450,31 @@ def _address_human_review_turn(state: models.CodeState) -> Turn:
     )
 
 
-def _auth_blocking_gatekeeper(
-    *,
-    caller: AgentSpec,
-    policy: routing.RoutingPolicy,
-    available: Mapping[str, AvailableAgent],
-    quota: QuotaSnapshot,
-    auth_failed: frozenset[str],
-) -> str | None:
-    """Return an auth-excluded provider whose sign-in restores a usable gatekeeper, or None."""
-    specs = tuple(policy.profiles.entry(name)[1] for name in routing.GATEKEEPER_PAIR)
-    agents = {spec.agent for spec in specs}
-    candidates = list(
-        dict.fromkeys(
-            [
-                *sorted(auth_failed & agents),
-                *(spec.agent for spec in specs if quota.for_spec(spec).reauth_required),
-            ]
-        )
-    )
-    if not candidates:
-        return None
-    try:
-        _, spec = routing.select_gatekeeper(
-            caller=caller,
-            policy=policy,
-            available=available,
-            quota=_unblock_auth_providers(quota, candidates),
-        )
-    except ValueError:
-        return None
-    return spec.agent
-
-
 def gatekeeper_turn(
     state: models.WorkflowState, wait: Wait, caller: AgentSpec, job: JobInfo
 ) -> Turn:
     """Build a fresh-context gatekeeper turn for an agent-authored wait."""
     workdir = state.workdir
-    policy = setup_of(state).config.routing
     available = job.available_agents(workdir)
     quota = job.agent_quota(workdir)
+
+    def _select(q: QuotaSnapshot) -> routing.ProfileEntry:
+        return routing.select_gatekeeper(
+            caller=caller, policy=setup_of(state).config.routing, available=available, quota=q
+        )
+
     try:
-        _, spec = routing.select_gatekeeper(
-            caller=caller,
-            policy=policy,
-            available=available,
-            quota=quota,
-        )
+        _, spec = _select(quota)
     except ValueError as exc:
-        provider = _auth_blocking_gatekeeper(
-            caller=caller,
-            policy=policy,
-            available=available,
-            quota=quota,
-            auth_failed=job.auth_failed_agents(),
-        )
-        if provider is not None:
-            raise TurnFailedError(
-                str(exc),
-                provider=provider,
-                failure_kind=FAILURE_KIND_AUTH_REQUIRED,
-                workdir=workdir,
-            ) from exc
-        raise
+        # Pause for sign-in only when signing in would restore a usable gatekeeper.
+        if (signed_in := _retry_signed_in(quota, _select)) is None:
+            raise
+        raise TurnFailedError(
+            str(exc),
+            provider=signed_in[1].agent,
+            failure_kind=FAILURE_KIND_AUTH_REQUIRED,
+            workdir=workdir,
+        ) from exc
     return Turn(
         session="gatekeeper",
         prompt=prompts.gatekeeper_prompt(state, wait),
@@ -590,18 +496,10 @@ def _reroute_coder(
 ) -> RerouteResult | None:
     if not isinstance(state, models.CodeState) or state.is_manual_setup():
         return None
-    setup = setup_of(state)
-    coord = state.coordination
-    assert coord is not None
     checkout = state.workdir
     try:
-        assignment = routing.assign_agents(
-            difficulty=coord.difficulty,
-            policy=setup.config.routing,
-            available=job.available_agents(checkout),
-            quota=job.agent_quota(checkout),
-            require_coder_skills=setup.config.allowed_skills.coder is not None,
-            require_reviewer_skills=setup.config.allowed_skills.reviewer is not None,
+        assignment = _assign_agents(
+            state, job.available_agents(checkout), job.agent_quota(checkout)
         )
     except ValueError:
         return None

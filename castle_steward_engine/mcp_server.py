@@ -44,7 +44,6 @@ from castle_steward_engine.waits import (
 from castle_steward_engine.workflow import (
     ASK_TOOL_MODELS,
     CHECK_DONE_TOOL_NAME,
-    AgentSpec,
     Role,
     load_workflow,
 )
@@ -87,18 +86,6 @@ class ActiveTurn(BaseModel):
         if (self.expects_tool is None) == (self.expects_check is None):
             raise ValueError("ActiveTurn must set exactly one of expects_tool or expects_check")
         return self
-
-
-class PersistedRerouteUpdate(BaseModel):
-    """Validated per-task reroute state update bound to one reserved `(attempt, al_handle)`."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    turn_key: NonBlankStr
-    attempt: int = Field(ge=1)
-    al_handle: NonBlankStr
-    agent: AgentSpec
-    update: dict[str, Any]
 
 
 _CONTEXT_ADAPTER: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue])
@@ -268,31 +255,6 @@ class SessionDir:
             turn_dir=str(turn_dir),
         )
         atomic_write_text(self.active_turn_path, active.model_dump_json(indent=2))
-
-    def _reroute_update_path(self, task_id: str, attempt: int, al_handle: str) -> Path:
-        safe_task = re.sub(r"[^A-Za-z0-9_.-]", "_", task_id)
-        safe_handle = re.sub(r"[^A-Za-z0-9_.-]", "_", al_handle)
-        return self.path / _TURNS_DIRNAME / f"{safe_task}_a{attempt}_{safe_handle}_reroute.json"
-
-    def write_reroute_update(self, task_id: str, entry: PersistedRerouteUpdate) -> Path:
-        """Atomically persist a reroute state update bound to `(attempt, al_handle)`."""
-        path = self._reroute_update_path(task_id, entry.attempt, entry.al_handle)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(path, entry.model_dump_json())
-        return path
-
-    def list_reroute_updates(self, task_id: str) -> list[PersistedRerouteUpdate]:
-        """Return all persisted reroute updates recorded for `task_id`."""
-        turns_dir = self.path / _TURNS_DIRNAME
-        if not turns_dir.is_dir():
-            return []
-        safe_task = re.sub(r"[^A-Za-z0-9_.-]", "_", task_id)
-        prefix = f"{safe_task}_a"
-        return [
-            PersistedRerouteUpdate.model_validate_json(path.read_text(encoding="utf-8"))
-            for path in sorted(turns_dir.iterdir())
-            if path.name.startswith(prefix) and path.name.endswith("_reroute.json")
-        ]
 
     def read_meta(self) -> SessionMeta:
         """Read and validate `session.json`."""
