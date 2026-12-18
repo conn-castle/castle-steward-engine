@@ -32,7 +32,7 @@ Call `submit_assessment` with your `difficulty`, `rationale`, and `branch_name`,
 IMPLEMENT = """
 Implement the task below. Use `request_human_input` before building if the task leaves an important decision unanswered where a wrong choice would be costly to undo (e.g., architecture, user-facing behavior, or a new public API), conflicts with a documented repository constraint, or appears flawed (e.g., a mistaken premise, suboptimal design, bad idea, or security risk). If the human asks a question, answer it with `request_human_input` and wait for their reply before continuing. Otherwise, continue independently.
 
-Reuse existing code and established patterns where appropriate, and evolve awkward existing types or boundaries at the source instead of building local workarounds. Keep changes minimal and proportional to the task; do not add speculative fallbacks or abstractions. If tests are required (they may not be), keep them focused and roughly proportional in size to the runtime code they verify — extend existing test files and helpers with table-driven cases rather than creating new test files or duplicating mocks. Run relevant checks for your final changes and fix any failures before committing.
+Reuse existing code and established patterns where appropriate, and evolve awkward existing types or boundaries at the source instead of building local workarounds. Keep changes minimal and proportional to the task; do not add speculative fallbacks or abstractions. If tests are required (they may not be), keep them focused and substantially smaller than the runtime code they validate (counting fixtures, fakes, and helpers) — extend existing test files and helpers with table-driven cases rather than creating new test files or duplicating mocks. Run relevant checks for your final changes and fix any failures before committing.
 
 Task:
 {{ task }}
@@ -52,7 +52,7 @@ You own the final diff size and cleanliness of `git diff {{ baseline }}..{{ head
 Use the human instructions below as context for decisions already applied to the current diff. Preserve those decisions and constraints throughout the pass, giving them priority over size guidance, including the test-size target. If notes conflict, use the later decision and give final proceed decisions precedence over Retry notes. Limit your work to simplifying the resulting diff.
 
 1. Inspect `git diff --stat {{ baseline }}..{{ head }}` and consider the following three buckets: runtime code, tests, and other (docs, config, lockfiles).
-2. Compare the test bucket against the runtime bucket: keep tests focused and roughly <= 1x the runtime code lines (trim redundant cases, table permutations, and duplicate mocks while preserving key-path behavioral coverage).
+2. Compare the test bucket against the runtime bucket: keep test code substantially smaller than the runtime code it validates, counting fixtures, fakes, and helpers (trim redundant cases, table permutations, and duplicate mocks while preserving key-path behavioral coverage).
 3. Simplify the runtime diff into the smallest clean diff that preserves required behavior. Look for unnecessary abstractions, thin helpers, speculative fallbacks, duplicate logic, and out-of-scope churn.
 
 If the diff is already clean and proportional, make no edits and call `check_done` immediately without re-running tests. Otherwise run relevant checks, commit locally on top of `{{ head }}` (do not push, amend, rebase, or rewind), leave the working tree clean, and call `check_done`.
