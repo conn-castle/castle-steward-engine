@@ -43,6 +43,7 @@ from castle_steward_engine import (
     TurnFailedError,
     TurnUsage,
     UnknownWaitError,
+    WaitGatekeeper,
     Workflow,
     _retry,
     events,
@@ -1864,3 +1865,116 @@ def test_fan_out_on_empty_routes_to_fallback_and_persists_evaluations(tmp_path: 
             on_failed=lambda _s, _e: {},
             best_effort=True,
         )
+
+
+def test_wait_gatekeeper_revises_bypasses_code_review_and_isolates_counters(
+    tmp_path: Path,
+) -> None:
+    gate_spec = AgentSpec(agent="antigravity", model="gemini-4-neon-high")
+    patch_path = tmp_path / "p.patch"
+    patch_path.write_text("--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-1\n+2\n", encoding="utf-8")
+
+    g: Graph[DemoState] = Graph()
+    g.agent(
+        "work",
+        role=LEAD,
+        expects=StepChoice,
+        ask=lambda _s: Turn(session="lead", prompt="start", agent=SPEC, workdir=tmp_path),
+        then=lambda _s, r: {"note": r.note},
+    )
+    g.entry("work").edge("work", END)
+    wf = Workflow(
+        name="gate-demo",
+        input=DemoInput,
+        state=DemoState,
+        graph=g,
+        wait_gatekeeper=WaitGatekeeper(
+            ask=lambda _s, w, _c, _j: Turn(
+                session="gate", prompt=f"check:{w.type}", agent=gate_spec, workdir=tmp_path
+            ),
+            max_revisions=2,
+        ),
+    )
+
+    lead_turns = 0
+    gate_turns = 0
+
+    def handler(ctx: FakeTurnContext) -> None:
+        nonlocal lead_turns, gate_turns
+        if ctx.role == "wait_gatekeeper":
+            gate_turns += 1
+            if gate_turns == 1:
+                assert not ctx.call_tool(
+                    "submit_wait_review", {"approved": False, "findings": ["Missing context"]}
+                ).is_error
+            elif gate_turns == 2:
+                assert not ctx.call_tool("submit_wait_review", {"approved": True}).is_error
+            else:
+                assert not ctx.call_tool(
+                    "submit_wait_review", {"approved": False, "findings": ["Still vague"]}
+                ).is_error
+            return
+
+        lead_turns += 1
+        if lead_turns == 1:
+            return  # triggers caller check_done nudge (independent of gatekeeper counter)
+        if lead_turns == 2:
+            ctx.call_tool("request_human_input", {"questions": [{"prompt": "Vague?"}]})
+        elif lead_turns == 3:
+            assert "Missing context" in ctx.prompt
+            ctx.call_tool("request_human_input", {"questions": [{"prompt": "Clear?"}]})
+        elif lead_turns == 4:
+            assert "yes" in ctx.prompt
+            ctx.call_tool(
+                "request_human_code_review",
+                {"question": "Review", "diff": {"type": "patch", "path": str(patch_path)}},
+            )
+        elif lead_turns == 5:
+            ctx.call_tool("request_human_input", {"questions": [{"prompt": "Second ask?"}]})
+        elif lead_turns == 6:
+            assert "Still vague" in ctx.prompt
+            ctx.call_tool("request_human_input", {"questions": [{"prompt": "Second try?"}]})
+        elif lead_turns == 7:
+            assert "Still vague" in ctx.prompt
+            ctx.call_tool("request_human_input", {"questions": [{"prompt": "Third try?"}]})
+        else:
+            ctx.call_tool("submit_choice", {"go": True, "note": "done"})
+
+    al = FakeAgentLayer({"gate-demo": wf}, handler)
+    with Engine(state_dir=tmp_path / "s1", agent_layer=al, workflows={"gate-demo": wf}) as eng:
+        jid = eng.start("gate-demo", {"items": []}).job_id
+        p1 = eng.run(jid)
+        assert p1.phase == "waiting" and gate_turns == 2
+        assert isinstance(p1.pending_waits[0].wait, waits.QuestionsWait)
+        assert p1.pending_waits[0].wait.questions[0].prompt == "Clear?"
+        eng.reply(jid, p1.pending_waits[0].wait_id, {"answers": [{"text": "yes"}]})
+
+        # CodeReviewWait bypasses gatekeeper completely (gate_turns stays 2, no replay re-call).
+        p2 = eng.run(jid)
+        assert p2.phase == "waiting" and gate_turns == 2
+        assert isinstance(p2.pending_waits[0].wait, waits.CodeReviewWait)
+        eng.reply(jid, p2.pending_waits[0].wait_id, {"approved": True})
+
+        # Second ask hits max_revisions=2 cap (2 rejections -> 3rd try opens directly).
+        p3 = eng.run(jid)
+        assert p3.phase == "waiting" and gate_turns == 4
+        assert isinstance(p3.pending_waits[0].wait, waits.QuestionsWait)
+        assert p3.pending_waits[0].wait.questions[0].prompt == "Third try?"
+        eng.reply(jid, p3.pending_waits[0].wait_id, {"answers": [{"text": "ok"}]})
+        done = eng.run(jid)
+        assert done.phase == "completed" and done.state is not None and done.state["note"] == "done"
+        assert gate_turns == 4  # Replays never re-executed gatekeeper.
+
+    # Gatekeeper failure fails the job loudly (never silently bypasses).
+    def fail_handler(ctx: FakeTurnContext) -> FakeTurnOutcome:
+        if ctx.role == "wait_gatekeeper":
+            return FakeTurnOutcome(state="failed", error="provider outage")
+        ctx.call_tool("request_human_input", {"questions": [{"prompt": "Hi?"}]})
+        return FakeTurnOutcome()
+
+    al_fail = FakeAgentLayer({"gate-demo": wf}, fail_handler)
+    with Engine(state_dir=tmp_path / "s2", agent_layer=al_fail, workflows={"gate-demo": wf}) as eng:
+        jid = eng.start("gate-demo", {"items": []}).job_id
+        with pytest.raises(TurnFailedError):
+            eng.run(jid)
+        assert eng.inspect(jid).phase == "failed"

@@ -443,7 +443,7 @@ def test_live_sse_wake_real_spawned_runner_and_sigterm_survival(tmp_path: Path) 
         "for name in ('antigravity', 'claude', 'codex')]}))\n"
         "    sys.exit(0)\n"
         "if 'quota' in args:\n"
-        "    print(json.dumps({'agents': []}))\n"
+        "    print(json.dumps({'schema_version': 1, 'results': []}))\n"
         "    sys.exit(0)\n"
         f"open({str(stub_pid_file)!r}, 'w').write(str(os.getpid()))\n"
         "time.sleep(30)\n",

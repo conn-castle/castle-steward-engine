@@ -240,6 +240,7 @@ CODE_AND_SHIP_WORKFLOW = Workflow(
     diff=coding_diff,
     stats=coding_stats,
     evaluations=retrospective.coding_evaluations,
+    wait_gatekeeper=code.WAIT_GATEKEEPER,
 )
 CODE_WORKFLOW = Workflow(
     name="code",
@@ -249,6 +250,7 @@ CODE_WORKFLOW = Workflow(
     label=coding_label,
     diff=coding_diff,
     stats=coding_stats,
+    wait_gatekeeper=code.WAIT_GATEKEEPER,
 )
 SHIP_WORKFLOW = Workflow(
     name="ship",
@@ -259,4 +261,5 @@ SHIP_WORKFLOW = Workflow(
     diff=coding_diff,
     stats=coding_stats,
     evaluations=retrospective.coding_evaluations,
+    wait_gatekeeper=code.WAIT_GATEKEEPER,
 )

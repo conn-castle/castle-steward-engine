@@ -232,6 +232,7 @@ export function formatSessionLabel(sessionName: string | null | undefined): stri
   if (parts[0] === "orchestrator" && parts[1]) {
     return `orchestrator · ${parts[1].replaceAll("_", " ")}`;
   }
+  if (parts[0] === "gatekeeper") return "gatekeeper";
   return parts.join(" · ").replaceAll("_", " ");
 }
 

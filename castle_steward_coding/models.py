@@ -33,7 +33,6 @@ from castle_steward_coding.github import (
     short_sha,
 )
 from castle_steward_coding.routing import (
-    AgentProfiles,
     AssignedReviewer,
     Assignment,
     Difficulty,
@@ -125,7 +124,7 @@ class CodingConfig(BaseModel):
 
     model_config = _STATE_MODEL_CONFIG
 
-    orchestrator: AgentSpec = Field(default_factory=lambda: AgentProfiles().neon_high)
+    orchestrator: AgentSpec | None = None
     simplify_min_lines: int = Field(default=50, ge=0)
     routing: RoutingPolicy = Field(default_factory=RoutingPolicy)
     allowed_skills: RoleSkills = Field(default_factory=RoleSkills)
