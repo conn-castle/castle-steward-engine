@@ -31,7 +31,7 @@ from castle_steward_engine.waits import NonBlankStr, Wait
 from castle_steward_engine.workflow import (
     END,
     AgentLayerEntry,
-    AgentLayerShow,
+    AgentLayerInspect,
     AgentLayerUserConfig,
     AgentPricing,
     AgentSpec,
@@ -143,7 +143,7 @@ __all__ = [
     "AgentLayer",
     "AgentLayerEntry",
     "AgentLayerError",
-    "AgentLayerShow",
+    "AgentLayerInspect",
     "AgentLayerUserConfig",
     "AgentPricing",
     "AgentSpec",

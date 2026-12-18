@@ -33,7 +33,7 @@ from castle_steward_engine.mcp_server import (
 )
 from castle_steward_engine.workflow import (
     AgentLayerEntry,
-    AgentLayerShow,
+    AgentLayerInspect,
     AgentLayerUserConfig,
     AgentPricing,
     AgentSpec,
@@ -101,9 +101,9 @@ class _SessionInfo:
     provider_acceptance_unknown: bool = False
 
 
-def fake_show(*project_skills: str) -> AgentLayerShow:
+def fake_inspect(*project_skills: str) -> AgentLayerInspect:
     """Active user defaults plus any project skills needed by the test."""
-    return AgentLayerShow(
+    return AgentLayerInspect(
         schema_version=1,
         user_config=AgentLayerUserConfig(path="/test/config.toml", status="active"),
         instructions=tuple(
@@ -128,7 +128,7 @@ class FakeAgentLayer:
         workflows: dict[str, Workflow],
         handler: Callable[[FakeTurnContext], FakeTurnOutcome | str | None],
         *,
-        show: AgentLayerShow | Callable[[Path], AgentLayerShow] | None = None,
+        inspect: AgentLayerInspect | Callable[[Path], AgentLayerInspect] | None = None,
         available_agents: dict[str, AvailableAgent] | None = None,
         quota: QuotaSnapshot | Callable[[Path | None], QuotaSnapshot] | None = None,
         crash_before_launch: Callable[[str, bool], bool] | None = None,
@@ -153,7 +153,7 @@ class FakeAgentLayer:
                 for name, model in (("codex", "gpt-test"), ("claude", "opus-test"))
             }
         )
-        self._show = fake_show() if show is None else show
+        self._inspect = fake_inspect() if inspect is None else inspect
         self._quota = quota
         self._crash_before_launch = crash_before_launch
         self._crash_after_launch = crash_after_launch
@@ -187,8 +187,8 @@ class FakeAgentLayer:
         with self._lock:
             self.synced_workdirs.append(workdir)
 
-    def show(self, workdir: Path) -> AgentLayerShow:
-        return self._show(workdir) if callable(self._show) else self._show
+    def inspect_config(self, workdir: Path) -> AgentLayerInspect:
+        return self._inspect(workdir) if callable(self._inspect) else self._inspect
 
     def options(self, workdir: Path | None = None) -> dict[str, AvailableAgent]:
         return dict(self._available)

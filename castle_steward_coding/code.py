@@ -29,7 +29,7 @@ from castle_steward_coding.roles import (
     setup_of,
 )
 from castle_steward_engine import (
-    AgentLayerShow,
+    AgentLayerInspect,
     AgentSpec,
     AvailableAgent,
     Graph,
@@ -76,14 +76,14 @@ def _require_ignored_mirror(checkout: Path, config: models.CodingConfig, job: Jo
 
 
 def _require_agent_layer_setup(
-    checkout: Path, show: AgentLayerShow, allowed_skills: models.RoleSkills
+    checkout: Path, report: AgentLayerInspect, allowed_skills: models.RoleSkills
 ) -> None:
     problems: list[str] = []
-    if show.user_config.status != "active":
+    if report.user_config.status != "active":
         problems.append("enable Agent Layer User Config")
     skills = {REQUIRED_SKILL}.union(*(allowed or () for _, allowed in allowed_skills.items()))
-    required = [("user instruction", n, show.instructions) for n in REQUIRED_USER_INSTRUCTIONS]
-    required += [("skill", n, show.skills) for n in sorted(skills)]
+    required = [("user instruction", n, report.instructions) for n in REQUIRED_USER_INSTRUCTIONS]
+    required += [("skill", n, report.skills) for n in sorted(skills)]
     for kind, name, entries in required:
         matches = [e for e in entries if e.name == name]
         ok = any(e.status == "active" and (kind == "skill" or e.scope == "user") for e in matches)
@@ -93,7 +93,7 @@ def _require_agent_layer_setup(
     if problems:
         raise ValueError(
             f"Agent Layer preflight failed in {checkout} "
-            f"(user_config.status={show.user_config.status}, {show.user_config.path}): "
+            f"(user_config.status={report.user_config.status}, {report.user_config.path}): "
             + "; ".join(problems)
         )
 
@@ -103,7 +103,7 @@ def prepare_checkout_and_available(
 ) -> tuple[Path, dict[str, AvailableAgent]]:
     verified_checkout = github.verify_checkout_root(checkout)
     _require_agent_layer_setup(
-        verified_checkout, job.agent_layer_show(verified_checkout), config.allowed_skills
+        verified_checkout, job.agent_layer_inspect(verified_checkout), config.allowed_skills
     )
     return verified_checkout, job.available_agents(verified_checkout)
 

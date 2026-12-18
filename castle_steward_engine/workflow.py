@@ -199,8 +199,8 @@ class AgentLayerEntry(BaseModel):
     status: Literal["active", "shadowed", "excluded"]
 
 
-class AgentLayerShow(BaseModel):
-    """Effective configuration reported by `al show --json`."""
+class AgentLayerInspect(BaseModel):
+    """Effective configuration reported by `al inspect --json`."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -295,7 +295,7 @@ class JobInfo:
 
     job_id: UUID
     artifacts_dir: Path
-    _show_fn: Callable[[Path], AgentLayerShow] = field(repr=False, compare=False)
+    _inspect_fn: Callable[[Path], AgentLayerInspect] = field(repr=False, compare=False)
     _options_fn: Callable[[Path | None], dict[str, AvailableAgent]] = field(
         repr=False, compare=False
     )
@@ -314,9 +314,9 @@ class JobInfo:
     # Original start time of the serialized step, including on replay.
     step_started_at: datetime | None = None
 
-    def agent_layer_show(self, workdir: Path) -> AgentLayerShow:
+    def agent_layer_inspect(self, workdir: Path) -> AgentLayerInspect:
         """Inspect Agent Layer configuration in the given checkout."""
-        return self._show_fn(workdir)
+        return self._inspect_fn(workdir)
 
     def available_agents(self, workdir: Path | None = None) -> dict[str, AvailableAgent]:
         """Return available agents reported by Agent Layer for `workdir`."""

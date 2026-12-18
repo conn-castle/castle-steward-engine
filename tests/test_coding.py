@@ -120,7 +120,7 @@ from castle_steward_engine.testing import (
     FakeAgentLayer,
     FakeTurnContext,
     FakeTurnOutcome,
-    fake_show,
+    fake_inspect,
 )
 from tests.conftest import commit as _commit
 from tests.conftest import git as _git
@@ -171,7 +171,7 @@ def _fake_al(
     return FakeAgentLayer(
         _WORKFLOWS,
         handler,
-        show=fake_show(*project_skills),
+        inspect=fake_inspect(*project_skills),
         available_agents=_AGENTS_WITH_SKILLS if available_agents is None else available_agents,
         quota=quota,
     )
@@ -3281,7 +3281,7 @@ def test_human_code_review_request_changes_cap_and_zero_commit_loop(tmp_path: Pa
 
 def test_agent_layer_preflight(tmp_path: Path) -> None:
     repo = _init_worktree(tmp_path, "preflight", gitignore_path=None)
-    base = fake_show("lint")
+    base = fake_inspect("lint")
     rules, personal = base.instructions
     project = rules.model_copy(update={"scope": "project"})
     shadowed = rules.model_copy(update={"status": "shadowed"})
@@ -3303,7 +3303,7 @@ def test_agent_layer_preflight(tmp_path: Path) -> None:
         cases.append(({"user_config": config}, f"user_config.status={status}"))
     job = _base_input(repo, config={"allowed_skills": {"reviewer": ["lint"]}})
     for i, (changes, pattern) in enumerate(cases):
-        al = FakeAgentLayer(_WORKFLOWS, Mock(), show=base.model_copy(update=changes))
+        al = FakeAgentLayer(_WORKFLOWS, Mock(), inspect=base.model_copy(update=changes))
         with (
             Engine(state_dir=tmp_path / str(i), agent_layer=al, workflows=_WORKFLOWS) as eng,
             pytest.raises(ValueError, match=pattern),
