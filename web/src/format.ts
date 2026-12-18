@@ -556,8 +556,8 @@ export function buildTimelineItems(events: RunEvent[]): TimelineItem[] {
 export function waitBadge(wait: Wait, isAgentWait: boolean): WaitBadge | null {
   if (wait.badge) return wait.badge;
   if (wait.is_escalation) return { label: "Escalation", tone: "blocked" };
-  if (!isAgentWait) return null;
-  const count = wait.type === "questions" ? wait.questions.length : 1;
+  if (!isAgentWait || wait.type !== "questions") return null;
+  const count = wait.questions.length;
   return { label: count > 1 ? `${count} Questions` : "Question", tone: "input" };
 }
 

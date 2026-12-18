@@ -12,7 +12,7 @@ import type {
 } from "../types";
 import type { DeviceInfo, QuestionDraft, WaitDraft } from "../view-types";
 import { BreakableText, Markdown } from "./Markdown";
-import { ExtLinkIcon, OptionContent, RefItem, RefList } from "./Shared";
+import { ExtLinkIcon, hasDecisionDetails, OptionContent, RefItem, RefList } from "./Shared";
 
 const EMPTY_QUESTION_DRAFT: QuestionDraft = { mode: null, choice: "", text: "" };
 
@@ -298,7 +298,7 @@ export function WaitDock({
     return (
       <>
         {options.length > 0 && (
-          <div className="opt-row" role="radiogroup" aria-label={q.prompt}>
+          <div className={hasDecisionDetails(q) ? "opt-row decision-options" : "opt-row"} role="radiogroup" aria-label={q.prompt}>
             {options.map((o) => (
               <label key={o.id} className="opt-label">
                 <input

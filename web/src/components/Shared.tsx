@@ -295,10 +295,17 @@ export function OptionContent({ option, question, interactive = false }: {
   );
 }
 
+export function hasDecisionDetails(question: Question) {
+  return Boolean(question.recommendation || question.options?.some(o => o.pros?.length || o.cons?.length));
+}
+
 export function DecisionOptions({ question }: { question: Question }) {
-  const options = question.options ?? [];
-  if (!question.recommendation && !options.some(o => o.pros?.length || o.cons?.length)) return null;
-  return options.map(option => (
-    <OptionContent key={option.id} option={option} question={question} />
-  ));
+  if (!hasDecisionDetails(question)) return null;
+  return (
+    <ul className="decision-options">
+      {question.options?.map(option => (
+        <li key={option.id}><OptionContent option={option} question={question} /></li>
+      ))}
+    </ul>
+  );
 }

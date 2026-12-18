@@ -254,7 +254,8 @@ describe("WaitDock", () => {
       prompt: "Report frequency?",
       options: [
         { id: "daily", label: "Daily", pros: ["Quiet"], cons: ["Delayed"] },
-        { id: "live", label: "Live", pros: ["Timely"], cons: ["Noisy"] },
+        { id: "live", label: "Live" },
+        { id: "weekly", label: "Weekly" },
       ],
       recommendation: { option_id: "daily", rationale: "Reports can wait." },
     }] };
@@ -266,6 +267,9 @@ describe("WaitDock", () => {
       events={[{ ...event, seq: 1, type: "agent_wait_opened", session_name: "coder", agent: { agent: "codex" }, wait },
         { ...event, seq: 2, type: "reply_recorded", reply: { type: "questions", answers: [{ choice: "live" }] } }]} />);
     expect(screen.getByText(/Answered · Question · Implement/)).toBeTruthy();
+    expect(screen.getAllByRole("listitem").map(row => row.textContent)).toEqual([
+      expect.stringContaining("Daily"), "Live", "Weekly",
+    ]);
     for (const text of ["Quiet", "Delayed", "Reports can wait."]) expect(screen.getAllByText(text)).toHaveLength(2);
   });
 
@@ -466,12 +470,13 @@ describe("WaitDock", () => {
 
     const inc = { type: "commit_diff" as const, repo: "/r", base: "aaa", head: "bbb", label: "Since Last Round" };
     const full = { type: "commit_diff" as const, repo: "/r", base: "000", head: "bbb", label: "Full Diff" };
-    const wait = { wait_id: "w-code", node: "human_code_review", opened_at: "2026-01-01T00:00:00Z" };
+    const wait = { wait_id: "w-code", session_name: "coder", node: "human_code_review", opened_at: "2026-01-01T00:00:00Z" };
     renderDock({
       ...baseWaitJob,
       pending_waits: [{ ...wait, wait: { type: "code_review", question: "R2", diff: inc, alternate_diff: full } }],
     });
 
+    expect(screen.queryByText("Question")).toBeNull();
     const incBtn = screen.getByRole("button", { name: "Review Since Last Round" });
     const fullBtn = screen.getByRole("button", { name: "Review Full Diff" });
     expect(incBtn.getAttribute("aria-pressed")).toBeNull();
