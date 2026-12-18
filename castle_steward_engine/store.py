@@ -1173,6 +1173,10 @@ class Store:
         with self._read_session() as session:
             return session.get(SessionRecord, (job_id, session_name))
 
+    def get_turn(self, job_id: UUID, turn_key: str, attempt: int) -> TurnRecord | None:
+        with self._read_session() as session:
+            return session.get(TurnRecord, (job_id, turn_key, attempt))
+
     def get_latest_turn(self, job_id: UUID, turn_key: str) -> TurnRecord | None:
         with self._read_session() as session:
             return session.exec(

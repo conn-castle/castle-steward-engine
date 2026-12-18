@@ -41,6 +41,7 @@ from castle_steward_engine.events import (
 from castle_steward_engine.mcp_server import (
     QUESTION_FILENAME,
     SUBMISSION_FILENAME,
+    PersistedRerouteUpdate,
     SessionDir,
 )
 from castle_steward_engine.status import (
@@ -1035,8 +1036,10 @@ def reserve_rerouted_turn(
     *,
     session: SessionRecord,
     failed_turn: TurnRecord,
+    task_id: str,
     prompt: str,
     replacement_agent: AgentSpec,
+    reroute_update_json: dict[str, Any] | None = None,
 ) -> tuple[SessionRecord, TurnRecord]:
     """Reserve a fresh handle and rebind an unstarted session to `replacement_agent`."""
     if replacement_agent.model is None:
@@ -1046,7 +1049,9 @@ def reserve_rerouted_turn(
         )
     reservation = context.agent_layer.reserve_start(session.workdir_path)
     session_dir = SessionDir(context.store.session_dir(session.session_id))
+    update_path: Path | None = None
     try:
+        attempt = failed_turn.attempt + 1
         turn_record = _prepare_reserved_turn(
             context,
             node,
@@ -1054,11 +1059,22 @@ def reserve_rerouted_turn(
             session_dir=session_dir,
             turn_key=failed_turn.turn_key,
             turn_index=failed_turn.turn_index,
-            attempt=failed_turn.attempt + 1,
+            attempt=attempt,
             prompt=prompt,
             al_handle=reservation.handle,
             al_invocation_id=reservation.invocation_id,
         )
+        if reroute_update_json:
+            update_path = session_dir.write_reroute_update(
+                task_id,
+                PersistedRerouteUpdate(
+                    turn_key=failed_turn.turn_key,
+                    attempt=attempt,
+                    al_handle=reservation.handle,
+                    agent=replacement_agent,
+                    update=reroute_update_json,
+                ),
+            )
         updated_session = context.store.rebind_session_for_reroute(
             context.job_id,
             session.session_name,
@@ -1067,6 +1083,8 @@ def reserve_rerouted_turn(
             turn=turn_record,
         )
     except Exception:
+        if update_path is not None:
+            update_path.unlink(missing_ok=True)
         cancel_untracked_reservation(
             context.agent_layer,
             session.workdir_path,
@@ -1076,6 +1094,81 @@ def reserve_rerouted_turn(
         )
         raise
     return updated_session, turn_record
+
+
+def reserve_new_rerouted_session(
+    context: RunContext,
+    node: AgentNode,
+    turn: Turn,
+    *,
+    task_id: str,
+    turn_key: str,
+    turn_index: int,
+    prompt: str,
+    replacement_agent: AgentSpec,
+    reroute_update_json: dict[str, Any] | None = None,
+) -> tuple[SessionRecord, TurnRecord]:
+    """Reserve a brand-new session directly on `replacement_agent` with bound reroute state."""
+    if replacement_agent.model is None:
+        raise EngineError(
+            f"Rerouted session {turn.session!r} on node {node.name!r} requires AgentSpec.model"
+        )
+    assert turn.workdir is not None
+    reservation = context.agent_layer.reserve_start(turn.workdir)
+    session_id = str(uuid4())
+    session_dir = SessionDir(context.store.session_dir(session_id))
+    update_path: Path | None = None
+    try:
+        session_dir.init(workflow=context.workflow.name, role=node.role.name)
+        now = utc_now()
+        session = SessionRecord(
+            job_id=context.job_id,
+            session_name=turn.session,
+            session_id=session_id,
+            role_name=node.role.name,
+            al_handle=reservation.handle,
+            agent_json=replacement_agent.model_dump_json(),
+            workdir=str(turn.workdir),
+            allowed_skills_json=SessionRecord.encode_allowed_skills(turn.allowed_skills),
+            created_at=now,
+        )
+        turn_record = _prepare_reserved_turn(
+            context,
+            node,
+            turn,
+            session_dir=session_dir,
+            turn_key=turn_key,
+            turn_index=turn_index,
+            attempt=1,
+            prompt=prompt,
+            al_handle=reservation.handle,
+            al_invocation_id=reservation.invocation_id,
+            created_at=now,
+        )
+        if reroute_update_json:
+            update_path = session_dir.write_reroute_update(
+                task_id,
+                PersistedRerouteUpdate(
+                    turn_key=turn_key,
+                    attempt=1,
+                    al_handle=reservation.handle,
+                    agent=replacement_agent,
+                    update=reroute_update_json,
+                ),
+            )
+        context.store.create_session_and_turn(session, turn_record)
+    except Exception:
+        if update_path is not None:
+            update_path.unlink(missing_ok=True)
+        cancel_untracked_reservation(
+            context.agent_layer,
+            turn.workdir,
+            reservation.invocation_id,
+            job_id=context.job_id,
+            session_name=turn.session,
+        )
+        raise
+    return session, turn_record
 
 
 def mark_turn_failed(context: RunContext, turn_key: str) -> None:

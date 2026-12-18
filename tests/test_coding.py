@@ -6054,3 +6054,148 @@ def test_coding_auth_required_pauses_with_actionable_signin_wait(tmp_path: Path,
         eng.reply(jid, waiting.pending_waits[0].wait_id, {"answers": [{"choice": "retry"}]})
         done = eng.run(jid)
         assert done.phase == "completed"
+
+
+def test_coding_auth_burned_assignment_pause_and_preassigned_simplifier(tmp_path: Path) -> None:
+    # 1) 3-provider pool: codex fails auth in coordinate -> antigravity takes over ->
+    #    assign_agents pauses for codex sign-in instead of crashing, then recovers on retry.
+    repo1 = _init_worktree(tmp_path, "assign-auth-wait")
+    three_agents = {k: v for k, v in _AGENTS_WITH_SKILLS.items() if k != "muse"}
+    coord_failed = False
+
+    def on_assess(ctx: FakeTurnContext) -> FakeTurnOutcome | None:
+        nonlocal coord_failed
+        if ctx.agent.agent == "codex" and not coord_failed:
+            coord_failed = True
+            return FakeTurnOutcome(
+                state="failed",
+                provider_started=False,
+                error="codex login expired",
+                failure_kind="auth_required",
+                prompt_delivery="not_delivered",
+                termination_confirmed=True,
+            )
+        ctx.call_tool(
+            "submit_assessment",
+            {"difficulty": "medium", "rationale": "ok", "branch_name": "feat/assign-wait"},
+        )
+        return None
+
+    quota1 = _quota_snap(codex=(False, 0.1), claude=(False, 0.2), antigravity=(False, 0.3))
+    al1 = _fake_al(
+        _make_coding_handler(
+            repo1, difficulty="medium", overrides={"submit_assessment": on_assess}
+        ),
+        available_agents=three_agents,
+        quota=quota1,
+    )
+    with Engine(state_dir=tmp_path / "st1", agent_layer=al1, workflows=_WORKFLOWS) as eng:
+        jid = eng.start("code", _base_input(repo1)).job_id
+        waiting = eng.run(jid)
+        assert waiting.phase == "waiting" and waiting.pending_waits[0].node == "assign_agents"
+        w = waiting.pending_waits[0].wait
+        assert isinstance(w, waits.QuestionsWait) and w.context is not None
+        assert f"al codex` in `{repo1}" in w.context
+        eng.reply(jid, waiting.pending_waits[0].wait_id, {"answers": [{"choice": "retry"}]})
+        done = eng.run(jid)
+        assert done.phase == "completed"
+
+    # Unrelated non-auth quota exhaustion in assign_agents still raises ValueError.
+    repo1b = _init_worktree(tmp_path, "assign-non-auth")
+    q_exhaust = _quota_snap(codex=(False, 0.1), claude=(False, 0.2), antigravity=(False, 0.3))
+
+    def on_assess_exhaust(ctx: FakeTurnContext) -> None:
+        nonlocal q_exhaust
+        q_exhaust = _quota_snap(codex=(False, 0.1), claude=(False, 0.2), antigravity=(True, None))
+        ctx.call_tool(
+            "submit_assessment",
+            {"difficulty": "medium", "rationale": "ok", "branch_name": "feat/non-auth"},
+        )
+
+    al1b = _fake_al(
+        _make_coding_handler(
+            repo1b, difficulty="medium", overrides={"submit_assessment": on_assess_exhaust}
+        ),
+        available_agents=three_agents,
+        quota=lambda _wd: q_exhaust,
+    )
+    with Engine(state_dir=tmp_path / "st1b", agent_layer=al1b, workflows=_WORKFLOWS) as eng:
+        jid = eng.start("code", _base_input(repo1b)).job_id
+        with pytest.raises(ValueError, match="at least 2 distinct cross-family reviewers"):
+            eng.run(jid)
+
+    # 2) Claude burned during review_code must NOT be launched for preassigned simplify_pass:
+    #    reroutes directly when replacement exists, or pauses for sign-in when none remains.
+    def _run_preassigned_simplifier(block_codex: bool) -> None:
+        repo2 = _init_worktree(tmp_path, f"preassigned-simp-{int(block_codex)}")
+        rev_failed = False
+        commit_n = 0
+        q2 = _quota_snap(
+            codex=(False, 0.1), claude=(False, 0.2), antigravity=(False, 0.3), muse=(False, 0.8)
+        )
+
+        def on_commit(ctx: FakeTurnContext) -> None:
+            nonlocal commit_n
+            commit_n += 1
+            if commit_n == 1:
+                body = "\n".join(f"x{i} = {i}" for i in range(60)) + "\n"
+                _commit(repo2, "big.py", body, "big change")
+            assert not ctx.call_tool("check_done", {}).is_error
+
+        def on_review(ctx: FakeTurnContext) -> FakeTurnOutcome | None:
+            nonlocal rev_failed, q2
+            if ctx.agent.agent == "claude" and not rev_failed:
+                rev_failed = True
+                return FakeTurnOutcome(
+                    state="failed",
+                    provider_started=False,
+                    error="claude login expired",
+                    failure_kind="auth_required",
+                    prompt_delivery="not_delivered",
+                    termination_confirmed=True,
+                )
+            if block_codex and ctx.agent.agent == "muse":
+                q2 = _quota_snap(
+                    codex=(True, None),
+                    claude=(False, 0.2),
+                    antigravity=(False, 0.3),
+                    muse=(False, 0.8),
+                )
+            ctx.call_tool("submit_code_review", {"approved": True, "summary": "ok"})
+            return None
+
+        al2 = _fake_al(
+            _make_coding_handler(
+                repo2,
+                difficulty="medium",
+                overrides={"commit": on_commit, "submit_code_review": on_review},
+            ),
+            quota=lambda _wd: q2,
+        )
+        with Engine(
+            state_dir=tmp_path / f"st2-{int(block_codex)}",
+            agent_layer=al2,
+            workflows=_WORKFLOWS,
+        ) as eng:
+            jid = eng.start("code", _base_input(repo2)).job_id
+            res = eng.run(jid)
+            simp_calls_before = [
+                c for c in al2.calls if c.expects_check == "commit" and c.role == "coder"
+            ]
+            if not block_codex:
+                assert res.phase == "completed" and res.state is not None
+                state = CodeState.model_validate(res.state)
+                assert state.assignment is not None and state.assignment.simplifier is not None
+                assert state.assignment.simplifier.agent == "codex"
+                assert [c.agent.agent for c in simp_calls_before] == ["codex", "codex"]
+            else:
+                assert res.phase == "waiting" and res.pending_waits[0].node == "simplify_pass"
+                assert len(simp_calls_before) == 1  # Never launched burned claude before pausing.
+                w = res.pending_waits[0].wait
+                assert isinstance(w, waits.QuestionsWait) and w.context is not None
+                assert f"al claude` in `{repo2}" in w.context
+                eng.reply(jid, res.pending_waits[0].wait_id, {"answers": [{"choice": "retry"}]})
+                assert eng.run(jid).phase == "completed"
+
+    _run_preassigned_simplifier(False)
+    _run_preassigned_simplifier(True)

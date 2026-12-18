@@ -55,6 +55,7 @@ from castle_steward_engine.turns import (
     make_turn_key,
     mark_turn_failed,
     require_session,
+    reserve_new_rerouted_session,
     reserve_rerouted_turn,
 )
 from castle_steward_engine.waits import (
@@ -738,6 +739,17 @@ def _effective_state(state: Any, reroute_update: dict[str, Any]) -> Any:
     return state
 
 
+def _validate_reroute_update(
+    node_name: str,
+    validators: dict[str, TypeAdapter[Any]] | None,
+    raw_update: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    if not raw_update or validators is None:
+        return {}, None
+    validated = _validate_state_update(node_name, validators, raw_update)
+    return validated, _REROUTE_JSON.dump_python(validated, mode="json")
+
+
 def _load_reroute_update(
     context: RunContext,
     node_name: str,
@@ -750,28 +762,123 @@ def _load_reroute_update(
     session = context.store.get_session(context.job_id, session_name)
     if session is None:
         return {}
-    raw = SessionDir(context.store.session_dir(session.session_id)).read_reroute_update(task_id)
-    if raw is None:
-        return {}
-    return _validate_state_update(node_name, validators, _REROUTE_JSON.validate_json(raw))
-
-
-def _persist_reroute_update(
-    context: RunContext,
-    node_name: str,
-    session: SessionRecord,
-    task_id: str,
-    validators: dict[str, TypeAdapter[Any]] | None,
-    raw_update: dict[str, Any],
-) -> dict[str, Any]:
-    if not raw_update or validators is None:
-        return {}
-    validated = _validate_state_update(node_name, validators, raw_update)
-    payload_json = _REROUTE_JSON.dump_json(validated).decode("utf-8")
-    SessionDir(context.store.session_dir(session.session_id)).write_reroute_update(
-        task_id, payload_json
+    entries = SessionDir(context.store.session_dir(session.session_id)).list_reroute_updates(
+        task_id
     )
-    return validated
+    matched = [
+        entry
+        for entry in entries
+        if (turn := context.store.get_turn(context.job_id, entry.turn_key, entry.attempt))
+        is not None
+        and turn.session_name == session.session_name
+        and turn.al_handle == entry.al_handle
+        and entry.agent == session.agent
+    ]
+    if not matched:
+        return {}
+    latest = max(matched, key=lambda entry: entry.attempt)
+    return _validate_state_update(node_name, validators, latest.update)
+
+
+def _emit_auth_rerouted_warning(
+    context: RunContext,
+    *,
+    node_name: str,
+    failed_provider: str,
+    replacement: AgentSpec,
+) -> None:
+    _emit_job_warning(
+        context,
+        code="auth_rerouted",
+        message=(
+            f"Provider {failed_provider} requires sign-in; rerouting {node_name} "
+            f"to {agent_label(replacement)}"
+        ),
+        node=node_name,
+        provider=failed_provider,
+        details={
+            "failure_kind": FAILURE_KIND_AUTH_REQUIRED,
+            "replacement": replacement.model_dump(mode="json"),
+        },
+    )
+
+
+def _prepare_burned_fresh_turn(
+    context: RunContext,
+    runtime: Runtime[RunContext],
+    node: AgentNode,
+    state: Any,
+    *,
+    initial_turn: Turn,
+    reroute_update: dict[str, Any],
+    validators: dict[str, TypeAdapter[Any]] | None,
+    task_id: str,
+    turn_key: str,
+    round_index: int,
+    wait_ordinal: int,
+    had_auth_wait: bool,
+    prompt: str,
+) -> tuple[Turn, dict[str, Any], int]:
+    """Reroute or pause before launching a fresh session preassigned to an auth-burned provider."""
+    if (
+        round_index != 0
+        or node.best_effort
+        or had_auth_wait
+        or initial_turn.agent is None
+        or context.store.get_session(context.job_id, initial_turn.session) is not None
+    ):
+        return initial_turn, reroute_update, wait_ordinal
+    burned_provider = initial_turn.agent.agent
+    if burned_provider not in _auth_failed_agents(context):
+        return initial_turn, reroute_update, wait_ordinal
+
+    if node.reroute is not None:
+        job = _job_info(runtime, node.name)
+        rerouted = node.reroute(_effective_state(state, reroute_update), initial_turn.agent, job)
+        if rerouted is not None:
+            validated, payload = _validate_reroute_update(
+                node.name, validators, {**reroute_update, **rerouted.state_update}
+            )
+            updated_session, _ = reserve_new_rerouted_session(
+                context,
+                node,
+                initial_turn,
+                task_id=task_id,
+                turn_key=turn_key,
+                turn_index=round_index,
+                prompt=prompt,
+                replacement_agent=rerouted.agent,
+                reroute_update_json=payload,
+            )
+            _emit_auth_rerouted_warning(
+                context,
+                node_name=node.name,
+                failed_provider=burned_provider,
+                replacement=updated_session.agent,
+            )
+            return replace(initial_turn, agent=updated_session.agent), validated, wait_ordinal
+
+    reason = (
+        "No eligible replacement provider remained in the routing policy."
+        if node.reroute is not None
+        else "Automatic provider rerouting is disabled for this step."
+    )
+    wait = _build_auth_signin_wait(
+        provider=burned_provider,
+        workdir=initial_turn.workdir or context.default_workdir,
+        node_name=node.name,
+        reason=reason,
+        version=f"auth:{burned_provider}:{turn_key}:a0",
+    )
+    _interrupt_auth_signin_wait(
+        context,
+        node.name,
+        wait,
+        task_id=task_id,
+        ordinal=wait_ordinal,
+        turn_key=f"{turn_key}{_AUTH_WAIT_TURN_MARKER}0",
+    )
+    return initial_turn, reroute_update, wait_ordinal + 1
 
 
 def _can_safe_auth_reroute(
@@ -831,13 +938,8 @@ def _try_auth_reroute(
         rerouted = node.reroute(_effective_state(state, reroute_update), session.agent, job)
         if rerouted is None:
             return None
-        merged_update = _persist_reroute_update(
-            context,
-            node.name,
-            session,
-            task_id,
-            validators,
-            {**reroute_update, **rerouted.state_update},
+        merged_update, payload = _validate_reroute_update(
+            node.name, validators, {**reroute_update, **rerouted.state_update}
         )
         updated_session, _ = reserve_rerouted_turn(
             context,
@@ -845,22 +947,16 @@ def _try_auth_reroute(
             initial_turn,
             session=session,
             failed_turn=failed_turn,
+            task_id=task_id,
             prompt=prompt,
             replacement_agent=rerouted.agent,
+            reroute_update_json=payload,
         )
-        _emit_job_warning(
+        _emit_auth_rerouted_warning(
             context,
-            code="auth_rerouted",
-            message=(
-                f"Provider {failed_provider} requires sign-in; rerouting {node.name} "
-                f"to {agent_label(updated_session.agent)}"
-            ),
-            node=node.name,
-            provider=failed_provider,
-            details={
-                "failure_kind": FAILURE_KIND_AUTH_REQUIRED,
-                "replacement": updated_session.agent.model_dump(mode="json"),
-            },
+            node_name=node.name,
+            failed_provider=failed_provider,
+            replacement=updated_session.agent,
         )
         return _AuthRecovery(
             action="retry",
@@ -1221,6 +1317,21 @@ def _run_agent_turns(
             task_id=task_id,
             wait_ordinal=wait_ordinal,
             turn_key_prefix=f"{turn_key}{_AUTH_WAIT_TURN_MARKER}",
+        )
+        initial_turn, reroute_update, wait_ordinal = _prepare_burned_fresh_turn(
+            context,
+            runtime,
+            node,
+            state,
+            initial_turn=initial_turn,
+            reroute_update=reroute_update,
+            validators=validators,
+            task_id=task_id,
+            turn_key=turn_key,
+            round_index=round_index,
+            wait_ordinal=wait_ordinal,
+            had_auth_wait=had_auth_wait,
+            prompt=prompt,
         )
         try:
             turn_dir, executed_turn = execute_turn(
