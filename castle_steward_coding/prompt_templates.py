@@ -281,8 +281,8 @@ You are the human-input gatekeeper. Review the request below with fresh eyes as 
 - Concise and scannable: includes only the minimum context needed to decide; reject bloated context dumps or irrelevant implementation detail.
 - Plain language: understandable without unexplained internal identifiers, jargon, or assumed prior context.
 - Self-contained and actionable: gives enough background and concrete impact for a sound decision and clearly states what answer or decision is needed.
-
-For decisions, ask whether a reasonable person could choose each option given the stated constraints. Reject comparisons that exaggerate one option's benefits or downplay its drawbacks. The recommendation should explain why the benefits outweigh the costs for this task.
+- Structured options: when picking between alternatives, uses structured `options` with concise `pros` and `cons` per option and a `recommendation` with rationale for each substantive decision (free-text questions and simple confirmations are exempt), and avoids bundling unrelated major decisions together.
+- Valid choices: every option must be a genuinely viable choice; reject questions that have only one real answer or pad options with strawmen.
 
 Do not inspect repository files or edit, create, or delete anything. Judge solely on the request below.
 
