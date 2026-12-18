@@ -1485,7 +1485,10 @@ def test_quota_warnings_follow_provider_state_across_steps_and_resume(tmp_path: 
         ] == [(node, provider) for node, _, _, providers in cases for provider in providers]
 
 
-def test_structured_warnings_and_turn_errors(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("status", "auth"), [("credentials_unavailable", False), ("login_expired", False), ("ok", True)]
+)
+def test_structured_warnings_and_turn_errors(tmp_path: Path, status: str, auth: bool) -> None:
     from castle_steward_engine.events import (
         ErrorKind,
         JobFailedEvent,
@@ -1512,13 +1515,15 @@ def test_structured_warnings_and_turn_errors(tmp_path: Path) -> None:
             return FakeTurnOutcome(
                 state="failed",
                 provider_started=True,
-                error="API error 429: Subscription quota exhausted.",
+                error="provider detail" if auth else "API error 429: Subscription quota exhausted.",
+                failure_kind="auth_required" if auth else None,
+                prompt_delivery="unknown" if auth else None,
             )
         return FakeTurnOutcome()
 
     quota = QuotaSnapshot(
         by_agent={
-            "claude": QuotaReading(status="credentials_unavailable", reason="missing_credentials"),
+            "claude": QuotaReading(status=status, reauth_required=auth),
             "grok": QuotaReading(status="ok", blocked=True),
         }
     )
@@ -1530,8 +1535,15 @@ def test_structured_warnings_and_turn_errors(tmp_path: Path) -> None:
 
         # Replying replays the agent node; nudge warning must NOT duplicate on replay.
         eng.reply(jid, st_wait.pending_waits[0].wait_id, {"answers": [{"text": "go"}]})
-        with pytest.raises(TurnFailedError, match="429"):
+        detail = "provider detail" if auth else "429"
+        with pytest.raises(TurnFailedError, match=detail) as caught:
             eng.run(jid)
+        if auth:
+            exc = caught.value
+            assert (exc.failure_kind, exc.prompt_delivery) == ("auth_required", "unknown")
+            assert exc.termination_confirmed and exc.workdir == tmp_path
+            assert f"run `al codex` in {tmp_path} to sign in, then resume" in str(exc)
+            assert "Prompt delivery was uncertain" in str(exc)
 
         st = eng.inspect(jid)
         assert st.phase == "failed" and st.warning_count == 4
@@ -1553,7 +1565,7 @@ def test_structured_warnings_and_turn_errors(tmp_path: Path) -> None:
         ]
         assert len(failed_turns) == 1
         assert failed_turns[0].error_kind == ErrorKind.TURN_FAILED
-        assert failed_turns[0].error is not None and "429" in failed_turns[0].error
+        assert failed_turns[0].error is not None and detail in failed_turns[0].error
         assert failed_turns[0].al_invocation_id is not None
 
         db_turn = eng.store.get_latest_turn(jid, failed_turns[0].turn_key)

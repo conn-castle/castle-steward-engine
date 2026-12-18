@@ -51,6 +51,8 @@ class FakeTurnOutcome:
     provider_started: bool = True
     provider_acceptance_unknown: bool = False
     error: str | None = None
+    failure_kind: str | None = None
+    prompt_delivery: str | None = None
     usage: TurnUsage | None = None
 
 
@@ -338,6 +340,8 @@ class FakeAgentLayer:
                 condition_met=True,
                 termination_confirmed=True,
                 error=spec.error,
+                failure_kind=spec.failure_kind,
+                prompt_delivery=spec.prompt_delivery,
                 usage=spec.usage,
             )
 

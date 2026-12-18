@@ -78,7 +78,7 @@ class ExecutedTurn:
 
 
 type QuotaWarningState = (
-    tuple[Literal["unavailable"], str, str | None] | tuple[Literal["blocked", "ok"]]
+    tuple[Literal["unavailable"], str, str | None, bool] | tuple[Literal["blocked", "ok"]]
 )
 
 
@@ -105,7 +105,12 @@ class RunContext:
             elif warning.code == "quota_unavailable":
                 status, reason = warning.details.get("status"), warning.details.get("reason")
                 if isinstance(status, str) and (reason is None or isinstance(reason, str)):
-                    states[warning.provider] = ("unavailable", status, reason)
+                    states[warning.provider] = (
+                        "unavailable",
+                        status,
+                        reason,
+                        warning.details.get("reauth_required") is True,
+                    )
         return states
 
     def emit(self, event_cls: type[Any], **fields: Any) -> None:
@@ -776,12 +781,26 @@ def _wait_and_finalize(
         if desired_state != DesiredState.ACTIVE:
             raise GraphDrained(drain_reason_for_desired_state(desired_state))
         detail = f": {outcome.error}" if outcome.error else ""
+        if outcome.failure_kind == "auth_required":
+            detail += (
+                f" — run `al {session.agent.agent}` in {session.workdir_path}"
+                " to sign in, then resume."
+            )
+            if outcome.prompt_delivery == "unknown":
+                detail += (
+                    " Prompt delivery was uncertain. Inspect the session before resuming"
+                    " to see whether manual recovery is needed."
+                )
         raise TurnFailedError(
             f"Turn {turn_record.turn_key} on node {node_name!r} ended with status "
             f"{str(final_status)!r}{detail}",
             provider=session.agent.agent,
             al_invocation_id=turn_record.al_invocation_id,
             error_kind=error_kind,
+            failure_kind=outcome.failure_kind,
+            prompt_delivery=outcome.prompt_delivery,
+            termination_confirmed=outcome.termination_confirmed,
+            workdir=session.workdir_path,
         )
     return turn_record.prompt_file.parent, usage
 

@@ -75,6 +75,8 @@ class DispatchResult(BaseModel):
     invocation_id: NonBlankStr
     state: NonBlankStr
     error: str | None = None
+    failure_kind: str | None = None
+    prompt_delivery: str | None = None
     termination_confirmed: bool = False
     condition_met: bool | None = None
     usage: TurnUsage | None = None
@@ -220,6 +222,8 @@ class _DispatchResultWire(BaseModel):
     invocation_id: NonBlankStr
     state: NonBlankStr
     error: str | None = None
+    failure_kind: str | None = None
+    prompt_delivery: str | None = None
     termination_confirmed: bool = False
     condition_met: bool | None = None
     usage: Any = None
@@ -282,6 +286,8 @@ def _parse_dispatch_result(
         invocation_id=wire.invocation_id,
         state=wire.state,
         error=wire.error,
+        failure_kind=wire.failure_kind,
+        prompt_delivery=wire.prompt_delivery,
         termination_confirmed=wire.termination_confirmed,
         condition_met=wire.condition_met,
         usage=usage,
@@ -356,6 +362,7 @@ def _to_quota_snapshot(response: _QuotaResponse) -> QuotaSnapshot:
                 status=res.status,
                 reason=reason,
                 blocked=res.blocked is True or reauth_required,
+                reauth_required=reauth_required,
                 observed_at=obs,
             )
             continue
@@ -374,6 +381,7 @@ def _to_quota_snapshot(response: _QuotaResponse) -> QuotaSnapshot:
             status=res.status,
             reason=reason,
             blocked=agent_blocked,
+            reauth_required=reauth_required,
             pace_ratio=max(all_paces) if all_paces else None,
             observed_at=obs,
         )
@@ -387,6 +395,7 @@ def _to_quota_snapshot(response: _QuotaResponse) -> QuotaSnapshot:
             )
             models[m.id] = QuotaReading(
                 blocked=m_blocked,
+                reauth_required=reauth_required,
                 pace_ratio=max(m_paces) if m_paces else None,
                 observed_at=obs,
             )
@@ -535,7 +544,7 @@ class AgentLayer:
     def quota(self, workdir: Path | None = None) -> QuotaSnapshot:
         """Parse `al -q dispatch quota` JSON telemetry into a `QuotaSnapshot`."""
         proc = self._run(
-            ["dispatch", "quota"],
+            ["dispatch", "quota", "--timeout", "45s"],
             workdir=workdir,
             allow_exit_codes=(EXIT_QUOTA_PARTIAL, EXIT_QUOTA_NONE),
         )
