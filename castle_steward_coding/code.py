@@ -22,7 +22,6 @@ from castle_steward_coding import waits as coding_waits
 from castle_steward_coding.roles import (
     CODER,
     ORCHESTRATOR,
-    REVIEWER,
     final_diff_update,
     replace_latest_revision,
     revision_of,
@@ -37,7 +36,6 @@ from castle_steward_engine import (
     Turn,
     Wait,
     WaitGatekeeper,
-    filter_for_skills,
     resolve_agent,
 )
 
@@ -100,7 +98,7 @@ def _resolve_orchestrator(
     state: models.CodeState | models.ShipStateBase,
     config: models.CodingConfig,
     available: dict[str, AvailableAgent],
-    get_quota: Callable[[], QuotaSnapshot],
+    quota: QuotaSnapshot,
 ) -> AgentSpec:
     explicit_orchestrator = state.input.orchestrator or config.orchestrator
     if explicit_orchestrator is not None:
@@ -112,18 +110,9 @@ def _resolve_orchestrator(
         _, orchestrator = routing.select_orchestrator(
             policy=config.routing,
             available=available,
-            quota=get_quota(),
+            quota=quota,
             require_skills=config.allowed_skills.orchestrator is not None,
         )
-    coder_scoped = config.allowed_skills.coder is not None
-    filter_for_skills(CODER.name, available, required=coder_scoped)
-    # Reviewers must differ from the coder, so a shared skill-scoped pool needs 1 + 2 agents.
-    filter_for_skills(
-        REVIEWER.name,
-        available,
-        required=config.allowed_skills.reviewer is not None,
-        min_count=3 if coder_scoped else 2,
-    )
     return orchestrator
 
 
@@ -178,8 +167,14 @@ def _resolve_code_setup(
     if manual is None:
         if require_mirror and reused:
             _require_ignored_mirror(checkout, config, job)
-        orchestrator = _resolve_orchestrator(
-            state, config, available, lambda: job.agent_quota(checkout)
+        quota = job.agent_quota(checkout)
+        orchestrator = _resolve_orchestrator(state, config, available, quota)
+        routing.require_coding_team(
+            policy=config.routing,
+            available=available,
+            quota=quota,
+            require_coder_skills=config.allowed_skills.coder is not None,
+            require_reviewer_skills=config.allowed_skills.reviewer is not None,
         )
         return {"setup": models.RunSetup(config=config, orchestrator=orchestrator)}
 
@@ -216,7 +211,7 @@ def step_resolve_ship_setup(state: models.ShipState, job: JobInfo) -> dict[str, 
     if probed is not None:
         head = probed.head
     quota = job.agent_quota(checkout)
-    orchestrator = _resolve_orchestrator(state, config, available, lambda: quota)
+    orchestrator = _resolve_orchestrator(state, config, available, quota)
     assignment = routing.assign_agents(
         difficulty=state.input.difficulty,
         policy=config.routing,

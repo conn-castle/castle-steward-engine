@@ -481,6 +481,69 @@ def assign_agents(
     )
 
 
+def require_coding_team(
+    *,
+    policy: RoutingPolicy,
+    available: Mapping[str, AvailableAgent],
+    quota: QuotaSnapshot,
+    require_coder_skills: bool,
+    require_reviewer_skills: bool,
+) -> None:
+    """Before coordination, reject only setups that fail at every difficulty."""
+    failures: dict[str, list[Difficulty]] = {}
+    for difficulty in _CODER_RULES:
+        try:
+            assign_agents(
+                difficulty=difficulty,
+                policy=policy,
+                available=available,
+                quota=quota,
+                rng=random.Random(0),
+                require_coder_skills=require_coder_skills,
+                require_reviewer_skills=require_reviewer_skills,
+            )
+        except ValueError as exc:
+            failures.setdefault(str(exc), []).append(difficulty)
+        else:
+            return
+
+    reasons = "; ".join(f"{', '.join(levels)}: {reason}" for reason, levels in failures.items())
+    summary = _team_availability(
+        policy, available, quota, require_skills=require_coder_skills or require_reviewer_skills
+    )
+    raise ValueError(
+        "Need a usable coder and at least 2 distinct cross-family reviewers. "
+        f"Check routing and provider availability: {summary}. {reasons}"
+    )
+
+
+def _team_availability(
+    policy: RoutingPolicy,
+    available: Mapping[str, AvailableAgent],
+    quota: QuotaSnapshot,
+    *,
+    require_skills: bool,
+) -> str:
+    providers: dict[str, set[str]] = {}
+    for _, spec in policy.profiles:
+        agent = available.get(spec.agent)
+        if agent is None:
+            status = "disabled"
+        elif not agent.session_mcp:
+            status = "missing session_mcp"
+        elif (reading := quota.for_spec(spec)).blocked:
+            details = ", ".join(filter(None, (reading.status, reading.reason)))
+            status = f"quota-blocked ({details})" if details else "quota-blocked"
+        elif require_skills and not agent.session_skills:
+            status = "missing session_skills"
+        else:
+            status = "usable"
+        providers.setdefault(spec.agent, set()).add(status)
+    return "; ".join(
+        f"{name}: {', '.join(sorted(statuses))}" for name, statuses in providers.items()
+    )
+
+
 def reassign_reviewers(
     assignment: Assignment,
     *,
