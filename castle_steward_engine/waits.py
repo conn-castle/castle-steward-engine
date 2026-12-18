@@ -426,6 +426,9 @@ class HtmlReviewWait(_ReviewWaitBase):
     relative paths, show what the human needs to judge the change (e.g., before/after and
     desktop/mobile views for responsive UI changes), and state concisely what changed and what to
     evaluate.
+
+    For UI reviews, render the UI as HTML so the human can comment on individual elements.
+    Screenshots may supplement the rendered UI.
     """
 
     review_before_human: ClassVar[bool] = True
