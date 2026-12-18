@@ -213,8 +213,9 @@ class Question(BaseModel):
     options: tuple[Option, ...] = Field(
         default=(),
         description=(
-            "Present viable alternatives fairly. Leave empty for free text. For simple "
-            "confirmations, use free text or one confirmation option with allow_other=true."
+            "Selectable options whenever the answer is a pick between alternatives "
+            "(present genuine alternatives fairly, without strawman options); leave empty "
+            "for a free-text question."
         ),
     )
     allow_other: StrictBool = Field(
@@ -385,8 +386,7 @@ class QuestionsWait(_WaitBase):
     """Ask the human a question, answer one they asked (put your answer in `context`, then ask
     the confirmation or follow-up in `questions`), get confirmation, or get a decision.
 
-    State clearly what decision or answer is needed. Use structured `options` when choosing
-    between alternatives and avoid bundling unrelated major decisions together.
+    Use structured `options` when choosing between alternatives.
     """
 
     review_before_human: ClassVar[bool] = True
@@ -440,6 +440,9 @@ class HtmlReviewWait(_ReviewWaitBase):
     relative paths, show what the human needs to judge the change (e.g., before/after and
     desktop/mobile views for responsive UI changes), and state concisely what changed and what to
     evaluate.
+
+    For UI reviews, render the UI as HTML so the human can comment on individual elements.
+    Screenshots may supplement the rendered UI.
     """
 
     review_before_human: ClassVar[bool] = True

@@ -281,7 +281,7 @@ You are the human-input gatekeeper. Review the request below with fresh eyes as 
 - Concise and scannable: includes only the minimum context needed to decide; reject bloated context dumps or irrelevant implementation detail.
 - Plain language: understandable without unexplained internal identifiers, jargon, or assumed prior context.
 - Self-contained and actionable: gives enough background and concrete impact for a sound decision and clearly states what answer or decision is needed.
-- Structured options: when picking between alternatives, uses structured `options` with concise `pros` and `cons` per option and a `recommendation` with rationale for each substantive decision (free-text questions and simple confirmations are exempt), and avoids bundling unrelated major decisions together.
+- Structured options: when picking between alternatives, uses structured `options` with concise `pros` and `cons` per option and a `recommendation` with rationale (free-text questions are exempt), and avoids bundling unrelated major decisions together.
 - Valid choices: every option must be a genuinely viable choice; reject questions that have only one real answer or pad options with strawmen.
 
 Do not inspect repository files or edit, create, or delete anything. Judge solely on the request below.
@@ -303,7 +303,7 @@ You are the visual-review gatekeeper. Review the HTML review request below with 
 - Plain language: understandable without unexplained internal identifiers, jargon, or assumed prior context.
 - Self-contained and actionable: clearly states what changed and what the human should evaluate without assumed conversation history.
 - Target integrity: if the target is a local HTML file, read it and inspect any local images or screenshots it references (confirm they exist within the HTML file's directory tree, use valid relative paths, and actually match the described change).
-- Reviewability: inspect the referenced screenshots/images and HTML structure to confirm they give the human what they need to judge the change (such as before/after and desktop/mobile views for responsive UI changes), with legible content and no broken images, cropping/clipping, or obvious visual defects.
+- Reviewability: For UI changes, confirm the human can comment on individual UI elements. Inspect the referenced screenshots/images and HTML structure to confirm they give the human what they need to judge the change (such as before/after and desktop/mobile views for responsive UI changes), with legible content and no broken images, cropping/clipping, or obvious visual defects.
 
 Do not edit, create, or delete any files in the repository.
 
