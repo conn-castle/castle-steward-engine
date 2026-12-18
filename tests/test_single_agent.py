@@ -17,6 +17,7 @@ from castle_steward_coding.single_agent import (
     assign_single_agent,
 )
 from castle_steward_engine import (
+    AgentLayerError,
     AgentSpec,
     AvailableAgent,
     Engine,
@@ -24,7 +25,7 @@ from castle_steward_engine import (
     QuotaSnapshot,
     load_workflow,
 )
-from castle_steward_engine.testing import FakeAgentLayer, FakeTurnContext
+from castle_steward_engine.testing import FakeAgentLayer, FakeTurnContext, fake_show
 from tests.conftest import commit as _commit
 from tests.conftest import init_repo as _init_repo
 from tests.conftest import priced_agent
@@ -112,16 +113,29 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
     assert not (repo / ".agent-layer/worktrees").exists()
 
     job_in = {"task": "Add feature", "checkout": repo, "agent": AgentSpec(agent="codex")}
+
+    def fail_show(path: Path) -> Any:
+        assert path == repo
+        raise AgentLayerError("al show failed")
+
+    failed = FakeAgentLayer(workflows, handler, show=fail_show)
+    with (
+        Engine(state_dir=tmp_path / "show", agent_layer=failed, workflows=workflows) as eng,
+        pytest.raises(AgentLayerError, match="al show failed"),
+    ):
+        eng.run(eng.start("single-agent-code", job_in).job_id)
+    assert not failed.calls
+
     monkeypatch.setenv("STEW_ENGINE_CODING_ALLOWED_SKILLS", '{"orchestrator":null,"coder":["s1"]}')
     codex_no_sk = {"codex": _CODEX_ONLY["codex"].model_copy(update={"session_skills": False})}
-    al_no = FakeAgentLayer(workflows, handler, available_agents=codex_no_sk)
+    al_no = FakeAgentLayer(workflows, handler, show=fake_show("s1"), available_agents=codex_no_sk)
     with (
         Engine(state_dir=tmp_path / "no-sk", agent_layer=al_no, workflows=workflows) as eng,
         pytest.raises(ValueError, match=r"session_skills.*agent-layer"),
     ):
         eng.run(eng.start("single-agent-code", job_in).job_id)
     assert al_no.calls == []
-    al_sk = FakeAgentLayer(workflows, handler, available_agents=_CODEX_ONLY)
+    al_sk = FakeAgentLayer(workflows, handler, show=fake_show("s1"), available_agents=_CODEX_ONLY)
     with Engine(state_dir=tmp_path / "sk", agent_layer=al_sk, workflows=workflows) as eng:
         assert eng.run(eng.start("single-agent-code", job_in).job_id).phase == "completed"
     expected_sk = [("orchestrator", None), ("coder", ("s1",)), ("reviewer", ())]

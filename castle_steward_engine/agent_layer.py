@@ -27,6 +27,15 @@ from castle_steward_engine.errors import (
 from castle_steward_engine.events import TurnUsage
 from castle_steward_engine.waits import NonBlankStr
 from castle_steward_engine.workflow import (
+    AgentLayerEntry as AgentLayerEntry,
+)
+from castle_steward_engine.workflow import (
+    AgentLayerShow as AgentLayerShow,
+)
+from castle_steward_engine.workflow import (
+    AgentLayerUserConfig as AgentLayerUserConfig,
+)
+from castle_steward_engine.workflow import (
     AgentPricing,
     AgentSpec,
     AvailableAgent,
@@ -90,6 +99,8 @@ class AgentLayerClient(Protocol):
     """Protocol implemented by `AgentLayer` and in-process test doubles."""
 
     def sync_if_unsynced(self, workdir: Path) -> None: ...
+
+    def show(self, workdir: Path) -> AgentLayerShow: ...
 
     def options(self, workdir: Path | None = None) -> dict[str, AvailableAgent]: ...
 
@@ -481,6 +492,26 @@ class AgentLayer:
 
     def sync_if_unsynced(self, workdir: Path) -> None:
         self._run(["sync", "--if-unsynced"], workdir=workdir)
+
+    def show(self, workdir: Path) -> AgentLayerShow:
+        hint = f"Check Agent Layer configuration in {workdir} and upgrade Agent Layer if needed."
+        try:
+            proc = self._run(["show", "--json"], workdir=workdir)
+        except AgentLayerError as exc:
+            raise AgentLayerError(
+                f"{exc} {hint}", returncode=exc.returncode, stdout=exc.stdout, stderr=exc.stderr
+            ) from exc
+        except OSError as exc:
+            raise AgentLayerError(f"Cannot run al show --json: {exc}. {hint}") from exc
+        try:
+            return AgentLayerShow.model_validate_json(proc.stdout, strict=True)
+        except ValidationError as exc:
+            raise AgentLayerError(
+                f"Invalid al show --json payload: {exc}. {hint}",
+                returncode=proc.returncode,
+                stdout=proc.stdout,
+                stderr=proc.stderr,
+            ) from exc
 
     def options(self, workdir: Path | None = None) -> dict[str, AvailableAgent]:
         proc = self._run(["dispatch", "options"], workdir=workdir)

@@ -29,6 +29,8 @@ from castle_steward_coding.roles import (
     setup_of,
 )
 from castle_steward_engine import (
+    AgentLayerEntry,
+    AgentLayerShow,
     AgentSpec,
     AvailableAgent,
     Graph,
@@ -40,6 +42,9 @@ from castle_steward_engine import (
     filter_for_skills,
     resolve_agent,
 )
+
+REQUIRED_USER_INSTRUCTIONS = ("rules.md", "rules-personal.md")
+REQUIRED_SKILL = "playwright"
 
 
 def require_session_skills(
@@ -71,10 +76,46 @@ def _require_ignored_mirror(checkout: Path, config: models.CodingConfig, job: Jo
     )
 
 
+def _require_agent_layer_setup(
+    checkout: Path, show: AgentLayerShow, allowed_skills: models.RoleSkills
+) -> None:
+    problems: list[str] = []
+    if show.user_config.status != "active":
+        problems.append("enable Agent Layer User Config")
+
+    def require_active(
+        name: str, entries: tuple[AgentLayerEntry, ...], *, instruction: bool
+    ) -> None:
+        matches = [entry for entry in entries if entry.name == name]
+        if any(e.status == "active" and (not instruction or e.scope == "user") for e in matches):
+            return
+        found = ", ".join(f"{e.scope} {e.status}" for e in matches) or "missing"
+        kind = "user instruction" if instruction else "skill"
+        problems.append(f"required active {kind} {name}: {found}")
+
+    for name in REQUIRED_USER_INSTRUCTIONS:
+        require_active(name, show.instructions, instruction=True)
+    skills = {REQUIRED_SKILL}
+    for _, allowed in allowed_skills.items():
+        if allowed is not None:
+            skills.update(allowed)
+    for name in sorted(skills):
+        require_active(name, show.skills, instruction=False)
+    if problems:
+        raise ValueError(
+            f"Agent Layer preflight failed in {checkout} "
+            f"(user_config.status={show.user_config.status}, {show.user_config.path}): "
+            + "; ".join(problems)
+        )
+
+
 def prepare_checkout_and_available(
-    checkout: Path, job: JobInfo
+    checkout: Path, job: JobInfo, config: models.CodingConfig
 ) -> tuple[Path, dict[str, AvailableAgent]]:
     verified_checkout = github.verify_checkout_root(checkout)
+    _require_agent_layer_setup(
+        verified_checkout, job.agent_layer_show(verified_checkout), config.allowed_skills
+    )
     return verified_checkout, job.available_agents(verified_checkout)
 
 
@@ -85,7 +126,7 @@ def _resolve_config(
     config = (
         state.input.config.apply_to(base_config) if state.input.config is not None else base_config
     )
-    checkout, available = prepare_checkout_and_available(state.input.checkout, job)
+    checkout, available = prepare_checkout_and_available(state.input.checkout, job, config)
     # Check every potential selection before quota routing or best-effort evaluation.
     profiles = () if state.is_manual_setup() else config.routing.profiles
     raters = retrospective.RATERS if isinstance(state, models.ShipStateBase) else ()

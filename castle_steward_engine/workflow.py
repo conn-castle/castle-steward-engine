@@ -181,6 +181,43 @@ class AgentPricing(BaseModel):
     reason: str | None = None
 
 
+class AgentLayerUserConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    path: NonBlankStr
+    status: Literal["active", "missing", "disabled_by_env", "disabled_by_project"]
+
+
+class AgentLayerEntry(BaseModel):
+    """An instruction or skill reported by Agent Layer, including inactive copies."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: NonBlankStr
+    scope: Literal["user", "project"]
+    source: Literal["local", "imported"]
+    status: Literal["active", "shadowed", "excluded"]
+
+
+class AgentLayerShow(BaseModel):
+    """Effective configuration reported by `al show --json`."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    schema_version: Literal[1]
+    user_config: AgentLayerUserConfig
+    instructions: tuple[AgentLayerEntry, ...]
+    skills: tuple[AgentLayerEntry, ...]
+
+    @field_validator("schema_version", mode="before")
+    @classmethod
+    def _integer_version(cls, value: object) -> int:
+        # Literal[1] alone also accepts JSON true and 1.0.
+        if type(value) is not int:
+            raise ValueError("expected an integer schema version")
+        return value
+
+
 class AvailableAgent(BaseModel):
     """Agent availability reported by Agent Layer."""
 
@@ -266,6 +303,7 @@ class JobInfo:
 
     job_id: UUID
     artifacts_dir: Path
+    _show_fn: Callable[[Path], AgentLayerShow] = field(repr=False, compare=False)
     _options_fn: Callable[[Path | None], dict[str, AvailableAgent]] = field(
         repr=False, compare=False
     )
@@ -283,6 +321,10 @@ class JobInfo:
 
     # Original start time of the serialized step, including on replay.
     step_started_at: datetime | None = None
+
+    def agent_layer_show(self, workdir: Path) -> AgentLayerShow:
+        """Inspect Agent Layer configuration in the given checkout."""
+        return self._show_fn(workdir)
 
     def available_agents(self, workdir: Path | None = None) -> dict[str, AvailableAgent]:
         """Return available agents reported by Agent Layer for `workdir`."""

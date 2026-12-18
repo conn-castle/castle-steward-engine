@@ -116,7 +116,12 @@ from castle_steward_engine import (
     waits,
 )
 from castle_steward_engine.mcp_server import SessionToolHost
-from castle_steward_engine.testing import FakeAgentLayer, FakeTurnContext, FakeTurnOutcome
+from castle_steward_engine.testing import (
+    FakeAgentLayer,
+    FakeTurnContext,
+    FakeTurnOutcome,
+    fake_show,
+)
 from tests.conftest import commit as _commit
 from tests.conftest import git as _git
 from tests.conftest import init_repo as _init_repo
@@ -159,12 +164,14 @@ _WORKFLOWS = {
 def _fake_al(
     handler: Any,
     *,
+    project_skills: tuple[str, ...] = (),
     available_agents: dict[str, AvailableAgent] | None = None,
     quota: QuotaSnapshot | Callable[[Path | None], QuotaSnapshot] | None = None,
 ) -> FakeAgentLayer:
     return FakeAgentLayer(
         _WORKFLOWS,
         handler,
+        show=fake_show(*project_skills),
         available_agents=_AGENTS_WITH_SKILLS if available_agents is None else available_agents,
         quota=quota,
     )
@@ -3272,6 +3279,39 @@ def test_human_code_review_request_changes_cap_and_zero_commit_loop(tmp_path: Pa
         ]
 
 
+def test_agent_layer_preflight(tmp_path: Path) -> None:
+    repo = _init_worktree(tmp_path, "preflight", gitignore_path=None)
+    base = fake_show("lint")
+    rules, personal = base.instructions
+    project = rules.model_copy(update={"scope": "project"})
+    shadowed = rules.model_copy(update={"status": "shadowed"})
+    excluded = rules.model_copy(update={"status": "excluded"})
+    without_skills = tuple(e.model_copy(update={"status": "excluded"}) for e in base.skills)
+    cases: list[tuple[dict[str, Any], str]] = [
+        ({"instructions": (rules,)}, "rules-personal.md: missing"),
+        (
+            {"instructions": (project, shadowed, personal)},
+            "rules.md: project active, user shadowed",
+        ),
+        ({"instructions": (excluded, personal)}, "rules.md: user excluded"),
+        ({"instructions": (project, personal)}, "rules.md: project active"),
+        ({"skills": ()}, "lint: missing.*playwright: missing"),
+        ({"skills": without_skills}, "lint: project excluded.*playwright: user excluded"),
+    ]
+    for status in ("missing", "disabled_by_env", "disabled_by_project"):
+        config = base.user_config.model_copy(update={"status": status})
+        cases.append(({"user_config": config}, f"user_config.status={status}"))
+    job = _base_input(repo, config={"allowed_skills": {"reviewer": ["lint"]}})
+    for i, (changes, pattern) in enumerate(cases):
+        al = FakeAgentLayer(_WORKFLOWS, Mock(), show=base.model_copy(update=changes))
+        with (
+            Engine(state_dir=tmp_path / str(i), agent_layer=al, workflows=_WORKFLOWS) as eng,
+            pytest.raises(ValueError, match=pattern),
+        ):
+            eng.run(eng.start("code", job).job_id)
+        assert not al.calls
+
+
 def test_role_skills_validation_routing_and_fail_fast(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3293,7 +3333,9 @@ def test_role_skills_validation_routing_and_fail_fast(
     quota = QuotaSnapshot(
         by_agent={"muse": QuotaReading(status="unavailable", reason="timeout", blocked=False)}
     )
-    al_sc = _fake_al(handler, available_agents=no_sec, quota=quota)
+    al_sc = _fake_al(
+        handler, project_skills=("s0", "s1", "s2"), available_agents=no_sec, quota=quota
+    )
     cfg = {"allowed_skills": {"orchestrator": ["s0"], "coder": ["s1", "s2"], "reviewer": []}}
     with Engine(state_dir=tmp_path / "sc", agent_layer=al_sc, workflows=_WORKFLOWS) as eng:
         jid = eng.start("code", _base_input(repo, config=cfg)).job_id
@@ -3321,7 +3363,7 @@ def test_role_skills_validation_routing_and_fail_fast(
     # Default-scoped coder and reviewers share one pool: 1 coder + 2 distinct reviewers.
     fail_cases.append(("pool", two_capable, {"orchestrator": None}, r"at least 3 .*\(found 2\)"))
     for name, agents, allowed_skills, pattern in fail_cases:
-        al_f = _fake_al(handler, available_agents=agents)
+        al_f = _fake_al(handler, project_skills=("s1",), available_agents=agents)
         with (
             Engine(state_dir=tmp_path / f"f-{name}", agent_layer=al_f, workflows=_WORKFLOWS) as eng,
             pytest.raises(ValueError, match=pattern),
@@ -4973,6 +5015,7 @@ def test_manual_setup_runs_exact_team_without_coordination_or_substitution(
 
     al = _fake_al(
         _make_coding_handler(repo, gh_file=gh_file),
+        project_skills=("s0", "s1"),
         quota=lambda _wd: quota,
     )
     with Engine(state_dir=tmp_path / "st-manual", agent_layer=al, workflows=_WORKFLOWS) as eng:

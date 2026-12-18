@@ -30,6 +30,9 @@ from castle_steward_engine.routing import (
 from castle_steward_engine.waits import NonBlankStr, Wait
 from castle_steward_engine.workflow import (
     END,
+    AgentLayerEntry,
+    AgentLayerShow,
+    AgentLayerUserConfig,
     AgentPricing,
     AgentSpec,
     AppendList,
@@ -138,7 +141,10 @@ __all__ = [
     "ON_BUDGET_PACE_RATIO",
     "ActiveTurnInfo",
     "AgentLayer",
+    "AgentLayerEntry",
     "AgentLayerError",
+    "AgentLayerShow",
+    "AgentLayerUserConfig",
     "AgentPricing",
     "AgentSpec",
     "AppendList",

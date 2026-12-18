@@ -248,6 +248,34 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
     assert not responses and not wait_responses
 
 
+def test_show(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = {
+        "schema_version": 1,
+        "user_config": {"path": "/config.toml", "status": "active"},
+        "instructions": [],
+        "skills": [{"name": "ui", "scope": "project", "source": "local", "status": "active"}],
+    }
+
+    def fake_run(cmd: list[str], *, cwd: str, **_kw: Any) -> subprocess.CompletedProcess[str]:
+        assert cmd == ["al", "-q", "show", "--json"] and cwd == str(tmp_path)
+        return subprocess.CompletedProcess(cmd, rc, stdout, "unknown command")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    al = AgentLayer()
+    rc, stdout = 0, json.dumps(payload)
+    assert al.show(tmp_path).skills[0].name == "ui"
+    for version in (2, True):
+        stdout = json.dumps(payload | {"schema_version": version})
+        with pytest.raises(AgentLayerError, match="schema_version"):
+            al.show(tmp_path)
+    stdout = "{"
+    with pytest.raises(AgentLayerError, match="Invalid al show"):
+        al.show(tmp_path)
+    rc = 1
+    with pytest.raises(AgentLayerError, match=r"unknown command.*upgrade"):
+        al.show(tmp_path)
+
+
 def test_sync_if_unsynced(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     returncodes = iter((0, 1))
 
