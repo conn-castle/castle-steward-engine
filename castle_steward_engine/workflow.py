@@ -182,27 +182,27 @@ class AgentPricing(BaseModel):
 
 
 class AgentLayerUserConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="ignore", frozen=True)
 
-    path: NonBlankStr
-    status: Literal["active", "missing", "disabled_by_env", "disabled_by_project"]
+    path: str | None = None
+    status: NonBlankStr
 
 
 class AgentLayerEntry(BaseModel):
     """An instruction or skill reported by Agent Layer, including inactive copies."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="ignore", frozen=True)
 
     name: NonBlankStr
-    scope: Literal["user", "project"]
-    source: Literal["local", "imported"]
-    status: Literal["active", "shadowed", "excluded"]
+    scope: NonBlankStr
+    source: NonBlankStr
+    status: NonBlankStr
 
 
 class AgentLayerInspect(BaseModel):
     """Effective configuration reported by `al inspect --json`."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="ignore", frozen=True)
 
     schema_version: Literal[1]
     user_config: AgentLayerUserConfig

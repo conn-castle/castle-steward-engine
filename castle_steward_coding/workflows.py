@@ -171,7 +171,7 @@ def coding_diff(state: models.CodeStateBase | models.ShipState) -> waits.CodeDif
 
 
 def _finding_counts(state: models.WorkflowState) -> models.FindingCounts:
-    blocking = {f.id for review in state.code_reviews for f in review.blocking_findings}
+    blocking = {f.id for review in state.valid_code_reviews for f in review.blocking_findings}
     dispositions = Counter(
         response.disposition
         for finding_id, response in state.latest_finding_responses().items()
@@ -179,7 +179,7 @@ def _finding_counts(state: models.WorkflowState) -> models.FindingCounts:
     )
     return models.FindingCounts(
         blocking=len(blocking),
-        non_blocking=sum(len(review.non_blocking_findings) for review in state.code_reviews),
+        non_blocking=sum(len(review.non_blocking_findings) for review in state.valid_code_reviews),
         fixed=dispositions["fixed"],
         deferred=dispositions["deferred"],
         disagreed=dispositions["disagreed"],
@@ -215,7 +215,7 @@ def coding_stats(state: models.WorkflowState) -> models.CodingWorkflowStats:
         difficulty=difficulty,
         coder_model=state.assignment.coder.model if state.assignment else None,
         simplifier_model=simplifier.model if simplifier else None,
-        stage1_review_rounds=len({(r.revision, r.head_sha) for r in state.code_reviews}),
+        stage1_review_rounds=len({(r.revision, r.head_sha) for r in state.valid_code_reviews}),
         stage1_findings=_finding_counts(state),
         stage3_fix_rounds=ship_state.pr_fix_rounds if ship_state is not None else 0,
         pr_number=pr.number if pr is not None else None,

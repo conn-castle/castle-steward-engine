@@ -13,7 +13,7 @@ from typing import Any
 
 from pydantic import Field, model_validator
 
-from castle_steward_coding import code, models, roles, workflows
+from castle_steward_coding import code, github, models, roles, workflows
 from castle_steward_coding.models import CodeStateBase, _TaskInput
 from castle_steward_coding.routing import AssignedReviewer, _AssignmentBase
 from castle_steward_engine import (
@@ -85,7 +85,8 @@ def assign_single_agent(
 
 def _step_resolve_single_setup(state: SingleAgentCodeState, job: JobInfo) -> dict[str, Any]:
     config = models.CodingSettings().to_config()
-    checkout, available = code.prepare_checkout_and_available(state.input.checkout, job, config)
+    checkout = github.verify_checkout_root(state.input.checkout)
+    available = code.checked_available_agents(checkout, job, config)
     resolved = resolve_agent(state.input.agent, available)
     _check_single_agent(resolved, available=available, quota=job.agent_quota(checkout))
     for role_name, skills in config.allowed_skills.items():

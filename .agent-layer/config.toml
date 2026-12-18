@@ -101,18 +101,10 @@ chime = true
 [[instructions.local]]
 selectors = ["conventions.md"]
 order = 40
-
-[[instructions.imports]]
-repository = "https://github.com/nicholasjconn/skills.git"
-selectors = ["instructions/rules.md"]
-order = 0
-
 [[skills.imports]]
 repository = "https://github.com/nicholasjconn/skills.git"
 selectors = [
-  "skills/tools/tavily-web",
-  "skills/tools/playwright",
-  "skills/tools/find-docs",
+  'skills/tools/find-docs',
 ]
 
 [[skills.imports]]

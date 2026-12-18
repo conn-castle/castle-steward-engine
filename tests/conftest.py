@@ -17,7 +17,16 @@ import pytest
 from pydantic import BaseModel, ConfigDict, Field
 
 import castle_steward_engine  # noqa: F401 — set LANGGRAPH_STRICT_MSGPACK before langgraph loads
-from castle_steward_engine import AgentPricing, AgentSpec, AppendList, AvailableAgent, Role
+from castle_steward_engine import (
+    AgentLayerEntry,
+    AgentLayerInspect,
+    AgentLayerUserConfig,
+    AgentPricing,
+    AgentSpec,
+    AppendList,
+    AvailableAgent,
+    Role,
+)
 
 priced_agent = partial(
     AvailableAgent,
@@ -257,3 +266,22 @@ class LocalReleaseServer:
     def close(self) -> None:
         self._srv.shutdown()
         self._srv.server_close()
+
+
+def fake_inspect(*project_skills: str) -> AgentLayerInspect:
+    """Active user defaults plus any project skills needed by the test."""
+    return AgentLayerInspect(
+        schema_version=1,
+        user_config=AgentLayerUserConfig(path="/test/config.toml", status="active"),
+        instructions=tuple(
+            AgentLayerEntry(name=name, scope="user", source="imported", status="active")
+            for name in ("rules.md", "rules-personal.md")
+        ),
+        skills=(
+            AgentLayerEntry(name="playwright", scope="user", source="imported", status="active"),
+            *(
+                AgentLayerEntry(name=name, scope="project", source="local", status="active")
+                for name in project_skills
+            ),
+        ),
+    )

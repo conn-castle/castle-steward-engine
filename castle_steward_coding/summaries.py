@@ -186,6 +186,8 @@ def review_code(item: models.CodeReviewItem, result: tools.CodeReviewFindings) -
 
 
 def collect_code_reviews(state: models.WorkflowState, _update: dict[str, Any]) -> NodeSummary:
+    if invalidations := _update.get("review_invalidations"):
+        return _summary("Reviews invalidated", body=invalidations[0].reason)
     at = (state.revision, revision_of(state).head_sha)
     reviews = state.code_reviews_for(*at)
     missing = {r.profile for r in state.missing_reviewers_for(*at)}

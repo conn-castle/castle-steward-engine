@@ -1068,14 +1068,29 @@ def test_agent_ask_all_wait_types(tmp_path: Path) -> None:
     ).entry("work").edge("work", END)
     wf = Workflow("ask-waits", DemoInput, DemoState, g)
     opts = [
-        {"id": "pg", "label": "PostgreSQL"},
-        {"id": "sq", "label": "SQLite", "note": "required"},
+        {
+            "id": "pg",
+            "label": "PostgreSQL",
+            "pros": ["Concurrent writes"],
+            "cons": ["Server setup"],
+        },
+        {
+            "id": "sq",
+            "label": "SQLite",
+            "note": "required",
+            "pros": ["Embedded"],
+            "cons": ["Single writer"],
+        },
     ]
     diff = {"type": "working_tree_diff", "repo": str(tmp_path)}
     link = {"url": "https://preview.example/ui.html", "label": "Preview"}
     page = {"type": "link", **link}
     multi_q = [
-        {"prompt": "Primary DB?", "context": "Tradeoffs", "options": opts},
+        {
+            "prompt": "Primary DB?",
+            "recommendation": {"option_id": "pg", "rationale": "Workers write concurrently."},
+            "options": opts,
+        },
         {"prompt": "Cache?", "options": [{"id": "redis", "label": "Redis"}]},
         {"prompt": "Region?"},
     ]

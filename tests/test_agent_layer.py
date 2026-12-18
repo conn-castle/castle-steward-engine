@@ -251,9 +251,12 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
 def test_inspect_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     payload = {
         "schema_version": 1,
-        "user_config": {"path": "/config.toml", "status": "active"},
+        "future": True,
+        "user_config": {"path": "/config.toml", "status": "active", "extra": 1},
         "instructions": [],
-        "skills": [{"name": "ui", "scope": "project", "source": "local", "status": "active"}],
+        "skills": [
+            {"name": "ui", "scope": "team", "source": "remote", "status": "disabled", "origin": "x"}
+        ],
     }
 
     def fake_run(cmd: list[str], *, cwd: str, **_kw: Any) -> subprocess.CompletedProcess[str]:
@@ -264,6 +267,9 @@ def test_inspect_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
     al = AgentLayer()
     rc, stdout = 0, json.dumps(payload)
     assert al.inspect_config(tmp_path).skills[0].name == "ui"
+    for fields in ({}, {"path": None}, {"path": ""}):
+        stdout = json.dumps(payload | {"user_config": {"status": "missing", **fields}})
+        assert al.inspect_config(tmp_path).user_config.status == "missing"
     stdout = json.dumps(payload | {"schema_version": 2})
     with pytest.raises(AgentLayerError, match="schema_version"):
         al.inspect_config(tmp_path)

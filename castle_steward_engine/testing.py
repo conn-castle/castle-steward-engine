@@ -32,9 +32,7 @@ from castle_steward_engine.mcp_server import (
     ToolCallResult,
 )
 from castle_steward_engine.workflow import (
-    AgentLayerEntry,
     AgentLayerInspect,
-    AgentLayerUserConfig,
     AgentPricing,
     AgentSpec,
     AvailableAgent,
@@ -101,25 +99,6 @@ class _SessionInfo:
     provider_acceptance_unknown: bool = False
 
 
-def fake_inspect(*project_skills: str) -> AgentLayerInspect:
-    """Active user defaults plus any project skills needed by the test."""
-    return AgentLayerInspect(
-        schema_version=1,
-        user_config=AgentLayerUserConfig(path="/test/config.toml", status="active"),
-        instructions=tuple(
-            AgentLayerEntry(name=name, scope="user", source="imported", status="active")
-            for name in ("rules.md", "rules-personal.md")
-        ),
-        skills=(
-            AgentLayerEntry(name="playwright", scope="user", source="imported", status="active"),
-            *(
-                AgentLayerEntry(name=name, scope="project", source="local", status="active")
-                for name in project_skills
-            ),
-        ),
-    )
-
-
 class FakeAgentLayer:
     """Thread-safe fake AgentLayer executing turns through real MCP validation and files."""
 
@@ -153,7 +132,7 @@ class FakeAgentLayer:
                 for name, model in (("codex", "gpt-test"), ("claude", "opus-test"))
             }
         )
-        self._inspect = fake_inspect() if inspect is None else inspect
+        self._inspect = inspect
         self._quota = quota
         self._crash_before_launch = crash_before_launch
         self._crash_after_launch = crash_after_launch
@@ -188,6 +167,8 @@ class FakeAgentLayer:
             self.synced_workdirs.append(workdir)
 
     def inspect_config(self, workdir: Path) -> AgentLayerInspect:
+        if self._inspect is None:
+            raise AssertionError("Configure an inspection report with inspect=")
         return self._inspect(workdir) if callable(self._inspect) else self._inspect
 
     def options(self, workdir: Path | None = None) -> dict[str, AvailableAgent]:

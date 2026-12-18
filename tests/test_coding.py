@@ -38,8 +38,10 @@ from castle_steward_coding import (
     ShipState,
     TaskAssessment,
     prompt_templates,
+    review,
     summaries,
 )
+from castle_steward_coding import code as coding_code
 from castle_steward_coding import github as coding_github
 from castle_steward_coding import retrospective as coding_retrospective
 from castle_steward_coding import ship as coding_ship
@@ -120,14 +122,13 @@ from castle_steward_engine.testing import (
     FakeAgentLayer,
     FakeTurnContext,
     FakeTurnOutcome,
-    fake_inspect,
 )
 from tests.conftest import commit as _commit
+from tests.conftest import fake_inspect, priced_agent
 from tests.conftest import git as _git
 from tests.conftest import init_repo as _init_repo
 from tests.conftest import init_repo_with_origin as _init_repo_with_origin
 from tests.conftest import init_worktree as _init_worktree
-from tests.conftest import priced_agent
 
 pytestmark = pytest.mark.usefixtures("isolate_git_env")
 _ASSESS_LOW: dict[str, Any] = {
@@ -1848,6 +1849,12 @@ def test_ship_workflow_flows_resume_and_fail_fast_setup(
         ctx.call_tool(t, {"decision": "merge", "reason": "ok"})
 
     al_skip = _fake_al(h_skip)
+
+    def inspect_synced(path: Path) -> Any:
+        assert al_skip.synced_workdirs == [path] == [r_open]
+        return fake_inspect()
+
+    monkeypatch.setattr(al_skip, "inspect_config", inspect_synced)
     write_artifact = coding_ship.atomic_write_text
     mirrored_writes: list[Path] = []
 
@@ -3299,8 +3306,13 @@ def test_agent_layer_preflight(tmp_path: Path) -> None:
         ({"skills": without_skills}, "lint: project excluded.*playwright: user excluded"),
     ]
     for status in ("missing", "disabled_by_env", "disabled_by_project"):
-        config = base.user_config.model_copy(update={"status": status})
-        cases.append(({"user_config": config}, f"user_config.status={status}"))
+        config = base.user_config.model_copy(update={"status": status, "path": None})
+        cases.append(
+            (
+                {"user_config": config},
+                rf"user_config.status={status}\): enable Agent Layer User Config",
+            )
+        )
     job = _base_input(repo, config={"allowed_skills": {"reviewer": ["lint"]}})
     for i, (changes, pattern) in enumerate(cases):
         al = FakeAgentLayer(_WORKFLOWS, Mock(), inspect=base.model_copy(update=changes))
@@ -3310,6 +3322,51 @@ def test_agent_layer_preflight(tmp_path: Path) -> None:
         ):
             eng.run(eng.start("code", job).job_id)
         assert not al.calls
+
+
+@pytest.mark.parametrize("ship", [False, True])
+def test_resolve_setup_requires_a_routable_team(tmp_path: Path, ship: bool) -> None:
+    repo = _init_repo(tmp_path)
+    resolve = (
+        coding_code.step_resolve_code_and_ship_setup
+        if ship
+        else coding_code.step_resolve_code_setup
+    )
+    state_type = CodeAndShipState if ship else CodeState
+    state = state_type(input=CodeInput(task="Add feature", checkout=repo))
+    job = Mock()
+    job.agent_layer_inspect.return_value = fake_inspect()
+    agents = {n: a for n, a in _AGENTS_WITH_SKILLS.items() if n != "muse"}
+    job.available_agents.return_value = agents
+    blocked = QuotaReading(blocked=True, status="unavailable", reason="missing_credentials")
+    job.agent_quota.return_value = QuotaSnapshot(by_agent={"antigravity": blocked})
+    with pytest.raises(
+        ValueError, match=r"antigravity: quota-blocked .*unavailable, missing_credentials"
+    ):
+        resolve(state, job)
+    job.agent_quota.assert_called_once_with(repo)
+
+    job.agent_quota.return_value = QuotaSnapshot()
+    assert resolve(state, job)["setup"].orchestrator
+
+    # Manual choices can use a model outside the blocked automatic routing pools.
+    manual = _manual_setup_payload()
+    carbon = {"agent": "antigravity", "model": "gemini-4-carbon-high"}
+    manual["reviewers"] = [manual["orchestrator"], carbon]
+    job.agent_quota.return_value = QuotaSnapshot(
+        by_agent={"antigravity": blocked},
+        by_model={"antigravity": {carbon["model"]: QuotaReading()}},
+    )
+    state = state_type.model_validate({"input": _base_input(repo, manual_setup=manual)})
+    assert resolve(state, job)["assignment"].reviewers[1].agent.model == carbon["model"]
+
+    # Only high difficulty picks Claude, leaving two skill-capable reviewers.
+    agents["claude"] = _AGENTS_WITHOUT_SKILLS["claude"]
+    job.agent_quota.return_value = _quota_snap(claude=(False, 0.1))
+    state = state_type.model_validate(
+        {"input": _base_input(repo, config={"allowed_skills": {"coder": None}})}
+    )
+    assert resolve(state, job)["setup"].orchestrator
 
 
 def test_role_skills_validation_routing_and_fail_fast(
@@ -3361,7 +3418,14 @@ def test_role_skills_validation_routing_and_fail_fast(
         for role, skills in (("orchestrator", []), ("coder", ["s1"]), ("reviewer", []))
     ]
     # Default-scoped coder and reviewers share one pool: 1 coder + 2 distinct reviewers.
-    fail_cases.append(("pool", two_capable, {"orchestrator": None}, r"at least 3 .*\(found 2\)"))
+    fail_cases.append(
+        (
+            "pool",
+            two_capable,
+            {"orchestrator": None},
+            r"antigravity: missing session_skills.*muse: missing session_skills",
+        )
+    )
     for name, agents, allowed_skills, pattern in fail_cases:
         al_f = _fake_al(handler, project_skills=("s1",), available_agents=agents)
         with (
@@ -4135,6 +4199,107 @@ def test_pr_decision_merge_certifies_snapshot_and_handles_pending_timeout(
             eng3.reply(jid3, w_plan.wait_id, {"answers": [{"choice": "fix"}]})
 
 
+@pytest.mark.parametrize(
+    ("collect", "mutation", "error"),
+    [
+        (False, "commit", "expected"),
+        (False, "detach", "detached HEAD"),
+        (False, "modified", "uncommitted"),
+        (False, "merge", "Unfinished Git operation"),
+        (True, "merge", "Unfinished Git operation"),
+        (True, "default", "default branch"),
+        (True, "busy", "Cannot restore review branch 'feat/task'"),
+        (True, "different", "expected"),
+        (True, "modified", "uncommitted"),
+        (True, "staged", "uncommitted"),
+        (True, "untracked", "uncommitted"),
+        (True, "moved", "no longer points"),
+        (True, "other", "expected 'feat/task'"),
+    ],
+)
+def test_review_rejects_changed_checkout(
+    tmp_path: Path, collect: bool, mutation: str, error: str
+) -> None:
+    repo = _init_worktree(tmp_path)
+    head = _commit(repo, "file", "original", "review")
+    state = CodeState(
+        input=CodeInput(task="Review", checkout=repo),
+        revisions=(
+            CodeRevision(
+                base_sha=_git(repo, "rev-parse", "HEAD^"), head_sha=head, review_branch="feat/task"
+            ),
+        ),
+    )
+    if (collect and mutation != "merge") or mutation == "detach":
+        _git(repo, "switch", "--detach", "HEAD^" if mutation == "different" else "HEAD")
+    if mutation == "commit":
+        _commit(repo, "file", "new", "new")
+    elif mutation == "busy":
+        _git(repo, "worktree", "add", str(tmp_path / "busy"), "feat/task")
+    elif mutation == "default":
+        _git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/feat/task")
+    elif mutation == "merge":
+        _git(repo, "switch", "-c", "empty")
+        _git(repo, "commit", "--allow-empty", "-m", "empty")
+        _git(repo, "switch", "-")
+        _git(repo, "merge", "--no-commit", "--no-ff", "empty")
+        assert not _git(repo, "status", "--porcelain")
+    elif mutation == "moved":
+        _git(repo, "branch", "-f", "feat/task", "HEAD^")
+    elif mutation == "other":
+        _git(repo, "switch", "-c", "other")
+    elif mutation in ("modified", "staged", "untracked"):
+        (repo / ("new" if mutation == "untracked" else "file")).write_text("changed")
+        if mutation == "untracked":
+            _git(repo, "config", "status.showUntrackedFiles", "no")
+            assert not coding_github.dirty_status(repo)
+        if mutation == "staged":
+            _git(repo, "add", "file")
+    step = review._step_collect_code_reviews if collect else review._step_dispatch_code_review
+    before = _git(repo, "status", "--porcelain", "--branch")
+    with pytest.raises(ValueError, match=error):
+        step(state, Mock(), safe_worktree=True, allow_reviewer_fallback=False)
+    assert _git(repo, "status", "--porcelain", "--branch") == before
+
+
+def test_review_checkout_failure_requires_fresh_verdicts_on_resume(tmp_path: Path) -> None:
+    repo = _init_worktree(tmp_path)
+    restored = False
+
+    def on_review(ctx: FakeTurnContext) -> None:
+        if not restored:
+            (repo / "scratch").touch()
+        ctx.call_tool(
+            "submit_code_review", {"approved": True, "summary": "fresh" if restored else "suspect"}
+        )
+
+    al = _fake_al(_make_coding_handler(repo, overrides={"submit_code_review": on_review}))
+    with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
+        jid = eng.start("code", _base_input(repo)).job_id
+        with pytest.raises(ValueError, match="uncommitted"):
+            eng.run(jid)
+        (repo / "scratch").unlink()
+        restored = True
+        eng.resume(jid)
+        done = eng.run(jid)
+    assert done.phase == "completed"
+    state = CodeState.model_validate(done.state)
+    assert {r.summary for r in state.code_reviews} == {"suspect", "fresh"}
+    assert {
+        r.summary for r in state.code_reviews_for(state.revision, state.revisions[-1].head_sha)
+    } == {"fresh"}
+    assert state.code_reviews_clean(head_sha=state.head)
+
+
+def test_review_checkout_without_recorded_branch(tmp_path: Path) -> None:
+    repo = _init_worktree(tmp_path)
+    head = coding_github.head_sha(repo)
+    assert not coding_worktree.verify_review_checkout(repo, head, None)
+    _git(repo, "switch", "--detach", head)
+    with pytest.raises(ValueError, match="detached HEAD"):
+        coding_worktree.verify_review_checkout(repo, head, None)
+
+
 def test_simplify_pass_threshold_and_behavior(tmp_path: Path) -> None:
     recorded: dict[str, list[str | None]] = {}
 
@@ -4144,6 +4309,7 @@ def test_simplify_pass_threshold_and_behavior(tmp_path: Path) -> None:
         repo = _init_worktree(tmp_path, name, gitignore_path=None)
         if deleted:
             _commit(repo, "feat.py", "old\n" * deleted, "baseline")
+        review_lock = threading.Lock()
         reviewed_heads: list[str] = []
         simplify_agents: list[AgentSpec] = []
         pre_simplify_head = ""
@@ -4162,7 +4328,10 @@ def test_simplify_pass_threshold_and_behavior(tmp_path: Path) -> None:
 
         def _on_review(ctx: FakeTurnContext) -> None:
             nonlocal rounds
-            reviewed_heads.append(_git(repo, "rev-parse", "HEAD"))
+            with review_lock:
+                reviewed_heads.append(_git(repo, "rev-parse", "HEAD"))
+                if name == "noop" and len(reviewed_heads) == 1:
+                    _git(repo, "switch", "--detach", "HEAD")
             if review_lines and rounds == 0:
                 rounds += 1
                 ctx.call_tool(
@@ -4192,6 +4361,12 @@ def test_simplify_pass_threshold_and_behavior(tmp_path: Path) -> None:
             jid = eng.start("code", _base_input(repo)).job_id
             st = eng.run(jid)
             assert st.phase == "completed" and st.state is not None
+            if name == "noop":
+                assert _git(repo, "branch", "--show-current") == "feat/task"
+                assert any(
+                    isinstance(e, events.JobWarningEvent) and e.code == "review_worktree_reattached"
+                    for e in eng.events(jid)
+                )
             state_dict = cast(dict[str, Any], st.state)
             final_head = state_dict["revisions"][0]["head_sha"]
             assert state_dict["revisions"][0]["pre_simplify_sha"] == pre_simplify_head
@@ -4702,6 +4877,8 @@ def test_worktree_creation_from_dirty_main_and_merge_cleanup(
         return base(ctx)
 
     al = _fake_al(handler)
+    inspections = Mock(wraps=al.inspect_config)
+    monkeypatch.setattr(al, "inspect_config", inspections)
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
         cfg = {"allow_unattended_merge": True, "require_human_code_review": True}
         jid = eng.start("code-and-ship", _base_input(repo, config=cfg)).job_id
@@ -4712,6 +4889,7 @@ def test_worktree_creation_from_dirty_main_and_merge_cleanup(
         assert expected_wt.exists() is crash_after_add
 
         paused = eng.run(jid)
+        inspections.assert_called_with(expected_wt)
         assert paused.phase == "waiting" and paused.target_path == str(expected_wt)
         assert list(expected_wt.parent.iterdir()) == [expected_wt]
         assert isinstance(paused.diff, waits.CommitDiff) and paused.diff.repo == expected_wt
@@ -5599,6 +5777,8 @@ def test_coding_wait_gatekeeper_reviews_questions_and_html_waits(tmp_path: Path)
             "Pick a layout?" in gate_calls[0][1]
             and "Do not inspect repository files" in gate_calls[0][1]
         )
+        for field in ("links", "stats", "meta", "details", "is_escalation"):
+            assert f'"{field}"' not in gate_calls[0][1]
         assert gate_calls[0][0].agent in ("codex", "antigravity")
         assert gate_calls[0][0].agent != coder_agent
         eng.reply(jid, p1.pending_waits[0].wait_id, {"answers": [{"text": "Compact"}]})
@@ -5606,7 +5786,7 @@ def test_coding_wait_gatekeeper_reviews_questions_and_html_waits(tmp_path: Path)
         p2 = eng.run(jid)
         assert p2.phase == "waiting" and len(gate_calls) == 2
         assert str(preview) in gate_calls[1][1] and "Check mobile layout" in gate_calls[1][1]
-        assert '"type": "html_review"' in gate_calls[1][1] and '"type": "file"' in gate_calls[1][1]
+        assert '"page"' in gate_calls[1][1] and '"path"' in gate_calls[1][1]
         assert gate_calls[1][0].agent in ("codex", "antigravity")
         assert gate_calls[1][0].agent != coder_agent
         eng.reply(jid, p2.pending_waits[0].wait_id, {"approved": True})

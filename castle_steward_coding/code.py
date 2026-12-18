@@ -22,7 +22,6 @@ from castle_steward_coding import waits as coding_waits
 from castle_steward_coding.roles import (
     CODER,
     ORCHESTRATOR,
-    REVIEWER,
     final_diff_update,
     replace_latest_revision,
     revision_of,
@@ -38,7 +37,6 @@ from castle_steward_engine import (
     Turn,
     Wait,
     WaitGatekeeper,
-    filter_for_skills,
     resolve_agent,
 )
 
@@ -86,26 +84,28 @@ def _require_agent_layer_setup(
     required += [("skill", n, report.skills) for n in sorted(skills)]
     for kind, name, entries in required:
         matches = [e for e in entries if e.name == name]
-        ok = any(e.status == "active" and (kind == "skill" or e.scope == "user") for e in matches)
+        ok = any(
+            e.status == "active"
+            and (e.scope == "user" or (kind == "skill" and e.scope == "project"))
+            for e in matches
+        )
         if not ok:
             found = ", ".join(f"{e.scope} {e.status}" for e in matches) or "missing"
             problems.append(f"required active {kind} {name}: {found}")
     if problems:
+        path = (report.user_config.path or "").strip()
+        location = f", {path}" if path else ""
         raise ValueError(
             f"Agent Layer preflight failed in {checkout} "
-            f"(user_config.status={report.user_config.status}, {report.user_config.path}): "
-            + "; ".join(problems)
+            f"(user_config.status={report.user_config.status}{location}): " + "; ".join(problems)
         )
 
 
-def prepare_checkout_and_available(
+def checked_available_agents(
     checkout: Path, job: JobInfo, config: models.CodingConfig
-) -> tuple[Path, dict[str, AvailableAgent]]:
-    verified_checkout = github.verify_checkout_root(checkout)
-    _require_agent_layer_setup(
-        verified_checkout, job.agent_layer_inspect(verified_checkout), config.allowed_skills
-    )
-    return verified_checkout, job.available_agents(verified_checkout)
+) -> dict[str, AvailableAgent]:
+    _require_agent_layer_setup(checkout, job.agent_layer_inspect(checkout), config.allowed_skills)
+    return job.available_agents(checkout)
 
 
 def _resolve_config(
@@ -115,7 +115,12 @@ def _resolve_config(
     config = (
         state.input.config.apply_to(base_config) if state.input.config is not None else base_config
     )
-    checkout, available = prepare_checkout_and_available(state.input.checkout, job, config)
+    checkout = github.verify_checkout_root(state.input.checkout)
+    if isinstance(state, models.ShipState):
+        worktree.require_safe_worktree(checkout)
+        job.claim_target_path(checkout)
+        job.sync_worktree_if_unsynced(checkout)
+    available = checked_available_agents(checkout, job, config)
     # Check every potential selection before quota routing or best-effort evaluation.
     profiles = () if state.is_manual_setup() else config.routing.profiles
     raters = retrospective.RATERS if isinstance(state, models.ShipStateBase) else ()
@@ -130,7 +135,7 @@ def _resolve_orchestrator(
     state: models.CodeState | models.ShipStateBase,
     config: models.CodingConfig,
     available: dict[str, AvailableAgent],
-    get_quota: Callable[[], QuotaSnapshot],
+    quota: QuotaSnapshot,
 ) -> AgentSpec:
     explicit_orchestrator = state.input.orchestrator or config.orchestrator
     if explicit_orchestrator is not None:
@@ -142,18 +147,9 @@ def _resolve_orchestrator(
         _, orchestrator = routing.select_orchestrator(
             policy=config.routing,
             available=available,
-            quota=get_quota(),
+            quota=quota,
             require_skills=config.allowed_skills.orchestrator is not None,
         )
-    coder_scoped = config.allowed_skills.coder is not None
-    filter_for_skills(CODER.name, available, required=coder_scoped)
-    # Reviewers must differ from the coder, so a shared skill-scoped pool needs 1 + 2 agents.
-    filter_for_skills(
-        REVIEWER.name,
-        available,
-        required=config.allowed_skills.reviewer is not None,
-        min_count=3 if coder_scoped else 2,
-    )
     return orchestrator
 
 
@@ -208,8 +204,14 @@ def _resolve_code_setup(
     if manual is None:
         if require_mirror and reused:
             _require_ignored_mirror(checkout, config, job)
-        orchestrator = _resolve_orchestrator(
-            state, config, available, lambda: job.agent_quota(checkout)
+        quota = job.agent_quota(checkout)
+        orchestrator = _resolve_orchestrator(state, config, available, quota)
+        routing.require_coding_team(
+            policy=config.routing,
+            available=available,
+            quota=quota,
+            require_coder_skills=config.allowed_skills.coder is not None,
+            require_reviewer_skills=config.allowed_skills.reviewer is not None,
         )
         return {"setup": models.RunSetup(config=config, orchestrator=orchestrator)}
 
@@ -237,16 +239,13 @@ def step_resolve_code_and_ship_setup(state: models.CodeState, job: JobInfo) -> d
 
 def step_resolve_ship_setup(state: models.ShipState, job: JobInfo) -> dict[str, Any]:
     checkout, config, available = _resolve_config(state, job)
-    worktree.require_safe_worktree(checkout)
-    job.claim_target_path(checkout)
-    job.sync_worktree_if_unsynced(checkout)
     _require_ignored_mirror(checkout, config, job)
     head = github.head_sha(checkout)
     probed = github.probe_ship_pr(checkout, expected_head=head, expected_pr=state.input.pr_number)
     if probed is not None:
         head = probed.head
     quota = job.agent_quota(checkout)
-    orchestrator = _resolve_orchestrator(state, config, available, lambda: quota)
+    orchestrator = _resolve_orchestrator(state, config, available, quota)
     assignment = routing.assign_agents(
         difficulty=state.input.difficulty,
         policy=config.routing,
@@ -288,6 +287,9 @@ def _step_prepare_worktree(
         if require_mirror:
             job.sync_worktree_if_unsynced(checkout)
             _require_ignored_mirror(checkout, setup_of(state).config, job)
+        _require_agent_layer_setup(
+            checkout, job.agent_layer_inspect(checkout), setup_of(state).config.allowed_skills
+        )
     else:
         if state.is_manual_setup():
             _require_matching_branch(checkout, state.coordination.branch_name)

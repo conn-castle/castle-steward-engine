@@ -9,6 +9,8 @@ import type {
   Phase,
   RunEvent,
   TurnUsage,
+  Wait,
+  WaitBadge,
 } from "./types";
 import type { SortBy } from "./view-types";
 
@@ -549,6 +551,14 @@ export function buildTimelineItems(events: RunEvent[]): TimelineItem[] {
     i += 1;
   }
   return grouped;
+}
+
+export function waitBadge(wait: Wait, isAgentWait: boolean): WaitBadge | null {
+  if (wait.badge) return wait.badge;
+  if (wait.is_escalation) return { label: "Escalation", tone: "blocked" };
+  if (!isAgentWait || wait.type !== "questions") return null;
+  const count = wait.questions.length;
+  return { label: count > 1 ? `${count} Questions` : "Question", tone: "input" };
 }
 
 export function findWaitAgentLabel(events: RunEvent[], waitId: string): string | null {

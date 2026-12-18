@@ -25,10 +25,10 @@ from castle_steward_engine import (
     QuotaSnapshot,
     load_workflow,
 )
-from castle_steward_engine.testing import FakeAgentLayer, FakeTurnContext, fake_inspect
+from castle_steward_engine.testing import FakeAgentLayer, FakeTurnContext
 from tests.conftest import commit as _commit
+from tests.conftest import fake_inspect, priced_agent
 from tests.conftest import init_repo as _init_repo
-from tests.conftest import priced_agent
 
 pytestmark = pytest.mark.usefixtures("isolate_git_env")
 
@@ -91,7 +91,7 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
             _commit(repo, "feat.py", f"v = {commits}\n", f"feat-{commits}")
             assert not ctx.call_tool("check_done", {}).is_error
 
-    al = FakeAgentLayer(workflows, handler, available_agents=_CODEX_ONLY)
+    al = FakeAgentLayer(workflows, handler, inspect=fake_inspect(), available_agents=_CODEX_ONLY)
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=workflows) as eng:
         jid = eng.start(
             "single-agent-code",
@@ -150,6 +150,7 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
     al_blocked = FakeAgentLayer(
         workflows,
         lambda _c: (_ for _ in ()).throw(AssertionError("must fail fast before coordinate")),
+        inspect=fake_inspect(),
         available_agents=_CODEX_ONLY,
         quota=QuotaSnapshot(by_agent={"codex": QuotaReading(blocked=True)}),
     )
@@ -179,6 +180,7 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
     al_mid = FakeAgentLayer(
         workflows,
         flip_after_coordinate,
+        inspect=fake_inspect(),
         available_agents=_CODEX_ONLY,
         quota=lambda _wd: current_quota,
     )
@@ -213,7 +215,9 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
         elif t == "submit_code_review":
             ctx.call_tool(t, {"approved": True, "summary": "ok", "blocking_findings": []})
 
-    al_pin = _ShiftingFakeAL(workflows, pin_handler, available_agents={"codex": current_codex})
+    al_pin = _ShiftingFakeAL(
+        workflows, pin_handler, inspect=fake_inspect(), available_agents={"codex": current_codex}
+    )
     with Engine(state_dir=tmp_path / "st-pin", agent_layer=al_pin, workflows=workflows) as eng:
         jid_p = eng.start(
             "single-agent-code",
@@ -293,7 +297,9 @@ def test_single_agent_code_exits_at_review_cap_and_stall_without_escalating(
                     }
                 assert not ctx.call_tool(t, resp).is_error
 
-        al = FakeAgentLayer(workflows, handler, available_agents=_CODEX_ONLY)
+        al = FakeAgentLayer(
+            workflows, handler, inspect=fake_inspect(), available_agents=_CODEX_ONLY
+        )
         with Engine(state_dir=tmp_path / f"st-{name}", agent_layer=al, workflows=workflows) as eng:
             jid = eng.start(
                 "single-agent-code",

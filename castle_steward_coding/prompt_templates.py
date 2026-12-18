@@ -32,7 +32,7 @@ Call `submit_assessment` with your `difficulty`, `rationale`, and `branch_name`,
 IMPLEMENT = """
 Implement the task below. Use `request_human_input` before building if the task leaves an important decision unanswered where a wrong choice would be costly to undo (e.g., architecture, user-facing behavior, or a new public API), conflicts with a documented repository constraint, or appears flawed (e.g., a mistaken premise, suboptimal design, bad idea, or security risk). If the human asks a question, answer it with `request_human_input` and wait for their reply before continuing. Otherwise, continue independently.
 
-Reuse existing code and established patterns where appropriate, and evolve awkward existing types or boundaries at the source instead of building local workarounds. Keep changes minimal and proportional to the task; do not add speculative fallbacks or abstractions. If tests are required (they may not be), keep them focused and roughly proportional in size to the runtime code they verify — extend existing test files and helpers with table-driven cases rather than creating new test files or duplicating mocks. Run relevant checks for your final changes and fix any failures before committing.
+Reuse existing code and established patterns where appropriate, and evolve awkward existing types or boundaries at the source instead of building local workarounds. Keep changes minimal and proportional to the task; do not add speculative fallbacks or abstractions. If tests are required (they may not be), keep them focused and substantially smaller than the runtime code they validate (counting fixtures, fakes, and helpers) — extend existing test files and helpers with table-driven cases rather than creating new test files or duplicating mocks. Run relevant checks for your final changes and fix any failures before committing.
 
 Task:
 {{ task }}
@@ -52,7 +52,7 @@ You own the final diff size and cleanliness of `git diff {{ baseline }}..{{ head
 Use the human instructions below as context for decisions already applied to the current diff. Preserve those decisions and constraints throughout the pass, giving them priority over size guidance, including the test-size target. If notes conflict, use the later decision and give final proceed decisions precedence over Retry notes. Limit your work to simplifying the resulting diff.
 
 1. Inspect `git diff --stat {{ baseline }}..{{ head }}` and consider the following three buckets: runtime code, tests, and other (docs, config, lockfiles).
-2. Compare the test bucket against the runtime bucket: keep tests focused and roughly <= 1x the runtime code lines (trim redundant cases, table permutations, and duplicate mocks while preserving key-path behavioral coverage).
+2. Compare the test bucket against the runtime bucket: keep test code substantially smaller than the runtime code it validates, counting fixtures, fakes, and helpers (trim redundant cases, table permutations, and duplicate mocks while preserving key-path behavioral coverage).
 3. Simplify the runtime diff into the smallest clean diff that preserves required behavior. Look for unnecessary abstractions, thin helpers, speculative fallbacks, duplicate logic, and out-of-scope churn.
 
 If the diff is already clean and proportional, make no edits and call `check_done` immediately without re-running tests. Otherwise run relevant checks, commit locally on top of `{{ head }}` (do not push, amend, rebase, or rewind), leave the working tree clean, and call `check_done`.
@@ -92,7 +92,7 @@ Classify each finding into one of two lists (do not expand the task's scope):
 Do not demand changes whose added complexity outweighs their benefit.
 Approve (`approved=true`) only when no blocking findings remain; non-blocking findings may remain.
 
-Do not edit, create, or delete any files in the repository.
+The worktree is already checked out at {{ reviewed_head }}. Do not edit, create, or delete any files in the repository, and do not change Git state.
 
 Task:
 {{ task }}
@@ -274,14 +274,14 @@ Do not edit, create, or delete files in the repository or post to GitHub. Call `
 """
 
 # Placeholders:
-#   request_json = '{"type": "questions", "questions": [...]}'
+#   request_json = '{"questions": [...]}'
 GATEKEEPER_QUESTIONS = """
 You are the human-input gatekeeper. Review the request below with fresh eyes as if you are the human receiving it with no other context. Decide whether the human can understand and answer it immediately without reading the codebase, wading through a wall of text, or asking clarifying follow-ups.
 
 - Concise and scannable: includes only the minimum context needed to decide; reject bloated context dumps or irrelevant implementation detail.
 - Plain language: understandable without unexplained internal identifiers, jargon, or assumed prior context.
 - Self-contained and actionable: gives enough background and concrete impact for a sound decision and clearly states what answer or decision is needed.
-- Structured options: when picking between alternatives, uses structured `options`, includes concise pros/cons per option and one clear recommendation with rationale per substantive decision in the question's `context` (free-text questions and simple confirmations are exempt), and avoids bundling unrelated major decisions together.
+- Structured options: when picking between alternatives, uses structured `options` with concise `pros` and `cons` per option and a `recommendation` with rationale (free-text questions are exempt), and avoids bundling unrelated major decisions together.
 - Valid choices: every option must be a genuinely viable choice; reject questions that have only one real answer or pad options with strawmen.
 
 Do not inspect repository files or edit, create, or delete anything. Judge solely on the request below.
@@ -295,7 +295,7 @@ Call `submit_wait_review` (`approved=true` with no findings, or `approved=false`
 # Placeholders:
 #   task         = "Fix mobile overflow in the review dashboard"
 #   target       = "/abs/path/to/preview.html"
-#   request_json = '{"type": "html_review", "question": "...", "page": {...}}'
+#   request_json = '{"question": "...", "page": {...}}'
 GATEKEEPER_HTML_REVIEW = """
 You are the visual-review gatekeeper. Review the HTML review request below with fresh eyes as if you are the human about to inspect it. Decide whether the prompt, HTML file, and any referenced local assets are clear, complete, and ready for human review without reading the codebase or wading through a wall of text.
 
@@ -303,7 +303,7 @@ You are the visual-review gatekeeper. Review the HTML review request below with 
 - Plain language: understandable without unexplained internal identifiers, jargon, or assumed prior context.
 - Self-contained and actionable: clearly states what changed and what the human should evaluate without assumed conversation history.
 - Target integrity: if the target is a local HTML file, read it and inspect any local images or screenshots it references (confirm they exist within the HTML file's directory tree, use valid relative paths, and actually match the described change).
-- Reviewability: inspect the referenced screenshots/images and HTML structure to confirm they give the human what they need to judge the change (such as before/after and desktop/mobile views for responsive UI changes), with legible content and no broken images, cropping/clipping, or obvious visual defects.
+- Reviewability: For UI changes, confirm the human can comment on individual UI elements. Inspect the referenced screenshots/images and HTML structure to confirm they give the human what they need to judge the change (such as before/after and desktop/mobile views for responsive UI changes), with legible content and no broken images, cropping/clipping, or obvious visual defects.
 
 Do not edit, create, or delete any files in the repository.
 
