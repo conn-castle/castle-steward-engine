@@ -36,6 +36,18 @@
       "tracking": "tracked",
       "commit": "eabc28003caf99ec9e902283a32a34997bfe41a2",
       "tree_hash": "sha256:9e850453c9b49a0beb172c481d026f5cb72a105e8c254cd47d198335f8f3ff69"
+    },
+    {
+      "name": "request-human-html-review",
+      "repository": "https://github.com/nicholasjconn/skills.git",
+      "selector": "skills/tools/request-human-html-review",
+      "selected_path": "skills/tools/request-human-html-review",
+      "configured_ref": "",
+      "resolved_ref": "main",
+      "ref_kind": "branch",
+      "tracking": "tracked",
+      "commit": "eabc28003caf99ec9e902283a32a34997bfe41a2",
+      "tree_hash": "sha256:8493e00cfd59f96446ff088319a09452671fa281d63fd8f49f47918b1227f804"
     }
   ]
 }
