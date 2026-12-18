@@ -301,6 +301,7 @@ def _interrupt_wait(
     *,
     task_id: str,
     ordinal: int,
+    turn_key: str | None = None,
     session: SessionRecord | None = None,
 ) -> Any:
     try:
@@ -316,6 +317,7 @@ def _interrupt_wait(
                 task_id=task_id,
                 ordinal=ordinal,
                 wait_json=wait.model_dump_json(),
+                turn_key=turn_key,
                 session_name=session.session_name if session is not None else None,
             )
             if inserted:
@@ -373,6 +375,7 @@ def _interrupt_agent_wait(
         task_id=task_id,
         ordinal=ordinal,
         session=resolved_session,
+        turn_key=turn_key,
     )
     return _format_wait_reply_prompt(
         wait_spec, validate_wait_reply(wait_spec, raw_reply, tolerant=True)
@@ -489,7 +492,11 @@ def _run_wait_gatekeeper(
         then=lambda _s, verdict: verdict,
         summary=lambda _s, verdict: _gatekeeper_summary(verdict),
     )
-    verdict = _run_agent_turns(gate_node, state, runtime, f"{caller_turn_key}:gatekeeper")
+    try:
+        verdict = _run_agent_turns(gate_node, state, runtime, f"{caller_turn_key}:gatekeeper")
+    except (TurnFailedError, IncompleteWorkError) as exc:
+        # Caller recovery policies apply only to the caller's own turns.
+        raise EngineError(f"Wait gatekeeper failed for {node_name!r}: {exc}") from exc
     assert isinstance(verdict, WaitGateVerdict)
     return verdict
 
@@ -519,12 +526,17 @@ def _review_or_open_agent_wait(
         )
         if not verdict.approved:
             return False, _format_gatekeeper_feedback(verdict)
-    existing = context.store.get_wait_by_task(context.job_id, task_id, wait_ordinal)
-    effective_wait = parse_wait(existing.wait_json) if existing is not None else wait
+    elif gatekeeper is not None and wait.review_before_human:
+        _emit_job_warning(
+            context,
+            code="wait_gatekeeper_bypassed",
+            node=node_name,
+            message=f"Opening {wait.type} without review after {gate_rejections} rejected drafts.",
+        )
     reply_prompt = _interrupt_agent_wait(
         context,
         node_name,
-        effective_wait,
+        wait,
         session_name=caller_session.session_name,
         session=caller_session,
         task_id=task_id,
@@ -557,16 +569,14 @@ def _run_agent_turns(
             context, node, initial_turn, turn_key=turn_key, turn_index=round_index, prompt=prompt
         )
 
-        if (
-            executed_turn is None
-            and not _has_non_question_outcome(turn_dir)
-            and context.store.get_latest_turn(
-                context.job_id, make_turn_key(f"{turn_key}:gatekeeper", 0)
-            )
-            is None
-        ):
+        if executed_turn is None and not _has_non_question_outcome(turn_dir):
             existing = context.store.get_wait_by_task(context.job_id, task_id, wait_ordinal)
             if existing is not None:
+                # Earlier drafts were rejected. Only the recorded turn consumes the reply.
+                # Waits predating gatekeeping have no turn key and no rejected drafts.
+                if existing.turn_key is not None and existing.turn_key != turn_key:
+                    round_index += 1
+                    continue
                 prompt = _interrupt_agent_wait(
                     context,
                     node.name,

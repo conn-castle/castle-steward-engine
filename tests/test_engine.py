@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+from dataclasses import replace
 from itertools import pairwise
 from pathlib import Path
 from typing import Any, Literal
@@ -1867,8 +1868,10 @@ def test_fan_out_on_empty_routes_to_fallback_and_persists_evaluations(tmp_path: 
         )
 
 
+@pytest.mark.parametrize("best_effort", [False, True])
 def test_wait_gatekeeper_revises_bypasses_code_review_and_isolates_counters(
     tmp_path: Path,
+    best_effort: bool,
 ) -> None:
     gate_spec = AgentSpec(agent="antigravity", model="gemini-4-neon-high")
     patch_path = tmp_path / "p.patch"
@@ -1881,6 +1884,8 @@ def test_wait_gatekeeper_revises_bypasses_code_review_and_isolates_counters(
         expects=StepChoice,
         ask=lambda _s: Turn(session="lead", prompt="start", agent=SPEC, workdir=tmp_path),
         then=lambda _s, r: {"note": r.note},
+        best_effort=best_effort,
+        on_failed=None if best_effort else lambda _s, _exc: {"note": "fallback"},
     )
     g.entry("work").edge("work", END)
     wf = Workflow(
@@ -1947,6 +1952,10 @@ def test_wait_gatekeeper_revises_bypasses_code_review_and_isolates_counters(
         assert p1.phase == "waiting" and gate_turns == 2
         assert isinstance(p1.pending_waits[0].wait, waits.QuestionsWait)
         assert p1.pending_waits[0].wait.questions[0].prompt == "Clear?"
+        drafts = list((tmp_path / "s1").rglob("question.json"))
+        assert len(drafts) == 2
+        for draft in drafts:
+            draft.unlink()
         eng.reply(jid, p1.pending_waits[0].wait_id, {"answers": [{"text": "yes"}]})
 
         # CodeReviewWait bypasses gatekeeper completely (gate_turns stays 2, no replay re-call).
@@ -1961,7 +1970,17 @@ def test_wait_gatekeeper_revises_bypasses_code_review_and_isolates_counters(
         assert isinstance(p3.pending_waits[0].wait, waits.QuestionsWait)
         assert p3.pending_waits[0].wait.questions[0].prompt == "Third try?"
         eng.reply(jid, p3.pending_waits[0].wait_id, {"answers": [{"text": "ok"}]})
+    assert wf.wait_gatekeeper is not None
+    resumed = replace(wf, wait_gatekeeper=replace(wf.wait_gatekeeper, max_revisions=1))
+    with Engine(state_dir=tmp_path / "s1", agent_layer=al, workflows={"gate-demo": resumed}) as eng:
         done = eng.run(jid)
+        assert (
+            sum(
+                isinstance(e, events.JobWarningEvent) and e.code == "wait_gatekeeper_bypassed"
+                for e in eng.events(jid)
+            )
+            == 1
+        )
         assert done.phase == "completed" and done.state is not None and done.state["note"] == "done"
         assert gate_turns == 4  # Replays never re-executed gatekeeper.
 
@@ -1975,6 +1994,6 @@ def test_wait_gatekeeper_revises_bypasses_code_review_and_isolates_counters(
     al_fail = FakeAgentLayer({"gate-demo": wf}, fail_handler)
     with Engine(state_dir=tmp_path / "s2", agent_layer=al_fail, workflows={"gate-demo": wf}) as eng:
         jid = eng.start("gate-demo", {"items": []}).job_id
-        with pytest.raises(TurnFailedError):
+        with pytest.raises(EngineError, match=r"Wait gatekeeper failed.*provider outage"):
             eng.run(jid)
         assert eng.inspect(jid).phase == "failed"

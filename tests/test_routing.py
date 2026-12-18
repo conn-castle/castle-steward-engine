@@ -586,6 +586,7 @@ def test_orchestrator_and_gatekeeper_routing_use_only_astra_high_and_neon_high()
         )
 
     # Gatekeeper prefers cross-family of (astra_high, neon_high), falls back, and fails loudly.
+    avail = {name: priced_agent(agent=name, session_skills=True) for name in avail}
     codex_caller = policy.profiles.astra_high
     neon_caller = policy.profiles.neon_xhigh
     claude_caller = policy.profiles.fable_high
@@ -622,3 +623,21 @@ def test_orchestrator_and_gatekeeper_routing_use_only_astra_high_and_neon_high()
             available=_available("codex", "antigravity"),
             quota=_quota(),
         )
+
+
+@pytest.mark.parametrize("missing", ["pricing", "session_skills"])
+def test_gatekeeper_excludes_unpriced_or_unscoped_models(missing: str) -> None:
+    policy = RoutingPolicy()
+    available = {
+        name: priced_agent(agent=name, session_skills=True) for name in ("codex", "antigravity")
+    }
+    change = {"pricing": None} if missing == "pricing" else {"session_skills": False}
+    available["antigravity"] = available["antigravity"].model_copy(update=change)
+    caller = policy.profiles.astra_high
+    assert (
+        select_gatekeeper(caller=caller, policy=policy, available=available, quota=_quota())[0]
+        == "astra_high"
+    )
+    del available["codex"]
+    with pytest.raises(ValueError, match=missing):
+        select_gatekeeper(caller=caller, policy=policy, available=available, quota=_quota())

@@ -339,14 +339,24 @@ def select_gatekeeper(
     rng: random.Random | None = None,
 ) -> ProfileEntry:
     """Select a fresh-eyes gatekeeper from `_GATEKEEPER_PAIR`, preferring a cross-family model."""
-    pair = tuple(policy.profiles.entry(name) for name in _GATEKEEPER_PAIR)
+    pair = tuple(
+        (name, spec)
+        for name, spec in map(policy.profiles.entry, _GATEKEEPER_PAIR)
+        if (agent := available.get(spec.agent)) is not None
+        and agent.session_skills
+        and (model := spec.model or agent.default_model) is not None
+        and agent.covers_model_pricing(model)
+    )
     other = tuple(entry for entry in pair if entry[1].agent != caller.agent)
     pick = lowest_ratio(other, available=available, quota=quota, rng=rng) or lowest_ratio(
         pair, available=available, quota=quota, rng=rng
     )
     if pick is None:
         names = ", ".join(_GATEKEEPER_PAIR)
-        raise ValueError(f"No usable wait gatekeeper available in ({names})")
+        raise ValueError(
+            f"No usable wait gatekeeper available in ({names}). "
+            "Check session_mcp, session_skills, model pricing and quota."
+        )
     return pick[0], resolve_agent(pick[1], available)
 
 

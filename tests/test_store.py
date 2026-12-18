@@ -597,6 +597,9 @@ def test_store_sync_evaluations_persists_typed_scores_idempotently(
         from alembic.runtime.migration import MigrationContext
 
         with store._engine.begin() as conn:
+            current_revision = conn.exec_driver_sql(
+                "SELECT version_num FROM alembic_version"
+            ).scalar_one()
             conn.exec_driver_sql("UPDATE alembic_version SET version_num = 'c423ef382b57'")
 
         def _fake_batch_upgrade(cfg: Any, _rev: str) -> None:
@@ -605,7 +608,7 @@ def test_store_sync_evaluations_persists_typed_scores_idempotently(
             ops = Operations(MigrationContext.configure(conn, opts={"render_as_batch": True}))
             with ops.batch_alter_table("jobs") as batch_op:
                 batch_op.add_column(sa.Column("extra_col", sa.String(), nullable=True))
-            conn.exec_driver_sql("UPDATE alembic_version SET version_num = 'c9d0e1f2a3b4'")
+            conn.exec_driver_sql("UPDATE alembic_version SET version_num = ?", (current_revision,))
 
         monkeypatch.setattr(command, "upgrade", _fake_batch_upgrade)
         store._migrate()

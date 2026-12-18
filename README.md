@@ -215,7 +215,9 @@ stew-engine rollback
 - **Pre-wait gatekeeper:** Agent-authored questions (`request_human_input`) and HTML reviews
   (`request_human_html_review`) pass through a fresh-context gatekeeper (cross-family between
   `codex` / `gpt-6.3-astra` `high` and `antigravity` / `gemini-4-neon-high`) before reaching the
-  human; deterministic `CodeReviewWait` requests bypass it.
+  human. Even manual setups need a priced gatekeeper with quota, session MCP and skill scoping.
+  Selection or review failures fail the job. After two rejected drafts the next request opens
+  without review and emits a warning. Deterministic `CodeReviewWait` requests bypass review.
 - **PR feedback, readiness, and deterministic replies:** `check_readiness` inspects GitHub check
   status (when `mergeStateStatus` is `UNSTABLE`, checks `gh pr checks --required` so failing
   non-required checks do not block readiness when every required check passes, failing closed if
