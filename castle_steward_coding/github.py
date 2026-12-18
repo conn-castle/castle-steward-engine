@@ -534,10 +534,11 @@ def current_branch(checkout: Path) -> str:
     raise GitHubError(f"git symbolic-ref HEAD failed in {checkout}: {detail}")
 
 
-def dirty_status(checkout: Path) -> list[str]:
+def dirty_status(checkout: Path, *, strict: bool = False) -> list[str]:
+    flags = ("--untracked-files=normal", "--ignore-submodules=none") if strict else ()
     return [
         line
-        for line in run_git(checkout, "status", "--porcelain").stdout.splitlines()
+        for line in run_git(checkout, "status", "--porcelain", *flags).stdout.splitlines()
         if line.strip()
     ]
 
