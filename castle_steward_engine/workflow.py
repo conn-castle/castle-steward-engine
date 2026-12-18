@@ -17,9 +17,11 @@ from pydantic import (
     ConfigDict,
     Field,
     JsonValue,
+    StrictBool,
     StrictFloat,
     StrictInt,
     field_validator,
+    model_validator,
 )
 
 from castle_steward_engine.errors import TurnFailedError, WorkflowNotFoundError
@@ -440,6 +442,51 @@ class Turn:
         object.__setattr__(self, "allowed_skills", validate_allowed_skills(self.allowed_skills))
 
 
+class WaitGateVerdict(BaseModel):
+    """Submit your wait-review verdict (`approved=true` with no findings, or `approved=false` with
+    specific findings to fix).
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
+
+    approved: StrictBool = Field(
+        description="True only when the request is ready for the human without revision."
+    )
+    findings: tuple[NonBlankStr, ...] = Field(
+        default=(),
+        description=(
+            "Specific, actionable issues to fix before asking the human (empty if approved)."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _validate_findings(self) -> WaitGateVerdict:
+        if not self.approved and not self.findings:
+            raise ValueError("Unapproved gatekeeper verdict requires at least one finding")
+        if self.approved and self.findings:
+            raise ValueError("Approved gatekeeper verdict must not include findings")
+        return self
+
+
+WAIT_GATEKEEPER_ROLE = Role(
+    name="wait_gatekeeper",
+    tools={"submit_wait_review": WaitGateVerdict},
+    can_ask_human=False,
+)
+
+
+@dataclass(frozen=True)
+class WaitGatekeeper:
+    """Fresh-context gatekeeper reviewing agent-authored waits before human display."""
+
+    ask: Callable[[Any, Wait, AgentSpec, JobInfo], Turn]
+    max_revisions: int = 2
+
+    def __post_init__(self) -> None:
+        if self.max_revisions < 1:
+            raise ValueError(f"WaitGatekeeper max_revisions must be >= 1, got {self.max_revisions}")
+
+
 class Graph[S: BaseModel]:
     """Declarative workflow graph compiled privately by the engine."""
 
@@ -678,6 +725,7 @@ class Workflow:
     diff: Callable[[Any], CodeDiff | None] | None = None
     stats: Callable[[Any], BaseModel] | None = None
     evaluations: Callable[[Any], Sequence[Evaluation]] | None = None
+    wait_gatekeeper: WaitGatekeeper | None = None
 
     def __post_init__(self) -> None:
         if not self.name or not self.name.strip():
@@ -685,15 +733,25 @@ class Workflow:
         if "input" not in self.state.model_fields:
             raise ValueError(f"Workflow state {self.state.__name__} must declare an 'input' field")
         self.graph.validate()
+        if self.wait_gatekeeper is not None:
+            for node in self.graph.nodes.values():
+                if isinstance(node, AgentNode) and node.role.name == WAIT_GATEKEEPER_ROLE.name:
+                    raise ValueError(
+                        f"Node {node.name!r} cannot reuse reserved role "
+                        f"{WAIT_GATEKEEPER_ROLE.name!r}"
+                    )
 
     @property
     def roles(self) -> dict[str, Role]:
-        """Derive role map directly from agent nodes in the graph."""
-        return {
+        """Derive role map directly from agent nodes and optional wait gatekeeper."""
+        resolved = {
             node.role.name: node.role
             for node in self.graph.nodes.values()
             if isinstance(node, AgentNode)
         }
+        if self.wait_gatekeeper is not None:
+            resolved[WAIT_GATEKEEPER_ROLE.name] = WAIT_GATEKEEPER_ROLE
+        return resolved
 
     def initial_state(self, raw_input: BaseModel | dict[str, Any]) -> BaseModel:
         """Validate workflow input and construct initial state."""

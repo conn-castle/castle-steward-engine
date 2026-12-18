@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping
 from enum import StrEnum
 from pathlib import Path
-from typing import Annotated, Any, Literal, Self, TypeIs, assert_never
+from typing import Annotated, Any, ClassVar, Literal, Self, TypeIs, assert_never
 
 from pydantic import (
     AnyHttpUrl,
@@ -192,8 +192,9 @@ class Question(BaseModel):
     context: NonBlankStr | None = Field(
         default=None,
         description=(
-            "Optional tradeoffs, pros/cons, and recommendation in Markdown, shown next to this "
-            "question."
+            "Tradeoffs, concise pros/cons per option, and one clear recommendation with rationale "
+            "in Markdown next to this question when choosing between substantive alternatives "
+            "(optional for free-text questions and simple confirmations)."
         ),
     )
     options: tuple[Option, ...] = Field(
@@ -336,6 +337,9 @@ class _WaitBase(BaseModel):
 
     model_config = _WAIT_MODEL_CONFIG
 
+    # Whether agent-authored waits of this type require fresh-eyes gatekeeper review before display.
+    review_before_human: ClassVar[bool] = False
+
     context: NonBlankStr | None = Field(
         default=None,
         description="Optional shared background details, tradeoffs, or code snippets in Markdown.",
@@ -365,9 +369,13 @@ class QuestionsWait(_WaitBase):
     """Ask the human a question, answer one they asked (put your answer in `context`, then ask
     the confirmation or follow-up in `questions`), get confirmation, or get a decision.
 
-    Pass structured `options` whenever picking between alternatives (never list numbered options
-    in prose) and put tradeoffs, pros/cons, and your recommendation in `context`.
+    State clearly what decision or answer is needed. Pass structured `options` whenever picking
+    between alternatives, include concise pros/cons per option and one clear recommendation with
+    rationale per substantive decision in each question's `context` (free-text questions and
+    simple confirmations are exempt), and avoid bundling unrelated major decisions together.
     """
+
+    review_before_human: ClassVar[bool] = True
 
     type: Literal["questions"] = "questions"
     questions: tuple[Question, ...] = Field(
@@ -381,6 +389,8 @@ class QuestionsWait(_WaitBase):
 
 class CodeReviewWait(_ReviewWaitBase):
     """Ask the human to review a Git diff or patch file and return approval plus comments."""
+
+    review_before_human: ClassVar[bool] = False
 
     type: Literal["code_review"] = "code_review"
     diff: CodeDiff
@@ -411,7 +421,14 @@ class HtmlReviewWait(_ReviewWaitBase):
     """Ask the human to review a rendered local HTML file or a web page and return approval plus
     comments. Local reviews serve the entire directory tree containing the HTML file,
     including sibling assets.
+
+    Ensure the HTML page and any referenced local images exist under that directory tree with valid
+    relative paths, show what the human needs to judge the change (e.g., before/after and
+    desktop/mobile views for responsive UI changes), and state concisely what changed and what to
+    evaluate.
     """
+
+    review_before_human: ClassVar[bool] = True
 
     type: Literal["html_review"] = "html_review"
     page: HtmlTarget

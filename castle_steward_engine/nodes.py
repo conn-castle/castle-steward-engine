@@ -62,12 +62,15 @@ from castle_steward_engine.waits import (
 )
 from castle_steward_engine.workflow import (
     CHECK_DONE_TOOL_NAME,
+    WAIT_GATEKEEPER_ROLE,
     AgentNode,
     JobInfo,
     NodeSummary,
     QuotaSnapshot,
     StepNode,
     Turn,
+    WaitGatekeeper,
+    WaitGateVerdict,
     WaitNode,
 )
 
@@ -298,6 +301,7 @@ def _interrupt_wait(
     *,
     task_id: str,
     ordinal: int,
+    turn_key: str | None = None,
     session: SessionRecord | None = None,
 ) -> Any:
     try:
@@ -313,6 +317,7 @@ def _interrupt_wait(
                 task_id=task_id,
                 ordinal=ordinal,
                 wait_json=wait.model_dump_json(),
+                turn_key=turn_key,
                 session_name=session.session_name if session is not None else None,
             )
             if inserted:
@@ -370,6 +375,7 @@ def _interrupt_agent_wait(
         task_id=task_id,
         ordinal=ordinal,
         session=resolved_session,
+        turn_key=turn_key,
     )
     return _format_wait_reply_prompt(
         wait_spec, validate_wait_reply(wait_spec, raw_reply, tolerant=True)
@@ -433,10 +439,117 @@ def _handle_incomplete_outcome(
     raise IncompleteWorkError(failure_message)
 
 
-def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[RunContext]) -> dict[str, Any]:
+def _format_gatekeeper_findings(findings: Sequence[str]) -> str:
+    return "\n".join(f"- {item}" for item in findings)
+
+
+def _format_gatekeeper_feedback(verdict: WaitGateVerdict) -> str:
+    return (
+        "Before sending your request to the human, a fresh-eyes gatekeeper flagged issues "
+        "to fix:\n\n"
+        f"{_format_gatekeeper_findings(verdict.findings)}\n\n"
+        "Revise your request to address every finding above and re-call the human-request tool "
+        "(or continue your task directly if human input is no longer needed), then confirm with "
+        f"{CHECK_DONE_TOOL_NAME}."
+    )
+
+
+def _gatekeeper_summary(verdict: WaitGateVerdict) -> NodeSummary:
+    if verdict.approved:
+        return NodeSummary(summary="Gatekeeper approved")
+    return NodeSummary(
+        summary="Gatekeeper requested revision",
+        body=_format_gatekeeper_findings(verdict.findings),
+    )
+
+
+def _run_wait_gatekeeper(
+    runtime: Runtime[RunContext],
+    node_name: str,
+    gatekeeper: WaitGatekeeper,
+    state: Any,
+    wait: Wait,
+    caller_session: SessionRecord,
+    caller_turn_key: str,
+) -> WaitGateVerdict:
+    """Run one fresh-context gatekeeper check through the standard agent-turn loop."""
+
+    def _ask(current_state: Any) -> Turn:
+        raw = gatekeeper.ask(
+            current_state, wait, caller_session.agent, _job_info(runtime, node_name)
+        )
+        return replace(
+            raw,
+            session=f"gatekeeper:{caller_turn_key}",
+            workdir=raw.workdir or caller_session.workdir_path,
+        )
+
+    gate_node = AgentNode(
+        name=node_name,
+        role=WAIT_GATEKEEPER_ROLE,
+        expects=WaitGateVerdict,
+        ask=_ask,
+        then=lambda _s, verdict: verdict,
+        summary=lambda _s, verdict: _gatekeeper_summary(verdict),
+    )
+    try:
+        verdict = _run_agent_turns(gate_node, state, runtime, f"{caller_turn_key}:gatekeeper")
+    except (TurnFailedError, IncompleteWorkError) as exc:
+        # Caller recovery policies apply only to the caller's own turns.
+        raise EngineError(f"Wait gatekeeper failed for {node_name!r}: {exc}") from exc
+    assert isinstance(verdict, WaitGateVerdict)
+    return verdict
+
+
+def _review_or_open_agent_wait(
+    context: RunContext,
+    runtime: Runtime[RunContext],
+    node_name: str,
+    state: Any,
+    wait: Wait,
+    *,
+    caller_session: SessionRecord,
+    task_id: str,
+    turn_key: str,
+    wait_ordinal: int,
+    gate_rejections: int,
+) -> tuple[bool, str]:
+    """Gatekeep `wait` when required; return `(opened_to_human, next_prompt)`."""
+    gatekeeper = context.workflow.wait_gatekeeper
+    if (
+        gatekeeper is not None
+        and wait.review_before_human
+        and gate_rejections < gatekeeper.max_revisions
+    ):
+        verdict = _run_wait_gatekeeper(
+            runtime, node_name, gatekeeper, state, wait, caller_session, turn_key
+        )
+        if not verdict.approved:
+            return False, _format_gatekeeper_feedback(verdict)
+    elif gatekeeper is not None and wait.review_before_human:
+        _emit_job_warning(
+            context,
+            code="wait_gatekeeper_bypassed",
+            node=node_name,
+            message=f"Opening {wait.type} without review after {gate_rejections} rejected drafts.",
+        )
+    reply_prompt = _interrupt_agent_wait(
+        context,
+        node_name,
+        wait,
+        session_name=caller_session.session_name,
+        session=caller_session,
+        task_id=task_id,
+        turn_key=turn_key,
+        ordinal=wait_ordinal,
+    )
+    return True, reply_prompt
+
+
+def _run_agent_turns(
+    node: AgentNode, state: Any, runtime: Runtime[RunContext], task_id: str
+) -> Any:
     context = runtime.context
-    assert runtime.execution_info is not None
-    task_id = runtime.execution_info.task_id
 
     initial_turn = _resolve_initial_turn(context, node, state, task_id)
     expects_tool, expects_check = expected_turn_outcome(node)
@@ -447,6 +560,7 @@ def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[RunContext]) -
     wait_ordinal = 0
     prompt = initial_turn.prompt
     nudged = False
+    gate_rejections = 0
 
     while True:
         _raise_if_draining(runtime)
@@ -458,6 +572,11 @@ def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[RunContext]) -
         if executed_turn is None and not _has_non_question_outcome(turn_dir):
             existing = context.store.get_wait_by_task(context.job_id, task_id, wait_ordinal)
             if existing is not None:
+                # Earlier drafts were rejected. Only the recorded turn consumes the reply.
+                # Waits predating gatekeeping have no turn key and no rejected drafts.
+                if existing.turn_key is not None and existing.turn_key != turn_key:
+                    round_index += 1
+                    continue
                 prompt = _interrupt_agent_wait(
                     context,
                     node.name,
@@ -467,6 +586,7 @@ def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[RunContext]) -
                     turn_key=turn_key,
                     ordinal=wait_ordinal,
                 )
+                gate_rejections = 0
                 wait_ordinal += 1
                 round_index += 1
                 continue
@@ -510,17 +630,28 @@ def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[RunContext]) -
                 status=TurnTerminalStatus.COMPLETED,
                 outcome=TurnOutcome.QUESTION,
             )
-            prompt = _interrupt_agent_wait(
+            caller_session = (
+                executed_turn.session
+                if executed_turn is not None
+                else require_session(context.store, context.job_id, initial_turn.session, turn_key)
+            )
+            opened, prompt = _review_or_open_agent_wait(
                 context,
+                runtime,
                 node.name,
+                state,
                 payload,
-                session_name=initial_turn.session,
-                session=executed_turn.session if executed_turn is not None else None,
+                caller_session=caller_session,
                 task_id=task_id,
                 turn_key=turn_key,
-                ordinal=wait_ordinal,
+                wait_ordinal=wait_ordinal,
+                gate_rejections=gate_rejections,
             )
-            wait_ordinal += 1
+            if opened:
+                gate_rejections = 0
+                wait_ordinal += 1
+            else:
+                gate_rejections += 1
             round_index += 1
             continue
         if kind == "submission":
@@ -557,6 +688,13 @@ def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[RunContext]) -
         )
         nudged = True
         round_index += 1
+
+
+def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[RunContext]) -> dict[str, Any]:
+    assert runtime.execution_info is not None
+    return cast(
+        dict[str, Any], _run_agent_turns(node, state, runtime, runtime.execution_info.task_id)
+    )
 
 
 def build_field_validators(state_cls: type[BaseModel]) -> dict[str, TypeAdapter[Any]]:

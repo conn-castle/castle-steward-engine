@@ -16,6 +16,8 @@ from castle_steward_coding.routing import (
     reassign_reviewers,
     require_manual_agent,
     select_coder,
+    select_gatekeeper,
+    select_orchestrator,
     select_reviewers,
     select_simplifier,
 )
@@ -549,3 +551,93 @@ def test_require_manual_agent_rejects_choices_that_cannot_run_as_specified() -> 
     ):
         with pytest.raises(ValueError, match=pattern):
             require_manual_agent(spec, available, quota, needs_skills=needs_skills)
+
+
+def test_orchestrator_and_gatekeeper_routing_use_only_astra_high_and_neon_high() -> None:
+    policy = RoutingPolicy()
+    avail = _available()
+
+    # Orchestrator picks lower usage of (astra_high, neon_high) and never picks Claude/Muse.
+    assert (
+        select_orchestrator(
+            policy=policy,
+            available=avail,
+            quota=_quota(
+                {"codex": (False, 0.8), "antigravity": (False, 0.3), "claude": (False, 0.0)}
+            ),
+        )[0]
+        == "neon_high"
+    )
+    assert (
+        select_orchestrator(
+            policy=policy,
+            available=avail,
+            quota=_quota(
+                {"codex": (False, 0.2), "antigravity": (False, 0.7), "claude": (False, 0.0)}
+            ),
+        )[0]
+        == "astra_high"
+    )
+    with pytest.raises(ValueError, match="No usable orchestrator"):
+        select_orchestrator(
+            policy=policy,
+            available=_available("codex", "antigravity"),
+            quota=_quota(),
+        )
+
+    # Gatekeeper prefers cross-family of (astra_high, neon_high), falls back, and fails loudly.
+    avail = {name: priced_agent(agent=name, session_skills=True) for name in avail}
+    codex_caller = policy.profiles.astra_high
+    neon_caller = policy.profiles.neon_xhigh
+    claude_caller = policy.profiles.fable_high
+    assert (
+        select_gatekeeper(caller=codex_caller, policy=policy, available=avail, quota=_quota())[0]
+        == "neon_high"
+    )
+    assert (
+        select_gatekeeper(caller=neon_caller, policy=policy, available=avail, quota=_quota())[0]
+        == "astra_high"
+    )
+    assert (
+        select_gatekeeper(
+            caller=codex_caller,
+            policy=policy,
+            available=avail,
+            quota=_quota({"antigravity": (True, None)}),
+        )[0]
+        == "astra_high"
+    )
+    assert (
+        select_gatekeeper(
+            caller=claude_caller,
+            policy=policy,
+            available=avail,
+            quota=_quota({"codex": (False, 0.6), "antigravity": (False, 0.2)}),
+        )[0]
+        == "neon_high"
+    )
+    with pytest.raises(ValueError, match="No usable wait gatekeeper"):
+        select_gatekeeper(
+            caller=claude_caller,
+            policy=policy,
+            available=_available("codex", "antigravity"),
+            quota=_quota(),
+        )
+
+
+@pytest.mark.parametrize("missing", ["pricing", "session_skills"])
+def test_gatekeeper_excludes_unpriced_or_unscoped_models(missing: str) -> None:
+    policy = RoutingPolicy()
+    available = {
+        name: priced_agent(agent=name, session_skills=True) for name in ("codex", "antigravity")
+    }
+    change = {"pricing": None} if missing == "pricing" else {"session_skills": False}
+    available["antigravity"] = available["antigravity"].model_copy(update=change)
+    caller = policy.profiles.astra_high
+    assert (
+        select_gatekeeper(caller=caller, policy=policy, available=available, quota=_quota())[0]
+        == "astra_high"
+    )
+    del available["codex"]
+    with pytest.raises(ValueError, match=missing):
+        select_gatekeeper(caller=caller, policy=policy, available=available, quota=_quota())

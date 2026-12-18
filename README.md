@@ -205,11 +205,19 @@ stew-engine rollback
     }
   }'
   ```
-- **Orchestrator:** Defaults to `antigravity` / `gemini-4-neon-high` on `CodingConfig.orchestrator`;
-  per-job `CodeInput.orchestrator` / `ShipInput.orchestrator` overrides `CodingConfig.orchestrator`.
+- **Orchestrator:** When unpinned (`CodingConfig.orchestrator = None`), auto-selects the lower
+  quota-usage model between `codex` / `gpt-6.3-astra` (`high`) and `antigravity` /
+  `gemini-4-neon-high`; per-job `CodeInput.orchestrator` / `ShipInput.orchestrator` overrides
+  `CodingConfig.orchestrator`.
   Runs fresh sessions for `coordinate` (`submit_assessment`), `triage_human_follow_up`
   (`submit_human_follow_up_triage`), and each `merge_gate` attempt (`submit_gate_decision`,
   including `escalate`).
+- **Pre-wait gatekeeper:** Agent-authored questions (`request_human_input`) and HTML reviews
+  (`request_human_html_review`) pass through a fresh-context gatekeeper (cross-family between
+  `codex` / `gpt-6.3-astra` `high` and `antigravity` / `gemini-4-neon-high`) before reaching the
+  human. Even manual setups need a priced gatekeeper with quota, session MCP and skill scoping.
+  Selection or review failures fail the job. After two rejected drafts the next request opens
+  without review and emits a warning. Deterministic `CodeReviewWait` requests bypass review.
 - **PR feedback, readiness, and deterministic replies:** `check_readiness` inspects GitHub check
   status (when `mergeStateStatus` is `UNSTABLE`, checks `gh pr checks --required` so failing
   non-required checks do not block readiness when every required check passes, failing closed if

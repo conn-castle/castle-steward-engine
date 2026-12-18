@@ -2844,8 +2844,9 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
         assert ws.pr_comments == PrCommentCounts(total=2, fixed=1, disagreed=1)
         assert ws.commit_count == 1 and ws.final_diff == DiffStats(files=1, added=1, deleted=1)
         d = _node_summaries(eng, jid)
-        assert d["resolve_ship_setup"][0].summary == (
-            "Orchestrator: gemini-4-neon-high · Auto-merge: on · PR #51"
+        assert d["resolve_ship_setup"][0].summary in (
+            "Orchestrator: gemini-4-neon-high · Auto-merge: on · PR #51",
+            "Orchestrator: gpt-6.3-astra high · Auto-merge: on · PR #51",
         )
         assert [s.summary for s in d["check_readiness"]] == [
             "**Ready** · 2 open comments",
@@ -4852,7 +4853,10 @@ def test_worktree_safety_guards_and_cleanup(
 ) -> None:
     from castle_steward_coding.roles import CODER
 
-    al_none = _fake_al(lambda _c: (_ for _ in ()).throw(AssertionError("agent must not run")))
+    al_none = _fake_al(
+        lambda _c: pytest.fail("agent must not run"),
+        quota=lambda _wd: pytest.fail("invalid checkout must fail before quota lookup"),
+    )
     primary = _init_repo(tmp_path, "primary-feat", checkout_branch="feat/local")
     wt = _init_worktree(tmp_path, "wt-guard", branch="feat/late")
     main_wt = tmp_path / "wt-guard-main"
@@ -5503,6 +5507,68 @@ def test_retarget_before_update_stops_the_write(
     with pytest.raises(GitHubError, match="branches changed"):
         coding_github.request_base_update(repo, expected, poll_seconds=1, check_stop=lambda: None)
     assert json.loads(gh.read_text())["headRefOid"] == head
+
+
+def test_coding_wait_gatekeeper_reviews_questions_and_html_waits(tmp_path: Path) -> None:
+    repo = _init_worktree(tmp_path, "gk", gitignore_path=None)
+    preview = repo / ".agent-layer/working/preview.html"
+    preview.parent.mkdir(parents=True, exist_ok=True)
+    preview.write_text("<h1>Before / After</h1>", encoding="utf-8")
+    (repo / ".gitignore").write_text(".agent-layer/\n", encoding="utf-8")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-m", "ignore working")
+    gate_calls: list[tuple[AgentSpec, str]] = []
+    coder_agent: str | None = None
+    asks = 0
+
+    def handler(ctx: FakeTurnContext) -> None:
+        nonlocal asks, coder_agent
+        t = ctx.active_turn.expects_tool
+        if t == "submit_wait_review":
+            gate_calls.append((ctx.agent, ctx.prompt))
+            assert not ctx.call_tool(t, {"approved": True}).is_error
+            return
+        if ctx.active_turn.expects_check == "commit" and asks < 2:
+            coder_agent = ctx.agent.agent
+            asks += 1
+            if asks == 1:
+                assert not ctx.call_tool(
+                    "request_human_input", {"questions": [{"prompt": "Pick a layout?"}]}
+                ).is_error
+                return
+            if asks == 2:
+                assert not ctx.call_tool(
+                    "request_human_html_review",
+                    {
+                        "question": "Check mobile layout",
+                        "page": {"type": "file", "path": str(preview)},
+                    },
+                ).is_error
+                return
+        _make_coding_handler(repo)(ctx)
+
+    al = _fake_al(handler)
+    with Engine(state_dir=tmp_path / "st-gk", agent_layer=al, workflows=_WORKFLOWS) as eng:
+        jid = eng.start("code", _base_input(repo)).job_id
+        p1 = eng.run(jid)
+        assert p1.phase == "waiting" and len(gate_calls) == 1
+        assert (
+            "Pick a layout?" in gate_calls[0][1]
+            and "Do not inspect repository files" in gate_calls[0][1]
+        )
+        assert gate_calls[0][0].agent in ("codex", "antigravity")
+        assert gate_calls[0][0].agent != coder_agent
+        eng.reply(jid, p1.pending_waits[0].wait_id, {"answers": [{"text": "Compact"}]})
+
+        p2 = eng.run(jid)
+        assert p2.phase == "waiting" and len(gate_calls) == 2
+        assert str(preview) in gate_calls[1][1] and "Check mobile layout" in gate_calls[1][1]
+        assert '"type": "html_review"' in gate_calls[1][1] and '"type": "file"' in gate_calls[1][1]
+        assert gate_calls[1][0].agent in ("codex", "antigravity")
+        assert gate_calls[1][0].agent != coder_agent
+        eng.reply(jid, p2.pending_waits[0].wait_id, {"approved": True})
+
+        assert eng.run(jid).phase == "completed"
 
 
 def test_idle_pending_status_settles_to_merge_gate(

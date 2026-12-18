@@ -35,6 +35,8 @@ from castle_steward_engine import (
     JobInfo,
     QuotaSnapshot,
     Turn,
+    Wait,
+    WaitGatekeeper,
     filter_for_skills,
     resolve_agent,
 )
@@ -94,14 +96,25 @@ def _resolve_config(
     return checkout, config, available
 
 
-def _resolve_common_setup(
-    state: models.CodeState | models.ShipStateBase, job: JobInfo
-) -> tuple[Path, models.CodingConfig, dict[str, AvailableAgent], AgentSpec]:
-    checkout, config, available = _resolve_config(state, job)
-    orchestrator = resolve_agent(state.input.orchestrator or config.orchestrator, available)
-    require_session_skills(
-        ORCHESTRATOR.name, orchestrator, config.allowed_skills.orchestrator, available
-    )
+def _resolve_orchestrator(
+    state: models.CodeState | models.ShipStateBase,
+    config: models.CodingConfig,
+    available: dict[str, AvailableAgent],
+    get_quota: Callable[[], QuotaSnapshot],
+) -> AgentSpec:
+    explicit_orchestrator = state.input.orchestrator or config.orchestrator
+    if explicit_orchestrator is not None:
+        orchestrator = resolve_agent(explicit_orchestrator, available)
+        require_session_skills(
+            ORCHESTRATOR.name, orchestrator, config.allowed_skills.orchestrator, available
+        )
+    else:
+        _, orchestrator = routing.select_orchestrator(
+            policy=config.routing,
+            available=available,
+            quota=get_quota(),
+            require_skills=config.allowed_skills.orchestrator is not None,
+        )
     coder_scoped = config.allowed_skills.coder is not None
     filter_for_skills(CODER.name, available, required=coder_scoped)
     # Reviewers must differ from the coder, so a shared skill-scoped pool needs 1 + 2 agents.
@@ -111,7 +124,7 @@ def _resolve_common_setup(
         required=config.allowed_skills.reviewer is not None,
         min_count=3 if coder_scoped else 2,
     )
-    return checkout, config, available, orchestrator
+    return orchestrator
 
 
 def _manual_assignment(
@@ -160,15 +173,16 @@ def _resolve_code_setup(
     state: models.CodeState, job: JobInfo, *, require_mirror: bool
 ) -> dict[str, Any]:
     manual = state.input.manual_setup
-    if manual is None:
-        checkout, config, _available, orchestrator = _resolve_common_setup(state, job)
-        reused = not worktree.should_create_worktree(checkout)  # Also rejects a detached worktree.
-        if require_mirror and reused:
-            _require_ignored_mirror(checkout, config, job)
-        return {"setup": models.RunSetup(config=config, orchestrator=orchestrator)}
-
     checkout, config, available = _resolve_config(state, job)
     reused = not worktree.should_create_worktree(checkout)  # Also rejects a detached worktree.
+    if manual is None:
+        if require_mirror and reused:
+            _require_ignored_mirror(checkout, config, job)
+        orchestrator = _resolve_orchestrator(
+            state, config, available, lambda: job.agent_quota(checkout)
+        )
+        return {"setup": models.RunSetup(config=config, orchestrator=orchestrator)}
+
     if reused:
         _require_matching_branch(checkout, manual.assessment.branch_name)
         if require_mirror:
@@ -192,7 +206,7 @@ def step_resolve_code_and_ship_setup(state: models.CodeState, job: JobInfo) -> d
 
 
 def step_resolve_ship_setup(state: models.ShipState, job: JobInfo) -> dict[str, Any]:
-    checkout, config, available, orchestrator = _resolve_common_setup(state, job)
+    checkout, config, available = _resolve_config(state, job)
     worktree.require_safe_worktree(checkout)
     job.claim_target_path(checkout)
     job.sync_worktree_if_unsynced(checkout)
@@ -201,11 +215,13 @@ def step_resolve_ship_setup(state: models.ShipState, job: JobInfo) -> dict[str, 
     probed = github.probe_ship_pr(checkout, expected_head=head, expected_pr=state.input.pr_number)
     if probed is not None:
         head = probed.head
+    quota = job.agent_quota(checkout)
+    orchestrator = _resolve_orchestrator(state, config, available, lambda: quota)
     assignment = routing.assign_agents(
         difficulty=state.input.difficulty,
         policy=config.routing,
         available=available,
-        quota=job.agent_quota(checkout),
+        quota=quota,
         require_coder_skills=config.allowed_skills.coder is not None,
         require_reviewer_skills=config.allowed_skills.reviewer is not None,
     )
@@ -393,6 +409,30 @@ def _address_human_review_turn(state: models.CodeState) -> Turn:
         workdir=checkout,
         allowed_skills=setup_of(state).config.allowed_skills.coder,
     )
+
+
+def gatekeeper_turn(
+    state: models.WorkflowState, wait: Wait, caller: AgentSpec, job: JobInfo
+) -> Turn:
+    """Build a fresh-context gatekeeper turn for an agent-authored wait."""
+    workdir = state.workdir
+    available = job.available_agents(workdir)
+    _, spec = routing.select_gatekeeper(
+        caller=caller,
+        policy=setup_of(state).config.routing,
+        available=available,
+        quota=job.agent_quota(workdir),
+    )
+    return Turn(
+        session="gatekeeper",
+        prompt=prompts.gatekeeper_prompt(state, wait),
+        agent=spec,
+        workdir=workdir,
+        allowed_skills=(),
+    )
+
+
+WAIT_GATEKEEPER = WaitGatekeeper(ask=gatekeeper_turn)
 
 
 def _route_setup(state: models.CodeStateBase) -> str:

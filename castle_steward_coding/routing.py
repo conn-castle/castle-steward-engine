@@ -102,6 +102,8 @@ _TOP_TIER_REVIEWERS: tuple[str, ...] = ("astra_medium", "opus_high", "neon_high"
 _SECONDARY_REVIEWERS: tuple[str, ...] = ("muse",)
 _SECONDARY_REVIEWER_MAX_RATIO = ON_BUDGET_PACE_RATIO
 _SIMPLIFIER_PAIR: tuple[str, str] = ("fable_high", "astra_high")
+_ORCHESTRATOR_PAIR: tuple[str, str] = ("astra_high", "neon_high")
+_GATEKEEPER_PAIR: tuple[str, str] = ("astra_high", "neon_high")
 
 
 class AssignedReviewer(BaseModel):
@@ -308,6 +310,54 @@ def select_reviewers(
         AssignedReviewer(profile=name, agent=resolve_agent(spec, available))
         for name, spec in chosen
     )
+
+
+def select_orchestrator(
+    *,
+    policy: RoutingPolicy,
+    available: Mapping[str, AvailableAgent],
+    quota: QuotaSnapshot,
+    require_skills: bool = False,
+    rng: random.Random | None = None,
+) -> ProfileEntry:
+    """Select the lower-usage usable orchestrator from `_ORCHESTRATOR_PAIR`."""
+    scoped = filter_for_skills("orchestrator", available, required=require_skills)
+    pair = tuple(policy.profiles.entry(name) for name in _ORCHESTRATOR_PAIR)
+    pick = lowest_ratio(pair, available=scoped, quota=quota, rng=rng)
+    if pick is None:
+        names = ", ".join(_ORCHESTRATOR_PAIR)
+        raise ValueError(f"No usable orchestrator available in ({names})")
+    return pick[0], resolve_agent(pick[1], scoped)
+
+
+def select_gatekeeper(
+    *,
+    caller: AgentSpec,
+    policy: RoutingPolicy,
+    available: Mapping[str, AvailableAgent],
+    quota: QuotaSnapshot,
+    rng: random.Random | None = None,
+) -> ProfileEntry:
+    """Select a fresh-eyes gatekeeper from `_GATEKEEPER_PAIR`, preferring a cross-family model."""
+    pair = tuple(
+        (name, spec)
+        for name, spec in map(policy.profiles.entry, _GATEKEEPER_PAIR)
+        if (agent := available.get(spec.agent)) is not None
+        and agent.session_skills
+        and (model := spec.model or agent.default_model) is not None
+        and agent.covers_model_pricing(model)
+    )
+    other = tuple(entry for entry in pair if entry[1].agent != caller.agent)
+    pick = lowest_ratio(other, available=available, quota=quota, rng=rng) or lowest_ratio(
+        pair, available=available, quota=quota, rng=rng
+    )
+    if pick is None:
+        names = ", ".join(_GATEKEEPER_PAIR)
+        raise ValueError(
+            f"No usable wait gatekeeper available in ({names}). "
+            "Check session_mcp, session_skills, model pricing and quota."
+        )
+    return pick[0], resolve_agent(pick[1], available)
 
 
 def select_simplifier(

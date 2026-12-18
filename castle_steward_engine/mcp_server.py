@@ -337,8 +337,9 @@ class SessionToolHost:
                     description=(
                         "Pause the turn and request human input. "
                         f"{' '.join((model.__doc__ or '').split())} "
-                        "The human sees only this request — write in plain language and make it "
-                        "self-contained. "
+                        "The human sees only this request — keep it self-contained and concise in "
+                        "plain language with the minimum context needed to act (no assumed prior "
+                        "context, unexplained internal identifiers, or walls of text). "
                         "If the call is rejected, fix the arguments and call it again. "
                         "Blocking: once the request is recorded, do no further work — call "
                         f"{CHECK_DONE_TOOL_NAME} and end your turn to pause until the human "

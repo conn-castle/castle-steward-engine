@@ -21,7 +21,7 @@ def test_ask_tool_schemas_include_field_guidance(tmp_path: Path) -> None:
         "request_human_html_review",
     }
     ask_desc = tools["request_human_input"].description or ""
-    assert all(tok in ask_desc for tok in ("answer", "confirmation", "options", "context", "prose"))
+    assert all(tok in ask_desc for tok in ("answer", "confirmation", "options", "context"))
     html_desc = tools["request_human_html_review"].description or ""
     assert all(
         word in html_desc

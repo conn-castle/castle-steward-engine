@@ -189,6 +189,7 @@ class WaitRecord(_StoreBase, table=True):
     node: str
     session_name: str | None = None
     task_id: str
+    turn_key: str | None = None
     ordinal: int
     wait_json: str
     opened_at: str
@@ -1063,6 +1064,7 @@ class Store:
         task_id: str,
         ordinal: int,
         wait_json: str,
+        turn_key: str | None = None,
         session_name: str | None = None,
     ) -> bool:
         """Insert a wait row with `ON CONFLICT DO NOTHING`; return True iff newly inserted."""
@@ -1077,6 +1079,7 @@ class Store:
                     task_id=task_id,
                     ordinal=ordinal,
                     wait_json=wait_json,
+                    turn_key=turn_key,
                     opened_at=utc_now(),
                 )
                 .on_conflict_do_nothing()
