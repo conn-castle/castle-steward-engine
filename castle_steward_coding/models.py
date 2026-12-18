@@ -381,6 +381,7 @@ class CodeRevision(BaseModel):
 
     base_sha: NonBlankStr  # Pre-revision commit SHA (lineage & diff base for verify/review/triage)
     head_sha: NonBlankStr  # Latest verified SHA (== base_sha at baseline before implement)
+    review_branch: NonBlankStr | None = None  # Branch recorded before reviewer fan-out
     pre_simplify_sha: NonBlankStr | None = None  # head_sha when simplify_gate measured Stage 1
     pre_simplify_diff: DiffStats | None = None  # base_sha..head when simplify_gate measured Stage 1
     post_simplify_diff: DiffStats | None = None  # base_sha..head after simplify_pass, if it ran

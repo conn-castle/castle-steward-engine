@@ -14,7 +14,9 @@ from castle_steward_coding.github import (
     GitHubError,
     current_branch,
     dirty_status,
+    head_sha,
     merged_pr_head,
+    require_clean_checkout,
     run_git,
     verify_checkout_root,
 )
@@ -65,14 +67,51 @@ def _linked_feature_checkout(checkout: Path) -> tuple[Path, str]:
     return root, branch
 
 
-def require_safe_worktree(checkout: Path) -> None:
-    """Raise `ValueError` unless `checkout` is a linked worktree on a non-default branch."""
+def require_safe_worktree(checkout: Path) -> str:
+    """Return the linked worktree's non-default branch or raise `ValueError`."""
     try:
         _root, branch = _linked_feature_checkout(checkout)
     except GitHubError as exc:
         raise ValueError(str(exc)) from exc
     if branch == "HEAD":
         raise ValueError("Checkout is in detached HEAD state; check out a branch first.")
+    return branch
+
+
+def require_clean_head(checkout: Path, expected: str) -> None:
+    try:
+        head = head_sha(checkout)
+        if head != expected:
+            raise ValueError(f"Review worktree {checkout} is at HEAD {head}, expected {expected}.")
+        require_clean_checkout(checkout)
+    except GitHubError as exc:
+        raise ValueError(str(exc)) from exc
+
+
+def verify_review_checkout(checkout: Path, head: str, expected_branch: str | None) -> bool:
+    """Verify review left the checkout intact. Return whether we reattached HEAD."""
+    require_clean_head(checkout, head)
+    if expected_branch is None:  # Older checkpoints have no branch to restore.
+        require_safe_worktree(checkout)
+        return False
+    try:
+        _, branch = _linked_feature_checkout(checkout)
+        if branch == expected_branch:
+            return False
+        if branch != "HEAD":
+            raise ValueError(f"Review worktree is on {branch!r}, expected {expected_branch!r}.")
+        ref = run_git(
+            checkout, "show-ref", "--verify", "--hash", f"refs/heads/{expected_branch}", check=False
+        )
+        if ref.returncode or ref.stdout.strip() != head:
+            raise ValueError(f"Review branch {expected_branch!r} no longer points to {head}.")
+        run_git(checkout, "switch", "--no-guess", "--", expected_branch)
+    except GitHubError as exc:
+        raise ValueError(str(exc)) from exc
+    if require_safe_worktree(checkout) != expected_branch:
+        raise ValueError(f"Failed to reattach review branch {expected_branch!r}.")
+    require_clean_head(checkout, head)
+    return True
 
 
 def is_reusable_feature_worktree(checkout: Path) -> bool:

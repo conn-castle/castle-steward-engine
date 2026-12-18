@@ -82,10 +82,30 @@ def _reconcile_reviewers(state: models.WorkflowState, job: JobInfo) -> dict[str,
     return {"assignment": reassigned.assignment}
 
 
+def _step_dispatch_code_review(
+    state: models.WorkflowState, job: JobInfo, *, safe_worktree: bool, allow_reviewer_fallback: bool
+) -> dict[str, Any]:
+    update: dict[str, Any] = {}
+    if safe_worktree:
+        branch = worktree.require_safe_worktree(state.workdir)
+        worktree.require_clean_head(state.workdir, revision_of(state).head_sha)
+        update = replace_latest_revision(state, review_branch=branch)
+    if allow_reviewer_fallback:
+        update.update(_reconcile_reviewers(state, job))
+    return update
+
+
 def _step_collect_code_reviews(
-    state: models.WorkflowState, job: JobInfo, *, allow_reviewer_fallback: bool = True
+    state: models.WorkflowState, job: JobInfo, *, safe_worktree: bool, allow_reviewer_fallback: bool
 ) -> dict[str, Any]:
     rev = revision_of(state)
+    if safe_worktree and worktree.verify_review_checkout(
+        state.workdir, rev.head_sha, rev.review_branch
+    ):
+        job.warn(
+            "review_worktree_reattached",
+            f"HEAD detached during review. Reattached {rev.review_branch!r} at {rev.head_sha}.",
+        )
     if state.is_manual_setup():
         if missing := state.missing_reviewers_for(state.revision, rev.head_sha):
             names = ", ".join(r.profile for r in missing)
@@ -222,10 +242,11 @@ def add_code_review_loop[S: models.WorkflowState](
     allow_reviewer_fallback: bool = True,
     safe_worktree: bool = True,
 ) -> None:
-    # Fan-out anchor node; only reconciles blocked/burned reviewers when fallback is enabled.
     g.step(
         "dispatch_code_review",
-        _reconcile_reviewers if allow_reviewer_fallback else (lambda _s, _j: {}),
+        lambda s, j: _step_dispatch_code_review(
+            s, j, safe_worktree=safe_worktree, allow_reviewer_fallback=allow_reviewer_fallback
+        ),
     )
     g.agent(
         "review_code",
@@ -246,7 +267,7 @@ def add_code_review_loop[S: models.WorkflowState](
     g.step(
         "collect_code_reviews",
         lambda s, j: _step_collect_code_reviews(
-            s, j, allow_reviewer_fallback=allow_reviewer_fallback
+            s, j, safe_worktree=safe_worktree, allow_reviewer_fallback=allow_reviewer_fallback
         ),
         summary=summaries.collect_code_reviews,
     )
