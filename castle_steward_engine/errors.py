@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from pathlib import Path
 
 
 class ErrorKind(StrEnum):
@@ -41,19 +40,11 @@ class TurnFailedError(EngineError):
         provider: str | None = None,
         al_invocation_id: str | None = None,
         error_kind: ErrorKind | None = None,
-        failure_kind: str | None = None,
-        prompt_delivery: str | None = None,
-        termination_confirmed: bool = False,
-        workdir: Path | None = None,
     ) -> None:
         super().__init__(message)
         self.provider = provider
         self.al_invocation_id = al_invocation_id
         self.error_kind = error_kind
-        self.failure_kind = failure_kind
-        self.prompt_delivery = prompt_delivery
-        self.termination_confirmed = termination_confirmed
-        self.workdir = workdir
 
 
 class IncompleteWorkError(EngineError):

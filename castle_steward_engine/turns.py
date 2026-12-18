@@ -78,7 +78,7 @@ class ExecutedTurn:
 
 
 type QuotaWarningState = (
-    tuple[Literal["unavailable"], str, str | None, bool] | tuple[Literal["blocked", "ok"]]
+    tuple[Literal["unavailable"], str, str | None] | tuple[Literal["blocked", "ok"]]
 )
 
 
@@ -105,12 +105,7 @@ class RunContext:
             elif warning.code == "quota_unavailable":
                 status, reason = warning.details.get("status"), warning.details.get("reason")
                 if isinstance(status, str) and (reason is None or isinstance(reason, str)):
-                    states[warning.provider] = (
-                        "unavailable",
-                        status,
-                        reason,
-                        warning.details.get("reauth_required") is True,
-                    )
+                    states[warning.provider] = ("unavailable", status, reason)
         return states
 
     def emit(self, event_cls: type[Any], **fields: Any) -> None:
@@ -743,20 +738,8 @@ def _wait_and_finalize(
     failure_detail = (outcome.error or "").strip()
     error_kind: ErrorKind | None = None
     if final_status != TurnTerminalStatus.COMPLETED:
-        if outcome.failure_kind == "auth_required":
+        if outcome.auth_required:
             guidance = f"run `al {session.agent.agent}` in {session.workdir_path} to sign in"
-            if outcome.prompt_delivery == "not_delivered":
-                guidance += ", then resume."
-            else:
-                delivery = (
-                    "The prompt was delivered"
-                    if outcome.prompt_delivery == "delivered"
-                    else "Prompt delivery was uncertain"
-                )
-                guidance += (
-                    f". {delivery}. Inspect invocation {turn_record.al_invocation_id} before"
-                    " resuming. Replaying the prompt could repeat actions."
-                )
             failure_detail = f"{failure_detail} — {guidance}" if failure_detail else guidance
         error_kind = (
             ErrorKind.CANCELLED
@@ -801,10 +784,6 @@ def _wait_and_finalize(
             provider=session.agent.agent,
             al_invocation_id=turn_record.al_invocation_id,
             error_kind=error_kind,
-            failure_kind=outcome.failure_kind,
-            prompt_delivery=outcome.prompt_delivery,
-            termination_confirmed=outcome.termination_confirmed,
-            workdir=session.workdir_path,
         )
     return turn_record.prompt_file.parent, usage
 

@@ -45,7 +45,6 @@ _SLEEPING_WAITER_SECONDS = 30
 
 def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[list[str]] = []
-    auth = {"failure_kind": "auth_required", "prompt_delivery": "not_delivered"}
     responses: list[tuple[int, dict[str, Any]]] = [
         (
             0,
@@ -112,7 +111,8 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
                 "termination_confirmed": True,
             },
         ),
-        (0, {"handle": "h2", "invocation_id": "inv_s0", "state": "failed", **auth}),
+        (0, dict(handle="h", invocation_id="i", state="failed", failure_kind="auth_required")),
+        (0, {"schema_version": 1, "results": []}),
         (0, {"handle": "h1", "invocation_id": "inv2"}),  # missing required `state`
     ]
     wait_responses: list[tuple[int, dict[str, Any]]] = [
@@ -245,8 +245,9 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
     )
     assert unpaired is None and unpaired_warn is not None and "cost_usd" in unpaired_warn
     assert calls[-1] == ["al", "-q", "dispatch", "cancel", "inv2"]
-    failed = al.inspect(tmp_path, "inv_s0")
-    assert (failed.failure_kind, failed.prompt_delivery) == ("auth_required", "not_delivered")
+    assert al.inspect(tmp_path, "i").auth_required
+    al.quota(tmp_path)
+    assert calls[-1][-4:] == ["dispatch", "quota", "--timeout", "45s"]
     with pytest.raises(AgentLayerError):
         al.inspect(tmp_path, "inv2")
     assert not responses and not wait_responses
@@ -473,7 +474,6 @@ def test_agent_layer_quota_parsing(tmp_path: Path, monkeypatch: pytest.MonkeyPat
             {
                 "agent": "muse",
                 "status": "unavailable",
-                "reauth_required": None,
                 "reason": "timeout",
                 "observed_at": QUOTA_NOW,
             },
@@ -526,12 +526,11 @@ def test_agent_layer_quota_parsing(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         (0, "not-json"),
         (0, '{"schema_version": 2, "results": []}'),
     ]
-
-    def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
-        assert cmd[-4:] == ["dispatch", "quota", "--timeout", "45s"]
-        return subprocess.CompletedProcess(cmd, *responses.pop(0), stderr="")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, *responses.pop(0), stderr=""),
+    )
     al = AgentLayer("al")
     snap = al.quota(tmp_path)
     obs = "2026-11-27T12:00:00+00:00"
@@ -555,15 +554,9 @@ def test_agent_layer_quota_parsing(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert snap.by_agent["needs_login"] == QuotaReading(
         status="credentials_unavailable",
         reason="missing_credentials",
-        reauth_required=True,
         blocked=True,
         observed_at=obs,
     )
-    auth = QuotaReading(reauth_required=True)
-    for agents in ({}, {"a": QuotaReading()}):
-        model_auth = QuotaSnapshot(by_agent=agents, by_model={"a": {"m": auth}})
-        reading = model_auth.for_spec(AgentSpec(agent="a", model="m"))
-        assert reading.blocked and reading.reauth_required
     assert snap.by_agent["reauth_ok"].blocked is True
     assert snap.for_spec(AgentSpec(agent="reauth_ok", model="m1")).blocked is True
     avail = {

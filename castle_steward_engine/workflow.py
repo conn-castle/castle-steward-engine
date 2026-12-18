@@ -242,7 +242,6 @@ class QuotaReading(BaseModel):
     status: NonBlankStr | None = None  # None when agent was absent from the quota response
     reason: NonBlankStr | None = None
     blocked: bool = False
-    reauth_required: bool = False
     pace_ratio: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
     observed_at: NonBlankStr | None = None
 
@@ -260,8 +259,7 @@ class QuotaSnapshot(BaseModel):
 
         Model-specific entries in `by_model` are authoritative for `blocked` (e.g., a model
         covered by credits while the included pool is exhausted stays unblocked), while unlisted
-        models inherit `by_agent`. Reauthentication always blocks both.
-        Probe `status` and `reason` come from `by_agent` when present;
+        models inherit `by_agent`. Probe `status` and `reason` come from `by_agent` when present;
         `pace_ratio` and `observed_at` fall back to `by_agent` when omitted on the model entry.
         """
         agent_reading = self.by_agent.get(spec.agent)
@@ -270,17 +268,14 @@ class QuotaSnapshot(BaseModel):
             if spec.model is not None and (models := self.by_model.get(spec.agent)) is not None
             else None
         )
-        if agent_reading is None or model_reading is None:
-            reading = agent_reading or model_reading or QuotaReading()
-            if reading.reauth_required and not reading.blocked:
-                return reading.model_copy(update={"blocked": True})
-            return reading
-        reauth_required = agent_reading.reauth_required or model_reading.reauth_required
+        if model_reading is None:
+            return agent_reading if agent_reading is not None else QuotaReading()
+        if agent_reading is None:
+            return model_reading
         return QuotaReading(
             status=agent_reading.status,
             reason=agent_reading.reason,
-            blocked=model_reading.blocked or reauth_required,
-            reauth_required=reauth_required,
+            blocked=model_reading.blocked,
             pace_ratio=(
                 model_reading.pace_ratio
                 if model_reading.pace_ratio is not None

@@ -1485,10 +1485,7 @@ def test_quota_warnings_follow_provider_state_across_steps_and_resume(tmp_path: 
         ] == [(node, provider) for node, _, _, providers in cases for provider in providers]
 
 
-@pytest.mark.parametrize(
-    ("status", "auth"), [("credentials_unavailable", False), ("login_expired", False), ("ok", True)]
-)
-def test_structured_warnings_and_turn_errors(tmp_path: Path, status: str, auth: bool) -> None:
+def test_structured_warnings_and_turn_errors(tmp_path: Path) -> None:
     from castle_steward_engine.events import (
         ErrorKind,
         JobFailedEvent,
@@ -1512,18 +1509,12 @@ def test_structured_warnings_and_turn_errors(tmp_path: Path, status: str, auth: 
             if calls["decide"] == 2:
                 ctx.call_tool("request_human_input", {"questions": [{"prompt": "continue?"}]})
                 return FakeTurnOutcome()
-            return FakeTurnOutcome(
-                state="failed",
-                provider_started=True,
-                error="provider detail" if auth else "API error 429: Subscription quota exhausted.",
-                failure_kind="auth_required" if auth else None,
-                prompt_delivery="unknown" if auth else None,
-            )
+            return FakeTurnOutcome(state="failed", error="401", auth_required=True)
         return FakeTurnOutcome()
 
     quota = QuotaSnapshot(
         by_agent={
-            "claude": QuotaReading(status=status, reauth_required=auth),
+            "claude": QuotaReading(status="login_expired"),
             "grok": QuotaReading(status="ok", blocked=True),
         }
     )
@@ -1535,16 +1526,8 @@ def test_structured_warnings_and_turn_errors(tmp_path: Path, status: str, auth: 
 
         # Replying replays the agent node; nudge warning must NOT duplicate on replay.
         eng.reply(jid, st_wait.pending_waits[0].wait_id, {"answers": [{"text": "go"}]})
-        detail = "provider detail" if auth else "429"
-        with pytest.raises(TurnFailedError, match=detail) as caught:
+        with pytest.raises(TurnFailedError, match="401 — run `al codex`"):
             eng.run(jid)
-        if auth:
-            exc = caught.value
-            assert (exc.failure_kind, exc.prompt_delivery) == ("auth_required", "unknown")
-            assert exc.termination_confirmed and exc.workdir == tmp_path
-            assert f"run `al codex` in {tmp_path} to sign in" in str(exc)
-            assert "then resume" not in str(exc) and "Inspect invocation" in str(exc)
-            assert "Prompt delivery was uncertain" in str(exc)
 
         st = eng.inspect(jid)
         assert st.phase == "failed" and st.warning_count == 4
@@ -1561,16 +1544,12 @@ def test_structured_warnings_and_turn_errors(tmp_path: Path, status: str, auth: 
         assert warnings[0].provider == "claude"
         assert f"run `al claude` in {tmp_path} to sign in" in warnings[0].message
 
-        if auth:
-            assert "requires sign-in" in warnings[0].message
-            assert warnings[0].details.get("reauth_required") is True
-
         failed_turns = [
             e for e in evs if isinstance(e, TurnCompletedEvent) and e.status == "failed"
         ]
         assert len(failed_turns) == 1
         assert failed_turns[0].error_kind == ErrorKind.TURN_FAILED
-        assert failed_turns[0].error is not None and detail in failed_turns[0].error
+        assert failed_turns[0].error == f"401 — run `al codex` in {tmp_path} to sign in"
         assert failed_turns[0].al_invocation_id is not None
 
         db_turn = eng.store.get_latest_turn(jid, failed_turns[0].turn_key)
@@ -1583,10 +1562,7 @@ def test_structured_warnings_and_turn_errors(tmp_path: Path, status: str, auth: 
         assert job_failed[0].al_invocation_id == failed_turns[0].al_invocation_id
 
 
-@pytest.mark.parametrize("delivery", ["not_delivered", "delivered", "unknown", None])
-def test_agent_on_failed_commits_validated_recovery_update(
-    tmp_path: Path, delivery: str | None
-) -> None:
+def test_agent_on_failed_commits_validated_recovery_update(tmp_path: Path) -> None:
     g: Graph[DemoState] = Graph()
     g.agent(
         "decide",
@@ -1605,8 +1581,10 @@ def test_agent_on_failed_commits_validated_recovery_update(
         cost_usd=0.05,
         cost_kind=CostKind.ESTIMATED_API_EQUIVALENT,
     )
-    failed = FakeTurnOutcome("failed", True, False, None, failed_usage, "auth_required", delivery)
-    al = FakeAgentLayer({"recover": wf}, lambda _c: failed)
+    al = FakeAgentLayer(
+        {"recover": wf},
+        lambda _c: FakeTurnOutcome(state="failed", error="429", usage=failed_usage),
+    )
     with Engine(state_dir=tmp_path, agent_layer=al, workflows={"recover": wf}) as eng:
         jid = eng.start("recover", {"items": ["a"]}).job_id
         st = eng.run(jid)
@@ -1615,10 +1593,6 @@ def test_agent_on_failed_commits_validated_recovery_update(
         assert st.cost_usd == pytest.approx(0.05)
         failed_ev = next(e for e in eng.events(jid) if isinstance(e, events.TurnCompletedEvent))
         assert failed_ev.status == "failed" and failed_ev.usage == failed_usage
-        assert failed_ev.error and f"run `al codex` in {tmp_path} to sign in" in failed_ev.error
-        assert ("then resume" in failed_ev.error) == (delivery == "not_delivered")
-        if delivery != "not_delivered":
-            assert f"Inspect invocation {failed_ev.al_invocation_id}" in failed_ev.error
 
 
 def test_turn_usage_and_cost_persistence(tmp_path: Path) -> None:

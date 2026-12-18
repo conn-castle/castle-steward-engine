@@ -112,27 +112,17 @@ def _emit_quota_warnings(
     states = context.quota_warning_states
     for agent, reading in sorted(snapshot.by_agent.items()):
         state: QuotaWarningState
-        if reading.reauth_required or reading.status not in (None, "ok"):
-            state = (
-                "unavailable",
-                reading.status or "unknown",
-                reading.reason,
-                reading.reauth_required,
-            )
+        if reading.status is not None and reading.status != "ok":
+            state = ("unavailable", reading.status, reading.reason)
         else:
             state = ("blocked",) if reading.blocked else ("ok",)
         if states.get(agent) == state:
             continue
 
         if state[0] == "unavailable":
-            _, status, reason, reauth_required = state
-            summary = (
-                "requires sign-in"
-                if reauth_required and status in ("ok", "unknown")
-                else f"quota {status}"
-            )
+            _, status, reason = state
             reason_suffix = f" ({reason})" if reason else ""
-            if reauth_required or status in ("credentials_unavailable", "login_expired"):
+            if status in ("credentials_unavailable", "login_expired"):
                 where = f"in {target_dir}" if target_dir is not None else "in this repository"
                 hint = f" — run `al {agent}` {where} to sign in"
             else:
@@ -140,12 +130,11 @@ def _emit_quota_warnings(
             _emit_job_warning(
                 context,
                 code="quota_unavailable",
-                message=f"{agent} {summary}{reason_suffix}{hint}",
+                message=f"{agent} quota {status}{reason_suffix}{hint}",
                 node=node_name,
                 provider=agent,
                 details={
                     "status": status,
-                    **({"reauth_required": True} if reauth_required else {}),
                     **({"reason": reason} if reason else {}),
                     **({"workdir": str(target_dir)} if target_dir is not None else {}),
                 },
