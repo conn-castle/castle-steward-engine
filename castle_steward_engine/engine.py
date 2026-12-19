@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, cast
 from uuid import UUID, uuid4
 
+from langgraph.channels.delta import DeltaChannel
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.errors import GraphDrained
 from langgraph.graph.state import CompiledStateGraph
@@ -590,26 +591,97 @@ class Engine:
             except JobBusyError:
                 return self.inspect(job_id)
 
-    def _finalize_abandon_locked(self, job_id: UUID) -> JobStatus:
+    def _prune_ended_checkpoints(self, job_id: UUID, snapshot: StateSnapshot | None) -> None:
+        """Delete a newly ended job's LangGraph checkpoints and writes older than its latest one.
+
+        `snapshot` is the latest state the caller already read; pass None to read it here.
+        Every row is kept unless the latest checkpoint loads and no saved checkpoint in the
+        thread records DeltaChannel history, which is rebuilt from ancestor rows.
+        """
+        thread_id = str(job_id)
+        try:
+            job = self.store.get_job(job_id)
+            if not self.owns_job_checkpoint(job):
+                logger.warning("Job %s checkpoint cleanup skipped: unowned checkpoint", job_id)
+                return
+            graph = self._get_graph(self._get_workflow(job.workflow))
+            if any(isinstance(ch, DeltaChannel) for ch in graph.channels.values()):
+                logger.warning(
+                    "Job %s checkpoint cleanup skipped: workflow %r uses DeltaChannel",
+                    job_id,
+                    job.workflow,
+                )
+                return
+            if snapshot is None:
+                try:
+                    snapshot = graph.get_state(cast(Any, self._thread_config(job_id)))
+                    _dump_json_state(snapshot.values)
+                except Exception as exc:
+                    # Type only: a deserialization error message can quote checkpoint content.
+                    logger.warning(
+                        "Job %s checkpoint cleanup skipped: latest checkpoint unreadable (%s)",
+                        job_id,
+                        type(exc).__name__,
+                    )
+                    return
+            latest_checkpoint_id = snapshot.config["configurable"].get("checkpoint_id")
+            if latest_checkpoint_id is None:
+                return
+            with self._checkpointer.cursor(transaction=False) as cur, self._checkpointer_conn:
+                # The workflow may have changed since these rows were written, so trust the
+                # marker LangGraph saved with them rather than the current channel types.
+                needs_ancestors = cur.execute(
+                    "SELECT 1 FROM checkpoints WHERE thread_id = ? AND json_extract("
+                    "CAST(metadata AS TEXT), '$.counters_since_delta_snapshot') IS NOT NULL "
+                    "LIMIT 1",
+                    (thread_id,),
+                ).fetchone()
+                if needs_ancestors is not None:
+                    logger.warning(
+                        "Job %s checkpoint cleanup skipped: saved DeltaChannel history "
+                        "depends on earlier checkpoints",
+                        job_id,
+                    )
+                    return
+                cur.execute(
+                    "UPDATE checkpoints SET parent_checkpoint_id = NULL "
+                    "WHERE thread_id = ? AND checkpoint_ns = '' AND checkpoint_id = ?",
+                    (thread_id, latest_checkpoint_id),
+                )
+                for table in ("checkpoints", "writes"):
+                    cur.execute(
+                        f"DELETE FROM {table} WHERE thread_id = ? AND checkpoint_id < ?",
+                        (thread_id, latest_checkpoint_id),
+                    )
+        except WorkflowNotFoundError as exc:
+            logger.warning("Job %s checkpoint cleanup skipped: %s", job_id, exc)
+        except Exception:
+            logger.exception("Job %s ended checkpoint cleanup failed", job_id)
+
+    def _finalize_abandon_locked(
+        self, job_id: UUID, snapshot: StateSnapshot | None = None
+    ) -> JobStatus:
         cancel_active_turns(self.store, self.agent_layer, job_id, holds_lock=True)
         end_result = self.store.mark_ended(
             job_id, expected_desired_states=(DesiredState.ABANDONED,)
         )
         if end_result.newly_ended:
             self._emit(job_id, JobEvent, type="job_abandoned")
+            self._prune_ended_checkpoints(job_id, snapshot)
         return self._snapshot_status(job_id, running=False)
 
-    def _mark_completed_locked(self, job_id: UUID) -> JobStatus:
+    def _mark_completed_locked(self, job_id: UUID, snapshot: StateSnapshot) -> JobStatus:
         end_result = self.store.mark_ended(
             job_id, expected_desired_states=(DesiredState.ACTIVE, DesiredState.PAUSED)
         )
         if end_result.newly_ended:
             self._emit(job_id, JobEvent, type="job_completed")
+            self._prune_ended_checkpoints(job_id, snapshot)
         elif (
             end_result.ended_at is None
             and self.store.get_job(job_id).desired_state == DesiredState.ABANDONED
         ):
-            return self._finalize_abandon_locked(job_id)
+            return self._finalize_abandon_locked(job_id, snapshot)
         return self._snapshot_status(job_id, running=False)
 
     def _plan_run(
@@ -651,11 +723,11 @@ class Engine:
         post_job = self.store.get_job(job_id)
         try:
             if post_job.desired_state == DesiredState.ABANDONED:
-                return _to_run_result(self._finalize_abandon_locked(job_id), state)
+                return _to_run_result(self._finalize_abandon_locked(job_id, post_snapshot), state)
             if post_job.desired_state == DesiredState.PAUSED:
                 cancel_active_turns(self.store, self.agent_layer, job_id, holds_lock=True)
             if _is_complete(post_snapshot):
-                return _to_run_result(self._mark_completed_locked(job_id), state)
+                return _to_run_result(self._mark_completed_locked(job_id, post_snapshot), state)
         except WaitDetachedError:
             self._emit(job_id, JobEvent, type="job_queued")
             return _to_run_result(self._snapshot_status(job_id, running=False), state)
@@ -760,7 +832,7 @@ class Engine:
                 self._persist_checkpoint_state(job_id, workflow, snapshot)
                 state = _dump_json_state(snapshot.values)
                 if _is_complete(snapshot):
-                    return _to_run_result(self._mark_completed_locked(job_id), state)
+                    return _to_run_result(self._mark_completed_locked(job_id, snapshot), state)
                 return _to_run_result(self._snapshot_status(job_id, running=False), state)
 
             if job.last_error is not None:
