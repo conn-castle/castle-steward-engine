@@ -1500,7 +1500,9 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
         pr=pr_bounced,
         pr_decisions=[dec],
     )
-    assert f"b0..{full_sha}" in simplify_prompt(st_rev0)
+    simplified = simplify_prompt(st_rev0)
+    assert f"b0..{full_sha}" in simplified
+    assert simplified.endswith("# Original task\n\nDo task")
     gate_p = merge_gate_prompt(st_rev0)
     assert ctx_ref_1 in gate_p and str(tmp_path) not in gate_p
 
@@ -1949,10 +1951,10 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
         if t == "submit_assessment":
             ctx.call_tool(t, _ASSESS_LOW)
         elif chk == "commit" and not ctx.active_turn.context["require_new_commit"]:
+            assert "## Retry notes\n\nnote-1" in ctx.prompt
             assert (
-                "Human instructions:\nEarlier Retry notes (earliest first):\nnote-1" in ctx.prompt
+                "## Final decisions (override conflicting retry notes)\n\nship tweak" in ctx.prompt
             )
-            assert "Final proceed decisions to preserve:\nship tweak" in ctx.prompt
             assert ctx.active_turn.context["baseline"] == heads[3]
             assert not ctx.call_tool("check_done", {}).is_error
         elif chk == "commit":

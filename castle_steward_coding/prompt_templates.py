@@ -44,35 +44,34 @@ Commit your changes locally on top of `{{ head }}` (do not push, amend, rebase, 
 #   baseline        = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
 #   head            = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
 #   task            = "Add --dry-run flag to the deploy CLI"
-#   retry_notes     = "Preserve support for repeated flags."  # optional, None when unset
+#   retry_notes     = ["Preserve support for repeated flags."]  # empty if none
 #   final_decisions = "Keep the existing CLI default."  # optional, None when unset
 SIMPLIFY = """
-You own the final diff size and cleanliness of `git diff {{ baseline }}..{{ head }}` for the task below.
+Your task is to simplify `git diff {{ baseline }}..{{ head }}`. You are responsible for the size and cleanliness of the final output. If you make changes, run the relevant checks, commit locally on top of `{{ head }}` (do not push, amend, rebase, or rewind), leave the working tree clean, and call `check_done`.
 
-Use the human instructions below as context for decisions already applied to the current diff. Preserve those decisions and constraints throughout the pass, giving them priority over size guidance, including the test-size target. If notes conflict, use the later decision and give final proceed decisions precedence over Retry notes. Limit your work to simplifying the resulting diff.
+If the diff is already clean and proportional, make no edits and call `check_done` immediately without re-running tests.
+
+Start from the old code. What's the smallest change that gives us the desired behavior? Try to cut the diff significantly. Reuse existing code and tests. Keep the checks and shrink the setup.
 
 1. Inspect `git diff --stat {{ baseline }}..{{ head }}` and consider the following three buckets: runtime code, tests, and other (docs, config, lockfiles).
-2. Compare the test bucket against the runtime bucket: keep test code substantially smaller than the runtime code it validates, counting fixtures, fakes, and helpers (trim redundant cases, table permutations, and duplicate mocks while preserving key-path behavioral coverage).
+2. Compare the test bucket against the runtime bucket: keep test code substantially smaller than the runtime code it validates, counting fixtures, fakes, and helpers.
 3. Simplify the runtime diff into the smallest clean diff that preserves required behavior. Look for unnecessary abstractions, thin helpers, speculative fallbacks, duplicate logic, and out-of-scope churn.
 
-If the diff is already clean and proportional, make no edits and call `check_done` immediately without re-running tests. Otherwise run relevant checks, commit locally on top of `{{ head }}` (do not push, amend, rebase, or rewind), leave the working tree clean, and call `check_done`.
+# Original task
 
-Task:
-{{ task }}{% if retry_notes is not none or final_decisions is not none +%}
+{{ task }}{% if retry_notes or final_decisions +%}
 
-Human instructions:
-{% if retry_notes is not none %}
-Earlier Retry notes (earliest first):
-{{ retry_notes }}
-{%- endif %}
-{% if final_decisions is not none %}
-{% if retry_notes is not none +%}
+# Human decisions to preserve
 
-{% endif %}
-Final proceed decisions to preserve:
-{{ final_decisions }}
-{%- endif %}
-{% endif %}
+These decisions are already reflected in the diff. Preserve them even if that means a larger diff.{% if retry_notes +%}
+
+## Retry notes{% if retry_notes | length > 1 %} (later notes take precedence){% endif +%}
+
+{{ retry_notes | join('\\n') }}{% endif %}{% if final_decisions +%}
+
+## Final decisions{% if retry_notes %} (override conflicting retry notes){% endif +%}
+
+{{ final_decisions }}{% endif %}{% endif %}
 """
 
 # Placeholders:
