@@ -21,6 +21,7 @@ from castle_steward_engine import (
     NoProviderConversationError,
     QuotaReading,
     QuotaSnapshot,
+    SandboxMode,
     TurnUsage,
     WaitDetachedError,
     resolve_agent,
@@ -99,6 +100,8 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
         (0, {"handle": "h1", "invocation_id": "inv1", "state": "running"}),
         (0, {"handle": "h2", "invocation_id": "inv_s0", "state": "running"}),
         (0, {"handle": "h3", "invocation_id": "inv_s1", "state": "running"}),
+        (0, {"handle": "h4", "invocation_id": "inv_iso", "state": "running"}),
+        (1, {}),  # unsupported --sandbox fails closed
         (0, {"handle": "h1", "invocation_id": "inv2", "state": "reserved"}),
         (82, {}),  # continue already started -> inspect by reservation_id
         (0, {"handle": "h1", "invocation_id": "inv2", "state": "running"}),
@@ -154,7 +157,8 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
     def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
         calls.append(cmd)
         rc, payload = responses.pop(0)
-        return subprocess.CompletedProcess(cmd, rc, stdout=json.dumps(payload), stderr="")
+        stderr = "Error: unknown flag: --sandbox" if rc == 1 else ""
+        return subprocess.CompletedProcess(cmd, rc, stdout=json.dumps(payload), stderr=stderr)
 
     class _FakePopen:
         def __init__(self, cmd: list[str], **_kw: Any) -> None:
@@ -199,16 +203,32 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
     started = al.start(tmp_path, **start_kw)
     start_cmd = calls[-2]
     assert start_cmd[:4] == ["al", "-q", "dispatch", "start"]
-    assert "--no-skills" not in start_cmd and "--allow-skill" not in start_cmd
+    assert not ({"--no-skills", "--allow-skill", "--sandbox"} & set(start_cmd))
     max_depth_idx = start_cmd.index("--max-depth")
     assert start_cmd[max_depth_idx : max_depth_idx + 2] == ["--max-depth", "2"]
     assert started.invocation_id == "inv1" and calls[-1][-2:] == ["inspect", "inv1"]
-    for skills in ((), ("alpha", "beta")):
-        al.start(tmp_path, **start_kw, allowed_skills=skills)
-    assert "--no-skills" in calls[-2] and "--allow-skill" not in calls[-2]
-    idx = calls[-1].index("--allow-skill")
+    cases = (
+        ((), SandboxMode.HOST),
+        (("alpha", "beta"), SandboxMode.HOST),
+        ((), SandboxMode.ISOLATED),
+    )
+    for skills, sb in cases:
+        al.start(tmp_path, **start_kw, allowed_skills=skills, sandbox=sb)
+    assert "--no-skills" in calls[-3] and not ({"--allow-skill", "--sandbox"} & set(calls[-3]))
+    idx = calls[-2].index("--allow-skill")
     expected_flags = ["--allow-skill", "alpha", "--allow-skill", "beta"]
-    assert "--no-skills" not in calls[-1] and calls[-1][idx : idx + 4] == expected_flags
+    assert not ({"--no-skills", "--sandbox"} & set(calls[-2]))
+    assert calls[-2][idx : idx + 4] == expected_flags
+    sb_idx = calls[-1].index("--sandbox")
+    assert "--no-skills" in calls[-1] and calls[-1][sb_idx : sb_idx + 2] == [
+        "--sandbox",
+        "isolated",
+    ]
+    n_calls = len(calls)
+    for bad_sb, exc in ((SandboxMode.ISOLATED, AgentLayerError), ("container", ValueError)):
+        with pytest.raises(exc):
+            al.start(tmp_path, **start_kw, sandbox=bad_sb)  # type: ignore[arg-type]
+    assert len(calls) == n_calls + 1
     cres = al.reserve_continue(tmp_path, "h1")
     cont = al.continue_session(
         tmp_path, handle="h1", reservation_id=cres.invocation_id, prompt_file=tmp_path / "p.md"

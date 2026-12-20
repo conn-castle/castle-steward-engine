@@ -33,9 +33,16 @@ points (`castle_steward_engine.workflows`).
 ## Public SDK
 
 Workflows import exclusively from `castle_steward_engine`:
-`Workflow`, `Graph`, `Role`, `Turn`, `Wait`, `waits`, `NonBlankStr`, `JobInfo`, `JobLabel`,
-`AgentSpec`, `AvailableAgent`, `QuotaReading`, `QuotaSnapshot`, `AppendList`, `END`,
+`Workflow`, `Graph`, `Role`, `Turn`, `SandboxMode`, `Wait`, `waits`, `NonBlankStr`, `JobInfo`,
+`JobLabel`, `AgentSpec`, `AvailableAgent`, `QuotaReading`, `QuotaSnapshot`, `AppendList`, `END`,
 `load_workflows`, `load_workflow`.
+
+Set `Turn(sandbox=SandboxMode.ISOLATED, ...)` when a session must run inside Agent Layer's
+isolated sandbox (`SandboxMode.HOST` is the default when omitted and passes no extra CLI flags).
+Engine forwards `--sandbox isolated` to `al dispatch start` (including reserved starts), fails
+closed if the installed Agent Layer build does not yet support `--sandbox isolated`, and preserves
+the session's sandbox boundary across retries, crash recovery, fresh starts, and continuations
+without allowing a session to switch modes.
 
 For exclusive access, use `g.step("publish", publish, serialize_by=lambda s: s.target)`.
 Steps with the same nonblank key in one Engine database run one at a time in the

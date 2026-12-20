@@ -147,6 +147,11 @@ def _check_session_match(session: SessionRecord, node: AgentNode, turn: Turn) ->
             f"Session {session.session_name!r} uses allowed_skills={session.allowed_skills!r}, "
             f"cannot switch to {turn.allowed_skills!r}"
         )
+    if turn.sandbox != session.sandbox:
+        raise EngineError(
+            f"Session {session.session_name!r} uses sandbox {session.sandbox.value!r}, "
+            f"cannot switch to {turn.sandbox.value!r}"
+        )
     if session.role_name != node.role.name:
         raise EngineError(
             f"Session {session.session_name!r} has role {session.role_name!r}, "
@@ -611,6 +616,7 @@ def _reserve_new_session(
         agent_json=turn.agent.model_dump_json(),
         workdir=str(turn.workdir),
         allowed_skills_json=SessionRecord.encode_allowed_skills(turn.allowed_skills),
+        sandbox=turn.sandbox,
         created_at=now,
     )
     turn_record = _prepare_reserved_turn(
@@ -866,6 +872,7 @@ def _launch_turn_invocation(
                 mcp_config=mcp_config,
                 role=node.role.name,
                 allowed_skills=session.allowed_skills,
+                sandbox=session.sandbox,
             )
         return agent_layer.continue_session(
             session.workdir_path,
@@ -934,6 +941,7 @@ def execute_turn(
     newly_reserved = False
     if latest_turn is not None and latest_turn.status == TurnStatus.RESERVED:
         session = require_session(store, job_id, turn.session, turn_key)
+        _check_session_match(session, node, turn)
         turn_record = latest_turn
         expects_tool, expects_check = expected_turn_outcome(node)
         SessionDir(store.session_dir(session.session_id)).activate_turn(

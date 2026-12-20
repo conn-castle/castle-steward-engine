@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from castle_steward_engine import END, Graph, Role, Turn
+from castle_steward_engine import END, Graph, Role, SandboxMode, Turn
 from tests.conftest import WORKER, DemoState, StepChoice, WorkItem, WorkResult
 
 
@@ -97,3 +97,9 @@ def test_role_and_graph_validation() -> None:
     g_fo_entry.step("a", lambda _s, _j: {}).entry("a").fan_out("a", "a", WorkItem, lambda _s: [])
     with pytest.raises(ValueError, match="entry node"):
         g_fo_entry.validate()
+
+    assert Turn(session="w", prompt="p").sandbox is SandboxMode.HOST
+    assert Turn(session="w", prompt="p", sandbox="isolated").sandbox is SandboxMode.ISOLATED  # type: ignore[arg-type]
+    for bad, exc in (("container", ValueError), ("", ValueError), (None, TypeError)):
+        with pytest.raises(exc):
+            Turn(session="w", prompt="p", sandbox=bad)  # type: ignore[arg-type]

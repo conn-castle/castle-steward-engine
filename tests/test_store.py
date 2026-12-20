@@ -27,6 +27,7 @@ from castle_steward_engine import (
     JobNotFoundError,
     JobStateError,
     Phase,
+    SandboxMode,
     SchemaVersionError,
     waits,
 )
@@ -113,6 +114,11 @@ def test_populated_prior_revision_migrates_to_head_and_enforces_epoch(
                 "VALUES (?, 'w-old', '{\"text\": \"hi\"}', '2026-12-01T00:01:00+00:00')",
                 (job_id.hex,),
             )
+            conn.exec_driver_sql(
+                "INSERT INTO sessions VALUES (?,'s0','sid','lead','h0','{\"agent\":\"codex\"}',"
+                "'/tmp','2026-12-01T00:00:00+00:00',NULL)",
+                (job_id.hex,),
+            )
     finally:
         engine.dispose()
 
@@ -134,6 +140,12 @@ def test_populated_prior_revision_migrates_to_head_and_enforces_epoch(
         assert migrated.target_path is None
         assert migrated.lock_path is None
         assert store.list_waits(job_id) == []
+        sess = store.get_session(job_id, "s0")
+        assert sess is not None and sess.sandbox is SandboxMode.HOST
+        with store._engine.begin() as conn:
+            conn.exec_driver_sql("UPDATE sessions SET sandbox = 'bogus' WHERE session_name = 's0'")
+        with pytest.raises(ValueError, match="Invalid sandbox mode"):
+            store.get_session(job_id, "s0")
     finally:
         store.close()
 
