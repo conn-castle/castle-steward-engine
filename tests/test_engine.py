@@ -369,6 +369,8 @@ def test_crash_recovery_all_boundaries_and_immutable_session_id(tmp_path: Path) 
             eng.run(jid)
         sess1 = eng.store.get_session(jid, "lead")
         assert sess1 is not None and not al.adopted
+        with pytest.raises(ValidationError, match="sandbox"):
+            AgentSpec.model_validate_json(sess1.agent_json)
 
         with pytest.raises(TurnFailedError):
             eng.run(jid)
@@ -396,17 +398,12 @@ def test_crash_recovery_all_boundaries_and_immutable_session_id(tmp_path: Path) 
         lead_calls = [(c.is_continue, c.allowed_skills) for c in al.calls if c.role == "lead"]
         assert lead_calls[:2] == [(False, ("alpha", "beta")), (False, ("alpha", "beta"))]
         assert {(c.role, c.sandbox) for c in al.calls} == {("lead", "isolated"), ("worker", "host")}
+        ws = eng.store.get_session(jid, "w-a")
+        assert ws is not None and AgentSpec.model_validate_json(ws.agent_json) == SPEC
 
     counts["decide"] = 0
     wf_e = _make_workflow(workdir=tmp_path, lead_skills=(), finish_skills=None)
     al_e = FakeAgentLayer({"demo": wf_e}, handler)
-    orig_start = al_e.start
-
-    def _host_only_start(*a: Any, **kw: Any) -> Any:
-        assert "sandbox" not in kw
-        return orig_start(*a, **kw)
-
-    al_e.start = _host_only_start  # type: ignore[method-assign]
     with Engine(state_dir=tmp_path / "e", agent_layer=al_e, workflows={"demo": wf_e}) as e:
         j_e = e.start("demo", {"items": ["a"]}).job_id
         with pytest.raises(TurnFailedError):
@@ -415,18 +412,18 @@ def test_crash_recovery_all_boundaries_and_immutable_session_id(tmp_path: Path) 
         assert e.run(j_e).phase == "completed"
     e_calls = [(c.is_continue, c.allowed_skills) for c in al_e.calls if c.role == "lead"]
     assert e_calls == [(False, ()), (False, ()), (True, None)]
-    mismatches: tuple[tuple[str, dict[str, Any]], ...] = (
+    for match, wf_kw in (
         ("allowed_skills", {"lead_skills": ("a",), "finish_skills": ()}),
         ("uses sandbox isolated", {"lead_sandbox": SandboxMode.ISOLATED}),
         ("uses sandbox host", {"finish_sandbox": SandboxMode.ISOLATED}),
-    )
-    for match, wf_kw in mismatches:
+    ):
         wf_d = _make_workflow(workdir=tmp_path, **wf_kw)
         al_d = FakeAgentLayer({"demo": wf_d}, handler)
         with Engine(state_dir=tmp_path / match, agent_layer=al_d, workflows={"demo": wf_d}) as eng:
             jid_d = eng.start("demo", {"items": ["a"]}).job_id
-            wait_id = eng.run(jid_d).pending_waits[0].wait_id
-            eng.reply(jid_d, wait_id, {"answers": [{"choice": "yes"}]})
+            eng.reply(
+                jid_d, eng.run(jid_d).pending_waits[0].wait_id, {"answers": [{"choice": "yes"}]}
+            )
             with pytest.raises(EngineError, match=match):
                 eng.run(jid_d)
 

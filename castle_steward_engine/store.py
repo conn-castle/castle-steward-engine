@@ -230,24 +230,14 @@ class SessionRecord(_StoreBase, table=True):
         mode = SandboxMode(sandbox)
         if mode == SandboxMode.HOST:
             return agent.model_dump_json()
-        return _StoredSessionConfig(
-            agent=agent.agent,
-            model=agent.model,
-            reasoning_effort=agent.reasoning_effort,
-            sandbox=mode,
-        ).model_dump_json()
+        return _StoredSessionConfig(**agent.model_dump(), sandbox=mode).model_dump_json()
 
     def _stored_config(self) -> _StoredSessionConfig:
         return _StoredSessionConfig.model_validate_json(self.agent_json)
 
     @property
     def agent(self) -> AgentSpec:
-        stored = self._stored_config()
-        return AgentSpec(
-            agent=stored.agent,
-            model=stored.model,
-            reasoning_effort=stored.reasoning_effort,
-        )
+        return AgentSpec.model_validate(self._stored_config().model_dump(exclude={"sandbox"}))
 
     @property
     def sandbox(self) -> SandboxMode:
