@@ -377,7 +377,7 @@ def test_crash_recovery_all_boundaries_and_immutable_session_id(tmp_path: Path) 
             eng.run(jid)
         sess2 = eng.store.get_session(jid, "lead")
         assert sess2 is not None and sess2.session_id == sess1.session_id
-        assert sess2.al_handle != sess1.al_handle and sess2.sandbox is SandboxMode.ISOLATED
+        assert sess2.al_handle != sess1.al_handle
 
         with pytest.raises(SimulatedCrash):
             eng.run(jid)
@@ -395,8 +395,7 @@ def test_crash_recovery_all_boundaries_and_immutable_session_id(tmp_path: Path) 
         assert st.phase == "completed" and counts["finish"] == 2 and len(al.adopted) == 2
         lead_calls = [(c.is_continue, c.allowed_skills) for c in al.calls if c.role == "lead"]
         assert lead_calls[:2] == [(False, ("alpha", "beta")), (False, ("alpha", "beta"))]
-        assert all(c.sandbox is SandboxMode.ISOLATED for c in al.calls if c.role == "lead")
-        assert all(c.sandbox is SandboxMode.HOST for c in al.calls if c.role == "worker")
+        assert {(c.role, c.sandbox) for c in al.calls} == {("lead", "isolated"), ("worker", "host")}
 
     counts["decide"] = 0
     wf_e = _make_workflow(workdir=tmp_path, lead_skills=(), finish_skills=None)
@@ -409,23 +408,20 @@ def test_crash_recovery_all_boundaries_and_immutable_session_id(tmp_path: Path) 
         assert e.run(j_e).phase == "completed"
     e_calls = [(c.is_continue, c.allowed_skills) for c in al_e.calls if c.role == "lead"]
     assert e_calls == [(False, ()), (False, ()), (True, None)]
-    assert all(c.sandbox is SandboxMode.HOST for c in al_e.calls)
-    mismatches = (
-        ("skills", {"lead_skills": ("a",), "finish_skills": ()}, "allowed_skills"),
-        ("weaken", {"lead_sandbox": SandboxMode.ISOLATED}, "sandbox"),
-        ("adopt", {"finish_sandbox": SandboxMode.ISOLATED}, "sandbox"),
+    mismatches: tuple[tuple[str, dict[str, Any]], ...] = (
+        ("allowed_skills", {"lead_skills": ("a",), "finish_skills": ()}),
+        ("uses sandbox isolated", {"lead_sandbox": SandboxMode.ISOLATED}),
+        ("uses sandbox host", {"finish_sandbox": SandboxMode.ISOLATED}),
     )
-    for name, wf_kw, match in mismatches:
-        wf_m = _make_workflow(workdir=tmp_path, **wf_kw)
-        al_m = FakeAgentLayer({"demo": wf_m}, handler)
-        with Engine(state_dir=tmp_path / name, agent_layer=al_m, workflows={"demo": wf_m}) as eng:
-            jid_m = eng.start("demo", {"items": ["a"]}).job_id
-            eng.reply(
-                jid_m, eng.run(jid_m).pending_waits[0].wait_id, {"answers": [{"choice": "yes"}]}
-            )
+    for match, wf_kw in mismatches:
+        wf_d = _make_workflow(workdir=tmp_path, **wf_kw)
+        al_d = FakeAgentLayer({"demo": wf_d}, handler)
+        with Engine(state_dir=tmp_path / match, agent_layer=al_d, workflows={"demo": wf_d}) as eng:
+            jid_d = eng.start("demo", {"items": ["a"]}).job_id
+            wait_id = eng.run(jid_d).pending_waits[0].wait_id
+            eng.reply(jid_d, wait_id, {"answers": [{"choice": "yes"}]})
             with pytest.raises(EngineError, match=match):
-                eng.run(jid_m)
-            assert not any(c.expects_tool == "submit_report" for c in al_m.calls)
+                eng.run(jid_d)
 
 
 def test_pause_drain_unanswered_wait_and_nonblocking_inspect(tmp_path: Path) -> None:

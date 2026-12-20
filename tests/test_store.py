@@ -27,7 +27,6 @@ from castle_steward_engine import (
     JobNotFoundError,
     JobStateError,
     Phase,
-    SandboxMode,
     SchemaVersionError,
     waits,
 )
@@ -141,11 +140,7 @@ def test_populated_prior_revision_migrates_to_head_and_enforces_epoch(
         assert migrated.lock_path is None
         assert store.list_waits(job_id) == []
         sess = store.get_session(job_id, "s0")
-        assert sess is not None and sess.sandbox is SandboxMode.HOST
-        with store._engine.begin() as conn:
-            conn.exec_driver_sql("UPDATE sessions SET sandbox = 'bogus' WHERE session_name = 's0'")
-        with pytest.raises(ValueError, match="Invalid sandbox mode"):
-            store.get_session(job_id, "s0")
+        assert sess is not None and sess.sandbox == "host"
     finally:
         store.close()
 

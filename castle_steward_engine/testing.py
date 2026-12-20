@@ -39,7 +39,6 @@ from castle_steward_engine.workflow import (
     QuotaSnapshot,
     SandboxMode,
     Workflow,
-    validate_sandbox,
 )
 
 
@@ -206,7 +205,6 @@ class FakeAgentLayer:
         allowed_skills: tuple[str, ...] | None = None,
         sandbox: SandboxMode = SandboxMode.HOST,
     ) -> DispatchResult:
-        resolved_sandbox = validate_sandbox(sandbox)
         with self._lock:
             if invocation_id in self._launched:
                 self.adopted.append(invocation_id)
@@ -221,7 +219,7 @@ class FakeAgentLayer:
             role=role,
             agent=agent,
             allowed_skills=allowed_skills,
-            sandbox=resolved_sandbox,
+            sandbox=sandbox,
         )
         with self._lock:
             self._sessions[reservation_handle] = info

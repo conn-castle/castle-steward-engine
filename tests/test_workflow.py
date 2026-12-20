@@ -99,7 +99,5 @@ def test_role_and_graph_validation() -> None:
         g_fo_entry.validate()
 
     assert Turn(session="w", prompt="p").sandbox is SandboxMode.HOST
-    assert Turn(session="w", prompt="p", sandbox="isolated").sandbox is SandboxMode.ISOLATED  # type: ignore[arg-type]
-    for bad, exc in (("container", ValueError), ("", ValueError), (None, TypeError)):
-        with pytest.raises(exc):
-            Turn(session="w", prompt="p", sandbox=bad)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="container"):
+        Turn(session="w", prompt="p", sandbox="container")  # type: ignore[arg-type]

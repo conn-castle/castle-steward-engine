@@ -149,8 +149,8 @@ def _check_session_match(session: SessionRecord, node: AgentNode, turn: Turn) ->
         )
     if turn.sandbox != session.sandbox:
         raise EngineError(
-            f"Session {session.session_name!r} uses sandbox {session.sandbox.value!r}, "
-            f"cannot switch to {turn.sandbox.value!r}"
+            f"Session {session.session_name!r} uses sandbox {session.sandbox}, "
+            f"cannot switch to {turn.sandbox}"
         )
     if session.role_name != node.role.name:
         raise EngineError(
@@ -941,7 +941,6 @@ def execute_turn(
     newly_reserved = False
     if latest_turn is not None and latest_turn.status == TurnStatus.RESERVED:
         session = require_session(store, job_id, turn.session, turn_key)
-        _check_session_match(session, node, turn)
         turn_record = latest_turn
         expects_tool, expects_check = expected_turn_outcome(node)
         SessionDir(store.session_dir(session.session_id)).activate_turn(

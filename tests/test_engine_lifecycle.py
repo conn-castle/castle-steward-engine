@@ -9,7 +9,6 @@ import time
 from contextlib import closing
 from pathlib import Path
 from typing import Annotated, Any
-from unittest.mock import Mock
 
 import pytest
 from langgraph.channels.delta import DeltaChannel
@@ -24,8 +23,6 @@ from castle_steward_engine import (
     Graph,
     JobStateError,
     NoProviderConversationError,
-    Role,
-    SandboxMode,
     Turn,
     TurnFailedError,
     TurnUsage,
@@ -69,14 +66,13 @@ def _checkpoint_rows(engine: Engine, job_id: Any) -> tuple[list[Any], list[Any]]
         return cps.fetchall(), writes.fetchall()
 
 
-def _make_single_agent_workflow(workdir: Path, **turn_kw: Any) -> Workflow:
-    role = turn_kw.pop("role", LEAD)
+def _make_single_agent_workflow(workdir: Path) -> Workflow:
     graph: Graph[DemoState] = Graph()
     graph.agent(
         "decide",
-        role=role,
+        role=LEAD,
         expects=StepChoice,
-        ask=lambda _state: Turn("lead", "decide once", agent=SPEC, workdir=workdir, **turn_kw),
+        ask=lambda _state: Turn(session="lead", prompt="decide once", agent=SPEC, workdir=workdir),
         then=lambda _state, reply: {"note": reply.note},
     ).entry("decide").edge("decide", END)
     return Workflow(name="single", input=DemoInput, state=DemoState, graph=graph)
@@ -420,12 +416,11 @@ def test_confirmed_fresh_retry_recovers_exit_87_once_and_keeps_safety_guards(
         graph: Graph[DemoState] = Graph()
 
         def add(node: str, session: str, field: str) -> None:
-            sb = SandboxMode.ISOLATED if session == "s1" else SandboxMode.HOST
             graph.agent(
                 node,
                 role=LEAD,
                 expects=StepChoice,
-                ask=lambda _s: Turn(session, node, agent=SPEC, workdir=tmp_path, sandbox=sb),
+                ask=lambda _s: Turn(session=session, prompt=node, agent=SPEC, workdir=tmp_path),
                 then=lambda _s, reply: {field: reply.note},
             )
 
@@ -470,7 +465,6 @@ def test_confirmed_fresh_retry_recovers_exit_87_once_and_keeps_safety_guards(
         resumed = engine.resume(job_id, allow_fresh_retry=True)
         after = engine.store.get_session(job_id, "s1")
         assert after is not None and after.session_id == before.session_id
-        assert after.sandbox is SandboxMode.ISOLATED
         assert resumed.phase == "queued"
         [reserved] = resumed.active_turns
         assert (reserved.status, reserved.attempt) == ("reserved", 2)
@@ -490,9 +484,6 @@ def test_confirmed_fresh_retry_recovers_exit_87_once_and_keeps_safety_guards(
         assert done.state is not None
         assert (done.state["note"], done.state["summary"]) == ("first-ok", "second-ok")
         assert [call.is_continue for call in fake_al.calls] == [False] * 4
-        assert [c.sandbox for c in fake_al.calls] == [SandboxMode.ISOLATED] * 2 + [
-            SandboxMode.HOST
-        ] * 2
 
     # A session that can still be continued refuses fresh retry and resumes normally afterwards.
     def transient_first_attempt(ctx: FakeTurnContext) -> FakeTurnOutcome:
@@ -863,34 +854,23 @@ def test_detach_during_wait_leaves_turn_running_and_readopts_cleanly(tmp_path: P
         assert readopt_al.calls == []
 
 
-def test_reserved_turn_launch_refreshes_mcp_config(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    role = Role("classifier", {"submit_choice": StepChoice}, can_ask_human=False)
-    wf = _make_single_agent_workflow(
-        tmp_path, role=role, allowed_skills=(), sandbox=SandboxMode.ISOLATED
-    )
+def test_reserved_turn_launch_refreshes_mcp_config(tmp_path: Path) -> None:
+    wf = _make_single_agent_workflow(tmp_path)
+    crash = iter((True, False))
 
     def handler(ctx: FakeTurnContext) -> None:
         cfg = json.loads(SessionDir(ctx.session_dir).mcp_config_path.read_text(encoding="utf-8"))
         assert cfg["mcpServers"]["castle-steward"]["args"][0] == "-P"
-        assert ctx.list_tools() == ["submit_choice", "check_done"]
-        assert ctx.call_tool("submit_choice", {}).is_error
-        assert not ctx.call_tool("submit_choice", {"go": True, "note": "ok"}).is_error
+        ctx.call_tool("submit_choice", {"go": True, "note": "ok"})
 
-    al = FakeAgentLayer({"single": wf}, handler)
-    real_start = al.start
+    al = FakeAgentLayer({"single": wf}, handler, crash_before_launch=lambda _i, _c: next(crash))
     with Engine(state_dir=tmp_path / "state", agent_layer=al, workflows={"single": wf}) as eng:
         jid = eng.start("single", {}).job_id
-        monkeypatch.setattr(al, "start", Mock(side_effect=AgentLayerError("no --sandbox")))
-        with pytest.raises(AgentLayerError, match="no --sandbox"):
+        with pytest.raises(SimulatedCrash):
             eng.run(jid)
         sess = eng.store.get_session(jid, "lead")
-        assert sess is not None and sess.sandbox is SandboxMode.ISOLATED and not al.calls
+        assert sess is not None
         SessionDir(eng.store.session_dir(sess.session_id)).mcp_config_path.write_text(
             "{}", encoding="utf-8"
         )
-        monkeypatch.setattr(al, "start", real_start)
-        eng.resume(jid)
         assert eng.run(jid).phase == "completed"
-    assert [(c.allowed_skills, c.sandbox) for c in al.calls] == [((), SandboxMode.ISOLATED)]

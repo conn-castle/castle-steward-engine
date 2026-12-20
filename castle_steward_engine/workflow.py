@@ -439,21 +439,6 @@ class SandboxMode(StrEnum):
     ISOLATED = "isolated"
 
 
-def validate_sandbox(sandbox: SandboxMode | str) -> SandboxMode:
-    """Validate and normalize a session sandbox mode (`host` or `isolated`)."""
-    if isinstance(sandbox, SandboxMode):
-        return sandbox
-    if isinstance(sandbox, str):
-        try:
-            return SandboxMode(sandbox)
-        except ValueError:
-            valid = ", ".join(mode.value for mode in SandboxMode)
-            raise ValueError(
-                f"Invalid sandbox mode {sandbox!r}; expected one of: {valid}"
-            ) from None
-    raise TypeError(f"sandbox must be a SandboxMode, got {type(sandbox).__name__}")
-
-
 def validate_allowed_skills(skills: Sequence[str] | None) -> tuple[str, ...] | None:
     """Validate optional repository skill allowlist (tri-state: None, (), or non-empty unique)."""
     if skills is None:
@@ -487,8 +472,7 @@ class Turn:
     `()` disables all skills via `--no-skills`, and a non-empty tuple scopes via `--allow-skill`).
     On a continuation turn, `allowed_skills=None` inherits the existing session's skill scope.
 
-    `sandbox` selects the Agent Layer execution boundary (`host` by default when omitted, or
-    `isolated`). It is fixed when a session is created and must match on every continuation.
+    `sandbox` is fixed when a session is created and must match on every continuation.
     """
 
     session: str
@@ -501,7 +485,7 @@ class Turn:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "allowed_skills", validate_allowed_skills(self.allowed_skills))
-        object.__setattr__(self, "sandbox", validate_sandbox(self.sandbox))
+        object.__setattr__(self, "sandbox", SandboxMode(self.sandbox))
 
 
 class WaitGateVerdict(BaseModel):

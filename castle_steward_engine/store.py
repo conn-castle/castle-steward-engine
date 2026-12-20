@@ -22,7 +22,6 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
-    TypeDecorator,
     UniqueConstraint,
     delete,
     event,
@@ -70,7 +69,6 @@ from castle_steward_engine.workflow import (
     Evaluation,
     SandboxMode,
     validate_allowed_skills,
-    validate_sandbox,
 )
 
 logger = logging.getLogger(__name__)
@@ -204,23 +202,6 @@ class WaitRecord(_StoreBase, table=True):
     answered_at: str | None = None
 
 
-class _SandboxModeType(TypeDecorator[SandboxMode]):
-    impl = AutoString
-    cache_ok = True
-
-    def process_bind_param(self, value: SandboxMode | str | None, dialect: Any) -> str:
-        del dialect
-        if value is None:
-            raise ValueError("SessionRecord.sandbox cannot be None")
-        return validate_sandbox(value).value
-
-    def process_result_value(self, value: str | None, dialect: Any) -> SandboxMode:
-        del dialect
-        if value is None:
-            raise ValueError("Corrupt session row: sandbox is NULL")
-        return validate_sandbox(value)
-
-
 class SessionRecord(_StoreBase, table=True):
     __tablename__ = "sessions"
 
@@ -232,14 +213,7 @@ class SessionRecord(_StoreBase, table=True):
     agent_json: str
     workdir: str
     allowed_skills_json: str | None = None
-    sandbox: SandboxMode = Field(
-        default=SandboxMode.HOST,
-        sa_column=Column(
-            _SandboxModeType(),
-            nullable=False,
-            server_default=SandboxMode.HOST.value,
-        ),
-    )
+    sandbox: SandboxMode = Field(sa_type=AutoString)
     created_at: str
 
     @property
