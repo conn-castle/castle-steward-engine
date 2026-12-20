@@ -142,8 +142,19 @@ def test_populated_prior_revision_migrates_to_head_and_enforces_epoch(
         assert migrated.lock_path is None
         assert store.list_waits(job_id) == []
         sess = store.get_session(job_id, "s0")
-        assert sess is not None and sess.sandbox == "host"
-        assert SessionRecord(**sess.model_dump(exclude={"sandbox"})).sandbox is SandboxMode.HOST
+        assert sess is not None and sess.sandbox is SandboxMode.HOST
+        assert type(sess.agent) is AgentSpec
+        spec = AgentSpec(agent="codex", model="gpt-test")
+        assert AgentSpec.model_validate_json(SessionRecord.encode_agent(spec)) == spec
+        iso_json = SessionRecord.encode_agent(spec, SandboxMode.ISOLATED)
+        with pytest.raises(ValidationError, match="sandbox"):
+            AgentSpec.model_validate_json(iso_json)
+        iso = SessionRecord(**sess.model_dump(exclude={"agent_json"}), agent_json=iso_json)
+        assert (
+            iso.sandbox is SandboxMode.ISOLATED
+            and type(iso.agent) is AgentSpec
+            and iso.agent == spec
+        )
     finally:
         store.close()
 

@@ -202,6 +202,16 @@ class WaitRecord(_StoreBase, table=True):
     answered_at: str | None = None
 
 
+class _StoredSessionConfig(AgentSpec):
+    """Persisted `sessions.agent_json` payload.
+
+    Host sessions stay plain `AgentSpec` JSON; isolated sessions add `sandbox`, which pre-sandbox
+    engines reject via `AgentSpec`'s `extra="forbid"` instead of launching on the host.
+    """
+
+    sandbox: SandboxMode = SandboxMode.HOST
+
+
 class SessionRecord(_StoreBase, table=True):
     __tablename__ = "sessions"
 
@@ -213,12 +223,35 @@ class SessionRecord(_StoreBase, table=True):
     agent_json: str
     workdir: str
     allowed_skills_json: str | None = None
-    sandbox: SandboxMode = Field(default=SandboxMode.HOST, sa_type=AutoString)
     created_at: str
+
+    @staticmethod
+    def encode_agent(agent: AgentSpec, sandbox: SandboxMode = SandboxMode.HOST) -> str:
+        mode = SandboxMode(sandbox)
+        if mode == SandboxMode.HOST:
+            return agent.model_dump_json()
+        return _StoredSessionConfig(
+            agent=agent.agent,
+            model=agent.model,
+            reasoning_effort=agent.reasoning_effort,
+            sandbox=mode,
+        ).model_dump_json()
+
+    def _stored_config(self) -> _StoredSessionConfig:
+        return _StoredSessionConfig.model_validate_json(self.agent_json)
 
     @property
     def agent(self) -> AgentSpec:
-        return AgentSpec.model_validate_json(self.agent_json)
+        stored = self._stored_config()
+        return AgentSpec(
+            agent=stored.agent,
+            model=stored.model,
+            reasoning_effort=stored.reasoning_effort,
+        )
+
+    @property
+    def sandbox(self) -> SandboxMode:
+        return self._stored_config().sandbox
 
     @property
     def workdir_path(self) -> Path:

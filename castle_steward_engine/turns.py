@@ -613,10 +613,9 @@ def _reserve_new_session(
         session_id=session_id,
         role_name=node.role.name,
         al_handle=reservation.handle,
-        agent_json=turn.agent.model_dump_json(),
+        agent_json=SessionRecord.encode_agent(turn.agent, turn.sandbox),
         workdir=str(turn.workdir),
         allowed_skills_json=SessionRecord.encode_allowed_skills(turn.allowed_skills),
-        sandbox=turn.sandbox,
         created_at=now,
     )
     turn_record = _prepare_reserved_turn(
@@ -863,7 +862,7 @@ def _launch_turn_invocation(
             context.job_id, turn_record.al_handle, turn_record.turn_key, turn_record.attempt
         ):
             mcp_config = SessionDir(store.session_dir(session.session_id)).write_mcp_config()
-            sandbox = SandboxMode(session.sandbox)
+            sandbox = session.sandbox
             start = partial(
                 agent_layer.start,
                 session.workdir_path,
