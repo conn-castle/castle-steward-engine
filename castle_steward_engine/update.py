@@ -33,6 +33,7 @@ from castle_steward_engine.install import (
     installed_schema_epoch,
     prune_versions,
     read_link_version,
+    split_env_id,
     stored_extra_wheel,
 )
 from castle_steward_engine.review_bridge import ReviewBridge
@@ -266,8 +267,10 @@ class Updater:
                 )
 
     def _is_skipped_target(self, target: str) -> bool:
+        if target in (self._running_version, self._rejected_version):
+            return True
         previous = read_link_version(self._install_root, "previous")
-        return target in (self._running_version, previous, self._rejected_version)
+        return previous is not None and split_env_id(target)[0] == split_env_id(previous)[0]
 
     def _current_changed(self, target: str) -> bool:
         current = read_link_version(self._install_root, "current")
@@ -284,9 +287,9 @@ class Updater:
         return True
 
     def _stage_release(self, release: ReleaseInfo) -> None:
-        if self._current_changed(release.version):
-            return
         target = env_id_for_release(release.version, self._running_version)
+        if self._current_changed(target):
+            return
         if self._rejected_version is not None and target != self._rejected_version:
             self._rejected_version = None
         if self._is_skipped_target(target):
@@ -349,6 +352,7 @@ class Updater:
             ),
             require_idle=epoch > SCHEMA_EPOCH,
         ):
+            self._current_changed(target)
             return False
 
         self._pending_target = self._pending_epoch = None

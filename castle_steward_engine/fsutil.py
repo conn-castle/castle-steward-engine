@@ -18,13 +18,13 @@ def _fsync_directory(directory: Path) -> None:
         os.close(dir_fd)
 
 
-def atomic_write_text(path: Path, text: str, *, mode: int | None = None) -> None:
-    """Atomically write UTF-8 text to `path` via a sibling temp file and directory fsync."""
+def atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None) -> None:
+    """Atomically write `data` to `path` via a sibling temp file and directory fsync."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
         if mode is not None:
@@ -35,3 +35,8 @@ def atomic_write_text(path: Path, text: str, *, mode: int | None = None) -> None
         if os.path.exists(temp_name):
             os.unlink(temp_name)
         raise
+
+
+def atomic_write_text(path: Path, text: str, *, mode: int | None = None) -> None:
+    """Atomically write UTF-8 text to `path` via a sibling temp file and directory fsync."""
+    atomic_write_bytes(path, text.encode("utf-8"), mode=mode)

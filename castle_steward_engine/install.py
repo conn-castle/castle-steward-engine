@@ -20,7 +20,7 @@ from typing import NamedTuple
 from pydantic import ValidationError
 
 from castle_steward_engine.errors import EngineError
-from castle_steward_engine.fsutil import LOCK_FILE_MODE, atomic_write_text
+from castle_steward_engine.fsutil import LOCK_FILE_MODE, atomic_write_bytes, atomic_write_text
 from castle_steward_engine.version import PACKAGE_NAME, VersionInfo, version_dir, version_python
 
 _REQUIREMENTS_MEMBER = "castle_steward_engine/_install_meta/requirements.txt"
@@ -60,6 +60,8 @@ def _inspect_wheel(wheel_path: Path) -> tuple[str, str, bytes]:
             meta = Parser().parsestr(zf.read(metadata_members[0]).decode("utf-8"))
             version = (meta.get("Version") or "").strip()
             version_dir(Path(), version)
+            if _ENV_SEP in version:
+                raise EngineError(f"Engine wheel version {version!r} cannot contain {_ENV_SEP!r}")
             try:
                 requirements_bytes = zf.read(_REQUIREMENTS_MEMBER)
                 python_version = zf.read(_PYTHON_VERSION_MEMBER).decode("utf-8").strip()
@@ -84,9 +86,10 @@ class ExtraWheel(NamedTuple):
     fingerprint: str
 
 
-def _extra_fp(version: str) -> str | None:
-    _, sep, fp = version.rpartition(_ENV_SEP)
-    return fp if sep and fp else None
+def split_env_id(env_id: str) -> tuple[str, str | None]:
+    """Split an environment ID into `(engine_version, extra_fingerprint)`."""
+    engine_ver, sep, fp = env_id.rpartition(_ENV_SEP)
+    return (engine_ver, fp) if sep and engine_ver and fp else (env_id, None)
 
 
 def _format_env_id(engine_ver: str, fp: str | None) -> str:
@@ -95,7 +98,7 @@ def _format_env_id(engine_ver: str, fp: str | None) -> str:
 
 def env_id_for_release(engine_ver: str, running_version: str) -> str:
     """Return the target environment ID for `engine_ver` matching `running_version`'s extra."""
-    return _format_env_id(engine_ver, _extra_fp(running_version))
+    return _format_env_id(engine_ver, split_env_id(running_version)[1])
 
 
 def _read_extra_wheel(path: Path) -> ExtraWheel:
@@ -112,12 +115,14 @@ def _read_extra_wheel(path: Path) -> ExtraWheel:
 def _cached_wheel(install_dir: Path, version: str, subdir: str) -> Path | None:
     wheel_dir = version_dir(install_dir, version) / subdir
     wheels = sorted(wheel_dir.glob("*.whl")) if wheel_dir.is_dir() else []
-    return wheels[0] if len(wheels) == 1 and wheels[0].is_file() else None
+    if len(wheels) > 1:
+        raise EngineError(f"Expected at most one wheel in {wheel_dir}, found {len(wheels)}")
+    return wheels[0] if wheels and wheels[0].is_file() else None
 
 
 def stored_extra_wheel(install_dir: Path, version: str) -> ExtraWheel | None:
     """Load and verify the cached extra wheel for `versions/<version>`, if active."""
-    if not (fp := _extra_fp(version)):
+    if not (fp := split_env_id(version)[1]):
         return None
     wheel = _cached_wheel(install_dir.resolve(), version, _EXTRA_WHEEL_DIR)
     if wheel is None:
@@ -142,7 +147,9 @@ def _read_venv_version_info(venv_python: Path) -> VersionInfo:
         raise EngineError(f"Staged venv returned invalid version JSON: {exc}") from exc
 
 
-def _smoke_check_venv(venv_python: Path, expected_version: str, *, uv_executable: str) -> None:
+def _smoke_check_venv(
+    venv_python: Path, expected_version: str, *, has_extra: bool, uv_executable: str
+) -> None:
     _run_cmd([uv_executable, "pip", "check", "--python", str(venv_python)])
     _run_cmd(
         [
@@ -159,6 +166,11 @@ def _smoke_check_venv(venv_python: Path, expected_version: str, *, uv_executable
         raise EngineError(
             f"Staged venv reported version {info.version!r}, expected {expected_version!r}"
         )
+    if has_extra and not info.extra_wheel_pinning:
+        raise EngineError(
+            f"Engine wheel {expected_version!r} does not support extra-wheel "
+            "environment pinning; pass --clear-extra-wheel to install without an extra wheel"
+        )
     _run_cmd([str(venv_python), "-I", "-m", "castle_steward_engine", "workflows"])
 
 
@@ -168,6 +180,34 @@ def installed_schema_epoch(install_dir: Path, version: str) -> int:
     if not python_path.is_file():
         raise EngineError(f"Installed version {version!r} not found at {python_path}")
     return _read_venv_version_info(python_path).schema_epoch
+
+
+def _repair_cached_wheels(
+    resolved_dir: Path,
+    env_id: str,
+    resolved_wheel: Path,
+    extra_wheel: ExtraWheel | None,
+) -> None:
+    target_dir = version_dir(resolved_dir, env_id)
+    if _cached_wheel(resolved_dir, env_id, _ENGINE_WHEEL_DIR) is None:
+        atomic_write_bytes(
+            target_dir / _ENGINE_WHEEL_DIR / resolved_wheel.name,
+            resolved_wheel.read_bytes(),
+            mode=0o644,
+        )
+    if extra_wheel is None:
+        return
+    cached_extra = _cached_wheel(resolved_dir, env_id, _EXTRA_WHEEL_DIR)
+    if cached_extra is None:
+        atomic_write_bytes(
+            target_dir / _EXTRA_WHEEL_DIR / extra_wheel.name, extra_wheel.data, mode=0o644
+        )
+    elif _read_extra_wheel(cached_extra).fingerprint != extra_wheel.fingerprint:
+        if cached_extra.name != extra_wheel.name:
+            raise EngineError(
+                f"Stored extra wheel {cached_extra} does not match {extra_wheel.name!r}"
+            )
+        atomic_write_bytes(cached_extra, extra_wheel.data, mode=0o644)
 
 
 def install_wheel(
@@ -183,6 +223,7 @@ def install_wheel(
     version, python_version, requirements_bytes = _inspect_wheel(resolved_wheel)
     env_id = _format_env_id(version, extra_wheel.fingerprint if extra_wheel is not None else None)
     if version_python(resolved_dir, env_id).is_file():
+        _repair_cached_wheels(resolved_dir, env_id, resolved_wheel, extra_wheel)
         return env_id, False
 
     target_dir = version_dir(resolved_dir, env_id)
@@ -216,7 +257,9 @@ def install_wheel(
                 staged_extra = extra_dir / extra_wheel.name
                 staged_extra.write_bytes(extra_wheel.data)
                 _run_cmd([*pip_install, "-c", str(req_path), str(staged_wheel), str(staged_extra)])
-        _smoke_check_venv(venv_python, version, uv_executable=uv_executable)
+        _smoke_check_venv(
+            venv_python, version, has_extra=extra_wheel is not None, uv_executable=uv_executable
+        )
         if target_dir.exists() or target_dir.is_symlink():
             raise EngineError(f"Version {env_id!r} is already installed at {target_dir}")
         os.rename(staging_dir, target_dir)

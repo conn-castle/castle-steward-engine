@@ -84,11 +84,11 @@ def test_updater_guardrails_reject_cache_review_wake_and_pruner(
 
     root, whl_dir = tmp_path / "install", tmp_path / "wheels"
     whl_dir.mkdir()
-    for ver in ("0.7.0", "0.8.0", "1.0.0", "1.1.0"):
+    for ver in ("0.7.0", "0.8.0", "1.0.0", "1.1.0+extra+bbbbbbbbbbbb"):
         _seed(root, ver)
     (root / "versions/.staging-leftover").mkdir()
-    inst.activate_version(root, "1.1.0")
-    inst.activate_version(root, "1.0.0")  # rolled back: current=1.0.0, previous=1.1.0
+    inst.activate_version(root, "1.1.0+extra+bbbbbbbbbbbb")
+    inst.activate_version(root, "1.0.0")  # rolled back: current=1.0.0, previous=1.1.0+extra+...
 
     install_calls, epochs = 0, {"1.2.0": SCHEMA_EPOCH, "0.6.0": SCHEMA_EPOCH - 1}
 
@@ -125,7 +125,12 @@ def test_updater_guardrails_reject_cache_review_wake_and_pruner(
             srv.fail_next["/releases/latest"] = 503
             sup.drain("9.9.9")
             assert updater.tick() is False and sup.draining_for is None
-            assert {p.name for p in (root / "versions").iterdir()} == {"1.0.0", "1.1.0", "0.8.0"}
+            assert inst.read_link_version(root, "current") == "1.0.0"
+            assert {p.name for p in (root / "versions").iterdir()} == {
+                "1.0.0",
+                "1.1.0+extra+bbbbbbbbbbbb",
+                "0.8.0",
+            }
 
             w12, sha12 = _wheel_with_sha(whl_dir, "1.2.0")
             srv.publish("1.2.0", w12, "0" * 64, etag='"v1.2.0-bad"')
@@ -151,8 +156,25 @@ def test_updater_guardrails_reject_cache_review_wake_and_pruner(
             assert updater.tick() is False and not restarted.is_set()
             assert inst.read_link_version(root, "current") == "1.0.0+extra+manual"
 
+            # Drain state clears immediately when `current` changes during cutover.
+            inst.activate_version(root, "1.0.0")
+            epochs["2.0.0"] = SCHEMA_EPOCH + 1
+            srv.publish("2.0.0", *_wheel_with_sha(whl_dir, "2.0.0"))
+            orig_cutover = sup.cutover
+            monkeypatch.setattr(
+                sup,
+                "cutover",
+                lambda act, *, require_idle=True: (
+                    inst.activate_version(root, "1.0.0+extra+manual"),
+                    orig_cutover(act, require_idle=require_idle),
+                )[1],
+            )
+            assert updater.tick() is False and sup.draining_for is None
+            monkeypatch.setattr(sup, "cutover", orig_cutover)
+
             # Active review session defers cutover; closing review wakes updater via Supervisor.
             inst.activate_version(root, "1.0.0")
+            srv.publish("1.2.0", w12, sha12)
             bridge._sessions[key] = sess
             assert updater.tick() is False and not restarted.is_set()
             updater.start()
