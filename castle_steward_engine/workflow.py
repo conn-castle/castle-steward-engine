@@ -897,7 +897,12 @@ def load_workflow(name: str) -> Workflow:
 
 def load_workflows() -> dict[str, Workflow]:
     """Load all registered workflows from entry points."""
-    return {ep.name: _load_entry_point(ep) for ep in entry_points(group=WORKFLOW_ENTRY_POINT_GROUP)}
+    workflows: dict[str, Workflow] = {}
+    for ep in entry_points(group=WORKFLOW_ENTRY_POINT_GROUP):
+        if ep.name in workflows:
+            raise ValueError(f"Multiple workflow entry points registered for {ep.name!r}")
+        workflows[ep.name] = _load_entry_point(ep)
+    return workflows
 
 
 # --- Internal graph AST records ---

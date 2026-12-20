@@ -456,7 +456,7 @@ class Supervisor:
         if changed:
             self.notify()
 
-    def cutover(self, activate: Callable[[], None], *, require_idle: bool = True) -> bool:
+    def cutover(self, activate: Callable[[], bool], *, require_idle: bool = True) -> bool:
         """Atomically activate an upgrade and close admission (requiring idle if breaking)."""
         with self._admission_lock:
             if require_idle:
@@ -465,7 +465,8 @@ class Supervisor:
                         return False
                 if self.store.list_active_jobs():
                     return False
-            activate()
+            if not activate():
+                return False
             self._admission_closed = True
             return True
 

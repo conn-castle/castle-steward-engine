@@ -48,8 +48,9 @@ def versioned_install_root(prefix: Path | None = None) -> Path | None:
 
 
 def installed_version() -> str | None:
-    """Return the installed engine version when running from a versioned venv, else None."""
-    return engine_version() if versioned_install_root() is not None else None
+    """Return the installed environment ID when running from a versioned venv, else None."""
+    venv = Path(sys.prefix).resolve()
+    return venv.parent.name if versioned_install_root(venv) is not None else None
 
 
 def version_dir(install_dir: Path, version: str) -> Path:

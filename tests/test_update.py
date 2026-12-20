@@ -92,11 +92,11 @@ def test_updater_guardrails_reject_cache_review_wake_and_pruner(
 
     install_calls, epochs = 0, {"1.2.0": SCHEMA_EPOCH, "0.6.0": SCHEMA_EPOCH - 1}
 
-    def _fake_install(d: Path, *, wheel_path: Path, **_kw: Any) -> str:
+    def _fake_install(d: Path, *, wheel_path: Path, **_kw: Any) -> tuple[str, bool]:
         nonlocal install_calls
         install_calls += 1
         ver = inst._inspect_wheel(wheel_path)[0]
-        return _seed(d, ver, epoch=epochs.get(ver, SCHEMA_EPOCH))
+        return _seed(d, ver, epoch=epochs.get(ver, SCHEMA_EPOCH)), True
 
     monkeypatch.setattr(inst, "install_wheel", _fake_install)
     sleeps: list[float] = []
@@ -140,17 +140,23 @@ def test_updater_guardrails_reject_cache_review_wake_and_pruner(
                 assert updater.tick() is False and updater.tick() is False
             assert "older than running epoch" in caplog.text and install_calls == 1
 
-            # Active review session defers cutover; closing review wakes updater via Supervisor.
+            # Stale auto-cutover defers when manual update changes `current`.
             key, sess = (uuid4(), "w1", False), _Session(kind="code")
             bridge._sessions[key] = sess
             srv.publish("1.2.0", w12, sha12)
+            assert updater.tick() is False and (root / "versions/1.2.0/venv/bin/python").is_file()
+            _seed(root, "1.0.0+extra+manual")
+            inst.activate_version(root, "1.0.0+extra+manual")
+            bridge._drop(key, sess)
+            assert updater.tick() is False and not restarted.is_set()
+            assert inst.read_link_version(root, "current") == "1.0.0+extra+manual"
+
+            # Active review session defers cutover; closing review wakes updater via Supervisor.
+            inst.activate_version(root, "1.0.0")
+            bridge._sessions[key] = sess
+            assert updater.tick() is False and not restarted.is_set()
             updater.start()
             try:
-                deadline = time.monotonic() + 5.0
-                while not (root / "versions/1.2.0/venv/bin/python").is_file():
-                    assert time.monotonic() < deadline
-                    time.sleep(0.02)
-                assert not restarted.is_set() and inst.read_link_version(root, "current") == "1.0.0"
                 bridge._drop(key, sess)
                 assert restarted.wait(timeout=5.0)
                 assert inst.read_link_version(root, "current") == "1.2.0"
@@ -170,8 +176,9 @@ def test_breaking_epoch_drain_409_force_active_runner_and_cutover(
     monkeypatch.setattr(
         inst,
         "install_wheel",
-        lambda d, *, wheel_path, **_kw: _seed(
-            d, inst._inspect_wheel(wheel_path)[0], epoch=SCHEMA_EPOCH + 1
+        lambda d, *, wheel_path, **_kw: (
+            _seed(d, inst._inspect_wheel(wheel_path)[0], epoch=SCHEMA_EPOCH + 1),
+            True,
         ),
     )
 

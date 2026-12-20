@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import os
 import secrets
 import shutil
@@ -14,6 +15,7 @@ from contextlib import contextmanager, suppress
 from email.parser import Parser
 from importlib import resources
 from pathlib import Path, PurePosixPath
+from typing import NamedTuple
 
 from pydantic import ValidationError
 
@@ -23,6 +25,9 @@ from castle_steward_engine.version import PACKAGE_NAME, VersionInfo, version_dir
 
 _REQUIREMENTS_MEMBER = "castle_steward_engine/_install_meta/requirements.txt"
 _PYTHON_VERSION_MEMBER = "castle_steward_engine/_install_meta/python-version.txt"
+_ENV_SEP = "+extra+"
+_ENGINE_WHEEL_DIR = "engine-wheel"
+_EXTRA_WHEEL_DIR = "extra-wheel"
 
 
 def _run_cmd(cmd: list[str]) -> subprocess.CompletedProcess[str]:
@@ -71,6 +76,64 @@ def _inspect_wheel(wheel_path: Path) -> tuple[str, str, bytes]:
     return version, python_version, requirements_bytes
 
 
+class ExtraWheel(NamedTuple):
+    """Loaded optional extra wheel bytes and content fingerprint."""
+
+    name: str
+    data: bytes
+    fingerprint: str
+
+
+def _extra_fp(version: str) -> str | None:
+    _, sep, fp = version.rpartition(_ENV_SEP)
+    return fp if sep and fp else None
+
+
+def _format_env_id(engine_ver: str, fp: str | None) -> str:
+    return f"{engine_ver}{_ENV_SEP}{fp}" if fp else engine_ver
+
+
+def env_id_for_release(engine_ver: str, running_version: str) -> str:
+    """Return the target environment ID for `engine_ver` matching `running_version`'s extra."""
+    return _format_env_id(engine_ver, _extra_fp(running_version))
+
+
+def _read_extra_wheel(path: Path) -> ExtraWheel:
+    resolved = path.expanduser().resolve()
+    if not resolved.is_file() or resolved.suffix != ".whl":
+        raise EngineError(f"Extra wheel not found or not a .whl file: {path}")
+    try:
+        data = resolved.read_bytes()
+    except OSError as exc:
+        raise EngineError(f"Failed to read extra wheel {path}: {exc}") from exc
+    return ExtraWheel(resolved.name, data, hashlib.sha256(data).hexdigest()[:12])
+
+
+def _cached_wheel(install_dir: Path, version: str, subdir: str) -> Path | None:
+    wheel_dir = version_dir(install_dir, version) / subdir
+    wheels = sorted(wheel_dir.glob("*.whl")) if wheel_dir.is_dir() else []
+    return wheels[0] if len(wheels) == 1 and wheels[0].is_file() else None
+
+
+def stored_extra_wheel(install_dir: Path, version: str) -> ExtraWheel | None:
+    """Load and verify the cached extra wheel for `versions/<version>`, if active."""
+    if not (fp := _extra_fp(version)):
+        return None
+    wheel = _cached_wheel(install_dir.resolve(), version, _EXTRA_WHEEL_DIR)
+    if wheel is None:
+        raise EngineError(
+            f"Stored extra wheel for {version!r} is missing; "
+            "pass --extra-wheel <path> or --clear-extra-wheel"
+        )
+    extra = _read_extra_wheel(wheel)
+    if extra.fingerprint != fp:
+        raise EngineError(
+            f"Stored extra wheel for {version!r} was modified; "
+            "pass --extra-wheel <path> or --clear-extra-wheel"
+        )
+    return extra
+
+
 def _read_venv_version_info(venv_python: Path) -> VersionInfo:
     proc = _run_cmd([str(venv_python), "-P", "-m", "castle_steward_engine", "version"])
     try:
@@ -96,6 +159,7 @@ def _smoke_check_venv(venv_python: Path, expected_version: str, *, uv_executable
         raise EngineError(
             f"Staged venv reported version {info.version!r}, expected {expected_version!r}"
         )
+    _run_cmd([str(venv_python), "-I", "-m", "castle_steward_engine", "workflows"])
 
 
 def installed_schema_epoch(install_dir: Path, version: str) -> int:
@@ -106,21 +170,34 @@ def installed_schema_epoch(install_dir: Path, version: str) -> int:
     return _read_venv_version_info(python_path).schema_epoch
 
 
-def install_wheel(install_dir: Path, *, wheel_path: Path, uv_executable: str = "uv") -> str:
-    """Install `wheel_path` into an immutable `<install_dir>/versions/<ver>/venv/` environment."""
+def install_wheel(
+    install_dir: Path,
+    *,
+    wheel_path: Path,
+    extra_wheel: ExtraWheel | None = None,
+    uv_executable: str = "uv",
+) -> tuple[str, bool]:
+    """Install `wheel_path` (plus optional extra wheel) into `versions/<id>/` if missing."""
     resolved_dir = install_dir.resolve()
-    resolved_wheel = wheel_path.resolve()
+    resolved_wheel = wheel_path.expanduser().resolve()
     version, python_version, requirements_bytes = _inspect_wheel(resolved_wheel)
+    env_id = _format_env_id(version, extra_wheel.fingerprint if extra_wheel is not None else None)
+    if version_python(resolved_dir, env_id).is_file():
+        return env_id, False
 
-    target_dir = version_dir(resolved_dir, version)
+    target_dir = version_dir(resolved_dir, env_id)
     versions_dir = target_dir.parent
     if target_dir.exists() or target_dir.is_symlink():
-        raise EngineError(f"Version {version!r} is already installed at {target_dir}")
+        raise EngineError(f"Version {env_id!r} is already installed at {target_dir}")
 
     versions_dir.mkdir(parents=True, exist_ok=True)
-    staging_dir = versions_dir / f".staging-{version}-{secrets.token_hex(6)}"
+    staging_dir = versions_dir / f".staging-{env_id}-{secrets.token_hex(6)}"
     staging_dir.mkdir(mode=0o755)
     try:
+        engine_dir = staging_dir / _ENGINE_WHEEL_DIR
+        engine_dir.mkdir(mode=0o755)
+        staged_wheel = engine_dir / resolved_wheel.name
+        shutil.copyfile(resolved_wheel, staged_wheel)
         venv_dir = staging_dir / "venv"
         venv_python = venv_dir / "bin" / "python"
         _run_cmd(
@@ -129,37 +206,24 @@ def install_wheel(install_dir: Path, *, wheel_path: Path, uv_executable: str = "
         with tempfile.TemporaryDirectory(prefix="stew-engine-install-") as tmp_dir:
             req_path = Path(tmp_dir) / "requirements.txt"
             req_path.write_bytes(requirements_bytes)
-            _run_cmd(
-                [
-                    uv_executable,
-                    "pip",
-                    "install",
-                    "--python",
-                    str(venv_python),
-                    "--require-hashes",
-                    "-r",
-                    str(req_path),
-                ]
-            )
-            _run_cmd(
-                [
-                    uv_executable,
-                    "pip",
-                    "install",
-                    "--python",
-                    str(venv_python),
-                    "--no-deps",
-                    str(resolved_wheel),
-                ]
-            )
+            pip_install = [uv_executable, "pip", "install", "--python", str(venv_python)]
+            _run_cmd([*pip_install, "--require-hashes", "-r", str(req_path)])
+            if extra_wheel is None:
+                _run_cmd([*pip_install, "--no-deps", str(staged_wheel)])
+            else:
+                extra_dir = staging_dir / _EXTRA_WHEEL_DIR
+                extra_dir.mkdir(mode=0o755)
+                staged_extra = extra_dir / extra_wheel.name
+                staged_extra.write_bytes(extra_wheel.data)
+                _run_cmd([*pip_install, "-c", str(req_path), str(staged_wheel), str(staged_extra)])
         _smoke_check_venv(venv_python, version, uv_executable=uv_executable)
         if target_dir.exists() or target_dir.is_symlink():
-            raise EngineError(f"Version {version!r} is already installed at {target_dir}")
+            raise EngineError(f"Version {env_id!r} is already installed at {target_dir}")
         os.rename(staging_dir, target_dir)
     except BaseException:
         shutil.rmtree(staging_dir, ignore_errors=True)
         raise
-    return version
+    return env_id, True
 
 
 def _atomic_symlink(link_path: Path, target: str) -> None:
@@ -216,42 +280,71 @@ def _activate_locked(resolved_dir: Path, version: str) -> str | None:
     return old_version
 
 
-def activate_version(install_dir: Path, version: str) -> str | None:
+def activate_version(
+    install_dir: Path, version: str, *, expected_current: str | None = None
+) -> str | None:
     """Atomically point `current` to `versions/<version>`, updating `previous` if changed."""
     resolved_dir = install_dir.resolve()
     with _install_lock(resolved_dir):
+        if (
+            expected_current is not None
+            and read_link_version(resolved_dir, "current") != expected_current
+        ):
+            return None
         return _activate_locked(resolved_dir, version)
 
 
-def _ensure_installed_locked(
-    resolved_dir: Path, *, wheel_path: Path, uv_executable: str
-) -> tuple[str, bool]:
-    version, _, _ = _inspect_wheel(wheel_path)
-    if version_python(resolved_dir, version).is_file():
-        return version, False
-    return install_wheel(resolved_dir, wheel_path=wheel_path, uv_executable=uv_executable), True
-
-
-def ensure_installed(install_dir: Path, *, wheel_path: Path, uv_executable: str = "uv") -> str:
-    """Install `wheel_path` under the install lock if missing, without activating it."""
+def ensure_installed(
+    install_dir: Path,
+    *,
+    wheel_path: Path,
+    extra_wheel: ExtraWheel | None = None,
+    uv_executable: str = "uv",
+) -> str:
+    """Install `wheel_path` (plus optional extra wheel) under the install lock if missing."""
     resolved_dir = install_dir.resolve()
-    resolved_wheel = wheel_path.resolve()
     with _install_lock(resolved_dir):
-        version, _ = _ensure_installed_locked(
-            resolved_dir, wheel_path=resolved_wheel, uv_executable=uv_executable
+        version, _ = install_wheel(
+            resolved_dir,
+            wheel_path=wheel_path,
+            extra_wheel=extra_wheel,
+            uv_executable=uv_executable,
         )
         return version
 
 
 def install_and_activate(
-    install_dir: Path, *, wheel_path: Path, uv_executable: str = "uv"
+    install_dir: Path,
+    *,
+    wheel_path: Path | None = None,
+    extra_wheel: Path | None = None,
+    clear_extra_wheel: bool = False,
+    uv_executable: str = "uv",
 ) -> tuple[str, str | None]:
-    """Install `wheel_path` (if not already present) and activate it."""
+    """Install `wheel_path` (or cached Engine wheel) with optional extra wheel and activate."""
     resolved_dir = install_dir.resolve()
-    resolved_wheel = wheel_path.resolve()
     with _install_lock(resolved_dir):
-        version, installed = _ensure_installed_locked(
-            resolved_dir, wheel_path=resolved_wheel, uv_executable=uv_executable
+        current = read_link_version(resolved_dir, "current")
+        if wheel_path is None:
+            wheel_path = (
+                _cached_wheel(resolved_dir, current, _ENGINE_WHEEL_DIR)
+                if current is not None
+                else None
+            )
+            if wheel_path is None:
+                raise EngineError("No cached engine wheel found; pass --wheel <path>")
+        if clear_extra_wheel:
+            loaded_extra: ExtraWheel | None = None
+        elif extra_wheel is not None:
+            loaded_extra = _read_extra_wheel(extra_wheel)
+        else:
+            loaded_extra = stored_extra_wheel(resolved_dir, current) if current else None
+
+        version, installed = install_wheel(
+            resolved_dir,
+            wheel_path=wheel_path,
+            extra_wheel=loaded_extra,
+            uv_executable=uv_executable,
         )
         try:
             previous = _activate_locked(resolved_dir, version)

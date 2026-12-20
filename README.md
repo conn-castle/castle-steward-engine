@@ -101,7 +101,7 @@ stew-engine serve [--host 127.0.0.1] [--port 8420] [--max-runners 16] [--allow-h
 stew-engine mcp --session-dir <session_dir>
 stew-engine version
 stew-engine install-launcher
-stew-engine update --wheel <path>
+stew-engine update [--wheel <path>] [--extra-wheel <path> | --clear-extra-wheel]
 stew-engine rollback
 ```
 
@@ -293,6 +293,21 @@ curl -fsSL https://raw.githubusercontent.com/conn-castle/castle-steward-engine/m
 Service templates for running `stew-engine serve` as a background daemon live in `deploy/stew-engine.service` (systemd user unit) and `deploy/com.conn-castle.stew-engine.plist` (macOS launchd).
 
 When running from a versioned install, `stew-engine serve` checks GitHub Releases every 15 minutes (`STEW_ENGINE_SERVE_AUTO_UPDATE=true`, `STEW_ENGINE_SERVE_RELEASE_URL`, `STEW_ENGINE_SERVE_UPDATE_INTERVAL_SECONDS`), installs compatible updates automatically, prunes unreferenced versions, and exits with code `75` so systemd/launchd restarts it while active jobs stay pinned to their previous version. Breaking schema-epoch releases enter HTTP drain mode (`409` on `POST /api/jobs` unless `force=true`) until zero open jobs remain, then cut over automatically (`stew-engine start` CLI bypasses HTTP drain, with the database migration refusing to bump epochs while open jobs exist). Set `STEW_ENGINE_SERVE_AUTO_UPDATE=false` when testing a locally installed wheel.
+
+### Optional extra wheel
+
+Install one trusted local wheel alongside Engine. Packages can register workflows through the `castle_steward_engine.workflows` entry point group.
+
+```bash
+stew-engine update --extra-wheel ./example-1.0-py3-none-any.whl
+stew-engine update --clear-extra-wheel
+```
+
+Engine caches both wheels. Manual and automatic upgrades keep the extra wheel until you replace or clear it. On older installations without a cached Engine wheel, include `--wheel PATH` once.
+
+Each Engine release and extra wheel build gets its own environment. Engine checks dependencies and workflow discovery before switching. Open jobs stay on their original environment. Rollback swaps the two most recent environments, including changes to the extra wheel alone.
+
+After a manual update or rollback, restart `stew-engine serve` when `restart_required` is true. Automatic upgrades wait for that restart.
 
 Dashboard code and HTML reviews always run the review tools bundled with the running Engine. `make wheel` copies them from the canonical `.agent-layer/skills-imported/request-human-{code,html}-review/scripts` imports, and source checkouts run those imports in place. External skill directories are never used, and `serve --skills-dir` is accepted but ignored so existing service commands keep working. Runtime prerequisites on the host: `node` on the service `PATH` for HTML reviews, `git` for commit and working-tree code diffs, and the `tailscale` CLI when reviews are opened from a non-loopback dashboard host. If Engine cannot collect a review, it records a `review_collect_failed` warning on the job and leaves the wait pending so the reviewer can reopen the review and submit again.
 

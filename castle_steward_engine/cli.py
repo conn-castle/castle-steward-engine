@@ -229,10 +229,22 @@ def _add_install_commands(subparsers: Any) -> None:
         "install-launcher", help="Install ~/.local/bin/stew-engine POSIX launcher"
     )
     update_parser = subparsers.add_parser(
-        "update", help="Install a built wheel into a versioned venv and activate it"
+        "update", help="Install an Engine wheel and/or optional extra wheel and activate"
     )
     update_parser.add_argument(
-        "--wheel", type=Path, required=True, help="Path to a wheel built with 'make wheel'"
+        "--wheel", type=Path, default=None, help="Path to an Engine wheel built with 'make wheel'"
+    )
+    extra_group = update_parser.add_mutually_exclusive_group()
+    extra_group.add_argument(
+        "--extra-wheel",
+        type=Path,
+        default=None,
+        help="Path to one optional local wheel installed alongside Engine",
+    )
+    extra_group.add_argument(
+        "--clear-extra-wheel",
+        action="store_true",
+        help="Remove the active extra wheel",
     )
     subparsers.add_parser(
         "rollback", help="Swap active and previous installed engine versions atomically"
@@ -267,7 +279,12 @@ def _run_install_command(args: argparse.Namespace) -> tuple[str, int] | None:
 
     install_dir = versioned_install_root() or default_install_dir()
     if args.command == "update":
-        version, previous = install_and_activate(install_dir, wheel_path=args.wheel)
+        version, previous = install_and_activate(
+            install_dir,
+            wheel_path=args.wheel,
+            extra_wheel=args.extra_wheel,
+            clear_extra_wheel=args.clear_extra_wheel,
+        )
     else:
         version, previous = rollback_version(install_dir)
     return (
@@ -400,6 +417,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     """
     parser = _build_parser()
     args = parser.parse_args(argv)
+    if args.command == "update" and not (args.wheel or args.extra_wheel or args.clear_extra_wheel):
+        parser.error("update requires --wheel, --extra-wheel, or --clear-extra-wheel")
 
     if args.command == "mcp":
         from castle_steward_engine.mcp_server import serve_stdio

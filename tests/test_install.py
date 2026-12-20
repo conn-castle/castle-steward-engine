@@ -25,7 +25,7 @@ if args[:1] == ["venv"]:
     venv = Path(args[-1])
     py, vf = venv / "bin/python", venv / "ver.txt"
     py.parent.mkdir(parents=True, exist_ok=True)
-    sh = '#!/bin/sh\\n[ "$2" = "-c" ] && exit 0\\n'
+    sh = '#!/bin/sh\\n[ "$2" = "-c" ] || [ "$4" = "workflows" ] && exit 0\\n'
     py.write_text(
         sh + f'printf \\'{{"version":"%s","schema_epoch":{epoch}}}\\\\n\\' "$(cat "{vf}")"\\n'
     )
@@ -61,7 +61,9 @@ def test_install_activate_rollback_launcher_and_cli(
     monkeypatch.setattr(
         inst,
         "install_wheel",
-        lambda d, *, wheel_path, **_kw: orig_iw(d, wheel_path=wheel_path, uv_executable=uv),
+        lambda d, *, wheel_path, extra_wheel=None, **_kw: orig_iw(
+            d, wheel_path=wheel_path, extra_wheel=extra_wheel, uv_executable=uv
+        ),
     )
 
     assert cli_main(["version"]) == 0
@@ -70,6 +72,14 @@ def test_install_activate_rollback_launcher_and_cli(
     launcher = Path(json.loads(capsys.readouterr().out)["launcher"])
     assert launcher == home / ".local/bin/stew-engine"
     assert stat.S_IMODE(launcher.stat().st_mode) == 0o755
+    for bad_args in (["update"], ["update", "--extra-wheel", "a.whl", "--clear-extra-wheel"]):
+        with pytest.raises(SystemExit) as bare_exc:
+            cli_main(bad_args)
+        assert bare_exc.value.code == 2
+    capsys.readouterr()
+
+    assert cli_main(["update", "--extra-wheel", str(tmp_path / "missing.whl")]) == 1
+    assert "No cached engine wheel" in json.loads(capsys.readouterr().err)["message"]
 
     w1, w2 = make_test_wheel(tmp_path, "1.0.0"), make_test_wheel(tmp_path, "2.0.0")
     with pytest.raises(EngineError, match=r"missing bundled .*install metadata"):
@@ -96,8 +106,11 @@ def test_install_activate_rollback_launcher_and_cli(
                 inst.rollback_version(root)
     assert (root / "current").readlink() == Path("versions/2.0.0")
     assert (root / "previous").readlink() == Path("versions/1.0.0")
-    with pytest.raises(EngineError, match="already installed"):
-        orig_iw(root, wheel_path=w1, uv_executable=uv)
+    assert cli_main(["update", "--extra-wheel", str(tmp_path / "not-a-wheel.txt")]) == 1
+    capsys.readouterr()
+    assert inst.activate_version(root, "1.0.0", expected_current="1.0.0") is None
+    assert (root / "current").readlink() == Path("versions/2.0.0")
+    assert orig_iw(root, wheel_path=w1, uv_executable=uv) == ("1.0.0", False)
 
     # Real POSIX launcher subprocess resolves current -> versions/2.0.0 with zero leaked env vars.
     stub_py = root / "versions/2.0.0/venv/bin/python"
