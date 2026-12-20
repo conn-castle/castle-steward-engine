@@ -29,14 +29,17 @@ from castle_steward_engine.errors import EngineError, TransientExternalError
 from castle_steward_engine.install import (
     activate_version,
     ensure_installed,
+    env_id_for_release,
     installed_schema_epoch,
     prune_versions,
     read_link_version,
+    split_env_id,
+    stored_extra_wheel,
 )
 from castle_steward_engine.review_bridge import ReviewBridge
 from castle_steward_engine.supervisor import Supervisor
 from castle_steward_engine.urls import validate_release_url
-from castle_steward_engine.version import SCHEMA_EPOCH, version_dir, version_python
+from castle_steward_engine.version import SCHEMA_EPOCH, engine_version, version_dir, version_python
 from castle_steward_engine.waits import is_safe_artifact_name
 
 logger = logging.getLogger(__name__)
@@ -221,7 +224,7 @@ class Updater:
     def _fetch_release(self) -> ReleaseInfo | None:
         headers = {
             "Accept": "application/vnd.github+json",
-            "User-Agent": f"castle-steward-engine/{self._running_version}",
+            "User-Agent": f"castle-steward-engine/{engine_version()}",
         }
         if self._etag is not None:
             headers["If-None-Match"] = self._etag
@@ -234,10 +237,11 @@ class Updater:
         self._etag, self._cached_release = etag, release
         return release
 
-    def _download_and_install(self, release: ReleaseInfo) -> None:
+    def _download_and_install(self, release: ReleaseInfo, target: str) -> None:
+        extra_wheel = stored_extra_wheel(self._install_root, self._running_version)
         req = urllib.request.Request(
             release.wheel_url,
-            headers={"User-Agent": f"castle-steward-engine/{self._running_version}"},
+            headers={"User-Agent": f"castle-steward-engine/{engine_version()}"},
         )
         response = self._read_url(req, label="Wheel download", timeout=300.0)
         assert response is not None  # A wheel request has no conditional headers.
@@ -253,20 +257,39 @@ class Updater:
         with tempfile.TemporaryDirectory(prefix="stew-engine-update-") as tmp_dir:
             wheel_path = Path(tmp_dir) / release.asset_name
             wheel_path.write_bytes(data)
-            installed = ensure_installed(self._install_root, wheel_path=wheel_path)
-            if installed != release.version:
-                self._rejected_version = release.version
+            installed = ensure_installed(
+                self._install_root, wheel_path=wheel_path, extra_wheel=extra_wheel
+            )
+            if installed != target:
+                self._rejected_version = target
                 raise EngineError(
-                    f"Wheel {release.asset_name} installed {installed!r}, "
-                    f"expected {release.version!r}"
+                    f"Wheel {release.asset_name} installed {installed!r}, expected {target!r}"
                 )
 
     def _is_skipped_target(self, target: str) -> bool:
+        if target in (self._running_version, self._rejected_version):
+            return True
         previous = read_link_version(self._install_root, "previous")
-        return target in (self._running_version, previous, self._rejected_version)
+        return previous is not None and split_env_id(target)[0] == split_env_id(previous)[0]
+
+    def _current_changed(self, target: str) -> bool:
+        current = read_link_version(self._install_root, "current")
+        if current == self._running_version:
+            return False
+        self._pending_target = self._pending_epoch = None
+        self._supervisor.clear_drain()
+        logger.info(
+            "Deferring auto-upgrade to %s: active version is %s (running %s)",
+            target,
+            current,
+            self._running_version,
+        )
+        return True
 
     def _stage_release(self, release: ReleaseInfo) -> None:
-        target = release.version
+        target = env_id_for_release(release.version, self._running_version)
+        if self._current_changed(target):
+            return
         if self._rejected_version is not None and target != self._rejected_version:
             self._rejected_version = None
         if self._is_skipped_target(target):
@@ -274,7 +297,7 @@ class Updater:
             self._supervisor.clear_drain()
             return
         if not version_python(self._install_root, target).is_file():
-            self._download_and_install(release)
+            self._download_and_install(release, target)
         target_epoch = installed_schema_epoch(self._install_root, target)
         if target_epoch < SCHEMA_EPOCH:
             logger.error(
@@ -312,6 +335,8 @@ class Updater:
         target, epoch = self._pending_target, self._pending_epoch
         if target is None or epoch is None:
             return False
+        if self._current_changed(target):
+            return False
         if self._is_skipped_target(target):
             self._pending_target = self._pending_epoch = None
             self._supervisor.clear_drain()
@@ -320,10 +345,14 @@ class Updater:
             logger.info("Deferring upgrade to %s while an active review session is open", target)
             return False
 
-        def _activate() -> None:
-            activate_version(self._install_root, target)
-
-        if not self._supervisor.cutover(_activate, require_idle=epoch > SCHEMA_EPOCH):
+        if not self._supervisor.cutover(
+            lambda: (
+                activate_version(self._install_root, target, expected_current=self._running_version)
+                is not None
+            ),
+            require_idle=epoch > SCHEMA_EPOCH,
+        ):
+            self._current_changed(target)
             return False
 
         self._pending_target = self._pending_epoch = None

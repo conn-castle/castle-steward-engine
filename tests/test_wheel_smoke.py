@@ -1,4 +1,4 @@
-"""End-to-end packaged wheel smoke test: install.sh, CLI, HTTP/UI, and N -> N+1 auto-update."""
+"""End-to-end packaged wheel smoke test: install.sh, optional extra wheel, and auto-update."""
 
 from __future__ import annotations
 
@@ -42,7 +42,8 @@ class St(BaseModel):
 
 def _rec(s: St, j: JobInfo) -> dict[str, object]:
     (j.artifacts_dir / "runner.json").write_text(json.dumps({
-        "version": engine_version(), "prefix": str(Path(sys.prefix).resolve()), "answer": s.answer,
+        "tag": __TAG__, "version": engine_version(),
+        "prefix": str(Path(sys.prefix).resolve()), "answer": s.answer,
     }))
     return {}
 
@@ -64,7 +65,7 @@ _g.wait(
     "ask", ask=_ask, then=_answer,
 ).step("rec", _rec).entry("ask").edge("ask", "rec").edge("rec", END)
 WORKFLOW = Workflow(
-    name="smoke-wait", input=In, state=St, graph=_g,
+    name=__WF_NAME__, input=In, state=St, graph=_g,
     label=lambda i: JobLabel(group="smoke", title=i.name),
 )
 """
@@ -94,14 +95,32 @@ def _single_wheel(directory: Path) -> tuple[Path, str, str]:
     return whl, _inspect_wheel(whl)[0], hashlib.sha256(whl.read_bytes()).hexdigest()
 
 
-def _write_smoke_plugin(plugin_dir: Path) -> None:
-    di = plugin_dir / "smoke_wf-0.1.0.dist-info"
-    di.mkdir(parents=True)
-    (di / "METADATA").write_text("Metadata-Version: 2.1\nName: smoke-wf\nVersion: 0.1.0\n")
-    (di / "entry_points.txt").write_text(
-        "[castle_steward_engine.workflows]\nsmoke-wait = smoke_wf:WORKFLOW\n"
+def _build_extra_wheel(
+    dest: Path,
+    *,
+    env: dict[str, str],
+    tag: str = "v1",
+    wf_name: str = "smoke-wait",
+    deps: tuple[str, ...] = ("castle-steward-engine", "pydantic>=2.0"),
+) -> Path:
+    src, out = dest / "src", dest / "dist"
+    src.mkdir(parents=True, exist_ok=True)
+    plugin = _SMOKE_PLUGIN_PY.replace("__TAG__", repr(tag)).replace("__WF_NAME__", repr(wf_name))
+    (src / "smoke_wf.py").write_text(plugin, encoding="utf-8")
+    deps_toml = ", ".join(json.dumps(d) for d in deps)
+    (src / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["setuptools>=68"]\nbuild-backend = "setuptools.build_meta"\n'
+        '[project]\nname = "smoke-wf"\nversion = "0.1.0"\n'
+        f"dependencies = [{deps_toml}]\n"
+        '[project.entry-points."castle_steward_engine.workflows"]\n'
+        f'{json.dumps(wf_name)} = "smoke_wf:WORKFLOW"\n'
+        '[tool.setuptools]\npy-modules = ["smoke_wf"]\n',
+        encoding="utf-8",
     )
-    (plugin_dir / "smoke_wf.py").write_text(_SMOKE_PLUGIN_PY, encoding="utf-8")
+    _run(["uv", "build", "--wheel", "--out-dir", str(out), str(src)], env=env)
+    wheels = sorted(out.glob("*.whl"))
+    assert len(wheels) == 1
+    return wheels[0]
 
 
 def _wait_health(base: str, proc: subprocess.Popen[Any], log: Path) -> dict[str, Any]:
@@ -128,15 +147,22 @@ def _wait_phase(base: str, job_id: str, expected: str) -> dict[str, Any]:
     pytest.fail(f"job {job_id} did not reach {expected!r}; last={last!r}")
 
 
+def _start_wait_job(base: str, name: str) -> tuple[str, str]:
+    st, raw = _http("POST", f"{base}/api/jobs", {"workflow": "smoke-wait", "input": {"name": name}})
+    assert st == 201
+    jid = json.loads(raw)["job_id"]
+    return jid, _wait_phase(base, jid, "waiting")["pending_waits"][0]["wait_id"]
+
+
+def _reply_wait(base: str, jid: str, wid: str, text: str) -> None:
+    reply = {"value": {"answers": [{"text": text}]}}
+    assert _http("POST", f"{base}/api/jobs/{jid}/waits/{wid}/reply", reply)[0] == 200
+
+
 def _submit_review(base: str, target: Path) -> None:
     """Submit through the installed tool and verify the workflow received the verdict."""
-    st, raw = _http(
-        "POST", f"{base}/api/jobs", {"workflow": "smoke-wait", "input": {"name": str(target)}}
-    )
-    assert st == 201
-    job_id = json.loads(raw)["job_id"]
+    job_id, wait_id = _start_wait_job(base, str(target))
     job_url = f"{base}/api/jobs/{job_id}"
-    wait_id = _wait_phase(base, job_id, "waiting")["pending_waits"][0]["wait_id"]
     url = json.loads(_http("POST", f"{job_url}/waits/{wait_id}/open-review", {})[1])["url"]
     if target.suffix == ".html":
         # The HTML overlay embeds its per-session submission endpoint in the page.
@@ -160,12 +186,11 @@ def test_packaged_wheel_install_script_cli_and_cross_version_auto_update(tmp_pat
     whl_n1, ver_n1, sha_n1 = _single_wheel(Path(next_dir_raw).resolve())
     assert ver_n != ver_n1
 
-    home, xdg, work, tmp_dir, plugin_dir = (
-        tmp_path / n for n in ("home", "xdg", "work", "tmp", "plugin")
+    home, xdg, work, tmp_dir, extras = (
+        tmp_path / n for n in ("home", "xdg", "work", "tmp", "extras")
     )
     for d in (home, xdg, work, tmp_dir):
         d.mkdir()
-    _write_smoke_plugin(plugin_dir)
     # Both tools must work even when the service points at broken external copies.
     stale = tmp_path / "stale-skills"
     for kind, script in (("code", "code_review.py"), ("html", "html_review.mjs")):
@@ -188,13 +213,15 @@ def test_packaged_wheel_install_script_cli_and_cross_version_auto_update(tmp_pat
     _run(["sh", install_sh], env=env, cwd=work)  # idempotent re-run
 
     launcher = str(home / ".local/bin/stew-engine")
-    ver_out = json.loads(_run([launcher, "version"], env=env, cwd=work))
+
+    def _cli(*args: str) -> Any:
+        return json.loads(_run([launcher, *args], env=env, cwd=work))
+
+    ver_out = _cli("version")
     assert ver_out["version"] == ver_n and ver_out["install_root"] == str(install_root)
     pyproject = tomllib.loads((_REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     expected = set(pyproject["project"]["entry-points"]["castle_steward_engine.workflows"])
-    assert {
-        w["name"] for w in json.loads(_run([launcher, "workflows"], env=env, cwd=work))
-    } >= expected
+    assert {w["name"] for w in _cli("workflows")} >= expected
     venv_py = str(install_root / "versions" / ver_n / "venv/bin/python")
     rubric = _run(
         [
@@ -210,6 +237,32 @@ def test_packaged_wheel_install_script_cli_and_cross_version_auto_update(tmp_pat
     )
     assert rubric.startswith("# pr-retrospective") and not rubric.startswith("---")
 
+    # Install locally built extra wheel on N, delete source, and verify bad wheels fail safely.
+    w_v1 = _build_extra_wheel(extras / "v1", env=env, tag="v1")
+    env_v1 = _cli("update", "--extra-wheel", str(w_v1))["version"]
+    assert env_v1.startswith(f"{ver_n}+extra+")
+    w_v1.unlink()
+    assert {w["name"] for w in _cli("workflows")} >= expected | {"smoke-wait"}
+    bad_whl = extras / "corrupt-0.1.0-py3-none-any.whl"
+    bad_whl.write_text("not a zip", encoding="utf-8")
+    for bad in (
+        bad_whl,
+        whl_n1,
+        _build_extra_wheel(extras / "bad_dep", env=env, deps=("pydantic<2.0",)),
+        _build_extra_wheel(extras / "dup_wf", env=env, wf_name="code"),
+    ):
+        res = subprocess.run(
+            [launcher, "update", "--extra-wheel", str(bad)],
+            env=env,
+            cwd=work,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 1 and json.loads(res.stderr)["error"] == "EngineError"
+    assert (install_root / "current").readlink() == Path(f"versions/{env_v1}")
+    assert not [p for p in (install_root / "versions").iterdir() if p.name.startswith(".staging")]
+
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = int(sock.getsockname()[1])
@@ -218,7 +271,6 @@ def test_packaged_wheel_install_script_cli_and_cross_version_auto_update(tmp_pat
     rel_srv.publish(ver_n, whl_n, sha_n)
     serve_env = {
         **env,
-        "PYTHONPATH": str(plugin_dir),
         "STEW_ENGINE_SERVE_RELEASE_URL": f"{rel_srv.base_url}/releases/latest",
         "STEW_ENGINE_SERVE_UPDATE_INTERVAL_SECONDS": "0.2",
         "STEW_ENGINE_SERVE_POLL_INTERVAL_SECONDS": "0.05",
@@ -244,49 +296,57 @@ def test_packaged_wheel_install_script_cli_and_cross_version_auto_update(tmp_pat
 
     proc: subprocess.Popen[Any] | None = None
     try:
-        log_n = tmp_path / "serve-n.log"
-        proc = _start_serve(log_n)
-        health_n = _wait_health(base, proc, log_n)
-        assert health_n["version"] == ver_n and health_n["draining_for"] is None
+        log_v1 = tmp_path / "serve-v1.log"
+        proc = _start_serve(log_v1)
+        health_v1 = _wait_health(base, proc, log_v1)
+        assert health_v1["version"] == env_v1 and health_v1["draining_for"] is None
         status, body = _http("GET", f"{base}/")
         assert status == 200 and "<html" in body.lower()
         assert _http("GET", f"{base}/api/workflows")[0] == 200
         assert _http("GET", f"{base}/api/jobs")[0] == 200
 
-        st_a, raw_a = _http(
-            "POST", f"{base}/api/jobs", {"workflow": "smoke-wait", "input": {"name": "a"}}
-        )
-        assert st_a == 201
-        job_a = json.loads(raw_a)["job_id"]
-        wait_a = _wait_phase(base, job_a, "waiting")["pending_waits"][0]["wait_id"]
+        job_a, wait_a = _start_wait_job(base, "a")
 
         deadline = time.monotonic() + 5.0
         while rel_srv.not_modified_count < 1 and time.monotonic() < deadline:
             time.sleep(0.05)
         assert rel_srv.not_modified_count >= 1
 
+        # Same-version extra wheel with changed content: old wait stays on v1, new job uses v2.
+        w_v2 = _build_extra_wheel(extras / "v2", env=env, tag="v2")
+        assert w_v2.name == w_v1.name
+        fp_v2 = hashlib.sha256(w_v2.read_bytes()).hexdigest()[:12]
+        env_v2 = _cli("update", "--extra-wheel", str(w_v2))["version"]
+        assert env_v2 == f"{ver_n}+extra+{fp_v2}" and env_v2 != env_v1
+        w_v2.unlink()
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=15.0) == 0, log_v1.read_text(errors="replace")
+
+        log_v2 = tmp_path / "serve-v2.log"
+        proc = _start_serve(log_v2)
+        health_v2 = _wait_health(base, proc, log_v2)
+        assert health_v2["version"] == env_v2 and health_v2["draining_for"] is None
+        job_b, wait_b = _start_wait_job(base, "b")
+        _reply_wait(base, job_a, wait_a, "from-a")
+        _wait_phase(base, job_a, "completed")
+
+        # Automatic N -> N+1 carries forward the deleted v2 wheel and prunes env_v1.
+        env_n1 = f"{ver_n1}+extra+{fp_v2}"
         rel_srv.publish(ver_n1, whl_n1, sha_n1)
-        assert proc.wait(timeout=60.0) == 75, log_n.read_text(errors="replace")
-        assert (install_root / "current").readlink() == Path(f"versions/{ver_n1}")
-        assert (install_root / "previous").readlink() == Path(f"versions/{ver_n}")
+        assert proc.wait(timeout=60.0) == 75, log_v2.read_text(errors="replace")
+        assert (install_root / "current").readlink() == Path(f"versions/{env_n1}")
+        assert (install_root / "previous").readlink() == Path(f"versions/{env_v2}")
+        assert not (install_root / "versions" / env_v1).exists()
 
         log_n1 = tmp_path / "serve-n1.log"
         proc = _start_serve(log_n1)
         health_n1 = _wait_health(base, proc, log_n1)
-        assert health_n1["version"] == ver_n1 and health_n1["draining_for"] is None
+        assert health_n1["version"] == env_n1 and health_n1["draining_for"] is None
+        job_c, wait_c = _start_wait_job(base, "c")
 
-        st_b, raw_b = _http(
-            "POST", f"{base}/api/jobs", {"workflow": "smoke-wait", "input": {"name": "b"}}
-        )
-        assert st_b == 201
-        job_b = json.loads(raw_b)["job_id"]
-        wait_b = _wait_phase(base, job_b, "waiting")["pending_waits"][0]["wait_id"]
-
-        for jid, wid, text in ((job_a, wait_a, "from-a"), (job_b, wait_b, "from-b")):
-            reply = {"value": {"answers": [{"text": text}]}}
-            assert _http("POST", f"{base}/api/jobs/{jid}/waits/{wid}/reply", reply)[0] == 200
-        _wait_phase(base, job_a, "completed")
-        _wait_phase(base, job_b, "completed")
+        for jid, wid, text in ((job_b, wait_b, "from-b"), (job_c, wait_c, "from-c")):
+            _reply_wait(base, jid, wid, text)
+            _wait_phase(base, jid, "completed")
 
         patch = work / "smoke.patch"
         patch.write_text("--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-1\n+2\n")
@@ -295,16 +355,45 @@ def test_packaged_wheel_install_script_cli_and_cross_version_auto_update(tmp_pat
         page.write_text("<html><head></head><body><h1>Smoke</h1></body></html>")
         _submit_review(base, page)
 
-        for jid, ver, ans in ((job_a, ver_n, "from-a"), (job_b, ver_n1, "from-b")):
+        for jid, eid, tag, ver, ans in (
+            (job_a, env_v1, "v1", ver_n, "from-a"),
+            (job_b, env_v2, "v2", ver_n, "from-b"),
+            (job_c, env_n1, "v2", ver_n1, "from-c"),
+        ):
             info = json.loads(_http("GET", f"{base}/api/jobs/{jid}/artifacts/runner.json")[1])
             assert info == {
+                "tag": tag,
                 "version": ver,
-                "prefix": str((install_root / "versions" / ver / "venv").resolve()),
+                "prefix": str((install_root / "versions" / eid / "venv").resolve()),
                 "answer": ans,
             }
 
         proc.send_signal(signal.SIGTERM)
         assert proc.wait(timeout=15.0) == 0, log_n1.read_text(errors="replace")
+        assert _cli("rollback")["version"] == env_v2
+        assert _cli("update", "--wheel", str(whl_n1))["version"] == env_n1
+        next((install_root / "versions" / env_n1 / "extra-wheel").glob("*.whl")).unlink()
+        missing = subprocess.run(
+            [launcher, "update", "--wheel", str(whl_n)],
+            env=env,
+            cwd=work,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert missing.returncode == 1 and json.loads(missing.stderr)["error"] == "EngineError"
+        # Re-supplying wheels repairs missing engine-wheel and missing/corrupt extra-wheel caches.
+        w_v2_cached = next((install_root / "versions" / env_v2 / "extra-wheel").glob("*.whl"))
+        next((install_root / "versions" / env_n1 / "engine-wheel").glob("*.whl")).unlink()
+        assert (
+            _cli("update", "--wheel", str(whl_n1), "--extra-wheel", str(w_v2_cached))["version"]
+            == env_n1
+        )
+        next((install_root / "versions" / env_n1 / "extra-wheel").glob("*.whl")).write_bytes(b"bad")
+        assert _cli("update", "--extra-wheel", str(w_v2_cached))["version"] == env_n1
+        assert _cli("update", "--wheel", str(whl_n1))["version"] == env_n1
+        assert _cli("update", "--clear-extra-wheel")["version"] == ver_n1
+        assert "smoke-wait" not in {w["name"] for w in _cli("workflows")}
     finally:
         rel_srv.close()
         if proc is not None and proc.poll() is None:
