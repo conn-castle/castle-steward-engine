@@ -6,7 +6,7 @@ import logging
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from functools import cached_property
+from functools import cached_property, partial
 from pathlib import Path
 from threading import Lock
 from typing import Any, Literal, NoReturn
@@ -49,7 +49,7 @@ from castle_steward_engine.status import (
     TurnStatus,
 )
 from castle_steward_engine.store import JobRecord, SessionRecord, Store, TurnRecord, utc_now
-from castle_steward_engine.workflow import AgentNode, NodeSummary, Turn, Workflow
+from castle_steward_engine.workflow import AgentNode, NodeSummary, SandboxMode, Turn, Workflow
 
 logger = logging.getLogger(__name__)
 
@@ -863,7 +863,9 @@ def _launch_turn_invocation(
             context.job_id, turn_record.al_handle, turn_record.turn_key, turn_record.attempt
         ):
             mcp_config = SessionDir(store.session_dir(session.session_id)).write_mcp_config()
-            return agent_layer.start(
+            sandbox = SandboxMode(session.sandbox)
+            start = partial(
+                agent_layer.start,
                 session.workdir_path,
                 reservation_handle=turn_record.al_handle,
                 invocation_id=turn_record.al_invocation_id,
@@ -872,8 +874,8 @@ def _launch_turn_invocation(
                 mcp_config=mcp_config,
                 role=node.role.name,
                 allowed_skills=session.allowed_skills,
-                sandbox=session.sandbox,
             )
+            return start(sandbox=sandbox) if sandbox != SandboxMode.HOST else start()
         return agent_layer.continue_session(
             session.workdir_path,
             handle=turn_record.al_handle,

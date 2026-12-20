@@ -27,6 +27,7 @@ from castle_steward_engine import (
     JobNotFoundError,
     JobStateError,
     Phase,
+    SandboxMode,
     SchemaVersionError,
     waits,
 )
@@ -42,6 +43,7 @@ from castle_steward_engine.status import DesiredState, TurnStatus, parse_checkpo
 from castle_steward_engine.store import (
     METADATA,
     SQLITE_BUSY_TIMEOUT_SECONDS,
+    SessionRecord,
     Store,
     TurnRecord,
     create_sqlite_engine,
@@ -141,6 +143,7 @@ def test_populated_prior_revision_migrates_to_head_and_enforces_epoch(
         assert store.list_waits(job_id) == []
         sess = store.get_session(job_id, "s0")
         assert sess is not None and sess.sandbox == "host"
+        assert SessionRecord(**sess.model_dump(exclude={"sandbox"})).sandbox is SandboxMode.HOST
     finally:
         store.close()
 

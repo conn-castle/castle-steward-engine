@@ -213,7 +213,7 @@ class SessionRecord(_StoreBase, table=True):
     agent_json: str
     workdir: str
     allowed_skills_json: str | None = None
-    sandbox: SandboxMode = Field(sa_type=AutoString)
+    sandbox: SandboxMode = Field(default=SandboxMode.HOST, sa_type=AutoString)
     created_at: str
 
     @property

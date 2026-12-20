@@ -400,6 +400,13 @@ def test_crash_recovery_all_boundaries_and_immutable_session_id(tmp_path: Path) 
     counts["decide"] = 0
     wf_e = _make_workflow(workdir=tmp_path, lead_skills=(), finish_skills=None)
     al_e = FakeAgentLayer({"demo": wf_e}, handler)
+    orig_start = al_e.start
+
+    def _host_only_start(*a: Any, **kw: Any) -> Any:
+        assert "sandbox" not in kw
+        return orig_start(*a, **kw)
+
+    al_e.start = _host_only_start  # type: ignore[method-assign]
     with Engine(state_dir=tmp_path / "e", agent_layer=al_e, workflows={"demo": wf_e}) as e:
         j_e = e.start("demo", {"items": ["a"]}).job_id
         with pytest.raises(TurnFailedError):
