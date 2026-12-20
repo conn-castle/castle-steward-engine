@@ -39,6 +39,7 @@ from castle_steward_engine import (
     QuotaReading,
     QuotaSnapshot,
     Role,
+    SandboxMode,
     StaleWaitError,
     Turn,
     TurnFailedError,
@@ -80,6 +81,8 @@ def _make_workflow(
     workdir: Path | None = None,
     lead_skills: tuple[str, ...] | None = None,
     finish_skills: tuple[str, ...] | None = None,
+    lead_sandbox: SandboxMode = SandboxMode.HOST,
+    finish_sandbox: SandboxMode = SandboxMode.HOST,
 ) -> Workflow:
     g: Graph[DemoState] = Graph()
 
@@ -99,6 +102,7 @@ def _make_workflow(
             agent=SPEC,
             workdir=workdir,
             allowed_skills=lead_skills,
+            sandbox=lead_sandbox,
         ),
         then=lambda _s, r: {"note": r.note},
     )
@@ -138,6 +142,7 @@ def _make_workflow(
             agent=SPEC,
             workdir=workdir,
             allowed_skills=finish_skills,
+            sandbox=finish_sandbox,
         ),
         then=lambda _s, r: {"summary": r.summary},
     )
@@ -296,7 +301,11 @@ def test_errors_nudge_empty_fanout_and_missing_workdir(tmp_path: Path) -> None:
 
 def test_crash_recovery_all_boundaries_and_immutable_session_id(tmp_path: Path) -> None:
     wf = _make_workflow(
-        workdir=tmp_path, lead_skills=("alpha", "beta"), finish_skills=("beta", "alpha")
+        workdir=tmp_path,
+        lead_skills=("alpha", "beta"),
+        finish_skills=("beta", "alpha"),
+        lead_sandbox=SandboxMode.ISOLATED,
+        finish_sandbox=SandboxMode.ISOLATED,
     )
     counts = {"decide": 0, "finish": 0}
     flags = {"pre": True, "after_start": True, "on_wait": True, "after_cont": True}
@@ -360,6 +369,8 @@ def test_crash_recovery_all_boundaries_and_immutable_session_id(tmp_path: Path) 
             eng.run(jid)
         sess1 = eng.store.get_session(jid, "lead")
         assert sess1 is not None and not al.adopted
+        with pytest.raises(ValidationError, match="sandbox"):
+            AgentSpec.model_validate_json(sess1.agent_json)
 
         with pytest.raises(TurnFailedError):
             eng.run(jid)
@@ -386,6 +397,9 @@ def test_crash_recovery_all_boundaries_and_immutable_session_id(tmp_path: Path) 
         assert st.phase == "completed" and counts["finish"] == 2 and len(al.adopted) == 2
         lead_calls = [(c.is_continue, c.allowed_skills) for c in al.calls if c.role == "lead"]
         assert lead_calls[:2] == [(False, ("alpha", "beta")), (False, ("alpha", "beta"))]
+        assert {(c.role, c.sandbox) for c in al.calls} == {("lead", "isolated"), ("worker", "host")}
+        ws = eng.store.get_session(jid, "w-a")
+        assert ws is not None and AgentSpec.model_validate_json(ws.agent_json) == SPEC
 
     counts["decide"] = 0
     wf_e = _make_workflow(workdir=tmp_path, lead_skills=(), finish_skills=None)
@@ -398,13 +412,20 @@ def test_crash_recovery_all_boundaries_and_immutable_session_id(tmp_path: Path) 
         assert e.run(j_e).phase == "completed"
     e_calls = [(c.is_continue, c.allowed_skills) for c in al_e.calls if c.role == "lead"]
     assert e_calls == [(False, ()), (False, ()), (True, None)]
-    wf_d = _make_workflow(workdir=tmp_path, lead_skills=("a",), finish_skills=())
-    al_d = FakeAgentLayer({"demo": wf_d}, handler)
-    with Engine(state_dir=tmp_path / "d", agent_layer=al_d, workflows={"demo": wf_d}) as eng:
-        jid_d = eng.start("demo", {"items": ["a"]}).job_id
-        eng.reply(jid_d, eng.run(jid_d).pending_waits[0].wait_id, {"answers": [{"choice": "yes"}]})
-        with pytest.raises(EngineError, match="allowed_skills"):
-            eng.run(jid_d)
+    for match, wf_kw in (
+        ("allowed_skills", {"lead_skills": ("a",), "finish_skills": ()}),
+        ("uses sandbox isolated", {"lead_sandbox": SandboxMode.ISOLATED}),
+        ("uses sandbox host", {"finish_sandbox": SandboxMode.ISOLATED}),
+    ):
+        wf_d = _make_workflow(workdir=tmp_path, **wf_kw)
+        al_d = FakeAgentLayer({"demo": wf_d}, handler)
+        with Engine(state_dir=tmp_path / match, agent_layer=al_d, workflows={"demo": wf_d}) as eng:
+            jid_d = eng.start("demo", {"items": ["a"]}).job_id
+            eng.reply(
+                jid_d, eng.run(jid_d).pending_waits[0].wait_id, {"answers": [{"choice": "yes"}]}
+            )
+            with pytest.raises(EngineError, match=match):
+                eng.run(jid_d)
 
 
 def test_pause_drain_unanswered_wait_and_nonblocking_inspect(tmp_path: Path) -> None:

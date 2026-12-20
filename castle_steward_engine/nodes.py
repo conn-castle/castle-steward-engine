@@ -342,6 +342,7 @@ def _resolve_initial_turn(context: RunContext, node: AgentNode, state: Any, task
             agent=session.agent,
             workdir=session.workdir_path,
             allowed_skills=session.allowed_skills,
+            sandbox=session.sandbox,
         )
 
     raw_turn = node.ask(state)

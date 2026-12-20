@@ -21,6 +21,7 @@ from castle_steward_engine import (
     NoProviderConversationError,
     QuotaReading,
     QuotaSnapshot,
+    SandboxMode,
     TurnUsage,
     WaitDetachedError,
     resolve_agent,
@@ -99,6 +100,8 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
         (0, {"handle": "h1", "invocation_id": "inv1", "state": "running"}),
         (0, {"handle": "h2", "invocation_id": "inv_s0", "state": "running"}),
         (0, {"handle": "h3", "invocation_id": "inv_s1", "state": "running"}),
+        (0, {"handle": "h4", "invocation_id": "inv_iso", "state": "running"}),
+        (1, {}),  # Agent Layer without --sandbox support rejects the launch
         (0, {"handle": "h1", "invocation_id": "inv2", "state": "reserved"}),
         (82, {}),  # continue already started -> inspect by reservation_id
         (0, {"handle": "h1", "invocation_id": "inv2", "state": "running"}),
@@ -199,7 +202,7 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
     started = al.start(tmp_path, **start_kw)
     start_cmd = calls[-2]
     assert start_cmd[:4] == ["al", "-q", "dispatch", "start"]
-    assert "--no-skills" not in start_cmd and "--allow-skill" not in start_cmd
+    assert not {"--no-skills", "--allow-skill", "--sandbox"} & set(start_cmd)
     max_depth_idx = start_cmd.index("--max-depth")
     assert start_cmd[max_depth_idx : max_depth_idx + 2] == ["--max-depth", "2"]
     assert started.invocation_id == "inv1" and calls[-1][-2:] == ["inspect", "inv1"]
@@ -209,6 +212,10 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
     idx = calls[-1].index("--allow-skill")
     expected_flags = ["--allow-skill", "alpha", "--allow-skill", "beta"]
     assert "--no-skills" not in calls[-1] and calls[-1][idx : idx + 4] == expected_flags
+    al.start(tmp_path, **start_kw, sandbox=SandboxMode.ISOLATED)
+    assert calls[-1][-2:] == ["--sandbox", "isolated"]
+    with pytest.raises(AgentLayerError):
+        al.start(tmp_path, **start_kw, sandbox=SandboxMode.ISOLATED)
     cres = al.reserve_continue(tmp_path, "h1")
     cont = al.continue_session(
         tmp_path, handle="h1", reservation_id=cres.invocation_id, prompt_file=tmp_path / "p.md"

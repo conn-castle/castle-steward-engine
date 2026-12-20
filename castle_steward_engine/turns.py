@@ -6,7 +6,7 @@ import logging
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from functools import cached_property
+from functools import cached_property, partial
 from pathlib import Path
 from threading import Lock
 from typing import Any, Literal, NoReturn
@@ -49,7 +49,7 @@ from castle_steward_engine.status import (
     TurnStatus,
 )
 from castle_steward_engine.store import JobRecord, SessionRecord, Store, TurnRecord, utc_now
-from castle_steward_engine.workflow import AgentNode, NodeSummary, Turn, Workflow
+from castle_steward_engine.workflow import AgentNode, NodeSummary, SandboxMode, Turn, Workflow
 
 logger = logging.getLogger(__name__)
 
@@ -146,6 +146,11 @@ def _check_session_match(session: SessionRecord, node: AgentNode, turn: Turn) ->
         raise EngineError(
             f"Session {session.session_name!r} uses allowed_skills={session.allowed_skills!r}, "
             f"cannot switch to {turn.allowed_skills!r}"
+        )
+    if turn.sandbox != session.sandbox:
+        raise EngineError(
+            f"Session {session.session_name!r} uses sandbox {session.sandbox}, "
+            f"cannot switch to {turn.sandbox}"
         )
     if session.role_name != node.role.name:
         raise EngineError(
@@ -608,7 +613,7 @@ def _reserve_new_session(
         session_id=session_id,
         role_name=node.role.name,
         al_handle=reservation.handle,
-        agent_json=turn.agent.model_dump_json(),
+        agent_json=SessionRecord.encode_agent(turn.agent, turn.sandbox),
         workdir=str(turn.workdir),
         allowed_skills_json=SessionRecord.encode_allowed_skills(turn.allowed_skills),
         created_at=now,
@@ -857,7 +862,9 @@ def _launch_turn_invocation(
             context.job_id, turn_record.al_handle, turn_record.turn_key, turn_record.attempt
         ):
             mcp_config = SessionDir(store.session_dir(session.session_id)).write_mcp_config()
-            return agent_layer.start(
+            sandbox = session.sandbox
+            start = partial(
+                agent_layer.start,
                 session.workdir_path,
                 reservation_handle=turn_record.al_handle,
                 invocation_id=turn_record.al_invocation_id,
@@ -867,6 +874,7 @@ def _launch_turn_invocation(
                 role=node.role.name,
                 allowed_skills=session.allowed_skills,
             )
+            return start(sandbox=sandbox) if sandbox != SandboxMode.HOST else start()
         return agent_layer.continue_session(
             session.workdir_path,
             handle=turn_record.al_handle,

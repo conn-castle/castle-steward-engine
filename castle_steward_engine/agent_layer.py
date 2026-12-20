@@ -33,6 +33,7 @@ from castle_steward_engine.workflow import (
     AvailableAgent,
     QuotaReading,
     QuotaSnapshot,
+    SandboxMode,
 )
 
 DEFAULT_AGENT_LAYER_EXECUTABLE = "al"
@@ -112,6 +113,7 @@ class AgentLayerClient(Protocol):
         mcp_config: Path,
         role: str,
         allowed_skills: tuple[str, ...] | None = None,
+        sandbox: SandboxMode = SandboxMode.HOST,
     ) -> DispatchResult: ...
 
     def reserve_continue(self, workdir: Path, handle: str) -> DispatchResult: ...
@@ -568,6 +570,7 @@ class AgentLayer:
         mcp_config: Path,
         role: str,
         allowed_skills: tuple[str, ...] | None = None,
+        sandbox: SandboxMode = SandboxMode.HOST,
     ) -> DispatchResult:
         args = [
             "dispatch",
@@ -595,6 +598,8 @@ class AgentLayer:
             else:
                 for skill in allowed_skills:
                     args.extend(["--allow-skill", skill])
+        if sandbox != SandboxMode.HOST:
+            args.extend(["--sandbox", sandbox])
         proc = self._run(
             args, workdir=workdir, allow_exit_codes=(EXIT_RESERVATION_ALREADY_STARTED,)
         )

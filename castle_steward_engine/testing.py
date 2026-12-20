@@ -37,6 +37,7 @@ from castle_steward_engine.workflow import (
     AgentSpec,
     AvailableAgent,
     QuotaSnapshot,
+    SandboxMode,
     Workflow,
 )
 
@@ -68,6 +69,7 @@ class FakeCallRecord:
     prompt: str
     expects_check: str | None = None
     allowed_skills: tuple[str, ...] | None = None
+    sandbox: SandboxMode = SandboxMode.HOST
 
 
 @dataclass
@@ -96,6 +98,7 @@ class _SessionInfo:
     role: str
     agent: AgentSpec
     allowed_skills: tuple[str, ...] | None = None
+    sandbox: SandboxMode = SandboxMode.HOST
     provider_started: bool = False
     provider_acceptance_unknown: bool = False
 
@@ -200,6 +203,7 @@ class FakeAgentLayer:
         mcp_config: Path,
         role: str,
         allowed_skills: tuple[str, ...] | None = None,
+        sandbox: SandboxMode = SandboxMode.HOST,
     ) -> DispatchResult:
         with self._lock:
             if invocation_id in self._launched:
@@ -215,6 +219,7 @@ class FakeAgentLayer:
             role=role,
             agent=agent,
             allowed_skills=allowed_skills,
+            sandbox=sandbox,
         )
         with self._lock:
             self._sessions[reservation_handle] = info
@@ -317,6 +322,7 @@ class FakeAgentLayer:
                     is_continue=is_continue,
                     prompt=prompt,
                     allowed_skills=None if is_continue else info.allowed_skills,
+                    sandbox=info.sandbox,
                 )
             )
 

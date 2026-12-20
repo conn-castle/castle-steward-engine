@@ -6,6 +6,7 @@ import operator
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
+from enum import StrEnum
 from importlib.metadata import EntryPoint, entry_points
 from pathlib import Path
 from types import MappingProxyType
@@ -431,6 +432,13 @@ class Role:
         return fn
 
 
+class SandboxMode(StrEnum):
+    """Execution sandbox mode enforced by Agent Layer for an agent session."""
+
+    HOST = "host"
+    ISOLATED = "isolated"
+
+
 def validate_allowed_skills(skills: Sequence[str] | None) -> tuple[str, ...] | None:
     """Validate optional repository skill allowlist (tri-state: None, (), or non-empty unique)."""
     if skills is None:
@@ -463,6 +471,8 @@ class Turn:
     `allowed_skills` uses tri-state semantics on new sessions (`None` loads all repository skills,
     `()` disables all skills via `--no-skills`, and a non-empty tuple scopes via `--allow-skill`).
     On a continuation turn, `allowed_skills=None` inherits the existing session's skill scope.
+
+    `sandbox` is fixed when a session is created and must match on every continuation.
     """
 
     session: str
@@ -471,9 +481,11 @@ class Turn:
     agent: AgentSpec | None = None
     workdir: Path | None = None
     allowed_skills: tuple[str, ...] | None = None
+    sandbox: SandboxMode = SandboxMode.HOST
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "allowed_skills", validate_allowed_skills(self.allowed_skills))
+        object.__setattr__(self, "sandbox", SandboxMode(self.sandbox))
 
 
 class WaitGateVerdict(BaseModel):

@@ -64,7 +64,12 @@ from castle_steward_engine.status import (
 from castle_steward_engine.urls import normalize_device_url
 from castle_steward_engine.version import SCHEMA_EPOCH
 from castle_steward_engine.waits import parse_wait
-from castle_steward_engine.workflow import AgentSpec, Evaluation, validate_allowed_skills
+from castle_steward_engine.workflow import (
+    AgentSpec,
+    Evaluation,
+    SandboxMode,
+    validate_allowed_skills,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -197,6 +202,16 @@ class WaitRecord(_StoreBase, table=True):
     answered_at: str | None = None
 
 
+class _StoredSessionConfig(AgentSpec):
+    """Persisted `sessions.agent_json` payload.
+
+    Host sessions stay plain `AgentSpec` JSON; isolated sessions add `sandbox`, which pre-sandbox
+    engines reject via `AgentSpec`'s `extra="forbid"` instead of launching on the host.
+    """
+
+    sandbox: SandboxMode = SandboxMode.HOST
+
+
 class SessionRecord(_StoreBase, table=True):
     __tablename__ = "sessions"
 
@@ -210,9 +225,23 @@ class SessionRecord(_StoreBase, table=True):
     allowed_skills_json: str | None = None
     created_at: str
 
+    @staticmethod
+    def encode_agent(agent: AgentSpec, sandbox: SandboxMode = SandboxMode.HOST) -> str:
+        mode = SandboxMode(sandbox)
+        if mode == SandboxMode.HOST:
+            return agent.model_dump_json()
+        return _StoredSessionConfig(**agent.model_dump(), sandbox=mode).model_dump_json()
+
+    def _stored_config(self) -> _StoredSessionConfig:
+        return _StoredSessionConfig.model_validate_json(self.agent_json)
+
     @property
     def agent(self) -> AgentSpec:
-        return AgentSpec.model_validate_json(self.agent_json)
+        return AgentSpec.model_validate(self._stored_config().model_dump(exclude={"sandbox"}))
+
+    @property
+    def sandbox(self) -> SandboxMode:
+        return self._stored_config().sandbox
 
     @property
     def workdir_path(self) -> Path:
