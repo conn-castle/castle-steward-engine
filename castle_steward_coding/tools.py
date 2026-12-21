@@ -49,10 +49,14 @@ class _OpenFindingIdsContext(BaseModel):
     open_finding_ids: list[StrictStr]
 
 
-class _LineageContext(BaseModel):
+class _WorktreeContext(BaseModel):
     model_config = STRICT_CONTEXT_CONFIG
 
     checkout: NonBlankStr
+    base_branch: NonBlankStr | None = None
+
+
+class _LineageContext(_WorktreeContext):
     baseline: NonBlankStr
 
 
@@ -183,7 +187,7 @@ class ReviewResponseSubmission(BaseModel):
             label="finding",
         )
         if ctx.safe_worktree:
-            require_safe_worktree(Path(ctx.checkout))
+            require_safe_worktree(Path(ctx.checkout), ctx.base_branch)
         verify_commit_lineage(
             Path(ctx.checkout),
             baseline_sha=ctx.baseline,
@@ -221,7 +225,7 @@ class PrResolutionSubmission(BaseModel):
             label="PR comment",
         )
         checkout = Path(ctx.checkout)
-        require_safe_worktree(checkout)
+        require_safe_worktree(checkout, ctx.base_branch)
         verify_commit_lineage(checkout, baseline_sha=ctx.baseline, require_new_commit=False)
         return self
 
@@ -247,7 +251,7 @@ class HumanReviewResponse(BaseModel):
     @model_validator(mode="after")
     def _check_lineage(self, info: ValidationInfo) -> HumanReviewResponse:
         ctx = _validate_ctx(info, _LineageContext)
-        require_safe_worktree(Path(ctx.checkout))
+        require_safe_worktree(Path(ctx.checkout), ctx.base_branch)
         verify_commit_lineage(
             Path(ctx.checkout), baseline_sha=ctx.baseline, require_new_commit=False
         )

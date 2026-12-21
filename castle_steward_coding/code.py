@@ -117,7 +117,7 @@ def _resolve_config(
     )
     checkout = github.verify_checkout_root(state.input.checkout)
     if isinstance(state, models.ShipState):
-        worktree.require_safe_worktree(checkout)
+        worktree.require_safe_worktree(checkout, state.base_branch)
         job.claim_target_path(checkout)
         job.sync_worktree_if_unsynced(checkout)
     available = checked_available_agents(checkout, job, config)
@@ -200,7 +200,7 @@ def _resolve_code_setup(
 ) -> dict[str, Any]:
     manual = state.input.manual_setup
     checkout, config, available = _resolve_config(state, job)
-    reused = not worktree.should_create_worktree(checkout)  # Also rejects a detached worktree.
+    reused = not worktree.should_create_worktree(checkout, state.base_branch)
     if manual is None:
         if require_mirror and reused:
             _require_ignored_mirror(checkout, config, job)
@@ -274,11 +274,12 @@ def _step_prepare_worktree(
     assert isinstance(state, models.CodeState)
     assert state.coordination is not None
     checkout = github.verify_checkout_root(state.input.checkout)
-    created = worktree.should_create_worktree(checkout)
+    created = worktree.should_create_worktree(checkout, state.base_branch)
     if created:
         checkout = worktree.create_linked_worktree(
             checkout,
             branch_name=state.coordination.branch_name,
+            base_branch=state.base_branch,
             job_id=job.job_id,
             claim_path=job.claim_target_path,
             claimed_path=job.claimed_target_path,
@@ -414,12 +415,13 @@ def _commit_turn(
 ) -> Turn:
     checkout = state.workdir
     if safe_worktree:
-        worktree.require_safe_worktree(checkout)
+        worktree.require_safe_worktree(checkout, state.base_branch)
     return Turn(
         session=session,
         prompt=prompt,
         context={
             "checkout": str(checkout),
+            "base_branch": state.base_branch,
             "baseline": state.head,
             "require_new_commit": require_new_commit,
             "safe_worktree": safe_worktree,
@@ -432,11 +434,15 @@ def _commit_turn(
 
 def _address_human_review_turn(state: models.CodeState) -> Turn:
     checkout = state.workdir
-    worktree.require_safe_worktree(checkout)
+    worktree.require_safe_worktree(checkout, state.base_branch)
     return Turn(
         session="coder",
         prompt=prompts.address_human_review_prompt(state),
-        context={"checkout": str(checkout), "baseline": state.head},
+        context={
+            "checkout": str(checkout),
+            "base_branch": state.base_branch,
+            "baseline": state.head,
+        },
         agent=state.coder_agent(),
         workdir=checkout,
         allowed_skills=setup_of(state).config.allowed_skills.coder,

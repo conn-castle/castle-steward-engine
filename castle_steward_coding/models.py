@@ -47,6 +47,7 @@ from castle_steward_coding.tools import (
     MergeGateDecision,
     TaskAssessment,
 )
+from castle_steward_coding.worktree import validate_base_branch
 from castle_steward_engine import (
     AgentSpec,
     AppendList,
@@ -261,9 +262,21 @@ class CodeInput(_WorkflowInput, _TaskInput):
     """Validated input accepted when starting a `code` or `code-and-ship` job."""
 
     manual_setup: ManualSetup | None = None
+    base_branch: NonBlankStr | None = None
+
+    @field_validator("base_branch", mode="before")
+    @classmethod
+    def _validate_base_branch(cls, value: object) -> object:
+        if value is not None:
+            if not isinstance(value, str):
+                raise ValueError("base_branch must be a string")
+            validate_base_branch(value)  # Before NonBlankStr strips whitespace.
+        return value
 
     @model_validator(mode="after")
     def _reject_manual_setup_conflicts(self) -> CodeInput:
+        if self.manual_setup and self.base_branch == self.manual_setup.assessment.branch_name:
+            raise ValueError("manual_setup assessment branch_name must differ from base_branch")
         overrides = {
             "orchestrator": self.orchestrator,
             "config.orchestrator": self.config.orchestrator if self.config else None,
@@ -626,6 +639,10 @@ class WorkflowState(BaseModel, ABC):
     def workdir(self) -> Path:
         """Checkout where this job's agents and Git commands run."""
         return self.input.checkout
+
+    @property
+    def base_branch(self) -> str | None:
+        return self.input.base_branch if isinstance(self.input, CodeInput) else None
 
     def is_manual_setup(self) -> bool:
         """True iff this job was started with an all-or-nothing `manual_setup` plan."""

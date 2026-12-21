@@ -1264,9 +1264,10 @@ def test_readiness_blocked_pending_transition_and_git_failure_validation(
         "_view_pr",
         lambda _c, _n=None, **_kw: coding_github._PrView.model_validate(base_pr),
     )
-    verified = verify_shipped_pr(repo, expected_head=sha, expected_pr=11)
+    verified = verify_shipped_pr(repo, expected_head=sha, expected_pr=11, expected_base="main")
     assert (verified.number, verified.head, verified.url) == (11, sha, base_pr["url"])
     for override, pattern in (
+        ({"baseRefName": "dev"}, "expected base_branch"),
         ({"isDraft": True}, "draft"),
         ({"state": "CLOSED"}, "expected OPEN"),
         ({"headRefOid": "0" * 40}, "does not match expected commit"),
@@ -1281,7 +1282,7 @@ def test_readiness_blocked_pending_transition_and_git_failure_validation(
             ),
         )
         with pytest.raises(ValueError, match=pattern):
-            verify_shipped_pr(repo, expected_head=sha, expected_pr=11)
+            verify_shipped_pr(repo, expected_head=sha, expected_pr=11, expected_base="main")
     monkeypatch.setattr(
         coding_github,
         "_view_pr",
@@ -1444,7 +1445,11 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
     assert f"Task:\n{code_item.task}\n\nCall `submit_code_review`" in rc
     assert str(tmp_path) not in rc
     ship_init = ship_pr_prompt(state)
-    assert "aaa" in ship_init
+    assert "aaa" in ship_init and "--base" not in ship_init
+    targeted = state.model_copy(
+        update={"input": CodeInput(task="t", checkout=tmp_path, base_branch="staging")}
+    )
+    assert "--base staging" in ship_pr_prompt(targeted)
     st_hcr = state.model_copy(
         update={
             "human_code_reviews": (
@@ -4840,15 +4845,16 @@ def test_ask_human_code_review_diff_scope_labels_and_alternate(tmp_path: Path) -
         assert w.diff.label == "Full Diff" and w.alternate_diff is None
 
 
+@pytest.mark.parametrize("base_branch", [None, "release/staging"])
 @pytest.mark.parametrize("crash_after_add", [False, True], ids=["before-add", "after-add"])
 def test_worktree_creation_from_dirty_main_and_merge_cleanup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, crash_after_add: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, crash_after_add: bool, base_branch: str | None
 ) -> None:
     repo, origin = _init_repo_with_origin(tmp_path, "main-dirty")
     pusher = tmp_path / "pusher"
     _git(tmp_path, "clone", str(origin), str(pusher))
     origin_head = _commit(pusher, "upstream.txt", "from-origin\n", "upstream")
-    _git(pusher, "push", "origin", "main")
+    _git(pusher, "push", "origin", f"HEAD:refs/heads/{base_branch or 'main'}")
 
     local_main_sha = _git(repo, "rev-parse", "HEAD")
     wip = {"README.md": "dirty wip\n", ".gitignore": "# no ignore\n", "wip.txt": "untracked\n"}
@@ -4857,7 +4863,11 @@ def test_worktree_creation_from_dirty_main_and_merge_cleanup(
 
     expected_wt = (repo / ".agent-layer/worktrees/feat-engine-owned-worktrees").resolve()
     gh_file = _install_fake_gh(
-        tmp_path / "gh-wt", monkeypatch, _gh_pr_state(41, headRefName="feat/engine-owned-worktrees")
+        tmp_path / "gh-wt",
+        monkeypatch,
+        _gh_pr_state(
+            41, headRefName="feat/engine-owned-worktrees", baseRefName=base_branch or "main"
+        ),
     )
     base = _make_coding_handler(repo, gh_file=gh_file, branch_name="feat/engine-owned-worktrees")
     seen_workdirs: list[tuple[str, Path]] = []
@@ -4887,7 +4897,9 @@ def test_worktree_creation_from_dirty_main_and_merge_cleanup(
     monkeypatch.setattr(al, "inspect_config", inspections)
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
         cfg = {"allow_unattended_merge": True, "require_human_code_review": True}
-        jid = eng.start("code-and-ship", _base_input(repo, config=cfg)).job_id
+        jid = eng.start(
+            "code-and-ship", _base_input(repo, config=cfg, base_branch=base_branch)
+        ).job_id
         with monkeypatch.context() as patch, pytest.raises(RuntimeError, match="interrupted"):
             patch.setattr(coding_worktree, "run_git", interrupted_add)
             eng.run(jid)
@@ -4974,6 +4986,13 @@ def test_worktree_collisions_and_branch_validation(tmp_path: Path) -> None:
     create_worktree = partial(
         coding_worktree.create_linked_worktree, claim_path=noop, claimed_path=noop, check_stop=noop
     )
+    for bad in ("-dev", " dev", "dev\n", "a..b", "a.lock", "a//b", "HEAD", "a\0b"):
+        with pytest.raises(ValidationError, match="base_branch"):
+            CodeInput(task="t", checkout=repo, base_branch=bad)
+    with pytest.raises(GitHubError, match=r"missing.*origin"):
+        create_worktree(repo, branch_name="feat/a", base_branch="missing", job_id=uuid4())
+    with pytest.raises(ValueError, match="base_branch"):
+        create_worktree(repo, branch_name="feat/a", base_branch="feat/a", job_id=uuid4())
     # 1) local branch collision, 2) directory collision, 3) origin branch collision
     _git(repo, "branch", "fix/local")
     (repo / ".agent-layer/worktrees/fix-dir").mkdir(parents=True)
@@ -4983,6 +5002,9 @@ def test_worktree_collisions_and_branch_validation(tmp_path: Path) -> None:
         wt = create_worktree(repo, branch_name=branch, job_id=jid)
         assert wt.name == f"{branch.replace('/', '-')}-{jid.hex[:8]}"
         assert _git(wt, "symbolic-ref", "--short", "HEAD") == f"{branch}-{jid.hex[:8]}"
+
+    with pytest.raises(ValueError, match="base_branch"):
+        coding_worktree.require_safe_worktree(wt, base_branch=f"{branch}-{jid.hex[:8]}")
 
     # Default-branch linked worktree creates a sibling under primary root, not nested.
     dev_repo, _ = _init_repo_with_origin(tmp_path, "dev", default_branch="develop")
@@ -5170,6 +5192,7 @@ def test_manual_setup_input_rejects_partial_invalid_and_conflicting_plans(tmp_pa
         ({"manual_setup": {**base, "reviewers": [muse]}}, "at least 2"),
         ({"manual_setup": {**base, "reviewers": [base["coder"], muse]}}, "distinct providers"),
         ({"manual_setup": {**base, "reviewers": [muse, muse]}}, "distinct providers"),
+        ({"base_branch": "feat/manual-job", "manual_setup": base}, "base_branch"),
         ({"orchestrator": neon, "manual_setup": base}, "combined with: orchestrator"),
         (
             {"config": {"orchestrator": neon, "routing": {}}, "manual_setup": base},
@@ -5277,6 +5300,10 @@ def test_manual_setup_runs_exact_team_without_coordination_or_substitution(
         quota=_code_quota,
     )
     with Engine(state_dir=tmp_path / "st-code", agent_layer=al_code, workflows=_WORKFLOWS) as eng:
+        reuse = eng.start("code", _base_input(wt, base_branch="dev")).job_id
+        with pytest.raises(ValueError, match="base_branch requires a new worktree"):
+            eng.run(reuse)
+        eng.abandon(reuse)
         mismatched = eng.start("code", _base_input(wt, manual_setup=_manual_setup_payload())).job_id
         with pytest.raises(ValueError, match="conflicts with linked worktree branch 'feat/task'"):
             eng.run(mismatched)
@@ -5296,9 +5323,9 @@ def test_manual_setup_runs_exact_team_without_coordination_or_substitution(
         real_should_create = coding_worktree.should_create_worktree
         switched = False
 
-        def _switch_before_prepare(path: Path) -> bool:
+        def _switch_before_prepare(path: Path, base_branch: str | None) -> bool:
             nonlocal switched
-            res = real_should_create(path)
+            res = real_should_create(path, base_branch)
             if quota_calls == 1 and not switched:
                 switched = True
                 _git(wt, "checkout", "-b", "feat/switched")

@@ -128,6 +128,11 @@ def _refresh_pr(
                 check_stop=job.check_stop,
                 after_update=after_update,
             )
+        if state.base_branch is not None and observed.base_branch != state.base_branch:
+            raise github.GitHubError(
+                f"PR #{pr.number} targets {observed.base_branch!r}, "
+                f"expected base_branch {state.base_branch!r}"
+            )
         if prior:
             prior.require_same_pr(observed)
         if observed.head_sha == head:
@@ -358,12 +363,13 @@ def route_ship_entry(state: models.ShipStateBase) -> str:
 
 def _ship_pr_turn(state: models.ShipStateBase) -> Turn:
     checkout = state.workdir
-    worktree.require_safe_worktree(checkout)
+    worktree.require_safe_worktree(checkout, state.base_branch)
     return Turn(
         session="coder",
         prompt=prompts.ship_pr_prompt(state),
         context={
             "checkout": str(checkout),
+            "base_branch": state.base_branch,
             "expected_head": state.head,
             "expected_pr": state.pr.number if state.pr else state.initial_pr_number,
         },
@@ -375,13 +381,14 @@ def _ship_pr_turn(state: models.ShipStateBase) -> Turn:
 
 def _resolve_pr_feedback_turn(state: models.ShipStateBase) -> Turn:
     checkout = state.workdir
-    worktree.require_safe_worktree(checkout)
+    worktree.require_safe_worktree(checkout, state.base_branch)
     shown = state.open_pr_comments()
     return Turn(
         session="coder",
         prompt=prompts.resolve_pr_feedback_prompt(state),
         context={
             "checkout": str(checkout),
+            "base_branch": state.base_branch,
             "baseline": _pr(state).current.live_head,
             "required_comment_ids": [c.id for c in shown if c.required],
             "known_comment_ids": [c.id for c in shown],

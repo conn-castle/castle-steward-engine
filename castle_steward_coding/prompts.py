@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from functools import lru_cache
+from shlex import quote
 from textwrap import indent
 from typing import Any
 
@@ -199,8 +200,12 @@ def address_review_prompt(state: WorkflowState) -> str:
 def ship_pr_prompt(state: ShipStateBase) -> str:
     pr_number = state.pr.number if state.pr is not None else state.initial_pr_number
     if pr_number is None:
-        return _render(tpl.SHIP_PR_INITIAL, head=state.head)
-    return _render(tpl.SHIP_PR_UPDATE, head=state.head, pr_number=pr_number)
+        prompt = _render(tpl.SHIP_PR_INITIAL, head=state.head)
+    else:
+        prompt = _render(tpl.SHIP_PR_UPDATE, head=state.head, pr_number=pr_number)
+    if state.base_branch is not None:
+        prompt += f"\n\nUse `--base {quote(state.base_branch)}` when creating or updating the PR."
+    return prompt
 
 
 def merge_gate_prompt(state: ShipStateBase) -> str:

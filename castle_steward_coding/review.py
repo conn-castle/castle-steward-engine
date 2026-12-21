@@ -87,7 +87,7 @@ def _step_dispatch_code_review(
 ) -> dict[str, Any]:
     update: dict[str, Any] = {}
     if safe_worktree:
-        branch = worktree.require_safe_worktree(state.workdir)
+        branch = worktree.require_safe_worktree(state.workdir, state.base_branch)
         rev = revision_of(state)
         if rev.review_branch is not None and branch != rev.review_branch:
             raise ValueError(f"Worktree is on {branch!r}, expected {rev.review_branch!r}.")
@@ -105,7 +105,7 @@ def _step_collect_code_reviews(
     if safe_worktree:
         try:
             restored = worktree.verify_review_checkout(
-                state.workdir, rev.head_sha, rev.review_branch
+                state.workdir, rev.head_sha, rev.review_branch, state.base_branch
             )
         except ValueError as exc:
             if not state.code_reviews_for(state.revision, rev.head_sha):
@@ -237,12 +237,13 @@ def _on_review_failed(item: models.CodeReviewItem, exc: TurnFailedError) -> dict
 def _address_review_turn(state: models.WorkflowState, *, safe_worktree: bool) -> Turn:
     checkout = state.workdir
     if safe_worktree:
-        worktree.require_safe_worktree(checkout)
+        worktree.require_safe_worktree(checkout, state.base_branch)
     return Turn(
         session="coder",
         prompt=prompts.address_review_prompt(state),
         context={
             "checkout": str(checkout),
+            "base_branch": state.base_branch,
             "baseline": state.head,
             "finding_ids": [
                 f.id for r in state.blocking_code_reviews() for f in r.blocking_findings
