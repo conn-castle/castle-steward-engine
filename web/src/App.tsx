@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
 import {
   api,
   type ApiError,
@@ -233,7 +233,8 @@ export function App() {
   const [modal, setModal] = useState<ModalState | null>(null);
   const [updateVersion, setUpdateVersion] = useState<string | null>(null);
   const [copyFeedback, setCopyFeedback] = useState<{ jobId: string; message: string } | null>(null);
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  // formatAge reads the current time on render, even when no job events arrive.
+  const [, refreshAges] = useReducer((tick: number) => tick + 1, 0);
 
   const loadedVersion = useRef<string | null>(null);
   const runtimesRef = useRef<Map<string, DeviceRuntime>>(new Map());
@@ -810,36 +811,23 @@ export function App() {
   useEffect(() => {
     const onVisibilityChange = () => {
       if (document.visibilityState !== "visible") return;
+      refreshAges();
       const local = devicesRef.current.find((dev) => dev.isLocal);
       if (local) void refreshDeviceHealth(local);
     };
+    const timer = window.setInterval(() => {
+      if (!document.hidden) refreshAges();
+    }, 30_000);
     document.addEventListener("visibilitychange", onVisibilityChange);
-    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
-  }, [refreshDeviceHealth]);
-
-  useEffect(() => {
-    let timerId: number | null = null;
-    const syncClock = (refresh: boolean) => {
-      if (timerId !== null) {
-        window.clearInterval(timerId);
-        timerId = null;
-      }
-      if (document.visibilityState === "hidden") return;
-      if (refresh) setNowMs(Date.now());
-      timerId = window.setInterval(() => setNowMs(Date.now()), 30_000);
-    };
-    const onWake = () => syncClock(true);
-    syncClock(false);
-    document.addEventListener("visibilitychange", onWake);
-    window.addEventListener("focus", onWake);
-    window.addEventListener("pageshow", onWake);
+    window.addEventListener("focus", refreshAges);
+    window.addEventListener("pageshow", refreshAges);
     return () => {
-      if (timerId !== null) window.clearInterval(timerId);
-      document.removeEventListener("visibilitychange", onWake);
-      window.removeEventListener("focus", onWake);
-      window.removeEventListener("pageshow", onWake);
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("focus", refreshAges);
+      window.removeEventListener("pageshow", refreshAges);
     };
-  }, []);
+  }, [refreshDeviceHealth]);
 
   const refreshDevice = useCallback(
     async (deviceId: string, { autoSelect = false } = {}) => {
@@ -1418,7 +1406,6 @@ export function App() {
 
   const handleMobileBack = useCallback(() => {
     setShowMobileDetail(false);
-    if (window.innerWidth <= 860) window.scrollTo(0, 0);
     const cleanUrl = window.location.pathname + window.location.search;
     if (window.location.hash) history.replaceState(null, "", cleanUrl);
   }, []);
@@ -1456,10 +1443,11 @@ export function App() {
     if (open && bootError) return;
     setStatsOpen(open);
     if (!open) setShowMobileDetail(false);
-    if (window.innerWidth <= 860) window.scrollTo(0, 0);
   };
 
-  const handleSelectJob = (deviceId: string, jobId: string) => {
+  const handleSelectJob = (e: React.MouseEvent, deviceId: string, jobId: string) => {
+    if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    e.preventDefault();
     setStatsOpen(false);
     void selectJob(deviceId, jobId, { openMobileDetail: true, historyMode: "push" });
   };
@@ -1610,7 +1598,7 @@ export function App() {
 
       <div
         ref={shellRef}
-        className={`shell ${railOpen ? "rail-open" : ""} ${railPinned ? "" : "rail-collapsed"} ${showMobileDetail || (statsOpen && !bootError) ? "show-detail" : ""} ${showMobileDetail && !(statsOpen && !bootError) ? "mobile-detail-scroll" : ""}`.trim()}
+        className={`shell ${railOpen ? "rail-open" : ""} ${railPinned ? "" : "rail-collapsed"} ${showMobileDetail || (statsOpen && !bootError) ? "show-detail" : ""}`.trim()}
       >
         {railOpen && (
           <div
@@ -1650,7 +1638,6 @@ export function App() {
         <JobList
           jobs={jobs}
           waitMap={waitMap}
-          nowMs={nowMs}
           scope={scope}
           groupTab={groupTab}
           sortBy={sortBy}
@@ -1696,7 +1683,6 @@ export function App() {
             replyableWaits={replyableWaits}
             selectedWaitId={selectedWaitId}
             activeDraft={activeDraft}
-            nowMs={nowMs}
             mobileDetailOpen={showMobileDetail}
             busyAction={busyAction}
             openingDiff={openingDiffJobId !== null}

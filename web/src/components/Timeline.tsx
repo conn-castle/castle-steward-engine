@@ -651,29 +651,16 @@ function TimelineRow({
   }
 }
 
-export function isDocumentScroller(el: HTMLElement): boolean {
-  const docScroller =
-    (document.scrollingElement as HTMLElement | null) || document.documentElement;
-  return el === docScroller;
-}
-
-export function getStickyTopInset(scroller: HTMLElement): number {
-  if (!isDocumentScroller(scroller)) return 0;
-  const topBar = document.querySelector<HTMLElement>(".top-bar");
-  if (!topBar || window.getComputedStyle(topBar).position !== "sticky") return 0;
-  return topBar.getBoundingClientRect().height;
-}
-
 export function getDetailScrollContainer(el: HTMLElement): HTMLElement {
   const detailScroll = el.closest<HTMLElement>(".detail-scroll");
   if (detailScroll && window.getComputedStyle(detailScroll).overflowY !== "visible") {
     return detailScroll;
   }
-  const detailPane = el.closest<HTMLElement>(".detail-pane");
-  if (detailPane && window.getComputedStyle(detailPane).overflowY !== "visible") {
-    return detailPane;
-  }
-  return (document.scrollingElement as HTMLElement | null) || document.documentElement;
+  return document.documentElement;
+}
+
+function isNearBottom(el: HTMLElement): boolean {
+  return el.scrollHeight - el.scrollTop - el.clientHeight < 64;
 }
 
 export function TimelineThread({
@@ -741,17 +728,13 @@ export function TimelineThread({
     const el = threadRef.current;
     if (!el) return;
     const detailScroll = el.closest<HTMLElement>(".detail-scroll");
-    const pane = el.closest<HTMLElement>(".detail-pane");
-    const targets: (HTMLElement | Window)[] = [
-      ...[detailScroll, pane].filter((t): t is HTMLElement => Boolean(t)),
-      window,
-    ];
+    if (!detailScroll) return;
+    const targets = [detailScroll, document];
     const onScroll = (e: Event) => {
-      const active = getDetailScrollContainer(el);
-      const matchesWindow = e.currentTarget === window && isDocumentScroller(active);
-      if (!matchesWindow && e.currentTarget !== active) return;
-      const viewportHeight = isDocumentScroller(active) ? window.innerHeight : active.clientHeight;
-      nearBottomRef.current = active.scrollHeight - active.scrollTop - viewportHeight < 64;
+      const target = e.currentTarget === document ? document.documentElement : detailScroll;
+      if (target === getDetailScrollContainer(el)) {
+        nearBottomRef.current = isNearBottom(target);
+      }
     };
     for (const target of targets) {
       target.addEventListener("scroll", onScroll, { passive: true });
@@ -765,19 +748,12 @@ export function TimelineThread({
 
   useLayoutEffect(() => {
     const el = threadRef.current;
-    if (!el) return;
-    const pane = el.closest<HTMLElement>(".detail-pane");
-    if (pane && window.getComputedStyle(pane).display === "none") {
+    if (!el || !el.getClientRects().length) {
       lastJobIdRef.current = null;
       return;
     }
     const scroller = getDetailScrollContainer(el);
-    if (scroller.clientHeight === 0) return;
-    const docMode = isDocumentScroller(scroller);
-    const detailScroll = el.closest<HTMLElement>(".detail-scroll");
-    const isMobilePaneScroll =
-      docMode ||
-      (detailScroll !== null && window.getComputedStyle(detailScroll).overflowY === "visible");
+    const isMobile = scroller === document.documentElement;
     const currentJobId = job?.job_id ?? null;
     const jobChanged = currentJobId !== lastJobIdRef.current;
     const prevIds = lastActiveWaitIdsRef.current;
@@ -791,15 +767,20 @@ export function TimelineThread({
     lastJobIdRef.current = currentJobId;
     lastActiveWaitIdsRef.current = activeWaitIds;
 
-    const topInset = getStickyTopInset(scroller);
-    const visibleHeight = (docMode ? window.innerHeight : scroller.clientHeight) - topInset;
     const scrollToActiveWaitOrBottom = () => {
       if (activeWaitKey) {
         const dock = scroller.querySelector<HTMLElement>("#wait-dock");
-        if (dock && dock.offsetHeight > visibleHeight) {
-          const scrollerTop = docMode ? 0 : scroller.getBoundingClientRect().top;
+        if (dock && isMobile) {
+          // The dock is last, so short waits bottom-align and tall ones clear the sticky bar.
+          dock.scrollIntoView({ block: "start" });
+          nearBottomRef.current = isNearBottom(scroller);
+          return;
+        }
+        if (dock && dock.offsetHeight > scroller.clientHeight) {
           const dockTop =
-            dock.getBoundingClientRect().top - scrollerTop + scroller.scrollTop - topInset;
+            dock.getBoundingClientRect().top -
+            scroller.getBoundingClientRect().top +
+            scroller.scrollTop;
           scroller.scrollTop = Math.max(0, dockTop);
           nearBottomRef.current = false;
           return;
@@ -812,7 +793,7 @@ export function TimelineThread({
     if (jobChanged) {
       if (activeWaitKey) {
         scrollToActiveWaitOrBottom();
-      } else if (isMobilePaneScroll) {
+      } else if (isMobile) {
         scroller.scrollTop = 0;
         nearBottomRef.current = false;
       } else {

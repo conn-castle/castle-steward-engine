@@ -21,7 +21,7 @@ import type {
 import type { DeviceInfo, WaitDraft } from "../view-types";
 import { DagSvg } from "./DagSvg";
 import { CopyIcon, PhasePill, PrLink, WarnIcon } from "./Shared";
-import { getDetailScrollContainer, getStickyTopInset, TimelineThread, WarningsPanel } from "./Timeline";
+import { TimelineThread, WarningsPanel } from "./Timeline";
 import { WaitDock } from "./WaitDock";
 
 export interface NotFoundState {
@@ -55,8 +55,7 @@ export function JobDetailPane({
   replyableWaits,
   selectedWaitId,
   activeDraft,
-  nowMs,
-  mobileDetailOpen = false,
+  mobileDetailOpen,
   busyAction,
   openingDiff,
   submittingWait,
@@ -93,8 +92,7 @@ export function JobDetailPane({
   replyableWaits: PendingWait[];
   selectedWaitId: string | null;
   activeDraft: WaitDraft;
-  nowMs?: number;
-  mobileDetailOpen?: boolean;
+  mobileDetailOpen: boolean;
   busyAction: boolean;
   openingDiff: boolean;
   submittingWait: boolean;
@@ -222,13 +220,7 @@ export function JobDetailPane({
                 onClick={() => {
                   const dock = document.getElementById("wait-dock");
                   if (dock) {
-                    const scroller = getDetailScrollContainer(dock);
-                    const visibleHeight = scroller.clientHeight - getStickyTopInset(scroller);
-                    const block =
-                      visibleHeight > 0 && dock.offsetHeight > visibleHeight
-                        ? "start"
-                        : "end";
-                    dock.scrollIntoView({ behavior: "smooth", block });
+                    dock.scrollIntoView({ behavior: "smooth", block: "start" });
                     dock.focus({ preventScroll: true });
                   }
                 }}
@@ -323,7 +315,7 @@ export function JobDetailPane({
               <WarnIcon /> {warnCount} warning{warnCount === 1 ? "" : "s"}
             </button>
           )}
-          <span title={job.updated_at}>{formatAge(job.updated_at, nowMs)}</span>
+          <span title={job.updated_at}>{formatAge(job.updated_at)}</span>
         </div>
         <div className="copy-id-status" role="status">
           {copyStatus}
@@ -404,7 +396,6 @@ export function JobDetailPane({
           waits={replyableWaits}
           selectedWaitId={selectedWaitId}
           draft={activeDraft}
-          nowMs={nowMs}
           submittingWait={submittingWait}
           dockError={dockError}
           onSelectWait={onSelectWait}

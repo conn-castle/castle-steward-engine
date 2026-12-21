@@ -59,7 +59,6 @@ export function WaitDock({
   waits,
   selectedWaitId,
   draft,
-  nowMs,
   submittingWait,
   dockError,
   onSelectWait,
@@ -74,7 +73,6 @@ export function WaitDock({
   waits: PendingWait[];
   selectedWaitId: string | null;
   draft: WaitDraft;
-  nowMs?: number;
   submittingWait: boolean;
   dockError: string;
   onSelectWait: (waitId: string) => void;
@@ -189,7 +187,6 @@ export function WaitDock({
       ? w.questions.map((q, idx) => evaluateQuestion(q, getAnswerDraft(draft, idx)))
       : [];
   const validCount = evaluations.filter((item) => item.valid).length;
-  const allQuestionsValid = w.type === "questions" && validCount === w.questions.length;
   const topPrompt =
     w.type === "questions" ? (w.questions.length === 1 ? w.questions[0].prompt : null) : w.question;
 
@@ -412,7 +409,7 @@ export function WaitDock({
               })}
             </div>
           )}
-          <span className="wait-age">{formatAge(active.opened_at, nowMs)}</span>
+          <span className="wait-age">{formatAge(active.opened_at)}</span>
           {subjectHref && subjectLabel && (
             <div className="wait-subject-row">
               <a
@@ -448,11 +445,7 @@ export function WaitDock({
                   <summary>Full details</summary>
                   <ul className="wait-details-body wait-full-list">
                     {visibleSubjectLabel && <li>{visibleSubjectLabel}</li>}
-                    {job.group && (
-                      <li>
-                        Repository: <code>{job.group}</code>
-                      </li>
-                    )}
+                    {job.group && <li>Repository: <code>{job.group}</code></li>}
                     {meta.map((item, idx) => (
                       <li key={idx}>
                         <code>{item}</code>
@@ -540,7 +533,7 @@ export function WaitDock({
               <button
                 type="submit"
                 className="primary"
-                disabled={submittingWait || !allQuestionsValid}
+                disabled={submittingWait || validCount !== w.questions.length}
               >
                 {w.questions.length > 1 ? "Submit Answers" : "Send Reply"}
               </button>

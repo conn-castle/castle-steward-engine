@@ -99,16 +99,6 @@ export function jobHash(deviceId: string, jobId: string): string {
     : `#device=${encodeURIComponent(deviceId)}&job=${jobId}`;
 }
 
-export function isPlainLeftClick(e: {
-  button: number;
-  metaKey: boolean;
-  ctrlKey: boolean;
-  shiftKey: boolean;
-  altKey: boolean;
-}): boolean {
-  return e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey;
-}
-
 export function formatAge(iso: string | null | undefined, nowMs = Date.now()): string {
   const ts = Date.parse(iso || "");
   if (Number.isNaN(ts)) return "";
