@@ -187,6 +187,13 @@ export function WaitDock({
       ? w.questions.map((q, idx) => evaluateQuestion(q, getAnswerDraft(draft, idx)))
       : [];
   const validCount = evaluations.filter((item) => item.valid).length;
+  const firstInvalidIdx = evaluations.findIndex((item) => !item.valid);
+  const firstInvalidReason =
+    firstInvalidIdx === -1
+      ? null
+      : w.type === "questions" && w.questions.length > 1
+        ? `Q${firstInvalidIdx + 1}: ${evaluations[firstInvalidIdx].error}`
+        : evaluations[firstInvalidIdx].error;
   const topPrompt =
     w.type === "questions" ? (w.questions.length === 1 ? w.questions[0].prompt : null) : w.question;
 
@@ -445,7 +452,7 @@ export function WaitDock({
                   <summary>Full details</summary>
                   <ul className="wait-details-body wait-full-list">
                     {visibleSubjectLabel && <li>{visibleSubjectLabel}</li>}
-                    {job.group && <li>Repository: <code>{job.group}</code></li>}
+                    {job.group && <li>Group: <code>{job.group}</code></li>}
                     {meta.map((item, idx) => (
                       <li key={idx}>
                         <code>{item}</code>
@@ -533,7 +540,8 @@ export function WaitDock({
               <button
                 type="submit"
                 className="primary"
-                disabled={submittingWait || validCount !== w.questions.length}
+                disabled={submittingWait || firstInvalidIdx !== -1}
+                title={firstInvalidReason ?? undefined}
               >
                 {w.questions.length > 1 ? "Submit Answers" : "Send Reply"}
               </button>
@@ -541,6 +549,9 @@ export function WaitDock({
                 <span className="wait-progress">
                   {validCount} of {w.questions.length} answered
                 </span>
+              )}
+              {firstInvalidReason && (
+                <span className="wait-hint">{firstInvalidReason}</span>
               )}
             </div>
           </form>

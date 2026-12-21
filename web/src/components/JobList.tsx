@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { formatAge, jobHash, jobTitle, shortId, SORT_LABELS } from "../format";
+import { formatAge, isPlainLeftClick, jobHash, jobTitle, shortId, SORT_LABELS } from "../format";
 import type { DeviceInfo, GroupTab, JobWithDevice, SortBy } from "../view-types";
 import { PhasePill, StatsIcon, WarnIcon } from "./Shared";
 
@@ -44,7 +44,7 @@ export function JobList({
   onToggleSortOpen: () => void;
   onCloseSort: () => void;
   onSelectSort: (sort: SortBy) => void;
-  onSelectJob: (e: React.MouseEvent, deviceId: string, jobId: string) => void;
+  onSelectJob: (deviceId: string, jobId: string) => void;
 }) {
   const selectRef = useRef<HTMLDivElement>(null);
 
@@ -149,7 +149,11 @@ export function JobList({
                 key={key}
                 href={jobHash(job._device.id, job.job_id)}
                 className={`row-item ${selected ? "selected" : ""}`}
-                onClick={(e) => onSelectJob(e, job._device.id, job.job_id)}
+                onClick={(e) => {
+                  if (!isPlainLeftClick(e)) return;
+                  e.preventDefault();
+                  onSelectJob(job._device.id, job.job_id);
+                }}
               >
                 <div className="row-top">
                   <span className="row-group">{job.group}</span>

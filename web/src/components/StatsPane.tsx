@@ -4,6 +4,7 @@ import {
   formatCost,
   formatDiffStats,
   formatSeconds,
+  isPlainLeftClick,
   jobHash,
   jobTitle,
   plural,
@@ -132,7 +133,7 @@ export function StatsPane({
   /** Devices to query: the filtered device, or every online device. */
   devices: DeviceInfo[];
   group: string | null;
-  onSelectJob: (e: React.MouseEvent, deviceId: string, jobId: string) => void;
+  onSelectJob: (deviceId: string, jobId: string) => void;
   onMobileBack: () => void;
 }) {
   const [windowKey, setWindowKey] = useState<WindowKey>("All");
@@ -290,7 +291,7 @@ export function StatsPane({
                   {rows.map(({ deviceId, job, coding, status, retro }) => (
                     <tr
                       key={`${deviceId}:${job.job_id}`}
-                      onClick={(e) => onSelectJob(e, deviceId, job.job_id)}
+                      onClick={() => onSelectJob(deviceId, job.job_id)}
                     >
                       <td>
                         <span
@@ -301,7 +302,17 @@ export function StatsPane({
                         />
                       </td>
                       <td className="stat-job">
-                        <a className="stat-title" href={jobHash(deviceId, job.job_id)} title={jobTitle(job)}>
+                        <a
+                          className="stat-title"
+                          href={jobHash(deviceId, job.job_id)}
+                          title={jobTitle(job)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (!isPlainLeftClick(e)) return;
+                            e.preventDefault();
+                            onSelectJob(deviceId, job.job_id);
+                          }}
+                        >
                           <span>{jobTitle(job)}</span>
                         </a>
                         <div className="stat-meta">

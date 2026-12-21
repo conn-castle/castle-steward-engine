@@ -314,6 +314,22 @@ export function App() {
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
+  const overlayOpen = modal !== null || (railOpen && isNarrowViewport);
+  useLayoutEffect(() => {
+    if (!overlayOpen) return;
+    const docEl = document.documentElement;
+    const scrollY = window.scrollY || docEl.scrollTop;
+    docEl.dataset.scrollLocked = "1";
+    docEl.style.setProperty("--locked-scroll-y", `${scrollY}px`);
+    return () => {
+      delete docEl.dataset.scrollLocked;
+      docEl.style.removeProperty("--locked-scroll-y");
+      if (scrollY > 0 && document.querySelector(".shell.show-detail .detail-scroll")) {
+        window.scrollTo(0, scrollY);
+      }
+    };
+  }, [overlayOpen]);
+
   useEffect(() => {
     const shell = shellRef.current;
     if (!shell) return;
@@ -1445,9 +1461,7 @@ export function App() {
     if (!open) setShowMobileDetail(false);
   };
 
-  const handleSelectJob = (e: React.MouseEvent, deviceId: string, jobId: string) => {
-    if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-    e.preventDefault();
+  const handleSelectJob = (deviceId: string, jobId: string) => {
     setStatsOpen(false);
     void selectJob(deviceId, jobId, { openMobileDetail: true, historyMode: "push" });
   };

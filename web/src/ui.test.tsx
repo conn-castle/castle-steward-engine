@@ -16,6 +16,7 @@ import {
   formatTurnCost,
   formatTurnTokens,
   humanizeNode,
+  jobHash,
   SSE_TYPES,
   waitStepLabel,
 } from "./format";
@@ -74,10 +75,12 @@ describe("format and DAG helpers", () => {
     expectTypeOf<(typeof SSE_TYPES)[number]>().toEqualTypeOf<RunEvent["type"]>();
   });
 
-  it("humanizes acronyms and strips wait step prefixes", () => {
+  it("humanizes acronyms, hashes, and strips wait step prefixes", () => {
     expect(humanizeNode("check_pr_ci")).toBe("Check PR CI");
     expect(waitStepLabel("escalate_pr_stuck")).toBe("PR stuck");
     expect(waitStepLabel("ask_html_review")).toBe("HTML review");
+    expect(jobHash("local", "a&b")).toBe("#job=a%26b");
+    expect(jobHash("rem&1", "a&b")).toBe("#device=rem%261&job=a%26b");
   });
 
   it("groups parallel wave turns into one round and counts revisits", () => {
@@ -314,6 +317,7 @@ describe("WaitDock", () => {
     expect(onViewArtifact).toHaveBeenCalledWith("merge-context-a3.md", "Merge context");
     const submit = screen.getByRole<HTMLButtonElement>("button", { name: "Send Reply" });
     expect(submit.disabled).toBe(true);
+    expect(screen.getByText("Selected option requires a note.")).toBeTruthy();
     fireEvent.submit(submit.form!);
     expect(onSetDockError).toHaveBeenCalledWith("Selected option requires a note.");
     expect(onSubmitReply).not.toHaveBeenCalled();
@@ -386,7 +390,7 @@ describe("WaitDock", () => {
     expect(checksDetails.compareDocumentPosition(radioGroup) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
     const fullDetails = screen.getByText("Full details").closest("details")!;
-    for (const text of ["repo", "PR #6: Allow unknown Protobuf fields", "511a9c28678d"]) {
+    for (const text of ["Group:", "repo", "PR #6: Allow unknown Protobuf fields", "511a9c28678d"]) {
       expect(within(fullDetails).getByText(text)).toBeTruthy();
     }
 
@@ -459,12 +463,14 @@ describe("WaitDock", () => {
 
     const submit = screen.getByRole<HTMLButtonElement>("button", { name: "Submit Answers" });
     expect(submit.disabled).toBe(true);
+    expect(screen.getByText("Q3: Reply text cannot be empty.")).toBeTruthy();
     fireEvent.submit(submit.form!);
     expect(onSetDockError).toHaveBeenCalledWith("Question 3: Reply text cannot be empty.");
     expect(onSubmitReply).not.toHaveBeenCalled();
 
     fireEvent.change(screen.getByLabelText("Answer"), { target: { value: "Line 1\nLine 2" } });
     expect(submit.disabled).toBe(false);
+    expect(screen.queryByText("Q3: Reply text cannot be empty.")).toBeNull();
     fireEvent.click(submit);
     expect(onSubmitReply).toHaveBeenCalledWith("w-multi", {
       type: "questions",
@@ -1164,6 +1170,7 @@ describe("Markdown and active-wait thread filtering", () => {
     const cancelBtn = screen.getByRole("button", { name: "Cancel" });
     const confirmBtn = screen.getByRole("button", { name: "Abandon Job" });
     expect(dialog.getAttribute("aria-labelledby")).toBeTruthy();
+    expect(document.documentElement.dataset.scrollLocked).toBe("1");
     expect(document.activeElement).toBe(cancelBtn);
     fireEvent.keyDown(document, { key: "Tab", shiftKey: true });
     expect(document.activeElement).toBe(confirmBtn);
@@ -1171,6 +1178,7 @@ describe("Markdown and active-wait thread filtering", () => {
     expect(document.activeElement).toBe(cancelBtn);
     fireEvent.keyDown(document, { key: "Escape" });
     expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.documentElement.dataset.scrollLocked).toBeUndefined();
     expect(document.activeElement).toBe(abandonBtn);
   });
 
@@ -1671,9 +1679,13 @@ describe("Statistics pane", () => {
 
     const thread = document.querySelector<HTMLElement>(".thread")!;
     const scroll = thread.closest<HTMLElement>(".detail-scroll")!;
+    const pane = thread.closest<HTMLElement>(".detail-pane")!;
     scroll.style.overflowY = "auto";
     expect(getDetailScrollContainer(thread)).toBe(scroll);
     scroll.style.overflowY = "visible";
+    pane.style.overflowY = "auto";
+    expect(getDetailScrollContainer(thread)).toBe(pane);
+    pane.style.overflowY = "visible";
     expect(getDetailScrollContainer(thread)).toBe(document.documentElement);
 
     // Mobile back button closes Stats and returns to the job list.
@@ -1682,6 +1694,13 @@ describe("Statistics pane", () => {
     fireEvent.click(screen.getByRole("button", { name: /← Jobs/ }));
     expect(toggle.getAttribute("aria-pressed")).toBe("false");
     expect(screen.queryByRole("heading", { name: "Statistics" })).toBeNull();
+
+    // Non-link cells in Stats still select the job on modifier clicks.
+    fireEvent.click(toggle);
+    const shippedCell = within((await screen.findByRole("link", { name: "Shipped" })).closest("tr")!).getByText("$1.50");
+    expect(fireEvent.click(shippedCell, { metaKey: true })).toBe(true);
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Shipped" })).toBeTruthy());
+    expect(screen.queryByRole("table")).toBeNull();
   });
 });
 

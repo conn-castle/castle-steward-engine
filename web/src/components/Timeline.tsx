@@ -651,10 +651,18 @@ function TimelineRow({
   }
 }
 
+function isScrollableOverflow(overflowY: string): boolean {
+  return overflowY === "auto" || overflowY === "scroll";
+}
+
 export function getDetailScrollContainer(el: HTMLElement): HTMLElement {
   const detailScroll = el.closest<HTMLElement>(".detail-scroll");
-  if (detailScroll && window.getComputedStyle(detailScroll).overflowY !== "visible") {
+  if (detailScroll && isScrollableOverflow(window.getComputedStyle(detailScroll).overflowY)) {
     return detailScroll;
+  }
+  const detailPane = el.closest<HTMLElement>(".detail-pane");
+  if (detailPane && isScrollableOverflow(window.getComputedStyle(detailPane).overflowY)) {
+    return detailPane;
   }
   return document.documentElement;
 }
@@ -728,10 +736,17 @@ export function TimelineThread({
     const el = threadRef.current;
     if (!el) return;
     const detailScroll = el.closest<HTMLElement>(".detail-scroll");
-    if (!detailScroll) return;
-    const targets = [detailScroll, document];
+    const detailPane = el.closest<HTMLElement>(".detail-pane");
+    const targets: EventTarget[] = [
+      ...[detailScroll, detailPane].filter((t): t is HTMLElement => Boolean(t)),
+      document,
+    ];
     const onScroll = (e: Event) => {
-      const target = e.currentTarget === document ? document.documentElement : detailScroll;
+      if (document.documentElement.dataset.scrollLocked === "1") return;
+      const target =
+        e.currentTarget === document
+          ? document.documentElement
+          : (e.currentTarget as HTMLElement);
       if (target === getDetailScrollContainer(el)) {
         nearBottomRef.current = isNearBottom(target);
       }
@@ -748,10 +763,7 @@ export function TimelineThread({
 
   useLayoutEffect(() => {
     const el = threadRef.current;
-    if (!el || !el.getClientRects().length) {
-      lastJobIdRef.current = null;
-      return;
-    }
+    if (!el || !el.getClientRects().length) return;
     const scroller = getDetailScrollContainer(el);
     const isMobile = scroller === document.documentElement;
     const currentJobId = job?.job_id ?? null;
