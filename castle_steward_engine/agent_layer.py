@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import os
+import signal
 import subprocess
 import threading
 import time
@@ -57,6 +59,8 @@ WaitCondition = Literal["terminal", "termination_confirmed"]
 OutputArtifact = Literal["final_answer", "events"]
 # Bounded timeout for Agent Layer commands other than blocking `dispatch wait`.
 _COMMAND_TIMEOUT_SECONDS = 60.0
+# Short timeout for non-blocking `inspect` probes performed inside bounded `wait()`.
+_WAIT_INSPECT_TIMEOUT_SECONDS = 5.0
 # Retry transient local `al dispatch wait` crashes (e.g., brief CLI glitch) before failing;
 # each retry inspects the remote dispatch first so already-terminated runs return immediately.
 _MAX_UNEXPECTED_WAITER_DEATHS = 10
@@ -429,6 +433,19 @@ def _to_quota_snapshot(response: _QuotaResponse) -> QuotaSnapshot:
     return QuotaSnapshot(by_agent=by_agent, by_model=by_model)
 
 
+def _signal_wait_group(process: subprocess.Popen[str], sig: signal.Signals) -> None:
+    """Signal the isolated `start_new_session=True` wait process group (never remote workers)."""
+    pid = getattr(process, "pid", None)
+    if isinstance(pid, int) and pid > 0:
+        with contextlib.suppress(OSError):
+            os.killpg(pid, sig)
+    with contextlib.suppress(OSError):
+        if sig == signal.SIGKILL:
+            process.kill()
+        else:
+            process.terminate()
+
+
 class AgentLayer:
     """Agent Layer CLI wrapper with instance-scoped tracking for local wait subprocesses."""
 
@@ -444,14 +461,13 @@ class AgentLayer:
             self._detaching = True
             processes = list(self._active_waits)
         for process in processes:
-            with contextlib.suppress(OSError):
-                process.terminate()
+            _signal_wait_group(process, signal.SIGTERM)
         for process in processes:
             try:
                 process.wait(timeout=_DETACH_TERMINATE_GRACE_SECONDS)
             except subprocess.TimeoutExpired:
+                _signal_wait_group(process, signal.SIGKILL)
                 with contextlib.suppress(OSError):
-                    process.kill()
                     process.wait()
             except OSError:
                 pass
@@ -461,33 +477,45 @@ class AgentLayer:
         with self._wait_lock:
             return self._detaching
 
+    def _check_not_detaching(self, invocation_id: str) -> None:
+        if self.is_detaching():
+            raise WaitDetachedError(f"Detached while waiting for {invocation_id}")
+
     def _run_wait_subprocess(
         self, cmd: list[str], *, cwd: Path, invocation_id: str, timeout: float | None
     ) -> tuple[int, str, str] | None:
         with self._wait_lock:
             if self._detaching:
                 raise WaitDetachedError(f"Detached while waiting for {invocation_id}")
-            process = subprocess.Popen(
-                cmd,
-                cwd=str(cwd),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                start_new_session=True,
-            )
+            try:
+                process = subprocess.Popen(
+                    cmd,
+                    cwd=str(cwd),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                raise AgentLayerError(f"Failed to execute `{self._executable}`: {exc}") from exc
             self._active_waits.add(process)
+        timed_out = False
+        stdout, stderr = "", ""
         try:
-            stdout, stderr = process.communicate(timeout=timeout)
+            stdout, stderr = (
+                process.communicate() if timeout is None else process.communicate(timeout=timeout)
+            )
         except subprocess.TimeoutExpired:
-            # Close pipes without waiting for EOF from other processes that inherited them.
+            timed_out = True
+            # Kill the isolated wait process group, then close pipes and reap cleanly.
             with process:
-                process.kill()
-            return None
+                _signal_wait_group(process, signal.SIGKILL)
         finally:
             with self._wait_lock:
                 self._active_waits.discard(process)
-        if self.is_detaching():
-            raise WaitDetachedError(f"Detached while waiting for {invocation_id}")
+        self._check_not_detaching(invocation_id)
+        if timed_out:
+            return None
         return process.returncode, stdout, stderr
 
     def _run(
@@ -496,6 +524,7 @@ class AgentLayer:
         *,
         workdir: Path | None,
         allow_exit_codes: tuple[int, ...] = (),
+        timeout: float = _COMMAND_TIMEOUT_SECONDS,
     ) -> subprocess.CompletedProcess[str]:
         cmd = [self._executable, "-q", *args]
         try:
@@ -505,12 +534,10 @@ class AgentLayer:
                 capture_output=True,
                 text=True,
                 check=False,
-                timeout=_COMMAND_TIMEOUT_SECONDS,
+                timeout=timeout,
             )
         except subprocess.TimeoutExpired as exc:
-            raise AgentLayerError(
-                f"`{' '.join(cmd)}` timed out after {_COMMAND_TIMEOUT_SECONDS:.0f}s"
-            ) from exc
+            raise AgentLayerError(f"`{' '.join(cmd)}` timed out after {timeout:.0f}s") from exc
         except OSError as exc:
             raise AgentLayerError(f"Failed to execute `{self._executable}`: {exc}") from exc
         if proc.returncode != 0 and proc.returncode not in allow_exit_codes:
@@ -640,7 +667,16 @@ class AgentLayer:
             args, workdir=workdir, allow_exit_codes=(EXIT_RESERVATION_ALREADY_STARTED,)
         )
         if proc.returncode == EXIT_RESERVATION_ALREADY_STARTED:
-            return self.inspect(workdir, invocation_id)
+            inspected = self.inspect(workdir, invocation_id)
+            if inspected.handle != reservation_handle:
+                raise AgentLayerError(
+                    f"Reservation {reservation_handle!r} does not match invocation "
+                    f"{invocation_id!r} (handle {inspected.handle!r})",
+                    returncode=proc.returncode,
+                    stdout=proc.stdout,
+                    stderr=proc.stderr,
+                )
+            return inspected
         return _parse_dispatch_result(proc.stdout, returncode=proc.returncode, stderr=proc.stderr)
 
     def reserve_continue(self, workdir: Path, handle: str) -> DispatchResult:
@@ -686,11 +722,26 @@ class AgentLayer:
             args, workdir=workdir, allow_exit_codes=(EXIT_RESERVATION_ALREADY_STARTED,)
         )
         if proc.returncode == EXIT_RESERVATION_ALREADY_STARTED:
-            return self.inspect(workdir, reservation_id)
+            inspected = self.inspect(workdir, reservation_id)
+            if inspected.handle != handle:
+                raise AgentLayerError(
+                    f"Handle {handle!r} does not match reservation "
+                    f"{reservation_id!r} (handle {inspected.handle!r})",
+                    returncode=proc.returncode,
+                    stdout=proc.stdout,
+                    stderr=proc.stderr,
+                )
+            return inspected
         return _parse_dispatch_result(proc.stdout, returncode=proc.returncode, stderr=proc.stderr)
 
     def _recover_wait(
-        self, workdir: Path, invocation_id: str, condition: WaitCondition, stdout: str
+        self,
+        workdir: Path,
+        invocation_id: str,
+        condition: WaitCondition,
+        stdout: str,
+        *,
+        inspect_timeout: float,
     ) -> DispatchResult | None:
         # A failed turn can produce a valid terminal result and a nonzero CLI exit.
         if condition == "terminal" and stdout:
@@ -698,12 +749,24 @@ class AgentLayer:
                 result = _parse_dispatch_result(stdout)
                 if result.state in TERMINAL_DISPATCH_STATES and result.condition_met is not False:
                     return result
-        result = self.inspect(workdir, invocation_id)
+        self._check_not_detaching(invocation_id)
+        result = self.inspect(workdir, invocation_id, timeout=inspect_timeout)
         if result.is_confirmed_terminal or (
             condition == "terminal" and result.state in TERMINAL_DISPATCH_STATES
         ):
             return result.model_copy(update={"condition_met": True})
         return None
+
+    def _sleep_wait_backoff(self, invocation_id: str, deadline: float | None) -> bool:
+        delay = _UNEXPECTED_WAITER_BACKOFF_SECONDS
+        if deadline is not None:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return False
+            delay = min(delay, left)
+        time.sleep(delay)
+        self._check_not_detaching(invocation_id)
+        return True
 
     def wait(
         self,
@@ -717,36 +780,38 @@ class AgentLayer:
             raise ValueError("timeout_seconds must be positive")
         cmd = [self._executable, "-q", "dispatch", "wait", invocation_id, "--condition", condition]
         deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
+        inspect_timeout = (
+            _WAIT_INSPECT_TIMEOUT_SECONDS if deadline is not None else _COMMAND_TIMEOUT_SECONDS
+        )
         unexpected_deaths = 0
         while True:
             remaining = None if deadline is None else deadline - time.monotonic()
             if remaining is not None and remaining <= 0:
                 break
-            try:
-                response = self._run_wait_subprocess(
-                    cmd, cwd=workdir, invocation_id=invocation_id, timeout=remaining
-                )
-            except OSError as exc:
-                raise AgentLayerError(f"Failed to execute `{self._executable}`: {exc}") from exc
+            response = self._run_wait_subprocess(
+                cmd, cwd=workdir, invocation_id=invocation_id, timeout=remaining
+            )
             if response is None:
                 break
             returncode, stdout, stderr = response
             if returncode == 0:
                 unexpected_deaths = 0
                 outcome = _parse_dispatch_result(stdout, returncode=returncode, stderr=stderr)
-                if outcome.condition_met is not False:
+                if outcome.condition_met is not False or not self._sleep_wait_backoff(
+                    invocation_id, deadline
+                ):
                     return outcome
                 continue
 
-            recovered = self._recover_wait(workdir, invocation_id, condition, stdout)
+            recovered = self._recover_wait(
+                workdir, invocation_id, condition, stdout, inspect_timeout=inspect_timeout
+            )
             if recovered is not None:
                 return recovered
             unexpected_deaths += 1
             if unexpected_deaths <= _MAX_UNEXPECTED_WAITER_DEATHS:
-                delay = _UNEXPECTED_WAITER_BACKOFF_SECONDS
-                if deadline is not None:
-                    delay = min(delay, max(0, deadline - time.monotonic()))
-                time.sleep(delay)
+                if not self._sleep_wait_backoff(invocation_id, deadline):
+                    break
                 continue
             detail = (stderr or stdout).strip() or f"exit code {returncode}"
             raise AgentLayerError(
@@ -755,7 +820,10 @@ class AgentLayer:
                 stdout=stdout,
                 stderr=stderr,
             )
-        return self.inspect(workdir, invocation_id).model_copy(update={"condition_met": False})
+        self._check_not_detaching(invocation_id)
+        return self.inspect(workdir, invocation_id, timeout=inspect_timeout).model_copy(
+            update={"condition_met": False}
+        )
 
     def output(
         self,
@@ -785,6 +853,8 @@ class AgentLayer:
         proc = self._run(["dispatch", "cancel", invocation_id], workdir=workdir)
         return _parse_dispatch_result(proc.stdout, returncode=proc.returncode, stderr=proc.stderr)
 
-    def inspect(self, workdir: Path, invocation_id: str) -> DispatchResult:
-        proc = self._run(["dispatch", "inspect", invocation_id], workdir=workdir)
+    def inspect(
+        self, workdir: Path, invocation_id: str, *, timeout: float = _COMMAND_TIMEOUT_SECONDS
+    ) -> DispatchResult:
+        proc = self._run(["dispatch", "inspect", invocation_id], workdir=workdir, timeout=timeout)
         return _parse_dispatch_result(proc.stdout, returncode=proc.returncode, stderr=proc.stderr)

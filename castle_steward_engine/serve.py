@@ -44,11 +44,9 @@ from castle_steward_engine.agent_layer import (
 )
 from castle_steward_engine.dispatch_api import (
     DispatchOriginGuardMiddleware,
-    dispatch_error,
     dispatch_routes,
 )
 from castle_steward_engine.errors import (
-    AgentLayerError,
     DuplicateDeviceError,
     EngineDrainingError,
     EngineError,
@@ -61,7 +59,6 @@ from castle_steward_engine.errors import (
     ReviewUnavailableError,
     StaleWaitError,
     UnknownWaitError,
-    WaitDetachedError,
     WorkflowNotFoundError,
 )
 from castle_steward_engine.review_bridge import ReviewBridge
@@ -674,7 +671,11 @@ def create_app(
     """Construct the Starlette ASGI app backed by a running `Supervisor`."""
     _require_built_ui()
     bridge = review_bridge if review_bridge is not None else ReviewBridge(supervisor)
-    al_dispatch = dispatch_client if dispatch_client is not None else AgentLayer()
+    al_dispatch = (
+        dispatch_client
+        if dispatch_client is not None
+        else AgentLayer(supervisor.agent_layer_executable or DEFAULT_AGENT_LAYER_EXECUTABLE)
+    )
     device_name = (settings.device_name or "").strip() or socket.gethostname().split(".", 1)[0]
     handlers = _ApiHandlers(
         supervisor, bridge, batch_size=sse_replay_batch_size, device_name=device_name
@@ -757,8 +758,6 @@ def create_app(
         middleware=middlewares,
         exception_handlers={
             HTTPException: _http_exception_handler,
-            AgentLayerError: dispatch_error,
-            WaitDetachedError: _json_error_handler(503),
             InvalidDeviceError: _json_error_handler(422),
             ReviewRequestError: _json_error_handler(400),
             JobNotFoundError: _json_error_handler(404),
