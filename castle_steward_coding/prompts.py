@@ -220,27 +220,32 @@ def format_repair_cause(cause: RepairCause) -> str:
     return _render(tpl.REPAIR_CAUSE, cause=cause)
 
 
-def format_repair_reason(state: ShipStateBase, *, default: str = "") -> str:
-    cause = state.repair_cause()
-    if cause is None:
-        return default
-    return format_repair_cause(cause) or default
-
-
 def resolve_pr_feedback_prompt(state: ShipStateBase) -> str:
     assert state.pr is not None
-    fallback_reason = (
-        state.pr.current.verdict.reason
-        if state.pr.current.verdict is not None
-        else tpl.DEFAULT_REPAIR_REASON
-    )
+    attempt = state.pr.current
+    readiness = attempt.repair_readiness or attempt.readiness
+    blockers = readiness.blockers if readiness else ()
+    if attempt.merge and not attempt.repair_readiness:
+        blockers = attempt.merge.reasons
+    verdict = attempt.verdict
     return _render(
         tpl.RESOLVE_PR_FEEDBACK,
         pr_number=state.pr.number,
-        head=state.pr.current.live_head,
-        reason=format_repair_reason(state, default=fallback_reason),
-        pr_comments=_render_pr_comments(state.open_pr_comments()),
+        head=attempt.live_head,
+        task=state.task_text,
         human_instructions=state.repair_instructions(),
+        blockers="\n".join(f"- {reason}" for reason in blockers),
+        failing_checks="\n".join(
+            f"- `{check.name}` — {check.detail or check.status}"
+            for check in (readiness.checks if readiness else ())
+            if check.required and check.status == "failed"
+        ),
+        gate_feedback=(
+            verdict.reason
+            if verdict and verdict.decision in ("request_changes", "escalate")
+            else None
+        ),
+        pr_comments=_render_pr_comments(state.open_pr_comments()),
     )
 
 

@@ -978,11 +978,11 @@ def test_pr_feedback_direct_ship_and_bounded_fix_decision(
         elif tool == "submit_pr_resolution":
             n = len(commits) + 1
             if n == 2:
-                assert "PR not ready: check 'ci' concluded FAILURE" in ctx.prompt
+                assert "## Failed checks" in ctx.prompt and "`ci` — failed" in ctx.prompt
                 assert "stale-gate-1" not in ctx.prompt
             elif n == 3:
                 assert "gate-2" in ctx.prompt and "add boundary guard" in ctx.prompt
-                assert "PR not ready" not in ctx.prompt
+                assert "## Failed checks" not in ctx.prompt
             elif n == 4:
                 assert "gate-3" in ctx.prompt
                 assert "add boundary guard" not in ctx.prompt and "gate-2" not in ctx.prompt
@@ -1531,7 +1531,10 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
     rev1_repair = resolve_pr_feedback_prompt(st_rev1)
     assert "retry-note" not in rev1_repair and str(tmp_path) not in rev1_repair
     assert "request_human_html_review" not in rev1_repair
-    assert "Reason:\nPR readiness changed: DIRTY\n\nCommit code changes" in rev1_repair
+    assert "## Original task\n\nDo task" in rev1_repair
+    assert "## Merge blockers" in rev1_repair and "- DIRTY" in rev1_repair
+    assert "## Why the PR was sent back" in rev1_repair and "fix bug" in rev1_repair
+    assert "## Open PR comments" not in rev1_repair
 
     pr_attempt2 = PullRequest(
         number=5,
@@ -2790,6 +2793,7 @@ def test_pr_feedback_end_to_end_replies_deferrals_override_and_escalation(
                     "[thread-101] (required)" in ctx.prompt
                     and "[review-201] (required)" in ctx.prompt
                 )
+                assert "## Original task" not in ctx.prompt
                 assert indented_code in ctx.prompt
                 resps = [
                     _pr_resp("thread-101", "deferred", "later"),

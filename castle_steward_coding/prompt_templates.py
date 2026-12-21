@@ -192,35 +192,89 @@ Call `submit_gate_decision`, then confirm with `check_done` before ending your t
 # Placeholders:
 #   pr_number          = 42
 #   head               = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
-#   reason             = "PR not ready: check 'ci' concluded FAILURE"
+#   task               = "Make the version selectable."  # absent for ship
+#   blockers           = "- PR #42 has merge conflicts"
+#   failing_checks     = "- `ci` — failed"
+#   gate_feedback      = "The version is hard to read on mobile."
 #   pr_comments        = "- [thread-1] (required) alice, a.py:1:\n  Fix guard"  # empty string when no comments are open
 #   human_instructions = "Fix the timeout in test_deploy_cli instead of skipping the test."  # optional, None when unset
 RESOLVE_PR_FEEDBACK = """
-Address what is keeping PR #{{ pr_number }} from merging (blocking issues, failing checks, or open PR comments).
+Your task is to get PR #{{ pr_number }} ready to merge.
 
-- If you rerun a failed CI check, confirm it shows queued or in progress before submitting so the next readiness check does not read the stale failure.
-- Follow any repository-specific PR policy defined in the target repo.
-- If the branch has merge conflicts, fetch and merge the PR's base branch rather than rebasing so `{{ head }}` stays an ancestor.
-- For open PR comments listed below: fix valid in-scope bugs and worthwhile nits cleanly without over-engineering; defer out-of-scope, pre-existing, or disproportionate refactors; disagree when a request is wrong or harmful.
-- Do not post PR comments on GitHub — your `submit_pr_resolution` responses are posted automatically.
-- Before committing code changes, run relevant checks and fix failures (no need to re-run checks that already passed on unchanged code).
+Start with the goal. What actually needs to work? The task and the reviews may both suggest an unnecessarily complicated way to get there. Fix the problem in the simplest way you can.
 
-Reason:
-{{ reason }}
+A review comment isn't permission to change the product. If a fix needs a new rule, ask who needs it and why. If that decision belongs to the user, use `request_human_input` before editing.
 
-{% if pr_comments %}
-Open PR comments:
-{{ pr_comments }}
+Follow any repository-specific PR policy defined in the target repo.
 
+If you make code changes, verify the fix and the existing behavior it could affect. Run the relevant checks, fix failures and commit locally on top of `{{ head }}`. Otherwise leave `HEAD` unchanged. Do not push, amend, rebase or rewind. Leave the working tree clean.
+{% if task or human_instructions or blockers or failing_checks or gate_feedback or pr_comments %}
+
+# Context
+{% if task %}
+
+## Original task
+
+{{ task }}
 {% endif %}
-{% if human_instructions is not none %}
-Human instructions:
+{% if human_instructions %}
+
+## Human instructions
+
+Follow these instructions even if they override earlier feedback. If the human asks for input or approval, use `request_human_input`, `request_human_code_review` or `request_human_html_review` and wait for their reply.
+
 {{ human_instructions }}
-
-When the human instructions need input or approval before you proceed (e.g., answering a question or reviewing a preview), use the matching tool (`request_human_input`, `request_human_code_review`, or `request_human_html_review`) and wait for their reply before calling `submit_pr_resolution`.
-
 {% endif %}
-Commit code changes on top of `{{ head }}`. If `HEAD` already includes the fix, use `fixed` without creating a new commit. For PR-only actions, leave `HEAD` at `{{ head }}`. Do not push, amend, rebase, or rewind `{{ head }}`, and leave the working tree clean. Call `submit_pr_resolution` with one response (`fixed`, `deferred`, or `disagreed`) for every required `[comment_id]` listed above, then call `check_done` before ending your turn.
+{% if blockers %}
+
+## Merge blockers
+
+Address these blockers. If there are merge conflicts, address them.
+
+{{ blockers }}
+{% endif %}
+{% if failing_checks %}
+
+## Failed checks
+
+Address these failed checks.
+
+{{ failing_checks }}
+{% endif %}
+{% if gate_feedback %}
+
+## Why the PR was sent back
+
+The agent that checked whether the PR was ready to merge gave this reason. Verify it against the other context provided and address valid concerns in scope.
+
+{{ gate_feedback }}
+{% endif %}
+{% if pr_comments %}
+
+## Open PR comments
+
+Check each claim against the other context provided. Fix real problems in scope, even if the reviewer suggested the wrong solution.
+
+The labels tell you which comments need a reply.
+
+- `required` — Reply once, even if you make no code changes.
+- `optional` — Consider the issue. You can skip the reply.
+
+Choose one outcome for each reply.
+
+- `fixed` — The fix is in `HEAD`. No new commit is needed if it was already fixed.
+- `deferred` — Explain why the work is out of scope, addresses a pre-existing issue or would require a disproportionate refactor.
+- `disagreed` — Explain why the claim is incorrect or the proposed change would cause harm.
+
+Replies are posted automatically. Do not post them on GitHub yourself.
+
+{{ pr_comments }}
+{% endif %}
+{% endif %}
+
+# Finish
+
+Call `submit_pr_resolution` with your replies or an empty list if there are none. Then call `check_done`.
 """
 
 # Placeholders:
@@ -320,8 +374,6 @@ Call `submit_wait_review` (`approved=true` with no findings, or `approved=false`
 
 
 # --- Shared list and line templates ---
-
-DEFAULT_REPAIR_REASON = "(no reason recorded)"
 
 REPAIR_CAUSE = """{% if cause.kind == 'readiness_changed' %}
 PR readiness changed: {% elif cause.kind == 'pr_not_ready' %}
