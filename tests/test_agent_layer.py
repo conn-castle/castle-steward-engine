@@ -679,7 +679,10 @@ def test_agent_layer_direct_dispatch_output_and_bounded_wait(
         "args = sys.argv[1:]\n"
         "if 'wait' in args: time.sleep(30)\n"
         "elif 'inspect' in args:\n"
-        "    print(json.dumps({'handle': 'h1', 'invocation_id': 'inv-live', 'state': 'running'}))\n"
+        "    inv = args[-1]\n"
+        "    done = inv == 'inv-raced'\n"
+        "    print(json.dumps({'handle': 'h1', 'invocation_id': inv, "
+        "'state': 'completed' if done else 'running', 'termination_confirmed': done}))\n"
         f"elif 'cancel' in args: Path({str(cancel_marker)!r}).write_text('called')\n",
         encoding="utf-8",
     )
@@ -687,7 +690,9 @@ def test_agent_layer_direct_dispatch_output_and_bounded_wait(
     t0 = time.monotonic()
     res = AgentLayer(str(fake_al)).wait(tmp_path, "inv-live", timeout_seconds=0.15)
     assert time.monotonic() - t0 < 2.0 and res.state == "running" and res.condition_met is False
-    assert not cancel_marker.exists()
+    raced = AgentLayer(str(fake_al)).wait(tmp_path, "inv-raced", timeout_seconds=0.15)
+    assert raced.state == "completed" and raced.termination_confirmed is True
+    assert raced.condition_met is False and not cancel_marker.exists()
 
     missing = AgentLayer(str(tmp_path / "no-such-al"))
     for call in (

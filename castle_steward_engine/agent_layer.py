@@ -764,13 +764,8 @@ class AgentLayer:
             return self.inspect(workdir, reservation_id)
         return _parse_dispatch_result(proc.stdout, returncode=proc.returncode, stderr=proc.stderr)
 
-    def _inspect_wait_state(
-        self, workdir: Path, invocation_id: str, condition: WaitCondition
-    ) -> DispatchResult:
-        inspected = self.inspect(workdir, invocation_id)
-        return inspected.model_copy(
-            update={"condition_met": _condition_satisfied(inspected, condition)}
-        )
+    def _inspect_timeout(self, workdir: Path, invocation_id: str) -> DispatchResult:
+        return self.inspect(workdir, invocation_id).model_copy(update={"condition_met": False})
 
     def _wait_backoff_or_expire(
         self,
@@ -795,7 +790,7 @@ class AgentLayer:
         if deadline is not None:
             left = deadline - time.monotonic()
             if left <= 0:
-                return inspected
+                return inspected.model_copy(update={"condition_met": False})
             backoff = min(backoff, left)
         time.sleep(backoff)
         return None
@@ -824,12 +819,12 @@ class AgentLayer:
         while True:
             remaining = None if deadline is None else deadline - time.monotonic()
             if remaining is not None and remaining <= 0:
-                return self._inspect_wait_state(workdir, invocation_id, condition)
+                return self._inspect_timeout(workdir, invocation_id)
             returncode, stdout, stderr = self._run_wait_subprocess(
                 cmd, cwd=workdir, invocation_id=invocation_id, timeout=remaining
             )
             if returncode is None:
-                return self._inspect_wait_state(workdir, invocation_id, condition)
+                return self._inspect_timeout(workdir, invocation_id)
             if returncode == 0:
                 unexpected_deaths = 0
                 outcome = _parse_dispatch_result(stdout, returncode=returncode, stderr=stderr)
@@ -843,9 +838,9 @@ class AgentLayer:
             )
             if satisfied is not None:
                 return satisfied
-            inspected = self._inspect_wait_state(workdir, invocation_id, condition)
-            if inspected.condition_met:
-                return inspected
+            inspected = self.inspect(workdir, invocation_id)
+            if _condition_satisfied(inspected, condition):
+                return inspected.model_copy(update={"condition_met": True})
             unexpected_deaths += 1
             expired = self._wait_backoff_or_expire(
                 cmd=cmd,
