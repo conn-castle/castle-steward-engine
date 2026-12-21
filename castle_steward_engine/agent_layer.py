@@ -258,69 +258,6 @@ class _DispatchResultWire(BaseModel):
     usage: Any = None
 
 
-class _DispatchOutputWire(_WireModel):
-    content: str
-    offset: int = Field(ge=0)
-    next_offset: int = Field(ge=0)
-    size_bytes: int = Field(ge=0)
-
-
-def _condition_satisfied(result: DispatchResult, condition: WaitCondition) -> bool:
-    if condition == "terminal":
-        return result.state in TERMINAL_DISPATCH_STATES
-    return result.is_confirmed_terminal
-
-
-def _parse_dispatch_output(
-    stdout: str, *, returncode: int | None = None, stderr: str = ""
-) -> DispatchOutput:
-    try:
-        wire = _DispatchOutputWire.model_validate_json(stdout)
-    except ValidationError as exc:
-        raise AgentLayerError(
-            f"Invalid al dispatch output payload: {exc}",
-            returncode=returncode,
-            stdout=stdout,
-            stderr=stderr,
-        ) from exc
-    return DispatchOutput(
-        content=wire.content,
-        offset=wire.offset,
-        next_offset=wire.next_offset,
-        size_bytes=wire.size_bytes,
-    )
-
-
-def _try_parse_satisfied_wait(
-    stdout: str, *, condition: WaitCondition, returncode: int, stderr: str
-) -> DispatchResult | None:
-    """Recover a valid `terminal` wait payload when `al dispatch wait` exits non-zero on failure."""
-    if condition != "terminal" or not stdout.strip():
-        return None
-    try:
-        outcome = _parse_dispatch_result(stdout, returncode=returncode, stderr=stderr)
-    except AgentLayerError:
-        return None
-    if outcome.condition_met is not False and _condition_satisfied(outcome, condition):
-        return outcome
-    return None
-
-
-def _stop_wait_process(process: subprocess.Popen[str]) -> None:
-    """Terminate only a local `al dispatch wait` subprocess and close its pipes cleanly."""
-    with contextlib.suppress(OSError):
-        process.terminate()
-    try:
-        process.communicate(timeout=_DETACH_TERMINATE_GRACE_SECONDS)
-    except subprocess.TimeoutExpired:
-        with contextlib.suppress(OSError):
-            process.kill()
-        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-            process.communicate(timeout=_DETACH_TERMINATE_GRACE_SECONDS)
-    except OSError:
-        pass
-
-
 def resolve_turn_usage(
     raw: Mapping[str, Any], *, fallback_model: str | None = None
 ) -> tuple[TurnUsage | None, str | None]:
@@ -525,47 +462,32 @@ class AgentLayer:
             return self._detaching
 
     def _run_wait_subprocess(
-        self,
-        cmd: list[str],
-        *,
-        cwd: Path,
-        invocation_id: str,
-        timeout: float | None = None,
-    ) -> tuple[int | None, str, str]:
+        self, cmd: list[str], *, cwd: Path, invocation_id: str, timeout: float | None
+    ) -> tuple[int, str, str] | None:
         with self._wait_lock:
             if self._detaching:
                 raise WaitDetachedError(f"Detached while waiting for {invocation_id}")
-            try:
-                process = subprocess.Popen(
-                    cmd,
-                    cwd=str(cwd),
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    start_new_session=True,
-                )
-            except OSError as exc:
-                raise AgentLayerError(f"Failed to execute `{self._executable}`: {exc}") from exc
+            process = subprocess.Popen(
+                cmd,
+                cwd=str(cwd),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
             self._active_waits.add(process)
-        timed_out = False
-        stdout, stderr = "", ""
         try:
-            try:
-                stdout, stderr = (
-                    process.communicate()
-                    if timeout is None
-                    else process.communicate(timeout=timeout)
-                )
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                _stop_wait_process(process)
+            stdout, stderr = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            # Close pipes without waiting for EOF from other processes that inherited them.
+            with process:
+                process.kill()
+            return None
         finally:
             with self._wait_lock:
                 self._active_waits.discard(process)
         if self.is_detaching():
             raise WaitDetachedError(f"Detached while waiting for {invocation_id}")
-        if timed_out:
-            return None, "", ""
         return process.returncode, stdout, stderr
 
     def _run(
@@ -695,10 +617,13 @@ class AgentLayer:
             agent.agent,
             "--prompt-file",
             str(prompt_file),
+            "--role",
+            role,
+            "--max-depth",
+            str(DEFAULT_DISPATCH_MAX_DEPTH),
         ]
         if mcp_config is not None:
             args.extend(["--mcp-config", str(mcp_config)])
-        args.extend(["--role", role, "--max-depth", str(DEFAULT_DISPATCH_MAX_DEPTH)])
         if agent.model:
             args.extend(["--model", agent.model])
         if agent.reasoning_effort:
@@ -764,35 +689,20 @@ class AgentLayer:
             return self.inspect(workdir, reservation_id)
         return _parse_dispatch_result(proc.stdout, returncode=proc.returncode, stderr=proc.stderr)
 
-    def _inspect_timeout(self, workdir: Path, invocation_id: str) -> DispatchResult:
-        return self.inspect(workdir, invocation_id).model_copy(update={"condition_met": False})
-
-    def _wait_backoff_or_expire(
-        self,
-        *,
-        cmd: list[str],
-        returncode: int,
-        stdout: str,
-        stderr: str,
-        unexpected_deaths: int,
-        deadline: float | None,
-        inspected: DispatchResult,
+    def _recover_wait(
+        self, workdir: Path, invocation_id: str, condition: WaitCondition, stdout: str
     ) -> DispatchResult | None:
-        if unexpected_deaths > _MAX_UNEXPECTED_WAITER_DEATHS:
-            detail = (stderr or stdout).strip() or f"exit code {returncode}"
-            raise AgentLayerError(
-                f"`{' '.join(cmd)}` failed: {detail}",
-                returncode=returncode,
-                stdout=stdout,
-                stderr=stderr,
-            )
-        backoff = _UNEXPECTED_WAITER_BACKOFF_SECONDS
-        if deadline is not None:
-            left = deadline - time.monotonic()
-            if left <= 0:
-                return inspected.model_copy(update={"condition_met": False})
-            backoff = min(backoff, left)
-        time.sleep(backoff)
+        # A failed turn can produce a valid terminal result and a nonzero CLI exit.
+        if condition == "terminal" and stdout:
+            with contextlib.suppress(AgentLayerError):
+                result = _parse_dispatch_result(stdout)
+                if result.state in TERMINAL_DISPATCH_STATES and result.condition_met is not False:
+                    return result
+        result = self.inspect(workdir, invocation_id)
+        if result.is_confirmed_terminal or (
+            condition == "terminal" and result.state in TERMINAL_DISPATCH_STATES
+        ):
+            return result.model_copy(update={"condition_met": True})
         return None
 
     def wait(
@@ -805,54 +715,47 @@ class AgentLayer:
     ) -> DispatchResult:
         if timeout_seconds is not None and timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be positive")
-        cmd = [
-            self._executable,
-            "-q",
-            "dispatch",
-            "wait",
-            invocation_id,
-            "--condition",
-            condition,
-        ]
+        cmd = [self._executable, "-q", "dispatch", "wait", invocation_id, "--condition", condition]
         deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
         unexpected_deaths = 0
         while True:
             remaining = None if deadline is None else deadline - time.monotonic()
             if remaining is not None and remaining <= 0:
-                return self._inspect_timeout(workdir, invocation_id)
-            returncode, stdout, stderr = self._run_wait_subprocess(
-                cmd, cwd=workdir, invocation_id=invocation_id, timeout=remaining
-            )
-            if returncode is None:
-                return self._inspect_timeout(workdir, invocation_id)
+                break
+            try:
+                response = self._run_wait_subprocess(
+                    cmd, cwd=workdir, invocation_id=invocation_id, timeout=remaining
+                )
+            except OSError as exc:
+                raise AgentLayerError(f"Failed to execute `{self._executable}`: {exc}") from exc
+            if response is None:
+                break
+            returncode, stdout, stderr = response
             if returncode == 0:
                 unexpected_deaths = 0
                 outcome = _parse_dispatch_result(stdout, returncode=returncode, stderr=stderr)
-                if outcome.condition_met is not False or (
-                    deadline is not None and deadline <= time.monotonic()
-                ):
+                if outcome.condition_met is not False:
                     return outcome
                 continue
-            satisfied = _try_parse_satisfied_wait(
-                stdout, condition=condition, returncode=returncode, stderr=stderr
-            )
-            if satisfied is not None:
-                return satisfied
-            inspected = self.inspect(workdir, invocation_id)
-            if _condition_satisfied(inspected, condition):
-                return inspected.model_copy(update={"condition_met": True})
+
+            recovered = self._recover_wait(workdir, invocation_id, condition, stdout)
+            if recovered is not None:
+                return recovered
             unexpected_deaths += 1
-            expired = self._wait_backoff_or_expire(
-                cmd=cmd,
+            if unexpected_deaths <= _MAX_UNEXPECTED_WAITER_DEATHS:
+                delay = _UNEXPECTED_WAITER_BACKOFF_SECONDS
+                if deadline is not None:
+                    delay = min(delay, max(0, deadline - time.monotonic()))
+                time.sleep(delay)
+                continue
+            detail = (stderr or stdout).strip() or f"exit code {returncode}"
+            raise AgentLayerError(
+                f"`{' '.join(cmd)}` failed: {detail}",
                 returncode=returncode,
                 stdout=stdout,
                 stderr=stderr,
-                unexpected_deaths=unexpected_deaths,
-                deadline=deadline,
-                inspected=inspected,
             )
-            if expired is not None:
-                return expired
+        return self.inspect(workdir, invocation_id).model_copy(update={"condition_met": False})
 
     def output(
         self,
@@ -865,18 +768,18 @@ class AgentLayer:
         if offset < 0:
             raise ValueError("offset must be >= 0")
         proc = self._run(
-            [
-                "dispatch",
-                "output",
-                invocation_id,
-                "--artifact",
-                artifact,
-                "--offset",
-                str(offset),
-            ],
+            ["dispatch", "output", invocation_id, "--artifact", artifact, "--offset", str(offset)],
             workdir=workdir,
         )
-        return _parse_dispatch_output(proc.stdout, returncode=proc.returncode, stderr=proc.stderr)
+        try:
+            return DispatchOutput.model_validate_json(proc.stdout, strict=True, extra="ignore")
+        except ValidationError as exc:
+            raise AgentLayerError(
+                f"Invalid al dispatch output payload: {exc}",
+                returncode=proc.returncode,
+                stdout=proc.stdout,
+                stderr=proc.stderr,
+            ) from exc
 
     def cancel(self, workdir: Path, invocation_id: str) -> DispatchResult:
         proc = self._run(["dispatch", "cancel", invocation_id], workdir=workdir)

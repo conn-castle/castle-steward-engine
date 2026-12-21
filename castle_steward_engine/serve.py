@@ -44,10 +44,11 @@ from castle_steward_engine.agent_layer import (
 )
 from castle_steward_engine.dispatch_api import (
     DispatchOriginGuardMiddleware,
-    dispatch_exception_handlers,
+    dispatch_error,
     dispatch_routes,
 )
 from castle_steward_engine.errors import (
+    AgentLayerError,
     DuplicateDeviceError,
     EngineDrainingError,
     EngineError,
@@ -60,6 +61,7 @@ from castle_steward_engine.errors import (
     ReviewUnavailableError,
     StaleWaitError,
     UnknownWaitError,
+    WaitDetachedError,
     WorkflowNotFoundError,
 )
 from castle_steward_engine.review_bridge import ReviewBridge
@@ -755,7 +757,8 @@ def create_app(
         middleware=middlewares,
         exception_handlers={
             HTTPException: _http_exception_handler,
-            **dispatch_exception_handlers(),
+            AgentLayerError: dispatch_error,
+            WaitDetachedError: _json_error_handler(503),
             InvalidDeviceError: _json_error_handler(422),
             ReviewRequestError: _json_error_handler(400),
             JobNotFoundError: _json_error_handler(404),

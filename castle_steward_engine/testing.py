@@ -369,7 +369,6 @@ class FakeAgentLayer:
         condition: WaitCondition = "termination_confirmed",
         timeout_seconds: float | None = None,
     ) -> DispatchResult:
-        del condition, timeout_seconds
         if self._detached.is_set():
             raise WaitDetachedError(f"Detached while waiting for {invocation_id}")
         if self._crash_on_wait is not None and self._crash_on_wait(invocation_id):
@@ -390,8 +389,7 @@ class FakeAgentLayer:
         artifact: OutputArtifact = "final_answer",
         offset: int = 0,
     ) -> DispatchOutput:
-        del workdir, artifact
-        self.inspect(Path("."), invocation_id)
+        self.inspect(workdir, invocation_id)
         return DispatchOutput(content="", offset=offset, next_offset=offset, size_bytes=offset)
 
     def cancel(self, workdir: Path, invocation_id: str) -> DispatchResult:
