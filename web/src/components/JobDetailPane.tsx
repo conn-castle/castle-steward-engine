@@ -21,7 +21,7 @@ import type {
 import type { DeviceInfo, WaitDraft } from "../view-types";
 import { DagSvg } from "./DagSvg";
 import { CopyIcon, PhasePill, PrLink, WarnIcon } from "./Shared";
-import { getDetailScrollContainer, TimelineThread, WarningsPanel } from "./Timeline";
+import { getDetailScrollContainer, getStickyTopInset, TimelineThread, WarningsPanel } from "./Timeline";
 import { WaitDock } from "./WaitDock";
 
 export interface NotFoundState {
@@ -55,6 +55,8 @@ export function JobDetailPane({
   replyableWaits,
   selectedWaitId,
   activeDraft,
+  nowMs,
+  mobileDetailOpen = false,
   busyAction,
   openingDiff,
   submittingWait,
@@ -91,6 +93,8 @@ export function JobDetailPane({
   replyableWaits: PendingWait[];
   selectedWaitId: string | null;
   activeDraft: WaitDraft;
+  nowMs?: number;
+  mobileDetailOpen?: boolean;
   busyAction: boolean;
   openingDiff: boolean;
   submittingWait: boolean;
@@ -219,8 +223,9 @@ export function JobDetailPane({
                   const dock = document.getElementById("wait-dock");
                   if (dock) {
                     const scroller = getDetailScrollContainer(dock);
+                    const visibleHeight = scroller.clientHeight - getStickyTopInset(scroller);
                     const block =
-                      scroller.clientHeight > 0 && dock.offsetHeight > scroller.clientHeight
+                      visibleHeight > 0 && dock.offsetHeight > visibleHeight
                         ? "start"
                         : "end";
                     dock.scrollIntoView({ behavior: "smooth", block });
@@ -318,7 +323,7 @@ export function JobDetailPane({
               <WarnIcon /> {warnCount} warning{warnCount === 1 ? "" : "s"}
             </button>
           )}
-          <span title={job.updated_at}>{formatAge(job.updated_at)}</span>
+          <span title={job.updated_at}>{formatAge(job.updated_at, nowMs)}</span>
         </div>
         <div className="copy-id-status" role="status">
           {copyStatus}
@@ -388,6 +393,7 @@ export function JobDetailPane({
           job={job}
           nodeFilter={nodeFilter}
           eventsTruncated={eventsTruncated}
+          mobileDetailOpen={mobileDetailOpen}
           onViewArtifact={onViewArtifact}
         />
 
@@ -398,6 +404,7 @@ export function JobDetailPane({
           waits={replyableWaits}
           selectedWaitId={selectedWaitId}
           draft={activeDraft}
+          nowMs={nowMs}
           submittingWait={submittingWait}
           dockError={dockError}
           onSelectWait={onSelectWait}

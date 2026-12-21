@@ -18,7 +18,7 @@ import { ModalHost } from "./components/Modals";
 import { Rail } from "./components/Rail";
 import { MenuIcon, SidebarToggleIcon } from "./components/Shared";
 import { StatsPane } from "./components/StatsPane";
-import { getReplyableWaits, NEEDS_ATTENTION, NON_REPLYABLE, SSE_TYPES, TERMINAL } from "./format";
+import { getReplyableWaits, jobHash, NEEDS_ATTENTION, NON_REPLYABLE, SSE_TYPES, TERMINAL } from "./format";
 import type {
   AddDeviceRequest,
   DeviceRecord,
@@ -233,6 +233,7 @@ export function App() {
   const [modal, setModal] = useState<ModalState | null>(null);
   const [updateVersion, setUpdateVersion] = useState<string | null>(null);
   const [copyFeedback, setCopyFeedback] = useState<{ jobId: string; message: string } | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const loadedVersion = useRef<string | null>(null);
   const runtimesRef = useRef<Map<string, DeviceRuntime>>(new Map());
@@ -485,11 +486,7 @@ export function App() {
         setCopyFeedback(null);
       }
       if (historyMode !== "none") {
-        const hash = !jobId
-          ? ""
-          : deviceId === "local"
-            ? `#job=${jobId}`
-            : `#device=${encodeURIComponent(deviceId)}&job=${jobId}`;
+        const hash = jobHash(deviceId, jobId);
         const target = hash || window.location.pathname + window.location.search;
         if (window.location.hash !== hash) {
           if (historyMode === "push") history.pushState(null, "", target);
@@ -819,6 +816,30 @@ export function App() {
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => document.removeEventListener("visibilitychange", onVisibilityChange);
   }, [refreshDeviceHealth]);
+
+  useEffect(() => {
+    let timerId: number | null = null;
+    const syncClock = (refresh: boolean) => {
+      if (timerId !== null) {
+        window.clearInterval(timerId);
+        timerId = null;
+      }
+      if (document.visibilityState === "hidden") return;
+      if (refresh) setNowMs(Date.now());
+      timerId = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    };
+    const onWake = () => syncClock(true);
+    syncClock(false);
+    document.addEventListener("visibilitychange", onWake);
+    window.addEventListener("focus", onWake);
+    window.addEventListener("pageshow", onWake);
+    return () => {
+      if (timerId !== null) window.clearInterval(timerId);
+      document.removeEventListener("visibilitychange", onWake);
+      window.removeEventListener("focus", onWake);
+      window.removeEventListener("pageshow", onWake);
+    };
+  }, []);
 
   const refreshDevice = useCallback(
     async (deviceId: string, { autoSelect = false } = {}) => {
@@ -1397,6 +1418,7 @@ export function App() {
 
   const handleMobileBack = useCallback(() => {
     setShowMobileDetail(false);
+    if (window.innerWidth <= 860) window.scrollTo(0, 0);
     const cleanUrl = window.location.pathname + window.location.search;
     if (window.location.hash) history.replaceState(null, "", cleanUrl);
   }, []);
@@ -1434,6 +1456,7 @@ export function App() {
     if (open && bootError) return;
     setStatsOpen(open);
     if (!open) setShowMobileDetail(false);
+    if (window.innerWidth <= 860) window.scrollTo(0, 0);
   };
 
   const handleSelectJob = (deviceId: string, jobId: string) => {
@@ -1627,6 +1650,7 @@ export function App() {
         <JobList
           jobs={jobs}
           waitMap={waitMap}
+          nowMs={nowMs}
           scope={scope}
           groupTab={groupTab}
           sortBy={sortBy}
@@ -1672,6 +1696,8 @@ export function App() {
             replyableWaits={replyableWaits}
             selectedWaitId={selectedWaitId}
             activeDraft={activeDraft}
+            nowMs={nowMs}
+            mobileDetailOpen={showMobileDetail}
             busyAction={busyAction}
             openingDiff={openingDiffJobId !== null}
             submittingWait={submittingWait}

@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { formatAge, jobTitle, shortId, SORT_LABELS } from "../format";
+import { formatAge, isPlainLeftClick, jobHash, jobTitle, shortId, SORT_LABELS } from "../format";
 import type { DeviceInfo, GroupTab, JobWithDevice, SortBy } from "../view-types";
 import { PhasePill, StatsIcon, WarnIcon } from "./Shared";
 
@@ -12,6 +12,7 @@ const SCOPE_HEADINGS: Record<string, string> = {
 export function JobList({
   jobs,
   waitMap,
+  nowMs,
   scope,
   groupTab,
   sortBy,
@@ -30,6 +31,7 @@ export function JobList({
 }: {
   jobs: JobWithDevice[];
   waitMap: Map<string, number>;
+  nowMs?: number;
   scope: string;
   groupTab: GroupTab;
   sortBy: SortBy;
@@ -145,16 +147,20 @@ export function JobList({
             const selected =
               job._device.id === selectedDeviceId && job.job_id === selectedJobId;
             return (
-              <button
+              <a
                 key={key}
-                type="button"
+                href={jobHash(job._device.id, job.job_id)}
                 className={`row-item ${selected ? "selected" : ""}`}
-                onClick={() => onSelectJob(job._device.id, job.job_id)}
+                onClick={(e) => {
+                  if (!isPlainLeftClick(e)) return;
+                  e.preventDefault();
+                  onSelectJob(job._device.id, job.job_id);
+                }}
               >
                 <div className="row-top">
                   <span className="row-group">{job.group}</span>
                   <span className={`row-age ${waitTs !== undefined ? "urgent" : ""}`}>
-                    {formatAge(ageIso)}
+                    {formatAge(ageIso, nowMs)}
                   </span>
                 </div>
                 <div className="row-title">{jobTitle(job)}</div>
@@ -174,7 +180,7 @@ export function JobList({
                     {job.workflow} · {shortId(job.job_id)}
                   </span>
                 </div>
-              </button>
+              </a>
             );
           })
         )}

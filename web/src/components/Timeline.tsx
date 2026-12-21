@@ -651,12 +651,29 @@ function TimelineRow({
   }
 }
 
+export function isDocumentScroller(el: HTMLElement): boolean {
+  const docScroller =
+    (document.scrollingElement as HTMLElement | null) || document.documentElement;
+  return el === docScroller;
+}
+
+export function getStickyTopInset(scroller: HTMLElement): number {
+  if (!isDocumentScroller(scroller)) return 0;
+  const topBar = document.querySelector<HTMLElement>(".top-bar");
+  if (!topBar || window.getComputedStyle(topBar).position !== "sticky") return 0;
+  return topBar.getBoundingClientRect().height;
+}
+
 export function getDetailScrollContainer(el: HTMLElement): HTMLElement {
   const detailScroll = el.closest<HTMLElement>(".detail-scroll");
   if (detailScroll && window.getComputedStyle(detailScroll).overflowY !== "visible") {
     return detailScroll;
   }
-  return el.closest<HTMLElement>(".detail-pane") || detailScroll || el;
+  const detailPane = el.closest<HTMLElement>(".detail-pane");
+  if (detailPane && window.getComputedStyle(detailPane).overflowY !== "visible") {
+    return detailPane;
+  }
+  return (document.scrollingElement as HTMLElement | null) || document.documentElement;
 }
 
 export function TimelineThread({
@@ -664,12 +681,14 @@ export function TimelineThread({
   job,
   nodeFilter,
   eventsTruncated,
+  mobileDetailOpen = false,
   onViewArtifact,
 }: {
   events: RunEvent[];
   job: JobStatus | null;
   nodeFilter: string | null;
   eventsTruncated: boolean;
+  mobileDetailOpen?: boolean;
   onViewArtifact: (name: string, label: string) => void;
 }) {
   const threadRef = useRef<HTMLDivElement>(null);
@@ -723,12 +742,16 @@ export function TimelineThread({
     if (!el) return;
     const detailScroll = el.closest<HTMLElement>(".detail-scroll");
     const pane = el.closest<HTMLElement>(".detail-pane");
-    const targets = [detailScroll, pane].filter((t): t is HTMLElement => Boolean(t));
+    const targets: (HTMLElement | Window)[] = [
+      ...[detailScroll, pane].filter((t): t is HTMLElement => Boolean(t)),
+      window,
+    ];
     const onScroll = (e: Event) => {
-      const target = e.currentTarget as HTMLElement;
-      if (target === getDetailScrollContainer(el)) {
-        nearBottomRef.current = target.scrollHeight - target.scrollTop - target.clientHeight < 64;
-      }
+      const active = getDetailScrollContainer(el);
+      const matchesWindow = e.currentTarget === window && isDocumentScroller(active);
+      if (!matchesWindow && e.currentTarget !== active) return;
+      const viewportHeight = isDocumentScroller(active) ? window.innerHeight : active.clientHeight;
+      nearBottomRef.current = active.scrollHeight - active.scrollTop - viewportHeight < 64;
     };
     for (const target of targets) {
       target.addEventListener("scroll", onScroll, { passive: true });
@@ -743,11 +766,18 @@ export function TimelineThread({
   useLayoutEffect(() => {
     const el = threadRef.current;
     if (!el) return;
+    const pane = el.closest<HTMLElement>(".detail-pane");
+    if (pane && window.getComputedStyle(pane).display === "none") {
+      lastJobIdRef.current = null;
+      return;
+    }
     const scroller = getDetailScrollContainer(el);
     if (scroller.clientHeight === 0) return;
+    const docMode = isDocumentScroller(scroller);
     const detailScroll = el.closest<HTMLElement>(".detail-scroll");
     const isMobilePaneScroll =
-      detailScroll !== null && window.getComputedStyle(detailScroll).overflowY === "visible";
+      docMode ||
+      (detailScroll !== null && window.getComputedStyle(detailScroll).overflowY === "visible");
     const currentJobId = job?.job_id ?? null;
     const jobChanged = currentJobId !== lastJobIdRef.current;
     const prevIds = lastActiveWaitIdsRef.current;
@@ -761,14 +791,15 @@ export function TimelineThread({
     lastJobIdRef.current = currentJobId;
     lastActiveWaitIdsRef.current = activeWaitIds;
 
+    const topInset = getStickyTopInset(scroller);
+    const visibleHeight = (docMode ? window.innerHeight : scroller.clientHeight) - topInset;
     const scrollToActiveWaitOrBottom = () => {
       if (activeWaitKey) {
         const dock = scroller.querySelector<HTMLElement>("#wait-dock");
-        if (dock && dock.offsetHeight > scroller.clientHeight) {
+        if (dock && dock.offsetHeight > visibleHeight) {
+          const scrollerTop = docMode ? 0 : scroller.getBoundingClientRect().top;
           const dockTop =
-            dock.getBoundingClientRect().top -
-            scroller.getBoundingClientRect().top +
-            scroller.scrollTop;
+            dock.getBoundingClientRect().top - scrollerTop + scroller.scrollTop - topInset;
           scroller.scrollTop = Math.max(0, dockTop);
           nearBottomRef.current = false;
           return;
@@ -799,7 +830,7 @@ export function TimelineThread({
     if (nearBottomRef.current) {
       scroller.scrollTop = scroller.scrollHeight;
     }
-  }, [filtered, job?.job_id, activeWaitKey, activeWaitIds]);
+  }, [filtered, job?.job_id, activeWaitKey, activeWaitIds, mobileDetailOpen]);
 
   return (
     <div className="thread" ref={threadRef}>

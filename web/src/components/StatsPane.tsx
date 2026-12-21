@@ -4,6 +4,8 @@ import {
   formatCost,
   formatDiffStats,
   formatSeconds,
+  isPlainLeftClick,
+  jobHash,
   jobTitle,
   plural,
   shortId,
@@ -300,11 +302,21 @@ export function StatsPane({
                         />
                       </td>
                       <td className="stat-job">
-                        {/* Keyboard entry point; its click bubbles to the row handler. */}
-                        <button type="button" className="stat-title" title={jobTitle(job)}>
+                        <a
+                          className="stat-title"
+                          href={jobHash(deviceId, job.job_id)}
+                          title={jobTitle(job)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (!isPlainLeftClick(e)) return;
+                            e.preventDefault();
+                            onSelectJob(deviceId, job.job_id);
+                          }}
+                        >
                           <span>{jobTitle(job)}</span>
-                        </button>
+                        </a>
                         <div className="stat-meta">
+                          <span>{job.workflow}</span>
                           <span>{shortId(job.job_id)}</span>
                           {group === null && <span>{job.group}</span>}
                           {coding && <PrLink coding={coding} />}

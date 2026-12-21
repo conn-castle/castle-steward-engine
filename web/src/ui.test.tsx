@@ -5,7 +5,7 @@ import { App } from "./App";
 import { Markdown } from "./components/Markdown";
 import { Rail } from "./components/Rail";
 import { StatsPane } from "./components/StatsPane";
-import { TimelineThread, WarningsPanel } from "./components/Timeline";
+import { getDetailScrollContainer, TimelineThread, WarningsPanel } from "./components/Timeline";
 import { WaitDock } from "./components/WaitDock";
 import { computeDagLayout } from "./dag";
 import {
@@ -311,9 +311,19 @@ describe("WaitDock", () => {
     expect(screen.queryByText("Other")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Merge context" }));
     expect(onViewArtifact).toHaveBeenCalledWith("merge-context-a3.md", "Merge context");
-    fireEvent.click(screen.getByRole("button", { name: "Send Reply" }));
+    const submitBtn = screen.getByRole<HTMLButtonElement>("button", { name: "Send Reply" });
+    expect(submitBtn.disabled).toBe(true);
+    fireEvent.submit(submitBtn.closest("form")!);
     expect(onSetDockError).toHaveBeenCalledWith("Selected option requires a note.");
     expect(onSubmitReply).not.toHaveBeenCalled();
+
+    fireEvent.change(screen.getByLabelText("Note (required)"), { target: { value: "Rebase first" } });
+    expect(submitBtn.disabled).toBe(false);
+    fireEvent.click(submitBtn);
+    expect(onSubmitReply).toHaveBeenCalledWith("w1", {
+      type: "questions",
+      answers: [{ choice: "guide", text: "Rebase first" }],
+    });
   });
 
   it("renders D1 tone badge, status metrics, left-icon subject link, and inline details", () => {
@@ -373,6 +383,16 @@ describe("WaitDock", () => {
     const checksDetails = screen.getByText("Checks").closest("details")!;
     const radioGroup = screen.getByRole("radiogroup");
     expect(checksDetails.compareDocumentPosition(radioGroup) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    // When header text clips, Full details includes repository alongside subject and metadata.
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(20);
+    vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(40);
+    cleanup();
+    renderDock(job);
+    const fullDetails = screen.getByText("Full details").closest("details")!;
+    for (const s of ["repo", "PR #6: Allow unknown Protobuf fields", "511a9c28678d"]) {
+      expect(within(fullDetails).getByText(s)).toBeTruthy();
+    }
 
     // Raw historical events can still contain unsupported links.
     const historicalWait = {
@@ -441,12 +461,14 @@ describe("WaitDock", () => {
     fireEvent.change(screen.getByLabelText("Other (required)"), { target: { value: "mTLS" } });
     expect(screen.getByText("2 of 3 answered")).toBeTruthy();
 
-    const submit = screen.getByRole("button", { name: "Submit Answers" });
-    fireEvent.click(submit);
+    const submit = screen.getByRole<HTMLButtonElement>("button", { name: "Submit Answers" });
+    expect(submit.disabled).toBe(true);
+    fireEvent.submit(submit.closest("form")!);
     expect(onSetDockError).toHaveBeenCalledWith("Question 3: Reply text cannot be empty.");
     expect(onSubmitReply).not.toHaveBeenCalled();
 
     fireEvent.change(screen.getByLabelText("Answer"), { target: { value: "Line 1\nLine 2" } });
+    expect(submit.disabled).toBe(false);
     fireEvent.click(submit);
     expect(onSubmitReply).toHaveBeenCalledWith("w-multi", {
       type: "questions",
@@ -606,11 +628,17 @@ describe("App lifecycle", () => {
       String(attentionTitles.length),
     );
     fireEvent.click(screen.getByRole("button", { name: /All Active Jobs/i }));
-    expect(list.getByRole("button", { name: /Stopped ship/ }).querySelector(".row-age.urgent")).toBeNull();
-    expect(list.getByRole("button", { name: /Paused ship/ }).querySelector(".row-age.urgent")).not.toBeNull();
+    const stoppedLink = list.getByRole("link", { name: /Stopped ship/ });
+    const pausedLink = list.getByRole("link", { name: /Paused ship/ });
+    expect(stoppedLink.querySelector(".row-age.urgent")).toBeNull();
+    expect(pausedLink.querySelector(".row-age.urgent")).not.toBeNull();
+    expect(pausedLink.getAttribute("href")).toBe(`#job=${jobs[1].job_id}`);
     expect(screen.queryByRole("region", { name: "Reply to open wait" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Reply ↓" })).toBeNull();
-    fireEvent.click(list.getByRole("button", { name: /Paused ship/ }));
+    // Cmd/Ctrl+click preserves native new-tab link behavior without changing selection.
+    fireEvent.click(pausedLink, { ctrlKey: true });
+    expect(screen.getByRole("heading", { name: closedJob.title! })).toBeTruthy();
+    fireEvent.click(pausedLink);
     await screen.findByRole("heading", { name: "Paused ship" });
     expect(screen.getByRole("region", { name: "Reply to open wait" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Reply ↓" })).toBeTruthy();
@@ -782,10 +810,13 @@ describe("App lifecycle", () => {
 
     render(<App />);
     const list = within(screen.getByRole("region", { name: "Job list" }));
-    await list.findByRole("button", { name: /Broken run/ });
+    await list.findByRole("link", { name: /Broken run/ });
     expect(screen.queryByRole("heading", { name: "Broken run" })).toBeNull();
     releaseRemote();
     await screen.findByRole("heading", { name: "Needs reply" });
+    expect(list.getByRole("link", { name: /Needs reply/ }).getAttribute("href")).toBe(
+      `#device=rem-1&job=${waiting.job_id}`,
+    );
   });
 
   it("shows Job not found for invalid/missing hash and recovers via Back to dashboard", async () => {
@@ -1454,6 +1485,30 @@ describe("Markdown and active-wait thread filtering", () => {
     fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Cancel" }));
     expect(reload).toHaveBeenCalledTimes(1);
   });
+
+  it("refreshes relative timestamps across idle intervals and focus resume", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-01-01T00:10:00Z"));
+      const { job } = setupHealthRefresh();
+      job.updated_at = job.pending_waits[0].opened_at = "2026-01-01T00:00:00Z";
+      render(<App />);
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      const list = within(screen.getByRole("region", { name: "Job list" }));
+      const dock = screen.getByRole("region", { name: "Reply to open wait" });
+      expect([list.getByText("10m ago"), within(dock).getByText("10m ago")]).toHaveLength(2);
+
+      vi.setSystemTime(new Date("2026-01-01T08:00:00Z"));
+      await act(() => vi.advanceTimersByTimeAsync(30_000));
+      expect([list.getByText("8h ago"), within(dock).getByText("8h ago")]).toHaveLength(2);
+
+      vi.setSystemTime(new Date("2026-01-01T09:05:00Z"));
+      fireEvent(window, new Event("focus"));
+      expect(list.getByText("9h ago")).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("Statistics pane", () => {
@@ -1578,7 +1633,10 @@ describe("Statistics pane", () => {
     expect(screen.getByText("Failed", { selector: ".stats-count" }).textContent).toBe("Failed1");
 
     const shipped = rows[4];
-    expect(within(shipped).getByRole("button", { name: "Shipped" }).title).toBe("Shipped");
+    const shippedLink = within(shipped).getByRole("link", { name: "Shipped" });
+    expect(shippedLink.title).toBe("Shipped");
+    expect(shippedLink.getAttribute("href")).toBe(`#job=${stats[0].job_id}`);
+    expect(within(shipped).getByText("code")).toBeTruthy();
     for (const text of [
       "2m 5s", "1h", "2 planned · 1 esc", "$1.50", "high", "gpt-6.2-sol",
       "3 blk / 1 non-blk", "2 fix · 1 def · 0 dis · 1 open", "3f +120/-4",
@@ -1620,7 +1678,10 @@ describe("Statistics pane", () => {
     expect(screen.queryByText("Engine time")).toBeNull();
     failStats = false;
     fireEvent.click(screen.getByRole("button", { name: "All" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Shipped" }));
+    const shippedLinkAgain = await screen.findByRole("link", { name: "Shipped" });
+    fireEvent.click(shippedLinkAgain, { metaKey: true });
+    expect(screen.getByRole("table")).toBeTruthy();
+    fireEvent.click(shippedLinkAgain);
     await waitFor(() => expect(screen.getByRole("heading", { name: "Shipped" })).toBeTruthy());
     expect(toggle.getAttribute("aria-pressed")).toBe("false");
     expect(screen.queryByRole("table")).toBeNull();
@@ -1883,5 +1944,25 @@ describe("Timeline richness", () => {
     expect(screen.getByText("javascript:alert(1)").closest("a")).toBeNull();
     expect(screen.getByRole("link", { name: "https://example.com/p" })).toBeTruthy();
     expect(container.textContent).not.toContain("`");
+  });
+
+  it("selects .detail-scroll on desktop and document scroller on mobile", () => {
+    const pane = document.createElement("section");
+    pane.className = "detail-pane";
+    const scroll = document.createElement("div");
+    scroll.className = "detail-scroll";
+    const thread = document.createElement("div");
+    scroll.appendChild(thread);
+    pane.appendChild(scroll);
+    document.body.appendChild(pane);
+
+    scroll.style.overflowY = "auto";
+    pane.style.overflowY = "auto";
+    expect(getDetailScrollContainer(thread)).toBe(scroll);
+
+    scroll.style.overflowY = "visible";
+    pane.style.overflowY = "visible";
+    expect(getDetailScrollContainer(thread)).toBe(document.scrollingElement ?? document.documentElement);
+    pane.remove();
   });
 });
