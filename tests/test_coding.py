@@ -5107,6 +5107,8 @@ def test_worktree_safety_guards_and_cleanup(
             eng.run(eng.start("ship", {"checkout": primary, "difficulty": "low"}).job_id)
         with pytest.raises(ValueError, match="base_branch requires a new worktree"):
             eng.run(eng.start("code", _base_input(wt, base_branch="dev")).job_id)
+        with pytest.raises(ValidationError, match="base_branch"):
+            CODER.checks["pr"]({"checkout": str(wt), "expected_head": head, "base_branch": " dev"})
         with pytest.raises(ValueError, match="base_branch 'feat/late'"):
             CODER.checks["pr"](
                 {"checkout": str(wt), "expected_head": head, "base_branch": "feat/late"}

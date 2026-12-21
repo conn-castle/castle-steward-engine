@@ -40,6 +40,7 @@ from castle_steward_coding.routing import (
     _AssignmentBase,
 )
 from castle_steward_coding.tools import (
+    BaseBranch,
     CodeReviewFindings,
     Disposition,
     FindingResponse,
@@ -47,7 +48,7 @@ from castle_steward_coding.tools import (
     MergeGateDecision,
     TaskAssessment,
 )
-from castle_steward_coding.worktree import validate_base_branch
+from castle_steward_coding.worktree import require_distinct_branch
 from castle_steward_engine import (
     AgentSpec,
     AppendList,
@@ -258,23 +259,16 @@ class ManualSetup(BaseModel):
         return self
 
 
-_BaseBranch = Annotated[
-    NonBlankStr,
-    StringConstraints(strip_whitespace=False, strict=True),
-    AfterValidator(validate_base_branch),
-]
-
-
 class CodeInput(_WorkflowInput, _TaskInput):
     """Validated input accepted when starting a `code` or `code-and-ship` job."""
 
     manual_setup: ManualSetup | None = None
-    base_branch: _BaseBranch | None = None
+    base_branch: BaseBranch | None = None
 
     @model_validator(mode="after")
     def _reject_manual_setup_conflicts(self) -> CodeInput:
-        if self.manual_setup and self.base_branch == self.manual_setup.assessment.branch_name:
-            raise ValueError("manual_setup assessment branch_name must differ from base_branch")
+        if self.manual_setup:
+            require_distinct_branch(self.manual_setup.assessment.branch_name, self.base_branch)
         overrides = {
             "orchestrator": self.orchestrator,
             "config.orchestrator": self.config.orchestrator if self.config else None,

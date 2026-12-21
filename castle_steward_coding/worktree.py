@@ -41,6 +41,11 @@ def validate_base_branch(branch: str) -> str:
     return branch
 
 
+def require_distinct_branch(branch_name: str, base_branch: str | None) -> None:
+    if branch_name == base_branch:
+        raise ValueError(f"branch_name must differ from base_branch {base_branch!r}")
+
+
 def _is_linked_worktree(checkout: Path) -> bool:
     git_dir, common_dir = run_git(
         checkout, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"
@@ -273,8 +278,7 @@ def create_linked_worktree(
     """
     if base_branch is not None:
         validate_base_branch(base_branch)
-    if branch_name == base_branch:
-        raise ValueError("branch_name must differ from base_branch")
+    require_distinct_branch(branch_name, base_branch)
     repo_root = _primary_repo_root(checkout)
     candidates = [
         (branch, repo_root / _WORKTREES_REL_DIR / branch.replace("/", "-"))

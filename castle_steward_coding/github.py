@@ -817,6 +817,11 @@ def _validate_open_branch_pr(pr: _PrView, *, branch: str, expected_pr: int | Non
     return pr.number
 
 
+def require_pr_base(number: int, actual: str, expected: str | None) -> None:
+    if expected is not None and actual != expected:
+        raise GitHubError(f"PR #{number} targets {actual!r}, expected base_branch {expected!r}")
+
+
 def verify_shipped_pr(
     checkout: Path,
     *,
@@ -839,10 +844,10 @@ def verify_shipped_pr(
         raise ValueError(f"Could not read pull request via gh: {exc}") from exc
 
     pr_number = _validate_open_branch_pr(pr, branch=branch, expected_pr=expected_pr)
-    if expected_base is not None and pr.baseRefName != expected_base:
-        raise ValueError(
-            f"PR #{pr_number} targets {pr.baseRefName!r}, expected base_branch {expected_base!r}"
-        )
+    try:
+        require_pr_base(pr_number, pr.baseRefName, expected_base)
+    except GitHubError as exc:
+        raise ValueError(str(exc)) from exc
     if pr.isDraft:
         raise ValueError(f"PR #{pr_number} is still a draft; mark it ready for review")
 

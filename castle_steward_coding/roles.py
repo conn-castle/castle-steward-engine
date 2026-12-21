@@ -2,49 +2,36 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, Field, JsonValue, StrictBool, StrictInt
+from pydantic import Field, JsonValue, StrictBool, StrictInt
 
-from castle_steward_coding import github, models, tools, worktree
+from castle_steward_coding import github, models, tools
 from castle_steward_engine import NonBlankStr, Role
 
 
-class _CommitCheckContext(BaseModel):
-    model_config = tools.STRICT_CONTEXT_CONFIG
-
-    checkout: NonBlankStr
-    base_branch: NonBlankStr | None = None
-    baseline: NonBlankStr
+class _CommitCheckContext(tools.LineageContext):
     require_new_commit: StrictBool
     safe_worktree: StrictBool
 
 
-class _PrCheckContext(BaseModel):
-    model_config = tools.STRICT_CONTEXT_CONFIG
-
-    checkout: NonBlankStr
-    base_branch: NonBlankStr | None = None
+class _PrCheckContext(tools.WorktreeContext):
     expected_head: NonBlankStr
     expected_pr: StrictInt | None = Field(default=None, gt=0)
 
 
 def _check_commit(context: dict[str, JsonValue]) -> models.VerifiedCommit:
     ctx = _CommitCheckContext.model_validate(context)
-    if ctx.safe_worktree:
-        worktree.require_safe_worktree(Path(ctx.checkout), ctx.base_branch)
-    head = github.verify_commit_lineage(
-        Path(ctx.checkout), baseline_sha=ctx.baseline, require_new_commit=ctx.require_new_commit
+    head = ctx.verify_commit(
+        require_new_commit=ctx.require_new_commit, safe_worktree=ctx.safe_worktree
     )
     return models.VerifiedCommit(head_sha=head)
 
 
 def _check_pr(context: dict[str, JsonValue]) -> github.ExistingPr:
     ctx = _PrCheckContext.model_validate(context)
-    worktree.require_safe_worktree(Path(ctx.checkout), ctx.base_branch)
     return github.verify_shipped_pr(
-        Path(ctx.checkout),
+        ctx.checked_worktree(),
         expected_head=ctx.expected_head,
         expected_pr=ctx.expected_pr,
         expected_base=ctx.base_branch,

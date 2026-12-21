@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Annotated, Literal, Self
 
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
@@ -24,7 +25,7 @@ from pydantic import (
 
 from castle_steward_coding.github import verify_commit_lineage
 from castle_steward_coding.routing import Difficulty
-from castle_steward_coding.worktree import require_safe_worktree
+from castle_steward_coding.worktree import require_safe_worktree, validate_base_branch
 from castle_steward_engine import NonBlankStr
 
 Disposition = Literal["fixed", "deferred", "disagreed"]
@@ -40,6 +41,13 @@ BranchName = Annotated[
     ),
 ]
 
+BaseBranch = Annotated[
+    NonBlankStr,
+    StringConstraints(strip_whitespace=False, strict=True),
+    AfterValidator(validate_base_branch),
+]
+
+
 STRICT_CONTEXT_CONFIG = ConfigDict(extra="forbid", frozen=True, strict=True)
 
 
@@ -49,20 +57,34 @@ class _OpenFindingIdsContext(BaseModel):
     open_finding_ids: list[StrictStr]
 
 
-class _LineageContext(BaseModel):
+class WorktreeContext(BaseModel):
     model_config = STRICT_CONTEXT_CONFIG
 
     checkout: NonBlankStr
-    base_branch: NonBlankStr | None = None
+    base_branch: BaseBranch | None = None
+
+    def checked_worktree(self) -> Path:
+        checkout = Path(self.checkout)
+        require_safe_worktree(checkout, self.base_branch)
+        return checkout
+
+
+class LineageContext(WorktreeContext):
     baseline: NonBlankStr
 
+    def verify_commit(self, *, require_new_commit: bool, safe_worktree: bool = True) -> str:
+        checkout = self.checked_worktree() if safe_worktree else Path(self.checkout)
+        return verify_commit_lineage(
+            checkout, baseline_sha=self.baseline, require_new_commit=require_new_commit
+        )
 
-class _ReviewResponseContext(_LineageContext):
+
+class _ReviewResponseContext(LineageContext):
     finding_ids: list[StrictStr]
     safe_worktree: StrictBool
 
 
-class _PrResolutionContext(_LineageContext):
+class _PrResolutionContext(LineageContext):
     required_comment_ids: list[StrictStr]
     known_comment_ids: list[StrictStr]
 
@@ -183,11 +205,8 @@ class ReviewResponseSubmission(BaseModel):
             known=ctx.finding_ids,
             label="finding",
         )
-        if ctx.safe_worktree:
-            require_safe_worktree(Path(ctx.checkout), ctx.base_branch)
-        verify_commit_lineage(
-            Path(ctx.checkout),
-            baseline_sha=ctx.baseline,
+        ctx.verify_commit(
+            safe_worktree=ctx.safe_worktree,
             require_new_commit=any(r.disposition == "fixed" for r in self.responses),
         )
         return self
@@ -221,9 +240,7 @@ class PrResolutionSubmission(BaseModel):
             known=ctx.known_comment_ids,
             label="PR comment",
         )
-        checkout = Path(ctx.checkout)
-        require_safe_worktree(checkout, ctx.base_branch)
-        verify_commit_lineage(checkout, baseline_sha=ctx.baseline, require_new_commit=False)
+        ctx.verify_commit(require_new_commit=False)
         return self
 
 
@@ -247,11 +264,8 @@ class HumanReviewResponse(BaseModel):
 
     @model_validator(mode="after")
     def _check_lineage(self, info: ValidationInfo) -> HumanReviewResponse:
-        ctx = _validate_ctx(info, _LineageContext)
-        require_safe_worktree(Path(ctx.checkout), ctx.base_branch)
-        verify_commit_lineage(
-            Path(ctx.checkout), baseline_sha=ctx.baseline, require_new_commit=False
-        )
+        ctx = _validate_ctx(info, LineageContext)
+        ctx.verify_commit(require_new_commit=False)
         return self
 
 
