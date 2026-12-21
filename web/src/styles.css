@@ -16,6 +16,9 @@
   --input-solid-fg: #ffffff;
   --danger-solid-bg: #b91c1c;
   --danger-solid-fg: #ffffff;
+  --btn-disabled-bg: color-mix(in srgb, var(--line-soft) 50%, var(--elev));
+  --btn-disabled-fg: color-mix(in srgb, var(--text-2) 55%, var(--text-3));
+  --btn-disabled-border: color-mix(in srgb, var(--control-border) 50%, var(--line-soft));
 }
 [data-mode="dark"] {
   --amber: #facc15;
@@ -28,6 +31,9 @@
   --input-solid-fg: #0d0e10;
   --danger-solid-bg: #f87171;
   --danger-solid-fg: #0d0e10;
+  --btn-disabled-bg: color-mix(in srgb, var(--control-border) 18%, var(--elev));
+  --btn-disabled-fg: color-mix(in srgb, var(--text-2) 60%, var(--text-3));
+  --btn-disabled-border: color-mix(in srgb, var(--control-border) 68%, transparent);
 }
 [data-family="swiss"] {
   --radius: 0px; --radius-bubble: 0px; --radius-ctl: 0px; --radius-pill: 0px;
@@ -534,7 +540,7 @@ input[type="text"]::placeholder, textarea::placeholder { color: var(--text-3); o
 button.primary { background: var(--accent); color: var(--accent-text); border: 1px solid var(--accent); border-radius: var(--radius-ctl); padding: 8px 15px; min-height: 32px; font-family: var(--mono); font-size: 11.5px; font-weight: 700; text-transform: var(--caps); cursor: pointer; }
 button.primary.danger-fill { background: var(--danger); color: var(--danger-text); border-color: var(--danger); }
 button.secondary { background: var(--canvas); color: var(--text); border: 1px solid var(--control-border); border-radius: var(--radius-ctl); padding: 7px 12px; min-height: 32px; font-family: var(--mono); font-size: 11.5px; text-transform: var(--caps); cursor: pointer; }
-button.primary:disabled { background: var(--elev); color: var(--text-3); border-color: color-mix(in srgb, var(--control-border) 55%, transparent); opacity: 0.85; cursor: not-allowed; }
+button.primary:disabled { background: var(--btn-disabled-bg); color: var(--btn-disabled-fg); border-color: var(--btn-disabled-border); opacity: 1; cursor: not-allowed; }
 button.secondary:disabled { opacity: 0.45; cursor: not-allowed; }
 .compose-row button[aria-pressed="true"]::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; flex-shrink: 0; }
 .compose-row button.secondary[aria-pressed="true"] { border-color: var(--accent); }
