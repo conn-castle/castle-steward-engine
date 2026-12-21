@@ -21,7 +21,7 @@ import type {
 import type { DeviceInfo, WaitDraft } from "../view-types";
 import { DagSvg } from "./DagSvg";
 import { CopyIcon, PhasePill, PrLink, WarnIcon } from "./Shared";
-import { getDetailScrollContainer, TimelineThread, WarningsPanel } from "./Timeline";
+import { TimelineThread, WarningsPanel } from "./Timeline";
 import { WaitDock } from "./WaitDock";
 
 export interface NotFoundState {
@@ -55,6 +55,7 @@ export function JobDetailPane({
   replyableWaits,
   selectedWaitId,
   activeDraft,
+  mobileDetailOpen,
   busyAction,
   openingDiff,
   submittingWait,
@@ -91,6 +92,7 @@ export function JobDetailPane({
   replyableWaits: PendingWait[];
   selectedWaitId: string | null;
   activeDraft: WaitDraft;
+  mobileDetailOpen: boolean;
   busyAction: boolean;
   openingDiff: boolean;
   submittingWait: boolean;
@@ -218,12 +220,7 @@ export function JobDetailPane({
                 onClick={() => {
                   const dock = document.getElementById("wait-dock");
                   if (dock) {
-                    const scroller = getDetailScrollContainer(dock);
-                    const block =
-                      scroller.clientHeight > 0 && dock.offsetHeight > scroller.clientHeight
-                        ? "start"
-                        : "end";
-                    dock.scrollIntoView({ behavior: "smooth", block });
+                    dock.scrollIntoView({ behavior: "smooth", block: "start" });
                     dock.focus({ preventScroll: true });
                   }
                 }}
@@ -388,6 +385,7 @@ export function JobDetailPane({
           job={job}
           nodeFilter={nodeFilter}
           eventsTruncated={eventsTruncated}
+          mobileDetailOpen={mobileDetailOpen}
           onViewArtifact={onViewArtifact}
         />
 

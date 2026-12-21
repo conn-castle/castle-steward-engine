@@ -92,6 +92,24 @@ export function jobTitle(job: Pick<JobSummary, "title" | "workflow" | "job_id">)
   return job.title || `${job.workflow} · ${shortId(job.job_id)}`;
 }
 
+export function jobHash(deviceId: string, jobId: string): string {
+  if (!jobId) return "";
+  const encodedJob = encodeURIComponent(jobId);
+  return deviceId === "local"
+    ? `#job=${encodedJob}`
+    : `#device=${encodeURIComponent(deviceId)}&job=${encodedJob}`;
+}
+
+export function isPlainLeftClick(e: {
+  button: number;
+  metaKey: boolean;
+  ctrlKey: boolean;
+  shiftKey: boolean;
+  altKey: boolean;
+}): boolean {
+  return e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey;
+}
+
 export function formatAge(iso: string | null | undefined, nowMs = Date.now()): string {
   const ts = Date.parse(iso || "");
   if (Number.isNaN(ts)) return "";

@@ -5,7 +5,7 @@ import { App } from "./App";
 import { Markdown } from "./components/Markdown";
 import { Rail } from "./components/Rail";
 import { StatsPane } from "./components/StatsPane";
-import { TimelineThread, WarningsPanel } from "./components/Timeline";
+import { getDetailScrollContainer, TimelineThread, WarningsPanel } from "./components/Timeline";
 import { WaitDock } from "./components/WaitDock";
 import { computeDagLayout } from "./dag";
 import {
@@ -16,6 +16,7 @@ import {
   formatTurnCost,
   formatTurnTokens,
   humanizeNode,
+  jobHash,
   SSE_TYPES,
   waitStepLabel,
 } from "./format";
@@ -37,6 +38,7 @@ import type { DeviceInfo, WaitDraft } from "./view-types";
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   localStorage.clear();
@@ -73,10 +75,12 @@ describe("format and DAG helpers", () => {
     expectTypeOf<(typeof SSE_TYPES)[number]>().toEqualTypeOf<RunEvent["type"]>();
   });
 
-  it("humanizes acronyms and strips wait step prefixes", () => {
+  it("humanizes acronyms, hashes, and strips wait step prefixes", () => {
     expect(humanizeNode("check_pr_ci")).toBe("Check PR CI");
     expect(waitStepLabel("escalate_pr_stuck")).toBe("PR stuck");
     expect(waitStepLabel("ask_html_review")).toBe("HTML review");
+    expect(jobHash("local", "a&b")).toBe("#job=a%26b");
+    expect(jobHash("rem&1", "a&b")).toBe("#device=rem%261&job=a%26b");
   });
 
   it("groups parallel wave turns into one round and counts revisits", () => {
@@ -311,9 +315,18 @@ describe("WaitDock", () => {
     expect(screen.queryByText("Other")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Merge context" }));
     expect(onViewArtifact).toHaveBeenCalledWith("merge-context-a3.md", "Merge context");
-    fireEvent.click(screen.getByRole("button", { name: "Send Reply" }));
+    const submit = screen.getByRole<HTMLButtonElement>("button", { name: "Send Reply" });
+    expect(submit.disabled).toBe(true);
+    expect(screen.getByText("Selected option requires a note.")).toBeTruthy();
+    fireEvent.submit(submit.form!);
     expect(onSetDockError).toHaveBeenCalledWith("Selected option requires a note.");
     expect(onSubmitReply).not.toHaveBeenCalled();
+
+    fireEvent.change(screen.getByLabelText("Note (required)"), { target: { value: "Rebase first" } });
+    expect(submit.disabled).toBe(false);
+    fireEvent.click(submit);
+    const answers = [{ choice: "guide", text: "Rebase first" }];
+    expect(onSubmitReply).toHaveBeenCalledWith("w1", { type: "questions", answers });
   });
 
   it("renders D1 tone badge, status metrics, left-icon subject link, and inline details", () => {
@@ -359,6 +372,8 @@ describe("WaitDock", () => {
       ...baseWaitJob,
       pending_waits: [{ wait_id: "w-ci", node: "ask_ci_wait", opened_at: "2026-01-01T00:00:00Z", wait: waitWithLongBranch }],
     };
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(20);
+    vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(40);
     renderDock(job);
     const dock = document.getElementById("wait-dock")!;
     expect(dock.className).toContain("tone-warning");
@@ -368,11 +383,16 @@ describe("WaitDock", () => {
     const link = screen.getByRole("link", { name: "PR #6: Allow unknown Protobuf fields" });
     expect(link.getAttribute("href")).toBe("https://github.com/org/repo/pull/6");
     expect(link.firstElementChild?.classList.contains("ext-link-icon")).toBe(true);
-    expect(screen.getByText(longMeta).getAttribute("title")).toBe(longMeta);
-    expect(screen.getByText("511a9c28678d")).toBeTruthy();
+    expect(screen.getByTitle(longMeta).textContent).toBe(longMeta);
+    expect(screen.getByTitle("511a9c28678d")).toBeTruthy();
     const checksDetails = screen.getByText("Checks").closest("details")!;
     const radioGroup = screen.getByRole("radiogroup");
     expect(checksDetails.compareDocumentPosition(radioGroup) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    const fullDetails = screen.getByText("Full details").closest("details")!;
+    for (const text of ["Group:", "repo", "PR #6: Allow unknown Protobuf fields", "511a9c28678d"]) {
+      expect(within(fullDetails).getByText(text)).toBeTruthy();
+    }
 
     // Raw historical events can still contain unsupported links.
     const historicalWait = {
@@ -441,12 +461,16 @@ describe("WaitDock", () => {
     fireEvent.change(screen.getByLabelText("Other (required)"), { target: { value: "mTLS" } });
     expect(screen.getByText("2 of 3 answered")).toBeTruthy();
 
-    const submit = screen.getByRole("button", { name: "Submit Answers" });
-    fireEvent.click(submit);
+    const submit = screen.getByRole<HTMLButtonElement>("button", { name: "Submit Answers" });
+    expect(submit.disabled).toBe(true);
+    expect(screen.getByText("Q3: Reply text cannot be empty.")).toBeTruthy();
+    fireEvent.submit(submit.form!);
     expect(onSetDockError).toHaveBeenCalledWith("Question 3: Reply text cannot be empty.");
     expect(onSubmitReply).not.toHaveBeenCalled();
 
     fireEvent.change(screen.getByLabelText("Answer"), { target: { value: "Line 1\nLine 2" } });
+    expect(submit.disabled).toBe(false);
+    expect(screen.queryByText("Q3: Reply text cannot be empty.")).toBeNull();
     fireEvent.click(submit);
     expect(onSubmitReply).toHaveBeenCalledWith("w-multi", {
       type: "questions",
@@ -606,11 +630,15 @@ describe("App lifecycle", () => {
       String(attentionTitles.length),
     );
     fireEvent.click(screen.getByRole("button", { name: /All Active Jobs/i }));
-    expect(list.getByRole("button", { name: /Stopped ship/ }).querySelector(".row-age.urgent")).toBeNull();
-    expect(list.getByRole("button", { name: /Paused ship/ }).querySelector(".row-age.urgent")).not.toBeNull();
+    const pausedLink = list.getByRole("link", { name: /Paused ship/ });
+    expect(list.getByRole("link", { name: /Stopped ship/ }).querySelector(".row-age.urgent")).toBeNull();
+    expect(pausedLink.querySelector(".row-age.urgent")).not.toBeNull();
+    expect(pausedLink.getAttribute("href")).toBe(`#job=${jobs[1].job_id}`);
     expect(screen.queryByRole("region", { name: "Reply to open wait" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Reply ↓" })).toBeNull();
-    fireEvent.click(list.getByRole("button", { name: /Paused ship/ }));
+    expect(fireEvent.click(pausedLink, { ctrlKey: true })).toBe(true);
+    expect(screen.getByRole("heading", { name: closedJob.title! })).toBeTruthy();
+    fireEvent.click(pausedLink);
     await screen.findByRole("heading", { name: "Paused ship" });
     expect(screen.getByRole("region", { name: "Reply to open wait" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Reply ↓" })).toBeTruthy();
@@ -782,10 +810,12 @@ describe("App lifecycle", () => {
 
     render(<App />);
     const list = within(screen.getByRole("region", { name: "Job list" }));
-    await list.findByRole("button", { name: /Broken run/ });
+    await list.findByRole("link", { name: /Broken run/ });
     expect(screen.queryByRole("heading", { name: "Broken run" })).toBeNull();
     releaseRemote();
     await screen.findByRole("heading", { name: "Needs reply" });
+    const link = list.getByRole<HTMLAnchorElement>("link", { name: /Needs reply/ });
+    expect(link.hash).toBe(`#device=rem-1&job=${waiting.job_id}`);
   });
 
   it("shows Job not found for invalid/missing hash and recovers via Back to dashboard", async () => {
@@ -1140,6 +1170,7 @@ describe("Markdown and active-wait thread filtering", () => {
     const cancelBtn = screen.getByRole("button", { name: "Cancel" });
     const confirmBtn = screen.getByRole("button", { name: "Abandon Job" });
     expect(dialog.getAttribute("aria-labelledby")).toBeTruthy();
+    expect(document.documentElement.dataset.scrollLocked).toBe("1");
     expect(document.activeElement).toBe(cancelBtn);
     fireEvent.keyDown(document, { key: "Tab", shiftKey: true });
     expect(document.activeElement).toBe(confirmBtn);
@@ -1147,6 +1178,7 @@ describe("Markdown and active-wait thread filtering", () => {
     expect(document.activeElement).toBe(cancelBtn);
     fireEvent.keyDown(document, { key: "Escape" });
     expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.documentElement.dataset.scrollLocked).toBeUndefined();
     expect(document.activeElement).toBe(abandonBtn);
   });
 
@@ -1454,6 +1486,20 @@ describe("Markdown and active-wait thread filtering", () => {
     fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Cancel" }));
     expect(reload).toHaveBeenCalledTimes(1);
   });
+
+  it("refreshes list, detail and wait ages on the timer and on focus", async () => {
+    setupHealthRefresh();
+    vi.useFakeTimers({ now: new Date("2026-01-01T00:10:00Z") });
+    render(<App />);
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(screen.getAllByText("10m ago")).toHaveLength(3);
+    vi.setSystemTime("2026-01-01T08:00:00Z");
+    await act(() => vi.advanceTimersByTimeAsync(30_000));
+    expect(screen.getAllByText("8h ago")).toHaveLength(3);
+    vi.setSystemTime("2026-01-01T09:05:00Z");
+    fireEvent(window, new Event("focus"));
+    expect(screen.getAllByText("9h ago")).toHaveLength(3);
+  });
 });
 
 describe("Statistics pane", () => {
@@ -1578,7 +1624,9 @@ describe("Statistics pane", () => {
     expect(screen.getByText("Failed", { selector: ".stats-count" }).textContent).toBe("Failed1");
 
     const shipped = rows[4];
-    expect(within(shipped).getByRole("button", { name: "Shipped" }).title).toBe("Shipped");
+    const title = within(shipped).getByRole("link", { name: "Shipped" });
+    expect(title).toMatchObject({ title: "Shipped", hash: `#job=${stats[0].job_id}` });
+    expect(within(shipped).getByText("code")).toBeTruthy();
     for (const text of [
       "2m 5s", "1h", "2 planned · 1 esc", "$1.50", "high", "gpt-6.2-sol",
       "3 blk / 1 non-blk", "2 fix · 1 def · 0 dis · 1 open", "3f +120/-4",
@@ -1620,10 +1668,25 @@ describe("Statistics pane", () => {
     expect(screen.queryByText("Engine time")).toBeNull();
     failStats = false;
     fireEvent.click(screen.getByRole("button", { name: "All" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Shipped" }));
+    const shippedLink = await screen.findByRole("link", { name: "Shipped" });
+    expect(fireEvent.click(shippedLink, { metaKey: true })).toBe(true);
+    expect(screen.getByRole("table")).toBeTruthy();
+    vi.stubGlobal("innerWidth", 390);
+    fireEvent.click(shippedLink);
     await waitFor(() => expect(screen.getByRole("heading", { name: "Shipped" })).toBeTruthy());
     expect(toggle.getAttribute("aria-pressed")).toBe("false");
     expect(screen.queryByRole("table")).toBeNull();
+
+    const thread = document.querySelector<HTMLElement>(".thread")!;
+    const scroll = thread.closest<HTMLElement>(".detail-scroll")!;
+    const pane = thread.closest<HTMLElement>(".detail-pane")!;
+    scroll.style.overflowY = "auto";
+    expect(getDetailScrollContainer(thread)).toBe(scroll);
+    scroll.style.overflowY = "visible";
+    pane.style.overflowY = "auto";
+    expect(getDetailScrollContainer(thread)).toBe(pane);
+    pane.style.overflowY = "visible";
+    expect(getDetailScrollContainer(thread)).toBe(document.documentElement);
 
     // Mobile back button closes Stats and returns to the job list.
     fireEvent.click(toggle);
@@ -1631,6 +1694,13 @@ describe("Statistics pane", () => {
     fireEvent.click(screen.getByRole("button", { name: /← Jobs/ }));
     expect(toggle.getAttribute("aria-pressed")).toBe("false");
     expect(screen.queryByRole("heading", { name: "Statistics" })).toBeNull();
+
+    // Non-link cells in Stats still select the job on modifier clicks.
+    fireEvent.click(toggle);
+    const shippedCell = within((await screen.findByRole("link", { name: "Shipped" })).closest("tr")!).getByText("$1.50");
+    expect(fireEvent.click(shippedCell, { metaKey: true })).toBe(true);
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Shipped" })).toBeTruthy());
+    expect(screen.queryByRole("table")).toBeNull();
   });
 });
 

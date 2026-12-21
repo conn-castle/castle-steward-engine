@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
 import {
   api,
   type ApiError,
@@ -18,7 +18,7 @@ import { ModalHost } from "./components/Modals";
 import { Rail } from "./components/Rail";
 import { MenuIcon, SidebarToggleIcon } from "./components/Shared";
 import { StatsPane } from "./components/StatsPane";
-import { getReplyableWaits, NEEDS_ATTENTION, NON_REPLYABLE, SSE_TYPES, TERMINAL } from "./format";
+import { getReplyableWaits, jobHash, NEEDS_ATTENTION, NON_REPLYABLE, SSE_TYPES, TERMINAL } from "./format";
 import type {
   AddDeviceRequest,
   DeviceRecord,
@@ -233,6 +233,8 @@ export function App() {
   const [modal, setModal] = useState<ModalState | null>(null);
   const [updateVersion, setUpdateVersion] = useState<string | null>(null);
   const [copyFeedback, setCopyFeedback] = useState<{ jobId: string; message: string } | null>(null);
+  // formatAge reads the current time on render, even when no job events arrive.
+  const [, refreshAges] = useReducer((tick: number) => tick + 1, 0);
 
   const loadedVersion = useRef<string | null>(null);
   const runtimesRef = useRef<Map<string, DeviceRuntime>>(new Map());
@@ -311,6 +313,22 @@ export function App() {
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
+
+  const overlayOpen = modal !== null || (railOpen && isNarrowViewport);
+  useLayoutEffect(() => {
+    if (!overlayOpen) return;
+    const docEl = document.documentElement;
+    const scrollY = window.scrollY || docEl.scrollTop;
+    docEl.dataset.scrollLocked = "1";
+    docEl.style.setProperty("--locked-scroll-y", `${scrollY}px`);
+    return () => {
+      delete docEl.dataset.scrollLocked;
+      docEl.style.removeProperty("--locked-scroll-y");
+      if (scrollY > 0 && document.querySelector(".shell.show-detail .detail-scroll")) {
+        window.scrollTo(0, scrollY);
+      }
+    };
+  }, [overlayOpen]);
 
   useEffect(() => {
     const shell = shellRef.current;
@@ -485,11 +503,7 @@ export function App() {
         setCopyFeedback(null);
       }
       if (historyMode !== "none") {
-        const hash = !jobId
-          ? ""
-          : deviceId === "local"
-            ? `#job=${jobId}`
-            : `#device=${encodeURIComponent(deviceId)}&job=${jobId}`;
+        const hash = jobHash(deviceId, jobId);
         const target = hash || window.location.pathname + window.location.search;
         if (window.location.hash !== hash) {
           if (historyMode === "push") history.pushState(null, "", target);
@@ -813,11 +827,22 @@ export function App() {
   useEffect(() => {
     const onVisibilityChange = () => {
       if (document.visibilityState !== "visible") return;
+      refreshAges();
       const local = devicesRef.current.find((dev) => dev.isLocal);
       if (local) void refreshDeviceHealth(local);
     };
+    const timer = window.setInterval(() => {
+      if (!document.hidden) refreshAges();
+    }, 30_000);
     document.addEventListener("visibilitychange", onVisibilityChange);
-    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("focus", refreshAges);
+    window.addEventListener("pageshow", refreshAges);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("focus", refreshAges);
+      window.removeEventListener("pageshow", refreshAges);
+    };
   }, [refreshDeviceHealth]);
 
   const refreshDevice = useCallback(
@@ -1672,6 +1697,7 @@ export function App() {
             replyableWaits={replyableWaits}
             selectedWaitId={selectedWaitId}
             activeDraft={activeDraft}
+            mobileDetailOpen={showMobileDetail}
             busyAction={busyAction}
             openingDiff={openingDiffJobId !== null}
             submittingWait={submittingWait}

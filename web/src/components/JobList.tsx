@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { formatAge, jobTitle, shortId, SORT_LABELS } from "../format";
+import { formatAge, isPlainLeftClick, jobHash, jobTitle, shortId, SORT_LABELS } from "../format";
 import type { DeviceInfo, GroupTab, JobWithDevice, SortBy } from "../view-types";
 import { PhasePill, StatsIcon, WarnIcon } from "./Shared";
 
@@ -145,11 +145,15 @@ export function JobList({
             const selected =
               job._device.id === selectedDeviceId && job.job_id === selectedJobId;
             return (
-              <button
+              <a
                 key={key}
-                type="button"
+                href={jobHash(job._device.id, job.job_id)}
                 className={`row-item ${selected ? "selected" : ""}`}
-                onClick={() => onSelectJob(job._device.id, job.job_id)}
+                onClick={(e) => {
+                  if (!isPlainLeftClick(e)) return;
+                  e.preventDefault();
+                  onSelectJob(job._device.id, job.job_id);
+                }}
               >
                 <div className="row-top">
                   <span className="row-group">{job.group}</span>
@@ -174,7 +178,7 @@ export function JobList({
                     {job.workflow} · {shortId(job.job_id)}
                   </span>
                 </div>
-              </button>
+              </a>
             );
           })
         )}
