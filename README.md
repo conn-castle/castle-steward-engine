@@ -299,6 +299,10 @@ Service templates for running `stew-engine serve` as a background daemon live in
 
 When running from a versioned install, `stew-engine serve` checks GitHub Releases every 15 minutes (`STEW_ENGINE_SERVE_AUTO_UPDATE=true`, `STEW_ENGINE_SERVE_RELEASE_URL`, `STEW_ENGINE_SERVE_UPDATE_INTERVAL_SECONDS`), installs compatible updates automatically, prunes unreferenced versions, and exits with code `75` so systemd/launchd restarts it while active jobs stay pinned to their previous version. Breaking schema-epoch releases enter HTTP drain mode (`409` on `POST /api/jobs` unless `force=true`) until zero open jobs remain, then cut over automatically (`stew-engine start` CLI bypasses HTTP drain, with the database migration refusing to bump epochs while open jobs exist). Set `STEW_ENGINE_SERVE_AUTO_UPDATE=false` when testing a locally installed wheel.
 
+### Cross-Device Dispatch HTTP API
+
+`stew-engine serve` also exposes stateless `POST /api/dispatch/*` endpoints (`options`, `quota`, `reserve`, `start`, `continue`, `inspect`, `wait`, `output`, `cancel`) that wrap `al dispatch` directly inside the host's native service session without touching `Supervisor`, `engine.db`, or workflow jobs. Every route requires `Content-Type: application/json`, an existing absolute `workdir` containing a real `.agent-layer/` directory, and rejects requests carrying an `Origin` header (`403`) so browser tabs cannot invoke them.
+
 ### Optional extra wheel
 
 Install one trusted local wheel alongside Engine. Packages can register workflows through the `castle_steward_engine.workflows` entry point group.

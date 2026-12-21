@@ -15,7 +15,7 @@ import time
 import urllib.request
 from contextlib import suppress
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 import pytest
@@ -25,6 +25,7 @@ from starlette.testclient import TestClient
 from castle_steward_coding import CODE_WORKFLOW
 from castle_steward_engine import (
     END,
+    AgentLayer,
     AgentSpec,
     EngineError,
     Evaluation,
@@ -693,6 +694,13 @@ def test_devices_crud_cors_and_tailscale_discovery(
         )
         assert preflight.status_code == 200
         assert preflight.headers.get("access-control-allow-origin") == "https://hub.example.ts.net"
+        # Even allowed dashboard origins must never reach dispatch, including preflight.
+        for origin in ("https://hub.example.ts.net", "null", ""):
+            headers = {"Origin": origin, "Access-Control-Request-Method": "POST"}
+            for method in ("OPTIONS", "POST"):
+                r = client.request(method, "/api/dispatch/options", json={}, headers=headers)
+                assert r.status_code == 403 and r.json()["error"] == "DispatchOriginError"
+                assert "access-control-allow-origin" not in r.headers
         bad_cors = client.get("/api/health", headers={"Origin": "https://evil.example.com"})
         assert "access-control-allow-origin" not in bad_cors.headers
 
@@ -781,7 +789,6 @@ def test_get_job_artifact_serves_canonical_and_rejects_unsafe(tmp_path: Path) ->
 
 def test_supervisor_other_version_spawning_and_isolation(tmp_path: Path) -> None:
     from contextlib import closing
-    from typing import Any
 
     from castle_steward_engine.status import TurnStatus
     from castle_steward_engine.store import Store, TurnRecord
@@ -981,3 +988,240 @@ def test_stopping_runner_does_not_mask_wakeup_on_another_key(tmp_path: Path) -> 
             assert store.start_queue_turn(c, "c", "two")
     finally:
         store.close()
+
+
+def test_dispatch_validation(tmp_path: Path) -> None:
+    repo, linked, file = (tmp_path / name for name in ("repo", "linked", "file"))
+    (repo / ".agent-layer").mkdir(parents=True)
+    linked.mkdir()
+    (linked / ".agent-layer").symlink_to(repo / ".agent-layer")
+    file.mkdir()
+    marker = file / ".agent-layer"
+    marker.touch()
+    with Supervisor(
+        tmp_path / "state",
+        max_runners=1,
+        poll_interval_seconds=60,
+        workflows={"demo": _wait_workflow()},
+    ) as sup:
+        app = create_app(sup, settings=ServeSettings())
+        with TestClient(app, base_url="http://127.0.0.1/api/dispatch/") as client:
+            assert client.post("options", content="{}").status_code == 415
+            for path in ("relative", tmp_path / "missing", marker, tmp_path, file, linked):
+                assert client.post("options", json={"workdir": str(path)}).status_code == 422
+            assert client.post("options", json={"workdir": f"{repo}\x00"}).status_code == 422
+            base = {"workdir": str(repo), "invocation_id": "i"}
+            start = dict(reservation_handle="h", agent={"agent": "codex"}, prompt="hello")
+            for route, fields in (
+                ("options", {}),
+                ("reserve", {"handle": "-bad"}),
+                ("reserve", {"handle": "h\x00"}),
+                ("inspect", {"invocation_id": "-h"}),
+                ("inspect", {"invocation_id": "i\x00x"}),
+                ("continue", {"handle": "-h", "reservation_id": "r", "prompt": "hi"}),
+                ("continue", {"handle": "h", "reservation_id": "r\x00", "prompt": "hi"}),
+                ("continue", {"handle": "h", "reservation_id": "r", "prompt": "  \n "}),
+                ("wait", {"timeout_seconds": 0}),
+                ("wait", {"timeout_seconds": 61}),
+                ("wait", {"timeout_seconds": True}),
+                ("output", {"offset": -1}),
+                ("output", {"artifact": "raw"}),
+                ("start", {**start, "reservation_handle": "-h"}),
+                ("start", {**start, "role": "-bad"}),
+                ("start", {**start, "agent": {"agent": "codex", "model": "m\x00"}}),
+                ("start", {**start, "agent": {"agent": "-codex"}}),
+                ("start", {**start, "prompt": "   "}),
+                ("start", {**start, "allowed_skills": ["a", "a"]}),
+                ("start", {**start, "allowed_skills": [" a "]}),
+            ):
+                payload = {**base, **fields}
+                if route in ("reserve", "continue"):
+                    payload.pop("invocation_id", None)
+                assert client.post(route, json=payload).status_code == 422, (route, payload)
+
+
+def test_dispatch_during_drain(tmp_path: Path) -> None:
+    from castle_steward_engine.errors import AgentLayerError, WaitDetachedError
+
+    (tmp_path / ".agent-layer").mkdir()
+    stub = tmp_path / "al"
+    stub.write_text(
+        f"#!{sys.executable}\n"
+        + r"""
+import json, stat, sys, time
+from pathlib import Path
+
+_, quiet, group, command, *args = sys.argv
+assert (quiet, group) == ("-q", "dispatch")
+result = dict(handle="h", invocation_id="i", state="running")
+if command == "options":
+    result = {"agents": [dict(agent="codex", available=True)]}
+elif command == "quota":
+    result = dict(schema_version=1, results=[])
+elif command == "reserve":
+    if args == ["--continue", "gone"]:
+        sys.exit(87)
+    result.update(state="reserved", invocation_id="next" if args == ["--continue", "h"] else "i")
+elif command in ("start", "continue"):
+    path = Path(args[args.index("--prompt-file") + 1])
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600 and "--mcp-config" not in args
+    assert path.read_text() == f"  {command}\n"
+    with open("prompts", "a") as log:
+        print(path, file=log)
+    reservation = args[args.index("--reservation") + 1]
+    if reservation == "fail":
+        print("boom", file=sys.stderr)
+        sys.exit(70)
+    if reservation in ("dup", "other"):
+        sys.exit(82)
+    if command == "continue":
+        result.update(invocation_id=reservation)
+elif command == "inspect":
+    done = args[0] == "raced"
+    result.update(
+        handle="dup" if args[0] == "i-dup" else "h",
+        invocation_id=args[0],
+        state="completed" if done else "running",
+        termination_confirmed=done,
+    )
+elif command == "wait":
+    if args[0] != "i":
+        time.sleep(30)
+    assert args == ["i", "--condition", "terminal"]
+    result.update(state="completed", condition_met=True)
+elif command == "output":
+    assert args == ["i", "--artifact", "events", "--offset", "5"]
+    result.update(content="hello", offset=5, next_offset=10, size_bytes=20)
+elif command == "cancel":
+    Path("cancel").touch()
+    result.update(state="cancelled")
+else:
+    sys.exit(1)
+print(json.dumps(result))
+""",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    al = AgentLayer(str(stub))
+    with Supervisor(
+        tmp_path / "state",
+        max_runners=1,
+        poll_interval_seconds=60,
+        agent_layer_executable=str(stub),
+        workflows={"demo": _wait_workflow()},
+    ) as sup:
+        # Fallback create_app without dispatch_client inherits supervisor's configured executable.
+        fallback_app = create_app(sup, settings=ServeSettings())
+        assert AgentLayerError not in fallback_app.exception_handlers
+        assert WaitDetachedError not in fallback_app.exception_handlers
+        with TestClient(fallback_app, base_url="http://127.0.0.1/api/dispatch/") as fb_client:
+            assert "codex" in fb_client.post("options", json={"workdir": str(tmp_path)}).json()
+
+        app = create_app(sup, settings=ServeSettings(), dispatch_client=al)
+        sup.drain("9.9.9")
+        with TestClient(app, base_url="http://127.0.0.1/api/dispatch/") as client:
+
+            def post(route: str, status: int = 200, /, **fields: Any) -> dict[str, Any]:
+                response = client.post(route, json={"workdir": str(tmp_path), **fields})
+                assert response.status_code == status, response.text
+                return response.json()
+
+            assert "codex" in post("options")
+            assert post("quota") == {"by_agent": {}, "by_model": {}}
+            assert post("reserve")["handle"] == "h"
+            assert post("reserve", handle="h")["invocation_id"] == "next"
+            assert post("reserve", 409, handle="gone")["provider_acceptance_unknown"] is True
+            start = dict(invocation_id="i", agent={"agent": "codex"}, prompt="  start\n")
+            assert post("start", reservation_handle="h", **start)["state"] == "running"
+            assert (
+                post("start", reservation_handle="dup", **{**start, "invocation_id": "i-dup"})[
+                    "invocation_id"
+                ]
+                == "i-dup"
+            )
+            assert post("start", 502, reservation_handle="other", **start)["error"] == (
+                "AgentLayerError"
+            )
+            fail_err = post("start", 502, reservation_handle="fail", **start)
+            assert fail_err["returncode"] == 70 and fail_err["message"] == "boom"
+            for rid in ("next", "dup"):
+                cont = post("continue", handle="h", reservation_id=rid, prompt="  continue\n")
+                assert cont["invocation_id"] == rid
+            prompts = (tmp_path / "prompts").read_text().splitlines()
+            assert len(prompts) == 6 and all(not Path(p).exists() for p in prompts)
+
+            assert post("inspect", invocation_id="i")["state"] == "running"
+            assert post("wait", invocation_id="i", condition="terminal")["condition_met"] is True
+            for invocation, state in (("slow", "running"), ("raced", "completed")):
+                before = time.monotonic()
+                timed = post("wait", invocation_id=invocation, timeout_seconds=1)
+                assert time.monotonic() - before < 2
+                assert timed["state"] == state and timed["condition_met"] is False
+                assert timed["termination_confirmed"] == (state == "completed")
+            assert not (tmp_path / "cancel").exists()
+            assert post("output", invocation_id="i", artifact="events", offset=5) == {
+                "content": "hello",
+                "offset": 5,
+                "next_offset": 10,
+                "size_bytes": 20,
+            }
+            assert post("cancel", invocation_id="i")["state"] == "cancelled"
+            assert sup.store.list_jobs() == []
+            al.detach()
+            assert post("wait", 503, invocation_id="i")["error"] == "WaitDetachedError"
+
+
+def test_dispatch_wait_uses_isolated_concurrency_limiter(tmp_path: Path) -> None:
+    import anyio
+    import httpx
+    from starlette.applications import Starlette
+    from starlette.responses import JSONResponse
+    from starlette.routing import Route
+
+    from castle_steward_engine.agent_layer import DispatchResult
+    from castle_steward_engine.dispatch_api import dispatch_routes
+
+    (tmp_path / ".agent-layer").mkdir()
+    lock, entered, release = threading.Lock(), threading.Event(), threading.Event()
+    counts = [0, 0]  # [active, peak]
+
+    class _SlowWaitClient:
+        def wait(self, _wd: Path, inv: str, **_kw: Any) -> DispatchResult:
+            with lock:
+                counts[0] += 1
+                counts[1] = max(counts[1], counts[0])
+            entered.set()
+            release.wait(timeout=2.0)
+            with lock:
+                counts[0] -= 1
+            return DispatchResult(
+                handle="h", invocation_id=inv, state="completed", condition_met=True
+            )
+
+    app = Starlette(
+        routes=[
+            Route("/api/health", lambda _r: JSONResponse({"status": "ok"})),
+            *dispatch_routes(cast(Any, _SlowWaitClient()), max_concurrent_waits=1),
+        ]
+    )
+
+    async def _run() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
+        ) as ac:
+            body, codes = {"workdir": str(tmp_path), "invocation_id": "i", "timeout_seconds": 5}, []
+
+            async def _wait() -> None:
+                codes.append((await ac.post("/api/dispatch/wait", json=body)).status_code)
+
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(_wait)
+                tg.start_soon(_wait)
+                while not entered.is_set():
+                    await anyio.sleep(0.01)
+                await anyio.sleep(0.05)
+                assert (await ac.get("/api/health")).status_code == 200 and counts[1] == 1
+                release.set()
+            assert codes == [200, 200]
+
+    anyio.run(_run)

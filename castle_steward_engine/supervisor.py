@@ -426,6 +426,11 @@ class Supervisor:
         return self.engine.inspect(job_id)
 
     @property
+    def agent_layer_executable(self) -> str | None:
+        """Configured Agent Layer executable override for this supervisor, if any."""
+        return self._agent_layer_executable
+
+    @property
     def running_version(self) -> str:
         """Engine version reported by this supervisor daemon."""
         return self._running_version

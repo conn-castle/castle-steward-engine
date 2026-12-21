@@ -37,6 +37,15 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from castle_steward_engine.agent_layer import (
+    DEFAULT_AGENT_LAYER_EXECUTABLE,
+    AgentLayer,
+    AgentLayerClient,
+)
+from castle_steward_engine.dispatch_api import (
+    DispatchOriginGuardMiddleware,
+    dispatch_routes,
+)
 from castle_steward_engine.errors import (
     DuplicateDeviceError,
     EngineDrainingError,
@@ -656,17 +665,24 @@ def create_app(
     *,
     settings: ServeSettings,
     review_bridge: ReviewBridge | None = None,
+    dispatch_client: AgentLayerClient | None = None,
     sse_replay_batch_size: int = _SSE_REPLAY_BATCH_SIZE,
 ) -> Starlette:
     """Construct the Starlette ASGI app backed by a running `Supervisor`."""
     _require_built_ui()
     bridge = review_bridge if review_bridge is not None else ReviewBridge(supervisor)
+    al_dispatch = (
+        dispatch_client
+        if dispatch_client is not None
+        else AgentLayer(supervisor.agent_layer_executable or DEFAULT_AGENT_LAYER_EXECUTABLE)
+    )
     device_name = (settings.device_name or "").strip() or socket.gethostname().split(".", 1)[0]
     handlers = _ApiHandlers(
         supervisor, bridge, batch_size=sse_replay_batch_size, device_name=device_name
     )
     routes = [
         Route("/api/health", handlers.get_health, methods=["GET"]),
+        *dispatch_routes(al_dispatch),
         Route("/api/devices", handlers.get_devices, methods=["GET"]),
         Route("/api/devices", handlers.post_devices, methods=["POST"]),
         Route("/api/devices/discover", handlers.get_discover_devices, methods=["GET"]),
@@ -711,6 +727,7 @@ def create_app(
         try:
             yield
         finally:
+            al_dispatch.detach()
             bridge.close()
 
     middlewares = [
@@ -719,6 +736,7 @@ def create_app(
             allowed_hosts=build_allowed_hosts(settings.host, settings.allowed_hosts),
             www_redirect=False,
         ),
+        Middleware(DispatchOriginGuardMiddleware),
     ]
     allowed_origins, allowed_origin_regex = _validate_cors_settings(settings)
     if allowed_origins or allowed_origin_regex:
@@ -795,7 +813,13 @@ def serve(
         install_root=install_root,
     ) as supervisor:
         bridge = ReviewBridge(supervisor)
-        app = create_app(supervisor, settings=settings, review_bridge=bridge)
+        dispatch_client = AgentLayer(agent_layer_executable or DEFAULT_AGENT_LAYER_EXECUTABLE)
+        app = create_app(
+            supervisor,
+            settings=settings,
+            review_bridge=bridge,
+            dispatch_client=dispatch_client,
+        )
         config = uvicorn.Config(
             app,
             host=settings.host,

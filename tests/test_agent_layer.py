@@ -117,6 +117,7 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
         (0, dict(handle="h", invocation_id="i", state="failed", failure_kind="auth_required")),
         (0, {"schema_version": 1, "results": []}),
         (0, {"handle": "h1", "invocation_id": "inv2"}),  # missing required `state`
+        (0, {"content": "missing offsets"}),
     ]
     wait_responses: list[tuple[int, dict[str, Any]]] = [
         (
@@ -152,6 +153,7 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
                 "future_additive_field": {"nested": True},
             },
         ),
+        (70, dict(handle="h1", invocation_id="inv3", state="failed", condition_met=True)),
     ]
 
     def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
@@ -165,7 +167,7 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
             self.returncode, payload = wait_responses.pop(0)
             self._stdout = json.dumps(payload)
 
-        def communicate(self) -> tuple[str, str]:
+        def communicate(self, timeout: float | None = None) -> tuple[str, str]:
             return self._stdout, ""
 
     monkeypatch.setattr(subprocess, "run", fake_run)
@@ -201,6 +203,7 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
     }
     started = al.start(tmp_path, **start_kw)
     start_cmd = calls[-2]
+    assert "--mcp-config" in start_cmd
     assert start_cmd[:4] == ["al", "-q", "dispatch", "start"]
     assert not {"--no-skills", "--allow-skill", "--sandbox"} & set(start_cmd)
     max_depth_idx = start_cmd.index("--max-depth")
@@ -257,6 +260,16 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
     assert calls[-1][-4:] == ["dispatch", "quota", "--timeout", "45s"]
     with pytest.raises(AgentLayerError):
         al.inspect(tmp_path, "inv2")
+    failed = al.wait(tmp_path, "inv3", condition="terminal", timeout_seconds=5)
+    assert failed.state == "failed" and failed.condition_met is True
+    assert calls[-1][-2:] == ["--condition", "terminal"]
+    with pytest.raises(ValueError, match="timeout_seconds"):
+        al.wait(tmp_path, "inv1", timeout_seconds=0)
+    with pytest.raises(AgentLayerError, match="Invalid al dispatch output"):
+        al.output(tmp_path, "inv1")
+    assert calls[-1][-4:] == ["--artifact", "final_answer", "--offset", "0"]
+    with pytest.raises(ValueError, match="offset"):
+        al.output(tmp_path, "inv1", offset=-1)
     assert not responses and not wait_responses
 
 
@@ -353,6 +366,13 @@ def test_reserve_continue_classifications_and_command_timeout(
         AgentLayer("al").inspect(tmp_path, "inv-1")
     with pytest.raises(AgentLayerError, match="timed out"):
         AgentLayer("al").sync_if_unsynced(tmp_path)
+
+
+def test_missing_executable(tmp_path: Path) -> None:
+    missing = AgentLayer(str(tmp_path / "no-such-al"))
+    for call in (missing.inspect, missing.wait):
+        with pytest.raises(AgentLayerError, match="Failed to execute"):
+            call(tmp_path, "inv1")
 
 
 def test_agent_layer_detach_terminates_live_wait_subprocess(tmp_path: Path) -> None:
@@ -588,3 +608,88 @@ def test_agent_layer_quota_parsing(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         with pytest.raises(AgentLayerError):
             al.quota(tmp_path)
     assert not responses
+
+
+def test_bounded_wait_process_group_detach_and_backoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    from castle_steward_engine.agent_layer import _WAIT_INSPECT_TIMEOUT_SECONDS
+
+    child_pid_file, inspect_marker = tmp_path / "child.pid", tmp_path / "inspected"
+    fake_al = tmp_path / "fake-al-group"
+    fake_al.write_text(
+        f"#!{sys.executable}\nimport json, subprocess, sys, time\nfrom pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "if 'wait' in args:\n"
+        "    p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+        f"    Path({str(child_pid_file)!r}).write_text(str(p.pid))\n"
+        "    time.sleep(30)\n"
+        "elif 'inspect' in args:\n"
+        f"    Path({str(inspect_marker)!r}).write_text('yes')\n"
+        "    print(json.dumps({'handle': 'h', 'invocation_id': args[-1], 'state': 'running'}))\n",
+        encoding="utf-8",
+    )
+    fake_al.chmod(0o755)
+
+    timeouts: list[float] = []
+    real_run = subprocess.run
+
+    def spying_run(*a: Any, **kw: Any) -> subprocess.CompletedProcess[str]:
+        if "timeout" in kw:
+            timeouts.append(kw["timeout"])
+        return real_run(*a, **kw)
+
+    monkeypatch.setattr(subprocess, "run", spying_run)
+    res = AgentLayer(str(fake_al)).wait(tmp_path, "inv-pg", timeout_seconds=0.2)
+    assert res.condition_met is False and timeouts == [_WAIT_INSPECT_TIMEOUT_SECONDS]
+    child_pid = int(child_pid_file.read_text())
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        try:
+            os.kill(child_pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.02)
+    else:
+        raise AssertionError("grandchild process survived bounded wait timeout")
+
+    # Detach during timeout must raise WaitDetachedError and never call inspect().
+    inspect_marker.unlink()
+    client = AgentLayer(str(fake_al))
+    orig_kill = os.killpg
+
+    def detach_on_kill(pgid: int, sig: int) -> None:
+        if not client.is_detaching():
+            client.detach()
+        orig_kill(pgid, sig)
+
+    monkeypatch.setattr(os, "killpg", detach_on_kill)
+    with pytest.raises(WaitDetachedError):
+        client.wait(tmp_path, "inv-det", timeout_seconds=0.1)
+    assert not inspect_marker.exists()
+
+    # Rapid condition_met=False exits sleep with backoff instead of tight-looping.
+    slept: list[float] = []
+    monkeypatch.setattr(time, "sleep", slept.append)
+    resps = iter(
+        [
+            {"handle": "h", "invocation_id": "inv-b", "state": "running", "condition_met": False},
+            {"handle": "h", "invocation_id": "inv-b", "state": "completed", "condition_met": True},
+        ]
+    )
+
+    class _FastWaitPopen:
+        returncode = 0
+
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            self._out = json.dumps(next(resps))
+
+        def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+            del timeout
+            return self._out, ""
+
+    monkeypatch.setattr(subprocess, "Popen", _FastWaitPopen)
+    out = AgentLayer("al").wait(tmp_path, "inv-b", timeout_seconds=5.0)
+    assert out.condition_met is True and len(slept) == 1 and slept[0] > 0
