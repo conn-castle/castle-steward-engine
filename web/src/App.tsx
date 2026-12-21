@@ -1610,7 +1610,7 @@ export function App() {
 
       <div
         ref={shellRef}
-        className={`shell ${railOpen ? "rail-open" : ""} ${railPinned ? "" : "rail-collapsed"} ${showMobileDetail || (statsOpen && !bootError) ? "show-detail" : ""}`.trim()}
+        className={`shell ${railOpen ? "rail-open" : ""} ${railPinned ? "" : "rail-collapsed"} ${showMobileDetail || (statsOpen && !bootError) ? "show-detail" : ""} ${showMobileDetail && !(statsOpen && !bootError) ? "mobile-detail-scroll" : ""}`.trim()}
       >
         {railOpen && (
           <div

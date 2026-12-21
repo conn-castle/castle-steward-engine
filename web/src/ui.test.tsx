@@ -1686,12 +1686,23 @@ describe("Statistics pane", () => {
     expect(toggle.getAttribute("aria-pressed")).toBe("false");
     expect(screen.queryByRole("table")).toBeNull();
 
-    // Mobile back button closes Stats and returns to the job list.
-    fireEvent.click(toggle);
-    await waitFor(() => expect(screen.getByRole("heading", { name: "Statistics" })).toBeTruthy());
-    fireEvent.click(screen.getByRole("button", { name: /← Jobs/ }));
-    expect(toggle.getAttribute("aria-pressed")).toBe("false");
-    expect(screen.queryByRole("heading", { name: "Statistics" })).toBeNull();
+    // Mobile back button closes Stats and returns to the job list; document scroll applies only to job detail.
+    const origWidth = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { value: 390, configurable: true });
+    vi.spyOn(window, "scrollTo").mockImplementation(() => {});
+    try {
+      fireEvent.click(screen.getByRole("link", { name: /In flight/ }));
+      await waitFor(() => expect(document.querySelector(".shell.mobile-detail-scroll")).not.toBeNull());
+      fireEvent.click(toggle);
+      await waitFor(() => expect(screen.getByRole("heading", { name: "Statistics" })).toBeTruthy());
+      expect(document.querySelector(".shell.mobile-detail-scroll")).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: /← Jobs/ }));
+      expect(toggle.getAttribute("aria-pressed")).toBe("false");
+      expect(screen.queryByRole("heading", { name: "Statistics" })).toBeNull();
+      expect(document.querySelector(".shell.mobile-detail-scroll")).toBeNull();
+    } finally {
+      Object.defineProperty(window, "innerWidth", { value: origWidth, configurable: true });
+    }
   });
 });
 

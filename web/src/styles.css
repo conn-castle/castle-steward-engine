@@ -618,9 +618,7 @@ button.secondary:disabled { opacity: 0.45; cursor: not-allowed; }
 
 /* ========= MOBILE & TABLET PORTRAIT (<= 860px) ========= */
 @media (max-width: 860px) {
-  html, body { height: auto; min-height: 100%; }
-  #root { height: auto; min-height: 100vh; min-height: 100dvh; overflow: visible; }
-  .top-bar { position: sticky; top: 0; z-index: 40; height: 48px; padding: 0 10px; gap: 8px; }
+  .top-bar { height: 48px; padding: 0 10px; gap: 8px; }
   .drain-banner { padding: 6px 10px; font-size: 11px; }
   .top-left, .top-right { gap: 8px; }
   .top-bar .theme-controls { display: none; }
@@ -640,17 +638,19 @@ button.secondary:disabled { opacity: 0.45; cursor: not-allowed; }
   .opt-label input[type="radio"] { margin-top: 2px; }
   .seg button, .seg-tabs button, .custom-select-btn { min-height: 32px; padding: 5px 10px; }
   .stats-breakdown { margin-inline-start: 0; }
-  .shell, .shell.rail-collapsed { flex: 1 0 auto; grid-template-columns: 1fr; }
+  .shell, .shell.rail-collapsed { grid-template-columns: 1fr; }
   aside.rail { position: fixed; top: 48px; bottom: 0; left: 0; }
   .shell.rail-open .rail-scrim, .shell.rail-collapsed.rail-open .rail-scrim { position: fixed; inset: 48px 0 0 0; }
-  section.list-pane { overflow: visible; border-right: none; }
-  .list-scroll { overflow: visible; }
   .shell.show-detail section.list-pane { display: none; }
   .shell:not(.show-detail) section.detail-pane { display: none; }
-  section.detail-pane { overflow: visible; }
-  .detail-scroll { flex: none; min-height: 0; overflow: visible; }
-  .wait-dock { scroll-margin-top: 52px; }
-  .stats-scroll { flex: none; min-height: 0; overflow-x: auto; overflow-y: visible; }
+  html:has(.shell.mobile-detail-scroll), html:has(.shell.mobile-detail-scroll) body { height: auto; min-height: 100%; }
+  #root:has(> .shell.mobile-detail-scroll) { height: auto; min-height: 100vh; min-height: 100dvh; overflow: visible; }
+  #root:has(> .shell.mobile-detail-scroll) > .top-bar { position: sticky; top: 0; z-index: 40; }
+  .shell.mobile-detail-scroll, .shell.rail-collapsed.mobile-detail-scroll { flex: 1 0 auto; }
+  .shell.mobile-detail-scroll section.detail-pane { overflow: visible; }
+  .shell.mobile-detail-scroll .detail-scroll { flex: none; min-height: 0; overflow: visible; }
+  .shell.mobile-detail-scroll .thread { flex: none; min-height: 0; overflow: visible; }
+  .shell.mobile-detail-scroll .wait-dock { scroll-margin-top: 52px; }
   .detail-header-main { flex-direction: column; gap: 8px; }
   .detail-heading { flex-basis: auto; }
   .detail-actions { margin-inline-start: 0; justify-content: flex-start; }
@@ -658,7 +658,6 @@ button.secondary:disabled { opacity: 0.45; cursor: not-allowed; }
   .detail-header, .thread, .dag-panel, .filter-banner, .wait-dock-body, .wait-dock-footer, .stats-summary { padding-left: 14px; padding-right: 14px; }
   .stats-table th:first-child, .stats-table td:first-child { padding-left: 14px; }
   .error-banner, .warnings-panel { margin-left: 14px; margin-right: 14px; }
-  .thread { flex: none; min-height: 0; overflow: visible; }
   .wait-dock-footer { position: static; box-shadow: none; padding-top: 10px; padding-bottom: max(14px, env(safe-area-inset-bottom)); }
   .wait-dock-footer .wait-form-col .compose-row button.primary { width: 100%; min-height: 42px; }
   .wait-dock-footer .compose-row.review-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
