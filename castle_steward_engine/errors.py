@@ -145,3 +145,7 @@ class ReviewRequestError(EngineError):
 
 class ReviewLaunchError(EngineError):
     """Raised when launching or coordinating an external review session fails."""
+
+
+class DispatchOriginError(EngineError):
+    """Raised when a browser-originated request targets `/api/dispatch/*`."""

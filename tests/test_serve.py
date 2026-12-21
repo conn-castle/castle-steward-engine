@@ -25,6 +25,7 @@ from starlette.testclient import TestClient
 from castle_steward_coding import CODE_WORKFLOW
 from castle_steward_engine import (
     END,
+    AgentLayer,
     AgentSpec,
     EngineError,
     Evaluation,
@@ -981,3 +982,204 @@ def test_stopping_runner_does_not_mask_wakeup_on_another_key(tmp_path: Path) -> 
             assert store.start_queue_turn(c, "c", "two")
     finally:
         store.close()
+
+
+def test_dispatch_http_api_routes_security_and_errors(tmp_path: Path) -> None:
+    repo, plain, file_al, link_al = (tmp_path / n for n in ("repo", "no-al", "file-al", "link-al"))
+    (repo / ".agent-layer").mkdir(parents=True)
+    for d in (plain, file_al, link_al):
+        d.mkdir()
+    (file_al / ".agent-layer").write_text("x", encoding="utf-8")
+    (link_al / ".agent-layer").symlink_to(repo / ".agent-layer")
+    reg_file = tmp_path / "file.txt"
+    reg_file.write_text("hi", encoding="utf-8")
+
+    prompt_log, cancel_log, stub_al = tmp_path / "p.log", tmp_path / "c.log", tmp_path / "stub-al"
+    stub_al.write_text(
+        f"#!{sys.executable}\nimport json, os, stat, sys, time\nfrom pathlib import Path\n"
+        f"args, plog, clog = sys.argv[1:], Path({str(prompt_log)!r}), Path({str(cancel_log)!r})\n"
+        "sub = args[2]\nemit = lambda o: print(json.dumps(o))\n"
+        "if sub == 'options':\n"
+        "    emit({'agents': [{'agent': 'codex', 'available': True, "
+        "'session_mcp_servers': {'supported': True}, 'session_skills': {'supported': True}}]})\n"
+        "elif sub == 'quota': emit({'schema_version': 1, 'results': []})\n"
+        "elif sub == 'reserve':\n"
+        "    if '--continue' in args:\n"
+        "        h = args[args.index('--continue') + 1]\n"
+        "        if h == 'gone': sys.exit(87)\n"
+        "        emit({'handle': h, 'invocation_id': 'inv-c1', 'state': 'reserved'})\n"
+        "    else: emit({'handle': 'h-1', 'invocation_id': 'inv-1', 'state': 'reserved'})\n"
+        "elif sub in ('start', 'continue'):\n"
+        "    pf = args[args.index('--prompt-file') + 1]\n"
+        "    assert stat.S_IMODE(os.stat(pf).st_mode) == 0o600\n"
+        "    if sub == 'start': assert '--mcp-config' not in args\n"
+        "    with plog.open('a') as f: f.write(f'{pf}\\t{Path(pf).read_text()}\\n')\n"
+        "    res = args[args.index('--reservation') + 1]\n"
+        "    if res == 'h-fail': print('boom', file=sys.stderr); sys.exit(70)\n"
+        "    if res in ('h-dup', 'inv-cdup'): sys.exit(82)\n"
+        "    emit({'handle': 'h-1', 'invocation_id': 'inv-1' if sub == 'start' else res, "
+        "'state': 'running'})\n"
+        "elif sub == 'inspect':\n"
+        "    emit({'handle': 'h-1', 'invocation_id': args[-1], 'state': 'running'})\n"
+        "elif sub == 'wait':\n"
+        "    if args[3] == 'inv-slow': time.sleep(30)\n"
+        "    emit({'handle': 'h-1', 'invocation_id': args[3], 'state': 'completed', "
+        "'termination_confirmed': True, 'condition_met': True})\n"
+        "elif sub == 'output':\n"
+        "    art, off = args[args.index('--artifact') + 1], int(args[args.index('--offset') + 1])\n"
+        "    emit({'handle': 'h-1', 'invocation_id': args[3], 'artifact': art, "
+        "'content': f'{art}@{off}', 'truncated': False, 'offset': off, 'next_offset': off + 5, "
+        "'size_bytes': 20, 'state': 'completed', 'termination_confirmed': True})\n"
+        "elif sub == 'cancel':\n"
+        "    with clog.open('a') as f: f.write(args[-1] + '\\n')\n"
+        "    emit({'handle': 'h-1', 'invocation_id': args[-1], 'state': 'cancelled', "
+        "'termination_confirmed': True})\n",
+        encoding="utf-8",
+    )
+    stub_al.chmod(0o755)
+    dispatch_client = AgentLayer(str(stub_al))
+    origin_ok = "https://hub.example.ts.net"
+    settings = ServeSettings(poll_interval_seconds=60.0, allowed_origins=(origin_ok,))
+    with Supervisor(
+        tmp_path / "st",
+        max_runners=1,
+        poll_interval_seconds=60.0,
+        workflows={"demo": _wait_workflow()},
+    ) as sup:
+        app = create_app(sup, settings=settings, dispatch_client=dispatch_client)
+        with TestClient(app, base_url="http://127.0.0.1") as client:
+            wd = str(repo)
+            pre = client.options(
+                "/api/dispatch/start",
+                headers={
+                    "Origin": origin_ok,
+                    "Access-Control-Request-Method": "POST",
+                    "Access-Control-Request-Headers": "content-type",
+                },
+            )
+            assert pre.status_code == 403 and "access-control-allow-origin" not in pre.headers
+            for origin in (origin_ok, "null", ""):
+                r = client.post(
+                    "/api/dispatch/options", json={"workdir": wd}, headers={"Origin": origin}
+                )
+                assert r.status_code == 403 and r.json()["error"] == "DispatchOriginError"
+                assert "access-control-allow-origin" not in r.headers
+            assert (
+                client.get("/api/health", headers={"Origin": origin_ok}).headers[
+                    "access-control-allow-origin"
+                ]
+                == origin_ok
+            )
+            assert (
+                client.post(
+                    "/api/dispatch/options", content="{}", headers={"content-type": "text/plain"}
+                ).status_code
+                == 415
+            )
+
+            start_base = {
+                "workdir": wd,
+                "reservation_handle": "h-1",
+                "invocation_id": "inv-1",
+                "agent": {"agent": "codex"},
+                "prompt": "hello start",
+            }
+            for path, body in (
+                ("/api/dispatch/options", {"workdir": "relative/dir"}),
+                ("/api/dispatch/options", {"workdir": str(tmp_path / "missing")}),
+                ("/api/dispatch/options", {"workdir": str(reg_file)}),
+                ("/api/dispatch/options", {"workdir": str(plain)}),
+                ("/api/dispatch/options", {"workdir": str(file_al)}),
+                ("/api/dispatch/options", {"workdir": str(link_al)}),
+                ("/api/dispatch/options", {"workdir": wd, "extra": 1}),
+                ("/api/dispatch/wait", {"workdir": wd, "invocation_id": "i", "timeout_seconds": 0}),
+                (
+                    "/api/dispatch/wait",
+                    {"workdir": wd, "invocation_id": "i", "timeout_seconds": 61},
+                ),
+                (
+                    "/api/dispatch/wait",
+                    {"workdir": wd, "invocation_id": "i", "timeout_seconds": True},
+                ),
+                ("/api/dispatch/output", {"workdir": wd, "invocation_id": "i", "offset": -1}),
+                ("/api/dispatch/output", {"workdir": wd, "invocation_id": "i", "artifact": "raw"}),
+                ("/api/dispatch/start", {**start_base, "allowed_skills": ["a", "a"]}),
+            ):
+                assert client.post(path, json=body).status_code == 422, (path, body)
+
+            assert "codex" in client.post("/api/dispatch/options", json={"workdir": wd}).json()
+            assert client.post("/api/dispatch/quota", json={"workdir": wd}).json() == {
+                "by_agent": {},
+                "by_model": {},
+            }
+            assert (
+                client.post("/api/dispatch/reserve", json={"workdir": wd}).json()["handle"] == "h-1"
+            )
+            assert (
+                client.post("/api/dispatch/reserve", json={"workdir": wd, "handle": "h-1"}).json()[
+                    "invocation_id"
+                ]
+                == "inv-c1"
+            )
+            gone = client.post("/api/dispatch/reserve", json={"workdir": wd, "handle": "gone"})
+            assert gone.status_code == 409 and gone.json()["provider_acceptance_unknown"] is True
+
+            assert client.post("/api/dispatch/start", json=start_base).json()["state"] == "running"
+            dup = client.post(
+                "/api/dispatch/start", json={**start_base, "reservation_handle": "h-dup"}
+            )
+            assert dup.status_code == 200 and dup.json()["invocation_id"] == "inv-1"
+            fail = client.post(
+                "/api/dispatch/start", json={**start_base, "reservation_handle": "h-fail"}
+            )
+            assert fail.status_code == 502 and fail.json()["returncode"] == 70
+
+            cont = {"workdir": wd, "handle": "h-1", "reservation_id": "inv-c1", "prompt": "next"}
+            assert (
+                client.post("/api/dispatch/continue", json=cont).json()["invocation_id"] == "inv-c1"
+            )
+            cdup = client.post(
+                "/api/dispatch/continue", json={**cont, "reservation_id": "inv-cdup"}
+            )
+            assert cdup.status_code == 200 and cdup.json()["invocation_id"] == "inv-cdup"
+            logged = [ln.split("\t", 1) for ln in prompt_log.read_text().splitlines()]
+            assert len(logged) == 5 and all(not Path(pf).exists() for pf, _ in logged)
+
+            assert (
+                client.post(
+                    "/api/dispatch/inspect", json={"workdir": wd, "invocation_id": "inv-1"}
+                ).json()["state"]
+                == "running"
+            )
+            assert (
+                client.post(
+                    "/api/dispatch/wait",
+                    json={"workdir": wd, "invocation_id": "inv-1", "condition": "terminal"},
+                ).json()["condition_met"]
+                is True
+            )
+            timed = client.post(
+                "/api/dispatch/wait",
+                json={"workdir": wd, "invocation_id": "inv-slow", "timeout_seconds": 1},
+            )
+            assert timed.status_code == 200 and timed.json()["condition_met"] is False
+            assert not cancel_log.exists()
+            assert client.post(
+                "/api/dispatch/output",
+                json={"workdir": wd, "invocation_id": "inv-1", "artifact": "events", "offset": 5},
+            ).json() == {"content": "events@5", "offset": 5, "next_offset": 10, "size_bytes": 20}
+            assert (
+                client.post(
+                    "/api/dispatch/cancel", json={"workdir": wd, "invocation_id": "inv-1"}
+                ).json()["state"]
+                == "cancelled"
+            )
+
+            sup.drain("9.9.9")
+            assert client.post("/api/dispatch/options", json={"workdir": wd}).status_code == 200
+            assert sup.store.list_jobs() == []
+            dispatch_client.detach()
+            detached = client.post(
+                "/api/dispatch/wait", json={"workdir": wd, "invocation_id": "inv-1"}
+            )
+            assert detached.status_code == 503 and detached.json()["error"] == "WaitDetachedError"

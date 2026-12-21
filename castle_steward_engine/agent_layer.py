@@ -9,7 +9,7 @@ import time
 from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Final, Protocol
+from typing import Any, Final, Literal, Protocol
 
 from pydantic import (
     AwareDatetime,
@@ -53,6 +53,8 @@ _NO_PROVIDER_CONVERSATION_EXIT_CODES: Final[frozenset[int]] = frozenset(
     }
 )
 TERMINAL_DISPATCH_STATES: Final[frozenset[str]] = frozenset({"completed", "failed", "cancelled"})
+WaitCondition = Literal["terminal", "termination_confirmed"]
+OutputArtifact = Literal["final_answer", "events"]
 # Bounded timeout for Agent Layer commands other than blocking `dispatch wait`.
 _COMMAND_TIMEOUT_SECONDS = 60.0
 # Retry transient local `al dispatch wait` crashes (e.g., brief CLI glitch) before failing;
@@ -89,6 +91,17 @@ class DispatchResult(BaseModel):
         return self.state in TERMINAL_DISPATCH_STATES and self.termination_confirmed
 
 
+class DispatchOutput(BaseModel):
+    """Bounded UTF-8 output page returned by `al dispatch output`."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    content: str
+    offset: int = Field(ge=0)
+    next_offset: int = Field(ge=0)
+    size_bytes: int = Field(ge=0)
+
+
 class AgentLayerClient(Protocol):
     """Protocol implemented by `AgentLayer` and in-process test doubles."""
 
@@ -110,7 +123,7 @@ class AgentLayerClient(Protocol):
         invocation_id: str,
         agent: AgentSpec,
         prompt_file: Path,
-        mcp_config: Path,
+        mcp_config: Path | None = None,
         role: str,
         allowed_skills: tuple[str, ...] | None = None,
         sandbox: SandboxMode = SandboxMode.HOST,
@@ -127,7 +140,23 @@ class AgentLayerClient(Protocol):
         prompt_file: Path,
     ) -> DispatchResult: ...
 
-    def wait(self, workdir: Path, invocation_id: str) -> DispatchResult: ...
+    def wait(
+        self,
+        workdir: Path,
+        invocation_id: str,
+        *,
+        condition: WaitCondition = "termination_confirmed",
+        timeout_seconds: float | None = None,
+    ) -> DispatchResult: ...
+
+    def output(
+        self,
+        workdir: Path,
+        invocation_id: str,
+        *,
+        artifact: OutputArtifact = "final_answer",
+        offset: int = 0,
+    ) -> DispatchOutput: ...
 
     def cancel(self, workdir: Path, invocation_id: str) -> DispatchResult: ...
 
@@ -227,6 +256,69 @@ class _DispatchResultWire(BaseModel):
     termination_confirmed: bool = False
     condition_met: bool | None = None
     usage: Any = None
+
+
+class _DispatchOutputWire(_WireModel):
+    content: str
+    offset: int = Field(ge=0)
+    next_offset: int = Field(ge=0)
+    size_bytes: int = Field(ge=0)
+
+
+def _condition_satisfied(result: DispatchResult, condition: WaitCondition) -> bool:
+    if condition == "terminal":
+        return result.state in TERMINAL_DISPATCH_STATES
+    return result.is_confirmed_terminal
+
+
+def _parse_dispatch_output(
+    stdout: str, *, returncode: int | None = None, stderr: str = ""
+) -> DispatchOutput:
+    try:
+        wire = _DispatchOutputWire.model_validate_json(stdout)
+    except ValidationError as exc:
+        raise AgentLayerError(
+            f"Invalid al dispatch output payload: {exc}",
+            returncode=returncode,
+            stdout=stdout,
+            stderr=stderr,
+        ) from exc
+    return DispatchOutput(
+        content=wire.content,
+        offset=wire.offset,
+        next_offset=wire.next_offset,
+        size_bytes=wire.size_bytes,
+    )
+
+
+def _try_parse_satisfied_wait(
+    stdout: str, *, condition: WaitCondition, returncode: int, stderr: str
+) -> DispatchResult | None:
+    """Recover a valid `terminal` wait payload when `al dispatch wait` exits non-zero on failure."""
+    if condition != "terminal" or not stdout.strip():
+        return None
+    try:
+        outcome = _parse_dispatch_result(stdout, returncode=returncode, stderr=stderr)
+    except AgentLayerError:
+        return None
+    if outcome.condition_met is not False and _condition_satisfied(outcome, condition):
+        return outcome
+    return None
+
+
+def _stop_wait_process(process: subprocess.Popen[str]) -> None:
+    """Terminate only a local `al dispatch wait` subprocess and close its pipes cleanly."""
+    with contextlib.suppress(OSError):
+        process.terminate()
+    try:
+        process.communicate(timeout=_DETACH_TERMINATE_GRACE_SECONDS)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(OSError):
+            process.kill()
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            process.communicate(timeout=_DETACH_TERMINATE_GRACE_SECONDS)
+    except OSError:
+        pass
 
 
 def resolve_turn_usage(
@@ -433,27 +525,47 @@ class AgentLayer:
             return self._detaching
 
     def _run_wait_subprocess(
-        self, cmd: list[str], *, cwd: Path, invocation_id: str
-    ) -> tuple[int, str, str]:
+        self,
+        cmd: list[str],
+        *,
+        cwd: Path,
+        invocation_id: str,
+        timeout: float | None = None,
+    ) -> tuple[int | None, str, str]:
         with self._wait_lock:
             if self._detaching:
                 raise WaitDetachedError(f"Detached while waiting for {invocation_id}")
-            process = subprocess.Popen(
-                cmd,
-                cwd=str(cwd),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                start_new_session=True,
-            )
+            try:
+                process = subprocess.Popen(
+                    cmd,
+                    cwd=str(cwd),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                raise AgentLayerError(f"Failed to execute `{self._executable}`: {exc}") from exc
             self._active_waits.add(process)
+        timed_out = False
+        stdout, stderr = "", ""
         try:
-            stdout, stderr = process.communicate()
+            try:
+                stdout, stderr = (
+                    process.communicate()
+                    if timeout is None
+                    else process.communicate(timeout=timeout)
+                )
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _stop_wait_process(process)
         finally:
             with self._wait_lock:
                 self._active_waits.discard(process)
         if self.is_detaching():
             raise WaitDetachedError(f"Detached while waiting for {invocation_id}")
+        if timed_out:
+            return None, "", ""
         return process.returncode, stdout, stderr
 
     def _run(
@@ -477,6 +589,8 @@ class AgentLayer:
             raise AgentLayerError(
                 f"`{' '.join(cmd)}` timed out after {_COMMAND_TIMEOUT_SECONDS:.0f}s"
             ) from exc
+        except OSError as exc:
+            raise AgentLayerError(f"Failed to execute `{self._executable}`: {exc}") from exc
         if proc.returncode != 0 and proc.returncode not in allow_exit_codes:
             detail = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
             raise AgentLayerError(
@@ -567,7 +681,7 @@ class AgentLayer:
         invocation_id: str,
         agent: AgentSpec,
         prompt_file: Path,
-        mcp_config: Path,
+        mcp_config: Path | None = None,
         role: str,
         allowed_skills: tuple[str, ...] | None = None,
         sandbox: SandboxMode = SandboxMode.HOST,
@@ -581,13 +695,10 @@ class AgentLayer:
             agent.agent,
             "--prompt-file",
             str(prompt_file),
-            "--mcp-config",
-            str(mcp_config),
-            "--role",
-            role,
-            "--max-depth",
-            str(DEFAULT_DISPATCH_MAX_DEPTH),
         ]
+        if mcp_config is not None:
+            args.extend(["--mcp-config", str(mcp_config)])
+        args.extend(["--role", role, "--max-depth", str(DEFAULT_DISPATCH_MAX_DEPTH)])
         if agent.model:
             args.extend(["--model", agent.model])
         if agent.reasoning_effort:
@@ -653,35 +764,26 @@ class AgentLayer:
             return self.inspect(workdir, reservation_id)
         return _parse_dispatch_result(proc.stdout, returncode=proc.returncode, stderr=proc.stderr)
 
-    def wait(self, workdir: Path, invocation_id: str) -> DispatchResult:
-        cmd = [
-            self._executable,
-            "-q",
-            "dispatch",
-            "wait",
-            invocation_id,
-            "--condition",
-            "termination_confirmed",
-        ]
-        unexpected_deaths = 0
-        while True:
-            returncode, stdout, stderr = self._run_wait_subprocess(
-                cmd, cwd=workdir, invocation_id=invocation_id
-            )
-            if returncode == 0:
-                unexpected_deaths = 0
-                outcome = _parse_dispatch_result(stdout, returncode=returncode, stderr=stderr)
-                if outcome.condition_met is not False:
-                    return outcome
-                continue
+    def _inspect_wait_state(
+        self, workdir: Path, invocation_id: str, condition: WaitCondition
+    ) -> DispatchResult:
+        inspected = self.inspect(workdir, invocation_id)
+        return inspected.model_copy(
+            update={"condition_met": _condition_satisfied(inspected, condition)}
+        )
 
-            inspected = self.inspect(workdir, invocation_id)
-            if inspected.is_confirmed_terminal:
-                return inspected
-            unexpected_deaths += 1
-            if unexpected_deaths <= _MAX_UNEXPECTED_WAITER_DEATHS:
-                time.sleep(_UNEXPECTED_WAITER_BACKOFF_SECONDS)
-                continue
+    def _wait_backoff_or_expire(
+        self,
+        *,
+        cmd: list[str],
+        returncode: int,
+        stdout: str,
+        stderr: str,
+        unexpected_deaths: int,
+        deadline: float | None,
+        inspected: DispatchResult,
+    ) -> DispatchResult | None:
+        if unexpected_deaths > _MAX_UNEXPECTED_WAITER_DEATHS:
             detail = (stderr or stdout).strip() or f"exit code {returncode}"
             raise AgentLayerError(
                 f"`{' '.join(cmd)}` failed: {detail}",
@@ -689,6 +791,97 @@ class AgentLayer:
                 stdout=stdout,
                 stderr=stderr,
             )
+        backoff = _UNEXPECTED_WAITER_BACKOFF_SECONDS
+        if deadline is not None:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return inspected
+            backoff = min(backoff, left)
+        time.sleep(backoff)
+        return None
+
+    def wait(
+        self,
+        workdir: Path,
+        invocation_id: str,
+        *,
+        condition: WaitCondition = "termination_confirmed",
+        timeout_seconds: float | None = None,
+    ) -> DispatchResult:
+        if timeout_seconds is not None and timeout_seconds <= 0:
+            raise ValueError("timeout_seconds must be positive")
+        cmd = [
+            self._executable,
+            "-q",
+            "dispatch",
+            "wait",
+            invocation_id,
+            "--condition",
+            condition,
+        ]
+        deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
+        unexpected_deaths = 0
+        while True:
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                return self._inspect_wait_state(workdir, invocation_id, condition)
+            returncode, stdout, stderr = self._run_wait_subprocess(
+                cmd, cwd=workdir, invocation_id=invocation_id, timeout=remaining
+            )
+            if returncode is None:
+                return self._inspect_wait_state(workdir, invocation_id, condition)
+            if returncode == 0:
+                unexpected_deaths = 0
+                outcome = _parse_dispatch_result(stdout, returncode=returncode, stderr=stderr)
+                if outcome.condition_met is not False or (
+                    deadline is not None and deadline <= time.monotonic()
+                ):
+                    return outcome
+                continue
+            satisfied = _try_parse_satisfied_wait(
+                stdout, condition=condition, returncode=returncode, stderr=stderr
+            )
+            if satisfied is not None:
+                return satisfied
+            inspected = self._inspect_wait_state(workdir, invocation_id, condition)
+            if inspected.condition_met:
+                return inspected
+            unexpected_deaths += 1
+            expired = self._wait_backoff_or_expire(
+                cmd=cmd,
+                returncode=returncode,
+                stdout=stdout,
+                stderr=stderr,
+                unexpected_deaths=unexpected_deaths,
+                deadline=deadline,
+                inspected=inspected,
+            )
+            if expired is not None:
+                return expired
+
+    def output(
+        self,
+        workdir: Path,
+        invocation_id: str,
+        *,
+        artifact: OutputArtifact = "final_answer",
+        offset: int = 0,
+    ) -> DispatchOutput:
+        if offset < 0:
+            raise ValueError("offset must be >= 0")
+        proc = self._run(
+            [
+                "dispatch",
+                "output",
+                invocation_id,
+                "--artifact",
+                artifact,
+                "--offset",
+                str(offset),
+            ],
+            workdir=workdir,
+        )
+        return _parse_dispatch_output(proc.stdout, returncode=proc.returncode, stderr=proc.stderr)
 
     def cancel(self, workdir: Path, invocation_id: str) -> DispatchResult:
         proc = self._run(["dispatch", "cancel", invocation_id], workdir=workdir)

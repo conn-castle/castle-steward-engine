@@ -29,6 +29,7 @@ from castle_steward_engine import (
 from castle_steward_engine.agent_layer import (
     EXIT_QUOTA_NONE,
     EXIT_QUOTA_PARTIAL,
+    DispatchOutput,
     resolve_turn_usage,
 )
 from castle_steward_engine.routing import is_usable
@@ -588,3 +589,110 @@ def test_agent_layer_quota_parsing(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         with pytest.raises(AgentLayerError):
             al.quota(tmp_path)
     assert not responses
+
+
+def test_agent_layer_direct_dispatch_output_and_bounded_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[list[str]] = []
+    out_payload = {
+        "handle": "h1",
+        "invocation_id": "inv1",
+        "artifact": "events",
+        "content": "hello",
+        "truncated": True,
+        "offset": 10,
+        "next_offset": 15,
+        "size_bytes": 42,
+        "state": "running",
+        "termination_confirmed": False,
+    }
+    run_resps = [
+        (0, json.dumps({"handle": "h1", "invocation_id": "inv1", "state": "running"})),
+        (0, json.dumps(out_payload)),
+        (0, '{"content": "missing-offsets"}'),
+    ]
+
+    def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        rc, out = run_resps.pop(0)
+        return subprocess.CompletedProcess(cmd, rc, stdout=out, stderr="")
+
+    class _FailTerminalPopen:
+        def __init__(self, cmd: list[str], **_kw: Any) -> None:
+            calls.append(list(cmd))
+            self.returncode = 70
+
+        def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+            del timeout
+            body = {
+                "handle": "h1",
+                "invocation_id": "inv-fail",
+                "state": "failed",
+                "error": "provider crashed",
+                "condition_met": True,
+            }
+            return json.dumps(body), "provider crashed"
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "Popen", _FailTerminalPopen)
+    al = AgentLayer("al")
+    al.start(
+        tmp_path,
+        reservation_handle="h1",
+        invocation_id="inv1",
+        agent=SPEC,
+        prompt_file=tmp_path / "p.md",
+        role="dispatch",
+    )
+    assert "--mcp-config" not in calls[-1]
+    assert al.output(tmp_path, "inv1", artifact="events", offset=10) == DispatchOutput(
+        content="hello", offset=10, next_offset=15, size_bytes=42
+    )
+    assert calls[-1] == [
+        "al",
+        "-q",
+        "dispatch",
+        "output",
+        "inv1",
+        "--artifact",
+        "events",
+        "--offset",
+        "10",
+    ]
+    with pytest.raises(AgentLayerError, match="Invalid al dispatch output"):
+        al.output(tmp_path, "inv1")
+    with pytest.raises(ValueError, match="offset"):
+        al.output(tmp_path, "inv1", offset=-1)
+    failed = al.wait(tmp_path, "inv-fail", condition="terminal", timeout_seconds=5.0)
+    assert failed.state == "failed" and failed.condition_met is True
+    assert calls[-1][-2:] == ["--condition", "terminal"]
+    with pytest.raises(ValueError, match="timeout_seconds"):
+        al.wait(tmp_path, "inv1", timeout_seconds=0)
+    assert not run_resps
+    monkeypatch.undo()
+
+    # Real subprocess bounded wait stops only the local waiter and never cancels detached work.
+    cancel_marker, fake_al = tmp_path / "cancel-called", tmp_path / "fake-al-bounded"
+    fake_al.write_text(
+        f"#!{sys.executable}\nimport json, sys, time\nfrom pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "if 'wait' in args: time.sleep(30)\n"
+        "elif 'inspect' in args:\n"
+        "    print(json.dumps({'handle': 'h1', 'invocation_id': 'inv-live', 'state': 'running'}))\n"
+        f"elif 'cancel' in args: Path({str(cancel_marker)!r}).write_text('called')\n",
+        encoding="utf-8",
+    )
+    fake_al.chmod(0o755)
+    t0 = time.monotonic()
+    res = AgentLayer(str(fake_al)).wait(tmp_path, "inv-live", timeout_seconds=0.15)
+    assert time.monotonic() - t0 < 2.0 and res.state == "running" and res.condition_met is False
+    assert not cancel_marker.exists()
+
+    missing = AgentLayer(str(tmp_path / "no-such-al"))
+    for call in (
+        lambda: missing.inspect(tmp_path, "inv1"),
+        lambda: missing.wait(tmp_path, "inv1", timeout_seconds=1.0),
+    ):
+        with pytest.raises(AgentLayerError, match="Failed to execute"):
+            call()

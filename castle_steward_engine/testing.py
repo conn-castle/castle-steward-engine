@@ -18,7 +18,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from castle_steward_engine.agent_layer import TERMINAL_DISPATCH_STATES, DispatchResult
+from castle_steward_engine.agent_layer import (
+    TERMINAL_DISPATCH_STATES,
+    DispatchOutput,
+    DispatchResult,
+    OutputArtifact,
+    WaitCondition,
+)
 from castle_steward_engine.errors import (
     AgentLayerError,
     NoProviderConversationError,
@@ -200,7 +206,7 @@ class FakeAgentLayer:
         invocation_id: str,
         agent: AgentSpec,
         prompt_file: Path,
-        mcp_config: Path,
+        mcp_config: Path | None = None,
         role: str,
         allowed_skills: tuple[str, ...] | None = None,
         sandbox: SandboxMode = SandboxMode.HOST,
@@ -213,6 +219,8 @@ class FakeAgentLayer:
             invocation_id, False
         ):
             raise SimulatedCrash(f"Simulated crash before launching {invocation_id}")
+        if mcp_config is None:
+            raise ValueError("FakeAgentLayer.start requires mcp_config for workflow sessions")
 
         info = _SessionInfo(
             session_dir=mcp_config.parent,
@@ -353,7 +361,15 @@ class FakeAgentLayer:
             raise SimulatedCrash(f"Simulated crash after launching {invocation_id}")
         return launched
 
-    def wait(self, workdir: Path, invocation_id: str) -> DispatchResult:
+    def wait(
+        self,
+        workdir: Path,
+        invocation_id: str,
+        *,
+        condition: WaitCondition = "termination_confirmed",
+        timeout_seconds: float | None = None,
+    ) -> DispatchResult:
+        del condition, timeout_seconds
         if self._detached.is_set():
             raise WaitDetachedError(f"Detached while waiting for {invocation_id}")
         if self._crash_on_wait is not None and self._crash_on_wait(invocation_id):
@@ -365,6 +381,18 @@ class FakeAgentLayer:
             if override is not None:
                 return override
         return self.inspect(workdir, invocation_id)
+
+    def output(
+        self,
+        workdir: Path,
+        invocation_id: str,
+        *,
+        artifact: OutputArtifact = "final_answer",
+        offset: int = 0,
+    ) -> DispatchOutput:
+        del workdir, artifact
+        self.inspect(Path("."), invocation_id)
+        return DispatchOutput(content="", offset=offset, next_offset=offset, size_bytes=offset)
 
     def cancel(self, workdir: Path, invocation_id: str) -> DispatchResult:
         del workdir

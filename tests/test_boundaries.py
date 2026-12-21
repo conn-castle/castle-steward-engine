@@ -203,3 +203,17 @@ def test_registered_workflow_models_are_pydantic_complete_at_import() -> None:
     for name, wf in sorted(load_workflows().items()):
         assert wf.input.__pydantic_complete__, f"{name}.input has unresolved forward refs"
         assert wf.state.__pydantic_complete__, f"{name}.state has unresolved forward refs"
+
+
+def test_dispatch_api_never_imports_supervisor_store_engine_or_db() -> None:
+    forbidden_top = {"sqlite3", "sqlalchemy", "sqlmodel", "alembic", "langgraph"}
+    forbidden_mods = {
+        "castle_steward_engine.supervisor",
+        "castle_steward_engine.store",
+        "castle_steward_engine.engine",
+        "castle_steward_engine.serve",
+    }
+    for level, mod in _imports(ENGINE_DIR / "dispatch_api.py"):
+        assert level == 0, f"dispatch_api.py must not use relative imports (level={level})"
+        assert mod.split(".")[0] not in forbidden_top, f"dispatch_api.py imports {mod}"
+        assert mod not in forbidden_mods, f"dispatch_api.py imports {mod}"
