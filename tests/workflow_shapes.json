@@ -1,6 +1,6 @@
 {
   "code": {
-    "input_schema_sha256": "ac12897878ffe389",
+    "input_schema_sha256": "5bac5d1d71e6609c",
     "nodes": [
       "address_human_review",
       "address_review",
@@ -20,10 +20,10 @@
       "simplify_pass",
       "triage_human_follow_up"
     ],
-    "state_schema_sha256": "0a15c39dc308e12e"
+    "state_schema_sha256": "70427180107df253"
   },
   "code-and-ship": {
-    "input_schema_sha256": "ac12897878ffe389",
+    "input_schema_sha256": "5bac5d1d71e6609c",
     "nodes": [
       "address_human_review",
       "address_review",
@@ -56,7 +56,7 @@
       "triage_human_follow_up",
       "verify_merge"
     ],
-    "state_schema_sha256": "9e89dc7bb1086c79"
+    "state_schema_sha256": "ba46144caea0126c"
   },
   "ship": {
     "input_schema_sha256": "7d0322eafc9b0ff3",

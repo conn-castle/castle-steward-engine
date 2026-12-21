@@ -258,20 +258,18 @@ class ManualSetup(BaseModel):
         return self
 
 
+_BaseBranch = Annotated[
+    NonBlankStr,
+    StringConstraints(strip_whitespace=False, strict=True),
+    AfterValidator(validate_base_branch),
+]
+
+
 class CodeInput(_WorkflowInput, _TaskInput):
     """Validated input accepted when starting a `code` or `code-and-ship` job."""
 
     manual_setup: ManualSetup | None = None
-    base_branch: NonBlankStr | None = None
-
-    @field_validator("base_branch", mode="before")
-    @classmethod
-    def _validate_base_branch(cls, value: object) -> object:
-        if value is not None:
-            if not isinstance(value, str):
-                raise ValueError("base_branch must be a string")
-            validate_base_branch(value)  # Before NonBlankStr strips whitespace.
-        return value
+    base_branch: _BaseBranch | None = None
 
     @model_validator(mode="after")
     def _reject_manual_setup_conflicts(self) -> CodeInput:

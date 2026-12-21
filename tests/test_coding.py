@@ -1264,10 +1264,10 @@ def test_readiness_blocked_pending_transition_and_git_failure_validation(
         "_view_pr",
         lambda _c, _n=None, **_kw: coding_github._PrView.model_validate(base_pr),
     )
-    verified = verify_shipped_pr(repo, expected_head=sha, expected_pr=11, expected_base="main")
+    verified = verify_shipped_pr(repo, expected_head=sha, expected_pr=11)
     assert (verified.number, verified.head, verified.url) == (11, sha, base_pr["url"])
     for override, pattern in (
-        ({"baseRefName": "dev"}, "expected base_branch"),
+        ({"baseRefName": "dev"}, "targets 'dev'.*expected base_branch 'main'"),
         ({"isDraft": True}, "draft"),
         ({"state": "CLOSED"}, "expected OPEN"),
         ({"headRefOid": "0" * 40}, "does not match expected commit"),
@@ -1446,10 +1446,6 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
     assert str(tmp_path) not in rc
     ship_init = ship_pr_prompt(state)
     assert "aaa" in ship_init and "--base" not in ship_init
-    targeted = state.model_copy(
-        update={"input": CodeInput(task="t", checkout=tmp_path, base_branch="staging")}
-    )
-    assert "--base staging" in ship_pr_prompt(targeted)
     st_hcr = state.model_copy(
         update={
             "human_code_reviews": (
@@ -4845,16 +4841,18 @@ def test_ask_human_code_review_diff_scope_labels_and_alternate(tmp_path: Path) -
         assert w.diff.label == "Full Diff" and w.alternate_diff is None
 
 
-@pytest.mark.parametrize("base_branch", [None, "release/staging"])
-@pytest.mark.parametrize("crash_after_add", [False, True], ids=["before-add", "after-add"])
+@pytest.mark.parametrize(
+    ("crash_after_add", "options"), [(False, {}), (True, {"base_branch": "release/staging"})]
+)
 def test_worktree_creation_from_dirty_main_and_merge_cleanup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, crash_after_add: bool, base_branch: str | None
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, crash_after_add: bool, options: dict[str, str]
 ) -> None:
     repo, origin = _init_repo_with_origin(tmp_path, "main-dirty")
     pusher = tmp_path / "pusher"
     _git(tmp_path, "clone", str(origin), str(pusher))
     origin_head = _commit(pusher, "upstream.txt", "from-origin\n", "upstream")
-    _git(pusher, "push", "origin", f"HEAD:refs/heads/{base_branch or 'main'}")
+    target = options.get("base_branch", "main")
+    _git(pusher, "push", "origin", f"HEAD:refs/heads/{target}")
 
     local_main_sha = _git(repo, "rev-parse", "HEAD")
     wip = {"README.md": "dirty wip\n", ".gitignore": "# no ignore\n", "wip.txt": "untracked\n"}
@@ -4862,13 +4860,8 @@ def test_worktree_creation_from_dirty_main_and_merge_cleanup(
         (repo / name).write_text(content, encoding="utf-8")
 
     expected_wt = (repo / ".agent-layer/worktrees/feat-engine-owned-worktrees").resolve()
-    gh_file = _install_fake_gh(
-        tmp_path / "gh-wt",
-        monkeypatch,
-        _gh_pr_state(
-            41, headRefName="feat/engine-owned-worktrees", baseRefName=base_branch or "main"
-        ),
-    )
+    pr = _gh_pr_state(41, headRefName="feat/engine-owned-worktrees", baseRefName=target)
+    gh_file = _install_fake_gh(tmp_path / "gh-wt", monkeypatch, pr)
     base = _make_coding_handler(repo, gh_file=gh_file, branch_name="feat/engine-owned-worktrees")
     seen_workdirs: list[tuple[str, Path]] = []
     run_git = coding_worktree.run_git
@@ -4885,6 +4878,8 @@ def test_worktree_creation_from_dirty_main_and_merge_cleanup(
     def handler(ctx: FakeTurnContext) -> Any:
         key = ctx.active_turn.expects_tool or ctx.active_turn.expects_check or ""
         seen_workdirs.append((key, ctx.workdir))
+        if key == "pr" and "base_branch" in options:
+            assert f"--base {target}" in ctx.prompt
         if key == "commit":
             assert al.synced_workdirs == [expected_wt]
             assert ctx.active_turn.context["safe_worktree"] is True
@@ -4897,9 +4892,7 @@ def test_worktree_creation_from_dirty_main_and_merge_cleanup(
     monkeypatch.setattr(al, "inspect_config", inspections)
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
         cfg = {"allow_unattended_merge": True, "require_human_code_review": True}
-        jid = eng.start(
-            "code-and-ship", _base_input(repo, config=cfg, base_branch=base_branch)
-        ).job_id
+        jid = eng.start("code-and-ship", _base_input(repo, config=cfg, **options)).job_id
         with monkeypatch.context() as patch, pytest.raises(RuntimeError, match="interrupted"):
             patch.setattr(coding_worktree, "run_git", interrupted_add)
             eng.run(jid)
@@ -5002,9 +4995,6 @@ def test_worktree_collisions_and_branch_validation(tmp_path: Path) -> None:
         wt = create_worktree(repo, branch_name=branch, job_id=jid)
         assert wt.name == f"{branch.replace('/', '-')}-{jid.hex[:8]}"
         assert _git(wt, "symbolic-ref", "--short", "HEAD") == f"{branch}-{jid.hex[:8]}"
-
-    with pytest.raises(ValueError, match="base_branch"):
-        coding_worktree.require_safe_worktree(wt, base_branch=f"{branch}-{jid.hex[:8]}")
 
     # Default-branch linked worktree creates a sibling under primary root, not nested.
     dev_repo, _ = _init_repo_with_origin(tmp_path, "dev", default_branch="develop")
@@ -5115,6 +5105,12 @@ def test_worktree_safety_guards_and_cleanup(
     with Engine(state_dir=tmp_path / "st-bad", agent_layer=al_none, workflows=_WORKFLOWS) as eng:
         with pytest.raises(ValueError, match="primary repository checkout"):
             eng.run(eng.start("ship", {"checkout": primary, "difficulty": "low"}).job_id)
+        with pytest.raises(ValueError, match="base_branch requires a new worktree"):
+            eng.run(eng.start("code", _base_input(wt, base_branch="dev")).job_id)
+        with pytest.raises(ValueError, match="base_branch 'feat/late'"):
+            CODER.checks["pr"](
+                {"checkout": str(wt), "expected_head": head, "base_branch": "feat/late"}
+            )
         _git(wt, "checkout", "main")
         with pytest.raises(ValueError, match="default branch 'main'"):
             eng.run(eng.start("ship", {"checkout": wt, "difficulty": "low"}).job_id)
@@ -5300,10 +5296,6 @@ def test_manual_setup_runs_exact_team_without_coordination_or_substitution(
         quota=_code_quota,
     )
     with Engine(state_dir=tmp_path / "st-code", agent_layer=al_code, workflows=_WORKFLOWS) as eng:
-        reuse = eng.start("code", _base_input(wt, base_branch="dev")).job_id
-        with pytest.raises(ValueError, match="base_branch requires a new worktree"):
-            eng.run(reuse)
-        eng.abandon(reuse)
         mismatched = eng.start("code", _base_input(wt, manual_setup=_manual_setup_payload())).job_id
         with pytest.raises(ValueError, match="conflicts with linked worktree branch 'feat/task'"):
             eng.run(mismatched)

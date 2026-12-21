@@ -28,17 +28,17 @@ _LOCK_POLL_SECONDS = 0.05
 
 
 @lru_cache
-def validate_base_branch(branch: str) -> None:
+def validate_base_branch(branch: str) -> str:
     """Cache syntax checks across repeated checkpoint validation."""
     # A full ref prevents Git from expanding checkout shorthand like @{-1}.
     if (
         branch == "HEAD"
         or branch.startswith("-")
-        or not branch.isprintable()
-        or any(c.isspace() for c in branch)
+        or any(c.isspace() or not c.isprintable() for c in branch)
         or run_git(Path.cwd(), "check-ref-format", f"refs/heads/{branch}", check=False).returncode
     ):
         raise ValueError(f"Invalid Git base_branch: {branch!r}")
+    return branch
 
 
 def _is_linked_worktree(checkout: Path) -> bool:
@@ -297,15 +297,10 @@ def create_linked_worktree(
                 ):
                     return path
 
-            base = base_branch if base_branch is not None else _origin_default_branch(repo_root)
+            base = base_branch or _origin_default_branch(repo_root)
             start_ref = f"refs/remotes/origin/{base}"
-            fetch = run_git(
-                repo_root,
-                "fetch",
-                "origin",
-                f"+refs/heads/{base}:{start_ref}",
-                check=base_branch is None,
-            )
+            refspec = f"+refs/heads/{base}:{start_ref}"
+            fetch = run_git(repo_root, "fetch", "origin", refspec, check=base_branch is None)
             if fetch.returncode:
                 raise GitHubError(
                     f"Cannot fetch base_branch {base!r} from origin in {repo_root}. "

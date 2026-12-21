@@ -5,18 +5,27 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from pydantic import Field, JsonValue, StrictBool, StrictInt
+from pydantic import BaseModel, Field, JsonValue, StrictBool, StrictInt
 
 from castle_steward_coding import github, models, tools, worktree
 from castle_steward_engine import NonBlankStr, Role
 
 
-class _CommitCheckContext(tools._LineageContext):
+class _CommitCheckContext(BaseModel):
+    model_config = tools.STRICT_CONTEXT_CONFIG
+
+    checkout: NonBlankStr
+    base_branch: NonBlankStr | None = None
+    baseline: NonBlankStr
     require_new_commit: StrictBool
     safe_worktree: StrictBool
 
 
-class _PrCheckContext(tools._WorktreeContext):
+class _PrCheckContext(BaseModel):
+    model_config = tools.STRICT_CONTEXT_CONFIG
+
+    checkout: NonBlankStr
+    base_branch: NonBlankStr | None = None
     expected_head: NonBlankStr
     expected_pr: StrictInt | None = Field(default=None, gt=0)
 

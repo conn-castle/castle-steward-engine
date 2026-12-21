@@ -49,14 +49,11 @@ class _OpenFindingIdsContext(BaseModel):
     open_finding_ids: list[StrictStr]
 
 
-class _WorktreeContext(BaseModel):
+class _LineageContext(BaseModel):
     model_config = STRICT_CONTEXT_CONFIG
 
     checkout: NonBlankStr
     base_branch: NonBlankStr | None = None
-
-
-class _LineageContext(_WorktreeContext):
     baseline: NonBlankStr
 
 

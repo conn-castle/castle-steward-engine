@@ -117,7 +117,7 @@ def _resolve_config(
     )
     checkout = github.verify_checkout_root(state.input.checkout)
     if isinstance(state, models.ShipState):
-        worktree.require_safe_worktree(checkout, state.base_branch)
+        worktree.require_safe_worktree(checkout)
         job.claim_target_path(checkout)
         job.sync_worktree_if_unsynced(checkout)
     available = checked_available_agents(checkout, job, config)
