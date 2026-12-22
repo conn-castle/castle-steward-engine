@@ -1057,7 +1057,7 @@ result = dict(handle="h", invocation_id="i", state="running")
 if command == "options":
     result = dict(approvals_mode="all", agents=[dict(agent="codex", available=False,
         unavailable_reason="offline", model=dict(suggestions=["x"], allow_custom=True),
-        linked_worktree_trust=dict(ready=False, reason="missing", fix="trust repo"))])
+        linked_worktree_trust=dict(ready=False, reason="missing", fix="trust repo", extra=1))])
 elif command == "quota":
     result = dict(schema_version=1, results=[])
 elif command == "reserve":
@@ -1136,8 +1136,8 @@ print(json.dumps(result))
             trust = dict(ready=False, reason="missing", fix="trust repo")
             assert agent["linked_worktree_trust"] == trust
             projected = al.options(tmp_path)
-            assert projected.approvals_mode == "all" and not projected.available_agents
-            assert projected.linked_worktree_trust["codex"].model_dump() == trust
+            assert projected.approvals_mode == "all" and not projected.available_agents()
+            assert projected.model_dump(mode="json") == options
             assert post("quota") == {"by_agent": {}, "by_model": {}}
             assert post("reserve")["handle"] == "h"
             assert post("reserve", handle="h")["invocation_id"] == "next"

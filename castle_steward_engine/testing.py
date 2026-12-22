@@ -42,8 +42,12 @@ from castle_steward_engine.workflow import (
     AgentPricing,
     AgentSpec,
     AvailableAgent,
+    CapabilityOption,
+    DispatchAgentOption,
     DispatchOptions,
+    FieldOption,
     QuotaSnapshot,
+    ReadinessOption,
     SandboxMode,
     Workflow,
 )
@@ -110,6 +114,34 @@ class _SessionInfo:
     provider_acceptance_unknown: bool = False
 
 
+def fake_options(
+    agents: dict[str, AvailableAgent],
+    *,
+    approvals_mode: str | None = None,
+    codex_trust: ReadinessOption | None = None,
+) -> DispatchOptions:
+    """Build discovery data from routing fixtures."""
+    return DispatchOptions(
+        approvals_mode=approvals_mode,
+        agents=tuple(
+            DispatchAgentOption(
+                agent=a.agent,
+                available=True,
+                pricing=a.pricing,
+                linked_worktree_trust=codex_trust if a.agent == "codex" else None,
+                model=FieldOption(configured=a.default_model or ""),
+                reasoning_effort=FieldOption(
+                    configured=a.default_reasoning_effort or "",
+                    supported=a.reasoning_effort_supported,
+                ),
+                session_mcp_servers=CapabilityOption(supported=a.session_mcp),
+                session_skills=CapabilityOption(supported=a.session_skills),
+            )
+            for a in agents.values()
+        ),
+    )
+
+
 class FakeAgentLayer:
     """Thread-safe fake AgentLayer executing turns through real MCP validation and files."""
 
@@ -129,8 +161,8 @@ class FakeAgentLayer:
     ) -> None:
         self._workflows = workflows
         self._handler = handler
-        self.discovery = DispatchOptions(
-            available_agents=available_agents
+        self.discovery = fake_options(
+            available_agents
             if available_agents is not None
             else {
                 name: AvailableAgent(

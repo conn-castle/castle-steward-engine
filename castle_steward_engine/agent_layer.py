@@ -30,13 +30,10 @@ from castle_steward_engine.events import TurnUsage
 from castle_steward_engine.waits import NonBlankStr
 from castle_steward_engine.workflow import (
     AgentLayerInspect,
-    AgentPricing,
     AgentSpec,
-    AvailableAgent,
     DispatchOptions,
     QuotaReading,
     QuotaSnapshot,
-    ReadinessOption,
     SandboxMode,
 )
 
@@ -215,37 +212,6 @@ class _QuotaResult(_WireModel):
 class _QuotaResponse(_WireModel):
     schema_version: int = Field(ge=1, le=1)
     results: list[_QuotaResult]
-
-
-class _FieldOption(_WireModel):
-    supported: bool | None = None
-    configured: str = ""
-    suggestions: tuple[str, ...] | None = None
-    allow_custom: bool = False
-    source: str | None = None
-    discovery_error: str | None = None
-
-
-class _CapabilityOption(_WireModel):
-    supported: bool = False
-    reason: str | None = None
-
-
-class _AgentOption(_WireModel):
-    agent: NonBlankStr
-    available: bool = False
-    unavailable_reason: str | None = None
-    linked_worktree_trust: ReadinessOption | None = None
-    pricing: AgentPricing | None = None
-    model: _FieldOption = Field(default_factory=_FieldOption)
-    reasoning_effort: _FieldOption = Field(default_factory=_FieldOption)
-    session_mcp_servers: _CapabilityOption = Field(default_factory=_CapabilityOption)
-    session_skills: _CapabilityOption = Field(default_factory=_CapabilityOption)
-
-
-class _OptionsResponse(_WireModel):
-    approvals_mode: str | None = None
-    agents: list[_AgentOption] = Field(default_factory=list)
 
 
 _USAGE_KEYS = (
@@ -581,11 +547,10 @@ class AgentLayer:
                 stderr=proc.stderr,
             ) from exc
 
-    def options_response(self, workdir: Path | None = None) -> _OptionsResponse:
-        """Keep the full provider list and discovery metadata for the dispatch API."""
+    def options(self, workdir: Path | None = None) -> DispatchOptions:
         proc = self._run(["dispatch", "options"], workdir=workdir)
         try:
-            return _OptionsResponse.model_validate_json(proc.stdout, strict=True, extra="ignore")
+            return DispatchOptions.model_validate_json(proc.stdout, strict=True, extra="ignore")
         except ValidationError as exc:
             raise AgentLayerError(
                 f"Invalid al dispatch options payload: {exc}",
@@ -593,31 +558,6 @@ class AgentLayer:
                 stdout=proc.stdout,
                 stderr=proc.stderr,
             ) from exc
-
-    def options(self, workdir: Path | None = None) -> DispatchOptions:
-        response = self.options_response(workdir)
-        result: dict[str, AvailableAgent] = {}
-        trust: dict[str, ReadinessOption] = {}
-        for entry in response.agents:
-            if entry.linked_worktree_trust is not None:
-                trust[entry.agent] = entry.linked_worktree_trust
-            if not entry.available:
-                continue
-            agent = AvailableAgent(
-                agent=entry.agent,
-                pricing=entry.pricing,
-                default_model=entry.model.configured.strip() or None,
-                default_reasoning_effort=entry.reasoning_effort.configured.strip() or None,
-                reasoning_effort_supported=entry.reasoning_effort.supported,
-                session_mcp=entry.session_mcp_servers.supported,
-                session_skills=entry.session_skills.supported,
-            )
-            result[agent.agent] = agent
-        return DispatchOptions(
-            approvals_mode=response.approvals_mode,
-            available_agents=result,
-            linked_worktree_trust=trust,
-        )
 
     def quota(self, workdir: Path | None = None) -> QuotaSnapshot:
         """Parse `al -q dispatch quota` JSON telemetry into a `QuotaSnapshot`."""

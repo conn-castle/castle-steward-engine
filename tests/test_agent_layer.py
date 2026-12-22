@@ -173,7 +173,7 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
     monkeypatch.setattr(subprocess, "run", fake_run)
     monkeypatch.setattr(subprocess, "Popen", _FakePopen)
     al = AgentLayer("al")
-    opts = al.options(tmp_path).available_agents
+    opts = al.options(tmp_path).available_agents()
     assert opts["codex"].session_mcp is True and opts["legacy"].session_mcp is False
     assert [opts[k].session_skills for k in ("codex", "legacy", "minimal")] == [True, False, False]
     assert [opts[k].reasoning_effort_supported for k in ("codex", "legacy", "minimal")] == [

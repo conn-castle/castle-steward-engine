@@ -139,6 +139,7 @@ stew-engine rollback
   skill and every skill listed in a role allowlist must be active at user or project scope.
   Set `mode = "yolo"` under `[approvals]` in `.agent-layer/config.toml` and run `al sync`.
   Preflight checks this mode and, for jobs that can use Codex, linked worktree trust.
+  Enabled Codex can report a trust failure even while unavailable.
   Follow the fix in `al -q dispatch options`. Engine skips checks older CLIs omit.
 - **Per-role skill scoping:** `CodingConfig.allowed_skills` (`RoleSkills`, configurable via
   `STEW_ENGINE_CODING_ALLOWED_SKILLS` JSON) passes skill allowlists through to
@@ -309,6 +310,9 @@ When running from a versioned install, `stew-engine serve` checks GitHub Release
 `POST /api/dispatch/options` returns `approvals_mode` and an `agents` array including unavailable
 providers. Look up providers by each entry’s `agent` field. Missing `approvals_mode` and
 `linked_worktree_trust` values are `null`.
+
+Custom `AgentLayerClient.options()` implementations must return `DispatchOptions` with
+provider entries in `agents`. Call `options.available_agents()` for the previous routing map.
 
 ### Optional extra wheel
 

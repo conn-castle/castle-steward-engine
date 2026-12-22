@@ -23,9 +23,10 @@ from castle_steward_engine import (
     Engine,
     QuotaReading,
     QuotaSnapshot,
+    ReadinessOption,
     load_workflow,
 )
-from castle_steward_engine.testing import FakeAgentLayer, FakeTurnContext
+from castle_steward_engine.testing import FakeAgentLayer, FakeTurnContext, fake_options
 from tests.conftest import commit as _commit
 from tests.conftest import fake_inspect, priced_agent
 from tests.conftest import init_repo as _init_repo
@@ -113,6 +114,14 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
     assert not (repo / ".agent-layer/worktrees").exists()
 
     job_in = {"task": "Add feature", "checkout": repo, "agent": AgentSpec(agent="codex")}
+
+    claude = FakeAgentLayer(workflows, handler, inspect=fake_inspect())
+    claude.discovery = fake_options(
+        claude.discovery.available_agents(), codex_trust=ReadinessOption(ready=False)
+    )
+    with Engine(state_dir=tmp_path / "claude", agent_layer=claude, workflows=workflows) as eng:
+        jid = eng.start("single-agent-code", dict(job_in, agent=AgentSpec(agent="claude"))).job_id
+        assert eng.run(jid).phase == "completed"
 
     def fail_inspect(path: Path) -> Any:
         assert path == repo
@@ -203,8 +212,8 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
             ctx.call_tool(
                 t, {"difficulty": "low", "rationale": "quick", "branch_name": "fix/quick"}
             )
-            al_pin.discovery.available_agents["codex"] = current_codex.model_copy(
-                update={"default_model": "later-model"}
+            al_pin.discovery = fake_options(
+                {"codex": current_codex.model_copy(update={"default_model": "later-model"})}
             )
         elif chk == "commit":
             _commit(repo_pin, "pin.py", "x = 1\n", "pin")

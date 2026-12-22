@@ -107,6 +107,7 @@ from castle_steward_engine import (
     AgentSpec,
     AvailableAgent,
     DetailSection,
+    DispatchAgentOption,
     DispatchOptions,
     Engine,
     JobStateError,
@@ -124,6 +125,7 @@ from castle_steward_engine.testing import (
     FakeAgentLayer,
     FakeTurnContext,
     FakeTurnOutcome,
+    fake_options,
 )
 from tests.conftest import commit as _commit
 from tests.conftest import fake_inspect, priced_agent
@@ -542,13 +544,19 @@ def test_setup_filters_session_mcp_and_idempotent_already_merged_replay(
             with pytest.raises(ValueError, match="muse/openai/muse-wonder"):
                 eng.run(eng.start("code-and-ship", _base_input(repo)).job_id)
         approval_error = r'approvals.mode = "all".*mode = "yolo".*approvals.*config.toml.*al sync'
-        for mode, ready, error in (
+        for mode, available, error in (
             ("all", True, approval_error),
+            ("yolo", True, "trust missing.*trust checkout"),
             ("yolo", False, "trust missing.*trust checkout"),
         ):
-            trust = ReadinessOption(ready=ready, reason="trust missing", fix="trust checkout")
+            trust = ReadinessOption(ready=False, reason="trust missing", fix="trust checkout")
             al.discovery = DispatchOptions(
-                approvals_mode=mode, available_agents={}, linked_worktree_trust={"codex": trust}
+                approvals_mode=mode,
+                agents=(
+                    DispatchAgentOption(
+                        agent="codex", available=available, linked_worktree_trust=trust
+                    ),
+                ),
             )
             with pytest.raises(ValueError, match=error) as exc:
                 eng.run(eng.start("code", _base_input(repo)).job_id)
@@ -3357,11 +3365,9 @@ def test_resolve_setup_requires_a_routable_team(tmp_path: Path, ship: bool) -> N
     job = Mock()
     job.agent_layer_inspect.return_value = fake_inspect()
     agents = {n: a for n, a in _AGENTS_WITH_SKILLS.items() if n != "muse"}
-    ready = ReadinessOption(ready=True)
-    options = DispatchOptions(
-        approvals_mode="yolo", available_agents=agents, linked_worktree_trust={"codex": ready}
+    job.dispatch_options.return_value = fake_options(
+        agents, approvals_mode="yolo", codex_trust=ReadinessOption(ready=True)
     )
-    job.dispatch_options.return_value = options
     blocked = QuotaReading(blocked=True, status="unavailable", reason="missing_credentials")
     job.agent_quota.return_value = QuotaSnapshot(by_agent={"antigravity": blocked})
     with pytest.raises(
@@ -3385,7 +3391,8 @@ def test_resolve_setup_requires_a_routable_team(tmp_path: Path, ship: bool) -> N
     assert resolve(state, job)["assignment"].reviewers[1].agent.model == carbon["model"]
 
     # Only high difficulty picks Claude, leaving two skill-capable reviewers.
-    options.available_agents["claude"] = _AGENTS_WITHOUT_SKILLS["claude"]
+    agents["claude"] = _AGENTS_WITHOUT_SKILLS["claude"]
+    job.dispatch_options.return_value = fake_options(agents)
     job.agent_quota.return_value = _quota_snap(claude=(False, 0.1))
     state = state_type.model_validate(
         {"input": _base_input(repo, config={"allowed_skills": {"coder": None}})}
@@ -4912,6 +4919,14 @@ def test_worktree_creation_from_dirty_main_and_merge_cleanup(
         assert eng.store.get_job(jid).lock_path == str(expected_wt)
         assert expected_wt.exists() is crash_after_add
 
+        trust = ReadinessOption(ready=False, reason="worktree home")
+        with (
+            monkeypatch.context() as patch,
+            pytest.raises(ValueError, match="worktree home") as exc,
+        ):
+            patch.setattr(al, "discovery", fake_options(_AGENTS_WITH_SKILLS, codex_trust=trust))
+            eng.run(jid)
+        assert str(expected_wt) in str(exc.value) and len(seen_workdirs) == 1
         paused = eng.run(jid)
         inspections.assert_called_with(expected_wt)
         assert paused.phase == "waiting" and paused.target_path == str(expected_wt)
