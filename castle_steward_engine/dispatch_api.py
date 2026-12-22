@@ -41,7 +41,6 @@ from castle_steward_engine.errors import (
 from castle_steward_engine.waits import NonBlankStr
 from castle_steward_engine.workflow import (
     AgentSpec,
-    AvailableAgent,
     SandboxMode,
     validate_allowed_skills,
 )
@@ -180,7 +179,7 @@ def _prompt_file(prompt: str) -> Iterator[Path]:
 def _post[M: _WorkdirRequest](
     name: str,
     model: type[M],
-    call: Callable[[M], BaseModel | dict[str, AvailableAgent]],
+    call: Callable[[M], BaseModel],
     *,
     limiter: CapacityLimiter | None = None,
 ) -> Route:
@@ -195,8 +194,6 @@ def _post[M: _WorkdirRequest](
             return _dispatch_error_response(exc)
         except WaitDetachedError as exc:
             return JSONResponse({"error": type(exc).__name__, "message": str(exc)}, status_code=503)
-        if isinstance(result, dict):
-            return JSONResponse({k: v.model_dump(mode="json") for k, v in result.items()})
         return JSONResponse(result.model_dump(mode="json"))
 
     async def endpoint(request: Request) -> JSONResponse:

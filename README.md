@@ -137,6 +137,10 @@ stew-engine rollback
   that User Config is active and both `rules.md` and `rules-personal.md` are active at user scope.
   Project instructions with the same names shadow the required user copies. The `playwright`
   skill and every skill listed in a role allowlist must be active at user or project scope.
+  Set `mode = "yolo"` under `[approvals]` in `.agent-layer/config.toml` and run `al sync`.
+  Preflight checks this mode and, for jobs that can use Codex, linked worktree trust.
+  Enabled Codex can report a trust failure even while unavailable.
+  Follow the fix in `al -q dispatch options`. Engine skips checks older CLIs omit.
 - **Per-role skill scoping:** `CodingConfig.allowed_skills` (`RoleSkills`, configurable via
   `STEW_ENGINE_CODING_ALLOWED_SKILLS` JSON) passes skill allowlists through to
   `al dispatch start` for `orchestrator`, `coder`, and `reviewer`. Each role defaults to `()`
@@ -308,6 +312,13 @@ When running from a versioned install, `stew-engine serve` checks GitHub Release
 ### Cross-Device Dispatch HTTP API
 
 `stew-engine serve` also exposes stateless `POST /api/dispatch/*` endpoints (`options`, `quota`, `reserve`, `start`, `continue`, `inspect`, `wait`, `output`, `cancel`) that wrap `al dispatch` directly inside the host's native service session without touching `Supervisor`, `engine.db`, or workflow jobs. Every route requires `Content-Type: application/json`, an existing absolute `workdir` containing a real `.agent-layer/` directory, and rejects requests carrying an `Origin` header (`403`) so browser tabs cannot invoke them.
+
+`POST /api/dispatch/options` returns `approvals_mode` and an `agents` array including unavailable
+providers. Look up providers by each entry’s `agent` field. Missing `approvals_mode` and
+`linked_worktree_trust` values are `null`.
+
+Custom `AgentLayerClient.options()` implementations must return `DispatchOptions` with
+provider entries in `agents`. Call `options.available_agents()` for the previous routing map.
 
 ### Optional extra wheel
 

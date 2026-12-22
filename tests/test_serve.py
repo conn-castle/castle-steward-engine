@@ -1055,7 +1055,9 @@ _, quiet, group, command, *args = sys.argv
 assert (quiet, group) == ("-q", "dispatch")
 result = dict(handle="h", invocation_id="i", state="running")
 if command == "options":
-    result = {"agents": [dict(agent="codex", available=True)]}
+    result = dict(approvals_mode="all", agents=[dict(agent="codex", available=False,
+        unavailable_reason="offline", model=dict(suggestions=["x"], allow_custom=True),
+        linked_worktree_trust=dict(ready=False, reason="missing", fix="trust repo", extra=1))])
 elif command == "quota":
     result = dict(schema_version=1, results=[])
 elif command == "reserve":
@@ -1115,7 +1117,8 @@ print(json.dumps(result))
         assert AgentLayerError not in fallback_app.exception_handlers
         assert WaitDetachedError not in fallback_app.exception_handlers
         with TestClient(fallback_app, base_url="http://127.0.0.1/api/dispatch/") as fb_client:
-            assert "codex" in fb_client.post("options", json={"workdir": str(tmp_path)}).json()
+            options = fb_client.post("options", json={"workdir": str(tmp_path)}).json()
+            assert options["approvals_mode"] == "all"
 
         app = create_app(sup, settings=ServeSettings(), dispatch_client=al)
         sup.drain("9.9.9")
@@ -1126,7 +1129,15 @@ print(json.dumps(result))
                 assert response.status_code == status, response.text
                 return response.json()
 
-            assert "codex" in post("options")
+            assert post("options") == options
+            (agent,) = options["agents"]
+            assert agent["agent"] == "codex" and agent["unavailable_reason"] == "offline"
+            assert agent["model"]["suggestions"] == ["x"] and agent["model"]["allow_custom"]
+            trust = dict(ready=False, reason="missing", fix="trust repo")
+            assert agent["linked_worktree_trust"] == trust
+            projected = al.options(tmp_path)
+            assert projected.approvals_mode == "all" and not projected.available_agents()
+            assert projected.model_dump(mode="json") == options
             assert post("quota") == {"by_agent": {}, "by_model": {}}
             assert post("reserve")["handle"] == "h"
             assert post("reserve", handle="h")["invocation_id"] == "next"

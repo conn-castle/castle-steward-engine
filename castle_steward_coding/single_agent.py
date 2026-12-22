@@ -86,7 +86,9 @@ def assign_single_agent(
 def _step_resolve_single_setup(state: SingleAgentCodeState, job: JobInfo) -> dict[str, Any]:
     config = models.CodingSettings().to_config()
     checkout = github.verify_checkout_root(state.input.checkout)
-    available = code.checked_available_agents(checkout, job, config)
+    available = code.checked_available_agents(
+        checkout, job, config, uses_codex=state.input.agent.agent == "codex"
+    )
     resolved = resolve_agent(state.input.agent, available)
     _check_single_agent(resolved, available=available, quota=job.agent_quota(checkout))
     for role_name, skills in config.allowed_skills.items():

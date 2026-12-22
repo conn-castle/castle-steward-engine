@@ -103,10 +103,47 @@ def _require_agent_layer_setup(
 
 
 def checked_available_agents(
-    checkout: Path, job: JobInfo, config: models.CodingConfig
+    checkout: Path, job: JobInfo, config: models.CodingConfig, *, uses_codex: bool
 ) -> dict[str, AvailableAgent]:
     _require_agent_layer_setup(checkout, job.agent_layer_inspect(checkout), config.allowed_skills)
-    return job.available_agents(checkout)
+    return _checked_dispatch(checkout, job, uses_codex=uses_codex)
+
+
+def _checked_dispatch(
+    checkout: Path, job: JobInfo, *, uses_codex: bool
+) -> dict[str, AvailableAgent]:
+    options = job.dispatch_options(checkout)
+    if options.approvals_mode not in (None, "yolo"):
+        raise ValueError(
+            f'Preflight failed in {checkout}: approvals.mode = "{options.approvals_mode}". '
+            'Set mode = "yolo" under [approvals] in .agent-layer/config.toml and run al sync.'
+        )
+    trust = next((a.linked_worktree_trust for a in options.agents if a.agent == "codex"), None)
+    if uses_codex and trust is not None and not trust.ready:
+        details = " ".join(part for part in (trust.reason, trust.fix) if part)
+        raise ValueError(f"Codex linked worktree trust required in {checkout}. {details}".rstrip())
+    return options.available_agents()
+
+
+def _profile_specs(
+    state: models.CodeState | models.ShipStateBase, config: models.CodingConfig
+) -> tuple[AgentSpec, ...]:
+    profiles = () if state.is_manual_setup() else config.routing.profiles
+    raters = retrospective.RATERS if isinstance(state, models.ShipStateBase) else ()
+    return tuple(spec for _, spec in (*profiles, *raters))
+
+
+def _uses_codex(
+    state: models.CodeState | models.ShipStateBase, config: models.CodingConfig
+) -> bool:
+    manual = state.input.manual_setup if isinstance(state.input, models.CodeInput) else None
+    candidates: list[AgentSpec | None] = list(_profile_specs(state, config))
+    if manual:
+        candidates.extend(config.routing.profiles.entry(n)[1] for n in routing.GATEKEEPER_PAIR)
+        candidates.extend((manual.orchestrator, manual.coder, manual.simplifier, *manual.reviewers))
+    else:
+        candidates.append(state.input.orchestrator or config.orchestrator)
+    return any(spec.agent == "codex" for spec in candidates if spec)
 
 
 def _resolve_config(
@@ -121,11 +158,11 @@ def _resolve_config(
         worktree.require_safe_worktree(checkout)
         job.claim_target_path(checkout)
         job.sync_worktree_if_unsynced(checkout)
-    available = checked_available_agents(checkout, job, config)
     # Check every potential selection before quota routing or best-effort evaluation.
-    profiles = () if state.is_manual_setup() else config.routing.profiles
-    raters = retrospective.RATERS if isinstance(state, models.ShipStateBase) else ()
-    for _, spec in (*profiles, *raters):
+    available = checked_available_agents(
+        checkout, job, config, uses_codex=_uses_codex(state, config)
+    )
+    for spec in _profile_specs(state, config):
         agent = available.get(spec.agent)
         if agent is not None and agent.session_mcp:
             resolve_agent(spec, available)
@@ -292,6 +329,9 @@ def _step_prepare_worktree(
         _require_agent_layer_setup(
             checkout, job.agent_layer_inspect(checkout), setup_of(state).config.allowed_skills
         )
+        # Automatic jobs check discovery in assign_agents. Manual jobs skip that step.
+        if state.is_manual_setup():
+            _checked_dispatch(checkout, job, uses_codex=_uses_codex(state, setup_of(state).config))
     else:
         if state.is_manual_setup():
             _require_matching_branch(checkout, state.coordination.branch_name)
@@ -304,7 +344,7 @@ def step_assign_agents(state: models.CodeState, job: JobInfo) -> dict[str, Any]:
     coord = state.coordination
     assert coord is not None
     checkout = state.workdir
-    available = job.available_agents(checkout)
+    available = _checked_dispatch(checkout, job, uses_codex=_uses_codex(state, setup.config))
     quota = job.agent_quota(checkout)
     assignment = routing.assign_agents(
         difficulty=coord.difficulty,
