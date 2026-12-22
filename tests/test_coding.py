@@ -1091,17 +1091,64 @@ def test_pr_feedback_direct_ship_and_bounded_fix_decision(
         assert len({c.handle for c in orch_calls}) == len(orch_calls)
 
 
+def test_repository_policies(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = _init_worktree(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", "relative")
+    monkeypatch.setenv("STEW_ENGINE_CODING_POLICY_FILE", "")
+    default = tmp_path / ".config/castle-steward-engine/coding-policies.toml"
+    default.mkdir(parents=True)
+    with pytest.raises(ValueError, match=r"Invalid coding policy .*coding-policies"):
+        CodingSettings().to_config(repo)
+    path = tmp_path / "custom.toml"
+    monkeypatch.setenv("STEW_ENGINE_CODING_POLICY_FILE", str(path))
+    with pytest.raises(FileNotFoundError, match=r"custom\.toml"):
+        CodingSettings().to_config(repo)
+    remote = '[repos."org/project"]\nrequire_human_code_review = true\n'
+    path.write_text(remote)
+    for url in ("git@github.com:Org/Project.git", "https://github.com/Org/Project"):
+        _git(repo, "config", "remote.origin.url", url)
+        assert CodingSettings().to_config(repo).require_human_code_review
+    _git(repo, "config", "url.ssh://git@ssh.github.com:443/.insteadOf", "alias:")
+    _git(repo, "config", "remote.origin.url", "alias:org/project.git")
+    _git(repo, "config", "--add", "remote.origin.url", "https://github.com/org/other")
+    assert CodingSettings().to_config(repo).require_human_code_review
+    for invalid, error in [
+        ('[repos."A/B"]\n[repos."a/b"]', "Duplicate GitHub"),
+        ('[repos."org/project.git"]', "without the .git suffix"),
+        ("[", "Invalid"),
+        ("[repos.other]\ntypo = true", "typo"),
+        ('[defaults]\nmerge_method = "bad"', "merge_method"),
+        (remote + "[repos.repo-main]", "Ambiguous"),
+    ]:
+        path.write_text(invalid)
+        with pytest.raises(ValueError, match=error):
+            CodingSettings().to_config(repo)
+
+
+def test_separate_git_dir_policy(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    _git(repo, "init", "--separate-git-dir", str(tmp_path / "metadata"))
+    linked = tmp_path / "linked"
+    _git(repo, "worktree", "add", str(linked))
+    policy = tmp_path / "policy.toml"
+    policy.write_text("[repos.repo]\nmerge_method='merge'\n[repos.metadata]\nmerge_method='squash'")
+    settings = CodingSettings(policy_file=policy)
+    assert settings.to_config(repo).merge_method == "merge"
+    assert settings.to_config(linked).merge_method == "auto"
+
+
 def test_settings_env_checkpoint_immunity_max_repairs_zero_and_bounded_readiness(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo = _init_worktree(tmp_path, gitignore="/.custom-cache/\n")
     monkeypatch.setenv("STEW_ENGINE_CODING_ALLOW_UNATTENDED_MERGE", "true")
     monkeypatch.setenv("STEW_ENGINE_CODING_MAX_AUTO_RESOLUTIONS", "0")
-    monkeypatch.setenv("STEW_ENGINE_CODING_MAX_READINESS_RETRIES", "1")
+    monkeypatch.setenv("STEW_ENGINE_CODING_MAX_READINESS_RETRIES", "2")
     monkeypatch.setenv("STEW_ENGINE_CODING_READINESS_POLL_SECONDS", "0.01")
     monkeypatch.setenv("STEW_ENGINE_CODING_READINESS_TIMEOUT_SECONDS", "1.0")
     monkeypatch.setenv("STEW_ENGINE_CODING_ARTIFACT_MIRROR_DIR", ".custom-cache/steward")
-    cfg = CodingSettings().to_config()
+    cfg = CodingSettings().to_config(repo)  # Missing default policy is optional.
     assert type(cfg) is CodingConfig and cfg.max_auto_resolutions == 0
     assert cfg.artifact_mirror_dir == Path(".custom-cache/steward")
     assert set(CodingConfigOverrides.model_fields) == set(CodingConfig.model_fields)
@@ -1169,17 +1216,31 @@ def test_settings_env_checkpoint_immunity_max_repairs_zero_and_bounded_readiness
         overrides={"submit_pr_resolution": _on_resolve, "submit_gate_decision": _on_gate},
     )
 
-    al = _fake_al(handler)
+    policy = Path(os.environ["XDG_CONFIG_HOME"]) / "castle-steward-engine/coding-policies.toml"
+    policy.parent.mkdir(parents=True)
+    policy.write_text("""
+[defaults]
+max_readiness_retries = 1
+merge_method = "merge"
+allowed_skills = {orchestrator = ["lint"], coder = ["test"], reviewer = ["test"]}
+[repos.repo-main]
+merge_method = "squash"
+require_human_code_review = true
+allowed_skills.coder = ["build"]
+""")
+    config = {"require_human_code_review": False, "allowed_skills": {"reviewer": None}}
+    job = {"task": "Env test", "checkout": repo, "config": config}
+    al = _fake_al(handler, project_skills=("lint", "build"))
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
-        # Omit explicit `config` so resolve_setup loads CodingSettings().to_config()
-        jid = eng.start("code-and-ship", {"task": "Env test", "checkout": repo}).job_id
+        jid = eng.start("code-and-ship", job).job_id
         st = eng.run(jid)
         # max_auto_resolutions=0 pauses immediately on first request_changes
         assert st.phase == "waiting" and st.pending_waits[0].node == "ask_pr_decision"
         assert st.state is not None
         assert cast(dict[str, Any], st.state)["retries"]["auto_resolutions"] == 0
 
-        # Mutating env vars mid-run must NOT alter checkpointed state.setup.config
+        # Resuming must not reload the policy or environment.
+        policy.write_text("[")
         monkeypatch.setenv("STEW_ENGINE_CODING_ALLOW_UNATTENDED_MERGE", "false")
         monkeypatch.setenv("STEW_ENGINE_CODING_MAX_AUTO_RESOLUTIONS", "99")
         monkeypatch.setenv("STEW_ENGINE_CODING_MAX_READINESS_RETRIES", "99")
@@ -1192,6 +1253,11 @@ def test_settings_env_checkpoint_immunity_max_repairs_zero_and_bounded_readiness
         assert st.state is not None
         env_data = cast(dict[str, Any], st.state)
         persisted_cfg = env_data["setup"]["config"]
+        assert persisted_cfg["merge_method"] == "squash"
+        assert persisted_cfg["require_human_code_review"] is False
+        assert RoleSkills.model_validate(persisted_cfg["allowed_skills"]) == RoleSkills(
+            orchestrator=("lint",), coder=("build",), reviewer=None
+        )
         assert persisted_cfg["allow_unattended_merge"] is True
         assert persisted_cfg["max_auto_resolutions"] == 0
         assert persisted_cfg["max_readiness_retries"] == 1

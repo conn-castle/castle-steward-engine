@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import os
+import re
 import time
 from collections.abc import Callable, Iterator
 from functools import lru_cache
@@ -49,6 +50,41 @@ def validate_base_branch(branch: str) -> str:
 def require_distinct_branch(branch_name: str, base_branch: str | None) -> None:
     if branch_name == base_branch:
         raise ValueError(f"branch_name must differ from base_branch {base_branch!r}")
+
+
+def repository_name(checkout: Path) -> str | None:
+    """Return the main checkout name when Git can identify it."""
+    if not _is_linked_worktree(checkout):
+        return checkout.name
+    primary = _primary_repo_root(checkout)
+    # With --separate-git-dir Git lists the metadata directory, not the checkout.
+    return primary.name if (primary / ".git").exists() else None
+
+
+def is_github_repo(key: str) -> bool:
+    """Match an owner/repo identifier without the clone URL suffix."""
+    return (
+        not key.lower().endswith(".git")
+        and re.fullmatch(r"[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+", key) is not None
+    )
+
+
+def github_origin(checkout: Path) -> str | None:
+    """Read the GitHub owner/repo locally, without exposing credentials in URLs."""
+    origin = run_git(checkout, "remote", "get-url", "origin", check=False)
+    if origin.returncode == 2:  # No such remote.
+        return None
+    if origin.returncode:
+        raise GitHubError(f"Cannot read origin for {checkout} (git exit {origin.returncode})")
+    match = re.fullmatch(
+        r"(?:git@github\.com:|(?:https?|ssh|git)://(?:[^/@]+@)?github\.com(?::[0-9]+)?/"
+        r"|ssh://(?:[^/@]+@)?ssh\.github\.com:443/)(.+?)/?",
+        origin.stdout.strip().casefold(),
+    )
+    if not match:
+        return None
+    key = match[1].removesuffix(".git")
+    return key if is_github_repo(key) else None
 
 
 def _is_linked_worktree(checkout: Path) -> bool:

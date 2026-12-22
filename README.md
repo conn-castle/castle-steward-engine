@@ -114,12 +114,31 @@ stew-engine rollback
 
 ## Coding Workflow Configuration & Routing
 
-- **Environment defaults & partial per-job overrides:** `CodingSettings` reads `STEW_ENGINE_CODING_*`
-  environment variables (e.g., `STEW_ENGINE_CODING_ALLOW_UNATTENDED_MERGE`,
-  `STEW_ENGINE_CODING_MAX_AUTO_RESOLUTIONS`) once in `resolve_setup` / `resolve_ship_setup`, merges
-  any non-`None` fields from per-job `input.config` (`CodingConfigOverrides`) on top of those
-  defaults (`allowed_skills` merges per role, where explicit `null` loads all repository skills
-  for that role; `routing` replaces the full `RoutingPolicy`), and checkpoints the resolved `CodingConfig` on the job.
+CLI and HTTP jobs for `code`, `code-and-ship`, and `ship` read an optional
+`$XDG_CONFIG_HOME/castle-steward-engine/coding-policies.toml` (under `~/.config` by default).
+Relative `XDG_CONFIG_HOME` values are ignored. Set `STEW_ENGINE_CODING_POLICY_FILE` to a
+nonempty path to require a specific file.
+
+```toml
+[defaults]
+require_human_code_review = true
+
+[repos."owner/project"]
+allow_unattended_merge = true
+merge_method = "squash"
+allowed_skills.coder = ["playwright"]
+```
+
+Use the GitHub `origin` owner/repo (case-insensitive, omit `.git`) or the exact main
+checkout directory name, including for linked worktrees. For linked worktrees where Git
+reports a separate metadata directory instead of the main checkout, use the GitHub key.
+Invalid overrides or multiple matches fail setup.
+Setup applies built-ins, `STEW_ENGINE_CODING_*`, `[defaults]`, the matching repo, then non-null
+`input.config` fields. Later values win. `allowed_skills` merges per role and `routing` replaces
+the full policy. TOML supports skill lists (`[]` disables all) but has no null value.
+To load all skills for a role, set it to JSON `null` in `input.config.allowed_skills`
+or `STEW_ENGINE_CODING_ALLOWED_SKILLS`. Resumed jobs use the checkpointed `CodingConfig`.
+
 - **Upgrading routing configuration:** Remove retired keys (`profiles.grok`, `profiles.sol_high`,
   `profiles.sol_xhigh`, `profiles.carbon_high`, `low_grok_max_ratio`, `low_codex_min_ratio`) from
   `STEW_ENGINE_CODING_ROUTING` JSON and any per-job `input.config.routing` overrides (Codex profiles
