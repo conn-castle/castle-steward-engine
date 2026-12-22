@@ -5825,7 +5825,9 @@ def test_coding_wait_gatekeeper_reviews_questions_and_html_waits(tmp_path: Path)
         assert p1.phase == "waiting" and len(gate_calls) == 1
         assert (
             "Pick a layout?" in gate_calls[0][1]
-            and "Do not inspect repository files" in gate_calls[0][1]
+            and "Task:\n" in gate_calls[0][1]
+            and "Do not edit, create, or delete any files in the repository." in gate_calls[0][1]
+            and "Do not inspect repository files" not in gate_calls[0][1]
         )
         for field in ("links", "stats", "meta", "details", "is_escalation"):
             assert f'"{field}"' not in gate_calls[0][1]

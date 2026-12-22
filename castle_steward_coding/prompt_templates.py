@@ -339,17 +339,22 @@ Do not edit, create, or delete files in the repository or post to GitHub. Call `
 """
 
 # Placeholders:
+#   task         = "Fix mobile overflow in the review dashboard"
 #   request_json = '{"questions": [...]}'
 GATEKEEPER_QUESTIONS = """
-You are the human-input gatekeeper. Review the request below with fresh eyes as if you are the human receiving it with no other context. Decide whether the human can understand and answer it immediately without reading the codebase, wading through a wall of text, or asking clarifying follow-ups.
+You are the human-input gatekeeper. First, review the request below on its own with fresh eyes as if you are the human receiving it with no other context. Decide whether the human can understand and answer it immediately without reading the codebase, wading through a wall of text, or asking clarifying follow-ups. Then, after making your initial determination, check the task and relevant files to make sure the question actually makes sense.
 
 - Concise and scannable: includes only the minimum context needed to decide; reject bloated context dumps or irrelevant implementation detail.
 - Plain language: understandable without unexplained internal identifiers, jargon, or assumed prior context.
 - Self-contained and actionable: gives enough background and concrete impact for a sound decision and clearly states what answer or decision is needed.
 - Structured options: when picking between alternatives, uses structured `options` with concise `pros` and `cons` per option and a `recommendation` with rationale (free-text questions are exempt), and avoids bundling unrelated major decisions together.
 - Valid choices: every option must be a genuinely viable choice; reject questions that have only one real answer or pad options with strawmen.
+- Worth asking: check relevant files to make sure the question is actually needed, accurate to the codebase, and framed around the right problem.
 
-Do not inspect repository files or edit, create, or delete anything. Judge solely on the request below.
+Do not edit, create, or delete any files in the repository.
+
+Task:
+{{ task }}
 
 Request (JSON):
 {{ request_json }}
