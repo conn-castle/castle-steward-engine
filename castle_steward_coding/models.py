@@ -40,6 +40,7 @@ from castle_steward_coding.routing import (
     _AssignmentBase,
 )
 from castle_steward_coding.tools import (
+    BaseBranch,
     CodeReviewFindings,
     Disposition,
     FindingResponse,
@@ -47,6 +48,7 @@ from castle_steward_coding.tools import (
     MergeGateDecision,
     TaskAssessment,
 )
+from castle_steward_coding.worktree import require_distinct_branch
 from castle_steward_engine import (
     AgentSpec,
     AppendList,
@@ -261,9 +263,12 @@ class CodeInput(_WorkflowInput, _TaskInput):
     """Validated input accepted when starting a `code` or `code-and-ship` job."""
 
     manual_setup: ManualSetup | None = None
+    base_branch: BaseBranch | None = None
 
     @model_validator(mode="after")
     def _reject_manual_setup_conflicts(self) -> CodeInput:
+        if self.manual_setup:
+            require_distinct_branch(self.manual_setup.assessment.branch_name, self.base_branch)
         overrides = {
             "orchestrator": self.orchestrator,
             "config.orchestrator": self.config.orchestrator if self.config else None,
@@ -626,6 +631,10 @@ class WorkflowState(BaseModel, ABC):
     def workdir(self) -> Path:
         """Checkout where this job's agents and Git commands run."""
         return self.input.checkout
+
+    @property
+    def base_branch(self) -> str | None:
+        return self.input.base_branch if isinstance(self.input, CodeInput) else None
 
     def is_manual_setup(self) -> bool:
         """True iff this job was started with an all-or-nothing `manual_setup` plan."""

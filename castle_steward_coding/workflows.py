@@ -115,7 +115,10 @@ def coding_label(job_input: models._CheckoutInput) -> JobLabel:
         title = f"{pr} ({branch})" if pr and branch else pr or branch
     lock_path = (
         str(job_input.checkout)
-        if isinstance(job_input, (models.CodeInput, models.ShipInput))
+        if (
+            isinstance(job_input, models.ShipInput)
+            or (isinstance(job_input, models.CodeInput) and job_input.base_branch is None)
+        )
         and worktree.is_reusable_feature_worktree(job_input.checkout)
         else None
     )

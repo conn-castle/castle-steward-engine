@@ -106,6 +106,8 @@ def _refresh_pr(
     prior = next((a.readiness for a in reversed(pr.attempts) if a.readiness), None)
     head = pr.current.head_sha
     updates = pr.updates
+    if observed is not None:
+        github.require_pr_base(pr.number, observed.base_branch, state.base_branch)
     # Allow the initial read and one verification of a moved head even with no retries.
     for _ in range(cfg.max_readiness_retries + 2):
         if observed and observed.head_sha != head:
@@ -116,13 +118,18 @@ def _refresh_pr(
             # Take one snapshot with normal GitHub retries, without polling pending CI.
             with _retry.stop_check.set(job.check_stop):
                 observed = github.pr_readiness(
-                    state.workdir, head, pr.number, after_update=after_update
+                    state.workdir,
+                    head,
+                    pr.number,
+                    expected_base=state.base_branch,
+                    after_update=after_update,
                 )
         else:
             observed = github.wait_for_readiness(
                 state.workdir,
                 head=head,
                 pr_number=pr.number,
+                expected_base=state.base_branch,
                 poll_seconds=cfg.readiness_poll_seconds,
                 timeout_seconds=max(0, deadline - time.monotonic()),
                 check_stop=job.check_stop,
@@ -358,12 +365,13 @@ def route_ship_entry(state: models.ShipStateBase) -> str:
 
 def _ship_pr_turn(state: models.ShipStateBase) -> Turn:
     checkout = state.workdir
-    worktree.require_safe_worktree(checkout)
+    worktree.require_safe_worktree(checkout, state.base_branch)
     return Turn(
         session="coder",
         prompt=prompts.ship_pr_prompt(state),
         context={
             "checkout": str(checkout),
+            "base_branch": state.base_branch,
             "expected_head": state.head,
             "expected_pr": state.pr.number if state.pr else state.initial_pr_number,
         },
@@ -375,13 +383,14 @@ def _ship_pr_turn(state: models.ShipStateBase) -> Turn:
 
 def _resolve_pr_feedback_turn(state: models.ShipStateBase) -> Turn:
     checkout = state.workdir
-    worktree.require_safe_worktree(checkout)
+    worktree.require_safe_worktree(checkout, state.base_branch)
     shown = state.open_pr_comments()
     return Turn(
         session="coder",
         prompt=prompts.resolve_pr_feedback_prompt(state),
         context={
             "checkout": str(checkout),
+            "base_branch": state.base_branch,
             "baseline": _pr(state).current.live_head,
             "required_comment_ids": [c.id for c in shown if c.required],
             "known_comment_ids": [c.id for c in shown],

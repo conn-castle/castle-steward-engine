@@ -7,6 +7,7 @@ import fcntl
 import os
 import time
 from collections.abc import Callable, Iterator
+from functools import lru_cache
 from pathlib import Path
 from uuid import UUID
 
@@ -24,6 +25,30 @@ from castle_steward_engine import JobStateError, _retry
 _WORKTREES_REL_DIR = Path(".agent-layer/worktrees")
 _DEFAULT_BRANCH_FALLBACKS = ("main", "master")
 _LOCK_POLL_SECONDS = 0.05
+
+
+@lru_cache
+def validate_base_branch(branch: str) -> str:
+    """Cache syntax checks across repeated checkpoint validation."""
+    # A full ref prevents Git from expanding checkout shorthand like @{-1}.
+    if (
+        branch == "HEAD"
+        or branch.startswith("-")
+        or any(c.isspace() or not c.isprintable() for c in branch)
+    ):
+        raise ValueError(f"Invalid Git base_branch: {branch!r}")
+    try:
+        result = run_git(Path("/"), "check-ref-format", f"refs/heads/{branch}", check=False)
+    except (GitHubError, OSError) as exc:
+        raise ValueError(f"Cannot validate base_branch {branch!r}: {exc}") from exc
+    if result.returncode:
+        raise ValueError(f"Invalid Git base_branch: {branch!r}")
+    return branch
+
+
+def require_distinct_branch(branch_name: str, base_branch: str | None) -> None:
+    if branch_name == base_branch:
+        raise ValueError(f"branch_name must differ from base_branch {base_branch!r}")
 
 
 def _is_linked_worktree(checkout: Path) -> bool:
@@ -66,7 +91,7 @@ def _linked_feature_checkout(checkout: Path) -> tuple[Path, str]:
     return root, branch
 
 
-def require_safe_worktree(checkout: Path) -> str:
+def require_safe_worktree(checkout: Path, base_branch: str | None = None) -> str:
     """Return the linked worktree's non-default branch or raise `ValueError`."""
     try:
         _root, branch = _linked_feature_checkout(checkout)
@@ -74,6 +99,8 @@ def require_safe_worktree(checkout: Path) -> str:
         raise ValueError(str(exc)) from exc
     if branch == "HEAD":
         raise ValueError("Checkout is in detached HEAD state; check out a branch first.")
+    if branch == base_branch:
+        raise ValueError(f"Refusing to run mutating work on base_branch {branch!r} in {checkout}")
     return branch
 
 
@@ -104,11 +131,15 @@ def require_clean_head(checkout: Path, expected: str) -> None:
         raise ValueError(str(exc)) from exc
 
 
-def verify_review_checkout(checkout: Path, head: str, expected_branch: str | None) -> bool:
+def verify_review_checkout(
+    checkout: Path, head: str, expected_branch: str | None, base_branch: str | None = None
+) -> bool:
     """Verify review left the checkout intact. Return whether we reattached HEAD."""
     require_clean_head(checkout, head)
+    if base_branch is not None and expected_branch == base_branch:
+        raise ValueError(f"Review branch must differ from base_branch {base_branch!r}")
     if expected_branch is None:  # Older checkpoints have no branch to restore.
-        require_safe_worktree(checkout)
+        require_safe_worktree(checkout, base_branch)
         return False
     try:
         _, branch = _linked_feature_checkout(checkout)
@@ -126,7 +157,7 @@ def verify_review_checkout(checkout: Path, head: str, expected_branch: str | Non
         run_git(checkout, "switch", "--no-guess", "--", expected_branch)
     except GitHubError as exc:
         raise ValueError(f"Cannot restore review branch {expected_branch!r}: {exc}") from exc
-    if require_safe_worktree(checkout) != expected_branch:
+    if require_safe_worktree(checkout, base_branch) != expected_branch:
         raise ValueError(f"Failed to reattach review branch {expected_branch!r}.")
     require_clean_head(checkout, head)
     return True
@@ -141,7 +172,7 @@ def is_reusable_feature_worktree(checkout: Path) -> bool:
     return True
 
 
-def should_create_worktree(checkout: Path) -> bool:
+def should_create_worktree(checkout: Path, base_branch: str | None = None) -> bool:
     """Return True if a job on `checkout` needs a fresh linked worktree, False if it reuses it."""
     if not _is_linked_worktree(checkout):
         return True
@@ -151,7 +182,11 @@ def should_create_worktree(checkout: Path) -> bool:
             f"Linked worktree {checkout} is in detached HEAD state; "
             "check out a feature branch or pass the repository root to create a new worktree."
         )
-    return _is_default_branch(checkout, branch)
+    if _is_default_branch(checkout, branch):
+        return True
+    if base_branch is not None:
+        raise ValueError("base_branch requires a new worktree. Pass the primary checkout instead.")
+    return False
 
 
 def _worktree_entries(checkout: Path) -> Iterator[tuple[Path, set[str]]]:
@@ -204,14 +239,19 @@ def _local_branch_exists(repo: Path, branch: str) -> bool:
     return run_git(repo, "show-ref", "--verify", "--quiet", ref, check=False).returncode == 0
 
 
-def _origin_branch_exists(repo: Path, branch: str) -> bool:
+def _origin_branch_tip(repo: Path, branch: str) -> str | None:
     proc = run_git(
         repo, "ls-remote", "--exit-code", "--heads", "origin", f"refs/heads/{branch}", check=False
     )
     if proc.returncode not in (0, 2):  # 2: no matching ref on origin
         detail = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
         raise GitHubError(f"git ls-remote origin failed in {repo}: {detail}")
-    return proc.returncode == 0
+    # ls-remote patterns also match suffixes, so check the full advertised ref.
+    for line in proc.stdout.splitlines():
+        oid, ref = line.split("\t")
+        if ref == f"refs/heads/{branch}":
+            return oid
+    return None
 
 
 @contextlib.contextmanager
@@ -231,24 +271,53 @@ def _repo_lock(repo_root: Path, check_stop: Callable[[], None]) -> Iterator[None
         os.close(fd)  # Closing the descriptor releases the flock.
 
 
+def _fetch_base(repo: Path, base_branch: str | None) -> str:
+    base = base_branch or _origin_default_branch(repo)
+    tracking = f"refs/remotes/origin/{base}"
+    refspec = f"+refs/heads/{base}:{tracking}"
+    if base_branch is None:
+        run_git(repo, "fetch", "origin", refspec)
+        return tracking
+
+    # Git fetch can resolve a missing branch to a tag named refs/heads/<base>.
+    tip = _origin_branch_tip(repo, base)
+    if tip is None:
+        raise GitHubError(f"Cannot find base_branch {base!r} on origin in {repo}")
+    fetch = run_git(repo, "fetch", "origin", refspec, check=False)
+    if fetch.returncode:
+        raise GitHubError(
+            f"Cannot fetch base_branch {base!r} from origin into {tracking} in {repo}: "
+            f"{fetch.stderr.strip()}"
+        )
+    fetched = run_git(repo, "show-ref", "--verify", "--hash", tracking)
+    if fetched.stdout.strip() != tip:
+        raise GitHubError(f"Base branch {base!r} changed during fetch. Retry setup.")
+    return tip
+
+
 def create_linked_worktree(
     checkout: Path,
     *,
     branch_name: str,
+    base_branch: str | None = None,
     job_id: UUID,
     claim_path: Callable[[Path], None],
     claimed_path: Callable[[], Path | None],
     check_stop: Callable[[], None],
 ) -> Path:
-    """Create and claim a worktree on new `branch_name` from freshly fetched origin default.
+    """Create and claim a worktree on new `branch_name` from a freshly fetched origin branch.
 
     On retry, reuse a valid worktree already created at this job's claimed path.
     If the branch, its directory, or its checkout lock is taken, `-<job8>` is appended to both.
     """
+    if base_branch is not None:
+        validate_base_branch(base_branch)
+    require_distinct_branch(branch_name, base_branch)
     repo_root = _primary_repo_root(checkout)
     candidates = [
         (branch, repo_root / _WORKTREES_REL_DIR / branch.replace("/", "-"))
         for branch in (branch_name, f"{branch_name}-{job_id.hex[:8]}")
+        if branch != base_branch
     ]
 
     def create() -> Path:
@@ -266,14 +335,12 @@ def create_linked_worktree(
                 ):
                     return path
 
-            default_branch = _origin_default_branch(repo_root)
-            start_ref = f"refs/remotes/origin/{default_branch}"
-            run_git(repo_root, "fetch", "origin", f"+refs/heads/{default_branch}:{start_ref}")
+            start_ref = _fetch_base(repo_root, base_branch)
             for branch, path in ordered:
                 if (
                     os.path.lexists(path)
                     or _local_branch_exists(repo_root, branch)
-                    or _origin_branch_exists(repo_root, branch)
+                    or _origin_branch_tip(repo_root, branch) is not None
                 ):
                     continue
                 try:

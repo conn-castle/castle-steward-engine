@@ -179,6 +179,11 @@ stew-engine rollback
   notes them explicitly.
 - **Standalone `ship` input:** `ShipInput` requires `checkout` and `difficulty` (`low` | `medium` |
   `high`); `pr_number` is optional.
+- **Optional `base_branch` (`code` and `code-and-ship`)** selects the branch to fetch from
+  `origin` (e.g. `staging` or `release/v2`) for a new worktree. Pass the primary checkout.
+  Reusable feature worktrees and matching feature branch names are rejected, including with
+  `manual_setup`. `code-and-ship` requires the PR to target this base. Omit `base_branch` to
+  reuse a feature worktree or start from the origin default.
 - **All-or-nothing manual setup (`code` & `code-and-ship`):** Omitting `manual_setup` keeps the
   default automatic path (`coordinate` + `assign_agents`). Supplying `manual_setup` (`ManualSetup`)
   provides the complete `assessment` (`TaskAssessment`: `difficulty`, `rationale`, `branch_name`)

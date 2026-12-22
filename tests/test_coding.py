@@ -1218,15 +1218,20 @@ def test_readiness_blocked_pending_transition_and_git_failure_validation(
         _gh_pr_state(
             11,
             sha,
-            pending_views=1,
+            pending_views=2,
             pending_merge_state="BLOCKED",
             mergeStateStatus="CLEAN",
             checks=[{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
         ),
     )
+    with pytest.raises(ValueError, match="expected base_branch"):
+        wait_for_readiness(
+            repo, head=sha, pr_number=11, expected_base="dev", poll_seconds=0, timeout_seconds=1
+        )
+    assert json.loads(gh_file.read_text())["views"] == 1
     ready = wait_for_readiness(repo, head=sha, pr_number=11, poll_seconds=0.01, timeout_seconds=1.0)
     assert ready.ready is True and ready.pending is False and ready.reasons == ()
-    assert json.loads(gh_file.read_text())["views"] == 2
+    assert json.loads(gh_file.read_text())["views"] == 3
 
     _install_fake_gh(
         tmp_path / "gh-r1-fail",
@@ -1267,6 +1272,7 @@ def test_readiness_blocked_pending_transition_and_git_failure_validation(
     verified = verify_shipped_pr(repo, expected_head=sha, expected_pr=11)
     assert (verified.number, verified.head, verified.url) == (11, sha, base_pr["url"])
     for override, pattern in (
+        ({"baseRefName": "dev"}, "targets 'dev'.*expected base_branch 'main'"),
         ({"isDraft": True}, "draft"),
         ({"state": "CLOSED"}, "expected OPEN"),
         ({"headRefOid": "0" * 40}, "does not match expected commit"),
@@ -1281,7 +1287,7 @@ def test_readiness_blocked_pending_transition_and_git_failure_validation(
             ),
         )
         with pytest.raises(ValueError, match=pattern):
-            verify_shipped_pr(repo, expected_head=sha, expected_pr=11)
+            verify_shipped_pr(repo, expected_head=sha, expected_pr=11, expected_base="main")
     monkeypatch.setattr(
         coding_github,
         "_view_pr",
@@ -1444,7 +1450,7 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
     assert f"Task:\n{code_item.task}\n\nCall `submit_code_review`" in rc
     assert str(tmp_path) not in rc
     ship_init = ship_pr_prompt(state)
-    assert "aaa" in ship_init
+    assert "aaa" in ship_init and "--base" not in ship_init
     st_hcr = state.model_copy(
         update={
             "human_code_reviews": (
@@ -3466,6 +3472,9 @@ def test_coding_label_handles_repos_worktrees_and_untruncated_titles(tmp_path: P
     )
     assert code_label.group == "alpha-repo"
     assert code_label.title == long_title
+    assert code_label.lock_path == str(worktree)
+    targeted = CodeInput(task="t", checkout=worktree, base_branch="dev")
+    assert CODE_WORKFLOW.resolve_label(targeted).lock_path is None
 
     ship_pr = SHIP_WORKFLOW.resolve_label(
         ShipInput.model_validate({"checkout": repo, "difficulty": "low", "pr_number": 42})
@@ -4840,15 +4849,18 @@ def test_ask_human_code_review_diff_scope_labels_and_alternate(tmp_path: Path) -
         assert w.diff.label == "Full Diff" and w.alternate_diff is None
 
 
-@pytest.mark.parametrize("crash_after_add", [False, True], ids=["before-add", "after-add"])
+@pytest.mark.parametrize(
+    ("crash_after_add", "options"), [(False, {}), (True, {"base_branch": "release/staging"})]
+)
 def test_worktree_creation_from_dirty_main_and_merge_cleanup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, crash_after_add: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, crash_after_add: bool, options: dict[str, str]
 ) -> None:
     repo, origin = _init_repo_with_origin(tmp_path, "main-dirty")
     pusher = tmp_path / "pusher"
     _git(tmp_path, "clone", str(origin), str(pusher))
     origin_head = _commit(pusher, "upstream.txt", "from-origin\n", "upstream")
-    _git(pusher, "push", "origin", "main")
+    target = options.get("base_branch", "main")
+    _git(pusher, "push", "origin", f"HEAD:refs/heads/{target}")
 
     local_main_sha = _git(repo, "rev-parse", "HEAD")
     wip = {"README.md": "dirty wip\n", ".gitignore": "# no ignore\n", "wip.txt": "untracked\n"}
@@ -4856,9 +4868,8 @@ def test_worktree_creation_from_dirty_main_and_merge_cleanup(
         (repo / name).write_text(content, encoding="utf-8")
 
     expected_wt = (repo / ".agent-layer/worktrees/feat-engine-owned-worktrees").resolve()
-    gh_file = _install_fake_gh(
-        tmp_path / "gh-wt", monkeypatch, _gh_pr_state(41, headRefName="feat/engine-owned-worktrees")
-    )
+    pr = _gh_pr_state(41, headRefName="feat/engine-owned-worktrees", baseRefName=target)
+    gh_file = _install_fake_gh(tmp_path / "gh-wt", monkeypatch, pr)
     base = _make_coding_handler(repo, gh_file=gh_file, branch_name="feat/engine-owned-worktrees")
     seen_workdirs: list[tuple[str, Path]] = []
     run_git = coding_worktree.run_git
@@ -4875,6 +4886,11 @@ def test_worktree_creation_from_dirty_main_and_merge_cleanup(
     def handler(ctx: FakeTurnContext) -> Any:
         key = ctx.active_turn.expects_tool or ctx.active_turn.expects_check or ""
         seen_workdirs.append((key, ctx.workdir))
+        if key == "submit_assessment" and "base_branch" in options:
+            assert target in ctx.prompt
+            assert ctx.call_tool(key, {**_ASSESS_LOW, "branch_name": target}).is_error
+        if key == "pr" and "base_branch" in options:
+            assert f"--base {target}" in ctx.prompt
         if key == "commit":
             assert al.synced_workdirs == [expected_wt]
             assert ctx.active_turn.context["safe_worktree"] is True
@@ -4887,7 +4903,7 @@ def test_worktree_creation_from_dirty_main_and_merge_cleanup(
     monkeypatch.setattr(al, "inspect_config", inspections)
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
         cfg = {"allow_unattended_merge": True, "require_human_code_review": True}
-        jid = eng.start("code-and-ship", _base_input(repo, config=cfg)).job_id
+        jid = eng.start("code-and-ship", _base_input(repo, config=cfg, **options)).job_id
         with monkeypatch.context() as patch, pytest.raises(RuntimeError, match="interrupted"):
             patch.setattr(coding_worktree, "run_git", interrupted_add)
             eng.run(jid)
@@ -4960,7 +4976,9 @@ def test_worktree_retry_checks_registration(
     assert claims == [claimed, fallback]
 
 
-def test_worktree_collisions_and_branch_validation(tmp_path: Path) -> None:
+def test_worktree_collisions_and_branch_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from uuid import uuid4
 
     for ok in ("fix/worktree-gitignore-coverage", "chore/cli"):
@@ -4974,6 +4992,24 @@ def test_worktree_collisions_and_branch_validation(tmp_path: Path) -> None:
     create_worktree = partial(
         coding_worktree.create_linked_worktree, claim_path=noop, claimed_path=noop, check_stop=noop
     )
+    for bad in ("-dev", " dev", "dev\n", "a..b", "a.lock", "a//b", "HEAD", "a\0b"):
+        with pytest.raises(ValidationError, match="base_branch"):
+            CodeInput(task="t", checkout=repo, base_branch=bad)
+    _git(
+        repo,
+        "push",
+        str(origin),
+        "HEAD:refs/tags/refs/heads/missing",
+        "HEAD:refs/heads/nested/refs/heads/missing",
+    )
+    with pytest.raises(GitHubError, match=r"missing.*origin"):
+        create_worktree(repo, branch_name="feat/a", base_branch="missing", job_id=uuid4())
+    with pytest.raises(ValueError, match="base_branch"):
+        create_worktree(repo, branch_name="feat/a", base_branch="feat/a", job_id=uuid4())
+    with monkeypatch.context() as patch:
+        patch.setenv("PATH", str(tmp_path))
+        with pytest.raises(ValidationError, match="Cannot validate base_branch"):
+            CodeInput(task="t", checkout=repo, base_branch="git-unavailable")
     # 1) local branch collision, 2) directory collision, 3) origin branch collision
     _git(repo, "branch", "fix/local")
     (repo / ".agent-layer/worktrees/fix-dir").mkdir(parents=True)
@@ -5093,6 +5129,14 @@ def test_worktree_safety_guards_and_cleanup(
     with Engine(state_dir=tmp_path / "st-bad", agent_layer=al_none, workflows=_WORKFLOWS) as eng:
         with pytest.raises(ValueError, match="primary repository checkout"):
             eng.run(eng.start("ship", {"checkout": primary, "difficulty": "low"}).job_id)
+        with pytest.raises(ValueError, match="base_branch requires a new worktree"):
+            eng.run(eng.start("code", _base_input(wt, base_branch="dev")).job_id)
+        with pytest.raises(ValidationError, match="base_branch"):
+            CODER.checks["pr"]({"checkout": str(wt), "expected_head": head, "base_branch": " dev"})
+        with pytest.raises(ValueError, match="base_branch 'feat/late'"):
+            CODER.checks["pr"](
+                {"checkout": str(wt), "expected_head": head, "base_branch": "feat/late"}
+            )
         _git(wt, "checkout", "main")
         with pytest.raises(ValueError, match="default branch 'main'"):
             eng.run(eng.start("ship", {"checkout": wt, "difficulty": "low"}).job_id)
@@ -5170,6 +5214,7 @@ def test_manual_setup_input_rejects_partial_invalid_and_conflicting_plans(tmp_pa
         ({"manual_setup": {**base, "reviewers": [muse]}}, "at least 2"),
         ({"manual_setup": {**base, "reviewers": [base["coder"], muse]}}, "distinct providers"),
         ({"manual_setup": {**base, "reviewers": [muse, muse]}}, "distinct providers"),
+        ({"base_branch": "feat/manual-job", "manual_setup": base}, "base_branch"),
         ({"orchestrator": neon, "manual_setup": base}, "combined with: orchestrator"),
         (
             {"config": {"orchestrator": neon, "routing": {}}, "manual_setup": base},
@@ -5296,9 +5341,9 @@ def test_manual_setup_runs_exact_team_without_coordination_or_substitution(
         real_should_create = coding_worktree.should_create_worktree
         switched = False
 
-        def _switch_before_prepare(path: Path) -> bool:
+        def _switch_before_prepare(path: Path, base_branch: str | None) -> bool:
             nonlocal switched
-            res = real_should_create(path)
+            res = real_should_create(path, base_branch)
             if quota_calls == 1 and not switched:
                 switched = True
                 _git(wt, "checkout", "-b", "feat/switched")
