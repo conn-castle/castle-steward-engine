@@ -54,8 +54,6 @@ def require_distinct_branch(branch_name: str, base_branch: str | None) -> None:
 
 def repository_name(checkout: Path, *, check: bool = True) -> str:
     """Use Git's common directory so linked worktrees share the main checkout's name."""
-    if not check and not checkout.is_dir():
-        return ""
     proc = run_git(checkout, "rev-parse", "--path-format=absolute", "--git-common-dir", check=check)
     if proc.returncode:
         return ""
@@ -65,16 +63,11 @@ def repository_name(checkout: Path, *, check: bool = True) -> str:
 
 def github_origin(checkout: Path) -> str | None:
     """Read the GitHub owner/repo locally, without exposing credentials in URLs."""
-    proc = run_git(checkout, "config", "--get", "remote.origin.url", check=False)
-    if proc.returncode == 1:
-        return None
-    if proc.returncode:
-        raise GitHubError(f"Cannot read origin for {checkout}: {proc.stderr.strip()}")
+    url = run_git(checkout, "config", "--get", "--default", "", "remote.origin.url").stdout
     match = re.fullmatch(
         r"(?:git@github\.com:|(?:https?|ssh|git)://(?:[^/@]+@)?github\.com(?::[0-9]+)?/)"
         r"([a-z0-9-]+/[a-z0-9_.-]+?)(?:\.git)?/?",
-        proc.stdout.strip(),
-        re.IGNORECASE,
+        url.strip().casefold(),
     )
     return match[1] if match else None
 

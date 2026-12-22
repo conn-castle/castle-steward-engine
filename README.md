@@ -114,14 +114,13 @@ stew-engine rollback
 
 ## Coding Workflow Configuration & Routing
 
-For CLI and HTTP jobs, `code`, `code-and-ship`, and `ship` read an optional
-`$XDG_CONFIG_HOME/castle-steward-engine/coding-policies.toml` (under `~/.config` if
-`XDG_CONFIG_HOME` is unset). Set `STEW_ENGINE_CODING_POLICY_FILE` to require a different file.
+CLI and HTTP jobs for `code`, `code-and-ship`, and `ship` read an optional
+`$XDG_CONFIG_HOME/castle-steward-engine/coding-policies.toml` (under `~/.config` by default).
+Set `STEW_ENGINE_CODING_POLICY_FILE` to require a specific file.
 
 ```toml
 [defaults]
 require_human_code_review = true
-allowed_skills.reviewer = ["lint"]
 
 [repos."owner/project"]
 allow_unattended_merge = true
@@ -130,13 +129,10 @@ allowed_skills.coder = ["playwright"]
 ```
 
 Use the GitHub `origin` owner/repo (case-insensitive) or the exact main checkout directory
-name, e.g. `[repos.my-project]`. Linked worktrees share that name. Multiple matches, malformed
-TOML, unknown fields, or invalid values fail setup. Both sections accept `CodingConfigOverrides`.
-
-Setup applies `CodingSettings` (built-ins then `STEW_ENGINE_CODING_*` environment variables),
-`[defaults]`, the matching repository, then non-null `input.config` fields. Later values win.
-`allowed_skills` merges per role (job JSON `null` for a role loads all skills, `[]` disables them).
-`routing` replaces the full policy. Resumed jobs use the checkpointed `CodingConfig`.
+name, including for linked worktrees. Invalid `CodingConfigOverrides` or multiple matches fail setup.
+Setup applies built-ins, `STEW_ENGINE_CODING_*`, `[defaults]`, the matching repo, then non-null
+`input.config` fields. Later values win. `allowed_skills` merges per role and `routing` replaces
+the full policy. Resumed jobs use the checkpointed `CodingConfig`.
 
 - **Upgrading routing configuration:** Remove retired keys (`profiles.grok`, `profiles.sol_high`,
   `profiles.sol_xhigh`, `profiles.carbon_high`, `low_grok_max_ratio`, `low_codex_min_ratio`) from

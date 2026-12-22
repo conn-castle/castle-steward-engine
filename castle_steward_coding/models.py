@@ -196,17 +196,16 @@ class CodingConfigOverrides(BaseModel):
         return CodingConfig.model_validate(merged)
 
 
+_RepoKey = Annotated[
+    str, StringConstraints(pattern=r"^([^/\s]([^/]*[^/\s])?|[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+)$")
+]
+
+
 class _CodingPolicies(BaseModel):
     model_config = _STATE_MODEL_CONFIG
 
     defaults: CodingConfigOverrides = Field(default_factory=CodingConfigOverrides)
-    repos: dict[
-        Annotated[
-            str,
-            StringConstraints(pattern=r"^([^/\s]([^/]*[^/\s])?|[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+)$"),
-        ],
-        CodingConfigOverrides,
-    ] = Field(default_factory=dict)
+    repos: dict[_RepoKey, CodingConfigOverrides] = Field(default_factory=dict)
 
     def apply_to(self, checkout: Path, base: CodingConfig) -> CodingConfig:
         config = self.defaults.apply_to(base)
@@ -214,11 +213,7 @@ class _CodingPolicies(BaseModel):
             return config
         name = repository_name(checkout)
         origin = github_origin(checkout)
-        matches = [
-            key
-            for key in self.repos
-            if key == name or (origin and key.casefold() == origin.casefold())
-        ]
+        matches = [key for key in self.repos if key == name or key.casefold() == origin]
         if len(matches) > 1:
             raise ValueError(f"Ambiguous repository policies for {checkout}: {matches}")
         return self.repos[matches[0]].apply_to(config) if matches else config
@@ -235,29 +230,25 @@ class CodingSettings(BaseSettings, CodingConfig):
 
     policy_file: Path | None = Field(default=None, exclude=True)
 
-    def repository_config(self, checkout: Path) -> CodingConfig:
-        """Apply user defaults and the matching repository policy before job overrides."""
-        base = self.to_config()
+    def to_config(self, checkout: Path | None = None) -> CodingConfig:
+        """Resolve settings and, for repository jobs, user policy defaults."""
+        base = CodingConfig.model_validate(self.model_dump())
+        if checkout is None:
+            return base
         path = self.policy_file
         if path is None:
             root = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
             path = root / "castle-steward-engine" / "coding-policies.toml"
         try:
-            source = path.expanduser().open("rb")
+            with path.expanduser().open("rb") as source:
+                policies = _CodingPolicies.model_validate(tomllib.load(source))
+            return policies.apply_to(checkout, base)
         except FileNotFoundError:
             if self.policy_file is None:
                 return base
             raise
-        try:
-            with source:
-                policies = _CodingPolicies.model_validate(tomllib.load(source))
-            return policies.apply_to(checkout, base)
         except ValueError as exc:
             raise ValueError(f"Invalid coding policy {path}: {exc}") from exc
-
-    def to_config(self) -> CodingConfig:
-        """Convert loaded settings into a plain frozen `CodingConfig` model."""
-        return CodingConfig.model_validate(self.model_dump())
 
 
 class _CheckoutInput(BaseModel):
