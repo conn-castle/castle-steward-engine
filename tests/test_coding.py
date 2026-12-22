@@ -228,7 +228,7 @@ def _make_coding_handler(
             _commit(ctx.workdir, commit_file, f"v = {commits}\n", f"c{commits}")
             assert not ctx.call_tool("check_done", {}).is_error
         elif key == "submit_code_review":
-            ctx.call_tool(key, {"approved": True, "summary": "ok"})
+            ctx.call_tool(key, {"summary": "ok"})
         elif key == "pr":
             assert gh_file is not None
             _sync_gh_head(gh_file, _git(ctx.workdir, "rev-parse", "HEAD"), merge_state=merge_state)
@@ -634,7 +634,7 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
             findings = ["tighten check"] if code_commits == 1 else []
             assert not ctx.call_tool(
                 tool,
-                {"approved": not findings, "summary": "nit", "blocking_findings": findings},
+                {"summary": "nit", "blocking_findings": findings},
             ).is_error
         elif check == "commit":
             assert ctx.agent == AgentSpec(
@@ -724,7 +724,8 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
         for h in {c.handle for c in rev_calls}:
             handle_calls = [c for c in rev_calls if c.handle == h]
             assert [c.is_continue for c in handle_calls] == [False, True]
-            assert "Coder's responses" not in handle_calls[0].prompt
+            assert "## Previous blocking findings" not in handle_calls[0].prompt
+            assert "## Previous blocking findings" in handle_calls[1].prompt
             assert "tighten check — fixed" in handle_calls[1].prompt
         orch_calls = [c for c in al.calls if c.role == "orchestrator"]
         assert [c.expects_tool for c in orch_calls] == [
@@ -809,7 +810,7 @@ def test_clean_code_reviews_skip_address_and_preserve_non_blocking(
         overrides={
             "submit_code_review": lambda ctx: ctx.call_tool(
                 "submit_code_review",
-                {"approved": True, "summary": "lgtm", "non_blocking_findings": ["code nit"]},
+                {"summary": "lgtm", "non_blocking_findings": ["code nit"]},
             )
         },
     )
@@ -825,7 +826,9 @@ def test_clean_code_reviews_skip_address_and_preserve_non_blocking(
         assert st.phase == "completed" and st.state is not None
         data = cast(dict[str, Any], st.state)
         reloaded = CodeAndShipState.model_validate(data)
-        assert all(r.non_blocking_findings == ("code nit",) for r in reloaded.code_reviews)
+        assert all(
+            r.approved and r.non_blocking_findings == ("code nit",) for r in reloaded.code_reviews
+        )
         ctx_path = eng.store.artifacts_dir(jid) / "merge-context-a1.md"
         assert "code nit" in ctx_path.read_text(encoding="utf-8")
         assert not (repo / ".agent-layer/cache/steward-engine" / str(jid)).exists()
@@ -990,7 +993,7 @@ def test_pr_feedback_direct_ship_and_bounded_fix_decision(
             commits.append(sha)
             assert not ctx.call_tool(tool, {"responses": []}).is_error
         elif tool == "submit_code_review":
-            ctx.call_tool(tool, {"approved": True, "summary": "ok"})
+            ctx.call_tool(tool, {"summary": "ok"})
         elif check == "pr":
             sha = _git(repo, "rev-parse", "HEAD")
             st = json.loads(gh_file.read_text(encoding="utf-8"))
@@ -1340,7 +1343,7 @@ def test_repair_after_address_review_and_stop_interrupts_ci_polling(
         elif tool == "submit_code_review":
             # Emit a finding on round 1 so address_review executes and advances head
             bf = ["polish"] if commit_step == 1 else []
-            ctx.call_tool(tool, {"approved": not bf, "summary": "nit", "blocking_findings": bf})
+            ctx.call_tool(tool, {"summary": "nit", "blocking_findings": bf})
         elif check == "pr":
             sha = _git(repo, "rev-parse", "HEAD")
             st = json.loads(gh_file.read_text())
@@ -1447,7 +1450,11 @@ def test_prompts_omit_checkout_and_isolate_retry_instructions(
     impl_p = implement_prompt(state)
     assert "`request_human_input`" in impl_p and "`ask`" not in impl_p
     rc = review_code_prompt(code_item)
-    assert f"Task:\n{code_item.task}\n\nCall `submit_code_review`" in rc
+    assert rc.endswith(
+        "Call `submit_code_review`, then confirm with `check_done`.\n\n"
+        f"# Context\n\n## Original task\n\n{code_item.task}\n"
+    )
+    assert "approved" not in rc
     assert str(tmp_path) not in rc
     ship_init = ship_pr_prompt(state)
     assert "aaa" in ship_init and "--base" not in ship_init
@@ -1656,6 +1663,9 @@ def test_input_checkout_and_submission_constraints(tmp_path: Path) -> None:
                 continue
             assert tool.description and tool.description.strip()
             props = tool.input_schema["properties"]
+            if tool.name == "submit_code_review":
+                assert "approved" not in props
+                assert tool.input_schema["required"] == ["summary"]
             assert props and all(
                 isinstance(prop.get("description"), str) and prop["description"].strip()
                 for prop in props.values()
@@ -1671,12 +1681,11 @@ def test_code_workflow_completes_locally_without_mirror(tmp_path: Path) -> None:
         assert (
             ("missing guard — fixed" in ctx.prompt)
             if clean
-            else ("Coder's responses" not in ctx.prompt)
+            else ("## Previous blocking findings" not in ctx.prompt)
         )
         ctx.call_tool(
             "submit_code_review",
             {
-                "approved": clean,
                 "summary": "r",
                 "blocking_findings": [] if clean else ["missing guard"],
             },
@@ -1988,11 +1997,11 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
             assert not ctx.call_tool(t, _fix_all(ctx)).is_error
         elif t == "submit_code_review":
             if len(heads) == 2:
-                assert "note-1" in ctx.prompt
+                assert "## Human instructions\n\nnote-1" in ctx.prompt
             else:
                 assert all(s not in ctx.prompt for s in ("note-1", "ship tweak"))
             bf = ["x"] if len(heads) <= 3 else ["y"]
-            ctx.call_tool(t, {"approved": False, "summary": "r", "blocking_findings": bf})
+            ctx.call_tool(t, {"summary": "r", "blocking_findings": bf})
         elif chk == "pr":
             _sync_gh_head(gh_file, _git(r_esc, "rev-parse", "HEAD"))
             assert not ctx.call_tool("check_done", {}).is_error
@@ -2075,7 +2084,7 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
                 h1 = _commit(r_ab, "a.py", f"v = {len(al_ab.calls)}\n", "c")
             assert not ctx.call_tool("check_done", {}).is_error
         elif t == "submit_code_review":
-            ctx.call_tool(t, {"approved": False, "summary": "r", "blocking_findings": ["x"]})
+            ctx.call_tool(t, {"summary": "r", "blocking_findings": ["x"]})
         elif t == "submit_review_response":
             assert "final touch" in ctx.prompt
             fids = cast(list[str], ctx.active_turn.context["finding_ids"])
@@ -2130,25 +2139,19 @@ def test_review_and_response_tool_validation(tmp_path: Path) -> None:
     with pytest.raises(ValidationError, match="requires a non-empty reason"):
         FindingResponse(finding_id="r-1", disposition="disagreed")
     assert FindingResponse(finding_id="r-1", disposition="fixed").reason is None
-    assert CodeReviewFindings(approved=True, summary="ok", non_blocking_findings=("nit",)).approved
     for bad_cr, ctx_cr, pat in (
-        ({"approved": False, "summary": "x", "non_blocking_findings": ["nit"]}, None, "at least"),
+        ({"summary": "ok", "approved": True}, None, "extra_forbidden"),
         (
-            {"approved": True, "summary": "x", "still_blocking": ["r-1"]},
-            {"open_finding_ids": ["r-1"]},
-            "empty",
-        ),
-        (
-            {"approved": False, "summary": "x", "still_blocking": ["r-1", "r-1"]},
+            {"summary": "x", "still_blocking": ["r-1", "r-1"]},
             {"open_finding_ids": ["r-1"]},
             "Duplicate",
         ),
         (
-            {"approved": False, "summary": "x", "still_blocking": ["r-9"]},
+            {"summary": "x", "still_blocking": ["r-9"]},
             {"open_finding_ids": ["r-1"]},
             "Unknown",
         ),
-        ({"approved": False, "summary": "x", "still_blocking": ["r-1"]}, None, "open_finding_ids"),
+        ({"summary": "x", "still_blocking": ["r-1"]}, None, "open_finding_ids"),
     ):
         with pytest.raises(ValidationError, match=pat):
             CodeReviewFindings.model_validate(bad_cr, context=ctx_cr)
@@ -2223,32 +2226,26 @@ def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
             is_first = ctx.handle == rev_handles[0]
             open_ids = cast(list[str], ctx.active_turn.context["open_finding_ids"])
             if addressed == 0:
-                assert "Coder's responses" not in ctx.prompt and open_ids == []
+                assert "## Previous blocking findings" not in ctx.prompt and open_ids == []
                 bf = ["recheck-fix", "acc-defer", "no-fix"] if is_first else ["r1-only"]
                 extra = {"non_blocking_findings": ["r1-nit"]} if is_first else {}
-                ctx.call_tool(
-                    t, {"approved": False, "summary": "r1", "blocking_findings": bf, **extra}
-                )
+                ctx.call_tool(t, {"summary": "r1", "blocking_findings": bf, **extra})
             elif addressed == 1:
                 # Declined findings are read-only context and rejected if placed in still_blocking.
-                assert "Previously declined by the coder" in ctx.prompt
+                assert "## Findings the coder declined" in ctx.prompt
                 assert "acc-defer — deferred: follow-up" in ctx.prompt
                 assert "no-fix — disagreed: out of scope" in ctx.prompt
                 for d_id in declined_ids:
                     assert d_id not in open_ids
-                    assert ctx.call_tool(
-                        t, {"approved": False, "summary": "bad", "still_blocking": [d_id]}
-                    ).is_error
+                    assert ctx.call_tool(t, {"summary": "bad", "still_blocking": [d_id]}).is_error
                 if is_first:
                     assert "recheck-fix — fixed" in ctx.prompt and "r1-only" not in ctx.prompt
                     assert len(open_ids) == 1
-                    res = ctx.call_tool(
-                        t, {"approved": False, "summary": "r2", "still_blocking": [open_ids[0]]}
-                    )
+                    res = ctx.call_tool(t, {"summary": "r2", "still_blocking": [open_ids[0]]})
                     assert not res.is_error
                 else:
                     assert "r1-only — fixed" in ctx.prompt and "recheck-fix" not in ctx.prompt
-                    assert not ctx.call_tool(t, {"approved": True, "summary": "ok"}).is_error
+                    assert not ctx.call_tool(t, {"summary": "ok"}).is_error
             else:
                 # Round 3 still carries Round 1 declined findings read-only.
                 assert "acc-defer — deferred: follow-up" in ctx.prompt
@@ -2256,8 +2253,8 @@ def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
                 if is_first:
                     assert "recheck-fix — fixed" in ctx.prompt
                 else:
-                    assert "Coder's responses" not in ctx.prompt and open_ids == []
-                assert not ctx.call_tool(t, {"approved": True, "summary": "clean"}).is_error
+                    assert "## Previous blocking findings" not in ctx.prompt and open_ids == []
+                assert not ctx.call_tool(t, {"summary": "clean"}).is_error
         elif t == "submit_review_response":
             addressed += 1
             fids = cast(list[str], ctx.active_turn.context["finding_ids"])
@@ -2330,6 +2327,12 @@ def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
         done = eng.run(jid)
         assert done.phase == "completed" and done.state is not None
         reloaded = CodeAndShipState.model_validate(cast(dict[str, Any], done.state))
+        assert {r.summary: r.approved for r in reloaded.code_reviews} == {
+            "r1": False,
+            "r2": False,
+            "ok": True,
+            "clean": True,
+        }
         assert {d.text for d in reloaded.deferred_findings()} == {"acc-defer"}
         assert {d.text for d in reloaded.disagreed_findings()} == {"no-fix"}
 
@@ -2340,7 +2343,7 @@ def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
     def h_decline(ctx: FakeTurnContext) -> None:
         t = ctx.active_turn.expects_tool
         if t == "submit_code_review":
-            ctx.call_tool(t, {"approved": False, "summary": "r1", "blocking_findings": ["nit"]})
+            ctx.call_tool(t, {"summary": "r1", "blocking_findings": ["nit"]})
         elif t == "submit_review_response":
             fids = cast(list[str], ctx.active_turn.context["finding_ids"])
             ctx.call_tool(
@@ -3091,7 +3094,7 @@ def test_human_code_review_skip_approve_and_comments_follow_up(
             elif t == "submit_code_review":
                 if len(heads) == 2:
                     assert f"{heads[0]}..{heads[1]}" in ctx.prompt
-                ctx.call_tool(t, {"approved": True, "summary": "ok"})
+                ctx.call_tool(t, {"summary": "ok"})
             elif t == "submit_human_review_response":
                 assert '"path": "app.py"' in ctx.prompt and "rename var" in ctx.prompt
                 (repo / "dirty.txt").write_text("x\n", encoding="utf-8")
@@ -3203,9 +3206,7 @@ def test_human_code_review_request_changes_cap_and_zero_commit_loop(tmp_path: Pa
             assert not ctx.call_tool("check_done", {}).is_error
         elif t == "submit_code_review":
             clean = len(heads) == 1
-            ctx.call_tool(
-                t, {"approved": clean, "summary": "r", "blocking_findings": [] if clean else ["x"]}
-            )
+            ctx.call_tool(t, {"summary": "r", "blocking_findings": [] if clean else ["x"]})
         elif t == "submit_review_response":
             heads.append(_commit(r_cap, "f.py", "v = 3\n", "rev1-fix"))
             assert not ctx.call_tool(t, _fix_all(ctx)).is_error
@@ -3525,7 +3526,7 @@ def test_mid_run_reviewer_quota_block_hands_off_findings(tmp_path: Path) -> None
         findings = ["fix edge"] if commits == 1 and ctx.agent.agent == "muse" else []
         assert not ctx.call_tool(
             "submit_code_review",
-            {"approved": not findings, "summary": "ok", "blocking_findings": findings},
+            {"summary": "ok", "blocking_findings": findings},
         ).is_error
 
     def on_response(ctx: FakeTurnContext) -> None:
@@ -3608,7 +3609,7 @@ def test_runtime_reviewer_failure_recovery(
                 "submit_code_review": lambda ctx: (
                     FakeTurnOutcome(state="failed", error="API error 429")
                     if ctx.agent.agent == failed_agent
-                    else ctx.call_tool("submit_code_review", {"approved": True, "summary": "ok"})
+                    else ctx.call_tool("submit_code_review", {"summary": "ok"})
                 )
             },
         ),
@@ -3648,7 +3649,7 @@ def test_explicit_resume_retries_failed_reviewers(tmp_path: Path) -> None:
                 provider_acceptance_unknown=True,
                 error=f"{ctx.agent.agent} credentials expired",
             )
-        assert not ctx.call_tool("submit_code_review", {"approved": True, "summary": "ok"}).is_error
+        assert not ctx.call_tool("submit_code_review", {"summary": "ok"}).is_error
         return None
 
     al = _fake_al(
@@ -4284,9 +4285,7 @@ def test_review_checkout_failure_requires_fresh_verdicts_on_resume(tmp_path: Pat
     def on_review(ctx: FakeTurnContext) -> None:
         if not restored:
             (repo / "scratch").touch()
-        ctx.call_tool(
-            "submit_code_review", {"approved": True, "summary": "fresh" if restored else "suspect"}
-        )
+        ctx.call_tool("submit_code_review", {"summary": "fresh" if restored else "suspect"})
 
     al = _fake_al(_make_coding_handler(repo, overrides={"submit_code_review": on_review}))
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
@@ -4351,10 +4350,10 @@ def test_simplify_pass_threshold_and_behavior(tmp_path: Path) -> None:
                 rounds += 1
                 ctx.call_tool(
                     "submit_code_review",
-                    {"approved": False, "summary": "expand", "blocking_findings": ["add more"]},
+                    {"summary": "expand", "blocking_findings": ["add more"]},
                 )
             else:
-                ctx.call_tool("submit_code_review", {"approved": True, "summary": "clean"})
+                ctx.call_tool("submit_code_review", {"summary": "clean"})
 
         def _on_addr(ctx: FakeTurnContext) -> None:
             nonlocal pre_simplify_head
@@ -5306,7 +5305,7 @@ def test_manual_setup_runs_exact_team_without_coordination_or_substitution(
         reviewed_by.append(ctx.agent.agent)
         if reviewed_by.count("muse") == 1 and ctx.agent.agent == "muse":
             return FakeTurnOutcome(state="failed", error="provider 503")
-        assert not ctx.call_tool("submit_code_review", {"approved": True, "summary": "ok"}).is_error
+        assert not ctx.call_tool("submit_code_review", {"summary": "ok"}).is_error
         return None
 
     def _on_code_commit(ctx: FakeTurnContext) -> None:

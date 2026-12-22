@@ -130,15 +130,14 @@ class CodeReviewFindings(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    approved: bool = Field(description="True only when no blocking findings remain.")
     summary: NonBlankStr = Field(description="Short summary of your review (1-2 sentences).")
     still_blocking: tuple[NonBlankStr, ...] = Field(
         default=(),
-        description="Unresolved prior finding IDs from your previous review (empty if approved).",
+        description="Unresolved prior finding IDs from your previous review.",
     )
     blocking_findings: tuple[NonBlankStr, ...] = Field(
         default=(),
-        description="New blocking defects, one per item (empty if approved).",
+        description="New blocking defects, one per item.",
     )
     non_blocking_findings: tuple[NonBlankStr, ...] = Field(
         default=(),
@@ -147,13 +146,6 @@ class CodeReviewFindings(BaseModel):
 
     @model_validator(mode="after")
     def _validate_code_review(self, info: ValidationInfo) -> CodeReviewFindings:
-        has_blockers = bool(self.still_blocking or self.blocking_findings)
-        if self.approved and has_blockers:
-            raise ValueError("approved=True requires empty still_blocking and blocking_findings")
-        if not self.approved and not has_blockers:
-            raise ValueError(
-                "approved=False requires at least one item in still_blocking or blocking_findings"
-            )
         if self.still_blocking:
             counts = Counter(self.still_blocking)
             if dupes := sorted(fid for fid, count in counts.items() if count > 1):

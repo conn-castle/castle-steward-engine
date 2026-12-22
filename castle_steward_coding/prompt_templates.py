@@ -83,41 +83,53 @@ These decisions are already reflected in the diff. Preserve them even if that me
 #   human_instructions = "Ignore legacy formatting."  # optional, None when unset
 # Renderer callable: finding_line = format_finding_status
 REVIEW_CODE = """
-Review the changes in `git diff {{ baseline }}..{{ reviewed_head }}` against the task below. Inspect surrounding code and callers where needed, and avoid running full test suites unnecessarily when static inspection suffices.
+Review the changes in `git diff {{ baseline }}..{{ reviewed_head }}` against the task and context below. Inspect surrounding code and callers as needed.
 
-Classify each finding into one of two lists (do not expand the task's scope):
-- `blocking_findings` — Concrete, actionable in-scope defects that must be fixed before shipping.
-- `non_blocking_findings` — Minor polish, style preferences, or low-risk edge cases.
-Do not demand changes whose added complexity outweighs their benefit.
-Approve (`approved=true`) only when no blocking findings remain; non-blocking findings may remain.
+What is this code supposed to do? Under what circumstances does it fail?
 
-The worktree is already checked out at {{ reviewed_head }}. Do not edit, create, or delete any files in the repository, and do not change Git state.
+Your job is to identify problems and classify each one.
 
-Task:
+- `blocking_findings` — Fixing this is required. For example, a requirement is missing, an action fails, or the result is wrong.
+- `non_blocking_findings` — Fixing this is optional. For example, a variable name could be clearer, a message is wordy, or spacing is inconsistent.
+
+Keep your review focused. Do not ask for speculative fixes. Do not ask for more test coverage unless an important behavior is untested.
+
+The worktree is already checked out at `{{ reviewed_head }}`. Do not edit, create, or delete any files in the repository, and do not change Git state. Avoid running full test suites when static inspection is enough.
+
+Call `submit_code_review`, then confirm with `check_done`.
+
+# Context
+
+## Original task
+
 {{ task }}
+{% if human_instructions %}
 
+## Human instructions
+
+{{ human_instructions }}
+{% endif %}
 {% if prior_findings %}
-Coder's responses to your previous blocking findings:
+
+## Previous blocking findings
+
+Check the coder’s responses. If a finding still blocks approval, put its ID in `still_blocking`. Only put new blocking findings in `blocking_findings`.
+
 {% for finding in prior_findings %}
 {{ finding_line(finding) }}
 {% endfor %}
-Put any finding ID above that still blocks shipping in `still_blocking` (do not duplicate it in `blocking_findings`), report only brand-new blocking defects in `blocking_findings`, and put any non-blocking findings in `non_blocking_findings`.
-
 {% endif %}
 {% if declined_findings %}
-Previously declined by the coder (do not re-block or re-raise these; they are logged for the merge gate and human review):
+
+## Findings the coder declined
+
+Do not raise these findings again. They are recorded for the merge gate and human review.
+
 {% for finding in declined_findings %}
 {{ finding_line(finding) }}
 {% endfor %}
-
 {% endif %}
-{% if human_instructions is not none %}
-Human instructions:
-{{ human_instructions }}
-
-{% endif %}
-Call `submit_code_review`, then confirm with `check_done` before ending your turn.
-"""
+"""  # noqa: RUF001 - Preserve the approved prompt's typographic apostrophe.
 
 # Placeholders:
 #   head               = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"

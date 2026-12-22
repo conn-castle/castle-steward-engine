@@ -1074,14 +1074,15 @@ class CodeReviewItem(BaseModel):
             Finding(id=f"{prefix}-{i}", text=text)
             for i, text in enumerate(findings.blocking_findings, start=1)
         )
+        blocking_findings = carried + new_findings
         return CodeReview(
             revision=self.revision,
             head_sha=self.reviewed_head,
             reviewer=self.reviewer,
             session=self.session_name,
-            approved=findings.approved,
+            approved=not blocking_findings,
             summary=findings.summary,
-            blocking_findings=(*carried, *new_findings),
+            blocking_findings=blocking_findings,
             non_blocking_findings=findings.non_blocking_findings,
         )
 

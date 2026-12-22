@@ -84,7 +84,7 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
                 t, {"difficulty": "medium", "rationale": "moderate", "branch_name": "feat/add"}
             )
         elif t == "submit_code_review":
-            ctx.call_tool(t, {"approved": True, "summary": "lgtm", "blocking_findings": []})
+            ctx.call_tool(t, {"summary": "lgtm", "blocking_findings": []})
         elif chk == "commit":
             assert ctx.active_turn.context["safe_worktree"] is False
             commits += 1
@@ -213,7 +213,7 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
             _commit(repo_pin, "pin.py", "x = 1\n", "pin")
             assert not ctx.call_tool("check_done", {}).is_error
         elif t == "submit_code_review":
-            ctx.call_tool(t, {"approved": True, "summary": "ok", "blocking_findings": []})
+            ctx.call_tool(t, {"summary": "ok", "blocking_findings": []})
 
     al_pin = _ShiftingFakeAL(
         workflows, pin_handler, inspect=fake_inspect(), available_agents={"codex": current_codex}
@@ -273,9 +273,7 @@ def test_single_agent_code_exits_at_review_cap_and_stall_without_escalating(
                     t, {"difficulty": "low", "rationale": "quick", "branch_name": "fix/quick"}
                 )
             elif t == "submit_code_review":
-                ctx.call_tool(
-                    t, {"approved": False, "summary": "bad", "blocking_findings": ["fix"]}
-                )
+                ctx.call_tool(t, {"summary": "bad", "blocking_findings": ["fix"]})
             elif chk == "commit":
                 commits += 1
                 _commit(_repo, "f.py", f"v = {commits}\n", f"c{commits}")
