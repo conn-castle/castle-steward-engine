@@ -1055,7 +1055,9 @@ _, quiet, group, command, *args = sys.argv
 assert (quiet, group) == ("-q", "dispatch")
 result = dict(handle="h", invocation_id="i", state="running")
 if command == "options":
-    result = {"agents": [dict(agent="codex", available=True)]}
+    result = dict(approvals_mode="all", agents=[dict(agent="codex", available=False,
+        unavailable_reason="offline", model=dict(suggestions=["x"], allow_custom=True),
+        linked_worktree_trust=dict(ready=False, reason="missing", fix="trust repo"))])
 elif command == "quota":
     result = dict(schema_version=1, results=[])
 elif command == "reserve":
@@ -1115,7 +1117,10 @@ print(json.dumps(result))
         assert AgentLayerError not in fallback_app.exception_handlers
         assert WaitDetachedError not in fallback_app.exception_handlers
         with TestClient(fallback_app, base_url="http://127.0.0.1/api/dispatch/") as fb_client:
-            assert "codex" in fb_client.post("options", json={"workdir": str(tmp_path)}).json()
+            assert (
+                fb_client.post("options", json={"workdir": str(tmp_path)}).json()["approvals_mode"]
+                == "all"
+            )
 
         app = create_app(sup, settings=ServeSettings(), dispatch_client=al)
         sup.drain("9.9.9")
@@ -1126,7 +1131,16 @@ print(json.dumps(result))
                 assert response.status_code == status, response.text
                 return response.json()
 
-            assert "codex" in post("options")
+            options = post("options")
+            assert options["approvals_mode"] == "all"
+            (agent,) = options["agents"]
+            assert agent["agent"] == "codex" and agent["unavailable_reason"] == "offline"
+            assert agent["model"]["suggestions"] == ["x"] and agent["model"]["allow_custom"]
+            assert agent["linked_worktree_trust"] == {
+                "ready": False,
+                "reason": "missing",
+                "fix": "trust repo",
+            }
             assert post("quota") == {"by_agent": {}, "by_model": {}}
             assert post("reserve")["handle"] == "h"
             assert post("reserve", handle="h")["invocation_id"] == "next"

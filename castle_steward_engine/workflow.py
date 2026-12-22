@@ -211,6 +211,42 @@ class AgentLayerInspect(BaseModel):
     skills: tuple[AgentLayerEntry, ...]
 
 
+class _DispatchModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class FieldOption(_DispatchModel):
+    supported: bool | None = None
+    configured: str = ""
+    suggestions: tuple[str, ...] | None = None
+    allow_custom: bool = False
+    source: str | None = None
+    discovery_error: str | None = None
+
+
+class CapabilityOption(_DispatchModel):
+    supported: bool = False
+    reason: str | None = None
+
+
+class ReadinessOption(_DispatchModel):
+    ready: bool
+    reason: str | None = None
+    fix: str | None = None
+
+
+class DispatchAgentOption(_DispatchModel):
+    agent: NonBlankStr
+    available: bool = False
+    unavailable_reason: str | None = None
+    linked_worktree_trust: ReadinessOption | None = None
+    pricing: AgentPricing | None = None
+    model: FieldOption = Field(default_factory=FieldOption)
+    reasoning_effort: FieldOption = Field(default_factory=FieldOption)
+    session_mcp_servers: CapabilityOption = Field(default_factory=CapabilityOption)
+    session_skills: CapabilityOption = Field(default_factory=CapabilityOption)
+
+
 class AvailableAgent(BaseModel):
     """Agent availability reported by Agent Layer."""
 
@@ -233,6 +269,29 @@ class AvailableAgent(BaseModel):
         if self.agent == "codex":
             model = model.removeprefix("openai/")
         return self.pricing.kind == "estimated_api_equivalent" and model in self.pricing.models
+
+
+class DispatchOptions(_DispatchModel):
+    approvals_mode: str | None = None
+    agents: tuple[DispatchAgentOption, ...] = ()
+
+    def available_agents(self) -> dict[str, AvailableAgent]:
+        """Project discovery results onto the providers available for routing."""
+        result: dict[str, AvailableAgent] = {}
+        for entry in self.agents:
+            if not entry.available:
+                continue
+            agent = AvailableAgent(
+                agent=entry.agent,
+                pricing=entry.pricing,
+                default_model=entry.model.configured.strip() or None,
+                default_reasoning_effort=entry.reasoning_effort.configured.strip() or None,
+                reasoning_effort_supported=entry.reasoning_effort.supported,
+                session_mcp=entry.session_mcp_servers.supported,
+                session_skills=entry.session_skills.supported,
+            )
+            result[agent.agent] = agent
+        return result
 
 
 class QuotaReading(BaseModel):
@@ -297,9 +356,7 @@ class JobInfo:
     job_id: UUID
     artifacts_dir: Path
     _inspect_fn: Callable[[Path], AgentLayerInspect] = field(repr=False, compare=False)
-    _options_fn: Callable[[Path | None], dict[str, AvailableAgent]] = field(
-        repr=False, compare=False
-    )
+    _options_fn: Callable[[Path | None], DispatchOptions] = field(repr=False, compare=False)
     _quota_fn: Callable[[Path | None], QuotaSnapshot] = field(repr=False, compare=False)
     _check_stop_fn: Callable[[], None] = field(repr=False, compare=False)
     _warn_fn: Callable[[str, str, str | None, Mapping[str, JsonValue] | None], None] = field(
@@ -319,9 +376,13 @@ class JobInfo:
         """Inspect Agent Layer configuration in the given checkout."""
         return self._inspect_fn(workdir)
 
+    def dispatch_options(self, workdir: Path | None = None) -> DispatchOptions:
+        """Discover all providers and dispatch prerequisites for this checkout."""
+        return self._options_fn(workdir)
+
     def available_agents(self, workdir: Path | None = None) -> dict[str, AvailableAgent]:
         """Return available agents reported by Agent Layer for `workdir`."""
-        return self._options_fn(workdir)
+        return self.dispatch_options(workdir).available_agents()
 
     def agent_quota(self, workdir: Path | None = None) -> QuotaSnapshot:
         """Return current agent quota telemetry reported by Agent Layer for `workdir`."""

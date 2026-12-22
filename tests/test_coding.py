@@ -107,11 +107,14 @@ from castle_steward_engine import (
     AgentSpec,
     AvailableAgent,
     DetailSection,
+    DispatchAgentOption,
+    DispatchOptions,
     Engine,
     JobStateError,
     NodeSummary,
     QuotaReading,
     QuotaSnapshot,
+    ReadinessOption,
     TurnFailedError,
     _retry,
     events,
@@ -122,6 +125,7 @@ from castle_steward_engine.testing import (
     FakeAgentLayer,
     FakeTurnContext,
     FakeTurnOutcome,
+    fake_options,
 )
 from tests.conftest import commit as _commit
 from tests.conftest import fake_inspect, priced_agent
@@ -3330,6 +3334,28 @@ def test_agent_layer_preflight(tmp_path: Path) -> None:
         assert not al.calls
 
 
+@pytest.mark.parametrize(
+    ("mode", "ready", "error"),
+    [
+        ("all", True, r'approvals.mode = "all".*mode = "yolo".*approvals.*config.toml.*al sync'),
+        ("yolo", False, "trust missing.*trust checkout"),
+    ],
+)
+def test_dispatch_preflight(tmp_path: Path, mode: str, ready: bool, error: str) -> None:
+    repo = _init_repo(tmp_path)
+    al = _fake_al(Mock())
+    trust = ReadinessOption(ready=ready, reason="trust missing", fix="trust checkout")
+    codex = DispatchAgentOption(agent="codex", available=False, linked_worktree_trust=trust)
+    al.discovery = DispatchOptions(approvals_mode=mode, agents=(codex,))
+    with (
+        Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng,
+        pytest.raises(ValueError, match=error) as exc,
+    ):
+        eng.run(eng.start("code", _base_input(repo)).job_id)
+    assert str(repo) in str(exc.value)
+    assert not al.calls and not (repo / ".agent-layer/worktrees").exists()
+
+
 @pytest.mark.parametrize("ship", [False, True])
 def test_resolve_setup_requires_a_routable_team(tmp_path: Path, ship: bool) -> None:
     repo = _init_repo(tmp_path)
@@ -3343,7 +3369,14 @@ def test_resolve_setup_requires_a_routable_team(tmp_path: Path, ship: bool) -> N
     job = Mock()
     job.agent_layer_inspect.return_value = fake_inspect()
     agents = {n: a for n, a in _AGENTS_WITH_SKILLS.items() if n != "muse"}
-    job.available_agents.return_value = agents
+    ready = ReadinessOption(ready=True)
+    job.dispatch_options.return_value = DispatchOptions(
+        approvals_mode="yolo",
+        agents=tuple(
+            a.model_copy(update={"linked_worktree_trust": ready}) if a.agent == "codex" else a
+            for a in fake_options(agents).agents
+        ),
+    )
     blocked = QuotaReading(blocked=True, status="unavailable", reason="missing_credentials")
     job.agent_quota.return_value = QuotaSnapshot(by_agent={"antigravity": blocked})
     with pytest.raises(

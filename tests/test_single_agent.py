@@ -20,12 +20,13 @@ from castle_steward_engine import (
     AgentLayerError,
     AgentSpec,
     AvailableAgent,
+    DispatchOptions,
     Engine,
     QuotaReading,
     QuotaSnapshot,
     load_workflow,
 )
-from castle_steward_engine.testing import FakeAgentLayer, FakeTurnContext
+from castle_steward_engine.testing import FakeAgentLayer, FakeTurnContext, fake_options
 from tests.conftest import commit as _commit
 from tests.conftest import fake_inspect, priced_agent
 from tests.conftest import init_repo as _init_repo
@@ -198,8 +199,8 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
     current_codex = priced_agent(agent="codex", default_model="initial-model", session_skills=True)
 
     class _ShiftingFakeAL(FakeAgentLayer):
-        def options(self, workdir: Path | None = None) -> dict[str, AvailableAgent]:
-            return {"codex": current_codex}
+        def options(self, workdir: Path | None = None) -> DispatchOptions:
+            return fake_options({"codex": current_codex})
 
     def pin_handler(ctx: FakeTurnContext) -> None:
         nonlocal current_codex
