@@ -154,7 +154,10 @@ def task_summary(state: WorkflowState) -> str:
 
 
 def coordinate_prompt(state: CodeStateBase) -> str:
-    return _render(tpl.COORDINATE, task=state.task_text)
+    prompt = _render(tpl.COORDINATE, task=state.task_text)
+    if state.base_branch is not None:
+        prompt += f"\n\nChoose a branch_name different from the base branch {state.base_branch!r}."
+    return prompt
 
 
 def implement_prompt(state: CodeStateBase) -> str:

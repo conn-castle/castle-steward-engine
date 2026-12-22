@@ -35,8 +35,13 @@ def validate_base_branch(branch: str) -> str:
         branch == "HEAD"
         or branch.startswith("-")
         or any(c.isspace() or not c.isprintable() for c in branch)
-        or run_git(Path.cwd(), "check-ref-format", f"refs/heads/{branch}", check=False).returncode
     ):
+        raise ValueError(f"Invalid Git base_branch: {branch!r}")
+    try:
+        result = run_git(Path("/"), "check-ref-format", f"refs/heads/{branch}", check=False)
+    except (GitHubError, OSError) as exc:
+        raise ValueError(f"Cannot validate base_branch {branch!r}: {exc}") from exc
+    if result.returncode:
         raise ValueError(f"Invalid Git base_branch: {branch!r}")
     return branch
 
@@ -132,7 +137,7 @@ def verify_review_checkout(
     """Verify review left the checkout intact. Return whether we reattached HEAD."""
     require_clean_head(checkout, head)
     if base_branch is not None and expected_branch == base_branch:
-        raise ValueError(f"Refusing to restore base_branch {base_branch!r}")
+        raise ValueError(f"Review branch must differ from base_branch {base_branch!r}")
     if expected_branch is None:  # Older checkpoints have no branch to restore.
         require_safe_worktree(checkout, base_branch)
         return False
@@ -234,14 +239,19 @@ def _local_branch_exists(repo: Path, branch: str) -> bool:
     return run_git(repo, "show-ref", "--verify", "--quiet", ref, check=False).returncode == 0
 
 
-def _origin_branch_exists(repo: Path, branch: str) -> bool:
+def _origin_branch_tip(repo: Path, branch: str) -> str | None:
     proc = run_git(
         repo, "ls-remote", "--exit-code", "--heads", "origin", f"refs/heads/{branch}", check=False
     )
     if proc.returncode not in (0, 2):  # 2: no matching ref on origin
         detail = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
         raise GitHubError(f"git ls-remote origin failed in {repo}: {detail}")
-    return proc.returncode == 0
+    # ls-remote patterns also match suffixes, so check the full advertised ref.
+    for line in proc.stdout.splitlines():
+        oid, ref = line.split("\t")
+        if ref == f"refs/heads/{branch}":
+            return oid
+    return None
 
 
 @contextlib.contextmanager
@@ -259,6 +269,30 @@ def _repo_lock(repo_root: Path, check_stop: Callable[[], None]) -> Iterator[None
         yield
     finally:
         os.close(fd)  # Closing the descriptor releases the flock.
+
+
+def _fetch_base(repo: Path, base_branch: str | None) -> str:
+    base = base_branch or _origin_default_branch(repo)
+    tracking = f"refs/remotes/origin/{base}"
+    refspec = f"+refs/heads/{base}:{tracking}"
+    if base_branch is None:
+        run_git(repo, "fetch", "origin", refspec)
+        return tracking
+
+    # Git fetch can resolve a missing branch to a tag named refs/heads/<base>.
+    tip = _origin_branch_tip(repo, base)
+    if tip is None:
+        raise GitHubError(f"Cannot find base_branch {base!r} on origin in {repo}")
+    fetch = run_git(repo, "fetch", "origin", refspec, check=False)
+    if fetch.returncode:
+        raise GitHubError(
+            f"Cannot fetch base_branch {base!r} from origin into {tracking} in {repo}: "
+            f"{fetch.stderr.strip()}"
+        )
+    fetched = run_git(repo, "show-ref", "--verify", "--hash", tracking)
+    if fetched.stdout.strip() != tip:
+        raise GitHubError(f"Base branch {base!r} changed during fetch. Retry setup.")
+    return tip
 
 
 def create_linked_worktree(
@@ -301,20 +335,12 @@ def create_linked_worktree(
                 ):
                     return path
 
-            base = base_branch or _origin_default_branch(repo_root)
-            start_ref = f"refs/remotes/origin/{base}"
-            refspec = f"+refs/heads/{base}:{start_ref}"
-            fetch = run_git(repo_root, "fetch", "origin", refspec, check=base_branch is None)
-            if fetch.returncode:
-                raise GitHubError(
-                    f"Cannot fetch base_branch {base!r} from origin in {repo_root}. "
-                    f"Check that the branch exists and is accessible. {fetch.stderr.strip()}"
-                )
+            start_ref = _fetch_base(repo_root, base_branch)
             for branch, path in ordered:
                 if (
                     os.path.lexists(path)
                     or _local_branch_exists(repo_root, branch)
-                    or _origin_branch_exists(repo_root, branch)
+                    or _origin_branch_tip(repo_root, branch) is not None
                 ):
                     continue
                 try:

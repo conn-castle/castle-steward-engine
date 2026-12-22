@@ -819,7 +819,7 @@ def _validate_open_branch_pr(pr: _PrView, *, branch: str, expected_pr: int | Non
 
 def require_pr_base(number: int, actual: str, expected: str | None) -> None:
     if expected is not None and actual != expected:
-        raise GitHubError(f"PR #{number} targets {actual!r}, expected base_branch {expected!r}")
+        raise ValueError(f"PR #{number} targets {actual!r}, expected base_branch {expected!r}")
 
 
 def verify_shipped_pr(
@@ -844,10 +844,7 @@ def verify_shipped_pr(
         raise ValueError(f"Could not read pull request via gh: {exc}") from exc
 
     pr_number = _validate_open_branch_pr(pr, branch=branch, expected_pr=expected_pr)
-    try:
-        require_pr_base(pr_number, pr.baseRefName, expected_base)
-    except GitHubError as exc:
-        raise ValueError(str(exc)) from exc
+    require_pr_base(pr_number, pr.baseRefName, expected_base)
     if pr.isDraft:
         raise ValueError(f"PR #{pr_number} is still a draft; mark it ready for review")
 
@@ -1359,18 +1356,31 @@ def _next_idle_window(
 
 
 def _poll_readiness(
-    checkout: Path, head: str, pr_number: int | None = None, *, after_update: bool = False
+    checkout: Path,
+    head: str,
+    pr_number: int | None = None,
+    *,
+    expected_base: str | None = None,
+    after_update: bool = False,
 ) -> tuple[PrReadiness, bool]:
     view = _view_pr(checkout, pr_number)
+    require_pr_base(view.number, view.baseRefName, expected_base)
     readiness = _eval_pr_readiness(checkout, view, head, after_update=after_update)
     return readiness, _is_idle_pending_status(view, readiness, after_update=after_update)
 
 
 def pr_readiness(
-    checkout: Path, head: str, pr_number: int | None = None, *, after_update: bool = False
+    checkout: Path,
+    head: str,
+    pr_number: int | None = None,
+    *,
+    expected_base: str | None = None,
+    after_update: bool = False,
 ) -> PrReadiness:
     """Inspect PR state, head SHA, mergeability, and checks via `gh pr view`."""
-    return _poll_readiness(checkout, head, pr_number=pr_number, after_update=after_update)[0]
+    return _poll_readiness(
+        checkout, head, pr_number=pr_number, expected_base=expected_base, after_update=after_update
+    )[0]
 
 
 def wait_for_readiness(
@@ -1381,18 +1391,29 @@ def wait_for_readiness(
     poll_seconds: float,
     timeout_seconds: float,
     check_stop: Callable[[], None] | None = None,
+    expected_base: str | None = None,
     after_update: bool = False,
 ) -> PrReadiness:
     """Poll PR readiness while checks or mergeability are pending, up to timeout."""
     if timeout_seconds <= 0:
         with _retry.stop_check.set(check_stop), _retry.attempt_limit.set(1):
-            return pr_readiness(checkout, head, pr_number=pr_number, after_update=after_update)
+            return pr_readiness(
+                checkout,
+                head,
+                pr_number=pr_number,
+                expected_base=expected_base,
+                after_update=after_update,
+            )
     now = time.monotonic()
     deadline = min(_retry.deadline.get(), now + timeout_seconds)
     registration_end = now + _CHECK_REGISTRATION_SECONDS if after_update else now
     with _retry.stop_check.set(check_stop), _retry.deadline.set(deadline):
         readiness, idle_pending = _poll_readiness(
-            checkout, head, pr_number=pr_number, after_update=after_update
+            checkout,
+            head,
+            pr_number=pr_number,
+            expected_base=expected_base,
+            after_update=after_update,
         )
         idle_sig, idle_end, _ = _next_idle_window(
             readiness,
@@ -1424,6 +1445,7 @@ def wait_for_readiness(
                     checkout,
                     head,
                     pr_number=pr_number,
+                    expected_base=expected_base,
                     after_update=now < registration_end,
                 )
             except _TransientGitHubError:

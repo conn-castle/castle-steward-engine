@@ -497,6 +497,7 @@ def add_code_stage[S: models.CodeStateBase](
         ask=lambda s: Turn(
             session="orchestrator:coordinate",
             prompt=prompts.coordinate_prompt(s),
+            context={"base_branch": s.base_branch},
             agent=setup_of(s).orchestrator,
             workdir=s.input.checkout,
             allowed_skills=setup_of(s).config.allowed_skills.orchestrator,

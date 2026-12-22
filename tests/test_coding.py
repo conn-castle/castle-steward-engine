@@ -1218,15 +1218,20 @@ def test_readiness_blocked_pending_transition_and_git_failure_validation(
         _gh_pr_state(
             11,
             sha,
-            pending_views=1,
+            pending_views=2,
             pending_merge_state="BLOCKED",
             mergeStateStatus="CLEAN",
             checks=[{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
         ),
     )
+    with pytest.raises(ValueError, match="expected base_branch"):
+        wait_for_readiness(
+            repo, head=sha, pr_number=11, expected_base="dev", poll_seconds=0, timeout_seconds=1
+        )
+    assert json.loads(gh_file.read_text())["views"] == 1
     ready = wait_for_readiness(repo, head=sha, pr_number=11, poll_seconds=0.01, timeout_seconds=1.0)
     assert ready.ready is True and ready.pending is False and ready.reasons == ()
-    assert json.loads(gh_file.read_text())["views"] == 2
+    assert json.loads(gh_file.read_text())["views"] == 3
 
     _install_fake_gh(
         tmp_path / "gh-r1-fail",
@@ -3467,6 +3472,9 @@ def test_coding_label_handles_repos_worktrees_and_untruncated_titles(tmp_path: P
     )
     assert code_label.group == "alpha-repo"
     assert code_label.title == long_title
+    assert code_label.lock_path == str(worktree)
+    targeted = CodeInput(task="t", checkout=worktree, base_branch="dev")
+    assert CODE_WORKFLOW.resolve_label(targeted).lock_path is None
 
     ship_pr = SHIP_WORKFLOW.resolve_label(
         ShipInput.model_validate({"checkout": repo, "difficulty": "low", "pr_number": 42})
@@ -4878,6 +4886,9 @@ def test_worktree_creation_from_dirty_main_and_merge_cleanup(
     def handler(ctx: FakeTurnContext) -> Any:
         key = ctx.active_turn.expects_tool or ctx.active_turn.expects_check or ""
         seen_workdirs.append((key, ctx.workdir))
+        if key == "submit_assessment" and "base_branch" in options:
+            assert target in ctx.prompt
+            assert ctx.call_tool(key, {**_ASSESS_LOW, "branch_name": target}).is_error
         if key == "pr" and "base_branch" in options:
             assert f"--base {target}" in ctx.prompt
         if key == "commit":
@@ -4965,7 +4976,9 @@ def test_worktree_retry_checks_registration(
     assert claims == [claimed, fallback]
 
 
-def test_worktree_collisions_and_branch_validation(tmp_path: Path) -> None:
+def test_worktree_collisions_and_branch_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from uuid import uuid4
 
     for ok in ("fix/worktree-gitignore-coverage", "chore/cli"):
@@ -4982,10 +4995,21 @@ def test_worktree_collisions_and_branch_validation(tmp_path: Path) -> None:
     for bad in ("-dev", " dev", "dev\n", "a..b", "a.lock", "a//b", "HEAD", "a\0b"):
         with pytest.raises(ValidationError, match="base_branch"):
             CodeInput(task="t", checkout=repo, base_branch=bad)
+    _git(
+        repo,
+        "push",
+        str(origin),
+        "HEAD:refs/tags/refs/heads/missing",
+        "HEAD:refs/heads/nested/refs/heads/missing",
+    )
     with pytest.raises(GitHubError, match=r"missing.*origin"):
         create_worktree(repo, branch_name="feat/a", base_branch="missing", job_id=uuid4())
     with pytest.raises(ValueError, match="base_branch"):
         create_worktree(repo, branch_name="feat/a", base_branch="feat/a", job_id=uuid4())
+    with monkeypatch.context() as patch:
+        patch.setenv("PATH", str(tmp_path))
+        with pytest.raises(ValidationError, match="Cannot validate base_branch"):
+            CodeInput(task="t", checkout=repo, base_branch="git-unavailable")
     # 1) local branch collision, 2) directory collision, 3) origin branch collision
     _git(repo, "branch", "fix/local")
     (repo / ".agent-layer/worktrees/fix-dir").mkdir(parents=True)

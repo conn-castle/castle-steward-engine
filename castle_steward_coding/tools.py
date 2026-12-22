@@ -25,7 +25,11 @@ from pydantic import (
 
 from castle_steward_coding.github import verify_commit_lineage
 from castle_steward_coding.routing import Difficulty
-from castle_steward_coding.worktree import require_safe_worktree, validate_base_branch
+from castle_steward_coding.worktree import (
+    require_distinct_branch,
+    require_safe_worktree,
+    validate_base_branch,
+)
 from castle_steward_engine import NonBlankStr
 
 Disposition = Literal["fixed", "deferred", "disagreed"]
@@ -57,11 +61,14 @@ class _OpenFindingIdsContext(BaseModel):
     open_finding_ids: list[StrictStr]
 
 
-class WorktreeContext(BaseModel):
+class _BaseBranchContext(BaseModel):
     model_config = STRICT_CONTEXT_CONFIG
 
-    checkout: NonBlankStr
     base_branch: BaseBranch | None = None
+
+
+class WorktreeContext(_BaseBranchContext):
+    checkout: NonBlankStr
 
     def checked_worktree(self) -> Path:
         checkout = Path(self.checkout)
@@ -109,6 +116,13 @@ class TaskAssessment(BaseModel):
             "chore/upgrade-cli-pins); lowercase ASCII letters, digits, hyphens, max 60 chars."
         )
     )
+
+    @model_validator(mode="after")
+    def _check_branch(self, info: ValidationInfo) -> Self:
+        require_distinct_branch(
+            self.branch_name, _validate_ctx(info, _BaseBranchContext).base_branch
+        )
+        return self
 
 
 class CodeReviewFindings(BaseModel):
