@@ -116,7 +116,8 @@ stew-engine rollback
 
 CLI and HTTP jobs for `code`, `code-and-ship`, and `ship` read an optional
 `$XDG_CONFIG_HOME/castle-steward-engine/coding-policies.toml` (under `~/.config` by default).
-Set `STEW_ENGINE_CODING_POLICY_FILE` to require a specific file.
+Relative `XDG_CONFIG_HOME` values are ignored. Set `STEW_ENGINE_CODING_POLICY_FILE` to a
+nonempty path to require a specific file.
 
 ```toml
 [defaults]
@@ -129,10 +130,14 @@ allowed_skills.coder = ["playwright"]
 ```
 
 Use the GitHub `origin` owner/repo (case-insensitive, omit `.git`) or the exact main
-checkout directory name, including for linked worktrees. Invalid `CodingConfigOverrides` or multiple matches fail setup.
+checkout directory name, including for linked worktrees. For linked worktrees where Git
+reports a separate metadata directory instead of the main checkout, use the GitHub key.
+Invalid overrides or multiple matches fail setup.
 Setup applies built-ins, `STEW_ENGINE_CODING_*`, `[defaults]`, the matching repo, then non-null
 `input.config` fields. Later values win. `allowed_skills` merges per role and `routing` replaces
-the full policy. Resumed jobs use the checkpointed `CodingConfig`.
+the full policy. TOML supports skill lists (`[]` disables all) but has no null value.
+To load all skills for a role, set it to JSON `null` in `input.config.allowed_skills`
+or `STEW_ENGINE_CODING_ALLOWED_SKILLS`. Resumed jobs use the checkpointed `CodingConfig`.
 
 - **Upgrading routing configuration:** Remove retired keys (`profiles.grok`, `profiles.sol_high`,
   `profiles.sol_xhigh`, `profiles.carbon_high`, `low_grok_max_ratio`, `low_codex_min_ratio`) from

@@ -52,9 +52,13 @@ def require_distinct_branch(branch_name: str, base_branch: str | None) -> None:
         raise ValueError(f"branch_name must differ from base_branch {base_branch!r}")
 
 
-def repository_name(checkout: Path) -> str:
-    """Use the main checkout's name for all linked worktrees."""
-    return _primary_repo_root(checkout).name
+def repository_name(checkout: Path) -> str | None:
+    """Return the main checkout name when Git can identify it."""
+    if not _is_linked_worktree(checkout):
+        return checkout.name
+    primary = _primary_repo_root(checkout)
+    # With --separate-git-dir Git lists the metadata directory, not the checkout.
+    return primary.name if (primary / ".git").exists() else None
 
 
 def is_github_repo(key: str) -> bool:
@@ -67,11 +71,15 @@ def is_github_repo(key: str) -> bool:
 
 def github_origin(checkout: Path) -> str | None:
     """Read the GitHub owner/repo locally, without exposing credentials in URLs."""
-    url = run_git(checkout, "config", "--get", "--default", "", "remote.origin.url").stdout
+    origin = run_git(checkout, "remote", "get-url", "origin", check=False)
+    if origin.returncode == 2:  # No such remote.
+        return None
+    if origin.returncode:
+        raise GitHubError(f"Cannot read origin for {checkout} (git exit {origin.returncode})")
     match = re.fullmatch(
-        r"(?:git@github\.com:|(?:https?|ssh|git)://(?:[^/@]+@)?github\.com(?::[0-9]+)?/)"
-        r"(.+?)/?",
-        url.strip().casefold(),
+        r"(?:git@github\.com:|(?:https?|ssh|git)://(?:[^/@]+@)?github\.com(?::[0-9]+)?/"
+        r"|ssh://(?:[^/@]+@)?ssh\.github\.com:443/)(.+?)/?",
+        origin.stdout.strip().casefold(),
     )
     if not match:
         return None

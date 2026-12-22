@@ -82,8 +82,10 @@ WORKER = Role(name="worker", tools={"submit_work": WorkResult}, can_ask_human=Tr
 
 
 @pytest.fixture(autouse=True)
-def isolate_xdg_data_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep tests from touching ~/.local/share/castle-steward-engine."""
+def isolate_xdg_homes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep tests independent of personal engine data and policies."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.delenv("STEW_ENGINE_CODING_POLICY_FILE", raising=False)
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
 
 
@@ -106,7 +108,6 @@ def isolate_git_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     for key in list(os.environ):
         if key.startswith(("GIT_", "STEW_ENGINE_CODING_")):
             monkeypatch.delenv(key, raising=False)
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")

@@ -1071,6 +1071,13 @@ def test_pr_feedback_direct_ship_and_bounded_fix_decision(
 
 def test_repository_policies(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo = _init_worktree(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", "relative")
+    monkeypatch.setenv("STEW_ENGINE_CODING_POLICY_FILE", "")
+    default = tmp_path / ".config/castle-steward-engine/coding-policies.toml"
+    default.mkdir(parents=True)
+    with pytest.raises(ValueError, match=r"Invalid coding policy .*coding-policies"):
+        CodingSettings().to_config(repo)
     path = tmp_path / "custom.toml"
     monkeypatch.setenv("STEW_ENGINE_CODING_POLICY_FILE", str(path))
     with pytest.raises(FileNotFoundError, match=r"custom\.toml"):
@@ -1080,7 +1087,12 @@ def test_repository_policies(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     for url in ("git@github.com:Org/Project.git", "https://github.com/Org/Project"):
         _git(repo, "config", "remote.origin.url", url)
         assert CodingSettings().to_config(repo).require_human_code_review
+    _git(repo, "config", "url.ssh://git@ssh.github.com:443/.insteadOf", "alias:")
+    _git(repo, "config", "remote.origin.url", "alias:org/project.git")
+    _git(repo, "config", "--add", "remote.origin.url", "https://github.com/org/other")
+    assert CodingSettings().to_config(repo).require_human_code_review
     for invalid, error in [
+        ('[repos."A/B"]\n[repos."a/b"]', "Duplicate GitHub"),
         ('[repos."org/project.git"]', "without the .git suffix"),
         ("[", "Invalid"),
         ("[repos.other]\ntypo = true", "typo"),
@@ -1090,6 +1102,18 @@ def test_repository_policies(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
         path.write_text(invalid)
         with pytest.raises(ValueError, match=error):
             CodingSettings().to_config(repo)
+
+
+def test_separate_git_dir_policy(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    _git(repo, "init", "--separate-git-dir", str(tmp_path / "metadata"))
+    linked = tmp_path / "linked"
+    _git(repo, "worktree", "add", str(linked))
+    policy = tmp_path / "policy.toml"
+    policy.write_text("[repos.repo]\nmerge_method='merge'\n[repos.metadata]\nmerge_method='squash'")
+    settings = CodingSettings(policy_file=policy)
+    assert settings.to_config(repo).merge_method == "merge"
+    assert settings.to_config(linked).merge_method == "auto"
 
 
 def test_settings_env_checkpoint_immunity_max_repairs_zero_and_bounded_readiness(

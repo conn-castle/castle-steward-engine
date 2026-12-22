@@ -219,6 +219,19 @@ class _CodingPolicies(BaseModel):
     defaults: CodingConfigOverrides = Field(default_factory=CodingConfigOverrides)
     repos: dict[_RepoKey, CodingConfigOverrides] = Field(default_factory=dict)
 
+    @field_validator("repos")
+    @classmethod
+    def _unique_github_keys(
+        cls, repos: dict[str, CodingConfigOverrides]
+    ) -> dict[str, CodingConfigOverrides]:
+        seen = set()
+        for key in repos:
+            if "/" in key:
+                if key.casefold() in seen:
+                    raise ValueError(f"Duplicate GitHub repository {key!r} (case-insensitive)")
+                seen.add(key.casefold())
+        return repos
+
     def apply_to(self, checkout: Path, base: CodingConfig) -> CodingConfig:
         config = self.defaults.apply_to(base)
         if not self.repos:
@@ -242,6 +255,11 @@ class CodingSettings(BaseSettings, CodingConfig):
 
     policy_file: Path | None = Field(default=None, exclude=True)
 
+    @field_validator("policy_file", mode="before")
+    @classmethod
+    def _empty_policy_file(cls, value: object) -> object:
+        return None if value == "" else value
+
     def to_config(self, checkout: Path | None = None) -> CodingConfig:
         """Resolve settings and, for repository jobs, user policy defaults."""
         base = CodingConfig.model_validate(self.model_dump())
@@ -249,7 +267,9 @@ class CodingSettings(BaseSettings, CodingConfig):
             return base
         path = self.policy_file
         if path is None:
-            root = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+            root = Path(os.environ.get("XDG_CONFIG_HOME", ""))
+            if not root.is_absolute():
+                root = Path.home() / ".config"
             path = root / "castle-steward-engine" / "coding-policies.toml"
         try:
             with path.expanduser().open("rb") as source:
@@ -259,7 +279,7 @@ class CodingSettings(BaseSettings, CodingConfig):
             if self.policy_file is None:
                 return base
             raise
-        except ValueError as exc:
+        except (OSError, ValueError) as exc:
             raise ValueError(f"Invalid coding policy {path}: {exc}") from exc
 
 
