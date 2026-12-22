@@ -83,7 +83,10 @@ def _build_ship_graph() -> Graph[models.ShipState]:
 def coding_label(job_input: models._CheckoutInput) -> JobLabel:
     """Derive repository group and untruncated first-line title from coding workflow input."""
     checkout = job_input.checkout
-    group = worktree.repository_name(checkout, check=False) or checkout.name or "coding"
+    try:
+        group = worktree.repository_name(checkout) or "coding"
+    except github.GitHubError:
+        group = checkout.name or "coding"
     title: str | None = None
     if isinstance(job_input, models._TaskInput):
         title = next((line.strip() for line in job_input.task.splitlines() if line.strip()), None)

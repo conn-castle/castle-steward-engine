@@ -1071,15 +1071,17 @@ def test_pr_feedback_direct_ship_and_bounded_fix_decision(
 
 def test_repository_policies(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo = _init_worktree(tmp_path)
-    _git(repo, "remote", "add", "origin", "git@github.com:Org/Project.git")
     path = tmp_path / "custom.toml"
     monkeypatch.setenv("STEW_ENGINE_CODING_POLICY_FILE", str(path))
     with pytest.raises(FileNotFoundError, match=r"custom\.toml"):
         CodingSettings().to_config(repo)
     remote = '[repos."org/project"]\nrequire_human_code_review = true\n'
     path.write_text(remote)
-    assert CodingSettings().to_config(repo).require_human_code_review
+    for url in ("git@github.com:Org/Project.git", "https://github.com/Org/Project"):
+        _git(repo, "config", "remote.origin.url", url)
+        assert CodingSettings().to_config(repo).require_human_code_review
     for invalid, error in [
+        ('[repos."org/project.git"]', "without the .git suffix"),
         ("[", "Invalid"),
         ("[repos.other]\ntypo = true", "typo"),
         ('[defaults]\nmerge_method = "bad"', "merge_method"),

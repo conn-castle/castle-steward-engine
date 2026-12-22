@@ -51,7 +51,12 @@ from castle_steward_coding.tools import (
     TaskAssessment,
     TaskCheck,
 )
-from castle_steward_coding.worktree import github_origin, repository_name, require_distinct_branch
+from castle_steward_coding.worktree import (
+    github_origin,
+    is_github_repo,
+    repository_name,
+    require_distinct_branch,
+)
 from castle_steward_engine import (
     AgentSpec,
     AppendList,
@@ -196,9 +201,16 @@ class CodingConfigOverrides(BaseModel):
         return CodingConfig.model_validate(merged)
 
 
-_RepoKey = Annotated[
-    str, StringConstraints(pattern=r"^([^/\s]([^/]*[^/\s])?|[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+)$")
-]
+def _validate_repo_key(key: str) -> str:
+    if "/" in key:
+        if not is_github_repo(key):
+            raise ValueError("Use a GitHub owner/repo without the .git suffix")
+    elif not key or key != key.strip():
+        raise ValueError("Use a nonempty directory name without surrounding whitespace")
+    return key
+
+
+_RepoKey = Annotated[str, AfterValidator(_validate_repo_key)]
 
 
 class _CodingPolicies(BaseModel):

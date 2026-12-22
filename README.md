@@ -128,8 +128,8 @@ merge_method = "squash"
 allowed_skills.coder = ["playwright"]
 ```
 
-Use the GitHub `origin` owner/repo (case-insensitive) or the exact main checkout directory
-name, including for linked worktrees. Invalid `CodingConfigOverrides` or multiple matches fail setup.
+Use the GitHub `origin` owner/repo (case-insensitive, omit `.git`) or the exact main
+checkout directory name, including for linked worktrees. Invalid `CodingConfigOverrides` or multiple matches fail setup.
 Setup applies built-ins, `STEW_ENGINE_CODING_*`, `[defaults]`, the matching repo, then non-null
 `input.config` fields. Later values win. `allowed_skills` merges per role and `routing` replaces
 the full policy. Resumed jobs use the checkpointed `CodingConfig`.

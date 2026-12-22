@@ -52,13 +52,17 @@ def require_distinct_branch(branch_name: str, base_branch: str | None) -> None:
         raise ValueError(f"branch_name must differ from base_branch {base_branch!r}")
 
 
-def repository_name(checkout: Path, *, check: bool = True) -> str:
-    """Use Git's common directory so linked worktrees share the main checkout's name."""
-    proc = run_git(checkout, "rev-parse", "--path-format=absolute", "--git-common-dir", check=check)
-    if proc.returncode:
-        return ""
-    common = Path(proc.stdout.rstrip("\n")).resolve()
-    return common.parent.name if common.name == ".git" else common.name
+def repository_name(checkout: Path) -> str:
+    """Use the main checkout's name for all linked worktrees."""
+    return _primary_repo_root(checkout).name
+
+
+def is_github_repo(key: str) -> bool:
+    """Match an owner/repo identifier without the clone URL suffix."""
+    return (
+        not key.lower().endswith(".git")
+        and re.fullmatch(r"[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+", key) is not None
+    )
 
 
 def github_origin(checkout: Path) -> str | None:
@@ -66,10 +70,13 @@ def github_origin(checkout: Path) -> str | None:
     url = run_git(checkout, "config", "--get", "--default", "", "remote.origin.url").stdout
     match = re.fullmatch(
         r"(?:git@github\.com:|(?:https?|ssh|git)://(?:[^/@]+@)?github\.com(?::[0-9]+)?/)"
-        r"([a-z0-9-]+/[a-z0-9_.-]+?)(?:\.git)?/?",
+        r"(.+?)/?",
         url.strip().casefold(),
     )
-    return match[1] if match else None
+    if not match:
+        return None
+    key = match[1].removesuffix(".git")
+    return key if is_github_repo(key) else None
 
 
 def _is_linked_worktree(checkout: Path) -> bool:
