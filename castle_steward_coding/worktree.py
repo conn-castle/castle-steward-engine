@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import os
+import re
 import time
 from collections.abc import Callable, Iterator
 from functools import lru_cache
@@ -49,6 +50,33 @@ def validate_base_branch(branch: str) -> str:
 def require_distinct_branch(branch_name: str, base_branch: str | None) -> None:
     if branch_name == base_branch:
         raise ValueError(f"branch_name must differ from base_branch {base_branch!r}")
+
+
+def repository_name(checkout: Path, *, check: bool = True) -> str:
+    """Use Git's common directory so linked worktrees share the main checkout's name."""
+    if not check and not checkout.is_dir():
+        return ""
+    proc = run_git(checkout, "rev-parse", "--path-format=absolute", "--git-common-dir", check=check)
+    if proc.returncode:
+        return ""
+    common = Path(proc.stdout.rstrip("\n")).resolve()
+    return common.parent.name if common.name == ".git" else common.name
+
+
+def github_origin(checkout: Path) -> str | None:
+    """Read the GitHub owner/repo locally, without exposing credentials in URLs."""
+    proc = run_git(checkout, "config", "--get", "remote.origin.url", check=False)
+    if proc.returncode == 1:
+        return None
+    if proc.returncode:
+        raise GitHubError(f"Cannot read origin for {checkout}: {proc.stderr.strip()}")
+    match = re.fullmatch(
+        r"(?:git@github\.com:|(?:https?|ssh|git)://(?:[^/@]+@)?github\.com(?::[0-9]+)?/)"
+        r"([a-z0-9-]+/[a-z0-9_.-]+?)(?:\.git)?/?",
+        proc.stdout.strip(),
+        re.IGNORECASE,
+    )
+    return match[1] if match else None
 
 
 def _is_linked_worktree(checkout: Path) -> bool:

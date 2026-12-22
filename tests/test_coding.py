@@ -1069,6 +1069,60 @@ def test_pr_feedback_direct_ship_and_bounded_fix_decision(
         assert len({c.handle for c in orch_calls}) == len(orch_calls)
 
 
+def test_repository_policies(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    checkout = _init_worktree(tmp_path)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("STEW_ENGINE_CODING_ALLOW_UNATTENDED_MERGE", "true")
+    path = tmp_path / "castle-steward-engine/coding-policies.toml"
+    assert CodingSettings().repository_config(checkout).allow_unattended_merge
+    path.parent.mkdir()
+    path.write_text("""
+[defaults]
+allow_unattended_merge = false
+merge_method = "merge"
+allowed_skills = {coder = ["lint"], reviewer = ["test"]}
+[repos.repo-main]
+merge_method = "squash"
+require_human_code_review = true
+allowed_skills.coder = ["build"]
+""")
+    job = Mock()
+    job.agent_layer_inspect.return_value = fake_inspect("build")
+    job.available_agents.return_value = _AGENTS_WITH_SKILLS
+    job.agent_quota.return_value = QuotaSnapshot()
+    state = CodeState(
+        input=CodeInput(
+            task="t",
+            checkout=checkout,
+            config=CodingConfigOverrides(
+                require_human_code_review=False, allowed_skills={"reviewer": None}
+            ),
+        )
+    )
+    cfg = coding_code.step_resolve_code_setup(state, job)["setup"].config
+    assert not cfg.allow_unattended_merge and not cfg.require_human_code_review
+    assert cfg.merge_method == "squash"
+    assert cfg.allowed_skills == RoleSkills(coder=("build",), reviewer=None)
+
+    _git(checkout, "remote", "add", "origin", "git@github.com:Org/Project.git")
+    path = tmp_path / "custom.toml"
+    monkeypatch.setenv("STEW_ENGINE_CODING_POLICY_FILE", str(path))
+    with pytest.raises(FileNotFoundError, match=r"custom\.toml"):
+        CodingSettings().repository_config(checkout)
+    remote = '[repos."org/project"]\nrequire_human_code_review = true\n'
+    path.write_text(remote)
+    assert CodingSettings().repository_config(checkout).require_human_code_review
+    for invalid, error in [
+        ("[", "Invalid"),
+        ("[repos.other]\ntypo = true", "typo"),
+        ('[defaults]\nmerge_method = "bad"', "merge_method"),
+        (remote + "[repos.repo-main]", "Ambiguous"),
+    ]:
+        path.write_text(invalid)
+        with pytest.raises(ValueError, match=error):
+            CodingSettings().repository_config(checkout)
+
+
 def test_settings_env_checkpoint_immunity_max_repairs_zero_and_bounded_readiness(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1157,7 +1211,8 @@ def test_settings_env_checkpoint_immunity_max_repairs_zero_and_bounded_readiness
         assert st.state is not None
         assert cast(dict[str, Any], st.state)["retries"]["auto_resolutions"] == 0
 
-        # Mutating env vars mid-run must NOT alter checkpointed state.setup.config
+        # A missing required policy and changed settings must not affect a resumed job.
+        monkeypatch.setenv("STEW_ENGINE_CODING_POLICY_FILE", str(tmp_path / "missing.toml"))
         monkeypatch.setenv("STEW_ENGINE_CODING_ALLOW_UNATTENDED_MERGE", "false")
         monkeypatch.setenv("STEW_ENGINE_CODING_MAX_AUTO_RESOLUTIONS", "99")
         monkeypatch.setenv("STEW_ENGINE_CODING_MAX_READINESS_RETRIES", "99")

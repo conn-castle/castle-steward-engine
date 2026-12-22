@@ -114,12 +114,30 @@ stew-engine rollback
 
 ## Coding Workflow Configuration & Routing
 
-- **Environment defaults & partial per-job overrides:** `CodingSettings` reads `STEW_ENGINE_CODING_*`
-  environment variables (e.g., `STEW_ENGINE_CODING_ALLOW_UNATTENDED_MERGE`,
-  `STEW_ENGINE_CODING_MAX_AUTO_RESOLUTIONS`) once in `resolve_setup` / `resolve_ship_setup`, merges
-  any non-`None` fields from per-job `input.config` (`CodingConfigOverrides`) on top of those
-  defaults (`allowed_skills` merges per role, where explicit `null` loads all repository skills
-  for that role; `routing` replaces the full `RoutingPolicy`), and checkpoints the resolved `CodingConfig` on the job.
+For CLI and HTTP jobs, `code`, `code-and-ship`, and `ship` read an optional
+`$XDG_CONFIG_HOME/castle-steward-engine/coding-policies.toml` (under `~/.config` if
+`XDG_CONFIG_HOME` is unset). Set `STEW_ENGINE_CODING_POLICY_FILE` to require a different file.
+
+```toml
+[defaults]
+require_human_code_review = true
+allowed_skills.reviewer = ["lint"]
+
+[repos."owner/project"]
+allow_unattended_merge = true
+merge_method = "squash"
+allowed_skills.coder = ["playwright"]
+```
+
+Use the GitHub `origin` owner/repo (case-insensitive) or the exact main checkout directory
+name, e.g. `[repos.my-project]`. Linked worktrees share that name. Multiple matches, malformed
+TOML, unknown fields, or invalid values fail setup. Both sections accept `CodingConfigOverrides`.
+
+Setup applies `CodingSettings` (built-ins then `STEW_ENGINE_CODING_*` environment variables),
+`[defaults]`, the matching repository, then non-null `input.config` fields. Later values win.
+`allowed_skills` merges per role (job JSON `null` for a role loads all skills, `[]` disables them).
+`routing` replaces the full policy. Resumed jobs use the checkpointed `CodingConfig`.
+
 - **Upgrading routing configuration:** Remove retired keys (`profiles.grok`, `profiles.sol_high`,
   `profiles.sol_xhigh`, `profiles.carbon_high`, `low_grok_max_ratio`, `low_codex_min_ratio`) from
   `STEW_ENGINE_CODING_ROUTING` JSON and any per-job `input.config.routing` overrides (Codex profiles

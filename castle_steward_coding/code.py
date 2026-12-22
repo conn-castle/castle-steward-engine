@@ -112,11 +112,11 @@ def checked_available_agents(
 def _resolve_config(
     state: models.CodeState | models.ShipStateBase, job: JobInfo
 ) -> tuple[Path, models.CodingConfig, dict[str, AvailableAgent]]:
-    base_config = models.CodingSettings().to_config()
+    checkout = github.verify_checkout_root(state.input.checkout)
+    base_config = models.CodingSettings().repository_config(checkout)
     config = (
         state.input.config.apply_to(base_config) if state.input.config is not None else base_config
     )
-    checkout = github.verify_checkout_root(state.input.checkout)
     if isinstance(state, models.ShipState):
         worktree.require_safe_worktree(checkout)
         job.claim_target_path(checkout)

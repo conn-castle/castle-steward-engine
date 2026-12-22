@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import tomllib
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from enum import StrEnum
@@ -49,7 +51,7 @@ from castle_steward_coding.tools import (
     TaskAssessment,
     TaskCheck,
 )
-from castle_steward_coding.worktree import require_distinct_branch
+from castle_steward_coding.worktree import github_origin, repository_name, require_distinct_branch
 from castle_steward_engine import (
     AgentSpec,
     AppendList,
@@ -149,7 +151,7 @@ class CodingConfig(BaseModel):
 
 
 class CodingConfigOverrides(BaseModel):
-    """Partial per-job overrides merged onto `CodingSettings` defaults during setup."""
+    """Partial policy or per-job overrides applied during setup."""
 
     model_config = _STATE_MODEL_CONFIG
 
@@ -194,6 +196,34 @@ class CodingConfigOverrides(BaseModel):
         return CodingConfig.model_validate(merged)
 
 
+class _CodingPolicies(BaseModel):
+    model_config = _STATE_MODEL_CONFIG
+
+    defaults: CodingConfigOverrides = Field(default_factory=CodingConfigOverrides)
+    repos: dict[
+        Annotated[
+            str,
+            StringConstraints(pattern=r"^([^/\s]([^/]*[^/\s])?|[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+)$"),
+        ],
+        CodingConfigOverrides,
+    ] = Field(default_factory=dict)
+
+    def apply_to(self, checkout: Path, base: CodingConfig) -> CodingConfig:
+        config = self.defaults.apply_to(base)
+        if not self.repos:
+            return config
+        name = repository_name(checkout)
+        origin = github_origin(checkout)
+        matches = [
+            key
+            for key in self.repos
+            if key == name or (origin and key.casefold() == origin.casefold())
+        ]
+        if len(matches) > 1:
+            raise ValueError(f"Ambiguous repository policies for {checkout}: {matches}")
+        return self.repos[matches[0]].apply_to(config) if matches else config
+
+
 class CodingSettings(BaseSettings, CodingConfig):
     """Environment-backed loader (`STEW_ENGINE_CODING_*`) for default `CodingConfig`.
 
@@ -202,6 +232,28 @@ class CodingSettings(BaseSettings, CodingConfig):
     """
 
     model_config = SettingsConfigDict(env_prefix="STEW_ENGINE_CODING_", extra="forbid", frozen=True)
+
+    policy_file: Path | None = Field(default=None, exclude=True)
+
+    def repository_config(self, checkout: Path) -> CodingConfig:
+        """Apply user defaults and the matching repository policy before job overrides."""
+        base = self.to_config()
+        path = self.policy_file
+        if path is None:
+            root = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+            path = root / "castle-steward-engine" / "coding-policies.toml"
+        try:
+            source = path.expanduser().open("rb")
+        except FileNotFoundError:
+            if self.policy_file is None:
+                return base
+            raise
+        try:
+            with source:
+                policies = _CodingPolicies.model_validate(tomllib.load(source))
+            return policies.apply_to(checkout, base)
+        except ValueError as exc:
+            raise ValueError(f"Invalid coding policy {path}: {exc}") from exc
 
     def to_config(self) -> CodingConfig:
         """Convert loaded settings into a plain frozen `CodingConfig` model."""
@@ -296,7 +348,7 @@ class RunSetup(BaseModel):
 
     model_config = _STATE_MODEL_CONFIG
 
-    # Resolved runtime config snapshot (CodingSettings + input.config overrides)
+    # Resolved runtime config snapshot (settings + policy + input.config overrides)
     config: CodingConfig
     orchestrator: AgentSpec  # Resolved agent for coordinate, human follow-up triage, and merge_gate
 
