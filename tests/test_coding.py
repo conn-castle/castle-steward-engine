@@ -107,7 +107,6 @@ from castle_steward_engine import (
     AgentSpec,
     AvailableAgent,
     DetailSection,
-    DispatchAgentOption,
     DispatchOptions,
     Engine,
     JobStateError,
@@ -125,7 +124,6 @@ from castle_steward_engine.testing import (
     FakeAgentLayer,
     FakeTurnContext,
     FakeTurnOutcome,
-    fake_options,
 )
 from tests.conftest import commit as _commit
 from tests.conftest import fake_inspect, priced_agent
@@ -543,7 +541,19 @@ def test_setup_filters_session_mcp_and_idempotent_already_merged_replay(
             patch.setattr(coding_retrospective, "RATERS", (("extra", rater),))
             with pytest.raises(ValueError, match="muse/openai/muse-wonder"):
                 eng.run(eng.start("code-and-ship", _base_input(repo)).job_id)
-    assert al.calls == []
+        approval_error = r'approvals.mode = "all".*mode = "yolo".*approvals.*config.toml.*al sync'
+        for mode, ready, error in (
+            ("all", True, approval_error),
+            ("yolo", False, "trust missing.*trust checkout"),
+        ):
+            trust = ReadinessOption(ready=ready, reason="trust missing", fix="trust checkout")
+            al.discovery = DispatchOptions(
+                approvals_mode=mode, available_agents={}, linked_worktree_trust={"codex": trust}
+            )
+            with pytest.raises(ValueError, match=error) as exc:
+                eng.run(eng.start("code", _base_input(repo)).job_id)
+            assert str(repo) in str(exc.value)
+    assert al.calls == [] and not (repo / ".agent-layer/worktrees").exists()
 
     unignored = _init_worktree(tmp_path, "unignored", gitignore_path=None)
     # Missing Codex and disabled Muse need no pricing, even for shipping.
@@ -3334,28 +3344,6 @@ def test_agent_layer_preflight(tmp_path: Path) -> None:
         assert not al.calls
 
 
-@pytest.mark.parametrize(
-    ("mode", "ready", "error"),
-    [
-        ("all", True, r'approvals.mode = "all".*mode = "yolo".*approvals.*config.toml.*al sync'),
-        ("yolo", False, "trust missing.*trust checkout"),
-    ],
-)
-def test_dispatch_preflight(tmp_path: Path, mode: str, ready: bool, error: str) -> None:
-    repo = _init_repo(tmp_path)
-    al = _fake_al(Mock())
-    trust = ReadinessOption(ready=ready, reason="trust missing", fix="trust checkout")
-    codex = DispatchAgentOption(agent="codex", available=False, linked_worktree_trust=trust)
-    al.discovery = DispatchOptions(approvals_mode=mode, agents=(codex,))
-    with (
-        Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng,
-        pytest.raises(ValueError, match=error) as exc,
-    ):
-        eng.run(eng.start("code", _base_input(repo)).job_id)
-    assert str(repo) in str(exc.value)
-    assert not al.calls and not (repo / ".agent-layer/worktrees").exists()
-
-
 @pytest.mark.parametrize("ship", [False, True])
 def test_resolve_setup_requires_a_routable_team(tmp_path: Path, ship: bool) -> None:
     repo = _init_repo(tmp_path)
@@ -3370,13 +3358,10 @@ def test_resolve_setup_requires_a_routable_team(tmp_path: Path, ship: bool) -> N
     job.agent_layer_inspect.return_value = fake_inspect()
     agents = {n: a for n, a in _AGENTS_WITH_SKILLS.items() if n != "muse"}
     ready = ReadinessOption(ready=True)
-    job.dispatch_options.return_value = DispatchOptions(
-        approvals_mode="yolo",
-        agents=tuple(
-            a.model_copy(update={"linked_worktree_trust": ready}) if a.agent == "codex" else a
-            for a in fake_options(agents).agents
-        ),
+    options = DispatchOptions(
+        approvals_mode="yolo", available_agents=agents, linked_worktree_trust={"codex": ready}
     )
+    job.dispatch_options.return_value = options
     blocked = QuotaReading(blocked=True, status="unavailable", reason="missing_credentials")
     job.agent_quota.return_value = QuotaSnapshot(by_agent={"antigravity": blocked})
     with pytest.raises(
@@ -3400,7 +3385,7 @@ def test_resolve_setup_requires_a_routable_team(tmp_path: Path, ship: bool) -> N
     assert resolve(state, job)["assignment"].reviewers[1].agent.model == carbon["model"]
 
     # Only high difficulty picks Claude, leaving two skill-capable reviewers.
-    agents["claude"] = _AGENTS_WITHOUT_SKILLS["claude"]
+    options.available_agents["claude"] = _AGENTS_WITHOUT_SKILLS["claude"]
     job.agent_quota.return_value = _quota_snap(claude=(False, 0.1))
     state = state_type.model_validate(
         {"input": _base_input(repo, config={"allowed_skills": {"coder": None}})}

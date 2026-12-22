@@ -40,7 +40,6 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from castle_steward_engine.agent_layer import (
     DEFAULT_AGENT_LAYER_EXECUTABLE,
     AgentLayer,
-    AgentLayerClient,
 )
 from castle_steward_engine.dispatch_api import (
     DispatchOriginGuardMiddleware,
@@ -665,7 +664,7 @@ def create_app(
     *,
     settings: ServeSettings,
     review_bridge: ReviewBridge | None = None,
-    dispatch_client: AgentLayerClient | None = None,
+    dispatch_client: AgentLayer | None = None,
     sse_replay_batch_size: int = _SSE_REPLAY_BATCH_SIZE,
 ) -> Starlette:
     """Construct the Starlette ASGI app backed by a running `Supervisor`."""

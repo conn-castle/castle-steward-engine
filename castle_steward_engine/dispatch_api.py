@@ -27,7 +27,7 @@ from starlette.routing import Route, get_route_path
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from castle_steward_engine.agent_layer import (
-    AgentLayerClient,
+    AgentLayer,
     DispatchOutput,
     DispatchResult,
     OutputArtifact,
@@ -206,7 +206,7 @@ def _post[M: _WorkdirRequest](
 
 
 def dispatch_routes(
-    client: AgentLayerClient, *, max_concurrent_waits: int = _MAX_CONCURRENT_WAITS
+    client: AgentLayer, *, max_concurrent_waits: int = _MAX_CONCURRENT_WAITS
 ) -> list[Route]:
     wait_limiter = CapacityLimiter(max_concurrent_waits)
 
@@ -248,7 +248,7 @@ def dispatch_routes(
         )
 
     return [
-        _post("options", _WorkdirRequest, lambda r: client.options(r.workdir)),
+        _post("options", _WorkdirRequest, lambda r: client.options_response(r.workdir)),
         _post("quota", _WorkdirRequest, lambda r: client.quota(r.workdir)),
         _post("reserve", DispatchReserveRequest, reserve),
         _post("start", DispatchStartRequest, start),

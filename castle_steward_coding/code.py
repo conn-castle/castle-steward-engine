@@ -106,20 +106,16 @@ def checked_available_agents(
 ) -> dict[str, AvailableAgent]:
     _require_agent_layer_setup(checkout, job.agent_layer_inspect(checkout), config.allowed_skills)
     options = job.dispatch_options(checkout)
-    if options.approvals_mode is not None and options.approvals_mode != "yolo":
+    if options.approvals_mode not in (None, "yolo"):
         raise ValueError(
             f'Preflight failed in {checkout}: approvals.mode = "{options.approvals_mode}". '
             'Set mode = "yolo" under [approvals] in .agent-layer/config.toml and run al sync.'
         )
-    if uses_codex:
-        for agent in options.agents:
-            trust = agent.linked_worktree_trust
-            if agent.agent == "codex" and trust is not None and not trust.ready:
-                details = " ".join(part for part in (trust.reason, trust.fix) if part)
-                raise ValueError(
-                    f"Codex linked worktree trust required in {checkout}. {details}".rstrip()
-                )
-    return options.available_agents()
+    trust = options.linked_worktree_trust.get("codex")
+    if uses_codex and trust is not None and not trust.ready:
+        details = " ".join(part for part in (trust.reason, trust.fix) if part)
+        raise ValueError(f"Codex linked worktree trust required in {checkout}. {details}".rstrip())
+    return options.available_agents
 
 
 def _resolve_config(
@@ -135,22 +131,17 @@ def _resolve_config(
         job.claim_target_path(checkout)
         job.sync_worktree_if_unsynced(checkout)
     # Check every potential selection before quota routing or best-effort evaluation.
-    profiles = () if state.is_manual_setup() else config.routing.profiles
-    raters = retrospective.RATERS if isinstance(state, models.ShipStateBase) else ()
-    providers = {spec.agent for _, spec in (*profiles, *raters)}
     manual = state.input.manual_setup if isinstance(state.input, models.CodeInput) else None
+    profiles = () if manual else config.routing.profiles
+    raters = retrospective.RATERS if isinstance(state, models.ShipStateBase) else ()
+    candidates: list[AgentSpec | None] = [spec for _, spec in (*profiles, *raters)]
     if manual:
-        providers.update(
-            config.routing.profiles.entry(name)[1].agent for name in routing.GATEKEEPER_PAIR
-        )
-        providers.update(
-            spec.agent
-            for spec in (manual.orchestrator, manual.coder, manual.simplifier, *manual.reviewers)
-            if spec
-        )
-    elif orchestrator := state.input.orchestrator or config.orchestrator:
-        providers.add(orchestrator.agent)
-    available = checked_available_agents(checkout, job, config, uses_codex="codex" in providers)
+        candidates.extend(config.routing.profiles.entry(n)[1] for n in routing.GATEKEEPER_PAIR)
+        candidates.extend((manual.orchestrator, manual.coder, manual.simplifier, *manual.reviewers))
+    else:
+        candidates.append(state.input.orchestrator or config.orchestrator)
+    uses_codex = any(spec.agent == "codex" for spec in candidates if spec)
+    available = checked_available_agents(checkout, job, config, uses_codex=uses_codex)
     for _, spec in (*profiles, *raters):
         agent = available.get(spec.agent)
         if agent is not None and agent.session_mcp:
