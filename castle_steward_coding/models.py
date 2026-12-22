@@ -47,6 +47,7 @@ from castle_steward_coding.tools import (
     HumanFollowUpTriage,
     MergeGateDecision,
     TaskAssessment,
+    TaskCheck,
 )
 from castle_steward_coding.worktree import require_distinct_branch
 from castle_steward_engine import (
@@ -825,6 +826,7 @@ class CodeStateBase(WorkflowState):
 
     input: _TaskInput
     coordination: TaskAssessment | None = None  # Difficulty, rationale, and branch name
+    task_check: TaskCheck | None = None  # Pre-implementation check (high difficulty only)
 
     def simplify_retry_notes(self) -> list[str]:
         return [

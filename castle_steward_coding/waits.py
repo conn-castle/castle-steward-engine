@@ -298,6 +298,64 @@ def _format_timeout_duration(seconds: float) -> str:
     return f"{total} second" if total == 1 else f"{total} seconds"
 
 
+def ask_task_check(state: models.CodeStateBase) -> waits.QuestionsWait:
+    """Pause when the pre-implementation task check flags a high-difficulty brief."""
+    check = state.task_check
+    assert check is not None and check.summary is not None
+    context = "\n\n".join(
+        (
+            f"**Task check concerns**\n\n{check.summary}",
+            (
+                "**Strongly recommended: stop this job and start over.** "
+                "Overriding a flagged brief risks building a bloated, tangled, or wrong "
+                "implementation that is far harder to unwind afterward. Stopping now leaves the "
+                "repository untouched so you can tighten or split the brief and launch a clean job."
+            ),
+        )
+    )
+    meta: tuple[str, ...] = (
+        (f"difficulty: {state.coordination.difficulty}", state.coordination.branch_name)
+        if state.coordination is not None
+        else ()
+    )
+    return waits.QuestionsWait(
+        questions=(
+            waits.Question(
+                prompt=(
+                    "The task check flagged this brief before implementation. "
+                    "How should the Engine proceed?"
+                ),
+                allow_other=False,
+                options=(
+                    waits.Option(
+                        id="stop",
+                        label="Stop job and start over (strongly recommended)",
+                        note=waits.NotePolicy.NONE,
+                    ),
+                    waits.Option(
+                        id="proceed",
+                        label="Override warning and proceed anyway",
+                        note=waits.NotePolicy.NONE,
+                    ),
+                ),
+            ),
+        ),
+        context=context,
+        badge=waits.WaitBadge(label="Task Check", tone="warning"),
+        meta=meta,
+        is_escalation=True,
+        version="task-check:1",
+    )
+
+
+def on_task_check(state: models.CodeStateBase, reply: waits.QuestionsReply) -> dict[str, Any]:
+    """Record the human override for a flagged task check."""
+    assert state.task_check is not None
+    if reply.answers[0].choice == "proceed":
+        return {"task_check": models.validated_replace(state.task_check, proceed=True)}
+    return {}
+
+
 def ask_code_review_stuck(state: models.WorkflowState) -> waits.QuestionsWait:
     """Prompt the human when local code review hits its round limit."""
     rev = state.current_revision

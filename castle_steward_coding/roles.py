@@ -42,6 +42,7 @@ ORCHESTRATOR = Role(
     name="orchestrator",
     tools={
         "submit_assessment": tools.TaskAssessment,
+        "submit_task_check": tools.TaskCheck,
         "submit_human_follow_up_triage": tools.HumanFollowUpTriage,
         "submit_gate_decision": tools.MergeGateDecision,
     },

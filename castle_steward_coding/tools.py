@@ -125,6 +125,31 @@ class TaskAssessment(BaseModel):
         return self
 
 
+class TaskCheck(BaseModel):
+    """Submit whether a high-difficulty task should proceed or pause for human confirmation."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    proceed: StrictBool = Field(
+        description=(
+            "True to proceed with implementation; false to pause and escalate concerns to the user."
+        )
+    )
+    summary: NonBlankStr | None = Field(
+        default=None,
+        description=(
+            "Concise, plain-English explanation of what is wrong and how to re-scope "
+            "(required when proceed is false; omit when proceed is true)."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _require_summary_when_blocked(self) -> Self:
+        if not self.proceed and self.summary is None:
+            raise ValueError("summary is required when proceed is false")
+        return self
+
+
 class CodeReviewFindings(BaseModel):
     """Submit your code review verdict with blocking and optional non-blocking findings."""
 

@@ -100,6 +100,7 @@ from castle_steward_coding.tools import (
     PrCommentResponse,
     PrResolutionSubmission,
     ReviewResponseSubmission,
+    TaskCheck,
 )
 from castle_steward_engine import (
     AgentLayerError,
@@ -223,6 +224,8 @@ def _make_coding_handler(
                     "branch_name": branch_name,
                 },
             )
+        elif key == "submit_task_check":
+            ctx.call_tool(key, {"proceed": True})
         elif key == "commit":
             commits += 1
             _commit(ctx.workdir, commit_file, f"v = {commits}\n", f"c{commits}")
@@ -5938,3 +5941,66 @@ def test_idle_pending_status_settles_to_merge_gate(
     assert sum(delays) == 60
     assert seen[:3] == ["submit_gate_decision", "submit_pr_resolution", "submit_gate_decision"]
     assert json.loads(gh.read_text())["state"] == "MERGED"
+
+
+def test_task_checker_high_only_continuation_and_override(tmp_path: Path) -> None:
+    with pytest.raises(ValidationError, match="summary is required"):
+        TaskCheck(proceed=False)
+    assert TaskCheck(proceed=True).summary is None
+
+    # medium skips check_task completely.
+    repo_med = _init_worktree(tmp_path, "tc-med")
+    al_med = _fake_al(_make_coding_handler(repo_med, difficulty="medium"))
+    with Engine(state_dir=tmp_path / "st-med", agent_layer=al_med, workflows=_WORKFLOWS) as eng:
+        jid = eng.start("code", _base_input(repo_med)).job_id
+        assert eng.run(jid).phase == "completed"
+    assert not any(c.expects_tool == "submit_task_check" for c in al_med.calls)
+
+    # high + proceed=True continues the coordinate session and finishes without pausing.
+    repo_ok = _init_worktree(tmp_path, "tc-ok")
+    al_ok = _fake_al(_make_coding_handler(repo_ok, difficulty="high"))
+    with Engine(state_dir=tmp_path / "st-ok", agent_layer=al_ok, workflows=_WORKFLOWS) as eng:
+        jid = eng.start("code", _base_input(repo_ok)).job_id
+        assert eng.run(jid).phase == "completed"
+    coord, check = (
+        next(c for c in al_ok.calls if c.expects_tool == t)
+        for t in ("submit_assessment", "submit_task_check")
+    )
+    assert check.is_continue and check.handle == coord.handle
+    assert "at least two of the following" in check.prompt
+
+    # high + proceed=False pauses before creating a worktree; stop ends cleanly, proceed overrides.
+    summary = "Brief bundles two unrelated changes; split it."
+    for choice, expect_implement in (("stop", False), ("proceed", True)):
+        repo, _ = _init_repo_with_origin(tmp_path, f"tc-{choice}")
+        al = _fake_al(
+            _make_coding_handler(
+                repo,
+                difficulty="high",
+                overrides={
+                    "submit_task_check": lambda c: c.call_tool(
+                        "submit_task_check", {"proceed": False, "summary": summary}
+                    )
+                },
+            )
+        )
+        with Engine(
+            state_dir=tmp_path / f"st-{choice}", agent_layer=al, workflows=_WORKFLOWS
+        ) as eng:
+            jid = eng.start("code", _base_input(repo)).job_id
+            paused = eng.run(jid)
+            assert paused.phase == "waiting" and len(paused.pending_waits) == 1
+            assert cast(dict[str, Any], paused.state).get("worktree") is None
+            wait = paused.pending_waits[0].wait
+            assert isinstance(wait, waits.QuestionsWait) and wait.is_escalation
+            assert wait.badge == waits.WaitBadge(label="Task Check", tone="warning")
+            assert wait.context is not None and summary in wait.context
+            assert "stop this job and start over" in wait.context.lower()
+            assert [o.id for o in wait.questions[0].options] == ["stop", "proceed"]
+            eng.reply(jid, paused.pending_waits[0].wait_id, {"answers": [{"choice": choice}]})
+            done = eng.run(jid)
+            assert done.phase == "completed"
+            assert (
+                cast(dict[str, Any], done.state).get("worktree") is not None
+            ) is expect_implement
+            assert any(c.expects_check == "commit" for c in al.calls) is expect_implement

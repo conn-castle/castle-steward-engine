@@ -28,6 +28,7 @@ from castle_steward_coding.roles import (
     setup_of,
 )
 from castle_steward_engine import (
+    END,
     AgentLayerInspect,
     AgentSpec,
     AvailableAgent,
@@ -477,6 +478,43 @@ def _route_setup(state: models.CodeStateBase) -> str:
     return "manual" if state.is_manual_setup() else "auto"
 
 
+def _add_task_check[S: models.CodeStateBase](g: Graph[S], *, after: str) -> None:
+    g.agent(
+        "check_task",
+        role=ORCHESTRATOR,
+        expects=tools.TaskCheck,
+        ask=lambda s: Turn(
+            session="orchestrator:coordinate",
+            prompt=prompts.task_check_prompt(),
+            agent=setup_of(s).orchestrator,
+            workdir=s.input.checkout,
+            allowed_skills=setup_of(s).config.allowed_skills.orchestrator,
+        ),
+        then=lambda _s, r: {"task_check": r},
+        summary=summaries.task_check,
+    )
+    g.wait(
+        "confirm_task_check",
+        ask=coding_waits.ask_task_check,
+        then=coding_waits.on_task_check,
+    )
+    g.branch(
+        "coordinate",
+        lambda s: "check" if s.coordination and s.coordination.difficulty == "high" else "proceed",
+        {"check": "check_task", "proceed": after},
+    )
+    g.branch(
+        "check_task",
+        lambda s: "proceed" if s.task_check and s.task_check.proceed else "confirm",
+        {"proceed": after, "confirm": "confirm_task_check"},
+    )
+    g.branch(
+        "confirm_task_check",
+        lambda s: "proceed" if s.task_check and s.task_check.proceed else "stop",
+        {"proceed": after, "stop": END},
+    )
+
+
 def add_code_stage[S: models.CodeStateBase](
     g: Graph[S],
     *,
@@ -486,6 +524,7 @@ def add_code_stage[S: models.CodeStateBase](
     assign_agents: Callable[[S, JobInfo], dict[str, Any]],
     allow_reviewer_fallback: bool = True,
     enable_simplify: bool = True,
+    enable_task_check: bool = True,
     safe_worktree: bool = True,
     require_mirror: bool = False,
 ) -> None:
@@ -559,17 +598,20 @@ def add_code_stage[S: models.CodeStateBase](
         )
 
     g.entry("resolve_setup")
+    after_coordinate = "prepare_worktree" if safe_worktree else "assign_agents"
     if safe_worktree:
         g.branch(
             "resolve_setup", _route_setup, {"auto": "coordinate", "manual": "prepare_worktree"}
         )
-        g.edge("coordinate", "prepare_worktree")
         g.branch(
             "prepare_worktree", _route_setup, {"auto": "assign_agents", "manual": "record_baseline"}
         )
     else:
         g.edge("resolve_setup", "coordinate")
-        g.edge("coordinate", "assign_agents")
+    if enable_task_check:
+        _add_task_check(g, after=after_coordinate)
+    else:
+        g.edge("coordinate", after_coordinate)
     g.edge("assign_agents", "record_baseline")
     g.edge("record_baseline", "implement")
     g.edge("implement", "dispatch_code_review")

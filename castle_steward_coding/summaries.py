@@ -150,6 +150,13 @@ def coordinate(_state: models.CodeStateBase, result: tools.TaskAssessment) -> No
     return _summary(f"`{result.difficulty}`", f"`{result.branch_name}`", body=result.rationale)
 
 
+def task_check(_state: models.CodeStateBase, result: tools.TaskCheck) -> NodeSummary:
+    return _summary(
+        "**Proceed**" if result.proceed else "**Flagged**",
+        body=result.summary,
+    )
+
+
 def prepare_worktree(_state: models.CodeStateBase, update: dict[str, Any]) -> NodeSummary:
     return _summary(
         "created" if update["worktree_created"] else "reused",

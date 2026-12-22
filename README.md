@@ -10,7 +10,7 @@ points (`castle_steward_engine.workflows`).
   thin `al -q dispatch` client, per-session stdio MCP server (session files + completion checks;
   never touches SQLite), and `stew-engine` CLI. Never imports workflow packages.
 - `castle_steward_coding`: Declarative coding workflows registered via entry points: combined
-  `code-and-ship` (`resolve_setup -> coordinate -> assign_agents -> record_baseline -> implement ->
+  `code-and-ship` (`resolve_setup -> coordinate -> high-only check_task -> assign_agents -> record_baseline -> implement ->
   parallel review -> optional simplify_pass -> optional human code review -> ship -> merge gate ->
   exact-head merge -> verify -> cleanup`) alongside
   separately runnable `code` (local implementation, bounded code-review loop, optional
@@ -224,7 +224,8 @@ stew-engine rollback
   quota-usage model between `codex` / `gpt-6.3-astra` (`high`) and `antigravity` /
   `gemini-4-neon-high`; per-job `CodeInput.orchestrator` / `ShipInput.orchestrator` overrides
   `CodingConfig.orchestrator`.
-  Runs fresh sessions for `coordinate` (`submit_assessment`), `triage_human_follow_up`
+  Runs fresh sessions for `coordinate` (`submit_assessment`, continued into `check_task` via
+  `submit_task_check` on `high` difficulty), `triage_human_follow_up`
   (`submit_human_follow_up_triage`), and each `merge_gate` attempt (`submit_gate_decision`,
   including `escalate`).
 - **Pre-wait gatekeeper:** Agent-authored questions (`request_human_input`) and HTML reviews

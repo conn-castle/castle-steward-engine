@@ -160,6 +160,10 @@ def coordinate_prompt(state: CodeStateBase) -> str:
     return prompt
 
 
+def task_check_prompt() -> str:
+    return _render(tpl.TASK_CHECKER)
+
+
 def implement_prompt(state: CodeStateBase) -> str:
     return _render(tpl.IMPLEMENT, head=state.head, task=state.task_text)
 
