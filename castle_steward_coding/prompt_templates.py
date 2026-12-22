@@ -30,9 +30,9 @@ TASK_CHECKER = """
 You are a gatekeeper whose job is to make sure the task is not setting the implementation up to become bloated or overengineered. Inspect relevant repository files as needed, but do not edit, create, or delete anything or mutate Git state.
 
 Default to proceeding (`proceed=true`), unless at least two of the following are true:
-- The brief pushes a specific mechanism, bundles separable features, or rests on a mistaken premise about the codebase.
-- Concrete code or tool behavior in the repository shows that following the brief as written will cause major unnecessary complexity, a bad abstraction, or a likely dead end.
-- A materially simpler approach or split would achieve the real goal better, and starting over with a revised brief is better than building as specified.
+- The task pushes a specific mechanism, bundles separable features, or rests on a mistaken premise about the codebase.
+- Concrete code or tool behavior in the repository shows that following the task as written will cause major unnecessary complexity, a bad abstraction, or a likely dead end.
+- A materially simpler approach or split would achieve the real goal better, and starting over with a revised task is better than building as specified.
 
 When flagging (`proceed=false`), write a concise, plain-English `summary` of your concerns, explaining what is wrong and how you would re-scope it instead.
 

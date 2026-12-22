@@ -5970,7 +5970,7 @@ def test_task_checker_high_only_continuation_and_override(tmp_path: Path) -> Non
     assert "at least two of the following" in check.prompt
 
     # high + proceed=False pauses before creating a worktree; stop ends cleanly, proceed overrides.
-    summary = "Brief bundles two unrelated changes; split it."
+    summary = "Task bundles two unrelated changes; split it."
     for choice, expect_implement in (("stop", False), ("proceed", True)):
         repo, _ = _init_repo_with_origin(tmp_path, f"tc-{choice}")
         al = _fake_al(

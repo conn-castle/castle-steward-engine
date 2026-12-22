@@ -299,7 +299,7 @@ def _format_timeout_duration(seconds: float) -> str:
 
 
 def ask_task_check(state: models.CodeStateBase) -> waits.QuestionsWait:
-    """Pause when the pre-implementation task check flags a high-difficulty brief."""
+    """Pause when the pre-implementation task check flags a high-difficulty task."""
     check = state.task_check
     assert check is not None and check.summary is not None
     context = "\n\n".join(
@@ -307,9 +307,9 @@ def ask_task_check(state: models.CodeStateBase) -> waits.QuestionsWait:
             f"**Task check concerns**\n\n{check.summary}",
             (
                 "**Strongly recommended: stop this job and start over.** "
-                "Overriding a flagged brief risks building a bloated, tangled, or wrong "
+                "Overriding a flagged task risks building a bloated, tangled, or wrong "
                 "implementation that is far harder to unwind afterward. Stopping now leaves the "
-                "repository untouched so you can tighten or split the brief and launch a clean job."
+                "repository untouched so you can tighten or split the task and launch a clean job."
             ),
         )
     )
@@ -322,7 +322,7 @@ def ask_task_check(state: models.CodeStateBase) -> waits.QuestionsWait:
         questions=(
             waits.Question(
                 prompt=(
-                    "The task check flagged this brief before implementation. "
+                    "The task check flagged concerns before implementation. "
                     "How should the Engine proceed?"
                 ),
                 allow_other=False,
