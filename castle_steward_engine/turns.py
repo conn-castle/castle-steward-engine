@@ -61,33 +61,39 @@ def make_turn_key(task_id: str, turn_index: int) -> str:
     return f"{task_id}:{turn_index}"
 
 
-def _primary_checkout(workdir: Path) -> Path:
+def primary_checkout(workdir: Path) -> Path:
     """Return the primary checkout root for a linked Git worktree, else `workdir` unchanged."""
+    # These two variables would make Git list a different repository than the one at `workdir`.
     env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_COMMON_DIR")}
-    args = ("rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir")
     try:
         proc = subprocess.run(
-            ["git", "-C", str(workdir), *args],
+            ["git", "-C", str(workdir), "worktree", "list", "--porcelain", "-z"],
             env=env,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
             timeout=10.0,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError) as exc:
         logger.warning("Cannot resolve primary checkout for %s: %s", workdir, exc)
         return workdir
     if proc.returncode != 0:  # Not a Git repository, or the directory is gone.
         return workdir
-    git_dir, _, common_dir = proc.stdout.rstrip("\n").partition("\n")
-    common = Path(common_dir)
-    # A separate or bare Git directory does not identify a checkout.
-    return common.parent if git_dir != common_dir and common.name == ".git" else workdir
+    # Git always lists the main worktree first.
+    main, *linked = (record.split("\0") for record in proc.stdout.split("\0\0") if record)
+    primary = Path(main[0].removeprefix("worktree "))
+    current = workdir.resolve()
+    in_linked_worktree = any(
+        current.is_relative_to(Path(fields[0].removeprefix("worktree ")).resolve())
+        for fields in linked
+    )
+    # With --separate-git-dir Git lists the metadata directory, which has no `.git`.
+    is_checkout = "bare" not in main and (primary / ".git").exists()
+    return primary if in_linked_worktree and is_checkout else workdir
 
 
-def sign_in_guidance(agent: str, workdir: Path | None) -> str:
-    """Tell the human where to sign in to `agent`, preferring the primary checkout."""
-    where = f"in {_primary_checkout(workdir)}" if workdir is not None else "in this repository"
+def sign_in_guidance(agent: str, checkout: Path | None) -> str:
+    where = f"in {checkout}" if checkout is not None else "in this repository"
     return f"run `al {agent}` {where} to sign in"
 
 
@@ -776,7 +782,7 @@ def _wait_and_finalize(
     error_kind: ErrorKind | None = None
     if final_status != TurnTerminalStatus.COMPLETED:
         if outcome.auth_required:
-            guidance = sign_in_guidance(session.agent.agent, session.workdir_path)
+            guidance = sign_in_guidance(session.agent.agent, primary_checkout(session.workdir_path))
             failure_detail = f"{failure_detail} — {guidance}" if failure_detail else guidance
         error_kind = (
             ErrorKind.CANCELLED

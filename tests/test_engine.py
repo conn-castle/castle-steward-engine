@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 from dataclasses import replace
 from itertools import pairwise
@@ -59,6 +60,7 @@ from castle_steward_engine.testing import (
     FakeTurnOutcome,
     SimulatedCrash,
 )
+from castle_steward_engine.turns import primary_checkout
 from tests.conftest import (
     LEAD,
     SPEC,
@@ -69,6 +71,8 @@ from tests.conftest import (
     StepChoice,
     WorkItem,
     WorkResult,
+    git,
+    init_repo,
     init_worktree,
 )
 
@@ -1591,6 +1595,27 @@ def test_structured_warnings_and_turn_errors(tmp_path: Path, checkout: str) -> N
         assert job_failed[0].error_kind == ErrorKind.TURN_FAILED
         assert job_failed[0].provider == "codex"
         assert job_failed[0].al_invocation_id == failed_turns[0].al_invocation_id
+
+
+@pytest.mark.usefixtures("isolate_git_env")
+@pytest.mark.parametrize(
+    ("name", "setup", "resolves"),
+    [
+        pytest.param("line\nbreak", (), True, id="newline"),
+        pytest.param("bare", ("config", "core.bare", "true"), False, id="bare"),
+        pytest.param("sep", ("init", "--separate-git-dir", "../meta"), False, id="separate"),
+        pytest.param(os.fsdecode(b"\xff"), (), False, id="undecodable"),
+    ],
+)
+def test_primary_checkout_unusual_layouts(
+    tmp_path: Path, name: str, setup: tuple[str, ...], resolves: bool
+) -> None:
+    repo = init_repo(tmp_path, checkout_branch=None).rename(tmp_path / name)
+    linked = tmp_path / "linked"
+    if setup:
+        git(repo, *setup)
+    git(repo, "worktree", "add", str(linked))
+    assert primary_checkout(linked) == (repo if resolves else linked)
 
 
 def test_agent_on_failed_commits_validated_recovery_update(tmp_path: Path) -> None:

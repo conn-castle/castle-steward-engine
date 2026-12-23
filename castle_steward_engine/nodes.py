@@ -48,6 +48,7 @@ from castle_steward_engine.turns import (
     expected_turn_outcome,
     make_turn_key,
     mark_turn_failed,
+    primary_checkout,
     require_session,
     sign_in_guidance,
 )
@@ -77,6 +78,7 @@ from castle_steward_engine.workflow import (
 
 logger = logging.getLogger(__name__)
 _STEP_KEY = TypeAdapter(NonBlankStr)
+_SIGN_IN_STATUSES = ("credentials_unavailable", "login_expired")
 
 
 def _emit_job_warning(
@@ -110,48 +112,52 @@ def _emit_quota_warnings(
     context: RunContext, node_name: str, workdir: Path | None, snapshot: QuotaSnapshot
 ) -> None:
     target_dir = workdir or context.default_workdir
-    states = context.quota_warning_states
-    for agent, reading in sorted(snapshot.by_agent.items()):
-        state: QuotaWarningState
-        if reading.status is not None and reading.status != "ok":
-            state = ("unavailable", reading.status, reading.reason)
-        else:
-            state = ("blocked",) if reading.blocked else ("ok",)
-        if states.get(agent) == state:
-            continue
-
-        if state[0] == "unavailable":
-            _, status, reason = state
-            reason_suffix = f" ({reason})" if reason else ""
-            if status in ("credentials_unavailable", "login_expired"):
-                hint = f" — {sign_in_guidance(agent, target_dir)}"
+    needs_sign_in = any(r.status in _SIGN_IN_STATUSES for r in snapshot.by_agent.values())
+    # Run Git before taking the lock so parallel nodes do not wait on it.
+    sign_in_dir = primary_checkout(target_dir) if target_dir and needs_sign_in else target_dir
+    with context.quota_warning_lock:
+        states = context.quota_warning_states
+        for agent, reading in sorted(snapshot.by_agent.items()):
+            state: QuotaWarningState
+            if reading.status is not None and reading.status != "ok":
+                state = ("unavailable", reading.status, reading.reason)
             else:
-                hint = ""
-            _emit_job_warning(
-                context,
-                code="quota_unavailable",
-                message=f"{agent} quota {status}{reason_suffix}{hint}",
-                node=node_name,
-                provider=agent,
-                details={
-                    "status": status,
-                    **({"reason": reason} if reason else {}),
-                    **({"workdir": str(target_dir)} if target_dir is not None else {}),
-                },
-            )
-        elif state[0] == "blocked":
-            _emit_job_warning(
-                context,
-                code="quota_blocked",
-                message=(
-                    f"{agent} subscription quota reports blocked "
-                    "(model-specific overrides may still be eligible)"
-                ),
-                node=node_name,
-                provider=agent,
-                details={"blocked": True},
-            )
-        states[agent] = state
+                state = ("blocked",) if reading.blocked else ("ok",)
+            if states.get(agent) == state:
+                continue
+
+            if state[0] == "unavailable":
+                _, status, reason = state
+                reason_suffix = f" ({reason})" if reason else ""
+                if status in _SIGN_IN_STATUSES:
+                    hint = f" — {sign_in_guidance(agent, sign_in_dir)}"
+                else:
+                    hint = ""
+                _emit_job_warning(
+                    context,
+                    code="quota_unavailable",
+                    message=f"{agent} quota {status}{reason_suffix}{hint}",
+                    node=node_name,
+                    provider=agent,
+                    details={
+                        "status": status,
+                        **({"reason": reason} if reason else {}),
+                        **({"workdir": str(target_dir)} if target_dir is not None else {}),
+                    },
+                )
+            elif state[0] == "blocked":
+                _emit_job_warning(
+                    context,
+                    code="quota_blocked",
+                    message=(
+                        f"{agent} subscription quota reports blocked "
+                        "(model-specific overrides may still be eligible)"
+                    ),
+                    node=node_name,
+                    provider=agent,
+                    details={"blocked": True},
+                )
+            states[agent] = state
 
 
 def _node_summary(
@@ -206,8 +212,7 @@ def _job_info(runtime: Runtime[RunContext], node_name: str) -> JobInfo:
 
     def _quota_with_warnings(workdir: Path | None) -> QuotaSnapshot:
         snapshot = context.agent_layer.quota(workdir)
-        with context.quota_warning_lock:
-            _emit_quota_warnings(context, node_name, workdir, snapshot)
+        _emit_quota_warnings(context, node_name, workdir, snapshot)
         return snapshot
 
     return JobInfo(
