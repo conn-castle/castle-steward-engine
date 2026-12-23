@@ -118,7 +118,11 @@ def _refresh_pr(
             # Take one snapshot with normal GitHub retries, without polling pending CI.
             with _retry.stop_check.set(job.check_stop):
                 observed = github.pr_readiness(
-                    state.workdir, head, pr.number, expected_base=state.base_branch
+                    state.workdir,
+                    head,
+                    pr.number,
+                    expected_base=state.base_branch,
+                    registering=head not in seen_heads,
                 )
         else:
             observed = github.wait_for_readiness(
@@ -175,14 +179,16 @@ def _step_confirm_pr_ready(state: models.ShipStateBase, job: JobInfo) -> dict[st
         )
         comments = _fetch_pr_comments(state)
     gated.require_same_pr(live)
-    pr = pr.update_current(readiness=live)
     new_feedback = not frozenset(github.feedback_keys(state.pr_comments)).issuperset(
         github.feedback_keys(comments)
     )
     if not live.eligible or new_feedback:
-        reasons = live.reasons if not live.eligible else ("PR feedback changed since merge gate",)
+        reasons = (
+            *(live.reasons if not live.eligible else ()),
+            *(("PR feedback changed since merge gate",) if new_feedback else ()),
+        )
         return _merge_blocked(state, pr, reasons, comments=comments)
-    return {"pr": pr, "pr_comments": comments}
+    return {"pr_comments": comments}
 
 
 def _step_refresh_pr_comments(state: models.ShipStateBase, job: JobInfo) -> dict[str, Any]:
@@ -347,9 +353,9 @@ def _route_merge_gate(state: models.ShipStateBase) -> str:
         or state.open_required_pr_comments()
     ):
         return "resolve" if state.retries.auto_resolutions < cfg.max_auto_resolutions else "ask"
-    if attempt.verdict.decision == "request_human_approval":
-        return "ask"
-    return "merge" if cfg.allow_unattended_merge else "confirm"
+    if attempt.verdict.decision == "merge" and cfg.allow_unattended_merge:
+        return "merge"
+    return "confirm"
 
 
 def _route_confirm_pr_ready(state: models.ShipStateBase) -> str:
@@ -358,8 +364,6 @@ def _route_confirm_pr_ready(state: models.ShipStateBase) -> str:
         return "ask"
     if state.retries.readiness_checks > cfg.max_readiness_retries:
         return "ask"
-    if not _readiness(state).eligible:
-        return "check"
     if state.open_required_pr_comments():
         return "refresh" if state.retries.auto_resolutions < cfg.max_auto_resolutions else "ask"
     return "check"

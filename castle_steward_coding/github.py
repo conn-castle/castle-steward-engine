@@ -1305,22 +1305,37 @@ def _eval_readiness(
     )
 
 
-def _silent_check_suite_apps(checkout: Path, head: str) -> tuple[str, ...]:
-    """Return sorted app names for incomplete check suites with zero check runs."""
+def _fetch_check_suites(checkout: Path, head: str) -> tuple[_CheckSuite, ...]:
+    """Fetch commit check suites; warn and return empty on non-transient API errors."""
     endpoint = f"repos/{{owner}}/{{repo}}/commits/{quote(head, safe='')}/check-suites"
-    proc = _run_gh(checkout, "api", "--paginate", "--slurp", endpoint)
+    proc = _run_gh(checkout, "api", "--paginate", "--slurp", endpoint, check=False)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
+        logger.warning("Could not query check suites for %s: %s", short_sha(head), detail)
+        return ()
     pages = _parse_json(proc.stdout, _CHECK_SUITES_PAGES_ADAPTER, f"gh api {endpoint}")
+    return tuple(suite for page in pages for suite in page.check_suites)
+
+
+def _silent_apps(suites: Sequence[_CheckSuite]) -> tuple[str, ...]:
+    """Return sorted app names for incomplete check suites with zero check runs."""
     return tuple(
         sorted(
             {
                 ((suite.app.name or "").strip() if suite.app else "") or "unknown app"
-                for page in pages
-                for suite in page.check_suites
+                for suite in suites
                 if (suite.status or "").lower() != "completed"
                 and suite.latest_check_runs_count == 0
             }
         )
     )
+
+
+def _suites_ahead_of_rollup(suites: Sequence[_CheckSuite], view: _PrView) -> bool:
+    """Return True when check suites report runs that the earlier PR rollup may miss."""
+    return any(
+        (s.status or "").lower() != "completed" and s.latest_check_runs_count > 0 for s in suites
+    ) or sum(max(0, s.latest_check_runs_count) for s in suites) > len(view.statusCheckRollup or ())
 
 
 def _eval_pr_readiness(
@@ -1405,11 +1420,15 @@ def _poll_readiness(
     view = _view_pr(checkout, pr_number)
     require_pr_base(view.number, view.baseRefName, expected_base)
     live = view.state == "OPEN" and not view.isDraft and (view.headRefOid or "") == head
-    silent_apps = (
-        _silent_check_suite_apps(checkout, head)
-        if live and (registering or log_silent_on_close)
-        else ()
-    )
+    suites: tuple[_CheckSuite, ...] = ()
+    if live and (registering or log_silent_on_close):
+        try:
+            suites = _fetch_check_suites(checkout, head)
+        except GitHubError as exc:
+            if registering:
+                raise
+            logger.warning("Could not query check suites for PR #%s: %s", view.number, exc)
+    silent_apps = _silent_apps(suites)
     if not registering and silent_apps:
         logger.warning(
             "PR #%s check registration timed out without check runs from %s",
@@ -1420,6 +1439,12 @@ def _poll_readiness(
     readiness = _eval_pr_readiness(
         checkout, view, head, registering=registering, silent_apps=silent_apps
     )
+    if registering and live and not readiness.pending and _suites_ahead_of_rollup(suites, view):
+        view = _view_pr(checkout, pr_number)
+        require_pr_base(view.number, view.baseRefName, expected_base)
+        readiness = _eval_pr_readiness(
+            checkout, view, head, registering=registering, silent_apps=silent_apps
+        )
     return (
         readiness,
         _is_idle_pending_status(view, readiness) and not silent_apps,
