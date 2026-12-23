@@ -255,6 +255,24 @@ def test_lowest_ratio_pace_tiers(
     assert lowest_ratio(pair, available=_available(), quota=quota) == pair[winner]
 
 
+@pytest.mark.parametrize(
+    ("other", "winner"),
+    [
+        (QuotaReading(status="ok", pace_ratio=0.5), 1),
+        (QuotaReading(status="ok"), 1),
+        (QuotaReading(status="ok", pace_ratio=1.5), 1),
+        (QuotaReading(status="ok", pace_ratio=0.5, blocked=True), 0),
+    ],
+)
+def test_lowest_ratio_ranks_unverifiable_credential_store_last(
+    other: QuotaReading, winner: int
+) -> None:
+    pair = [("unverified", AgentSpec(agent="claude")), ("verified", AgentSpec(agent="muse"))]
+    unverified = QuotaReading(status="unsupported", reason="credential_store_unavailable")
+    quota = QuotaSnapshot(by_agent={"claude": unverified, "muse": other})
+    assert lowest_ratio(pair, available=_available(), quota=quota) == pair[winner]
+
+
 def test_agent_shortfall_adds_distinct_usable_families_in_pace_order() -> None:
     chosen = [("primary", AgentSpec(agent="codex"))]
     used_agents = {"claude"}

@@ -83,16 +83,14 @@ def is_usable(
 ON_BUDGET_PACE_RATIO = 1.0  # 1.0x = spending at exact linear weekly budget pace
 
 
-def _pick_lowest(
-    entries: Sequence[tuple[str, AgentSpec, float]],
-    rng: random.Random | None,
-) -> tuple[str, AgentSpec]:
-    min_ratio = min(ratio for _, _, ratio in entries)
-    tied = [(name, spec) for name, spec, ratio in entries if ratio == min_ratio]
-    if len(tied) == 1:
-        return tied[0]
-    picker = rng if rng is not None else random.Random()
-    return picker.choice(tied)
+def _quota_rank(reading: QuotaReading) -> tuple[int, float]:
+    """Return a sortable `(tier, pace_ratio)` where the lowest value is preferred."""
+    if reading.status == "unsupported" and reading.reason == "credential_store_unavailable":
+        return 3, 0.0
+    ratio = reading.pace_ratio
+    if ratio is None:
+        return 1, 0.0
+    return (0 if ratio <= ON_BUDGET_PACE_RATIO else 2), ratio
 
 
 def lowest_ratio(
@@ -105,33 +103,22 @@ def lowest_ratio(
     """Pick the best usable candidate by pace tier, breaking ties randomly via `rng`.
 
     Priority: known `pace_ratio <= 1.0` (lowest wins), then unknown (`None`), then
-    over-budget `pace_ratio > 1.0` (lowest wins). Returns `None` if no candidate is usable.
+    over-budget `pace_ratio > 1.0` (lowest wins), then providers whose quota cannot be verified
+    because the credential store is unavailable. Returns `None` if no candidate is usable.
     """
-    usable = [
-        (name, spec, quota.for_spec(spec).pace_ratio)
+    ranked = [
+        (_quota_rank(quota.for_spec(spec)), (name, spec))
         for name, spec in candidates
         if is_usable(spec, available, quota)
     ]
-    if not usable:
+    if not ranked:
         return None
-
-    on_budget = [
-        (name, spec, ratio)
-        for name, spec, ratio in usable
-        if ratio is not None and ratio <= ON_BUDGET_PACE_RATIO
-    ]
-    if on_budget:
-        return _pick_lowest(on_budget, rng)
-
-    unknown = [(name, spec) for name, spec, ratio in usable if ratio is None]
-    if unknown:
-        if len(unknown) == 1:
-            return unknown[0]
-        picker = rng if rng is not None else random.Random()
-        return picker.choice(unknown)
-
-    over_budget = [(name, spec, ratio) for name, spec, ratio in usable if ratio is not None]
-    return _pick_lowest(over_budget, rng)
+    best = min(rank for rank, _ in ranked)
+    tied = [entry for rank, entry in ranked if rank == best]
+    if len(tied) == 1:
+        return tied[0]
+    picker = rng if rng is not None else random.Random()
+    return picker.choice(tied)
 
 
 def fill_agent_shortfall(
