@@ -188,11 +188,22 @@ def _step_confirm_pr_ready(state: models.ShipStateBase, job: JobInfo) -> dict[st
             expected.head_sha,
             pr.number,
             expected_base=state.base_branch,
+            head_seen_at=None if expected.silent_check_suites else attempt.head_seen_at,
+            include_check_suites=True,
         )
         expected.require_same_pr(live)
         comments = _fetch_pr_comments(state)
-    if live.head_sha == expected.head_sha and not live.silent_check_suites:
-        live = live.model_copy(update={"silent_check_suites": expected.silent_check_suites})
+    new_suites = tuple(sorted(set(live.silent_check_suites) - set(expected.silent_check_suites)))
+    if new_suites and not live.pending and live.head_sha == attempt.head_sha:
+        reason = f"Waiting for check runs from {', '.join(new_suites)}"
+        live = live.model_copy(
+            update={
+                "ready": False,
+                "needs_update": False,
+                "pending": True,
+                "reasons": (*live.reasons, reason),
+            }
+        )
     readiness_changed = live.head_sha != attempt.head_sha or live.pending or not live.eligible
     comments_changed = not frozenset(expected_keys).issuperset(github.feedback_keys(comments))
     update: dict[str, Any] = {

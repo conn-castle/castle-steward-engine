@@ -6126,7 +6126,10 @@ def test_ship_registration_context_fix_commit_and_late_reply(
         assert json.loads(gh.read_text())["state"] == "MERGED"
 
 
-@pytest.mark.parametrize("case", ["pending_check", "new_comment", "head_moved", "retry_limit"])
+@pytest.mark.parametrize(
+    "case",
+    ["pending_check", "open_suite", "late_suite", "new_comment", "head_moved", "retry_limit"],
+)
 def test_pre_prompt_recheck_between_merge_gate_and_ask_pr_decision(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
@@ -6138,6 +6141,9 @@ def test_pre_prompt_recheck_between_merge_gate_and_ask_pr_decision(
         "readiness_timeout_seconds": 5.0,
     }
     repo, head, gh, inputs = _ship_fixture(tmp_path, monkeypatch, f"recheck-{case}", 45, config=cfg)
+    base_ts, offset = coding_github.utc_now(), 0.0
+    if case == "late_suite":
+        monkeypatch.setattr(coding_github, "utc_now", lambda: base_ts + timedelta(seconds=offset))
     new_head = ""
     if case == "head_moved":
         main = tmp_path / f"recheck-{case}-main"
@@ -6150,7 +6156,7 @@ def test_pre_prompt_recheck_between_merge_gate_and_ask_pr_decision(
     gates = resolutions = 0
 
     def handler(ctx: FakeTurnContext) -> None:
-        nonlocal gates, resolutions
+        nonlocal gates, resolutions, offset
         t = ctx.active_turn.expects_tool
         cur = json.loads(gh.read_text())
         if t == "submit_gate_decision":
@@ -6162,6 +6168,22 @@ def test_pre_prompt_recheck_between_merge_gate_and_ask_pr_decision(
                     str(v + 1): [{"name": name, "status": "IN_PROGRESS", "conclusion": ""}],
                     str(v + 2): [{"name": name, "status": "COMPLETED", "conclusion": "SUCCESS"}],
                 }
+            elif case == "open_suite" and gates == 1:
+                cur["check_suites_by_view"] = {
+                    str(v + 1): [_gh_suite("Review App")],
+                    str(v + 2): [_gh_suite("Review App", status="in_progress", runs=1)],
+                    str(v + 3): [_gh_suite("Review App", status="completed", runs=1)],
+                }
+                cur["checks_by_view"] = {
+                    str(v + 1): [],
+                    str(v + 2): [{"name": "review", "status": "IN_PROGRESS", "conclusion": ""}],
+                    str(v + 3): [
+                        {"name": "review", "status": "COMPLETED", "conclusion": "SUCCESS"}
+                    ],
+                }
+            elif case == "late_suite" and gates == 1:
+                offset = 90.0
+                cur["check_suites"] = [_gh_suite("Late App")]
             elif case == "new_comment" and gates == 1:
                 cur["review_threads"] = [_gh_thread(_gh_tcomment(901, "late blocker"))]
             elif case == "head_moved" and gates == 1:

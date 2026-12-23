@@ -1586,6 +1586,7 @@ def pr_readiness(
     *,
     expected_base: str | None = None,
     head_seen_at: datetime | None = None,
+    include_check_suites: bool = False,
     registration_timeout_seconds: float = _CHECK_REGISTRATION_SECONDS,
 ) -> PrReadiness:
     """Inspect PR state, head SHA, mergeability, and checks via `gh pr view`."""
@@ -1599,7 +1600,7 @@ def pr_readiness(
         pr_number=pr_number,
         expected_base=expected_base,
         registration_open=registration_open,
-        include_check_suites=registration_open,
+        include_check_suites=include_check_suites or registration_open,
     )[0]
 
 
