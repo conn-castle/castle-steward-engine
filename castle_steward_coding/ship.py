@@ -105,7 +105,7 @@ def _refresh_pr(
     cfg = setup_of(state).config
     prior = next((a.readiness for a in reversed(pr.attempts) if a.readiness), None)
     head = pr.current.head_sha
-    head_seen_at = pr.current.head_seen_at or pr.head_seen_at_for(head) or github.utc_now()
+    head_seen_at = pr.current.head_seen_at or github.utc_now()
     updates = pr.updates
     if observed is not None:
         github.require_pr_base(pr.number, observed.base_branch, state.base_branch)
@@ -114,15 +114,12 @@ def _refresh_pr(
         if observed and observed.head_sha != head:
             updates += github.sync_base_updates(state.workdir, head, observed)
             head = observed.head_sha
-            head_seen_at = pr.head_seen_at_for(head) or github.utc_now()
+            head_seen_at = github.utc_now()
         if for_repair:
             # Take one snapshot with normal GitHub retries, without polling pending CI.
             with _retry.stop_check.set(job.check_stop):
                 observed = github.pr_readiness(
-                    state.workdir,
-                    head,
-                    pr.number,
-                    expected_base=state.base_branch,
+                    state.workdir, head, pr.number, expected_base=state.base_branch
                 )
         else:
             observed = github.wait_for_readiness(
@@ -164,53 +161,27 @@ def _step_check_readiness(state: models.ShipStateBase, job: JobInfo) -> dict[str
         prompts.render_merge_gate_context(state, updated_pr, pr_comments=comments),
     )
     return {
-        "pr": updated_pr.update_current(
-            context_ref=context_ref,
-            comment_keys=github.feedback_keys(comments),
-        ),
+        "pr": updated_pr.update_current(context_ref=context_ref),
         "pr_comments": comments,
     }
 
 
 def _step_confirm_pr_ready(state: models.ShipStateBase, job: JobInfo) -> dict[str, Any]:
-    """Perform one fresh PR snapshot after `merge_gate` approves, before prompting the human."""
+    """Take one fresh PR snapshot after `merge_gate` approves, before asking the human."""
     pr = _pr(state)
-    attempt = pr.current
-    expected = _readiness(state)
-    expected_keys = (
-        attempt.comment_keys
-        if attempt.comment_keys is not None
-        else github.feedback_keys(state.pr_comments)
-    )
+    gated = _readiness(state)
     with _retry.stop_check.set(job.check_stop):
         live = github.pr_readiness(
             state.workdir,
-            expected.head_sha,
+            gated.head_sha,
             pr.number,
             expected_base=state.base_branch,
-            head_seen_at=None if expected.silent_check_suites else attempt.head_seen_at,
-            include_check_suites=True,
+            head_seen_at=pr.current.head_seen_at,
         )
-        expected.require_same_pr(live)
         comments = _fetch_pr_comments(state)
-    new_suites = tuple(sorted(set(live.silent_check_suites) - set(expected.silent_check_suites)))
-    if new_suites and not live.pending and live.head_sha == attempt.head_sha:
-        reason = f"Waiting for check runs from {', '.join(new_suites)}"
-        live = live.model_copy(
-            update={
-                "ready": False,
-                "needs_update": False,
-                "pending": True,
-                "reasons": (*live.reasons, reason),
-            }
-        )
-    readiness_changed = live.head_sha != attempt.head_sha or live.pending or not live.eligible
-    comments_changed = not frozenset(expected_keys).issuperset(github.feedback_keys(comments))
-    update: dict[str, Any] = {
-        "pr": pr.update_current(readiness=live, comment_keys=expected_keys),
-        "pr_comments": comments,
-    }
-    if readiness_changed or comments_changed:
+    gated.require_same_pr(live)
+    update: dict[str, Any] = {"pr": pr.update_current(readiness=live), "pr_comments": comments}
+    if not live.eligible or any(c.required for c in state.open_pr_comments(comments)):
         update["retries"] = models.validated_replace(
             state.retries, readiness_checks=state.retries.readiness_checks + 1
         )
@@ -385,26 +356,15 @@ def _route_merge_gate(state: models.ShipStateBase) -> str:
 
 
 def _route_confirm_pr_ready(state: models.ShipStateBase) -> str:
-    attempt = _pr(state).current
-    readiness = _readiness(state)
     cfg = setup_of(state).config
-    readiness_changed = (
-        readiness.head_sha != attempt.head_sha or readiness.pending or not readiness.eligible
-    )
-    expected_keys = frozenset(attempt.comment_keys or ())
-    comments_changed = not expected_keys.issuperset(github.feedback_keys(state.pr_comments))
-    if not readiness_changed and not comments_changed:
+    eligible = _readiness(state).eligible
+    if eligible and not state.open_required_pr_comments():
         return "ask"
     if state.retries.readiness_checks > cfg.max_readiness_retries:
         return "ask"
-    if readiness_changed:
+    if not eligible:
         return "check"
-    if (
-        state.open_required_pr_comments()
-        and state.retries.auto_resolutions < cfg.max_auto_resolutions
-    ):
-        return "refresh"
-    return "check"
+    return "refresh" if state.retries.auto_resolutions < cfg.max_auto_resolutions else "ask"
 
 
 def _route_pr_decision(state: models.ShipStateBase) -> str:

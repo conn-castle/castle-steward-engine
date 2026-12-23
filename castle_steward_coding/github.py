@@ -319,26 +319,25 @@ class _ComparePayload(_WireModel):
 
 class _CheckSuiteApp(_WireModel):
     slug: str | None = None
-    name: str | None = None
+    name: str
 
 
 class _CheckSuite(_WireModel):
     status: str | None = None
-    conclusion: str | None = None
-    latest_check_runs_count: StrictInt = Field(default=0, ge=0)
+    latest_check_runs_count: StrictInt
     app: _CheckSuiteApp | None = None
 
 
 class _CheckSuitesPage(_WireModel):
-    check_suites: tuple[_CheckSuite, ...] = ()
+    check_suites: tuple[_CheckSuite, ...]
 
 
 class _ActionsWorkflow(_WireModel):
-    state: str | None = None
+    state: str
 
 
 class _ActionsWorkflowsPage(_WireModel):
-    workflows: tuple[_ActionsWorkflow, ...] = ()
+    workflows: tuple[_ActionsWorkflow, ...]
 
 
 _PR_VIEW_FIELDS = ",".join(_PrView.model_fields)
@@ -381,7 +380,7 @@ class PrReadiness(BaseModel):
     reasons: tuple[str, ...] = ()
     checks: tuple[PrCheck, ...] = ()
     blockers: tuple[str, ...] = ()
-    silent_check_suites: tuple[NonBlankStr, ...] = ()
+    silent_check_suites: tuple[NonBlankStr, ...] = ()  # Apps whose suite never started a run
 
     @property
     def eligible(self) -> bool:
@@ -1207,92 +1206,6 @@ def _collect_required_check_reasons(
             seen_names.add(parsed.name)
 
 
-def _fetch_check_suites(checkout: Path, head: str) -> tuple[_CheckSuite, ...]:
-    """Fetch commit CheckSuites via GitHub's structured REST API."""
-    encoded_head = quote(head, safe="")
-    endpoint = f"repos/{{owner}}/{{repo}}/commits/{encoded_head}/check-suites"
-    proc = _run_gh(checkout, "api", "--paginate", "--slurp", endpoint)
-    pages = _parse_json(proc.stdout, _CHECK_SUITES_PAGES_ADAPTER, f"gh api {endpoint}")
-    return tuple(suite for page in pages for suite in page.check_suites)
-
-
-def _has_active_workflows(checkout: Path) -> bool:
-    """Return whether the repository has any active GitHub Actions workflows."""
-    endpoint = "repos/{owner}/{repo}/actions/workflows"
-    proc = _run_gh(checkout, "api", "--paginate", "--slurp", endpoint)
-    pages = _parse_json(proc.stdout, _WORKFLOWS_PAGES_ADAPTER, f"gh api {endpoint}")
-    return any(
-        (wf.state or "").strip().lower() == "active" for page in pages for wf in page.workflows
-    )
-
-
-def _check_suite_app_name(suite: _CheckSuite) -> str:
-    if suite.app is not None:
-        for raw in (suite.app.name, suite.app.slug):
-            if raw and (cleaned := raw.strip()):
-                return cleaned
-    return "unknown app"
-
-
-def _open_zero_run_apps(check_suites: Sequence[_CheckSuite]) -> tuple[str, ...]:
-    return tuple(
-        sorted(
-            {
-                _check_suite_app_name(suite)
-                for suite in check_suites
-                if (suite.status or "").strip().lower() != "completed"
-                and suite.latest_check_runs_count == 0
-            }
-        )
-    )
-
-
-def _has_actions_check_suite(check_suites: Sequence[_CheckSuite]) -> bool:
-    return any(
-        suite.app is not None and (suite.app.slug or "").strip().lower() == _GITHUB_ACTIONS_APP_SLUG
-        for suite in check_suites
-    )
-
-
-def _has_pending_rollup_checks(pr: _PrView) -> bool:
-    if (pr.mergeable or "").strip().upper() == "UNKNOWN":
-        return True
-    if (pr.mergeStateStatus or "").strip().upper() == "UNKNOWN":
-        return True
-    for item in pr.statusCheckRollup or ():
-        if (item.status or "").upper() in _PENDING_STATUSES:
-            return True
-        if (item.state or "").upper() in ("PENDING", "EXPECTED"):
-            return True
-    return False
-
-
-def _collect_registration_reasons(
-    *,
-    merge_state: str,
-    failures: Sequence[str],
-    pending_reasons: list[str],
-    check_suites: Sequence[_CheckSuite],
-    has_active_workflows: bool,
-    registration_open: bool,
-) -> tuple[bool, tuple[str, ...]]:
-    """Apply unified check-registration rules; return `(registering, silent_apps)`."""
-    open_zero_run = _open_zero_run_apps(check_suites)
-    if not registration_open:
-        return False, open_zero_run
-    registering = False
-    if open_zero_run:
-        pending_reasons.append(f"Waiting for check runs from {', '.join(open_zero_run)}")
-        registering = True
-    if has_active_workflows and not _has_actions_check_suite(check_suites):
-        pending_reasons.append("Waiting for GitHub Actions check suite to register")
-        registering = True
-    if merge_state == "BLOCKED" and not failures and not pending_reasons:
-        pending_reasons.append("Waiting for checks to register")
-        registering = True
-    return registering, ()
-
-
 def _collect_check_and_merge_blockers(
     pr: _PrView,
     merge_state: str,
@@ -1301,11 +1214,8 @@ def _collect_check_and_merge_blockers(
     checks: list[PrCheck],
     non_check_blockers: list[str],
     *,
-    terminal_pr_issue: bool,
-    check_suites: Sequence[_CheckSuite],
-    has_active_workflows: bool,
-    registration_open: bool,
-) -> tuple[bool, tuple[str, ...]]:
+    registration: Sequence[str] | None,
+) -> None:
     buckets: dict[Literal["pending", "failed"], list[str]] = {
         "pending": pending_reasons,
         "failed": failures,
@@ -1319,23 +1229,14 @@ def _collect_check_and_merge_blockers(
             if kind == "failed":
                 failed_check_found = True
 
-    registering, silent_apps = (
-        (False, ())
-        if terminal_pr_issue
-        else _collect_registration_reasons(
-            merge_state=merge_state,
-            failures=failures,
-            pending_reasons=pending_reasons,
-            check_suites=check_suites,
-            has_active_workflows=has_active_workflows,
-            registration_open=registration_open,
-        )
-    )
+    pending_reasons.extend(registration or ())
     has_pending_checks = bool(pending_reasons)
-    if has_pending_checks and merge_state in _PENDING_MERGE_STATES:
-        # Pending checks or active registration already explain UNSTABLE/BLOCKED/UNKNOWN.
-        return registering, silent_apps
-    if merge_state == "UNKNOWN":
+    if registration is not None and merge_state == "BLOCKED" and not (failures or pending_reasons):
+        pending_reasons.append("Waiting for checks to register")
+    elif has_pending_checks and merge_state in _PENDING_MERGE_STATES:
+        # Pending or registering checks already explain UNSTABLE/BLOCKED/UNKNOWN.
+        return
+    elif merge_state == "UNKNOWN":
         pending_reasons.append(f"PR #{pr.number} mergeStateStatus is {merge_state}")
     elif merge_state not in ("CLEAN", "HAS_HOOKS", "BEHIND"):
         msg = f"PR #{pr.number} mergeStateStatus is {merge_state or 'MISSING'}"
@@ -1344,18 +1245,15 @@ def _collect_check_and_merge_blockers(
         # while omitting redundant UNSTABLE when a failed check already explains it.
         if not (merge_state == "UNSTABLE" and failed_check_found):
             non_check_blockers.append(msg)
-    return registering, silent_apps
 
 
-def _eval_readiness_detail(
+def _eval_readiness(
     pr: _PrView,
     head: str,
     *,
     required_checks: Sequence[_RequiredCheck] | None = None,
-    check_suites: Sequence[_CheckSuite] = (),
-    has_active_workflows: bool = False,
-    registration_open: bool = False,
-) -> tuple[PrReadiness, bool]:
+    registration: Sequence[str] | None = None,
+) -> PrReadiness:
     pr_head = pr.headRefOid or ""
     state = pr.state or ""
     merge_state = (pr.mergeStateStatus or "").strip().upper()
@@ -1394,82 +1292,80 @@ def _eval_readiness_detail(
         pending_reasons.append(f"PR #{pr.number} mergeability pending")
     if required_checks is not None:
         _collect_required_check_reasons(pr, required_checks, failures, pending_reasons, checks)
-        registering = False
-        silent_apps = () if terminal_pr_issue else _open_zero_run_apps(check_suites)
     else:
-        registering, silent_apps = _collect_check_and_merge_blockers(
+        _collect_check_and_merge_blockers(
             pr,
             merge_state,
             failures,
             pending_reasons,
             checks,
             non_check_blockers,
-            terminal_pr_issue=terminal_pr_issue,
-            check_suites=check_suites,
-            has_active_workflows=has_active_workflows,
-            registration_open=registration_open,
+            registration=registration,
         )
     behind = merge_state == "BEHIND" and not failures and not pending_reasons
     reasons = tuple(failures + pending_reasons)
-    return (
-        PrReadiness(
-            pr_number=pr.number,
-            title=(pr.title or "").strip(),
-            url=pr.url,
-            head_sha=pr_head,
-            head_branch=pr.headRefName or "",
-            base_branch=pr.baseRefName,
-            ready=not reasons and not behind,
-            needs_update=behind,
-            base_sha=pr.baseRefOid or "",
-            pending=bool(pending_reasons) and not terminal_pr_issue,
-            reasons=reasons,
-            checks=tuple(checks),
-            blockers=tuple(non_check_blockers),
-            silent_check_suites=silent_apps,
-        ),
-        registering,
+    return PrReadiness(
+        pr_number=pr.number,
+        title=(pr.title or "").strip(),
+        url=pr.url,
+        head_sha=pr_head,
+        head_branch=pr.headRefName or "",
+        base_branch=pr.baseRefName,
+        ready=not reasons and not behind,
+        needs_update=behind,
+        base_sha=pr.baseRefOid or "",
+        pending=bool(pending_reasons) and not terminal_pr_issue,
+        reasons=reasons,
+        checks=tuple(checks),
+        blockers=tuple(non_check_blockers),
     )
 
 
-def _eval_readiness(
-    pr: _PrView,
-    head: str,
-    *,
-    required_checks: Sequence[_RequiredCheck] | None = None,
-) -> PrReadiness:
-    return _eval_readiness_detail(pr, head, required_checks=required_checks)[0]
+def _fetch_check_suites(checkout: Path, head: str) -> tuple[_CheckSuite, ...]:
+    endpoint = f"repos/{{owner}}/{{repo}}/commits/{head}/check-suites"
+    proc = _run_gh(checkout, "api", "--paginate", "--slurp", endpoint)
+    pages = _parse_json(proc.stdout, _CHECK_SUITES_PAGES_ADAPTER, f"gh api {endpoint}")
+    return tuple(suite for page in pages for suite in page.check_suites)
 
 
-def _eval_pr_readiness_detail(
-    checkout: Path,
-    pr: _PrView,
-    head: str,
-    *,
-    registration_open: bool = False,
-    include_check_suites: bool = False,
-    active_workflows: Callable[[], bool] | None = None,
-) -> tuple[PrReadiness, bool]:
-    """Evaluate PR readiness, allowing `UNSTABLE` when every required check passes."""
-    pr_head = pr.headRefOid or ""
-    terminal_pr_issue = (pr.state or "") != "OPEN" or bool(pr.isDraft) or pr_head != head
-    check_suites: tuple[_CheckSuite, ...] = ()
-    if not terminal_pr_issue and (
-        registration_open or (include_check_suites and not _has_pending_rollup_checks(pr))
-    ):
-        check_suites = _fetch_check_suites(checkout, head)
-    has_active_workflows = False
-    if not terminal_pr_issue and registration_open and not _has_actions_check_suite(check_suites):
-        has_active_workflows = (
-            active_workflows() if active_workflows is not None else _has_active_workflows(checkout)
+def _has_active_workflows(checkout: Path) -> bool:
+    endpoint = "repos/{owner}/{repo}/actions/workflows"
+    proc = _run_gh(checkout, "api", "--paginate", "--slurp", endpoint)
+    pages = _parse_json(proc.stdout, _WORKFLOWS_PAGES_ADAPTER, f"gh api {endpoint}")
+    return any(workflow.state == "active" for page in pages for workflow in page.workflows)
+
+
+def _silent_apps(suites: Sequence[_CheckSuite]) -> tuple[str, ...]:
+    """Name the apps whose open check suite has not started a check run."""
+    return tuple(
+        sorted(
+            {
+                suite.app.name if suite.app else "unknown app"
+                for suite in suites
+                if suite.status != "completed" and suite.latest_check_runs_count == 0
+            }
         )
-    readiness, registering = _eval_readiness_detail(
-        pr,
-        head,
-        check_suites=check_suites,
-        has_active_workflows=has_active_workflows,
-        registration_open=registration_open,
     )
+
+
+def _eval_pr_readiness(
+    checkout: Path, pr: _PrView, head: str, *, registering: bool | None = None
+) -> PrReadiness:
+    """Evaluate PR readiness, allowing `UNSTABLE` when every required check passes.
+
+    `registering` says whether the head's check-registration window is still open.
+    `None` skips check suites entirely.
+    """
+    live = pr.state == "OPEN" and not pr.isDraft and (pr.headRefOid or "") == head
+    registration: list[str] | None = None
+    if registering and live:
+        suites = _fetch_check_suites(checkout, head)
+        registration = [f"Waiting for check runs from {app}" for app in _silent_apps(suites)]
+        if not any(
+            suite.app and suite.app.slug == _GITHUB_ACTIONS_APP_SLUG for suite in suites
+        ) and _has_active_workflows(checkout):
+            registration.append("Waiting for GitHub Actions checks to register")
+    readiness = _eval_readiness(pr, head, registration=registration)
     if pr.state == "OPEN" and readiness.base_sha:
         try:
             if not _local_commit(checkout, readiness.base_sha):
@@ -1483,23 +1379,29 @@ def _eval_pr_readiness_detail(
         and not readiness.pending
         and merge_state in ("UNSTABLE", "BEHIND")
         and not readiness.needs_update
-        and not terminal_pr_issue
+        and live
     ):
         required_checks = _fetch_required_checks(checkout, pr.number)
         if required_checks is not None:
-            return _eval_readiness_detail(
-                pr, head, required_checks=required_checks, check_suites=check_suites
-            )
-    return readiness, registering
+            readiness = _eval_readiness(pr, head, required_checks=required_checks)
+    if (
+        registering is False
+        and live
+        and not readiness.pending
+        and (silent := _silent_apps(_fetch_check_suites(checkout, head)))
+    ):
+        logger.warning(
+            "PR #%s check registration timed out without check runs from %s",
+            pr.number,
+            ", ".join(silent),
+        )
+        readiness = readiness.model_copy(update={"silent_check_suites": silent})
+    return readiness
 
 
-def _eval_pr_readiness(checkout: Path, pr: _PrView, head: str) -> PrReadiness:
-    return _eval_pr_readiness_detail(checkout, pr, head)[0]
-
-
-def _is_idle_pending_status(pr: _PrView, readiness: PrReadiness, *, registering: bool) -> bool:
+def _is_idle_pending_status(pr: _PrView, readiness: PrReadiness) -> bool:
     """Return True when only StatusContext entry(s) remain pending and no CheckRun is active."""
-    if registering or not readiness.pending:
+    if not readiness.pending:
         return False
     if (pr.mergeable or "").strip().upper() == "UNKNOWN":
         return False
@@ -1534,49 +1436,22 @@ def _next_idle_window(
     return sig, prev_end, now >= prev_end
 
 
-def _registration_remaining(
-    head_seen_at: datetime | None, registration_timeout_seconds: float
-) -> float:
-    if registration_timeout_seconds <= 0:
-        return 0.0
-    if head_seen_at is None:
-        return registration_timeout_seconds
-    age = max(0.0, utc_now().timestamp() - head_seen_at.timestamp())
-    return max(0.0, registration_timeout_seconds - age)
-
-
-def _log_silent_check_suites(readiness: PrReadiness) -> None:
-    if not readiness.pending and readiness.silent_check_suites:
-        logger.warning(
-            "PR #%s check registration timed out for %s; check suite(s) reported no runs: %s",
-            readiness.pr_number,
-            short_sha(readiness.head_sha),
-            ", ".join(readiness.silent_check_suites),
-        )
-
-
 def _poll_readiness(
     checkout: Path,
     head: str,
     pr_number: int | None = None,
     *,
     expected_base: str | None = None,
-    registration_open: bool = False,
-    include_check_suites: bool = False,
-    active_workflows: Callable[[], bool] | None = None,
-) -> tuple[PrReadiness, bool, bool]:
+    registering: bool | None = None,
+) -> tuple[PrReadiness, bool]:
     view = _view_pr(checkout, pr_number)
     require_pr_base(view.number, view.baseRefName, expected_base)
-    readiness, registering = _eval_pr_readiness_detail(
-        checkout,
-        view,
-        head,
-        registration_open=registration_open,
-        include_check_suites=include_check_suites,
-        active_workflows=active_workflows,
-    )
-    idle_pending = _is_idle_pending_status(view, readiness, registering=registering)
-    return readiness, idle_pending, registering
+    readiness = _eval_pr_readiness(checkout, view, head, registering=registering)
+    return readiness, _is_idle_pending_status(view, readiness)
+
+
+def _registration_seconds_left(head_seen_at: datetime) -> float:
+    return _CHECK_REGISTRATION_SECONDS - (utc_now() - head_seen_at).total_seconds()
 
 
 def pr_readiness(
@@ -1586,39 +1461,15 @@ def pr_readiness(
     *,
     expected_base: str | None = None,
     head_seen_at: datetime | None = None,
-    include_check_suites: bool = False,
-    registration_timeout_seconds: float = _CHECK_REGISTRATION_SECONDS,
 ) -> PrReadiness:
-    """Inspect PR state, head SHA, mergeability, and checks via `gh pr view`."""
-    registration_open = (
-        head_seen_at is not None
-        and _registration_remaining(head_seen_at, registration_timeout_seconds) > 0
-    )
+    """Inspect PR state, head SHA, mergeability, and checks via `gh pr view`.
+
+    With `head_seen_at`, also inspect the head's check suites for unregistered checks.
+    """
+    registering = None if head_seen_at is None else _registration_seconds_left(head_seen_at) > 0
     return _poll_readiness(
-        checkout,
-        head,
-        pr_number=pr_number,
-        expected_base=expected_base,
-        registration_open=registration_open,
-        include_check_suites=include_check_suites or registration_open,
+        checkout, head, pr_number=pr_number, expected_base=expected_base, registering=registering
     )[0]
-
-
-def _next_poll_delay(
-    *,
-    now: float,
-    poll_seconds: float,
-    deadline: float,
-    registration_end: float,
-    registering: bool,
-    idle_end: float | None,
-) -> float:
-    candidates = [deadline]
-    if registering and now < registration_end:
-        candidates.append(registration_end)
-    if idle_end is not None:
-        candidates.append(idle_end)
-    return min(max(0.0, poll_seconds), max(0.0, min(candidates) - now))
 
 
 def wait_for_readiness(
@@ -1630,44 +1481,28 @@ def wait_for_readiness(
     timeout_seconds: float,
     check_stop: Callable[[], None] | None = None,
     expected_base: str | None = None,
-    head_seen_at: datetime | None = None,
-    registration_timeout_seconds: float = _CHECK_REGISTRATION_SECONDS,
+    head_seen_at: datetime,
 ) -> PrReadiness:
     """Poll PR readiness while checks or mergeability are pending, up to timeout."""
-    active_workflows_cache: bool | None = None
-
-    def _cached_active_workflows() -> bool:
-        nonlocal active_workflows_cache
-        if active_workflows_cache is None:
-            active_workflows_cache = _has_active_workflows(checkout)
-        return active_workflows_cache
-
-    remaining_reg = _registration_remaining(head_seen_at, registration_timeout_seconds)
     if timeout_seconds <= 0:
         with _retry.stop_check.set(check_stop), _retry.attempt_limit.set(1):
-            readiness, _idle, _reg = _poll_readiness(
+            return pr_readiness(
                 checkout,
                 head,
                 pr_number=pr_number,
                 expected_base=expected_base,
-                registration_open=remaining_reg > 0,
-                include_check_suites=True,
-                active_workflows=_cached_active_workflows,
+                head_seen_at=head_seen_at,
             )
-            _log_silent_check_suites(readiness)
-            return readiness
     now = time.monotonic()
     deadline = min(_retry.deadline.get(), now + timeout_seconds)
-    registration_end = now + remaining_reg
+    registration_end = now + _registration_seconds_left(head_seen_at)
     with _retry.stop_check.set(check_stop), _retry.deadline.set(deadline):
-        readiness, idle_pending, registering = _poll_readiness(
+        readiness, idle_pending = _poll_readiness(
             checkout,
             head,
             pr_number=pr_number,
             expected_base=expected_base,
-            registration_open=now < registration_end,
-            include_check_suites=True,
-            active_workflows=_cached_active_workflows,
+            registering=now < registration_end,
         )
         idle_sig, idle_end, _ = _next_idle_window(
             readiness,
@@ -1680,27 +1515,27 @@ def wait_for_readiness(
             now = time.monotonic()
             if now >= deadline:
                 break
-            delay = _next_poll_delay(
-                now=now,
-                poll_seconds=poll_seconds,
-                deadline=deadline,
-                registration_end=registration_end,
-                registering=registering,
-                idle_end=idle_end,
+            # Re-evaluate once check registration closes, or parked status contexts
+            # once no CheckRuns are active and the pending status stops changing.
+            candidates = [deadline]
+            if now < registration_end:
+                candidates.append(registration_end)
+            if idle_end is not None:
+                candidates.append(idle_end)
+            wake = min(candidates)
+            _retry.interruptible_sleep(
+                min(max(0.0, poll_seconds), max(0.0, wake - now)), check_stop
             )
-            _retry.interruptible_sleep(delay, check_stop)
             now = time.monotonic()
             if now >= deadline:
                 break
             try:
-                readiness, idle_pending, registering = _poll_readiness(
+                readiness, idle_pending = _poll_readiness(
                     checkout,
                     head,
                     pr_number=pr_number,
                     expected_base=expected_base,
-                    registration_open=now < registration_end,
-                    include_check_suites=True,
-                    active_workflows=_cached_active_workflows,
+                    registering=now < registration_end,
                 )
             except _TransientGitHubError:
                 if time.monotonic() < deadline:
@@ -1714,9 +1549,7 @@ def wait_for_readiness(
                 now=time.monotonic(),
             )
             if settled:
-                readiness = readiness.model_copy(update={"pending": False})
-                break
-        _log_silent_check_suites(readiness)
+                return readiness.model_copy(update={"pending": False})
         return readiness
 
 

@@ -6,7 +6,6 @@ import os
 import tomllib
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
-from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -25,7 +24,6 @@ from pydantic import (
 )
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from castle_steward_coding import github as _github
 from castle_steward_coding.github import (
     BaseUpdate,
     DiffStats,
@@ -36,6 +34,7 @@ from castle_steward_coding.github import (
     PrReadiness,
     feedback_keys,
     short_sha,
+    utc_now,
 )
 from castle_steward_coding.routing import (
     AssignedReviewer,
@@ -535,9 +534,8 @@ class PrAttempt(BaseModel):
 
     head_sha: NonBlankStr  # Verified PR head, including any clean base updates
     url: NonBlankStr | None = None
-    head_seen_at: AwareDatetime | None = None  # Registration start time for `head_sha`
+    head_seen_at: AwareDatetime | None = None  # Check registration start for `head_sha`
     readiness: PrReadiness | None = None  # GitHub check/mergeability snapshot for this shipment
-    comment_keys: tuple[tuple[NonBlankStr, NonBlankStr], ...] | None = None  # Gate feedback keys
     repair_readiness: PrReadiness | None = None  # Live snapshot after the gate or human decision
     context_ref: _NonEmptyStr | None = None  # Workspace-relative mirror path for merge-gate context
     verdict: MergeGateDecision | None = None  # merge_gate decision for this shipment
@@ -570,32 +568,16 @@ class PullRequest(BaseModel):
                 return attempt.url
         return None
 
-    def head_seen_at_for(self, head_sha: str) -> datetime | None:
-        """Return the earliest persisted registration start timestamp for `head_sha`."""
-        for attempt in self.attempts:
-            if attempt.head_sha == head_sha and attempt.head_seen_at is not None:
-                return attempt.head_seen_at
-        return None
-
     @classmethod
     def ship(
-        cls,
-        existing: PullRequest | None,
-        *,
-        number: int,
-        head_sha: str,
-        url: str | None = None,
-        head_seen_at: datetime | None = None,
+        cls, existing: PullRequest | None, *, number: int, head_sha: str, url: str | None = None
     ) -> PullRequest:
         if existing is not None and existing.number != number:
             raise ValueError(f"Cannot change PR number from #{existing.number} to #{number}")
-        seen_at = (
-            head_seen_at
-            if head_seen_at is not None
-            else (existing.head_seen_at_for(head_sha) if existing is not None else None)
-            or _github.utc_now()
-        )
-        attempt = PrAttempt(head_sha=head_sha, url=url, head_seen_at=seen_at)
+        # A new attempt for an unchanged head keeps its check registration start.
+        current = existing.current if existing else None
+        seen_at = current.head_seen_at if current and current.head_sha == head_sha else None
+        attempt = PrAttempt(head_sha=head_sha, url=url, head_seen_at=seen_at or utc_now())
         attempts = (attempt,) if existing is None else (*existing.attempts, attempt)
         return cls(number=number, attempts=attempts, updates=existing.updates if existing else ())
 
