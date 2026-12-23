@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 from dataclasses import replace
 from itertools import pairwise
@@ -59,6 +60,7 @@ from castle_steward_engine.testing import (
     FakeTurnOutcome,
     SimulatedCrash,
 )
+from castle_steward_engine.turns import primary_checkout
 from tests.conftest import (
     LEAD,
     SPEC,
@@ -69,6 +71,9 @@ from tests.conftest import (
     StepChoice,
     WorkItem,
     WorkResult,
+    git,
+    init_repo,
+    init_worktree,
 )
 
 
@@ -1506,7 +1511,9 @@ def test_quota_warnings_follow_provider_state_across_steps_and_resume(tmp_path: 
         ] == [(node, provider) for node, _, _, providers in cases for provider in providers]
 
 
-def test_structured_warnings_and_turn_errors(tmp_path: Path) -> None:
+@pytest.mark.usefixtures("isolate_git_env")
+@pytest.mark.parametrize("checkout", ["none", "primary", "linked"])
+def test_structured_warnings_and_turn_errors(tmp_path: Path, checkout: str) -> None:
     from castle_steward_engine.events import (
         ErrorKind,
         JobFailedEvent,
@@ -1515,11 +1522,18 @@ def test_structured_warnings_and_turn_errors(tmp_path: Path) -> None:
     )
     from castle_steward_engine.workflow import QuotaReading, QuotaSnapshot
 
+    workdir = sign_in_dir = tmp_path
+    if checkout != "none":
+        workdir = init_worktree(tmp_path)
+        sign_in_dir = tmp_path / "repo-main"
+        if checkout == "primary":
+            workdir = sign_in_dir
+
     def on_step(info: JobInfo) -> None:
-        info.agent_quota(tmp_path)
+        info.agent_quota(workdir)
         info.warn("custom_note", "custom step warning")
 
-    wf = _make_workflow(on_step=on_step, workdir=tmp_path)
+    wf = _make_workflow(on_step=on_step, workdir=workdir)
     calls = {"decide": 0}
 
     def handler(ctx: FakeTurnContext) -> FakeTurnOutcome:
@@ -1563,14 +1577,14 @@ def test_structured_warnings_and_turn_errors(tmp_path: Path) -> None:
             "turn_nudge",
         ]
         assert warnings[0].provider == "claude"
-        assert f"run `al claude` in {tmp_path} to sign in" in warnings[0].message
+        assert f"run `al claude` in {sign_in_dir} to sign in" in warnings[0].message
 
         failed_turns = [
             e for e in evs if isinstance(e, TurnCompletedEvent) and e.status == "failed"
         ]
         assert len(failed_turns) == 1
         assert failed_turns[0].error_kind == ErrorKind.TURN_FAILED
-        assert failed_turns[0].error == f"401 — run `al codex` in {tmp_path} to sign in"
+        assert failed_turns[0].error == f"401 — run `al codex` in {sign_in_dir} to sign in"
         assert failed_turns[0].al_invocation_id is not None
 
         db_turn = eng.store.get_latest_turn(jid, failed_turns[0].turn_key)
@@ -1581,6 +1595,27 @@ def test_structured_warnings_and_turn_errors(tmp_path: Path) -> None:
         assert job_failed[0].error_kind == ErrorKind.TURN_FAILED
         assert job_failed[0].provider == "codex"
         assert job_failed[0].al_invocation_id == failed_turns[0].al_invocation_id
+
+
+@pytest.mark.usefixtures("isolate_git_env")
+@pytest.mark.parametrize(
+    ("name", "setup", "resolves"),
+    [
+        pytest.param("line\nbreak", (), True, id="newline"),
+        pytest.param("bare", ("config", "core.bare", "true"), False, id="bare"),
+        pytest.param("sep", ("init", "--separate-git-dir", "../meta"), False, id="separate"),
+        pytest.param(os.fsdecode(b"\xff"), (), False, id="undecodable"),
+    ],
+)
+def test_primary_checkout_unusual_layouts(
+    tmp_path: Path, name: str, setup: tuple[str, ...], resolves: bool
+) -> None:
+    repo = init_repo(tmp_path, checkout_branch=None).rename(tmp_path / name)
+    linked = tmp_path / "linked"
+    if setup:
+        git(repo, *setup)
+    git(repo, "worktree", "add", str(linked))
+    assert primary_checkout(linked) == (repo if resolves else linked)
 
 
 def test_agent_on_failed_commits_validated_recovery_update(tmp_path: Path) -> None:
