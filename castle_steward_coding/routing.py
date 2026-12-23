@@ -391,12 +391,12 @@ def select_simplifier(
 def should_simplify(
     *,
     revision: int,
-    opted_out: bool,
+    has_simplifier: bool,
     added_lines: int | None,
     min_lines: int,
 ) -> bool:
     """Return True iff the post-review simplify pass should run."""
-    return revision == 0 and not opted_out and added_lines is not None and added_lines > min_lines
+    return revision == 0 and has_simplifier and added_lines is not None and added_lines > min_lines
 
 
 def _skill_hint_error(
@@ -431,13 +431,6 @@ def assign_agents(
             available=coder_available,
             quota=quota,
         )
-        simplifier_profile, simplifier = select_simplifier(
-            coder=coder,
-            policy=policy,
-            available=coder_available,
-            quota=quota,
-            rng=rng,
-        )
     except ValueError as exc:
         if hint := _skill_hint_error(
             exc,
@@ -470,6 +463,13 @@ def assign_agents(
         ):
             raise hint from exc
         raise
+    simplifier_profile, simplifier = select_simplifier(
+        coder=coder,
+        policy=policy,
+        available=coder_available,
+        quota=quota,
+        rng=rng,
+    )
     return Assignment(
         coder_profile=coder_profile,
         coder=coder,

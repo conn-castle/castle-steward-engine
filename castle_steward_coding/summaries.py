@@ -222,12 +222,12 @@ def simplify_gate(state: models.CodeStateBase, update: dict[str, Any]) -> NodeSu
     if state.revision != 0:
         return _summary("skipped (runs only on the first revision)")
     diff: github.DiffStats = update["revisions"][-1].pre_simplify_diff
-    if state.simplify_opted_out():
+    if state.simplifier_agent() is None:
         return _summary(_diff(diff), "skipped (no simplifier assigned)")
     min_lines = setup_of(state).config.simplify_min_lines
     simplify = routing.should_simplify(
         revision=state.revision,
-        opted_out=False,
+        has_simplifier=True,
         added_lines=diff.added,
         min_lines=min_lines,
     )

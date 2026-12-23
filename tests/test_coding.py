@@ -3662,6 +3662,16 @@ def test_mid_run_reviewer_quota_block_hands_off_findings(tmp_path: Path) -> None
     assert [c.agent.agent for c in al.calls if c.role == "reviewer"].count("muse") == 1
 
 
+def _failing_reviewer(agent: str | None) -> dict[str, Any]:
+    return {
+        "submit_code_review": lambda ctx: (
+            FakeTurnOutcome(state="failed", error="API error 429")
+            if ctx.agent.agent == agent
+            else ctx.call_tool("submit_code_review", {"summary": "ok"})
+        )
+    }
+
+
 @pytest.mark.parametrize(
     ("difficulty", "failed_agent", "quota", "expected_reviewers"),
     [
@@ -3698,15 +3708,7 @@ def test_runtime_reviewer_failure_recovery(
     repo = _init_worktree(tmp_path, "reviewer-failure")
     al = _fake_al(
         _make_coding_handler(
-            repo,
-            difficulty=difficulty,
-            overrides={
-                "submit_code_review": lambda ctx: (
-                    FakeTurnOutcome(state="failed", error="API error 429")
-                    if ctx.agent.agent == failed_agent
-                    else ctx.call_tool("submit_code_review", {"summary": "ok"})
-                )
-            },
+            repo, difficulty=difficulty, overrides=_failing_reviewer(failed_agent)
         ),
         quota=quota,
     )
@@ -3738,7 +3740,7 @@ def test_runtime_reviewer_failure_recovery(
         ((), "claude", False, "astra_high"),
         (("astra_high",), "claude", False, "neon_high"),
         (("fable_high", "astra_high", "neon_high"), None, False, "No usable simplifier"),
-        (("fable_high",), None, True, "Manual setup simplifier can no longer run"),
+        (("fable_high",), None, True, "is quota-blocked"),
     ],
 )
 def test_simplify_gate_rechecks_simplifier(
@@ -3755,16 +3757,7 @@ def test_simplify_gate_rechecks_simplifier(
     by_model = {s.agent: {str(s.model): QuotaReading(blocked=True)} for s in specs}
     later = start.model_copy(update={"by_model": by_model})
     al = _fake_al(
-        _make_coding_handler(
-            repo,
-            overrides={
-                "submit_code_review": lambda ctx: (
-                    FakeTurnOutcome(state="failed", error="API error 429")
-                    if ctx.agent.agent == review_failure
-                    else ctx.call_tool("submit_code_review", {"summary": "ok"})
-                )
-            },
-        ),
+        _make_coding_handler(repo, overrides=_failing_reviewer(review_failure)),
         quota=lambda _wd: later if (repo / "f.py").exists() else start,
     )
     job = _base_input(repo, config={"simplify_min_lines": 0})

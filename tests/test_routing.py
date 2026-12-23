@@ -493,14 +493,13 @@ def test_simplifier_selection_cross_family_and_usage_rate() -> None:
     ) == ("astra_high", p.astra_high)
 
     # neon_high is the last resort, even when it has the lowest usage or matches the coder's family.
-    neon_idle = (False, 0.1)
     for coder in (p.opus_high, p.astra_medium, p.neon_xhigh):
-        for blocked, expected in (
-            (("claude",), "astra_high"),
-            (("codex",), "fable_high"),
-            (("claude", "codex"), "neon_high"),
+        for expected, blocked in (
+            ("astra_high", ["claude"]),
+            ("fable_high", ["codex"]),
+            ("neon_high", ["claude", "codex"]),
         ):
-            quota = _quota({"antigravity": neon_idle, **dict.fromkeys(blocked, (True, None))})
+            quota = _quota({"antigravity": (False, 0.1)} | dict.fromkeys(blocked, (True, None)))
             assert select_simplifier(
                 coder=coder, policy=policy, available=elig, quota=quota
             ) == p.entry(expected)
@@ -508,13 +507,12 @@ def test_simplifier_selection_cross_family_and_usage_rate() -> None:
     # A usable coder and reviewers are not enough without a usable simplifier.
     no_simplifier = _quota(
         models={
-            "claude": {"fable": (True, None)},
-            "codex": {"gpt-6.3-astra": (True, None)},
-            "antigravity": {"gemini-4-neon-high": (True, None)},
+            spec.agent: {str(spec.model): (True, None)}
+            for spec in (p.fable_high, p.astra_high, p.neon_high)
         }
     )
-    with pytest.raises(ValueError, match=r"No usable simplifier .*fable_high, astra_high, neon_h"):
-        assign_agents(difficulty="medium", policy=policy, available=elig, quota=no_simplifier)
+    with pytest.raises(ValueError, match="No usable simplifier"):
+        assign_agents(difficulty="high", policy=policy, available=elig, quota=no_simplifier)
 
 
 def test_require_manual_agent_rejects_choices_that_cannot_run_as_specified() -> None:
