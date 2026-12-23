@@ -4385,10 +4385,12 @@ def test_review_rejects_changed_checkout(
 def test_review_checkout_failure_requires_fresh_verdicts_on_resume(tmp_path: Path) -> None:
     repo = _init_worktree(tmp_path)
     restored = False
+    caches = ("pkg/__pycache__/m.cpython-315.pyc", ".pytest_cache/v/cache/lastfailed", "old.pyo")
 
     def on_review(ctx: FakeTurnContext) -> None:
-        if not restored:
-            (repo / "scratch").touch()
+        for name in caches if restored else ("scratch",):
+            (repo / name).parent.mkdir(parents=True, exist_ok=True)
+            (repo / name).touch()
         ctx.call_tool("submit_code_review", {"summary": "fresh" if restored else "suspect"})
 
     al = _fake_al(_make_coding_handler(repo, overrides={"submit_code_review": on_review}))
@@ -4400,33 +4402,15 @@ def test_review_checkout_failure_requires_fresh_verdicts_on_resume(tmp_path: Pat
         restored = True
         eng.resume(jid)
         done = eng.run(jid)
+        warnings = [e for e in eng.events(jid) if isinstance(e, events.JobWarningEvent)]
     assert done.phase == "completed"
     state = CodeState.model_validate(done.state)
     assert {r.summary for r in state.code_reviews} == {"suspect", "fresh"}
     assert {
         r.summary for r in state.code_reviews_for(state.revision, state.revisions[-1].head_sha)
     } == {"fresh"}
-    assert state.code_reviews_clean(head_sha=state.head)
-
-
-def test_review_removes_python_caches_and_keeps_reviews(tmp_path: Path) -> None:
-    repo = _init_worktree(tmp_path)
-    caches = ("pkg/__pycache__/m.cpython-315.pyc", ".pytest_cache/v/cache/lastfailed", "old.pyo")
-
-    def on_review(ctx: FakeTurnContext) -> None:
-        for name in caches:
-            (repo / name).parent.mkdir(parents=True, exist_ok=True)
-            (repo / name).touch()
-        ctx.call_tool("submit_code_review", {"summary": "clean"})
-
-    al = _fake_al(_make_coding_handler(repo, overrides={"submit_code_review": on_review}))
-    with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
-        jid = eng.start("code", _base_input(repo)).job_id
-        done = eng.run(jid)
-        warnings = [e for e in eng.events(jid) if isinstance(e, events.JobWarningEvent)]
-    assert done.phase == "completed"
-    state = CodeState.model_validate(done.state)
-    assert state.code_reviews_clean(head_sha=state.head) and not state.review_invalidations
+    # Python caches alone are removed with a warning; only "scratch" invalidated reviews.
+    assert state.code_reviews_clean(head_sha=state.head) and len(state.review_invalidations) == 1
     [warning] = [w for w in warnings if w.code == "review_python_caches_removed"]
     assert all(name in warning.message for name in caches)
     assert not any((repo / n).exists() for n in ("pkg/__pycache__", ".pytest_cache", "old.pyo"))

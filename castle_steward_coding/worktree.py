@@ -208,10 +208,8 @@ def require_clean_head(
 def verify_review_checkout(
     checkout: Path, head: str, expected_branch: str | None, base_branch: str | None = None
 ) -> tuple[bool, list[str]]:
-    """Verify review left the checkout intact, apart from Python caches, which are removed.
-
-    Return whether we reattached HEAD, and the removed cache files.
-    """
+    """Verify review left the checkout intact. Return whether we reattached HEAD, and the
+    Python cache files we removed."""
     caches = require_clean_head(checkout, head, allow_python_caches=True)
     reattached = _restore_review_branch(checkout, head, expected_branch, base_branch)
     _remove_python_caches(checkout, caches)
