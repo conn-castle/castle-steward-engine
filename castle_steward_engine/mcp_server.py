@@ -63,6 +63,23 @@ INVALID_OUTCOME_FILENAME = "invalid_outcome.txt"
 MISSING_OUTCOME_FILENAME = "missing_outcome.txt"
 _MCP_SERVER_NAME = "castle-steward"
 
+_BUILTIN_TOOL_TITLES: Final[dict[str, str]] = {
+    "request_human_input": "Request Human Input",
+    "request_human_code_review": "Request Code Review",
+    "request_human_html_review": "Request HTML Review",
+    CHECK_DONE_TOOL_NAME: "Check Turn Completion",
+}
+# Every session tool is needed to finish a turn, so harnesses must not defer loading any of them.
+_TOOL_META: Final[dict[str, Any]] = {
+    "anthropic/alwaysLoad": True,
+    "antigravity/alwaysLoad": True,
+}
+# These tools only write, replace, or clear uncommitted drafts in the local turn directory, so
+# they are marked non-destructive to avoid needless approval prompts.
+_DRAFT_ANNOTATIONS: Final = mcp_types.ToolAnnotations(
+    read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False
+)
+
 
 class SessionMeta(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -143,6 +160,12 @@ class ToolCallResult(BaseModel):
 
     text: str
     is_error: bool = False
+
+
+def _submission_title(tool_name: str) -> str:
+    return " ".join(
+        "PR" if word == "pr" else word.capitalize() for word in tool_name.split("_") if word
+    )
 
 
 def _safe_turn_dirname(turn_key: str, attempt: int) -> str:
@@ -339,8 +362,11 @@ class SessionToolHost:
         tools = [
             mcp_types.Tool(
                 name=tool_name,
+                title=_submission_title(tool_name),
                 description=(model.__doc__ or f"Submit {model.__name__} result.").strip(),
                 input_schema=model.model_json_schema(),
+                annotations=_DRAFT_ANNOTATIONS,
+                _meta=_TOOL_META,
             )
             for tool_name, model in self._models_by_tool.items()
         ]
@@ -348,6 +374,7 @@ class SessionToolHost:
             tools.extend(
                 mcp_types.Tool(
                     name=tool_name,
+                    title=_BUILTIN_TOOL_TITLES[tool_name],
                     description=(
                         "Pause the turn and request human input. "
                         f"{' '.join((model.__doc__ or '').split())} "
@@ -362,17 +389,32 @@ class SessionToolHost:
                         "after the reply."
                     ),
                     input_schema=_ASK_ARGS[tool_name].model_json_schema(),
+                    annotations=_DRAFT_ANNOTATIONS,
+                    _meta=_TOOL_META,
                 )
                 for tool_name, model in ASK_TOOL_MODELS.items()
             )
+        # The tool list is fixed per session, so these hints cover the role's worst case: a check
+        # turn clears the recorded submission and may query external services (e.g. GitHub).
+        has_checks = bool(self.role.checks)
         tools.append(
             mcp_types.Tool(
                 name=CHECK_DONE_TOOL_NAME,
+                title=_BUILTIN_TOOL_TITLES[CHECK_DONE_TOOL_NAME],
                 description=(
                     "Verify whether this turn is complete (valid submission, passing completion "
                     "check, or pending question)."
                 ),
                 input_schema=_EmptyArgs.model_json_schema(),
+                # Never read-only or idempotent: harnesses could then run it in parallel with
+                # a submission, and failures append to the turn history.
+                annotations=mcp_types.ToolAnnotations(
+                    read_only_hint=False,
+                    destructive_hint=has_checks,
+                    idempotent_hint=False,
+                    open_world_hint=has_checks,
+                ),
+                _meta=_TOOL_META,
             )
         )
         return tools

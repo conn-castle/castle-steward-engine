@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from castle_steward_engine.mcp_server import SessionDir, SessionToolHost
+from castle_steward_engine.mcp_server import SessionDir, SessionMeta, SessionToolHost
 from castle_steward_engine.workflow import ASK_TOOL_MODELS, Role
 
 
@@ -48,6 +49,28 @@ def test_ask_tool_schemas_include_field_guidance(tmp_path: Path) -> None:
             assert q_props["prompt"].get("description") and q_props["options"].get("description")
         else:
             assert props["question"].get("description"), f"{tool_name} missing question guidance"
+
+
+def test_tools_list_wire_metadata(tmp_path: Path) -> None:
+    tool_only = Role(name="r", tools={"submit_pr_review": SessionMeta}, can_ask_human=False)
+    check_backed = Role(name="c", checks={"pr": SessionMeta.model_validate})
+    asks = {
+        "request_human_input": "Request Human Input",
+        "request_human_code_review": "Request Code Review",
+        "request_human_html_review": "Request HTML Review",
+    }
+    submits = {"submit_pr_review": "Submit PR Review"}
+    for role, titles in ((tool_only, submits), (check_backed, asks)):
+        result = asyncio.run(SessionToolHost(tmp_path, role).handle_list_tools(None, None))
+        tools = json.loads(result.model_dump_json(by_alias=True))["tools"]
+        expected = titles | {"check_done": "Check Turn Completion"}
+        assert {tool["name"]: tool["title"] for tool in tools} == expected
+        for tool in tools:
+            external = role is check_backed and tool["name"] == "check_done"
+            hints = {"readOnlyHint": False, "idempotentHint": False}
+            hints |= {"destructiveHint": external, "openWorldHint": external}
+            assert hints.items() <= tool["annotations"].items()
+            assert tool["_meta"] == {"anthropic/alwaysLoad": True, "antigravity/alwaysLoad": True}
 
 
 def test_agent_decisions(tmp_path: Path) -> None:
