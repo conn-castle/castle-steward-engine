@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -311,6 +312,9 @@ def _dispatch_engine_command(engine: Engine, args: argparse.Namespace) -> tuple[
         from castle_steward_engine.engine import configure_engine_logging
 
         configure_engine_logging()
+        # Reviewers must not write bytecode into the worktree. Agent Layer has no per-turn
+        # environment option, so every agent in the job inherits this from the runner.
+        os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
         return engine.run(UUID(args.job_id)).model_dump_json(indent=2), 0
     if args.command == "reply":
         value = _load_json_arg(args.value_json, args.value_file)

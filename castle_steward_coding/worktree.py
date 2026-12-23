@@ -26,6 +26,8 @@ from castle_steward_engine import JobStateError, _retry
 _WORKTREES_REL_DIR = Path(".agent-layer/worktrees")
 _DEFAULT_BRANCH_FALLBACKS = ("main", "master")
 _LOCK_POLL_SECONDS = 0.05
+_PYTHON_CACHE_DIRS = frozenset({"__pycache__", ".pytest_cache"})
+_BYTECODE_SUFFIXES = frozenset({".pyc", ".pyo"})
 
 
 @lru_cache
@@ -140,7 +142,34 @@ def require_safe_worktree(checkout: Path, base_branch: str | None = None) -> str
     return branch
 
 
-def require_clean_head(checkout: Path, expected: str) -> None:
+def _in_python_cache(directory: Path) -> bool:
+    return not _PYTHON_CACHE_DIRS.isdisjoint(directory.parts)
+
+
+def _remove_python_caches(checkout: Path) -> list[str]:
+    """Remove untracked Python cache files, but only if they are all that is untracked."""
+    listing = run_git(checkout, "ls-files", "--others", "--exclude-standard", "-z").stdout
+    names = [name for name in listing.split("\0") if name]
+    paths = [Path(name) for name in names]
+    if not all(_in_python_cache(p.parent) or p.suffix in _BYTECODE_SUFFIXES for p in paths):
+        return []
+    try:
+        for path in paths:
+            (checkout / path).unlink()
+            for parent in path.parents:
+                if not _in_python_cache(parent) or any((checkout / parent).iterdir()):
+                    break
+                (checkout / parent).rmdir()
+    except OSError as exc:
+        raise ValueError(f"Cannot remove Python cache files from {checkout}: {exc}") from exc
+    return names
+
+
+def require_clean_head(
+    checkout: Path, expected: str, *, remove_python_caches: bool = False
+) -> list[str]:
+    """Raise unless `checkout` is clean at `expected`. Return any Python cache files removed."""
+    removed: list[str] = []
     try:
         head = head_sha(checkout)
         if head != expected:
@@ -158,13 +187,18 @@ def require_clean_head(checkout: Path, expected: str) -> None:
         ):
             if (git_dir / marker).exists():
                 raise ValueError(f"Unfinished Git operation ({marker}) in {checkout}.")
-        if dirty := dirty_status(checkout, strict=True):
+        dirty = dirty_status(checkout, strict=True)
+        if remove_python_caches and dirty and all(line.startswith("?? ") for line in dirty):
+            removed = _remove_python_caches(checkout)
+            dirty = dirty_status(checkout, strict=True)
+        if dirty:
             raise ValueError(
                 f"Worktree {checkout} has uncommitted changes: {', '.join(dirty[:5])}. "
                 "Inspect the changes before resuming review."
             )
     except GitHubError as exc:
         raise ValueError(str(exc)) from exc
+    return removed
 
 
 def verify_review_checkout(
