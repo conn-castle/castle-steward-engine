@@ -175,12 +175,14 @@ def _step_confirm_pr_ready(state: models.ShipStateBase, job: JobInfo) -> dict[st
         )
         comments = _fetch_pr_comments(state)
     gated.require_same_pr(live)
-    update: dict[str, Any] = {"pr": pr.update_current(readiness=live), "pr_comments": comments}
-    if not live.eligible or any(c.required for c in state.open_pr_comments(comments)):
-        update["retries"] = models.validated_replace(
-            state.retries, readiness_checks=state.retries.readiness_checks + 1
-        )
-    return update
+    pr = pr.update_current(readiness=live)
+    new_feedback = not frozenset(github.feedback_keys(state.pr_comments)).issuperset(
+        github.feedback_keys(comments)
+    )
+    if not live.eligible or new_feedback:
+        reasons = live.reasons if not live.eligible else ("PR feedback changed since merge gate",)
+        return _merge_blocked(state, pr, reasons, comments=comments)
+    return {"pr": pr, "pr_comments": comments}
 
 
 def _step_refresh_pr_comments(state: models.ShipStateBase, job: JobInfo) -> dict[str, Any]:
@@ -352,14 +354,15 @@ def _route_merge_gate(state: models.ShipStateBase) -> str:
 
 def _route_confirm_pr_ready(state: models.ShipStateBase) -> str:
     cfg = setup_of(state).config
-    eligible = _readiness(state).eligible
-    if eligible and not state.open_required_pr_comments():
+    if _pr(state).current.merge is None:
         return "ask"
     if state.retries.readiness_checks > cfg.max_readiness_retries:
         return "ask"
-    if not eligible:
+    if not _readiness(state).eligible:
         return "check"
-    return "refresh" if state.retries.auto_resolutions < cfg.max_auto_resolutions else "ask"
+    if state.open_required_pr_comments():
+        return "refresh" if state.retries.auto_resolutions < cfg.max_auto_resolutions else "ask"
+    return "check"
 
 
 def _route_pr_decision(state: models.ShipStateBase) -> str:

@@ -5995,7 +5995,7 @@ def test_ship_registration_for_fix_commit_and_late_reply(
         assert eng.run(jid).phase == "completed" and sum(delays) == 60
 
 
-@pytest.mark.parametrize("case", ["pending_check", "new_comment", "retry_limit"])
+@pytest.mark.parametrize("case", ["pending_check", "new_comment", "issue_comment", "retry_limit"])
 def test_fresh_snapshot_before_ask_pr_decision(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
@@ -6009,6 +6009,8 @@ def test_fresh_snapshot_before_ask_pr_decision(
         cur = json.loads(gh.read_text())
         if case == "new_comment":
             cur["review_threads"] = [_gh_thread(_gh_tcomment(901, "late"))]
+        elif case == "issue_comment":
+            cur["issue_comments"] = [_gh_comment(902, "hold on")]
         elif case == "retry_limit" or gates == 1:
             late = [{"name": "late", "status": "IN_PROGRESS", "conclusion": ""}]
             cur["checks_by_view"] = {str(cur["views"] + 1): late}
