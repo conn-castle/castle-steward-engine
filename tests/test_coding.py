@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -3727,6 +3728,57 @@ def test_runtime_reviewer_failure_recovery(
     assert sorted(c.agent.agent for c in al.calls if c.role == "reviewer") == sorted(
         [failed_agent, *(r.agent.agent for r in state.assignment.reviewers)]
     )
+
+
+@pytest.mark.parametrize(
+    ("blocked", "review_failure", "manual", "expected"),
+    [
+        ((), None, False, "fable_high"),
+        (("fable_high",), None, False, "astra_high"),
+        ((), "claude", False, "astra_high"),
+        (("astra_high",), "claude", False, "neon_high"),
+        (("fable_high", "astra_high", "neon_high"), None, False, "No usable simplifier"),
+        (("fable_high",), None, True, "Manual setup simplifier can no longer run"),
+    ],
+)
+def test_simplify_gate_rechecks_simplifier(
+    tmp_path: Path,
+    blocked: tuple[str, ...],
+    review_failure: str | None,
+    manual: bool,
+    expected: str,
+) -> None:
+    """The simplifier starts as fable_high; `blocked` models lose quota once implement commits."""
+    repo = _init_worktree(tmp_path, "simplifier-recheck")
+    start = _quota_snap(claude=(False, 0.2))
+    specs = [AgentProfiles().entry(name)[1] for name in blocked]
+    by_model = {s.agent: {str(s.model): QuotaReading(blocked=True)} for s in specs}
+    later = start.model_copy(update={"by_model": by_model})
+    al = _fake_al(
+        _make_coding_handler(
+            repo,
+            overrides={
+                "submit_code_review": lambda ctx: (
+                    FakeTurnOutcome(state="failed", error="API error 429")
+                    if ctx.agent.agent == review_failure
+                    else ctx.call_tool("submit_code_review", {"summary": "ok"})
+                )
+            },
+        ),
+        quota=lambda _wd: later if (repo / "f.py").exists() else start,
+    )
+    job = _base_input(repo, config={"simplify_min_lines": 0})
+    if manual:
+        fable = AgentProfiles().fable_high.model_dump()
+        job["manual_setup"] = _manual_setup_payload(assessment=_ASSESS_LOW, simplifier=fable)
+    with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
+        jid = eng.start("code", job).job_id
+        with pytest.raises(ValueError, match=expected) if " " in expected else nullcontext():
+            eng.run(jid)
+        warnings = [e.code for e in eng.events(jid) if isinstance(e, events.JobWarningEvent)]
+    simplifiers = [] if " " in expected else [AgentProfiles().entry(expected)[1]]
+    assert [c.agent for c in al.calls if c.role == "coder"][1:] == simplifiers
+    assert ("simplifier_reassigned" in warnings) is (expected in ("astra_high", "neon_high"))
 
 
 def test_explicit_resume_retries_failed_reviewers(tmp_path: Path) -> None:

@@ -38,6 +38,8 @@ from castle_steward_engine import (
     Turn,
     Wait,
     WaitGatekeeper,
+    filter_for_skills,
+    is_usable,
     resolve_agent,
 )
 
@@ -412,26 +414,72 @@ def _on_human_review_response(
     return update
 
 
-def _step_simplify_gate(state: models.CodeStateBase, _job: JobInfo) -> dict[str, Any]:
+def _revalidate_simplifier(state: models.CodeStateBase, job: JobInfo) -> dict[str, Any]:
+    """Re-check the simplifier against live quota, replacing it only for automatic jobs."""
+    assignment = state.assignment
+    assert isinstance(assignment, routing.Assignment)
+    config = setup_of(state).config
+    needs_skills = config.allowed_skills.coder is not None
+    quota = job.agent_quota(state.workdir)
+    available = job.available_agents(state.workdir)
+    current = assignment.simplifier
+    if state.is_manual_setup():
+        # Every manual reviewer must succeed before this gate, so no failed provider remains.
+        assert current is not None
+        try:
+            routing.require_manual_agent(current, available, quota, needs_skills=needs_skills)
+        except ValueError as exc:
+            raise ValueError(f"Manual setup simplifier can no longer run: {exc}") from exc
+        return {}
+
+    failed = job.failed_agents_since_resume("review_code")
+    capable = filter_for_skills("coder", available, required=needs_skills)
+    usable = {name: agent for name, agent in capable.items() if name not in failed}
+    if current is not None and is_usable(current, usable, quota):
+        return {}
+    try:
+        profile, simplifier = routing.select_simplifier(
+            coder=assignment.coder, policy=config.routing, available=usable, quota=quota
+        )
+    except ValueError as exc:
+        if not failed:
+            raise
+        raise ValueError(f"{exc}; failed during review: {', '.join(sorted(failed))}") from exc
+    job.warn(
+        "simplifier_reassigned",
+        f"Updated simplifier: replaced {assignment.simplifier_profile}->{profile}",
+        details={"previous": assignment.simplifier_profile, "replacement": profile},
+    )
+    return {
+        "assignment": models.validated_replace(
+            assignment, simplifier_profile=profile, simplifier=simplifier
+        )
+    }
+
+
+def _should_simplify(state: models.CodeStateBase, diff: github.DiffStats | None) -> bool:
+    return routing.should_simplify(
+        revision=state.revision,
+        opted_out=state.simplify_opted_out(),
+        added_lines=diff.added if diff is not None else None,
+        min_lines=setup_of(state).config.simplify_min_lines,
+    )
+
+
+def _step_simplify_gate(state: models.CodeStateBase, job: JobInfo) -> dict[str, Any]:
     if state.revision != 0:
         return {}
     rev = revision_of(state)
     diff = github.diff_stats(state.workdir, rev.base_sha, rev.head_sha)
-    return replace_latest_revision(state, pre_simplify_sha=rev.head_sha, pre_simplify_diff=diff)
+    update = replace_latest_revision(state, pre_simplify_sha=rev.head_sha, pre_simplify_diff=diff)
+    if _should_simplify(state, diff):
+        update.update(_revalidate_simplifier(state, job))
+    return update
 
 
 def _route_simplify_gate(state: models.CodeStateBase) -> str:
     diff = revision_of(state).pre_simplify_diff
-    return (
-        "simplify"
-        if routing.should_simplify(
-            revision=state.revision,
-            has_simplifier=state.simplifier_agent() is not None,
-            added_lines=diff.added if diff is not None else None,
-            min_lines=setup_of(state).config.simplify_min_lines,
-        )
-        else "proceed"
-    )
+    return "simplify" if _should_simplify(state, diff) else "proceed"
 
 
 def _simplifier_agent(state: models.CodeStateBase) -> AgentSpec:

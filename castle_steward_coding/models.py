@@ -716,6 +716,11 @@ class WorkflowState(BaseModel, ABC):
         """True iff this job was started with an all-or-nothing `manual_setup` plan."""
         return isinstance(self.input, CodeInput) and self.input.manual_setup is not None
 
+    def simplify_opted_out(self) -> bool:
+        """True iff `manual_setup` set `simplifier` to an explicit null."""
+        manual = self.input.manual_setup if isinstance(self.input, CodeInput) else None
+        return manual is not None and manual.simplifier is None
+
     @property
     def head(self) -> str | None:
         return self.revisions[-1].head_sha if self.revisions else None

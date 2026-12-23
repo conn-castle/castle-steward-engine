@@ -21,7 +21,10 @@ points (`castle_steward_engine.workflows`).
   cross-family reviewer routing. On revision 0, a fresh-session `simplify_pass` can run when
   automated code review ends and added lines exceed `simplify_min_lines` (default `50`).
   It uses `astra_high` for Claude coders, `fable_high` for Codex coders, or whichever has the
-  lower usage rate otherwise. The package separates internal state (`models.py`), deterministic routing (`routing.py`),
+  lower usage rate otherwise. `neon_high` is the last resort when neither is usable. Automatic jobs
+  fail if none of the three is usable. Before the pass runs, `simplify_gate` re-checks live quota,
+  excludes providers that failed during code review, and reassigns the simplifier if needed. A
+  manual simplifier is never replaced: the job fails if it can no longer run. The package separates internal state (`models.py`), deterministic routing (`routing.py`),
   agent-facing MCP tool contracts (`tools.py`), human wait definitions (`waits.py`), and pure
   agent-facing prompt templates (`prompt_templates.py`). Imports only top-level
   `castle_steward_engine` public exports.
@@ -306,7 +309,7 @@ or `STEW_ENGINE_CODING_ALLOWED_SKILLS`. Resumed jobs use the checkpointed `Codin
 - **Deterministic routing:** `RoutingPolicy` and `AgentProfiles` in
   `castle_steward_coding/routing.py` define the coding defaults and concrete profiles. The
   coding workflow applies its difficulty rules and the SDK routing primitives to assign a coder,
-  an optional simplifier, and distinct cross-family reviewers. `AgentLayer.quota()` parses
+  a simplifier, and distinct cross-family reviewers. `AgentLayer.quota()` parses
   `al -q dispatch quota` into `QuotaSnapshot` for burn-rate pace thresholds and lowest-pace
   reviewer selection.
 - **Nested dispatch:** `AgentLayer.start()` passes `--max-depth 2`. A top-level engine starts
