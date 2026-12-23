@@ -74,7 +74,8 @@ _TOOL_META: Final[dict[str, Any]] = {
     "anthropic/alwaysLoad": True,
     "antigravity/alwaysLoad": True,
 }
-# These tools only write draft files inside the local turn directory.
+# These tools only write, replace, or clear uncommitted drafts in the local turn directory, so
+# they are marked non-destructive to avoid needless approval prompts.
 _DRAFT_ANNOTATIONS: Final = mcp_types.ToolAnnotations(
     read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False
 )
@@ -393,7 +394,8 @@ class SessionToolHost:
                 )
                 for tool_name, model in ASK_TOOL_MODELS.items()
             )
-        # Role checks replace the recorded submission and may query external services (e.g. GitHub).
+        # The tool list is fixed per session, so these hints cover the role's worst case: a check
+        # turn clears the recorded submission and may query external services (e.g. GitHub).
         has_checks = bool(self.role.checks)
         tools.append(
             mcp_types.Tool(
