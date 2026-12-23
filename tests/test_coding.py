@@ -4373,6 +4373,12 @@ def test_pr_decision_merge_certifies_snapshot_and_handles_pending_timeout(
         (True, "modified", "uncommitted"),
         (True, "staged", "uncommitted"),
         (True, "untracked", "uncommitted"),
+        (True, "untracked+cache", "uncommitted"),
+        (True, "modified+cache", "uncommitted"),
+        (True, "different+cache", "expected"),
+        (True, "busy+cache", "Cannot restore review branch 'feat/task'"),
+        (True, "moved+cache", "no longer points"),
+        (True, "other+cache", "expected 'feat/task'"),
         (True, "moved", "no longer points"),
         (True, "other", "expected 'feat/task'"),
     ],
@@ -4380,6 +4386,7 @@ def test_pr_decision_merge_certifies_snapshot_and_handles_pending_timeout(
 def test_review_rejects_changed_checkout(
     tmp_path: Path, collect: bool, mutation: str, error: str
 ) -> None:
+    mutation, _, cache = mutation.partition("+")
     repo = _init_worktree(tmp_path)
     head = _commit(repo, "file", "original", "review")
     state = CodeState(
@@ -4415,6 +4422,9 @@ def test_review_rejects_changed_checkout(
             assert not coding_github.dirty_status(repo)
         if mutation == "staged":
             _git(repo, "add", "file")
+    if cache:
+        (repo / "__pycache__").mkdir()
+        (repo / "__pycache__/m.pyc").touch()
     step = review._step_collect_code_reviews if collect else review._step_dispatch_code_review
     before = _git(repo, "status", "--porcelain", "--branch")
     with pytest.raises(ValueError, match=error):
@@ -4425,10 +4435,12 @@ def test_review_rejects_changed_checkout(
 def test_review_checkout_failure_requires_fresh_verdicts_on_resume(tmp_path: Path) -> None:
     repo = _init_worktree(tmp_path)
     restored = False
+    caches = ("pkg/__pycache__/m.cpython-315.pyc", ".pytest_cache/v/cache/lastfailed", "old.pyo")
 
     def on_review(ctx: FakeTurnContext) -> None:
-        if not restored:
-            (repo / "scratch").touch()
+        for name in caches if restored else ("scratch",):
+            (repo / name).parent.mkdir(parents=True, exist_ok=True)
+            (repo / name).touch()
         ctx.call_tool("submit_code_review", {"summary": "fresh" if restored else "suspect"})
 
     al = _fake_al(_make_coding_handler(repo, overrides={"submit_code_review": on_review}))
@@ -4440,22 +4452,30 @@ def test_review_checkout_failure_requires_fresh_verdicts_on_resume(tmp_path: Pat
         restored = True
         eng.resume(jid)
         done = eng.run(jid)
+        warnings = [e for e in eng.events(jid) if isinstance(e, events.JobWarningEvent)]
     assert done.phase == "completed"
     state = CodeState.model_validate(done.state)
     assert {r.summary for r in state.code_reviews} == {"suspect", "fresh"}
     assert {
         r.summary for r in state.code_reviews_for(state.revision, state.revisions[-1].head_sha)
     } == {"fresh"}
-    assert state.code_reviews_clean(head_sha=state.head)
+    # Python caches alone are removed with a warning; only "scratch" invalidated reviews.
+    assert state.code_reviews_clean(head_sha=state.head) and len(state.review_invalidations) == 1
+    [warning] = [w for w in warnings if w.code == "review_python_caches_removed"]
+    assert all(name in warning.message for name in caches)
+    assert not any((repo / n).exists() for n in ("pkg/__pycache__", ".pytest_cache", "old.pyo"))
 
 
 def test_review_checkout_without_recorded_branch(tmp_path: Path) -> None:
     repo = _init_worktree(tmp_path)
     head = coding_github.head_sha(repo)
-    assert not coding_worktree.verify_review_checkout(repo, head, None)
+    assert coding_worktree.verify_review_checkout(repo, head, None) == (False, [])
     _git(repo, "switch", "--detach", head)
+    (repo / "m.pyc").touch()
     with pytest.raises(ValueError, match="detached HEAD"):
         coding_worktree.verify_review_checkout(repo, head, None)
+    assert coding_worktree.verify_review_checkout(repo, head, "feat/task") == (True, ["m.pyc"])
+    assert _git(repo, "branch", "--show-current") == "feat/task" and not (repo / "m.pyc").exists()
 
 
 def test_simplify_pass_threshold_and_behavior(tmp_path: Path) -> None:

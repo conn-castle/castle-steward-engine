@@ -369,7 +369,11 @@ def _to_quota_snapshot(response: _QuotaResponse) -> QuotaSnapshot:
             by_agent[res.agent] = QuotaReading(
                 status=res.status,
                 reason=reason,
-                blocked=res.blocked is True or reauth_required,
+                blocked=(
+                    res.blocked is True
+                    or reauth_required
+                    or res.status in ("credentials_unavailable", "login_expired")
+                ),
                 observed_at=obs,
             )
             continue

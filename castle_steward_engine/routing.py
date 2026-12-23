@@ -105,15 +105,22 @@ def lowest_ratio(
     """Pick the best usable candidate by pace tier, breaking ties randomly via `rng`.
 
     Priority: known `pace_ratio <= 1.0` (lowest wins), then unknown (`None`), then
-    over-budget `pace_ratio > 1.0` (lowest wins). Returns `None` if no candidate is usable.
+    over-budget `pace_ratio > 1.0` (lowest wins), then providers whose quota cannot be verified
+    because the credential store is unavailable. Returns `None` if no candidate is usable.
     """
-    usable = [
-        (name, spec, quota.for_spec(spec).pace_ratio)
+    readings = [
+        (name, spec, quota.for_spec(spec))
         for name, spec in candidates
         if is_usable(spec, available, quota)
     ]
-    if not usable:
+    if not readings:
         return None
+    verified = [
+        entry
+        for entry in readings
+        if (entry[2].status, entry[2].reason) != ("unsupported", "credential_store_unavailable")
+    ]
+    usable = [(name, spec, reading.pace_ratio) for name, spec, reading in verified or readings]
 
     on_budget = [
         (name, spec, ratio)

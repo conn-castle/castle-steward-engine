@@ -433,6 +433,7 @@ def test_live_sse_wake_real_spawned_runner_and_sigterm_survival(tmp_path: Path) 
     # real detached `stew-engine run` child stays live holding the job lock across SIGTERM.
     stub_al = tmp_path / "fake-al"
     stub_pid_file = tmp_path / "stub-al.pid"
+    stub_env_file = tmp_path / "stub-al.env"
     stub_al.write_text(
         f"#!{sys.executable}\n"
         "import json, os, sys, time\n"
@@ -446,6 +447,8 @@ def test_live_sse_wake_real_spawned_runner_and_sigterm_survival(tmp_path: Path) 
         "if 'quota' in args:\n"
         "    print(json.dumps({'schema_version': 1, 'results': []}))\n"
         "    sys.exit(0)\n"
+        f"with open({str(stub_env_file)!r}, 'w') as f:\n"
+        "    f.write(os.environ.get('PYTHONDONTWRITEBYTECODE', ''))\n"
         f"open({str(stub_pid_file)!r}, 'w').write(str(os.getpid()))\n"
         "time.sleep(30)\n",
         encoding="utf-8",
@@ -453,6 +456,7 @@ def test_live_sse_wake_real_spawned_runner_and_sigterm_survival(tmp_path: Path) 
     stub_al.chmod(stub_al.stat().st_mode | stat.S_IXUSR)
 
     env = os.environ.copy()
+    env.pop("PYTHONDONTWRITEBYTECODE", None)
     env["STEW_ENGINE_AGENT_LAYER_EXECUTABLE"] = str(stub_al)
     server = subprocess.Popen(
         [
@@ -533,6 +537,7 @@ def test_live_sse_wake_real_spawned_runner_and_sigterm_survival(tmp_path: Path) 
             time.sleep(0.05)
         assert "job_created" in sse_events
         assert stub_pid_file.is_file() and JobDir(state_dir).is_running(job_id)
+        assert stub_env_file.read_text() == "1"  # Agents inherit the runner's environment.
         stub_pgid = os.getpgid(int(stub_pid_file.read_text().strip()))
         assert stub_pgid != os.getpgrp()
 
