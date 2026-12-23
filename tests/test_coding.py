@@ -6051,32 +6051,63 @@ def test_fresh_snapshot_before_ask_pr_decision(
         assert len(pr.current.merge.reasons) == 2
 
 
-@pytest.mark.parametrize("open_comment", [False, True])
-def test_blocked_human_approval_verdict_asks_instead_of_resolving(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, open_comment: bool
+@pytest.mark.parametrize("case", ["failing_check", "open_comment", "check_clears", "new_comment"])
+def test_human_approval_verdict_on_blocked_pr_reaches_human(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
+    failed = [{"name": "external", "status": "COMPLETED", "conclusion": "FAILURE"}]
+    threads = [_gh_thread(_gh_tcomment(901, "why?"))]
     repo, _, gh, inputs = _ship_fixture(
         tmp_path,
         monkeypatch,
-        "blocked-approval",
+        case,
         77,
-        checks=[{"name": "external", "status": "COMPLETED", "conclusion": "FAILURE"}],
-        review_threads=[_gh_thread(_gh_tcomment(901, "why?"))] if open_comment else [],
+        checks=[] if case == "open_comment" else failed,
+        review_threads=threads if case == "open_comment" else [],
     )
-    verdict = {"decision": "request_human_approval", "reason": "The check host is down."}
-    overrides = {"submit_gate_decision": lambda c: c.call_tool("submit_gate_decision", verdict)}
+    gates = 0
+
+    def gate(ctx: FakeTurnContext) -> None:
+        nonlocal gates
+        gates += 1
+        cur = json.loads(gh.read_text())
+        if case == "check_clears":
+            cur["checks"] = []
+        elif case == "new_comment":
+            cur["review_threads"] = threads
+        gh.write_text(json.dumps(cur))
+        verdict = {"decision": "request_human_approval", "reason": "Host is down."}
+        ctx.call_tool("submit_gate_decision", verdict)
+
+    def resolve(ctx: FakeTurnContext) -> None:
+        assert "Host is down." in ctx.prompt
+        ids = cast(list[str], ctx.active_turn.context["required_comment_ids"])
+        ctx.call_tool("submit_pr_resolution", {"responses": [_pr_resp(i) for i in ids]})
+
+    overrides = {"submit_gate_decision": gate, "submit_pr_resolution": resolve}
     handler = _make_coding_handler(repo, gh_file=gh, overrides=overrides)
-    with _ship_engine(tmp_path, "blocked-approval", handler) as eng:
-        paused = eng.run(eng.start("ship", inputs).job_id)
-    assert paused.pending_waits[0].node == "ask_pr_decision"
-    assert ShipState.model_validate(paused.state).pr_fix_rounds == 0
-    wait = paused.pending_waits[0].wait
-    assert isinstance(wait, waits.QuestionsWait) and wait.is_escalation
-    assert wait.badge == waits.WaitBadge(label="Blocked", tone="blocked")
-    assert [o.id for o in wait.questions[0].options] == ["fix", "wait", "stop"]
-    assert wait.context and "CI check `external` failed." in wait.context
-    assert "The check host is down." in wait.context
-    assert ("1 open review comment still needs a reply." in wait.context) is open_comment
+    with _ship_engine(tmp_path, case, handler) as eng:
+        jid = eng.start("ship", inputs).job_id
+        paused = eng.run(jid)
+        pending = paused.pending_waits[0]
+        assert pending.node == "ask_pr_decision"
+        assert ShipState.model_validate(paused.state).pr_fix_rounds == 0
+        # Feedback the gate has not seen goes back to the gate, not to the coder.
+        assert gates == (2 if case == "new_comment" else 1)
+        wait = pending.wait
+        assert isinstance(wait, waits.QuestionsWait) and wait.badge and wait.context
+        cleared = case == "check_clears"
+        assert wait.badge.label == ("Needs Judgment" if cleared else "Blocked")
+        mergeable = case in ("check_clears", "open_comment")
+        assert [o.id for o in wait.questions[0].options] == (
+            ["merge", "fix", "stop"] if mergeable else ["fix", "wait", "stop"]
+        )
+        assert "Host is down." in wait.context
+        assert ("CI check `external` failed." in wait.context) is not mergeable
+        assert ("1 open review comment" in wait.context) is case.endswith("_comment")
+        if case == "failing_check":
+            eng.reply(jid, pending.wait_id, {"answers": [{"choice": "fix"}]})
+            assert ShipState.model_validate(eng.run(jid).state).pr_fix_rounds == 1
 
 
 def test_retarget_before_update_stops_the_write(
