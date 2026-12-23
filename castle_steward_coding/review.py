@@ -104,15 +104,7 @@ def _step_collect_code_reviews(
     rev = revision_of(state)
     if safe_worktree:
         try:
-            if caches := worktree.require_clean_head(
-                state.workdir, rev.head_sha, remove_python_caches=True
-            ):
-                job.warn(
-                    "review_python_caches_removed",
-                    f"Removed {len(caches)} untracked Python cache file(s) created during review: "
-                    f"{', '.join(caches[:5])}",
-                )
-            restored = worktree.verify_review_checkout(
+            restored, caches = worktree.verify_review_checkout(
                 state.workdir, rev.head_sha, rev.review_branch, state.base_branch
             )
         except ValueError as exc:
@@ -130,6 +122,12 @@ def _step_collect_code_reviews(
                     )
                 ]
             }
+        if caches:
+            job.warn(
+                "review_python_caches_removed",
+                f"Removed {len(caches)} untracked Python cache file(s) created during review: "
+                f"{', '.join(caches[:5])}",
+            )
         if restored:
             job.warn(
                 "review_worktree_reattached",

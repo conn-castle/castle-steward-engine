@@ -4326,6 +4326,9 @@ def test_pr_decision_merge_certifies_snapshot_and_handles_pending_timeout(
         (True, "untracked+cache", "uncommitted"),
         (True, "modified+cache", "uncommitted"),
         (True, "different+cache", "expected"),
+        (True, "busy+cache", "Cannot restore review branch 'feat/task'"),
+        (True, "moved+cache", "no longer points"),
+        (True, "other+cache", "expected 'feat/task'"),
         (True, "moved", "no longer points"),
         (True, "other", "expected 'feat/task'"),
     ],
@@ -4432,10 +4435,13 @@ def test_review_removes_python_caches_and_keeps_reviews(tmp_path: Path) -> None:
 def test_review_checkout_without_recorded_branch(tmp_path: Path) -> None:
     repo = _init_worktree(tmp_path)
     head = coding_github.head_sha(repo)
-    assert not coding_worktree.verify_review_checkout(repo, head, None)
+    assert coding_worktree.verify_review_checkout(repo, head, None) == (False, [])
     _git(repo, "switch", "--detach", head)
+    (repo / "m.pyc").touch()
     with pytest.raises(ValueError, match="detached HEAD"):
         coding_worktree.verify_review_checkout(repo, head, None)
+    assert coding_worktree.verify_review_checkout(repo, head, "feat/task") == (True, ["m.pyc"])
+    assert _git(repo, "branch", "--show-current") == "feat/task" and not (repo / "m.pyc").exists()
 
 
 def test_simplify_pass_threshold_and_behavior(tmp_path: Path) -> None:
