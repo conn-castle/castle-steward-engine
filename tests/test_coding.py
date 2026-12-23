@@ -6051,6 +6051,34 @@ def test_fresh_snapshot_before_ask_pr_decision(
         assert len(pr.current.merge.reasons) == 2
 
 
+@pytest.mark.parametrize("open_comment", [False, True])
+def test_blocked_human_approval_verdict_asks_instead_of_resolving(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, open_comment: bool
+) -> None:
+    repo, _, gh, inputs = _ship_fixture(
+        tmp_path,
+        monkeypatch,
+        "blocked-approval",
+        77,
+        checks=[{"name": "external", "status": "COMPLETED", "conclusion": "FAILURE"}],
+        review_threads=[_gh_thread(_gh_tcomment(901, "why?"))] if open_comment else [],
+    )
+    verdict = {"decision": "request_human_approval", "reason": "The check host is down."}
+    overrides = {"submit_gate_decision": lambda c: c.call_tool("submit_gate_decision", verdict)}
+    handler = _make_coding_handler(repo, gh_file=gh, overrides=overrides)
+    with _ship_engine(tmp_path, "blocked-approval", handler) as eng:
+        paused = eng.run(eng.start("ship", inputs).job_id)
+    assert paused.pending_waits[0].node == "ask_pr_decision"
+    assert ShipState.model_validate(paused.state).pr_fix_rounds == 0
+    wait = paused.pending_waits[0].wait
+    assert isinstance(wait, waits.QuestionsWait) and wait.is_escalation
+    assert wait.badge == waits.WaitBadge(label="Blocked", tone="blocked")
+    assert [o.id for o in wait.questions[0].options] == ["fix", "wait", "stop"]
+    assert wait.context and "CI check `external` failed." in wait.context
+    assert "The check host is down." in wait.context
+    assert ("1 open review comment still needs a reply." in wait.context) is open_comment
+
+
 def test_retarget_before_update_stops_the_write(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

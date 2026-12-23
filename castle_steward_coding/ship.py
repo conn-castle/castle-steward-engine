@@ -344,16 +344,15 @@ def _route_merge_gate(state: models.ShipStateBase) -> str:
     attempt = _pr(state).current
     cfg = setup_of(state).config
     assert attempt.verdict is not None
+    decision = attempt.verdict.decision
     ready = bool(attempt.readiness and attempt.readiness.eligible)
-    if attempt.verdict.decision == "escalate":
+    blocked = not ready or bool(state.open_required_pr_comments())
+    # A verdict that asks for the human must reach them, even when the PR is blocked.
+    if decision == "escalate" or (decision == "request_human_approval" and blocked):
         return "ask"
-    if (
-        attempt.verdict.decision == "request_changes"
-        or not ready
-        or state.open_required_pr_comments()
-    ):
+    if decision == "request_changes" or blocked:
         return "resolve" if state.retries.auto_resolutions < cfg.max_auto_resolutions else "ask"
-    if attempt.verdict.decision == "merge" and cfg.allow_unattended_merge:
+    if decision == "merge" and cfg.allow_unattended_merge:
         return "merge"
     return "confirm"
 
