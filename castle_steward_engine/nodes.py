@@ -49,6 +49,7 @@ from castle_steward_engine.turns import (
     make_turn_key,
     mark_turn_failed,
     require_session,
+    sign_in_guidance,
 )
 from castle_steward_engine.waits import (
     NonBlankStr,
@@ -123,8 +124,7 @@ def _emit_quota_warnings(
             _, status, reason = state
             reason_suffix = f" ({reason})" if reason else ""
             if status in ("credentials_unavailable", "login_expired"):
-                where = f"in {target_dir}" if target_dir is not None else "in this repository"
-                hint = f" — run `al {agent}` {where} to sign in"
+                hint = f" — {sign_in_guidance(agent, target_dir)}"
             else:
                 hint = ""
             _emit_job_warning(

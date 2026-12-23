@@ -69,6 +69,7 @@ from tests.conftest import (
     StepChoice,
     WorkItem,
     WorkResult,
+    init_worktree,
 )
 
 
@@ -1506,7 +1507,9 @@ def test_quota_warnings_follow_provider_state_across_steps_and_resume(tmp_path: 
         ] == [(node, provider) for node, _, _, providers in cases for provider in providers]
 
 
-def test_structured_warnings_and_turn_errors(tmp_path: Path) -> None:
+@pytest.mark.usefixtures("isolate_git_env")
+@pytest.mark.parametrize("checkout", ["none", "primary", "linked"])
+def test_structured_warnings_and_turn_errors(tmp_path: Path, checkout: str) -> None:
     from castle_steward_engine.events import (
         ErrorKind,
         JobFailedEvent,
@@ -1515,11 +1518,18 @@ def test_structured_warnings_and_turn_errors(tmp_path: Path) -> None:
     )
     from castle_steward_engine.workflow import QuotaReading, QuotaSnapshot
 
+    workdir = sign_in_dir = tmp_path
+    if checkout != "none":
+        workdir = init_worktree(tmp_path)
+        sign_in_dir = tmp_path / "repo-main"
+        if checkout == "primary":
+            workdir = sign_in_dir
+
     def on_step(info: JobInfo) -> None:
-        info.agent_quota(tmp_path)
+        info.agent_quota(workdir)
         info.warn("custom_note", "custom step warning")
 
-    wf = _make_workflow(on_step=on_step, workdir=tmp_path)
+    wf = _make_workflow(on_step=on_step, workdir=workdir)
     calls = {"decide": 0}
 
     def handler(ctx: FakeTurnContext) -> FakeTurnOutcome:
@@ -1563,14 +1573,14 @@ def test_structured_warnings_and_turn_errors(tmp_path: Path) -> None:
             "turn_nudge",
         ]
         assert warnings[0].provider == "claude"
-        assert f"run `al claude` in {tmp_path} to sign in" in warnings[0].message
+        assert f"run `al claude` in {sign_in_dir} to sign in" in warnings[0].message
 
         failed_turns = [
             e for e in evs if isinstance(e, TurnCompletedEvent) and e.status == "failed"
         ]
         assert len(failed_turns) == 1
         assert failed_turns[0].error_kind == ErrorKind.TURN_FAILED
-        assert failed_turns[0].error == f"401 — run `al codex` in {tmp_path} to sign in"
+        assert failed_turns[0].error == f"401 — run `al codex` in {sign_in_dir} to sign in"
         assert failed_turns[0].al_invocation_id is not None
 
         db_turn = eng.store.get_latest_turn(jid, failed_turns[0].turn_key)
