@@ -522,6 +522,15 @@ def test_simplifier_selection_cross_family_and_usage_rate() -> None:
     )
     with pytest.raises(ValueError, match="No usable simplifier"):
         assign_agents(difficulty="high", policy=policy, available=elig, quota=no_simplifier)
+    scoped = elig | {"antigravity": priced_agent(agent="antigravity", session_skills=True)}
+    with pytest.raises(ValueError, match=r"No usable simplifier.*allowed_skills\.coder"):
+        assign_agents(
+            difficulty="medium",
+            policy=policy,
+            available=scoped,
+            quota=no_simplifier,
+            require_coder_skills=True,
+        )
 
 
 def test_require_manual_agent_rejects_choices_that_cannot_run_as_specified() -> None:

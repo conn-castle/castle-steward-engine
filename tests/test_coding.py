@@ -1864,13 +1864,22 @@ def test_ship_workflow_flows_resume_and_fail_fast_setup(
     h_open = _make_coding_handler(r_new, gh_file=gh_new, overrides={"pr": _on_open_pr})
 
     st_dir = tmp_path / "st-resume"
-    al_new = _fake_al(h_open)
+    # `ship` never simplifies, so it must run even when every simplifier profile is blocked.
+    p = AgentProfiles()
+    no_simplifier = QuotaSnapshot(
+        by_model={
+            spec.agent: {str(spec.model): QuotaReading(blocked=True)}
+            for spec in (p.fable_high, p.astra_high, p.neon_high)
+        }
+    )
+    al_new = _fake_al(h_open, quota=no_simplifier)
     with Engine(state_dir=st_dir, agent_layer=al_new, workflows=_WORKFLOWS) as eng:
         jid = eng.start(
             "ship",
             {
                 "checkout": r_new,
-                "difficulty": "low",
+                "difficulty": "high",
+                "orchestrator": p.opus_high.model_dump(),
                 "config": {**cfg, "allow_unattended_merge": False},
             },
         ).job_id

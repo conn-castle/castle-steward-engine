@@ -292,6 +292,7 @@ def step_resolve_ship_setup(state: models.ShipState, job: JobInfo) -> dict[str, 
         quota=quota,
         require_coder_skills=config.allowed_skills.coder is not None,
         require_reviewer_skills=config.allowed_skills.reviewer is not None,
+        needs_simplifier=False,
     )
     update: dict[str, Any] = {
         "setup": models.RunSetup(config=config, orchestrator=orchestrator),

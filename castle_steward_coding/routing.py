@@ -420,8 +420,12 @@ def assign_agents(
     rng: random.Random | None = None,
     require_coder_skills: bool = False,
     require_reviewer_skills: bool = False,
+    needs_simplifier: bool = True,
 ) -> Assignment:
-    """Deterministically assign coder, simplifier, and cross-family reviewers for a task."""
+    """Deterministically assign coder, simplifier, and cross-family reviewers for a task.
+
+    Pass `needs_simplifier=False` for workflows that never run `simplify_pass`.
+    """
     mcp_count = sum(1 for info in available.values() if info.session_mcp)
     coder_available = filter_for_skills("coder", available, required=require_coder_skills)
     try:
@@ -430,6 +434,13 @@ def assign_agents(
             policy=policy,
             available=coder_available,
             quota=quota,
+        )
+        simplifier_profile, simplifier = (
+            select_simplifier(
+                coder=coder, policy=policy, available=coder_available, quota=quota, rng=rng
+            )
+            if needs_simplifier
+            else (None, None)
         )
     except ValueError as exc:
         if hint := _skill_hint_error(
@@ -463,13 +474,6 @@ def assign_agents(
         ):
             raise hint from exc
         raise
-    simplifier_profile, simplifier = select_simplifier(
-        coder=coder,
-        policy=policy,
-        available=coder_available,
-        quota=quota,
-        rng=rng,
-    )
     return Assignment(
         coder_profile=coder_profile,
         coder=coder,
