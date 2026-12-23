@@ -9,7 +9,6 @@ import re
 import subprocess
 import time
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import quote
@@ -59,7 +58,6 @@ _PENDING_MERGE_STATES = frozenset({"BLOCKED", "UNSTABLE", "UNKNOWN"})
 _COMMAND_TIMEOUT_SECONDS = 60.0
 _CHECK_REGISTRATION_SECONDS = 30.0
 _IDLE_PENDING_STATUS_SECONDS = 60.0
-_GITHUB_ACTIONS_APP_SLUG = "github-actions"
 _HTTP_STATUS = re.compile(
     r"(?:\bHTTP(?:/[\d.]+)?[ :]+|\breturned error: |\bstatus code: )([45]\d\d)\b",
     re.IGNORECASE,
@@ -109,11 +107,6 @@ _PR_THREADS_QUERY = """query($owner: String!, $repo: String!, $pr: Int!, $endCur
 def short_sha(sha: str) -> str:
     """Return a shortened Git commit SHA prefix for human-facing display."""
     return sha[:SHORT_SHA_LENGTH]
-
-
-def utc_now() -> datetime:
-    """Return the current UTC timestamp."""
-    return datetime.now(UTC)
 
 
 class GitHubError(RuntimeError):
@@ -318,8 +311,7 @@ class _ComparePayload(_WireModel):
 
 
 class _CheckSuiteApp(_WireModel):
-    slug: str | None = None
-    name: str
+    name: str | None = None
 
 
 class _CheckSuite(_WireModel):
@@ -332,14 +324,6 @@ class _CheckSuitesPage(_WireModel):
     check_suites: tuple[_CheckSuite, ...]
 
 
-class _ActionsWorkflow(_WireModel):
-    state: str
-
-
-class _ActionsWorkflowsPage(_WireModel):
-    workflows: tuple[_ActionsWorkflow, ...]
-
-
 _PR_VIEW_FIELDS = ",".join(_PrView.model_fields)
 _REQUIRED_CHECK_FIELDS = ",".join(_RequiredCheck.model_fields)
 _REPO_MERGE_FIELDS = ",".join(_RepoMergeMethods.model_fields)
@@ -350,7 +334,6 @@ _REST_REVIEW_PAGES_ADAPTER = TypeAdapter(tuple[tuple[_RestReview, ...], ...])
 _REST_COMMENT_PAGES_ADAPTER = TypeAdapter(tuple[tuple[_RestIssueComment, ...], ...])
 _REST_REPLY_PAGES_ADAPTER = TypeAdapter(tuple[tuple[_RestReply, ...], ...])
 _CHECK_SUITES_PAGES_ADAPTER = TypeAdapter(tuple[_CheckSuitesPage, ...])
-_WORKFLOWS_PAGES_ADAPTER = TypeAdapter(tuple[_ActionsWorkflowsPage, ...])
 
 
 class PrCheck(BaseModel):
@@ -380,7 +363,6 @@ class PrReadiness(BaseModel):
     reasons: tuple[str, ...] = ()
     checks: tuple[PrCheck, ...] = ()
     blockers: tuple[str, ...] = ()
-    silent_check_suites: tuple[NonBlankStr, ...] = ()  # Apps whose suite never started a run
 
     @property
     def eligible(self) -> bool:
@@ -1214,7 +1196,8 @@ def _collect_check_and_merge_blockers(
     checks: list[PrCheck],
     non_check_blockers: list[str],
     *,
-    registration: Sequence[str] | None,
+    registering: bool,
+    silent_apps: Sequence[str],
 ) -> None:
     buckets: dict[Literal["pending", "failed"], list[str]] = {
         "pending": pending_reasons,
@@ -1229,11 +1212,10 @@ def _collect_check_and_merge_blockers(
             if kind == "failed":
                 failed_check_found = True
 
-    pending_reasons.extend(registration or ())
-    has_pending_checks = bool(pending_reasons)
-    if registration is not None and merge_state == "BLOCKED" and not (failures or pending_reasons):
+    pending_reasons.extend(f"Waiting for check runs from {app}" for app in silent_apps)
+    if registering and merge_state == "BLOCKED" and not (failures or pending_reasons):
         pending_reasons.append("Waiting for checks to register")
-    elif has_pending_checks and merge_state in _PENDING_MERGE_STATES:
+    elif pending_reasons and merge_state in _PENDING_MERGE_STATES:
         # Pending or registering checks already explain UNSTABLE/BLOCKED/UNKNOWN.
         return
     elif merge_state == "UNKNOWN":
@@ -1252,7 +1234,8 @@ def _eval_readiness(
     head: str,
     *,
     required_checks: Sequence[_RequiredCheck] | None = None,
-    registration: Sequence[str] | None = None,
+    registering: bool = False,
+    silent_apps: Sequence[str] = (),
 ) -> PrReadiness:
     pr_head = pr.headRefOid or ""
     state = pr.state or ""
@@ -1300,7 +1283,8 @@ def _eval_readiness(
             pending_reasons,
             checks,
             non_check_blockers,
-            registration=registration,
+            registering=registering,
+            silent_apps=silent_apps,
         )
     behind = merge_state == "BEHIND" and not failures and not pending_reasons
     reasons = tuple(failures + pending_reasons)
@@ -1321,51 +1305,34 @@ def _eval_readiness(
     )
 
 
-def _fetch_check_suites(checkout: Path, head: str) -> tuple[_CheckSuite, ...]:
-    endpoint = f"repos/{{owner}}/{{repo}}/commits/{head}/check-suites"
+def _silent_check_suite_apps(checkout: Path, head: str) -> tuple[str, ...]:
+    """Return sorted app names for incomplete check suites with zero check runs."""
+    endpoint = f"repos/{{owner}}/{{repo}}/commits/{quote(head, safe='')}/check-suites"
     proc = _run_gh(checkout, "api", "--paginate", "--slurp", endpoint)
     pages = _parse_json(proc.stdout, _CHECK_SUITES_PAGES_ADAPTER, f"gh api {endpoint}")
-    return tuple(suite for page in pages for suite in page.check_suites)
-
-
-def _has_active_workflows(checkout: Path) -> bool:
-    endpoint = "repos/{owner}/{repo}/actions/workflows"
-    proc = _run_gh(checkout, "api", "--paginate", "--slurp", endpoint)
-    pages = _parse_json(proc.stdout, _WORKFLOWS_PAGES_ADAPTER, f"gh api {endpoint}")
-    return any(workflow.state == "active" for page in pages for workflow in page.workflows)
-
-
-def _silent_apps(suites: Sequence[_CheckSuite]) -> tuple[str, ...]:
-    """Name the apps whose open check suite has not started a check run."""
     return tuple(
         sorted(
             {
-                suite.app.name if suite.app else "unknown app"
-                for suite in suites
-                if suite.status != "completed" and suite.latest_check_runs_count == 0
+                ((suite.app.name or "").strip() if suite.app else "") or "unknown app"
+                for page in pages
+                for suite in page.check_suites
+                if (suite.status or "").lower() != "completed"
+                and suite.latest_check_runs_count == 0
             }
         )
     )
 
 
 def _eval_pr_readiness(
-    checkout: Path, pr: _PrView, head: str, *, registering: bool | None = None
+    checkout: Path,
+    pr: _PrView,
+    head: str,
+    *,
+    registering: bool = False,
+    silent_apps: Sequence[str] = (),
 ) -> PrReadiness:
-    """Evaluate PR readiness, allowing `UNSTABLE` when every required check passes.
-
-    `registering` says whether the head's check-registration window is still open.
-    `None` skips check suites entirely.
-    """
-    live = pr.state == "OPEN" and not pr.isDraft and (pr.headRefOid or "") == head
-    registration: list[str] | None = None
-    if registering and live:
-        suites = _fetch_check_suites(checkout, head)
-        registration = [f"Waiting for check runs from {app}" for app in _silent_apps(suites)]
-        if not any(
-            suite.app and suite.app.slug == _GITHUB_ACTIONS_APP_SLUG for suite in suites
-        ) and _has_active_workflows(checkout):
-            registration.append("Waiting for GitHub Actions checks to register")
-    readiness = _eval_readiness(pr, head, registration=registration)
+    """Evaluate PR readiness, allowing `UNSTABLE` when every required check passes."""
+    readiness = _eval_readiness(pr, head, registering=registering, silent_apps=silent_apps)
     if pr.state == "OPEN" and readiness.base_sha:
         try:
             if not _local_commit(checkout, readiness.base_sha):
@@ -1379,23 +1346,13 @@ def _eval_pr_readiness(
         and not readiness.pending
         and merge_state in ("UNSTABLE", "BEHIND")
         and not readiness.needs_update
-        and live
+        and pr.state == "OPEN"
+        and not pr.isDraft
+        and (pr.headRefOid or "") == head
     ):
         required_checks = _fetch_required_checks(checkout, pr.number)
         if required_checks is not None:
             readiness = _eval_readiness(pr, head, required_checks=required_checks)
-    if (
-        registering is False
-        and live
-        and not readiness.pending
-        and (silent := _silent_apps(_fetch_check_suites(checkout, head)))
-    ):
-        logger.warning(
-            "PR #%s check registration timed out without check runs from %s",
-            pr.number,
-            ", ".join(silent),
-        )
-        readiness = readiness.model_copy(update={"silent_check_suites": silent})
     return readiness
 
 
@@ -1442,16 +1399,32 @@ def _poll_readiness(
     pr_number: int | None = None,
     *,
     expected_base: str | None = None,
-    registering: bool | None = None,
-) -> tuple[PrReadiness, bool]:
+    registering: bool = False,
+    log_silent_on_close: bool = False,
+) -> tuple[PrReadiness, bool, bool]:
     view = _view_pr(checkout, pr_number)
     require_pr_base(view.number, view.baseRefName, expected_base)
-    readiness = _eval_pr_readiness(checkout, view, head, registering=registering)
-    return readiness, _is_idle_pending_status(view, readiness)
-
-
-def _registration_seconds_left(head_seen_at: datetime) -> float:
-    return _CHECK_REGISTRATION_SECONDS - (utc_now() - head_seen_at).total_seconds()
+    live = view.state == "OPEN" and not view.isDraft and (view.headRefOid or "") == head
+    silent_apps = (
+        _silent_check_suite_apps(checkout, head)
+        if live and (registering or log_silent_on_close)
+        else ()
+    )
+    if not registering and silent_apps:
+        logger.warning(
+            "PR #%s check registration timed out without check runs from %s",
+            view.number,
+            ", ".join(silent_apps),
+        )
+        silent_apps = ()
+    readiness = _eval_pr_readiness(
+        checkout, view, head, registering=registering, silent_apps=silent_apps
+    )
+    return (
+        readiness,
+        _is_idle_pending_status(view, readiness) and not silent_apps,
+        bool(silent_apps),
+    )
 
 
 def pr_readiness(
@@ -1460,13 +1433,9 @@ def pr_readiness(
     pr_number: int | None = None,
     *,
     expected_base: str | None = None,
-    head_seen_at: datetime | None = None,
+    registering: bool = False,
 ) -> PrReadiness:
-    """Inspect PR state, head SHA, mergeability, and checks via `gh pr view`.
-
-    With `head_seen_at`, also inspect the head's check suites for unregistered checks.
-    """
-    registering = None if head_seen_at is None else _registration_seconds_left(head_seen_at) > 0
+    """Inspect PR state, head SHA, mergeability, and checks via `gh pr view`."""
     return _poll_readiness(
         checkout, head, pr_number=pr_number, expected_base=expected_base, registering=registering
     )[0]
@@ -1481,7 +1450,7 @@ def wait_for_readiness(
     timeout_seconds: float,
     check_stop: Callable[[], None] | None = None,
     expected_base: str | None = None,
-    head_seen_at: datetime,
+    wait_for_registration: bool = False,
 ) -> PrReadiness:
     """Poll PR readiness while checks or mergeability are pending, up to timeout."""
     if timeout_seconds <= 0:
@@ -1491,13 +1460,13 @@ def wait_for_readiness(
                 head,
                 pr_number=pr_number,
                 expected_base=expected_base,
-                head_seen_at=head_seen_at,
+                registering=wait_for_registration,
             )
     now = time.monotonic()
     deadline = min(_retry.deadline.get(), now + timeout_seconds)
-    registration_end = now + _registration_seconds_left(head_seen_at)
+    registration_end = now + _CHECK_REGISTRATION_SECONDS if wait_for_registration else now
     with _retry.stop_check.set(check_stop), _retry.deadline.set(deadline):
-        readiness, idle_pending = _poll_readiness(
+        readiness, idle_pending, had_silent = _poll_readiness(
             checkout,
             head,
             pr_number=pr_number,
@@ -1530,12 +1499,13 @@ def wait_for_readiness(
             if now >= deadline:
                 break
             try:
-                readiness, idle_pending = _poll_readiness(
+                readiness, idle_pending, had_silent = _poll_readiness(
                     checkout,
                     head,
                     pr_number=pr_number,
                     expected_base=expected_base,
                     registering=now < registration_end,
+                    log_silent_on_close=had_silent,
                 )
             except _TransientGitHubError:
                 if time.monotonic() < deadline:

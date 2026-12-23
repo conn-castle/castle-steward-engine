@@ -104,8 +104,8 @@ def _refresh_pr(
     """Follow verified base updates and record readiness for the resulting commit."""
     cfg = setup_of(state).config
     prior = next((a.readiness for a in reversed(pr.attempts) if a.readiness), None)
+    seen_heads = {a.head_sha for a in pr.attempts if a.readiness is not None}
     head = pr.current.head_sha
-    head_seen_at = pr.current.head_seen_at or github.utc_now()
     updates = pr.updates
     if observed is not None:
         github.require_pr_base(pr.number, observed.base_branch, state.base_branch)
@@ -114,7 +114,6 @@ def _refresh_pr(
         if observed and observed.head_sha != head:
             updates += github.sync_base_updates(state.workdir, head, observed)
             head = observed.head_sha
-            head_seen_at = github.utc_now()
         if for_repair:
             # Take one snapshot with normal GitHub retries, without polling pending CI.
             with _retry.stop_check.set(job.check_stop):
@@ -130,7 +129,7 @@ def _refresh_pr(
                 poll_seconds=cfg.readiness_poll_seconds,
                 timeout_seconds=max(0, deadline - time.monotonic()),
                 check_stop=job.check_stop,
-                head_seen_at=head_seen_at,
+                wait_for_registration=head not in seen_heads,
             )
         if prior:
             prior.require_same_pr(observed)
@@ -138,7 +137,7 @@ def _refresh_pr(
             if for_repair:
                 pr = pr.update_current(repair_readiness=observed)
             else:
-                pr = pr.update_current(head_sha=head, head_seen_at=head_seen_at, readiness=observed)
+                pr = pr.update_current(head_sha=head, readiness=observed)
             return models.validated_replace(pr, updates=updates)
         prior = observed
     raise github.GitHubError(f"PR #{pr.number} kept moving while checking readiness")
@@ -172,11 +171,7 @@ def _step_confirm_pr_ready(state: models.ShipStateBase, job: JobInfo) -> dict[st
     gated = _readiness(state)
     with _retry.stop_check.set(job.check_stop):
         live = github.pr_readiness(
-            state.workdir,
-            gated.head_sha,
-            pr.number,
-            expected_base=state.base_branch,
-            head_seen_at=pr.current.head_seen_at,
+            state.workdir, gated.head_sha, pr.number, expected_base=state.base_branch
         )
         comments = _fetch_pr_comments(state)
     gated.require_same_pr(live)

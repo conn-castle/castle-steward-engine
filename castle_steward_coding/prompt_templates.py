@@ -479,9 +479,6 @@ MERGE_CONTEXT = """
   - {{ reason }}
 {% endfor %}
 {% endif %}
-{% if readiness.silent_check_suites %}
-- Unreported check suites (0 runs after registration timeout): {{ readiness.silent_check_suites | join(', ') }}
-{% endif %}
 {% endif %}
 {% if pr_decisions %}
 

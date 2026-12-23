@@ -12,7 +12,6 @@ from typing import Annotated, Any, Literal
 
 from pydantic import (
     AfterValidator,
-    AwareDatetime,
     BaseModel,
     ConfigDict,
     Field,
@@ -34,7 +33,6 @@ from castle_steward_coding.github import (
     PrReadiness,
     feedback_keys,
     short_sha,
-    utc_now,
 )
 from castle_steward_coding.routing import (
     AssignedReviewer,
@@ -534,7 +532,6 @@ class PrAttempt(BaseModel):
 
     head_sha: NonBlankStr  # Verified PR head, including any clean base updates
     url: NonBlankStr | None = None
-    head_seen_at: AwareDatetime | None = None  # Check registration start for `head_sha`
     readiness: PrReadiness | None = None  # GitHub check/mergeability snapshot for this shipment
     repair_readiness: PrReadiness | None = None  # Live snapshot after the gate or human decision
     context_ref: _NonEmptyStr | None = None  # Workspace-relative mirror path for merge-gate context
@@ -574,10 +571,7 @@ class PullRequest(BaseModel):
     ) -> PullRequest:
         if existing is not None and existing.number != number:
             raise ValueError(f"Cannot change PR number from #{existing.number} to #{number}")
-        # A new attempt for an unchanged head keeps its check registration start.
-        current = existing.current if existing else None
-        seen_at = current.head_seen_at if current and current.head_sha == head_sha else None
-        attempt = PrAttempt(head_sha=head_sha, url=url, head_seen_at=seen_at or utc_now())
+        attempt = PrAttempt(head_sha=head_sha, url=url)
         attempts = (attempt,) if existing is None else (*existing.attempts, attempt)
         return cls(number=number, attempts=attempts, updates=existing.updates if existing else ())
 

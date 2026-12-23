@@ -12,7 +12,6 @@ import threading
 import time
 from collections.abc import Callable
 from contextlib import nullcontext
-from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -63,6 +62,7 @@ from castle_steward_coding.github import (
     run_git,
     verify_commit_lineage,
     verify_shipped_pr,
+    wait_for_readiness,
 )
 from castle_steward_coding.models import (
     CodeReview,
@@ -137,10 +137,6 @@ from tests.conftest import init_repo_with_origin as _init_repo_with_origin
 from tests.conftest import init_worktree as _init_worktree
 
 pytestmark = pytest.mark.usefixtures("isolate_git_env")
-# Heads are long past check registration unless a test passes its own `head_seen_at`.
-wait_for_readiness = partial(
-    coding_github.wait_for_readiness, head_seen_at=datetime(2026, 1, 1, tzinfo=UTC)
-)
 _ASSESS_LOW: dict[str, Any] = {
     "difficulty": "low",
     "rationale": "small",
@@ -428,8 +424,6 @@ elif args[:1] == ["api"]:
             by_view = st.get("check_suites_by_view", {{}})
             suites = by_view.get(str(st.get("views", 0)), st.get("check_suites", []))
             print(json.dumps([{{"check_suites": suites}}]))
-        elif endpoint.endswith("/actions/workflows"):
-            print(json.dumps([{{"workflows": st.get("workflows", [])}}]))
         else:
             sys.stderr.write(f"unsupported gh api endpoint: {{endpoint}}\\n")
             sys.exit(2)
@@ -5922,47 +5916,34 @@ def test_proven_base_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mov
         assert json.loads(file.read_text())["merges"] == 1
 
 
-def _gh_suite(name: str, slug: str = "ext", status: str = "queued") -> dict[str, Any]:
-    return {"status": status, "latest_check_runs_count": 0, "app": {"slug": slug, "name": name}}
+def _gh_suite(name: str) -> dict[str, Any]:
+    return {"status": "queued", "latest_check_runs_count": 0, "app": {"name": name}}
 
 
 def test_check_registration_window(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     delays: list[float] = []
-    now = coding_github.utc_now()
-    monkeypatch.setattr(coding_github, "utc_now", lambda: now)
     monkeypatch.setattr(coding_github, "time", SimpleNamespace(monotonic=lambda: sum(delays)))
     monkeypatch.setattr(_retry, "interruptible_sleep", lambda delay, stop: delays.append(delay))
     gh = _install_fake_gh(tmp_path, monkeypatch, _gh_pr_state(1, "sha"))
-    run = {"name": "review", "status": "IN_PROGRESS", "conclusion": ""}
     started = {
         "check_suites_by_view": {"1": [_gh_suite("Review App")]},
-        "checks_by_view": {"2": [run]},
+        "checks_by_view": {"2": [{"name": "review", "status": "IN_PROGRESS", "conclusion": ""}]},
     }
     silent = {"check_suites": [_gh_suite("Preview App")]}
-    actions = {"workflows": [{"state": "active"}]}
-    registered = {
-        **actions,
-        "check_suites_by_view": {"1": []},
-        "check_suites": [_gh_suite("GitHub Actions", "github-actions", "completed")],
-    }
-    optional = {"name": "optional", "status": "COMPLETED", "conclusion": "SUCCESS"}
-    blocked = {"mergeStateStatus": "BLOCKED", "checks": [optional]}
-    # GitHub state, poll seconds, head age, expected wait, readiness, and apps reported silent.
-    cases: tuple[tuple[dict[str, Any], float, float, float, bool, tuple[str, ...]], ...] = (
-        ({"workflows": [{"state": "disabled_manually"}]}, 5, 0, 0, True, ()),
-        (started, 5, 0, 10, True, ()),  # Waits for the run to start, then tracks it.
-        (silent, 90, 0, 30, True, ("Preview App",)),
-        (silent, 5, 7200, 0, True, ("Preview App",)),  # An old head does not wait again.
-        (actions, 10, 0, 30, True, ()),
-        (registered, 5, 0, 5, True, ()),
-        # Unexplained BLOCKED waits for checks to register; a failure or review explains it.
-        (blocked, 90, 0, 30, False, ()),
-        ({**blocked, "checks": [{**optional, "conclusion": "FAILURE"}]}, 90, 0, 0, False, ()),
-        ({**blocked, "reviewDecision": "CHANGES_REQUESTED"}, 90, 0, 0, False, ()),
-    )
-    for extra, poll, age, waited, ready, silent_apps in cases:
+    opt = {"name": "optional", "status": "COMPLETED", "conclusion": "SUCCESS"}
+    blocked = {"mergeStateStatus": "BLOCKED", "checks": [opt]}
+    # (gh_extra, poll_s, wait_for_registration, expected_waited, expected_eligible)
+    for extra, poll, reg, waited, ready in (
+        ({}, 5, True, 0, True),
+        (started, 5, True, 10, True),  # Waits for run to start, then tracks completion.
+        (silent, 90, True, 30, True),
+        (silent, 5, False, 0, True),  # Already-seen head skips registration wait.
+        (blocked, 90, True, 30, False),  # Unexplained BLOCKED waits; failures/reviews do not.
+        ({**blocked, "checks": [{**opt, "conclusion": "FAILURE"}]}, 90, True, 0, False),
+        ({**blocked, "reviewDecision": "CHANGES_REQUESTED"}, 90, True, 0, False),
+    ):
         delays.clear()
         gh.write_text(json.dumps(_gh_pr_state(1, "sha", **extra)))
         r = wait_for_readiness(
@@ -5971,11 +5952,12 @@ def test_check_registration_window(
             pr_number=1,
             poll_seconds=poll,
             timeout_seconds=1800,
-            head_seen_at=now - timedelta(seconds=age),
+            wait_for_registration=reg,
         )
         assert (r.eligible, r.pending, sum(delays)) == (ready, False, waited)
-        assert r.silent_check_suites == silent_apps
     assert "Preview App" in caplog.text
+    gh.write_text(json.dumps(_gh_pr_state(1, "sha", **silent)))
+    assert pr_readiness(tmp_path, "sha", 1, registering=True).pending
 
 
 def test_ship_registration_for_fix_commit_and_late_reply(
@@ -5990,13 +5972,6 @@ def test_ship_registration_for_fix_commit_and_late_reply(
         tmp_path, monkeypatch, "reg-flow", 44, config=cfg, check_suites=[_gh_suite("Silent App")]
     )
     delays: list[float] = []
-    start, late = coding_github.utc_now(), 0.0
-
-    def clock() -> datetime:
-        return start + timedelta(seconds=late + sum(delays))
-
-    monkeypatch.setattr(coding_github, "utc_now", clock)
-    monkeypatch.setattr("castle_steward_coding.models.utc_now", clock)
     monkeypatch.setattr(coding_github, "time", SimpleNamespace(monotonic=lambda: sum(delays)))
     monkeypatch.setattr(_retry, "interruptible_sleep", lambda delay, stop: delays.append(delay))
     gates = iter(("request_changes", "merge"))
@@ -6006,22 +5981,16 @@ def test_ship_registration_for_fix_commit_and_late_reply(
         ctx.call_tool("submit_pr_resolution", {"responses": []})
 
     overrides = {
-        "submit_gate_decision": lambda ctx: ctx.call_tool(
+        "submit_gate_decision": lambda c: c.call_tool(
             "submit_gate_decision", {"decision": next(gates), "reason": "ok"}
         ),
         "submit_pr_resolution": fix,
     }
-    al = _fake_al(_make_coding_handler(repo, gh_file=gh, overrides=overrides))
-    engine = partial(Engine, state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS)
-    with engine() as eng:
+    handler = _make_coding_handler(repo, gh_file=gh, overrides=overrides)
+    with _ship_engine(tmp_path, "reg-flow", handler) as eng:
         jid = eng.start("ship", inputs).job_id
         paused = eng.run(jid)
-    assert paused.pending_waits[0].node == "ask_pr_decision"
-    # Each head waits out one registration window, and each gate is told who stayed silent.
-    contexts = [f.read_text() for f in (tmp_path / "st").rglob("merge-context-a*.md")]
-    assert sum(delays) == 60 and len(contexts) == 2 and all("Silent App" in c for c in contexts)
-    late = 7200.0
-    with engine() as eng:
+        assert paused.pending_waits[0].node == "ask_pr_decision" and sum(delays) == 60
         eng.reply(jid, paused.pending_waits[0].wait_id, {"answers": [{"choice": "merge"}]})
         assert eng.run(jid).phase == "completed" and sum(delays) == 60
 
@@ -6041,27 +6010,25 @@ def test_fresh_snapshot_before_ask_pr_decision(
         if case == "new_comment":
             cur["review_threads"] = [_gh_thread(_gh_tcomment(901, "late"))]
         elif case == "retry_limit" or gates == 1:
-            # Only the next PR view, taken right before asking, sees the check running.
-            late = {"name": "late", "status": "IN_PROGRESS", "conclusion": ""}
-            cur["checks_by_view"] = {str(cur["views"] + 1): [late]}
+            late = [{"name": "late", "status": "IN_PROGRESS", "conclusion": ""}]
+            cur["checks_by_view"] = {str(cur["views"] + 1): late}
         gh.write_text(json.dumps(cur))
         ctx.call_tool("submit_gate_decision", {"decision": "merge", "reason": "ok"})
 
     reply = {"comment_id": "thread-901", "disposition": "disagreed", "reason": "ok"}
     overrides = {
         "submit_gate_decision": gate,
-        "submit_pr_resolution": lambda ctx: ctx.call_tool(
+        "submit_pr_resolution": lambda c: c.call_tool(
             "submit_pr_resolution", {"responses": [reply]}
         ),
     }
-    handler = _make_coding_handler(repo, gh_file=gh, overrides=overrides)
-    with _ship_engine(tmp_path, case, handler) as eng:
+    with _ship_engine(
+        tmp_path, case, _make_coding_handler(repo, gh_file=gh, overrides=overrides)
+    ) as eng:
         paused = eng.run(eng.start("ship", inputs).job_id)
     wait = paused.pending_waits[0].wait
-    assert paused.pending_waits[0].node == "ask_pr_decision"
-    # Each case re-gates once; only an exhausted retry budget asks while still pending.
-    assert isinstance(wait, waits.QuestionsWait) and gates == 2
-    assert wait.is_escalation == (case == "retry_limit")
+    assert paused.pending_waits[0].node == "ask_pr_decision" and gates == 2
+    assert isinstance(wait, waits.QuestionsWait) and wait.is_escalation == (case == "retry_limit")
 
 
 def test_retarget_before_update_stops_the_write(
