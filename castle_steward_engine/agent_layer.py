@@ -372,7 +372,7 @@ def _to_quota_snapshot(response: _QuotaResponse) -> QuotaSnapshot:
                 blocked=(
                     res.blocked is True
                     or reauth_required
-                    or res.status == "credentials_unavailable"
+                    or res.status in ("credentials_unavailable", "login_expired")
                 ),
                 observed_at=obs,
             )

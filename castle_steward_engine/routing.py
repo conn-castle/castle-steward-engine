@@ -108,20 +108,19 @@ def lowest_ratio(
     over-budget `pace_ratio > 1.0` (lowest wins), then providers whose quota cannot be verified
     because the credential store is unavailable. Returns `None` if no candidate is usable.
     """
-    usable = [
-        (name, spec, quota.for_spec(spec).pace_ratio)
+    readings = [
+        (name, spec, quota.for_spec(spec))
         for name, spec in candidates
         if is_usable(spec, available, quota)
     ]
-    if not usable:
+    if not readings:
         return None
     verified = [
         entry
-        for entry in usable
-        if (quota.for_spec(entry[1]).status, quota.for_spec(entry[1]).reason)
-        != ("unsupported", "credential_store_unavailable")
+        for entry in readings
+        if (entry[2].status, entry[2].reason) != ("unsupported", "credential_store_unavailable")
     ]
-    usable = verified or usable
+    usable = [(name, spec, reading.pace_ratio) for name, spec, reading in verified or readings]
 
     on_budget = [
         (name, spec, ratio)

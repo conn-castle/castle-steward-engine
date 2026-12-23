@@ -519,6 +519,7 @@ def test_agent_layer_quota_parsing(tmp_path: Path, monkeypatch: pytest.MonkeyPat
                 "reauth_required": None,
                 "observed_at": QUOTA_NOW,
             },
+            {"agent": "logged_out", "status": "login_expired", "observed_at": QUOTA_NOW},
             {
                 "agent": "reauth_ok",
                 "status": "ok",
@@ -596,10 +597,11 @@ def test_agent_layer_quota_parsing(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert snap.for_spec(AgentSpec(agent="reauth_ok", model="m1")).blocked is True
     avail = {
         name: AvailableAgent(agent=name, session_mcp=True)
-        for name in ("needs_login", "expired", "reauth_ok", "muse")
+        for name in ("needs_login", "expired", "logged_out", "reauth_ok", "muse")
     }
     assert is_usable(AgentSpec(agent="needs_login"), avail, snap) is False
     assert is_usable(AgentSpec(agent="expired"), avail, snap) is False
+    assert is_usable(AgentSpec(agent="logged_out"), avail, snap) is False
     assert is_usable(AgentSpec(agent="reauth_ok", model="m1"), avail, snap) is False
     assert is_usable(AgentSpec(agent="muse"), avail, snap) is True
     assert snap.by_agent["unblk"] == QuotaReading(status="error", observed_at=obs)
