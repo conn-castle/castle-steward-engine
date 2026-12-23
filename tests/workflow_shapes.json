@@ -36,6 +36,7 @@
       "check_task",
       "cleanup",
       "collect_code_reviews",
+      "confirm_pr_ready",
       "confirm_task_check",
       "coordinate",
       "dispatch_code_review",
@@ -60,7 +61,7 @@
       "triage_human_follow_up",
       "verify_merge"
     ],
-    "state_schema_sha256": "9cef1e6cb8bda2f1"
+    "state_schema_sha256": "b347691f4aeac1c1"
   },
   "ship": {
     "input_schema_sha256": "7d0322eafc9b0ff3",
@@ -69,6 +70,7 @@
       "ask_pr_decision",
       "check_readiness",
       "cleanup",
+      "confirm_pr_ready",
       "merge_exact_head",
       "merge_gate",
       "post_pr_replies",
@@ -80,7 +82,7 @@
       "ship_pr",
       "verify_merge"
     ],
-    "state_schema_sha256": "15d86d003218ecda"
+    "state_schema_sha256": "6dd9dcc27165cf9a"
   },
   "single-agent-code": {
     "input_schema_sha256": "cc3eb9821e8eaf0f",

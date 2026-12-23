@@ -308,6 +308,28 @@ def refresh_pr_comments(state: models.ShipStateBase, update: dict[str, Any]) -> 
     )
 
 
+def confirm_pr_ready(state: models.ShipStateBase, update: dict[str, Any]) -> NodeSummary:
+    assert state.pr is not None
+    attempt = state.pr.current
+    live = update["pr"].current.readiness
+    assert live is not None
+    if live.head_sha != attempt.head_sha:
+        return _summary(f"**PR head changed** to {_sha(live.head_sha)}")
+    if live.pending:
+        return _summary("**Checks pending**", **_reasons("Readiness reasons", live.reasons))
+    if not live.eligible:
+        return _summary("**Readiness changed**", **_reasons("Readiness reasons", live.reasons))
+    expected_keys = frozenset(
+        attempt.comment_keys
+        if attempt.comment_keys is not None
+        else github.feedback_keys(state.pr_comments)
+    )
+    if not expected_keys.issuperset(github.feedback_keys(update["pr_comments"])):
+        open_comments = len(state.open_pr_comments(update["pr_comments"]))
+        return _summary("**New PR comments**", _plural(open_comments, "open comment"))
+    return _summary("**Unchanged**")
+
+
 def merge_gate(state: models.ShipStateBase, result: tools.MergeGateDecision) -> NodeSummary:
     assert state.pr is not None
     ref = state.pr.current.context_ref

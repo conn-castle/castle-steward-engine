@@ -302,7 +302,9 @@ def step_resolve_ship_setup(state: models.ShipState, job: JobInfo) -> dict[str, 
     if probed is not None:
         update["pr"] = models.PullRequest(
             number=probed.number,
-            attempts=(models.PrAttempt(head_sha=head, url=probed.url),),
+            attempts=(
+                models.PrAttempt(head_sha=head, url=probed.url, head_seen_at=github.utc_now()),
+            ),
             updates=probed.updates,
         )
     return update

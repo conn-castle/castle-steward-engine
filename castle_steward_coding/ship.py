@@ -105,6 +105,7 @@ def _refresh_pr(
     cfg = setup_of(state).config
     prior = next((a.readiness for a in reversed(pr.attempts) if a.readiness), None)
     head = pr.current.head_sha
+    head_seen_at = pr.current.head_seen_at or pr.head_seen_at_for(head) or github.utc_now()
     updates = pr.updates
     if observed is not None:
         github.require_pr_base(pr.number, observed.base_branch, state.base_branch)
@@ -113,7 +114,7 @@ def _refresh_pr(
         if observed and observed.head_sha != head:
             updates += github.sync_base_updates(state.workdir, head, observed)
             head = observed.head_sha
-        after_update = head != pr.current.head_sha
+            head_seen_at = pr.head_seen_at_for(head) or github.utc_now()
         if for_repair:
             # Take one snapshot with normal GitHub retries, without polling pending CI.
             with _retry.stop_check.set(job.check_stop):
@@ -122,7 +123,6 @@ def _refresh_pr(
                     head,
                     pr.number,
                     expected_base=state.base_branch,
-                    after_update=after_update,
                 )
         else:
             observed = github.wait_for_readiness(
@@ -133,7 +133,7 @@ def _refresh_pr(
                 poll_seconds=cfg.readiness_poll_seconds,
                 timeout_seconds=max(0, deadline - time.monotonic()),
                 check_stop=job.check_stop,
-                after_update=after_update,
+                head_seen_at=head_seen_at,
             )
         if prior:
             prior.require_same_pr(observed)
@@ -141,7 +141,7 @@ def _refresh_pr(
             if for_repair:
                 pr = pr.update_current(repair_readiness=observed)
             else:
-                pr = pr.update_current(head_sha=head, readiness=observed)
+                pr = pr.update_current(head_sha=head, head_seen_at=head_seen_at, readiness=observed)
             return models.validated_replace(pr, updates=updates)
         prior = observed
     raise github.GitHubError(f"PR #{pr.number} kept moving while checking readiness")
@@ -164,9 +164,46 @@ def _step_check_readiness(state: models.ShipStateBase, job: JobInfo) -> dict[str
         prompts.render_merge_gate_context(state, updated_pr, pr_comments=comments),
     )
     return {
-        "pr": updated_pr.update_current(context_ref=context_ref),
+        "pr": updated_pr.update_current(
+            context_ref=context_ref,
+            comment_keys=github.feedback_keys(comments),
+        ),
         "pr_comments": comments,
     }
+
+
+def _step_confirm_pr_ready(state: models.ShipStateBase, job: JobInfo) -> dict[str, Any]:
+    """Perform one fresh PR snapshot after `merge_gate` approves, before prompting the human."""
+    pr = _pr(state)
+    attempt = pr.current
+    expected = _readiness(state)
+    expected_keys = (
+        attempt.comment_keys
+        if attempt.comment_keys is not None
+        else github.feedback_keys(state.pr_comments)
+    )
+    with _retry.stop_check.set(job.check_stop):
+        live = github.pr_readiness(
+            state.workdir,
+            expected.head_sha,
+            pr.number,
+            expected_base=state.base_branch,
+        )
+        expected.require_same_pr(live)
+        comments = _fetch_pr_comments(state)
+    if live.head_sha == expected.head_sha and not live.silent_check_suites:
+        live = live.model_copy(update={"silent_check_suites": expected.silent_check_suites})
+    readiness_changed = live.head_sha != attempt.head_sha or live.pending or not live.eligible
+    comments_changed = not frozenset(expected_keys).issuperset(github.feedback_keys(comments))
+    update: dict[str, Any] = {
+        "pr": pr.update_current(readiness=live, comment_keys=expected_keys),
+        "pr_comments": comments,
+    }
+    if readiness_changed or comments_changed:
+        update["retries"] = models.validated_replace(
+            state.retries, readiness_checks=state.retries.readiness_checks + 1
+        )
+    return update
 
 
 def _step_refresh_pr_comments(state: models.ShipStateBase, job: JobInfo) -> dict[str, Any]:
@@ -333,7 +370,30 @@ def _route_merge_gate(state: models.ShipStateBase) -> str:
         return "resolve" if state.retries.auto_resolutions < cfg.max_auto_resolutions else "ask"
     if attempt.verdict.decision == "request_human_approval":
         return "ask"
-    return "merge" if cfg.allow_unattended_merge else "ask"
+    return "merge" if cfg.allow_unattended_merge else "confirm"
+
+
+def _route_confirm_pr_ready(state: models.ShipStateBase) -> str:
+    attempt = _pr(state).current
+    readiness = _readiness(state)
+    cfg = setup_of(state).config
+    readiness_changed = (
+        readiness.head_sha != attempt.head_sha or readiness.pending or not readiness.eligible
+    )
+    expected_keys = frozenset(attempt.comment_keys or ())
+    comments_changed = not expected_keys.issuperset(github.feedback_keys(state.pr_comments))
+    if not readiness_changed and not comments_changed:
+        return "ask"
+    if state.retries.readiness_checks > cfg.max_readiness_retries:
+        return "ask"
+    if readiness_changed:
+        return "check"
+    if (
+        state.open_required_pr_comments()
+        and state.retries.auto_resolutions < cfg.max_auto_resolutions
+    ):
+        return "refresh"
+    return "check"
 
 
 def _route_pr_decision(state: models.ShipStateBase) -> str:
@@ -461,6 +521,7 @@ def add_ship_stage[S: models.ShipStateBase](g: Graph[S]) -> None:
         then=lambda s, r: {"pr": _pr(s).update_current(verdict=r)},
         summary=summaries.merge_gate,
     )
+    g.step("confirm_pr_ready", _step_confirm_pr_ready, summary=summaries.confirm_pr_ready)
     g.agent(
         "resolve_pr_feedback",
         role=CODER,
@@ -515,8 +576,18 @@ def add_ship_stage[S: models.ShipStateBase](g: Graph[S]) -> None:
         _route_merge_gate,
         {
             "merge": "merge_exact_head",
+            "confirm": "confirm_pr_ready",
             "resolve": "refresh_pr_comments",
             "ask": "ask_pr_decision",
+        },
+    )
+    g.branch(
+        "confirm_pr_ready",
+        _route_confirm_pr_ready,
+        {
+            "ask": "ask_pr_decision",
+            "check": "check_readiness",
+            "refresh": "refresh_pr_comments",
         },
     )
     g.branch(
