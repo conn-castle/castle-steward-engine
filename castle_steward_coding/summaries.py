@@ -308,6 +308,15 @@ def refresh_pr_comments(state: models.ShipStateBase, update: dict[str, Any]) -> 
     )
 
 
+def confirm_pr_ready(_state: models.ShipStateBase, update: dict[str, Any]) -> NodeSummary:
+    pr = update.get("pr")
+    if pr is None or pr.current.merge is None:
+        return _summary("**Unchanged**")
+    return _summary(
+        "**Changed since merge gate**", **_reasons("Readiness reasons", pr.current.merge.reasons)
+    )
+
+
 def merge_gate(state: models.ShipStateBase, result: tools.MergeGateDecision) -> NodeSummary:
     assert state.pr is not None
     ref = state.pr.current.context_ref

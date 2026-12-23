@@ -104,6 +104,7 @@ def _refresh_pr(
     """Follow verified base updates and record readiness for the resulting commit."""
     cfg = setup_of(state).config
     prior = next((a.readiness for a in reversed(pr.attempts) if a.readiness), None)
+    seen_heads = {a.head_sha for a in pr.attempts if a.readiness is not None}
     head = pr.current.head_sha
     updates = pr.updates
     if observed is not None:
@@ -113,7 +114,6 @@ def _refresh_pr(
         if observed and observed.head_sha != head:
             updates += github.sync_base_updates(state.workdir, head, observed)
             head = observed.head_sha
-        after_update = head != pr.current.head_sha
         if for_repair:
             # Take one snapshot with normal GitHub retries, without polling pending CI.
             with _retry.stop_check.set(job.check_stop):
@@ -122,7 +122,7 @@ def _refresh_pr(
                     head,
                     pr.number,
                     expected_base=state.base_branch,
-                    after_update=after_update,
+                    registering=head not in seen_heads,
                 )
         else:
             observed = github.wait_for_readiness(
@@ -133,7 +133,7 @@ def _refresh_pr(
                 poll_seconds=cfg.readiness_poll_seconds,
                 timeout_seconds=max(0, deadline - time.monotonic()),
                 check_stop=job.check_stop,
-                after_update=after_update,
+                wait_for_registration=head not in seen_heads,
             )
         if prior:
             prior.require_same_pr(observed)
@@ -167,6 +167,28 @@ def _step_check_readiness(state: models.ShipStateBase, job: JobInfo) -> dict[str
         "pr": updated_pr.update_current(context_ref=context_ref),
         "pr_comments": comments,
     }
+
+
+def _step_confirm_pr_ready(state: models.ShipStateBase, job: JobInfo) -> dict[str, Any]:
+    """Take one fresh PR snapshot after `merge_gate` approves, before asking the human."""
+    pr = _pr(state)
+    gated = _readiness(state)
+    with _retry.stop_check.set(job.check_stop):
+        live = github.pr_readiness(
+            state.workdir, gated.head_sha, pr.number, expected_base=state.base_branch
+        )
+        comments = _fetch_pr_comments(state)
+    gated.require_same_pr(live)
+    new_feedback = not frozenset(github.feedback_keys(state.pr_comments)).issuperset(
+        github.feedback_keys(comments)
+    )
+    if not live.eligible or new_feedback:
+        reasons = (
+            *(live.reasons if not live.eligible else ()),
+            *(("PR feedback changed since merge gate",) if new_feedback else ()),
+        )
+        return _merge_blocked(state, pr, reasons, comments=comments)
+    return {"pr_comments": comments}
 
 
 def _step_refresh_pr_comments(state: models.ShipStateBase, job: JobInfo) -> dict[str, Any]:
@@ -331,9 +353,20 @@ def _route_merge_gate(state: models.ShipStateBase) -> str:
         or state.open_required_pr_comments()
     ):
         return "resolve" if state.retries.auto_resolutions < cfg.max_auto_resolutions else "ask"
-    if attempt.verdict.decision == "request_human_approval":
+    if attempt.verdict.decision == "merge" and cfg.allow_unattended_merge:
+        return "merge"
+    return "confirm"
+
+
+def _route_confirm_pr_ready(state: models.ShipStateBase) -> str:
+    cfg = setup_of(state).config
+    if _pr(state).current.merge is None:
         return "ask"
-    return "merge" if cfg.allow_unattended_merge else "ask"
+    if state.retries.readiness_checks > cfg.max_readiness_retries:
+        return "ask"
+    if state.open_required_pr_comments():
+        return "refresh" if state.retries.auto_resolutions < cfg.max_auto_resolutions else "ask"
+    return "check"
 
 
 def _route_pr_decision(state: models.ShipStateBase) -> str:
@@ -461,6 +494,7 @@ def add_ship_stage[S: models.ShipStateBase](g: Graph[S]) -> None:
         then=lambda s, r: {"pr": _pr(s).update_current(verdict=r)},
         summary=summaries.merge_gate,
     )
+    g.step("confirm_pr_ready", _step_confirm_pr_ready, summary=summaries.confirm_pr_ready)
     g.agent(
         "resolve_pr_feedback",
         role=CODER,
@@ -515,8 +549,18 @@ def add_ship_stage[S: models.ShipStateBase](g: Graph[S]) -> None:
         _route_merge_gate,
         {
             "merge": "merge_exact_head",
+            "confirm": "confirm_pr_ready",
             "resolve": "refresh_pr_comments",
             "ask": "ask_pr_decision",
+        },
+    )
+    g.branch(
+        "confirm_pr_ready",
+        _route_confirm_pr_ready,
+        {
+            "ask": "ask_pr_decision",
+            "check": "check_readiness",
+            "refresh": "refresh_pr_comments",
         },
     )
     g.branch(
