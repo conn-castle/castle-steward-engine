@@ -52,7 +52,8 @@ The SDK also exports agent routing primitives for workflow-defined profiles. `re
 checks session MCP support and fills model and reasoning defaults, `agent_label` formats the
 target, and `filter_for_skills` narrows the available pool for roles that scope skills.
 `is_usable` checks availability and quota blocks. `lowest_ratio` prefers known pace ratios at
-or below `ON_BUDGET_PACE_RATIO` (1.0), then unknown readings, then over-budget readings.
+or below `ON_BUDGET_PACE_RATIO` (1.0), then unknown readings, then over-budget readings, then
+providers whose quota cannot be verified because their credential store is unavailable.
 `fill_agent_shortfall` uses that ranking to add distinct agent families from a caller-defined
 pool. `Candidate` records a profile's availability and quota for assignment diagnostics.
 If you previously imported `Candidate` from `castle_steward_coding`, switch to
