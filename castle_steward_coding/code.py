@@ -39,7 +39,6 @@ from castle_steward_engine import (
     Wait,
     WaitGatekeeper,
     filter_for_skills,
-    is_usable,
     resolve_agent,
 )
 
@@ -414,8 +413,8 @@ def _on_human_review_response(
     return update
 
 
-def _revalidate_simplifier(state: models.CodeStateBase, job: JobInfo) -> dict[str, Any]:
-    """Re-check the simplifier against live quota, replacing it only for automatic jobs."""
+def _refresh_simplifier(state: models.CodeStateBase, job: JobInfo) -> dict[str, Any]:
+    """Re-select the simplifier on live quota; a manual choice is only checked, never replaced."""
     assignment = state.assignment
     assert isinstance(assignment, routing.Assignment) and assignment.simplifier is not None
     config = setup_of(state).config
@@ -431,11 +430,11 @@ def _revalidate_simplifier(state: models.CodeStateBase, job: JobInfo) -> dict[st
     failed = job.failed_agents_since_resume("review_code")
     capable = filter_for_skills("coder", available, required=needs_skills)
     usable = {name: agent for name, agent in capable.items() if name not in failed}
-    if is_usable(assignment.simplifier, usable, quota):
-        return {}
     profile, simplifier = routing.select_simplifier(
         coder=assignment.coder, policy=config.routing, available=usable, quota=quota
     )
+    if simplifier == assignment.simplifier:
+        return {}
     job.warn(
         "simplifier_reassigned",
         f"Updated simplifier: replaced {assignment.simplifier_profile}->{profile}",
@@ -464,7 +463,7 @@ def _step_simplify_gate(state: models.CodeStateBase, job: JobInfo) -> dict[str, 
     diff = github.diff_stats(state.workdir, rev.base_sha, rev.head_sha)
     update = replace_latest_revision(state, pre_simplify_sha=rev.head_sha, pre_simplify_diff=diff)
     if _should_simplify(state, diff):
-        update.update(_revalidate_simplifier(state, job))
+        update.update(_refresh_simplifier(state, job))
     return update
 
 
