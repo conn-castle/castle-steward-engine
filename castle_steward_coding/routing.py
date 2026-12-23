@@ -102,6 +102,7 @@ _TOP_TIER_REVIEWERS: tuple[str, ...] = ("astra_medium", "opus_high", "neon_high"
 _SECONDARY_REVIEWERS: tuple[str, ...] = ("muse",)
 _SECONDARY_REVIEWER_MAX_RATIO = ON_BUDGET_PACE_RATIO
 _SIMPLIFIER_PAIR: tuple[str, str] = ("fable_high", "astra_high")
+_SIMPLIFIER_FALLBACK = "neon_high"  # Only when neither of `_SIMPLIFIER_PAIR` is usable
 _ORCHESTRATOR_PAIR: tuple[str, str] = ("astra_high", "neon_high")
 GATEKEEPER_PAIR: tuple[str, str] = ("astra_high", "neon_high")
 
@@ -367,23 +368,24 @@ def select_simplifier(
     available: Mapping[str, AvailableAgent],
     quota: QuotaSnapshot,
     rng: random.Random | None = None,
-) -> ProfileEntry | None:
-    """Select a cross-family simplifier from `_SIMPLIFIER_PAIR` (or `None` if both unusable).
+) -> ProfileEntry:
+    """Select a simplifier from `_SIMPLIFIER_PAIR`, or `_SIMPLIFIER_FALLBACK` as a last resort.
 
     - Coder matches one family in `_SIMPLIFIER_PAIR` -> prefer the other family, falling back to
       the matching one.
     - Any other coder -> lower usage rate (`pace_ratio` tier) of `_SIMPLIFIER_PAIR`.
+
+    Raise ValueError if none of the three is usable.
     """
     pair = tuple(policy.profiles.entry(name) for name in _SIMPLIFIER_PAIR)
-    same_family = [entry for entry in pair if entry[1].agent == coder.agent]
-    if not same_family:
-        pick = lowest_ratio(pair, available=available, quota=quota, rng=rng)
-        return (pick[0], resolve_agent(pick[1], available)) if pick is not None else None
     other_family = [entry for entry in pair if entry[1].agent != coder.agent]
-    for name, spec in (*other_family, *same_family):
-        if is_usable(spec, available, quota):
-            return name, resolve_agent(spec, available)
-    return None
+    same_family = [entry for entry in pair if entry[1].agent == coder.agent]
+    fallback = [policy.profiles.entry(_SIMPLIFIER_FALLBACK)]
+    for tier in (other_family, same_family, fallback):
+        if pick := lowest_ratio(tier, available=available, quota=quota, rng=rng):
+            return pick[0], resolve_agent(pick[1], available)
+    names = ", ".join((*_SIMPLIFIER_PAIR, _SIMPLIFIER_FALLBACK))
+    raise ValueError(f"No usable simplifier available in ({names})")
 
 
 def should_simplify(
@@ -418,8 +420,12 @@ def assign_agents(
     rng: random.Random | None = None,
     require_coder_skills: bool = False,
     require_reviewer_skills: bool = False,
+    needs_simplifier: bool = True,
 ) -> Assignment:
-    """Deterministically assign coder and cross-family reviewers from task classification."""
+    """Deterministically assign coder, simplifier, and cross-family reviewers for a task.
+
+    Pass `needs_simplifier=False` for workflows that never run `simplify_pass`.
+    """
     mcp_count = sum(1 for info in available.values() if info.session_mcp)
     coder_available = filter_for_skills("coder", available, required=require_coder_skills)
     try:
@@ -428,6 +434,13 @@ def assign_agents(
             policy=policy,
             available=coder_available,
             quota=quota,
+        )
+        simplifier_profile, simplifier = (
+            select_simplifier(
+                coder=coder, policy=policy, available=coder_available, quota=quota, rng=rng
+            )
+            if needs_simplifier
+            else (None, None)
         )
     except ValueError as exc:
         if hint := _skill_hint_error(
@@ -461,18 +474,11 @@ def assign_agents(
         ):
             raise hint from exc
         raise
-    simplifier_pick = select_simplifier(
-        coder=coder,
-        policy=policy,
-        available=coder_available,
-        quota=quota,
-        rng=rng,
-    )
     return Assignment(
         coder_profile=coder_profile,
         coder=coder,
-        simplifier_profile=simplifier_pick[0] if simplifier_pick is not None else None,
-        simplifier=simplifier_pick[1] if simplifier_pick is not None else None,
+        simplifier_profile=simplifier_profile,
+        simplifier=simplifier,
         reviewers=reviewers,
         candidates=tuple(
             Candidate(profile=name, available=available.get(spec.agent), quota=quota.for_spec(spec))
@@ -512,7 +518,7 @@ def require_coding_team(
         policy, available, quota, require_skills=require_coder_skills or require_reviewer_skills
     )
     raise ValueError(
-        "Need a usable coder and at least 2 distinct cross-family reviewers. "
+        "Need a usable coder, a usable simplifier, and at least 2 distinct cross-family reviewers. "
         f"Check routing and provider availability: {summary}. {reasons}"
     )
 

@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -1863,13 +1864,22 @@ def test_ship_workflow_flows_resume_and_fail_fast_setup(
     h_open = _make_coding_handler(r_new, gh_file=gh_new, overrides={"pr": _on_open_pr})
 
     st_dir = tmp_path / "st-resume"
-    al_new = _fake_al(h_open)
+    # `ship` never simplifies, so it must run even when every simplifier profile is blocked.
+    p = AgentProfiles()
+    no_simplifier = QuotaSnapshot(
+        by_model={
+            spec.agent: {str(spec.model): QuotaReading(blocked=True)}
+            for spec in (p.fable_high, p.astra_high, p.neon_high)
+        }
+    )
+    al_new = _fake_al(h_open, quota=no_simplifier)
     with Engine(state_dir=st_dir, agent_layer=al_new, workflows=_WORKFLOWS) as eng:
         jid = eng.start(
             "ship",
             {
                 "checkout": r_new,
-                "difficulty": "low",
+                "difficulty": "high",
+                "orchestrator": p.opus_high.model_dump(),
                 "config": {**cfg, "allow_unattended_merge": False},
             },
         ).job_id
@@ -3661,6 +3671,16 @@ def test_mid_run_reviewer_quota_block_hands_off_findings(tmp_path: Path) -> None
     assert [c.agent.agent for c in al.calls if c.role == "reviewer"].count("muse") == 1
 
 
+def _failing_reviewer(agent: str | None) -> dict[str, Any]:
+    return {
+        "submit_code_review": lambda ctx: (
+            FakeTurnOutcome(state="failed", error="API error 429")
+            if ctx.agent.agent == agent
+            else ctx.call_tool("submit_code_review", {"summary": "ok"})
+        )
+    }
+
+
 @pytest.mark.parametrize(
     ("difficulty", "failed_agent", "quota", "expected_reviewers"),
     [
@@ -3697,15 +3717,7 @@ def test_runtime_reviewer_failure_recovery(
     repo = _init_worktree(tmp_path, "reviewer-failure")
     al = _fake_al(
         _make_coding_handler(
-            repo,
-            difficulty=difficulty,
-            overrides={
-                "submit_code_review": lambda ctx: (
-                    FakeTurnOutcome(state="failed", error="API error 429")
-                    if ctx.agent.agent == failed_agent
-                    else ctx.call_tool("submit_code_review", {"summary": "ok"})
-                )
-            },
+            repo, difficulty=difficulty, overrides=_failing_reviewer(failed_agent)
         ),
         quota=quota,
     )
@@ -3727,6 +3739,53 @@ def test_runtime_reviewer_failure_recovery(
     assert sorted(c.agent.agent for c in al.calls if c.role == "reviewer") == sorted(
         [failed_agent, *(r.agent.agent for r in state.assignment.reviewers)]
     )
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "review_failure", "manual", "expected"),
+    [
+        ((), (), None, False, "fable_high"),
+        (("fable_high",), (), None, False, "fable_high"),
+        ((), ("fable_high",), None, False, "astra_high"),
+        ((), (), "claude", False, "astra_high"),
+        ((), ("astra_high",), "claude", False, "neon_high"),
+        ((), ("fable_high", "astra_high", "neon_high"), None, False, "No usable simplifier"),
+        ((), ("fable_high",), None, True, "is quota-blocked"),
+    ],
+)
+def test_simplify_gate_rechecks_simplifier(
+    tmp_path: Path,
+    before: tuple[str, ...],
+    after: tuple[str, ...],
+    review_failure: str | None,
+    manual: bool,
+    expected: str,
+) -> None:
+    """`before` and `after` list the quota-blocked profiles before and after implement commits."""
+    repo = _init_worktree(tmp_path, "simplifier-recheck")
+
+    def quota(_wd: Path | None) -> QuotaSnapshot:
+        blocked = after if (repo / "f.py").exists() else before
+        specs = [AgentProfiles().entry(name)[1] for name in blocked]
+        by_model = {s.agent: {str(s.model): QuotaReading(blocked=True)} for s in specs}
+        return _quota_snap(claude=(False, 0.2)).model_copy(update={"by_model": by_model})
+
+    al = _fake_al(
+        _make_coding_handler(repo, overrides=_failing_reviewer(review_failure)), quota=quota
+    )
+    job = _base_input(repo, config={"simplify_min_lines": 0})
+    if manual:
+        fable = AgentProfiles().fable_high.model_dump()
+        job["manual_setup"] = _manual_setup_payload(assessment=_ASSESS_LOW, simplifier=fable)
+    with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=_WORKFLOWS) as eng:
+        jid = eng.start("code", job).job_id
+        with pytest.raises(ValueError, match=expected) if " " in expected else nullcontext():
+            eng.run(jid)
+        warnings = [e.code for e in eng.events(jid) if isinstance(e, events.JobWarningEvent)]
+    simplifiers = [] if " " in expected else [AgentProfiles().entry(expected)[1]]
+    assert [c.agent for c in al.calls if c.role == "coder"][1:] == simplifiers
+    changed = bool(before or after or review_failure) and " " not in expected
+    assert ("simplifier_reassigned" in warnings) is changed
 
 
 def test_explicit_resume_retries_failed_reviewers(tmp_path: Path) -> None:
