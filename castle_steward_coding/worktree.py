@@ -26,6 +26,8 @@ from castle_steward_engine import JobStateError, _retry
 _WORKTREES_REL_DIR = Path(".agent-layer/worktrees")
 _DEFAULT_BRANCH_FALLBACKS = ("main", "master")
 _LOCK_POLL_SECONDS = 0.05
+_PYTHON_CACHE_DIRS = frozenset({"__pycache__", ".pytest_cache"})
+_BYTECODE_SUFFIXES = frozenset({".pyc", ".pyo"})
 
 
 @lru_cache
@@ -140,7 +142,39 @@ def require_safe_worktree(checkout: Path, base_branch: str | None = None) -> str
     return branch
 
 
-def require_clean_head(checkout: Path, expected: str) -> None:
+def _in_python_cache(directory: Path) -> bool:
+    return not _PYTHON_CACHE_DIRS.isdisjoint(directory.parts)
+
+
+def _untracked_python_caches(checkout: Path) -> list[str]:
+    """Return untracked Python cache files, or nothing if any other file is untracked."""
+    listing = run_git(checkout, "ls-files", "--others", "--exclude-standard", "-z").stdout
+    names = [name for name in listing.split("\0") if name]
+    if all(
+        _in_python_cache(Path(name).parent) or Path(name).suffix in _BYTECODE_SUFFIXES
+        for name in names
+    ):
+        return names
+    return []
+
+
+def _remove_python_caches(checkout: Path, names: list[str]) -> None:
+    try:
+        for path in map(Path, names):
+            (checkout / path).unlink()
+            for parent in path.parents:
+                if not _in_python_cache(parent) or any((checkout / parent).iterdir()):
+                    break
+                (checkout / parent).rmdir()
+    except OSError as exc:
+        raise ValueError(f"Cannot remove Python cache files from {checkout}: {exc}") from exc
+
+
+def require_clean_head(
+    checkout: Path, expected: str, *, allow_python_caches: bool = False
+) -> list[str]:
+    """Raise unless `checkout` is clean at `expected`. Return any allowed Python cache files."""
+    caches: list[str] = []
     try:
         head = head_sha(checkout)
         if head != expected:
@@ -158,20 +192,36 @@ def require_clean_head(checkout: Path, expected: str) -> None:
         ):
             if (git_dir / marker).exists():
                 raise ValueError(f"Unfinished Git operation ({marker}) in {checkout}.")
-        if dirty := dirty_status(checkout, strict=True):
+        dirty = dirty_status(checkout, strict=True)
+        if allow_python_caches and dirty and all(line.startswith("?? ") for line in dirty):
+            caches = _untracked_python_caches(checkout)
+        if dirty and not caches:
             raise ValueError(
                 f"Worktree {checkout} has uncommitted changes: {', '.join(dirty[:5])}. "
                 "Inspect the changes before resuming review."
             )
     except GitHubError as exc:
         raise ValueError(str(exc)) from exc
+    return caches
 
 
 def verify_review_checkout(
     checkout: Path, head: str, expected_branch: str | None, base_branch: str | None = None
+) -> tuple[bool, list[str]]:
+    """Verify review left the checkout intact. Return whether we reattached HEAD, and the
+    Python cache files we removed."""
+    caches = require_clean_head(checkout, head, allow_python_caches=True)
+    reattached = _restore_review_branch(checkout, head, expected_branch, base_branch)
+    _remove_python_caches(checkout, caches)
+    if reattached or caches:
+        require_clean_head(checkout, head)
+    return reattached, caches
+
+
+def _restore_review_branch(
+    checkout: Path, head: str, expected_branch: str | None, base_branch: str | None
 ) -> bool:
-    """Verify review left the checkout intact. Return whether we reattached HEAD."""
-    require_clean_head(checkout, head)
+    """Require the review branch, reattaching a detached HEAD. Return whether we reattached."""
     if base_branch is not None and expected_branch == base_branch:
         raise ValueError(f"Review branch must differ from base_branch {base_branch!r}")
     if expected_branch is None:  # Older checkpoints have no branch to restore.
@@ -195,7 +245,6 @@ def verify_review_checkout(
         raise ValueError(f"Cannot restore review branch {expected_branch!r}: {exc}") from exc
     if require_safe_worktree(checkout, base_branch) != expected_branch:
         raise ValueError(f"Failed to reattach review branch {expected_branch!r}.")
-    require_clean_head(checkout, head)
     return True
 
 
