@@ -15,14 +15,10 @@ from pydantic import AnyHttpUrl
 
 from castle_steward_coding import git_ops, github, models, routing, tools
 from castle_steward_coding.state import (
-    CodeBaseStateUpdate,
     CodeState,
     CodeStateBase,
-    CodeStateUpdate,
     ShipStateBase,
-    ShipStateUpdate,
     WorkflowState,
-    WorkflowStateUpdate,
 )
 from castle_steward_engine import AgentSpec, DetailSection, NodeSummary, waits
 
@@ -157,7 +153,7 @@ def _setup_summary(
     )
 
 
-def resolve_setup(state: CodeStateBase, update: CodeBaseStateUpdate) -> NodeSummary:
+def resolve_setup(state: CodeStateBase, update: dict[str, Any]) -> NodeSummary:
     return _setup_summary(
         update["setup"],
         reviewed=isinstance(state, CodeState),
@@ -167,8 +163,8 @@ def resolve_setup(state: CodeStateBase, update: CodeBaseStateUpdate) -> NodeSumm
     )
 
 
-def resolve_ship_setup(state: ShipStateBase, update: ShipStateUpdate) -> NodeSummary:
-    pr = update.get("pr")
+def resolve_ship_setup(state: ShipStateBase, update: dict[str, Any]) -> NodeSummary:
+    pr: models.PullRequest | None = update.get("pr")
     return _setup_summary(
         update["setup"],
         reviewed=False,
@@ -188,18 +184,18 @@ def task_check(_state: CodeStateBase, result: tools.TaskCheck) -> NodeSummary:
     )
 
 
-def prepare_worktree(_state: CodeStateBase, update: CodeStateUpdate) -> NodeSummary:
+def prepare_worktree(_state: CodeStateBase, update: dict[str, Any]) -> NodeSummary:
     return _summary(
         "created" if update["worktree_created"] else "reused",
         body=f"Worktree: `{update['worktree']}`",
     )
 
 
-def assign_agents(_state: CodeStateBase, update: WorkflowStateUpdate) -> NodeSummary:
+def assign_agents(_state: CodeStateBase, update: dict[str, Any]) -> NodeSummary:
     return _summary(_assignment_summary(update["assignment"]))
 
 
-def record_baseline(_state: CodeStateBase, update: WorkflowStateUpdate) -> NodeSummary:
+def record_baseline(_state: CodeStateBase, update: dict[str, Any]) -> NodeSummary:
     return _summary(f"base {_sha(update['revisions'][0].base_sha)}")
 
 
@@ -223,7 +219,7 @@ def review_code(item: models.CodeReviewItem, result: tools.CodeReviewFindings) -
     )
 
 
-def collect_code_reviews(state: CodeStateBase, update: CodeBaseStateUpdate) -> NodeSummary:
+def collect_code_reviews(state: CodeStateBase, update: dict[str, Any]) -> NodeSummary:
     if invalidations := update.get("review_invalidations"):
         return _summary("Reviews invalidated", body=invalidations[0].reason)
     at = (state.revision, state.require_revision().head_sha)
@@ -249,10 +245,10 @@ def address_review(
     return _dispositions("Finding dispositions", rows, changes)
 
 
-def simplify_gate(state: CodeStateBase, update: WorkflowStateUpdate) -> NodeSummary:
+def simplify_gate(state: CodeStateBase, update: dict[str, Any]) -> NodeSummary:
     if state.revision != 0:
         return _summary("skipped (runs only on the first revision)")
-    diff = update["revisions"][-1].pre_simplify_diff
+    diff: github.DiffStats | None = update["revisions"][-1].pre_simplify_diff
     assert diff is not None
     if state.simplifier_agent() is None:
         return _summary(_diff(diff), "skipped (no simplifier assigned)")
@@ -294,13 +290,13 @@ def ship_pr(_state: ShipStateBase, result: github.ExistingPr) -> NodeSummary:
     return _pr_summary(result.url, f"PR #{result.number}", _sha(result.head))
 
 
-def post_pr_replies(_state: ShipStateBase, update: ShipStateUpdate) -> NodeSummary:
-    replies = update.get("posted_pr_replies", ())
+def post_pr_replies(_state: ShipStateBase, update: dict[str, Any]) -> NodeSummary:
+    replies: Sequence[models.PostedPrReply] = update.get("posted_pr_replies", ())
     return _summary(*(f"`{reply.comment_id}`" for reply in replies))
 
 
-def check_readiness(state: ShipStateBase, update: ShipStateUpdate) -> NodeSummary:
-    pr = update["pr"]
+def check_readiness(state: ShipStateBase, update: dict[str, Any]) -> NodeSummary:
+    pr: models.PullRequest = update["pr"]
     readiness = pr.current.readiness
     assert readiness is not None
     timeout_s = state.require_config().readiness_timeout_seconds
@@ -325,8 +321,9 @@ def check_readiness(state: ShipStateBase, update: ShipStateUpdate) -> NodeSummar
     )
 
 
-def refresh_pr_comments(state: ShipStateBase, update: ShipStateUpdate) -> NodeSummary:
-    live_head = update["pr"].current.live_head
+def refresh_pr_comments(state: ShipStateBase, update: dict[str, Any]) -> NodeSummary:
+    pr: models.PullRequest = update["pr"]
+    live_head = pr.current.live_head
     open_comments = len(state.open_pr_comments(update["pr_comments"]))
     return _summary(
         _plural(open_comments, "open comment"),
@@ -336,8 +333,8 @@ def refresh_pr_comments(state: ShipStateBase, update: ShipStateUpdate) -> NodeSu
     )
 
 
-def confirm_pr_ready(_state: ShipStateBase, update: ShipStateUpdate) -> NodeSummary:
-    pr = update["pr"]
+def confirm_pr_ready(_state: ShipStateBase, update: dict[str, Any]) -> NodeSummary:
+    pr: models.PullRequest = update["pr"]
     if pr.current.merge is None:
         readiness = pr.current.readiness
         blockers = readiness.reasons if readiness and not readiness.eligible else ()
@@ -373,8 +370,9 @@ def resolve_pr_feedback(
     return _dispositions("PR comment dispositions", rows, changes)
 
 
-def merge_exact_head(_state: ShipStateBase, update: ShipStateUpdate) -> NodeSummary:
-    merge = update["pr"].current.merge
+def merge_exact_head(_state: ShipStateBase, update: dict[str, Any]) -> NodeSummary:
+    pr: models.PullRequest = update["pr"]
+    merge = pr.current.merge
     assert merge is not None
     status = {
         "merged": "Merged",
@@ -386,14 +384,15 @@ def merge_exact_head(_state: ShipStateBase, update: ShipStateUpdate) -> NodeSumm
     return _summary(f"**{status}**", sha, **_reasons("Merge details", merge.reasons))
 
 
-def verify_merge(_state: ShipStateBase, update: ShipStateUpdate) -> NodeSummary:
-    pr = update["pr"]
+def verify_merge(_state: ShipStateBase, update: dict[str, Any]) -> NodeSummary:
+    pr: models.PullRequest = update["pr"]
     commits = _plural(update["commit_count"], "commit")
     return _pr_summary(pr.url, f"PR #{pr.number} merged", _diff(update["final_diff"]), commits)
 
 
-def cleanup(_state: ShipStateBase, update: ShipStateUpdate) -> NodeSummary | None:
-    merge = update["pr"].current.merge
+def cleanup(_state: ShipStateBase, update: dict[str, Any]) -> NodeSummary | None:
+    pr: models.PullRequest = update["pr"]
+    merge = pr.current.merge
     assert merge is not None
     cleaned = merge.cleaned_branch
     return _summary(f"cleaned `{cleaned}`") if cleaned else None

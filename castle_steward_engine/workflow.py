@@ -611,12 +611,12 @@ class Graph[S: BaseModel]:
             raise ValueError(f"Duplicate node name: {node.name!r}")
         self.nodes[node.name] = node
 
-    def step[U: Mapping[str, Any]](
+    def step(
         self,
         name: str,
-        fn: Callable[[S, JobInfo], U],
+        fn: Callable[[S, JobInfo], Mapping[str, Any]],
         *,
-        summary: Callable[[S, U], NodeSummary | None] | None = None,
+        summary: Callable[[S, dict[str, Any]], NodeSummary | None] | None = None,
         serialize_by: Callable[[S], str] | None = None,
     ) -> Self:
         """Add a step. Steps sharing a `serialize_by(state)` key run one at a time in FIFO order.
@@ -985,7 +985,7 @@ def load_workflows() -> dict[str, Workflow]:
 class StepNode:
     name: str
     fn: Callable[[Any, JobInfo], Mapping[str, Any]]
-    summary: Callable[[Any, Any], NodeSummary | None] | None = None
+    summary: Callable[[Any, dict[str, Any]], NodeSummary | None] | None = None
     serialize_by: Callable[[Any], str] | None = None
 
 

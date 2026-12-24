@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import os
 import threading
+from collections.abc import Mapping
 from dataclasses import replace
 from itertools import pairwise
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Literal
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -557,17 +559,19 @@ def test_node_state_update_validation_rejects_unknown_keys_and_invalid_values(
     tmp_path: Path,
 ) -> None:
     bad_updates: list[tuple[Any, str]] = [
-        ("not-a-dict", r"'bad'.*dict"),
+        ("not-a-dict", r"'bad'.*mapping"),
         ({"bogus": 1}, r"'bad'.*bogus"),
+        (MappingProxyType({"bogus": 1}), r"'bad'.*bogus"),
         ({"n": -1}, r"'bad'.*'n'"),
+        (MappingProxyType({"n": -1}), r"'bad'.*'n'"),
         ({"inner": _StrictInner(count=0).model_copy(update={"count": -1})}, r"'bad'.*'inner'"),
         ({"tagged": {"kind": "c"}}, r"'bad'.*'tagged'[\s\S]*union_tag_invalid"),
     ]
     for i, (payload, pattern) in enumerate(bad_updates):
         g: Graph[_StrictState] = Graph()
 
-        def _ok(_s: _StrictState, _j: JobInfo) -> dict[str, Any]:
-            return {"n": 2, "tagged": {"kind": "b"}}
+        def _ok(_s: _StrictState, _j: JobInfo) -> Mapping[str, Any]:
+            return MappingProxyType({"n": 2, "tagged": {"kind": "b"}})
 
         def _bad(_s: _StrictState, _j: JobInfo, p: Any = payload) -> Any:
             return p
@@ -585,6 +589,65 @@ def test_node_state_update_validation_rejects_unknown_keys_and_invalid_values(
             raw = eng.read_checkpoint_state(jid)
             assert raw is not None and raw["n"] == 2 and raw["inner"] == {"count": 0}
             assert raw["tagged"] == {"kind": "b"} and "bogus" not in raw
+
+    seen_summary_types: list[type[object]] = []
+
+    def _summarize(_s: DemoState, update: dict[str, Any]) -> NodeSummary:
+        seen_summary_types.append(type(update))
+        return NodeSummary(summary=f"note={update.get('note')}")
+
+    g_map: Graph[DemoState] = Graph()
+    g_map.step("noop", lambda _s, _j: MappingProxyType({}), summary=_summarize)
+    g_map.step("set_note", lambda _s, _j: MappingProxyType({"note": "step"}), summary=_summarize)
+    g_map.wait(
+        "ask", ask=lambda _s: _q_wait("ok?"), then=lambda _s, _r: MappingProxyType({"iteration": 2})
+    )
+    g_map.agent(
+        "work",
+        role=WORKER,
+        expects=WorkResult,
+        ask=lambda _s: Turn(session="w", prompt="go", agent=SPEC, workdir=tmp_path),
+        then=lambda _s, r: MappingProxyType({"summary": r.value}),
+    )
+    g_map.agent(
+        "recover",
+        role=WORKER,
+        expects=WorkResult,
+        ask=lambda _s: Turn(session="w2", prompt="fail", agent=SPEC, workdir=tmp_path),
+        then=lambda _s, _r: MappingProxyType({}),
+        on_failed=lambda _s, _e: MappingProxyType({"note": "recovered"}),
+    )
+    (
+        g_map.entry("noop")
+        .edge("noop", "set_note")
+        .edge("set_note", "ask")
+        .edge("ask", "work")
+        .edge("work", "recover")
+        .edge("recover", END)
+    )
+    wf_map = Workflow("map-upd", DemoInput, DemoState, g_map)
+
+    def _handle(ctx: FakeTurnContext) -> FakeTurnOutcome | None:
+        if ctx.prompt == "fail":
+            return FakeTurnOutcome(state="failed", error="boom")
+        ctx.call_tool("submit_work", {"value": "agent-done"})
+        return None
+
+    al_map = FakeAgentLayer({"map-upd": wf_map}, _handle)
+    with Engine(
+        state_dir=tmp_path / "map-ok", agent_layer=al_map, workflows={"map-upd": wf_map}
+    ) as eng:
+        jid = eng.start("map-upd", {}).job_id
+        paused = eng.run(jid)
+        eng.reply(jid, paused.pending_waits[0].wait_id, {"answers": [{"text": "yes"}]})
+        done = eng.run(jid)
+        assert done.phase == "completed" and done.state is not None
+        assert (done.state["note"], done.state["iteration"], done.state["summary"]) == (
+            "recovered",
+            2,
+            "agent-done",
+        )
+        assert seen_summary_types == [dict, dict]
 
 
 def test_check_only_completion_nudge_invalidation_and_inactive_tool(tmp_path: Path) -> None:

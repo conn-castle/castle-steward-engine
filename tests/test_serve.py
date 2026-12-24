@@ -933,7 +933,7 @@ def test_serialized_steps_park_and_resume_in_fifo_order(
 
     handoff: list[bool] = []
 
-    def summarize(state: _DemoState, _update: dict[str, str]) -> None:
+    def summarize(state: _DemoState, _update: dict[str, object]) -> None:
         if state.input.name == "4":
             handoff.append(sup.store.waiting_in_queue(jobs[2]))
 
