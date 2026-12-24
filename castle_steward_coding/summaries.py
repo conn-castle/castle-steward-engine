@@ -19,7 +19,7 @@ from castle_steward_coding.state import (
     WorkflowState,
     replace_latest_revision,
 )
-from castle_steward_engine import AgentSpec, NodeSummary
+from castle_steward_engine import AgentSpec, DetailSection, NodeSummary
 
 logger = logging.getLogger(__name__)
 
@@ -30,7 +30,7 @@ def _summary(*parts: str | None, **fields: Any) -> NodeSummary:
 
 
 def _sha(sha: str) -> str:
-    return f"`{md.short_sha(sha, length=md.SUMMARY_SHA_LENGTH)}`"
+    return f"`{sha[:7]}`"
 
 
 def _diff(diff: github.DiffStats) -> str:
@@ -61,10 +61,14 @@ def _agent(spec: AgentSpec, profile: str | None = None) -> str:
     return f"{profile} ({label})" if profile else label
 
 
+def _section(label: str, items: Sequence[str]) -> DetailSection | None:
+    return DetailSection(label=f"{label} ({len(items)})", body=md.bullets(items)) if items else None
+
+
 def _reasons(label: str, reasons: Sequence[str]) -> dict[str, Any]:
     """Show up to two reasons inline; collapse a longer list."""
     if len(reasons) > 2:
-        return {"details": md.bullet_section(label, reasons, count=len(reasons))}
+        return {"details": _section(label, reasons)}
     return {"body": md.bullets(reasons) or None}
 
 
@@ -85,13 +89,16 @@ def _dispositions(
     if not rows:
         return _summary(changes) if changes else None
     given = [response.disposition for _, response in rows]
-    items = [
-        f"{head} **{r.disposition}**" + (f" — {r.reason}" if r.reason else "") for head, r in rows
-    ]
     return _summary(
         *(f"{given.count(d)} {d}" for d in ("fixed", "deferred", "disagreed")),
         changes,
-        details=md.bullet_section(label, items, count=len(items)),
+        details=_section(
+            label,
+            [
+                f"{head} **{r.disposition}**" + (f" — {r.reason}" if r.reason else "")
+                for head, r in rows
+            ],
+        ),
     )
 
 
@@ -178,7 +185,7 @@ def review_code(item: models.CodeReviewItem, result: tools.CodeReviewFindings) -
         _count(len(blocking), "blocking"),
         _count(len(non_blocking), "non-blocking"),
         body=review.summary,
-        details=md.bullet_section("Findings", findings, count=len(findings)),
+        details=_section("Findings", findings),
     )
 
 
@@ -307,7 +314,7 @@ def confirm_pr_ready(_state: ShipStateBase, update: dict[str, Any]) -> NodeSumma
 
 
 def merge_gate(state: ShipStateBase, result: tools.MergeGateDecision) -> NodeSummary:
-    context = md.merge_gate_context_artifact(state.require_pr().current.context_ref)
+    context = md.merge_gate_context(state.require_pr().current.context_ref)
     return _summary(
         f"**{result.decision.replace('_', ' ')}**",
         body=result.reason,
@@ -339,11 +346,7 @@ def merge_exact_head(_state: ShipStateBase, update: dict[str, Any]) -> NodeSumma
         "recheck_required": "Recheck required",
     }[merge.status]
     merged_at = merge.merge_commit_sha
-    sha = (
-        f"`merge {md.short_sha(merged_at, length=md.SUMMARY_SHA_LENGTH)}`"
-        if merged_at
-        else _sha(merge.head_sha)
-    )
+    sha = f"`merge {merged_at[:7]}`" if merged_at else _sha(merge.head_sha)
     return _summary(f"**{status}**", sha, **_reasons("Merge details", merge.reasons))
 
 

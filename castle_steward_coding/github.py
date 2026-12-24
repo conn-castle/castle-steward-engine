@@ -223,6 +223,59 @@ def newer_base_commits(
     return total, recent
 
 
+def diff_stats(
+    checkout: Path, base: str | None, head: str, *, merge_base: bool = False
+) -> DiffStats | None:
+    if not base or not head:
+        return None
+    counts = git_ops.merge_base_diff_counts if merge_base else git_ops.diff_counts
+    try:
+        return DiffStats.from_counts(counts(checkout, base, head))
+    except git_ops.GitError as exc:
+        logger.warning("Could not compute diff %s..%s: %s", base[:12], head[:12], exc)
+        return None
+
+
+def commit_delta(
+    checkout: Path,
+    base: str | None,
+    head: str,
+    *,
+    pr_bases: Sequence[str] | None = None,
+    exclude_shas: Sequence[str] = (),
+    from_pr_base: bool = False,
+) -> tuple[int, DiffStats | None, tuple[tuple[str, str], ...]]:
+    """Return `(count, diff, recent_subjects)` for the commits in `base..head`."""
+    if not head or not base or base == head:
+        return 0, None, ()
+    try:
+        bases = pr_bases or ()
+        has_merges = (
+            pr_bases is not None and not from_pr_base and git_ops.has_merges(checkout, base, head)
+        )
+        if has_merges and not bases:
+            logger.warning(
+                "Skipping commit delta %s..%s: merges present but no base ref exists locally",
+                base[:12],
+                head[:12],
+            )
+            return 0, None, ()
+        count, subjects = git_ops.list_commits(
+            checkout,
+            base,
+            head,
+            exclude_refs=set(bases) - {base},
+            exclude_shas=exclude_shas,
+        )
+        if count <= 0:
+            return 0, None, ()
+        diff = None if has_merges or from_pr_base else diff_stats(checkout, base, head)
+        return count, diff, subjects
+    except git_ops.GitError as exc:
+        logger.warning("Could not compute commit delta %s..%s: %s", base[:12], head[:12], exc)
+        return 0, None, ()
+
+
 def _validate_open_branch_pr(
     pr: github_client.PrView, *, branch: str, expected_pr: int | None = None
 ) -> int:

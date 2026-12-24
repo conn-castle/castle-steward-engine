@@ -22,6 +22,7 @@ from castle_steward_coding.models import (
     PrDecisionAction,
     PrRetrospectiveItem,
     PullRequest,
+    RepairCause,
 )
 from castle_steward_coding.state import (
     CodeAndShipState,
@@ -50,6 +51,10 @@ def _render(template: str, **fields: Any) -> str:
     return _compile(template).render(**fields)
 
 
+def format_finding_status(item: FindingStatus) -> str:
+    return _render(tpl.FINDING_STATUS, item=item)
+
+
 def _render_code_reviews(
     items: Sequence[CodeReview],
     responses: Mapping[str, FindingResponse] | None = None,
@@ -70,7 +75,7 @@ def _render_code_reviews(
     return _render(
         tpl.CODE_REVIEWS,
         reviews=reviews,
-        finding_line=md.format_finding_prompt_line,
+        finding_line=format_finding_status,
         include_non_blocking=include_non_blocking,
     ).removesuffix("\n")
 
@@ -116,7 +121,7 @@ def render_merge_gate_context(
         pr_head_sha=readiness.head_sha if readiness else pr.current.head_sha,
         readiness=readiness,
         pr_decisions=[d for d in state.pr_decisions if d.action is not PrDecisionAction.WAIT],
-        repair_cause=md.format_repair_cause,
+        repair_cause=format_repair_cause,
         prior_verdicts=[
             (index, prior)
             for index, prior in enumerate(pr.attempts[:-1], start=1)
@@ -132,7 +137,7 @@ def render_merge_gate_context(
         unresolved_findings=code_state.unresolved_findings() if code_state is not None else (),
         deferred_findings=code_state.deferred_findings() if code_state is not None else (),
         disagreed_findings=code_state.disagreed_findings() if code_state is not None else (),
-        finding_line=md.format_finding_prompt_line,
+        finding_line=format_finding_status,
         open_comments=_render_pr_comments(state.open_pr_comments(pr_comments)),
         deferred_comments=state.deferred_pr_comments(),
         disagreed_comments=state.disagreed_pr_comments(),
@@ -180,7 +185,7 @@ def review_code_prompt(item: CodeReviewItem) -> str:
         prior_findings=item.prior_findings,
         declined_findings=item.declined_findings,
         human_instructions=item.human_instructions,
-        finding_line=md.format_finding_prompt_line,
+        finding_line=format_finding_status,
     )
 
 
@@ -220,6 +225,10 @@ def merge_gate_prompt(state: ShipStateBase) -> str:
     )
 
 
+def format_repair_cause(cause: RepairCause) -> str:
+    return _render(tpl.REPAIR_CAUSE, cause=cause)
+
+
 def resolve_pr_feedback_prompt(state: ShipStateBase) -> str:
     pr = state.require_pr()
     attempt = pr.current
@@ -236,7 +245,7 @@ def resolve_pr_feedback_prompt(state: ShipStateBase) -> str:
         human_instructions=state.repair_instructions(),
         blockers=md.bullets(blockers),
         failing_checks=md.bullets(
-            md.format_check(check)
+            f"`{check.name}` — {check.detail or check.status}"
             for check in (readiness.checks if readiness else ())
             if check.required and check.status == "failed"
         ),

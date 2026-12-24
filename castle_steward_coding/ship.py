@@ -7,17 +7,9 @@ import time
 from pathlib import Path
 from uuid import UUID
 
-from castle_steward_coding import (
-    git_ops,
-    github,
-    models,
-    prompts,
-    retrospective,
-    summaries,
-    tools,
-    worktree,
-)
+from castle_steward_coding import github, models, prompts, retrospective, summaries, tools, worktree
 from castle_steward_coding import waits as coding_waits
+from castle_steward_coding.git_ops import head_sha, is_ignored
 from castle_steward_coding.roles import CODER, ORCHESTRATOR
 from castle_steward_coding.state import (
     CodeAndShipState,
@@ -37,7 +29,7 @@ def artifact_mirror_rel_path(mirror_root: Path, job_id: UUID, name: str) -> Path
 
 
 def require_ignored_artifact_path(checkout: Path, mirror_root: Path, rel_path: Path) -> None:
-    if not git_ops.is_ignored(checkout, rel_path):
+    if not is_ignored(checkout, rel_path):
         raise ValueError(
             f"Artifact cache path {rel_path.as_posix()!r} is not gitignored in {checkout}; "
             f"ensure {mirror_root.as_posix()!r} is ignored by Git."
@@ -441,7 +433,7 @@ def _resolve_pr_feedback_turn(state: ShipStateBase) -> Turn:
 
 
 def _on_pr_resolution(state: ShipStateBase, resp: tools.PrResolutionSubmission) -> ShipStateUpdate:
-    head = git_ops.head_sha(state.workdir)
+    head = head_sha(state.workdir)
     by_id = {c.id: c for c in state.pr_comments}
     statuses = [
         models.PrCommentStatus(
@@ -468,20 +460,22 @@ def _on_pr_resolution(state: ShipStateBase, resp: tools.PrResolutionSubmission) 
     return update
 
 
-def fetch_pr_decision_context(state: ShipStateBase) -> coding_waits.PrDecisionContext:
-    """Fetch local Git diff/commit deltas and GitHub behind-base commits for `ask_pr_decision`."""
+def ask_pr_decision(state: ShipStateBase) -> waits.QuestionsWait:
+    """Fetch the Git and GitHub data the PR decision wait displays, then build it."""
     pr = state.require_pr()
     readiness = state.require_readiness()
     prior_approval = state.prior_merge_approval(readiness)
-    delta_base = coding_waits.pr_decision_delta_base(state, prior_approval)
+    fallback_base = (
+        state.revisions[0].base_sha
+        if isinstance(state, CodeAndShipState) and state.revisions
+        else None
+    )
+    delta_base = prior_approval.head_sha if prior_approval is not None else fallback_base
     bases = tuple(github.pr_base_commits(state.workdir, readiness, pr.updates))
     pr_base = bases[0] if bases else None
-    full_counts = git_ops.safe_diff_counts(
-        state.workdir, pr_base, readiness.head_sha, merge_base=True
-    )
-    full_diff = github.DiffStats.from_counts(full_counts) if full_counts is not None else None
+    full_diff = github.diff_stats(state.workdir, pr_base, readiness.head_sha, merge_base=True)
     from_pr_base = prior_approval is None and pr_base is not None
-    count, delta_counts, subjects = git_ops.commit_delta(
+    commit_count, diff, subjects = github.commit_delta(
         state.workdir,
         pr_base if from_pr_base else delta_base,
         readiness.head_sha,
@@ -489,26 +483,21 @@ def fetch_pr_decision_context(state: ShipStateBase) -> coding_waits.PrDecisionCo
         exclude_shas=tuple(u.head for u in pr.updates),
         from_pr_base=from_pr_base,
     )
-    delta_diff = (
-        full_diff
-        if from_pr_base
-        else (github.DiffStats.from_counts(delta_counts) if delta_counts is not None else None)
-    )
-    behind_base: coding_waits.BehindBaseCommits | None = None
+    behind_base: tuple[int, tuple[tuple[str, str], ...]] = (0, ())
     if readiness.needs_update:
-        total, commits = github.newer_base_commits(
+        behind_base = github.newer_base_commits(
             state.workdir, readiness.head_sha, readiness.base_branch
         )
-        behind_base = coding_waits.BehindBaseCommits(total=total, commits=commits)
-    return coding_waits.PrDecisionContext(
-        delta=coding_waits.CommitDelta(count=count, diff=delta_diff, subjects=subjects),
-        full_diff=full_diff,
-        behind_base=behind_base,
+    return coding_waits.ask_pr_decision(
+        state,
+        coding_waits.GitSummary(
+            commit_count=commit_count,
+            diff=full_diff if from_pr_base else diff,
+            subjects=subjects,
+            full_diff=full_diff,
+            behind_base=behind_base,
+        ),
     )
-
-
-def _ask_pr_decision(state: ShipStateBase) -> waits.QuestionsWait:
-    return coding_waits.ask_pr_decision(state, fetch_pr_decision_context(state))
 
 
 def add_ship_stage[S: ShipStateBase](g: Graph[S]) -> None:
@@ -557,7 +546,7 @@ def add_ship_stage[S: ShipStateBase](g: Graph[S]) -> None:
     )
     g.wait(
         "ask_pr_decision",
-        ask=_ask_pr_decision,
+        ask=ask_pr_decision,
         then=coding_waits.on_pr_decision,
     )
     g.step(
