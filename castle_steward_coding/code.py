@@ -23,6 +23,7 @@ from castle_steward_coding.state import (
     CodeState,
     CodeStateBase,
     CodeStateUpdate,
+    WorkflowState,
     WorkflowStateUpdate,
     final_diff_update,
     replace_latest_revision,
@@ -33,6 +34,8 @@ from castle_steward_engine import (
     Graph,
     JobInfo,
     Turn,
+    Wait,
+    WaitGatekeeper,
     filter_for_skills,
 )
 
@@ -209,6 +212,28 @@ def _address_human_review_turn(state: CodeState) -> Turn:
     )
 
 
+def gatekeeper_turn(state: WorkflowState, wait: Wait, caller: AgentSpec, job: JobInfo) -> Turn:
+    """Build a fresh-context gatekeeper turn for an agent-authored wait."""
+    workdir = state.workdir
+    available = job.available_agents(workdir)
+    _, spec = routing.select_gatekeeper(
+        caller=caller,
+        policy=state.require_config().routing,
+        available=available,
+        quota=job.agent_quota(workdir),
+    )
+    return Turn(
+        session="gatekeeper",
+        prompt=prompts.gatekeeper_prompt(state, wait),
+        agent=spec,
+        workdir=workdir,
+        allowed_skills=(),
+    )
+
+
+WAIT_GATEKEEPER = WaitGatekeeper(ask=gatekeeper_turn)
+
+
 def _route_setup(state: CodeStateBase) -> str:
     return "manual" if state.is_manual_setup() else "auto"
 
@@ -257,7 +282,10 @@ def add_code_stage[S: CodeStateBase](
     on_review_limit: str,
     resolve_setup: Callable[[S, JobInfo], CodeBaseStateUpdate],
     assign_agents: Callable[[S, JobInfo], WorkflowStateUpdate],
-    single_agent: bool = False,
+    allow_reviewer_fallback: bool = True,
+    enable_simplify: bool = True,
+    enable_task_check: bool = True,
+    safe_worktree: bool = True,
 ) -> None:
     g.step("resolve_setup", resolve_setup, summary=summaries.resolve_setup)
     g.agent(
@@ -275,7 +303,7 @@ def add_code_stage[S: CodeStateBase](
         then=lambda _s, r: {"coordination": r},
         summary=summaries.coordinate,
     )
-    if not single_agent:
+    if safe_worktree:
         g.step(
             "prepare_worktree",
             setup.step_prepare_worktree,
@@ -294,22 +322,22 @@ def add_code_stage[S: CodeStateBase](
             prompt=prompts.implement_prompt(s),
             agent=s.coder_agent(),
             require_new_commit=True,
-            safe_worktree=not single_agent,
+            safe_worktree=safe_worktree,
         ),
         then=lambda s, r: replace_latest_revision(s, head_sha=r.head_sha),
         summary=summaries.implement,
     )
-    review_exit = "simplify_gate" if not single_agent else after_review
+    review_exit = "simplify_gate" if enable_simplify else after_review
     review.add_code_review_loop(
         g,
         after_review=review_exit,
         on_limit=on_review_limit,
-        allow_reviewer_fallback=not single_agent,
-        safe_worktree=not single_agent,
+        allow_reviewer_fallback=allow_reviewer_fallback,
+        safe_worktree=safe_worktree,
     )
     if on_review_limit == review.STUCK_REVIEW_NODE:
         review.add_review_escalation(g, after_review=review_exit)
-    if not single_agent:
+    if enable_simplify:
         g.step("simplify_gate", _step_simplify_gate, summary=summaries.simplify_gate)
         g.agent(
             "simplify_pass",
@@ -322,28 +350,31 @@ def add_code_stage[S: CodeStateBase](
                 prompt=prompts.simplify_prompt(s),
                 agent=_simplifier_agent(s),
                 require_new_commit=False,
-                safe_worktree=not single_agent,
+                safe_worktree=safe_worktree,
             ),
             then=_on_simplified,
             summary=summaries.simplify_pass,
         )
 
     g.entry("resolve_setup")
-    if not single_agent:
+    after_coordinate = "prepare_worktree" if safe_worktree else "assign_agents"
+    if safe_worktree:
         g.branch(
             "resolve_setup", _route_setup, {"auto": "coordinate", "manual": "prepare_worktree"}
         )
         g.branch(
             "prepare_worktree", _route_setup, {"auto": "assign_agents", "manual": "record_baseline"}
         )
-        _add_task_check(g, after="prepare_worktree")
     else:
         g.edge("resolve_setup", "coordinate")
-        g.edge("coordinate", "assign_agents")
+    if enable_task_check:
+        _add_task_check(g, after=after_coordinate)
+    else:
+        g.edge("coordinate", after_coordinate)
     g.edge("assign_agents", "record_baseline")
     g.edge("record_baseline", "implement")
     g.edge("implement", "dispatch_code_review")
-    if not single_agent:
+    if enable_simplify:
         g.branch(
             "simplify_gate",
             _route_simplify_gate,

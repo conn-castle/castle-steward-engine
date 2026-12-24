@@ -9,10 +9,8 @@ from castle_steward_coding import (
     git_ops,
     github,
     models,
-    prompts,
     retrospective,
     review,
-    routing,
     setup,
     ship,
     stats,
@@ -25,43 +23,9 @@ from castle_steward_coding.state import (
     CodeState,
     CodeStateBase,
     ShipState,
-    WorkflowState,
     WorkflowStateUpdate,
 )
-from castle_steward_engine import (
-    END,
-    AgentSpec,
-    Graph,
-    JobInfo,
-    JobLabel,
-    Turn,
-    Wait,
-    WaitGatekeeper,
-    Workflow,
-    waits,
-)
-
-
-def gatekeeper_turn(state: WorkflowState, wait: Wait, caller: AgentSpec, job: JobInfo) -> Turn:
-    """Build a fresh-context gatekeeper turn for an agent-authored wait."""
-    workdir = state.workdir
-    available = job.available_agents(workdir)
-    _, spec = routing.select_gatekeeper(
-        caller=caller,
-        policy=state.require_config().routing,
-        available=available,
-        quota=job.agent_quota(workdir),
-    )
-    return Turn(
-        session="gatekeeper",
-        prompt=prompts.gatekeeper_prompt(state, wait),
-        agent=spec,
-        workdir=workdir,
-        allowed_skills=(),
-    )
-
-
-WAIT_GATEKEEPER = WaitGatekeeper(ask=gatekeeper_turn)
+from castle_steward_engine import END, Graph, JobInfo, JobLabel, Workflow, waits
 
 
 def _build_code_and_ship_graph() -> Graph[CodeAndShipState]:
@@ -103,7 +67,10 @@ def build_single_agent_code_graph[S: CodeStateBase](
         on_review_limit=END,
         resolve_setup=resolve_setup,
         assign_agents=assign_agents,
-        single_agent=True,
+        allow_reviewer_fallback=False,
+        enable_simplify=False,
+        enable_task_check=False,
+        safe_worktree=False,
     )
     return g
 
@@ -210,7 +177,7 @@ CODE_AND_SHIP_WORKFLOW = Workflow(
     diff=coding_diff,
     stats=stats.coding_stats,
     evaluations=retrospective.coding_evaluations,
-    wait_gatekeeper=WAIT_GATEKEEPER,
+    wait_gatekeeper=code.WAIT_GATEKEEPER,
 )
 CODE_WORKFLOW = Workflow(
     name="code",
@@ -220,7 +187,7 @@ CODE_WORKFLOW = Workflow(
     label=coding_label,
     diff=coding_diff,
     stats=stats.coding_stats,
-    wait_gatekeeper=WAIT_GATEKEEPER,
+    wait_gatekeeper=code.WAIT_GATEKEEPER,
 )
 SHIP_WORKFLOW = Workflow(
     name="ship",
@@ -231,5 +198,5 @@ SHIP_WORKFLOW = Workflow(
     diff=coding_diff,
     stats=stats.coding_stats,
     evaluations=retrospective.coding_evaluations,
-    wait_gatekeeper=WAIT_GATEKEEPER,
+    wait_gatekeeper=code.WAIT_GATEKEEPER,
 )

@@ -59,6 +59,16 @@ def require_session_skills(
         )
 
 
+def _require_ignored_mirror(checkout: Path, config: CodingConfig, job: JobInfo) -> None:
+    ship.require_ignored_artifact_path(
+        checkout,
+        config.artifact_mirror_dir,
+        ship.artifact_mirror_rel_path(
+            config.artifact_mirror_dir, job.job_id, ship.PROBE_ARTIFACT_NAME
+        ),
+    )
+
+
 def _require_agent_layer_setup(
     checkout: Path, report: AgentLayerInspect, allowed_skills: RoleSkills
 ) -> None:
@@ -215,7 +225,7 @@ def step_resolve_code_setup(state: CodeState, job: JobInfo) -> CodeBaseStateUpda
         if manual is not None:
             _require_matching_branch(checkout, manual.assessment.branch_name)
         if isinstance(state, CodeAndShipState):
-            ship.require_ignored_mirror(checkout, config.artifact_mirror_dir, job.job_id)
+            _require_ignored_mirror(checkout, config, job)
     if manual is None:
         quota = job.agent_quota(checkout)
         orchestrator = _resolve_orchestrator(state, config, available, quota)
@@ -240,7 +250,7 @@ def step_resolve_code_setup(state: CodeState, job: JobInfo) -> CodeBaseStateUpda
 
 def step_resolve_ship_setup(state: ShipState, job: JobInfo) -> ShipStateUpdate:
     checkout, config, available = _resolve_config(state, job)
-    ship.require_ignored_mirror(checkout, config.artifact_mirror_dir, job.job_id)
+    _require_ignored_mirror(checkout, config, job)
     head = git_ops.head_sha(checkout)
     probed = github.probe_ship_pr(checkout, expected_head=head, expected_pr=state.input.pr_number)
     if probed is not None:
@@ -288,7 +298,7 @@ def step_prepare_worktree(state: CodeStateBase, job: JobInfo) -> CodeStateUpdate
         )
         if isinstance(state, CodeAndShipState):
             job.sync_worktree_if_unsynced(checkout)
-            ship.require_ignored_mirror(checkout, cfg.artifact_mirror_dir, job.job_id)
+            _require_ignored_mirror(checkout, cfg, job)
         _require_agent_layer_setup(checkout, job.agent_layer_inspect(checkout), cfg.allowed_skills)
         # Automatic jobs check discovery in assign_agents. Manual jobs skip that step.
         if state.is_manual_setup():
