@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any, cast
 
-from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END as LANGGRAPH_END
 from langgraph.graph import START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
@@ -50,7 +50,7 @@ def _make_fan_out_router(fan_out: FanOutEdge) -> Callable[[Any], list[Send] | st
 
 
 def build_state_graph(
-    workflow: Workflow, checkpointer: BaseCheckpointSaver[Any]
+    workflow: Workflow, checkpointer: SqliteSaver
 ) -> CompiledStateGraph[Any, RunContext, Any, Any]:
     graph = workflow.graph
     builder: StateGraph[Any, RunContext, Any, Any] = StateGraph(

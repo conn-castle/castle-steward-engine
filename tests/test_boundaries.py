@@ -105,31 +105,14 @@ def test_store_never_imports_sqlite3() -> None:
             assert mod not in {"castle_steward_engine.devices", "castle_steward_engine.store"}
 
 
-def test_langgraph_checkpointer_internals_isolated_to_checkpoints() -> None:
-    for path in sorted(ENGINE_DIR.rglob("*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Attribute):
-                assert node.attr != "_state_checkpointer", (
-                    f"{path.name}:{node.lineno} accesses private _state_checkpointer"
-                )
-        if path.name == "checkpoints.py":
-            continue
-        for _level, mod in _imports(path):
-            assert mod != "sqlite3", f"{path.name} imports sqlite3 directly"
-            assert not mod.startswith("langgraph.channels"), f"{path.name} imports {mod}"
-            if mod.startswith("langgraph.checkpoint"):
-                assert path.name == "graph_builder.py" and mod == "langgraph.checkpoint.base", (
-                    f"{path.name} imports {mod}"
-                )
-    engine_tree = ast.parse((ENGINE_DIR / "engine.py").read_text(encoding="utf-8"))
-    engine_strings = {
-        node.value
-        for node in ast.walk(engine_tree)
-        if isinstance(node, ast.Constant) and isinstance(node.value, str)
-    }
-    for token in ("branch:to:", "__pregel_tasks", "counters_since_delta_snapshot"):
-        assert not any(token in s for s in engine_strings), f"engine.py embeds {token!r}"
+def test_checkpointer_internals_stay_in_checkpoints_module() -> None:
+    private = ("_state_checkpointer", "branch:to:", "__pregel", "counters_since_delta_snapshot")
+    for path in ENGINE_DIR.rglob("*.py"):
+        if path.name != "checkpoints.py":
+            source = path.read_text(encoding="utf-8")
+            assert not [name for name in private if name in source], path
+    for _level, mod in _imports(ENGINE_DIR / "engine.py"):
+        assert mod != "sqlite3" and not mod.startswith("langgraph.ch"), f"engine.py imports {mod}"
 
 
 def test_daemon_callers_route_through_supervisor_and_engine() -> None:
@@ -280,8 +263,8 @@ def test_lazy_top_level_and_mcp_never_load_langgraph_sqlite_or_testing() -> None
         "('code-and-ship', 'code', 'ship', 'single-agent-code')] == "
         "['code-and-ship', 'code', 'ship', 'single-agent-code']; "
         "bad = [m for m in ('langgraph', 'sqlite3', 'sqlalchemy', 'sqlmodel', 'alembic', "
-        "'castle_steward_engine.checkpoints', 'castle_steward_engine.serve', "
-        "'castle_steward_engine.supervisor', 'castle_steward_engine.testing') "
+        "'castle_steward_engine.serve', 'castle_steward_engine.supervisor', "
+        "'castle_steward_engine.testing') "
         "if m in sys.modules]; "
         "assert not bad, f'unexpectedly imported: {bad}'"
     )

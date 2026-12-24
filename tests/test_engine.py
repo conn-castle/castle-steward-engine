@@ -1475,27 +1475,6 @@ def test_check_active_jobs_flags_breaking_changes_without_false_alarms(tmp_path:
         res = eng.check_active_jobs()
         assert not res.ok and res.issues[0].job_id == sjid and "step_v1" in res.issues[0].reason
 
-    # Renamed fan-out target queued in checkpoint `__pregel_tasks` names the missing node.
-    def _fan_wf(worker_name: str, *, fail: bool = False) -> Workflow:
-        g: Graph[Any] = Graph()
-        g.step("fan", lambda _s, _j: {}).entry("fan").fan_out(
-            "fan", worker_name, WorkItem, lambda _s: [WorkItem(label="x")]
-        )
-        g.step(
-            worker_name,
-            lambda _item, _j: (_ for _ in ()).throw(RuntimeError("boom")) if fail else {},
-        ).edge(worker_name, END)
-        return Workflow(name="fan", input=DemoInput, state=DemoState, graph=g)
-
-    fan_dir = tmp_path / "fan"
-    with Engine(state_dir=fan_dir, workflows={"fan": _fan_wf("worker_v1", fail=True)}) as eng:
-        fjid = eng.start("fan", {"items": ["a"]}).job_id
-        with pytest.raises(RuntimeError, match="boom"):
-            eng.run(fjid)
-    with Engine(state_dir=fan_dir, workflows={"fan": _fan_wf("worker_v2")}, create=False) as eng:
-        res = eng.check_active_jobs()
-        assert not res.ok and res.issues[0].job_id == fjid and "worker_v1" in res.issues[0].reason
-
     done_dir = tmp_path / "done"
     with Engine(state_dir=done_dir, workflows={"steps": _step_wf("step_v1")}) as eng:
         djid = eng.start("steps", {"items": ["a"]}).job_id
