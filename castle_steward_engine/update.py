@@ -341,8 +341,13 @@ class Updater:
             self._pending_target = self._pending_epoch = None
             self._supervisor.clear_drain()
             return False
-        if self._review_bridge.has_active_sessions():
-            logger.info("Deferring upgrade to %s while an active review session is open", target)
+        if active := self._review_bridge.active_sessions():
+            logger.info(
+                "Deferring upgrade to %s while %d active review session(s) are open: %s",
+                target,
+                len(active),
+                ", ".join(session.describe() for session in active),
+            )
             return False
 
         if not self._supervisor.cutover(
