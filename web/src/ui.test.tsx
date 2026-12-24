@@ -1218,6 +1218,42 @@ describe("App lifecycle", () => {
     await waitFor(() => expect(list.queryByRole("link", { name: /Job A/ })).toBeNull());
     await act(async () => releaseStaleDirty(jsonResponse(j1)));
     expect(list.queryByRole("link", { name: /Job A/ })).toBeNull();
+
+    // 8. Background burst (>5 jobs) full refresh must not drop an in-flight selection or selected-job detail.
+    const burstJobs = Array.from({ length: 6 }, (_, i) => mkJob(i + 4, `Burst ${i + 4}`, "running"));
+    for (const bj of burstJobs) jobs.set(bj.job_id, bj);
+    // 8a: 6 background jobs emit events; user clicks Job C before debounce; full refresh lands before detail.
+    const releaseJ3Select = hold(`/api/jobs/${j3.job_id}`);
+    for (const bj of burstJobs) {
+      emit({ seq: 1, job_id: bj.job_id, ts: "2026-01-01T00:00:14Z", type: "job_created", workflow: "code", group: "repo", title: bj.title });
+    }
+    fireEvent.click(list.getByRole("link", { name: /Job C/ }));
+    await waitFor(() => expect(list.getByRole("link", { name: /Burst 9/ })).toBeTruthy());
+    await act(async () => releaseJ3Select(jsonResponse(waitingJ3)));
+    await screen.findByRole("heading", { name: "Job C" });
+    expect(screen.getByRole("region", { name: "Reply to open wait" })).toBeTruthy();
+
+    // 8b: Selected Job C (running) emits job_waiting with slow detail fetch; background burst full refresh lands first.
+    const runningJ3: JobStatus = { ...j3, phase: "running", pending_waits: [] };
+    jobs.set(j3.job_id, runningJ3);
+    fireEvent.click(list.getByRole("link", { name: /Job B/ }));
+    await screen.findByRole("heading", { name: "Job B" });
+    fireEvent.click(list.getByRole("link", { name: /Job C/ }));
+    await screen.findByRole("heading", { name: "Job C" });
+    expect(screen.queryByRole("region", { name: "Reply to open wait" })).toBeNull();
+    const releaseSlowWait = hold(`/api/jobs/${j3.job_id}`);
+    jobs.set(j3.job_id, waitingJ3);
+    emit({ seq: 2, job_id: j3.job_id, ts: "2026-01-01T00:00:15Z", type: "job_waiting" });
+    await new Promise((r) => setTimeout(r, 160));
+    for (const bj of burstJobs) {
+      jobs.set(bj.job_id, { ...bj, phase: "paused", desired_state: "paused" });
+      emit({ seq: 2, job_id: bj.job_id, ts: "2026-01-01T00:00:16Z", type: "job_paused" });
+    }
+    await waitFor(() =>
+      expect(list.getByRole("link", { name: /Burst 9/ }).querySelector(".phase-pill.paused")).not.toBeNull(),
+    );
+    await act(async () => releaseSlowWait(jsonResponse(waitingJ3)));
+    expect(screen.getByRole("region", { name: "Reply to open wait" })).toBeTruthy();
   });
 });
 

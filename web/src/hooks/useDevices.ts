@@ -294,15 +294,18 @@ function createDeviceController(
 
   const applyJobStatus = (deviceId: string, status: JobStatus, reqSeq?: number): boolean => {
     const key = `${deviceId}:${status.job_id}`;
-    const floor = Math.max(jobAppliedSeq.get(key) ?? 0, deviceAppliedSeq.get(deviceId) ?? 0);
-    if (reqSeq !== undefined) {
-      if (reqSeq < floor) return false;
-      jobAppliedSeq.set(key, reqSeq);
-    } else {
-      jobAppliedSeq.set(key, ++nextSeq);
-    }
-    updateDevice(deviceId, (d) => upsertJobInDevice(d, status));
-    syncRef.current?.onJobStatus(deviceId, status);
+    const jobFloor = jobAppliedSeq.get(key) ?? 0;
+    const deviceFloor = deviceAppliedSeq.get(deviceId) ?? 0;
+    const seq = reqSeq ?? ++nextSeq;
+    const sel = syncRef.current?.getSelected();
+    const isSelected = sel?.deviceId === deviceId && sel?.jobId === status.job_id;
+    // Full refreshes only update device list/openWaits, never selected JobStatus detail.
+    const applyDevice = seq >= Math.max(jobFloor, deviceFloor);
+    const applyDetail = isSelected && seq >= jobFloor;
+    if (!applyDevice && !applyDetail) return false;
+    if (seq > jobFloor) jobAppliedSeq.set(key, seq);
+    if (applyDevice) updateDevice(deviceId, (d) => upsertJobInDevice(d, status));
+    if (applyDetail) syncRef.current?.onJobStatus(deviceId, status);
     return true;
   };
 
