@@ -34,6 +34,7 @@ _NonEmptyStr = Annotated[str, StringConstraints(min_length=1)]
 # and MergeStateStatus (BLOCKED/UNSTABLE/UNKNOWN remain transient while checks are still pending).
 _PENDING_STATUSES = frozenset({"IN_PROGRESS", "QUEUED", "PENDING", "WAITING", "REQUESTED"})
 _PENDING_MERGE_STATES = frozenset({"BLOCKED", "UNSTABLE", "UNKNOWN"})
+_CHECK_DETAIL_OVERRIDES = {"SUCCESS": "passed", "FAILURE": "failed"}
 _CHECK_REGISTRATION_SECONDS = 30.0
 _IDLE_PENDING_STATUS_SECONDS = 60.0
 
@@ -74,13 +75,16 @@ class DiffStats(BaseModel):
         return self.added + self.deleted
 
 
+_CheckStatus = Literal["passed", "pending", "failed"]
+
+
 class PrCheck(BaseModel):
     """Normalized status of one GitHub PR check or status context."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
 
     name: NonBlankStr
-    status: Literal["passed", "pending", "failed"]
+    status: _CheckStatus
     detail: str = ""
     required: StrictBool = True
 
@@ -472,85 +476,39 @@ def probe_ship_pr(
     return ExistingPr(number=pr_number, head=remote_head, url=pr.url, updates=updates)
 
 
-_CHECK_DETAIL_LABELS: dict[str, str] = {
-    "IN_PROGRESS": "in progress",
-    "QUEUED": "queued",
-    "PENDING": "pending",
-    "WAITING": "waiting",
-    "REQUESTED": "requested",
-    "EXPECTED": "expected",
-    "SUCCESS": "passed",
-    "NEUTRAL": "neutral",
-    "SKIPPED": "skipped",
-    "FAILURE": "failed",
-    "TIMED_OUT": "timed out",
-    "CANCELLED": "cancelled",
-    "ACTION_REQUIRED": "action required",
-    "STALE": "stale",
-    "ERROR": "error",
-}
-
-
 def _human_check_detail(raw: str) -> str:
     key = raw.strip().upper()
-    return _CHECK_DETAIL_LABELS.get(key, key.lower().replace("_", " ") if key else "")
+    return _CHECK_DETAIL_OVERRIDES.get(key, key.lower().replace("_", " "))
 
 
 def pending_check_reason(name: str, state: str) -> str:
     return f"check {name!r} is {state}"
 
 
-def _classify_check(
-    item: github_client.RollupItem,
-) -> tuple[Literal["ok", "pending", "failed"], str, PrCheck]:
-    """Normalize a GitHub CheckRun or StatusContext rollup entry into `(kind, reason, check)`."""
+def _classify_check(item: github_client.RollupItem) -> tuple[PrCheck, str]:
+    """Normalize a CheckRun or StatusContext and explain any non-passing result."""
     name = (item.name or item.context or "check").strip() or "check"
     status = (item.status or "").upper()
-    conclusion = (item.conclusion or "").upper()
-    check_state = (item.state or "").upper()
-    if status in _PENDING_STATUSES or check_state in ("PENDING", "EXPECTED"):
-        raw = status or check_state
-        return (
-            "pending",
-            pending_check_reason(name, raw),
-            PrCheck(name=name, status="pending", detail=_human_check_detail(raw)),
-        )
+    state = (item.state or "").upper()
+
+    def result(kind: _CheckStatus, raw: str, reason: str = "") -> tuple[PrCheck, str]:
+        return PrCheck(name=name, status=kind, detail=_human_check_detail(raw)), reason
+
+    if status in _PENDING_STATUSES or state in ("PENDING", "EXPECTED"):
+        raw = status or state
+        return result("pending", raw, pending_check_reason(name, raw))
+    if status == "COMPLETED":
+        raw = (item.conclusion or "MISSING").upper()
+        if raw in ("SUCCESS", "NEUTRAL", "SKIPPED"):
+            return result("passed", raw)
+        return result("failed", raw, f"check {name!r} concluded {raw}")
     if status:
-        if status != "COMPLETED":
-            return (
-                "failed",
-                f"check {name!r} is {status}",
-                PrCheck(name=name, status="failed", detail=_human_check_detail(status)),
-            )
-        if conclusion not in ("SUCCESS", "NEUTRAL", "SKIPPED"):
-            raw = conclusion or "MISSING"
-            return (
-                "failed",
-                f"check {name!r} concluded {raw}",
-                PrCheck(name=name, status="failed", detail=_human_check_detail(raw)),
-            )
-        return (
-            "ok",
-            "",
-            PrCheck(name=name, status="passed", detail=_human_check_detail(conclusion)),
-        )
-    if check_state:
-        if check_state != "SUCCESS":
-            return (
-                "failed",
-                f"status {name!r} is {check_state}",
-                PrCheck(name=name, status="failed", detail=_human_check_detail(check_state)),
-            )
-        return (
-            "ok",
-            "",
-            PrCheck(name=name, status="passed", detail="passed"),
-        )
-    return (
-        "failed",
-        f"check {name!r} is missing status/state",
-        PrCheck(name=name, status="failed", detail="missing status"),
-    )
+        return result("failed", status, f"check {name!r} is {status}")
+    if state == "SUCCESS":
+        return result("passed", state)
+    if state:
+        return result("failed", state, f"status {name!r} is {state}")
+    return result("failed", "missing status", f"check {name!r} is missing status/state")
 
 
 def _collect_required_check_reasons(
@@ -566,13 +524,8 @@ def _collect_required_check_reasons(
         name = check.name.strip() or "check"
         seen_names.add(name)
         if bucket in ("pass", "skipping"):
-            checks.append(
-                PrCheck(
-                    name=name,
-                    status="passed",
-                    detail="skipped" if bucket == "skipping" else "passed",
-                )
-            )
+            detail = "skipped" if bucket == "skipping" else "passed"
+            checks.append(PrCheck(name=name, status="passed", detail=detail))
             continue
         if bucket == "pending":
             raw = check.state or "PENDING"
@@ -585,8 +538,8 @@ def _collect_required_check_reasons(
             checks.append(PrCheck(name=name, status="failed", detail=_human_check_detail(raw)))
             failures.append(f"check {check.name!r} concluded {raw}")
     for item in pr.statusCheckRollup or ():
-        kind, reason, parsed = _classify_check(item)
-        if kind == "pending" and reason not in pending_reasons:
+        parsed, reason = _classify_check(item)
+        if parsed.status == "pending" and reason not in pending_reasons:
             pending_reasons.append(reason)
         if parsed.name not in seen_names:
             checks.append(parsed.model_copy(update={"required": False}))
@@ -599,23 +552,20 @@ def _collect_check_and_merge_blockers(
     failures: list[str],
     pending_reasons: list[str],
     checks: list[PrCheck],
-    non_check_blockers: list[str],
+    blockers: list[str],
     *,
     registering: bool,
     silent_apps: Sequence[str],
 ) -> None:
-    buckets: dict[Literal["pending", "failed"], list[str]] = {
-        "pending": pending_reasons,
-        "failed": failures,
-    }
     failed_check_found = False
     for item in pr.statusCheckRollup or ():
-        kind, reason, parsed = _classify_check(item)
-        checks.append(parsed)
-        if kind != "ok":
-            buckets[kind].append(reason)
-            if kind == "failed":
-                failed_check_found = True
+        check, reason = _classify_check(item)
+        checks.append(check)
+        if check.status == "pending":
+            pending_reasons.append(reason)
+        elif check.status == "failed":
+            failures.append(reason)
+            failed_check_found = True
 
     pending_reasons.extend(f"Waiting for check runs from {app}" for app in silent_apps)
     if registering and merge_state == "BLOCKED" and not (failures or pending_reasons):
@@ -631,7 +581,7 @@ def _collect_check_and_merge_blockers(
         # Keep real branch-protection/merge blockers (like BLOCKED or DIRTY) visible,
         # while omitting redundant UNSTABLE when a failed check already explains it.
         if not (merge_state == "UNSTABLE" and failed_check_found):
-            non_check_blockers.append(msg)
+            blockers.append(msg)
 
 
 def _eval_readiness(
@@ -646,38 +596,27 @@ def _eval_readiness(
     state = pr.state or ""
     merge_state = (pr.mergeStateStatus or "").strip().upper()
 
-    failures: list[str] = []
     pending_reasons: list[str] = []
     checks: list[PrCheck] = []
-    non_check_blockers: list[str] = []
-    terminal_pr_issue = state != "OPEN" or bool(pr.isDraft) or pr_head != head
+    blockers: list[str] = []
     if state != "OPEN":
-        msg = f"PR #{pr.number} state is {state or 'UNKNOWN'}, expected OPEN"
-        failures.append(msg)
-        non_check_blockers.append(msg)
+        blockers.append(f"PR #{pr.number} state is {state or 'UNKNOWN'}, expected OPEN")
     if pr.isDraft:
-        msg = f"PR #{pr.number} is still a draft"
-        failures.append(msg)
-        non_check_blockers.append(msg)
+        blockers.append(f"PR #{pr.number} is still a draft")
     if pr_head != head:
-        msg = f"PR #{pr.number} head {pr_head!r} does not match expected {head!r}"
-        failures.append(msg)
-        non_check_blockers.append(msg)
+        blockers.append(f"PR #{pr.number} head {pr_head!r} does not match expected {head!r}")
+    terminal_pr_issue = bool(blockers)
 
     if pr.reviewDecision == "CHANGES_REQUESTED":
-        msg = "Changes requested by reviewers"
-        failures.append(msg)
-        non_check_blockers.append(msg)
+        blockers.append("Changes requested by reviewers")
     elif pr.reviewDecision == "REVIEW_REQUIRED":
-        msg = "Review approval required"
-        failures.append(msg)
-        non_check_blockers.append(msg)
+        blockers.append("Review approval required")
     if pr.mergeable == "CONFLICTING":
-        msg = "Merge conflicts must be resolved"
-        failures.append(msg)
-        non_check_blockers.append(msg)
+        blockers.append("Merge conflicts must be resolved")
     elif pr.mergeable == "UNKNOWN":
         pending_reasons.append(f"PR #{pr.number} mergeability pending")
+
+    failures = blockers.copy()
     if required_checks is not None:
         _collect_required_check_reasons(pr, required_checks, failures, pending_reasons, checks)
     else:
@@ -687,7 +626,7 @@ def _eval_readiness(
             failures,
             pending_reasons,
             checks,
-            non_check_blockers,
+            blockers,
             registering=registering,
             silent_apps=silent_apps,
         )
@@ -706,7 +645,7 @@ def _eval_readiness(
         pending=bool(pending_reasons) and not terminal_pr_issue,
         reasons=reasons,
         checks=tuple(checks),
-        blockers=tuple(non_check_blockers),
+        blockers=tuple(blockers),
     )
 
 

@@ -34,30 +34,45 @@ class GitSummary(BaseModel):
     behind_base: tuple[int, tuple[tuple[str, str], ...]] = (0, ())
 
 
+def _present[T](*items: T | None) -> tuple[T, ...]:
+    return tuple(item for item in items if item is not None)
+
+
+def _option(
+    option_id: str, label: str, note: waits.NotePolicy = waits.NotePolicy.NONE
+) -> waits.Option:
+    return waits.Option(id=option_id, label=label, note=note)
+
+
+def _question(prompt: str, *options: waits.Option) -> tuple[waits.Question]:
+    return (waits.Question(prompt=prompt, allow_other=False, options=options),)
+
+
+_MERGE = _option(models.PrDecisionAction.MERGE, "Approve & merge PR")
+_STOP = _option(models.PrDecisionAction.STOP, "Stop workflow")
+_RECHECK = _option(models.PrDecisionAction.WAIT, "Recheck PR status")
+_FIX = _option(
+    models.PrDecisionAction.FIX, "Send back to the coding agent (1 turn)", waits.NotePolicy.OPTIONAL
+)
+_FIX_REQUIRED = _FIX.model_copy(update={"note": waits.NotePolicy.REQUIRED})
+
+
 def _pr_subject(readiness: github.PrReadiness) -> waits.Link | None:
-    label = (
-        f"PR #{readiness.pr_number}: {readiness.title}"
-        if readiness.title
-        else f"PR #{readiness.pr_number}"
-    )
+    label = f"PR #{readiness.pr_number}"
+    if readiness.title:
+        label += f": {readiness.title}"
     return md.http_link(readiness.url, label)
 
 
 def _pr_meta(readiness: github.PrReadiness) -> tuple[str, ...]:
-    short = git_ops.short_sha(readiness.head_sha)
-    if readiness.head_branch:
-        branch_pair = (
-            f"{readiness.head_branch} → {readiness.base_branch}"
-            if readiness.base_branch
-            else readiness.head_branch
-        )
-        return (branch_pair, short) if short else (branch_pair,)
-    return (short,) if short else ()
+    branch = readiness.head_branch
+    if branch and readiness.base_branch:
+        branch += f" → {readiness.base_branch}"
+    return tuple(filter(None, (branch, git_ops.short_sha(readiness.head_sha))))
 
 
 def _pr_links(attempt: models.PrAttempt) -> tuple[waits.Artifact, ...]:
-    artifact = md.merge_gate_context(attempt.context_ref)
-    return (artifact,) if artifact is not None else ()
+    return _present(md.merge_gate_context(attempt.context_ref))
 
 
 def _pr_version(pr: models.PullRequest, readiness: github.PrReadiness) -> str:
@@ -93,26 +108,33 @@ def _detail_section(
     return waits.DetailSection(label=full_label, body="\n".join(lines))
 
 
-def _check_counts(readiness: github.PrReadiness) -> tuple[int, int, int, int]:
-    passed = sum(1 for c in readiness.checks if c.status == "passed")
-    pending = sum(1 for c in readiness.checks if c.status == "pending")
-    failed = sum(1 for c in readiness.checks if c.status == "failed" and c.required)
-    optional_failed = sum(1 for c in readiness.checks if c.status == "failed" and not c.required)
-    return passed, pending, failed, optional_failed
+def _findings_section(
+    label: str,
+    findings: Sequence[models.FindingStatus],
+    comments: Sequence[models.PrCommentStatus] = (),
+) -> waits.DetailSection | None:
+    lines = [*map(_format_pr_comment, comments), *map(_format_finding_detail, findings)]
+    return _detail_section(label, lines, count=len(lines))
 
 
-def _check_stats(readiness: github.PrReadiness) -> list[waits.WaitStat]:
-    passed, pending, failed, optional_failed = _check_counts(readiness)
-    stats: list[waits.WaitStat] = []
-    if passed:
-        stats.append(waits.WaitStat(label=f"{passed} passed", tone="ok"))
-    if failed:
-        stats.append(waits.WaitStat(label=f"{failed} failed", tone="blocked"))
-    if pending:
-        stats.append(waits.WaitStat(label=f"{pending} pending", tone="warning"))
-    if optional_failed:
-        stats.append(waits.WaitStat(label=f"{optional_failed} optional failed"))
-    return stats
+def _stat(
+    count: int, label: str, tone: waits.WaitStatTone = "neutral", *, plural: bool = False
+) -> waits.WaitStat | None:
+    if not count:
+        return None
+    return waits.WaitStat(
+        label=md.plural(count, label) if plural else f"{count} {label}", tone=tone
+    )
+
+
+def _check_stats(readiness: github.PrReadiness) -> tuple[waits.WaitStat, ...]:
+    checks = readiness.checks
+    return _present(
+        _stat(sum(c.status == "passed" for c in checks), "passed", "ok"),
+        _stat(sum(c.status == "failed" and c.required for c in checks), "failed", "blocked"),
+        _stat(sum(c.status == "pending" for c in checks), "pending", "warning"),
+        _stat(sum(c.status == "failed" and not c.required for c in checks), "optional failed"),
+    )
 
 
 def _checks_detail(readiness: github.PrReadiness) -> waits.DetailSection | None:
@@ -147,14 +169,11 @@ def _full_diff_meta(diff: github.DiffStats | None) -> tuple[str, ...]:
 
 
 def _commits_detail(
-    label: str,
-    *,
-    approved_at: str | None,
-    head: str,
-    total_count: int,
-    diff: github.DiffStats | None,
-    subjects: Sequence[tuple[str, str]],
+    git: GitSummary, head: str, prior_approval: models.PrDecisionRecord | None
 ) -> waits.DetailSection | None:
+    subjects, total_count, diff = git.subjects, git.commit_count, git.diff
+    label = "Commit" if total_count == 1 else "Commits"
+    approved_at = prior_approval.head_sha if prior_approval else None
     if not subjects:
         return None
     lines: list[str] = []
@@ -205,28 +224,22 @@ def _format_timeout_duration(seconds: float) -> str:
     if total <= 0:
         return f"{seconds:g}s"
     if total % 3600 == 0:
-        hrs = total // 3600
-        return f"{hrs} hour" if hrs == 1 else f"{hrs} hours"
+        return md.plural(total // 3600, "hour")
     if total % 60 == 0:
-        mins = total // 60
-        return f"{mins} minute" if mins == 1 else f"{mins} minutes"
-    return f"{total} second" if total == 1 else f"{total} seconds"
+        return md.plural(total // 60, "minute")
+    return md.plural(total, "second")
 
 
 def ask_task_check(state: CodeStateBase) -> waits.QuestionsWait:
     """Pause when the pre-implementation task check flags a high-difficulty task."""
     check = state.task_check
     assert check is not None and check.summary is not None
-    context = "\n\n".join(
-        (
-            f"**Task check concerns**\n\n{check.summary}",
-            (
-                "**Strongly recommended: stop this job and start over.** "
-                "Overriding a flagged task risks building a bloated, tangled, or wrong "
-                "implementation that is far harder to unwind afterward. Stopping now leaves the "
-                "repository untouched so you can tighten or split the task and launch a clean job."
-            ),
-        )
+    context = (
+        f"**Task check concerns**\n\n{check.summary}\n\n"
+        "**Strongly recommended: stop this job and start over.** "
+        "Overriding a flagged task risks building a bloated, tangled, or wrong "
+        "implementation that is far harder to unwind afterward. Stopping now leaves the "
+        "repository untouched so you can tighten or split the task and launch a clean job."
     )
     meta: tuple[str, ...] = (
         (f"difficulty: {state.coordination.difficulty}", state.coordination.branch_name)
@@ -234,26 +247,10 @@ def ask_task_check(state: CodeStateBase) -> waits.QuestionsWait:
         else ()
     )
     return waits.QuestionsWait(
-        questions=(
-            waits.Question(
-                prompt=(
-                    "The task check flagged concerns before implementation. "
-                    "How should the Engine proceed?"
-                ),
-                allow_other=False,
-                options=(
-                    waits.Option(
-                        id="stop",
-                        label="Stop job and start over (strongly recommended)",
-                        note=waits.NotePolicy.NONE,
-                    ),
-                    waits.Option(
-                        id="proceed",
-                        label="Override warning and proceed anyway",
-                        note=waits.NotePolicy.NONE,
-                    ),
-                ),
-            ),
+        questions=_question(
+            "The task check flagged concerns before implementation. How should the Engine proceed?",
+            _option("stop", "Stop job and start over (strongly recommended)"),
+            _option("proceed", "Override warning and proceed anyway"),
         ),
         context=context,
         badge=waits.WaitBadge(label="Task Check", tone="warning"),
@@ -296,54 +293,29 @@ def ask_code_review_stuck(state: CodeStateBase) -> waits.QuestionsWait:
             f"without full approval{reviewer_note}."
         )
     )
-    details = tuple(
-        d
-        for d in (
-            _detail_section(
-                "Blocking findings",
-                [_format_finding_detail(f) for f in blocking],
-            ),
-        )
-        if d is not None
-    )
-    stats: list[waits.WaitStat] = []
-    if blocking:
-        stats.append(waits.WaitStat(label=f"{len(blocking)} blocking", tone="blocked"))
-    stats.append(waits.WaitStat(label=f"{rev.review_rounds}/{max_rounds} rounds"))
+    action = models.ReviewEscalationAction
     return waits.QuestionsWait(
-        questions=(
-            waits.Question(
-                prompt="How should the Engine handle the remaining findings?",
-                allow_other=False,
-                options=(
-                    waits.Option(
-                        id=models.ReviewEscalationAction.RETRY,
-                        label="Retry code review",
-                        note=waits.NotePolicy.OPTIONAL,
-                    ),
-                    waits.Option(
-                        id=models.ReviewEscalationAction.PROCEED,
-                        label="Proceed with unresolved findings",
-                        note=waits.NotePolicy.NONE,
-                    ),
-                    waits.Option(
-                        id=models.ReviewEscalationAction.PROCEED_WITH_INSTRUCTIONS,
-                        label="Apply final instructions and proceed",
-                        note=waits.NotePolicy.REQUIRED,
-                    ),
-                    waits.Option(
-                        id=models.ReviewEscalationAction.ABORT,
-                        label="Abort workflow",
-                        note=waits.NotePolicy.NONE,
-                    ),
-                ),
+        questions=_question(
+            "How should the Engine handle the remaining findings?",
+            _option(action.RETRY, "Retry code review", waits.NotePolicy.OPTIONAL),
+            _option(action.PROCEED, "Proceed with unresolved findings"),
+            _option(
+                action.PROCEED_WITH_INSTRUCTIONS,
+                "Apply final instructions and proceed",
+                waits.NotePolicy.REQUIRED,
             ),
+            _option(action.ABORT, "Abort workflow"),
         ),
         context=summary,
         badge=waits.WaitBadge(label="Blocked", tone="blocked"),
-        stats=tuple(stats),
+        stats=_present(
+            _stat(len(blocking), "blocking", "blocked"),
+            waits.WaitStat(label=f"{rev.review_rounds}/{max_rounds} rounds"),
+        ),
         meta=(f"{base_short}..{head_short}",),
-        details=details,
+        details=_present(
+            _detail_section("Blocking findings", list(map(_format_finding_detail, blocking)))
+        ),
         is_escalation=True,
         version=f"rev{state.revision}#{len(state.review_escalations) + 1}@{rev.head_sha}",
     )
@@ -421,37 +393,6 @@ def ask_human_code_review(state: CodeState, git: GitSummary) -> waits.CodeReview
     unresolved = state.unresolved_findings()
     deferred = state.deferred_findings()
     disagreed = state.disagreed_findings()
-    stats: list[waits.WaitStat] = []
-    if count:
-        stats.append(waits.WaitStat(label=md.plural(count, "commit")))
-    if disagreed:
-        stats.append(waits.WaitStat(label=md.plural(len(disagreed), "disagreement"), tone="info"))
-    if deferred:
-        stats.append(waits.WaitStat(label=f"{len(deferred)} deferred"))
-    if unresolved:
-        stats.append(waits.WaitStat(label=f"{len(unresolved)} unresolved", tone="warning"))
-
-    details = tuple(
-        d
-        for d in (
-            _detail_section(
-                "Unresolved findings",
-                [_format_finding_detail(f) for f in unresolved],
-                count=len(unresolved),
-            ),
-            _detail_section(
-                "Disagreed findings",
-                [_format_finding_detail(f) for f in disagreed],
-                count=len(disagreed),
-            ),
-            _detail_section(
-                "Deferred findings",
-                [_format_finding_detail(f) for f in deferred],
-                count=len(deferred),
-            ),
-        )
-        if d is not None
-    )
     return waits.CodeReviewWait(
         question=question,
         context="\n\n".join(lines) or None,
@@ -467,9 +408,18 @@ def ask_human_code_review(state: CodeState, git: GitSummary) -> waits.CodeReview
             else None
         ),
         badge=waits.WaitBadge(label="Code Review", tone="input"),
-        stats=tuple(stats),
+        stats=_present(
+            _stat(count, "commit", plural=True),
+            _stat(len(disagreed), "disagreement", "info", plural=True),
+            _stat(len(deferred), "deferred"),
+            _stat(len(unresolved), "unresolved", "warning"),
+        ),
         meta=(head_short, *_full_diff_meta(git.full_diff)),
-        details=details,
+        details=_present(
+            _findings_section("Unresolved findings", unresolved),
+            _findings_section("Disagreed findings", disagreed),
+            _findings_section("Deferred findings", deferred),
+        ),
         is_escalation=False,
         version=f"human-review:rev{state.revision}#{len(state.human_code_reviews) + 1}@{head}",
     )
@@ -492,44 +442,30 @@ def ask_ci_wait(state: ShipStateBase) -> waits.QuestionsWait:
     attempt = pr.current
     readiness = state.require_readiness()
     timeout_s = state.require_config().readiness_timeout_seconds
-    passed, _pending, _failed, _opt_failed = _check_counts(readiness)
-    pending_names = [c.name for c in readiness.checks if c.status == "pending"]
-    failed_names = [c.name for c in readiness.checks if c.status == "failed" and c.required]
-
+    passed = sum(c.status == "passed" for c in readiness.checks)
+    failed = sum(c.status == "failed" and c.required for c in readiness.checks)
+    pending = [c.name for c in readiness.checks if c.status == "pending"]
+    duration = _format_timeout_duration(timeout_s) if timeout_s > 0 else None
     when_stopped = (
-        "when the Engine paused (CI polling is disabled)"
-        if timeout_s <= 0
-        else f"at the {_format_timeout_duration(timeout_s)} wait limit"
+        f"at the {duration} wait limit"
+        if duration
+        else "when the Engine paused (CI polling is disabled)"
     )
-    if pending_names:
-        if len(pending_names) <= 2:
-            tally = ""
-            if failed_names:
-                tally = (
-                    f" ({md.plural(passed, 'other check')} passed, "
-                    f"{md.plural(len(failed_names), 'check')} failed)"
-                    if passed
-                    else f" ({md.plural(len(failed_names), 'check')} failed)"
-                )
-            elif passed:
-                tally = f" ({md.plural(passed, 'other check')} passed, 0 failed)"
-            verb = "was" if len(pending_names) == 1 else "were"
-            stopped = (
-                f"**Why it paused:** {_format_check_names(pending_names)} {verb} still running "
-                f"{when_stopped}{tally}."
-            )
-        else:
-            count_tally = (
-                f" ({passed} passed, {len(failed_names)} failed)"
-                if failed_names
-                else (f" ({passed} passed, 0 failed)" if passed else "")
-            )
-            stopped = (
-                f"**Why it paused:** {md.plural(len(pending_names), 'check')} were still running "
-                f"{when_stopped}{count_tally}."
-            )
+    tally = ""
+    if not pending:
+        status = "Checks were still pending"
+    elif len(pending) <= 2:
+        verb = "was" if len(pending) == 1 else "were"
+        status = f"{_format_check_names(pending)} {verb} still running"
+        if passed or failed:
+            other = f"{md.plural(passed, 'other check')} passed, " if passed else ""
+            failures = md.plural(failed, "check") if failed else "0"
+            tally = f" ({other}{failures} failed)"
     else:
-        stopped = f"**Why it paused:** Checks were still pending {when_stopped}."
+        status = f"{len(pending)} checks were still running"
+        if passed or failed:
+            tally = f" ({passed} passed, {failed} failed)"
+    stopped = f"**Why it paused:** {status} {when_stopped}{tally}."
 
     context_parts = [stopped]
     if readiness.blockers:
@@ -541,48 +477,23 @@ def ask_ci_wait(state: ShipStateBase) -> waits.QuestionsWait:
         else "If you continue, the Engine will run the merge gate once checks settle."
     )
     context_parts.append(next_step)
-    recheck_label = (
-        "Recheck PR status"
-        if timeout_s <= 0
-        else f"Recheck PR status (wait up to {_format_timeout_duration(timeout_s)})"
+    recheck = (
+        _option(models.PrDecisionAction.WAIT, f"{_RECHECK.label} (wait up to {duration})")
+        if duration
+        else _RECHECK
     )
-    subject = _pr_subject(readiness)
-    checks_detail = _checks_detail(readiness)
-    details = (checks_detail,) if checks_detail is not None else ()
     return waits.QuestionsWait(
-        questions=(
-            waits.Question(
-                prompt="Should the Engine keep waiting for CI?",
-                allow_other=False,
-                options=(
-                    waits.Option(
-                        id=models.PrDecisionAction.WAIT,
-                        label=recheck_label,
-                        note=waits.NotePolicy.NONE,
-                    ),
-                    waits.Option(
-                        id=models.PrDecisionAction.FIX,
-                        label="Send back to the coding agent (1 turn)",
-                        note=waits.NotePolicy.OPTIONAL,
-                    ),
-                    waits.Option(
-                        id=models.PrDecisionAction.STOP,
-                        label="Stop workflow",
-                        note=waits.NotePolicy.NONE,
-                    ),
-                ),
-            ),
-        ),
+        questions=_question("Should the Engine keep waiting for CI?", recheck, _FIX, _STOP),
         context="\n\n".join(context_parts),
         links=_pr_links(attempt),
         badge=waits.WaitBadge(
             label="CI Timeout" if timeout_s > 0 else "CI Pending",
             tone="warning",
         ),
-        subject=subject,
-        stats=tuple(_check_stats(readiness)),
+        subject=_pr_subject(readiness),
+        stats=_check_stats(readiness),
         meta=_pr_meta(readiness),
-        details=details,
+        details=_present(_checks_detail(readiness)),
         is_escalation=True,
         version=_pr_version(pr, readiness),
     )
@@ -608,8 +519,7 @@ def _blocked_bullets(
         noun = "CI check" if len(pending_names) == 1 else "CI checks"
         verb = "is" if len(pending_names) == 1 else "are"
         bullets.append(f"{noun} {_format_check_names(pending_names)} {verb} still pending.")
-    for blocker in readiness.blockers:
-        bullets.append(blocker)
+    bullets.extend(readiness.blockers)
     open_req = state.open_required_pr_comments()
     if open_req:
         verb = "needs" if len(open_req) == 1 else "need"
@@ -650,57 +560,18 @@ def _blocked_pr_decision(
     cause: models.RepairCause,
     open_req: Sequence[github.PrComment],
 ) -> _PrDecisionSpec:
-    badge = waits.WaitBadge(label="Blocked", tone="blocked")
-    stats = _check_stats(readiness)
-    if open_req:
-        stats.append(waits.WaitStat(label=md.plural(len(open_req), "open comment"), tone="blocked"))
     bullets = _blocked_bullets(state, readiness, cause)
     verdict_reason = attempt.verdict.reason.strip() if attempt.verdict is not None else ""
     if not bullets and not verdict_reason:
         bullets.append(prompts.format_repair_cause(cause))
-    context = "\n\n".join(_pause_reason_parts(bullets, verdict_reason))
-    if readiness.eligible:
-        options = (
-            waits.Option(
-                id=models.PrDecisionAction.MERGE,
-                label="Approve & merge PR",
-                note=waits.NotePolicy.NONE,
-            ),
-            waits.Option(
-                id=models.PrDecisionAction.FIX,
-                label="Send back to the coding agent (1 turn)",
-                note=waits.NotePolicy.OPTIONAL,
-            ),
-            waits.Option(
-                id=models.PrDecisionAction.STOP,
-                label="Stop workflow",
-                note=waits.NotePolicy.NONE,
-            ),
-        )
-    else:
-        options = (
-            waits.Option(
-                id=models.PrDecisionAction.FIX,
-                label="Send back to the coding agent (1 turn)",
-                note=waits.NotePolicy.OPTIONAL,
-            ),
-            waits.Option(
-                id=models.PrDecisionAction.WAIT,
-                label="Recheck PR status",
-                note=waits.NotePolicy.NONE,
-            ),
-            waits.Option(
-                id=models.PrDecisionAction.STOP,
-                label="Stop workflow",
-                note=waits.NotePolicy.NONE,
-            ),
-        )
     return _PrDecisionSpec(
-        badge=badge,
+        badge=waits.WaitBadge(label="Blocked", tone="blocked"),
         prompt="How should the Engine proceed?",
-        stats=tuple(stats),
-        context=context,
-        options=options,
+        stats=_present(
+            *_check_stats(readiness), _stat(len(open_req), "open comment", "blocked", plural=True)
+        ),
+        context="\n\n".join(_pause_reason_parts(bullets, verdict_reason)),
+        options=(_MERGE, _FIX, _STOP) if readiness.eligible else (_FIX, _RECHECK, _STOP),
     )
 
 
@@ -732,23 +603,7 @@ def _approval_pr_decision(
         ),
         stats=tuple(stats),
         context="\n\n".join(parts),
-        options=(
-            waits.Option(
-                id=models.PrDecisionAction.MERGE,
-                label="Approve & merge PR",
-                note=waits.NotePolicy.NONE,
-            ),
-            waits.Option(
-                id=models.PrDecisionAction.FIX,
-                label="Send back to the coding agent (1 turn)",
-                note=waits.NotePolicy.REQUIRED,
-            ),
-            waits.Option(
-                id=models.PrDecisionAction.STOP,
-                label="Stop workflow",
-                note=waits.NotePolicy.NONE,
-            ),
-        ),
+        options=(_MERGE, _FIX_REQUIRED, _STOP),
     )
 
 
@@ -766,13 +621,11 @@ def _judgment_pr_decision(
 ) -> _PrDecisionSpec:
     total_disagreed = len(disagreed_comments) + len(disagreed_findings)
     total_deferred = len(deferred_comments) + len(deferred_findings)
-    stats: list[waits.WaitStat] = []
-    if total_disagreed:
-        stats.append(waits.WaitStat(label=md.plural(total_disagreed, "disagreement"), tone="info"))
-    if total_deferred:
-        stats.append(waits.WaitStat(label=f"{total_deferred} deferred"))
-    if git.commit_count:
-        stats.append(waits.WaitStat(label=md.plural(git.commit_count, "commit")))
+    stats = _present(
+        _stat(total_disagreed, "disagreement", "info", plural=True),
+        _stat(total_deferred, "deferred"),
+        _stat(git.commit_count, "commit", plural=True),
+    )
     bullets = _delta_since_approval(prior_approval, git)
     fixed_comments = len(state.pr_comments_by_disposition("fixed"))
     comment_bits: list[str] = []
@@ -798,12 +651,9 @@ def _ready_pr_decision(
     git: GitSummary,
     prior_approval: models.PrDecisionRecord | None,
 ) -> _PrDecisionSpec:
-    stats = _check_stats(readiness)
-    if git.commit_count:
-        stats.append(waits.WaitStat(label=md.plural(git.commit_count, "commit")))
     return _approval_pr_decision(
         waits.WaitBadge(label="Ready to Merge", tone="ready"),
-        stats,
+        _present(*_check_stats(readiness), _stat(git.commit_count, "commit", plural=True)),
         [*_delta_since_approval(prior_approval, git), reason],
         prior_approval,
     )
@@ -815,7 +665,6 @@ def ask_pr_decision(state: ShipStateBase, git: GitSummary) -> waits.QuestionsWai
     attempt = pr.current
     readiness = state.require_readiness()
     cause = state.repair_cause()
-    subject = _pr_subject(readiness)
     open_req = state.open_required_pr_comments()
     code_state = state if isinstance(state, CodeAndShipState) else None
     unresolved = code_state.unresolved_findings() if code_state is not None else ()
@@ -846,58 +695,27 @@ def ask_pr_decision(state: ShipStateBase, git: GitSummary) -> waits.QuestionsWai
             spec = _ready_pr_decision(readiness, verdict.reason, git, prior_approval)
     behind_text, behind_detail = _behind_base_info(readiness, git)
 
-    disagreement_lines = [
-        *(_format_pr_comment(c) for c in disagreed_comments),
-        *(_format_finding_detail(f) for f in disagreed_findings),
-    ]
-    deferred_lines = [
-        *(_format_pr_comment(c) for c in deferred_comments),
-        *(_format_finding_detail(f) for f in deferred_findings),
-    ]
-    commit_label = "Commits" if git.commit_count != 1 else "Commit"
-    details = tuple(
-        d
-        for d in (
-            _detail_section("Disagreements", disagreement_lines, count=len(disagreement_lines)),
-            _detail_section("Deferred", deferred_lines, count=len(deferred_lines)),
-            _detail_section(
-                "Unresolved findings",
-                [_format_finding_detail(f) for f in unresolved],
-                count=len(unresolved),
-            ),
-            _detail_section(
-                "Open comments" if len(open_req) != 1 else "Open comment",
-                [_format_open_pr_comment(c) for c in open_req],
-                count=len(open_req),
-            ),
-            behind_detail,
-            _commits_detail(
-                commit_label,
-                approved_at=prior_approval.head_sha if prior_approval is not None else None,
-                head=readiness.head_sha,
-                total_count=git.commit_count,
-                diff=git.diff,
-                subjects=git.subjects,
-            ),
-            _checks_detail(readiness),
-        )
-        if d is not None
-    )
     return waits.QuestionsWait(
-        questions=(
-            waits.Question(
-                prompt=spec.prompt,
-                allow_other=False,
-                options=spec.options,
-            ),
-        ),
+        questions=_question(spec.prompt, *spec.options),
         context="\n\n".join(filter(None, (spec.context, behind_text))),
         links=_pr_links(attempt),
         badge=spec.badge,
-        subject=subject,
+        subject=_pr_subject(readiness),
         stats=spec.stats,
         meta=_pr_meta(readiness) + _full_diff_meta(git.full_diff),
-        details=details,
+        details=_present(
+            _findings_section("Disagreements", disagreed_findings, disagreed_comments),
+            _findings_section("Deferred", deferred_findings, deferred_comments),
+            _findings_section("Unresolved findings", unresolved),
+            _detail_section(
+                "Open comment" if len(open_req) == 1 else "Open comments",
+                list(map(_format_open_pr_comment, open_req)),
+                count=len(open_req),
+            ),
+            behind_detail,
+            _commits_detail(git, readiness.head_sha, prior_approval),
+            _checks_detail(readiness),
+        ),
         is_escalation=cause is not None,
         version=_pr_version(pr, readiness),
     )
