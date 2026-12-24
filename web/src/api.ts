@@ -1,3 +1,4 @@
+import type { RunEvent } from "./view-types";
 import { SSE_TYPES } from "./format";
 import type {
   AddDeviceRequest,
@@ -17,7 +18,6 @@ import type {
   OpenReviewRequest,
   OpenWait,
   ReplyRequest,
-  RunEvent,
   StatsResponse,
   WaitsResponse,
   WorkflowDescription,
@@ -130,6 +130,23 @@ export async function fetchDeviceWorkflows(
   return new Map(res.workflows.map((wf) => [wf.name, wf]));
 }
 
+function replayEvent(raw: JobEventsResponse["events"][number]): RunEvent {
+  const { type, seq, ts, job_id } = raw;
+  if (!isNonNegInt(seq) || typeof ts !== "string" || typeof job_id !== "string" ||
+      typeof type !== "string") {
+    throw new Error("Malformed job event header");
+  }
+  // Preserve unfamiliar variants as timeline notes without reading their payloads.
+  if (!SSE_TYPES.some((known) => known === type) ||
+      ((type === "turn_started" || type === "turn_completed" || type === "agent_wait_opened") &&
+        !isObj(raw.agent)) ||
+      ((type === "wait_opened" || type === "agent_wait_opened") && !isObj(raw.wait)) ||
+      (type === "reply_recorded" && !isObj(raw.reply))) {
+    return { type: "unknown", originalType: type, seq, ts, job_id };
+  }
+  return raw as RunEvent;
+}
+
 export async function fetchAllJobEvents(
   baseUrl: string,
   jobId: string,
@@ -144,7 +161,7 @@ export async function fetchAllJobEvents(
       undefined,
       baseUrl,
     );
-    const batch = res.events;
+    const batch = res.events.map(replayEvent);
     all.push(...batch);
     if (batch.length < 2000) return { events: all, truncated: false };
     afterSeq = batch[batch.length - 1].seq;
@@ -307,14 +324,8 @@ export type CodingWorkflowStats = {
     : never;
 };
 
-export const CODING_WORKFLOWS = new Set(["code", "ship", "code-and-ship", "single-agent-code"]);
-
-/** Narrows a coding job's `workflow_stats`; `null` means it is not that workflow or shape. */
-export function parseCodingStats(
-  job: Pick<JobStatus, "workflow" | "workflow_stats">,
-): CodingWorkflowStats | null {
-  const raw = job.workflow_stats;
-  if (!CODING_WORKFLOWS.has(job.workflow) || !isObj(raw)) return null;
+export function parseCodingStats(raw: unknown): CodingWorkflowStats | null {
+  if (!isObj(raw)) return null;
   return Object.entries(CODING_STATS_SHAPE).every(([k, check]) => check(raw[k]))
     ? (raw as unknown as CodingWorkflowStats)
     : null;
@@ -330,7 +341,7 @@ export async function fetchDevices(): Promise<{ selfName: string; devices: Devic
     "GET",
     "/api/devices",
   );
-  return { selfName: res.self.name, devices: res.devices };
+  return { selfName: res.self.name || "This device", devices: res.devices };
 }
 
 export function addDevice(payload: AddDeviceRequest): Promise<DeviceSummary> {

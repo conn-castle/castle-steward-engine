@@ -1,5 +1,5 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
-import { CODING_WORKFLOWS, type CodingWorkflowStats, fetchStats, parseCodingStats } from "../api";
+import { type CodingWorkflowStats, fetchStats, parseCodingStats } from "../api";
 import {
   formatCost,
   formatDiffStats,
@@ -20,6 +20,8 @@ import { PrLink, WarnIcon } from "./Shared";
 const WINDOW_HOURS = { "24h": 24, "7d": 24 * 7, "30d": 24 * 30, All: null } as const;
 type WindowKey = keyof typeof WINDOW_HOURS;
 const STATUS_ORDER = Object.keys(STATS_STATUS_LABELS) as StatsStatus[];
+// Only built-in coding workflows promise coding stats even when the payload is malformed.
+const BUILTIN_CODING = new Set(["code", "ship", "code-and-ship", "single-agent-code"]);
 const DASH = "—";
 
 interface StatsRow {
@@ -33,7 +35,6 @@ interface StatsRow {
 const mean = (values: number[]) => values.reduce((sum, n) => sum + n, 0) / values.length;
 
 function retrospective(job: JobStats) {
-  if (!CODING_WORKFLOWS.has(job.workflow)) return null;
   const ratings = job.evaluations
     .filter((e) => e.kind === "pr_retrospective" && Object.keys(e.scores).length > 0)
     .map((e) => ({ ...e, average: mean(Object.values(e.scores)) }));
@@ -180,12 +181,12 @@ export function StatsPane({
         }
         succeeded += 1;
         for (const job of res.value) {
-          const coding = parseCodingStats(job);
+          const coding = parseCodingStats(job.workflow_stats);
           rows.push({
             deviceId: dev.id,
             job,
             coding,
-            retro: retrospective(job),
+            retro: coding || BUILTIN_CODING.has(job.workflow) ? retrospective(job) : null,
             status: statsStatus(job.phase, Boolean(coding?.pr_merged)),
           });
         }
@@ -321,7 +322,7 @@ export function StatsPane({
                           <span>{shortId(job.job_id)}</span>
                           {group === null && <span>{job.group}</span>}
                           {coding && <PrLink coding={coding} />}
-                          {CODING_WORKFLOWS.has(job.workflow) && job.workflow_stats !== null && coding === null && (
+                          {BUILTIN_CODING.has(job.workflow) && job.workflow_stats !== null && coding === null && (
                             <span
                               className="warn-pill"
                               title="This job's workflow statistics are not in the coding format this table understands."

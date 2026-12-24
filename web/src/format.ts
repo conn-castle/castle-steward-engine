@@ -7,12 +7,11 @@ import type {
   NodeSummary,
   PendingWait,
   Phase,
-  RunEvent,
   TurnUsage,
   Wait,
   WaitBadge,
 } from "./types";
-import type { SortBy } from "./view-types";
+import type { RunEvent, SortBy } from "./view-types";
 
 export const TERMINAL = new Set(["completed", "abandoned"]);
 export const PAUSABLE = new Set(["queued", "running", "waiting"]);
@@ -486,7 +485,7 @@ export function buildTimelineItems(events: RunEvent[]): TimelineItem[] {
         round,
         nodeTotal,
         attempt: ev.attempt,
-        isFollowUp: ev.turn_index > 0,
+        isFollowUp: ev.turn_index !== undefined && ev.turn_index > 0,
         sessionName: ev.session_name,
         agent: ev.agent,
         startedAt: ev.ts,
@@ -522,7 +521,7 @@ export function buildTimelineItems(events: RunEvent[]): TimelineItem[] {
           round,
           nodeTotal,
           attempt: ev.attempt,
-          isFollowUp: ev.turn_index > 0,
+          isFollowUp: ev.turn_index !== undefined && ev.turn_index > 0,
           sessionName: ev.session_name,
           agent: ev.agent,
           startedAt: ev.ts,

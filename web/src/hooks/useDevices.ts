@@ -12,8 +12,8 @@ import {
   subscribeDeviceEvents,
 } from "../api";
 import { errorText, getReplyableWaits, NEEDS_ATTENTION, NON_REPLYABLE, TERMINAL } from "../format";
-import type { DeviceSummary, JobStatus, RunEvent } from "../types";
-import type { DeviceInfo, DeviceStatus, GroupTab, JobWithDevice, SortBy } from "../view-types";
+import type { DeviceSummary, JobStatus } from "../types";
+import type { RunEvent, DeviceInfo, DeviceStatus, GroupTab, JobWithDevice, SortBy } from "../view-types";
 
 export interface DeviceSyncListener {
   onEvent(deviceId: string, ev: RunEvent): void;

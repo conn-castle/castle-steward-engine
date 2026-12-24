@@ -1,7 +1,9 @@
+import { execFileSync } from "node:child_process";
+import { resolve } from "node:path";
 import { useState } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
-import { type CodingWorkflowStats, fetchJobArtifact } from "./api";
+import { type CodingWorkflowStats, fetchAllJobEvents, fetchDevices, fetchJobArtifact, parseCodingStats } from "./api";
 import { App } from "./App";
 import { Markdown } from "./components/Markdown";
 import { Rail } from "./components/Rail";
@@ -23,6 +25,7 @@ import {
 } from "./format";
 import type {
   HealthResponse,
+  JobEventsResponse,
   JobStats,
   JobStatus,
   JobSummary,
@@ -71,6 +74,24 @@ function textWait(prompt: string): QuestionsWait {
 }
 
 describe("format and DAG helpers", () => {
+  it("keeps older turns and later known events across an unknown replay type", async () => {
+    const base = { job_id: "j1", ts: "2026-01-01T00:00:00Z" };
+    const page: JobEventsResponse = { after_seq: 0, limit: 2000, events: [
+      { ...base, seq: 1, type: "turn_started", node: "ask", session_name: "lead", turn_key: "t1",
+        attempt: 1, agent: { agent: "codex" }, extra_legacy: true },
+      { ...base, seq: 2, type: "future_event" },
+      { ...base, seq: 3, type: "job_completed" },
+    ] };
+    vi.stubGlobal("fetch", async () => jsonResponse(page));
+    const { events } = await fetchAllJobEvents("", "j1");
+    expect(events).toMatchObject([page.events[0], { originalType: "future_event" }, page.events[2]]);
+  });
+
+  it("labels a device with an empty hostname", async () => {
+    vi.stubGlobal("fetch", async () => jsonResponse({ self: { name: "" }, devices: [] }));
+    expect((await fetchDevices()).selfName).toBe("This device");
+  });
+
   it("subscribes to every run event type", () => {
     expectTypeOf<(typeof SSE_TYPES)[number]>().toEqualTypeOf<RunEvent["type"]>();
   });
@@ -1795,6 +1816,13 @@ describe("Statistics pane", () => {
     expect(screen.getByText("Avg Retro").nextElementSibling?.textContent).toBe("—");
   });
 
+  it("accepts stats serialized by the coding plugin", () => {
+    const raw = execFileSync(resolve("../.venv/bin/python"), ["-c",
+      "from castle_steward_coding.models import CodingWorkflowStats; print(CodingWorkflowStats().model_dump_json())",
+    ], { encoding: "utf8" });
+    expect(parseCodingStats(JSON.parse(raw))).not.toBeNull();
+  });
+
   it("toggles from the list header, scopes /api/stats, derives statuses, and opens a job", async () => {
     installMockEventSource();
     const coding: CodingWorkflowStats = {
@@ -1833,7 +1861,7 @@ describe("Statistics pane", () => {
     });
     // Served oldest-first; the pane must show newest-first.
     const stats = [
-      stat(1, "Shipped", "completed", { ...coding }),
+      { ...stat(1, "Shipped", "completed", { ...coding }), workflow: "code-v2" },
       stat(2, "Merged then failed", "failed", { ...coding, pr_url: "javascript:alert(1)" }),
       { ...stat(3, "Broke", "failed", { runs: 2 }), workflow: "demo", evaluations: [rating("other", 1)] },
       { ...stat(4, "Dropped", "abandoned", { ...coding, pr_merged: false }), workflow: "single-agent-code" },
@@ -1842,7 +1870,7 @@ describe("Statistics pane", () => {
     stats[0].evaluations = [rating("astra", 8), rating("neon", 10)];
     stats[0].evaluations[0].scores.value = 6;
     stats[1].evaluations = [rating("astra", 6), { ...rating("other", 1), kind: "other" }];
-    const listed = { ...stats[4], pending_waits: [], cost_usd: 3.25, workflow_stats: { ...coding } };
+    const listed = { ...stats[4], workflow: "code-v2", pending_waits: [], cost_usd: 3.25, workflow_stats: { ...coding } };
     const statsUrls: string[] = [];
     let failStats = false;
     vi.stubGlobal(
@@ -1869,7 +1897,7 @@ describe("Statistics pane", () => {
     render(<App />);
     await waitFor(() => expect(screen.getByRole("heading", { name: "In flight" })).toBeTruthy());
     const list = within(screen.getByRole("region", { name: "Job list" }));
-    expect(list.getByText("code · 00000005")).toBeTruthy();
+    expect(list.getByText("code-v2 · 00000005")).toBeTruthy();
     expect(list.queryByText("$3.25")).toBeNull();
     expect(list.queryByText("#42")).toBeNull();
     const detail = within(screen.getByRole("region", { name: "Job detail" }));
@@ -1891,7 +1919,7 @@ describe("Statistics pane", () => {
     const shipped = rows[4];
     const title = within(shipped).getByRole("link", { name: "Shipped" });
     expect(title).toMatchObject({ title: "Shipped", hash: `#job=${stats[0].job_id}` });
-    expect(within(shipped).getByText("code")).toBeTruthy();
+    expect(within(shipped).getByText("code-v2")).toBeTruthy();
     for (const text of [
       "2m 5s", "1h", "2 planned · 1 esc", "$1.50", "high", "gpt-6.2-sol",
       "3 blk / 1 non-blk", "2 fix · 1 def · 0 dis · 1 open", "3f +120/-4",

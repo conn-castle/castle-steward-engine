@@ -60,7 +60,7 @@ if __name__ == "__main__":
         HealthResponse,
         JobsResponse,
         JobStatus,
-        JobEventsResponse[RunEvent],
+        JobEventsResponse,
         WaitsResponse,
         StatsResponse,
         LauncherResponse,

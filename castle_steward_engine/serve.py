@@ -170,11 +170,10 @@ class JobsResponse(_Response):
     offset: int
 
 
-class JobEventsResponse[T](_Response):
+class JobEventsResponse(_Response):
     """Replay stored JSON verbatim, including events from other engine versions."""
 
-    model_config = ConfigDict(title="JobEventsResponse")
-    events: list[T]
+    events: list[dict[str, Any]]
     after_seq: int
     limit: int
 
@@ -563,7 +562,7 @@ class _ApiHandlers:
             limit=query.limit,
         )
         return _json(
-            JobEventsResponse[dict[str, Any]](
+            JobEventsResponse(
                 events=[json.loads(payload) for payload in payloads],
                 after_seq=query.after_seq,
                 limit=query.limit,

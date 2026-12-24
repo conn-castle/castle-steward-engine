@@ -7,9 +7,8 @@ import type {
   PendingWait,
   Question,
   ReplyRequest,
-  RunEvent,
 } from "../types";
-import type { DeviceInfo, QuestionDraft, WaitDraft } from "../view-types";
+import type { RunEvent, DeviceInfo, QuestionDraft, WaitDraft } from "../view-types";
 import { BreakableText, Markdown } from "./Markdown";
 import { ExtLinkIcon, hasDecisionDetails, OptionContent, RefItem, RefList } from "./Shared";
 

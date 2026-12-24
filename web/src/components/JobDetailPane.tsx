@@ -10,8 +10,8 @@ import {
   PAUSABLE,
   RESUMABLE,
 } from "../format";
-import type { JobStatus, JobWarningEvent, RunEvent } from "../types";
-import { type DeviceInfo, type NotFoundState, readPreference, savePreference } from "../view-types";
+import type { JobStatus, JobWarningEvent } from "../types";
+import { type RunEvent, type DeviceInfo, type NotFoundState, readPreference, savePreference } from "../view-types";
 import { DagSvg } from "./DagSvg";
 import { CopyIcon, PhasePill, PrLink, WarnIcon } from "./Shared";
 import { TimelineThread, WarningsPanel } from "./Timeline";
@@ -183,7 +183,7 @@ export function JobDetailPane({
   const checkoutPath = typeof job.target_path === "string" ? job.target_path.trim() : "";
   const checkoutName = formatCheckoutName(checkoutPath);
   const showCheckout = Boolean(checkoutName && checkoutName !== job.group);
-  const coding = parseCodingStats(job);
+  const coding = parseCodingStats(job.workflow_stats);
   const copyLabel = `Copy job ID: ${job.job_id}`;
   const copyStatus = copyFeedback?.jobId === job.job_id ? copyFeedback.message : "";
   const warnCount = warnings.length;

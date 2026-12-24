@@ -1,3 +1,4 @@
+import type { RunEvent } from "../view-types";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { safeHref } from "../api";
 import {
@@ -25,7 +26,6 @@ import type {
   JobWarningEvent,
   NodeSummary,
   Question,
-  RunEvent,
   Wait,
 } from "../types";
 import { Markdown } from "./Markdown";
@@ -645,7 +645,7 @@ function TimelineRow({
     default:
       return (
         <div className="sys-note">
-          {ev.type} · {time}
+          {ev.type === "unknown" ? ev.originalType : ev.type} · {time}
         </div>
       );
   }
