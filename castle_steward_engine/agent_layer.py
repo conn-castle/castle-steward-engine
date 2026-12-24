@@ -55,7 +55,7 @@ TERMINAL_DISPATCH_STATES: Final[frozenset[str]] = frozenset({"completed", "faile
 WaitCondition = Literal["terminal", "termination_confirmed"]
 OutputArtifact = Literal["final_answer", "events"]
 # Bounded timeout for Agent Layer commands other than blocking `dispatch wait`.
-COMMAND_TIMEOUT_SECONDS = 60.0
+_COMMAND_TIMEOUT_SECONDS = 60.0
 # Short timeout for non-blocking `inspect` probes performed inside bounded `wait()`.
 _WAIT_INSPECT_TIMEOUT_SECONDS = 5.0
 # Retry transient local `al dispatch wait` crashes (e.g., brief CLI glitch) before failing;
@@ -162,7 +162,7 @@ class AgentLayerClient(Protocol):
     def cancel(self, workdir: Path, invocation_id: str) -> DispatchResult: ...
 
     def inspect(
-        self, workdir: Path, invocation_id: str, *, timeout: float = COMMAND_TIMEOUT_SECONDS
+        self, workdir: Path, invocation_id: str, *, timeout: float = _COMMAND_TIMEOUT_SECONDS
     ) -> DispatchResult: ...
 
     def detach(self) -> None: ...
@@ -351,7 +351,7 @@ class AgentLayer:
         *,
         workdir: Path | None,
         allow_exit_codes: tuple[int, ...] = (),
-        timeout: float = COMMAND_TIMEOUT_SECONDS,
+        timeout: float = _COMMAND_TIMEOUT_SECONDS,
     ) -> subprocess.CompletedProcess[str]:
         cmd = [self._executable, "-q", *args]
         try:
@@ -590,7 +590,7 @@ class AgentLayer:
         cmd = [self._executable, "-q", "dispatch", "wait", invocation_id, "--condition", condition]
         deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
         inspect_timeout = (
-            _WAIT_INSPECT_TIMEOUT_SECONDS if deadline is not None else COMMAND_TIMEOUT_SECONDS
+            _WAIT_INSPECT_TIMEOUT_SECONDS if deadline is not None else _COMMAND_TIMEOUT_SECONDS
         )
         unexpected_deaths = 0
         while True:
@@ -663,7 +663,7 @@ class AgentLayer:
         return _parse_dispatch_result(proc.stdout, returncode=proc.returncode, stderr=proc.stderr)
 
     def inspect(
-        self, workdir: Path, invocation_id: str, *, timeout: float = COMMAND_TIMEOUT_SECONDS
+        self, workdir: Path, invocation_id: str, *, timeout: float = _COMMAND_TIMEOUT_SECONDS
     ) -> DispatchResult:
         proc = self._run(["dispatch", "inspect", invocation_id], workdir=workdir, timeout=timeout)
         return _parse_dispatch_result(proc.stdout, returncode=proc.returncode, stderr=proc.stderr)

@@ -19,7 +19,6 @@ from pathlib import Path
 from typing import Any
 
 from castle_steward_engine.agent_layer import (
-    COMMAND_TIMEOUT_SECONDS,
     TERMINAL_DISPATCH_STATES,
     DispatchOutput,
     DispatchResult,
@@ -99,24 +98,19 @@ class FakeTurnContext:
 
     @property
     def session_dir(self) -> Path:
-        if self._session_dir is None:
-            raise ValueError("Stateless dispatch has no workflow session directory")
+        assert self._session_dir is not None, "Stateless dispatch has no session directory"
         return self._session_dir
 
     @property
     def active_turn(self) -> ActiveTurn:
-        if self._active_turn is None:
-            raise ValueError("Stateless dispatch has no active workflow turn")
+        assert self._active_turn is not None, "Stateless dispatch has no active turn"
         return self._active_turn
 
     def list_tools(self) -> list[str]:
-        if self._host is None:
-            return []
-        return [tool.name for tool in self._host.list_tools()]
+        return [tool.name for tool in self._host.list_tools()] if self._host else []
 
     def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> ToolCallResult:
-        if self._host is None:
-            raise ValueError("Stateless dispatch has no MCP tools")
+        assert self._host is not None, "Stateless dispatch has no MCP tools"
         return self._host.call_tool(name, arguments)
 
 
@@ -350,9 +344,8 @@ class FakeAgentLayer:
         if info.session_dir is not None:
             session_dir = SessionDir(info.session_dir)
             meta = session_dir.read_meta()
-            host = SessionToolHost(
-                info.session_dir, self._workflows[meta.workflow].roles[meta.role]
-            )
+            role = self._workflows[meta.workflow].roles[meta.role]
+            host = SessionToolHost(info.session_dir, role)
             active_turn = session_dir.read_active_turn()
         prompt = prompt_file.read_text(encoding="utf-8")
         turn_context = FakeTurnContext(
@@ -472,9 +465,7 @@ class FakeAgentLayer:
             self._outcomes[invocation_id] = cancelled
             return cancelled
 
-    def inspect(
-        self, workdir: Path, invocation_id: str, *, timeout: float = COMMAND_TIMEOUT_SECONDS
-    ) -> DispatchResult:
+    def inspect(self, workdir: Path, invocation_id: str, *, timeout: float = 0) -> DispatchResult:
         del workdir, timeout
         with self._lock:
             outcome = self._outcomes.get(invocation_id)
