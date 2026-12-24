@@ -19,10 +19,11 @@ from typing import Any
 from urllib.parse import urljoin, urlsplit
 from uuid import UUID
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 from castle_steward_engine.errors import (
     EngineError,
+    JobNotFoundError,
     JobStateError,
     ReviewLaunchError,
     ReviewRequestError,
@@ -30,6 +31,7 @@ from castle_steward_engine.errors import (
     UnknownWaitError,
 )
 from castle_steward_engine.events import JobWarningEvent
+from castle_steward_engine.status import DesiredState
 from castle_steward_engine.store import validate_job_replyable
 from castle_steward_engine.supervisor import Supervisor
 from castle_steward_engine.urls import is_loopback_url
@@ -59,6 +61,16 @@ _CODE_SCRIPT = "request-human-code-review/scripts/code_review.py"
 _HTML_SCRIPT = "request-human-html-review/scripts/html_review.mjs"
 _KIND_LABELS = {"code": "Code", "html": "HTML"}
 _CODE_COMMENT_KEYS = ("body", "path", "side", "start_line", "end_line", "selected_text")
+
+
+class ActiveReviewSession(BaseModel):
+    """Interactive review session that is launching, open, or closing."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    job_id: UUID
+    wait_id: str
+    alternate: bool
 
 
 def _reap(proc: subprocess.Popen[Any]) -> None:
@@ -172,13 +184,14 @@ def _read_ready_url(proc: subprocess.Popen[bytes], ready_path: Path) -> str:
     )
 
 
-@dataclass
+@dataclass(eq=False)
 class _Session:
     kind: str = ""
     ready: threading.Event = field(default_factory=threading.Event)
     url: str | None = None
     error: Exception | None = None
     done: bool = False
+    settling: bool = False
     proc: subprocess.Popen[Any] | None = None
 
 
@@ -200,22 +213,61 @@ class ReviewBridge:
         self._state_dir = supervisor.store.job_dir.reviews_dir
         self._lock = threading.Lock()
         self._sessions: dict[_SessionKey, _Session] = {}
-        self._launching: set[int] = set()
-        self._closing: dict[int, _Session] = {}
+        self._launching: dict[_Session, _SessionKey] = {}
+        self._closing: dict[_Session, _SessionKey] = {}
         self._diff_sessions: dict[UUID, _Session] = {}
         self._closed = False
 
     def _is_idle_locked(self) -> bool:
         return not self._sessions and not self._launching and not self._closing
 
-    def has_active_sessions(self) -> bool:
-        """Return True while any interactive code/HTML review wait session is open or closing."""
+    def active_sessions(self) -> list[ActiveReviewSession]:
+        """Return interactive review sessions that are launching, open, or closing."""
         with self._lock:
-            return not self._is_idle_locked()
+            keys = {*self._sessions, *self._launching.values(), *self._closing.values()}
+        return [
+            ActiveReviewSession(job_id=job_id, wait_id=wait_id, alternate=alternate)
+            for job_id, wait_id, alternate in sorted(keys)
+        ]
+
+    def _wait_is_stale(self, job_id: UUID, wait_id: str) -> bool:
+        """Return True when the wait is answered or its job ended, is abandoning, or is missing."""
+        store = self._supervisor.store
+        try:
+            job = store.get_job(job_id)
+        except JobNotFoundError:
+            return True
+        except Exception as exc:
+            logger.warning("Failed to check review wait %s/%s: %s", job_id, wait_id, exc)
+            return False
+        if job.ended_at is not None or job.desired_state == DesiredState.ABANDONED:
+            return True
+        try:
+            row = store.get_wait(job_id, wait_id)
+        except Exception as exc:
+            logger.warning("Failed to check review wait %s/%s: %s", job_id, wait_id, exc)
+            return False
+        return row is None or row.answered_at is not None
+
+    def prune_stale_sessions(self) -> None:
+        """Close non-settling sessions whose wait is answered or whose job ended/abandoned."""
+        with self._lock:
+            waits = {key[:2] for key, session in self._sessions.items() if not session.settling}
+        stale = {
+            (job_id, wait_id) for job_id, wait_id in waits if self._wait_is_stale(job_id, wait_id)
+        }
+        if not stale:
+            return
+        logger.info(
+            "Closing review session(s) for non-pending wait(s): %s",
+            ", ".join(f"{job_id}/{wait_id}" for job_id, wait_id in sorted(stale)),
+        )
+        self._close_matching(lambda k, s: k[:2] in stale and not s.settling)
 
     def _load_wait(self, job_id: UUID, wait_id: str) -> CodeReviewWait | HtmlReviewWait:
-        if self._supervisor.store.get_job(job_id).ended_at is not None:
-            raise JobStateError(f"Cannot open review for ended job {job_id}")
+        job = self._supervisor.store.get_job(job_id)
+        if job.ended_at is not None or job.desired_state == DesiredState.ABANDONED:
+            raise JobStateError(f"Cannot open review for ended or abandoned job {job_id}")
         row = self._supervisor.store.get_wait(job_id, wait_id)
         if row is None or row.answered_at is not None:
             raise UnknownWaitError(f"Wait {wait_id!r} is not pending on job {job_id}")
@@ -264,7 +316,7 @@ class ReviewBridge:
             else:
                 leader, session = True, _Session()
                 self._sessions[key] = session
-                self._launching.add(id(session))
+                self._launching[session] = key
 
         if not leader:
             session.ready.wait(timeout=_START_TIMEOUT + 5.0)
@@ -309,23 +361,18 @@ class ReviewBridge:
 
     def _finish_launch(self, session: _Session) -> None:
         with self._lock:
-            self._launching.discard(id(session))
+            self._launching.pop(session, None)
             became_idle = self._is_idle_locked()
         if became_idle:
             self._supervisor.notify()
 
-    def close_wait(self, job_id: UUID, wait_id: str, *, exclude: _Session | None = None) -> None:
-        """Cancel and reap any open review sessions for `(job_id, wait_id)`."""
+    def _close_matching(self, predicate: Callable[[_SessionKey, _Session], bool]) -> None:
         with self._lock:
-            keys = [
-                k
-                for k, s in self._sessions.items()
-                if k[0] == job_id and k[1] == wait_id and s is not exclude
-            ]
+            keys = [k for k, s in self._sessions.items() if predicate(k, s)]
             sessions = [self._sessions.pop(k) for k in keys]
-            for s in sessions:
+            for k, s in zip(keys, sessions, strict=True):
                 s.done = True
-                self._closing[id(s)] = s
+                self._closing[s] = k
         if not sessions:
             return
         try:
@@ -334,10 +381,16 @@ class ReviewBridge:
         finally:
             with self._lock:
                 for s in sessions:
-                    self._closing.pop(id(s), None)
+                    self._closing.pop(s, None)
                 became_idle = self._is_idle_locked()
             if became_idle:
                 self._supervisor.notify()
+
+    def close_wait(self, job_id: UUID, wait_id: str, *, exclude: _Session | None = None) -> None:
+        """Cancel and reap any open review sessions for `(job_id, wait_id)`."""
+        self._close_matching(
+            lambda k, s: k[0] == job_id and k[1] == wait_id and s is not exclude and not s.settling
+        )
 
     def _register_session(
         self,
@@ -363,6 +416,7 @@ class ReviewBridge:
     def _drop(self, key: _SessionKey, session: _Session) -> None:
         with self._lock:
             session.done = True
+            session.settling = False
             if self._sessions.get(key) is session:
                 self._sessions.pop(key, None)
             became_idle = self._is_idle_locked()
@@ -388,6 +442,10 @@ class ReviewBridge:
             settled = False
             try:
                 if (reply := collect()) is not None:
+                    with self._lock:
+                        if session.done or self._closed:
+                            return
+                        session.settling = True
                     self._supervisor.reply(job_id, wait_id, reply, version=version)
                     settled = True
             except Exception as exc:
@@ -413,7 +471,7 @@ class ReviewBridge:
         store = self._supervisor.store
         try:
             validate_job_replyable(store.get_job(job_id))
-        except JobStateError:
+        except JobNotFoundError, JobStateError:
             return False
         row = store.get_wait(job_id, wait_id)
         return row is not None and row.answered_at is None
@@ -673,7 +731,7 @@ class ReviewBridge:
             self._closed = True
             sessions = [
                 *self._sessions.values(),
-                *self._closing.values(),
+                *self._closing,
                 *self._diff_sessions.values(),
             ]
             for session in sessions:

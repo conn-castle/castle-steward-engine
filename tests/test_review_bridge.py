@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from pathlib import Path
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, ValidationError
@@ -22,7 +23,7 @@ from castle_steward_engine import (
     waits,
 )
 from castle_steward_engine.events import JobWarningEvent
-from castle_steward_engine.review_bridge import ReviewBridge
+from castle_steward_engine.review_bridge import ActiveReviewSession, ReviewBridge, _Session
 from castle_steward_engine.serve import create_app
 
 
@@ -205,7 +206,7 @@ def test_open_review_bridges_code_html_external_link_and_errors(
             headers = {"Origin": "http://127.0.0.1:8420"}
 
             # 1. CodeReviewWait: idempotent open + auto-reply after watcher completes
-            assert not bridge.has_active_sessions()
+            assert not bridge.active_sessions()
             cj = client.post(
                 "/api/jobs", json={"workflow": "cr", "input": {"target": str(patch_file)}}
             ).json()
@@ -219,13 +220,15 @@ def test_open_review_bridges_code_html_external_link_and_errors(
             assert r1.status_code == 200 and r1.json() == r2.json() == {
                 "url": "http://127.0.0.1:19991/sess1/"
             }
-            assert bridge.has_active_sessions()
+            assert bridge.active_sessions() == [
+                ActiveReviewSession(job_id=UUID(cj["job_id"]), wait_id=cwid, alternate=False)
+            ]
             gate_file.write_text("go", encoding="utf-8")
             _wait_for_completed(client, cj["job_id"])
             deadline = time.monotonic() + 5.0
-            while bridge.has_active_sessions() and time.monotonic() < deadline:
+            while bridge.active_sessions() and time.monotonic() < deadline:
                 time.sleep(0.02)
-            assert not bridge.has_active_sessions()
+            assert not bridge.active_sessions()
             st_c = sup.engine.read_checkpoint_state(UUID(cj["job_id"]))
             assert st_c is not None and st_c["approved"] is True and st_c["comments"] == 2
 
@@ -249,11 +252,9 @@ def test_open_review_bridges_code_html_external_link_and_errors(
             alt_gate.write_text("go", encoding="utf-8")
             _wait_for_completed(client, dj["job_id"])
             deadline = time.monotonic() + 5.0
-            while bridge.has_active_sessions() and time.monotonic() < deadline:
+            while bridge.active_sessions() and time.monotonic() < deadline:
                 time.sleep(0.02)
-            assert not bridge.has_active_sessions() and cancelled == [
-                "http://127.0.0.1:19991/sess1/"
-            ]
+            assert not bridge.active_sessions() and cancelled == ["http://127.0.0.1:19991/sess1/"]
             cancelled.clear()
 
             # /reply cancels open review sessions; single-diff wait rejects alternate=True
@@ -271,9 +272,7 @@ def test_open_review_bridges_code_html_external_link_and_errors(
                 ).status_code
                 == 200
             )
-            assert not bridge.has_active_sessions() and cancelled == [
-                "http://127.0.0.1:19991/sess1/"
-            ]
+            assert not bridge.active_sessions() and cancelled == ["http://127.0.0.1:19991/sess1/"]
 
             # 2. HtmlReviewWait (File): launches html_review.mjs and submits mapped HtmlReviewReply
             hj = client.post(
@@ -329,7 +328,7 @@ def test_open_review_bridges_code_html_external_link_and_errors(
             assert u1.startswith("http://127.0.0.1:19993/ro-") and u2 != u1
             readonly = client.post(f"/api/jobs/{dj['job_id']}/open-diff", json={}, headers=headers)
             assert readonly.json()["url"].startswith("http://127.0.0.1:19993/ro-")
-            assert not bridge.has_active_sessions()
+            assert not bridge.active_sessions()
             assert client.post(f"/api/jobs/{tj['job_id']}/open-diff", json={}).status_code == 400
 
             # 5. Idle expiry and replies to an abandoned job stay quiet. A failed result --wait
@@ -352,9 +351,9 @@ def test_open_review_bridges_code_html_external_link_and_errors(
                     assert client.post(abandon_url, json={}).status_code == 200
                 gate_file.write_text(gate)
                 deadline = time.monotonic() + 5.0
-                while bridge.has_active_sessions() and time.monotonic() < deadline:
+                while bridge.active_sessions() and time.monotonic() < deadline:
                     time.sleep(0.02)
-                assert not bridge.has_active_sessions()
+                assert not bridge.active_sessions()
                 events = sup.engine.events(UUID(fj["job_id"]))
                 warnings = [e for e in events if isinstance(e, JobWarningEvent)]
                 assert [(w.code, w.details) for w in warnings] == (
@@ -367,6 +366,93 @@ def test_open_review_bridges_code_html_external_link_and_errors(
                 if not abandon:
                     job = client.get(f"/api/jobs/{fj['job_id']}").json()
                     assert job["pending_waits"][0]["wait_id"] == fwid
+
+            # Sessions whose wait was answered elsewhere or whose job was abandoned or missing are
+            # pruned by `prune_stale_sessions()`, while failed-but-resumable jobs and DB read errors
+            # stay active conservatively.
+            for stale in ("answered", "abandoned", "failed"):
+                gate_file.unlink(missing_ok=True)
+                cancelled.clear()
+                sj = client.post(
+                    "/api/jobs", json={"workflow": "cr", "input": {"target": str(patch_file)}}
+                ).json()
+                sjid, swid = UUID(sj["job_id"]), sj["pending_waits"][0]["wait_id"]
+                stale_url = f"/api/jobs/{sjid}/waits/{swid}/open-review"
+                assert client.post(stale_url, json={}, headers=headers).status_code == 200
+                assert len(bridge.active_sessions()) == 1
+                if stale == "answered":
+                    sup.reply(sjid, swid, waits.CodeReviewReply(approved=True))
+                elif stale == "abandoned":
+                    sup.abandon(sjid)
+                else:
+                    sup.store.set_last_error(sjid, "transient failure")
+                bridge.prune_stale_sessions()
+                if stale == "failed":
+                    assert bridge.active_sessions() == [
+                        ActiveReviewSession(job_id=sjid, wait_id=swid, alternate=False)
+                    ]
+                    assert cancelled == []
+                    orig_get_job = sup.store.get_job
+                    monkeypatch.setattr(
+                        sup.store,
+                        "get_job",
+                        lambda _jid: (_ for _ in ()).throw(RuntimeError("database is locked")),
+                    )
+                    bridge.prune_stale_sessions()
+                    assert len(bridge.active_sessions()) == 1
+                    monkeypatch.setattr(sup.store, "get_job", orig_get_job)
+                    bridge.close_wait(sjid, swid)
+                else:
+                    assert bridge.active_sessions() == [], stale
+                    assert cancelled == ["http://127.0.0.1:19991/sess1/"], stale
+
+            cancelled.clear()
+            missing_key = (uuid4(), "w-missing", False)
+            bridge._sessions[missing_key] = _Session(
+                kind="code", url="http://127.0.0.1:19991/missing/"
+            )
+            bridge.prune_stale_sessions()
+            assert bridge.active_sessions() == []
+            assert cancelled == ["http://127.0.0.1:19991/missing/"]
+
+            # A submitting watcher keeps its session active while `supervisor.reply()` finishes,
+            # so `prune_stale_sessions()` cancels only the sibling diff and not the submitting one.
+            gate_file.unlink(missing_ok=True)
+            alt_gate.unlink(missing_ok=True)
+            cancelled.clear()
+            mid_answered, release_settle = threading.Event(), threading.Event()
+            dj3 = client.post(
+                "/api/jobs", json={"workflow": "cr", "input": {"target": "dual"}}
+            ).json()
+            dj3_id, dj3_wid = UUID(dj3["job_id"]), dj3["pending_waits"][0]["wait_id"]
+            open3 = f"/api/jobs/{dj3_id}/waits/{dj3_wid}/open-review"
+            assert client.post(open3, json={}, headers=headers).status_code == 200
+            assert client.post(open3, json={"alternate": True}, headers=headers).status_code == 200
+            orig_reply = sup.reply
+
+            def _mid_settle_reply(
+                jid: UUID, wid: str, val: Any, *, version: str | None = None
+            ) -> Any:
+                sup.engine.reply(jid, wid, val, version=version)
+                mid_answered.set()
+                release_settle.wait(timeout=5.0)
+                return sup._spawn_and_inspect(jid)
+
+            monkeypatch.setattr(sup, "reply", _mid_settle_reply)
+            alt_gate.write_text("go")
+            assert mid_answered.wait(timeout=5.0)
+            bridge.prune_stale_sessions()
+            assert bridge.active_sessions() == [
+                ActiveReviewSession(job_id=dj3_id, wait_id=dj3_wid, alternate=True)
+            ]
+            assert cancelled == ["http://127.0.0.1:19991/sess1/"]
+            release_settle.set()
+            monkeypatch.setattr(sup, "reply", orig_reply)
+            deadline = time.monotonic() + 5.0
+            while bridge.active_sessions() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert bridge.active_sessions() == []
+            assert cancelled == ["http://127.0.0.1:19991/sess1/"]
 
             # 6. Failing launcher maps to 502 on retry; missing runtime maps to 503.
             fake_code.write_text("#!/usr/bin/env python3\nimport sys; sys.exit(1)\n")

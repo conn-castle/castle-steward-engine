@@ -76,6 +76,12 @@ def _sup(tmp_path: Path, root: Path) -> Supervisor:
     )
 
 
+def _pending_wait(sup: Supervisor) -> tuple[UUID, str]:
+    job_id = sup.engine.start("demo", {"items": ["q"]}).job_id
+    sup.engine.run(job_id)
+    return job_id, sup.engine.inspect(job_id).pending_waits[0].wait_id
+
+
 def test_updater_guardrails_reject_cache_review_wake_and_pruner(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -145,14 +151,24 @@ def test_updater_guardrails_reject_cache_review_wake_and_pruner(
                 assert updater.tick() is False and updater.tick() is False
             assert "older than running epoch" in caplog.text and install_calls == 1
 
+            # A review session on a pending wait defers cutover and names primary/alternate diffs.
             # Stale auto-cutover defers when manual update changes `current`.
-            key, sess = (uuid4(), "w1", False), _Session(kind="code")
+            key, sess = (*_pending_wait(sup), False), _Session(kind="code")
+            alt_key, alt_sess = (key[0], key[1], True), _Session(kind="code")
             bridge._sessions[key] = sess
+            bridge._sessions[alt_key] = alt_sess
             srv.publish("1.2.0", w12, sha12)
-            assert updater.tick() is False and (root / "versions/1.2.0/venv/bin/python").is_file()
+            with caplog.at_level("INFO", logger="castle_steward_engine.update"):
+                assert updater.tick() is False
+            assert (root / "versions/1.2.0/venv/bin/python").is_file()
+            assert (
+                f"review sessions are active: {key[0]}/{key[1]}, {key[0]}/{key[1]} (alternate)"
+                in caplog.text
+            )
             _seed(root, "1.0.0+extra+manual")
             inst.activate_version(root, "1.0.0+extra+manual")
             bridge._drop(key, sess)
+            bridge._drop(alt_key, alt_sess)
             assert updater.tick() is False and not restarted.is_set()
             assert inst.read_link_version(root, "current") == "1.0.0+extra+manual"
 
@@ -172,16 +188,36 @@ def test_updater_guardrails_reject_cache_review_wake_and_pruner(
             assert updater.tick() is False and sup.draining_for is None
             monkeypatch.setattr(sup, "cutover", orig_cutover)
 
-            # Active review session defers cutover; closing review wakes updater via Supervisor.
+            # Stop signaled during stale-session pruning aborts cutover instead of activating.
             inst.activate_version(root, "1.0.0")
             srv.publish("1.2.0", w12, sha12)
+            orig_prune = bridge.prune_stale_sessions
+
+            def _prune_then_stop() -> None:
+                orig_prune()
+                updater._stop_event.set()
+
+            monkeypatch.setattr(bridge, "prune_stale_sessions", _prune_then_stop)
+            assert updater.tick() is False and not restarted.is_set()
+            assert inst.read_link_version(root, "current") == "1.0.0"
+            updater._stop_event.clear()
+            monkeypatch.setattr(bridge, "prune_stale_sessions", orig_prune)
+
+            # Active review session defers cutover; closing review wakes updater via Supervisor.
+            # A session whose wait was already answered is pruned instead of deferring cutover.
+            inst.activate_version(root, "1.0.0")
+            srv.publish("1.2.0", w12, sha12)
+            stale = (*_pending_wait(sup), False)
+            bridge._sessions[stale] = _Session(kind="code")
             bridge._sessions[key] = sess
             assert updater.tick() is False and not restarted.is_set()
+            sup.engine.reply(*stale[:2], waits.QuestionsReply(answers=(waits.Answer(text="a"),)))
             updater.start()
             try:
                 bridge._drop(key, sess)
                 assert restarted.wait(timeout=5.0)
                 assert inst.read_link_version(root, "current") == "1.2.0"
+                assert bridge.active_sessions() == []
             finally:
                 updater.stop()
     finally:
