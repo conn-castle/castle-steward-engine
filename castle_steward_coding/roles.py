@@ -1,12 +1,10 @@
-"""Workflow roles, completion checks, and shared state accessors for coding workflows."""
+"""Workflow roles and completion checks for coding workflows."""
 
 from __future__ import annotations
 
-from typing import Any
-
 from pydantic import Field, JsonValue, StrictBool, StrictInt
 
-from castle_steward_coding import git_ops, github, models, tools
+from castle_steward_coding import github, models, tools
 from castle_steward_engine import NonBlankStr, Role
 
 
@@ -63,35 +61,3 @@ REVIEWER = Role(
     tools={"submit_code_review": tools.CodeReviewFindings},
     can_ask_human=False,
 )
-
-
-def setup_of(state: models.WorkflowState) -> models.RunSetup:
-    assert state.setup is not None
-    return state.setup
-
-
-def revision_of(state: models.WorkflowState) -> models.CodeRevision:
-    rev = state.current_revision
-    assert rev is not None
-    return rev
-
-
-def replace_latest_revision(state: models.WorkflowState, **changes: Any) -> dict[str, Any]:
-    updated = models.validated_replace(revision_of(state), **changes)
-    update: dict[str, Any] = {"revisions": (*state.revisions[:-1], updated)}
-    if "head_sha" in changes:
-        update.update(final_diff_update(state, head=updated.head_sha))
-    return update
-
-
-def final_diff_update(state: models.WorkflowState, *, head: str | None = None) -> dict[str, Any]:
-    """Measure the whole job so far, from its first baseline to `head` (or latest revision head)."""
-    checkout = state.workdir
-    base = state.revisions[0].base_sha
-    if isinstance(state, models.ShipStateBase) and state.pr and state.pr.updates:
-        base = state.pr.updates[-1].base
-    target = head or revision_of(state).head_sha
-    return {
-        "final_diff": github.DiffStats.from_counts(git_ops.diff_counts(checkout, base, target)),
-        "commit_count": git_ops.commit_count(checkout, base, target),
-    }

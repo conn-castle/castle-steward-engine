@@ -22,7 +22,7 @@ from castle_steward_coding import (
 from castle_steward_coding import code as coding_code
 from castle_steward_coding import retrospective as coding_retrospective
 from castle_steward_coding.github import DiffStats
-from castle_steward_coding.models import CodingWorkflowStats
+from castle_steward_coding.stats import CodingWorkflowStats
 from castle_steward_coding.tools import TaskCheck
 from castle_steward_engine import (
     AgentSpec,

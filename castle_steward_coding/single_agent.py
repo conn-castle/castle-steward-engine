@@ -9,13 +9,13 @@ separate and unaffected.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
 
 from pydantic import Field, model_validator
 
-from castle_steward_coding import code, git_ops, models, roles, workflows
-from castle_steward_coding.models import CodeStateBase, _TaskInput
+from castle_steward_coding import code, config, git_ops, models, stats, workflows
+from castle_steward_coding.models import _TaskInput
 from castle_steward_coding.routing import AssignedReviewer, _AssignmentBase
+from castle_steward_coding.state import CodeBaseStateUpdate, CodeStateBase, WorkflowStateUpdate
 from castle_steward_engine import (
     AgentSpec,
     AvailableAgent,
@@ -83,25 +83,25 @@ def assign_single_agent(
     )
 
 
-def _step_resolve_single_setup(state: SingleAgentCodeState, job: JobInfo) -> dict[str, Any]:
-    config = models.CodingSettings().to_config()
-    checkout = git_ops.verify_checkout_root(state.input.checkout)
+def _step_resolve_single_setup(wf_state: SingleAgentCodeState, job: JobInfo) -> CodeBaseStateUpdate:
+    cfg = config.CodingSettings().to_config()
+    checkout = git_ops.verify_checkout_root(wf_state.input.checkout)
     available = code.checked_available_agents(
-        checkout, job, config, uses_codex=state.input.agent.agent == "codex"
+        checkout, job, cfg, uses_codex=wf_state.input.agent.agent == "codex"
     )
-    resolved = resolve_agent(state.input.agent, available)
+    resolved = resolve_agent(wf_state.input.agent, available)
     _check_single_agent(resolved, available=available, quota=job.agent_quota(checkout))
-    for role_name, skills in config.allowed_skills.items():
+    for role_name, skills in cfg.allowed_skills.items():
         code.require_session_skills(role_name, resolved, skills, available)
-    return {"setup": models.RunSetup(config=config, orchestrator=resolved)}
+    return {"setup": models.RunSetup(config=cfg, orchestrator=resolved)}
 
 
-def _step_assign_single_agent(state: SingleAgentCodeState, job: JobInfo) -> dict[str, Any]:
+def _step_assign_single_agent(wf_state: SingleAgentCodeState, job: JobInfo) -> WorkflowStateUpdate:
     return {
         "assignment": assign_single_agent(
-            roles.setup_of(state).orchestrator,
-            available=job.available_agents(state.input.checkout),
-            quota=job.agent_quota(state.input.checkout),
+            wf_state.require_setup().orchestrator,
+            available=job.available_agents(wf_state.input.checkout),
+            quota=job.agent_quota(wf_state.input.checkout),
             resolve_defaults=False,
         )
     }
@@ -117,5 +117,5 @@ SINGLE_AGENT_CODE_WORKFLOW = Workflow(
     ),
     label=workflows.coding_label,
     diff=workflows.coding_diff,
-    stats=workflows.coding_stats,
+    stats=stats.coding_stats,
 )

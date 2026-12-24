@@ -125,10 +125,14 @@ def test_coding_import_boundaries() -> None:
 
     coding_files = sorted(CODING_DIR.rglob("*.py"))
     for module in (
+        "config",
         "git_ops",
         "github_client",
         "models",
+        "roles",
         "routing",
+        "state",
+        "stats",
         "tools",
         "waits",
         "prompt_templates",
@@ -141,10 +145,26 @@ def test_coding_import_boundaries() -> None:
         ), f"prompt_templates.py must contain only pure text constants, found {type(node).__name__}"
     allowed = {"jinja2", "pydantic", "pydantic_settings", "castle_steward_coding"}
     git_layers = {"git_ops", "github_client", "github", "ship", "worktree"}
+    stage_layers = {
+        "code",
+        "prompts",
+        "retrospective",
+        "review",
+        "ship",
+        "single_agent",
+        "summaries",
+        "waits",
+        "workflows",
+    }
     blocked = {
         "_git_cli": git_layers,
         "git_ops": git_layers - {"git_ops"},
         "github_client": git_layers - {"github_client"},
+        "config": {"github_client", "models", "roles", "state", "stats", *stage_layers},
+        "models": {"roles", "state", "stats", *stage_layers},
+        "state": {"roles", "stats", *stage_layers},
+        "stats": {"config", "roles", *stage_layers},
+        "roles": {"config", "state", "stats", *stage_layers},
         "ship": {"github_client"},
         **{name: {"github", "github_client"} for name in ("review", "tools", "single_agent")},
     }
@@ -170,6 +190,8 @@ def test_coding_import_boundaries() -> None:
                     engine_aliases.add(alias.asname or alias.name)
                 else:
                     assert top in STDLIB or top in allowed, f"{path} unexpected import: {mod}"
+                    if top in {"pydantic_settings", "tomllib"}:
+                        assert path.stem == "config", (path, mod)
                     if top == "castle_steward_coding":
                         sibling = (sub or alias.name).split(".")[0]
                         assert sibling not in blocked.get(path.stem, set()), (path, sibling)
@@ -257,11 +279,23 @@ def test_serve_settings_only_constructed_in_cli() -> None:
 
 
 def test_registered_workflow_models_are_pydantic_complete_at_import() -> None:
+    from castle_steward_coding import state as coding_state
     from castle_steward_engine import load_workflows
 
     for name, wf in sorted(load_workflows().items()):
         assert wf.input.__pydantic_complete__, f"{name}.input has unresolved forward refs"
         assert wf.state.__pydantic_complete__, f"{name}.state has unresolved forward refs"
+    for update_cls, state_cls in (
+        (coding_state.WorkflowStateUpdate, coding_state.WorkflowState),
+        (coding_state.CodeBaseStateUpdate, coding_state.CodeStateBase),
+        (coding_state.CodeStateUpdate, coding_state.CodeState),
+        (coding_state.ShipStateUpdate, coding_state.ShipStateBase),
+    ):
+        unknown = set(update_cls.__annotations__) - set(state_cls.model_fields)
+        assert not unknown, f"{update_cls.__name__} keys missing on {state_cls.__name__}: {unknown}"
+    for review_query in ("valid_code_reviews", "code_reviews_for", "blocking_findings"):
+        assert hasattr(coding_state.CodeStateBase, review_query)
+        assert not hasattr(coding_state.ShipState, review_query)
 
 
 def test_dispatch_api_never_imports_supervisor_store_engine_or_db() -> None:

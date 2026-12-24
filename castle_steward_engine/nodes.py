@@ -790,6 +790,7 @@ def make_agent_runner(
 ) -> Callable[[Any, Runtime[RunContext]], dict[str, Any]]:
     def _run(state: Any, runtime: Runtime[RunContext]) -> dict[str, Any]:
         _raise_if_draining(runtime)
+        update: Mapping[str, Any]
         try:
             update = _run_agent_node(node, state, runtime)
         except (TurnFailedError, IncompleteWorkError) as exc:

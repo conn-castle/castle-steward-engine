@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from castle_steward_coding import models, prompts
+from castle_steward_coding.state import ShipStateBase, ShipStateUpdate, WorkflowState
 from castle_steward_engine import (
     AgentLayerError,
     AgentSpec,
@@ -151,13 +152,13 @@ def load_skill() -> tuple[int, str]:
     return _parse_skill(_read_skill_text())
 
 
-def prepare(state: models.ShipStateBase, job: JobInfo) -> dict[str, Any]:
+def prepare(state: ShipStateBase, job: JobInfo) -> ShipStateUpdate:
     """Select usable fixed raters after merge verification."""
-    assert state.pr is not None
-    merge = state.pr.current.merge
+    pr = state.require_pr()
+    merge = pr.current.merge
     if merge is None or merge.status != "merged":
         raise ValueError(
-            f"Refusing to run PR retrospective before PR #{state.pr.number} is verified merged"
+            f"Refusing to run PR retrospective before PR #{pr.number} is verified merged"
         )
     try:
         available = job.available_agents(state.workdir)
@@ -165,9 +166,7 @@ def prepare(state: models.ShipStateBase, job: JobInfo) -> dict[str, Any]:
     except AgentLayerError as exc:
         job.warn("pr_retrospective_skipped", f"Skipped PR retrospective: {exc}")
         return {"pr_retrospective_targets": ()}
-    pr_url = (
-        (state.pr.current.readiness.url.strip() or None) if state.pr.current.readiness else None
-    )
+    pr_url = (pr.current.readiness.url.strip() or None) if pr.current.readiness else None
     targets: list[models.PrRetrospectiveItem] = []
     skipped: list[str] = []
     for rater, spec in RATERS:
@@ -184,7 +183,7 @@ def prepare(state: models.ShipStateBase, job: JobInfo) -> dict[str, Any]:
                 rater=rater,
                 agent=agent,
                 checkout=state.workdir,
-                pr_number=state.pr.number,
+                pr_number=pr.number,
                 pr_url=pr_url,
                 head_sha=merge.head_sha,
                 merge_commit_sha=merge.merge_commit_sha,
@@ -213,7 +212,7 @@ def make_turn(item: models.PrRetrospectiveItem) -> Turn:
 
 def on_submission(
     item: models.PrRetrospectiveItem, submission: PrRetrospectiveSubmission
-) -> dict[str, Any]:
+) -> ShipStateUpdate:
     """Record one rater's completed rating in workflow state."""
     rubric_version, _body = load_skill()
     return {
@@ -239,9 +238,9 @@ def summarize(item: models.PrRetrospectiveItem, result: PrRetrospectiveSubmissio
     )
 
 
-def coding_evaluations(state: models.WorkflowState) -> tuple[Evaluation, ...]:
+def coding_evaluations(state: WorkflowState) -> tuple[Evaluation, ...]:
     """Emit completed PR retrospective ratings for Engine persistence."""
-    if not isinstance(state, models.ShipStateBase):
+    if not isinstance(state, ShipStateBase):
         return ()
     return tuple(
         Evaluation(

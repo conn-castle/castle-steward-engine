@@ -6,7 +6,7 @@ from pydantic import TypeAdapter
 from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
 from pydantic_core import core_schema
 
-from castle_steward_coding.models import CodingWorkflowStats
+from castle_steward_coding.stats import CodingWorkflowStats
 from castle_steward_engine.devices import DeviceRecord
 from castle_steward_engine.events import RunEvent
 from castle_steward_engine.serve import (

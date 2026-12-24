@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any
 
+from castle_steward_coding import (
+    config as coding_config,
+)
 from castle_steward_coding import (
     git_ops,
     github,
@@ -20,13 +22,19 @@ from castle_steward_coding import (
     worktree,
 )
 from castle_steward_coding import waits as coding_waits
-from castle_steward_coding.roles import (
-    CODER,
-    ORCHESTRATOR,
+from castle_steward_coding.roles import CODER, ORCHESTRATOR
+from castle_steward_coding.state import (
+    CodeBaseStateUpdate,
+    CodeState,
+    CodeStateBase,
+    CodeStateUpdate,
+    ShipState,
+    ShipStateBase,
+    ShipStateUpdate,
+    WorkflowState,
+    WorkflowStateUpdate,
     final_diff_update,
     replace_latest_revision,
-    revision_of,
-    setup_of,
 )
 from castle_steward_engine import (
     END,
@@ -66,7 +74,9 @@ def require_session_skills(
         )
 
 
-def _require_ignored_mirror(checkout: Path, config: models.CodingConfig, job: JobInfo) -> None:
+def _require_ignored_mirror(
+    checkout: Path, config: coding_config.CodingConfig, job: JobInfo
+) -> None:
     ship.require_ignored_artifact_path(
         checkout,
         config.artifact_mirror_dir,
@@ -77,7 +87,7 @@ def _require_ignored_mirror(checkout: Path, config: models.CodingConfig, job: Jo
 
 
 def _require_agent_layer_setup(
-    checkout: Path, report: AgentLayerInspect, allowed_skills: models.RoleSkills
+    checkout: Path, report: AgentLayerInspect, allowed_skills: coding_config.RoleSkills
 ) -> None:
     problems: list[str] = []
     if report.user_config.status != "active":
@@ -105,7 +115,7 @@ def _require_agent_layer_setup(
 
 
 def checked_available_agents(
-    checkout: Path, job: JobInfo, config: models.CodingConfig, *, uses_codex: bool
+    checkout: Path, job: JobInfo, config: coding_config.CodingConfig, *, uses_codex: bool
 ) -> dict[str, AvailableAgent]:
     _require_agent_layer_setup(checkout, job.agent_layer_inspect(checkout), config.allowed_skills)
     return _checked_dispatch(checkout, job, uses_codex=uses_codex)
@@ -128,16 +138,14 @@ def _checked_dispatch(
 
 
 def _profile_specs(
-    state: models.CodeState | models.ShipStateBase, config: models.CodingConfig
+    state: CodeState | ShipStateBase, config: coding_config.CodingConfig
 ) -> tuple[AgentSpec, ...]:
     profiles = () if state.is_manual_setup() else config.routing.profiles
-    raters = retrospective.RATERS if isinstance(state, models.ShipStateBase) else ()
+    raters = retrospective.RATERS if isinstance(state, ShipStateBase) else ()
     return tuple(spec for _, spec in (*profiles, *raters))
 
 
-def _uses_codex(
-    state: models.CodeState | models.ShipStateBase, config: models.CodingConfig
-) -> bool:
+def _uses_codex(state: CodeState | ShipStateBase, config: coding_config.CodingConfig) -> bool:
     manual = state.input.manual_setup if isinstance(state.input, models.CodeInput) else None
     candidates: list[AgentSpec | None] = list(_profile_specs(state, config))
     if manual:
@@ -149,14 +157,14 @@ def _uses_codex(
 
 
 def _resolve_config(
-    state: models.CodeState | models.ShipStateBase, job: JobInfo
-) -> tuple[Path, models.CodingConfig, dict[str, AvailableAgent]]:
+    state: CodeState | ShipStateBase, job: JobInfo
+) -> tuple[Path, coding_config.CodingConfig, dict[str, AvailableAgent]]:
     checkout = git_ops.verify_checkout_root(state.input.checkout)
-    base_config = models.CodingSettings().to_config(checkout)
+    base_config = coding_config.CodingSettings().to_config(checkout)
     config = (
         state.input.config.apply_to(base_config) if state.input.config is not None else base_config
     )
-    if isinstance(state, models.ShipState):
+    if isinstance(state, ShipState):
         worktree.require_safe_worktree(checkout)
         job.claim_target_path(checkout)
         job.sync_worktree_if_unsynced(checkout)
@@ -172,8 +180,8 @@ def _resolve_config(
 
 
 def _resolve_orchestrator(
-    state: models.CodeState | models.ShipStateBase,
-    config: models.CodingConfig,
+    state: CodeState | ShipStateBase,
+    config: coding_config.CodingConfig,
     available: dict[str, AvailableAgent],
     quota: QuotaSnapshot,
 ) -> AgentSpec:
@@ -195,7 +203,7 @@ def _resolve_orchestrator(
 
 def _manual_assignment(
     manual: models.ManualSetup,
-    skills: models.RoleSkills,
+    skills: coding_config.RoleSkills,
     available: Mapping[str, AvailableAgent],
     quota: QuotaSnapshot,
 ) -> routing.Assignment:
@@ -236,8 +244,8 @@ def _require_matching_branch(checkout: Path, expected_branch: str) -> None:
 
 
 def _resolve_code_setup(
-    state: models.CodeState, job: JobInfo, *, require_mirror: bool
-) -> dict[str, Any]:
+    state: CodeState, job: JobInfo, *, require_mirror: bool
+) -> CodeBaseStateUpdate:
     manual = state.input.manual_setup
     checkout, config, available = _resolve_config(state, job)
     reused = not worktree.should_create_worktree(checkout, state.base_branch)
@@ -269,15 +277,15 @@ def _resolve_code_setup(
     }
 
 
-def step_resolve_code_setup(state: models.CodeState, job: JobInfo) -> dict[str, Any]:
+def step_resolve_code_setup(state: CodeState, job: JobInfo) -> CodeBaseStateUpdate:
     return _resolve_code_setup(state, job, require_mirror=False)
 
 
-def step_resolve_code_and_ship_setup(state: models.CodeState, job: JobInfo) -> dict[str, Any]:
+def step_resolve_code_and_ship_setup(state: CodeState, job: JobInfo) -> CodeBaseStateUpdate:
     return _resolve_code_setup(state, job, require_mirror=True)
 
 
-def step_resolve_ship_setup(state: models.ShipState, job: JobInfo) -> dict[str, Any]:
+def step_resolve_ship_setup(state: ShipState, job: JobInfo) -> ShipStateUpdate:
     checkout, config, available = _resolve_config(state, job)
     _require_ignored_mirror(checkout, config, job)
     head = git_ops.head_sha(checkout)
@@ -295,7 +303,7 @@ def step_resolve_ship_setup(state: models.ShipState, job: JobInfo) -> dict[str, 
         require_reviewer_skills=config.allowed_skills.reviewer is not None,
         needs_simplifier=False,
     )
-    update: dict[str, Any] = {
+    update: ShipStateUpdate = {
         "setup": models.RunSetup(config=config, orchestrator=orchestrator),
         "assignment": assignment,
         "revisions": (models.CodeRevision(base_sha=head, head_sha=head),),
@@ -310,12 +318,13 @@ def step_resolve_ship_setup(state: models.ShipState, job: JobInfo) -> dict[str, 
 
 
 def _step_prepare_worktree(
-    state: models.CodeStateBase, job: JobInfo, *, require_mirror: bool
-) -> dict[str, Any]:
-    assert isinstance(state, models.CodeState)
+    state: CodeStateBase, job: JobInfo, *, require_mirror: bool
+) -> CodeStateUpdate:
+    assert isinstance(state, CodeState)
     assert state.coordination is not None
     checkout = git_ops.verify_checkout_root(state.input.checkout)
     created = worktree.should_create_worktree(checkout, state.base_branch)
+    cfg = state.require_config()
     if created:
         checkout = worktree.create_linked_worktree(
             checkout,
@@ -328,13 +337,11 @@ def _step_prepare_worktree(
         )
         if require_mirror:
             job.sync_worktree_if_unsynced(checkout)
-            _require_ignored_mirror(checkout, setup_of(state).config, job)
-        _require_agent_layer_setup(
-            checkout, job.agent_layer_inspect(checkout), setup_of(state).config.allowed_skills
-        )
+            _require_ignored_mirror(checkout, cfg, job)
+        _require_agent_layer_setup(checkout, job.agent_layer_inspect(checkout), cfg.allowed_skills)
         # Automatic jobs check discovery in assign_agents. Manual jobs skip that step.
         if state.is_manual_setup():
-            _checked_dispatch(checkout, job, uses_codex=_uses_codex(state, setup_of(state).config))
+            _checked_dispatch(checkout, job, uses_codex=_uses_codex(state, cfg))
     else:
         if state.is_manual_setup():
             _require_matching_branch(checkout, state.coordination.branch_name)
@@ -342,67 +349,65 @@ def _step_prepare_worktree(
     return {"worktree": checkout, "worktree_created": created}
 
 
-def step_assign_agents(state: models.CodeState, job: JobInfo) -> dict[str, Any]:
-    setup = setup_of(state)
+def step_assign_agents(state: CodeState, job: JobInfo) -> WorkflowStateUpdate:
+    cfg = state.require_config()
     coord = state.coordination
     assert coord is not None
     checkout = state.workdir
-    available = _checked_dispatch(checkout, job, uses_codex=_uses_codex(state, setup.config))
+    available = _checked_dispatch(checkout, job, uses_codex=_uses_codex(state, cfg))
     quota = job.agent_quota(checkout)
     assignment = routing.assign_agents(
         difficulty=coord.difficulty,
-        policy=setup.config.routing,
+        policy=cfg.routing,
         available=available,
         quota=quota,
-        require_coder_skills=setup.config.allowed_skills.coder is not None,
-        require_reviewer_skills=setup.config.allowed_skills.reviewer is not None,
+        require_coder_skills=cfg.allowed_skills.coder is not None,
+        require_reviewer_skills=cfg.allowed_skills.reviewer is not None,
     )
     return {"assignment": assignment}
 
 
-def _step_record_baseline(state: models.CodeStateBase, _job: JobInfo) -> dict[str, Any]:
+def _step_record_baseline(state: CodeStateBase, _job: JobInfo) -> WorkflowStateUpdate:
     sha = git_ops.head_sha(state.workdir)
     return {"revisions": (models.CodeRevision(base_sha=sha, head_sha=sha),)}
 
 
-def _step_human_review_gate(_state: models.CodeState, _job: JobInfo) -> dict[str, Any]:
+def _step_human_review_gate(_state: CodeState, _job: JobInfo) -> CodeStateUpdate:
     return {}
 
 
-def _route_human_review_gate(state: models.CodeState) -> str:
+def _route_human_review_gate(state: CodeState) -> str:
     return "review" if state.needs_human_code_review() else "proceed"
 
 
-def _route_human_code_review(state: models.CodeState) -> str:
+def _route_human_code_review(state: CodeState) -> str:
     assert state.human_code_reviews
     reply = state.human_code_reviews[-1].reply
     return "address" if (reply.summary is not None or bool(reply.comments)) else "proceed"
 
 
-def _route_address_human_review(state: models.CodeState) -> str:
+def _route_address_human_review(state: CodeState) -> str:
     assert state.human_code_reviews
     return "triage" if state.head != state.human_code_reviews[-1].head_sha else "gate"
 
 
-def _route_human_follow_up_triage(state: models.CodeState) -> str:
-    triage = revision_of(state).human_triage
+def _route_human_follow_up_triage(state: CodeState) -> str:
+    triage = state.require_revision().human_triage
     assert triage is not None
     return "review" if triage.needs_code_review else "gate"
 
 
-def _on_human_review_response(
-    state: models.CodeState, resp: tools.HumanReviewResponse
-) -> dict[str, Any]:
-    prior_head = revision_of(state).head_sha
+def _on_human_review_response(state: CodeState, resp: tools.HumanReviewResponse) -> CodeStateUpdate:
+    prior_head = state.require_revision().head_sha
     head = git_ops.head_sha(state.workdir)
     updated_review = models.validated_replace(
         state.human_code_reviews[-1], coder_summary=resp.summary
     )
-    update: dict[str, Any] = {
+    update: CodeStateUpdate = {
         "human_code_reviews": (*state.human_code_reviews[:-1], updated_review)
     }
     if head != prior_head:
-        cfg = setup_of(state).config
+        cfg = state.require_config()
         update["revisions"] = (
             *state.revisions,
             models.CodeRevision(
@@ -415,11 +420,11 @@ def _on_human_review_response(
     return update
 
 
-def _refresh_simplifier(state: models.CodeStateBase, job: JobInfo) -> dict[str, Any]:
+def _refresh_simplifier(state: CodeStateBase, job: JobInfo) -> WorkflowStateUpdate:
     """Re-select the simplifier on live quota; a manual choice is only checked, never replaced."""
     assignment = state.assignment
     assert isinstance(assignment, routing.Assignment) and assignment.simplifier is not None
-    config = setup_of(state).config
+    config = state.require_config()
     needs_skills = config.allowed_skills.coder is not None
     quota = job.agent_quota(state.workdir)
     available = job.available_agents(state.workdir)
@@ -449,19 +454,19 @@ def _refresh_simplifier(state: models.CodeStateBase, job: JobInfo) -> dict[str, 
     }
 
 
-def _should_simplify(state: models.CodeStateBase, diff: github.DiffStats | None) -> bool:
+def _should_simplify(state: CodeStateBase, diff: github.DiffStats | None) -> bool:
     return routing.should_simplify(
         revision=state.revision,
         has_simplifier=state.simplifier_agent() is not None,
         added_lines=diff.added if diff is not None else None,
-        min_lines=setup_of(state).config.simplify_min_lines,
+        min_lines=state.require_config().simplify_min_lines,
     )
 
 
-def _step_simplify_gate(state: models.CodeStateBase, job: JobInfo) -> dict[str, Any]:
+def _step_simplify_gate(state: CodeStateBase, job: JobInfo) -> WorkflowStateUpdate:
     if state.revision != 0:
         return {}
-    rev = revision_of(state)
+    rev = state.require_revision()
     diff = github.DiffStats.from_counts(
         git_ops.diff_counts(state.workdir, rev.base_sha, rev.head_sha)
     )
@@ -471,26 +476,26 @@ def _step_simplify_gate(state: models.CodeStateBase, job: JobInfo) -> dict[str, 
     return update
 
 
-def _route_simplify_gate(state: models.CodeStateBase) -> str:
-    diff = revision_of(state).pre_simplify_diff
+def _route_simplify_gate(state: CodeStateBase) -> str:
+    diff = state.require_revision().pre_simplify_diff
     return "simplify" if _should_simplify(state, diff) else "proceed"
 
 
-def _simplifier_agent(state: models.CodeStateBase) -> AgentSpec:
+def _simplifier_agent(state: CodeStateBase) -> AgentSpec:
     simplifier = state.simplifier_agent()
     assert simplifier is not None
     return simplifier
 
 
-def _on_simplified(state: models.CodeStateBase, commit: models.VerifiedCommit) -> dict[str, Any]:
+def _on_simplified(state: CodeStateBase, commit: models.VerifiedCommit) -> WorkflowStateUpdate:
     diff = github.DiffStats.from_counts(
-        git_ops.diff_counts(state.workdir, revision_of(state).base_sha, commit.head_sha)
+        git_ops.diff_counts(state.workdir, state.require_revision().base_sha, commit.head_sha)
     )
     return replace_latest_revision(state, head_sha=commit.head_sha, post_simplify_diff=diff)
 
 
 def _commit_turn(
-    state: models.CodeStateBase,
+    state: CodeStateBase,
     *,
     session: str,
     prompt: str,
@@ -513,11 +518,11 @@ def _commit_turn(
         },
         agent=agent,
         workdir=checkout,
-        allowed_skills=setup_of(state).config.allowed_skills.coder,
+        allowed_skills=state.require_config().allowed_skills.coder,
     )
 
 
-def _address_human_review_turn(state: models.CodeState) -> Turn:
+def _address_human_review_turn(state: CodeState) -> Turn:
     checkout = state.workdir
     worktree.require_safe_worktree(checkout, state.base_branch)
     return Turn(
@@ -530,19 +535,17 @@ def _address_human_review_turn(state: models.CodeState) -> Turn:
         },
         agent=state.coder_agent(),
         workdir=checkout,
-        allowed_skills=setup_of(state).config.allowed_skills.coder,
+        allowed_skills=state.require_config().allowed_skills.coder,
     )
 
 
-def gatekeeper_turn(
-    state: models.WorkflowState, wait: Wait, caller: AgentSpec, job: JobInfo
-) -> Turn:
+def gatekeeper_turn(state: WorkflowState, wait: Wait, caller: AgentSpec, job: JobInfo) -> Turn:
     """Build a fresh-context gatekeeper turn for an agent-authored wait."""
     workdir = state.workdir
     available = job.available_agents(workdir)
     _, spec = routing.select_gatekeeper(
         caller=caller,
-        policy=setup_of(state).config.routing,
+        policy=state.require_config().routing,
         available=available,
         quota=job.agent_quota(workdir),
     )
@@ -558,11 +561,11 @@ def gatekeeper_turn(
 WAIT_GATEKEEPER = WaitGatekeeper(ask=gatekeeper_turn)
 
 
-def _route_setup(state: models.CodeStateBase) -> str:
+def _route_setup(state: CodeStateBase) -> str:
     return "manual" if state.is_manual_setup() else "auto"
 
 
-def _add_task_check[S: models.CodeStateBase](g: Graph[S], *, after: str) -> None:
+def _add_task_check[S: CodeStateBase](g: Graph[S], *, after: str) -> None:
     g.agent(
         "check_task",
         role=ORCHESTRATOR,
@@ -570,11 +573,11 @@ def _add_task_check[S: models.CodeStateBase](g: Graph[S], *, after: str) -> None
         ask=lambda s: Turn(
             session="orchestrator:coordinate",
             prompt=prompts.task_check_prompt(),
-            agent=setup_of(s).orchestrator,
+            agent=s.require_setup().orchestrator,
             workdir=s.input.checkout,
-            allowed_skills=setup_of(s).config.allowed_skills.orchestrator,
+            allowed_skills=s.require_config().allowed_skills.orchestrator,
         ),
-        then=lambda _s, r: {"task_check": r},
+        then=lambda _s, r: CodeBaseStateUpdate(task_check=r),
         summary=summaries.task_check,
     )
     g.wait(
@@ -599,13 +602,13 @@ def _add_task_check[S: models.CodeStateBase](g: Graph[S], *, after: str) -> None
     )
 
 
-def add_code_stage[S: models.CodeStateBase](
+def add_code_stage[S: CodeStateBase](
     g: Graph[S],
     *,
     after_review: str,
     on_review_limit: str,
-    resolve_setup: Callable[[S, JobInfo], dict[str, Any]],
-    assign_agents: Callable[[S, JobInfo], dict[str, Any]],
+    resolve_setup: Callable[[S, JobInfo], CodeBaseStateUpdate],
+    assign_agents: Callable[[S, JobInfo], WorkflowStateUpdate],
     allow_reviewer_fallback: bool = True,
     enable_simplify: bool = True,
     enable_task_check: bool = True,
@@ -621,11 +624,11 @@ def add_code_stage[S: models.CodeStateBase](
             session="orchestrator:coordinate",
             prompt=prompts.coordinate_prompt(s),
             context={"base_branch": s.base_branch},
-            agent=setup_of(s).orchestrator,
+            agent=s.require_setup().orchestrator,
             workdir=s.input.checkout,
-            allowed_skills=setup_of(s).config.allowed_skills.orchestrator,
+            allowed_skills=s.require_config().allowed_skills.orchestrator,
         ),
-        then=lambda _s, r: {"coordination": r},
+        then=lambda _s, r: CodeBaseStateUpdate(coordination=r),
         summary=summaries.coordinate,
     )
     if safe_worktree:
@@ -708,9 +711,7 @@ def add_code_stage[S: models.CodeStateBase](
         g.edge("simplify_pass", after_review)
 
 
-def add_human_code_review_stage[S: models.CodeState](
-    g: Graph[S], *, after_human_review: str
-) -> None:
+def add_human_code_review_stage[S: CodeState](g: Graph[S], *, after_human_review: str) -> None:
     g.step("human_review_gate", _step_human_review_gate)
     g.wait(
         "human_code_review",
@@ -732,9 +733,9 @@ def add_human_code_review_stage[S: models.CodeState](
         ask=lambda s: Turn(
             session=f"orchestrator:human_triage:r{s.revision}",
             prompt=prompts.triage_human_follow_up_prompt(s),
-            agent=setup_of(s).orchestrator,
+            agent=s.require_setup().orchestrator,
             workdir=s.workdir,
-            allowed_skills=setup_of(s).config.allowed_skills.orchestrator,
+            allowed_skills=s.require_config().allowed_skills.orchestrator,
         ),
         then=lambda s, r: replace_latest_revision(s, human_triage=r),
         summary=summaries.triage_human_follow_up,
