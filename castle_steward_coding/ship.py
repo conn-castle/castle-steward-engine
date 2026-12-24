@@ -17,7 +17,7 @@ from castle_steward_coding.state import (
     ShipStateUpdate,
     final_diff_update,
 )
-from castle_steward_engine import END, Graph, JobInfo, Turn, atomic_write_text, retry
+from castle_steward_engine import END, Graph, JobInfo, Turn, atomic_write_text, retry, waits
 
 _READ_ONLY_FILE_MODE = 0o444
 PROBE_ARTIFACT_NAME = "probe.md"
@@ -346,7 +346,7 @@ def _route_merge_gate(state: ShipStateBase) -> str:
     if decision == "request_human_approval":
         return "confirm"
     if decision == "request_changes" or not ready or state.open_required_pr_comments():
-        return "resolve" if state.retries.auto_resolutions < cfg.max_auto_resolutions else "ask"
+        return "resolve" if state.can_auto_resolve() else "ask"
     if decision == "merge" and cfg.allow_unattended_merge:
         return "merge"
     return "confirm"
@@ -363,7 +363,7 @@ def _route_confirm_pr_ready(state: ShipStateBase) -> str:
     if attempt.verdict.decision == "request_human_approval":
         return "check"
     if state.open_required_pr_comments():
-        return "refresh" if state.retries.auto_resolutions < cfg.max_auto_resolutions else "ask"
+        return "refresh" if state.can_auto_resolve() else "ask"
     return "check"
 
 
@@ -443,12 +443,11 @@ def _on_pr_resolution(state: ShipStateBase, resp: tools.PrResolutionSubmission) 
         )
         for r in resp.responses
     ]
-    update: ShipStateUpdate = {
-        "retries": models.validated_replace(
+    update: ShipStateUpdate = {"pr_fix_rounds": state.pr_fix_rounds + 1}
+    if state.pending_fix() is None:
+        update["retries"] = models.validated_replace(
             state.retries, auto_resolutions=state.retries.auto_resolutions + 1
-        ),
-        "pr_fix_rounds": state.pr_fix_rounds + 1,
-    }
+        )
     if statuses:
         update["pr_comment_responses"] = statuses
     baseline = state.require_pr().current.live_head
@@ -459,6 +458,46 @@ def _on_pr_resolution(state: ShipStateBase, resp: tools.PrResolutionSubmission) 
         )
         update.update(final_diff_update(state, head=head))
     return update
+
+
+def ask_pr_decision(state: ShipStateBase) -> waits.QuestionsWait:
+    """Fetch the Git and GitHub data the PR decision wait displays, then build it."""
+    pr = state.require_pr()
+    readiness = state.require_readiness()
+    prior_approval = state.prior_merge_approval(readiness)
+    fallback_base = (
+        state.revisions[0].base_sha
+        if isinstance(state, CodeAndShipState) and state.revisions
+        else None
+    )
+    delta_base = prior_approval.head_sha if prior_approval is not None else fallback_base
+    bases = tuple(github.pr_base_commits(state.workdir, readiness, pr.updates))
+    pr_base = bases[0] if bases else None
+    full_diff = github.diff_stats(state.workdir, pr_base, readiness.head_sha, merge_base=True)
+    from_pr_base = prior_approval is None and pr_base is not None
+    commit_count, diff, subjects = github.commit_delta(
+        state.workdir,
+        pr_base if from_pr_base else delta_base,
+        readiness.head_sha,
+        pr_bases=bases,
+        exclude_shas=tuple(u.head for u in pr.updates),
+        from_pr_base=from_pr_base,
+    )
+    behind_base: tuple[int, tuple[tuple[str, str], ...]] = (0, ())
+    if readiness.needs_update:
+        behind_base = github.newer_base_commits(
+            state.workdir, readiness.head_sha, readiness.base_branch
+        )
+    return coding_waits.ask_pr_decision(
+        state,
+        coding_waits.GitSummary(
+            commit_count=commit_count,
+            diff=full_diff if from_pr_base else diff,
+            subjects=subjects,
+            full_diff=full_diff,
+            behind_base=behind_base,
+        ),
+    )
 
 
 def add_ship_stage[S: ShipStateBase](g: Graph[S]) -> None:
@@ -507,7 +546,7 @@ def add_ship_stage[S: ShipStateBase](g: Graph[S]) -> None:
     )
     g.wait(
         "ask_pr_decision",
-        ask=coding_waits.ask_pr_decision,
+        ask=ask_pr_decision,
         then=coding_waits.on_pr_decision,
     )
     g.step(

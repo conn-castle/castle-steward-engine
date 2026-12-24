@@ -37,6 +37,7 @@ from castle_steward_engine import (
     Wait,
     WaitGatekeeper,
     filter_for_skills,
+    waits,
 )
 
 
@@ -383,11 +384,25 @@ def add_code_stage[S: CodeStateBase](
         g.edge("simplify_pass", after_review)
 
 
+def ask_human_code_review(state: CodeState) -> waits.CodeReviewWait:
+    """Fetch the diff sizes the human code review wait displays, then build it."""
+    head = state.require_revision().head_sha
+    full_base = state.revisions[0].base_sha
+    diff_base = coding_waits.human_code_review_diff_base(state)
+    count, diff, _ = github.commit_delta(state.workdir, diff_base, head)
+    full_diff = (
+        diff if diff_base == full_base else github.diff_stats(state.workdir, full_base, head)
+    )
+    return coding_waits.ask_human_code_review(
+        state, coding_waits.GitSummary(commit_count=count, diff=diff, full_diff=full_diff)
+    )
+
+
 def add_human_code_review_stage[S: CodeState](g: Graph[S], *, after_human_review: str) -> None:
     g.step("human_review_gate", _step_human_review_gate)
     g.wait(
         "human_code_review",
-        ask=coding_waits.ask_human_code_review,
+        ask=ask_human_code_review,
         then=coding_waits.on_human_code_review,
     )
     g.agent(

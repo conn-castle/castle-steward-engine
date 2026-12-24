@@ -10,6 +10,7 @@ from typing import Any
 
 from jinja2 import Environment, StrictUndefined, Template
 
+from castle_steward_coding import markdown as md
 from castle_steward_coding import prompt_templates as tpl
 from castle_steward_coding.github import PrComment
 from castle_steward_coding.models import (
@@ -242,9 +243,9 @@ def resolve_pr_feedback_prompt(state: ShipStateBase) -> str:
         head=attempt.live_head,
         task=state.task_text,
         human_instructions=state.repair_instructions(),
-        blockers="\n".join(f"- {reason}" for reason in blockers),
-        failing_checks="\n".join(
-            f"- `{check.name}` — {check.detail or check.status}"
+        blockers=md.bullets(blockers),
+        failing_checks=md.bullets(
+            f"`{check.name}` — {check.detail or check.status}"
             for check in (readiness.checks if readiness else ())
             if check.required and check.status == "failed"
         ),

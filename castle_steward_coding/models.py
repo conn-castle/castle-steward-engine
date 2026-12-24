@@ -450,7 +450,7 @@ class RetryCounters(BaseModel):
 
     model_config = _STATE_MODEL_CONFIG
 
-    # Auto PR resolutions counted against max_auto_resolutions (human 'fix' grants 1 bounded turn)
+    # Automatic PR resolutions counted against max_auto_resolutions
     auto_resolutions: int = Field(default=0, ge=0)
     readiness_checks: int = Field(default=0, ge=0)  # Merge readiness bounces since start or Merge
 

@@ -199,12 +199,24 @@ def test_coding_import_boundaries() -> None:
         "state": {"roles", "stats", *stage_layers},
         "stats": {"config", "roles", *stage_layers},
         "roles": {"config", "state", "stats", *stage_layers},
+        "waits": {"_git_cli", "github_client", "worktree"},
         "ship": {"github_client"},
         **{name: {"github", "github_client"} for name in ("review", "tools", "single_agent")},
+    }
+    pure_wait_helpers = {
+        "git_ops": {"short_sha"},
+        "github": {
+            "DiffStats",
+            "PrComment",
+            "PrReadiness",
+            "feedback_keys",
+            "pending_check_reason",
+        },
     }
     for path in coding_files:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         engine_aliases: set[str] = set()
+        wait_git_aliases: dict[str, str] = {}
         for node in ast.walk(tree):
             if not isinstance(node, (ast.Import, ast.ImportFrom)):
                 continue
@@ -229,15 +241,35 @@ def test_coding_import_boundaries() -> None:
                     if top == "castle_steward_coding":
                         sibling = (sub or alias.name).split(".")[0]
                         assert sibling not in blocked.get(path.stem, set()), (path, sibling)
-                    if path.stem == "github":
+                        if path.stem == "waits":
+                            if isinstance(node, ast.ImportFrom):
+                                assert alias.name != "*", (path, mod)
+                                if not sub and alias.name in pure_wait_helpers:
+                                    wait_git_aliases[alias.asname or alias.name] = alias.name
+                                elif sibling in pure_wait_helpers:
+                                    assert (
+                                        sub == sibling and alias.name in pure_wait_helpers[sub]
+                                    ), (
+                                        path,
+                                        f"{mod}.{alias.name}",
+                                    )
+                            elif not sub:
+                                pkg = alias.asname or alias.name
+                                for target in pure_wait_helpers:
+                                    wait_git_aliases[f"{pkg}.{target}"] = target
+                            elif sibling in pure_wait_helpers:
+                                assert sub == sibling, (path, mod)
+                                wait_git_aliases[alias.asname or alias.name] = sibling
+                    if path.stem in {"github", "waits"}:
                         assert top != "subprocess", path
         for node in ast.walk(tree):
-            if (
-                isinstance(node, ast.Attribute)
-                and isinstance(node.value, ast.Name)
-                and node.value.id in engine_aliases
-            ):
+            if not isinstance(node, ast.Attribute):
+                continue
+            if isinstance(node.value, ast.Name) and node.value.id in engine_aliases:
                 assert not node.attr.startswith("_"), (path, ast.unparse(node))
+            # Wait builders take already-fetched data: no live Git or GitHub calls.
+            if (git_mod := wait_git_aliases.get(ast.unparse(node.value))) is not None:
+                assert node.attr in pure_wait_helpers[git_mod], (path, ast.unparse(node))
 
 
 def test_prompt_template_context_matches_render_calls() -> None:

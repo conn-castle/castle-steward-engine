@@ -7,13 +7,11 @@ agent's submission).
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable, Sequence
-from pathlib import Path
+from collections.abc import Sequence
 from typing import Any
 
-from pydantic import AnyHttpUrl
-
 from castle_steward_coding import git_ops, github, models, routing, tools
+from castle_steward_coding import markdown as md
 from castle_steward_coding.state import (
     CodeState,
     CodeStateBase,
@@ -21,7 +19,7 @@ from castle_steward_coding.state import (
     WorkflowState,
     replace_latest_revision,
 )
-from castle_steward_engine import AgentSpec, DetailSection, NodeSummary, waits
+from castle_steward_engine import AgentSpec, DetailSection, NodeSummary
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +34,7 @@ def _sha(sha: str) -> str:
 
 
 def _diff(diff: github.DiffStats) -> str:
-    return f"`{_plural(diff.files, 'file')}, +{diff.added} / -{diff.deleted}`"
+    return f"`{md.plural(diff.files, 'file')}, +{diff.added} / -{diff.deleted}`"
 
 
 def _changes(
@@ -58,36 +56,29 @@ def _count(count: int, noun: str) -> str | None:
     return f"{count} {noun}" if count else None
 
 
-def _plural(count: int, noun: str) -> str:
-    return f"{count} {noun}{'' if abs(count) == 1 else 's'}"
-
-
 def _agent(spec: AgentSpec, profile: str | None = None) -> str:
     label = " ".join(filter(None, (spec.model or spec.agent, spec.reasoning_effort)))
     return f"{profile} ({label})" if profile else label
 
 
-def _bullets(items: Iterable[str]) -> str:
-    return "\n".join("- " + item.replace("\n", "\n  ") for item in items)
-
-
 def _section(label: str, items: Sequence[str]) -> DetailSection | None:
-    return DetailSection(label=f"{label} ({len(items)})", body=_bullets(items)) if items else None
+    return DetailSection(label=f"{label} ({len(items)})", body=md.bullets(items)) if items else None
 
 
 def _reasons(label: str, reasons: Sequence[str]) -> dict[str, Any]:
     """Show up to two reasons inline; collapse a longer list."""
     if len(reasons) > 2:
         return {"details": _section(label, reasons)}
-    return {"body": _bullets(reasons) or None}
+    return {"body": md.bullets(reasons) or None}
 
 
 def _pr_summary(url: str | None, label: str, *parts: str | None, **fields: Any) -> NodeSummary:
     """Summarize with the PR as a link when its URL is known, else as headline text."""
     # `Link.url` accepts nothing else, and a malformed URL must not cost the node its summary.
-    if not url or not url.startswith(("http://", "https://")):
+    link = md.http_link(url, label)
+    if link is None:
         return _summary(*parts, label, **fields)
-    return _summary(*parts, links=(waits.Link(url=AnyHttpUrl(url), label=label),), **fields)
+    return _summary(*parts, links=(link,), **fields)
 
 
 def _dispositions(
@@ -295,7 +286,7 @@ def check_readiness(state: ShipStateBase, update: dict[str, Any]) -> NodeSummary
         pr.url,
         f"PR #{readiness.pr_number}",
         f"**{status}**",
-        _plural(open_comments, "open comment") if open_comments else None,
+        md.plural(open_comments, "open comment") if open_comments else None,
         **({} if settled else _reasons("Readiness reasons", readiness.reasons)),
     )
 
@@ -304,7 +295,7 @@ def refresh_pr_comments(state: ShipStateBase, update: dict[str, Any]) -> NodeSum
     live_head = update["pr"].current.live_head
     open_comments = len(state.open_pr_comments(update["pr_comments"]))
     return _summary(
-        _plural(open_comments, "open comment"),
+        md.plural(open_comments, "open comment"),
         f"**PR head changed** to {_sha(live_head)}"
         if live_head != state.require_pr().current.live_head
         else None,
@@ -323,8 +314,7 @@ def confirm_pr_ready(_state: ShipStateBase, update: dict[str, Any]) -> NodeSumma
 
 
 def merge_gate(state: ShipStateBase, result: tools.MergeGateDecision) -> NodeSummary:
-    ref = state.require_pr().current.context_ref
-    context = waits.Artifact(name=Path(ref).name, label="Merge gate context") if ref else None
+    context = md.merge_gate_context(state.require_pr().current.context_ref)
     return _summary(
         f"**{result.decision.replace('_', ' ')}**",
         body=result.reason,
@@ -362,7 +352,7 @@ def merge_exact_head(_state: ShipStateBase, update: dict[str, Any]) -> NodeSumma
 
 def verify_merge(_state: ShipStateBase, update: dict[str, Any]) -> NodeSummary:
     pr: models.PullRequest = update["pr"]
-    commits = _plural(update["commit_count"], "commit")
+    commits = md.plural(update["commit_count"], "commit")
     return _pr_summary(pr.url, f"PR #{pr.number} merged", _diff(update["final_diff"]), commits)
 
 

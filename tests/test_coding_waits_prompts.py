@@ -22,8 +22,11 @@ from castle_steward_coding import (
     RoleSkills,
     ShipInput,
     ShipState,
+    code,
     github,
+    markdown,
     prompt_templates,
+    ship,
     summaries,
 )
 from castle_steward_coding import waits as coding_waits
@@ -570,7 +573,7 @@ def test_ask_pr_decision_plain_english_summary_and_title(
     readiness = pr_readiness(repo, head, 42)
 
     def _ask(pr: PullRequest, **kw: Any) -> waits.QuestionsWait:
-        return coding_waits.ask_pr_decision(
+        return ship.ask_pr_decision(
             ShipState(input=ShipInput(checkout=repo, difficulty="low", pr_number=42), pr=pr, **kw)
         )
 
@@ -725,7 +728,7 @@ def test_ask_pr_decision_plain_english_summary_and_title(
         revisions=(CodeRevision(base_sha=auto_merge_sha, head_sha=new_head),),
         pr=PullRequest(number=42, attempts=(moved_att,)).update_current(readiness=missing),
     )
-    assert coding_waits.ask_pr_decision(job).meta == ("feat/delta-test → missing", new_head[:12])
+    assert ship.ask_pr_decision(job).meta == ("feat/delta-test → missing", new_head[:12])
 
     ci_r = moved_r.model_copy(
         update={
@@ -800,7 +803,7 @@ def test_coding_diff_and_human_code_review_diff_scopes(
             label=f"Diff {expected[:12]}..{local[:12]}",
         )
         assert coding_diff(state) == want
-        assert any(s.label == "1 commit" for s in coding_waits.ask_pr_decision(state).stats)
+        assert any(s.label == "1 commit" for s in ship.ask_pr_decision(state).stats)
 
     def _cs(**f: Any) -> CodeState:
         return CodeState(input=CodeInput(checkout=tmp_path, task="t"), **f)
@@ -819,7 +822,7 @@ def test_coding_diff_and_human_code_review_diff_scopes(
 
     b, h1, h2 = tracked, pushed, local
     s1 = _cs(worktree=wt, revisions=(CodeRevision(base_sha=b, head_sha=h1),))
-    w1 = coding_waits.ask_human_code_review(s1)
+    w1 = code.ask_human_code_review(s1)
     assert w1.diff == waits.CommitDiff(repo=wt, base=b, head=h1, label="Full Diff")
     assert w1.alternate_diff is None
     prior = HumanCodeReview(head_sha=h1, reply=waits.CodeReviewReply(approved=False, summary="fix"))
@@ -830,7 +833,7 @@ def test_coding_diff_and_human_code_review_diff_scopes(
             "human_code_reviews": (prior,),
         }
     )
-    w2 = coding_waits.ask_human_code_review(s2)
+    w2 = code.ask_human_code_review(s2)
     assert w2.diff == waits.CommitDiff(repo=wt, base=h1, head=h2, label="Since Last Round")
     assert w2.alternate_diff == waits.CommitDiff(repo=wt, base=b, head=h2, label="Full Diff")
     for review in (w1, w2):
@@ -840,5 +843,47 @@ def test_coding_diff_and_human_code_review_diff_scopes(
         s1.model_copy(update={"human_code_reviews": (prior,)}),
         s2.model_copy(update={"human_code_reviews": (prior.model_copy(update={"head_sha": b}),)}),
     ):
-        w = coding_waits.ask_human_code_review(st)
+        w = code.ask_human_code_review(st)
         assert w.diff.label == "Full Diff" and w.alternate_diff is None
+
+
+def test_wait_builders_use_fetched_git_data_and_human_fix_keeps_auto_budget(tmp_path: Path) -> None:
+    head, base, missing = "a" * 40, "b" * 40, tmp_path / "no-checkout"
+    diff = github.DiffStats(files=2, added=10, deleted=3)
+    review = coding_waits.ask_human_code_review(
+        CodeState(
+            input=CodeInput(checkout=missing, task="t"),
+            revisions=(CodeRevision(base_sha=base, head_sha=head),),
+        ),
+        coding_waits.GitSummary(commit_count=2, diff=diff, full_diff=diff),
+    )
+    assert review.context == "2 commits across the branch changed 2 files (`+10/-3`)."
+    assert review.meta == (head[:12], "Full diff: 2 files (+10/-3)")
+
+    state = ShipState(
+        input=ShipInput(checkout=missing, difficulty="low", pr_number=12),
+        setup=RunSetup(
+            config=CodingConfig(max_auto_resolutions=2), orchestrator=AgentSpec(agent="codex")
+        ),
+        pr=PullRequest.ship(None, number=12, head_sha=head).update_current(
+            readiness=make_readiness(12, head, ready=False, needs_update=True),
+            verdict=MergeGateDecision(decision="merge", reason="Looks good."),
+        ),
+    )
+    decision = coding_waits.ask_pr_decision(
+        state,
+        coding_waits.GitSummary(full_diff=diff, behind_base=(1, ((base[:12], "Main commit"),))),
+    )
+    assert decision.badge and decision.badge.label == "Ready to Merge"
+    assert decision.context and "Main commit" in decision.context
+    assert "Full diff: 2 files (+10/-3)" in decision.meta
+
+    assert state.can_auto_resolve()
+    fix = waits.QuestionsReply(answers=(waits.Answer(choice="fix", text="tighten"),))
+    update = coding_waits.on_pr_decision(state, fix)
+    assert update["retries"].auto_resolutions == 0
+    assert not state.model_copy(update={"pr_decisions": update["pr_decisions"]}).can_auto_resolve()
+
+    for bad_url in (None, "", "ftp://example.test", "https://", "http://bad host"):
+        assert markdown.http_link(bad_url, "PR #1") is None
+    assert markdown.http_link(" https://example.test/pr/1 ", "PR #1") is not None

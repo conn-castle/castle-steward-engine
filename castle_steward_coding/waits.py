@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
-from pathlib import Path
 
-from pydantic import AnyHttpUrl
+from pydantic import BaseModel, ConfigDict
 
 from castle_steward_coding import git_ops, github, models, prompts
+from castle_steward_coding import markdown as md
 from castle_steward_coding.state import (
     CodeAndShipState,
     CodeBaseStateUpdate,
@@ -18,28 +17,30 @@ from castle_steward_coding.state import (
     CodeStateUpdate,
     ShipStateBase,
     ShipStateUpdate,
-    WorkflowState,
     replace_latest_revision,
 )
 from castle_steward_engine import waits
 
-logger = logging.getLogger(__name__)
 
+class GitSummary(BaseModel):
+    """Git and GitHub data fetched before a wait is built; wait builders make no live calls."""
 
-def _plural(count: int, noun: str) -> str:
-    return f"{count} {noun}{'' if abs(count) == 1 else 's'}"
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    commit_count: int = 0
+    diff: github.DiffStats | None = None
+    subjects: tuple[tuple[str, str], ...] = ()
+    full_diff: github.DiffStats | None = None
+    behind_base: tuple[int, tuple[tuple[str, str], ...]] = (0, ())
 
 
 def _pr_subject(readiness: github.PrReadiness) -> waits.Link | None:
-    url = readiness.url.strip()
-    if not url.startswith(("http://", "https://")):
-        return None
     label = (
         f"PR #{readiness.pr_number}: {readiness.title}"
         if readiness.title
         else f"PR #{readiness.pr_number}"
     )
-    return waits.Link(url=AnyHttpUrl(url), label=label)
+    return md.http_link(readiness.url, label)
 
 
 def _pr_meta(readiness: github.PrReadiness) -> tuple[str, ...]:
@@ -55,14 +56,8 @@ def _pr_meta(readiness: github.PrReadiness) -> tuple[str, ...]:
 
 
 def _pr_links(attempt: models.PrAttempt) -> tuple[waits.Artifact, ...]:
-    if attempt.context_ref is None:
-        return ()
-    return (
-        waits.Artifact(
-            name=Path(attempt.context_ref).name,
-            label="Merge gate context",
-        ),
-    )
+    artifact = md.merge_gate_context(attempt.context_ref)
+    return (artifact,) if artifact is not None else ()
 
 
 def _pr_version(pr: models.PullRequest, readiness: github.PrReadiness) -> str:
@@ -86,11 +81,7 @@ def _format_finding_detail(item: models.FindingStatus) -> str:
     suffix = ""
     if item.disposition is not None:
         suffix = f" — {item.disposition}" + (f": {item.reason}" if item.reason else "")
-    body = f"**`{item.id}`** {item.text}{suffix}"
-    lines = body.splitlines()
-    if len(lines) <= 1:
-        return f"- {body}"
-    return "- " + "\n  ".join(lines)
+    return md.bullets([f"**`{item.id}`** {item.text}{suffix}"])
 
 
 def _detail_section(
@@ -149,84 +140,29 @@ def _format_check_names(names: Sequence[str], *, limit: int = 3) -> str:
     return ", ".join(shown[:-1]) + f", and {shown[-1]}"
 
 
-def _diff_stats(
-    state: WorkflowState, base: str | None, head: str, *, merge_base: bool = False
-) -> github.DiffStats | None:
-    if not base or not head:
-        return None
-    counts = git_ops.merge_base_diff_counts if merge_base else git_ops.diff_counts
-    try:
-        return github.DiffStats.from_counts(counts(state.workdir, base, head))
-    except git_ops.GitError as exc:
-        logger.warning("Could not compute diff %s..%s: %s", base[:12], head[:12], exc)
-        return None
-
-
 def _full_diff_meta(diff: github.DiffStats | None) -> tuple[str, ...]:
     if diff is None:
         return ()
-    return (f"Full diff: {_plural(diff.files, 'file')} (+{diff.added}/-{diff.deleted})",)
-
-
-def _commit_delta(
-    state: WorkflowState,
-    base: str | None,
-    head: str,
-    *,
-    pr_bases: Sequence[str] | None = None,
-    exclude_shas: Sequence[str] = (),
-    from_pr_base: bool = False,
-) -> tuple[int, github.DiffStats | None, tuple[tuple[str, str], ...]]:
-    if not head or not base or base == head:
-        return 0, None, ()
-    try:
-        bases = pr_bases or ()
-        has_merges = (
-            pr_bases is not None
-            and not from_pr_base
-            and git_ops.has_merges(state.workdir, base, head)
-        )
-        if has_merges and not bases:
-            logger.warning(
-                "Skipping commit delta %s..%s: merges present but no base ref exists locally",
-                base[:12],
-                head[:12],
-            )
-            return 0, None, ()
-        count, subjects = git_ops.list_commits(
-            state.workdir,
-            base,
-            head,
-            exclude_refs=set(bases) - {base},
-            exclude_shas=exclude_shas,
-        )
-        if count <= 0:
-            return 0, None, ()
-        diff = None if has_merges or from_pr_base else _diff_stats(state, base, head)
-        return count, diff, subjects
-    except git_ops.GitError as exc:
-        logger.warning("Could not compute commit delta %s..%s: %s", base[:12], head[:12], exc)
-        return 0, None, ()
+    return (f"Full diff: {md.plural(diff.files, 'file')} (+{diff.added}/-{diff.deleted})",)
 
 
 def _commits_detail(
     label: str,
     *,
-    baseline: str | None,
+    approved_at: str | None,
     head: str,
     total_count: int,
     diff: github.DiffStats | None,
     subjects: Sequence[tuple[str, str]],
-    approved_baseline: bool = False,
 ) -> waits.DetailSection | None:
     if not subjects:
         return None
     lines: list[str] = []
-    if baseline and approved_baseline:
-        base_short, head_short = git_ops.short_sha(baseline), git_ops.short_sha(head)
+    if approved_at:
+        base_short, head_short = git_ops.short_sha(approved_at), git_ops.short_sha(head)
         lines.append(f"Approved at `{base_short}`, now `{head_short}`")
     elif diff is not None:
-        lines.append(f"{_plural(diff.files, 'file')} (`+{diff.added}/-{diff.deleted}`)")
+        lines.append(f"{md.plural(diff.files, 'file')} (`+{diff.added}/-{diff.deleted}`)")
     lines.extend(f"- `{sha}` — {subject}" for sha, subject in subjects)
     if total_count > len(subjects):
         lines.append(f"- … and {total_count - len(subjects)} more")
@@ -234,14 +170,12 @@ def _commits_detail(
 
 
 def _behind_base_info(
-    state: ShipStateBase,
     readiness: github.PrReadiness,
+    git: GitSummary,
 ) -> tuple[str | None, waits.DetailSection | None]:
     if not readiness.needs_update:
         return None, None
-    total, commits = github.newer_base_commits(
-        state.workdir, readiness.head_sha, readiness.base_branch
-    )
+    total, commits = git.behind_base
     follow_up = (
         "If you approve, the Engine will update the branch, rerun CI, and merge once checks pass."
     )
@@ -250,15 +184,16 @@ def _behind_base_info(
         if total > len(commits):
             lines.append(f"- … and {total - len(commits)} more")
         summary = (
-            f"**`{readiness.base_branch}` moved ahead by {_plural(total, 'commit')}.** {follow_up}"
+            f"**`{readiness.base_branch}` moved ahead by {md.plural(total, 'commit')}.** "
+            f"{follow_up}"
         )
         return summary, _detail_section("Base commits", lines, count=total)
     if commits:
-        heading = f"**`{readiness.base_branch}` moved ahead by {_plural(total, 'commit')}**"
+        heading = f"**`{readiness.base_branch}` moved ahead by {md.plural(total, 'commit')}**"
         bullets = "\n".join(f"- `{sha}` — {subject}" for sha, subject in commits)
         return f"{heading}\n{bullets}\n\n{follow_up}", None
     lead = (
-        f"`{readiness.base_branch}` moved ahead by {_plural(total, 'commit')}."
+        f"`{readiness.base_branch}` moved ahead by {md.plural(total, 'commit')}."
         if total > 0
         else f"`{readiness.base_branch}` has newer commits."
     )
@@ -354,7 +289,7 @@ def ask_code_review_stuck(state: CodeStateBase) -> waits.QuestionsWait:
     remain_verb = "remains" if len(blocking) == 1 else "remain"
     summary = (
         f"Local review reached its {max_rounds}-round limit. "
-        f"**{_plural(len(blocking), 'blocking finding')} {remain_verb}**{reviewer_note}."
+        f"**{md.plural(len(blocking), 'blocking finding')} {remain_verb}**{reviewer_note}."
         if blocking
         else (
             f"Local review reached its {max_rounds}-round limit "
@@ -435,7 +370,17 @@ def on_code_review_stuck(state: CodeStateBase, reply: waits.QuestionsReply) -> C
     return update
 
 
-def ask_human_code_review(state: CodeState) -> waits.CodeReviewWait:
+def human_code_review_diff_base(state: CodeState) -> str:
+    """Return the base of the diff to review: the last reviewed head once commits follow it."""
+    head = state.require_revision().head_sha
+    full_base = state.revisions[0].base_sha
+    last_review = state.human_code_reviews[-1] if state.human_code_reviews else None
+    if last_review is None or last_review.head_sha in (head, full_base):
+        return full_base
+    return last_review.head_sha
+
+
+def ask_human_code_review(state: CodeState, git: GitSummary) -> waits.CodeReviewWait:
     """Request planned pre-PR human code review of the current diff or follow-up delta."""
     rev = state.require_revision()
     head = rev.head_sha
@@ -443,11 +388,7 @@ def ask_human_code_review(state: CodeState) -> waits.CodeReviewWait:
     last_review = state.human_code_reviews[-1] if state.human_code_reviews else None
     full_base = state.revisions[0].base_sha
     no_new_commits = last_review is not None and head == last_review.head_sha
-    diff_base = (
-        last_review.head_sha
-        if last_review is not None and not no_new_commits and last_review.head_sha != full_base
-        else full_base
-    )
+    diff_base = human_code_review_diff_base(state)
     has_delta = diff_base != full_base
     if last_review is None:
         question = "Review the code changes before opening a PR?"
@@ -457,15 +398,14 @@ def ask_human_code_review(state: CodeState) -> waits.CodeReviewWait:
         question = "Review the follow-up changes?"
 
     lines: list[str] = []
-    count, diff, _ = _commit_delta(state, diff_base, head)
-    full_diff = _diff_stats(state, full_base, head) if has_delta else diff
+    count, diff = git.commit_count, git.diff
     if no_new_commits:
         lines.append("No new commits since your previous review.")
     elif diff is not None:
         scope = "since your previous review" if has_delta else "across the branch"
         lines.append(
-            f"{_plural(count, 'commit')} {scope} changed "
-            f"{_plural(diff.files, 'file')} (`+{diff.added}/-{diff.deleted}`)."
+            f"{md.plural(count, 'commit')} {scope} changed "
+            f"{md.plural(diff.files, 'file')} (`+{diff.added}/-{diff.deleted}`)."
         )
     if last_review is not None and last_review.coder_summary is not None:
         lines.append(f"**Coder summary:** {last_review.coder_summary}")
@@ -483,9 +423,9 @@ def ask_human_code_review(state: CodeState) -> waits.CodeReviewWait:
     disagreed = state.disagreed_findings()
     stats: list[waits.WaitStat] = []
     if count:
-        stats.append(waits.WaitStat(label=_plural(count, "commit")))
+        stats.append(waits.WaitStat(label=md.plural(count, "commit")))
     if disagreed:
-        stats.append(waits.WaitStat(label=_plural(len(disagreed), "disagreement"), tone="info"))
+        stats.append(waits.WaitStat(label=md.plural(len(disagreed), "disagreement"), tone="info"))
     if deferred:
         stats.append(waits.WaitStat(label=f"{len(deferred)} deferred"))
     if unresolved:
@@ -528,7 +468,7 @@ def ask_human_code_review(state: CodeState) -> waits.CodeReviewWait:
         ),
         badge=waits.WaitBadge(label="Code Review", tone="input"),
         stats=tuple(stats),
-        meta=(head_short, *_full_diff_meta(full_diff)),
+        meta=(head_short, *_full_diff_meta(git.full_diff)),
         details=details,
         is_escalation=False,
         version=f"human-review:rev{state.revision}#{len(state.human_code_reviews) + 1}@{head}",
@@ -566,13 +506,13 @@ def ask_ci_wait(state: ShipStateBase) -> waits.QuestionsWait:
             tally = ""
             if failed_names:
                 tally = (
-                    f" ({_plural(passed, 'other check')} passed, "
-                    f"{_plural(len(failed_names), 'check')} failed)"
+                    f" ({md.plural(passed, 'other check')} passed, "
+                    f"{md.plural(len(failed_names), 'check')} failed)"
                     if passed
-                    else f" ({_plural(len(failed_names), 'check')} failed)"
+                    else f" ({md.plural(len(failed_names), 'check')} failed)"
                 )
             elif passed:
-                tally = f" ({_plural(passed, 'other check')} passed, 0 failed)"
+                tally = f" ({md.plural(passed, 'other check')} passed, 0 failed)"
             verb = "was" if len(pending_names) == 1 else "were"
             stopped = (
                 f"**Why it paused:** {_format_check_names(pending_names)} {verb} still running "
@@ -585,7 +525,7 @@ def ask_ci_wait(state: ShipStateBase) -> waits.QuestionsWait:
                 else (f" ({passed} passed, 0 failed)" if passed else "")
             )
             stopped = (
-                f"**Why it paused:** {_plural(len(pending_names), 'check')} were still running "
+                f"**Why it paused:** {md.plural(len(pending_names), 'check')} were still running "
                 f"{when_stopped}{count_tally}."
             )
     else:
@@ -593,8 +533,7 @@ def ask_ci_wait(state: ShipStateBase) -> waits.QuestionsWait:
 
     context_parts = [stopped]
     if readiness.blockers:
-        blocker_lines = "\n".join(f"- {b}" for b in readiness.blockers)
-        context_parts.append(f"**Also blocking merge**\n{blocker_lines}")
+        context_parts.append(f"**Also blocking merge**\n{md.bullets(readiness.blockers)}")
     next_step = (
         "Your earlier merge approval is preserved — continuing will merge once checks pass "
         "(if no new feedback arrives)."
@@ -658,7 +597,7 @@ def _blocked_bullets(
     failed_names = [c.name for c in readiness.checks if c.status == "failed" and c.required]
     if failed_names:
         suffix = (
-            f" after {_plural(state.pr_fix_rounds, 'automated repair attempt')}"
+            f" after {md.plural(state.pr_fix_rounds, 'automated repair attempt')}"
             if state.pr_fix_rounds > 0
             else ""
         )
@@ -674,7 +613,7 @@ def _blocked_bullets(
     open_req = state.open_required_pr_comments()
     if open_req:
         verb = "needs" if len(open_req) == 1 else "need"
-        bullets.append(f"{_plural(len(open_req), 'open review comment')} still {verb} a reply.")
+        bullets.append(f"{md.plural(len(open_req), 'open review comment')} still {verb} a reply.")
     if cause.kind == "readiness_changed":
         covered = {github.pending_check_reason(name, "PENDING") for name in pending_names}
         for detail in cause.details:
@@ -687,7 +626,7 @@ def _pause_reason_parts(bullets: Sequence[str], reason: str) -> list[str]:
     clean_reason = reason.strip()
     parts: list[str] = []
     if bullets:
-        parts.append("**Why it paused**\n" + "\n".join(f"- {b}" for b in bullets))
+        parts.append("**Why it paused**\n" + md.bullets(bullets))
         if clean_reason and clean_reason not in bullets:
             parts.append(clean_reason)
     elif clean_reason:
@@ -702,7 +641,6 @@ class _PrDecisionSpec:
     stats: tuple[waits.WaitStat, ...]
     context: str
     options: tuple[waits.Option, ...]
-    behind_detail: waits.DetailSection | None = None
 
 
 def _blocked_pr_decision(
@@ -715,18 +653,12 @@ def _blocked_pr_decision(
     badge = waits.WaitBadge(label="Blocked", tone="blocked")
     stats = _check_stats(readiness)
     if open_req:
-        stats.append(waits.WaitStat(label=_plural(len(open_req), "open comment"), tone="blocked"))
+        stats.append(waits.WaitStat(label=md.plural(len(open_req), "open comment"), tone="blocked"))
     bullets = _blocked_bullets(state, readiness, cause)
     verdict_reason = attempt.verdict.reason.strip() if attempt.verdict is not None else ""
     if not bullets and not verdict_reason:
         bullets.append(prompts.format_repair_cause(cause))
-    parts = _pause_reason_parts(bullets, verdict_reason)
-    behind_detail: waits.DetailSection | None = None
-    if readiness.eligible:
-        behind_text, behind_detail = _behind_base_info(state, readiness)
-        if behind_text:
-            parts.append(behind_text)
-    context = "\n\n".join(parts)
+    context = "\n\n".join(_pause_reason_parts(bullets, verdict_reason))
     if readiness.eligible:
         options = (
             waits.Option(
@@ -769,130 +701,116 @@ def _blocked_pr_decision(
         stats=tuple(stats),
         context=context,
         options=options,
-        behind_detail=behind_detail,
     )
 
 
-def _planned_pr_stats(
-    readiness: github.PrReadiness,
-    *,
-    needs_judgment: bool,
-    commit_count: int,
-    total_disagreed: int,
-    total_deferred: int,
-) -> list[waits.WaitStat]:
-    stats: list[waits.WaitStat] = []
-    if needs_judgment:
-        if total_disagreed:
-            stats.append(
-                waits.WaitStat(label=_plural(total_disagreed, "disagreement"), tone="info")
-            )
-        if total_deferred:
-            stats.append(waits.WaitStat(label=f"{total_deferred} deferred"))
-        if commit_count:
-            stats.append(waits.WaitStat(label=_plural(commit_count, "commit")))
-        if not stats:
-            stats.extend(_check_stats(readiness))
-        return stats
-    stats.extend(_check_stats(readiness))
-    if commit_count:
-        stats.append(waits.WaitStat(label=_plural(commit_count, "commit")))
-    return stats
+def _delta_since_approval(
+    prior_approval: models.PrDecisionRecord | None, git: GitSummary
+) -> list[str]:
+    if prior_approval is None or git.commit_count <= 0:
+        return []
+    if git.diff is None:
+        return [f"{md.plural(git.commit_count, 'new commit')} landed since approval."]
+    return [
+        f"{md.plural(git.commit_count, 'commit')} changed {md.plural(git.diff.files, 'file')} "
+        f"since approval (`+{git.diff.added}/-{git.diff.deleted}`)."
+    ]
 
 
-def _planned_pr_decision(
+def _approval_pr_decision(
+    badge: waits.WaitBadge,
+    stats: Sequence[waits.WaitStat],
+    parts: Sequence[str],
+    prior_approval: models.PrDecisionRecord | None,
+) -> _PrDecisionSpec:
+    return _PrDecisionSpec(
+        badge=badge,
+        prompt=(
+            "Approve merging the updated PR?"
+            if prior_approval is not None
+            else "Approve merging this PR?"
+        ),
+        stats=tuple(stats),
+        context="\n\n".join(parts),
+        options=(
+            waits.Option(
+                id=models.PrDecisionAction.MERGE,
+                label="Approve & merge PR",
+                note=waits.NotePolicy.NONE,
+            ),
+            waits.Option(
+                id=models.PrDecisionAction.FIX,
+                label="Send back to the coding agent (1 turn)",
+                note=waits.NotePolicy.REQUIRED,
+            ),
+            waits.Option(
+                id=models.PrDecisionAction.STOP,
+                label="Stop workflow",
+                note=waits.NotePolicy.NONE,
+            ),
+        ),
+    )
+
+
+def _judgment_pr_decision(
     state: ShipStateBase,
-    attempt: models.PrAttempt,
     readiness: github.PrReadiness,
+    reason: str,
+    git: GitSummary,
     *,
     prior_approval: models.PrDecisionRecord | None,
-    commit_count: int,
-    diff: github.DiffStats | None,
     disagreed_comments: Sequence[models.PrCommentStatus],
     deferred_comments: Sequence[models.PrCommentStatus],
     disagreed_findings: Sequence[models.FindingStatus],
     deferred_findings: Sequence[models.FindingStatus],
 ) -> _PrDecisionSpec:
-    verdict = attempt.verdict
-    assert verdict is not None
-    needs_judgment = verdict.decision == "request_human_approval"
-    badge = (
-        waits.WaitBadge(label="Needs Judgment", tone="input")
-        if needs_judgment
-        else waits.WaitBadge(label="Ready to Merge", tone="ready")
-    )
-    prompt = (
-        "Approve merging the updated PR?"
-        if prior_approval is not None
-        else "Approve merging this PR?"
-    )
-    stats = _planned_pr_stats(
-        readiness,
-        needs_judgment=needs_judgment,
-        commit_count=commit_count,
-        total_disagreed=len(disagreed_comments) + len(disagreed_findings),
-        total_deferred=len(deferred_comments) + len(deferred_findings),
-    )
-
+    total_disagreed = len(disagreed_comments) + len(disagreed_findings)
+    total_deferred = len(deferred_comments) + len(deferred_findings)
+    stats: list[waits.WaitStat] = []
+    if total_disagreed:
+        stats.append(waits.WaitStat(label=md.plural(total_disagreed, "disagreement"), tone="info"))
+    if total_deferred:
+        stats.append(waits.WaitStat(label=f"{total_deferred} deferred"))
+    if git.commit_count:
+        stats.append(waits.WaitStat(label=md.plural(git.commit_count, "commit")))
+    bullets = _delta_since_approval(prior_approval, git)
     fixed_comments = len(state.pr_comments_by_disposition("fixed"))
-    delta_line: str | None = None
-    if prior_approval is not None and commit_count > 0:
-        if diff is not None:
-            delta_line = (
-                f"{_plural(commit_count, 'commit')} changed {_plural(diff.files, 'file')} "
-                f"since approval (`+{diff.added}/-{diff.deleted}`)."
-            )
-        else:
-            delta_line = f"{_plural(commit_count, 'new commit')} landed since approval."
-    parts: list[str] = []
-    if needs_judgment:
-        bullets = [delta_line] if delta_line else []
-        comment_bits: list[str] = []
-        if fixed_comments:
-            comment_bits.append(f"{fixed_comments} fixed")
-        if disagreed_comments:
-            comment_bits.append(f"**{len(disagreed_comments)} disagreed**")
-        if deferred_comments:
-            comment_bits.append(f"{len(deferred_comments)} deferred")
-        if comment_bits:
-            bullets.append(f"Review comments: {', '.join(comment_bits)}.")
-        parts.extend(_pause_reason_parts(bullets, verdict.reason))
-    else:
-        if delta_line:
-            parts.append(delta_line)
-        parts.append(verdict.reason)
-    behind_text, behind_detail = _behind_base_info(state, readiness)
-    if behind_text:
-        parts.append(behind_text)
-    options = (
-        waits.Option(
-            id=models.PrDecisionAction.MERGE,
-            label="Approve & merge PR",
-            note=waits.NotePolicy.NONE,
-        ),
-        waits.Option(
-            id=models.PrDecisionAction.FIX,
-            label="Send back to the coding agent (1 turn)",
-            note=waits.NotePolicy.REQUIRED,
-        ),
-        waits.Option(
-            id=models.PrDecisionAction.STOP,
-            label="Stop workflow",
-            note=waits.NotePolicy.NONE,
-        ),
-    )
-    return _PrDecisionSpec(
-        badge=badge,
-        prompt=prompt,
-        stats=tuple(stats),
-        context="\n\n".join(parts),
-        options=options,
-        behind_detail=behind_detail,
+    comment_bits: list[str] = []
+    if fixed_comments:
+        comment_bits.append(f"{fixed_comments} fixed")
+    if disagreed_comments:
+        comment_bits.append(f"**{len(disagreed_comments)} disagreed**")
+    if deferred_comments:
+        comment_bits.append(f"{len(deferred_comments)} deferred")
+    if comment_bits:
+        bullets.append(f"Review comments: {', '.join(comment_bits)}.")
+    return _approval_pr_decision(
+        waits.WaitBadge(label="Needs Judgment", tone="input"),
+        stats or _check_stats(readiness),
+        _pause_reason_parts(bullets, reason),
+        prior_approval,
     )
 
 
-def ask_pr_decision(state: ShipStateBase) -> waits.QuestionsWait:
-    """Unified human PR checkpoint covering both planned merge approval and stuck escalations."""
+def _ready_pr_decision(
+    readiness: github.PrReadiness,
+    reason: str,
+    git: GitSummary,
+    prior_approval: models.PrDecisionRecord | None,
+) -> _PrDecisionSpec:
+    stats = _check_stats(readiness)
+    if git.commit_count:
+        stats.append(waits.WaitStat(label=md.plural(git.commit_count, "commit")))
+    return _approval_pr_decision(
+        waits.WaitBadge(label="Ready to Merge", tone="ready"),
+        stats,
+        [*_delta_since_approval(prior_approval, git), reason],
+        prior_approval,
+    )
+
+
+def ask_pr_decision(state: ShipStateBase, git: GitSummary) -> waits.QuestionsWait:
+    """Human PR checkpoint: a Blocked escalation, Needs Judgment, or Ready to Merge approval."""
     pr = state.require_pr()
     attempt = pr.current
     readiness = state.require_readiness()
@@ -907,42 +825,26 @@ def ask_pr_decision(state: ShipStateBase) -> waits.QuestionsWait:
     disagreed_comments = state.disagreed_pr_comments()
 
     prior_approval = state.prior_merge_approval(readiness)
-    fallback_base = (
-        state.revisions[0].base_sha
-        if isinstance(state, CodeAndShipState) and state.revisions
-        else None
-    )
-    delta_base = prior_approval.head_sha if prior_approval is not None else fallback_base
-    bases = tuple(github.pr_base_commits(state.workdir, readiness, pr.updates))
-    pr_base = bases[0] if bases else None
-    full_diff = _diff_stats(state, pr_base, readiness.head_sha, merge_base=True)
-    from_pr_base = prior_approval is None and pr_base is not None
-    commit_count, diff, subjects = _commit_delta(
-        state,
-        pr_base if from_pr_base else delta_base,
-        readiness.head_sha,
-        pr_bases=bases,
-        exclude_shas=tuple(u.head for u in pr.updates),
-        from_pr_base=from_pr_base,
-    )
-    if from_pr_base:
-        diff = full_diff
-
+    verdict = attempt.verdict
     if cause is not None:
         spec = _blocked_pr_decision(state, attempt, readiness, cause, open_req)
     else:
-        spec = _planned_pr_decision(
-            state,
-            attempt,
-            readiness,
-            prior_approval=prior_approval,
-            commit_count=commit_count,
-            diff=diff,
-            disagreed_comments=disagreed_comments,
-            deferred_comments=deferred_comments,
-            disagreed_findings=disagreed_findings,
-            deferred_findings=deferred_findings,
-        )
+        assert verdict is not None
+        if verdict.decision == "request_human_approval":
+            spec = _judgment_pr_decision(
+                state,
+                readiness,
+                verdict.reason,
+                git,
+                prior_approval=prior_approval,
+                disagreed_comments=disagreed_comments,
+                deferred_comments=deferred_comments,
+                disagreed_findings=disagreed_findings,
+                deferred_findings=deferred_findings,
+            )
+        else:
+            spec = _ready_pr_decision(readiness, verdict.reason, git, prior_approval)
+    behind_text, behind_detail = _behind_base_info(readiness, git)
 
     disagreement_lines = [
         *(_format_pr_comment(c) for c in disagreed_comments),
@@ -952,7 +854,7 @@ def ask_pr_decision(state: ShipStateBase) -> waits.QuestionsWait:
         *(_format_pr_comment(c) for c in deferred_comments),
         *(_format_finding_detail(f) for f in deferred_findings),
     ]
-    commit_label = "Commits" if commit_count != 1 else "Commit"
+    commit_label = "Commits" if git.commit_count != 1 else "Commit"
     details = tuple(
         d
         for d in (
@@ -968,15 +870,14 @@ def ask_pr_decision(state: ShipStateBase) -> waits.QuestionsWait:
                 [_format_open_pr_comment(c) for c in open_req],
                 count=len(open_req),
             ),
-            spec.behind_detail,
+            behind_detail,
             _commits_detail(
                 commit_label,
-                baseline=delta_base,
+                approved_at=prior_approval.head_sha if prior_approval is not None else None,
                 head=readiness.head_sha,
-                total_count=commit_count,
-                diff=diff,
-                subjects=subjects,
-                approved_baseline=prior_approval is not None,
+                total_count=git.commit_count,
+                diff=git.diff,
+                subjects=git.subjects,
             ),
             _checks_detail(readiness),
         )
@@ -990,12 +891,12 @@ def ask_pr_decision(state: ShipStateBase) -> waits.QuestionsWait:
                 options=spec.options,
             ),
         ),
-        context=spec.context,
+        context="\n\n".join(filter(None, (spec.context, behind_text))),
         links=_pr_links(attempt),
         badge=spec.badge,
         subject=subject,
         stats=spec.stats,
-        meta=_pr_meta(readiness) + _full_diff_meta(full_diff),
+        meta=_pr_meta(readiness) + _full_diff_meta(git.full_diff),
         details=details,
         is_escalation=cause is not None,
         version=_pr_version(pr, readiness),
@@ -1005,7 +906,6 @@ def ask_pr_decision(state: ShipStateBase) -> waits.QuestionsWait:
 def on_pr_decision(state: ShipStateBase, reply: waits.QuestionsReply) -> ShipStateUpdate:
     """Record the human PR decision and the exact snapshot it certified."""
     readiness = state.require_readiness()
-    cfg = state.require_config()
     answer = reply.answers[0]
     assert answer.choice is not None
     action = models.PrDecisionAction(answer.choice)
@@ -1023,11 +923,6 @@ def on_pr_decision(state: ShipStateBase, reply: waits.QuestionsReply) -> ShipSta
             )
         ]
     }
-    if action in (models.PrDecisionAction.MERGE, models.PrDecisionAction.WAIT):
+    if action is not models.PrDecisionAction.STOP:
         update["retries"] = models.validated_replace(state.retries, readiness_checks=0)
-    elif action is models.PrDecisionAction.FIX:
-        update["retries"] = models.RetryCounters(
-            auto_resolutions=max(cfg.max_auto_resolutions - 1, 0),
-            readiness_checks=0,
-        )
     return update

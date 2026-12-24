@@ -561,6 +561,13 @@ class ShipStateBase(WorkflowState):
             return last
         return None
 
+    def can_auto_resolve(self) -> bool:
+        """True while automatic PR resolution still has budget before any 1-turn human fix."""
+        return (
+            not any(d.action is PrDecisionAction.FIX for d in self.pr_decisions)
+            and self.retries.auto_resolutions < self.require_config().max_auto_resolutions
+        )
+
     def repair_instructions(self) -> str | None:
         fix = self.pending_fix()
         return fix.instructions if fix else None
