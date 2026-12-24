@@ -471,15 +471,24 @@ def test_supervisor_resume_concurrent_reply_pause_and_stop(
         ) as sup,
         ThreadPoolExecutor(max_workers=2) as pool,
     ):
-        # 1) Reply + poll during a failed resume still schedules the answered job on next poll.
+        # 1) Reply + poll during a failed resume still schedules the answered job on next poll,
+        # and a persistent DB error in the watcher waits instead of busy-looping.
         w_id = sup.engine.start("demo", {"name": "wait"}).job_id
         wait_id = sup.engine.run(w_id).pending_waits[0].wait_id
         entered, release = threading.Event(), threading.Event()
+        queue_failed = threading.Event()
+        queue_failures = 0
 
         def _failing_resume(_job_id: UUID) -> Any:
             entered.set()
             assert release.wait(timeout=5.0)
             raise RuntimeError("sqlite busy")
+
+        def _failing_advance_queues() -> bool:
+            nonlocal queue_failures
+            queue_failures += 1
+            queue_failed.set()
+            raise RuntimeError("queue down")
 
         with monkeypatch.context() as mp:
             mp.setattr(sup.engine, "resume", _failing_resume)
@@ -489,10 +498,14 @@ def test_supervisor_resume_concurrent_reply_pause_and_stop(
                 sup.reply(w_id, wait_id, {"answers": [{"text": "ok"}]})
                 sup.poll_once()
                 assert w_id not in spawned
+                mp.setattr(sup.store, "advance_queues", _failing_advance_queues)
             finally:
                 release.set()
                 with pytest.raises(RuntimeError, match="sqlite busy"):
                     res_fut.result(timeout=5.0)
+            assert queue_failed.wait(timeout=5.0)
+            time.sleep(0.1)
+            assert queue_failures == 1 and w_id not in spawned
         sup.poll_once()
         assert len(spawned[w_id]) == 1
 

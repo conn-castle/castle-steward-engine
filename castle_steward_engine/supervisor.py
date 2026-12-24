@@ -446,12 +446,12 @@ class Supervisor:
             needs_schedule = self._needs_poll
             if needs_schedule and not self._resuming:
                 self._needs_poll = False
-        finished = [job_id for job_id, handle in snapshot if self._reap_runner(job_id, handle)]
-
-        for job_id in finished:
-            self._finalize_if_abandoning(job_id)
-
         try:
+            finished = [job_id for job_id, handle in snapshot if self._reap_runner(job_id, handle)]
+
+            for job_id in finished:
+                self._finalize_if_abandoning(job_id)
+
             latest_event = self.store.latest_event_id()
             if (
                 self.store.advance_queues()
@@ -468,25 +468,28 @@ class Supervisor:
             raise
         self._sync_events_and_notify(force=bool(finished) or retired_drained)
 
-    def _wait_for_cycle(self) -> bool:
+    def _wait_for_cycle(self, *, after_error: bool = False) -> bool:
         with self._cond:
             if self._stopped:
                 return False
-            if self._needs_poll and not self._resuming:
+            if self._needs_poll and not self._resuming and not after_error:
                 return True
             timeout = (
                 self._poll_interval_seconds
-                if (self._active or self._retired)
+                if (self._active or self._retired or self._needs_poll)
                 else max(self._poll_interval_seconds, _IDLE_POLL_INTERVAL_SECONDS)
             )
             self._cond.wait(timeout=timeout)
             return not self._stopped
 
     def _watch_loop(self) -> None:
-        while self._wait_for_cycle():
+        after_error = False
+        while self._wait_for_cycle(after_error=after_error):
             try:
                 self.poll_once()
+                after_error = False
             except Exception:
+                after_error = True
                 logger.exception("Supervisor watcher cycle failed")
 
     def _spawn_and_inspect(self, job_id: UUID) -> JobStatus:
