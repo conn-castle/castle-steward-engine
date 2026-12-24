@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import random
-from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Collection, Mapping, Sequence
 from typing import Literal, cast
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from castle_steward_engine import (
     ON_BUDGET_PACE_RATIO,
@@ -43,7 +42,6 @@ class AgentProfiles(BaseModel):
     fable_high: AgentSpec = AgentSpec(agent="claude", model="fable", reasoning_effort="high")
     neon_high: AgentSpec = AgentSpec(agent="antigravity", model="gemini-4-neon-high")
     neon_xhigh: AgentSpec = AgentSpec(agent="antigravity", model="gemini-4-neon-xhigh")
-    hydrogen_xhigh: AgentSpec = AgentSpec(agent="antigravity", model="gemini-4-hydrogen-xhigh")
     muse: AgentSpec = AgentSpec(agent="muse", model="muse-wonder-1.0", reasoning_effort="high")
 
     def entry(self, name: str) -> ProfileEntry:
@@ -54,55 +52,32 @@ class AgentProfiles(BaseModel):
 
 
 class RoutingPolicy(BaseModel):
-    """Checkpointed routing profiles and burn-rate thresholds."""
+    """Checkpointed agent profiles for coding workflows."""
 
     model_config = _ROUTING_MODEL_CONFIG
 
     profiles: AgentProfiles = Field(default_factory=AgentProfiles)
-    medium_codex_max_ratio: float = Field(default=1.2, gt=0.0, allow_inf_nan=False)
-    high_opus_max_ratio: float = Field(
-        default=0.5,
-        gt=0.0,
-        allow_inf_nan=False,
-        # Drop the old name once jobs checkpointed with the Fable gate have drained.
-        validation_alias=AliasChoices("high_opus_max_ratio", "high_fable_max_ratio"),
-    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _load_saved_policy(cls, value: object) -> object:
+        """Remove once jobs saved before per-choice pace limits have drained."""
+        if not isinstance(value, dict):
+            return value
+        policy = value.copy()
+        for key in ("medium_codex_max_ratio", "high_fable_max_ratio", "high_opus_max_ratio"):
+            policy.pop(key, None)
+        profiles = policy.get("profiles")
+        if isinstance(profiles, dict) and "hydrogen_xhigh" in profiles:
+            policy["profiles"] = {k: v for k, v in profiles.items() if k != "hydrogen_xhigh"}
+        return policy
 
 
-@dataclass(frozen=True, slots=True)
-class _CoderRule:
-    """Declarative coder priority order and pace-ratio gates for one difficulty."""
-
-    order: tuple[str, ...]
-    primary_max_ratio: Callable[[RoutingPolicy], float]
-    spill_max_ratio: float | None
-    retry_over_budget: bool
-    primary_strict: bool = False
-    primary_allow_unknown: bool = True
-
-
-# Single source of truth for role assignments and pace-ratio gates.
-_CODER_RULES: dict[Difficulty, _CoderRule] = {
-    "low": _CoderRule(
-        order=("astra_medium", "opus_high", "neon_high"),
-        primary_max_ratio=lambda _: ON_BUDGET_PACE_RATIO,
-        spill_max_ratio=ON_BUDGET_PACE_RATIO,
-        retry_over_budget=True,
-    ),
-    "medium": _CoderRule(
-        order=("astra_medium", "opus_high", "hydrogen_xhigh"),
-        primary_max_ratio=lambda p: p.medium_codex_max_ratio,
-        spill_max_ratio=ON_BUDGET_PACE_RATIO,
-        retry_over_budget=True,
-    ),
-    "high": _CoderRule(
-        order=("opus_xhigh", "neon_xhigh", "astra_high"),
-        primary_max_ratio=lambda p: p.high_opus_max_ratio,
-        primary_strict=True,
-        primary_allow_unknown=False,
-        spill_max_ratio=None,
-        retry_over_budget=False,
-    ),
+_STANDARD_CODERS = (("astra_medium", 1.2), ("opus_high", 1.0), ("neon_high", 1.0))
+_CODER_RULES: dict[Difficulty, tuple[tuple[str, float], ...]] = {
+    "low": _STANDARD_CODERS,
+    "medium": _STANDARD_CODERS,
+    "high": (("opus_xhigh", 1.0), ("neon_xhigh", 1.0), ("astra_high", 1.2)),
 }
 _TOP_TIER_REVIEWERS: tuple[str, ...] = ("astra_medium", "opus_high", "neon_high")
 _SECONDARY_REVIEWERS: tuple[str, ...] = ("muse",)
@@ -160,40 +135,6 @@ class ReassignmentResult(BaseModel):
     dropped_profiles: tuple[NonBlankStr, ...] = ()
 
 
-@dataclass(frozen=True, slots=True)
-class _CoderStep:
-    profile: str
-    spec: AgentSpec
-    max_ratio: float | None = None
-    strict: bool = False
-    allow_unknown: bool = True
-
-
-def _coder_steps(difficulty: Difficulty, policy: RoutingPolicy) -> tuple[_CoderStep, ...]:
-    rule = _CODER_RULES[difficulty]
-    p = policy.profiles
-    primary, *rest = rule.order
-    steps: list[_CoderStep] = [
-        _CoderStep(
-            *p.entry(primary),
-            max_ratio=rule.primary_max_ratio(policy),
-            strict=rule.primary_strict,
-            allow_unknown=rule.primary_allow_unknown,
-        ),
-        *(
-            _CoderStep(
-                *p.entry(name),
-                max_ratio=rule.spill_max_ratio,
-                allow_unknown=rule.spill_max_ratio is None,
-            )
-            for name in rest
-        ),
-    ]
-    if rule.retry_over_budget:
-        steps.extend(_CoderStep(*p.entry(name)) for name in rule.order)
-    return tuple(steps)
-
-
 def _has_pricing(spec: AgentSpec, available: Mapping[str, AvailableAgent]) -> bool:
     agent = available.get(spec.agent)
     if agent is None:
@@ -212,34 +153,36 @@ def _priced_profiles(
     )
 
 
-def _is_step_eligible(
-    step: _CoderStep,
-    available: Mapping[str, AvailableAgent],
-    quota: QuotaSnapshot,
-) -> bool:
-    if not is_usable(step.spec, available, quota) or not _has_pricing(step.spec, available):
-        return False
-    if step.max_ratio is None:
-        return True
-    ratio = quota.for_spec(step.spec).pace_ratio
-    if ratio is None:
-        return step.allow_unknown
-    return ratio < step.max_ratio if step.strict else ratio <= step.max_ratio
-
-
 def select_coder(
     *,
     difficulty: Difficulty,
     policy: RoutingPolicy,
     available: Mapping[str, AvailableAgent],
     quota: QuotaSnapshot,
+    rng: random.Random | None = None,
 ) -> ProfileEntry:
     """Select the coder profile and resolved `AgentSpec`."""
-    steps = _coder_steps(difficulty, policy)
-    for step in steps:
-        if _is_step_eligible(step, available, quota):
-            return step.profile, resolve_agent(step.spec, available)
-    tried = ", ".join(dict.fromkeys(step.profile for step in steps))
+    rules = _CODER_RULES[difficulty]
+    known: list[ProfileEntry] = []
+    unknown: list[ProfileEntry] = []
+    for index, (name, limit) in enumerate(rules):
+        spec = policy.profiles.entry(name)[1]
+        if not is_usable(spec, available, quota) or not _has_pricing(spec, available):
+            continue
+        ratio = quota.for_spec(spec).pace_ratio
+        if ratio is None:
+            if difficulty != "high" and index == 0:
+                return name, resolve_agent(spec, available)
+            unknown.append((name, spec))
+        elif ratio <= limit:
+            return name, resolve_agent(spec, available)
+        else:
+            known.append((name, spec))
+
+    candidates = known if difficulty == "high" and known else known + unknown
+    if pick := lowest_ratio(candidates, available=available, quota=quota, rng=rng):
+        return pick[0], resolve_agent(pick[1], available)
+    tried = ", ".join(name for name, _ in rules)
     raise ValueError(f"No usable coder available for {difficulty} task (tried {tried})")
 
 
@@ -454,6 +397,7 @@ def assign_agents(
             policy=policy,
             available=coder_available,
             quota=quota,
+            rng=rng,
         )
         simplifier_profile, simplifier = (
             select_simplifier(
