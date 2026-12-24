@@ -1,12 +1,17 @@
+import { SSE_TYPES } from "./format";
 import type {
+  AddDeviceRequest,
   CodingWorkflowStats,
+  DeviceRecord,
   DiscoveredPeer,
   EvaluationStats,
   HealthResponse,
   JobStats,
   JobStatus,
   JobSummary,
+  OpenReviewRequest,
   OpenWait,
+  ReplyRequest,
   RunEvent,
   WorkflowDescription,
 } from "./types";
@@ -15,7 +20,7 @@ export interface ApiError extends Error {
   status?: number;
 }
 
-export async function api<T = unknown>(
+async function api<T = unknown>(
   method: string,
   path: string,
   body?: unknown,
@@ -148,6 +153,70 @@ export async function fetchJobDetail(
   return api<JobStatus>("GET", `/api/jobs/${jobId}`, undefined, baseUrl, signal);
 }
 
+export async function fetchJobArtifact(
+  baseUrl: string,
+  jobId: string,
+  name: string,
+): Promise<string> {
+  const res = await fetch(`${baseUrl}/api/jobs/${jobId}/artifacts/${encodeURIComponent(name)}`);
+  const text = await res.text();
+  if (res.ok) return text;
+  let msg = `${res.status} ${res.statusText}`;
+  try {
+    msg = (JSON.parse(text) as { message?: string }).message || msg;
+  } catch {
+    /* ignore */
+  }
+  throw new Error(msg);
+}
+
+export function controlJob(
+  baseUrl: string,
+  jobId: string,
+  action: "pause" | "resume" | "abandon",
+): Promise<JobStatus> {
+  return api<JobStatus>("POST", `/api/jobs/${jobId}/${action}`, undefined, baseUrl);
+}
+
+export function replyToWait(
+  baseUrl: string,
+  jobId: string,
+  waitId: string,
+  payload: ReplyRequest,
+): Promise<JobStatus> {
+  return api<JobStatus>(
+    "POST",
+    `/api/jobs/${jobId}/waits/${encodeURIComponent(waitId)}/reply`,
+    payload,
+    baseUrl,
+  );
+}
+
+async function openLauncher(label: string, path: string, body: unknown, baseUrl: string) {
+  const res = await api<{ url?: string }>("POST", path, body, baseUrl);
+  const href = safeHref(res.url);
+  if (!href) throw new Error(`${label} launcher returned an invalid URL`);
+  return href;
+}
+
+export function openJobDiff(baseUrl: string, jobId: string): Promise<string> {
+  return openLauncher("Diff", `/api/jobs/${jobId}/open-diff`, undefined, baseUrl);
+}
+
+export function openWaitReview(
+  baseUrl: string,
+  jobId: string,
+  waitId: string,
+  alternate: boolean,
+): Promise<string> {
+  return openLauncher(
+    "Review",
+    `/api/jobs/${jobId}/waits/${encodeURIComponent(waitId)}/open-review`,
+    { alternate } satisfies OpenReviewRequest,
+    baseUrl,
+  );
+}
+
 export async function fetchStats(
   baseUrl: string,
   filters: { group: string | null; since: string | null },
@@ -231,6 +300,52 @@ export function parseCodingStats(raw: unknown): CodingWorkflowStats | null {
 export async function fetchDiscoverPeers(): Promise<DiscoveredPeer[]> {
   const res = await api<{ peers?: DiscoveredPeer[] }>("GET", "/api/devices/discover");
   return res.peers || [];
+}
+
+export async function fetchDevices(): Promise<{ selfName: string; devices: DeviceRecord[] }> {
+  const res = await api<{ self?: { name?: string }; devices?: DeviceRecord[] }>(
+    "GET",
+    "/api/devices",
+  );
+  return { selfName: res.self?.name || "This device", devices: res.devices || [] };
+}
+
+export function addDevice(payload: AddDeviceRequest): Promise<DeviceRecord> {
+  return api<DeviceRecord>("POST", "/api/devices", payload);
+}
+
+export async function removeDevice(deviceId: string): Promise<void> {
+  await api("DELETE", `/api/devices/${encodeURIComponent(deviceId)}`);
+}
+
+export interface DeviceEventHandlers {
+  onOpen: () => void;
+  onError: (closed: boolean) => void;
+  onReady: () => void;
+  onReset: () => void;
+  onEvent: (event: RunEvent) => void;
+  onParseError: () => void;
+}
+
+export function subscribeDeviceEvents(baseUrl: string, handlers: DeviceEventHandlers): () => void {
+  const es = new EventSource(`${baseUrl}/api/events`);
+  es.onopen = handlers.onOpen;
+  es.onerror = () => handlers.onError(es.readyState === EventSource.CLOSED);
+  es.addEventListener("ready", handlers.onReady);
+  es.addEventListener("reset", handlers.onReset);
+  for (const type of SSE_TYPES) {
+    es.addEventListener(type, (msg) => {
+      let event: RunEvent;
+      try {
+        event = JSON.parse((msg as MessageEvent).data) as RunEvent;
+      } catch {
+        handlers.onParseError();
+        return;
+      }
+      handlers.onEvent(event);
+    });
+  }
+  return () => es.close();
 }
 
 export function mergeEvents(existing: RunEvent[], incoming: RunEvent[], jobId: string): RunEvent[] {

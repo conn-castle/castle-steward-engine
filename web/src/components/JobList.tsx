@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { formatAge, isPlainLeftClick, jobHash, jobTitle, shortId, SORT_LABELS } from "../format";
 import type { DeviceInfo, GroupTab, JobWithDevice, SortBy } from "../view-types";
 import { PhasePill, StatsIcon, WarnIcon } from "./Shared";
@@ -15,7 +15,6 @@ export function JobList({
   scope,
   groupTab,
   sortBy,
-  sortOpen,
   filteredDevice,
   anyTruncated,
   selectedDeviceId,
@@ -23,8 +22,6 @@ export function JobList({
   statsOpen,
   onToggleStats,
   onSelectGroupTab,
-  onToggleSortOpen,
-  onCloseSort,
   onSelectSort,
   onSelectJob,
 }: {
@@ -33,7 +30,6 @@ export function JobList({
   scope: string;
   groupTab: GroupTab;
   sortBy: SortBy;
-  sortOpen: boolean;
   filteredDevice: DeviceInfo | null;
   anyTruncated: boolean;
   selectedDeviceId: string | null;
@@ -41,23 +37,29 @@ export function JobList({
   statsOpen: boolean;
   onToggleStats: () => void;
   onSelectGroupTab: (tab: GroupTab) => void;
-  onToggleSortOpen: () => void;
-  onCloseSort: () => void;
   onSelectSort: (sort: SortBy) => void;
   onSelectJob: (deviceId: string, jobId: string) => void;
 }) {
+  const [sortOpen, setSortOpen] = useState(false);
   const selectRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!sortOpen) return;
     const onDocClick = (e: MouseEvent) => {
       if (selectRef.current && !selectRef.current.contains(e.target as Node)) {
-        onCloseSort();
+        setSortOpen(false);
       }
     };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setSortOpen(false);
+    };
     document.addEventListener("click", onDocClick);
-    return () => document.removeEventListener("click", onDocClick);
-  }, [sortOpen, onCloseSort]);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("click", onDocClick);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [sortOpen]);
 
   const isGroup = scope.startsWith("group:");
   const baseHeading = SCOPE_HEADINGS[scope] || scope.slice(6);
@@ -108,7 +110,7 @@ export function JobList({
               aria-expanded={sortOpen}
               onClick={(e) => {
                 e.stopPropagation();
-                onToggleSortOpen();
+                setSortOpen((v) => !v);
               }}
             >
               <span>{SORT_LABELS[sortBy]}</span>
@@ -124,7 +126,7 @@ export function JobList({
                   aria-selected={sortBy === k}
                   onClick={() => {
                     onSelectSort(k);
-                    onCloseSort();
+                    setSortOpen(false);
                   }}
                 >
                   {lbl}

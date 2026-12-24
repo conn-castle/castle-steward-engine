@@ -21,6 +21,8 @@ export const NON_ABANDONABLE = new Set(["completed", "abandoned", "abandoning"])
 export const NEEDS_ATTENTION = new Set<Phase>(["waiting", "failed"]);
 export const NON_REPLYABLE = new Set<Phase>(["completed", "abandoned", "abandoning", "failed"]);
 
+export const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
 export function getReplyableWaits(job: JobStatus | null): PendingWait[] {
   return job && !NON_REPLYABLE.has(job.phase)
     ? (job.pending_waits || []).filter((wait) => !wait.answered)
