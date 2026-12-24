@@ -491,18 +491,36 @@ def test_stats_batches_activity_and_reuses_job_summaries(
         assert "workflow stats unavailable" in caplog.text
         assert rows[ids[1]].workflow_stats == {"n": 1}
 
-        # Verify large histories are processed and released in bounded batches.
+        # Verify large histories are processed in bounded batches and previous payloads are freed
+        # before the next batch is fetched.
+        import weakref
+
+        class _TrackedPayload(str):
+            __slots__ = ("__weakref__",)
+
         batch_sizes: list[int] = []
+        prior_refs: list[weakref.ref[str]] = []
         orig_payloads = store.event_payloads_for_jobs
 
         def _track_batches(job_ids: Any, *, types: Any) -> dict[Any, list[str]]:
+            assert all(ref() is None for ref in prior_refs)
+            prior_refs.clear()
             batch_sizes.append(len(job_ids))
-            return orig_payloads(job_ids, types=types)
+            tracked: dict[Any, list[str]] = {}
+            for jid, payloads in orig_payloads(job_ids, types=types).items():
+                wrapped: list[str] = []
+                for payload in payloads:
+                    item = _TrackedPayload(payload)
+                    prior_refs.append(weakref.ref(item))
+                    wrapped.append(item)
+                tracked[jid] = wrapped
+            return tracked
 
         monkeypatch.setattr(engine_mod, "_STATS_BATCH_SIZE", 4)
         monkeypatch.setattr(store, "event_payloads_for_jobs", _track_batches)
         batched_rows = {row.job_id: row for row in engine.stats()}
         assert batch_sizes == [4, 4, 2]
+        assert prior_refs and all(ref() is None for ref in prior_refs)
         assert batched_rows.keys() == rows.keys()
         assert batched_rows[ids[1]].workflow_stats == {"n": 1}
 

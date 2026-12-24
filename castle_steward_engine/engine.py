@@ -946,16 +946,17 @@ class Engine:
             job_ids = [job.job_id for job, _ in batch]
             evaluations = self.store.list_evaluations(job_ids)
             events = self.store.event_payloads_for_jobs(job_ids, types=ACTIVITY_EVENT_TYPES)
-            rows.extend(
-                derive_job_stats(
-                    job,
-                    map(parse_run_event, events.get(job.job_id, ())),
-                    now=now,
-                    workflow_stats=self._workflow_stats(record),
-                    evaluations=evaluations.get(job.job_id),
+            for job, record in batch:
+                rows.append(
+                    derive_job_stats(
+                        job,
+                        map(parse_run_event, events.pop(job.job_id, ())),
+                        now=now,
+                        workflow_stats=self._workflow_stats(record),
+                        evaluations=evaluations.pop(job.job_id, None),
+                    )
                 )
-                for job, record in batch
-            )
+            del events, evaluations
         return rows
 
     def check_active_jobs(self) -> CheckResult:
