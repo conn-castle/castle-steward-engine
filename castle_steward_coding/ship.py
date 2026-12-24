@@ -170,7 +170,10 @@ def _step_check_readiness(state: models.ShipStateBase, job: JobInfo) -> dict[str
 
 
 def _step_confirm_pr_ready(state: models.ShipStateBase, job: JobInfo) -> dict[str, Any]:
-    """Take one fresh PR snapshot after `merge_gate` approves, before asking the human."""
+    """Take one fresh PR snapshot after `merge_gate` finishes, before asking the human.
+
+    A blocker the gate already saw goes to the human. Anything new goes back to the gate.
+    """
     pr = _pr(state)
     gated = _readiness(state)
     with _retry.stop_check.set(job.check_stop):
@@ -182,13 +185,14 @@ def _step_confirm_pr_ready(state: models.ShipStateBase, job: JobInfo) -> dict[st
     new_feedback = not frozenset(github.feedback_keys(state.pr_comments)).issuperset(
         github.feedback_keys(comments)
     )
-    if not live.eligible or new_feedback:
+    newly_blocked = live.head_sha != gated.head_sha or (gated.eligible and not live.eligible)
+    if newly_blocked or new_feedback:
         reasons = (
             *(live.reasons if not live.eligible else ()),
             *(("PR feedback changed since merge gate",) if new_feedback else ()),
         )
         return _merge_blocked(state, pr, reasons, comments=comments)
-    return {"pr_comments": comments}
+    return {"pr": pr.update_current(readiness=live), "pr_comments": comments}
 
 
 def _step_refresh_pr_comments(state: models.ShipStateBase, job: JobInfo) -> dict[str, Any]:
@@ -344,26 +348,30 @@ def _route_merge_gate(state: models.ShipStateBase) -> str:
     attempt = _pr(state).current
     cfg = setup_of(state).config
     assert attempt.verdict is not None
+    decision = attempt.verdict.decision
     ready = bool(attempt.readiness and attempt.readiness.eligible)
-    if attempt.verdict.decision == "escalate":
+    if decision == "escalate":
         return "ask"
-    if (
-        attempt.verdict.decision == "request_changes"
-        or not ready
-        or state.open_required_pr_comments()
-    ):
+    # The human must get this request even when the PR is blocked.
+    if decision == "request_human_approval":
+        return "confirm"
+    if decision == "request_changes" or not ready or state.open_required_pr_comments():
         return "resolve" if state.retries.auto_resolutions < cfg.max_auto_resolutions else "ask"
-    if attempt.verdict.decision == "merge" and cfg.allow_unattended_merge:
+    if decision == "merge" and cfg.allow_unattended_merge:
         return "merge"
     return "confirm"
 
 
 def _route_confirm_pr_ready(state: models.ShipStateBase) -> str:
     cfg = setup_of(state).config
-    if _pr(state).current.merge is None:
+    attempt = _pr(state).current
+    assert attempt.verdict is not None
+    if attempt.merge is None:
         return "ask"
     if state.retries.readiness_checks > cfg.max_readiness_retries:
         return "ask"
+    if attempt.verdict.decision == "request_human_approval":
+        return "check"
     if state.open_required_pr_comments():
         return "refresh" if state.retries.auto_resolutions < cfg.max_auto_resolutions else "ask"
     return "check"

@@ -199,9 +199,9 @@ MERGE_GATE = """
 Decide the next action for PR #{{ pr_number }} at commit `{{ pr_head_sha }}`. Inspect live PR checks and mergeability on GitHub via `gh` (read-only), and read the context file below for local review findings, PR feedback, prior merge gate verdicts, and any human PR decisions and instructions (human instructions outrank earlier verdicts and reviews). Do not edit, create, or delete any files in the repository.
 
 - `merge` — Approve this exact head when all required checks pass, repository policy and human instructions are satisfied, the task is complete, and no valid in-scope blocking finding remains. The Engine handles clean base updates and rechecks CI.
-- `request_human_approval` — Technically ready to merge, but involves judgment or risk the agent cannot responsibly approve on the user's behalf (such as architectural choices with lasting consequences, subjective end-user changes, security/data/operational risk, or irreversible actions).
+- `request_human_approval` — Nothing blocks merging, but it involves judgment or risk the agent cannot responsibly approve on the user's behalf (such as architectural choices with lasting consequences, subjective end-user changes, security/data/operational risk, or irreversible actions).
 - `request_changes` — Another coder turn can plausibly unblock the PR. That holds whether the fix is in the code (e.g., a defect, merge conflict, or unmet requirement) or on the PR itself (e.g., rerunning a clearly transient CI failure, updating the PR title, body, or verification notes, or resolving review threads when repository policy requires it or the human asks).
-- `escalate` — Progress needs human judgment or authority, or another coder turn is unlikely to help (e.g., an external gate blocks merging, the approach is unsound, or repeated repairs have stalled).
+- `escalate` — Another coder turn is unlikely to make the PR acceptable to merge, so progress needs human judgment or authority (e.g., an external service is failing or the approach is unsound).
 
 Write `reason` in 1-3 concise, plain-English sentences for a human deciding whether to approve merging or send the PR back to the coder. State only what needs judgment or blocks merging.
 
