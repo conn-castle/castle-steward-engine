@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Collection, Iterator, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -17,12 +17,15 @@ from uuid import UUID
 from pydantic import ValidationError
 from sqlalchemy import (
     Column,
+    ColumnElement,
     Connection,
+    Engine,
     ForeignKey,
     Index,
     Integer,
     UniqueConstraint,
     delete,
+    event,
     func,
     text,
 )
@@ -30,11 +33,11 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import URL
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import aliased
-from sqlmodel import Field, Session, col, or_, select, update
+from sqlmodel import Field, Session, col, create_engine, or_, select, update
 from sqlmodel.sql.expression import SelectOfScalar
 from sqlmodel.sql.sqltypes import AutoString
 
-from castle_steward_engine.db import StoreBase, create_sqlite_engine, utc_now
+from castle_steward_engine.db import StoreBase, utc_now
 from castle_steward_engine.errors import (
     EngineError,
     JobNotFoundError,
@@ -68,6 +71,16 @@ from castle_steward_engine.workflow import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Allow concurrent readers/writers to wait up to 30s on SQLite WAL busy contention.
+SQLITE_BUSY_TIMEOUT_SECONDS = 30.0
+SQLITE_PRAGMAS: tuple[str, ...] = (
+    "PRAGMA journal_mode=WAL",
+    "PRAGMA synchronous=NORMAL",
+    "PRAGMA foreign_keys=ON",
+)
+
+METADATA = StoreBase.metadata
 
 # Stay below SQLite's default 999 host-parameter limit when batching IN (...) queries.
 _SQLITE_IN_BATCH = 900
@@ -315,6 +328,12 @@ class RunningTransition:
     desired_state: DesiredState
 
 
+def include_name(name: str | None, type_: str, parent_names: Mapping[Any, str | None]) -> bool:
+    """Filter Alembic reflection strictly to engine-owned tables (ignoring LangGraph tables)."""
+    del parent_names
+    return type_ != "table" or name in METADATA.tables
+
+
 def _migrations_dir() -> Path:
     return Path(__file__).resolve().parent / "migrations"
 
@@ -332,6 +351,27 @@ def _migration_script_info() -> tuple[str, frozenset[str]]:
         raise RuntimeError("Alembic migrations directory has no head revision")
     known = frozenset(revision.revision for revision in script.walk_revisions())
     return head, known
+
+
+def create_sqlite_engine(url: URL) -> Engine:
+    """Create a SQLAlchemy engine configured for SQLite WAL, NORMAL sync, and BEGIN IMMEDIATE."""
+    engine = create_engine(url, connect_args={"timeout": SQLITE_BUSY_TIMEOUT_SECONDS})
+
+    @event.listens_for(engine, "connect")
+    def _on_sqlite_connect(dbapi_connection: Any, _connection_record: Any) -> None:
+        dbapi_connection.isolation_level = None
+        cursor = dbapi_connection.cursor()
+        for pragma in SQLITE_PRAGMAS:
+            cursor.execute(pragma)
+        cursor.close()
+
+    @event.listens_for(engine, "begin")
+    def _on_sqlite_begin(conn: Connection) -> None:
+        if conn.get_execution_options().get("isolation_level") == "AUTOCOMMIT":
+            return
+        conn.exec_driver_sql("BEGIN IMMEDIATE")
+
+    return engine
 
 
 def _read_schema(conn: Connection) -> tuple[int, str | None]:
@@ -388,6 +428,11 @@ class Store:
         except BaseException:
             self._engine.dispose()
             raise
+
+    @property
+    def db_engine(self) -> Engine:
+        """Share the migrated database and connection pool with other repositories."""
+        return self._engine
 
     def session_dir(self, session_id: str) -> Path:
         return self.job_dir.session_dir(session_id)
@@ -686,10 +731,14 @@ class Store:
             )
 
     @staticmethod
-    def _phase_predicates(phase: Phase) -> tuple[Any, ...]:
+    def _phase_candidates(phase: Phase) -> tuple[ColumnElement[bool], ...]:
+        """Filter persisted state in SQL. Only the runner lock remains to be checked."""
         ended = col(JobRecord.ended_at).is_not(None)
-        open_job = col(JobRecord.ended_at).is_(None)
-        has_unanswered = (
+        abandoned = col(JobRecord.desired_state) == DesiredState.ABANDONED
+        active = col(JobRecord.desired_state) == DesiredState.ACTIVE
+        paused = col(JobRecord.desired_state) == DesiredState.PAUSED
+        failed = col(JobRecord.last_error).is_not(None)
+        waiting = (
             select(WaitRecord.job_id)
             .where(
                 col(WaitRecord.job_id) == col(JobRecord.job_id),
@@ -697,168 +746,74 @@ class Store:
             )
             .exists()
         )
-        predicates: dict[Phase, tuple[Any, ...]] = {
-            Phase.COMPLETED: (ended, col(JobRecord.desired_state) != DesiredState.ABANDONED),
-            Phase.ABANDONED: (ended, col(JobRecord.desired_state) == DesiredState.ABANDONED),
-            Phase.ABANDONING: (open_job, col(JobRecord.desired_state) == DesiredState.ABANDONED),
-            Phase.RUNNING: (open_job, col(JobRecord.desired_state) == DesiredState.ACTIVE),
-            Phase.PAUSING: (open_job, col(JobRecord.desired_state) == DesiredState.PAUSED),
-            Phase.FAILED: (
-                open_job,
-                col(JobRecord.desired_state) != DesiredState.ABANDONED,
-                col(JobRecord.last_error).is_not(None),
-            ),
-            Phase.PAUSED: (
-                open_job,
-                col(JobRecord.desired_state) == DesiredState.PAUSED,
-                col(JobRecord.last_error).is_(None),
-            ),
-            Phase.WAITING: (
-                open_job,
-                col(JobRecord.desired_state) == DesiredState.ACTIVE,
-                col(JobRecord.last_error).is_(None),
-                has_unanswered,
-            ),
-            Phase.QUEUED: (
-                open_job,
-                col(JobRecord.desired_state) == DesiredState.ACTIVE,
-                col(JobRecord.last_error).is_(None),
-                ~has_unanswered,
-            ),
-        }
-        return predicates[phase]
+        return {
+            Phase.COMPLETED: (ended, ~abandoned),
+            Phase.ABANDONED: (ended, abandoned),
+            Phase.ABANDONING: (~ended, abandoned),
+            Phase.RUNNING: (~ended, active),
+            Phase.PAUSING: (~ended, paused),
+            Phase.FAILED: (~ended, ~abandoned, failed),
+            Phase.PAUSED: (~ended, paused, ~failed),
+            Phase.WAITING: (~ended, active, ~failed, waiting),
+            Phase.QUEUED: (~ended, active, ~failed, ~waiting),
+        }[phase]
 
-    @staticmethod
-    def _validate_list_jobs_args(
-        *, since: datetime | None, until: datetime | None, limit: int | None, offset: int
-    ) -> None:
-        if offset < 0:
-            raise ValueError(f"offset must be >= 0, got {offset}")
-        if limit is not None and limit < 1:
-            raise ValueError(f"limit must be >= 1, got {limit}")
-        for name, bound in (("since", since), ("until", until)):
-            if bound is not None and (bound.tzinfo is None or bound.utcoffset() is None):
-                raise ValueError(f"{name} must be timezone-aware")
-
-    @classmethod
-    def _build_jobs_stmt(
-        cls,
-        *,
-        phase: Phase | None,
-        group: str | None,
-        workflow: str | None,
-        since: datetime | None,
-        until: datetime | None,
-        limit: int | None,
-        offset: int,
-    ) -> SelectOfScalar[JobRecord]:
-        stmt = select(JobRecord)
-        if group is not None:
-            stmt = stmt.where(col(JobRecord.group_name) == group)
-        if workflow is not None:
-            stmt = stmt.where(col(JobRecord.workflow) == workflow)
-        # `created_at` is always written by `utc_now()`, so UTC ISO-8601 strings sort by time.
-        if since is not None:
-            stmt = stmt.where(col(JobRecord.created_at) >= since.astimezone(UTC).isoformat())
-        if until is not None:
-            stmt = stmt.where(col(JobRecord.created_at) < until.astimezone(UTC).isoformat())
-        if phase is not None:
-            stmt = stmt.where(*cls._phase_predicates(phase))
-        stmt = stmt.order_by(col(JobRecord.created_at).desc(), col(JobRecord.job_id).desc())
-        if phase is None or phase in _EXACT_SQL_PHASES:
-            if offset:
-                stmt = stmt.offset(offset)
-            if limit is not None:
-                stmt = stmt.limit(min(limit, _SQLITE_MAX_INT))
-        return stmt
-
-    @staticmethod
-    def _load_unanswered_job_ids(session: Session, job_ids: Sequence[UUID]) -> set[UUID]:
-        found: set[UUID] = set()
-        for batch in batched(job_ids, _SQLITE_IN_BATCH, strict=False):
-            found.update(
-                session.exec(
-                    select(WaitRecord.job_id)
-                    .where(
-                        col(WaitRecord.job_id).in_(batch),
-                        col(WaitRecord.answered_at).is_(None),
-                    )
-                    .distinct()
-                ).all()
-            )
-        return found
-
-    @staticmethod
-    def _load_warning_counts(session: Session, job_ids: Sequence[UUID]) -> dict[UUID, int]:
-        counts: dict[UUID, int] = {}
-        for batch in batched(job_ids, _SQLITE_IN_BATCH, strict=False):
-            for job_id, total in session.exec(
-                select(EventRecord.job_id, func.count())
-                .where(
-                    col(EventRecord.type) == "job_warning",
-                    col(EventRecord.job_id).in_(batch),
-                )
-                .group_by(col(EventRecord.job_id))
-            ).all():
-                counts[job_id] = int(total)
-        return counts
-
-    @staticmethod
-    def _load_cost_totals(session: Session, job_ids: Sequence[UUID]) -> dict[UUID, float | None]:
-        totals: dict[UUID, float | None] = {}
-        for batch in batched(job_ids, _SQLITE_IN_BATCH, strict=False):
-            for job_id, total in session.exec(
-                select(TurnRecord.job_id, func.sum(TurnRecord.cost_usd))
-                .where(col(TurnRecord.job_id).in_(batch))
-                .group_by(col(TurnRecord.job_id))
-            ).all():
-                totals[job_id] = float(total) if total is not None else None
-        return totals
-
-    def _match_phase_rows(
+    def _job_page(
         self,
         session: Session,
-        rows: Sequence[JobRecord],
-        *,
+        stmt: SelectOfScalar[JobRecord],
         phase: Phase | None,
         limit: int | None,
         offset: int,
     ) -> list[tuple[JobRecord, Phase]]:
-        if phase in _EXACT_SQL_PHASES:
+        if offset > _SQLITE_MAX_INT:
+            return []
+        if phase is not None:
+            stmt = stmt.where(*self._phase_candidates(phase))
+        if phase is not None and phase not in _EXACT_SQL_PHASES:
+            # Locks can change the phase, so count only matches toward the requested page.
+            running = phase in (Phase.RUNNING, Phase.PAUSING)
+            page = []
+            for row in session.exec(stmt.execution_options(yield_per=100)):
+                if self.is_running(row.job_id) != running:
+                    continue
+                if offset:
+                    offset -= 1
+                    continue
+                page.append((row, phase))
+                if len(page) == limit:
+                    break
+            return page
+
+        if limit is not None:
+            stmt = stmt.limit(min(limit, _SQLITE_MAX_INT))
+        rows = session.exec(stmt.offset(offset)).all()
+        if phase is not None:
             return [(row, phase) for row in rows]
-        if phase is None:
-            open_ids = [row.job_id for row in rows if row.ended_at is None]
-            unanswered = self._load_unanswered_job_ids(session, open_ids) if open_ids else set()
-            return [
-                (
-                    row,
-                    derive_phase(
-                        ended_at=row.ended_at,
-                        desired_state=row.desired_state,
-                        running=False if row.ended_at is not None else self.is_running(row.job_id),
-                        last_error=row.last_error,
-                        has_unanswered_waits=row.job_id in unanswered,
-                    ),
-                )
-                for row in rows
-            ]
-        # Lock-dependent phases: filter non-ended SQL candidates and slice before aggregating.
-        stop_at = offset + limit if limit is not None else None
-        matched: list[tuple[JobRecord, Phase]] = []
-        for row in rows:
-            derived = derive_phase(
-                ended_at=row.ended_at,
-                desired_state=row.desired_state,
-                running=self.is_running(row.job_id),
-                last_error=row.last_error,
-                has_unanswered_waits=phase == Phase.WAITING,
+
+        open_ids = (row.job_id for row in rows if row.ended_at is None)
+        unanswered = {
+            job_id
+            for batch in batched(open_ids, _SQLITE_IN_BATCH, strict=False)
+            for job_id in session.exec(
+                select(WaitRecord.job_id)
+                .where(col(WaitRecord.job_id).in_(batch), col(WaitRecord.answered_at).is_(None))
+                .distinct()
             )
-            if derived != phase:
-                continue
-            matched.append((row, derived))
-            if stop_at is not None and len(matched) >= stop_at:
-                break
-        return matched[offset:]
+        }
+        return [
+            (
+                row,
+                derive_phase(
+                    ended_at=row.ended_at,
+                    desired_state=row.desired_state,
+                    running=row.ended_at is None and self.is_running(row.job_id),
+                    last_error=row.last_error,
+                    has_unanswered_waits=row.job_id in unanswered,
+                ),
+            )
+            for row in rows
+        ]
 
     def list_job_snapshots(
         self,
@@ -870,30 +825,51 @@ class Store:
         until: datetime | None = None,
         limit: int | None = None,
         offset: int = 0,
-    ) -> list[tuple[JobSummary, str | None]]:
-        """List jobs paired with their persisted `checkpoint_summary_json`."""
-        self._validate_list_jobs_args(since=since, until=until, limit=limit, offset=offset)
-        if offset > _SQLITE_MAX_INT:
-            return []
-        stmt = self._build_jobs_stmt(
-            phase=phase,
-            group=group,
-            workflow=workflow,
-            since=since,
-            until=until,
-            limit=limit,
-            offset=offset,
-        )
+    ) -> list[tuple[JobSummary, JobRecord]]:
+        """Pair each summary with the job row already read for its checkpoint data.
+
+        `since` (inclusive) and `until` (exclusive) bound `created_at`.
+        """
+        if offset < 0:
+            raise ValueError(f"offset must be >= 0, got {offset}")
+        if limit is not None and limit < 1:
+            raise ValueError(f"limit must be >= 1, got {limit}")
+        stmt = select(JobRecord)
+        if group is not None:
+            stmt = stmt.where(col(JobRecord.group_name) == group)
+        if workflow is not None:
+            stmt = stmt.where(col(JobRecord.workflow) == workflow)
+        # `created_at` is always written by `utc_now()`, so UTC ISO-8601 strings sort by time.
+        for name, bound in (("since", since), ("until", until)):
+            if bound is not None and (bound.tzinfo is None or bound.utcoffset() is None):
+                raise ValueError(f"{name} must be timezone-aware")
+        if since is not None:
+            stmt = stmt.where(col(JobRecord.created_at) >= since.astimezone(UTC).isoformat())
+        if until is not None:
+            stmt = stmt.where(col(JobRecord.created_at) < until.astimezone(UTC).isoformat())
+        stmt = stmt.order_by(col(JobRecord.created_at).desc(), col(JobRecord.job_id).desc())
+        warning_counts: dict[UUID, int] = {}
+        cost_totals: dict[UUID, float | None] = {}
         with self._read_session() as session:
-            rows = list(session.exec(stmt).all())
-            if not rows:
-                return []
-            matched = self._match_phase_rows(session, rows, phase=phase, limit=limit, offset=offset)
-            if not matched:
-                return []
-            job_ids = [row.job_id for row, _ in matched]
-            warning_counts = self._load_warning_counts(session, job_ids)
-            cost_totals = self._load_cost_totals(session, job_ids)
+            page = self._job_page(session, stmt, phase, limit, offset)
+            for batch in batched((row.job_id for row, _ in page), _SQLITE_IN_BATCH, strict=False):
+                warning_counts.update(
+                    session.exec(
+                        select(EventRecord.job_id, func.count())
+                        .where(
+                            col(EventRecord.job_id).in_(batch),
+                            col(EventRecord.type) == "job_warning",
+                        )
+                        .group_by(col(EventRecord.job_id))
+                    ).all()
+                )
+                cost_totals.update(
+                    session.exec(
+                        select(TurnRecord.job_id, func.sum(TurnRecord.cost_usd))
+                        .where(col(TurnRecord.job_id).in_(batch))
+                        .group_by(col(TurnRecord.job_id))
+                    ).all()
+                )
         return [
             (
                 JobSummary(
@@ -910,9 +886,9 @@ class Store:
                     updated_at=row.updated_at,
                     ended_at=row.ended_at,
                 ),
-                row.checkpoint_summary_json,
+                row,
             )
-            for row, derived in matched
+            for row, derived in page
         ]
 
     def list_jobs(
@@ -1051,29 +1027,22 @@ class Store:
         with self._read_session() as session:
             return list(session.exec(stmt).all())
 
-    def list_events_for_jobs(
-        self,
-        job_ids: Sequence[UUID],
-        *,
-        types: Collection[str] | None = None,
-    ) -> dict[UUID, list[EventRecord]]:
-        """Batch-load persisted event rows grouped by `job_id` in ascending `seq` order."""
-        unique_ids = list(dict.fromkeys(job_ids))
-        if not unique_ids:
-            return {}
-        type_filter = tuple(dict.fromkeys(types)) if types is not None else None
-        if type_filter is not None and not type_filter:
-            return {}
-        batch_size = max(1, _SQLITE_IN_BATCH - (len(type_filter) if type_filter else 0))
-        result: dict[UUID, list[EventRecord]] = {}
+    def event_payloads_for_jobs(
+        self, job_ids: Sequence[UUID], *, types: Collection[str]
+    ) -> dict[UUID, list[str]]:
+        """Batch event payloads by job, preserving each job's sequence order."""
+        result: dict[UUID, list[str]] = {}
+        if not types:
+            return result
         with self._read_session() as session:
-            for batch in batched(unique_ids, batch_size, strict=False):
-                stmt = select(EventRecord).where(col(EventRecord.job_id).in_(batch))
-                if type_filter is not None:
-                    stmt = stmt.where(col(EventRecord.type).in_(type_filter))
-                stmt = stmt.order_by(col(EventRecord.job_id).asc(), col(EventRecord.seq).asc())
-                for row in session.exec(stmt).all():
-                    result.setdefault(row.job_id, []).append(row)
+            for batch in batched(dict.fromkeys(job_ids), _SQLITE_IN_BATCH, strict=False):
+                stmt = (
+                    select(EventRecord.job_id, EventRecord.payload_json)
+                    .where(col(EventRecord.job_id).in_(batch), col(EventRecord.type).in_(types))
+                    .order_by(col(EventRecord.job_id), col(EventRecord.seq))
+                )
+                for job_id, payload in session.exec(stmt):
+                    result.setdefault(job_id, []).append(payload)
         return result
 
     def list_events_after(self, *, after_id: int = 0, limit: int = 500) -> list[EventRecord]:

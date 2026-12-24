@@ -246,7 +246,7 @@ class ReviewBridge:
         self._close_matching(lambda k, s: k[:2] in stale and not s.settling)
 
     def _load_wait(self, job_id: UUID, wait_id: str) -> CodeReviewWait | HtmlReviewWait:
-        wait = self._supervisor.get_pending_wait(job_id, wait_id, allow_failed=True)
+        wait = self._supervisor.review_wait(job_id, wait_id)
         if not isinstance(wait, (CodeReviewWait, HtmlReviewWait)):
             raise ReviewRequestError(f"Wait {wait_id!r} is not a code or HTML review wait")
         return wait
@@ -423,7 +423,7 @@ class ReviewBridge:
             except Exception as exc:
                 if session.done or self._closed:
                     logger.info("Closed review %s/%s ended: %s", job_id, wait_id, exc)
-                elif self._wait_replyable(job_id, wait_id):
+                elif self._supervisor.is_wait_pending(job_id, wait_id):
                     _close_session(session)
                     self._report_collect_failure(job_id, wait_id, session.kind, exc)
                 else:
@@ -438,9 +438,6 @@ class ReviewBridge:
                 self._drop(key, session)
 
         threading.Thread(target=_watch, daemon=True, name=f"review-{job_id}").start()
-
-    def _wait_replyable(self, job_id: UUID, wait_id: str) -> bool:
-        return self._supervisor.is_wait_pending(job_id, wait_id, allow_failed=False)
 
     def _report_collect_failure(
         self, job_id: UUID, wait_id: str, kind: str, exc: Exception

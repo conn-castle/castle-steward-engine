@@ -42,7 +42,6 @@ from castle_steward_engine.agent_layer import (
     AgentLayer,
     AgentLayerClient,
 )
-from castle_steward_engine.devices import DeviceStore
 from castle_steward_engine.dispatch_api import (
     DispatchOriginGuardMiddleware,
     dispatch_routes,
@@ -62,7 +61,6 @@ from castle_steward_engine.errors import (
     UnknownWaitError,
     WorkflowNotFoundError,
 )
-from castle_steward_engine.job_dir import JobDir
 from castle_steward_engine.review_bridge import ReviewBridge
 from castle_steward_engine.status import Phase
 from castle_steward_engine.supervisor import Supervisor
@@ -407,20 +405,13 @@ def _validate_cors_settings(settings: ServeSettings) -> tuple[list[str], str | N
 
 
 class _ApiHandlers:
-    """HTTP and wake-only SSE handlers routed through `Supervisor` and `DeviceStore`."""
+    """HTTP and wake-only SSE handlers routed through `Supervisor`."""
 
     def __init__(
-        self,
-        supervisor: Supervisor,
-        bridge: ReviewBridge,
-        devices: DeviceStore,
-        *,
-        batch_size: int,
-        device_name: str,
+        self, supervisor: Supervisor, bridge: ReviewBridge, *, batch_size: int, device_name: str
     ) -> None:
         self._supervisor = supervisor
         self._bridge = bridge
-        self._devices = devices
         self._batch_size = batch_size
         self._device_name = device_name
 
@@ -434,7 +425,7 @@ class _ApiHandlers:
         return JSONResponse(payload.model_dump(mode="json"))
 
     async def get_devices(self, _request: Request) -> Response:
-        rows = await run_in_threadpool(self._devices.list_devices)
+        rows = await run_in_threadpool(self._supervisor.list_devices)
         return JSONResponse(
             {
                 "self": {"name": self._device_name},
@@ -444,18 +435,18 @@ class _ApiHandlers:
 
     async def post_devices(self, request: Request) -> Response:
         payload = await _validate_body(AddDeviceRequest, request)
-        row = await run_in_threadpool(self._devices.add_device, payload.name, payload.url)
+        row = await run_in_threadpool(self._supervisor.add_device, payload.name, payload.url)
         return JSONResponse(row.model_dump(mode="json"), status_code=201)
 
     async def delete_device(self, request: Request) -> Response:
         device_id: UUID = request.path_params["device_id"]
-        removed = await run_in_threadpool(self._devices.remove_device, device_id)
+        removed = await run_in_threadpool(self._supervisor.remove_device, device_id)
         if not removed:
             raise HTTPException(status_code=404, detail=f"Unknown device: {device_id}")
         return JSONResponse({"deleted": True, "device_id": str(device_id)})
 
     async def get_discover_devices(self, _request: Request) -> Response:
-        existing = {row.url for row in await run_in_threadpool(self._devices.list_devices)}
+        existing = {row.url for row in await run_in_threadpool(self._supervisor.list_devices)}
         peers = await run_in_threadpool(_discover_tailscale_peers, existing)
         return JSONResponse({"peers": [peer.model_dump(mode="json") for peer in peers]})
 
@@ -623,12 +614,11 @@ class _ApiHandlers:
                         after_id=cursor,
                         limit=self._batch_size,
                     )
-                    for item in batch:
-                        cursor = item.id
+                    for cursor, event in batch:
                         yield {
-                            "event": item.event.type,
-                            "id": str(item.id),
-                            "data": item.event.model_dump_json(),
+                            "event": event.type,
+                            "id": str(cursor),
+                            "data": event.model_dump_json(),
                         }
                     if len(batch) < self._batch_size:
                         break
@@ -674,18 +664,12 @@ def create_app(
     *,
     settings: ServeSettings,
     review_bridge: ReviewBridge | None = None,
-    device_store: DeviceStore | None = None,
     dispatch_client: AgentLayerClient | None = None,
     sse_replay_batch_size: int = _SSE_REPLAY_BATCH_SIZE,
 ) -> Starlette:
     """Construct the Starlette ASGI app backed by a running `Supervisor`."""
     _require_built_ui()
     bridge = review_bridge if review_bridge is not None else ReviewBridge(supervisor)
-    devices = (
-        device_store
-        if device_store is not None
-        else DeviceStore(JobDir(supervisor.state_dir).db_path)
-    )
     al_dispatch = (
         dispatch_client
         if dispatch_client is not None
@@ -693,7 +677,7 @@ def create_app(
     )
     device_name = (settings.device_name or "").strip() or socket.gethostname().split(".", 1)[0]
     handlers = _ApiHandlers(
-        supervisor, bridge, devices, batch_size=sse_replay_batch_size, device_name=device_name
+        supervisor, bridge, batch_size=sse_replay_batch_size, device_name=device_name
     )
     routes = [
         Route("/api/health", handlers.get_health, methods=["GET"]),
@@ -744,7 +728,6 @@ def create_app(
         finally:
             al_dispatch.detach()
             bridge.close()
-            devices.close()
 
     middlewares = [
         Middleware(

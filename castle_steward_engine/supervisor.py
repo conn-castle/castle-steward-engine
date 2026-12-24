@@ -10,7 +10,6 @@ import sys
 import threading
 from collections.abc import Callable, Mapping
 from contextlib import suppress
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
 from uuid import UUID
@@ -18,6 +17,7 @@ from uuid import UUID
 from pydantic import JsonValue
 
 from castle_steward_engine.agent_layer import AgentLayer, AgentLayerClient
+from castle_steward_engine.devices import DeviceStore
 from castle_steward_engine.engine import Engine
 from castle_steward_engine.errors import (
     EngineDrainingError,
@@ -26,21 +26,18 @@ from castle_steward_engine.errors import (
     JobBusyError,
     SupervisorBusyError,
 )
-from castle_steward_engine.events import JobFailedEvent, JobWarningEvent, RunEvent, StoredEvent
+from castle_steward_engine.events import JobFailedEvent, JobWarningEvent, RunEvent, parse_run_event
 from castle_steward_engine.fsutil import LOCK_FILE_MODE
 from castle_steward_engine.job_dir import JobDir
-from castle_steward_engine.stats import JobStats
 from castle_steward_engine.status import (
     DesiredState,
     JobStatus,
-    JobSummary,
-    OpenWait,
     Phase,
     parse_checkpoint_summary,
 )
 from castle_steward_engine.store import JobRecord, Store
 from castle_steward_engine.version import engine_version, version_python
-from castle_steward_engine.waits import CodeDiff, Wait, WaitReply
+from castle_steward_engine.waits import WaitReply
 from castle_steward_engine.workflow import Workflow
 
 logger = logging.getLogger(__name__)
@@ -134,6 +131,22 @@ class Supervisor:
             self._release_lock()
             raise
         self.store = self.engine.store
+        devices = DeviceStore(self.store.db_engine)
+        self.list_devices = devices.list_devices
+        self.add_device = devices.add_device
+        self.remove_device = devices.remove_device
+
+        # Bind the daemon's read operations without duplicating their signatures.
+        self.list_workflows = self.engine.list_workflows
+        self.list_jobs = self.engine.list_jobs
+        self.inspect = self.engine.inspect
+        self.events = self.engine.events
+        self.stats = self.engine.stats
+        self.resolve_job_diff = self.engine.resolve_job_diff
+        self.review_wait = self.engine.review_wait
+        self.is_wait_pending = self.engine.is_wait_pending
+        self.list_open_waits = self.store.list_open_waits
+        self.latest_event_id = self.store.latest_event_id
         self._custom_spawner = spawner
 
         self._cond = threading.Condition(threading.Lock())
@@ -434,102 +447,32 @@ class Supervisor:
     @property
     def reviews_dir(self) -> Path:
         """Canonical directory for review bridge session state."""
-        return JobDir(self.state_dir).reviews_dir
+        return self.store.job_dir.reviews_dir
 
     @property
     def agent_layer_executable(self) -> str | None:
         """Configured Agent Layer executable override for this supervisor, if any."""
         return self._agent_layer_executable
 
-    def list_workflows(self) -> list[Workflow]:
-        return self.engine.list_workflows()
-
-    def list_jobs(
-        self,
-        *,
-        phase: Phase | None = None,
-        group: str | None = None,
-        workflow: str | None = None,
-        since: datetime | None = None,
-        until: datetime | None = None,
-        limit: int | None = None,
-        offset: int = 0,
-    ) -> list[JobSummary]:
-        return self.engine.list_jobs(
-            phase=phase,
-            group=group,
-            workflow=workflow,
-            since=since,
-            until=until,
-            limit=limit,
-            offset=offset,
-        )
-
-    def inspect(self, job_id: UUID) -> JobStatus:
-        return self.engine.inspect(job_id)
-
-    def events(
-        self,
-        job_id: UUID,
-        *,
-        after_seq: int = 0,
-        limit: int | None = None,
-    ) -> list[RunEvent]:
-        return self.engine.events(job_id, after_seq=after_seq, limit=limit)
-
-    def events_after(self, *, after_id: int = 0, limit: int = 500) -> list[StoredEvent]:
-        return self.engine.events_after(after_id=after_id, limit=limit)
-
-    def latest_event_id(self) -> int:
-        return self.engine.latest_event_id()
-
-    def list_open_waits(
-        self, *, group: str | None = None, workflow: str | None = None
-    ) -> list[OpenWait]:
-        return self.engine.list_open_waits(group=group, workflow=workflow)
-
-    def stats(
-        self,
-        *,
-        group: str | None = None,
-        workflow: str | None = None,
-        since: datetime | None = None,
-        until: datetime | None = None,
-    ) -> list[JobStats]:
-        return self.engine.stats(group=group, workflow=workflow, since=since, until=until)
-
-    def resolve_job_diff(self, job_id: UUID) -> CodeDiff | None:
-        return self.engine.resolve_job_diff(job_id)
+    def events_after(self, *, after_id: int, limit: int) -> list[tuple[int, RunEvent]]:
+        """Read validated events with their global SSE cursors."""
+        events = []
+        for row in self.store.list_events_after(after_id=after_id, limit=limit):
+            assert row.id is not None
+            events.append((row.id, parse_run_event(row.payload_json)))
+        return events
 
     def job_artifacts_dir(self, job_id: UUID) -> Path:
-        return self.engine.job_artifacts_dir(job_id)
-
-    def get_pending_wait(self, job_id: UUID, wait_id: str, *, allow_failed: bool = False) -> Wait:
-        return self.engine.get_pending_wait(job_id, wait_id, allow_failed=allow_failed)
-
-    def is_wait_pending(self, job_id: UUID, wait_id: str, *, allow_failed: bool = False) -> bool:
-        return self.engine.is_wait_pending(job_id, wait_id, allow_failed=allow_failed)
+        self.store.get_job(job_id)
+        return self.store.job_dir.artifacts_path(job_id)
 
     def record_warning(
-        self,
-        job_id: UUID,
-        *,
-        code: str,
-        message: str,
-        node: str | None = None,
-        provider: str | None = None,
-        details: dict[str, JsonValue] | None = None,
-    ) -> JobWarningEvent:
-        event = self.engine.record_warning(
-            job_id,
-            code=code,
-            message=message,
-            node=node,
-            provider=provider,
-            details=details,
+        self, job_id: UUID, *, code: str, message: str, details: dict[str, JsonValue]
+    ) -> None:
+        self.store.append_event(
+            job_id, JobWarningEvent, code=code, message=message, details=details
         )
         self._sync_events_and_notify()
-        return event
 
     def active_engine_versions(self) -> set[str]:
         """Return pinned `engine_version` strings across all non-ended jobs."""

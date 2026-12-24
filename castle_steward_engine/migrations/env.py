@@ -8,7 +8,8 @@ from pathlib import Path
 from alembic import context
 from sqlalchemy import Connection, engine_from_config, pool
 
-from castle_steward_engine.db import all_metadata, include_name
+from castle_steward_engine import devices  # noqa: F401 - register the devices table
+from castle_steward_engine.store import METADATA, include_name
 
 config = context.config
 
@@ -19,7 +20,7 @@ if config.config_file_name is not None and Path(config.config_file_name).is_file
 def _run_migrations(connection: Connection) -> None:
     context.configure(
         connection=connection,
-        target_metadata=all_metadata(),
+        target_metadata=METADATA,
         include_name=include_name,
         render_as_batch=True,
     )

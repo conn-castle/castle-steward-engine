@@ -21,7 +21,6 @@ from langgraph.types import Command, StateSnapshot
 from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 
 from castle_steward_engine.agent_layer import AgentLayer, AgentLayerClient
-from castle_steward_engine.db import SQLITE_BUSY_TIMEOUT_SECONDS, SQLITE_PRAGMAS
 from castle_steward_engine.errors import (
     EngineError,
     JobBusyError,
@@ -38,10 +37,8 @@ from castle_steward_engine.events import (
     JobCreatedEvent,
     JobEvent,
     JobFailedEvent,
-    JobWarningEvent,
     ReplyRecordedEvent,
     RunEvent,
-    StoredEvent,
     WaitWithdrawnEvent,
     parse_run_event,
 )
@@ -55,8 +52,6 @@ from castle_steward_engine.status import (
     DesiredState,
     DrainReason,
     JobStatus,
-    JobSummary,
-    OpenWait,
     PendingWait,
     Phase,
     RunResult,
@@ -65,6 +60,8 @@ from castle_steward_engine.status import (
     parse_checkpoint_summary,
 )
 from castle_steward_engine.store import (
+    SQLITE_BUSY_TIMEOUT_SECONDS,
+    SQLITE_PRAGMAS,
     JobRecord,
     Store,
     WaitRecord,
@@ -130,17 +127,13 @@ def _decode_stored_wait(job_id: UUID, wait_id: str, raw_json: str) -> Wait:
         raise EngineError(f"Corrupt stored wait {wait_id!r} on job {job_id}: {exc}") from exc
 
 
-def _decode_checkpoint_summary_json(job_id: UUID, raw_json: str | None) -> CheckpointSummary | None:
-    if raw_json is None:
+def _decode_checkpoint_summary(job: JobRecord) -> CheckpointSummary | None:
+    if job.checkpoint_summary_json is None:
         return None
     try:
-        return parse_checkpoint_summary(raw_json)
+        return parse_checkpoint_summary(job.checkpoint_summary_json)
     except ValidationError as exc:
-        raise EngineError(f"Corrupt checkpoint summary on job {job_id}: {exc}") from exc
-
-
-def _decode_checkpoint_summary(job: JobRecord) -> CheckpointSummary | None:
-    return _decode_checkpoint_summary_json(job.job_id, job.checkpoint_summary_json)
+        raise EngineError(f"Corrupt checkpoint summary on job {job.job_id}: {exc}") from exc
 
 
 def _summarize_values(
@@ -232,6 +225,7 @@ class Engine:
         installed_version: str | None = None,
     ) -> None:
         self.store = Store(state_dir, create=create)
+        self.list_jobs = self.store.list_jobs
         self.agent_layer: AgentLayerClient = agent_layer or AgentLayer()
         self.default_workdir = default_workdir.resolve() if default_workdir is not None else None
         self._installed_version = installed_version
@@ -449,62 +443,29 @@ class Engine:
             title=label.title,
         )
 
-    def _require_pending_wait(
-        self, job_id: UUID, wait_id: str, *, allow_failed: bool = False
-    ) -> tuple[WaitRecord, Wait]:
+    def _pending_wait(self, job_id: UUID, wait_id: str, *, allow_failed: bool) -> WaitRecord:
         job = self.store.get_job(job_id)
         if allow_failed:
             if job.ended_at is not None or job.desired_state == DesiredState.ABANDONED:
-                raise JobStateError(f"Cannot access wait for ended or abandoned job {job_id}")
+                raise JobStateError(f"Cannot open review for ended or abandoned job {job_id}")
         else:
             validate_job_replyable(job)
-        wait_row = self.store.get_wait(job_id, wait_id)
-        if wait_row is None or wait_row.answered_at is not None:
+        row = self.store.get_wait(job_id, wait_id)
+        if row is None or row.answered_at is not None:
             raise UnknownWaitError(f"Wait {wait_id!r} is not pending on job {job_id}")
-        return wait_row, _decode_stored_wait(job_id, wait_id, wait_row.wait_json)
+        return row
 
-    def get_pending_wait(self, job_id: UUID, wait_id: str, *, allow_failed: bool = False) -> Wait:
-        """Load and decode a pending wait for `job_id`."""
-        _, wait = self._require_pending_wait(job_id, wait_id, allow_failed=allow_failed)
-        return wait
+    def review_wait(self, job_id: UUID, wait_id: str) -> Wait:
+        """Failed jobs can still have an open review, but cannot accept replies."""
+        row = self._pending_wait(job_id, wait_id, allow_failed=True)
+        return _decode_stored_wait(job_id, wait_id, row.wait_json)
 
     def is_wait_pending(self, job_id: UUID, wait_id: str, *, allow_failed: bool = False) -> bool:
-        """Return True iff `job_id` can accept/keep `wait_id` and it is still unanswered."""
         try:
-            job = self.store.get_job(job_id)
-        except JobNotFoundError:
+            self._pending_wait(job_id, wait_id, allow_failed=allow_failed)
+        except JobNotFoundError, JobStateError, UnknownWaitError:
             return False
-        if allow_failed:
-            if job.ended_at is not None or job.desired_state == DesiredState.ABANDONED:
-                return False
-        else:
-            try:
-                validate_job_replyable(job)
-            except JobStateError:
-                return False
-        row = self.store.get_wait(job_id, wait_id)
-        return row is not None and row.answered_at is None
-
-    def record_warning(
-        self,
-        job_id: UUID,
-        *,
-        code: str,
-        message: str,
-        node: str | None = None,
-        provider: str | None = None,
-        details: dict[str, JsonValue] | None = None,
-    ) -> JobWarningEvent:
-        """Append a validated `job_warning` event for `job_id`."""
-        return self.store.append_event(
-            job_id,
-            JobWarningEvent,
-            code=code,
-            message=message,
-            node=node,
-            provider=provider,
-            details=details or {},
-        )
+        return True
 
     def reply(
         self,
@@ -515,7 +476,8 @@ class Engine:
         version: str | None = None,
     ) -> None:
         """Validate and record a reply strictly against the persisted `waits` row."""
-        wait_row, wait_spec = self._require_pending_wait(job_id, wait_id)
+        wait_row = self._pending_wait(job_id, wait_id, allow_failed=False)
+        wait_spec = _decode_stored_wait(job_id, wait_id, wait_row.wait_json)
         if version is not None and wait_spec.version != version:
             raise StaleWaitError(
                 f"Wait {wait_id!r} version mismatch: "
@@ -935,38 +897,6 @@ class Engine:
                 job_id, workflow, graph, config, drain_reason=drain_reason
             )
 
-    def list_jobs(
-        self,
-        *,
-        phase: Phase | None = None,
-        group: str | None = None,
-        workflow: str | None = None,
-        since: datetime | None = None,
-        until: datetime | None = None,
-        limit: int | None = None,
-        offset: int = 0,
-    ) -> list[JobSummary]:
-        """List jobs with canonical phases derived from SQLite and per-job locks."""
-        return self.store.list_jobs(
-            phase=phase,
-            group=group,
-            workflow=workflow,
-            since=since,
-            until=until,
-            limit=limit,
-            offset=offset,
-        )
-
-    def list_open_waits(
-        self, *, group: str | None = None, workflow: str | None = None
-    ) -> list[OpenWait]:
-        """Return unanswered waits on jobs that can accept replies."""
-        return self.store.list_open_waits(group=group, workflow=workflow)
-
-    def latest_event_id(self) -> int:
-        """Return the highest global `events.id` persisted in `engine.db` (or `0`)."""
-        return self.store.latest_event_id()
-
     def events(
         self,
         job_id: UUID,
@@ -979,20 +909,6 @@ class Engine:
         rows = self.store.list_job_events(job_id, after_seq=after_seq, limit=limit)
         return [parse_run_event(row.payload_json) for row in rows]
 
-    def events_after(self, *, after_id: int = 0, limit: int = 500) -> list[StoredEvent]:
-        """Read validated global events with `id > after_id` for SSE replay/streaming."""
-        rows = self.store.list_events_after(after_id=after_id, limit=limit)
-        result: list[StoredEvent] = []
-        for row in rows:
-            assert row.id is not None
-            result.append(StoredEvent(id=row.id, event=parse_run_event(row.payload_json)))
-        return result
-
-    def job_artifacts_dir(self, job_id: UUID) -> Path:
-        """Verify `job_id` exists and return its artifacts directory path without creating it."""
-        self.store.get_job(job_id)
-        return self.store.job_dir.artifacts_path(job_id)
-
     def inspect(self, job_id: UUID) -> JobStatus:
         """Non-blocking SQLite snapshot of job phase, pending waits, active turns, and summary."""
         return self._snapshot_status(job_id, running=self.store.is_running(job_id))
@@ -1002,11 +918,11 @@ class Engine:
         summary = _decode_checkpoint_summary(self.store.get_job(job_id))
         return summary.diff if summary is not None else None
 
-    def _workflow_stats(self, job_id: UUID, raw_summary: str | None) -> dict[str, JsonValue] | None:
+    def _workflow_stats(self, job: JobRecord) -> dict[str, JsonValue] | None:
         try:
-            summary = _decode_checkpoint_summary_json(job_id, raw_summary)
+            summary = _decode_checkpoint_summary(job)
         except EngineError as exc:
-            logger.warning("Job %s workflow stats unavailable: %s", job_id, exc)
+            logger.warning("Job %s workflow stats unavailable: %s", job.job_id, exc)
             return None
         return summary.workflow_stats if summary is not None else None
 
@@ -1020,23 +936,21 @@ class Engine:
     ) -> list[JobStats]:
         """Derive statistics rows, newest first, for jobs created in `[since, until)`."""
         now = datetime.now(UTC)
-        items = self.store.list_job_snapshots(
+        jobs = self.store.list_job_snapshots(
             group=group, workflow=workflow, since=since, until=until
         )
-        if not items:
-            return []
-        job_ids = [job.job_id for job, _ in items]
+        job_ids = [job.job_id for job, _ in jobs]
         evaluations = self.store.list_evaluations(job_ids)
-        events_by_job = self.store.list_events_for_jobs(job_ids, types=ACTIVITY_EVENT_TYPES)
+        events = self.store.event_payloads_for_jobs(job_ids, types=ACTIVITY_EVENT_TYPES)
         return [
             derive_job_stats(
                 job,
-                (parse_run_event(e.payload_json) for e in events_by_job.get(job.job_id, ())),
+                map(parse_run_event, events.get(job.job_id, ())),
                 now=now,
-                workflow_stats=self._workflow_stats(job.job_id, checkpoint_summary_json),
+                workflow_stats=self._workflow_stats(record),
                 evaluations=evaluations.get(job.job_id),
             )
-            for job, checkpoint_summary_json in items
+            for job, record in jobs
         ]
 
     def check_active_jobs(self) -> CheckResult:

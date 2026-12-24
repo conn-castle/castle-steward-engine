@@ -733,6 +733,7 @@ def test_devices_crud_cors_and_tailscale_discovery(
         dev = created.json()
         assert dev["url"] == "https://laptop.example.ts.net"
         assert dev["updated_at"] == dev["created_at"]
+        assert client.get("/api/devices").json()["devices"] == [dev]
         assert (
             client.post(
                 "/api/devices", json={"name": "Dup", "url": "https://laptop.example.ts.net"}

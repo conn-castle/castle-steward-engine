@@ -98,28 +98,22 @@ def test_store_never_imports_sqlite3() -> None:
             assert not mod.startswith("castle_steward_engine.migrations"), (
                 f"{filename} imports {mod}"
             )
-    assert all(
-        mod != "castle_steward_engine.devices" for _level, mod in _imports(ENGINE_DIR / "store.py")
-    )
-    assert all(
-        mod != "castle_steward_engine.store" for _level, mod in _imports(ENGINE_DIR / "devices.py")
-    )
+            assert mod not in {"castle_steward_engine.devices", "castle_steward_engine.store"}
 
 
 def test_daemon_callers_route_through_supervisor_and_engine() -> None:
     for filename in ("serve.py", "review_bridge.py", "cli.py", "update.py"):
         path = ENGINE_DIR / filename
         for _level, mod in _imports(path):
-            assert mod not in {"castle_steward_engine.store", "castle_steward_engine.db"}, (
-                f"{filename} must not import {mod}"
-            )
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        forbidden_attrs = {"store"} if filename == "cli.py" else {"store", "engine"}
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Attribute) and node.attr in forbidden_attrs:
-                raise AssertionError(
-                    f"{filename}:{node.lineno} must not access .{node.attr} directly"
-                )
+            assert mod not in {
+                "castle_steward_engine.store",
+                "castle_steward_engine.db",
+                "castle_steward_engine.devices",
+            }, f"{filename} imports {mod}"
+        forbidden = {"store", "devices"} if filename == "cli.py" else {"store", "devices", "engine"}
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Attribute):
+                assert node.attr not in forbidden, f"{filename}:{node.lineno} uses .{node.attr}"
 
 
 def test_coding_import_boundaries() -> None:

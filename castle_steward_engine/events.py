@@ -183,16 +183,6 @@ type RunEvent = Annotated[
     Field(discriminator="type"),
 ]
 
-
-class StoredEvent(BaseModel):
-    """Persisted run event paired with its global append-only `events.id` cursor."""
-
-    model_config = _EVENT_MODEL_CONFIG
-
-    id: StrictInt = Field(ge=1)
-    event: RunEvent
-
-
 _RUN_EVENT_ADAPTER: TypeAdapter[RunEvent] = TypeAdapter(RunEvent)
 
 
@@ -218,7 +208,6 @@ __all__ = [
     "ReplyRecordedEvent",
     "RunEvent",
     "StepEvent",
-    "StoredEvent",
     "TurnCompletedEvent",
     "TurnOutcome",
     "TurnStartedEvent",

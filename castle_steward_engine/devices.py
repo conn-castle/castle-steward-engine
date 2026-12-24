@@ -2,16 +2,13 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from uuid import UUID, uuid4
 
-from sqlalchemy import UniqueConstraint
-from sqlalchemy.engine import URL
+from sqlalchemy import Engine, UniqueConstraint
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.pool import NullPool
 from sqlmodel import Field, Session, col, select
 
-from castle_steward_engine.db import StoreBase, create_sqlite_engine, utc_now
+from castle_steward_engine.db import StoreBase, utc_now
 from castle_steward_engine.errors import DuplicateDeviceError, InvalidDeviceError
 from castle_steward_engine.urls import normalize_device_url
 
@@ -30,22 +27,9 @@ class DeviceRecord(StoreBase, table=True):
 class DeviceStore:
     """Dedicated CRUD repository for dashboard remote devices in `engine.db`."""
 
-    def __init__(self, db_path: Path) -> None:
-        self.db_path = db_path.resolve()
-        self._engine = create_sqlite_engine(
-            URL.create("sqlite", database=str(self.db_path)),
-            poolclass=NullPool,
-        )
-        self._read_engine = self._engine.execution_options(isolation_level="AUTOCOMMIT")
-
-    def close(self) -> None:
-        self._engine.dispose()
-
-    def __enter__(self) -> DeviceStore:
-        return self
-
-    def __exit__(self, *_exc: object) -> None:
-        self.close()
+    def __init__(self, engine: Engine) -> None:
+        self._engine = engine
+        self._read_engine = engine.execution_options(isolation_level="AUTOCOMMIT")
 
     def list_devices(self) -> list[DeviceRecord]:
         """Return configured remote devices ordered by display name."""
@@ -74,7 +58,6 @@ class DeviceStore:
                 raise DuplicateDeviceError(
                     f"Device URL {clean_url!r} is already registered"
                 ) from exc
-            session.refresh(record)
             return record
 
     def remove_device(self, device_id: UUID) -> bool:
