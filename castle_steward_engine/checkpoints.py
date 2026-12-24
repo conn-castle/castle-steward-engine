@@ -63,23 +63,12 @@ class CheckpointAdapter:
         """True iff the compiled graph declares any DeltaChannel needing ancestor history."""
         return any(isinstance(ch, DeltaChannel) for ch in graph.channels.values())
 
-    def prune_before(
-        self,
-        graph: CompiledStateGraph[Any, Any, Any, Any],
-        job_id: UUID,
-        checkpoint_id: str,
-        *,
-        workflow_name: str | None = None,
-    ) -> None:
+    def prune_before(self, job_id: UUID, checkpoint_id: str) -> None:
         """Delete `job_id`'s checkpoints and writes older than `checkpoint_id`.
 
-        Every row is kept when the graph or any saved checkpoint in the thread records
+        Every row is kept when any saved checkpoint in the thread records
         DeltaChannel history, which is rebuilt from ancestor rows.
         """
-        if self.uses_delta_channels(graph):
-            label = f"workflow {workflow_name!r}" if workflow_name else "workflow"
-            logger.warning("Job %s checkpoint cleanup skipped: %s uses DeltaChannel", job_id, label)
-            return
         thread_id = str(job_id)
         with self.saver.cursor(transaction=False) as cur, self._conn:
             # The workflow may have changed since these rows were written, so trust the

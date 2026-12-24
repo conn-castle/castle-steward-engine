@@ -635,9 +635,7 @@ class Engine:
             latest_checkpoint_id = snapshot.config["configurable"].get("checkpoint_id")
             if latest_checkpoint_id is None:
                 return
-            self._checkpoints.prune_before(
-                graph, job_id, latest_checkpoint_id, workflow_name=job.workflow
-            )
+            self._checkpoints.prune_before(job_id, latest_checkpoint_id)
         except WorkflowNotFoundError as exc:
             logger.warning("Job %s checkpoint cleanup skipped: %s", job_id, exc)
         except Exception:
