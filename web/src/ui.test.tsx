@@ -1038,7 +1038,7 @@ describe("App lifecycle", () => {
       if (url === "/api/devices") {
         return jsonResponse({ self: { name: "Local" }, devices: [{ device_id: "rem", name: "Peer", url: remoteUrl }] });
       }
-      if (url.startsWith(remoteUrl)) {
+      if (new URL(url, window.location.origin).origin === remoteUrl) {
         if (url.endsWith("/api/workflows")) return jsonResponse({ workflows: [] });
         if (url.includes("/api/jobs?")) return jsonResponse({ jobs: [] });
         if (url.endsWith("/api/waits")) return jsonResponse({ waits: [] });
