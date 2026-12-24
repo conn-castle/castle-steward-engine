@@ -60,19 +60,23 @@ def dispatch(monkeypatch: pytest.MonkeyPatch) -> Iterator[Dispatch]:
         pending.extend(responses)
         return calls
 
-    def run(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+    def respond(cmd: list[str], *, wait: bool) -> subprocess.CompletedProcess[str]:
+        assert (cmd[3] == "wait") is wait, cmd
         calls.append(cmd)
         rc, payload = pending.pop(0)
         stdout = payload if isinstance(payload, str) else json.dumps(payload)
         return subprocess.CompletedProcess(cmd, rc, stdout, error)
 
+    def run(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        return respond(cmd, wait=False)
+
     class WaitProcess:
         def __init__(self, cmd: list[str], **kw: Any) -> None:
-            result = run(cmd)
-            self.returncode, self.stdout = result.returncode, result.stdout
+            self.result = respond(cmd, wait=True)
+            self.returncode = self.result.returncode
 
         def communicate(self, timeout: float | None = None) -> tuple[str, str]:
-            return self.stdout, ""
+            return self.result.stdout, self.result.stderr
 
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(subprocess, "Popen", WaitProcess)

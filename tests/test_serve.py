@@ -21,7 +21,6 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
-from httpx2 import Response
 from pydantic import BaseModel, ConfigDict
 from starlette.testclient import TestClient
 
@@ -195,7 +194,7 @@ def test_http_lifecycle_and_sse_replay(tmp_path: Path) -> None:
 
     with _sup(tmp_path / "st", 4, spawner=_inline_spawner) as sup:
         app = create_app(sup, settings=settings, sse_replay_batch_size=2)
-        with TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
+        with TestClient(app, base_url="http://127.0.0.1") as client:
             # Create job -> spawns immediately -> pauses at wait -> visible in jobs & waits.
             resp = client.post("/api/jobs", json={"workflow": "demo", "input": {"name": "alpha"}})
             assert resp.status_code == 201
@@ -633,13 +632,14 @@ def test_live_sse_wake_real_spawned_runner_and_sigterm_survival(tmp_path: Path) 
         stderr=subprocess.PIPE,
         env=env,
     )
+    client = httpx.Client(base_url=api, trust_env=False)
     sse_events: list[str] = []
     sse_ready = threading.Event()
     sse_closed = threading.Event()
 
     def _read_sse() -> None:
         try:
-            with httpx.stream("GET", api + "/events", timeout=15) as resp:
+            with client.stream("GET", "events", timeout=15) as resp:
                 for line in resp.iter_lines():
                     if line.startswith("event: "):
                         name = line.removeprefix("event: ")
@@ -655,11 +655,10 @@ def test_live_sse_wake_real_spawned_runner_and_sigterm_survival(tmp_path: Path) 
     try:
         deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
-            try:
-                if httpx.get(api + "/health", timeout=1).status_code == 200:
+            with suppress(httpx.TransportError):
+                if client.get("health", timeout=1).status_code == 200:
                     break
-            except httpx.TransportError:
-                time.sleep(0.05)
+            time.sleep(0.05)
         else:
             raise AssertionError("serve did not become healthy in time")
 
@@ -668,7 +667,7 @@ def test_live_sse_wake_real_spawned_runner_and_sigterm_survival(tmp_path: Path) 
 
         # POST /api/jobs triggers live SSE wake AND spawns a real detached `stew-engine run` child.
         job = {"workflow": "code", "input": {"task": "smoke", "checkout": str(repo)}}
-        response = httpx.post(api + "/jobs", json=job, timeout=10)
+        response = client.post("jobs", json=job, timeout=10)
         assert response.status_code == 201
         job_id = UUID(response.json()["job_id"])
 
@@ -701,7 +700,9 @@ def test_live_sse_wake_real_spawned_runner_and_sigterm_survival(tmp_path: Path) 
                 pgid = os.getpgid(int(stub_pid_file.read_text().strip()))
                 if pgid != os.getpgrp():
                     os.killpg(pgid, signal.SIGKILL)
-        sse_thread.join(timeout=2.0)
+        if sse_thread.is_alive():
+            sse_thread.join(timeout=2.0)
+        client.close()
 
 
 def test_dashboard_static_ui_and_api_404(sup: Supervisor) -> None:
@@ -772,6 +773,17 @@ def test_device_urls() -> None:
             normalize_device_url(bad)
 
 
+_HUB = "https://hub.example.ts.net"
+
+
+def _cors() -> ServeSettings:
+    return ServeSettings(
+        device_name="workstation",
+        allowed_origins=(_HUB + "/",),
+        allowed_origin_regex=r"^https://[a-z0-9-]+\.example\.ts\.net$",
+    )
+
+
 def test_cors_guards(sup: Supervisor) -> None:
     # Startup rejects wildcard origins and invalid regexes.
     with pytest.raises(EngineError, match="Wildcard"):
@@ -805,17 +817,6 @@ def test_cors_guards(sup: Supervisor) -> None:
         assert "access-control-allow-origin" not in bad_cors.headers
 
 
-_HUB = "https://hub.example.ts.net"
-
-
-def _cors() -> ServeSettings:
-    return ServeSettings(
-        device_name="workstation",
-        allowed_origins=(_HUB + "/",),
-        allowed_origin_regex=r"^https://[a-z0-9-]+\.example\.ts\.net$",
-    )
-
-
 def test_devices_crud_and_discovery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sup: Supervisor
 ) -> None:
@@ -837,13 +838,10 @@ def test_devices_crud_and_discovery(
             {"name": "desktop", "url": "https://desktop.example.ts.net", "online": False},
         ]
 
-        def register(name: str, url: str) -> Response:
-            return client.post(
-                "/api/devices", json=dict(name=name, url=url), headers={"Origin": _HUB}
-            )
-
-        assert register("Bad", "https://x.ts.net/sub").status_code == 422
-        created = register("Laptop", "https://laptop.example.ts.net:443/")
+        register = partial(client.post, "/api/devices", headers={"Origin": _HUB})
+        bad = register(json=dict(name="Bad", url="https://x.ts.net/sub"))
+        assert bad.status_code == 422
+        created = register(json=dict(name="Laptop", url="https://laptop.example.ts.net:443/"))
         assert created.status_code == 201
         assert created.headers.get("access-control-allow-origin") == _HUB
         dev = created.json()
@@ -851,7 +849,8 @@ def test_devices_crud_and_discovery(
         assert dev["url"] == "https://laptop.example.ts.net"
         assert dev["updated_at"] == dev["created_at"]
         assert client.get("/api/devices").json()["devices"] == [dev]
-        assert register("Dup", "https://laptop.example.ts.net").status_code == 409
+        duplicate = register(json=dict(name="Dup", url="https://laptop.example.ts.net"))
+        assert duplicate.status_code == 409
 
         # Registered peer disappears from discovery.
         assert [p["name"] for p in client.get("/api/devices/discover").json()["peers"]] == [

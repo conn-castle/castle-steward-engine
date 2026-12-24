@@ -5,13 +5,13 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Iterator
+from functools import partial
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
 import pytest
-from httpx2 import Response
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, ValidationError
 from starlette.testclient import TestClient
 
@@ -206,10 +206,10 @@ class TestReviewBridge:
         self.job_url = f"/api/jobs/{jid}"
         self.wait_url = f"{self.job_url}/waits/{wid}"
         self.open_url = self.wait_url + "/open-review"
+        self.open_review = partial(
+            self.client.post, self.open_url, json={}, headers={"Origin": _ORIGIN}
+        )
         return jid, wid
-
-    def open_review(self, **body: bool) -> Response:
-        return self.client.post(self.open_url, json=body, headers={"Origin": _ORIGIN})
 
     def wait_completed(self) -> None:
         deadline = time.monotonic() + 5
@@ -257,7 +257,7 @@ class TestReviewBridge:
         headers = {"Origin": _ORIGIN, "Content-Type": "application/json"}
         assert self.client.post(self.open_url, content=b"{", headers=headers).status_code == 422
         assert self.client.post(self.open_url, headers=headers).json() == {"url": _PRIMARY}
-        assert self.open_review(alternate=True).json() == {
+        assert self.open_review(json={"alternate": True}).json() == {
             "url": "http://127.0.0.1:19991/sess-alt/"
         }
         self.alt_gate.write_text("go")
@@ -269,7 +269,7 @@ class TestReviewBridge:
 
     def test_single_diff_manual_reply(self) -> None:
         self.start("cr", self.patch)
-        assert self.open_review(alternate=True).status_code == 400
+        assert self.open_review(json={"alternate": True}).status_code == 400
         headers = {"Origin": _ORIGIN, "Content-Type": "application/json"}
         assert self.client.post(self.open_url, headers=headers).status_code == 200
         body = {"value": {"type": "code_review", "approved": True, "comments": []}}
@@ -371,7 +371,7 @@ class TestReviewBridge:
         mid_answered, release_settle = threading.Event(), threading.Event()
         job_id, wait_id = self.start("cr", "dual")
         assert self.open_review().status_code == 200
-        assert self.open_review(alternate=True).status_code == 200
+        assert self.open_review(json={"alternate": True}).status_code == 200
 
         def _mid_settle_reply(jid: UUID, wid: str, val: Any, *, version: str | None = None) -> Any:
             sup.engine.reply(jid, wid, val, version=version)
