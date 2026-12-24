@@ -172,12 +172,10 @@ def test_settings_overrides_repository_and_separate_git_dir_policies(
     assert settings.to_config(linked).merge_method == "auto"
 
 
-def test_prompts_omit_checkout_isolate_retries_and_reject_undefined(
+def test_code_prompts_omit_checkout_and_reject_undefined(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     spec, full_sha = AgentSpec(agent="codex"), "0123456789abcdef0123456789abcdef01234567"
-    ctx1 = ".agent-layer/cache/steward-engine/job-1/merge-context-a1.md"
-    ctx2 = ".agent-layer/cache/steward-engine/job-1/merge-context-a2.md"
     item = CodeReviewItem(
         reviewer="opus_high",
         agent=spec,
@@ -224,6 +222,17 @@ def test_prompts_omit_checkout_isolate_retries_and_reject_undefined(
     for prompt in (coordinate_prompt(state), impl_p, ar, ahr, ship_init):
         assert str(tmp_path) not in prompt and "\n\n\n" not in prompt
 
+    monkeypatch.setattr(
+        prompt_templates, "COORDINATE", "{% if missing_task %}{{ task }}{% endif %}"
+    )
+    with pytest.raises(UndefinedError, match="'missing_task' is undefined"):
+        coordinate_prompt(CodeState(input=CodeInput(task="Do task", checkout=tmp_path)))
+
+
+def test_merge_prompts_isolate_retry_instructions(tmp_path: Path) -> None:
+    full_sha = "0123456789abcdef0123456789abcdef01234567"
+    ctx1 = ".agent-layer/cache/steward-engine/job-1/merge-context-a1.md"
+    ctx2 = ".agent-layer/cache/steward-engine/job-1/merge-context-a2.md"
     r_fail = make_readiness(5, full_sha, ready=False, reasons=("check 'ci' concluded FAILURE",))
     att1 = PrAttempt(
         head_sha=full_sha,
@@ -267,10 +276,7 @@ def test_prompts_omit_checkout_isolate_retries_and_reject_undefined(
     rev0_rep = resolve_pr_feedback_prompt(st0)
     assert "retry-note" in rev0_rep and "`request_human_html_review`" in rev0_rep
     assert str(tmp_path) not in rev0_rep and "\n\n\n" not in rev0_rep
-    revs1 = (
-        CodeRevision(base_sha="b0", head_sha=full_sha),
-        CodeRevision(base_sha=full_sha, head_sha="h2"),
-    )
+    revs1 = (*st0.revisions, CodeRevision(base_sha=full_sha, head_sha="h2"))
     st1 = st0.model_copy(update={"revisions": revs1})
     rev1_rep = resolve_pr_feedback_prompt(st1)
     for absent in ("retry-note", "request_human_html_review", str(tmp_path), "## Open PR comments"):
@@ -306,12 +312,6 @@ def test_prompts_omit_checkout_isolate_retries_and_reject_undefined(
     assert ctx2 in merge_gate_prompt(st2)
     c2 = render_merge_gate_context(st2, pr2)
     assert all(t in c2 for t in ("opus_high", "code polish", "request_changes", "fix bug"))
-
-    monkeypatch.setattr(
-        prompt_templates, "COORDINATE", "{% if missing_task %}{{ task }}{% endif %}"
-    )
-    with pytest.raises(UndefinedError, match="'missing_task' is undefined"):
-        coordinate_prompt(CodeState(input=CodeInput(task="Do task", checkout=tmp_path)))
 
 
 def test_input_model_and_mcp_submission_constraints(tmp_path: Path) -> None:
@@ -379,10 +379,6 @@ def test_input_model_and_mcp_submission_constraints(tmp_path: Path) -> None:
         with pytest.raises(ValidationError, match=pattern):
             CodeInput.model_validate({"task": "t", "checkout": tmp_path, **extra})
 
-    rev_tools = SessionToolHost(
-        tmp_path / "mcp-r", CODE_AND_SHIP_WORKFLOW.roles["reviewer"]
-    ).list_tools()
-    assert {t.name for t in rev_tools} == {"submit_code_review", "check_done"}
     builtin = {
         "request_human_input",
         "request_human_code_review",
@@ -390,7 +386,10 @@ def test_input_model_and_mcp_submission_constraints(tmp_path: Path) -> None:
         "check_done",
     }
     for role in CODE_AND_SHIP_WORKFLOW.roles.values():
-        for tool in SessionToolHost(tmp_path / f"mcp-{role.name}", role).list_tools():
+        tools = SessionToolHost(tmp_path / f"mcp-{role.name}", role).list_tools()
+        if role == CODE_AND_SHIP_WORKFLOW.roles["reviewer"]:
+            assert {t.name for t in tools} == {"submit_code_review", "check_done"}
+        for tool in tools:
             if tool.name in builtin:
                 continue
             assert tool.description and tool.description.strip()
@@ -554,6 +553,17 @@ def test_coding_label_handles_repos_worktrees_and_untruncated_titles(tmp_path: P
     )
 
 
+def _ask(repo: Path, pr: PullRequest, **kw: Any) -> waits.QuestionsWait:
+    inputs = ShipInput(checkout=repo, difficulty="low", pr_number=pr.number)
+    return ship.ask_pr_decision(ShipState(input=inputs, pr=pr, **kw))
+
+
+def _approval(sha: str, target: str) -> PrDecisionRecord:
+    return PrDecisionRecord(
+        revision=0, fix_round=0, target=target, head_sha=sha, action=PrDecisionAction.MERGE
+    )
+
+
 def test_ask_pr_decision_plain_english_summary_and_title(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -572,16 +582,11 @@ def test_ask_pr_decision_plain_english_summary_and_title(
     )
     readiness = pr_readiness(repo, head, 42)
 
-    def _ask(pr: PullRequest, **kw: Any) -> waits.QuestionsWait:
-        return ship.ask_pr_decision(
-            ShipState(input=ShipInput(checkout=repo, difficulty="low", pr_number=42), pr=pr, **kw)
-        )
-
     pr = PullRequest.ship(None, number=42, head_sha=head).update_current(
         readiness=readiness,
         verdict=MergeGateDecision(decision="request_human_approval", reason="Touches auth."),
     )
-    w = _ask(pr)
+    w = _ask(repo, pr)
     assert w.badge == waits.WaitBadge(label="Needs Judgment", tone="input")
     assert w.subject and w.subject.label == "PR #42: Fix timeout"
     assert w.questions[0].prompt == "Approve merging this PR?"
@@ -596,7 +601,7 @@ def test_ask_pr_decision_plain_english_summary_and_title(
     behind_pr = PullRequest.ship(None, number=42, head_sha=head).update_current(
         readiness=behind_r, verdict=MergeGateDecision(decision="merge", reason="All checks passed.")
     )
-    wb = _ask(behind_pr)
+    wb = _ask(repo, behind_pr)
     assert wb.badge == waits.WaitBadge(label="Ready to Merge", tone="ready")
     assert wb.context and "`main` moved ahead by 3 commits" in wb.context
     assert "rerun CI, and merge once checks pass" in wb.context
@@ -625,7 +630,7 @@ def test_ask_pr_decision_plain_english_summary_and_title(
         head_sha=head,
         reasons=(*parked.reasons, "Other blocker"),
     )
-    blocked = _ask(pr.update_current(readiness=parked, merge=m_res))
+    blocked = _ask(repo, pr.update_current(readiness=parked, merge=m_res))
     assert blocked.context and "CI check `policy` is still pending." in blocked.context
     assert blocked.context.count("policy") == 1 and "Other blocker" in blocked.context
 
@@ -636,28 +641,17 @@ def test_ask_pr_decision_plain_english_summary_and_title(
         body="**Codex (primary)**\n\n### Title",
         location="a.py:9",
     )
-    wc = _ask(
-        PullRequest(number=42, attempts=(PrAttempt(head_sha=head, readiness=readiness),)),
-        pr_comments=(c,),
-    )
-    d_open = {d.label: d.body for d in wc.details}
-    assert wc.is_escalation and "Open comment (1)" in d_open
-    assert (
-        "https://example.test/t/1" in d_open["Open comment (1)"]
-        and "a.py:9" in d_open["Open comment (1)"]
-    )
-    assert "Codex" not in d_open["Open comment (1)"]
+    wc = _ask(repo, pr.update_current(verdict=None), pr_comments=(c,))
+    body = next(d.body for d in wc.details if d.label == "Open comment (1)")
+    assert wc.is_escalation and "https://example.test/t/1" in body and "a.py:9" in body
+    assert "Codex" not in body
 
-    def _rec(sha: str, tgt: str = readiness.target) -> PrDecisionRecord:
-        return PrDecisionRecord(
-            revision=0, fix_round=0, target=tgt, head_sha=sha, action=PrDecisionAction.MERGE
-        )
+    history = [_approval(sha, readiness.target) for sha in ("0" * 40, head)]
+    assert _ask(repo, pr, pr_decisions=history).questions[0].prompt == "Approve merging this PR?"
 
-    assert (
-        _ask(pr, pr_decisions=[_rec("0" * 40), _rec(head)]).questions[0].prompt
-        == "Approve merging this PR?"
-    )
 
+def test_pr_decision_after_base_merge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = _init_repo(tmp_path)
     # Base-branch merge followed by main advancing excludes main's commits and keeps exact diffs.
     base_branch = _git(repo, "rev-parse", "--abbrev-ref", "HEAD")
     _git(repo, "checkout", "-b", "feat/delta-test")
@@ -674,71 +668,57 @@ def test_ask_pr_decision_plain_english_summary_and_title(
     m2 = _commit(repo, "m3.txt", "m3\n", "Main moved ahead")
     _git(repo, "checkout", "feat/delta-test")
 
-    moved_r = readiness.model_copy(
-        update={
-            "head_sha": new_head,
-            "head_branch": "feat/delta-test",
-            "base_branch": base_branch,
-            "base_sha": m2,
-        }
+    snap = make_readiness(
+        42, new_head, head_branch="feat/delta-test", base_branch=base_branch, base_sha=m2
     )
-    moved_att = PrAttempt(
-        head_sha=new_head,
-        readiness=moved_r,
-        verdict=MergeGateDecision(decision="merge", reason="Ready."),
+    pr = PullRequest.ship(None, number=42, head_sha=new_head).update_current(
+        readiness=snap, verdict=MergeGateDecision(decision="merge", reason="Ready.")
     )
-    moved_pr = PullRequest(
-        number=42,
-        updates=(BaseUpdate(previous=approved_sha, base=m1, head=auto_merge_sha),),
-        attempts=(moved_att,),
-    )
-    with_prior = _ask(moved_pr, pr_decisions=[_rec(approved_sha, moved_r.target)])
-    assert with_prior.context and "1 new commit landed since approval." in with_prior.context
-    assert "changed" not in with_prior.context
-    c_sec = next(d for d in with_prior.details if d.label == "Commit (1)")
-    assert (
-        "Coder follow-up fix" in c_sec.body
-        and "Main commit" not in c_sec.body
-        and "Merge base" not in c_sec.body
-    )
-
-    with_manual = _ask(
-        moved_pr.model_copy(update={"updates": ()}),
-        pr_decisions=[_rec(approved_sha, moved_r.target)],
-    )
-    assert with_manual.context and "2 new commits landed since approval." in with_manual.context
-
-    without_prior = _ask(moved_pr, revisions=(CodeRevision(base_sha=new_head, head_sha=new_head),))
+    prior = [_approval(approved_sha, snap.target)]
+    manual = _ask(repo, pr, pr_decisions=prior)
+    assert manual.context and "2 new commits landed since approval." in manual.context
+    update = BaseUpdate(previous=approved_sha, base=m1, head=auto_merge_sha)
+    merged = pr.model_copy(update={"updates": (update,)})
+    delta = _ask(repo, merged, pr_decisions=prior)
+    assert delta.context and "1 new commit landed since approval." in delta.context
+    assert "changed" not in delta.context
+    full = _ask(repo, merged, revisions=(CodeRevision(base_sha=new_head, head_sha=new_head),))
+    assert any(s.label == "2 commits" for s in full.stats)
     with monkeypatch.context() as patch:
         patch.setattr(coding_waits.git_ops, "list_commits", lambda *a, **kw: (0, ()))
-        filtered = _ask(moved_pr)
+        filtered = _ask(repo, merged)
     assert not any(d.label.startswith("Commit") for d in filtered.details)
-    for decision in (with_prior, without_prior, filtered):
+    for decision in (delta, full, filtered):
         assert "Full diff: 2 files (+2/-0)" in decision.meta
-    assert any(s.label == "2 commits" for s in without_prior.stats)
-    np_sec = next(d for d in without_prior.details if d.label == "Commits (2)")
-    assert all(
-        s in np_sec.body for s in ("2 files (`+2/-0`)", "Coder follow-up fix", "PR initial change")
-    )
-    assert "Main commit" not in np_sec.body and "Merge base" not in np_sec.body
-
-    missing = moved_r.model_copy(update={"base_branch": "missing", "base_sha": "f" * 40})
+    for decision, label in ((delta, "Commit (1)"), (full, "Commits (2)")):
+        body = next(d.body for d in decision.details if d.label == label)
+        assert (
+            "Coder follow-up fix" in body and "Main commit" not in body and "Merge base" not in body
+        )
+        if decision is full:
+            assert "2 files (`+2/-0`)" in body and "PR initial change" in body
+    missing = snap.model_copy(update={"base_branch": "missing", "base_sha": "f" * 40})
     job = CodeAndShipState(
         input=CodeInput(checkout=repo, task="Fix"),
         revisions=(CodeRevision(base_sha=auto_merge_sha, head_sha=new_head),),
-        pr=PullRequest(number=42, attempts=(moved_att,)).update_current(readiness=missing),
+        pr=pr.update_current(readiness=missing),
     )
     assert ship.ask_pr_decision(job).meta == ("feat/delta-test → missing", new_head[:12])
 
-    ci_r = moved_r.model_copy(
-        update={
-            "ready": False,
-            "pending": True,
-            "checks": tuple(
-                PrCheck(name=f"job-{i}", status="pending", detail="in progress") for i in range(4)
-            ),
-            "blockers": ("Merge conflicts must be resolved",),
-        }
+
+def test_ci_timeout_summarizes_checks_and_blockers(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    head = _git(repo, "rev-parse", "HEAD")
+    checks = tuple(
+        PrCheck(name=f"job-{i}", status="pending", detail="in progress") for i in range(4)
+    )
+    snap = make_readiness(
+        42,
+        head,
+        ready=False,
+        pending=True,
+        checks=checks,
+        blockers=("Merge conflicts must be resolved",),
     )
     ci_w = coding_waits.ask_ci_wait(
         ShipState(
@@ -747,7 +727,7 @@ def test_ask_pr_decision_plain_english_summary_and_title(
                 config=CodingConfig(readiness_timeout_seconds=3600),
                 orchestrator=AgentSpec(agent="codex", model="gpt-test"),
             ),
-            pr=PullRequest.ship(None, number=42, head_sha=new_head).update_current(readiness=ci_r),
+            pr=PullRequest.ship(None, number=42, head_sha=head).update_current(readiness=snap),
         )
     )
     assert ci_w.context and "4 checks were still running at the 1 hour wait limit" in ci_w.context

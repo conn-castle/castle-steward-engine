@@ -21,15 +21,15 @@ from castle_steward_coding import CodeInput, CodeState, TaskAssessment, git_ops,
 from castle_steward_coding.git_ops import GitError
 from castle_steward_coding.models import CodeRevision
 from castle_steward_coding.roles import CODER
-from castle_steward_engine import Engine, JobStateError, ReadinessOption, events, retry, waits
+from castle_steward_engine import JobStateError, ReadinessOption, events, retry, waits
 from castle_steward_engine.testing import FakeTurnContext, fake_options
 from tests.coding_fakes import (
     AGENTS_WITH_SKILLS,
     ASSESS_LOW,
-    WORKFLOWS,
     base_input,
     coding_engine,
     coding_handler,
+    coding_job,
     fake_al,
     gh_pr_state,
     install_fake_gh,
@@ -118,14 +118,16 @@ def test_review_checkout_invalidation_caches_and_no_branch(tmp_path: Path) -> No
     restored = False
     caches = ("pkg/__pycache__/m.cpython-315.pyc", ".pytest_cache/v/cache/lastfailed", "old.pyo")
 
-    def on_review(ctx: FakeTurnContext) -> None:
+    def on_review(ctx: FakeTurnContext) -> dict[str, Any]:
         for name in caches if restored else ("scratch",):
             (repo / name).parent.mkdir(parents=True, exist_ok=True)
             (repo / name).touch()
-        ctx.call_tool("submit_code_review", {"summary": "fresh" if restored else "suspect"})
+        return {"summary": "fresh" if restored else "suspect"}
 
-    with coding_engine(tmp_path, "rev", coding_handler(submit_code_review=on_review)) as eng:
-        jid = eng.start("code", base_input(repo)).job_id
+    with coding_job(tmp_path, "code", base_input(repo), fake_al(submit_code_review=on_review)) as (
+        eng,
+        jid,
+    ):
         with pytest.raises(ValueError, match="uncommitted"):
             eng.run(jid)
         (repo / "scratch").unlink()
@@ -214,7 +216,7 @@ def test_worktree_creation_from_dirty_main_and_merge_cleanup(
     al = fake_al(handler)
     inspections = Mock(wraps=al.inspect_config)
     monkeypatch.setattr(al, "inspect_config", inspections)
-    with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=WORKFLOWS) as eng:
+    with coding_engine(tmp_path, al) as eng:
         cfg = {"allow_unattended_merge": True, "require_human_code_review": True}
         jid = eng.start("code-and-ship", base_input(repo, config=cfg, **options)).job_id
         with monkeypatch.context() as patch, pytest.raises(RuntimeError, match="interrupted"):
@@ -396,7 +398,7 @@ def test_concurrent_jobs_share_repo_root_and_lock_effective_worktrees(tmp_path: 
             barrier.wait()
         return res
 
-    with coding_engine(tmp_path, "conc", parallel_handler) as eng:
+    with coding_engine(tmp_path, fake_al(parallel_handler)) as eng:
         cfg = {"require_human_code_review": True}
         j1, j2 = (eng.start("code", base_input(repo, config=cfg)).job_id for _ in range(2))
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -429,7 +431,7 @@ def test_worktree_safety_guards_and_cleanup(
     head = _commit(wt, "late.py", "v = 1\n", "late")
     _git(wt, "tag", "main")
 
-    with Engine(state_dir=tmp_path / "st-bad", agent_layer=al_none, workflows=WORKFLOWS) as eng:
+    with coding_engine(tmp_path / "st-bad", al_none) as eng:
         run_error(
             eng,
             "ship",
