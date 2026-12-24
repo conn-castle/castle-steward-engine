@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -44,134 +45,77 @@ _WAITER_POLL_INTERVAL_SECONDS = 0.01
 _SLEEPING_WAITER_SECONDS = 30
 
 
-def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+type Dispatch = Callable[..., list[list[str]]]
+
+
+@pytest.fixture
+def dispatch(monkeypatch: pytest.MonkeyPatch) -> Iterator[Dispatch]:
     calls: list[list[str]] = []
-    responses: list[tuple[int, dict[str, Any]]] = [
-        (
-            0,
-            {
-                "agents": [
-                    {
-                        "agent": "codex",
-                        "pricing": {
-                            "kind": "estimated_api_equivalent",
-                            "models": ["gpt-x"],
-                            "currency": "USD",
-                        },
-                        "available": True,
-                        "model": {"supported": True, "configured": "gpt-x"},
-                        "reasoning_effort": {"supported": True, "configured": "high"},
-                        "session_mcp_servers": {"supported": True},
-                        "session_skills": {"supported": True},
-                    },
-                    {
-                        "agent": "legacy",
-                        "pricing": {"kind": "provider_reported", "provider_reported": True},
-                        "available": True,
-                        "model": {"supported": True, "configured": "   "},
-                        "reasoning_effort": {"supported": False, "configured": ""},
-                        "session_mcp_servers": {"supported": False},
-                        "session_skills": {"supported": False},
-                    },
-                    {
-                        "agent": "muse",
-                        "available": True,
-                        "session_mcp_servers": {"supported": True},
-                        "pricing": {"kind": "unavailable", "reason": "  No rates  "},
-                    },
-                    {
-                        "agent": "minimal",
-                        "available": True,
-                        "session_mcp_servers": {"supported": True},
-                    },
-                ]
-            },
-        ),
-        (
-            0,
-            {
-                "handle": "h1",
-                "invocation_id": "inv1",
-                "state": "reserved",
-                "reservation_expires_at": "2026-11-26T00:00:00Z",
-            },
-        ),
-        (82, {}),  # start already started -> inspect by invocation_id
-        (0, {"handle": "h1", "invocation_id": "inv1", "state": "running"}),
-        (0, {"handle": "h2", "invocation_id": "inv_s0", "state": "running"}),
-        (0, {"handle": "h3", "invocation_id": "inv_s1", "state": "running"}),
-        (0, {"handle": "h4", "invocation_id": "inv_iso", "state": "running"}),
-        (1, {}),  # Agent Layer without --sandbox support rejects the launch
-        (0, {"handle": "h1", "invocation_id": "inv2", "state": "reserved"}),
-        (82, {}),  # continue already started -> inspect by reservation_id
-        (0, {"handle": "h1", "invocation_id": "inv2", "state": "running"}),
-        (
-            0,
-            {
-                "handle": "h1",
-                "invocation_id": "inv2",
-                "state": "cancelled",
-                "termination_confirmed": True,
-            },
-        ),
-        (0, dict(handle="h", invocation_id="i", state="failed", failure_kind="auth_required")),
-        (0, {"schema_version": 1, "results": []}),
-        (0, {"handle": "h1", "invocation_id": "inv2"}),  # missing required `state`
-        (0, {"content": "missing offsets"}),
-    ]
-    wait_responses: list[tuple[int, dict[str, Any]]] = [
-        (
-            0,
-            {
-                "handle": "h1",
-                "invocation_id": "inv2",
-                "state": "running",
-                "condition_met": False,
-                "last_activity_at": "2026-11-26T00:00:01Z",
-            },
-        ),
-        (
-            0,
-            {
-                "handle": "h1",
-                "invocation_id": "inv2",
-                "state": "completed",
-                "result_path": "/tmp/result.json",
-                "error": None,
-                "termination_confirmed": True,
-                "condition_met": True,
-                "usage": {
-                    "model": "claude-opus-4-6",
-                    "input_tokens": 1200,
-                    "cached_input_tokens": 0,
-                    "output_tokens": 300,
-                    "provider_cost_usd": 0.042,
-                    "cost_usd": 0.042,
-                    "cost_kind": "provider_reported",
-                    "future_usage_field": "ignored",
-                },
-                "future_additive_field": {"nested": True},
-            },
-        ),
-        (70, dict(handle="h1", invocation_id="inv3", state="failed", condition_met=True)),
-    ]
+    pending: list[tuple[int, Any]] = []
+    error = ""
 
-    def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+    def queue(*responses: tuple[int, Any], stderr: str = "") -> list[list[str]]:
+        nonlocal error
+        error = stderr
+        pending.extend(responses)
+        return calls
+
+    def respond(cmd: list[str], *, wait: bool) -> subprocess.CompletedProcess[str]:
+        assert (cmd[3] == "wait") is wait, cmd
         calls.append(cmd)
-        rc, payload = responses.pop(0)
-        return subprocess.CompletedProcess(cmd, rc, stdout=json.dumps(payload), stderr="")
+        rc, payload = pending.pop(0)
+        stdout = payload if isinstance(payload, str) else json.dumps(payload)
+        return subprocess.CompletedProcess(cmd, rc, stdout, error)
 
-    class _FakePopen:
-        def __init__(self, cmd: list[str], **_kw: Any) -> None:
-            calls.append(list(cmd))
-            self.returncode, payload = wait_responses.pop(0)
-            self._stdout = json.dumps(payload)
+    def run(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        return respond(cmd, wait=False)
+
+    class WaitProcess:
+        def __init__(self, cmd: list[str], **kw: Any) -> None:
+            self.result = respond(cmd, wait=True)
+            self.returncode = self.result.returncode
 
         def communicate(self, timeout: float | None = None) -> tuple[str, str]:
-            return self._stdout, ""
+            return self.result.stdout, self.result.stderr
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(subprocess, "Popen", _FakePopen)
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(subprocess, "Popen", WaitProcess)
+    yield queue
+    assert not pending
+
+
+def _inv(
+    invocation: str, state: str, handle: str = "h1", **extra: Any
+) -> tuple[int, dict[str, Any]]:
+    return 0, dict(handle=handle, invocation_id=invocation, state=state, **extra)
+
+
+def test_dispatch_options(tmp_path: Path, dispatch: Dispatch) -> None:
+    supported = {"supported": True}
+    unsupported = {"supported": False}
+    available = {"available": True, "session_mcp_servers": supported}
+    agents = [
+        dict(
+            **available,
+            agent="codex",
+            pricing=dict(kind="estimated_api_equivalent", models=["gpt-x"], currency="USD"),
+            model={**supported, "configured": "gpt-x"},
+            reasoning_effort={**supported, "configured": "high"},
+            session_skills=supported,
+        ),
+        dict(
+            agent="legacy",
+            available=True,
+            pricing=dict(kind="provider_reported", provider_reported=True),
+            model={**supported, "configured": "   "},
+            reasoning_effort={**unsupported, "configured": ""},
+            session_mcp_servers=unsupported,
+            session_skills=unsupported,
+        ),
+        dict(**available, agent="muse", pricing=dict(kind="unavailable", reason="  No rates  ")),
+        dict(**available, agent="minimal"),
+    ]
+    dispatch((0, {"agents": agents}))
     al = AgentLayer("al")
     opts = al.options(tmp_path).available_agents()
     assert opts["codex"].session_mcp is True and opts["legacy"].session_mcp is False
@@ -191,6 +135,22 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
         resolve_agent(AgentSpec(agent="minimal", model="x"), opts)
     with pytest.raises(ValueError, match=r"muse/x.*unavailable: No rates.*choose a priced model"):
         resolve_agent(AgentSpec(agent="muse", model="x"), opts)
+
+
+def test_dispatch_start_and_continue(tmp_path: Path, dispatch: Dispatch) -> None:
+    calls = dispatch(
+        _inv("inv1", "reserved", reservation_expires_at="2026-11-26T00:00:00Z"),
+        (82, {}),
+        _inv("inv1", "running"),
+        _inv("inv_s0", "running", "h2"),
+        _inv("inv_s1", "running", "h3"),
+        _inv("inv_iso", "running", "h4"),
+        (1, {}),  # unsupported sandbox
+        _inv("inv2", "reserved"),
+        (82, {}),
+        _inv("inv2", "running"),
+    )
+    al = AgentLayer("al")
     res = al.reserve_start(tmp_path)
     assert res.handle == "h1" and res.invocation_id == "inv1" and res.state == "reserved"
     start_kw: dict[str, Any] = {
@@ -224,6 +184,34 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
         tmp_path, handle="h1", reservation_id=cres.invocation_id, prompt_file=tmp_path / "p.md"
     )
     assert cont.invocation_id == "inv2" and calls[-1][-2:] == ["inspect", "inv2"]
+
+
+def test_dispatch_wait_and_cancel(tmp_path: Path, dispatch: Dispatch) -> None:
+    calls = dispatch(
+        _inv("inv2", "running", condition_met=False, last_activity_at="2026-11-26T00:00:01Z"),
+        _inv(
+            "inv2",
+            "completed",
+            result_path="/tmp/result.json",
+            error=None,
+            termination_confirmed=True,
+            condition_met=True,
+            usage={
+                "model": "claude-opus-4-6",
+                "input_tokens": 1200,
+                "cached_input_tokens": 0,
+                "output_tokens": 300,
+                "provider_cost_usd": 0.042,
+                "cost_usd": 0.042,
+                "cost_kind": "provider_reported",
+                "future_usage_field": "ignored",
+            },
+            future_additive_field={"nested": True},
+        ),
+        _inv("inv2", "cancelled", termination_confirmed=True),
+        (70, dict(handle="h1", invocation_id="inv3", state="failed", condition_met=True)),
+    )
+    al = AgentLayer("al")
     waited = al.wait(tmp_path, "inv2")
     assert waited.condition_met is True and waited.termination_confirmed is True
     assert waited.usage == TurnUsage(
@@ -237,8 +225,35 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
     cancelled = al.cancel(tmp_path, "inv2")
     assert cancelled.state == "cancelled" and cancelled.termination_confirmed is True
     assert cancelled.usage is None
+    assert calls[-1] == ["al", "-q", "dispatch", "cancel", "inv2"]
+    failed = al.wait(tmp_path, "inv3", condition="terminal", timeout_seconds=5)
+    assert failed.state == "failed" and failed.condition_met is True
+    assert calls[-1][-2:] == ["--condition", "terminal"]
+    with pytest.raises(ValueError, match="timeout_seconds"):
+        al.wait(tmp_path, "inv1", timeout_seconds=0)
 
-    # Fallback model fills omitted wire model; malformed/unpaired payloads warn without crashing.
+
+def test_dispatch_inspect_quota_and_output(tmp_path: Path, dispatch: Dispatch) -> None:
+    calls = dispatch(
+        (0, dict(handle="h", invocation_id="i", state="failed", failure_kind="auth_required")),
+        (0, {"schema_version": 1, "results": []}),
+        (0, {"handle": "h1", "invocation_id": "inv2"}),  # missing required `state`
+        (0, {"content": "missing offsets"}),
+    )
+    al = AgentLayer("al")
+    assert al.inspect(tmp_path, "i").auth_required
+    al.quota(tmp_path)
+    assert calls[-1][-4:] == ["dispatch", "quota", "--timeout", "45s"]
+    with pytest.raises(AgentLayerError):
+        al.inspect(tmp_path, "inv2")
+    with pytest.raises(AgentLayerError, match="Invalid al dispatch output"):
+        al.output(tmp_path, "inv1")
+    assert calls[-1][-4:] == ["--artifact", "final_answer", "--offset", "0"]
+    with pytest.raises(ValueError, match="offset"):
+        al.output(tmp_path, "inv1", offset=-1)
+
+
+def test_usage_fallback() -> None:
     fallback_usage, warn = resolve_turn_usage(
         {"input_tokens": 10, "output_tokens": 5, "thinking_tokens": 2},
         fallback_model="grok-4.7",
@@ -246,31 +261,20 @@ def test_real_agent_layer_cli_contract(tmp_path: Path, monkeypatch: pytest.Monke
     assert warn is None and fallback_usage == TurnUsage(
         model="grok-4.7", input_tokens=10, output_tokens=5
     )
-    bad_usage, bad_warn = resolve_turn_usage(
-        {"model": "grok-4.7", "input_tokens": 10, "cost_usd": 0.5, "cost_kind": "provider_reported"}
+
+
+@pytest.mark.parametrize(
+    "fields,message",
+    [
+        ({"cost_kind": "provider_reported"}, "dropped cost_usd=0.5"),
+        ({"output_tokens": 5}, "cost_usd"),
+    ],
+)
+def test_invalid_cost(fields: dict[str, Any], message: str) -> None:
+    usage, warn = resolve_turn_usage(
+        {"model": "grok-4.7", "input_tokens": 10, "cost_usd": 0.5, **fields}
     )
-    assert bad_usage is None and bad_warn is not None and "dropped cost_usd=0.5" in bad_warn
-    unpaired, unpaired_warn = resolve_turn_usage(
-        {"model": "grok-4.7", "input_tokens": 10, "output_tokens": 5, "cost_usd": 0.5}
-    )
-    assert unpaired is None and unpaired_warn is not None and "cost_usd" in unpaired_warn
-    assert calls[-1] == ["al", "-q", "dispatch", "cancel", "inv2"]
-    assert al.inspect(tmp_path, "i").auth_required
-    al.quota(tmp_path)
-    assert calls[-1][-4:] == ["dispatch", "quota", "--timeout", "45s"]
-    with pytest.raises(AgentLayerError):
-        al.inspect(tmp_path, "inv2")
-    failed = al.wait(tmp_path, "inv3", condition="terminal", timeout_seconds=5)
-    assert failed.state == "failed" and failed.condition_met is True
-    assert calls[-1][-2:] == ["--condition", "terminal"]
-    with pytest.raises(ValueError, match="timeout_seconds"):
-        al.wait(tmp_path, "inv1", timeout_seconds=0)
-    with pytest.raises(AgentLayerError, match="Invalid al dispatch output"):
-        al.output(tmp_path, "inv1")
-    assert calls[-1][-4:] == ["--artifact", "final_answer", "--offset", "0"]
-    with pytest.raises(ValueError, match="offset"):
-        al.output(tmp_path, "inv1", offset=-1)
-    assert not responses and not wait_responses
+    assert usage is None and warn is not None and message in warn
 
 
 def test_inspect_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -321,39 +325,22 @@ def test_sync_if_unsynced(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     assert exc.value.returncode == 1
 
 
-def test_reserve_continue_classifications_and_command_timeout(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("code,unknown", [(81, False), (83, False), (86, False), (87, True)])
+def test_reservation_exit_codes(
+    tmp_path: Path, dispatch: Dispatch, code: int, unknown: bool
 ) -> None:
-    cases = (
-        (81, False),  # reservation expired before launch
-        (83, False),  # reservation cancelled before launch
-        (86, False),  # reservation never started
-        (87, True),  # continuation acceptance unknown
-    )
-    for exit_code, expect_unknown in cases:
-        monkeypatch.setattr(
-            subprocess,
-            "run",
-            lambda cmd, _rc=exit_code, **_kw: subprocess.CompletedProcess(
-                cmd, _rc, stdout="", stderr=""
-            ),
-        )
-        with pytest.raises(NoProviderConversationError) as exc_info:
-            AgentLayer("al").reserve_continue(tmp_path, "h1")
-        assert exc_info.value.returncode == exit_code
-        assert exc_info.value.provider_acceptance_unknown is expect_unknown
+    dispatch((code, ""))
+    with pytest.raises(NoProviderConversationError) as exc:
+        AgentLayer("al").reserve_continue(tmp_path, "h1")
+    assert exc.value.returncode == code and exc.value.provider_acceptance_unknown is unknown
 
+
+def test_unclassified_error_and_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dispatch: Dispatch
+) -> None:
     # Non-matching exit codes raise plain AgentLayerError regardless of stderr prose.
-    monkeypatch.setattr(
-        subprocess,
-        "run",
-        lambda cmd, **_kw: subprocess.CompletedProcess(
-            cmd,
-            1,
-            stdout="",
-            stderr="provider acceptance is unknown; is a reservation that never started",
-        ),
-    )
+    prose = "provider acceptance is unknown; is a reservation that never started"
+    dispatch((1, ""), stderr=prose)
     with pytest.raises(AgentLayerError) as plain_exc:
         AgentLayer("al").reserve_continue(tmp_path, "h1")
     assert type(plain_exc.value) is AgentLayerError
@@ -375,19 +362,24 @@ def test_missing_executable(tmp_path: Path) -> None:
             call(tmp_path, "inv1")
 
 
+def _fake_al(tmp_path: Path, script: str) -> str:
+    path = tmp_path / "fake-al"
+    path.write_text(
+        f"#!{sys.executable}\nimport json, subprocess, sys, time\nfrom pathlib import Path\n"
+        + script
+    )
+    path.chmod(0o755)
+    return str(path)
+
+
 def test_agent_layer_detach_terminates_live_wait_subprocess(tmp_path: Path) -> None:
     marker = tmp_path / "started"
-    fake_al = tmp_path / "fake-al"
-    fake_al.write_text(
-        f"#!{sys.executable}\n"
-        "from pathlib import Path\n"
-        "import time\n"
-        f"Path({str(marker)!r}).write_text('ok', encoding='utf-8')\n"
-        f"time.sleep({_SLEEPING_WAITER_SECONDS})\n",
-        encoding="utf-8",
+    client = AgentLayer(
+        _fake_al(
+            tmp_path,
+            f"Path({str(marker)!r}).write_text('ok')\ntime.sleep({_SLEEPING_WAITER_SECONDS})",
+        )
     )
-    fake_al.chmod(0o755)
-    client = AgentLayer(str(fake_al))
     errors: list[BaseException] = []
 
     def _run_wait() -> None:
@@ -421,16 +413,16 @@ def _pool(pid: str, windows: list[dict[str, Any]], scope: str = "models") -> dic
     return {"id": pid, "scope": scope, "windows": windows}
 
 
-def test_agent_layer_quota_parsing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def _reading(agent: str, status: str = "ok", **fields: Any) -> dict[str, Any]:
+    return dict(agent=agent, status=status, observed_at=QUOTA_NOW, **fields)
+
+
+def test_quota_pace_and_model_overrides(tmp_path: Path, dispatch: Dispatch) -> None:
+    def short(used: int) -> dict[str, Any]:
+        return _win(used, QUOTA_SHORT_SECONDS, starts_at="2026-11-27T09:30:00Z")
+
     agy_cases = (
-        (
-            "neon",
-            [
-                _win(20, starts_at=QUOTA_WEEK_START),
-                _win(80, QUOTA_SHORT_SECONDS, starts_at="2026-11-27T09:30:00Z"),
-            ],
-            0.4,
-        ),
+        ("neon", [_win(20, starts_at=QUOTA_WEEK_START), short(80)], 0.4),
         (
             "zero",
             [
@@ -445,131 +437,43 @@ def test_agent_layer_quota_parsing(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         ("future", [_win(0, starts_at="2026-11-27T12:05:00Z")], None),
         ("past", [_win(40, resets_at="2026-11-27T11:00:00Z")], 0.4),
     )
-    payload: dict[str, Any] = {
-        "schema_version": 1,
-        "results": [
-            {
-                "agent": "claude",
-                "status": "ok",
-                "observed_at": QUOTA_NOW,
-                "blocked": False,
-                "pools": [
-                    _pool(
-                        "claude",
-                        [
-                            _win(30, starts_at=QUOTA_WEEK_START, resets_at=QUOTA_WEEK_RESET),
-                            _win(100, starts_at=QUOTA_WEEK_START, disabled=True),
-                        ],
-                        "all",
-                    ),
-                    _pool("fable_wk", [_win(45, resets_at=QUOTA_WEEK_RESET)]),
-                    _pool("web", [_win(100, starts_at=QUOTA_WEEK_START)], "other_surface"),
-                ],
-                "models": [
-                    {"id": "fable", "pools": ["claude", "fable_wk", "web"]},
-                    {"id": "opus", "pools": ["claude"]},
-                ],
-            },
-            {
-                "agent": "antigravity",
-                "status": "ok",
-                "observed_at": QUOTA_NOW,
-                "pools": [_pool(mid, wins) for mid, wins, _ in agy_cases],
-                "models": [{"id": mid, "pools": [mid]} for mid, _, _ in agy_cases],
-            },
-            {
-                "agent": "codex",
-                "status": "ok",
-                "attempted_at": QUOTA_NOW,
-                "blocked": True,
-                "pools": [
-                    _pool(
-                        "codex",
-                        [_win(25, QUOTA_SHORT_SECONDS, starts_at="2026-11-27T09:30:00Z")],
-                        "all",
-                    )
-                ],
-                "models": [{"id": "gpt-credits", "pools": ["codex"], "blocked": False}],
-            },
-            {
-                "agent": "nil",
-                "status": "ok",
-                "observed_at": QUOTA_NOW,
-                "pools": None,
-                "models": None,
-            },
-            {
-                "agent": "muse",
-                "status": "unavailable",
-                "reason": "timeout",
-                "observed_at": QUOTA_NOW,
-            },
-            {
-                "agent": "needs_login",
-                "status": "credentials_unavailable",
-                "reason": "missing_credentials",
-                "reauth_required": True,
-                "blocked": None,
-                "observed_at": QUOTA_NOW,
-            },
-            {
-                "agent": "expired",
-                "status": "credentials_unavailable",
-                "reason": "access_token_expired",
-                "reauth_required": None,
-                "observed_at": QUOTA_NOW,
-            },
-            {"agent": "logged_out", "status": "login_expired", "observed_at": QUOTA_NOW},
-            {
-                "agent": "reauth_ok",
-                "status": "ok",
-                "reauth_required": True,
-                "blocked": False,
-                "observed_at": QUOTA_NOW,
-                "models": [{"id": "m1", "pools": [], "blocked": False}],
-            },
-            {"agent": "unblk", "status": "error", "observed_at": QUOTA_NOW, "blocked": False},
-            {"agent": "grok", "status": "error", "observed_at": QUOTA_NOW, "blocked": True},
-            {
-                "agent": "exhausted",
-                "status": "ok",
-                "observed_at": QUOTA_NOW,
-                "blocked": None,
-                "pools": [_pool("inc", [_win(100, starts_at=QUOTA_WEEK_START)], "all")],
-                "models": [{"id": "m1", "pools": ["inc"], "blocked": None}],
-            },
-            {
-                "agent": "prepaid",
-                "status": "ok",
-                "observed_at": QUOTA_NOW,
-                "blocked": False,
-                "pools": [
-                    _pool("inc", [_win(100, starts_at=QUOTA_WEEK_START, blocked=False)], "all"),
-                    _pool("capped", [_win(100, starts_at=QUOTA_WEEK_START)], "models"),
-                ],
-                "models": [
-                    {"id": "ok-model", "pools": ["inc"], "blocked": None},
-                    {"id": "capped-model", "pools": ["capped"], "blocked": None},
-                ],
-            },
-        ],
-    }
-    responses = [
-        (EXIT_QUOTA_PARTIAL, json.dumps(payload)),
-        (EXIT_QUOTA_NONE, '{"schema_version": 1, "results": []}'),
-        (1, "{}"),
-        (0, "not-json"),
-        (0, '{"schema_version": 2, "results": []}'),
+    results = [
+        _reading(
+            "claude",
+            blocked=False,
+            pools=[
+                _pool(
+                    "claude",
+                    [
+                        _win(30, starts_at=QUOTA_WEEK_START, resets_at=QUOTA_WEEK_RESET),
+                        _win(100, starts_at=QUOTA_WEEK_START, disabled=True),
+                    ],
+                    "all",
+                ),
+                _pool("fable_wk", [_win(45, resets_at=QUOTA_WEEK_RESET)]),
+                _pool("web", [_win(100, starts_at=QUOTA_WEEK_START)], "other_surface"),
+            ],
+            models=[
+                {"id": "fable", "pools": ["claude", "fable_wk", "web"]},
+                {"id": "opus", "pools": ["claude"]},
+            ],
+        ),
+        _reading(
+            "antigravity",
+            pools=[_pool(mid, wins) for mid, wins, _ in agy_cases],
+            models=[{"id": mid, "pools": [mid]} for mid, _, _ in agy_cases],
+        ),
+        {
+            "agent": "codex",
+            "status": "ok",
+            "attempted_at": QUOTA_NOW,
+            "blocked": True,
+            "pools": [_pool("codex", [short(25)], "all")],
+            "models": [{"id": "gpt-credits", "pools": ["codex"], "blocked": False}],
+        },
     ]
-    monkeypatch.setattr(
-        subprocess,
-        "run",
-        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, *responses.pop(0), stderr=""),
-    )
-    al = AgentLayer("al")
-    snap = al.quota(tmp_path)
-    obs = "2026-11-27T12:00:00+00:00"
-
+    dispatch((EXIT_QUOTA_PARTIAL, {"schema_version": 1, "results": results}))
+    snap = AgentLayer().quota(tmp_path)
     assert snap.for_spec(AgentSpec(agent="claude", model="fable")).pace_ratio == pytest.approx(0.9)
     assert snap.for_spec(AgentSpec(agent="claude", model="opus")).pace_ratio == pytest.approx(0.6)
     assert snap.by_agent["antigravity"].pace_ratio is None
@@ -582,6 +486,56 @@ def test_agent_layer_quota_parsing(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert credit_model.status == "ok" and credit_model.blocked is False
     assert credit_model.pace_ratio == pytest.approx(0.5)
     assert unlisted.status == "ok" and unlisted.blocked is True
+
+
+def test_quota_availability(tmp_path: Path, dispatch: Dispatch) -> None:
+    results = [
+        _reading("nil", pools=None, models=None),
+        _reading("muse", "unavailable", reason="timeout"),
+        _reading(
+            "needs_login",
+            "credentials_unavailable",
+            reason="missing_credentials",
+            reauth_required=True,
+            blocked=None,
+        ),
+        _reading(
+            "expired",
+            "credentials_unavailable",
+            reason="access_token_expired",
+            reauth_required=None,
+        ),
+        _reading("logged_out", "login_expired"),
+        _reading(
+            "reauth_ok",
+            reauth_required=True,
+            blocked=False,
+            models=[{"id": "m1", "pools": [], "blocked": False}],
+        ),
+        _reading("unblk", "error", blocked=False),
+        _reading("grok", "error", blocked=True),
+        _reading(
+            "exhausted",
+            blocked=None,
+            pools=[_pool("inc", [_win(100, starts_at=QUOTA_WEEK_START)], "all")],
+            models=[{"id": "m1", "pools": ["inc"], "blocked": None}],
+        ),
+        _reading(
+            "prepaid",
+            blocked=False,
+            pools=[
+                _pool("inc", [_win(100, starts_at=QUOTA_WEEK_START, blocked=False)], "all"),
+                _pool("capped", [_win(100, starts_at=QUOTA_WEEK_START)], "models"),
+            ],
+            models=[
+                {"id": "ok-model", "pools": ["inc"], "blocked": None},
+                {"id": "capped-model", "pools": ["capped"], "blocked": None},
+            ],
+        ),
+    ]
+    dispatch((EXIT_QUOTA_PARTIAL, {"schema_version": 1, "results": results}))
+    snap = AgentLayer().quota(tmp_path)
+    obs = "2026-11-27T12:00:00+00:00"
     assert snap.by_agent["nil"] == QuotaReading(status="ok", blocked=False, observed_at=obs)
     assert snap.by_agent["muse"] == QuotaReading(
         status="unavailable", reason="timeout", observed_at=obs
@@ -599,11 +553,9 @@ def test_agent_layer_quota_parsing(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         name: AvailableAgent(agent=name, session_mcp=True)
         for name in ("needs_login", "expired", "logged_out", "reauth_ok", "muse")
     }
-    assert is_usable(AgentSpec(agent="needs_login"), avail, snap) is False
-    assert is_usable(AgentSpec(agent="expired"), avail, snap) is False
-    assert is_usable(AgentSpec(agent="logged_out"), avail, snap) is False
-    assert is_usable(AgentSpec(agent="reauth_ok", model="m1"), avail, snap) is False
-    assert is_usable(AgentSpec(agent="muse"), avail, snap) is True
+    for agent in avail:
+        spec = AgentSpec(agent=agent, model="m1" if agent == "reauth_ok" else None)
+        assert is_usable(spec, avail, snap) is (agent == "muse")
     assert snap.by_agent["unblk"] == QuotaReading(status="error", observed_at=obs)
     assert snap.for_spec(AgentSpec(agent="grok")) == QuotaReading(
         status="error", blocked=True, observed_at=obs
@@ -614,14 +566,22 @@ def test_agent_layer_quota_parsing(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert snap.for_spec(AgentSpec(agent="prepaid", model="ok-model")).blocked is False
     assert snap.for_spec(AgentSpec(agent="prepaid", model="capped-model")).blocked is True
 
-    assert al.quota(tmp_path) == QuotaSnapshot()
-    for _ in range(3):
-        with pytest.raises(AgentLayerError):
-            al.quota(tmp_path)
-    assert not responses
+
+def test_quota_none(tmp_path: Path, dispatch: Dispatch) -> None:
+    dispatch((EXIT_QUOTA_NONE, {"schema_version": 1, "results": []}))
+    assert AgentLayer().quota(tmp_path) == QuotaSnapshot()
 
 
-def test_bounded_wait_process_group_detach_and_backoff(
+@pytest.mark.parametrize(
+    "code,output", [(1, "{}"), (0, "not-json"), (0, '{"schema_version": 2, "results": []}')]
+)
+def test_quota_invalid(tmp_path: Path, dispatch: Dispatch, code: int, output: str) -> None:
+    dispatch((code, output))
+    with pytest.raises(AgentLayerError):
+        AgentLayer().quota(tmp_path)
+
+
+def test_bounded_wait_process_group_and_detach(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import os
@@ -629,9 +589,8 @@ def test_bounded_wait_process_group_detach_and_backoff(
     from castle_steward_engine.agent_layer import _WAIT_INSPECT_TIMEOUT_SECONDS
 
     child_pid_file, inspect_marker = tmp_path / "child.pid", tmp_path / "inspected"
-    fake_al = tmp_path / "fake-al-group"
-    fake_al.write_text(
-        f"#!{sys.executable}\nimport json, subprocess, sys, time\nfrom pathlib import Path\n"
+    fake_al = _fake_al(
+        tmp_path,
         "args = sys.argv[1:]\n"
         "if 'wait' in args:\n"
         "    p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
@@ -640,9 +599,7 @@ def test_bounded_wait_process_group_detach_and_backoff(
         "elif 'inspect' in args:\n"
         f"    Path({str(inspect_marker)!r}).write_text('yes')\n"
         "    print(json.dumps({'handle': 'h', 'invocation_id': args[-1], 'state': 'running'}))\n",
-        encoding="utf-8",
     )
-    fake_al.chmod(0o755)
 
     timeouts: list[float] = []
     real_run = subprocess.run
@@ -653,7 +610,7 @@ def test_bounded_wait_process_group_detach_and_backoff(
         return real_run(*a, **kw)
 
     monkeypatch.setattr(subprocess, "run", spying_run)
-    res = AgentLayer(str(fake_al)).wait(tmp_path, "inv-pg", timeout_seconds=0.2)
+    res = AgentLayer(fake_al).wait(tmp_path, "inv-pg", timeout_seconds=0.2)
     assert res.condition_met is False and timeouts == [_WAIT_INSPECT_TIMEOUT_SECONDS]
     child_pid = int(child_pid_file.read_text())
     deadline = time.monotonic() + 2.0
@@ -668,7 +625,7 @@ def test_bounded_wait_process_group_detach_and_backoff(
 
     # Detach during timeout must raise WaitDetachedError and never call inspect().
     inspect_marker.unlink()
-    client = AgentLayer(str(fake_al))
+    client = AgentLayer(fake_al)
     orig_kill = os.killpg
 
     def detach_on_kill(pgid: int, sig: int) -> None:
@@ -681,26 +638,13 @@ def test_bounded_wait_process_group_detach_and_backoff(
         client.wait(tmp_path, "inv-det", timeout_seconds=0.1)
     assert not inspect_marker.exists()
 
-    # Rapid condition_met=False exits sleep with backoff instead of tight-looping.
+
+def test_wait_backoff(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dispatch: Dispatch) -> None:
     slept: list[float] = []
     monkeypatch.setattr(time, "sleep", slept.append)
-    resps = iter(
-        [
-            {"handle": "h", "invocation_id": "inv-b", "state": "running", "condition_met": False},
-            {"handle": "h", "invocation_id": "inv-b", "state": "completed", "condition_met": True},
-        ]
+    dispatch(
+        _inv("inv-b", "running", "h", condition_met=False),
+        _inv("inv-b", "completed", "h", condition_met=True),
     )
-
-    class _FastWaitPopen:
-        returncode = 0
-
-        def __init__(self, *_a: Any, **_kw: Any) -> None:
-            self._out = json.dumps(next(resps))
-
-        def communicate(self, timeout: float | None = None) -> tuple[str, str]:
-            del timeout
-            return self._out, ""
-
-    monkeypatch.setattr(subprocess, "Popen", _FastWaitPopen)
     out = AgentLayer("al").wait(tmp_path, "inv-b", timeout_seconds=5.0)
     assert out.condition_met is True and len(slept) == 1 and slept[0] > 0

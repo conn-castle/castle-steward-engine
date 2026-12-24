@@ -7,18 +7,19 @@ import os
 import re
 import signal
 import socket
-import stat
 import subprocess
 import sys
 import threading
 import time
-import urllib.request
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 from uuid import UUID, uuid4
 
+import httpx
 import pytest
 from pydantic import BaseModel, ConfigDict
 from starlette.testclient import TestClient
@@ -90,87 +91,110 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def _sup(path: Path, max_runners: int = 1, **options: Any) -> Supervisor:
+    # Keep background polls out of tests that explicitly drive the supervisor.
+    return Supervisor(
+        path,
+        max_runners=max_runners,
+        poll_interval_seconds=60,
+        workflows={"demo": _wait_workflow()},
+        **options,
+    )
+
+
+@pytest.fixture(name="sup")
+def demo_supervisor(tmp_path: Path) -> Iterator[Supervisor]:
+    with _sup(tmp_path / "st", spawner=lambda _: _FakeHandle(0)) as sup:
+        yield sup
+
+
+def _client(sup: Supervisor, settings: ServeSettings | None = None) -> TestClient:
+    return TestClient(
+        create_app(sup, settings=settings or ServeSettings()), base_url="http://127.0.0.1:8420"
+    )
+
+
 @pytest.mark.parametrize(
     "phase", [Phase.COMPLETED, Phase.ABANDONED, Phase.ABANDONING, Phase.FAILED]
 )
-def test_http_wait_replies_close_with_the_job_state(tmp_path: Path, phase: Phase) -> None:
-    with Supervisor(
-        tmp_path / "st",
-        max_runners=1,
-        poll_interval_seconds=60.0,
-        workflows={"demo": _wait_workflow()},
-        spawner=lambda _: _FakeHandle(rc=0),
-    ) as sup:
-        job_id = sup.engine.start("demo", {"name": "alpha"}).job_id
-        wait_id = sup.engine.run(job_id).pending_waits[0].wait_id
-        if phase == Phase.ABANDONED:
-            sup.engine.abandon(job_id)
-        elif phase == Phase.ABANDONING:
-            sup.store.transition_desired_state(
-                job_id, DesiredState.ABANDONED, allowed_from=(DesiredState.ACTIVE,)
-            )
-        elif phase == Phase.COMPLETED:
-            sup.store.mark_ended(job_id)
-        elif phase == Phase.FAILED:
-            sup.store.set_last_error(job_id, "runner failed")
+def test_http_wait_replies_close_with_the_job_state(sup: Supervisor, phase: Phase) -> None:
+    job_id = sup.engine.start("demo", {"name": "alpha"}).job_id
+    wait_id = sup.engine.run(job_id).pending_waits[0].wait_id
+    if phase == Phase.ABANDONED:
+        sup.engine.abandon(job_id)
+    elif phase == Phase.ABANDONING:
+        sup.store.transition_desired_state(
+            job_id, DesiredState.ABANDONED, allowed_from=(DesiredState.ACTIVE,)
+        )
+    elif phase == Phase.COMPLETED:
+        sup.store.mark_ended(job_id)
+    elif phase == Phase.FAILED:
+        sup.store.set_last_error(job_id, "runner failed")
 
-        with TestClient(
-            create_app(sup, settings=ServeSettings()), base_url="http://127.0.0.1"
-        ) as client:
-            job_url = f"/api/jobs/{job_id}"
-            reply_url = f"{job_url}/waits/{wait_id}/reply"
-            reply = waits.QuestionsReply(answers=(waits.Answer(text="go"),))
-            payload = {"value": reply.model_dump(mode="json")}
-            assert client.get(job_url).json()["phase"] == phase
-            assert client.get("/api/waits").json()["waits"] == []
-            assert client.post(reply_url, json=payload).status_code == 409
-            # The write must also reject a reply if the state changed after preflight.
-            with pytest.raises(JobStateError, match="Cannot reply"):
-                sup.store.record_reply(job_id, wait_id, reply.model_dump_json())
-            assert [w.wait_id for w in sup.store.list_unanswered_waits(job_id)] == [wait_id]
+    with _client(sup) as client:
+        job_url = f"/api/jobs/{job_id}"
+        reply_url = f"{job_url}/waits/{wait_id}/reply"
+        reply = waits.QuestionsReply(answers=(waits.Answer(text="go"),))
+        payload = {"value": reply.model_dump(mode="json")}
+        assert client.get(job_url).json()["phase"] == phase
+        assert client.get("/api/waits").json()["waits"] == []
+        assert client.post(reply_url, json=payload).status_code == 409
+        # The write must also reject a reply if the state changed after preflight.
+        with pytest.raises(JobStateError, match="Cannot reply"):
+            sup.store.record_reply(job_id, wait_id, reply.model_dump_json())
+        assert [w.wait_id for w in sup.store.list_unanswered_waits(job_id)] == [wait_id]
 
-            if phase == Phase.FAILED:
-                assert client.post(f"{job_url}/resume", json={}).json()["phase"] == "waiting"
-                assert [w["wait_id"] for w in client.get("/api/waits").json()["waits"]] == [wait_id]
-                assert client.post(reply_url, json=payload).status_code == 200
+        if phase == Phase.FAILED:
+            assert client.post(f"{job_url}/resume", json={}).json()["phase"] == "waiting"
+            assert [w["wait_id"] for w in client.get("/api/waits").json()["waits"]] == [wait_id]
+            assert client.post(reply_url, json=payload).status_code == 200
 
 
-def test_http_api_lifecycle_security_and_sse_replay(tmp_path: Path) -> None:
-    wf = _wait_workflow()
+def test_http_api_security(tmp_path: Path, sup: Supervisor) -> None:
+    with _client(sup) as client:
+        with pytest.raises(SupervisorBusyError):
+            Supervisor(tmp_path / "st", max_runners=1, poll_interval_seconds=1.0)
+
+        assert client.get("/api/health").json()["status"] == "ok"
+        assert [w["name"] for w in client.get("/api/workflows").json()["workflows"]] == ["demo"]
+
+        # Security guards: TrustedHost (400), non-JSON POST (415), invalid query/body (422).
+        assert client.get("/api/health", headers={"host": "evil.example"}).status_code == 400
+        plain = client.post("/api/jobs", content="{}", headers={"content-type": "text/plain"})
+        assert plain.status_code == 415
+        assert client.get("/api/jobs?bogus=1").status_code == 422
+        assert client.post("/api/jobs", json={"workflow": "demo", "input": {}}).status_code == 422
+
+
+def test_corrupt_wait_is_server_error(sup: Supervisor) -> None:
+    # Corrupted persisted wait JSON must surface as 500 (server fault), never 422.
+    jid = sup.engine.start("demo", {"name": "corrupt"}).job_id
+    sup.store.record_wait(
+        job_id=jid,
+        wait_id="w-bad",
+        node="ask",
+        task_id="t1",
+        ordinal=0,
+        wait_json='{"type": "removed_wait"}',
+    )
+    app = create_app(sup, settings=ServeSettings())
+    with TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
+        assert client.get("/api/waits").status_code == 500
+        assert client.get(f"/api/jobs/{jid}").status_code == 500
+        body = {"value": {"answers": [{"text": "x"}]}}
+        assert client.post(f"/api/jobs/{jid}/waits/w-bad/reply", json=body).status_code == 500
+
+
+def test_http_lifecycle_and_sse_replay(tmp_path: Path) -> None:
     settings = ServeSettings(poll_interval_seconds=60.0)
 
     def _inline_spawner(job_id: UUID) -> _FakeHandle:
         sup.engine.run(job_id)
         return _FakeHandle(rc=0)
 
-    with Supervisor(
-        tmp_path / "st",
-        max_runners=4,
-        poll_interval_seconds=60.0,
-        workflows={"demo": wf},
-        spawner=_inline_spawner,
-    ) as sup:
+    with _sup(tmp_path / "st", 4, spawner=_inline_spawner) as sup:
         app = create_app(sup, settings=settings, sse_replay_batch_size=2)
-        with TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
-            with pytest.raises(SupervisorBusyError):
-                Supervisor(tmp_path / "st", max_runners=1, poll_interval_seconds=1.0)
-
-            assert client.get("/api/health").json()["status"] == "ok"
-            assert [w["name"] for w in client.get("/api/workflows").json()["workflows"]] == ["demo"]
-
-            # Security guards: TrustedHost (400), non-JSON POST (415), invalid query/body (422).
-            assert client.get("/api/health", headers={"host": "evil.example"}).status_code == 400
-            assert (
-                client.post(
-                    "/api/jobs", content="{}", headers={"content-type": "text/plain"}
-                ).status_code
-                == 415
-            )
-            assert client.get("/api/jobs?bogus=1").status_code == 422
-            assert (
-                client.post("/api/jobs", json={"workflow": "demo", "input": {}}).status_code == 422
-            )
-
+        with TestClient(app, base_url="http://127.0.0.1") as client:
             # Create job -> spawns immediately -> pauses at wait -> visible in jobs & waits.
             resp = client.post("/api/jobs", json={"workflow": "demo", "input": {"name": "alpha"}})
             assert resp.status_code == 201
@@ -187,15 +211,12 @@ def test_http_api_lifecycle_security_and_sse_replay(tmp_path: Path) -> None:
             wait_id = waits_out[0]["wait_id"]
 
             # Stale wait version -> 409; valid reply -> completes job cleanly.
-            stale = client.post(
-                f"/api/jobs/{job_id}/waits/{wait_id}/reply",
-                json={"value": {"answers": [{"text": "go"}]}, "version": "wrong"},
+            reply_url = f"/api/jobs/{job_id}/waits/{wait_id}/reply"
+            value = {"answers": [{"text": "go"}]}
+            assert (
+                client.post(reply_url, json=dict(value=value, version="wrong")).status_code == 409
             )
-            assert stale.status_code == 409
-            replied = client.post(
-                f"/api/jobs/{job_id}/waits/{wait_id}/reply",
-                json={"value": {"answers": [{"text": "go"}]}, "version": "v1"},
-            )
+            replied = client.post(reply_url, json=dict(value=value, version="v1"))
             assert replied.status_code == 200 and replied.json()["phase"] == "completed"
             assert sup.engine.read_checkpoint_state(UUID(job_id)) == {
                 "input": {"name": "alpha"},
@@ -238,26 +259,6 @@ def test_http_api_lifecycle_security_and_sse_replay(tmp_path: Path) -> None:
             j2_events = j2_ev_resp.json()["events"]
             assert legacy_turn in j2_events and j2_events[-1]["type"] == "job_abandoned"
 
-            # Corrupted persisted wait JSON must surface as 500 (server fault), never 422.
-            j3_id = sup.engine.start("demo", {"name": "corrupt"}).job_id
-            sup.store.record_wait(
-                job_id=j3_id,
-                wait_id="w-bad",
-                node="ask",
-                task_id="t1",
-                ordinal=0,
-                wait_json='{"type": "removed_wait"}',
-            )
-            assert client.get("/api/waits").status_code == 500
-            assert client.get(f"/api/jobs/{j3_id}").status_code == 500
-            assert (
-                client.post(
-                    f"/api/jobs/{j3_id}/waits/w-bad/reply",
-                    json={"value": {"answers": [{"text": "x"}]}},
-                ).status_code
-                == 500
-            )
-
             with client.stream("GET", "/api/events") as stream:
                 lines = stream.iter_lines()
                 for draining in (False, True):
@@ -299,58 +300,48 @@ def test_http_api_lifecycle_security_and_sse_replay(tmp_path: Path) -> None:
             assert "event: reset" in reset_body and "malformed_last_event_id" in reset_body
 
 
-def test_stats_api_reports_rows_and_filters_by_scope_and_time_window(tmp_path: Path) -> None:
-    with Supervisor(
-        tmp_path / "st",
-        max_runners=1,
-        poll_interval_seconds=60.0,
-        workflows={"demo": _wait_workflow()},
-        spawner=lambda _job_id: _FakeHandle(rc=0),
-    ) as sup:
-        app = create_app(sup, settings=ServeSettings(poll_interval_seconds=60.0))
-        with TestClient(app, base_url="http://127.0.0.1") as client:
-            job_id = sup.engine.start("demo", {"name": "alpha"}).job_id
-            sup.engine.run(job_id)  # stops at the planned human wait
+def test_stats_filters_and_evaluations(sup: Supervisor) -> None:
+    with _client(sup, ServeSettings(poll_interval_seconds=60)) as client:
+        job_id = sup.engine.start("demo", {"name": "alpha"}).job_id
+        sup.engine.run(job_id)  # stops at the planned human wait
 
-            def _stats(**params: str) -> list[dict[str, object]]:
-                rows: list[dict[str, object]] = client.get("/api/stats", params=params).json()[
-                    "stats"
-                ]
-                return rows
+        def _stats(**params: str) -> list[dict[str, object]]:
+            rows: list[dict[str, object]] = client.get("/api/stats", params=params).json()["stats"]
+            return rows
 
-            (row,) = _stats(group="grp", workflow="demo")
-            assert (row["job_id"], row["title"], row["phase"], row["workflow_stats"]) == (
-                str(job_id),
-                "alpha",
-                "waiting",
-                None,
-            )
-            assert (row["planned_wait_count"], row["escalation_wait_count"]) == (1, 0)
-            assert cast(float, row["human_wait_seconds"]) > 0
+        (row,) = _stats(group="grp", workflow="demo")
+        assert (row["job_id"], row["title"], row["phase"], row["workflow_stats"]) == (
+            str(job_id),
+            "alpha",
+            "waiting",
+            None,
+        )
+        assert (row["planned_wait_count"], row["escalation_wait_count"]) == (1, 0)
+        assert cast(float, row["human_wait_seconds"]) > 0
 
-            assert row["evaluations"] == []
-            rating = Evaluation(
-                kind="pr_retrospective",
-                rubric_version=1,
-                rater="astra_medium",
-                agent=AgentSpec(agent="codex", model="gpt-6.3-astra", reasoning_effort="medium"),
-                scores={"value": 8, "verification": 9},
-                summary="Solid fix.",
-            )
-            sup.engine.store.sync_evaluations(job_id, [rating])
-            (saved,) = cast(list[dict[str, object]], _stats()[0]["evaluations"])
-            assert saved.pop("created_at")
-            assert saved == {
-                **rating.model_dump(exclude={"agent"}),
-                "agent": "codex",
-                "model": "gpt-6.3-astra",
-                "reasoning_effort": "medium",
-            }
+        assert row["evaluations"] == []
+        rating = Evaluation(
+            kind="pr_retrospective",
+            rubric_version=1,
+            rater="astra_medium",
+            agent=AgentSpec(agent="codex", model="gpt-6.3-astra", reasoning_effort="medium"),
+            scores={"value": 8, "verification": 9},
+            summary="Solid fix.",
+        )
+        sup.engine.store.sync_evaluations(job_id, [rating])
+        (saved,) = cast(list[dict[str, object]], _stats()[0]["evaluations"])
+        assert saved.pop("created_at")
+        assert saved == {
+            **rating.model_dump(exclude={"agent"}),
+            "agent": "codex",
+            "model": "gpt-6.3-astra",
+            "reasoning_effort": "medium",
+        }
 
-            created_at = cast(str, row["created_at"])
-            assert len(_stats(since=created_at)) == 1 and _stats(until=created_at) == []
-            assert _stats(group="other") == [] and _stats(workflow="other") == []
-            assert client.get("/api/stats?since=yesterday").status_code == 422
+        created_at = cast(str, row["created_at"])
+        assert len(_stats(since=created_at)) == 1 and _stats(until=created_at) == []
+        assert _stats(group="other") == [] and _stats(workflow="other") == []
+        assert client.get("/api/stats?since=yesterday").status_code == 422
 
 
 def test_job_detail_exposes_persisted_target_path_before_first_checkpoint(tmp_path: Path) -> None:
@@ -363,10 +354,7 @@ def test_job_detail_exposes_persisted_target_path_before_first_checkpoint(tmp_pa
         workflows={"code": CODE_WORKFLOW},
     ) as sup:
         job_id = sup.engine.start("code", {"task": "Check header", "checkout": checkout}).job_id
-        with TestClient(
-            create_app(sup, settings=ServeSettings(poll_interval_seconds=60.0)),
-            base_url="http://127.0.0.1",
-        ) as client:
+        with _client(sup, ServeSettings(poll_interval_seconds=60)) as client:
             queued = client.get(f"/api/jobs/{job_id}")
             assert queued.status_code == 200
             assert queued.json()["phase"] == "queued"
@@ -376,7 +364,6 @@ def test_job_detail_exposes_persisted_target_path_before_first_checkpoint(tmp_pa
 def test_supervisor_max_runners_crash_recording_and_startup_reconcile(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    wf = _wait_workflow()
     handles: dict[UUID, _FakeHandle] = {}
 
     def _spawner(job_id: UUID) -> _FakeHandle:
@@ -386,9 +373,7 @@ def test_supervisor_max_runners_crash_recording_and_startup_reconcile(
 
     st = tmp_path / "st"
     # Long poll interval keeps manual `poll_once()` deterministic with zero watcher races.
-    with Supervisor(
-        st, max_runners=1, poll_interval_seconds=60.0, workflows={"demo": wf}, spawner=_spawner
-    ) as sup:
+    with _sup(st, spawner=_spawner) as sup:
         j1 = sup.create_job("demo", {"name": "one"}).job_id
         j2 = sup.create_job("demo", {"name": "two"}).job_id
         assert list(handles) == [j1]
@@ -443,9 +428,7 @@ def test_supervisor_max_runners_crash_recording_and_startup_reconcile(
         )
 
     # Restart finalizes the dead abandoning job and schedules j4 despite its stale wait.
-    with Supervisor(
-        st, max_runners=3, poll_interval_seconds=60.0, workflows={"demo": wf}, spawner=_spawner
-    ) as sup:
+    with _sup(st, 3, spawner=_spawner) as sup:
         assert sup.engine.inspect(j3).phase == Phase.ABANDONED
         assert j4 in handles
         assert sup.engine.run(j4).phase == Phase.WAITING
@@ -474,13 +457,7 @@ def test_supervisor_resume_concurrent_reply_pause_and_stop(
         return handle
 
     with (
-        Supervisor(
-            tmp_path / "st",
-            max_runners=2,
-            poll_interval_seconds=60.0,
-            workflows={"demo": _wait_workflow()},
-            spawner=_spawner,
-        ) as sup,
+        _sup(tmp_path / "st", 2, spawner=_spawner) as sup,
         ThreadPoolExecutor(max_workers=2) as pool,
     ):
         # 1) Reply + poll during a failed resume still schedules the answered job on next poll,
@@ -565,13 +542,7 @@ def test_supervisor_resume_concurrent_reply_pause_and_stop(
         assert notified.is_set() and sup.engine.inspect(p_id).phase == Phase.PAUSED
 
     # 3) stop() waits for an in-flight resume instead of closing the engine underneath it.
-    sup2 = Supervisor(
-        tmp_path / "st2",
-        max_runners=1,
-        poll_interval_seconds=60.0,
-        workflows={"demo": _wait_workflow()},
-        spawner=_spawner,
-    )
+    sup2 = _sup(tmp_path / "st2", spawner=_spawner)
     sup2.start()
     s_id = sup2.engine.start("demo", {"name": "stop"}).job_id
     sup2.engine.pause(s_id)
@@ -613,18 +584,25 @@ def test_bind_host_guard_and_settings_precedence(monkeypatch: pytest.MonkeyPatch
     assert ServeSettings(port=9002).port == 9002 and ServeSettings(port=9002).max_runners == 4
 
 
+def _script(path: Path, body: str) -> Path:
+    path.write_text(body)
+    path.chmod(0o755)
+    return path
+
+
 @pytest.mark.usefixtures("isolate_git_env")
 def test_live_sse_wake_real_spawned_runner_and_sigterm_survival(tmp_path: Path) -> None:
     state_dir = tmp_path / "st"
     repo = init_repo(tmp_path)
     port = _free_port()
+    api = f"http://127.0.0.1:{port}/api"
 
     # Minimal stub `al` executable: returns availability on `options`, sleeps on `start` so the
     # real detached `stew-engine run` child stays live holding the job lock across SIGTERM.
-    stub_al = tmp_path / "fake-al"
     stub_pid_file = tmp_path / "stub-al.pid"
     stub_env_file = tmp_path / "stub-al.env"
-    stub_al.write_text(
+    stub_al = _script(
+        tmp_path / "fake-al",
         f"#!{sys.executable}\n"
         "import json, os, sys, time\n"
         "args = sys.argv[1:]\n"
@@ -641,48 +619,34 @@ def test_live_sse_wake_real_spawned_runner_and_sigterm_survival(tmp_path: Path) 
         "    f.write(os.environ.get('PYTHONDONTWRITEBYTECODE', ''))\n"
         f"open({str(stub_pid_file)!r}, 'w').write(str(os.getpid()))\n"
         "time.sleep(30)\n",
-        encoding="utf-8",
     )
-    stub_al.chmod(stub_al.stat().st_mode | stat.S_IXUSR)
 
     env = os.environ.copy()
     env.pop("PYTHONDONTWRITEBYTECODE", None)
     env["STEW_ENGINE_AGENT_LAYER_EXECUTABLE"] = str(stub_al)
+    command = [sys.executable, "-P", "-m", "castle_steward_engine", "--state-dir", str(state_dir)]
+    serve = ["serve", "--host", "127.0.0.1", "--port", str(port), "--poll-interval", "0.05"]
     server = subprocess.Popen(
-        [
-            sys.executable,
-            "-P",
-            "-m",
-            "castle_steward_engine",
-            "--state-dir",
-            str(state_dir),
-            "serve",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(port),
-            "--poll-interval",
-            "0.05",
-        ],
+        command + serve,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         env=env,
     )
+    client = httpx.Client(base_url=api, trust_env=False)
     sse_events: list[str] = []
     sse_ready = threading.Event()
     sse_closed = threading.Event()
 
     def _read_sse() -> None:
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/events", timeout=15) as resp:
-                for raw in resp:
-                    line = raw.decode("utf-8").strip()
+            with client.stream("GET", "events", timeout=15) as resp:
+                for line in resp.iter_lines():
                     if line.startswith("event: "):
                         name = line.removeprefix("event: ")
                         sse_events.append(name)
                         if name == "ready":
                             sse_ready.set()
-        except OSError:
+        except httpx.TransportError:
             pass
         finally:
             sse_closed.set()
@@ -691,12 +655,10 @@ def test_live_sse_wake_real_spawned_runner_and_sigterm_survival(tmp_path: Path) 
     try:
         deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
-            try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=1) as r:
-                    if r.status == 200:
-                        break
-            except OSError:
-                time.sleep(0.05)
+            with suppress(httpx.TransportError):
+                if client.get("health", timeout=1).status_code == 200:
+                    break
+            time.sleep(0.05)
         else:
             raise AssertionError("serve did not become healthy in time")
 
@@ -704,20 +666,10 @@ def test_live_sse_wake_real_spawned_runner_and_sigterm_survival(tmp_path: Path) 
         assert sse_ready.wait(timeout=5.0), "SSE stream did not emit ready"
 
         # POST /api/jobs triggers live SSE wake AND spawns a real detached `stew-engine run` child.
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{port}/api/jobs",
-            data=json.dumps(
-                {
-                    "workflow": "code",
-                    "input": {"task": "smoke", "checkout": str(repo)},
-                }
-            ).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=10) as r:
-            assert r.status == 201
-            job_id = UUID(json.loads(r.read())["job_id"])
+        job = {"workflow": "code", "input": {"task": "smoke", "checkout": str(repo)}}
+        response = client.post("jobs", json=job, timeout=10)
+        assert response.status_code == 201
+        job_id = UUID(response.json()["job_id"])
 
         # Verify live SSE push arrived on the open stream and real runner reached `fake-al`.
         deadline = time.monotonic() + 10.0
@@ -748,20 +700,13 @@ def test_live_sse_wake_real_spawned_runner_and_sigterm_survival(tmp_path: Path) 
                 pgid = os.getpgid(int(stub_pid_file.read_text().strip()))
                 if pgid != os.getpgrp():
                     os.killpg(pgid, signal.SIGKILL)
-        sse_thread.join(timeout=2.0)
+        if sse_thread.is_alive():
+            sse_thread.join(timeout=2.0)
+        client.close()
 
 
-def test_dashboard_static_ui_and_api_404(tmp_path: Path) -> None:
-    with Supervisor(
-        tmp_path / "state",
-        max_runners=4,
-        workflows={"demo": _wait_workflow()},
-        poll_interval_seconds=60.0,
-        spawner=lambda _job_id: _FakeHandle(rc=0),
-    ) as sup:
-        client = TestClient(
-            create_app(sup, settings=ServeSettings()), base_url="http://127.0.0.1:8420"
-        )
+def test_dashboard_static_ui_and_api_404(sup: Supervisor) -> None:
+    with _client(sup) as client:
         root = client.get("/")
         assert root.status_code == 200
         assert "text/html" in root.headers["content-type"]
@@ -806,22 +751,14 @@ def test_serve_and_create_app_require_built_ui(
     assert not (tmp_path / "unused-state").exists()
 
     with (
-        Supervisor(
-            tmp_path / "state",
-            max_runners=1,
-            workflows={"demo": _wait_workflow()},
-            poll_interval_seconds=60.0,
-            spawner=lambda _job_id: _FakeHandle(rc=0),
-        ) as sup,
+        _sup(tmp_path / "state", spawner=lambda _: _FakeHandle(0)) as sup,
         pytest.raises(EngineError, match="make ui-build"),
     ):
         create_app(sup, settings=ServeSettings())
 
 
-def test_devices_crud_cors_and_tailscale_discovery(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from castle_steward_engine.errors import EngineError, InvalidDeviceError
+def test_device_urls() -> None:
+    from castle_steward_engine.errors import InvalidDeviceError
     from castle_steward_engine.urls import normalize_device_url
 
     # URL normalization: lowercase host, strip default ports, reject invalid hosts/backslashes.
@@ -835,62 +772,42 @@ def test_devices_crud_cors_and_tailscale_discovery(
         with pytest.raises(InvalidDeviceError):
             normalize_device_url(bad)
 
-    fake_ts = tmp_path / "tailscale"
-    fake_ts.write_text(
-        "#!/bin/sh\n"
-        'cat <<"EOF"\n'
-        '{"Peer":{"1":{"HostName":"laptop","DNSName":"laptop.example.ts.net.","OS":"macOS","Online":true},'
-        '"2":{"HostName":"phone","DNSName":"phone.example.ts.net.","OS":"iOS","Online":true},'
-        '"3":{"HostName":"desktop","DNSName":"desktop.example.ts.net.","OS":"macOS","Online":false}}}\n'
-        "EOF\n",
-        encoding="utf-8",
+
+_HUB = "https://hub.example.ts.net"
+
+
+def _cors() -> ServeSettings:
+    return ServeSettings(
+        device_name="workstation",
+        allowed_origins=(_HUB + "/",),
+        allowed_origin_regex=r"^https://[a-z0-9-]+\.example\.ts\.net$",
     )
-    fake_ts.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ.get('PATH', '')}")
 
-    with Supervisor(
-        tmp_path / "state",
-        max_runners=4,
-        workflows={"demo": _wait_workflow()},
-        poll_interval_seconds=60.0,
-        spawner=lambda _job_id: _FakeHandle(rc=0),
-    ) as sup:
-        # Startup rejects wildcard origins and invalid regexes.
-        with pytest.raises(EngineError, match="Wildcard"):
-            create_app(sup, settings=ServeSettings(allowed_origins=("*",)))
-        with pytest.raises(EngineError, match="Invalid --allow-origin-regex"):
-            create_app(sup, settings=ServeSettings(allowed_origin_regex="[unclosed"))
 
-        # Default settings keep CORS disabled.
-        no_cors = TestClient(
-            create_app(sup, settings=ServeSettings()), base_url="http://127.0.0.1:8420"
-        )
-        assert (
-            "access-control-allow-origin"
-            not in no_cors.get(
-                "/api/health", headers={"Origin": "https://hub.example.ts.net"}
-            ).headers
-        )
+def test_cors_guards(sup: Supervisor) -> None:
+    # Startup rejects wildcard origins and invalid regexes.
+    with pytest.raises(EngineError, match="Wildcard"):
+        create_app(sup, settings=ServeSettings(allowed_origins=("*",)))
+    with pytest.raises(EngineError, match="Invalid --allow-origin-regex"):
+        create_app(sup, settings=ServeSettings(allowed_origin_regex="[unclosed"))
 
-        # Opt-in CORS (normalizing trailing slash) + preflight + cross-origin POST + CRUD.
-        settings = ServeSettings(
-            device_name="workstation",
-            allowed_origins=("https://hub.example.ts.net/",),
-            allowed_origin_regex=r"^https://[a-z0-9-]+\.example\.ts\.net$",
-        )
-        client = TestClient(create_app(sup, settings=settings), base_url="http://127.0.0.1:8420")
+    # Default settings keep CORS disabled.
+    with _client(sup) as no_cors:
+        health = no_cors.get("/api/health", headers={"Origin": _HUB})
+        assert "access-control-allow-origin" not in health.headers
+    with _client(sup, _cors()) as client:
         preflight = client.options(
             "/api/devices",
             headers={
-                "Origin": "https://hub.example.ts.net",
+                "Origin": _HUB,
                 "Access-Control-Request-Method": "POST",
                 "Access-Control-Request-Headers": "content-type",
             },
         )
         assert preflight.status_code == 200
-        assert preflight.headers.get("access-control-allow-origin") == "https://hub.example.ts.net"
+        assert preflight.headers.get("access-control-allow-origin") == _HUB
         # Even allowed dashboard origins must never reach dispatch, including preflight.
-        for origin in ("https://hub.example.ts.net", "null", ""):
+        for origin in (_HUB, "null", ""):
             headers = {"Origin": origin, "Access-Control-Request-Method": "POST"}
             for method in ("OPTIONS", "POST"):
                 r = client.request(method, "/api/dispatch/options", json={}, headers=headers)
@@ -899,36 +816,41 @@ def test_devices_crud_cors_and_tailscale_discovery(
         bad_cors = client.get("/api/health", headers={"Origin": "https://evil.example.com"})
         assert "access-control-allow-origin" not in bad_cors.headers
 
+
+def test_devices_crud_and_discovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sup: Supervisor
+) -> None:
+    fake_ts = _script(
+        tmp_path / "tailscale",
+        "#!/bin/sh\n"
+        'cat <<"EOF"\n'
+        '{"Peer":{"1":{"HostName":"laptop","DNSName":"laptop.example.ts.net.","OS":"macOS","Online":true},'
+        '"2":{"HostName":"phone","DNSName":"phone.example.ts.net.","OS":"iOS","Online":true},'
+        '"3":{"HostName":"desktop","DNSName":"desktop.example.ts.net.","OS":"macOS","Online":false}}}\n'
+        "EOF\n",
+    )
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    with _client(sup, _cors()) as client:
         assert client.get("/api/devices").json() == {"self": {"name": "workstation"}, "devices": []}
         assert client.get("/api/devices/discover").json()["peers"] == [
             {"name": "laptop", "url": "https://laptop.example.ts.net", "online": True},
             {"name": "desktop", "url": "https://desktop.example.ts.net", "online": False},
         ]
 
-        assert (
-            client.post(
-                "/api/devices", json={"name": "Bad", "url": "https://x.ts.net/sub"}
-            ).status_code
-            == 422
-        )
-        created = client.post(
-            "/api/devices",
-            json={"name": "Laptop", "url": "https://laptop.example.ts.net:443/"},
-            headers={"Origin": "https://hub.example.ts.net"},
-        )
+        register = partial(client.post, "/api/devices", headers={"Origin": _HUB})
+        bad = register(json=dict(name="Bad", url="https://x.ts.net/sub"))
+        assert bad.status_code == 422
+        created = register(json=dict(name="Laptop", url="https://laptop.example.ts.net:443/"))
         assert created.status_code == 201
-        assert created.headers.get("access-control-allow-origin") == "https://hub.example.ts.net"
+        assert created.headers.get("access-control-allow-origin") == _HUB
         dev = created.json()
         assert set(dev) == {"device_id", "name", "url", "created_at", "updated_at"}
         assert dev["url"] == "https://laptop.example.ts.net"
         assert dev["updated_at"] == dev["created_at"]
         assert client.get("/api/devices").json()["devices"] == [dev]
-        assert (
-            client.post(
-                "/api/devices", json={"name": "Dup", "url": "https://laptop.example.ts.net"}
-            ).status_code
-            == 409
-        )
+        duplicate = register(json=dict(name="Dup", url="https://laptop.example.ts.net"))
+        assert duplicate.status_code == 409
 
         # Registered peer disappears from discovery.
         assert [p["name"] for p in client.get("/api/devices/discover").json()["peers"]] == [
@@ -940,24 +862,11 @@ def test_devices_crud_cors_and_tailscale_discovery(
         assert client.get("/api/devices/discover").json() == {"peers": []}
 
         # DELETE requires JSON Content-Type (CSRF middleware) and removes cleanly.
-        assert (
-            client.request(
-                "DELETE",
-                f"/api/devices/{dev['device_id']}",
-                content=b"{}",
-                headers={"Content-Type": "application/json"},
-            ).status_code
-            == 200
-        )
-        assert (
-            client.request(
-                "DELETE",
-                f"/api/devices/{dev['device_id']}",
-                content=b"{}",
-                headers={"Content-Type": "application/json"},
-            ).status_code
-            == 404
-        )
+        for status in (200, 404):
+            assert (
+                client.request("DELETE", f"/api/devices/{dev['device_id']}", json={}).status_code
+                == status
+            )
         assert client.get("/api/devices").json()["devices"] == []
 
 
@@ -974,14 +883,17 @@ def test_get_job_artifact_serves_canonical_and_rejects_unsafe(tmp_path: Path) ->
         art_dir = sup.store.artifacts_dir(job_id)
         (art_dir / "merge-context-a1.md").write_text("# Context\nok", encoding="utf-8")
         (art_dir / "link.md").symlink_to(secret)
-        app = create_app(sup, settings=ServeSettings())
-        with TestClient(app, base_url="http://127.0.0.1") as client:
-            ok = client.get(f"/api/jobs/{job_id}/artifacts/merge-context-a1.md")
+        with _client(sup) as client:
+            base = f"/api/jobs/{job_id}/artifacts/"
+            ok = client.get(base + "merge-context-a1.md")
             assert ok.status_code == 200 and ok.text == "# Context\nok"
-            assert client.get(f"/api/jobs/{job_id}/artifacts/link.md").status_code == 404
-            assert client.get(f"/api/jobs/{job_id}/artifacts/missing.md").status_code == 404
-            assert client.get(f"/api/jobs/{job_id}/artifacts/..%5Csecret.txt").status_code == 400
-            assert client.get(f"/api/jobs/{job_id}/artifacts/..%2Fsecret.txt").status_code == 404
+            for path, status in [
+                ("link.md", 404),
+                ("missing.md", 404),
+                ("..%5Csecret.txt", 400),
+                ("..%2Fsecret.txt", 404),
+            ]:
+                assert client.get(base + path).status_code == status
 
 
 def test_supervisor_other_version_spawning_and_isolation(tmp_path: Path) -> None:
@@ -990,13 +902,10 @@ def test_supervisor_other_version_spawning_and_isolation(tmp_path: Path) -> None
     from castle_steward_engine.status import TurnStatus
     from castle_steward_engine.store import Store, TurnRecord
 
-    st, wf, spawned = tmp_path / "st", _wait_workflow(), []
+    st, spawned = tmp_path / "st", []
 
     def _mk(s: Store, w: str = "gone", ver: str | None = "1.0.0", inp: str = "{}") -> UUID:
         return s.create_job(uuid4(), workflow=w, input_json=inp, engine_version=ver).job_id
-
-    def _sup(path: Path, **kw: Any) -> Supervisor:
-        return Supervisor(path, poll_interval_seconds=60.0, workflows={"demo": wf}, **kw)
 
     def _spawn(job_id: UUID) -> _FakeHandle:
         spawned.append(job_id)
@@ -1062,8 +971,7 @@ def test_supervisor_other_version_spawning_and_isolation(tmp_path: Path) -> None
     root, invoked, st2 = tmp_path / "install", tmp_path / "invoked.txt", tmp_path / "st2"
     stub_py = root / "versions/1.0.0/venv/bin/python"
     stub_py.parent.mkdir(parents=True)
-    stub_py.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{invoked}"\n', encoding="utf-8")
-    stub_py.chmod(0o755)
+    _script(stub_py, f'#!/bin/sh\nprintf "%s\\n" "$@" > "{invoked}"\n')
     with _sup(st2, max_runners=4, installed_version="2.0.0", install_root=root) as sup:
         ok_j, miss_j = _mk(sup.store, "old", "1.0.0"), _mk(sup.store, "old", "9.9.9")
         sup._try_spawn(miss_j)
@@ -1187,7 +1095,17 @@ def test_stopping_runner_does_not_mask_wakeup_on_another_key(tmp_path: Path) -> 
         store.close()
 
 
-def test_dispatch_validation(tmp_path: Path) -> None:
+_DISPATCH_URL = "http://127.0.0.1/api/dispatch/"
+
+
+@pytest.fixture
+def dispatch(sup: Supervisor) -> Iterator[TestClient]:
+    app = create_app(sup, settings=ServeSettings())
+    with TestClient(app, base_url=_DISPATCH_URL) as client:
+        yield client
+
+
+def test_dispatch_workdir(tmp_path: Path, dispatch: TestClient) -> None:
     repo, linked, file = (tmp_path / name for name in ("repo", "linked", "file"))
     (repo / ".agent-layer").mkdir(parents=True)
     linked.mkdir()
@@ -1195,46 +1113,57 @@ def test_dispatch_validation(tmp_path: Path) -> None:
     file.mkdir()
     marker = file / ".agent-layer"
     marker.touch()
-    with Supervisor(
-        tmp_path / "state",
-        max_runners=1,
-        poll_interval_seconds=60,
-        workflows={"demo": _wait_workflow()},
-    ) as sup:
-        app = create_app(sup, settings=ServeSettings())
-        with TestClient(app, base_url="http://127.0.0.1/api/dispatch/") as client:
-            assert client.post("options", content="{}").status_code == 415
-            for path in ("relative", tmp_path / "missing", marker, tmp_path, file, linked):
-                assert client.post("options", json={"workdir": str(path)}).status_code == 422
-            assert client.post("options", json={"workdir": f"{repo}\x00"}).status_code == 422
-            base = {"workdir": str(repo), "invocation_id": "i"}
-            start = dict(reservation_handle="h", agent={"agent": "codex"}, prompt="hello")
-            for route, fields in (
-                ("options", {}),
-                ("reserve", {"handle": "-bad"}),
-                ("reserve", {"handle": "h\x00"}),
-                ("inspect", {"invocation_id": "-h"}),
-                ("inspect", {"invocation_id": "i\x00x"}),
-                ("continue", {"handle": "-h", "reservation_id": "r", "prompt": "hi"}),
-                ("continue", {"handle": "h", "reservation_id": "r\x00", "prompt": "hi"}),
-                ("continue", {"handle": "h", "reservation_id": "r", "prompt": "  \n "}),
-                ("wait", {"timeout_seconds": 0}),
-                ("wait", {"timeout_seconds": 61}),
-                ("wait", {"timeout_seconds": True}),
-                ("output", {"offset": -1}),
-                ("output", {"artifact": "raw"}),
-                ("start", {**start, "reservation_handle": "-h"}),
-                ("start", {**start, "role": "-bad"}),
-                ("start", {**start, "agent": {"agent": "codex", "model": "m\x00"}}),
-                ("start", {**start, "agent": {"agent": "-codex"}}),
-                ("start", {**start, "prompt": "   "}),
-                ("start", {**start, "allowed_skills": ["a", "a"]}),
-                ("start", {**start, "allowed_skills": [" a "]}),
-            ):
-                payload = {**base, **fields}
-                if route in ("reserve", "continue"):
-                    payload.pop("invocation_id", None)
-                assert client.post(route, json=payload).status_code == 422, (route, payload)
+    assert dispatch.post("options", content="{}").status_code == 415
+    for path in ("relative", tmp_path / "missing", marker, tmp_path, file, linked):
+        assert dispatch.post("options", json={"workdir": str(path)}).status_code == 422
+    assert dispatch.post("options", json={"workdir": f"{repo}\x00"}).status_code == 422
+
+
+_START = dict(reservation_handle="h", agent={"agent": "codex"}, prompt="hello")
+_CONTINUE = dict(handle="h", reservation_id="r", prompt="hi")
+
+
+@pytest.mark.parametrize(
+    "route,fields",
+    [
+        ("options", {}),
+        ("reserve", {"handle": "-bad"}),
+        ("reserve", {"handle": "h\x00"}),
+        ("inspect", {"invocation_id": "-h"}),
+        ("inspect", {"invocation_id": "i\x00x"}),
+        ("continue", {**_CONTINUE, "handle": "-h"}),
+        ("continue", {**_CONTINUE, "reservation_id": "r\x00"}),
+        ("continue", {**_CONTINUE, "prompt": "  \n "}),
+        *(("wait", {"timeout_seconds": t}) for t in (0, 61, True)),
+        ("output", {"offset": -1}),
+        ("output", {"artifact": "raw"}),
+        ("start", {**_START, "reservation_handle": "-h"}),
+        ("start", {**_START, "role": "-bad"}),
+        ("start", {**_START, "agent": {"agent": "codex", "model": "m\x00"}}),
+        ("start", {**_START, "agent": {"agent": "-codex"}}),
+        ("start", {**_START, "prompt": "   "}),
+        ("start", {**_START, "allowed_skills": ["a", "a"]}),
+        ("start", {**_START, "allowed_skills": [" a "]}),
+    ],
+)
+def test_dispatch_payload(
+    tmp_path: Path, dispatch: TestClient, route: str, fields: dict[str, Any]
+) -> None:
+    (tmp_path / ".agent-layer").mkdir()
+    payload = {"workdir": str(tmp_path), **fields}
+    if route not in ("reserve", "continue"):
+        payload.setdefault("invocation_id", "i")
+    assert dispatch.post(route, json=payload).status_code == 422
+
+
+def _post(
+    client: TestClient, workdir: Path, route: str, status: int = 200, /, **fields: Any
+) -> dict[str, Any]:
+    response = client.post(route, json={"workdir": str(workdir), **fields})
+    assert response.status_code == status, response.text
+    result: dict[str, Any] = response.json()
+    assert not {"raw_usage", "usage_warning"} & result.keys()
+    return result
 
 
 def test_stateless_dispatch_with_fake_agent_layer(tmp_path: Path) -> None:
@@ -1247,12 +1176,7 @@ def test_stateless_dispatch_with_fake_agent_layer(tmp_path: Path) -> None:
     fake = FakeAgentLayer({}, lambda ctx: "completed" if ctx.list_tools() == [] else "failed")
     app = Starlette(routes=dispatch_routes(fake))
     with TestClient(app, base_url="http://testserver/api/dispatch/") as client:
-
-        def post(route: str, **fields: Any) -> Any:
-            response = client.post(route, json={"workdir": str(tmp_path), **fields})
-            assert response.status_code == 200, response.text
-            return response.json()
-
+        post = partial(_post, client, tmp_path)
         first = post("reserve")
         handle, inv = first["handle"], first["invocation_id"]
         start = dict(reservation_handle=handle, invocation_id=inv, agent={"agent": "codex"})
@@ -1267,12 +1191,10 @@ def test_stateless_dispatch_with_fake_agent_layer(tmp_path: Path) -> None:
         ]
 
 
-def test_dispatch_during_drain(tmp_path: Path) -> None:
-    from castle_steward_engine.errors import AgentLayerError, WaitDetachedError
-
-    (tmp_path / ".agent-layer").mkdir()
-    stub = tmp_path / "al"
-    stub.write_text(
+@pytest.fixture
+def dispatch_stub(tmp_path: Path) -> Path:
+    return _script(
+        tmp_path / "al",
         f"#!{sys.executable}\n"
         + r"""
 import json, stat, sys, time
@@ -1329,36 +1251,27 @@ else:
     sys.exit(1)
 print(json.dumps(result))
 """,
-        encoding="utf-8",
     )
-    stub.chmod(0o755)
-    al = AgentLayer(str(stub))
-    with Supervisor(
-        tmp_path / "state",
-        max_runners=1,
-        poll_interval_seconds=60,
-        agent_layer_executable=str(stub),
-        workflows={"demo": _wait_workflow()},
-    ) as sup:
+
+
+def test_dispatch_during_drain(tmp_path: Path, dispatch_stub: Path) -> None:
+    from castle_steward_engine.errors import AgentLayerError, WaitDetachedError
+
+    (tmp_path / ".agent-layer").mkdir()
+    al = AgentLayer(str(dispatch_stub))
+    with _sup(tmp_path / "state", agent_layer_executable=str(dispatch_stub)) as sup:
         # Fallback create_app without dispatch_client inherits supervisor's configured executable.
         fallback_app = create_app(sup, settings=ServeSettings())
         assert AgentLayerError not in fallback_app.exception_handlers
         assert WaitDetachedError not in fallback_app.exception_handlers
-        with TestClient(fallback_app, base_url="http://127.0.0.1/api/dispatch/") as fb_client:
+        with TestClient(fallback_app, base_url=_DISPATCH_URL) as fb_client:
             options = fb_client.post("options", json={"workdir": str(tmp_path)}).json()
             assert options["approvals_mode"] == "all"
 
         app = create_app(sup, settings=ServeSettings(), dispatch_client=al)
         sup.drain("9.9.9")
-        with TestClient(app, base_url="http://127.0.0.1/api/dispatch/") as client:
-
-            def post(route: str, status: int = 200, /, **fields: Any) -> dict[str, Any]:
-                response = client.post(route, json={"workdir": str(tmp_path), **fields})
-                assert response.status_code == status, response.text
-                result: dict[str, Any] = response.json()
-                assert not {"raw_usage", "usage_warning"} & result.keys()
-                return result
-
+        with TestClient(app, base_url=_DISPATCH_URL) as client:
+            post = partial(_post, client, tmp_path)
             assert post("options") == options
             (agent,) = options["agents"]
             assert agent["agent"] == "codex" and agent["unavailable_reason"] == "offline"
@@ -1414,7 +1327,6 @@ print(json.dumps(result))
 
 def test_dispatch_wait_uses_isolated_concurrency_limiter(tmp_path: Path) -> None:
     import anyio
-    import httpx
     from starlette.applications import Starlette
     from starlette.responses import JSONResponse
     from starlette.routing import Route
