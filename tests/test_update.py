@@ -26,28 +26,18 @@ from castle_steward_engine import (
 )
 from castle_steward_engine import install as inst
 from castle_steward_engine.errors import EngineDrainingError, EngineError
-from castle_steward_engine.review_bridge import ReviewBridge
+from castle_steward_engine.review_bridge import ReviewBridge, _Session
 from castle_steward_engine.serve import create_app
 from castle_steward_engine.update import Updater
 from castle_steward_engine.version import SCHEMA_EPOCH
 from tests.conftest import DemoInput, DemoState, LocalReleaseServer, make_test_wheel
 
 
-def _wf(patch_file: Path | None = None) -> Workflow:
+def _wf() -> Workflow:
     g: Graph[DemoState] = Graph()
     g.wait(
         "ask",
-        ask=(
-            (
-                lambda _s: waits.CodeReviewWait(
-                    question="Review patch", diff=waits.PatchFile(path=patch_file)
-                )
-            )
-            if patch_file is not None
-            else (
-                lambda s: waits.QuestionsWait(questions=(waits.Question(prompt=s.input.items[0]),))
-            )
-        ),
+        ask=lambda s: waits.QuestionsWait(questions=(waits.Question(prompt=s.input.items[0]),)),
         then=lambda _s, _r: {},
     ).entry("ask").edge("ask", END)
     return Workflow(
@@ -74,46 +64,22 @@ def _seed(root: Path, ver: str, *, epoch: int = SCHEMA_EPOCH) -> str:
     return ver
 
 
-def _install_fake_code_review(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> tuple[Path, list[str]]:
-    patch_file = tmp_path / "demo.patch"
-    patch_file.write_text("--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-1\n+2\n", encoding="utf-8")
-    fake_code = tmp_path / "request-human-code-review/scripts/code_review.py"
-    fake_code.parent.mkdir(parents=True, exist_ok=True)
-    fake_code.write_text(
-        "import json, sys, time\n"
-        "if 'start' in sys.argv:\n"
-        "    print(json.dumps({'url': 'http://127.0.0.1:19991/s1/', 'session': 's1'}))\n"
-        "else:\n"
-        "    time.sleep(60)\n",
-        encoding="utf-8",
-    )
-    cancelled: list[str] = []
-    monkeypatch.setattr("castle_steward_engine.review_bridge._SOURCE_TOOLS_DIR", tmp_path)
-    monkeypatch.setattr("castle_steward_engine.review_bridge._cancel_code_review", cancelled.append)
-    return patch_file, cancelled
-
-
-def _sup(tmp_path: Path, root: Path, *, patch_file: Path | None = None) -> Supervisor:
-    sup_box: list[Supervisor] = []
-
-    def _spawner(job_id: UUID) -> Any:
-        if patch_file is not None:
-            sup_box[0].engine.run(job_id)
-        return type("_D", (), {"poll": lambda self: 0})()
-
-    sup = Supervisor(
+def _sup(tmp_path: Path, root: Path) -> Supervisor:
+    return Supervisor(
         tmp_path / "state",
         max_runners=4,
         poll_interval_seconds=60.0,
-        workflows={"demo": _wf(patch_file)},
-        spawner=_spawner,
+        workflows={"demo": _wf()},
+        spawner=lambda _j: type("_D", (), {"poll": lambda self: 0})(),
         installed_version="1.0.0",
         install_root=root,
     )
-    sup_box.append(sup)
-    return sup
+
+
+def _pending_wait(sup: Supervisor) -> tuple[UUID, str]:
+    job_id = sup.engine.start("demo", {"items": ["q"]}).job_id
+    sup.engine.run(job_id)
+    return job_id, sup.engine.inspect(job_id).pending_waits[0].wait_id
 
 
 def test_updater_guardrails_reject_cache_review_wake_and_pruner(
@@ -141,11 +107,10 @@ def test_updater_guardrails_reject_cache_review_wake_and_pruner(
     monkeypatch.setattr(inst, "install_wheel", _fake_install)
     sleeps: list[float] = []
     monkeypatch.setattr(_retry, "interruptible_sleep", lambda delay, _stop: sleeps.append(delay))
-    patch_file, _cancelled = _install_fake_code_review(tmp_path, monkeypatch)
     srv = LocalReleaseServer()
     try:
         restarted = threading.Event()
-        with _sup(tmp_path, root, patch_file=patch_file) as sup:
+        with _sup(tmp_path, root) as sup:
             sup.store.create_job(uuid4(), workflow="demo", input_json="{}", engine_version="0.8.0")
             bridge = ReviewBridge(sup)
             updater = Updater(
@@ -186,24 +151,18 @@ def test_updater_guardrails_reject_cache_review_wake_and_pruner(
                 assert updater.tick() is False and updater.tick() is False
             assert "older than running epoch" in caplog.text and install_calls == 1
 
-            # Live review session defers cutover and logs which session is holding it;
-            # stale auto-cutover defers when manual update changes `current`.
-            rjob = sup.create_job("demo", {"items": ["r1"]})
-            rwid = rjob.pending_waits[0].wait_id
-            bridge.open_review(rjob.job_id, rwid)
+            # A review session on a pending wait defers cutover and is named in the log.
+            # Stale auto-cutover defers when manual update changes `current`.
+            key, sess = (*_pending_wait(sup), False), _Session(kind="code")
+            bridge._sessions[key] = sess
             srv.publish("1.2.0", w12, sha12)
-            caplog.clear()
             with caplog.at_level("INFO", logger="castle_steward_engine.update"):
                 assert updater.tick() is False
             assert (root / "versions/1.2.0/venv/bin/python").is_file()
-            expected_msg = (
-                "Deferring upgrade to 1.2.0 while 1 active review session(s) are open: "
-                f"code {rjob.job_id}/{rwid}"
-            )
-            assert expected_msg in caplog.text
+            assert f"review sessions are active: {key[0]}/{key[1]}" in caplog.text
             _seed(root, "1.0.0+extra+manual")
             inst.activate_version(root, "1.0.0+extra+manual")
-            bridge.close_wait(rjob.job_id, rwid)
+            bridge._drop(key, sess)
             assert updater.tick() is False and not restarted.is_set()
             assert inst.read_link_version(root, "current") == "1.0.0+extra+manual"
 
@@ -224,18 +183,22 @@ def test_updater_guardrails_reject_cache_review_wake_and_pruner(
             monkeypatch.setattr(sup, "cutover", orig_cutover)
 
             # Active review session defers cutover; closing review wakes updater via Supervisor.
+            # A session whose wait was already answered is pruned instead of deferring cutover.
             inst.activate_version(root, "1.0.0")
             srv.publish("1.2.0", w12, sha12)
-            bridge.open_review(rjob.job_id, rwid)
+            stale = (*_pending_wait(sup), False)
+            bridge._sessions[stale] = _Session(kind="code")
+            bridge._sessions[key] = sess
             assert updater.tick() is False and not restarted.is_set()
+            sup.engine.reply(*stale[:2], waits.QuestionsReply(answers=(waits.Answer(text="a"),)))
             updater.start()
             try:
-                bridge.close_wait(rjob.job_id, rwid)
+                bridge._drop(key, sess)
                 assert restarted.wait(timeout=5.0)
                 assert inst.read_link_version(root, "current") == "1.2.0"
+                assert bridge.active_sessions() == []
             finally:
                 updater.stop()
-                bridge.close()
     finally:
         srv.close()
 
@@ -313,55 +276,5 @@ def test_breaking_epoch_drain_409_force_active_runner_and_cutover(
                         sup.create_job("demo", {"items": ["late"]}, force=True)
                 finally:
                     updater.stop()
-    finally:
-        srv.close()
-
-
-def test_updater_reconciles_stale_review_sessions_without_blocking_cutover(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    whl_dir = tmp_path / "wheels"
-    whl_dir.mkdir()
-    patch_file, cancelled = _install_fake_code_review(tmp_path, monkeypatch)
-
-    srv = LocalReleaseServer()
-    try:
-        srv.publish("1.2.0", *_wheel_with_sha(whl_dir, "1.2.0"))
-        for case in ("answered", "abandoned", "ended"):
-            case_dir = tmp_path / case
-            root = case_dir / "install"
-            _seed(root, "1.0.0")
-            _seed(root, "1.2.0")
-            inst.activate_version(root, "1.0.0")
-            cancelled.clear()
-            with _sup(case_dir, root, patch_file=patch_file) as sup:
-                bridge = ReviewBridge(sup)
-                try:
-                    job = sup.create_job("demo", {"items": [case]})
-                    wid = job.pending_waits[0].wait_id
-                    bridge.open_review(job.job_id, wid)
-                    restarted = threading.Event()
-                    updater = Updater(
-                        install_root=root,
-                        running_version="1.0.0",
-                        supervisor=sup,
-                        review_bridge=bridge,
-                        release_url=f"{srv.base_url}/releases/latest",
-                        interval_seconds=60.0,
-                        on_restart=restarted.set,
-                    )
-                    if case == "abandoned":
-                        sup.abandon(job.job_id)
-                    else:
-                        sup.engine.reply(job.job_id, wid, waits.CodeReviewReply(approved=True))
-                        if case == "ended":
-                            sup.engine.run(job.job_id)
-                    assert updater.tick() is True, case
-                    assert restarted.is_set(), case
-                    assert inst.read_link_version(root, "current") == "1.2.0", case
-                    assert bridge.active_sessions() == (), case
-                    assert cancelled == ["http://127.0.0.1:19991/s1/"], case
-                finally:
-                    bridge.close()
     finally:
         srv.close()

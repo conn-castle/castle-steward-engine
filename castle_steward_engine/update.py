@@ -343,10 +343,9 @@ class Updater:
             return False
         if active := self._review_bridge.active_sessions():
             logger.info(
-                "Deferring upgrade to %s while %d active review session(s) are open: %s",
+                "Deferring upgrade to %s while review sessions are active: %s",
                 target,
-                len(active),
-                ", ".join(session.describe() for session in active),
+                ", ".join(f"{s.job_id}/{s.wait_id}" for s in active),
             )
             return False
 

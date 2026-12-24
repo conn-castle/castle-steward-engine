@@ -575,8 +575,6 @@ class _ApiHandlers:
     async def post_control(self, request: Request, *, action: str) -> Response:
         job_id: UUID = request.path_params["job_id"]
         updated = await run_in_threadpool(getattr(self._supervisor, action), job_id)
-        if action == "abandon":
-            await run_in_threadpool(self._bridge.close_job, job_id)
         return JSONResponse(updated.model_dump(mode="json"))
 
     async def get_waits(self, request: Request) -> Response:
