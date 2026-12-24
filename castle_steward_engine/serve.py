@@ -62,7 +62,8 @@ from castle_steward_engine.errors import (
     WorkflowNotFoundError,
 )
 from castle_steward_engine.review_bridge import ReviewBridge
-from castle_steward_engine.status import Phase
+from castle_steward_engine.stats import JobStats
+from castle_steward_engine.status import JobSummary, OpenWait, Phase
 from castle_steward_engine.supervisor import Supervisor
 from castle_steward_engine.update import (
     DEFAULT_RELEASE_URL,
@@ -72,6 +73,7 @@ from castle_steward_engine.update import (
 )
 from castle_steward_engine.urls import is_loopback_host, normalize_device_url, validate_release_url
 from castle_steward_engine.waits import NonBlankStr, is_safe_artifact_name
+from castle_steward_engine.workflow import WorkflowDescription
 
 logger = logging.getLogger(__name__)
 
@@ -106,11 +108,13 @@ class ServeSettings(BaseSettings):
         return validate_release_url(value)
 
 
-class HealthResponse(BaseModel):
+class _Response(BaseModel):
     model_config = ConfigDict(
         extra="forbid", frozen=True, json_schema_serialization_defaults_required=True
     )
 
+
+class HealthResponse(_Response):
     status: Literal["ok"] = "ok"
     latest_event_id: int
     version: str
@@ -124,12 +128,76 @@ class AddDeviceRequest(BaseModel):
     url: NonBlankStr
 
 
-class DiscoveredPeer(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class DiscoveredPeer(_Response):
     name: str
     url: str
     online: bool
+
+
+class DeviceSummary(_Response):
+    device_id: UUID
+    name: str
+    url: str
+    created_at: str
+    updated_at: str
+
+
+class LocalDevice(_Response):
+    name: str
+
+
+class DevicesResponse(_Response):
+    self: LocalDevice
+    devices: list[DeviceSummary]
+
+
+class DeleteDeviceResponse(_Response):
+    deleted: Literal[True] = True
+    device_id: UUID
+
+
+class DiscoverResponse(_Response):
+    peers: list[DiscoveredPeer]
+
+
+class WorkflowsResponse(_Response):
+    workflows: list[WorkflowDescription]
+
+
+class JobsResponse(_Response):
+    jobs: list[JobSummary]
+    limit: int
+    offset: int
+
+
+class JobEventsResponse[T](_Response):
+    """Replay stored JSON verbatim, including events from other engine versions."""
+
+    model_config = ConfigDict(title="JobEventsResponse")
+    events: list[T]
+    after_seq: int
+    limit: int
+
+
+class WaitsResponse(_Response):
+    waits: list[OpenWait]
+
+
+class StatsResponse(_Response):
+    stats: list[JobStats]
+
+
+class LauncherResponse(_Response):
+    url: str
+
+
+class ErrorResponse(_Response):
+    error: str
+    message: str
+
+
+class ReadyEvent(_Response):
+    latest_event_id: int
 
 
 class CreateJobRequest(BaseModel):
@@ -279,10 +347,14 @@ def _read_job_artifact(supervisor: Supervisor, job_id: UUID, name: str) -> str:
     return f"{text}\n\n[Truncated at {_MAX_ARTIFACT_VIEW_BYTES // 1024} KiB]" if truncated else text
 
 
+def _json(payload: BaseModel, status_code: int = 200) -> JSONResponse:
+    return JSONResponse(payload.model_dump(mode="json"), status_code=status_code)
+
+
 def _json_error_handler(status_code: int) -> Any:
     async def _handler(_request: Request, exc: Exception) -> Response:
-        return JSONResponse(
-            {"error": type(exc).__name__, "message": str(exc)}, status_code=status_code
+        return _json(
+            ErrorResponse(error=type(exc).__name__, message=str(exc)), status_code=status_code
         )
 
     return _handler
@@ -291,7 +363,7 @@ def _json_error_handler(status_code: int) -> Any:
 async def _http_exception_handler(_request: Request, exc: Exception) -> Response:
     assert isinstance(exc, HTTPException)
     error_name = "ValidationError" if exc.status_code == 422 else "HTTPException"
-    return JSONResponse({"error": error_name, "message": exc.detail}, status_code=exc.status_code)
+    return _json(ErrorResponse(error=error_name, message=exc.detail), status_code=exc.status_code)
 
 
 class _HttpSecurityMiddleware:
@@ -315,11 +387,11 @@ class _HttpSecurityMiddleware:
         if scope.get("method", "").upper() in _MUTATING_METHODS:
             media = Headers(scope=scope).get("content-type", "").split(";", 1)[0].strip()
             if media.lower() != "application/json":
-                payload = {
-                    "error": "UnsupportedMediaType",
-                    "message": "Mutating requests require Content-Type: application/json",
-                }
-                await JSONResponse(payload, status_code=415)(scope, receive, _send_with_headers)
+                payload = ErrorResponse(
+                    error="UnsupportedMediaType",
+                    message="Mutating requests require Content-Type: application/json",
+                )
+                await _json(payload, status_code=415)(scope, receive, _send_with_headers)
                 return
         await self.app(scope, receive, _send_with_headers)
 
@@ -329,7 +401,7 @@ def _initial_sse_frame(latest: int, last_event_id: str | None) -> tuple[int, dic
         return latest, {
             "event": "ready",
             "id": str(latest),
-            "data": json.dumps({"latest_id": latest}),
+            "data": ReadyEvent(latest_event_id=latest).model_dump_json(),
         }
     cleaned = last_event_id.strip()
     if not cleaned.isascii() or not cleaned.isdigit():
@@ -422,39 +494,37 @@ class _ApiHandlers:
             version=self._supervisor.running_version,
             draining_for=self._supervisor.draining_for,
         )
-        return JSONResponse(payload.model_dump(mode="json"))
+        return _json(payload)
 
     async def get_devices(self, _request: Request) -> Response:
         rows = await run_in_threadpool(self._supervisor.list_devices)
-        return JSONResponse(
-            {
-                "self": {"name": self._device_name},
-                "devices": [r.model_dump(mode="json") for r in rows],
-            }
+        return _json(
+            DevicesResponse(
+                self=LocalDevice(name=self._device_name),
+                devices=[DeviceSummary.model_validate(row, from_attributes=True) for row in rows],
+            )
         )
 
     async def post_devices(self, request: Request) -> Response:
         payload = await _validate_body(AddDeviceRequest, request)
         row = await run_in_threadpool(self._supervisor.add_device, payload.name, payload.url)
-        return JSONResponse(row.model_dump(mode="json"), status_code=201)
+        return _json(DeviceSummary.model_validate(row, from_attributes=True), status_code=201)
 
     async def delete_device(self, request: Request) -> Response:
         device_id: UUID = request.path_params["device_id"]
         removed = await run_in_threadpool(self._supervisor.remove_device, device_id)
         if not removed:
             raise HTTPException(status_code=404, detail=f"Unknown device: {device_id}")
-        return JSONResponse({"deleted": True, "device_id": str(device_id)})
+        return _json(DeleteDeviceResponse(device_id=device_id))
 
     async def get_discover_devices(self, _request: Request) -> Response:
         existing = {row.url for row in await run_in_threadpool(self._supervisor.list_devices)}
         peers = await run_in_threadpool(_discover_tailscale_peers, existing)
-        return JSONResponse({"peers": [peer.model_dump(mode="json") for peer in peers]})
+        return _json(DiscoverResponse(peers=peers))
 
     async def get_workflows(self, _request: Request) -> Response:
-        workflows = [
-            wf.describe().model_dump(mode="json") for wf in self._supervisor.list_workflows()
-        ]
-        return JSONResponse({"workflows": workflows})
+        workflows = [wf.describe() for wf in self._supervisor.list_workflows()]
+        return _json(WorkflowsResponse(workflows=workflows))
 
     async def get_jobs(self, request: Request) -> Response:
         query = _validate_query(_JobsQuery, request)
@@ -466,13 +536,7 @@ class _ApiHandlers:
             limit=query.limit,
             offset=query.offset,
         )
-        return JSONResponse(
-            {
-                "jobs": [job.model_dump(mode="json") for job in jobs],
-                "limit": query.limit,
-                "offset": query.offset,
-            }
-        )
+        return _json(JobsResponse(jobs=jobs, limit=query.limit, offset=query.offset))
 
     async def post_jobs(self, request: Request) -> Response:
         payload = await _validate_body(CreateJobRequest, request)
@@ -486,12 +550,12 @@ class _ApiHandlers:
             )
         except ValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        return JSONResponse(created.model_dump(mode="json"), status_code=201)
+        return _json(created, status_code=201)
 
     async def get_job(self, request: Request) -> Response:
         job_id: UUID = request.path_params["job_id"]
         status = await run_in_threadpool(self._supervisor.inspect, job_id)
-        return JSONResponse(status.model_dump(mode="json"))
+        return _json(status)
 
     async def get_job_events(self, request: Request) -> Response:
         job_id: UUID = request.path_params["job_id"]
@@ -502,12 +566,12 @@ class _ApiHandlers:
             after_seq=query.after_seq,
             limit=query.limit,
         )
-        return JSONResponse(
-            {
-                "events": [json.loads(payload) for payload in payloads],
-                "after_seq": query.after_seq,
-                "limit": query.limit,
-            }
+        return _json(
+            JobEventsResponse[dict[str, Any]](
+                events=[json.loads(payload) for payload in payloads],
+                after_seq=query.after_seq,
+                limit=query.limit,
+            )
         )
 
     async def get_job_artifact(self, request: Request) -> Response:
@@ -527,7 +591,7 @@ class _ApiHandlers:
         except ValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         await run_in_threadpool(self._bridge.close_wait, job_id, wait_id)
-        return JSONResponse(updated.model_dump(mode="json"))
+        return _json(updated)
 
     def _review_launch_options(self, request: Request, job_id: UUID) -> tuple[str | None, bool]:
         origin = request.headers.get("origin")
@@ -552,7 +616,7 @@ class _ApiHandlers:
             return_url=return_url,
             tailscale=use_tailscale,
         )
-        return JSONResponse({"url": url})
+        return _json(LauncherResponse(url=url))
 
     async def post_open_diff(self, request: Request) -> Response:
         job_id: UUID = request.path_params["job_id"]
@@ -567,19 +631,19 @@ class _ApiHandlers:
             return_url=return_url,
             tailscale=use_tailscale,
         )
-        return JSONResponse({"url": url})
+        return _json(LauncherResponse(url=url))
 
     async def post_control(self, request: Request, *, action: str) -> Response:
         job_id: UUID = request.path_params["job_id"]
         updated = await run_in_threadpool(getattr(self._supervisor, action), job_id)
-        return JSONResponse(updated.model_dump(mode="json"))
+        return _json(updated)
 
     async def get_waits(self, request: Request) -> Response:
         query = _validate_query(_WaitsQuery, request)
         waits = await run_in_threadpool(
             self._supervisor.list_open_waits, group=query.group, workflow=query.workflow
         )
-        return JSONResponse({"waits": [wait.model_dump(mode="json") for wait in waits]})
+        return _json(WaitsResponse(waits=waits))
 
     async def get_stats(self, request: Request) -> Response:
         query = _validate_query(_StatsQuery, request)
@@ -590,7 +654,7 @@ class _ApiHandlers:
             since=query.since,
             until=query.until,
         )
-        return JSONResponse({"stats": [row.model_dump(mode="json") for row in rows]})
+        return _json(StatsResponse(stats=rows))
 
     async def _stream_events(self, request: Request) -> AsyncIterator[dict[str, str]]:
         loop, wake_event = asyncio.get_running_loop(), asyncio.Event()
@@ -621,7 +685,10 @@ class _ApiHandlers:
                 current_draining = self._supervisor.draining_for
                 if current_draining != last_draining:
                     last_draining = current_draining
-                    yield {"event": "ready", "data": json.dumps({"latest_event_id": cursor})}
+                    yield {
+                        "event": "ready",
+                        "data": ReadyEvent(latest_event_id=cursor).model_dump_json(),
+                    }
                 await wake_event.wait()
         finally:
             unsubscribe()

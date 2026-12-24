@@ -12,7 +12,7 @@ import {
   subscribeDeviceEvents,
 } from "../api";
 import { errorText, getReplyableWaits, NEEDS_ATTENTION, NON_REPLYABLE, TERMINAL } from "../format";
-import type { DeviceRecord, JobStatus, RunEvent } from "../types";
+import type { DeviceSummary, JobStatus, RunEvent } from "../types";
 import type { DeviceInfo, DeviceStatus, GroupTab, JobWithDevice, SortBy } from "../view-types";
 
 export interface DeviceSyncListener {
@@ -451,7 +451,7 @@ function createDeviceController(
     rt.closeStream = closeStream;
   };
 
-  const remoteDevice = (d: DeviceRecord) =>
+  const remoteDevice = (d: DeviceSummary) =>
     createDeviceInfo({ id: d.device_id, isLocal: false, name: d.name, baseUrl: d.url });
 
   return {

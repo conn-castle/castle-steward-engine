@@ -1,24 +1,14 @@
-import { Fragment } from "react";
+import { Fragment, type ReactNode } from "react";
 import { safeHref } from "../api";
 import { relativeDisplayPath } from "../format";
-import type { ChoiceOption, Question, CodingWorkflowStats, JobStatus, CodeDiff, HtmlTarget, WaitLink } from "../types";
+import type { ChoiceOption, Question, JobStatus, CodeDiff, HtmlTarget, WaitLink } from "../types";
 
-export function PrLink({ coding }: { coding: CodingWorkflowStats }) {
-  if (coding.pr_url === null && coding.pr_number === null) return null;
-  const label = coding.pr_number === null ? "PR" : `#${coding.pr_number}`;
-  const href = coding.pr_url === null ? null : safeHref(coding.pr_url);
-  if (!href) return <span>{label}</span>;
+export function Kv({ k, children }: { k: string; children: ReactNode }) {
   return (
-    <a
-      className="ext-link"
-      href={href}
-      target="_blank"
-      rel="noopener noreferrer"
-      onClick={(e) => e.stopPropagation()}
-    >
-      {label}
-      <ExtLinkIcon />
-    </a>
+    <div className="stat-kv">
+      <span className="stat-k">{k}</span>
+      <span>{children}</span>
+    </div>
   );
 }
 

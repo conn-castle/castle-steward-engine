@@ -1,5 +1,6 @@
+import { parseCodingStats, PrLink } from "./CodingStats";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
-import { copyToClipboard, parseCodingStats } from "../api";
+import { copyToClipboard } from "../api";
 import { computeDagLayout } from "../dag";
 import {
   formatAge,
@@ -13,7 +14,7 @@ import {
 import type { JobStatus, JobWarningEvent, RunEvent } from "../types";
 import { type DeviceInfo, type NotFoundState, readPreference, savePreference } from "../view-types";
 import { DagSvg } from "./DagSvg";
-import { CopyIcon, PhasePill, PrLink, WarnIcon } from "./Shared";
+import { CopyIcon, PhasePill, WarnIcon } from "./Shared";
 import { TimelineThread, WarningsPanel } from "./Timeline";
 
 function formatCheckoutName(location: string): string {
@@ -183,7 +184,7 @@ export function JobDetailPane({
   const checkoutPath = typeof job.target_path === "string" ? job.target_path.trim() : "";
   const checkoutName = formatCheckoutName(checkoutPath);
   const showCheckout = Boolean(checkoutName && checkoutName !== job.group);
-  const coding = parseCodingStats(job.workflow_stats);
+  const coding = parseCodingStats(job);
   const copyLabel = `Copy job ID: ${job.job_id}`;
   const copyStatus = copyFeedback?.jobId === job.job_id ? copyFeedback.message : "";
   const warnCount = warnings.length;

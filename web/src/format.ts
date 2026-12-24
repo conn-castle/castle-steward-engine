@@ -1,7 +1,6 @@
 import type {
   AgentSpec,
   CodeComment,
-  DiffStats,
   JobStatus,
   JobSummary,
   NodeSummary,
@@ -225,9 +224,7 @@ export function plural(count: number, noun: string): string {
   return `${count} ${noun}${Math.abs(count) === 1 ? "" : "s"}`;
 }
 
-export function formatDiffStats(diff: DiffStats | null): string {
-  return diff ? `${diff.files}f +${diff.added}/-${diff.deleted}` : "\u2014";
-}
+export const mean = (values: number[]) => values.reduce((sum, n) => sum + n, 0) / values.length;
 
 export type StatsStatus = "completed" | "merged_with_issue" | "failed" | "abandoned" | "ongoing";
 

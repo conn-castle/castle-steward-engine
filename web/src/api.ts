@@ -1,19 +1,28 @@
 import { SSE_TYPES } from "./format";
 import type {
   AddDeviceRequest,
-  CodingWorkflowStats,
-  DeviceRecord,
+  DeleteDeviceResponse,
+  DeviceSummary,
+  DevicesResponse,
+  DiscoverResponse,
   DiscoveredPeer,
+  ErrorResponse,
   EvaluationStats,
   HealthResponse,
+  JobEventsResponse,
   JobStats,
   JobStatus,
   JobSummary,
+  JobsResponse,
+  LauncherResponse,
   OpenReviewRequest,
   OpenWait,
   ReplyRequest,
   RunEvent,
+  StatsResponse,
+  WaitsResponse,
   WorkflowDescription,
+  WorkflowsResponse,
 } from "./types";
 
 export interface ApiError extends Error {
@@ -83,13 +92,13 @@ export async function fetchAllJobs(
   const byId = new Map<string, JobSummary>();
   let truncated = false;
   for (let page = 0; page < 20; page++) {
-    const res = await api<{ jobs?: JobSummary[] }>(
+    const res = await api<JobsResponse>(
       "GET",
       `/api/jobs?limit=500&offset=${page * 500}`,
       undefined,
       baseUrl,
     );
-    const batch = res.jobs || [];
+    const batch = res.jobs;
     for (const job of batch) byId.set(job.job_id, job);
     if (batch.length < 500) return { jobs: [...byId.values()], truncated: false };
     truncated = true;
@@ -106,20 +115,20 @@ export async function fetchDeviceHealth(baseUrl: string): Promise<HealthResponse
 }
 
 export async function fetchOpenWaits(baseUrl: string): Promise<OpenWait[]> {
-  const res = await api<{ waits?: OpenWait[] }>("GET", "/api/waits", undefined, baseUrl);
-  return res.waits || [];
+  const res = await api<WaitsResponse>("GET", "/api/waits", undefined, baseUrl);
+  return res.waits;
 }
 
 export async function fetchDeviceWorkflows(
   baseUrl: string,
 ): Promise<Map<string, WorkflowDescription>> {
-  const res = await api<{ workflows?: WorkflowDescription[] }>(
+  const res = await api<WorkflowsResponse>(
     "GET",
     "/api/workflows",
     undefined,
     baseUrl,
   );
-  return new Map((res.workflows || []).map((wf) => [wf.name, wf]));
+  return new Map(res.workflows.map((wf) => [wf.name, wf]));
 }
 
 export async function fetchAllJobEvents(
@@ -130,13 +139,13 @@ export async function fetchAllJobEvents(
   let afterSeq = 0;
   let truncated = false;
   for (let page = 0; page < 20; page++) {
-    const res = await api<{ events?: RunEvent[] }>(
+    const res = await api<JobEventsResponse>(
       "GET",
       `/api/jobs/${jobId}/events?after_seq=${afterSeq}&limit=2000`,
       undefined,
       baseUrl,
     );
-    const batch = res.events || [];
+    const batch = res.events;
     all.push(...batch);
     if (batch.length < 2000) return { events: all, truncated: false };
     afterSeq = batch[batch.length - 1].seq;
@@ -163,7 +172,7 @@ export async function fetchJobArtifact(
   if (res.ok) return text;
   let msg = `${res.status} ${res.statusText}`;
   try {
-    msg = (JSON.parse(text) as { message?: string }).message || msg;
+    msg = (JSON.parse(text) as ErrorResponse).message || msg;
   } catch {
     /* ignore */
   }
@@ -193,7 +202,7 @@ export function replyToWait(
 }
 
 async function openLauncher(label: string, path: string, body: unknown, baseUrl: string) {
-  const res = await api<{ url?: string }>("POST", path, body, baseUrl);
+  const res = await api<LauncherResponse>("POST", path, body, baseUrl);
   const href = safeHref(res.url);
   if (!href) throw new Error(`${label} launcher returned an invalid URL`);
   return href;
@@ -226,7 +235,7 @@ export async function fetchStats(
   if (filters.group) params.set("group", filters.group);
   if (filters.since) params.set("since", filters.since);
   const query = params.toString();
-  const res = await api<{ stats?: JobStats[] }>(
+  const res = await api<StatsResponse>(
     "GET",
     `/api/stats${query ? `?${query}` : ""}`,
     undefined,
@@ -245,15 +254,10 @@ export async function fetchStats(
   });
 }
 
-const isObj = (v: unknown): v is Record<string, unknown> =>
+export const isObj = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
-const isNonNegInt = (v: unknown) => typeof v === "number" && Number.isInteger(v) && v >= 0;
-const hasInts = (keys: readonly string[]) => (v: unknown) =>
-  isObj(v) && keys.every((k) => isNonNegInt(v[k]));
-const isDiffOrNull = (v: unknown) => v === null || hasInts(["files", "added", "deleted"])(v);
-const isOptStr = (v: unknown) => v === null || typeof v === "string";
-const isOptInt = (v: unknown) => v === null || isNonNegInt(v);
-
+export const isNonNegInt = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 0;
+export const isOptStr = (v: unknown) => v === null || typeof v === "string";
 const nonBlank = (v: unknown) => typeof v === "string" && v.trim().length > 0;
 const EVALUATION_SHAPE: Record<keyof EvaluationStats, (v: unknown) => boolean> = {
   kind: nonBlank,
@@ -272,50 +276,25 @@ function isEvaluation(raw: unknown): raw is EvaluationStats {
   return isObj(raw) && Object.entries(EVALUATION_SHAPE).every(([k, check]) => check(raw[k]));
 }
 
-const CODING_STATS_SHAPE: Record<keyof CodingWorkflowStats, (v: unknown) => boolean> = {
-  difficulty: (v) => v === null || v === "low" || v === "medium" || v === "high",
-  coder_model: isOptStr,
-  simplifier_model: isOptStr,
-  stage1_review_rounds: isNonNegInt,
-  stage1_findings: hasInts(["blocking", "non_blocking", "fixed", "deferred", "disagreed"]),
-  stage3_fix_rounds: isNonNegInt,
-  pr_number: isOptInt,
-  pr_url: isOptStr,
-  pr_merged: (v) => typeof v === "boolean",
-  pr_comments: hasInts(["total", "fixed", "deferred", "disagreed", "open"]),
-  commit_count: isOptInt,
-  pre_simplify_diff: isDiffOrNull,
-  post_simplify_diff: isDiffOrNull,
-  final_diff: isDiffOrNull,
-};
-
-/** Narrows a job's `workflow_stats` to coding statistics; `null` means it is not that shape. */
-export function parseCodingStats(raw: unknown): CodingWorkflowStats | null {
-  if (!isObj(raw)) return null;
-  return Object.entries(CODING_STATS_SHAPE).every(([k, check]) => check(raw[k]))
-    ? (raw as unknown as CodingWorkflowStats)
-    : null;
-}
-
 export async function fetchDiscoverPeers(): Promise<DiscoveredPeer[]> {
-  const res = await api<{ peers?: DiscoveredPeer[] }>("GET", "/api/devices/discover");
-  return res.peers || [];
+  const res = await api<DiscoverResponse>("GET", "/api/devices/discover");
+  return res.peers;
 }
 
-export async function fetchDevices(): Promise<{ selfName: string; devices: DeviceRecord[] }> {
-  const res = await api<{ self?: { name?: string }; devices?: DeviceRecord[] }>(
+export async function fetchDevices(): Promise<{ selfName: string; devices: DeviceSummary[] }> {
+  const res = await api<DevicesResponse>(
     "GET",
     "/api/devices",
   );
-  return { selfName: res.self?.name || "This device", devices: res.devices || [] };
+  return { selfName: res.self.name, devices: res.devices };
 }
 
-export function addDevice(payload: AddDeviceRequest): Promise<DeviceRecord> {
-  return api<DeviceRecord>("POST", "/api/devices", payload);
+export function addDevice(payload: AddDeviceRequest): Promise<DeviceSummary> {
+  return api<DeviceSummary>("POST", "/api/devices", payload);
 }
 
 export async function removeDevice(deviceId: string): Promise<void> {
-  await api("DELETE", `/api/devices/${encodeURIComponent(deviceId)}`);
+  await api<DeleteDeviceResponse>("DELETE", `/api/devices/${encodeURIComponent(deviceId)}`);
 }
 
 export interface DeviceEventHandlers {

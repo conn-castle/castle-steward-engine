@@ -1,21 +1,22 @@
-import { type ReactNode, useEffect, useRef, useState } from "react";
-import { fetchStats, parseCodingStats } from "../api";
+import { useEffect, useRef, useState } from "react";
+import { fetchStats } from "../api";
 import {
   formatCost,
-  formatDiffStats,
   formatSeconds,
   isPlainLeftClick,
   jobHash,
   jobTitle,
+  mean,
   plural,
   shortId,
   STATS_STATUS_LABELS,
   type StatsStatus,
   statsStatus,
 } from "../format";
-import type { CodingWorkflowStats, JobStats } from "../types";
+import type { JobStats } from "../types";
 import type { DeviceInfo } from "../view-types";
-import { PrLink, WarnIcon } from "./Shared";
+import { Kv } from "./Shared";
+import { CodingCells, CodingHeaders, CodingMeta, codingStats } from "./CodingStats";
 
 const WINDOW_HOURS = { "24h": 24, "7d": 24 * 7, "30d": 24 * 30, All: null } as const;
 type WindowKey = keyof typeof WINDOW_HOURS;
@@ -25,103 +26,8 @@ const DASH = "—";
 interface StatsRow {
   deviceId: string;
   job: JobStats;
-  coding: CodingWorkflowStats | null;
+  coding: ReturnType<typeof codingStats>;
   status: StatsStatus;
-  retro: ReturnType<typeof retrospective>;
-}
-
-const mean = (values: number[]) => values.reduce((sum, n) => sum + n, 0) / values.length;
-
-function retrospective(job: JobStats) {
-  const ratings = job.evaluations
-    .filter((e) => e.kind === "pr_retrospective" && Object.keys(e.scores).length > 0)
-    .map((e) => ({ ...e, average: mean(Object.values(e.scores)) }));
-  return ratings.length ? { ratings, average: mean(ratings.map((r) => r.average)) } : null;
-}
-
-function Retrospective({ retro }: Pick<StatsRow, "retro">) {
-  if (!retro) return DASH;
-  return (
-    <details
-      className="stat-retro"
-      onClick={(e) => e.stopPropagation()}
-      onToggle={({ currentTarget }) => {
-        if (currentTarget.open) currentTarget.scrollIntoView({ block: "nearest", inline: "nearest" });
-      }}
-    >
-      <summary>
-        {retro.average.toFixed(1)}
-        {retro.ratings.length === 1 && <span className="stat-esc"> · 1/2 raters</span>}
-      </summary>
-      {retro.ratings.map((rating) => (
-        <div key={rating.rater} className="retro-rating">
-          <strong>{rating.model} · {rating.average.toFixed(1)}</strong>
-          <div>{rating.rater}</div>
-          {Object.entries(rating.scores).map(([axis, score]) => (
-            <Kv key={axis} k={axis.replaceAll("_", " ")}>{score}</Kv>
-          ))}
-          <p>{rating.summary}</p>
-        </div>
-      ))}
-    </details>
-  );
-}
-
-const formatDispositions = (c: { fixed: number; deferred: number; disagreed: number }) =>
-  `${c.fixed} fix · ${c.deferred} def · ${c.disagreed} dis`;
-
-function Kv({ k, children }: { k: string; children: ReactNode }) {
-  return (
-    <div className="stat-kv">
-      <span className="stat-k">{k}</span>
-      <span>{children}</span>
-    </div>
-  );
-}
-
-function CodingCells({ coding }: { coding: CodingWorkflowStats | null }) {
-  if (!coding) return [0, 1, 2, 3].map((i) => <td key={i}>{DASH}</td>);
-  const { stage1_findings: f, pr_comments: c } = coding;
-  const hasPr =
-    coding.pr_number !== null ||
-    coding.pr_url !== null ||
-    coding.pr_merged ||
-    coding.stage3_fix_rounds > 0 ||
-    c.total > 0;
-  return (
-    <>
-      <td>
-        <Kv k="Level">{coding.difficulty ?? DASH}</Kv>
-        <Kv k="Coder">{coding.coder_model ?? DASH}</Kv>
-        <Kv k="Simp">{coding.simplifier_model ?? DASH}</Kv>
-      </td>
-      <td>
-        <div>{plural(coding.stage1_review_rounds, "round")}</div>
-        <div title="Findings: blocking / non-blocking">
-          {f.blocking} blk / {f.non_blocking} non-blk
-        </div>
-        <div title="Blocking findings: fixed · deferred · disagreed">{formatDispositions(f)}</div>
-      </td>
-      <td>
-        {hasPr ? (
-          <>
-            <div>{plural(coding.stage3_fix_rounds, "fix round")}</div>
-            <div title="PR comments: fixed · deferred · disagreed · open">
-              {c.total === 0 ? "no comments" : `${formatDispositions(c)} · ${c.open} open`}
-            </div>
-          </>
-        ) : (
-          DASH
-        )}
-      </td>
-      <td>
-        <Kv k="Pre">{formatDiffStats(coding.pre_simplify_diff)}</Kv>
-        <Kv k="Post">{formatDiffStats(coding.post_simplify_diff)}</Kv>
-        <Kv k="Final">{formatDiffStats(coding.final_diff)}</Kv>
-        <Kv k="Commits">{coding.commit_count ?? DASH}</Kv>
-      </td>
-    </>
-  );
 }
 
 export function StatsPane({
@@ -179,13 +85,12 @@ export function StatsPane({
         }
         succeeded += 1;
         for (const job of res.value) {
-          const coding = parseCodingStats(job.workflow_stats);
+          const coding = codingStats(job);
           rows.push({
             deviceId: dev.id,
             job,
             coding,
-            retro: retrospective(job),
-            status: statsStatus(job.phase, Boolean(coding?.pr_merged)),
+            status: statsStatus(job.phase, Boolean(coding?.stats?.pr_merged)),
           });
         }
       });
@@ -200,7 +105,7 @@ export function StatsPane({
     (sum, { job }) => (job.cost_usd === null ? sum : (sum ?? 0) + job.cost_usd),
     null,
   );
-  const rated = rows.flatMap(({ retro }) => retro ? [retro.average] : []);
+  const rated = rows.flatMap(({ coding }) => coding?.retro ? [coding.retro.average] : []);
   const summaryTiles = [
     ["Jobs", String(rows.length)],
     ["Cost", formatCost(totalCost)],
@@ -280,15 +185,11 @@ export function StatsPane({
                     <th>Job</th>
                     <th>Timing &amp; Waits</th>
                     <th>Cost</th>
-                    <th>Retrospective</th>
-                    <th>Difficulty &amp; Models</th>
-                    <th>S1 Review</th>
-                    <th>S3 PR</th>
-                    <th>Diffs &amp; Commits</th>
+                    <CodingHeaders />
                   </tr>
                 </thead>
                 <tbody>
-                  {rows.map(({ deviceId, job, coding, status, retro }) => (
+                  {rows.map(({ deviceId, job, coding, status }) => (
                     <tr
                       key={`${deviceId}:${job.job_id}`}
                       onClick={() => onSelectJob(deviceId, job.job_id)}
@@ -319,15 +220,7 @@ export function StatsPane({
                           <span>{job.workflow}</span>
                           <span>{shortId(job.job_id)}</span>
                           {group === null && <span>{job.group}</span>}
-                          {coding && <PrLink coding={coding} />}
-                          {job.workflow_stats !== null && coding === null && (
-                            <span
-                              className="warn-pill"
-                              title="This job's workflow statistics are not in the coding format this table understands."
-                            >
-                              <WarnIcon /> Unrecognized stats
-                            </span>
-                          )}
+                          {coding && <CodingMeta coding={coding} />}
                         </div>
                       </td>
                       <td>
@@ -341,7 +234,6 @@ export function StatsPane({
                         </Kv>
                       </td>
                       <td>{formatCost(job.cost_usd)}</td>
-                      <td><Retrospective retro={retro} /></td>
                       <CodingCells coding={coding} />
                     </tr>
                   ))}

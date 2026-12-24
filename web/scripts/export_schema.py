@@ -6,20 +6,26 @@ from pydantic import TypeAdapter
 from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
 from pydantic_core import core_schema
 
-from castle_steward_coding.models import CodingWorkflowStats
-from castle_steward_engine.devices import DeviceRecord
 from castle_steward_engine.events import RunEvent
 from castle_steward_engine.serve import (
     AddDeviceRequest,
-    DiscoveredPeer,
+    DeleteDeviceResponse,
+    DevicesResponse,
+    DiscoverResponse,
+    ErrorResponse,
     HealthResponse,
+    JobEventsResponse,
+    JobsResponse,
+    LauncherResponse,
     OpenReviewRequest,
+    ReadyEvent,
     ReplyRequest,
+    StatsResponse,
+    WaitsResponse,
+    WorkflowsResponse,
 )
-from castle_steward_engine.stats import JobStats
-from castle_steward_engine.status import JobStatus, JobSummary, OpenWait
+from castle_steward_engine.status import JobStatus
 from castle_steward_engine.waits import WaitReply
-from castle_steward_engine.workflow import WorkflowDescription
 
 
 class WebSchema(GenerateJsonSchema):
@@ -49,20 +55,23 @@ class WebSchema(GenerateJsonSchema):
 
 if __name__ == "__main__":
     responses = (
-        DeviceRecord,
-        DiscoveredPeer,
+        DevicesResponse,
+        DeleteDeviceResponse,
+        DiscoverResponse,
         HealthResponse,
-        JobSummary,
+        JobsResponse,
         JobStatus,
-        JobStats,
-        CodingWorkflowStats,
-        OpenWait,
-        WorkflowDescription,
+        JobEventsResponse[RunEvent],
+        WaitsResponse,
+        StatsResponse,
+        LauncherResponse,
+        WorkflowsResponse,
+        ErrorResponse,
+        ReadyEvent,
     )
     requests = (AddDeviceRequest, OpenReviewRequest, ReplyRequest[WaitReply])
     roots, schema = TypeAdapter.json_schemas(
         [
-            ("RunEvent", "serialization", TypeAdapter(RunEvent)),
             *((model.__name__, "serialization", TypeAdapter(model)) for model in responses),
             *((model.__name__, "validation", TypeAdapter(model)) for model in requests),
         ],

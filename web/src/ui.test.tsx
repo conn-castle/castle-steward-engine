@@ -2,6 +2,7 @@ import { useState } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 import { fetchJobArtifact } from "./api";
+import type { CodingWorkflowStats } from "./components/CodingStats";
 import { App } from "./App";
 import { Markdown } from "./components/Markdown";
 import { Rail } from "./components/Rail";
@@ -22,7 +23,6 @@ import {
   waitStepLabel,
 } from "./format";
 import type {
-  CodingWorkflowStats,
   HealthResponse,
   JobStats,
   JobStatus,
@@ -1836,8 +1836,8 @@ describe("Statistics pane", () => {
     const stats = [
       stat(1, "Shipped", "completed", { ...coding }),
       stat(2, "Merged then failed", "failed", { ...coding, pr_url: "javascript:alert(1)" }),
-      stat(3, "Broke", "failed", null),
-      stat(4, "Dropped", "abandoned", { ...coding, pr_merged: false }),
+      { ...stat(3, "Broke", "failed", { runs: 2 }), workflow: "demo", evaluations: [rating("other", 1)] },
+      { ...stat(4, "Dropped", "abandoned", { ...coding, pr_merged: false }), workflow: "single-agent-code" },
       stat(5, "In flight", "running", { unexpected: 1 }),
     ];
     stats[0].evaluations = [rating("astra", 8), rating("neon", 10)];
