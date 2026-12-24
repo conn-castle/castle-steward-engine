@@ -1,5 +1,5 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
-import { fetchStats, parseCodingStats } from "../api";
+import { type CodingWorkflowStats, fetchStats, parseCodingStats } from "../api";
 import {
   formatCost,
   formatDiffStats,
@@ -13,13 +13,15 @@ import {
   type StatsStatus,
   statsStatus,
 } from "../format";
-import type { CodingWorkflowStats, JobStats } from "../types";
+import type { JobStats } from "../types";
 import type { DeviceInfo } from "../view-types";
 import { PrLink, WarnIcon } from "./Shared";
 
 const WINDOW_HOURS = { "24h": 24, "7d": 24 * 7, "30d": 24 * 30, All: null } as const;
 type WindowKey = keyof typeof WINDOW_HOURS;
 const STATUS_ORDER = Object.keys(STATS_STATUS_LABELS) as StatsStatus[];
+// Only built-in coding workflows promise coding stats even when the payload is malformed.
+const BUILTIN_CODING = new Set(["code", "ship", "code-and-ship", "single-agent-code"]);
 const DASH = "—";
 
 interface StatsRow {
@@ -184,7 +186,7 @@ export function StatsPane({
             deviceId: dev.id,
             job,
             coding,
-            retro: retrospective(job),
+            retro: coding || BUILTIN_CODING.has(job.workflow) ? retrospective(job) : null,
             status: statsStatus(job.phase, Boolean(coding?.pr_merged)),
           });
         }
@@ -320,7 +322,7 @@ export function StatsPane({
                           <span>{shortId(job.job_id)}</span>
                           {group === null && <span>{job.group}</span>}
                           {coding && <PrLink coding={coding} />}
-                          {job.workflow_stats !== null && coding === null && (
+                          {BUILTIN_CODING.has(job.workflow) && job.workflow_stats !== null && coding === null && (
                             <span
                               className="warn-pill"
                               title="This job's workflow statistics are not in the coding format this table understands."

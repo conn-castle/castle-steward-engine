@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from castle_steward_engine.agent_layer import (
+    _COMMAND_TIMEOUT_SECONDS,
     TERMINAL_DISPATCH_STATES,
     DispatchOutput,
     DispatchResult,
@@ -69,13 +70,15 @@ class FakeTurnOutcome:
 
 @dataclass(frozen=True)
 class FakeCallRecord:
+    """Stateless calls have no workflow turn, so turn_key and attempt are None."""
+
     handle: str
     invocation_id: str
     role: str
     agent: AgentSpec
     expects_tool: str | None
-    turn_key: str
-    attempt: int
+    turn_key: str | None
+    attempt: int | None
     is_continue: bool
     prompt: str
     expects_check: str | None = None
@@ -91,21 +94,59 @@ class FakeTurnContext:
     agent: AgentSpec
     workdir: Path
     prompt: str
-    session_dir: Path
-    active_turn: ActiveTurn
+    _session_dir: Path | None
+    _active_turn: ActiveTurn | None
     is_continue: bool
-    _host: SessionToolHost = field(repr=False)
+    _host: SessionToolHost | None = field(repr=False)
+
+    def __init__(
+        self,
+        handle: str,
+        invocation_id: str,
+        role: str,
+        agent: AgentSpec,
+        workdir: Path,
+        prompt: str,
+        session_dir: Path | None,
+        active_turn: ActiveTurn | None,
+        is_continue: bool,
+        _host: SessionToolHost | None,
+    ) -> None:
+        self.handle = handle
+        self.invocation_id = invocation_id
+        self.role = role
+        self.agent = agent
+        self.workdir = workdir
+        self.prompt = prompt
+        self._session_dir = session_dir
+        self._active_turn = active_turn
+        self.is_continue = is_continue
+        self._host = _host
+
+    @property
+    def session_dir(self) -> Path:
+        if self._session_dir is None:
+            raise AssertionError("Stateless dispatch has no session directory")
+        return self._session_dir
+
+    @property
+    def active_turn(self) -> ActiveTurn:
+        if self._active_turn is None:
+            raise AssertionError("Stateless dispatch has no active turn")
+        return self._active_turn
 
     def list_tools(self) -> list[str]:
-        return [tool.name for tool in self._host.list_tools()]
+        return [tool.name for tool in self._host.list_tools()] if self._host else []
 
     def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> ToolCallResult:
+        if self._host is None:
+            raise AssertionError("Stateless dispatch has no MCP tools")
         return self._host.call_tool(name, arguments)
 
 
 @dataclass
 class _SessionInfo:
-    session_dir: Path
+    session_dir: Path | None
     role: str
     agent: AgentSpec
     allowed_skills: tuple[str, ...] | None = None
@@ -252,11 +293,9 @@ class FakeAgentLayer:
             invocation_id, False
         ):
             raise SimulatedCrash(f"Simulated crash before launching {invocation_id}")
-        if mcp_config is None:
-            raise ValueError("FakeAgentLayer.start requires mcp_config for workflow sessions")
 
         info = _SessionInfo(
-            session_dir=mcp_config.parent,
+            session_dir=mcp_config.parent if mcp_config is not None else None,
             role=role,
             agent=agent,
             allowed_skills=allowed_skills,
@@ -330,10 +369,14 @@ class FakeAgentLayer:
         prompt_file: Path,
         is_continue: bool,
     ) -> DispatchResult:
-        session_dir = SessionDir(info.session_dir)
-        meta = session_dir.read_meta()
-        host = SessionToolHost(info.session_dir, self._workflows[meta.workflow].roles[meta.role])
-        active_turn = session_dir.read_active_turn()
+        host = None
+        active_turn = None
+        if info.session_dir is not None:
+            session_dir = SessionDir(info.session_dir)
+            meta = session_dir.read_meta()
+            role = self._workflows[meta.workflow].roles[meta.role]
+            host = SessionToolHost(info.session_dir, role)
+            active_turn = session_dir.read_active_turn()
         prompt = prompt_file.read_text(encoding="utf-8")
         turn_context = FakeTurnContext(
             handle=handle,
@@ -356,10 +399,10 @@ class FakeAgentLayer:
                     invocation_id=invocation_id,
                     role=info.role,
                     agent=info.agent,
-                    expects_tool=active_turn.expects_tool,
-                    expects_check=active_turn.expects_check,
-                    turn_key=active_turn.turn_key,
-                    attempt=active_turn.attempt,
+                    expects_tool=active_turn.expects_tool if active_turn else None,
+                    expects_check=active_turn.expects_check if active_turn else None,
+                    turn_key=active_turn.turn_key if active_turn else None,
+                    attempt=active_turn.attempt if active_turn else None,
                     is_continue=is_continue,
                     prompt=prompt,
                     allowed_skills=None if is_continue else info.allowed_skills,
@@ -452,8 +495,10 @@ class FakeAgentLayer:
             self._outcomes[invocation_id] = cancelled
             return cancelled
 
-    def inspect(self, workdir: Path, invocation_id: str) -> DispatchResult:
-        del workdir
+    def inspect(
+        self, workdir: Path, invocation_id: str, *, timeout: float = _COMMAND_TIMEOUT_SECONDS
+    ) -> DispatchResult:
+        del workdir, timeout
         with self._lock:
             outcome = self._outcomes.get(invocation_id)
             if outcome is not None:

@@ -10,8 +10,8 @@ import {
   PAUSABLE,
   RESUMABLE,
 } from "../format";
-import type { JobStatus, JobWarningEvent, RunEvent } from "../types";
-import { type DeviceInfo, type NotFoundState, readPreference, savePreference } from "../view-types";
+import type { JobStatus, JobWarningEvent } from "../types";
+import { type RunEvent, type DeviceInfo, type NotFoundState, readPreference, savePreference } from "../view-types";
 import { DagSvg } from "./DagSvg";
 import { CopyIcon, PhasePill, PrLink, WarnIcon } from "./Shared";
 import { TimelineThread, WarningsPanel } from "./Timeline";

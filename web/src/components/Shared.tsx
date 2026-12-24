@@ -1,7 +1,7 @@
 import { Fragment } from "react";
-import { safeHref } from "../api";
+import { type CodingWorkflowStats, safeHref } from "../api";
 import { relativeDisplayPath } from "../format";
-import type { ChoiceOption, Question, CodingWorkflowStats, JobStatus, CodeDiff, HtmlTarget, WaitLink } from "../types";
+import type { ChoiceOption, Question, JobStatus, CodeDiff, HtmlTarget, WaitLink } from "../types";
 
 export function PrLink({ coding }: { coding: CodingWorkflowStats }) {
   if (coding.pr_url === null && coding.pr_number === null) return null;
