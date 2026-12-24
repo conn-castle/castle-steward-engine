@@ -30,6 +30,7 @@ from castle_steward_engine import (
     retry,
     waits,
 )
+from castle_steward_engine.mcp_server import ToolCallResult
 from castle_steward_engine.testing import (
     FakeAgentLayer,
     FakeCallRecord,
@@ -146,14 +147,16 @@ def coder_session(al: FakeAgentLayer) -> list[FakeCallRecord]:
     return calls
 
 
-def reviewer_sessions(al: FakeAgentLayer) -> Iterator[tuple[FakeCallRecord, FakeCallRecord]]:
+def reviewer_sessions(al: FakeAgentLayer) -> list[tuple[FakeCallRecord, FakeCallRecord]]:
+    pairs = []
     calls = [c for c in al.calls if c.role == "reviewer"]
     handles = {c.handle for c in calls}
     assert len(handles) == 2
     for handle in handles:
         first, second = (c for c in calls if c.handle == handle)
         assert not first.is_continue and second.is_continue
-        yield first, second
+        pairs.append((first, second))
+    return pairs
 
 
 def run_error(
@@ -212,25 +215,37 @@ def coding_handler(
     gates: Sequence[str | tuple[str, str]] | None = None,
     heads: list[str] | None = None,
     gate_docs: list[str] | None = None,
-    **overrides: Callable[[FakeTurnContext], Payload | FakeTurnOutcome | None] | Payload,
+    **overrides: Callable[
+        [FakeTurnContext], Payload | FakeTurnOutcome | ToolCallResult | str | None
+    ]
+    | Payload,
 ) -> TurnHandler:
     """Override a turn with a tool payload or a callback that submits or returns one."""
+    known = {
+        key for role in CODE_AND_SHIP_WORKFLOW.roles.values() for key in (*role.tools, *role.checks)
+    }
+    if unknown := overrides.keys() - known:
+        raise ValueError(f"Unknown coding turn overrides: {sorted(unknown)}")
     commits = 0
     gate_iter = iter(gates) if gates is not None else None
 
-    def _bump(workdir: Path) -> None:
+    def _bump(workdir: Path) -> str:
         nonlocal commits
         commits += 1
-        sha = commit(workdir, commit_file, f"auto = {commits}\n", f"c{commits}")
-        if heads is not None:
-            heads.append(sha)
+        return commit(workdir, commit_file, f"auto = {commits}\n", f"c{commits}")
 
     def handler(ctx: FakeTurnContext) -> FakeTurnOutcome | str | None:
         key = ctx.active_turn.expects_tool or ctx.active_turn.expects_check or ""
+        sha = None
+        if key == "submit_gate_decision" and gate_docs is not None:
+            gate_docs.append(ctx_doc(ctx.workdir, ctx.prompt))
         payload: Payload
         if key in overrides:
             override = overrides[key]
             result = override(ctx) if callable(override) else override
+            if isinstance(result, ToolCallResult):
+                assert not result.is_error, result.text
+                return None
             if not isinstance(result, dict):
                 return result
             payload = result
@@ -244,30 +259,33 @@ def coding_handler(
             payload = {"proceed": True}
         elif key == "commit":
             if ctx.active_turn.context.get("require_new_commit", True):
-                _bump(ctx.workdir)
-            key, payload = "check_done", {}
+                sha = _bump(ctx.workdir)
+            payload = {}
         elif key == "submit_code_review":
             if ctx.agent.agent == failed_reviewer:
                 return FakeTurnOutcome(state="failed", error="API error 429")
             payload = {"summary": "ok"}
         elif key in ("submit_review_response", "submit_pr_resolution"):
-            _bump(ctx.workdir)
+            sha = _bump(ctx.workdir)
             payload = respond_all(ctx) if key == "submit_review_response" else {"responses": []}
         elif key == "pr":
             assert gh is not None
             gh.update(headRefOid=git(ctx.workdir, "rev-parse", "HEAD"), no_pr=False)
-            key, payload = "check_done", {}
+            payload = {}
         elif key == "submit_gate_decision":
-            if gate_docs is not None:
-                gate_docs.append(ctx_doc(ctx.workdir, ctx.prompt))
-            item = next(gate_iter) if gate_iter is not None else ("merge", "clean")
+            item = next(gate_iter, None) if gate_iter is not None else ("merge", "clean")
+            if item is None:
+                pytest.fail("Unexpected extra merge gate turn")
             dec, reason = item if isinstance(item, tuple) else (item, "ok")
             payload = {"decision": dec, "reason": reason}
         elif key == "submit_pr_retrospective":
             payload = RETRO_PAYLOAD
         else:
             pytest.fail(f"Unexpected coding turn: {key}")
-        assert not ctx.call_tool(key, payload).is_error
+        submission = ctx.call_tool(ctx.active_turn.expects_tool or "check_done", payload)
+        assert not submission.is_error, submission.text
+        if heads is not None and sha is not None:
+            heads.append(sha)
         return None
 
     return handler

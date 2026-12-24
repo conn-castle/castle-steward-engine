@@ -6,10 +6,13 @@ import os
 import stat
 import threading
 import time
+from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock
+from uuid import UUID
 
 import pytest
 from pydantic import AnyHttpUrl, ValidationError
@@ -47,12 +50,13 @@ from castle_steward_engine import (
     retry,
     waits,
 )
-from castle_steward_engine.testing import FakeTurnContext, FakeTurnOutcome
+from castle_steward_engine.testing import FakeAgentLayer, FakeTurnContext, FakeTurnOutcome
 from tests._fake_gh_cli import gh_comment, gh_tcomment
 from tests.coding_fakes import (
     AGENTS_WITH_SKILLS,
     ASSESS_LOW,
     RETRO_PAYLOAD,
+    FakeGh,
     base_input,
     coder_session,
     coding_engine,
@@ -952,7 +956,15 @@ def test_pr_retrospective_skill_validation(tmp_path: Path) -> None:
         coding_retrospective._parse_skill("---\nname: x\n---\n# body\n")
     schema = coding_retrospective.PrRetrospectiveSubmission.model_json_schema()
     assert "higher is better" in schema["description"].lower()
-    axes = RETRO_PAYLOAD.keys() - {"summary"}
+    axes = (
+        "value",
+        "correctness",
+        "risk_control",
+        "reversibility",
+        "code_health",
+        "verification",
+        "strategy",
+    )
     assert all("higher is better" in schema["properties"][a]["description"].lower() for a in axes)
     for bad in (0, 11, True, 8.5):
         with pytest.raises(ValidationError):
@@ -1041,36 +1053,33 @@ def test_best_effort_retrospective(
     )
 
 
-@pytest.mark.parametrize(
-    "move",
-    [
-        "before_approval",
-        "in_turn",
-        "at_merge",
-        "adopt",
-        "tampered",
-        "unexpected_push",
-        "fix_unexpected_push",
-        "gate_update",
-        "retarget",
-        "fix",
-        "replay",
-        "merged",
-        "merged_in_turn",
-        "parked",
-        "registering",
-        "no_poll",
-        "refused",
-    ],
-)
-def test_proven_base_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, move: str) -> None:
+@dataclass
+class UpdateJob:
+    engine: Engine
+    jid: UUID
+    repo: Path
+    head: str
+    new: str
+    gh: FakeGh
+    al: FakeAgentLayer
+    delays: list[float]
+
+    @property
+    def gates(self) -> int:
+        return sum(c.expects_tool == "submit_gate_decision" for c in self.al.calls)
+
+
+@pytest.fixture
+def update_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, move: str) -> Iterator[UpdateJob]:
+    """Advance main and resume shipping after the live PR changes during approval."""
+    during_gate = move in ("unexpected_push", "gate_update")
     repo, head, gh, inputs = ship_fixture(
         tmp_path,
         monkeypatch,
         42,
         config={
             "allow_unattended_merge": False,
-            "max_auto_resolutions": int(move in ("unexpected_push", "gate_update")),
+            "max_auto_resolutions": int(during_gate),
             "readiness_timeout_seconds": 0 if move == "no_poll" else 300 if move == "parked" else 5,
             "readiness_poll_seconds": 90 if move == "parked" else 0.01,
         },
@@ -1096,8 +1105,6 @@ def test_proven_base_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mov
         ready = pr_readiness(repo, head, 42)
         assert ready.needs_update and not ready.ready and not ready.reasons
 
-    gates: list[str] = []
-
     def resolve(ctx: FakeTurnContext) -> dict[str, Any]:
         assert new in ctx.prompt and _git(repo, "rev-parse", "HEAD") == new
         if move == "fix":
@@ -1105,28 +1112,19 @@ def test_proven_base_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mov
         return {"responses": []}
 
     def gate(ctx: FakeTurnContext) -> dict[str, Any]:
-        gates.append(ctx.prompt)
-        if len(gates) == 1 and move in ("unexpected_push", "gate_update"):
+        if during_gate and len(gate_docs) == 1:
             _change(headRefOid=base if move == "unexpected_push" else new)
             return {"decision": "request_changes", "reason": "fix"}
         return {"decision": "merge", "reason": "approved"}
 
-    al, delays = fake_al(submit_gate_decision=gate, submit_pr_resolution=resolve), []
+    gate_docs: list[str] = []
+    al = fake_al(gate_docs=gate_docs, submit_gate_decision=gate, submit_pr_resolution=resolve)
+    delays: list[float] = []
     with coding_job(tmp_path, "ship", inputs, al) as (engine, job):
-        if move == "unexpected_push":
-            with pytest.raises(github.BranchChangedError, match="Unexpected PR history"):
-                engine.run(job)
-            assert _git(repo, "rev-parse", "HEAD") == head
+        if during_gate:
+            yield UpdateJob(engine, job, repo, head, new, gh, al, delays)
             return
-        result = engine.run(job)
-        if move == "gate_update":
-            first = ShipState.model_validate(result.state).pr.attempts[0]  # type: ignore[union-attr]
-            assert len(gates) == 2 and first.head_sha == head
-            assert first.verdict and first.verdict.decision == "request_changes"
-            assert first.readiness and first.readiness.head_sha == head
-            assert first.repair_readiness and first.repair_readiness.head_sha == new
-            return
-        wait = result.pending_waits[0]
+        wait = engine.run(job).pending_waits[0]
         assert "merges" not in gh.read()
         if move == "at_merge":
             _change(merge_failure=[422, {"mergeStateStatus": "BEHIND"}], updated_head=new)
@@ -1172,54 +1170,95 @@ def test_proven_base_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mov
         reply_choice(engine, job, wait, "fix" if is_fix else "merge", note)
 
     with coding_engine(tmp_path, al) as engine:
-        if move in ("tampered", "retarget", "fix_unexpected_push"):
-            pat = (
-                r"Unexpected PR history.*fresh ship"
-                if move == "fix_unexpected_push"
-                else r"conflict-free|branches changed"
-            )
-            with pytest.raises(GitHubError, match=pat):
-                engine.run(job)
-            assert _git(repo, "rev-parse", "HEAD") == head and gh.read()["state"] == "OPEN"
-            if move == "fix_unexpected_push":
-                assert [c.role for c in al.calls] == [
-                    "orchestrator"
-                ] and "posted_replies" not in gh.read()
-            return
-        done = engine.run(job)
-        if move == "parked":
-            w_p = expect_wait(done, "ask_pr_decision")
-            assert len(gates) == 2 and "CI check `policy` is still pending." in str(w_p.wait)
-            assert cast(dict[str, Any], done.state)["retries"]["readiness_checks"] == 1
-            assert sum(delays) == 120 and gh.read()["merge_attempts"] == 1
-            return
-        if move in ("refused", "no_poll"):
-            assert done.phase == "waiting" and len(gates) == 1 and "merge_attempts" not in gh.read()
-            if move == "refused":
-                w_r = expect_wait(done, "ask_pr_decision")
-                assert "HTTP 403: missing permission" in str(w_r.wait)
-            else:
-                w_ci = expect_wait(done, "ask_ci_wait")
-                assert "merge approval is preserved" in str(w_ci.wait)
-                assert _git(repo, "rev-parse", "HEAD") == new
-                _change(mergeStateStatus="CLEAN", headRefOid=new)
-                reply_choice(engine, job, w_ci, "wait")
-                assert (
-                    engine.run(job).phase == "completed"
-                    and len(gates) == 1
-                    and gh.read()["merges"] == 1
-                )
-            return
-        if move == "fix":
-            assert done.phase == "waiting" and len(gates) == 2
-            assert new in str(done.pending_waits[0].wait.version)
-            return
-        data = cast(dict[str, Any], done.state)
-        assert (
-            done.phase == "completed" and len(gates) == 1 and _git(repo, "rev-parse", "HEAD") == new
-        )
-        assert data["retries"]["auto_resolutions"] == 0 and gh.read()["merges"] == 1
-        assert data["pr_decisions"][0]["head_sha"] == (new if move == "adopt" else head)
+        yield UpdateJob(engine, job, repo, head, new, gh, al, delays)
+
+
+@pytest.mark.parametrize("move", ["unexpected_push", "gate_update"])
+def test_base_change_during_gate(update_job: UpdateJob, move: str) -> None:
+    u = update_job
+    if move == "unexpected_push":
+        with pytest.raises(github.BranchChangedError, match="Unexpected PR history"):
+            u.engine.run(u.jid)
+        assert _git(u.repo, "rev-parse", "HEAD") == u.head
+        return
+    pr = ShipState.model_validate(u.engine.run(u.jid).state).pr
+    assert pr and u.gates == 2
+    first = pr.attempts[0]
+    assert (
+        first.head_sha == u.head and first.verdict and first.verdict.decision == "request_changes"
+    )
+    assert first.readiness and first.readiness.head_sha == u.head
+    assert first.repair_readiness and first.repair_readiness.head_sha == u.new
+
+
+@pytest.mark.parametrize(
+    ("move", "pattern"),
+    [
+        ("tampered", "conflict-free|branches changed"),
+        ("retarget", "conflict-free|branches changed"),
+        ("fix_unexpected_push", "Unexpected PR history.*fresh ship"),
+    ],
+)
+def test_reject_unproven_update(update_job: UpdateJob, move: str, pattern: str) -> None:
+    u = update_job
+    with pytest.raises(GitHubError, match=pattern):
+        u.engine.run(u.jid)
+    assert _git(u.repo, "rev-parse", "HEAD") == u.head and u.gh.read()["state"] == "OPEN"
+    if move == "fix_unexpected_push":
+        assert [c.role for c in u.al.calls] == ["orchestrator"]
+        assert "posted_replies" not in u.gh.read()
+
+
+@pytest.mark.parametrize("move", ["parked", "fix"])
+def test_updated_head_requires_new_decision(update_job: UpdateJob, move: str) -> None:
+    u = update_job
+    done = u.engine.run(u.jid)
+    assert done.phase == "waiting" and u.gates == 2
+    if move == "fix":
+        assert u.new in str(done.pending_waits[0].wait.version)
+    else:
+        wait = expect_wait(done, "ask_pr_decision")
+        assert "CI check `policy` is still pending." in str(wait.wait)
+        assert cast(dict[str, Any], done.state)["retries"]["readiness_checks"] == 1
+        assert sum(u.delays) == 120 and u.gh.read()["merge_attempts"] == 1
+
+
+@pytest.mark.parametrize("move", ["refused", "no_poll"])
+def test_base_update_waits_before_merge(update_job: UpdateJob, move: str) -> None:
+    u = update_job
+    done = u.engine.run(u.jid)
+    assert done.phase == "waiting" and u.gates == 1 and "merge_attempts" not in u.gh.read()
+    if move == "refused":
+        assert "HTTP 403: missing permission" in str(expect_wait(done, "ask_pr_decision").wait)
+        return
+    wait = expect_wait(done, "ask_ci_wait")
+    assert "merge approval is preserved" in str(wait.wait)
+    assert _git(u.repo, "rev-parse", "HEAD") == u.new
+    u.gh.update(mergeStateStatus="CLEAN", headRefOid=u.new)
+    reply_choice(u.engine, u.jid, wait, "wait")
+    assert u.engine.run(u.jid).phase == "completed" and u.gates == 1 and u.gh.read()["merges"] == 1
+
+
+@pytest.mark.parametrize(
+    "move",
+    [
+        "before_approval",
+        "in_turn",
+        "at_merge",
+        "adopt",
+        "replay",
+        "merged",
+        "merged_in_turn",
+        "registering",
+    ],
+)
+def test_proven_base_update_preserves_approval(update_job: UpdateJob, move: str) -> None:
+    u = update_job
+    done = u.engine.run(u.jid)
+    data = cast(dict[str, Any], done.state)
+    assert done.phase == "completed" and u.gates == 1 and _git(u.repo, "rev-parse", "HEAD") == u.new
+    assert data["retries"]["auto_resolutions"] == 0 and u.gh.read()["merges"] == 1
+    assert data["pr_decisions"][0]["head_sha"] == (u.new if move == "adopt" else u.head)
 
 
 @pytest.mark.parametrize("idle", [False, True], ids=["registration", "idle-status"])
