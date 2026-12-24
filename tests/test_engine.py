@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import os
 import threading
+from collections.abc import Mapping
 from dataclasses import replace
 from itertools import pairwise
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Literal
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -557,17 +559,19 @@ def test_node_state_update_validation_rejects_unknown_keys_and_invalid_values(
     tmp_path: Path,
 ) -> None:
     bad_updates: list[tuple[Any, str]] = [
-        ("not-a-dict", r"'bad'.*dict"),
+        ("not-a-dict", r"'bad'.*mapping"),
         ({"bogus": 1}, r"'bad'.*bogus"),
+        (MappingProxyType({"bogus": 1}), r"'bad'.*bogus"),
         ({"n": -1}, r"'bad'.*'n'"),
+        (MappingProxyType({"n": -1}), r"'bad'.*'n'"),
         ({"inner": _StrictInner(count=0).model_copy(update={"count": -1})}, r"'bad'.*'inner'"),
         ({"tagged": {"kind": "c"}}, r"'bad'.*'tagged'[\s\S]*union_tag_invalid"),
     ]
     for i, (payload, pattern) in enumerate(bad_updates):
         g: Graph[_StrictState] = Graph()
 
-        def _ok(_s: _StrictState, _j: JobInfo) -> dict[str, Any]:
-            return {"n": 2, "tagged": {"kind": "b"}}
+        def _ok(_s: _StrictState, _j: JobInfo) -> Mapping[str, Any]:
+            return MappingProxyType({"n": 2, "tagged": {"kind": "b"}})
 
         def _bad(_s: _StrictState, _j: JobInfo, p: Any = payload) -> Any:
             return p

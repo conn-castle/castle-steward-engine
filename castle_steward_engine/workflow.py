@@ -614,7 +614,7 @@ class Graph[S: BaseModel]:
     def step(
         self,
         name: str,
-        fn: Callable[[S, JobInfo], dict[str, Any]],
+        fn: Callable[[S, JobInfo], Mapping[str, Any]],
         *,
         summary: Callable[[S, dict[str, Any]], NodeSummary | None] | None = None,
         serialize_by: Callable[[S], str] | None = None,
@@ -633,9 +633,9 @@ class Graph[S: BaseModel]:
         role: Role,
         expects: type[R],
         ask: Callable[[Any], Turn],
-        then: Callable[[Any, R], dict[str, Any]],
+        then: Callable[[Any, R], Mapping[str, Any]],
         check: str | None = None,
-        on_failed: Callable[[Any, TurnFailedError], dict[str, Any]] | None = None,
+        on_failed: Callable[[Any, TurnFailedError], Mapping[str, Any]] | None = None,
         best_effort: bool = False,
         summary: Callable[[Any, R], NodeSummary | None] | None = None,
     ) -> Self:
@@ -663,7 +663,7 @@ class Graph[S: BaseModel]:
         name: str,
         *,
         ask: Callable[[S], QuestionsWait],
-        then: Callable[[S, QuestionsReply], dict[str, Any]],
+        then: Callable[[S, QuestionsReply], Mapping[str, Any]],
     ) -> Self: ...
 
     @overload
@@ -672,7 +672,7 @@ class Graph[S: BaseModel]:
         name: str,
         *,
         ask: Callable[[S], CodeReviewWait],
-        then: Callable[[S, CodeReviewReply], dict[str, Any]],
+        then: Callable[[S, CodeReviewReply], Mapping[str, Any]],
     ) -> Self: ...
 
     @overload
@@ -681,7 +681,7 @@ class Graph[S: BaseModel]:
         name: str,
         *,
         ask: Callable[[S], HtmlReviewWait],
-        then: Callable[[S, HtmlReviewReply], dict[str, Any]],
+        then: Callable[[S, HtmlReviewReply], Mapping[str, Any]],
     ) -> Self: ...
 
     def wait(
@@ -689,7 +689,7 @@ class Graph[S: BaseModel]:
         name: str,
         *,
         ask: Callable[[S], Wait],
-        then: Callable[[S, Any], dict[str, Any]],
+        then: Callable[[S, Any], Mapping[str, Any]],
     ) -> Self:
         """Register a human wait node (persisted on first interrupt; not re-called on resume)."""
         self._register_node(WaitNode(name=name, ask=ask, then=then))
@@ -984,7 +984,7 @@ def load_workflows() -> dict[str, Workflow]:
 @dataclass(frozen=True)
 class StepNode:
     name: str
-    fn: Callable[[Any, JobInfo], dict[str, Any]]
+    fn: Callable[[Any, JobInfo], Mapping[str, Any]]
     summary: Callable[[Any, dict[str, Any]], NodeSummary | None] | None = None
     serialize_by: Callable[[Any], str] | None = None
 
@@ -995,9 +995,9 @@ class AgentNode:
     role: Role
     expects: type[BaseModel]
     ask: Callable[[Any], Turn]
-    then: Callable[[Any, Any], dict[str, Any]]
+    then: Callable[[Any, Any], Mapping[str, Any]]
     check: str | None = None
-    on_failed: Callable[[Any, TurnFailedError], dict[str, Any]] | None = None
+    on_failed: Callable[[Any, TurnFailedError], Mapping[str, Any]] | None = None
     best_effort: bool = False
     summary: Callable[[Any, Any], NodeSummary | None] | None = None
 
@@ -1006,7 +1006,7 @@ class AgentNode:
 class WaitNode:
     name: str
     ask: Callable[[Any], Wait]
-    then: Callable[[Any, Any], dict[str, Any]]
+    then: Callable[[Any, Any], Mapping[str, Any]]
 
 
 GraphNode = StepNode | AgentNode | WaitNode

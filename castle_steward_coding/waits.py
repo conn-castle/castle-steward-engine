@@ -6,12 +6,21 @@ import logging
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 from pydantic import AnyHttpUrl
 
 from castle_steward_coding import git_ops, github, models, prompts
-from castle_steward_coding.roles import setup_of
+from castle_steward_coding.state import (
+    CodeAndShipState,
+    CodeBaseStateUpdate,
+    CodeState,
+    CodeStateBase,
+    CodeStateUpdate,
+    ShipStateBase,
+    ShipStateUpdate,
+    WorkflowState,
+    replace_latest_revision,
+)
 from castle_steward_engine import waits
 
 logger = logging.getLogger(__name__)
@@ -19,20 +28,6 @@ logger = logging.getLogger(__name__)
 
 def _plural(count: int, noun: str) -> str:
     return f"{count} {noun}{'' if abs(count) == 1 else 's'}"
-
-
-def _require_pr(state: models.ShipStateBase) -> models.PullRequest:
-    assert state.pr is not None
-    return state.pr
-
-
-def _require_pr_readiness(
-    state: models.ShipStateBase,
-) -> tuple[models.PullRequest, models.PrAttempt, github.PrReadiness]:
-    pr = _require_pr(state)
-    attempt = pr.current
-    assert attempt.readiness is not None
-    return pr, attempt, attempt.readiness
 
 
 def _pr_subject(readiness: github.PrReadiness) -> waits.Link | None:
@@ -154,29 +149,8 @@ def _format_check_names(names: Sequence[str], *, limit: int = 3) -> str:
     return ", ".join(shown[:-1]) + f", and {shown[-1]}"
 
 
-def _prior_merge_approval(
-    state: models.ShipStateBase,
-    pr: models.PullRequest,
-    readiness: github.PrReadiness,
-) -> models.PrDecisionRecord | None:
-    """Return the latest MERGE approval on this target only if newer coder commits landed since."""
-    last = next(
-        (d for d in reversed(state.pr_decisions) if d.action is not models.PrDecisionAction.WAIT),
-        None,
-    )
-    if (
-        last is None
-        or last.action is not models.PrDecisionAction.MERGE
-        or last.revision != state.revision
-        or last.target != readiness.target
-        or pr.covers_commit(last.head_sha)
-    ):
-        return None
-    return last
-
-
 def _commit_delta(
-    state: models.WorkflowState,
+    state: WorkflowState,
     baseline: str | None,
     head: str,
     *,
@@ -253,7 +227,7 @@ def _commits_detail(
 
 
 def _behind_base_info(
-    state: models.ShipStateBase,
+    state: ShipStateBase,
     readiness: github.PrReadiness,
 ) -> tuple[str | None, waits.DetailSection | None]:
     if not readiness.needs_update:
@@ -284,11 +258,6 @@ def _behind_base_info(
     return f"**{lead}** {follow_up}", None
 
 
-def _fixed_pr_comment_count(state: models.ShipStateBase) -> int:
-    latest = {r.comment.id: r for r in state.pr_comment_responses}
-    return sum(1 for r in latest.values() if r.disposition == "fixed")
-
-
 def _format_timeout_duration(seconds: float) -> str:
     total = round(seconds)
     if total <= 0:
@@ -302,7 +271,7 @@ def _format_timeout_duration(seconds: float) -> str:
     return f"{total} second" if total == 1 else f"{total} seconds"
 
 
-def ask_task_check(state: models.CodeStateBase) -> waits.QuestionsWait:
+def ask_task_check(state: CodeStateBase) -> waits.QuestionsWait:
     """Pause when the pre-implementation task check flags a high-difficulty task."""
     check = state.task_check
     assert check is not None and check.summary is not None
@@ -352,7 +321,7 @@ def ask_task_check(state: models.CodeStateBase) -> waits.QuestionsWait:
     )
 
 
-def on_task_check(state: models.CodeStateBase, reply: waits.QuestionsReply) -> dict[str, Any]:
+def on_task_check(state: CodeStateBase, reply: waits.QuestionsReply) -> CodeBaseStateUpdate:
     """Record the human override for a flagged task check."""
     assert state.task_check is not None
     if reply.answers[0].choice == "proceed":
@@ -360,11 +329,10 @@ def on_task_check(state: models.CodeStateBase, reply: waits.QuestionsReply) -> d
     return {}
 
 
-def ask_code_review_stuck(state: models.WorkflowState) -> waits.QuestionsWait:
+def ask_code_review_stuck(state: CodeStateBase) -> waits.QuestionsWait:
     """Prompt the human when local code review hits its round limit."""
-    rev = state.current_revision
-    assert rev is not None and state.setup is not None
-    max_rounds = rev.max_review_rounds or state.setup.config.max_code_review_rounds
+    rev = state.require_revision()
+    max_rounds = rev.max_review_rounds or state.require_config().max_code_review_rounds
     base_short, head_short = git_ops.short_sha(rev.base_sha), git_ops.short_sha(rev.head_sha)
     blocking = state.blocking_findings()
     latest_reviews = state.code_reviews_for(state.revision, rev.head_sha)
@@ -439,16 +407,13 @@ def ask_code_review_stuck(state: models.WorkflowState) -> waits.QuestionsWait:
     )
 
 
-def on_code_review_stuck(
-    state: models.WorkflowState, reply: waits.QuestionsReply
-) -> dict[str, Any]:
+def on_code_review_stuck(state: CodeStateBase, reply: waits.QuestionsReply) -> CodeBaseStateUpdate:
     """Update workflow state from the code-review escalation reply."""
-    rev = state.current_revision
-    assert rev is not None
+    rev = state.require_revision()
     answer = reply.answers[0]
     assert answer.choice is not None
     action = models.ReviewEscalationAction(answer.choice)
-    update: dict[str, Any] = {
+    update: CodeBaseStateUpdate = {
         "review_escalations": [
             models.ReviewEscalationRecord(
                 revision=state.revision,
@@ -459,15 +424,13 @@ def on_code_review_stuck(
         ]
     }
     if action is models.ReviewEscalationAction.RETRY:
-        updated_rev = models.validated_replace(rev, review_rounds=0)
-        update["revisions"] = (*state.revisions[:-1], updated_rev)
+        update.update(replace_latest_revision(state, review_rounds=0))
     return update
 
 
-def ask_human_code_review(state: models.CodeState) -> waits.CodeReviewWait:
+def ask_human_code_review(state: CodeState) -> waits.CodeReviewWait:
     """Request planned pre-PR human code review of the current diff or follow-up delta."""
-    rev = state.current_revision
-    assert rev is not None
+    rev = state.require_revision()
     head = rev.head_sha
     head_short = git_ops.short_sha(head)
     last_review = state.human_code_reviews[-1] if state.human_code_reviews else None
@@ -564,10 +527,9 @@ def ask_human_code_review(state: models.CodeState) -> waits.CodeReviewWait:
     )
 
 
-def on_human_code_review(state: models.CodeState, reply: waits.CodeReviewReply) -> dict[str, Any]:
+def on_human_code_review(state: CodeState, reply: waits.CodeReviewReply) -> CodeStateUpdate:
     """Append the human code review reply to workflow state."""
-    rev = state.current_revision
-    assert rev is not None
+    rev = state.require_revision()
     return {
         "human_code_reviews": (
             *state.human_code_reviews,
@@ -576,10 +538,12 @@ def on_human_code_review(state: models.CodeState, reply: waits.CodeReviewReply) 
     }
 
 
-def ask_ci_wait(state: models.ShipStateBase) -> waits.QuestionsWait:
+def ask_ci_wait(state: ShipStateBase) -> waits.QuestionsWait:
     """Pause when readiness polling stops while PR checks are still pending."""
-    pr, attempt, readiness = _require_pr_readiness(state)
-    timeout_s = setup_of(state).config.readiness_timeout_seconds
+    pr = state.require_pr()
+    attempt = pr.current
+    readiness = state.require_readiness()
+    timeout_s = state.require_config().readiness_timeout_seconds
     passed, _pending, _failed, _opt_failed = _check_counts(readiness)
     pending_names = [c.name for c in readiness.checks if c.status == "pending"]
     failed_names = [c.name for c in readiness.checks if c.status == "failed" and c.required]
@@ -678,7 +642,7 @@ def ask_ci_wait(state: models.ShipStateBase) -> waits.QuestionsWait:
 
 
 def _blocked_bullets(
-    state: models.ShipStateBase,
+    state: ShipStateBase,
     readiness: github.PrReadiness,
     cause: models.RepairCause,
 ) -> list[str]:
@@ -734,7 +698,7 @@ class _PrDecisionSpec:
 
 
 def _blocked_pr_decision(
-    state: models.ShipStateBase,
+    state: ShipStateBase,
     attempt: models.PrAttempt,
     readiness: github.PrReadiness,
     cause: models.RepairCause,
@@ -829,7 +793,7 @@ def _planned_pr_stats(
 
 
 def _planned_pr_decision(
-    state: models.ShipStateBase,
+    state: ShipStateBase,
     attempt: models.PrAttempt,
     readiness: github.PrReadiness,
     *,
@@ -862,7 +826,7 @@ def _planned_pr_decision(
         total_deferred=len(deferred_comments) + len(deferred_findings),
     )
 
-    fixed_comments = _fixed_pr_comment_count(state)
+    fixed_comments = len(state.pr_comments_by_disposition("fixed"))
     delta_line: str | None = None
     if prior_approval is not None and commit_count > 0:
         if diff is not None:
@@ -919,22 +883,25 @@ def _planned_pr_decision(
     )
 
 
-def ask_pr_decision(state: models.ShipStateBase) -> waits.QuestionsWait:
+def ask_pr_decision(state: ShipStateBase) -> waits.QuestionsWait:
     """Unified human PR checkpoint covering both planned merge approval and stuck escalations."""
-    pr, attempt, readiness = _require_pr_readiness(state)
+    pr = state.require_pr()
+    attempt = pr.current
+    readiness = state.require_readiness()
     cause = state.repair_cause()
     subject = _pr_subject(readiness)
     open_req = state.open_required_pr_comments()
-    unresolved = state.unresolved_findings()
-    deferred_findings = state.deferred_findings()
-    disagreed_findings = state.disagreed_findings()
+    code_state = state if isinstance(state, CodeAndShipState) else None
+    unresolved = code_state.unresolved_findings() if code_state is not None else ()
+    deferred_findings = code_state.deferred_findings() if code_state is not None else ()
+    disagreed_findings = code_state.disagreed_findings() if code_state is not None else ()
     deferred_comments = state.deferred_pr_comments()
     disagreed_comments = state.disagreed_pr_comments()
 
-    prior_approval = _prior_merge_approval(state, pr, readiness)
+    prior_approval = state.prior_merge_approval(readiness)
     fallback_base = (
         state.revisions[0].base_sha
-        if isinstance(state, models.CodeAndShipState) and state.revisions
+        if isinstance(state, CodeAndShipState) and state.revisions
         else None
     )
     delta_base = prior_approval.head_sha if prior_approval is not None else fallback_base
@@ -1021,14 +988,14 @@ def ask_pr_decision(state: models.ShipStateBase) -> waits.QuestionsWait:
     )
 
 
-def on_pr_decision(state: models.ShipStateBase, reply: waits.QuestionsReply) -> dict[str, Any]:
+def on_pr_decision(state: ShipStateBase, reply: waits.QuestionsReply) -> ShipStateUpdate:
     """Record the human PR decision and the exact snapshot it certified."""
-    _, _, readiness = _require_pr_readiness(state)
-    cfg = setup_of(state).config
+    readiness = state.require_readiness()
+    cfg = state.require_config()
     answer = reply.answers[0]
     assert answer.choice is not None
     action = models.PrDecisionAction(answer.choice)
-    update: dict[str, Any] = {
+    update: ShipStateUpdate = {
         "pr_decisions": [
             models.PrDecisionRecord(
                 revision=state.revision,

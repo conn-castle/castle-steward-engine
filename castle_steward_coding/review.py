@@ -2,42 +2,40 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 from castle_steward_coding import git_ops, models, prompts, routing, summaries, tools, worktree
 from castle_steward_coding import waits as coding_waits
-from castle_steward_coding.roles import (
-    CODER,
-    REVIEWER,
+from castle_steward_coding.roles import CODER, REVIEWER
+from castle_steward_coding.state import (
+    CodeBaseStateUpdate,
+    CodeStateBase,
+    WorkflowStateUpdate,
     replace_latest_revision,
-    revision_of,
-    setup_of,
 )
 from castle_steward_engine import END, Graph, JobInfo, Turn, TurnFailedError
 
 STUCK_REVIEW_NODE = "escalate_code_review_stuck"
 
 
-def _reconcile_reviewers(state: models.WorkflowState, job: JobInfo) -> dict[str, Any]:
+def _reconcile_reviewers(state: CodeStateBase, job: JobInfo) -> WorkflowStateUpdate:
     if state.is_manual_setup():  # A manual team is never substituted or dropped.
         return {}
     assignment = state.assignment
     assert isinstance(assignment, routing.Assignment)
-    rev = revision_of(state)
+    rev = state.require_revision()
     checkout = state.workdir
     quota = job.agent_quota(checkout)
     completed = state.completed_reviewer_profiles(state.revision, rev.head_sha)
     burned = job.failed_agents_since_resume("review_code")
-    setup = setup_of(state)
+    cfg = state.require_config()
     try:
         reassigned = routing.reassign_reviewers(
             assignment,
-            policy=setup.config.routing,
+            policy=cfg.routing,
             available=job.available_agents(checkout),
             quota=quota,
             burned_agents=burned,
             completed_profiles=completed,
-            require_reviewer_skills=setup.config.allowed_skills.reviewer is not None,
+            require_reviewer_skills=cfg.allowed_skills.reviewer is not None,
         )
     except ValueError as exc:
         recent = [
@@ -83,12 +81,12 @@ def _reconcile_reviewers(state: models.WorkflowState, job: JobInfo) -> dict[str,
 
 
 def _step_dispatch_code_review(
-    state: models.WorkflowState, job: JobInfo, *, safe_worktree: bool, allow_reviewer_fallback: bool
-) -> dict[str, Any]:
-    update: dict[str, Any] = {}
+    state: CodeStateBase, job: JobInfo, *, safe_worktree: bool, allow_reviewer_fallback: bool
+) -> WorkflowStateUpdate:
+    update: WorkflowStateUpdate = {}
     if safe_worktree:
         branch = worktree.require_safe_worktree(state.workdir, state.base_branch)
-        rev = revision_of(state)
+        rev = state.require_revision()
         if rev.review_branch is not None and branch != rev.review_branch:
             raise ValueError(f"Worktree is on {branch!r}, expected {rev.review_branch!r}.")
         worktree.require_clean_head(state.workdir, rev.head_sha)
@@ -99,9 +97,9 @@ def _step_dispatch_code_review(
 
 
 def _step_collect_code_reviews(
-    state: models.WorkflowState, job: JobInfo, *, safe_worktree: bool, allow_reviewer_fallback: bool
-) -> dict[str, Any]:
-    rev = revision_of(state)
+    state: CodeStateBase, job: JobInfo, *, safe_worktree: bool, allow_reviewer_fallback: bool
+) -> CodeBaseStateUpdate:
+    rev = state.require_revision()
     if safe_worktree:
         try:
             restored, caches = worktree.verify_review_checkout(
@@ -137,28 +135,28 @@ def _step_collect_code_reviews(
         if missing := state.missing_reviewers_for(state.revision, rev.head_sha):
             names = ", ".join(r.profile for r in missing)
             raise ValueError(f"Manual code review missing completed reviewer(s): {names}")
-        return replace_latest_revision(state, review_rounds=rev.review_rounds + 1)
+        return {**replace_latest_revision(state, review_rounds=rev.review_rounds + 1)}
     if allow_reviewer_fallback and state.missing_reviewers_for(state.revision, rev.head_sha):
-        update = _reconcile_reviewers(state, job)
-        updated_assignment = update.get("assignment", state.assignment)
-        assert updated_assignment is not None
+        update: CodeBaseStateUpdate = {**_reconcile_reviewers(state, job)}
+        updated_assignment = update.get("assignment") or state.require_assignment()
         completed = state.completed_reviewer_profiles(state.revision, rev.head_sha)
         if any(r.profile not in completed for r in updated_assignment.reviewers):
             return update
-        return {**update, **replace_latest_revision(state, review_rounds=rev.review_rounds + 1)}
-    return replace_latest_revision(state, review_rounds=rev.review_rounds + 1)
+        update.update(replace_latest_revision(state, review_rounds=rev.review_rounds + 1))
+        return update
+    return {**replace_latest_revision(state, review_rounds=rev.review_rounds + 1)}
 
 
-def _code_review_items(state: models.WorkflowState) -> list[models.CodeReviewItem]:
-    assert state.assignment is not None
-    rev = revision_of(state)
+def _code_review_items(state: CodeStateBase) -> list[models.CodeReviewItem]:
+    assignment = state.require_assignment()
+    rev = state.require_revision()
     blocking = state.blocking_findings(exclude_head=rev.head_sha)
     open_blocking = tuple(f for f in blocking if f.disposition not in ("deferred", "disagreed"))
     declined = state.declined_findings(revision=state.revision)
     human_instructions = state.review_code_instructions()
-    reviewer_skills = setup_of(state).config.allowed_skills.reviewer
+    reviewer_skills = state.require_config().allowed_skills.reviewer
     targets = state.missing_reviewers_for(state.revision, rev.head_sha)
-    active_profiles = {r.profile for r in state.assignment.reviewers}
+    active_profiles = {r.profile for r in assignment.reviewers}
     orphaned = tuple(f for f in open_blocking if f.reviewer not in active_profiles)
     orphan_owner: str | None = None
     if orphaned and targets:
@@ -192,39 +190,39 @@ def _code_review_items(state: models.WorkflowState) -> list[models.CodeReviewIte
     ]
 
 
-def _route_code_reviews(state: models.WorkflowState) -> str:
-    rev = revision_of(state)
+def _route_code_reviews(state: CodeStateBase) -> str:
+    rev = state.require_revision()
     if state.missing_reviewers_for(state.revision, rev.head_sha):
         return "retry"
     if state.code_reviews_clean(head_sha=state.head):
         return "clean"
-    if rev.review_rounds < (rev.max_review_rounds or setup_of(state).config.max_code_review_rounds):
+    if rev.review_rounds < (rev.max_review_rounds or state.require_config().max_code_review_rounds):
         return "address"
     return "limit"
 
 
-def _route_address_review(state: models.WorkflowState) -> str:
+def _route_address_review(state: CodeStateBase) -> str:
     if state.proceed_with_instructions_escalation() is not None:
         return "proceed"
     return "review" if state.head != state.latest_code_review_head() else "proceed"
 
 
-def _route_review_escalation(state: models.WorkflowState) -> str:
+def _route_review_escalation(state: CodeStateBase) -> str:
     assert state.review_escalations
     return state.review_escalations[-1].action.value
 
 
 def _on_review_response(
-    state: models.WorkflowState, resp: tools.ReviewResponseSubmission
-) -> dict[str, Any]:
+    state: CodeStateBase, resp: tools.ReviewResponseSubmission
+) -> CodeBaseStateUpdate:
     head = git_ops.head_sha(state.workdir)
-    update: dict[str, Any] = {"finding_responses": list(resp.responses)}
+    update: CodeBaseStateUpdate = {"finding_responses": list(resp.responses)}
     if head != state.head:
         update.update(replace_latest_revision(state, head_sha=head))
     return update
 
 
-def _on_review_failed(item: models.CodeReviewItem, exc: TurnFailedError) -> dict[str, Any]:
+def _on_review_failed(item: models.CodeReviewItem, exc: TurnFailedError) -> CodeBaseStateUpdate:
     if not item.allow_fallback:
         raise exc
     return {
@@ -240,7 +238,7 @@ def _on_review_failed(item: models.CodeReviewItem, exc: TurnFailedError) -> dict
     }
 
 
-def _address_review_turn(state: models.WorkflowState, *, safe_worktree: bool) -> Turn:
+def _address_review_turn(state: CodeStateBase, *, safe_worktree: bool) -> Turn:
     checkout = state.workdir
     if safe_worktree:
         worktree.require_safe_worktree(checkout, state.base_branch)
@@ -258,11 +256,11 @@ def _address_review_turn(state: models.WorkflowState, *, safe_worktree: bool) ->
         },
         agent=state.coder_agent(),
         workdir=checkout,
-        allowed_skills=setup_of(state).config.allowed_skills.coder,
+        allowed_skills=state.require_config().allowed_skills.coder,
     )
 
 
-def add_code_review_loop[S: models.WorkflowState](
+def add_code_review_loop[S: CodeStateBase](
     g: Graph[S],
     *,
     after_review: str,
@@ -320,7 +318,7 @@ def add_code_review_loop[S: models.WorkflowState](
     )
 
 
-def add_review_escalation[S: models.WorkflowState](g: Graph[S], *, after_review: str) -> None:
+def add_review_escalation[S: CodeStateBase](g: Graph[S], *, after_review: str) -> None:
     g.wait(
         STUCK_REVIEW_NODE,
         ask=coding_waits.ask_code_review_stuck,

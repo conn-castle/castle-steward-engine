@@ -111,6 +111,20 @@ def test_settings_overrides_repository_and_separate_git_dir_policies(
     assert cleared.apply_to(merged).allowed_skills == RoleSkills(
         orchestrator=None, coder=("x",), reviewer=("r",)
     )
+    assert (
+        CodingConfigOverrides.model_validate(
+            {"artifact_mirror_dir": None, "max_code_review_rounds": None, "allowed_skills": None}
+        ).apply_to(cfg)
+        == cfg
+    )
+    for bad_override in (
+        {"artifact_mirror_dir": "/abs"},
+        {"max_code_review_rounds": 0},
+        {"readiness_poll_seconds": -0.5},
+        {"unknown_key": 1},
+    ):
+        with pytest.raises(ValidationError):
+            CodingConfigOverrides.model_validate(bad_override)
     monkeypatch.delenv("STEW_ENGINE_CODING_ALLOWED_SKILLS")
 
     monkeypatch.setenv("HOME", str(tmp_path))

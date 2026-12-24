@@ -27,14 +27,13 @@ from castle_steward_coding import retrospective as coding_retrospective
 from castle_steward_coding import ship as coding_ship
 from castle_steward_coding.github import DiffStats, GitHubError, pr_readiness
 from castle_steward_coding.models import (
-    CodingWorkflowStats,
     PrAttempt,
-    PrCommentCounts,
     PrDecisionAction,
     PrDecisionRecord,
     PullRequest,
 )
 from castle_steward_coding.prompts import task_summary
+from castle_steward_coding.stats import CodingWorkflowStats, PrCommentCounts
 from castle_steward_coding.tools import MergeGateDecision
 from castle_steward_engine import (
     AgentLayerError,

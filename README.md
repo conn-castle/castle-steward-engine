@@ -40,7 +40,7 @@ when the dashboard is opened from another device.
 
 ## Configuration
 
-`CodingConfig` in `castle_steward_coding/models.py` lists the coding settings. Set defaults for all
+`CodingConfig` in `castle_steward_coding/config.py` lists the coding settings. Set defaults for all
 repositories or one repository in `~/.config/castle-steward-engine/coding-policies.toml`:
 
 ```toml
