@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -149,26 +149,41 @@ def _format_check_names(names: Sequence[str], *, limit: int = 3) -> str:
     return ", ".join(shown[:-1]) + f", and {shown[-1]}"
 
 
+def _diff_stats(
+    state: WorkflowState, base: str | None, head: str, *, merge_base: bool = False
+) -> github.DiffStats | None:
+    if not base or not head:
+        return None
+    counts = git_ops.merge_base_diff_counts if merge_base else git_ops.diff_counts
+    try:
+        return github.DiffStats.from_counts(counts(state.workdir, base, head))
+    except git_ops.GitError as exc:
+        logger.warning("Could not compute diff %s..%s: %s", base[:12], head[:12], exc)
+        return None
+
+
+def _full_diff_meta(diff: github.DiffStats | None) -> tuple[str, ...]:
+    if diff is None:
+        return ()
+    return (f"Full diff: {_plural(diff.files, 'file')} (+{diff.added}/-{diff.deleted})",)
+
+
 def _commit_delta(
     state: WorkflowState,
-    baseline: str | None,
+    base: str | None,
     head: str,
     *,
-    pr_bases: Iterable[str] | None = None,
+    pr_bases: Sequence[str] | None = None,
     exclude_shas: Sequence[str] = (),
-    use_merge_base_diff: bool = False,
+    from_pr_base: bool = False,
 ) -> tuple[int, github.DiffStats | None, tuple[tuple[str, str], ...]]:
-    if not head:
+    if not head or not base or base == head:
         return 0, None, ()
     try:
-        bases = tuple(pr_bases or ())
-        merge_base = use_merge_base_diff and bool(bases)
-        base = bases[0] if merge_base else baseline
-        if not base or base == head:
-            return 0, None, ()
+        bases = pr_bases or ()
         has_merges = (
             pr_bases is not None
-            and not merge_base
+            and not from_pr_base
             and git_ops.has_merges(state.workdir, base, head)
         )
         if has_merges and not bases:
@@ -187,18 +202,10 @@ def _commit_delta(
         )
         if count <= 0:
             return 0, None, ()
-        if merge_base:
-            diff: github.DiffStats | None = github.DiffStats.from_counts(
-                git_ops.merge_base_diff_counts(state.workdir, base, head)
-            )
-        elif has_merges:
-            diff = None
-        else:
-            diff = github.DiffStats.from_counts(git_ops.diff_counts(state.workdir, base, head))
+        diff = None if has_merges or from_pr_base else _diff_stats(state, base, head)
         return count, diff, subjects
     except git_ops.GitError as exc:
-        ref = baseline or head
-        logger.warning("Could not compute commit delta %s..%s: %s", ref[:12], head[:12], exc)
+        logger.warning("Could not compute commit delta %s..%s: %s", base[:12], head[:12], exc)
         return 0, None, ()
 
 
@@ -451,6 +458,7 @@ def ask_human_code_review(state: CodeState) -> waits.CodeReviewWait:
 
     lines: list[str] = []
     count, diff, _ = _commit_delta(state, diff_base, head)
+    full_diff = _diff_stats(state, full_base, head) if has_delta else diff
     if no_new_commits:
         lines.append("No new commits since your previous review.")
     elif diff is not None:
@@ -520,7 +528,7 @@ def ask_human_code_review(state: CodeState) -> waits.CodeReviewWait:
         ),
         badge=waits.WaitBadge(label="Code Review", tone="input"),
         stats=tuple(stats),
-        meta=(head_short,) if head_short else (),
+        meta=(head_short, *_full_diff_meta(full_diff)),
         details=details,
         is_escalation=False,
         version=f"human-review:rev{state.revision}#{len(state.human_code_reviews) + 1}@{head}",
@@ -905,14 +913,20 @@ def ask_pr_decision(state: ShipStateBase) -> waits.QuestionsWait:
         else None
     )
     delta_base = prior_approval.head_sha if prior_approval is not None else fallback_base
+    bases = tuple(github.pr_base_commits(state.workdir, readiness, pr.updates))
+    pr_base = bases[0] if bases else None
+    full_diff = _diff_stats(state, pr_base, readiness.head_sha, merge_base=True)
+    from_pr_base = prior_approval is None and pr_base is not None
     commit_count, diff, subjects = _commit_delta(
         state,
-        delta_base,
+        pr_base if from_pr_base else delta_base,
         readiness.head_sha,
-        pr_bases=github.pr_base_commits(state.workdir, readiness, pr.updates),
+        pr_bases=bases,
         exclude_shas=tuple(u.head for u in pr.updates),
-        use_merge_base_diff=prior_approval is None,
+        from_pr_base=from_pr_base,
     )
+    if from_pr_base:
+        diff = full_diff
 
     if cause is not None:
         spec = _blocked_pr_decision(state, attempt, readiness, cause, open_req)
@@ -981,7 +995,7 @@ def ask_pr_decision(state: ShipStateBase) -> waits.QuestionsWait:
         badge=spec.badge,
         subject=subject,
         stats=spec.stats,
-        meta=_pr_meta(readiness),
+        meta=_pr_meta(readiness) + _full_diff_meta(full_diff),
         details=details,
         is_escalation=cause is not None,
         version=_pr_version(pr, readiness),

@@ -464,10 +464,11 @@ button.ref-link:hover { text-decoration: underline; }
 .wait-stat-dot.tone-warning { background: var(--amber); }
 .wait-stat-dot.tone-info { background: var(--running); }
 .wait-stat-dot.tone-blocked { background: var(--danger); }
-.wait-meta { grid-area: meta; display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 8px; min-width: 0; font: 11px/1.4 var(--mono); color: var(--text-3); }
-.wait-meta-group { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: min(56ch, 100%); }
+/* Place separators in the gap so the first one on each wrapped line is clipped. */
+.wait-meta { grid-area: meta; overflow: hidden; margin: -4px; padding: 4px; display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 3ch; min-width: 0; font: 11px/1.4 var(--mono); color: var(--text-3); }
+.wait-meta-group { position: relative; display: inline-flex; align-items: center; min-width: 0; max-width: min(56ch, 100%); }
 .wait-meta-item { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.wait-sep-dot { color: var(--text-3); flex: none; user-select: none; }
+.wait-sep-dot { position: absolute; inset-inline-start: -2ch; user-select: none; }
 .wait-subject-row { grid-area: line; display: flex; align-items: flex-start; min-width: 0; }
 .wait-subject-link { display: inline-flex; align-items: flex-start; gap: 6px; min-width: 0; max-width: 100%; font: 500 13px/1.4 var(--font); color: var(--text-2); text-decoration: underline; text-decoration-color: var(--control-border); text-underline-offset: 2px; }
 .wait-subject-link:hover, .wait-subject-link:focus-visible { color: var(--accent-ink); text-decoration-color: currentColor; }
