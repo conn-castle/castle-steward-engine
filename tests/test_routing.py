@@ -178,69 +178,26 @@ def test_medium_difficulty_primary_fallbacks_and_exhaustion() -> None:
         )
 
 
-def test_high_difficulty_fable_gate_fallbacks_and_model_pool_granularity() -> None:
+def test_high_difficulty_opus_gate_and_fallbacks() -> None:
     policy = RoutingPolicy()
-    elig = _available()
-
-    # fable_high chosen when pace < 0.5
-    res = assign_agents(
-        difficulty="high",
-        policy=policy,
-        available=elig,
-        quota=_quota(models={"claude": {"fable": (False, 0.49)}}),
-    )
-    assert res.coder_profile == "fable_high"
-    assert res.coder == policy.profiles.fable_high
-    _assert_assignment_invariants(res, expected_reviewers=3)
-
-    # fable_high skipped at >= 0.5, unknown, or blocked -> neon_xhigh
-    for snap in (
-        _quota({"claude": (False, 0.5)}),
-        _quota({"claude": (False, 0.9)}),
-        _quota(),
-        _quota(models={"claude": {"fable": (True, 0.1)}}),
+    for quota, expected, reviewers in (
+        (_quota(models={"claude": {"opus": (False, 0.49)}}), "opus_xhigh", 3),
+        (_quota({"claude": (False, 0.5)}), "neon_xhigh", 3),
+        (_quota({"claude": (False, 0.9)}), "neon_xhigh", 3),
+        (_quota(), "neon_xhigh", 3),
+        (_quota(models={"claude": {"opus": (True, 0.1)}}), "neon_xhigh", 2),
+        (_quota({"claude": (False, 0.8), "antigravity": (True, None)}), "astra_high", 2),
     ):
-        res = assign_agents(difficulty="high", policy=policy, available=elig, quota=snap)
-        assert res.coder_profile == "neon_xhigh"
-        assert res.coder == policy.profiles.neon_xhigh
-        _assert_assignment_invariants(res, expected_reviewers=3)
+        res = assign_agents(difficulty="high", policy=policy, available=_available(), quota=quota)
+        assert (res.coder_profile, res.coder) == policy.profiles.entry(expected)
+        _assert_assignment_invariants(res, expected_reviewers=reviewers)
 
-    # Model-level fable block + antigravity block still allows opus_xhigh
-    opus_res = assign_agents(
-        difficulty="high",
-        policy=policy,
-        available=elig,
-        quota=_quota(
-            {"antigravity": (True, None)},
-            models={"claude": {"fable": (True, 0.1), "opus": (False, 0.8)}},
-        ),
-    )
-    assert opus_res.coder_profile == "opus_xhigh"
-    assert [r.profile for r in opus_res.reviewers] == ["astra_medium", "muse"]
-    _assert_assignment_invariants(opus_res, expected_reviewers=2)
-
-    # Final fallback to astra_high when the other coder models are blocked
-    astra_res = assign_agents(
-        difficulty="high",
-        policy=policy,
-        available=elig,
-        quota=_quota(
-            {"claude": (True, None)},
-            models={"antigravity": {"gemini-4-neon-xhigh": (True, None)}},
-        ),
-    )
-    assert astra_res.coder_profile == "astra_high"
-    assert astra_res.coder == policy.profiles.astra_high
-    assert [r.profile for r in astra_res.reviewers] == ["neon_high", "muse"]
-    _assert_assignment_invariants(astra_res, expected_reviewers=2)
-
-    # Total exhaustion fails loudly
     with pytest.raises(ValueError, match="No usable coder"):
         assign_agents(
             difficulty="high",
             policy=policy,
-            available=_available("antigravity", "claude", "codex"),
-            quota=_quota(),
+            available=_available("antigravity", "codex"),
+            quota=_quota({"claude": (False, 0.8)}),
         )
 
 
@@ -393,11 +350,13 @@ def test_reviewer_shortfall_substitution_degradation_and_minimum_guarantee() -> 
 
 
 def test_routing_policy_validation() -> None:
+    saved = RoutingPolicy.model_validate({"high_fable_max_ratio": 0.4})
+    assert saved.high_opus_max_ratio == 0.4
     for bad in (0.0, float("nan"), float("inf")):
         with pytest.raises(ValidationError):
             RoutingPolicy(medium_codex_max_ratio=bad)
         with pytest.raises(ValidationError):
-            RoutingPolicy(high_fable_max_ratio=bad)
+            RoutingPolicy(high_opus_max_ratio=bad)
     with pytest.raises(ValidationError):
         AgentProfiles.model_validate({"unknown_profile": AgentSpec(agent="codex")})
     with pytest.raises(KeyError):
@@ -412,7 +371,7 @@ def test_automatic_assignment_skips_unpriced_models() -> None:
     )
     policy = RoutingPolicy()
     team = assign_agents(difficulty="high", policy=policy, available=available, quota=_quota())
-    assert team.coder_profile == "opus_xhigh"
+    assert team.coder_profile == "astra_high"
     assert "neon_high" in {r.profile for r in team.reviewers}
 
     available["muse"] = priced_agent(agent="muse", pricing=None)

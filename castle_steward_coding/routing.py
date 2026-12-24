@@ -7,7 +7,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal, cast
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 from castle_steward_engine import (
     ON_BUDGET_PACE_RATIO,
@@ -60,7 +60,13 @@ class RoutingPolicy(BaseModel):
 
     profiles: AgentProfiles = Field(default_factory=AgentProfiles)
     medium_codex_max_ratio: float = Field(default=1.2, gt=0.0, allow_inf_nan=False)
-    high_fable_max_ratio: float = Field(default=0.5, gt=0.0, allow_inf_nan=False)
+    high_opus_max_ratio: float = Field(
+        default=0.5,
+        gt=0.0,
+        allow_inf_nan=False,
+        # Drop the old name once jobs checkpointed with the Fable gate have drained.
+        validation_alias=AliasChoices("high_opus_max_ratio", "high_fable_max_ratio"),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,8 +96,8 @@ _CODER_RULES: dict[Difficulty, _CoderRule] = {
         retry_over_budget=True,
     ),
     "high": _CoderRule(
-        order=("fable_high", "neon_xhigh", "opus_xhigh", "astra_high"),
-        primary_max_ratio=lambda p: p.high_fable_max_ratio,
+        order=("opus_xhigh", "neon_xhigh", "astra_high"),
+        primary_max_ratio=lambda p: p.high_opus_max_ratio,
         primary_strict=True,
         primary_allow_unknown=False,
         spill_max_ratio=None,
