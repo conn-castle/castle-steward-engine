@@ -9,8 +9,11 @@ from castle_steward_coding import (
     git_ops,
     github,
     models,
+    prompts,
     retrospective,
     review,
+    routing,
+    setup,
     ship,
     stats,
     summaries,
@@ -22,9 +25,43 @@ from castle_steward_coding.state import (
     CodeState,
     CodeStateBase,
     ShipState,
+    WorkflowState,
     WorkflowStateUpdate,
 )
-from castle_steward_engine import END, Graph, JobInfo, JobLabel, Workflow, waits
+from castle_steward_engine import (
+    END,
+    AgentSpec,
+    Graph,
+    JobInfo,
+    JobLabel,
+    Turn,
+    Wait,
+    WaitGatekeeper,
+    Workflow,
+    waits,
+)
+
+
+def gatekeeper_turn(state: WorkflowState, wait: Wait, caller: AgentSpec, job: JobInfo) -> Turn:
+    """Build a fresh-context gatekeeper turn for an agent-authored wait."""
+    workdir = state.workdir
+    available = job.available_agents(workdir)
+    _, spec = routing.select_gatekeeper(
+        caller=caller,
+        policy=state.require_config().routing,
+        available=available,
+        quota=job.agent_quota(workdir),
+    )
+    return Turn(
+        session="gatekeeper",
+        prompt=prompts.gatekeeper_prompt(state, wait),
+        agent=spec,
+        workdir=workdir,
+        allowed_skills=(),
+    )
+
+
+WAIT_GATEKEEPER = WaitGatekeeper(ask=gatekeeper_turn)
 
 
 def _build_code_and_ship_graph() -> Graph[CodeAndShipState]:
@@ -33,9 +70,8 @@ def _build_code_and_ship_graph() -> Graph[CodeAndShipState]:
         g,
         after_review="human_review_gate",
         on_review_limit=review.STUCK_REVIEW_NODE,
-        resolve_setup=code.step_resolve_code_and_ship_setup,
-        assign_agents=code.step_assign_agents,
-        require_mirror=True,
+        resolve_setup=setup.step_resolve_code_setup,
+        assign_agents=setup.step_assign_agents,
     )
     code.add_human_code_review_stage(g, after_human_review="ship_pr")
     ship.add_ship_stage(g)
@@ -48,8 +84,8 @@ def _build_code_graph() -> Graph[CodeState]:
         g,
         after_review="human_review_gate",
         on_review_limit=review.STUCK_REVIEW_NODE,
-        resolve_setup=code.step_resolve_code_setup,
-        assign_agents=code.step_assign_agents,
+        resolve_setup=setup.step_resolve_code_setup,
+        assign_agents=setup.step_assign_agents,
     )
     code.add_human_code_review_stage(g, after_human_review=END)
     return g
@@ -67,17 +103,14 @@ def build_single_agent_code_graph[S: CodeStateBase](
         on_review_limit=END,
         resolve_setup=resolve_setup,
         assign_agents=assign_agents,
-        allow_reviewer_fallback=False,
-        enable_simplify=False,
-        enable_task_check=False,
-        safe_worktree=False,
+        single_agent=True,
     )
     return g
 
 
 def _build_ship_graph() -> Graph[ShipState]:
     g: Graph[ShipState] = Graph()
-    g.step("resolve_ship_setup", code.step_resolve_ship_setup, summary=summaries.resolve_setup)
+    g.step("resolve_ship_setup", setup.step_resolve_ship_setup, summary=summaries.resolve_setup)
     ship.add_ship_stage(g)
     g.entry("resolve_ship_setup")
     g.branch(
@@ -177,7 +210,7 @@ CODE_AND_SHIP_WORKFLOW = Workflow(
     diff=coding_diff,
     stats=stats.coding_stats,
     evaluations=retrospective.coding_evaluations,
-    wait_gatekeeper=code.WAIT_GATEKEEPER,
+    wait_gatekeeper=WAIT_GATEKEEPER,
 )
 CODE_WORKFLOW = Workflow(
     name="code",
@@ -187,7 +220,7 @@ CODE_WORKFLOW = Workflow(
     label=coding_label,
     diff=coding_diff,
     stats=stats.coding_stats,
-    wait_gatekeeper=code.WAIT_GATEKEEPER,
+    wait_gatekeeper=WAIT_GATEKEEPER,
 )
 SHIP_WORKFLOW = Workflow(
     name="ship",
@@ -198,5 +231,5 @@ SHIP_WORKFLOW = Workflow(
     diff=coding_diff,
     stats=stats.coding_stats,
     evaluations=retrospective.coding_evaluations,
-    wait_gatekeeper=code.WAIT_GATEKEEPER,
+    wait_gatekeeper=WAIT_GATEKEEPER,
 )

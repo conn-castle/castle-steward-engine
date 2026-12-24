@@ -12,7 +12,7 @@ from collections.abc import Mapping
 
 from pydantic import Field, model_validator
 
-from castle_steward_coding import code, git_ops, models, stats, workflows
+from castle_steward_coding import git_ops, models, setup, stats, workflows
 from castle_steward_coding.config import CodingSettings
 from castle_steward_coding.models import _TaskInput
 from castle_steward_coding.routing import AssignedReviewer, _AssignmentBase
@@ -87,13 +87,13 @@ def assign_single_agent(
 def _step_resolve_single_setup(state: SingleAgentCodeState, job: JobInfo) -> CodeBaseStateUpdate:
     config = CodingSettings().to_config()
     checkout = git_ops.verify_checkout_root(state.input.checkout)
-    available = code.checked_available_agents(
+    available = setup.checked_available_agents(
         checkout, job, config, uses_codex=state.input.agent.agent == "codex"
     )
     resolved = resolve_agent(state.input.agent, available)
     _check_single_agent(resolved, available=available, quota=job.agent_quota(checkout))
     for role_name, skills in config.allowed_skills.items():
-        code.require_session_skills(role_name, resolved, skills, available)
+        setup.require_session_skills(role_name, resolved, skills, available)
     return {"setup": models.RunSetup(config=config, orchestrator=resolved)}
 
 

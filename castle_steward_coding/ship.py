@@ -20,15 +20,14 @@ from castle_steward_coding.state import (
 from castle_steward_engine import END, Graph, JobInfo, Turn, atomic_write_text, retry
 
 _READ_ONLY_FILE_MODE = 0o444
-PROBE_ARTIFACT_NAME = "probe.md"
 _MERGE_CONTEXT_ARTIFACT_TEMPLATE = "merge-context-a{attempt}.md"
 
 
-def artifact_mirror_rel_path(mirror_root: Path, job_id: UUID, name: str) -> Path:
+def _artifact_mirror_rel_path(mirror_root: Path, job_id: UUID, name: str) -> Path:
     return mirror_root / str(job_id) / name
 
 
-def require_ignored_artifact_path(checkout: Path, mirror_root: Path, rel_path: Path) -> None:
+def _require_ignored_artifact_path(checkout: Path, mirror_root: Path, rel_path: Path) -> None:
     if not is_ignored(checkout, rel_path):
         raise ValueError(
             f"Artifact cache path {rel_path.as_posix()!r} is not gitignored in {checkout}; "
@@ -36,12 +35,17 @@ def require_ignored_artifact_path(checkout: Path, mirror_root: Path, rel_path: P
         )
 
 
+def require_ignored_mirror(checkout: Path, mirror_root: Path, job_id: UUID) -> None:
+    probe = _artifact_mirror_rel_path(mirror_root, job_id, "probe.md")
+    _require_ignored_artifact_path(checkout, mirror_root, probe)
+
+
 def _write_artifact(
     checkout: Path, mirror_root: Path, job: JobInfo, name: str, content: str
 ) -> str:
     atomic_write_text(job.artifacts_dir / name, content)
-    rel_path = artifact_mirror_rel_path(mirror_root, job.job_id, name)
-    require_ignored_artifact_path(checkout, mirror_root, rel_path)
+    rel_path = _artifact_mirror_rel_path(mirror_root, job.job_id, name)
+    _require_ignored_artifact_path(checkout, mirror_root, rel_path)
     atomic_write_text(checkout / rel_path, content, mode=_READ_ONLY_FILE_MODE)
     return rel_path.as_posix()
 
