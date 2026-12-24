@@ -54,10 +54,15 @@ def installed_version() -> str | None:
     return venv.parent.name if versioned_install_root(venv) is not None else None
 
 
-def version_dir(install_dir: Path, version: str) -> Path:
-    """Return `<install_dir>/versions/<version>` after validating `version`."""
+def validate_version(version: str) -> None:
+    """Reject versions that are unsafe as install directory names."""
     if not _VERSION_RE.fullmatch(version):
         raise EngineError(f"Invalid engine version {version!r}")
+
+
+def version_dir(install_dir: Path, version: str) -> Path:
+    """Return `<install_dir>/versions/<version>` after validating `version`."""
+    validate_version(version)
     return install_dir / "versions" / version
 
 

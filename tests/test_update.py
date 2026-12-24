@@ -28,7 +28,7 @@ from castle_steward_engine import install as inst
 from castle_steward_engine.errors import EngineDrainingError, EngineError
 from castle_steward_engine.review_bridge import ReviewBridge, _Session
 from castle_steward_engine.serve import create_app
-from castle_steward_engine.update import Updater
+from castle_steward_engine.update import ReleaseInfo, Updater
 from castle_steward_engine.version import SCHEMA_EPOCH
 from tests.conftest import DemoInput, DemoState, LocalReleaseServer, make_test_wheel
 
@@ -87,6 +87,10 @@ def test_updater_guardrails_reject_cache_review_wake_and_pruner(
 ) -> None:
     with pytest.raises((ValidationError, EngineError)):
         ServeSettings(release_url="http://example.com/releases/latest")
+
+    for tag in ("", "v.hidden", "v../1.0.0", "v1/2"):
+        with pytest.raises(EngineError, match="Invalid engine version"):
+            ReleaseInfo.from_github_json(json.dumps({"tag_name": tag}).encode())
 
     root, whl_dir = tmp_path / "install", tmp_path / "wheels"
     whl_dir.mkdir()

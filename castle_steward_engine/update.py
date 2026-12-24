@@ -39,7 +39,12 @@ from castle_steward_engine.install import (
 from castle_steward_engine.review_bridge import ReviewBridge
 from castle_steward_engine.supervisor import Supervisor
 from castle_steward_engine.urls import validate_release_url
-from castle_steward_engine.version import SCHEMA_EPOCH, engine_version, version_dir, version_python
+from castle_steward_engine.version import (
+    SCHEMA_EPOCH,
+    engine_version,
+    validate_version,
+    version_python,
+)
 from castle_steward_engine.waits import is_safe_artifact_name
 
 logger = logging.getLogger(__name__)
@@ -109,7 +114,7 @@ class ReleaseInfo(BaseModel):
         except ValidationError as exc:
             raise EngineError(f"Invalid release metadata JSON: {exc}") from exc
         version = payload.tag_name.strip().removeprefix("v")
-        version_dir(Path(), version)
+        validate_version(version)
         wheels = [asset for asset in payload.assets if asset.name.endswith(".whl")]
         if len(wheels) != 1:
             raise EngineError(
