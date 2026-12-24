@@ -47,6 +47,7 @@ from castle_steward_engine import (
     WaitGatekeeper,
     filter_for_skills,
     resolve_agent,
+    waits,
 )
 
 REQUIRED_USER_INSTRUCTIONS = ("rules.md", "rules-personal.md")
@@ -705,11 +706,32 @@ def add_code_stage[S: CodeStateBase](
         g.edge("simplify_pass", after_review)
 
 
+def fetch_human_code_review_context(state: CodeState) -> coding_waits.HumanCodeReviewContext:
+    """Fetch local Git diff totals and commit count for `ask_human_code_review`."""
+    full_base, diff_base, head = coding_waits.human_code_review_diff_bases(state)
+    count, delta_counts, subjects = git_ops.commit_delta(state.workdir, diff_base, head)
+    delta_diff = github.DiffStats.from_counts(delta_counts) if delta_counts is not None else None
+    full_counts = (
+        git_ops.safe_diff_counts(state.workdir, full_base, head)
+        if diff_base != full_base
+        else delta_counts
+    )
+    full_diff = github.DiffStats.from_counts(full_counts) if full_counts is not None else None
+    return coding_waits.HumanCodeReviewContext(
+        delta=coding_waits.CommitDelta(count=count, diff=delta_diff, subjects=subjects),
+        full_diff=full_diff,
+    )
+
+
+def _ask_human_code_review(state: CodeState) -> waits.CodeReviewWait:
+    return coding_waits.ask_human_code_review(state, fetch_human_code_review_context(state))
+
+
 def add_human_code_review_stage[S: CodeState](g: Graph[S], *, after_human_review: str) -> None:
     g.step("human_review_gate", _step_human_review_gate)
     g.wait(
         "human_code_review",
-        ask=coding_waits.ask_human_code_review,
+        ask=_ask_human_code_review,
         then=coding_waits.on_human_code_review,
     )
     g.agent(

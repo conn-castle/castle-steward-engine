@@ -22,8 +22,12 @@ from castle_steward_coding import (
     RoleSkills,
     ShipInput,
     ShipState,
+    code,
+    git_ops,
     github,
+    markdown,
     prompt_templates,
+    ship,
     summaries,
 )
 from castle_steward_coding import waits as coding_waits
@@ -570,9 +574,10 @@ def test_ask_pr_decision_plain_english_summary_and_title(
     readiness = pr_readiness(repo, head, 42)
 
     def _ask(pr: PullRequest, **kw: Any) -> waits.QuestionsWait:
-        return coding_waits.ask_pr_decision(
-            ShipState(input=ShipInput(checkout=repo, difficulty="low", pr_number=42), pr=pr, **kw)
+        state = ShipState(
+            input=ShipInput(checkout=repo, difficulty="low", pr_number=42), pr=pr, **kw
         )
+        return coding_waits.ask_pr_decision(state, ship.fetch_pr_decision_context(state))
 
     pr = PullRequest.ship(None, number=42, head_sha=head).update_current(
         readiness=readiness,
@@ -707,7 +712,7 @@ def test_ask_pr_decision_plain_english_summary_and_title(
 
     without_prior = _ask(moved_pr, revisions=(CodeRevision(base_sha=new_head, head_sha=new_head),))
     with monkeypatch.context() as patch:
-        patch.setattr(coding_waits.git_ops, "list_commits", lambda *a, **kw: (0, ()))
+        patch.setattr(git_ops, "list_commits", lambda *a, **kw: (0, ()))
         filtered = _ask(moved_pr)
     assert not any(d.label.startswith("Commit") for d in filtered.details)
     for decision in (with_prior, without_prior, filtered):
@@ -725,7 +730,10 @@ def test_ask_pr_decision_plain_english_summary_and_title(
         revisions=(CodeRevision(base_sha=auto_merge_sha, head_sha=new_head),),
         pr=PullRequest(number=42, attempts=(moved_att,)).update_current(readiness=missing),
     )
-    assert coding_waits.ask_pr_decision(job).meta == ("feat/delta-test → missing", new_head[:12])
+    assert coding_waits.ask_pr_decision(job, ship.fetch_pr_decision_context(job)).meta == (
+        "feat/delta-test → missing",
+        new_head[:12],
+    )
 
     ci_r = moved_r.model_copy(
         update={
@@ -800,7 +808,12 @@ def test_coding_diff_and_human_code_review_diff_scopes(
             label=f"Diff {expected[:12]}..{local[:12]}",
         )
         assert coding_diff(state) == want
-        assert any(s.label == "1 commit" for s in coding_waits.ask_pr_decision(state).stats)
+        assert any(
+            s.label == "1 commit"
+            for s in coding_waits.ask_pr_decision(
+                state, ship.fetch_pr_decision_context(state)
+            ).stats
+        )
 
     def _cs(**f: Any) -> CodeState:
         return CodeState(input=CodeInput(checkout=tmp_path, task="t"), **f)
@@ -819,7 +832,7 @@ def test_coding_diff_and_human_code_review_diff_scopes(
 
     b, h1, h2 = tracked, pushed, local
     s1 = _cs(worktree=wt, revisions=(CodeRevision(base_sha=b, head_sha=h1),))
-    w1 = coding_waits.ask_human_code_review(s1)
+    w1 = coding_waits.ask_human_code_review(s1, code.fetch_human_code_review_context(s1))
     assert w1.diff == waits.CommitDiff(repo=wt, base=b, head=h1, label="Full Diff")
     assert w1.alternate_diff is None
     prior = HumanCodeReview(head_sha=h1, reply=waits.CodeReviewReply(approved=False, summary="fix"))
@@ -830,7 +843,7 @@ def test_coding_diff_and_human_code_review_diff_scopes(
             "human_code_reviews": (prior,),
         }
     )
-    w2 = coding_waits.ask_human_code_review(s2)
+    w2 = coding_waits.ask_human_code_review(s2, code.fetch_human_code_review_context(s2))
     assert w2.diff == waits.CommitDiff(repo=wt, base=h1, head=h2, label="Since Last Round")
     assert w2.alternate_diff == waits.CommitDiff(repo=wt, base=b, head=h2, label="Full Diff")
     for review in (w1, w2):
@@ -840,5 +853,103 @@ def test_coding_diff_and_human_code_review_diff_scopes(
         s1.model_copy(update={"human_code_reviews": (prior,)}),
         s2.model_copy(update={"human_code_reviews": (prior.model_copy(update={"head_sha": b}),)}),
     ):
-        w = coding_waits.ask_human_code_review(st)
+        w = coding_waits.ask_human_code_review(st, code.fetch_human_code_review_context(st))
         assert w.diff.label == "Full Diff" and w.alternate_diff is None
+
+
+def test_pure_wait_builders_auto_resolve_budget_and_markdown_helpers(tmp_path: Path) -> None:
+    missing = tmp_path / "no-git-checkout"
+    head, base = "a" * 40, "b" * 40
+    diff = github.DiffStats(files=2, added=10, deleted=3)
+    code_st = CodeState(
+        input=CodeInput(checkout=missing, task="Refactor"),
+        revisions=(CodeRevision(base_sha=base, head_sha=head),),
+    )
+    review_wait = coding_waits.ask_human_code_review(
+        code_st,
+        coding_waits.HumanCodeReviewContext(
+            delta=coding_waits.CommitDelta(count=2, diff=diff), full_diff=diff
+        ),
+    )
+    assert review_wait.context == "2 commits across the branch changed 2 files (`+10/-3`)."
+    assert review_wait.meta == (head[:12], "Full diff: 2 files (+10/-3)")
+
+    readiness = make_readiness(12, head, title="Clean waits", ready=False, needs_update=True)
+    ctx = coding_waits.PrDecisionContext(
+        delta=coding_waits.CommitDelta(count=1, diff=diff, subjects=((head[:12], "Clean up"),)),
+        full_diff=diff,
+        behind_base=coding_waits.BehindBaseCommits(total=1, commits=((base[:12], "Main commit"),)),
+    )
+    for verdict, badge, escalation, fix_note in (
+        (
+            MergeGateDecision(decision="escalate", reason="Needs sign-off."),
+            "Blocked",
+            True,
+            waits.NotePolicy.OPTIONAL,
+        ),
+        (
+            MergeGateDecision(decision="request_human_approval", reason="Check API."),
+            "Needs Judgment",
+            False,
+            waits.NotePolicy.REQUIRED,
+        ),
+        (
+            MergeGateDecision(decision="merge", reason="Looks good."),
+            "Ready to Merge",
+            False,
+            waits.NotePolicy.REQUIRED,
+        ),
+    ):
+        st = ShipState(
+            input=ShipInput(checkout=missing, difficulty="low", pr_number=12),
+            pr=PullRequest.ship(None, number=12, head_sha=head).update_current(
+                readiness=readiness, verdict=verdict
+            ),
+        )
+        w = coding_waits.ask_pr_decision(st, ctx)
+        assert w.badge and w.badge.label == badge and w.is_escalation is escalation
+        assert w.questions[0].options[1].note is fix_note
+        assert w.context and "Main commit" in w.context and "Full diff: 2 files (+10/-3)" in w.meta
+
+    setup = RunSetup(
+        config=CodingConfig(max_auto_resolutions=2), orchestrator=AgentSpec(agent="codex")
+    )
+    pr_ready = PullRequest.ship(None, number=12, head_sha=head).update_current(
+        readiness=make_readiness(12, head)
+    )
+    ship_st = ShipState(
+        input=ShipInput(checkout=missing, difficulty="low", pr_number=12),
+        setup=setup,
+        pr=pr_ready,
+    )
+    assert ship_st.can_auto_resolve()
+    fix_update = coding_waits.on_pr_decision(
+        ship_st.model_copy(
+            update={"retries": ship_st.retries.model_copy(update={"readiness_checks": 2})}
+        ),
+        waits.QuestionsReply(answers=(waits.Answer(choice="fix", text="tighten"),)),
+    )
+    after_fix = ship_st.model_copy(
+        update={
+            "pr_decisions": fix_update["pr_decisions"],
+            "retries": fix_update["retries"],
+        }
+    )
+    assert after_fix.retries.auto_resolutions == 0 and after_fix.retries.readiness_checks == 0
+    assert not after_fix.can_auto_resolve()
+    stop_update = coding_waits.on_pr_decision(
+        ship_st, waits.QuestionsReply(answers=(waits.Answer(choice="stop"),))
+    )
+    assert "retries" not in stop_update
+
+    assert markdown.http_link("ftp://bad", "x") is None
+    assert markdown.http_link(" https://example.test/1 ", "PR #1") is not None
+    assert markdown.bullet("first\nsecond") == "- first\n  second"
+    assert markdown.format_duration(3600) == "1 hour"
+    assert markdown.format_duration(120) == "2 minutes"
+    assert markdown.format_duration(45) == "45 seconds"
+    assert markdown.format_code_list(["a", "b", "c", "d"]) == "`a`, `b`, `c`, and 1 more"
+    assert (
+        markdown.format_repair_cause(RepairCause(kind="pr_not_ready", details=("DIRTY", "ci")))
+        == "PR not ready: DIRTY; ci"
+    )

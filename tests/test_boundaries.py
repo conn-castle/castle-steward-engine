@@ -128,6 +128,7 @@ def test_coding_import_boundaries() -> None:
         "config",
         "git_ops",
         "github_client",
+        "markdown",
         "models",
         "roles",
         "routing",
@@ -161,12 +162,28 @@ def test_coding_import_boundaries() -> None:
         "git_ops": git_layers - {"git_ops"},
         "github_client": git_layers - {"github_client"},
         "config": {"github_client", "models", "roles", "state", "stats", *stage_layers},
+        "markdown": {
+            "_git_cli",
+            "git_ops",
+            "github_client",
+            "worktree",
+            "config",
+            "roles",
+            "state",
+            "stats",
+            *stage_layers,
+        },
         "models": {"roles", "state", "stats", *stage_layers},
         "state": {"roles", "stats", *stage_layers},
         "stats": {"config", "roles", *stage_layers},
         "roles": {"config", "state", "stats", *stage_layers},
+        "waits": {"_git_cli", "git_ops", "github_client", "worktree", "prompts"},
         "ship": {"github_client"},
         **{name: {"github", "github_client"} for name in ("review", "tools", "single_agent")},
+    }
+    pure_github_imports = {
+        "markdown": {"PrCheck", "PrComment"},
+        "waits": {"DiffStats", "PrComment", "PrReadiness", "feedback_keys", "pending_check_reason"},
     }
     for path in coding_files:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
@@ -195,8 +212,16 @@ def test_coding_import_boundaries() -> None:
                     if top == "castle_steward_coding":
                         sibling = (sub or alias.name).split(".")[0]
                         assert sibling not in blocked.get(path.stem, set()), (path, sibling)
+                        if path.stem in pure_github_imports and sibling == "github":
+                            assert (
+                                isinstance(node, ast.ImportFrom)
+                                and mod == "castle_steward_coding.github"
+                                and alias.name in pure_github_imports[path.stem]
+                            ), (path, mod, alias.name)
                     if path.stem == "github":
                         assert top != "subprocess", path
+                    if path.stem in pure_github_imports:
+                        assert top not in {"subprocess", "jinja2"}, (path, mod)
         for node in ast.walk(tree):
             if (
                 isinstance(node, ast.Attribute)

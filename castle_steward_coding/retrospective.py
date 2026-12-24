@@ -8,12 +8,12 @@ from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
+from castle_steward_coding import markdown as md
 from castle_steward_coding import models, prompts
 from castle_steward_coding.state import ShipStateBase, ShipStateUpdate, WorkflowState
 from castle_steward_engine import (
     AgentLayerError,
     AgentSpec,
-    DetailSection,
     Evaluation,
     JobInfo,
     NodeSummary,
@@ -230,11 +230,11 @@ def on_submission(
 
 def summarize(item: models.PrRetrospectiveItem, result: PrRetrospectiveSubmission) -> NodeSummary:
     """Format one rater's completed retrospective summary for the timeline."""
-    lines = [f"- **{axis}**: {score}/10" for axis, score in result.scores_dict().items()]
+    items = [f"**{axis}**: {score}/10" for axis, score in result.scores_dict().items()]
     return NodeSummary(
         summary=f"**{item.rater}**",
         body=result.summary,
-        details=DetailSection(label="Scores (1-10, higher is better)", body="\n".join(lines)),
+        details=md.bullet_section("Scores (1-10, higher is better)", items),
     )
 
 

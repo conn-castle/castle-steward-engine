@@ -94,7 +94,7 @@ These decisions are already reflected in the diff. Preserve them even if that me
 #   prior_findings     = (FindingStatus(id="muse-a1b2c3d-1", reviewer="muse", text="Check bounds", disposition="fixed"),)
 #   declined_findings  = (FindingStatus(id="muse-a1b2c3d-2", reviewer="muse", text="Rename option", disposition="deferred", reason="Follow-up"),)
 #   human_instructions = "Ignore legacy formatting."  # optional, None when unset
-# Renderer callable: finding_line = format_finding_status
+# Renderer callable: finding_line = markdown.format_finding_prompt_line
 REVIEW_CODE = """
 Review the changes in `git diff {{ baseline }}..{{ reviewed_head }}` against the task and context below. Inspect surrounding code and callers as needed.
 
@@ -403,24 +403,12 @@ Call `submit_wait_review` (`approved=true` with no findings, or `approved=false`
 """
 
 
-# --- Shared list and line templates ---
-
-REPAIR_CAUSE = """{% if cause.kind == 'readiness_changed' %}
-PR readiness changed: {% elif cause.kind == 'pr_not_ready' %}
-PR not ready: {% elif cause.kind == 'pr_comments' %}
-Open PR comments: {% endif %}{{ cause.details | join('; ') }}
-"""
-
-FINDING_STATUS = """  * [{{ item.id }}] {{ item.text }}
-{%- if item.disposition is not none %} — {{ item.disposition }}
-{%- if item.reason is not none %}: {{ item.reason }}{% endif %}
-{%- endif %}
-"""
+# --- Shared list templates ---
 
 # Placeholders:
 #   reviews = sequence of (CodeReview, sequence of FindingStatus) pairs
 #   include_non_blocking = False
-# Renderer callable: finding_line = format_finding_status
+# Renderer callable: finding_line = markdown.format_finding_prompt_line
 CODE_REVIEWS = """
 {% for review, findings in reviews %}
 - {{ review.reviewer }} [{{ 'APPROVED' if review.approved else 'CHANGES REQUESTED' }}] (head {{ review.head_sha }}): {{ review.summary }}
@@ -463,8 +451,8 @@ PR_COMMENTS = """
 #   unresolved_findings, deferred_findings, disagreed_findings = sequences of FindingStatus
 #   open_comments = rendered PR_COMMENTS text
 #   deferred_comments, disagreed_comments = sequences of PrCommentStatus
-# Renderer callables: repair_cause = format_repair_cause, finding_line = format_finding_status,
-#   indent_body = textwrap.indent
+# Renderer callables: repair_cause = markdown.format_repair_cause,
+#   finding_line = markdown.format_finding_prompt_line, indent_body = textwrap.indent
 MERGE_CONTEXT = """
 # Merge Gate Context — PR #{{ pr_number }} (Attempt {{ attempt }})
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import subprocess
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from pathlib import Path
 
 from castle_steward_coding._git_cli import GitError, run_once
@@ -186,6 +186,62 @@ def list_commits(
         if len(recent) < limit:
             recent.append((short or short_sha(full_sha), subject or "(no commit message)"))
     return total, tuple(recent)
+
+
+def safe_diff_counts(
+    checkout: Path, base_sha: str | None, head_sha: str, *, merge_base: bool = False
+) -> tuple[int, int, int] | None:
+    """Return `(files, added, deleted)` for `base_sha..head_sha`, or `None` on Git failure."""
+    if not base_sha or not head_sha:
+        return None
+    counts = merge_base_diff_counts if merge_base else diff_counts
+    try:
+        return counts(checkout, base_sha, head_sha)
+    except GitError as exc:
+        logger.warning("Could not compute diff %s..%s: %s", base_sha[:12], head_sha[:12], exc)
+        return None
+
+
+def commit_delta(
+    checkout: Path,
+    base_sha: str | None,
+    head_sha: str,
+    *,
+    pr_bases: Sequence[str] | None = None,
+    exclude_shas: Sequence[str] = (),
+    from_pr_base: bool = False,
+) -> tuple[int, tuple[int, int, int] | None, tuple[tuple[str, str], ...]]:
+    """Return `(count, diff_counts, subjects)` for commits in `base_sha..head_sha`."""
+    if not head_sha or not base_sha or base_sha == head_sha:
+        return 0, None, ()
+    try:
+        bases = pr_bases or ()
+        merges = (
+            pr_bases is not None and not from_pr_base and has_merges(checkout, base_sha, head_sha)
+        )
+        if merges and not bases:
+            logger.warning(
+                "Skipping commit delta %s..%s: merges present but no base ref exists locally",
+                base_sha[:12],
+                head_sha[:12],
+            )
+            return 0, None, ()
+        count, subjects = list_commits(
+            checkout,
+            base_sha,
+            head_sha,
+            exclude_refs=set(bases) - {base_sha},
+            exclude_shas=exclude_shas,
+        )
+        if count <= 0:
+            return 0, None, ()
+        diff = None if merges or from_pr_base else safe_diff_counts(checkout, base_sha, head_sha)
+        return count, diff, subjects
+    except GitError as exc:
+        logger.warning(
+            "Could not compute commit delta %s..%s: %s", base_sha[:12], head_sha[:12], exc
+        )
+        return 0, None, ()
 
 
 def require_clean_checkout(checkout: Path) -> None:
