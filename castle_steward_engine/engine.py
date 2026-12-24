@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import sqlite3
 import threading
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
@@ -13,15 +12,14 @@ from pathlib import Path
 from typing import Any, cast
 from uuid import UUID, uuid4
 
-from langgraph.channels.delta import DeltaChannel
-from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.errors import GraphDrained
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.runtime import RunControl
 from langgraph.types import Command, StateSnapshot
-from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
+from pydantic import BaseModel, JsonValue, ValidationError
 
 from castle_steward_engine.agent_layer import AgentLayer, AgentLayerClient
+from castle_steward_engine.checkpoints import CheckpointAdapter, dump_json_state, thread_config
 from castle_steward_engine.errors import (
     EngineError,
     JobBusyError,
@@ -61,8 +59,6 @@ from castle_steward_engine.status import (
     parse_checkpoint_summary,
 )
 from castle_steward_engine.store import (
-    SQLITE_BUSY_TIMEOUT_SECONDS,
-    SQLITE_PRAGMAS,
     JobRecord,
     Store,
     WaitRecord,
@@ -79,7 +75,6 @@ from castle_steward_engine.turns import (
 from castle_steward_engine.waits import CodeDiff, Wait, WaitReply, parse_wait, validate_wait_reply
 from castle_steward_engine.workflow import Workflow, load_workflow, load_workflows
 
-_JSON_ADAPTER: TypeAdapter[Any] = TypeAdapter(Any)
 _STATS_BATCH_SIZE = 200
 logger = logging.getLogger(__name__)
 
@@ -187,28 +182,8 @@ def _to_run_result(status: JobStatus, state: dict[str, JsonValue] | None) -> Run
     return RunResult.model_validate({**dict(status), "state": state})
 
 
-def _dump_json_state(values: Any) -> dict[str, JsonValue] | None:
-    if not values:
-        return None
-    dumped = _JSON_ADAPTER.dump_python(values, mode="json")
-    return dumped if isinstance(dumped, dict) else None
-
-
 def _is_complete(snapshot: StateSnapshot) -> bool:
     return snapshot.created_at is not None and not snapshot.next and not snapshot.interrupts
-
-
-def open_checkpointer_conn(db_path: Path) -> sqlite3.Connection:
-    """Open a dedicated SQLite connection for LangGraph's SqliteSaver."""
-    conn = sqlite3.connect(
-        str(db_path),
-        timeout=SQLITE_BUSY_TIMEOUT_SECONDS,
-        check_same_thread=False,
-        isolation_level="DEFERRED",
-    )
-    for pragma in SQLITE_PRAGMAS:
-        conn.execute(pragma)
-    return conn
 
 
 class Engine:
@@ -231,8 +206,7 @@ class Engine:
         self._installed_version = installed_version
         self._workflows: dict[str, Workflow] = dict(workflows) if workflows is not None else {}
         self._allow_entry_points = workflows is None
-        self._checkpointer_conn = open_checkpointer_conn(self.store.db_path)
-        self._checkpointer = SqliteSaver(self._checkpointer_conn)
+        self._checkpoints = CheckpointAdapter(self.store.db_path)
         self._graphs: dict[str, CompiledStateGraph[Any, RunContext, Any, Any]] = {}
         self._graph_lock = threading.Lock()
 
@@ -241,8 +215,7 @@ class Engine:
         return job.engine_version is None or job.engine_version == self._installed_version
 
     def close(self) -> None:
-        with self._checkpointer.lock:
-            self._checkpointer_conn.close()
+        self._checkpoints.close()
         self.store.close()
 
     def detach(self) -> None:
@@ -274,12 +247,9 @@ class Engine:
         with self._graph_lock:
             graph = self._graphs.get(workflow.name)
             if graph is None:
-                graph = build_state_graph(workflow, self._checkpointer)
+                graph = build_state_graph(workflow, self._checkpoints.saver)
                 self._graphs[workflow.name] = graph
             return graph
-
-    def _thread_config(self, job_id: UUID) -> dict[str, dict[str, str]]:
-        return {"configurable": {"thread_id": str(job_id)}}
 
     def _emit(self, job_id: UUID, event_cls: type[Any], **fields: Any) -> None:
         self.store.append_event(job_id, event_cls, **fields)
@@ -355,7 +325,6 @@ class Engine:
         job_id: UUID,
         workflow: Workflow,
         graph: CompiledStateGraph[Any, RunContext, Any, Any],
-        config: Any,
         chunk: Mapping[str, Any],
     ) -> None:
         next_nodes = list(chunk.get("next") or ())
@@ -366,7 +335,9 @@ class Engine:
             # include completed parallel tasks with empty `{}` updates and omit interrupts on
             # errored tasks. Re-read the live snapshot whenever a chunk has interrupts or errors.
             if _chunk_needs_live_snapshot(chunk):
-                summary = _summarize_checkpoint(workflow, graph.get_state(config), job_id=job_id)
+                summary = _summarize_checkpoint(
+                    workflow, self._checkpoints.get_state(graph, job_id), job_id=job_id
+                )
             else:
                 summary = _summarize_values(
                     workflow,
@@ -406,8 +377,8 @@ class Engine:
                 f"{job.engine_version!r}, running version is {self._installed_version!r}"
             )
         workflow = self._get_workflow(job.workflow)
-        snapshot = self._get_graph(workflow).get_state(cast(Any, self._thread_config(job_id)))
-        return _dump_json_state(snapshot.values)
+        snapshot = self._checkpoints.get_state(self._get_graph(workflow), job_id)
+        return dump_json_state(snapshot.values)
 
     def start(
         self,
@@ -620,67 +591,19 @@ class Engine:
                 return self.inspect(job_id)
 
     def _prune_ended_checkpoints(self, job_id: UUID, snapshot: StateSnapshot | None) -> None:
-        """Delete a newly ended job's LangGraph checkpoints and writes older than its latest one.
-
-        `snapshot` is the latest state the caller already read; pass None to read it here.
-        Every row is kept unless the latest checkpoint loads and no saved checkpoint in the
-        thread records DeltaChannel history, which is rebuilt from ancestor rows.
-        """
-        thread_id = str(job_id)
+        """Delete a newly ended job's older checkpoints through the checkpoint adapter."""
         try:
             job = self.store.get_job(job_id)
             if not self.owns_job_checkpoint(job):
                 logger.warning("Job %s checkpoint cleanup skipped: unowned checkpoint", job_id)
                 return
             graph = self._get_graph(self._get_workflow(job.workflow))
-            if any(isinstance(ch, DeltaChannel) for ch in graph.channels.values()):
-                logger.warning(
-                    "Job %s checkpoint cleanup skipped: workflow %r uses DeltaChannel",
-                    job_id,
-                    job.workflow,
-                )
-                return
-            if snapshot is None:
-                try:
-                    snapshot = graph.get_state(cast(Any, self._thread_config(job_id)))
-                    _dump_json_state(snapshot.values)
-                except Exception as exc:
-                    # Type only: a deserialization error message can quote checkpoint content.
-                    logger.warning(
-                        "Job %s checkpoint cleanup skipped: latest checkpoint unreadable (%s)",
-                        job_id,
-                        type(exc).__name__,
-                    )
-                    return
-            latest_checkpoint_id = snapshot.config["configurable"].get("checkpoint_id")
-            if latest_checkpoint_id is None:
-                return
-            with self._checkpointer.cursor(transaction=False) as cur, self._checkpointer_conn:
-                # The workflow may have changed since these rows were written, so trust the
-                # marker LangGraph saved with them rather than the current channel types.
-                needs_ancestors = cur.execute(
-                    "SELECT 1 FROM checkpoints WHERE thread_id = ? AND json_extract("
-                    "CAST(metadata AS TEXT), '$.counters_since_delta_snapshot') IS NOT NULL "
-                    "LIMIT 1",
-                    (thread_id,),
-                ).fetchone()
-                if needs_ancestors is not None:
-                    logger.warning(
-                        "Job %s checkpoint cleanup skipped: saved DeltaChannel history "
-                        "depends on earlier checkpoints",
-                        job_id,
-                    )
-                    return
-                cur.execute(
-                    "UPDATE checkpoints SET parent_checkpoint_id = NULL "
-                    "WHERE thread_id = ? AND checkpoint_ns = '' AND checkpoint_id = ?",
-                    (thread_id, latest_checkpoint_id),
-                )
-                for table in ("checkpoints", "writes"):
-                    cur.execute(
-                        f"DELETE FROM {table} WHERE thread_id = ? AND checkpoint_id < ?",
-                        (thread_id, latest_checkpoint_id),
-                    )
+            self._checkpoints.prune_ended(
+                graph,
+                job_id=job_id,
+                workflow_name=job.workflow,
+                snapshot=snapshot,
+            )
         except WorkflowNotFoundError as exc:
             logger.warning("Job %s checkpoint cleanup skipped: %s", job_id, exc)
         except Exception:
@@ -737,13 +660,12 @@ class Engine:
         job_id: UUID,
         workflow: Workflow,
         graph: CompiledStateGraph[Any, RunContext, Any, Any],
-        config: Any,
         *,
         drain_reason: str | None,
     ) -> RunResult:
-        post_snapshot = graph.get_state(config)
+        post_snapshot = self._checkpoints.get_state(graph, job_id)
         self._persist_checkpoint_state(job_id, workflow, post_snapshot)
-        state = _dump_json_state(post_snapshot.values)
+        state = dump_json_state(post_snapshot.values)
         if drain_reason == DrainReason.SHUTDOWN:
             self._emit(job_id, JobEvent, type="job_queued")
             return _to_run_result(self._snapshot_status(job_id, running=False), state)
@@ -774,7 +696,6 @@ class Engine:
         job_id: UUID,
         workflow: Workflow,
         graph: CompiledStateGraph[Any, RunContext, Any, Any],
-        config: Any,
         exc: Exception,
     ) -> None:
         error_message = f"{type(exc).__name__}: {exc}"
@@ -799,7 +720,9 @@ class Engine:
         )
         self.store.set_last_error(job_id, error_message)
         try:
-            self._persist_checkpoint_state(job_id, workflow, graph.get_state(config))
+            self._persist_checkpoint_state(
+                job_id, workflow, self._checkpoints.get_state(graph, job_id)
+            )
         except Exception as prune_exc:
             exc.add_note(f"Failed to reconcile post-error state: {prune_exc}")
         try:
@@ -847,18 +770,17 @@ class Engine:
             return self._ended_run_result(job)
         workflow = self._get_workflow(job.workflow)
         graph = self._get_graph(workflow)
-        config = cast(Any, self._thread_config(job_id))
 
         with self.store.job_lock(job_id):
             job = self._require_runnable(job_id)
             if job.ended_at is not None:
                 return self._ended_run_result(job)
 
-            snapshot = graph.get_state(config)
+            snapshot = self._checkpoints.get_state(graph, job_id)
             should_invoke, graph_input = self._plan_run(job, workflow, snapshot)
             if not should_invoke:
                 self._persist_checkpoint_state(job_id, workflow, snapshot)
-                state = _dump_json_state(snapshot.values)
+                state = dump_json_state(snapshot.values)
                 if _is_complete(snapshot):
                     return _to_run_result(self._mark_completed_locked(job_id, snapshot), state)
                 return _to_run_result(self._snapshot_status(job_id, running=False), state)
@@ -885,7 +807,7 @@ class Engine:
                 self._emit(job_id, JobEvent, type="job_started")
                 for chunk in graph.stream(
                     graph_input,
-                    config,
+                    cast(Any, thread_config(job_id)),
                     context=context,
                     durability="sync",
                     control=control,
@@ -893,15 +815,13 @@ class Engine:
                 ):
                     # Queue ownership follows the checkpoint even if the summary fails.
                     self.store.release_completed_step(job_id, [t["id"] for t in chunk["tasks"]])
-                    self._save_streamed_summary(job_id, workflow, graph, config, chunk)
+                    self._save_streamed_summary(job_id, workflow, graph, chunk)
             except GraphDrained as exc:
                 drain_reason = exc.reason
             except Exception as exc:
-                self._record_run_failure(job_id, workflow, graph, config, exc)
+                self._record_run_failure(job_id, workflow, graph, exc)
                 raise
-            return self._finish_run_locked(
-                job_id, workflow, graph, config, drain_reason=drain_reason
-            )
+            return self._finish_run_locked(job_id, workflow, graph, drain_reason=drain_reason)
 
     def events(
         self,
@@ -972,34 +892,13 @@ class Engine:
                 workflow = self._get_workflow(job.workflow)
                 workflow.input.model_validate_json(job.input_json)
                 graph = self._get_graph(workflow)
-                config = cast(Any, self._thread_config(job.job_id))
                 missing_nodes: set[str] = set()
                 for wait_row in self.store.list_unanswered_waits(job.job_id):
                     parse_wait(wait_row.wait_json)
                     if wait_row.node not in workflow.graph.nodes:
                         missing_nodes.add(wait_row.node)
-                # Use the graph's allowlisted checkpointer so strict msgpack deserializes cleanly.
-                saved = graph._state_checkpointer(config).get_tuple(config)
-                stale_fields: list[str] = []
-                if saved is not None:
-                    snapshot = graph.get_state(config)
-                    workflow.state.model_validate(snapshot.values)
-                    values = saved.checkpoint.get("channel_values", {})
-                    pending = {
-                        key.removeprefix("branch:to:")
-                        for key in values
-                        if key.startswith("branch:to:")
-                    }
-                    pending |= {
-                        node
-                        for send in values.get("__pregel_tasks", ())
-                        if isinstance(node := getattr(send, "node", None), str)
-                    }
-                    missing_nodes |= pending - set(workflow.graph.nodes)
-                    stale_fields = sorted(
-                        {key for key in values if not key.startswith(("__", "branch:"))}
-                        - set(workflow.state.model_fields)
-                    )
+                inspection = self._checkpoints.inspect_active(graph, workflow, job.job_id)
+                missing_nodes |= inspection.missing_nodes
                 if missing_nodes:
                     issues.append(
                         CompatibilityIssue(
@@ -1008,12 +907,15 @@ class Engine:
                             reason=f"Missing node(s) in workflow graph: {sorted(missing_nodes)}",
                         )
                     )
-                if stale_fields:
+                if inspection.stale_fields:
                     issues.append(
                         CompatibilityIssue(
                             job_id=job.job_id,
                             workflow=job.workflow,
-                            reason=f"Stale state field(s) missing from model: {stale_fields}",
+                            reason=(
+                                "Stale state field(s) missing from model: "
+                                f"{list(inspection.stale_fields)}"
+                            ),
                         )
                     )
             except Exception as exc:

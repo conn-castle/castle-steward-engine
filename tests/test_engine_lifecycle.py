@@ -195,6 +195,17 @@ def test_ended_job_keeps_checkpoints_it_cannot_prove_obsolete(tmp_path: Path) ->
     with _engine(delta) as engine:
         state = engine.read_checkpoint_state(job_id)
         assert state is not None and state["items"] == ["kept-value"]
+    # Live DeltaChannel workflow also skips pruning on end even without delta-counter metadata.
+    delta_snap = Annotated[
+        list[str],
+        DeltaChannel(lambda old, new: old + [x for w in new for x in w], snapshot_frequency=1),
+    ]
+    with _engine(delta_snap) as engine:
+        live_id = engine.start("w", {}).job_id
+        live_wait = engine.run(live_id).pending_waits[0].wait_id
+        engine.reply(live_id, live_wait, {"answers": [{"text": "yes"}]})
+        assert engine.run(live_id).phase == "completed"
+        assert len(_checkpoint_rows(engine, live_id)[0]) > 1
 
 
 def test_pause_cancels_active_turn_guards_resume_while_pausing_and_retries_attempt_plus_one(

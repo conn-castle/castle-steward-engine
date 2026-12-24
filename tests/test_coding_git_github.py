@@ -630,6 +630,7 @@ def test_pre_upgrade_diff_stats_checkpoint_deserializes_under_strict_msgpack() -
     from langgraph.checkpoint.sqlite import SqliteSaver
 
     from castle_steward_engine import load_workflows
+    from castle_steward_engine.checkpoints import graph_checkpointer
     from castle_steward_engine.graph_builder import build_state_graph
 
     old_payload = ormsgpack.packb(
@@ -650,9 +651,9 @@ def test_pre_upgrade_diff_stats_checkpoint_deserializes_under_strict_msgpack() -
     conn = sqlite3.connect(":memory:")
     try:
         saver = SqliteSaver(conn)
-        for name, wf in sorted(load_workflows().items()):
+        for _name, wf in sorted(load_workflows().items()):
             graph = build_state_graph(wf, checkpointer=saver)
-            cp = graph._state_checkpointer({"configurable": {"thread_id": name}})
+            cp = graph_checkpointer(graph)
             decoded = cp.serde.loads_typed(("msgpack", old_payload))
             assert decoded["final_diff"] == github.DiffStats(files=2, added=10, deleted=3)
             assert isinstance(decoded["final_diff"], github.DiffStats)
