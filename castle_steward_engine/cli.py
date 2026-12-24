@@ -266,7 +266,6 @@ def _run_install_command(args: argparse.Namespace) -> tuple[str, int] | None:
             version=engine_version(),
             schema_epoch=SCHEMA_EPOCH,
             install_root=str(root) if root is not None else None,
-            extra_wheel_pinning=True,
         )
         return info.model_dump_json(indent=2), 0
     if args.command == "install-launcher":

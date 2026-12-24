@@ -10,7 +10,7 @@ from enum import StrEnum
 from importlib.metadata import EntryPoint, entry_points
 from pathlib import Path
 from types import MappingProxyType
-from typing import Annotated, Any, Final, Literal, Self, TypeVar, overload
+from typing import Annotated, Any, Final, Literal, Protocol, Self, TypeVar, overload
 from uuid import UUID
 
 from pydantic import (
@@ -349,48 +349,31 @@ class QuotaSnapshot(BaseModel):
         )
 
 
-@dataclass(frozen=True)
-class JobInfo:
+class JobInfo(Protocol):
     """Read-only job metadata and host capabilities passed to step nodes."""
 
-    job_id: UUID
-    artifacts_dir: Path
-    _inspect_fn: Callable[[Path], AgentLayerInspect] = field(repr=False, compare=False)
-    _options_fn: Callable[[Path | None], DispatchOptions] = field(repr=False, compare=False)
-    _quota_fn: Callable[[Path | None], QuotaSnapshot] = field(repr=False, compare=False)
-    _check_stop_fn: Callable[[], None] = field(repr=False, compare=False)
-    _warn_fn: Callable[[str, str, str | None, Mapping[str, JsonValue] | None], None] = field(
-        repr=False, compare=False
-    )
-    _claim_target_fn: Callable[[Path], None] = field(repr=False, compare=False)
-    _claimed_target_fn: Callable[[], Path | None] = field(repr=False, compare=False)
-    _sync_worktree_fn: Callable[[Path], None] = field(repr=False, compare=False)
-    _failed_agents_since_resume_fn: Callable[[str], frozenset[str]] = field(
-        repr=False, compare=False
-    )
+    @property
+    def job_id(self) -> UUID: ...
 
-    # Original start time of the serialized step, including on replay.
-    step_started_at: datetime | None = None
+    @property
+    def artifacts_dir(self) -> Path: ...
 
-    def agent_layer_inspect(self, workdir: Path) -> AgentLayerInspect:
-        """Inspect Agent Layer configuration in the given checkout."""
-        return self._inspect_fn(workdir)
+    @property
+    def step_started_at(self) -> datetime | None:
+        """Original start time of the serialized step, including on replay."""
+        ...
 
-    def dispatch_options(self, workdir: Path | None = None) -> DispatchOptions:
-        """Discover all providers and dispatch prerequisites for this checkout."""
-        return self._options_fn(workdir)
+    def agent_layer_inspect(self, workdir: Path) -> AgentLayerInspect: ...
+
+    def dispatch_options(self, workdir: Path | None = None) -> DispatchOptions: ...
 
     def available_agents(self, workdir: Path | None = None) -> dict[str, AvailableAgent]:
         """Return available agents reported by Agent Layer for `workdir`."""
         return self.dispatch_options(workdir).available_agents()
 
-    def agent_quota(self, workdir: Path | None = None) -> QuotaSnapshot:
-        """Return current agent quota telemetry reported by Agent Layer for `workdir`."""
-        return self._quota_fn(workdir)
+    def agent_quota(self, workdir: Path | None = None) -> QuotaSnapshot: ...
 
-    def check_stop(self) -> None:
-        """Raise cooperatively to stop the step if a stop has been requested."""
-        self._check_stop_fn()
+    def check_stop(self) -> None: ...
 
     def warn(
         self,
@@ -399,25 +382,15 @@ class JobInfo:
         *,
         provider: str | None = None,
         details: Mapping[str, JsonValue] | None = None,
-    ) -> None:
-        """Record a non-fatal structured warning event for this job."""
-        self._warn_fn(code, message, provider, details)
+    ) -> None: ...
 
-    def claim_target_path(self, path: Path) -> None:
-        """Atomically update display `target_path` and exclusively claim `lock_path`."""
-        self._claim_target_fn(path)
+    def claim_target_path(self, path: Path) -> None: ...
 
-    def claimed_target_path(self) -> Path | None:
-        """Return the checkout path currently claimed by this job, if any."""
-        return self._claimed_target_fn()
+    def claimed_target_path(self) -> Path | None: ...
 
-    def sync_worktree_if_unsynced(self, workdir: Path) -> None:
-        """Run Agent Layer's initial sync for `workdir` if needed."""
-        self._sync_worktree_fn(workdir)
+    def sync_worktree_if_unsynced(self, workdir: Path) -> None: ...
 
-    def failed_agents_since_resume(self, node: str) -> frozenset[str]:
-        """Return agents whose `node` turns failed or were cancelled since the last resume."""
-        return self._failed_agents_since_resume_fn(node)
+    def failed_agents_since_resume(self, node: str) -> frozenset[str]: ...
 
 
 @dataclass(frozen=True)

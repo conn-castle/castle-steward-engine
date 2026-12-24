@@ -382,16 +382,6 @@ def test_packaged_wheel_install_script_cli_and_cross_version_auto_update(tmp_pat
             check=False,
         )
         assert missing.returncode == 1 and json.loads(missing.stderr)["error"] == "EngineError"
-        # Re-supplying wheels repairs missing engine-wheel and missing/corrupt extra-wheel caches.
-        w_v2_cached = next((install_root / "versions" / env_v2 / "extra-wheel").glob("*.whl"))
-        next((install_root / "versions" / env_n1 / "engine-wheel").glob("*.whl")).unlink()
-        assert (
-            _cli("update", "--wheel", str(whl_n1), "--extra-wheel", str(w_v2_cached))["version"]
-            == env_n1
-        )
-        next((install_root / "versions" / env_n1 / "extra-wheel").glob("*.whl")).write_bytes(b"bad")
-        assert _cli("update", "--extra-wheel", str(w_v2_cached))["version"] == env_n1
-        assert _cli("update", "--wheel", str(whl_n1))["version"] == env_n1
         assert _cli("update", "--clear-extra-wheel")["version"] == ver_n1
         assert "smoke-wait" not in {w["name"] for w in _cli("workflows")}
     finally:

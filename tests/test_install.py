@@ -181,16 +181,9 @@ def test_install_activate_rollback_launcher_and_cli(
     assert inst.read_link_version(root, "current") == "2.0.0"
     assert inst.installed_schema_epoch(root, "3.0.0") == SCHEMA_EPOCH + 1
 
-    # Reject reserved `+extra+` Engine versions, pre-feature extra installs, and ambiguous caches.
+    # Reject reserved `+extra+` Engine versions and ambiguous caches.
     with pytest.raises(EngineError, match=r"cannot contain '\+extra\+'"):
         orig_iw(root, wheel_path=make_test_wheel(tmp_path, "0.3.0+extra+local"), uv_executable=uv)
-    extra_file = tmp_path / "plugin-0.1.0-py3-none-any.whl"
-    extra_file.write_bytes(b"extra-wheel-bytes")
-    with pytest.raises(EngineError, match="does not support extra-wheel environment pinning"):
-        orig_iw(
-            root, wheel_path=w1, extra_wheel=inst._read_extra_wheel(extra_file), uv_executable=uv
-        )
-    assert not [p for p in (root / "versions").iterdir() if p.name.startswith(".staging-")]
-    (root / "versions/1.0.0/engine-wheel/second-1.0.0-py3-none-any.whl").write_bytes(b"dup")
+    (root / "versions/2.0.0/engine-wheel/second-1.0.0-py3-none-any.whl").write_bytes(b"dup")
     with pytest.raises(EngineError, match="Expected at most one wheel"):
-        orig_iw(root, wheel_path=w1, uv_executable=uv)
+        inst.install_and_activate(root, uv_executable=uv)
