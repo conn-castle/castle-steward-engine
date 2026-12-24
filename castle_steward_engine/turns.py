@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import subprocess
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -597,14 +598,12 @@ def _prepare_reserved_turn(
     al_invocation_id: str,
     created_at: str | None = None,
 ) -> TurnRecord:
-    expects_tool, expects_check = expected_turn_outcome(node)
     _, prompt_path = session_dir.prepare_turn(
         turn_key=turn_key,
         attempt=attempt,
-        expects_tool=expects_tool,
-        expects_check=expects_check,
         context=turn.context,
         prompt=prompt,
+        activate=False,
     )
     return TurnRecord(
         job_id=context.job_id,
@@ -640,36 +639,47 @@ def _reserve_new_session(
         )
     assert turn.workdir is not None
     store = context.store
-    reservation = context.agent_layer.reserve_start(turn.workdir)
     session_id = str(uuid4())
     session_dir = SessionDir(store.session_dir(session_id))
-    session_dir.init(workflow=context.workflow.name, role=node.role.name)
-    now = utc_now()
-    session = SessionRecord(
-        job_id=context.job_id,
-        session_name=turn.session,
-        session_id=session_id,
-        role_name=node.role.name,
-        al_handle=reservation.handle,
-        agent_json=SessionRecord.encode_agent(turn.agent, turn.sandbox),
-        workdir=str(turn.workdir),
-        allowed_skills_json=SessionRecord.encode_allowed_skills(turn.allowed_skills),
-        created_at=now,
-    )
-    turn_record = _prepare_reserved_turn(
-        context,
-        node,
-        turn,
-        session_dir=session_dir,
-        turn_key=turn_key,
-        turn_index=turn_index,
-        attempt=1,
-        prompt=prompt,
-        al_handle=reservation.handle,
-        al_invocation_id=reservation.invocation_id,
-        created_at=now,
-    )
-    store.create_session_and_turn(session, turn_record)
+    reservation = context.agent_layer.reserve_start(turn.workdir)
+    try:
+        session_dir.init(workflow=context.workflow.name, role=node.role.name)
+        now = utc_now()
+        session = SessionRecord(
+            job_id=context.job_id,
+            session_name=turn.session,
+            session_id=session_id,
+            role_name=node.role.name,
+            al_handle=reservation.handle,
+            agent_json=SessionRecord.encode_agent(turn.agent, turn.sandbox),
+            workdir=str(turn.workdir),
+            allowed_skills_json=SessionRecord.encode_allowed_skills(turn.allowed_skills),
+            created_at=now,
+        )
+        turn_record = _prepare_reserved_turn(
+            context,
+            node,
+            turn,
+            session_dir=session_dir,
+            turn_key=turn_key,
+            turn_index=turn_index,
+            attempt=1,
+            prompt=prompt,
+            al_handle=reservation.handle,
+            al_invocation_id=reservation.invocation_id,
+            created_at=now,
+        )
+        store.create_session_and_turn(session, turn_record)
+    except Exception:
+        shutil.rmtree(session_dir.path, ignore_errors=True)
+        cancel_untracked_reservation(
+            context.agent_layer,
+            turn.workdir,
+            reservation.invocation_id,
+            job_id=context.job_id,
+            session_name=turn.session,
+        )
+        raise
     return session, turn_record
 
 
@@ -707,25 +717,35 @@ def _reserve_existing_session(
             raise
         reservation = agent_layer.reserve_start(session.workdir_path)
         replaced_handle = True
-    session_dir = SessionDir(store.session_dir(session.session_id))
-    turn_record = _prepare_reserved_turn(
-        context,
-        node,
-        turn,
-        session_dir=session_dir,
-        turn_key=turn_key,
-        turn_index=turn_index,
-        attempt=attempt,
-        prompt=turn_prompt,
-        al_handle=reservation.handle,
-        al_invocation_id=reservation.invocation_id,
-    )
-    if replaced_handle:
-        updated_session = store.update_session_handle_and_create_turn(
-            context.job_id, turn.session, reservation.handle, turn_record
+    try:
+        session_dir = SessionDir(store.session_dir(session.session_id))
+        turn_record = _prepare_reserved_turn(
+            context,
+            node,
+            turn,
+            session_dir=session_dir,
+            turn_key=turn_key,
+            turn_index=turn_index,
+            attempt=attempt,
+            prompt=turn_prompt,
+            al_handle=reservation.handle,
+            al_invocation_id=reservation.invocation_id,
         )
-        return updated_session, turn_record
-    store.create_turn(turn_record)
+        if replaced_handle:
+            updated_session = store.update_session_handle_and_create_turn(
+                context.job_id, turn.session, reservation.handle, turn_record
+            )
+            return updated_session, turn_record
+        store.create_turn(turn_record)
+    except Exception:
+        cancel_untracked_reservation(
+            agent_layer,
+            session.workdir_path,
+            reservation.invocation_id,
+            job_id=context.job_id,
+            session_name=turn.session,
+        )
+        raise
     return session, turn_record
 
 
@@ -890,16 +910,27 @@ def _cancel_and_drain(
 def _launch_turn_invocation(
     context: RunContext,
     node: AgentNode,
+    turn: Turn,
     session: SessionRecord,
     turn_record: TurnRecord,
 ) -> DispatchResult:
     store = context.store
     agent_layer = context.agent_layer
+    session_dir = SessionDir(store.session_dir(session.session_id))
+    expects_tool, expects_check = expected_turn_outcome(node)
+    session_dir.activate_turn(
+        turn_key=turn_record.turn_key,
+        attempt=turn_record.attempt,
+        expects_tool=expects_tool,
+        expects_check=expects_check,
+        context=turn.context,
+        turn_dir=turn_record.prompt_file.parent,
+    )
     try:
         if store.is_initial_session_turn(
             context.job_id, turn_record.al_handle, turn_record.turn_key, turn_record.attempt
         ):
-            mcp_config = SessionDir(store.session_dir(session.session_id)).write_mcp_config()
+            mcp_config = session_dir.write_mcp_config()
             sandbox = session.sandbox
             start = partial(
                 agent_layer.start,
@@ -981,15 +1012,6 @@ def execute_turn(
     if latest_turn is not None and latest_turn.status == TurnStatus.RESERVED:
         session = require_session(store, job_id, turn.session, turn_key)
         turn_record = latest_turn
-        expects_tool, expects_check = expected_turn_outcome(node)
-        SessionDir(store.session_dir(session.session_id)).activate_turn(
-            turn_key=turn_key,
-            attempt=turn_record.attempt,
-            expects_tool=expects_tool,
-            expects_check=expects_check,
-            context=turn.context,
-            turn_dir=turn_record.prompt_file.parent,
-        )
     elif latest_turn is None or latest_turn.status in (TurnStatus.FAILED, TurnStatus.CANCELLED):
         session, turn_record = _reserve_turn(
             context,
@@ -1007,7 +1029,7 @@ def execute_turn(
     _claim_before_launch(context, session, node.name, turn_record, newly_reserved=newly_reserved)
 
     try:
-        invocation = _launch_turn_invocation(context, node, session, turn_record)
+        invocation = _launch_turn_invocation(context, node, turn, session, turn_record)
     except AgentLayerError as exc:
         if newly_reserved or exc.returncode != EXIT_RESERVATION_EXPIRED:
             raise
@@ -1034,7 +1056,7 @@ def execute_turn(
             latest_turn=expired_turn,
         )
         _claim_before_launch(context, session, node.name, turn_record, newly_reserved=True)
-        invocation = _launch_turn_invocation(context, node, session, turn_record)
+        invocation = _launch_turn_invocation(context, node, turn, session, turn_record)
     running = store.mark_turn_running(
         job_id,
         turn_record.turn_key,
