@@ -86,7 +86,9 @@ def test_install_activate_rollback_launcher_and_cli(
     )
 
     assert cli_main(["version"]) == 0
-    assert json.loads(capsys.readouterr().out)["schema_epoch"] == SCHEMA_EPOCH
+    version = json.loads(capsys.readouterr().out)
+    assert version["schema_epoch"] == SCHEMA_EPOCH
+    assert version["extra_wheel_pinning"] is True
     assert cli_main(["install-launcher"]) == 0
     launcher = Path(json.loads(capsys.readouterr().out)["launcher"])
     assert launcher == home / ".local/bin/stew-engine"

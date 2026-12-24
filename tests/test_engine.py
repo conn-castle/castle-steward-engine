@@ -1430,7 +1430,11 @@ def test_quota_warnings_follow_provider_state_across_steps_and_resume(tmp_path: 
         ("regressed", timed_out, blocked, ("claude", "grok")),
     ]
 
+    jobs: set[JobInfo] = set()
+
     def probe(_state: DemoState, info: JobInfo) -> dict[str, Any]:
+        assert isinstance(info, JobInfo)
+        jobs.add(info)
         info.agent_quota()
         return {}
 
@@ -1451,6 +1455,7 @@ def test_quota_warnings_follow_provider_state_across_steps_and_resume(tmp_path: 
         jid = eng.start("demo", {"items": ["a"]}).job_id
         waiting = eng.run(jid)
         assert waiting.phase == "waiting" and waiting.warning_count == 3
+        assert len(jobs) == 1
         assert eng.pause(jid).phase == "paused"
     with Engine(
         state_dir=tmp_path, agent_layer=agent_layer, workflows=workflows, create=False
