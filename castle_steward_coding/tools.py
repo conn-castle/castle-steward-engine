@@ -23,7 +23,7 @@ from pydantic import (
     model_validator,
 )
 
-from castle_steward_coding.github import verify_commit_lineage
+from castle_steward_coding.git_ops import verify_commit_lineage
 from castle_steward_coding.routing import Difficulty
 from castle_steward_coding.worktree import (
     require_distinct_branch,

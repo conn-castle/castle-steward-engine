@@ -55,6 +55,10 @@ def test_workflow_sdk_only_imports_stdlib_and_pydantic() -> None:
     for filename, allowed_mods in (
         ("errors.py", set[str]()),
         (
+            "retry.py",
+            {"castle_steward_engine.errors", "castle_steward_engine.workflow"},
+        ),
+        (
             "routing.py",
             {"castle_steward_engine.waits", "castle_steward_engine.workflow"},
         ),
@@ -117,33 +121,67 @@ def test_daemon_callers_route_through_supervisor_and_engine() -> None:
 
 
 def test_coding_import_boundaries() -> None:
+    import castle_steward_engine
+
     coding_files = sorted(CODING_DIR.rglob("*.py"))
-    assert CODING_DIR / "models.py" in coding_files
-    assert CODING_DIR / "routing.py" in coding_files
-    assert CODING_DIR / "tools.py" in coding_files
-    assert CODING_DIR / "waits.py" in coding_files
-    assert CODING_DIR / "prompt_templates.py" in coding_files
+    for module in (
+        "git_ops",
+        "github_client",
+        "models",
+        "routing",
+        "tools",
+        "waits",
+        "prompt_templates",
+    ):
+        assert CODING_DIR / f"{module}.py" in coding_files
     tpl_tree = ast.parse((CODING_DIR / "prompt_templates.py").read_text(encoding="utf-8"))
     for node in ast.walk(tpl_tree):
         assert not isinstance(
             node, (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
         ), f"prompt_templates.py must contain only pure text constants, found {type(node).__name__}"
     allowed = {"jinja2", "pydantic", "pydantic_settings", "castle_steward_coding"}
+    git_layers = {"git_ops", "github_client", "github", "ship", "worktree"}
+    blocked = {
+        "_git_cli": git_layers,
+        "git_ops": git_layers - {"git_ops"},
+        "github_client": git_layers - {"github_client"},
+        "ship": {"github_client"},
+        **{name: {"github", "github_client"} for name in ("review", "tools", "single_agent")},
+    }
     for path in coding_files:
-        for level, mod in _imports(path):
-            assert level <= 1, f"{path} has escaping relative import level={level}"
-            if level == 1:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        engine_aliases: set[str] = set()
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.Import, ast.ImportFrom)):
                 continue
-            top = mod.split(".")[0]
-            assert top not in {"langgraph", "sqlalchemy", "sqlmodel", "alembic"}, (
-                f"{path} must not import {mod}"
-            )
-            if top == "castle_steward_engine":
-                assert mod == "castle_steward_engine", (
-                    f"{path} must import only top-level castle_steward_engine, not {mod}"
-                )
-            else:
-                assert top in STDLIB or top in allowed, f"{path} unexpected import: {mod}"
+            for alias in node.names:
+                mod = alias.name
+                if isinstance(node, ast.ImportFrom):
+                    assert node.level <= 1, f"{path} has escaping relative import"
+                    mod = node.module or ""
+                    if node.level:
+                        mod = f"castle_steward_coding.{mod}"
+                top, _, sub = mod.partition(".")
+                if top == "castle_steward_engine":
+                    assert not sub, f"{path} must import only top-level {top}, not {mod}"
+                    if isinstance(node, ast.ImportFrom):
+                        assert not alias.name.startswith("_"), (path, alias.name)
+                        assert alias.name in castle_steward_engine.__all__, (path, alias.name)
+                    engine_aliases.add(alias.asname or alias.name)
+                else:
+                    assert top in STDLIB or top in allowed, f"{path} unexpected import: {mod}"
+                    if top == "castle_steward_coding":
+                        sibling = (sub or alias.name).split(".")[0]
+                        assert sibling not in blocked.get(path.stem, set()), (path, sibling)
+                    if path.stem == "github":
+                        assert top != "subprocess", path
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id in engine_aliases
+            ):
+                assert not node.attr.startswith("_"), (path, ast.unparse(node))
 
 
 def test_prompt_template_context_matches_render_calls() -> None:
@@ -186,6 +224,8 @@ def test_lazy_top_level_and_mcp_never_load_langgraph_sqlite_or_testing() -> None
         "assert castle_steward_engine.NonBlankStr is castle_steward_engine.waits.NonBlankStr; "
         "assert castle_steward_engine.Wait is castle_steward_engine.waits.Wait; "
         "assert castle_steward_engine.RunEvent is castle_steward_engine.events.RunEvent; "
+        "assert castle_steward_engine.retry.DEFAULT_ATTEMPTS > 0; "
+        "assert issubclass(castle_steward_engine.TransientExternalError, RuntimeError); "
         "assert 'castle_steward_coding' not in sys.modules; "
         "assert [castle_steward_engine.load_workflow(n).name for n in "
         "('code-and-ship', 'code', 'ship', 'single-agent-code')] == "

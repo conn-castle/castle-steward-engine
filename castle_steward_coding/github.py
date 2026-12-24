@@ -1,34 +1,27 @@
-"""Git lineage verification (`git -C`) and `gh` CLI PR readiness/merge."""
+"""PR domain models and readiness, comment/reply, base-update, and merge orchestration.
+
+GitHub CLI/API failures raise `GitHubError`; local Git operations raise `git_ops.GitError`.
+"""
 
 from __future__ import annotations
 
 import hashlib
 import logging
-import os
-import re
-import subprocess
 import time
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Annotated, Any, Literal
-from urllib.parse import quote
-from uuid import uuid4
+from typing import Annotated, Literal
+from uuid import UUID, uuid4
 
-from pydantic import (
-    AliasPath,
-    BaseModel,
-    BeforeValidator,
-    ConfigDict,
-    Field,
-    StrictBool,
-    StrictInt,
-    StringConstraints,
-    TypeAdapter,
-    ValidationError,
-    field_validator,
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StringConstraints
+
+from castle_steward_coding import git_ops, github_client
+from castle_steward_coding._git_cli import (
+    COMMAND_TIMEOUT_SECONDS,
+    GitHubError,
+    TransientGitHubError,
 )
-
-from castle_steward_engine import NonBlankStr, _retry
+from castle_steward_engine import NonBlankStr, retry
 
 logger = logging.getLogger(__name__)
 
@@ -36,81 +29,13 @@ MergeMethod = Literal["squash", "merge", "rebase"]
 MergeMethodPreference = Literal["auto", "squash", "merge", "rebase"]
 PrCommentKind = Literal["thread", "review", "comment"]
 _NonEmptyStr = Annotated[str, StringConstraints(min_length=1)]
-SHORT_SHA_LENGTH = 12
-_REPO_LOCAL_GIT_ENV = frozenset(
-    {
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_COMMON_DIR",
-        "GIT_PREFIX",
-        "GIT_SUPER_PREFIX",
-        "GIT_QUARANTINE_PATH",
-    }
-)
+
 # GitHub GraphQL CheckStatusState (REQUESTED/QUEUED/IN_PROGRESS/WAITING/PENDING vs COMPLETED)
 # and MergeStateStatus (BLOCKED/UNSTABLE/UNKNOWN remain transient while checks are still pending).
 _PENDING_STATUSES = frozenset({"IN_PROGRESS", "QUEUED", "PENDING", "WAITING", "REQUESTED"})
 _PENDING_MERGE_STATES = frozenset({"BLOCKED", "UNSTABLE", "UNKNOWN"})
-# Bound individual subprocess attempts.
-_COMMAND_TIMEOUT_SECONDS = 60.0
 _CHECK_REGISTRATION_SECONDS = 30.0
 _IDLE_PENDING_STATUS_SECONDS = 60.0
-_HTTP_STATUS = re.compile(
-    r"(?:\bHTTP(?:/[\d.]+)?[ :]+|\breturned error: |\bstatus code: )([45]\d\d)\b",
-    re.IGNORECASE,
-)
-_NETWORK_ERROR = re.compile(
-    r"\b(?:could not resolve (?:host(?:name)?|proxy)|no such host|"
-    r"temporary failure in name resolution|"
-    r"failed to connect|couldn't connect to server|connection (?:reset|refused|timed out|closed)|"
-    r"connection to [^\n]* timed out|network is unreachable|no route to host|"
-    r"i/o timeout|operation timed out|context deadline exceeded|tls handshake timeout|"
-    r"tls connection was non-properly terminated|tls: bad record mac|"
-    r"unexpected disconnect|remote end hung up unexpectedly|early EOF|unexpected EOF|"
-    r"broken pipe|curl (?:5|6|7|18|28|52|55|56|92)\b|"
-    r"http/2 stream .* was not closed cleanly)\b",
-    re.IGNORECASE,
-)
-# GitHub's REST API and gh pr view do not expose thread resolution or outdated status.
-_PR_THREADS_QUERY = """query($owner: String!, $repo: String!, $pr: Int!, $endCursor: String) {
-  repository(owner: $owner, name: $repo) {
-    pullRequest(number: $pr) {
-      reviewThreads(first: 100, after: $endCursor) {
-        pageInfo { hasNextPage endCursor }
-        nodes {
-          isResolved
-          isOutdated
-          path
-          line
-          originalLine
-          comments(first: 100) {
-            pageInfo { hasNextPage }
-            nodes {
-              fullDatabaseId
-              author { login }
-              body
-              url
-              createdAt
-              updatedAt
-            }
-          }
-        }
-      }
-    }
-  }
-}"""
-
-
-def short_sha(sha: str) -> str:
-    """Return a shortened Git commit SHA prefix for human-facing display."""
-    return sha[:SHORT_SHA_LENGTH]
-
-
-class GitHubError(RuntimeError):
-    """Raised when a git or `gh` CLI operation fails unexpectedly."""
 
 
 class BranchUpdateRejected(GitHubError):
@@ -128,212 +53,25 @@ class BranchChangedError(GitHubError):
         )
 
 
-class _TransientGitHubError(GitHubError, _retry.TransientExternalError):
-    """A temporary failure contacting a Git remote or GitHub."""
+# Kept in `github` so pre-upgrade checkpoints preserve its strict-msgpack module path.
+class DiffStats(BaseModel):
+    """Size of a Git diff."""
 
+    model_config = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
 
-def _coerce_positive_int(raw: Any) -> int:
-    """Validate a positive int or ASCII-digit BigInt string (e.g. GraphQL fullDatabaseId)."""
-    if type(raw) is int and raw > 0:
-        return raw
-    if type(raw) is str and raw.isascii() and raw.isdigit() and (val := int(raw)) > 0:
-        return val
-    raise ValueError(f"Expected positive integer, got {raw!r}")
+    files: StrictInt = Field(ge=0)
+    added: StrictInt = Field(ge=0)
+    deleted: StrictInt = Field(ge=0)
 
-
-_PositiveId = Annotated[StrictInt, BeforeValidator(_coerce_positive_int)]
-
-
-class _WireModel(BaseModel):
-    model_config = ConfigDict(extra="ignore", frozen=True)
-
-
-class _Actor(_WireModel):
-    login: str | None = None
-
-
-class _CommitRef(_WireModel):
-    oid: str | None = None
-
-
-class _RollupItem(_WireModel):
-    name: str | None = None
-    context: str | None = None
-    status: str | None = None
-    conclusion: str | None = None
-    state: str | None = None
-
-
-class _RequiredCheck(_WireModel):
-    name: str
-    state: str
-    bucket: str
-
-
-class _PrView(_WireModel):
-    number: StrictInt = Field(gt=0)
-    title: str | None = None
-    url: NonBlankStr
-    state: str | None = None
-    isDraft: StrictBool
-    mergeStateStatus: str | None = None
-    headRefOid: str | None = None
-    headRefName: str | None = None
-    baseRefName: NonBlankStr
-    baseRefOid: str | None = None
-    reviewDecision: str | None = None
-    mergeable: str | None = None
-    statusCheckRollup: tuple[_RollupItem, ...] | None = None
-    mergeCommit: _CommitRef | None = None
-
-    @field_validator("baseRefOid")
     @classmethod
-    def normalize_base_oid(cls, oid: str | None) -> str | None:
-        if not oid:
-            return None
-        if len(oid) not in (40, 64) or not re.fullmatch(r"[0-9a-fA-F]+", oid):
-            logger.warning("Ignoring invalid PR base object ID")
-            return None
-        return oid.lower()
+    def from_counts(cls, counts: tuple[int, int, int]) -> DiffStats:
+        files, added, deleted = counts
+        return cls(files=files, added=added, deleted=deleted)
 
+    # A plain property: checkpoints round-trip `model_dump()` through `extra="forbid"`.
     @property
-    def merge_commit_sha(self) -> str | None:
-        oid = (self.mergeCommit.oid or "").strip() if self.mergeCommit else ""
-        return oid or None
-
-
-class _PullRequestMergeDetails(_WireModel):
-    """Validate the GitHub response fields used to verify a merge and report PR stats."""
-
-    is_merged: StrictBool = Field(validation_alias="merged")
-    head_sha: NonBlankStr = Field(validation_alias=AliasPath("head", "sha"))
-    merge_commit_sha: NonBlankStr | None = None
-    files_changed: StrictInt = Field(ge=0, validation_alias="changed_files")
-    lines_added: StrictInt = Field(ge=0, validation_alias="additions")
-    lines_deleted: StrictInt = Field(ge=0, validation_alias="deletions")
-    commit_count: StrictInt = Field(ge=0, validation_alias="commits")
-
-
-class _PageInfo(_WireModel):
-    hasNextPage: StrictBool
-
-
-class _ThreadComment(_WireModel):
-    fullDatabaseId: _PositiveId
-    author: _Actor | None = None
-    body: str | None = None
-    url: str | None = None
-    createdAt: NonBlankStr
-    updatedAt: str | None = None
-
-
-class _ThreadComments(_WireModel):
-    pageInfo: _PageInfo
-    nodes: tuple[_ThreadComment, ...]
-
-
-class _ReviewThread(_WireModel):
-    isResolved: StrictBool
-    isOutdated: StrictBool
-    path: str | None = None
-    line: StrictInt | None = None
-    originalLine: StrictInt | None = None
-    comments: _ThreadComments
-
-
-class _ReviewThreadConnection(_WireModel):
-    nodes: tuple[_ReviewThread, ...]
-
-
-class _GraphQlPullRequest(_WireModel):
-    reviewThreads: _ReviewThreadConnection | None = None
-
-
-class _GraphQlRepository(_WireModel):
-    pullRequest: _GraphQlPullRequest | None = None
-
-
-class _GraphQlData(_WireModel):
-    repository: _GraphQlRepository | None = None
-
-
-class _GraphQlPage(_WireModel):
-    data: _GraphQlData | None = None
-    errors: list[Any] | None = None
-
-
-class _RestReview(_WireModel):
-    id: _PositiveId
-    state: str | None = None
-    submitted_at: str | None = None
-    body: str | None = None
-    html_url: str | None = None
-    user: _Actor | None = None
-
-
-class _RestIssueComment(_WireModel):
-    id: _PositiveId
-    body: str | None = None
-    updated_at: str | None = None
-    created_at: NonBlankStr
-    html_url: str | None = None
-    user: _Actor | None = None
-
-
-class _ReplyPayload(_WireModel):
-    id: _PositiveId
-
-
-class _RestReply(_ReplyPayload):
-    body: str | None = None
-    in_reply_to_id: _PositiveId | None = None
-    user: _Actor | None = None
-
-
-class _RepoMergeMethods(_WireModel):
-    squashMergeAllowed: StrictBool
-    mergeCommitAllowed: StrictBool
-    rebaseMergeAllowed: StrictBool
-
-
-class _CompareCommitInner(_WireModel):
-    message: str | None = None
-
-
-class _CompareCommit(_WireModel):
-    sha: str | None = None
-    commit: _CompareCommitInner | None = None
-
-
-class _ComparePayload(_WireModel):
-    ahead_by: StrictInt | None = None
-    commits: tuple[_CompareCommit, ...] = ()
-
-
-class _CheckSuiteApp(_WireModel):
-    name: str | None = None
-
-
-class _CheckSuite(_WireModel):
-    status: str | None = None
-    latest_check_runs_count: StrictInt
-    app: _CheckSuiteApp | None = None
-
-
-class _CheckSuitesPage(_WireModel):
-    check_suites: tuple[_CheckSuite, ...]
-
-
-_PR_VIEW_FIELDS = ",".join(_PrView.model_fields)
-_REQUIRED_CHECK_FIELDS = ",".join(_RequiredCheck.model_fields)
-_REPO_MERGE_FIELDS = ",".join(_RepoMergeMethods.model_fields)
-_PR_LIST_ADAPTER = TypeAdapter(tuple[_PrView, ...])
-_REQUIRED_CHECKS_ADAPTER = TypeAdapter(tuple[_RequiredCheck, ...])
-_GRAPHQL_PAGES_ADAPTER = TypeAdapter(tuple[_GraphQlPage, ...])
-_REST_REVIEW_PAGES_ADAPTER = TypeAdapter(tuple[tuple[_RestReview, ...], ...])
-_REST_COMMENT_PAGES_ADAPTER = TypeAdapter(tuple[tuple[_RestIssueComment, ...], ...])
-_REST_REPLY_PAGES_ADAPTER = TypeAdapter(tuple[tuple[_RestReply, ...], ...])
-_CHECK_SUITES_PAGES_ADAPTER = TypeAdapter(tuple[_CheckSuitesPage, ...])
+    def total(self) -> int:
+        return self.added + self.deleted
 
 
 class PrCheck(BaseModel):
@@ -438,201 +176,6 @@ def feedback_keys(comments: Sequence[PrComment]) -> tuple[tuple[str, str], ...]:
     )
 
 
-def _scrubbed_env() -> dict[str, str]:
-    return {k: v for k, v in os.environ.items() if k not in _REPO_LOCAL_GIT_ENV}
-
-
-def _is_transient_cli_failure(detail: str) -> bool:
-    # Git and gh report transport failures in their diagnostics, including HTTP status codes.
-    if match := _HTTP_STATUS.search(detail):
-        return _retry.is_transient_http(int(match[1]), rate_limited=_retry.is_rate_limit(detail))
-    return (
-        _retry.is_rate_limit(detail)
-        or detail.lower().endswith((": eof", "\neof"))
-        or detail.lower() == "eof"
-        or _NETWORK_ERROR.search(detail) is not None
-    )
-
-
-def _run_command(
-    checkout: Path,
-    program: Literal["git", "gh"],
-    args: tuple[str, ...],
-    *,
-    check: bool = True,
-    external: bool,
-) -> subprocess.CompletedProcess[str]:
-    command = [program, "-C", str(checkout), *args] if program == "git" else [program, *args]
-    # Use the operation name in errors without including request bodies or remote arguments.
-    label = " ".join((program, *args[: 2 if program == "gh" and args[0] != "api" else 1]))
-    timeout = _COMMAND_TIMEOUT_SECONDS
-    if external:
-        timeout = min(timeout, max(0.0, _retry.deadline.get() - time.monotonic()))
-    env = _scrubbed_env()
-    if program == "git" and args[:1] == ("rev-parse",):
-        # Older Git ignores GIT_NO_LAZY_FETCH. Block transport there too.
-        env.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
-    try:
-        proc = subprocess.run(
-            command,
-            cwd=str(checkout) if program == "gh" else None,
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=timeout,
-        )
-    except FileNotFoundError as exc:
-        raise GitHubError(f"{program} executable or working directory missing for {label}") from exc
-    except subprocess.TimeoutExpired as exc:
-        error = _TransientGitHubError if external else GitHubError
-        raise error(f"{label} timed out in {checkout} after {timeout:g}s") from exc
-    if proc.returncode:
-        # A failed check can return JSON on stdout. Only stderr carries transport diagnostics.
-        transient = external and _is_transient_cli_failure(proc.stderr.strip())
-        if check or transient:
-            detail = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
-            error = _TransientGitHubError if transient else GitHubError
-            raise error(f"{label} failed in {checkout}: {detail}")
-    return proc
-
-
-def run_git(checkout: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    if args and args[0] in ("fetch", "ls-remote"):
-        return _retry.retry_external(
-            f"git {args[0]}",
-            lambda: _run_command(checkout, "git", args, check=check, external=True),
-        )
-    return _run_command(checkout, "git", args, check=check, external=False)
-
-
-def _run_gh(
-    checkout: Path,
-    *args: str,
-    check: bool = True,
-    attempts: int = _retry.DEFAULT_ATTEMPTS,
-) -> subprocess.CompletedProcess[str]:
-    return _retry.retry_external(
-        "gh api" if args[0] == "api" else f"gh {args[0]} {args[1]}",
-        lambda: _run_command(checkout, "gh", args, check=check, external=True),
-        attempts=attempts,
-    )
-
-
-def verify_checkout_root(checkout: Path) -> Path:
-    """Verify `checkout` exists and is the top-level directory of a Git working tree."""
-    resolved = checkout.resolve()
-    if not resolved.is_dir():
-        raise ValueError(f"Checkout directory does not exist: {resolved}")
-    proc = run_git(resolved, "rev-parse", "--show-toplevel", check=False)
-    if proc.returncode != 0:
-        raise ValueError(f"Checkout is not a Git repository: {resolved}")
-    toplevel = Path(proc.stdout.strip()).resolve()
-    if toplevel != resolved:
-        raise ValueError(f"Checkout {resolved} must be the Git repository root (found {toplevel})")
-    return resolved
-
-
-def head_sha(checkout: Path) -> str:
-    return run_git(checkout, "rev-parse", "HEAD").stdout.strip()
-
-
-def current_branch(checkout: Path) -> str:
-    """Return the checked-out branch name from `HEAD` (`'HEAD'` when detached)."""
-    proc = run_git(checkout, "symbolic-ref", "--quiet", "HEAD", check=False)
-    if proc.returncode == 0:
-        return proc.stdout.strip().removeprefix("refs/heads/")
-    if proc.returncode == 1 and not proc.stderr.strip():
-        run_git(checkout, "rev-parse", "--verify", "HEAD")
-        return "HEAD"
-    detail = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
-    raise GitHubError(f"git symbolic-ref HEAD failed in {checkout}: {detail}")
-
-
-def dirty_status(checkout: Path, *, strict: bool = False) -> list[str]:
-    flags = ("--untracked-files=normal", "--ignore-submodules=none") if strict else ()
-    return [
-        line
-        for line in run_git(checkout, "status", "--porcelain", *flags).stdout.splitlines()
-        if line.strip()
-    ]
-
-
-def is_ignored(checkout: Path, rel_path: str | Path) -> bool:
-    """Check Git ignore status, using the first symlink entry along `rel_path`."""
-    pathspec = str(rel_path)
-    path = Path(os.path.normpath(pathspec))
-    if not path.anchor and path.parts[:1] != ("..",):
-        prefix = Path()
-        for part in path.parts:
-            prefix /= part
-            if (checkout / prefix).is_symlink():
-                pathspec = str(prefix)
-                break
-
-    proc = run_git(checkout, "check-ignore", "-q", "--", pathspec, check=False)
-    if proc.returncode == 0:
-        return True
-    if proc.returncode == 1:
-        return False
-    detail = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
-    raise GitHubError(f"git check-ignore failed for {pathspec} in {checkout}: {detail}")
-
-
-def is_ancestor(checkout: Path, ancestor: str, descendant: str) -> bool:
-    return (
-        run_git(
-            checkout, "merge-base", "--is-ancestor", ancestor, descendant, check=False
-        ).returncode
-        == 0
-    )
-
-
-class DiffStats(BaseModel):
-    """Size of a Git diff."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
-
-    files: StrictInt = Field(ge=0)
-    added: StrictInt = Field(ge=0)
-    deleted: StrictInt = Field(ge=0)
-
-    # A plain property: checkpoints round-trip `model_dump()` through `extra="forbid"`.
-    @property
-    def total(self) -> int:
-        return self.added + self.deleted
-
-
-def diff_stats(checkout: Path, base_sha: str, head_sha: str) -> DiffStats:
-    """Return files changed and lines added/deleted in `base_sha..head_sha`."""
-    out = run_git(
-        checkout, "diff", "--no-renames", "--numstat", "-z", f"{base_sha}..{head_sha}"
-    ).stdout
-    files = added = deleted = 0
-    for entry in out.split("\x00"):
-        if not entry:
-            continue
-        files += 1
-        file_added, file_deleted, _path = entry.split("\t", 2)
-        # Binary files report "-" for both counts.
-        if file_added != "-" and file_deleted != "-":
-            added += int(file_added)
-            deleted += int(file_deleted)
-    return DiffStats(files=files, added=added, deleted=deleted)
-
-
-def _local_commit(checkout: Path, ref: str) -> str | None:
-    proc = run_git(
-        checkout,
-        "rev-parse",
-        "--verify",
-        "--end-of-options",
-        f"{ref}^{{commit}}",
-        check=False,
-    )
-    return proc.stdout.strip() if proc.returncode == 0 else None
-
-
 def pr_base_commits(
     checkout: Path, readiness: PrReadiness, updates: Sequence[BaseUpdate]
 ) -> Iterator[str]:
@@ -649,72 +192,12 @@ def pr_base_commits(
         for ref in refs:
             if not ref or ref in seen:
                 continue
-            sha = _local_commit(checkout, ref)
+            sha = git_ops.local_commit(checkout, ref)
             if sha and sha not in seen:
                 seen.add(sha)
                 yield sha
-    except GitHubError as exc:
+    except git_ops.GitError as exc:
         logger.warning("Could not resolve base for PR #%s: %s", readiness.pr_number, exc)
-
-
-def has_merges(checkout: Path, base_sha: str, head_sha: str) -> bool:
-    """Return whether `base_sha..head_sha` contains any merge commits."""
-    return bool(
-        run_git(checkout, "rev-list", "--merges", "-n1", f"{base_sha}..{head_sha}").stdout.strip()
-    )
-
-
-def commit_count(checkout: Path, base_sha: str, head_sha: str) -> int:
-    """Return the number of commits in `base_sha..head_sha`."""
-    return int(run_git(checkout, "rev-list", "--count", f"{base_sha}..{head_sha}").stdout)
-
-
-def merge_base_diff_stats(checkout: Path, base_sha: str, head_sha: str) -> DiffStats:
-    """Return diff stats from merge-base(`base_sha`, `head_sha`) to `head_sha`."""
-    mb = run_git(checkout, "merge-base", base_sha, head_sha).stdout.strip()
-    return diff_stats(checkout, mb, head_sha)
-
-
-def list_commits(
-    checkout: Path,
-    base_sha: str,
-    head_sha: str,
-    *,
-    exclude_refs: Collection[str] = (),
-    exclude_shas: Collection[str] = (),
-    limit: int = 10,
-) -> tuple[int, tuple[tuple[str, str], ...]]:
-    """Return `(total_count, recent_subjects)` for `base_sha..head_sha` (newest first)."""
-    if not base_sha or not head_sha or base_sha == head_sha:
-        return 0, ()
-    rev_args = [head_sha, f"^{base_sha}", *(f"^{ref}" for ref in exclude_refs if ref)]
-    proc = run_git(
-        checkout,
-        "log",
-        "--format=%H%x00%h%x00%s",
-        *rev_args,
-        check=False,
-    )
-    if proc.returncode != 0:
-        logger.warning("git log failed for %s..%s in %s", base_sha[:12], head_sha[:12], checkout)
-        return 0, ()
-    excluded = set(exclude_shas)
-    total = 0
-    recent: list[tuple[str, str]] = []
-    for line in proc.stdout.splitlines():
-        parts = line.split("\x00", 2)
-        if len(parts) != 3:
-            continue
-        full_sha, short, subject = parts[0].strip(), parts[1].strip(), parts[2].strip()
-        if not full_sha or full_sha in excluded:
-            continue
-        total += 1
-        if len(recent) < limit:
-            recent.append((short or short_sha(full_sha), subject or "(no commit message)"))
-    return total, tuple(recent)
-
-
-_COMPARE_TIMEOUT_SECONDS = 8.0
 
 
 def newer_base_commits(
@@ -723,36 +206,12 @@ def newer_base_commits(
     """Return `(total_ahead, recent_commits)` on `base_branch` ahead of `head_sha`."""
     if not head_sha or not base_branch:
         return 0, ()
-    encoded_base = quote(base_branch, safe="")
-    try:
-        with _retry.deadline.set(
-            min(_retry.deadline.get(), time.monotonic() + _COMPARE_TIMEOUT_SECONDS)
-        ):
-            proc = _run_gh(
-                checkout,
-                "api",
-                f"repos/{{owner}}/{{repo}}/compare/{head_sha}...{encoded_base}",
-                check=False,
-                attempts=1,
-            )
-    except GitHubError as exc:
-        logger.warning("gh compare failed for %s...%s: %s", head_sha[:12], base_branch, exc)
-        return 0, ()
-    if proc.returncode != 0 or not proc.stdout.strip():
-        logger.warning(
-            "gh compare returned %d for %s...%s", proc.returncode, head_sha[:12], base_branch
-        )
-        return 0, ()
-    try:
-        payload = _ComparePayload.model_validate_json(proc.stdout)
-    except ValidationError as exc:
-        logger.warning(
-            "Invalid gh compare payload for %s...%s: %s", head_sha[:12], base_branch, exc
-        )
+    payload = github_client.compare_commits(checkout, head_sha, base_branch)
+    if payload is None:
         return 0, ()
     entries: list[tuple[str, str]] = []
     for item in payload.commits:
-        sha = short_sha(item.sha or "")
+        sha = git_ops.short_sha(item.sha or "")
         lines = (item.commit.message or "").splitlines() if item.commit else []
         msg = lines[0].strip() if lines else "(no commit message)"
         if sha:
@@ -764,61 +223,9 @@ def newer_base_commits(
     return total, recent
 
 
-def _require_clean_checkout(checkout: Path) -> None:
-    dirty = dirty_status(checkout)
-    if dirty:
-        preview = ", ".join(dirty[:5])
-        raise ValueError(
-            f"Checkout has uncommitted changes ({len(dirty)} file(s): {preview}). "
-            "Commit your changes first (never discard pre-existing changes you did not make)."
-        )
-
-
-def verify_commit_lineage(
-    checkout: Path,
-    *,
-    baseline_sha: str,
-    require_new_commit: bool = True,
-) -> str:
-    """Validate clean checkout and descendant Git lineage from `baseline_sha`."""
-    try:
-        _require_clean_checkout(checkout)
-        head = head_sha(checkout)
-        if not is_ancestor(checkout, baseline_sha, head):
-            raise ValueError(
-                f"Checkout HEAD {head} is not a descendant of baseline {baseline_sha}."
-            )
-        if require_new_commit and head == baseline_sha:
-            raise ValueError(
-                f"Checkout HEAD {head} equals baseline {baseline_sha}; create a commit first."
-            )
-        return head
-    except GitHubError as exc:
-        raise ValueError(str(exc)) from exc
-
-
-def _require_branch(checkout: Path) -> str:
-    branch = current_branch(checkout)
-    if branch == "HEAD":
-        raise ValueError("Checkout is in detached HEAD state; check out a branch first.")
-    return branch
-
-
-def _parse_model[M: BaseModel](stdout: str, model: type[M], context: str) -> M:
-    try:
-        return model.model_validate_json(stdout)
-    except ValidationError as exc:
-        raise GitHubError(f"Invalid JSON from {context}: {exc}") from exc
-
-
-def _parse_json[T](stdout: str, adapter: TypeAdapter[T], context: str) -> T:
-    try:
-        return adapter.validate_json(stdout)
-    except ValidationError as exc:
-        raise GitHubError(f"Invalid JSON from {context}: {exc}") from exc
-
-
-def _validate_open_branch_pr(pr: _PrView, *, branch: str, expected_pr: int | None = None) -> int:
+def _validate_open_branch_pr(
+    pr: github_client.PrView, *, branch: str, expected_pr: int | None = None
+) -> int:
     if expected_pr is not None and pr.number != expected_pr:
         raise ValueError(f"PR #{pr.number} does not match expected PR #{expected_pr}")
     state = pr.state or ""
@@ -846,15 +253,15 @@ def verify_shipped_pr(
 ) -> ExistingPr:
     """Verify clean checkout at `expected_head` and an open non-draft PR on GitHub at that SHA."""
     try:
-        _require_clean_checkout(checkout)
-        head = head_sha(checkout)
+        git_ops.require_clean_checkout(checkout)
+        head = git_ops.head_sha(checkout)
         if head != expected_head:
             raise ValueError(f"Expected HEAD {expected_head!r}, but checkout HEAD is {head!r}.")
-        branch = _require_branch(checkout)
-    except GitHubError as exc:
+        branch = git_ops.require_branch(checkout)
+    except git_ops.GitError as exc:
         raise ValueError(str(exc)) from exc
     try:
-        pr = _view_pr(checkout, expected_pr, attempts=2)
+        pr = github_client.view_pr(checkout, expected_pr, attempts=2)
     except GitHubError as exc:
         raise ValueError(f"Could not read pull request via gh: {exc}") from exc
 
@@ -872,35 +279,37 @@ def verify_shipped_pr(
     return ExistingPr(number=pr_number, head=remote_head, url=pr.url, updates=())
 
 
-def _fetch_objects(checkout: Path, *shas: str) -> None:
-    # Fetch objects only. Linked worktrees need not contend on remote-tracking refs.
-    run_git(checkout, "fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", "origin", *shas)
-
-
 def sync_base_updates(checkout: Path, previous: str, live: PrReadiness) -> tuple[BaseUpdate, ...]:
     """Prove a bounded chain against the GitHub target snapshot before touching HEAD."""
     head, base = live.head_sha, live.base_sha
     if previous == head:
         return ()
-    if not base or not head or not live.head_branch or current_branch(checkout) != live.head_branch:
+    if (
+        not base
+        or not head
+        or not live.head_branch
+        or git_ops.current_branch(checkout) != live.head_branch
+    ):
         raise BranchChangedError(
             f"Cannot verify PR #{live.pr_number} branch update from {previous} to {head}"
         )
-    _fetch_objects(checkout, base, head)
+    git_ops.fetch_objects(checkout, base, head)
     chain: list[BaseUpdate] = []
     child = head
     while child != previous:
-        parents = run_git(checkout, "show", "-s", "--format=%T %P", child).stdout.split()
+        parents = git_ops.run_git(checkout, "show", "-s", "--format=%T %P", child).stdout.split()
         if len(parents) != 3 or len(chain) >= 32:
             raise BranchChangedError(
                 f"Unexpected PR history {previous}..{head}; review the new commits"
             )
         tree, first, second = parents
-        if not is_ancestor(checkout, second, base) or is_ancestor(checkout, second, first):
+        if not git_ops.is_ancestor(checkout, second, base) or git_ops.is_ancestor(
+            checkout, second, first
+        ):
             raise BranchChangedError(
                 f"Commit {child} does not merge new history from {live.base_branch}"
             )
-        merged = run_git(
+        merged = git_ops.run_git(
             checkout, "merge-tree", "--write-tree", "--no-messages", first, second, check=False
         )
         if merged.returncode or merged.stdout.strip() != tree:
@@ -909,18 +318,18 @@ def sync_base_updates(checkout: Path, previous: str, live: PrReadiness) -> tuple
             )
         chain.append(BaseUpdate(previous=first, base=second, head=child))
         child = first
-    _require_clean_checkout(checkout)
-    local = head_sha(checkout)
+    git_ops.require_clean_checkout(checkout)
+    local = git_ops.head_sha(checkout)
     if local != head:
         if (
             not any(hop.previous == local for hop in chain)
-            or current_branch(checkout) != live.head_branch
+            or git_ops.current_branch(checkout) != live.head_branch
         ):
             raise BranchChangedError(
                 f"Local checkout diverged from PR #{live.pr_number} at {local}"
             )
-        run_git(checkout, "merge", "--ff-only", "--no-overwrite-ignore", head)
-    if head_sha(checkout) != head:
+        git_ops.run_git(checkout, "merge", "--ff-only", "--no-overwrite-ignore", head)
+    if git_ops.head_sha(checkout) != head:
         raise BranchChangedError(f"Checkout did not fast-forward to {head}")
     return tuple(reversed(chain))
 
@@ -938,25 +347,13 @@ def request_base_update(
     if not live.needs_update:
         return live
     try:
-        _run_command(
-            checkout,
-            "gh",
-            (
-                "api",
-                f"repos/{{owner}}/{{repo}}/pulls/{number}/update-branch",
-                "--method",
-                "PUT",
-                "-f",
-                f"expected_head_sha={expected.head_sha}",
-            ),
-            external=True,
-        )
+        github_client.update_pr_branch_once(checkout, number, expected_head_sha=expected.head_sha)
     except GitHubError as exc:
         failure = exc
     # Reserve one command timeout for reconciliation after the last poll.
-    limit = min(_retry.deadline.get() - _COMMAND_TIMEOUT_SECONDS, time.monotonic() + 60)
+    limit = min(retry.current_deadline() - COMMAND_TIMEOUT_SECONDS, time.monotonic() + 60)
     while True:
-        view = _view_pr(checkout, number)
+        view = github_client.view_pr(checkout, number)
         live = _eval_pr_readiness(checkout, view, expected.head_sha)
         expected.require_same_pr(live)
         if (
@@ -969,7 +366,7 @@ def request_base_update(
         remaining = limit - time.monotonic()
         if (
             failure is not None
-            and not isinstance(failure, _TransientGitHubError)
+            and not isinstance(failure, TransientGitHubError)
             and (view.mergeable != "UNKNOWN" or remaining <= 0)
         ):
             raise BranchUpdateRejected(
@@ -978,7 +375,7 @@ def request_base_update(
         if remaining <= 0:
             # The merge loop rechecks the head and feedback before a bounded retry.
             return live
-        _retry.interruptible_sleep(min(remaining, max(0.2, poll_seconds)), check_stop)
+        retry.interruptible_sleep(min(remaining, max(0.2, poll_seconds)), check_stop)
 
 
 class ExistingPr(BaseModel):
@@ -996,28 +393,12 @@ def probe_ship_pr(
     expected_pr: int | None = None,
 ) -> ExistingPr | None:
     """Validate branch cleanliness and probe GitHub for an existing ready PR at `expected_head`."""
-    _require_clean_checkout(checkout)
-    branch = _require_branch(checkout)
+    git_ops.require_clean_checkout(checkout)
+    branch = git_ops.require_branch(checkout)
     if expected_pr is not None:
-        pr = _view_pr(checkout, expected_pr)
+        pr = github_client.view_pr(checkout, expected_pr)
     else:
-        args = (
-            "pr",
-            "list",
-            "--head",
-            branch,
-            "--state",
-            "open",
-            "--limit",
-            "2",
-            "--json",
-            _PR_VIEW_FIELDS,
-        )
-        items = _parse_json(
-            _run_gh(checkout, *args).stdout,
-            _PR_LIST_ADAPTER,
-            f"gh {' '.join(args)} in {checkout}",
-        )
+        items = github_client.list_open_prs(checkout, branch)
         if not items:
             return None
         if len(items) > 1:
@@ -1032,24 +413,10 @@ def probe_ship_pr(
         return None
     updates: tuple[BaseUpdate, ...] = ()
     if remote_head != expected_head:
-        if is_ancestor(checkout, remote_head, expected_head):
+        if git_ops.is_ancestor(checkout, remote_head, expected_head):
             return None  # The local branch has unpublished commits.
         updates = sync_base_updates(checkout, expected_head, _eval_readiness(pr, expected_head))
     return ExistingPr(number=pr_number, head=remote_head, url=pr.url, updates=updates)
-
-
-def _view_pr(
-    checkout: Path, pr_number: int | None = None, *, attempts: int = _retry.DEFAULT_ATTEMPTS
-) -> _PrView:
-    args = ["pr", "view"]
-    if pr_number is not None:
-        args.append(str(pr_number))
-    args.extend(["--json", _PR_VIEW_FIELDS])
-    return _parse_model(
-        _run_gh(checkout, *args, attempts=attempts).stdout,
-        _PrView,
-        f"gh {' '.join(args)} in {checkout}",
-    )
 
 
 _CHECK_DETAIL_LABELS: dict[str, str] = {
@@ -1080,7 +447,9 @@ def pending_check_reason(name: str, state: str) -> str:
     return f"check {name!r} is {state}"
 
 
-def _classify_check(item: _RollupItem) -> tuple[Literal["ok", "pending", "failed"], str, PrCheck]:
+def _classify_check(
+    item: github_client.RollupItem,
+) -> tuple[Literal["ok", "pending", "failed"], str, PrCheck]:
     """Normalize a GitHub CheckRun or StatusContext rollup entry into `(kind, reason, check)`."""
     name = (item.name or item.context or "check").strip() or "check"
     status = (item.status or "").upper()
@@ -1131,26 +500,9 @@ def _classify_check(item: _RollupItem) -> tuple[Literal["ok", "pending", "failed
     )
 
 
-def _fetch_required_checks(checkout: Path, pr_number: int) -> tuple[_RequiredCheck, ...] | None:
-    """Fetch required PR checks via `gh pr checks --required`, or None if unavailable."""
-    proc = _run_gh(
-        checkout,
-        "pr",
-        "checks",
-        str(pr_number),
-        "--required",
-        "--json",
-        _REQUIRED_CHECK_FIELDS,
-        check=False,
-    )
-    if proc.returncode != 0:
-        return None
-    return _parse_json(proc.stdout, _REQUIRED_CHECKS_ADAPTER, "gh pr checks --required") or None
-
-
 def _collect_required_check_reasons(
-    pr: _PrView,
-    required_checks: Sequence[_RequiredCheck],
+    pr: github_client.PrView,
+    required_checks: Sequence[github_client.RequiredCheck],
     failures: list[str],
     pending_reasons: list[str],
     checks: list[PrCheck],
@@ -1189,7 +541,7 @@ def _collect_required_check_reasons(
 
 
 def _collect_check_and_merge_blockers(
-    pr: _PrView,
+    pr: github_client.PrView,
     merge_state: str,
     failures: list[str],
     pending_reasons: list[str],
@@ -1230,10 +582,10 @@ def _collect_check_and_merge_blockers(
 
 
 def _eval_readiness(
-    pr: _PrView,
+    pr: github_client.PrView,
     head: str,
     *,
-    required_checks: Sequence[_RequiredCheck] | None = None,
+    required_checks: Sequence[github_client.RequiredCheck] | None = None,
     registering: bool = False,
     silent_apps: Sequence[str] = (),
 ) -> PrReadiness:
@@ -1305,19 +657,7 @@ def _eval_readiness(
     )
 
 
-def _fetch_check_suites(checkout: Path, head: str) -> tuple[_CheckSuite, ...]:
-    """Fetch commit check suites; warn and return empty on non-transient API errors."""
-    endpoint = f"repos/{{owner}}/{{repo}}/commits/{quote(head, safe='')}/check-suites"
-    proc = _run_gh(checkout, "api", "--paginate", "--slurp", endpoint, check=False)
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
-        logger.warning("Could not query check suites for %s: %s", short_sha(head), detail)
-        return ()
-    pages = _parse_json(proc.stdout, _CHECK_SUITES_PAGES_ADAPTER, f"gh api {endpoint}")
-    return tuple(suite for page in pages for suite in page.check_suites)
-
-
-def _silent_apps(suites: Sequence[_CheckSuite]) -> tuple[str, ...]:
+def _silent_apps(suites: Sequence[github_client.CheckSuite]) -> tuple[str, ...]:
     """Return sorted app names for incomplete check suites with zero check runs."""
     return tuple(
         sorted(
@@ -1331,7 +671,9 @@ def _silent_apps(suites: Sequence[_CheckSuite]) -> tuple[str, ...]:
     )
 
 
-def _suites_ahead_of_rollup(suites: Sequence[_CheckSuite], view: _PrView) -> bool:
+def _suites_ahead_of_rollup(
+    suites: Sequence[github_client.CheckSuite], view: github_client.PrView
+) -> bool:
     """Return True when check suites report runs that the earlier PR rollup may miss."""
     return any(
         (s.status or "").lower() != "completed" and s.latest_check_runs_count > 0 for s in suites
@@ -1340,7 +682,7 @@ def _suites_ahead_of_rollup(suites: Sequence[_CheckSuite], view: _PrView) -> boo
 
 def _eval_pr_readiness(
     checkout: Path,
-    pr: _PrView,
+    pr: github_client.PrView,
     head: str,
     *,
     registering: bool = False,
@@ -1350,10 +692,10 @@ def _eval_pr_readiness(
     readiness = _eval_readiness(pr, head, registering=registering, silent_apps=silent_apps)
     if pr.state == "OPEN" and readiness.base_sha:
         try:
-            if not _local_commit(checkout, readiness.base_sha):
-                with _retry.attempt_limit.set(1):
-                    _fetch_objects(checkout, readiness.base_sha)
-        except GitHubError as exc:
+            if not git_ops.local_commit(checkout, readiness.base_sha):
+                with retry.scope(max_attempts=1):
+                    git_ops.fetch_objects(checkout, readiness.base_sha)
+        except git_ops.GitError as exc:
             logger.warning("Could not prefetch diff base for PR #%s: %s", pr.number, exc)
     merge_state = (pr.mergeStateStatus or "").strip().upper()
     if (
@@ -1365,13 +707,13 @@ def _eval_pr_readiness(
         and not pr.isDraft
         and (pr.headRefOid or "") == head
     ):
-        required_checks = _fetch_required_checks(checkout, pr.number)
+        required_checks = github_client.fetch_required_checks(checkout, pr.number)
         if required_checks is not None:
             readiness = _eval_readiness(pr, head, required_checks=required_checks)
     return readiness
 
 
-def _is_idle_pending_status(pr: _PrView, readiness: PrReadiness) -> bool:
+def _is_idle_pending_status(pr: github_client.PrView, readiness: PrReadiness) -> bool:
     """Return True when only StatusContext entry(s) remain pending and no CheckRun is active."""
     if not readiness.pending:
         return False
@@ -1417,13 +759,13 @@ def _poll_readiness(
     registering: bool = False,
     log_silent_on_close: bool = False,
 ) -> tuple[PrReadiness, bool, bool]:
-    view = _view_pr(checkout, pr_number)
+    view = github_client.view_pr(checkout, pr_number)
     require_pr_base(view.number, view.baseRefName, expected_base)
     live = view.state == "OPEN" and not view.isDraft and (view.headRefOid or "") == head
-    suites: tuple[_CheckSuite, ...] = ()
+    suites: tuple[github_client.CheckSuite, ...] = ()
     if live and (registering or log_silent_on_close):
         try:
-            suites = _fetch_check_suites(checkout, head)
+            suites = github_client.fetch_check_suites(checkout, head)
         except GitHubError as exc:
             if registering:
                 raise
@@ -1440,7 +782,7 @@ def _poll_readiness(
         checkout, view, head, registering=registering, silent_apps=silent_apps
     )
     if registering and live and not readiness.pending and _suites_ahead_of_rollup(suites, view):
-        view = _view_pr(checkout, pr_number)
+        view = github_client.view_pr(checkout, pr_number)
         require_pr_base(view.number, view.baseRefName, expected_base)
         readiness = _eval_pr_readiness(
             checkout, view, head, registering=registering, silent_apps=silent_apps
@@ -1460,7 +802,7 @@ def pr_readiness(
     expected_base: str | None = None,
     registering: bool = False,
 ) -> PrReadiness:
-    """Inspect PR state, head SHA, mergeability, and checks via `gh pr view`."""
+    """Inspect PR state, head SHA, mergeability, and checks via GitHub."""
     return _poll_readiness(
         checkout, head, pr_number=pr_number, expected_base=expected_base, registering=registering
     )[0]
@@ -1479,7 +821,7 @@ def wait_for_readiness(
 ) -> PrReadiness:
     """Poll PR readiness while checks or mergeability are pending, up to timeout."""
     if timeout_seconds <= 0:
-        with _retry.stop_check.set(check_stop), _retry.attempt_limit.set(1):
+        with retry.scope(stop_check=check_stop, max_attempts=1):
             return pr_readiness(
                 checkout,
                 head,
@@ -1488,9 +830,9 @@ def wait_for_readiness(
                 registering=wait_for_registration,
             )
     now = time.monotonic()
-    deadline = min(_retry.deadline.get(), now + timeout_seconds)
+    deadline = min(retry.current_deadline(), now + timeout_seconds)
     registration_end = now + _CHECK_REGISTRATION_SECONDS if wait_for_registration else now
-    with _retry.stop_check.set(check_stop), _retry.deadline.set(deadline):
+    with retry.scope(stop_check=check_stop, deadline=deadline):
         readiness, idle_pending, had_silent = _poll_readiness(
             checkout,
             head,
@@ -1517,9 +859,7 @@ def wait_for_readiness(
             if idle_end is not None:
                 candidates.append(idle_end)
             wake = min(candidates)
-            _retry.interruptible_sleep(
-                min(max(0.0, poll_seconds), max(0.0, wake - now)), check_stop
-            )
+            retry.interruptible_sleep(min(max(0.0, poll_seconds), max(0.0, wake - now)), check_stop)
             now = time.monotonic()
             if now >= deadline:
                 break
@@ -1532,7 +872,7 @@ def wait_for_readiness(
                     registering=now < registration_end,
                     log_silent_on_close=had_silent,
                 )
-            except _TransientGitHubError:
+            except TransientGitHubError:
                 if time.monotonic() < deadline:
                     raise
                 break
@@ -1548,22 +888,15 @@ def wait_for_readiness(
         return readiness
 
 
-def _fetch_rest_pages[T](
-    checkout: Path, endpoint: str, adapter: TypeAdapter[tuple[tuple[T, ...], ...]]
-) -> list[T]:
-    """Fetch and flatten paginated GitHub REST JSON array pages."""
-    proc = _run_gh(checkout, "api", "--paginate", "--slurp", endpoint)
-    pages = _parse_json(proc.stdout, adapter, f"gh api {endpoint}")
-    return [item for page in pages for item in page]
-
-
-def _actor_login(actor: _Actor | None) -> str:
+def _actor_login(actor: github_client.Actor | None) -> str:
     """Extract a GitHub login from a user/author object, defaulting to 'unknown'."""
     login = (actor.login or "").strip() if actor else ""
     return login or "unknown"
 
 
-def _parse_review_thread(node: _ReviewThread, excluded_ids: set[int]) -> PrComment | None:
+def _parse_review_thread(
+    node: github_client.ReviewThread, excluded_ids: set[int]
+) -> PrComment | None:
     """Convert one GraphQL reviewThread node into a PrComment, or None if resolved or excluded."""
     if node.isResolved:
         return None
@@ -1595,7 +928,9 @@ def _parse_review_thread(node: _ReviewThread, excluded_ids: set[int]) -> PrComme
     )
 
 
-def _parse_review_threads(pages: Sequence[_GraphQlPage], excluded_ids: set[int]) -> list[PrComment]:
+def _parse_review_threads(
+    pages: Sequence[github_client.GraphQlPage], excluded_ids: set[int]
+) -> list[PrComment]:
     """Extract open inline review threads from paginated GraphQL `reviewThreads` responses."""
     out: list[PrComment] = []
     for page in pages:
@@ -1612,7 +947,7 @@ def _parse_review_threads(pages: Sequence[_GraphQlPage], excluded_ids: set[int])
     return out
 
 
-def _parse_reviews(raw: Sequence[_RestReview]) -> list[PrComment]:
+def _parse_reviews(raw: Sequence[github_client.RestReview]) -> list[PrComment]:
     """Normalize submitted non-empty PR reviews from REST payloads into PrComment items."""
     entries: list[tuple[int, str, str, str, str, str]] = []
     latest_decisive: dict[str, tuple[str, int]] = {}
@@ -1645,7 +980,7 @@ def _parse_reviews(raw: Sequence[_RestReview]) -> list[PrComment]:
 
 
 def _parse_issue_comments(
-    raw: Sequence[_RestIssueComment], excluded_ids: set[int]
+    raw: Sequence[github_client.RestIssueComment], excluded_ids: set[int]
 ) -> list[PrComment]:
     """Normalize non-excluded PR issue comments from REST payloads into PrComment items."""
     out: list[PrComment] = []
@@ -1674,56 +1009,36 @@ def fetch_pr_comments(
     excluded_reply_ids: Mapping[PrCommentKind, Collection[int]],
 ) -> tuple[PrComment, ...]:
     """Fetch open PR review threads, reviews, and human issue comments sorted by (kind, id)."""
-    graphql_proc = _run_gh(
-        checkout,
-        "api",
-        "--paginate",
-        "--slurp",
-        "graphql",
-        "-F",
-        "owner={owner}",
-        "-F",
-        "repo={repo}",
-        "-F",
-        f"pr={pr_number}",
-        "-f",
-        f"query={_PR_THREADS_QUERY}",
+    threads = _parse_review_threads(
+        github_client.fetch_review_thread_pages(checkout, pr_number),
+        set(excluded_reply_ids.get("thread", ())),
     )
-    graphql_pages = _parse_json(graphql_proc.stdout, _GRAPHQL_PAGES_ADAPTER, "gh api graphql")
-    threads = _parse_review_threads(graphql_pages, set(excluded_reply_ids.get("thread", ())))
-    reviews = _parse_reviews(
-        _fetch_rest_pages(
-            checkout,
-            f"repos/{{owner}}/{{repo}}/pulls/{pr_number}/reviews",
-            _REST_REVIEW_PAGES_ADAPTER,
-        )
-    )
+    reviews = _parse_reviews(github_client.fetch_pr_reviews(checkout, pr_number))
     issue_comments = _parse_issue_comments(
-        _fetch_rest_pages(
-            checkout,
-            f"repos/{{owner}}/{{repo}}/issues/{pr_number}/comments",
-            _REST_COMMENT_PAGES_ADAPTER,
-        ),
+        github_client.fetch_issue_comments(checkout, pr_number),
         set(excluded_reply_ids.get("comment", ())),
     )
     return tuple(sorted([*threads, *reviews, *issue_comments], key=lambda c: (c.kind, c.github_id)))
 
 
-def post_pr_comment_reply(checkout: Path, pr_number: int, comment: PrComment, body: str) -> int:
+def post_pr_comment_reply(
+    checkout: Path,
+    pr_number: int,
+    comment: PrComment,
+    body: str,
+    *,
+    job_id: UUID | None = None,
+) -> int:
     """Post a reply or recover its ID after an uncertain write or interrupted step."""
     is_thread = comment.kind == "thread"
     parent_id = comment.github_id if is_thread else None
-    stream = "pulls" if is_thread else "issues"
-    comments_endpoint = f"repos/{{owner}}/{{repo}}/{stream}/{pr_number}/comments"
-    endpoint = f"{comments_endpoint}/{parent_id}/replies" if is_thread else comments_endpoint
     # Identify this exact job and feedback version even after a pause before the checkpoint.
-    job = _retry.current_job.get()
-    key = f"{job.job_id if job is not None else uuid4()}:{comment.id}:{comment.version}"
+    key = f"{job_id if job_id is not None else uuid4()}:{comment.id}:{comment.version}"
     marker = f"<!-- castle-steward-reply:{hashlib.sha256(key.encode()).hexdigest()} -->"
 
     def find_reply() -> int | None:
         login = None
-        for reply in _fetch_rest_pages(checkout, comments_endpoint, _REST_REPLY_PAGES_ADAPTER):
+        for reply in github_client.fetch_comment_replies(checkout, pr_number, is_thread=is_thread):
             author = reply.user.login if reply.user is not None else None
             if (
                 author
@@ -1731,24 +1046,19 @@ def post_pr_comment_reply(checkout: Path, pr_number: int, comment: PrComment, bo
                 and (reply.body or "").rstrip().endswith(marker)
             ):
                 if login is None:
-                    viewer = _parse_model(
-                        _run_gh(checkout, "api", "user").stdout, _Actor, "gh api user"
-                    )
-                    if not viewer.login:
-                        raise GitHubError("Could not identify the authenticated GitHub user")
-                    login = viewer.login.casefold()
+                    login = github_client.fetch_viewer_login(checkout).casefold()
                 if author.casefold() == login:
                     return reply.id
         return None
 
     def post_reply() -> int:
-        args = ("api", endpoint, "-f", f"body={body}\n\n{marker}")
-        proc = _run_command(checkout, "gh", args, external=True)
-        return _parse_model(proc.stdout, _ReplyPayload, f"gh api {endpoint} in {checkout}").id
+        return github_client.post_comment_once(
+            checkout, pr_number, body=f"{body}\n\n{marker}", thread_root_id=parent_id
+        )
 
     if (reply_id := find_reply()) is not None:
         return reply_id
-    return _retry.retry_external(f"post PR #{pr_number} reply", post_reply, reconcile=find_reply)
+    return retry.retry_external(f"post PR #{pr_number} reply", post_reply, reconcile=find_reply)
 
 
 type MergeOutcome = MergeResult | PrReadiness | tuple[PrComment, ...]
@@ -1757,7 +1067,7 @@ type MergeOutcome = MergeResult | PrReadiness | tuple[PrComment, ...]
 def merge_readiness(checkout: Path, expected: PrReadiness) -> MergeResult | PrReadiness:
     """Recognize a merge that already succeeded, including after a lost response."""
     pr, head = expected.pr_number, expected.head_sha
-    view = _view_pr(checkout, pr)
+    view = github_client.view_pr(checkout, pr)
     live = _eval_pr_readiness(checkout, view, head)
     expected.require_same_pr(live)
     if view.state == "MERGED" and live.head_sha == head:
@@ -1771,12 +1081,7 @@ def _resolve_merge_method(checkout: Path, preferred: MergeMethodPreference) -> M
     """Resolve `"auto"` to the first repository-allowed merge method, or return an explicit one."""
     if preferred != "auto":
         return preferred
-    args = ("repo", "view", "--json", _REPO_MERGE_FIELDS)
-    methods = _parse_model(
-        _run_gh(checkout, *args).stdout,
-        _RepoMergeMethods,
-        f"gh {' '.join(args)} in {checkout}",
-    )
+    methods = github_client.view_repo_merge_methods(checkout)
     candidates: tuple[tuple[MergeMethod, bool], ...] = (
         ("squash", methods.squashMergeAllowed),
         ("merge", methods.mergeCommitAllowed),
@@ -1789,9 +1094,12 @@ def _resolve_merge_method(checkout: Path, preferred: MergeMethodPreference) -> M
 
 
 def _require_local_head(checkout: Path, expected: PrReadiness) -> None:
-    _require_clean_checkout(checkout)
+    git_ops.require_clean_checkout(checkout)
     head = expected.head_sha
-    if head_sha(checkout) != head or current_branch(checkout) != expected.head_branch:
+    if (
+        git_ops.head_sha(checkout) != head
+        or git_ops.current_branch(checkout) != expected.head_branch
+    ):
         raise GitHubError(f"Local branch no longer matches PR #{expected.pr_number} at {head}")
 
 
@@ -1804,7 +1112,6 @@ def merge_pr_exact_head(
     excluded_reply_ids: Mapping[PrCommentKind, Collection[int]],
 ) -> MergeOutcome:
     """Return the merge, the blocking readiness snapshot, or changed feedback."""
-
     pr, head = expected.pr_number, expected.head_sha
 
     def check_inputs() -> MergeOutcome | None:
@@ -1821,7 +1128,6 @@ def merge_pr_exact_head(
     if (result := check_inputs()) is not None:
         return result
     resolved_method = _resolve_merge_method(checkout, merge_method)
-    args = ("pr", "merge", str(pr), f"--{resolved_method}", "--match-head-commit", head)
 
     def merge() -> MergeOutcome:
         _require_local_head(checkout, expected)
@@ -1829,14 +1135,13 @@ def merge_pr_exact_head(
         live = merge_readiness(checkout, expected)
         if isinstance(live, MergeResult) or not live.ready:
             return live
-        proc = _run_command(checkout, "gh", args, check=False, external=True)
-        if proc.returncode:
-            detail = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
+        detail = github_client.merge_pr_once(checkout, pr, method=resolved_method, head_sha=head)
+        if detail is not None:
             rejection = GitHubError(f"gh pr merge #{pr} failed in {checkout}: {detail}")
             # A concurrent change can explain the rejection. An unsuccessful lookup
             # leaves the rejection in effect, even if the lookup failed transiently.
             try:
-                with _retry.attempt_limit.set(1):
+                with retry.scope(max_attempts=1):
                     result = check_inputs()
             except GitHubError as exc:
                 raise rejection from exc
@@ -1845,17 +1150,12 @@ def merge_pr_exact_head(
             raise rejection
         return MergeResult(status="merged", pr_number=pr, head_sha=head)
 
-    return _retry.retry_external(f"merge PR #{pr}", merge, reconcile=check_inputs)
+    return retry.retry_external(f"merge PR #{pr}", merge, reconcile=check_inputs)
 
 
 def verify_pr_merged(checkout: Path, pr: int, head: str) -> tuple[MergeResult, DiffStats, int]:
     """Verify the merged PR's exact head and return GitHub's PR diff and commit count."""
-    endpoint = f"repos/{{owner}}/{{repo}}/pulls/{pr}"
-    pr_details = _parse_model(
-        _run_gh(checkout, "api", endpoint).stdout,
-        _PullRequestMergeDetails,
-        f"gh api {endpoint} in {checkout}",
-    )
+    pr_details = github_client.fetch_pr_merge_details(checkout, pr)
     if not pr_details.is_merged:
         raise GitHubError(f"PR #{pr} is not merged")
     if pr_details.head_sha != head:
@@ -1873,7 +1173,7 @@ def verify_pr_merged(checkout: Path, pr: int, head: str) -> tuple[MergeResult, D
 
 def merged_pr_head(checkout: Path, pr: int) -> tuple[str, str] | None:
     """Return MERGED `pr`'s `(head_branch, head_sha)`, or None without a separate head branch."""
-    pr_view = _view_pr(checkout, pr)
+    pr_view = github_client.view_pr(checkout, pr)
     if pr_view.state != "MERGED":
         raise GitHubError(f"Refusing to clean branch: PR #{pr} is not MERGED")
     head_branch = pr_view.headRefName or ""

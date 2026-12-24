@@ -20,11 +20,6 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from castle_steward_engine._retry import (
-    is_transient_http,
-    is_transient_network_error,
-    retry_external,
-)
 from castle_steward_engine.errors import EngineError, TransientExternalError
 from castle_steward_engine.install import (
     activate_version,
@@ -35,6 +30,11 @@ from castle_steward_engine.install import (
     read_link_version,
     split_env_id,
     stored_extra_wheel,
+)
+from castle_steward_engine.retry import (
+    is_transient_http,
+    is_transient_network_error,
+    retry_external,
 )
 from castle_steward_engine.review_bridge import ReviewBridge
 from castle_steward_engine.supervisor import Supervisor

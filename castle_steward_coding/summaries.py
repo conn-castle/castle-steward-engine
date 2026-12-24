@@ -13,7 +13,7 @@ from typing import Any
 
 from pydantic import AnyHttpUrl
 
-from castle_steward_coding import github, models, routing, tools
+from castle_steward_coding import git_ops, github, models, routing, tools
 from castle_steward_coding.roles import replace_latest_revision, revision_of, setup_of
 from castle_steward_engine import AgentSpec, DetailSection, NodeSummary, waits
 
@@ -38,11 +38,11 @@ def _changes(
 ) -> str | None:
     try:
         if head is None:
-            head = github.head_sha(state.workdir)
+            head = git_ops.head_sha(state.workdir)
         if base == head:
             return None
-        diff = _diff(github.diff_stats(state.workdir, base, head))
-    except github.GitHubError as exc:
+        diff = _diff(github.DiffStats.from_counts(git_ops.diff_counts(state.workdir, base, head)))
+    except git_ops.GitError as exc:
         logger.warning("Cannot summarize changes from %s in %s: %s", base, state.workdir, exc)
         diff = "diff unavailable"
     return f"{_sha(head)} · {diff}" if show_head and head else diff

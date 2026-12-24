@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from castle_steward_coding import github, models, prompts, routing, summaries, tools, worktree
+from castle_steward_coding import git_ops, models, prompts, routing, summaries, tools, worktree
 from castle_steward_coding import waits as coding_waits
 from castle_steward_coding.roles import (
     CODER,
@@ -217,7 +217,7 @@ def _route_review_escalation(state: models.WorkflowState) -> str:
 def _on_review_response(
     state: models.WorkflowState, resp: tools.ReviewResponseSubmission
 ) -> dict[str, Any]:
-    head = github.head_sha(state.workdir)
+    head = git_ops.head_sha(state.workdir)
     update: dict[str, Any] = {"finding_responses": list(resp.responses)}
     if head != state.head:
         update.update(replace_latest_revision(state, head_sha=head))

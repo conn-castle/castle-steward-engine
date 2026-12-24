@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from castle_steward_coding import (
+    git_ops,
     github,
     models,
     prompts,
@@ -150,7 +151,7 @@ def _uses_codex(
 def _resolve_config(
     state: models.CodeState | models.ShipStateBase, job: JobInfo
 ) -> tuple[Path, models.CodingConfig, dict[str, AvailableAgent]]:
-    checkout = github.verify_checkout_root(state.input.checkout)
+    checkout = git_ops.verify_checkout_root(state.input.checkout)
     base_config = models.CodingSettings().to_config(checkout)
     config = (
         state.input.config.apply_to(base_config) if state.input.config is not None else base_config
@@ -226,7 +227,7 @@ def _manual_assignment(
 
 
 def _require_matching_branch(checkout: Path, expected_branch: str) -> None:
-    branch = github.current_branch(checkout)
+    branch = git_ops.current_branch(checkout)
     if branch != expected_branch:
         raise ValueError(
             f"Manual setup branch_name {expected_branch!r} conflicts with "
@@ -279,7 +280,7 @@ def step_resolve_code_and_ship_setup(state: models.CodeState, job: JobInfo) -> d
 def step_resolve_ship_setup(state: models.ShipState, job: JobInfo) -> dict[str, Any]:
     checkout, config, available = _resolve_config(state, job)
     _require_ignored_mirror(checkout, config, job)
-    head = github.head_sha(checkout)
+    head = git_ops.head_sha(checkout)
     probed = github.probe_ship_pr(checkout, expected_head=head, expected_pr=state.input.pr_number)
     if probed is not None:
         head = probed.head
@@ -313,7 +314,7 @@ def _step_prepare_worktree(
 ) -> dict[str, Any]:
     assert isinstance(state, models.CodeState)
     assert state.coordination is not None
-    checkout = github.verify_checkout_root(state.input.checkout)
+    checkout = git_ops.verify_checkout_root(state.input.checkout)
     created = worktree.should_create_worktree(checkout, state.base_branch)
     if created:
         checkout = worktree.create_linked_worktree(
@@ -360,7 +361,7 @@ def step_assign_agents(state: models.CodeState, job: JobInfo) -> dict[str, Any]:
 
 
 def _step_record_baseline(state: models.CodeStateBase, _job: JobInfo) -> dict[str, Any]:
-    sha = github.head_sha(state.workdir)
+    sha = git_ops.head_sha(state.workdir)
     return {"revisions": (models.CodeRevision(base_sha=sha, head_sha=sha),)}
 
 
@@ -393,7 +394,7 @@ def _on_human_review_response(
     state: models.CodeState, resp: tools.HumanReviewResponse
 ) -> dict[str, Any]:
     prior_head = revision_of(state).head_sha
-    head = github.head_sha(state.workdir)
+    head = git_ops.head_sha(state.workdir)
     updated_review = models.validated_replace(
         state.human_code_reviews[-1], coder_summary=resp.summary
     )
@@ -461,7 +462,9 @@ def _step_simplify_gate(state: models.CodeStateBase, job: JobInfo) -> dict[str, 
     if state.revision != 0:
         return {}
     rev = revision_of(state)
-    diff = github.diff_stats(state.workdir, rev.base_sha, rev.head_sha)
+    diff = github.DiffStats.from_counts(
+        git_ops.diff_counts(state.workdir, rev.base_sha, rev.head_sha)
+    )
     update = replace_latest_revision(state, pre_simplify_sha=rev.head_sha, pre_simplify_diff=diff)
     if _should_simplify(state, diff):
         update.update(_refresh_simplifier(state, job))
@@ -480,7 +483,9 @@ def _simplifier_agent(state: models.CodeStateBase) -> AgentSpec:
 
 
 def _on_simplified(state: models.CodeStateBase, commit: models.VerifiedCommit) -> dict[str, Any]:
-    diff = github.diff_stats(state.workdir, revision_of(state).base_sha, commit.head_sha)
+    diff = github.DiffStats.from_counts(
+        git_ops.diff_counts(state.workdir, revision_of(state).base_sha, commit.head_sha)
+    )
     return replace_latest_revision(state, head_sha=commit.head_sha, post_simplify_diff=diff)
 
 

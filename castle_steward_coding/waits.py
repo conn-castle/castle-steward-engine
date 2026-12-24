@@ -10,7 +10,7 @@ from typing import Any
 
 from pydantic import AnyHttpUrl
 
-from castle_steward_coding import github, models, prompts
+from castle_steward_coding import git_ops, github, models, prompts
 from castle_steward_coding.roles import setup_of
 from castle_steward_engine import waits
 
@@ -48,7 +48,7 @@ def _pr_subject(readiness: github.PrReadiness) -> waits.Link | None:
 
 
 def _pr_meta(readiness: github.PrReadiness) -> tuple[str, ...]:
-    short = github.short_sha(readiness.head_sha)
+    short = git_ops.short_sha(readiness.head_sha)
     if readiness.head_branch:
         branch_pair = (
             f"{readiness.head_branch} → {readiness.base_branch}"
@@ -193,7 +193,9 @@ def _commit_delta(
         if not base or base == head:
             return 0, None, ()
         has_merges = (
-            pr_bases is not None and not merge_base and github.has_merges(state.workdir, base, head)
+            pr_bases is not None
+            and not merge_base
+            and git_ops.has_merges(state.workdir, base, head)
         )
         if has_merges and not bases:
             logger.warning(
@@ -202,7 +204,7 @@ def _commit_delta(
                 head[:12],
             )
             return 0, None, ()
-        count, subjects = github.list_commits(
+        count, subjects = git_ops.list_commits(
             state.workdir,
             base,
             head,
@@ -212,13 +214,15 @@ def _commit_delta(
         if count <= 0:
             return 0, None, ()
         if merge_base:
-            diff: github.DiffStats | None = github.merge_base_diff_stats(state.workdir, base, head)
+            diff: github.DiffStats | None = github.DiffStats.from_counts(
+                git_ops.merge_base_diff_counts(state.workdir, base, head)
+            )
         elif has_merges:
             diff = None
         else:
-            diff = github.diff_stats(state.workdir, base, head)
+            diff = github.DiffStats.from_counts(git_ops.diff_counts(state.workdir, base, head))
         return count, diff, subjects
-    except github.GitHubError as exc:
+    except git_ops.GitError as exc:
         ref = baseline or head
         logger.warning("Could not compute commit delta %s..%s: %s", ref[:12], head[:12], exc)
         return 0, None, ()
@@ -238,7 +242,7 @@ def _commits_detail(
         return None
     lines: list[str] = []
     if baseline and approved_baseline:
-        base_short, head_short = github.short_sha(baseline), github.short_sha(head)
+        base_short, head_short = git_ops.short_sha(baseline), git_ops.short_sha(head)
         lines.append(f"Approved at `{base_short}`, now `{head_short}`")
     elif diff is not None:
         lines.append(f"{_plural(diff.files, 'file')} (`+{diff.added}/-{diff.deleted}`)")
@@ -361,7 +365,7 @@ def ask_code_review_stuck(state: models.WorkflowState) -> waits.QuestionsWait:
     rev = state.current_revision
     assert rev is not None and state.setup is not None
     max_rounds = rev.max_review_rounds or state.setup.config.max_code_review_rounds
-    base_short, head_short = github.short_sha(rev.base_sha), github.short_sha(rev.head_sha)
+    base_short, head_short = git_ops.short_sha(rev.base_sha), git_ops.short_sha(rev.head_sha)
     blocking = state.blocking_findings()
     latest_reviews = state.code_reviews_for(state.revision, rev.head_sha)
     unapproved = [r.reviewer for r in latest_reviews if not r.approved]
@@ -465,7 +469,7 @@ def ask_human_code_review(state: models.CodeState) -> waits.CodeReviewWait:
     rev = state.current_revision
     assert rev is not None
     head = rev.head_sha
-    head_short = github.short_sha(head)
+    head_short = git_ops.short_sha(head)
     last_review = state.human_code_reviews[-1] if state.human_code_reviews else None
     full_base = state.revisions[0].base_sha
     no_new_commits = last_review is not None and head == last_review.head_sha

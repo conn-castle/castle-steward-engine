@@ -12,16 +12,16 @@ from functools import lru_cache
 from pathlib import Path
 from uuid import UUID
 
-from castle_steward_coding.github import (
-    GitHubError,
+from castle_steward_coding.git_ops import (
+    GitError,
     current_branch,
     dirty_status,
     head_sha,
-    merged_pr_head,
     run_git,
     verify_checkout_root,
 )
-from castle_steward_engine import JobStateError, _retry
+from castle_steward_coding.github import merged_pr_head
+from castle_steward_engine import JobStateError, retry
 
 _WORKTREES_REL_DIR = Path(".agent-layer/worktrees")
 _DEFAULT_BRANCH_FALLBACKS = ("main", "master")
@@ -42,7 +42,7 @@ def validate_base_branch(branch: str) -> str:
         raise ValueError(f"Invalid Git base_branch: {branch!r}")
     try:
         result = run_git(Path("/"), "check-ref-format", f"refs/heads/{branch}", check=False)
-    except (GitHubError, OSError) as exc:
+    except (GitError, OSError) as exc:
         raise ValueError(f"Cannot validate base_branch {branch!r}: {exc}") from exc
     if result.returncode:
         raise ValueError(f"Invalid Git base_branch: {branch!r}")
@@ -77,7 +77,7 @@ def github_origin(checkout: Path) -> str | None:
     if origin.returncode == 2:  # No such remote.
         return None
     if origin.returncode:
-        raise GitHubError(f"Cannot read origin for {checkout} (git exit {origin.returncode})")
+        raise GitError(f"Cannot read origin for {checkout} (git exit {origin.returncode})")
     match = re.fullmatch(
         r"(?:git@github\.com:|(?:https?|ssh|git)://(?:[^/@]+@)?github\.com(?::[0-9]+)?/"
         r"|ssh://(?:[^/@]+@)?ssh\.github\.com:443/)(.+?)/?",
@@ -133,7 +133,7 @@ def require_safe_worktree(checkout: Path, base_branch: str | None = None) -> str
     """Return the linked worktree's non-default branch or raise `ValueError`."""
     try:
         _root, branch = _linked_feature_checkout(checkout)
-    except GitHubError as exc:
+    except GitError as exc:
         raise ValueError(str(exc)) from exc
     if branch == "HEAD":
         raise ValueError("Checkout is in detached HEAD state; check out a branch first.")
@@ -200,7 +200,7 @@ def require_clean_head(
                 f"Worktree {checkout} has uncommitted changes: {', '.join(dirty[:5])}. "
                 "Inspect the changes before resuming review."
             )
-    except GitHubError as exc:
+    except GitError as exc:
         raise ValueError(str(exc)) from exc
     return caches
 
@@ -241,7 +241,7 @@ def _restore_review_branch(
         if ref.returncode or ref.stdout.strip() != head:
             raise ValueError(f"Review branch {expected_branch!r} no longer points to {head}.")
         run_git(checkout, "switch", "--no-guess", "--", expected_branch)
-    except GitHubError as exc:
+    except GitError as exc:
         raise ValueError(f"Cannot restore review branch {expected_branch!r}: {exc}") from exc
     if require_safe_worktree(checkout, base_branch) != expected_branch:
         raise ValueError(f"Failed to reattach review branch {expected_branch!r}.")
@@ -307,7 +307,7 @@ def _can_reuse_claimed_worktree(checkout: Path, branch: str, repo_root: Path) ->
 
 def _origin_default_branch(repo: Path) -> str:
     if run_git(repo, "remote", "get-url", "origin", check=False).returncode != 0:
-        raise GitHubError(
+        raise GitError(
             f"Repository {repo} has no 'origin' remote; "
             "cannot fetch default branch to create a linked worktree."
         )
@@ -316,7 +316,7 @@ def _origin_default_branch(repo: Path) -> str:
     for line in run_git(repo, "ls-remote", "--symref", "origin", "HEAD").stdout.splitlines():
         if line.startswith("ref: refs/heads/") and line.endswith("\tHEAD"):
             return line.removeprefix("ref: refs/heads/").removesuffix("\tHEAD")
-    raise GitHubError(f"Could not determine default branch for origin in {repo}")
+    raise GitError(f"Could not determine default branch for origin in {repo}")
 
 
 def _local_branch_exists(repo: Path, branch: str) -> bool:
@@ -330,7 +330,7 @@ def _origin_branch_tip(repo: Path, branch: str) -> str | None:
     )
     if proc.returncode not in (0, 2):  # 2: no matching ref on origin
         detail = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
-        raise GitHubError(f"git ls-remote origin failed in {repo}: {detail}")
+        raise GitError(f"git ls-remote origin failed in {repo}: {detail}")
     # ls-remote patterns also match suffixes, so check the full advertised ref.
     for line in proc.stdout.splitlines():
         oid, ref = line.split("\t")
@@ -367,16 +367,16 @@ def _fetch_base(repo: Path, base_branch: str | None) -> str:
     # Git fetch can resolve a missing branch to a tag named refs/heads/<base>.
     tip = _origin_branch_tip(repo, base)
     if tip is None:
-        raise GitHubError(f"Cannot find base_branch {base!r} on origin in {repo}")
+        raise GitError(f"Cannot find base_branch {base!r} on origin in {repo}")
     fetch = run_git(repo, "fetch", "origin", refspec, check=False)
     if fetch.returncode:
-        raise GitHubError(
+        raise GitError(
             f"Cannot fetch base_branch {base!r} from origin into {tracking} in {repo}: "
             f"{fetch.stderr.strip()}"
         )
     fetched = run_git(repo, "show-ref", "--verify", "--hash", tracking)
     if fetched.stdout.strip() != tip:
-        raise GitHubError(f"Base branch {base!r} changed during fetch. Retry setup.")
+        raise GitError(f"Base branch {base!r} changed during fetch. Retry setup.")
     return tip
 
 
@@ -406,7 +406,7 @@ def create_linked_worktree(
     ]
 
     def create() -> Path:
-        with _repo_lock(repo_root, check_stop), _retry.attempt_limit.set(1):
+        with _repo_lock(repo_root, check_stop), retry.scope(max_attempts=1):
             ordered = candidates
             if (claimed := claimed_path()) is not None:
                 ordered = sorted(
@@ -437,13 +437,13 @@ def create_linked_worktree(
                     repo_root, "worktree", "add", "--no-track", "-b", branch, str(path), start_ref
                 )
                 return path
-        raise GitHubError(
+        raise GitError(
             f"Cannot create worktree: branch {branch!r} or directory {path} already exists "
             "or is locked by another job"
         )
 
-    with _retry.stop_check.set(check_stop):
-        return _retry.retry_external("prepare linked worktree", create)
+    with retry.scope(stop_check=check_stop):
+        return retry.retry_external("prepare linked worktree", create)
 
 
 def _deletable_merged_branch(repo: Path, pr: int) -> str | None:
@@ -457,7 +457,7 @@ def _deletable_merged_branch(repo: Path, pr: int) -> str | None:
     head_branch, merged_sha = merged
     local_tip = run_git(repo, "rev-parse", f"refs/heads/{head_branch}").stdout.strip()
     if local_tip != merged_sha:
-        raise GitHubError(
+        raise GitError(
             f"Refusing to delete local branch {head_branch!r}: "
             f"tip {local_tip} != merged PR head {merged_sha}"
         )
@@ -477,11 +477,11 @@ def cleanup_merged_branch(
     if checkout.exists():
         repo, branch = _linked_feature_checkout(checkout)
         if dirty_status(repo):
-            raise GitHubError(f"Refusing to clean branch: checkout {repo} is dirty")
+            raise GitError(f"Refusing to clean branch: checkout {repo} is dirty")
     elif created_from is not None and created_from.is_dir():
         repo = created_from
     else:
-        raise GitHubError(f"Refusing to clean branch: checkout {checkout} does not exist")
+        raise GitError(f"Refusing to clean branch: checkout {checkout} does not exist")
 
     head_branch = _deletable_merged_branch(repo, pr)
     if head_branch is None:
@@ -493,7 +493,7 @@ def cleanup_merged_branch(
             worktree, repo = repo, _primary_repo_root(repo)
             run_git(repo, "worktree", "remove", str(worktree))
     elif branch is not None and created_from is not None:
-        raise GitHubError(
+        raise GitError(
             f"Refusing to remove worktree {repo}: expected branch {head_branch!r}, found {branch!r}"
         )
 

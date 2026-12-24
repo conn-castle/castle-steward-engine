@@ -21,7 +21,7 @@ from castle_steward_engine import (
     ServeSettings,
     Supervisor,
     Workflow,
-    _retry,
+    retry,
     waits,
 )
 from castle_steward_engine import install as inst
@@ -110,7 +110,7 @@ def test_updater_guardrails_reject_cache_review_wake_and_pruner(
 
     monkeypatch.setattr(inst, "install_wheel", _fake_install)
     sleeps: list[float] = []
-    monkeypatch.setattr(_retry, "interruptible_sleep", lambda delay, _stop: sleeps.append(delay))
+    monkeypatch.setattr(retry, "interruptible_sleep", lambda delay, _stop: sleeps.append(delay))
     srv = LocalReleaseServer()
     try:
         restarted = threading.Event()

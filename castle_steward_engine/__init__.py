@@ -14,8 +14,8 @@ from typing import TYPE_CHECKING, Any
 # Opt into LangGraph's built-in strict msgpack auto-allowlist before langgraph is imported.
 os.environ.setdefault("LANGGRAPH_STRICT_MSGPACK", "true")
 
-from castle_steward_engine import events, waits
-from castle_steward_engine.errors import WorkflowNotFoundError
+from castle_steward_engine import events, retry, waits
+from castle_steward_engine.errors import TransientExternalError, WorkflowNotFoundError
 from castle_steward_engine.events import CostKind, RunEvent, TurnUsage
 from castle_steward_engine.routing import (
     ON_BUDGET_PACE_RATIO,
@@ -199,6 +199,7 @@ __all__ = [
     "StartResult",
     "Supervisor",
     "SupervisorBusyError",
+    "TransientExternalError",
     "Turn",
     "TurnFailedError",
     "TurnUsage",
@@ -219,6 +220,7 @@ __all__ = [
     "load_workflows",
     "lowest_ratio",
     "resolve_agent",
+    "retry",
     "validate_allowed_skills",
     "waits",
 ]

@@ -6,7 +6,7 @@ from typing import Any
 
 from pydantic import Field, JsonValue, StrictBool, StrictInt
 
-from castle_steward_coding import github, models, tools
+from castle_steward_coding import git_ops, github, models, tools
 from castle_steward_engine import NonBlankStr, Role
 
 
@@ -92,6 +92,6 @@ def final_diff_update(state: models.WorkflowState, *, head: str | None = None) -
         base = state.pr.updates[-1].base
     target = head or revision_of(state).head_sha
     return {
-        "final_diff": github.diff_stats(checkout, base, target),
-        "commit_count": github.commit_count(checkout, base, target),
+        "final_diff": github.DiffStats.from_counts(git_ops.diff_counts(checkout, base, target)),
+        "commit_count": git_ops.commit_count(checkout, base, target),
     }
