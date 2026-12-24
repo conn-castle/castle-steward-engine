@@ -429,6 +429,8 @@ export function App() {
             job={selection.job}
             events={selection.events}
             eventsTruncated={selection.eventsTruncated}
+            nodeFilter={selection.nodeFilter}
+            warningsOpen={jobState.warningsOpen}
             mobileDetailOpen={shell.showMobileDetail}
             busyAction={jobState.busyAction}
             openingDiff={jobState.openingDiffJobId !== null}
@@ -436,6 +438,9 @@ export function App() {
             onRetryUnlisted={jobState.handleRetryUnlisted}
             onBackToDashboard={jobState.handleBackToDashboard}
             onMobileBack={handleMobileBack}
+            onToggleWarnings={jobState.toggleWarnings}
+            onToggleNode={jobState.toggleNodeFilter}
+            onClearNodeFilter={jobState.clearNodeFilter}
             onOpenDiff={jobState.handleOpenDiff}
             onControlAction={(action) => {
               if (action !== "abandon") void jobState.handleControlAction(action);

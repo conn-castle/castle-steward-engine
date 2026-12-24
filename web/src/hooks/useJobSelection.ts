@@ -28,6 +28,7 @@ export interface SelectionState {
   events: RunEvent[];
   eventsTruncated: boolean;
   selectedWaitId: string | null;
+  nodeFilter: string | null;
   notFound: NotFoundState | null;
   errorBanner: string | null;
   dockError: string;
@@ -40,6 +41,7 @@ const INITIAL_SELECTION: SelectionState = {
   events: [],
   eventsTruncated: false,
   selectedWaitId: null,
+  nodeFilter: null,
   notFound: null,
   errorBanner: null,
   dockError: "",
@@ -99,6 +101,7 @@ export function useJobSelection({
   onFallbackScope: (nextScope: string) => void;
 }) {
   const [selection, setSelection] = useState<SelectionState>(INITIAL_SELECTION);
+  const [warningsOpen, setWarningsOpen] = useState(false);
   const [drafts, setDrafts] = useState<Record<string, WaitDraft>>({});
   const [busyAction, setBusyAction] = useState(false);
   const [openingDiffJobId, setOpeningDiffJobId] = useState<string | null>(null);
@@ -383,16 +386,29 @@ export function useJobSelection({
         dockError: selectedWaitId === prev.selectedWaitId ? prev.dockError : "",
       });
     },
-    onRefreshed: async (deviceId, { full, reloadEvents, error }) => {
+    onRefreshed: async (deviceId, { full, reloadEvents, error, failedJobs, settled }) => {
       const { deviceId: selectedId, jobId, notFound, errorBanner } = selectionRef.current;
       const onDevice = selectedId === deviceId;
-      if (error) {
-        const dev = devices.getDevices().find((d) => d.id === deviceId);
-        if (onDevice || dev?.isLocal) patch({ errorBanner: error });
-      } else {
+      const dev = devices.getDevices().find((d) => d.id === deviceId);
+      const isLocal = Boolean(dev?.isLocal);
+      const selectedFailure = onDevice && jobId ? failedJobs?.get(jobId)?.message : undefined;
+      const firstTransientBg =
+        !jobId && isLocal
+          ? [...(failedJobs?.values() ?? [])].find((f) => !f.notFound)?.message
+          : undefined;
+      const bannerError = error ?? selectedFailure ?? firstTransientBg;
+
+      if (bannerError) {
+        if (onDevice || isLocal) patch({ errorBanner: bannerError });
+      } else if (!settled) {
         if (full && notFound?.retryable) patch({ notFound: null });
         if (full && onDevice && jobId) await refreshSelectedJob(reloadEvents);
-        else if (onDevice || !jobId) patch({ errorBanner: clearTransientRefreshError(errorBanner) });
+        else if (
+          (onDevice && (!jobId || !failedJobs?.has(jobId))) ||
+          (!jobId && isLocal && !failedJobs?.size)
+        ) {
+          patch({ errorBanner: clearTransientRefreshError(errorBanner) });
+        }
       }
       await maybeAutoSelect();
     },
@@ -418,8 +434,12 @@ export function useJobSelection({
     if (!dev || !job || busyAction) return;
     setBusyAction(true);
     patch({ errorBanner: null });
+    const beforeSeq = devices.reserveSeq();
     try {
-      devices.applyJob(dev.id, await controlJob(dev.baseUrl, job.job_id, action));
+      const updated = await controlJob(dev.baseUrl, job.job_id, action);
+      if (!devices.applyJob(dev.id, updated, { seq: beforeSeq })) {
+        await devices.refreshJob(dev.id, job.job_id);
+      }
     } catch (err) {
       if (isSelected(dev.id, job.job_id)) patch({ errorBanner: errorText(err) });
     } finally {
@@ -430,8 +450,11 @@ export function useJobSelection({
   const abandonJob = async (deviceId: string, jobId: string) => {
     const dev = devices.getDevices().find((d) => d.id === deviceId);
     if (!dev) return;
-    devices.applyJob(dev.id, await controlJob(dev.baseUrl, jobId, "abandon"));
+    const beforeSeq = devices.reserveSeq();
+    const updated = await controlJob(dev.baseUrl, jobId, "abandon");
+    const applied = devices.applyJob(dev.id, updated, { seq: beforeSeq });
     if (isSelected(dev.id, jobId)) void refreshSelectedJob(true);
+    else if (!applied) void devices.refreshJob(dev.id, jobId);
   };
 
   const handleSubmitWaitReply = async (waitId: string, value: ReplyRequest["value"]) => {
@@ -442,6 +465,7 @@ export function useJobSelection({
     const jobId = job.job_id;
     setSubmittingWait(true);
     patch({ dockError: "" });
+    const beforeSeq = devices.reserveSeq();
     try {
       const payload: ReplyRequest = pending.wait.version
         ? { value, version: pending.wait.version }
@@ -453,8 +477,9 @@ export function useJobSelection({
         delete next[draftKey];
         return next;
       });
-      devices.applyJob(dev.id, updated);
+      const applied = devices.applyJob(dev.id, updated, { seq: beforeSeq });
       if (isSelected(dev.id, jobId)) await refreshSelectedJob(true);
+      else if (!applied) await devices.refreshJob(dev.id, jobId);
     } catch (err) {
       if (isSelected(dev.id, jobId)) {
         patch({ dockError: errorText(err) });
@@ -490,12 +515,17 @@ export function useJobSelection({
 
   return {
     selection,
+    warningsOpen,
     drafts,
     busyAction,
     openingDiffJobId,
     submittingWait,
     selectJob,
     reconcileSelectionForView,
+    toggleWarnings: () => setWarningsOpen((v) => !v),
+    toggleNodeFilter: (nodeName: string) =>
+      patch({ nodeFilter: selectionRef.current.nodeFilter === nodeName ? null : nodeName }),
+    clearNodeFilter: () => patch({ nodeFilter: null }),
     markBootFallbackDone: () => {
       asyncRef.current.bootFallbackDone = true;
     },

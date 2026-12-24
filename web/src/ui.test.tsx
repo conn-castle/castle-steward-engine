@@ -945,9 +945,14 @@ describe("App lifecycle", () => {
     await waitFor(() => expect(row("Job B")?.querySelector(".row-age.urgent")).toBeTruthy());
     expect(fetched).toEqual([`GET /api/jobs/${b.job_id}`]);
 
-    // The step filter belongs to one job.
+    // The step filter survives toggling Stats and resets when switching jobs.
     fireEvent.click(screen.getByRole("button", { name: "DAG" }));
     fireEvent.click(screen.getByRole("button", { name: /^Build \(step\)/ }));
+    expect(screen.getByText(/Filtered to step:/)).toBeTruthy();
+    const statsToggle = screen.getByRole("button", { name: "Statistics" });
+    fireEvent.click(statsToggle);
+    await screen.findByRole("heading", { name: "Statistics" });
+    fireEvent.click(statsToggle);
     expect(screen.getByText(/Filtered to step:/)).toBeTruthy();
     fireEvent.click(row("Job B")!);
     await screen.findByRole("heading", { name: "Job B" });
@@ -993,6 +998,132 @@ describe("App lifecycle", () => {
     await releaseSlowDetail({ ...b, ...waiting });
     expect(screen.getByRole("heading", { name: "Job B" })).toBeTruthy();
     expect(screen.queryByRole("region", { name: "Reply to open wait" })).toBeNull();
+  });
+
+  it("reconciles delayed mutations, retries failed job/workflow/event syncs, and isolates errors and unlisted jobs", async () => {
+    const remoteUrl = "https://peer.example.ts.net";
+    const { instances } = installMockEventSource();
+    const mkJob = (n: number, title: string, extra: Partial<JobStatus> = {}): JobStatus => ({
+      ...jobDefaults,
+      job_id: `44444444-4444-4444-8444-44444444444${n}`,
+      workflow: "code",
+      group: "repo",
+      title,
+      phase: "running",
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+      warning_count: 0,
+      ...extra,
+    });
+    const a = mkJob(1, "Job A", { phase: "paused", desired_state: "paused" });
+    const b = mkJob(2, "Job B");
+    const unlisted = mkJob(9, "Archived Job", { phase: "completed", ended_at: "2026-01-01T00:00:01Z" });
+    const jobs = new Map([[a.job_id, a], [b.job_id, b]]);
+    const eventsByJob = new Map<string, RunEvent[]>([[a.job_id, []]]);
+    let failLocalWaits = true;
+    let failWorkflows = true;
+    let failBOnce = true;
+    const held = new Map<string, Promise<Response>>();
+    const hold = (key: string) => {
+      let release!: (body: unknown) => Promise<void>;
+      held.set(key, new Promise((done) => { release = (body) => act(async () => done(jsonResponse(body))); }));
+      return release;
+    };
+
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const key = `${init?.method || "GET"} ${url}`;
+      const pending = held.get(key);
+      if (held.delete(key)) return pending!;
+      if (url === "/api/devices") {
+        return jsonResponse({ self: { name: "Local" }, devices: [{ device_id: "rem", name: "Peer", url: remoteUrl }] });
+      }
+      if (url.startsWith(remoteUrl)) {
+        if (url.endsWith("/api/workflows")) return jsonResponse({ workflows: [] });
+        if (url.includes("/api/jobs?")) return jsonResponse({ jobs: [] });
+        if (url.endsWith("/api/waits")) return jsonResponse({ waits: [] });
+        return jsonResponse({}, 404);
+      }
+      if (url === "/api/workflows") {
+        if (failWorkflows) return jsonResponse({ message: "wf err" }, 500);
+        return jsonResponse({ workflows: [
+          { ...workflowDefaults, name: "code", entry_node: "build", nodes: [{ name: "build", kind: "step" }], edges: [] },
+        ] });
+      }
+      if (url.startsWith("/api/jobs?")) return jsonResponse({ jobs: [...jobs.values()] });
+      if (url === "/api/waits") {
+        return failLocalWaits ? jsonResponse({ message: "local down" }, 500) : jsonResponse({ waits: [] });
+      }
+      if (url === `/api/jobs/${a.job_id}/events?after_seq=0&limit=2000`) {
+        return jsonResponse({ events: eventsByJob.get(a.job_id) || [] });
+      }
+      if (url.endsWith("/events?after_seq=0&limit=2000")) return jsonResponse({ events: [] });
+      if (url === `/api/jobs/${b.job_id}` && failBOnce) {
+        failBOnce = false;
+        return jsonResponse({ message: "bg 500" }, 500);
+      }
+      if (url === `/api/jobs/${unlisted.job_id}`) return jsonResponse(unlisted);
+      const job = jobs.get(url.replace("/api/jobs/", ""));
+      return job ? jsonResponse(job) : jsonResponse({ message: "Not found" }, 404);
+    }));
+
+    const emit = (type: string, jobId: string) =>
+      act(() => instances[0].emit(type, JSON.stringify({ seq: 1, job_id: jobId, ts: "2026-01-01T00:00:02Z", type })));
+
+    render(<App />);
+    // 1. Remote device succeeding does not clear local's boot error banner.
+    await screen.findByText(/Refresh failed: local down/);
+    act(() => instances[1].emit("ready"));
+    await act(() => new Promise((done) => setTimeout(done, 160)));
+    expect(screen.getByText(/Refresh failed: local down/)).toBeTruthy();
+
+    // 2. Recover local boot (with /api/workflows still failing); select Job A, then verify retry of workflows,
+    //    failed per-job refresh, and 404 background job isolation.
+    failLocalWaits = false;
+    emit("job_started", b.job_id);
+    await waitFor(() => expect(screen.getByRole("button", { name: /All Active Jobs\s*2/i })).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: /All Active Jobs/i }));
+    const list = within(screen.getByRole("region", { name: "Job list" }));
+    fireEvent.click(list.getByRole("link", { name: /Job A/ }));
+    await screen.findByRole("heading", { name: "Job A" });
+    expect(screen.queryByRole("button", { name: "DAG" })).toBeNull();
+
+    // Background 500 is hidden from Job A and retried on the next event; workflows also retry; 404 is isolated.
+    failWorkflows = false;
+    jobs.set(b.job_id, { ...b, phase: "failed", last_error: "oops" });
+    emit("job_failed", b.job_id);
+    await act(() => new Promise((done) => setTimeout(done, 160)));
+    expect(screen.queryByText(/Refresh failed/)).toBeNull();
+    await screen.findByRole("button", { name: "DAG" });
+
+    emit("job_started", "55555555-5555-4555-8555-555555555555");
+    await waitFor(() => expect(list.getByRole("link", { name: /Job B/ }).querySelector(".phase-pill.failed")).toBeTruthy());
+    expect(screen.queryByText(/Refresh failed/)).toBeNull();
+
+    // 3. Failed full refresh retains eventsReloadPending so the next event reloads missed events.
+    failLocalWaits = true;
+    eventsByJob.get(a.job_id)!.push({ seq: 1, job_id: a.job_id, ts: "2026-01-01T00:00:03Z", type: "step_started", node: "recovered_step" });
+    act(() => instances[0].emit("ready"));
+    await screen.findByText(/Refresh failed: local down/);
+    failLocalWaits = false;
+    emit("job_started", b.job_id);
+    await screen.findByText("Recovered step");
+
+    // 4. Delayed Resume response cannot revert a newer SSE completion.
+    const releaseResume = hold(`POST /api/jobs/${a.job_id}/resume`);
+    fireEvent.click(screen.getByRole("button", { name: "Resume" }));
+    const completedA: JobStatus = { ...a, phase: "completed", desired_state: "active", ended_at: "2026-01-01T00:00:05Z" };
+    jobs.set(a.job_id, completedA);
+    emit("job_completed", a.job_id);
+    await waitFor(() => expect(list.queryByRole("link", { name: /Job A/ })).toBeNull());
+    await releaseResume({ ...a, phase: "running", desired_state: "active" });
+    expect(list.queryByRole("link", { name: /Job A/ })).toBeNull();
+
+    // 5. Opening an unlisted job by URL displays it without inserting it into dev.jobs / History.
+    window.history.replaceState(null, "", `/#job=${unlisted.job_id}`);
+    act(() => window.dispatchEvent(new HashChangeEvent("hashchange")));
+    await screen.findByRole("heading", { name: "Archived Job" });
+    expect(screen.getByRole("button", { name: /History/i }).querySelector(".nav-count")?.textContent).toBe("1");
   });
 });
 

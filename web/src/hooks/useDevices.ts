@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   addDevice as apiAddDevice,
+  type ApiError,
   fetchAllJobs,
   fetchDeviceHealth,
   fetchDevices,
@@ -19,7 +20,13 @@ export interface DeviceSyncListener {
   onJob(deviceId: string, job: JobStatus): void;
   onRefreshed(
     deviceId: string,
-    result: { full: boolean; reloadEvents: boolean; error?: string },
+    result: {
+      full: boolean;
+      reloadEvents: boolean;
+      error?: string;
+      failedJobs?: ReadonlyMap<string, { message: string; notFound: boolean }>;
+      settled?: boolean;
+    },
   ): Promise<void>;
 }
 
@@ -28,6 +35,8 @@ interface DeviceRuntime {
   hasOpenedStream: boolean;
   healthRequestId: number;
   appliedHealthRequestId: number;
+  workflowsLoaded: boolean;
+  workflowsInFlight: boolean;
   refreshTimer: number | null;
   reconnectTimer: number | null;
   // Work for the next debounced refresh. A failed full refresh stays pending.
@@ -57,15 +66,15 @@ export function createDeviceInfo(opts: {
   };
 }
 
-function upsertJob(dev: DeviceInfo, job: JobStatus): DeviceInfo {
+function upsertJob(dev: DeviceInfo, job: JobStatus, insert: boolean): DeviceInfo {
   const { job_id, workflow, group, title } = job;
+  const exists = dev.jobs.some((j) => j.job_id === job_id);
+  if (!exists && (!insert || dev.jobsTruncated)) return dev;
   // Mirror /api/waits: unanswered waits on jobs that can still accept replies.
   const waits = job.last_error == null ? getReplyableWaits(job) : [];
   return {
     ...dev,
-    jobs: dev.jobs.some((j) => j.job_id === job_id)
-      ? dev.jobs.map((j) => (j.job_id === job_id ? job : j))
-      : [job, ...dev.jobs],
+    jobs: exists ? dev.jobs.map((j) => (j.job_id === job_id ? job : j)) : [job, ...dev.jobs],
     openWaits: [
       ...dev.openWaits.filter((w) => w.job_id !== job_id),
       ...waits.map((w) => ({ ...w, job_id, workflow, group, title })),
@@ -183,6 +192,8 @@ function createDeviceController(
         hasOpenedStream: false,
         healthRequestId: 0,
         appliedHealthRequestId: 0,
+        workflowsLoaded: false,
+        workflowsInFlight: false,
         refreshTimer: null,
         reconnectTimer: null,
         fullPending: false,
@@ -206,20 +217,55 @@ function createDeviceController(
     runtimes.delete(deviceId);
   };
 
-  const applyJob = (deviceId: string, job: JobStatus, seq = ++nextSeq) => {
-    const rt = runtimes.get(deviceId);
-    if (!rt || seq < Math.max(rt.fullSeq, rt.jobSeq.get(job.job_id) ?? 0)) return;
-    rt.jobSeq.set(job.job_id, seq);
-    updateDevice(deviceId, (d) => upsertJob(d, job));
-    listener.current?.onJob(deviceId, job);
+  const reserveSeq = () => ++nextSeq;
+
+  const removeJob = (deviceId: string, jobId: string) => {
+    updateDevice(deviceId, (d) =>
+      d.jobs.some((j) => j.job_id === jobId) || d.openWaits.some((w) => w.job_id === jobId)
+        ? {
+            ...d,
+            jobs: d.jobs.filter((j) => j.job_id !== jobId),
+            openWaits: d.openWaits.filter((w) => w.job_id !== jobId),
+          }
+        : d,
+    );
   };
 
-  const refreshJob = async (deviceId: string, jobId: string) => {
+  const applyJob = (
+    deviceId: string,
+    job: JobStatus,
+    { seq = ++nextSeq, insert = false }: { seq?: number; insert?: boolean } = {},
+  ): boolean => {
+    const rt = runtimes.get(deviceId);
+    if (!rt || seq < Math.max(rt.fullSeq, rt.jobSeq.get(job.job_id) ?? 0)) return false;
+    rt.jobSeq.set(job.job_id, seq);
+    updateDevice(deviceId, (d) => upsertJob(d, job, insert));
+    listener.current?.onJob(deviceId, job);
+    return true;
+  };
+
+  const refreshJob = async (deviceId: string, jobId: string, { insert = false } = {}) => {
     const dev = devices.find((d) => d.id === deviceId);
     if (!dev) return;
     const seq = ++nextSeq;
     const job = await fetchJobDetail(dev.baseUrl, jobId);
-    if (!disposed) applyJob(deviceId, job, seq);
+    if (!disposed) applyJob(deviceId, job, { seq, insert });
+  };
+
+  const ensureWorkflows = async (dev: DeviceInfo) => {
+    const rt = getRuntime(dev.id);
+    if (rt.workflowsLoaded || rt.workflowsInFlight) return;
+    rt.workflowsInFlight = true;
+    try {
+      const workflowMap = await fetchDeviceWorkflows(dev.baseUrl);
+      if (disposed || runtimes.get(dev.id) !== rt) return;
+      rt.workflowsLoaded = true;
+      updateDevice(dev.id, (d) => ({ ...d, workflowMap }));
+    } catch {
+      /* best effort: keep workflowsLoaded false so a later refresh retries */
+    } finally {
+      rt.workflowsInFlight = false;
+    }
   };
 
   const refreshHealth = async (dev: DeviceInfo) => {
@@ -246,16 +292,8 @@ function createDeviceController(
       fetchAllJobs(dev.baseUrl),
       fetchOpenWaits(dev.baseUrl),
       refreshHealth(dev),
+      ensureWorkflows(dev),
     ]);
-    if (disposed) return;
-    let workflowMap = dev.workflowMap;
-    if (workflowMap.size === 0) {
-      try {
-        workflowMap = await fetchDeviceWorkflows(dev.baseUrl);
-      } catch {
-        /* best effort */
-      }
-    }
     if (disposed || runtimes.get(deviceId) !== rt || seq < rt.fullSeq) return;
     rt.fullSeq = seq;
     // Rows from job responses requested after this snapshot are newer than it.
@@ -271,7 +309,6 @@ function createDeviceController(
         ...openWaits.filter((w) => !newer(w.job_id)),
         ...d.openWaits.filter((w) => newer(w.job_id)),
       ],
-      workflowMap,
       loaded: true,
     }));
   };
@@ -285,6 +322,7 @@ function createDeviceController(
       await refreshDevice(deviceId);
     } catch (err) {
       rt.fullPending = true;
+      if (reloadEvents) rt.eventsReloadPending = true;
       error = `${label} failed: ${errorText(err)}`;
       updateDevice(deviceId, (d) =>
         d.loaded ? d : { ...d, loaded: true, status: d.isLocal ? d.status : "offline" },
@@ -305,7 +343,8 @@ function createDeviceController(
     const delayMs = devices.find((d) => d.id === deviceId)?.loaded ? 120 : 0;
     rt.refreshTimer = window.setTimeout(async () => {
       rt.refreshTimer = null;
-      if (disposed || !devices.some((d) => d.id === deviceId)) return;
+      const dev = devices.find((d) => d.id === deviceId);
+      if (disposed || !dev) return;
       const reload = rt.eventsReloadPending;
       rt.eventsReloadPending = false;
       if (rt.fullPending) {
@@ -314,13 +353,25 @@ function createDeviceController(
       }
       const jobIds = [...rt.dirtyJobIds];
       rt.dirtyJobIds.clear();
-      const results = await Promise.allSettled(jobIds.map((id) => refreshJob(deviceId, id)));
+      if (!rt.workflowsLoaded) void ensureWorkflows(dev);
+      const results = await Promise.allSettled(
+        jobIds.map((id) => refreshJob(deviceId, id, { insert: true })),
+      );
       if (disposed) return;
-      const failed = results.find((r) => r.status === "rejected");
+      const failedJobs = new Map<string, { message: string; notFound: boolean }>();
+      for (let i = 0; i < jobIds.length; i++) {
+        const res = results[i];
+        if (res.status !== "rejected") continue;
+        const id = jobIds[i];
+        const notFound = (res.reason as ApiError | undefined)?.status === 404;
+        if (notFound) removeJob(deviceId, id);
+        else rt.dirtyJobIds.add(id);
+        failedJobs.set(id, { message: `Refresh failed: ${errorText(res.reason)}`, notFound });
+      }
       await listener.current?.onRefreshed(deviceId, {
         full: false,
         reloadEvents: reload,
-        error: failed && `Refresh failed: ${errorText(failed.reason)}`,
+        failedJobs: failedJobs.size > 0 ? failedJobs : undefined,
       });
     }, delayMs);
   };
@@ -354,7 +405,11 @@ function createDeviceController(
         const status: DeviceStatus = !closed && current?.isLocal ? "reconnecting" : "offline";
         updateDevice(deviceId, (d) => ({ ...d, loaded: true, status }));
         if (!(current?.loaded ?? true)) {
-          void listener.current?.onRefreshed(deviceId, { full: false, reloadEvents: false });
+          void listener.current?.onRefreshed(deviceId, {
+            full: false,
+            reloadEvents: false,
+            settled: true,
+          });
         }
         if (closed) {
           rt.closeStream = null;
@@ -374,12 +429,20 @@ function createDeviceController(
       onReset: () => {
         if (!isCurrent()) return;
         setStatus("live");
+        if (rt.refreshTimer !== null) {
+          window.clearTimeout(rt.refreshTimer);
+          rt.refreshTimer = null;
+        }
+        rt.eventsReloadPending = false;
         void syncDevice(deviceId, true, "Stream resync");
       },
       onEvent: (ev) => {
         if (!isCurrent()) return;
         listener.current?.onEvent(deviceId, ev);
-        scheduleRefresh(deviceId, { jobId: ev.job_id });
+        const current = devices.find((d) => d.id === deviceId);
+        const known = current?.jobs.some((j) => j.job_id === ev.job_id) ?? false;
+        if (!known && current?.jobsTruncated) scheduleRefresh(deviceId, {});
+        else scheduleRefresh(deviceId, { jobId: ev.job_id });
       },
       onParseError: () => {
         if (isCurrent()) scheduleRefresh(deviceId, { reloadEvents: true });
@@ -393,6 +456,7 @@ function createDeviceController(
 
   return {
     getDevices: () => devices,
+    reserveSeq,
     applyJob,
     refreshJob,
     checkLocalHealth: () => {

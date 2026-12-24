@@ -31,6 +31,8 @@ export function JobDetailPane({
   job,
   events,
   eventsTruncated,
+  nodeFilter,
+  warningsOpen,
   mobileDetailOpen,
   busyAction,
   openingDiff,
@@ -38,6 +40,9 @@ export function JobDetailPane({
   onRetryUnlisted,
   onBackToDashboard,
   onMobileBack,
+  onToggleWarnings,
+  onToggleNode,
+  onClearNodeFilter,
   onOpenDiff,
   onControlAction,
   onViewArtifact,
@@ -49,6 +54,8 @@ export function JobDetailPane({
   job: JobStatus | null;
   events: RunEvent[];
   eventsTruncated: boolean;
+  nodeFilter: string | null;
+  warningsOpen: boolean;
   mobileDetailOpen: boolean;
   busyAction: boolean;
   openingDiff: boolean;
@@ -56,21 +63,15 @@ export function JobDetailPane({
   onRetryUnlisted: () => void;
   onBackToDashboard: () => void;
   onMobileBack: () => void;
+  onToggleWarnings: () => void;
+  onToggleNode: (nodeName: string) => void;
+  onClearNodeFilter: () => void;
   onOpenDiff: () => void;
   onControlAction: (action: "pause" | "resume" | "abandon") => void;
   onViewArtifact: (name: string, label: string) => void;
 }) {
   const [dagOpen, setDagOpen] = useState(() => readPreference("stew.dagOpen") === "1");
-  const [warningsOpen, setWarningsOpen] = useState(false);
-  const [nodeFilter, setNodeFilter] = useState<string | null>(null);
   const [copyFeedback, setCopyFeedback] = useState<{ jobId: string; message: string } | null>(null);
-
-  const jobKey = device && job ? `${device.id}:${job.job_id}` : "";
-  const [prevJobKey, setPrevJobKey] = useState(jobKey);
-  if (jobKey !== prevJobKey) {
-    setPrevJobKey(jobKey);
-    setNodeFilter(null);
-  }
 
   const dagScrollRef = useRef<HTMLDivElement>(null);
   const lastCenteredJobRef = useRef<string | null>(null);
@@ -112,10 +113,6 @@ export function JobDetailPane({
     el.scrollLeft = Math.max(0, focusNodeX - el.clientWidth / 2);
     el.scrollTop = Math.max(0, focusNodeY - el.clientHeight / 2);
   }, [dagOpen, job, focusNodeX, focusNodeY]);
-
-  const handleToggleNode = (nodeName: string) => {
-    setNodeFilter((prev) => (prev === nodeName ? null : nodeName));
-  };
 
   const handleCopyJobId = (id: string) => {
     const showFeedback = (message: string) => {
@@ -305,7 +302,7 @@ export function JobDetailPane({
               type="button"
               className="warn-chip"
               title="Toggle non-fatal warnings"
-              onClick={() => setWarningsOpen((v) => !v)}
+              onClick={onToggleWarnings}
             >
               <WarnIcon /> {warnCount} warning{warnCount === 1 ? "" : "s"}
             </button>
@@ -345,7 +342,7 @@ export function JobDetailPane({
             </div>
           </div>
           <div className="dag-scroll" ref={dagScrollRef}>
-            <DagSvg layout={dagLayout} onToggleNode={handleToggleNode} />
+            <DagSvg layout={dagLayout} onToggleNode={onToggleNode} />
           </div>
         </div>
       )}
@@ -355,7 +352,7 @@ export function JobDetailPane({
           <span>
             Filtered to step: <strong>{humanizeNode(nodeFilter)}</strong> <code>{nodeFilter}</code>
           </span>
-          <button type="button" className="text-btn" onClick={() => setNodeFilter(null)}>
+          <button type="button" className="text-btn" onClick={onClearNodeFilter}>
             Show All
           </button>
         </div>
@@ -372,7 +369,7 @@ export function JobDetailPane({
         </div>
       )}
 
-      <WarningsPanel warnings={warnings} open={warningsOpen} onToggle={() => setWarningsOpen((v) => !v)} />
+      <WarningsPanel warnings={warnings} open={warningsOpen} onToggle={onToggleWarnings} />
 
       <div className="detail-scroll">
         <TimelineThread
