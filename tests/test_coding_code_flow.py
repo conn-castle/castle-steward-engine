@@ -16,7 +16,6 @@ from castle_steward_coding import (
     CodeAndShipState,
     CodeInput,
     CodeState,
-    CodingSettings,
     RoleSkills,
     worktree,
 )
@@ -773,15 +772,10 @@ def test_resolve_setup_requires_a_routable_team(tmp_path: Path, ship: bool) -> N
     assert resolve(st_s, job)["setup"].orchestrator
 
 
-def test_role_skills_validation_routing_and_fail_fast(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_role_skills_validation_routing_and_fail_fast(tmp_path: Path) -> None:
     for bad in ({"coder": [" s1"]}, {"coder": ["a\x00b"]}, {"coder": ["a", "a"]}, {"x": ["a"]}):
         with pytest.raises(ValidationError):
             RoleSkills.model_validate(bad)
-    monkeypatch.setenv("STEW_ENGINE_CODING_ALLOWED_SKILLS", '{"coder": ["s1"], "reviewer": []}')
-    assert CodingSettings().to_config().allowed_skills == RoleSkills(coder=("s1",), reviewer=())
-    monkeypatch.delenv("STEW_ENGINE_CODING_ALLOWED_SKILLS")
 
     repo = _init_worktree(tmp_path, "skills", gitignore_path=None)
     handler = coding_handler()

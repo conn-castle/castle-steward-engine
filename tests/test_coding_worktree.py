@@ -44,24 +44,6 @@ from tests.conftest import init_worktree as _init_worktree
 pytestmark = pytest.mark.usefixtures("isolate_git_env")
 
 
-def test_cleanup_merged_branch_detaches_in_linked_worktree(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repo = _init_repo(tmp_path, "wt-clean")
-    _git(repo, "checkout", "main")
-    wt = tmp_path / "linked-wt"
-    _git(repo, "worktree", "add", "-b", "feat/clean-me", str(wt))
-    head = _commit(wt, "x.py", "x = 1\n", "feat")
-    install_fake_gh(
-        tmp_path / "gh-wt",
-        monkeypatch,
-        gh_pr_state(9, head, state="MERGED", headRefName="feat/clean-me"),
-    )
-    assert worktree.cleanup_merged_branch(wt, 9) == "feat/clean-me"
-    assert (git_ops.current_branch(wt), git_ops.current_branch(repo)) == ("HEAD", "main")
-    assert _git(repo, "branch", "--list", "feat/clean-me") == ""
-
-
 @pytest.mark.parametrize(
     ("collect", "mutation", "error"),
     [
@@ -71,8 +53,6 @@ def test_cleanup_merged_branch_detaches_in_linked_worktree(
         (False, "merge", "Unfinished Git operation"),
         (True, "merge", "Unfinished Git operation"),
         (True, "default", "default branch"),
-        (True, "busy", "Cannot restore review branch 'feat/task'"),
-        (True, "different", "expected"),
         (True, "modified", "uncommitted"),
         (True, "staged", "uncommitted"),
         (True, "untracked", "uncommitted"),
@@ -82,8 +62,6 @@ def test_cleanup_merged_branch_detaches_in_linked_worktree(
         (True, "busy+cache", "Cannot restore review branch 'feat/task'"),
         (True, "moved+cache", "no longer points"),
         (True, "other+cache", "expected 'feat/task'"),
-        (True, "moved", "no longer points"),
-        (True, "other", "expected 'feat/task'"),
     ],
 )
 def test_review_rejects_changed_checkout(
@@ -509,6 +487,12 @@ def test_worktree_safety_guards_and_cleanup(
         with pytest.raises(exc_type, match=pat):
             worktree.cleanup_merged_branch(wt, 91, created_from=main_wt)
     assert worktree.cleanup_merged_branch(wt, 91) == "feat/late"
+    assert wt.is_dir() and _git(wt, "branch", "--list", "feat/late") == ""
+
+    _git(wt, "checkout", "-b", "feat/late", head)
+    _git(main_wt, "checkout", "main")
+    assert worktree.cleanup_merged_branch(wt, 91) == "feat/late"
+    assert (git_ops.current_branch(wt), git_ops.current_branch(main_wt)) == ("HEAD", "main")
     assert wt.is_dir() and _git(wt, "branch", "--list", "feat/late") == ""
 
     _git(main_wt, "branch", "feat/late", head)

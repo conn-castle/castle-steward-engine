@@ -489,6 +489,16 @@ def test_review_and_pr_resolution_submission_validation(tmp_path: Path) -> None:
     _git(wt, "reset", "--hard", "HEAD^")
     with pytest.raises(ValidationError, match="not a descendant"):
         PrResolutionSubmission.model_validate(fixed, context=pr_ctx)
+    rewound_rr_ctx = {
+        "checkout": str(wt),
+        "baseline": base,
+        "finding_ids": ["r-1"],
+        "safe_worktree": True,
+    }
+    with pytest.raises(ValidationError, match="not a descendant"):
+        ReviewResponseSubmission.model_validate(
+            {"responses": [{"finding_id": "r-1", "disposition": "fixed"}]}, context=rewound_rr_ctx
+        )
 
 
 def test_coding_label_handles_repos_worktrees_and_untruncated_titles(tmp_path: Path) -> None:
