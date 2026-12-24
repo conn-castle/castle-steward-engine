@@ -190,21 +190,21 @@ def test_local_review_rechecks_fixes(tmp_path: Path) -> None:
 def test_review_retry_instructions_expire_before_shipping(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repo = _init_worktree(tmp_path, "esc")
+    r_esc = _init_worktree(tmp_path, "esc")
     gh = install_fake_gh(tmp_path / "gh-esc", monkeypatch, gh_pr_state(88))
     heads: list[str] = []
     docs: list[str] = []
 
-    def check_commit(ctx: FakeTurnContext) -> None:
-        if ctx.active_turn.context["require_new_commit"]:
-            assert "note-1" not in ctx.prompt
-            heads.append(_commit(ctx.workdir, "a.py", "v = 1\n", "impl"))
-        else:
+    def _on_commit(ctx: FakeTurnContext) -> None:
+        if not ctx.active_turn.context["require_new_commit"]:
             assert "## Retry notes\n\nnote-1" in ctx.prompt
             assert (
                 "## Final decisions (override conflicting retry notes)\n\nship tweak" in ctx.prompt
             )
             assert ctx.active_turn.context["baseline"] == heads[3]
+        else:
+            assert "note-1" not in ctx.prompt
+            heads.append(_commit(r_esc, "a.py", f"v = {len(heads) + 1}\n", "impl"))
         assert not ctx.call_tool("check_done", {}).is_error
 
     def _on_review(ctx: FakeTurnContext) -> dict[str, Any]:
@@ -219,13 +219,13 @@ def test_review_retry_instructions_expire_before_shipping(
         gh=gh,
         heads=heads,
         commit_file="a.py",
-        commit=check_commit,
+        commit=_on_commit,
         submit_code_review=_on_review,
         gate_docs=docs,
         gates=(("request_changes", "g1"), ("request_human_approval", "g2")),
     )
     cfg = {"allow_unattended_merge": True, "max_code_review_rounds": 1, "simplify_min_lines": 0}
-    with coding_job(tmp_path, "code-and-ship", base_input(repo, config=cfg), al) as (eng, jid):
+    with coding_job(tmp_path, "code-and-ship", base_input(r_esc, config=cfg), al) as (eng, jid):
         seen_versions: set[str] = set()
         steps = (("retry", "note-1"), ("retry", None), ("proceed_with_instructions", "ship tweak"))
         for choice, text in steps:
@@ -1053,12 +1053,12 @@ def test_manual_team_branch_changes_and_reviewer_retry(
             return FakeTurnOutcome(state="failed", error="provider 503")
         return {"summary": "ok"}
 
-    al = fake_al(heads=heads, submit_code_review=_on_review, quota=_code_quota)
-    with coding_engine(tmp_path, al) as eng:
+    al_code = fake_al(heads=heads, submit_code_review=_on_review, quota=_code_quota)
+    with coding_engine(tmp_path, al_code) as eng:
         mismatched = eng.start("code", base_input(wt, manual_setup=manual_setup_payload())).job_id
         with pytest.raises(ValueError, match="conflicts with linked worktree branch 'feat/task'"):
             eng.run(mismatched)
-        assert not al.calls and quota_calls == 0
+        assert not al_code.calls and quota_calls == 0
         eng.abandon(mismatched)
 
         assessment = {**manual_setup_payload()["assessment"], "branch_name": "feat/task"}
@@ -1067,7 +1067,7 @@ def test_manual_team_branch_changes_and_reviewer_retry(
             manual_setup=manual_setup_payload(assessment=assessment),
             config={"simplify_min_lines": 0},
         )
-        jid = eng.start("code", raw2).job_id
+        jid2 = eng.start("code", raw2).job_id
         real_should_create, switched = worktree.should_create_worktree, False
 
         def _switch_before_prepare(path: Path, base_branch: str | None) -> bool:
@@ -1085,15 +1085,15 @@ def test_manual_team_branch_changes_and_reviewer_retry(
             ),
         ):
             patch.setattr(worktree, "should_create_worktree", _switch_before_prepare)
-            eng.run(jid)
-        assert not al.calls
+            eng.run(jid2)
+        assert not al_code.calls
         _git(wt, "checkout", "feat/task")
-        eng.resume(jid)
+        eng.resume(jid2)
         with pytest.raises(TurnFailedError, match="provider 503"):
-            eng.run(jid)
-        eng.resume(jid)
-        done = eng.run(jid)
-        sums2 = node_summaries(eng, jid)
+            eng.run(jid2)
+        eng.resume(jid2)
+        done = eng.run(jid2)
+        sums2 = node_summaries(eng, jid2)
         assert done.phase == "completed" and "simplify_pass" not in sums2
         assert "Simplify: off" in (sums2["resolve_setup"][0].summary or "")
         expected_gate = NodeSummary(summary="`1 file, +1 / -0` · skipped (no simplifier assigned)")

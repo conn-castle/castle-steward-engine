@@ -6,12 +6,10 @@ import os
 import stat
 import threading
 import time
-from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock
-from uuid import UUID
 
 import pytest
 from pydantic import AnyHttpUrl, ValidationError
@@ -55,7 +53,6 @@ from tests.coding_fakes import (
     AGENTS_WITH_SKILLS,
     ASSESS_LOW,
     RETRO_PAYLOAD,
-    FakeGh,
     base_input,
     coder_session,
     coding_engine,
@@ -176,74 +173,64 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
         orch = fresh_orchestrators(al)
         assert [c.expects_tool for c in orch] == ["submit_assessment", "submit_gate_decision"]
         assert orch[0].agent == AgentSpec(agent="antigravity", model="gemini-4-neon-high")
-        _assert_merge_summaries(eng, jid, repo, baseline_sha, code_revs, attempt["head_sha"])
 
-
-def _assert_merge_summaries(
-    eng: Engine,
-    jid: UUID,
-    repo: Path,
-    baseline_sha: str,
-    code_revs: list[dict[str, Any]],
-    head_sha: str,
-) -> None:
-    d = node_summaries(eng, jid)
-    first, head = f"`{code_revs[0]['head_sha'][:7]}`", f"`{head_sha[:7]}`"
-    got_summaries = {
-        n: sorted(s.summary or "" for s in rec)
-        if n == "pr_retrospective"
-        else [s.summary for s in rec]
-        for n, rec in d.items()
-    }
-    assert got_summaries == {
-        "resolve_setup": [
-            "Orchestrator: gemini-4-neon-high · Human review: off"
-            " · Auto-merge: on · Simplify >50 added lines"
-        ],
-        "coordinate": ["`medium` · `feat/task`"],
-        "prepare_worktree": ["reused"],
-        "assign_agents": [
-            "Coder: astra_medium (gpt-6.3-astra medium) · Simplifier: fable_high (fable high)"
-            " · Reviewers: opus_high (opus high), muse (muse-wonder-1.0 high)"
-        ],
-        "record_baseline": [f"base `{baseline_sha[:7]}`"],
-        "implement": [f"{first} · `1 file, +1 / -0`"],
-        "review_code": [*["**Changes requested** · 1 blocking"] * 2, *["**Approved**"] * 2],
-        "collect_code_reviews": ["0/2 approved · 2 blocking", "2/2 approved"],
-        "address_review": ["2 fixed · 0 deferred · 0 disagreed · `1 file, +1 / -1`"],
-        "simplify_gate": ["`1 file, +1 / -0` (1 added vs >50) · skipped"],
-        "ship_pr": [head],
-        "check_readiness": ["**Ready**"],
-        "merge_gate": ["**merge**"],
-        "merge_exact_head": [f"**Merged** · {head}"],
-        "verify_merge": ["`1 file, +1 / -0` · 2 commits"],
-        "pr_retrospective": ["**astra_medium**", "**neon_medium**"],
-        "cleanup": ["cleaned `feat/task`"],
-    }
-    fids = [f["id"] for r in code_revs[:2] for f in r["blocking_findings"]]
-    assert d["coordinate"][0].body == "small" and d["review_code"][0].body == "nit"
-    assert d["prepare_worktree"][0].body == f"Worktree: `{repo}`"
-    assert {s.details for s in d["review_code"][:2]} == {
-        DetailSection(label="Findings (1)", body=f"- `{i}` **blocking** — tighten check")
-        for i in fids
-    }
-    assert d["address_review"][0].details == DetailSection(
-        label="Finding dispositions (2)", body="\n".join(f"- `{i}` **fixed**" for i in fids)
-    )
-    stats = CodingWorkflowStats.model_validate(eng.inspect(jid).workflow_stats)
-    pr_url = AnyHttpUrl("https://example.test/pr/42")
-    assert (stats.pr_number, stats.pr_url) == (42, str(pr_url))
-    assert (
-        d["ship_pr"][0].links
-        == d["check_readiness"][0].links
-        == (waits.Link(url=pr_url, label="PR #42"),)
-    )
-    assert d["verify_merge"][0].links == (waits.Link(url=pr_url, label="PR #42 merged"),)
-    assert d["merge_gate"][0] == NodeSummary(
-        summary="**merge**",
-        body="ready",
-        links=(waits.Artifact(name="merge-context-a1.md", label="Merge gate context"),),
-    )
+        d = node_summaries(eng, jid)
+        first, head = f"`{code_revs[0]['head_sha'][:7]}`", f"`{attempt['head_sha'][:7]}`"
+        got_summaries = {
+            n: sorted(s.summary or "" for s in rec)
+            if n == "pr_retrospective"
+            else [s.summary for s in rec]
+            for n, rec in d.items()
+        }
+        assert got_summaries == {
+            "resolve_setup": [
+                "Orchestrator: gemini-4-neon-high · Human review: off"
+                " · Auto-merge: on · Simplify >50 added lines"
+            ],
+            "coordinate": ["`medium` · `feat/task`"],
+            "prepare_worktree": ["reused"],
+            "assign_agents": [
+                "Coder: astra_medium (gpt-6.3-astra medium) · Simplifier: fable_high (fable high)"
+                " · Reviewers: opus_high (opus high), muse (muse-wonder-1.0 high)"
+            ],
+            "record_baseline": [f"base `{baseline_sha[:7]}`"],
+            "implement": [f"{first} · `1 file, +1 / -0`"],
+            "review_code": [*["**Changes requested** · 1 blocking"] * 2, *["**Approved**"] * 2],
+            "collect_code_reviews": ["0/2 approved · 2 blocking", "2/2 approved"],
+            "address_review": ["2 fixed · 0 deferred · 0 disagreed · `1 file, +1 / -1`"],
+            "simplify_gate": ["`1 file, +1 / -0` (1 added vs >50) · skipped"],
+            "ship_pr": [head],
+            "check_readiness": ["**Ready**"],
+            "merge_gate": ["**merge**"],
+            "merge_exact_head": [f"**Merged** · {head}"],
+            "verify_merge": ["`1 file, +1 / -0` · 2 commits"],
+            "pr_retrospective": ["**astra_medium**", "**neon_medium**"],
+            "cleanup": ["cleaned `feat/task`"],
+        }
+        fids = [f["id"] for r in code_revs[:2] for f in r["blocking_findings"]]
+        assert d["coordinate"][0].body == "small" and d["review_code"][0].body == "nit"
+        assert d["prepare_worktree"][0].body == f"Worktree: `{repo}`"
+        assert {s.details for s in d["review_code"][:2]} == {
+            DetailSection(label="Findings (1)", body=f"- `{i}` **blocking** — tighten check")
+            for i in fids
+        }
+        assert d["address_review"][0].details == DetailSection(
+            label="Finding dispositions (2)", body="\n".join(f"- `{i}` **fixed**" for i in fids)
+        )
+        stats = CodingWorkflowStats.model_validate(eng.inspect(jid).workflow_stats)
+        pr_url = AnyHttpUrl("https://example.test/pr/42")
+        assert (stats.pr_number, stats.pr_url) == (42, str(pr_url))
+        assert (
+            d["ship_pr"][0].links
+            == d["check_readiness"][0].links
+            == (waits.Link(url=pr_url, label="PR #42"),)
+        )
+        assert d["verify_merge"][0].links == (waits.Link(url=pr_url, label="PR #42 merged"),)
+        assert d["merge_gate"][0] == NodeSummary(
+            summary="**merge**",
+            body="ready",
+            links=(waits.Artifact(name="merge-context-a1.md", label="Merge gate context"),),
+        )
 
 
 @pytest.mark.parametrize("approve", [False, True])
@@ -744,60 +731,58 @@ def test_pr_feedback_replies_and_deferrals(tmp_path: Path, monkeypatch: pytest.M
         (rw,) = job_warnings(eng, jid, "external_retry")
         assert rw.node == "post_pr_replies" and rw.details["delay_seconds"] == 5
 
-        _assert_feedback_stats(eng, jid, heads[-1])
-
-
-def _assert_feedback_stats(eng: Engine, jid: UUID, head: str) -> None:
-    (row,) = eng.stats()
-    ws = CodingWorkflowStats.model_validate(row.workflow_stats)
-    assert (row.phase, row.planned_wait_count, row.escalation_wait_count) == ("completed", 2, 0)
-    assert (ws.difficulty, ws.pr_number, ws.pr_merged) == ("low", 51, True)
-    assert (ws.stage3_fix_rounds, ws.commit_count) == (2, 1)
-    assert ws.pr_comments == PrCommentCounts(total=2, fixed=1, disagreed=1)
-    assert ws.final_diff == DiffStats(files=1, added=1, deleted=1)
-    d = node_summaries(eng, jid)
-    assert d["resolve_ship_setup"][0].summary in (
-        "Orchestrator: gemini-4-neon-high · Auto-merge: on · PR #51",
-        "Orchestrator: gpt-6.3-astra high · Auto-merge: on · PR #51",
-    )
-    assert [s.summary for s in d["check_readiness"]] == [
-        "**Ready** · 2 open comments",
-        "**Ready**",
-        "**Ready** · 1 open comment",
-        "**Ready**",
-        "**Ready**",
-    ]
-    assert [s.summary for s in d["merge_gate"]] == ["**merge**", "**request human approval**"] * 2
-    th = "[thread-101](https://example.test/c/101) @alice `app.py:1`"
-    rv = "[review-201](https://example.test/r/201) @bob"
-    assert [s.model_dump(exclude={"body", "links"}) for s in d["resolve_pr_feedback"]] == [
-        {
-            "summary": "0 fixed · 1 deferred · 1 disagreed",
-            "details": {
-                "label": "PR comment dispositions (2)",
-                "body": f"- {th} **deferred** — later\n- {rv} **disagreed** — clear",
+        (row,) = eng.stats()
+        ws = CodingWorkflowStats.model_validate(row.workflow_stats)
+        assert (row.phase, row.planned_wait_count, row.escalation_wait_count) == ("completed", 2, 0)
+        assert (ws.difficulty, ws.pr_number, ws.pr_merged) == ("low", 51, True)
+        assert (ws.stage3_fix_rounds, ws.commit_count) == (2, 1)
+        assert ws.pr_comments == PrCommentCounts(total=2, fixed=1, disagreed=1)
+        assert ws.final_diff == DiffStats(files=1, added=1, deleted=1)
+        d = node_summaries(eng, jid)
+        assert d["resolve_ship_setup"][0].summary in (
+            "Orchestrator: gemini-4-neon-high · Auto-merge: on · PR #51",
+            "Orchestrator: gpt-6.3-astra high · Auto-merge: on · PR #51",
+        )
+        assert [s.summary for s in d["check_readiness"]] == [
+            "**Ready** · 2 open comments",
+            "**Ready**",
+            "**Ready** · 1 open comment",
+            "**Ready**",
+            "**Ready**",
+        ]
+        assert [s.summary for s in d["merge_gate"]] == [
+            *["**merge**", "**request human approval**"] * 2
+        ]
+        th = "[thread-101](https://example.test/c/101) @alice `app.py:1`"
+        rv = "[review-201](https://example.test/r/201) @bob"
+        assert [s.model_dump(exclude={"body", "links"}) for s in d["resolve_pr_feedback"]] == [
+            {
+                "summary": "0 fixed · 1 deferred · 1 disagreed",
+                "details": {
+                    "label": "PR comment dispositions (2)",
+                    "body": f"- {th} **deferred** — later\n- {rv} **disagreed** — clear",
+                },
             },
-        },
-        {
-            "summary": "1 fixed · 0 deferred · 0 disagreed · `1 file, +1 / -1`",
-            "details": {"label": "PR comment dispositions (1)", "body": f"- {th} **fixed**"},
-        },
-    ]
-    assert [s.summary for s in d["post_pr_replies"]] == [
-        "`thread-101`",
-        "`review-201`",
-        "`thread-101`",
-    ]
-    assert d["ship_pr"][0].summary == f"`{head[:7]}`"
-    assert d["ship_pr"][0].links == (
-        waits.Link(url=AnyHttpUrl("https://example.test/pr/51"), label="PR #51"),
-    )
+            {
+                "summary": "1 fixed · 0 deferred · 0 disagreed · `1 file, +1 / -1`",
+                "details": {"label": "PR comment dispositions (1)", "body": f"- {th} **fixed**"},
+            },
+        ]
+        assert [s.summary for s in d["post_pr_replies"]] == [
+            "`thread-101`",
+            "`review-201`",
+            "`thread-101`",
+        ]
+        assert d["ship_pr"][0].summary == f"`{heads[-1][:7]}`"
+        assert d["ship_pr"][0].links == (
+            waits.Link(url=AnyHttpUrl("https://example.test/pr/51"), label="PR #51"),
+        )
 
 
 def test_reply_only_escalation_expires_fix_note_and_skips_ship(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repo, head, gh, inputs = ship_fixture(
+    r_esc, esc_head, gh_esc, ship_esc = ship_fixture(
         tmp_path,
         monkeypatch,
         53,
@@ -808,14 +793,14 @@ def test_reply_only_escalation_expires_fix_note_and_skips_ship(
     )
     esc_resolves = 0
 
-    def resolve(ctx: FakeTurnContext) -> dict[str, Any]:
+    def _on_reply_esc_resolve(ctx: FakeTurnContext) -> dict[str, Any]:
         nonlocal esc_resolves
         esc_resolves += 1
         if esc_resolves == 1:
             assert "keep-scope-tight" in ctx.prompt
-            st = gh.read()
+            st = gh_esc.read()
             st["pending_views"], st["checks"][0]["conclusion"] = st["views"] + 1, "SUCCESS"
-            gh.write(st)
+            gh_esc.write(st)
             resps = [pr_resp("thread-30", "deferred", "later")]
         else:
             assert "keep-scope-tight" not in ctx.prompt and "[thread-31] (required)" in ctx.prompt
@@ -825,24 +810,26 @@ def test_reply_only_escalation_expires_fix_note_and_skips_ship(
         return {"responses": resps}
 
     al = fake_al(
-        gh=gh,
+        gh=gh_esc,
         gates=("escalate", "request_changes", "merge"),
-        submit_pr_resolution=resolve,
+        submit_pr_resolution=_on_reply_esc_resolve,
     )
-    with coding_job(tmp_path, "ship", inputs, al) as (eng, jid):
+    with coding_job(tmp_path, "ship", ship_esc, al) as (eng, jid):
         reply_choice(
             eng, jid, expect_wait(eng.run(jid), "ask_pr_decision"), "fix", "keep-scope-tight"
         )
-        second = expect_wait(eng.run(jid), "ask_pr_decision")
-        live = gh.read()
+        w_esc2 = expect_wait(eng.run(jid), "ask_pr_decision")
+        live = gh_esc.read()
         live["review_threads"].append(gh_thread(gh_tcomment(31, "guard empty input")))
-        gh.write(live)
-        reply_choice(eng, jid, second, "fix")
+        gh_esc.write(live)
+        reply_choice(eng, jid, w_esc2, "fix")
         assert eng.run(jid).phase == "completed" and esc_resolves == 2
-        assert _git(repo, "rev-parse", "HEAD") == head and "ship_pr" not in node_summaries(eng, jid)
-        _, _, rep = gh.read()["posted_replies"]
+        assert _git(r_esc, "rev-parse", "HEAD") == esc_head and "ship_pr" not in node_summaries(
+            eng, jid
+        )
+        _, _, rep = gh_esc.read()["posted_replies"]
         assert rep["endpoint"].endswith("/pulls/53/comments/31/replies")
-        assert rep["body"].startswith(f"Fixed in {head}.\n\n<!-- castle-steward-reply:")
+        assert rep["body"].startswith(f"Fixed in {esc_head}.\n\n<!-- castle-steward-reply:")
 
 
 def test_pr_decision_rechecks_and_certifies_snapshot(
@@ -1054,63 +1041,6 @@ def test_best_effort_retrospective(
     )
 
 
-def _move_pr(
-    move: str,
-    gh: FakeGh,
-    main: Path,
-    head: str,
-    new: str,
-    base: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> list[float]:
-    """Change the live PR while the engine is waiting for a human decision."""
-    change = partial(gh.update, baseRefOid=base)
-    delays: list[float] = []
-    if move == "at_merge":
-        change(merge_failure=[422, {"mergeStateStatus": "BEHIND"}], updated_head=new)
-    elif move == "fix_unexpected_push":
-        pushed = _git(
-            main, "commit-tree", _git(main, "rev-parse", "HEAD^{tree}"), "-p", head, "-m", "ext"
-        )
-        change(
-            headRefOid=pushed,
-            review_threads=[gh_thread(gh_tcomment(40, "regression"))],
-        )
-    elif move == "registering":
-        change(
-            headRefOid=new,
-            pending_views=gh.read()["views"] + 2,
-            pending_checks=[],
-            pending_merge_state="BLOCKED",
-        )
-    elif move == "parked":
-        delays = fake_polling_clock(monkeypatch)
-        parked_fail = [
-            422,
-            {
-                "headRefOid": new,
-                "mergeStateStatus": "BLOCKED",
-                "checks": [{"context": "policy", "state": "PENDING"}],
-            },
-        ]
-        change(merge_failure=parked_fail)
-    elif move in ("merged", "merged_in_turn"):
-        change(
-            merge_failure=[422, {"state": "MERGED", "headRefOid": new, "merges": 1}],
-        )
-        if move == "merged":
-            monkeypatch.setattr(
-                coding_ship,
-                "time",
-                SimpleNamespace(time=lambda: time.time() + 3600, monotonic=time.monotonic),
-            )
-    elif move == "retarget":
-        change(baseRefName="release")
-    elif move not in ("in_turn", "no_poll", "refused"):
-        change(headRefOid=new)
-    return delays
-
-
 @pytest.mark.parametrize(
     "move",
     [
@@ -1155,13 +1085,14 @@ def test_proven_base_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mov
     )
     new = _git(main, "commit-tree", tree, "-p", head, "-p", base, "-m", "merge")
 
-    change = partial(gh.update, baseRefOid=base)
+    def _change(**f: Any) -> None:
+        gh.update(baseRefOid=base, **f)
 
     if move == "adopt":
-        change(headRefOid=new)
+        _change(headRefOid=new)
     elif move in ("in_turn", "no_poll", "refused"):
         err = {"update_error": "HTTP 403: missing permission"} if move == "refused" else {}
-        change(mergeStateStatus="BEHIND", updated_head=new, **err)
+        _change(mergeStateStatus="BEHIND", updated_head=new, **err)
         ready = pr_readiness(repo, head, 42)
         assert ready.needs_update and not ready.ready and not ready.reasons
 
@@ -1176,11 +1107,11 @@ def test_proven_base_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mov
     def gate(ctx: FakeTurnContext) -> dict[str, Any]:
         gates.append(ctx.prompt)
         if len(gates) == 1 and move in ("unexpected_push", "gate_update"):
-            change(headRefOid=base if move == "unexpected_push" else new)
+            _change(headRefOid=base if move == "unexpected_push" else new)
             return {"decision": "request_changes", "reason": "fix"}
         return {"decision": "merge", "reason": "approved"}
 
-    al = fake_al(submit_gate_decision=gate, submit_pr_resolution=resolve)
+    al, delays = fake_al(submit_gate_decision=gate, submit_pr_resolution=resolve), []
     with coding_job(tmp_path, "ship", inputs, al) as (engine, job):
         if move == "unexpected_push":
             with pytest.raises(github.BranchChangedError, match="Unexpected PR history"):
@@ -1189,9 +1120,7 @@ def test_proven_base_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mov
             return
         result = engine.run(job)
         if move == "gate_update":
-            pr = ShipState.model_validate(result.state).pr
-            assert pr
-            first = pr.attempts[0]
+            first = ShipState.model_validate(result.state).pr.attempts[0]  # type: ignore[union-attr]
             assert len(gates) == 2 and first.head_sha == head
             assert first.verdict and first.verdict.decision == "request_changes"
             assert first.readiness and first.readiness.head_sha == head
@@ -1199,7 +1128,43 @@ def test_proven_base_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mov
             return
         wait = result.pending_waits[0]
         assert "merges" not in gh.read()
-        delays = _move_pr(move, gh, main, head, new, base, monkeypatch)
+        if move == "at_merge":
+            _change(merge_failure=[422, {"mergeStateStatus": "BEHIND"}], updated_head=new)
+        elif move == "fix_unexpected_push":
+            pushed = _git(
+                main, "commit-tree", _git(main, "rev-parse", "HEAD^{tree}"), "-p", head, "-m", "ext"
+            )
+            _change(headRefOid=pushed, review_threads=[gh_thread(gh_tcomment(40, "regression"))])
+        elif move == "registering":
+            _change(
+                headRefOid=new,
+                pending_views=gh.read()["views"] + 2,
+                pending_checks=[],
+                pending_merge_state="BLOCKED",
+            )
+        elif move == "parked":
+            delays = fake_polling_clock(monkeypatch)
+            parked_fail = [
+                422,
+                {
+                    "headRefOid": new,
+                    "mergeStateStatus": "BLOCKED",
+                    "checks": [{"context": "policy", "state": "PENDING"}],
+                },
+            ]
+            _change(merge_failure=parked_fail)
+        elif move in ("merged", "merged_in_turn"):
+            _change(merge_failure=[422, {"state": "MERGED", "headRefOid": new, "merges": 1}])
+            if move == "merged":
+                monkeypatch.setattr(
+                    coding_ship,
+                    "time",
+                    SimpleNamespace(time=lambda: time.time() + 3600, monotonic=time.monotonic),
+                )
+        elif move == "retarget":
+            _change(baseRefName="release")
+        elif move not in ("in_turn", "no_poll", "refused"):
+            _change(headRefOid=new)
         if move == "replay":
             _git(repo, "merge", "--ff-only", new)
         is_fix = move in ("fix", "fix_unexpected_push")
@@ -1237,7 +1202,7 @@ def test_proven_base_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mov
                 w_ci = expect_wait(done, "ask_ci_wait")
                 assert "merge approval is preserved" in str(w_ci.wait)
                 assert _git(repo, "rev-parse", "HEAD") == new
-                change(mergeStateStatus="CLEAN", headRefOid=new)
+                _change(mergeStateStatus="CLEAN", headRefOid=new)
                 reply_choice(engine, job, w_ci, "wait")
                 assert (
                     engine.run(job).phase == "completed"
