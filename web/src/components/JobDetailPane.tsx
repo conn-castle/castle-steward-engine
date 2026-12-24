@@ -69,11 +69,15 @@ export function JobDetailPane({
 }) {
   const [dagOpen, setDagOpen] = useState(() => readPreference("stew.dagOpen") === "1");
   const [warningsOpen, setWarningsOpen] = useState(false);
-  const [nodeFilterState, setNodeFilterState] = useState<{
-    jobKey: string;
-    node: string;
-  } | null>(null);
+  const [nodeFilter, setNodeFilter] = useState<string | null>(null);
   const [copyFeedback, setCopyFeedback] = useState<{ jobId: string; message: string } | null>(null);
+
+  const jobKey = device && job ? `${device.id}:${job.job_id}` : "";
+  const [prevJobKey, setPrevJobKey] = useState(jobKey);
+  if (jobKey !== prevJobKey) {
+    setPrevJobKey(jobKey);
+    if (nodeFilter !== null) setNodeFilter(null);
+  }
 
   const dagScrollRef = useRef<HTMLDivElement>(null);
   const lastCenteredJobRef = useRef<string | null>(null);
@@ -90,8 +94,6 @@ export function JobDetailPane({
     [],
   );
 
-  const jobKey = device && job ? `${device.id}:${job.job_id}` : "";
-  const nodeFilter = nodeFilterState?.jobKey === jobKey ? nodeFilterState.node : null;
   const workflow = device && job ? device.workflowMap.get(job.workflow) : undefined;
   const warnings = useMemo(
     () => events.filter((ev): ev is JobWarningEvent => ev.type === "job_warning"),
@@ -119,10 +121,7 @@ export function JobDetailPane({
   }, [dagOpen, job, focusNodeX, focusNodeY]);
 
   const handleToggleNode = (nodeName: string) => {
-    if (!jobKey) return;
-    setNodeFilterState((prev) =>
-      prev?.jobKey === jobKey && prev.node === nodeName ? null : { jobKey, node: nodeName },
-    );
+    setNodeFilter((prev) => (prev === nodeName ? null : nodeName));
   };
 
   const handleCopyJobId = (id: string) => {
@@ -371,7 +370,7 @@ export function JobDetailPane({
           <button
             type="button"
             className="text-btn"
-            onClick={() => setNodeFilterState(null)}
+            onClick={() => setNodeFilter(null)}
           >
             Show All
           </button>

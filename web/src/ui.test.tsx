@@ -1041,6 +1041,184 @@ describe("App lifecycle", () => {
     await waitFor(() => expect(fetched.some((u) => u.startsWith("GET /api/jobs?"))).toBe(true));
     expect(fetched.filter((u) => u.startsWith("GET /api/jobs/"))).toEqual([]);
   });
+
+  it("recovers missed and failed events, guards full/per-job/detail races, retries failed boot sync, and resets step filter", async () => {
+    const { instances } = installMockEventSource();
+    const mkJob = (n: number, title: string, phase: Phase): JobStatus => ({
+      ...jobDefaults,
+      job_id: `33333333-3333-4333-8333-33333333333${n}`,
+      workflow: "code",
+      group: "repo",
+      title,
+      phase,
+      created_at: `2026-01-01T00:00:0${n}Z`,
+      updated_at: `2026-01-01T00:00:0${n}Z`,
+      warning_count: 0,
+    });
+    const wf: WorkflowDescription = {
+      ...workflowDefaults,
+      name: "code",
+      entry_node: "build",
+      nodes: [
+        { name: "build", kind: "step" },
+        { name: "test", kind: "step" },
+      ],
+      edges: [["build", "test"]],
+    };
+    const j1 = mkJob(1, "Job A", "running");
+    const j2 = mkJob(2, "Job B", "running");
+    const j3 = mkJob(3, "Job C", "running");
+    const jobs = new Map<string, JobStatus>([
+      [j1.job_id, j1],
+      [j2.job_id, j2],
+      [j3.job_id, j3],
+    ]);
+    const wait1 = { wait_id: "w1", node: "ask", opened_at: "2026-01-01T00:00:10Z", wait: textWait("Approve?") };
+    const wait2 = { wait_id: "w2", node: "ask", opened_at: "2026-01-01T00:00:11Z", wait: textWait("Bg?") };
+    const eventsByJob = new Map<string, RunEvent[]>([
+      [j1.job_id, [
+        { seq: 1, job_id: j1.job_id, ts: "2026-01-01T00:00:01Z", type: "step_started", node: "build" },
+        { seq: 2, job_id: j1.job_id, ts: "2026-01-01T00:00:02Z", type: "step_started", node: "test" },
+      ]],
+      [j2.job_id, [
+        { seq: 1, job_id: j2.job_id, ts: "2026-01-01T00:00:01Z", type: "step_started", node: "build" },
+      ]],
+    ]);
+    let failWaitsOnce = true;
+    let failJ1EventsOnce = true;
+    const held = new Map<string, { promise: Promise<Response>; resolve: (r: Response) => void }>();
+    const hold = (key: string) => {
+      let resolve!: (r: Response) => void;
+      const promise = new Promise<Response>((res) => { resolve = res; });
+      held.set(key, { promise, resolve });
+      return resolve;
+    };
+
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      const pending = held.get(url);
+      if (pending) {
+        held.delete(url);
+        return pending.promise;
+      }
+      if (url === "/api/devices") return jsonResponse({ self: { name: "Local" }, devices: [] });
+      if (url === "/api/workflows") return jsonResponse({ workflows: [wf] });
+      if (url.startsWith("/api/jobs?")) return jsonResponse({ jobs: [...jobs.values()] });
+      if (url === "/api/waits") {
+        if (failWaitsOnce) {
+          failWaitsOnce = false;
+          return jsonResponse({ message: "db busy" }, 500);
+        }
+        return jsonResponse({
+          waits: [...jobs.values()].flatMap((j) =>
+            j.pending_waits.map((w) => ({ ...w, job_id: j.job_id, workflow: j.workflow, group: j.group })),
+          ),
+        });
+      }
+      if (url === "/api/health") {
+        return jsonResponse({ status: "ok", latest_event_id: 1, version: "0.1.9", draining_for: null });
+      }
+      const evMatch = url.match(/^\/api\/jobs\/([^/]+)\/events\?after_seq=(\d+)/);
+      if (evMatch) {
+        if (evMatch[1] === j1.job_id && failJ1EventsOnce) {
+          failJ1EventsOnce = false;
+          return jsonResponse({ message: "events fail" }, 500);
+        }
+        const after = Number(evMatch[2]);
+        return jsonResponse({ events: (eventsByJob.get(evMatch[1]) || []).filter((e) => e.seq > after) });
+      }
+      const job = jobs.get(url.replace("/api/jobs/", ""));
+      return job ? jsonResponse(job) : jsonResponse({}, 404);
+    }));
+
+    render(<App />);
+    const es = await waitFor(() => {
+      expect(instances[0]).toBeTruthy();
+      return instances[0];
+    });
+    const emit = (ev: Record<string, unknown>) => act(() => es.emit(String(ev.type), JSON.stringify(ev)));
+
+    // 1. Boot /api/waits 500 keeps full refresh pending; next SSE event recovers all 3 jobs & clears error.
+    await screen.findByText(/Refresh failed: db busy/);
+    emit({ seq: 1, job_id: j1.job_id, ts: "2026-01-01T00:00:03Z", type: "step_started", node: "build" });
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /All Active Jobs\s*3/i })).toBeTruthy(),
+    );
+    expect(screen.queryByText(/Refresh failed: db busy/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /All Active Jobs/i }));
+    const list = within(screen.getByRole("region", { name: "Job list" }));
+    expect(list.getAllByRole("link")).toHaveLength(3);
+    fireEvent.click(list.getByRole("link", { name: /Job A/ }));
+    await screen.findByRole("heading", { name: "Job A" });
+
+    // 2. Initial events load failed for Job A; live seq 3 arrives; re-clicking Job A reloads from 0.
+    await screen.findByText("events fail");
+    emit({ seq: 3, job_id: j1.job_id, ts: "2026-01-01T00:00:03Z", type: "step_started", node: "lint" });
+    await screen.findByText("Lint");
+    expect(screen.queryByText("Build")).toBeNull();
+    fireEvent.click(list.getByRole("link", { name: /Job A/ }));
+    await screen.findByText("Build");
+    expect(screen.getByText("Test")).toBeTruthy();
+
+    // 3. Outage gap: seq 4 missed, ready fires, live seq 5 arrives before debounce -> ready still recovers seq 4.
+    eventsByJob.get(j1.job_id)!.push(
+      { seq: 3, job_id: j1.job_id, ts: "2026-01-01T00:00:03Z", type: "step_started", node: "lint" },
+      { seq: 4, job_id: j1.job_id, ts: "2026-01-01T00:00:04Z", type: "step_started", node: "deploy_app" },
+      { seq: 5, job_id: j1.job_id, ts: "2026-01-01T00:00:05Z", type: "step_started", node: "verify_app" },
+    );
+    act(() => es.emit("ready"));
+    emit({ seq: 5, job_id: j1.job_id, ts: "2026-01-01T00:00:05Z", type: "step_started", node: "verify_app" });
+    await screen.findByText("Deploy app");
+    expect(screen.getByText("Verify app")).toBeTruthy();
+
+    // 4. Step filter resets when leaving Job A and returning to Job A.
+    fireEvent.click(screen.getByRole("button", { name: "DAG" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Build \(step\)/ }));
+    expect(screen.getByText(/Filtered to step:/)).toBeTruthy();
+    fireEvent.click(list.getByRole("link", { name: /Job B/ }));
+    await screen.findByRole("heading", { name: "Job B" });
+    fireEvent.click(list.getByRole("link", { name: /Job A/ }));
+    await screen.findByRole("heading", { name: "Job A" });
+    expect(screen.queryByText(/Filtered to step:/)).toBeNull();
+    expect(screen.getByText("Test")).toBeTruthy();
+
+    // 5. Slow detail load cannot overwrite a newer SSE job_waiting update.
+    const releaseSlowDetail = hold(`/api/jobs/${j2.job_id}`);
+    fireEvent.click(list.getByRole("link", { name: /Job B/ }));
+    const waitingJ2: JobStatus = { ...j2, phase: "waiting", pending_waits: [wait1] };
+    jobs.set(j2.job_id, waitingJ2);
+    emit({ seq: 2, job_id: j2.job_id, ts: "2026-01-01T00:00:10Z", type: "job_waiting" });
+    await screen.findByRole("region", { name: "Reply to open wait" });
+    await act(async () => releaseSlowDetail(jsonResponse(j2)));
+    expect(screen.getByRole("region", { name: "Reply to open wait" })).toBeTruthy();
+
+    // 6. Full refresh started before a newer dirty-job update cannot revert that job back to running.
+    const releaseHealth = hold("/api/health");
+    act(() => es.emit("ready"));
+    await new Promise((r) => setTimeout(r, 160));
+    const waitingJ3: JobStatus = { ...j3, phase: "waiting", pending_waits: [wait2] };
+    jobs.set(j3.job_id, waitingJ3);
+    emit({ seq: 1, job_id: j3.job_id, ts: "2026-01-01T00:00:11Z", type: "job_waiting" });
+    await waitFor(() =>
+      expect(list.getByRole("link", { name: /Job C/ }).querySelector(".phase-pill.waiting")).not.toBeNull(),
+    );
+    await act(async () =>
+      releaseHealth(jsonResponse({ status: "ok", latest_event_id: 1, version: "0.1.9", draining_for: null })),
+    );
+    const jobCRow = list.getByRole("link", { name: /Job C/ });
+    expect(jobCRow.querySelector(".phase-pill.waiting")).not.toBeNull();
+    expect(jobCRow.querySelector(".row-age.urgent")).not.toBeNull();
+
+    // 7. Reverse race: slow dirty-job fetch started before a full refresh cannot overwrite the newer full snapshot.
+    const releaseStaleDirty = hold(`/api/jobs/${j1.job_id}`);
+    emit({ seq: 6, job_id: j1.job_id, ts: "2026-01-01T00:00:12Z", type: "job_started" });
+    await new Promise((r) => setTimeout(r, 160));
+    jobs.set(j1.job_id, { ...j1, phase: "completed", ended_at: "2026-01-01T00:00:13Z" });
+    act(() => es.emit("ready"));
+    await waitFor(() => expect(list.queryByRole("link", { name: /Job A/ })).toBeNull());
+    await act(async () => releaseStaleDirty(jsonResponse(j1)));
+    expect(list.queryByRole("link", { name: /Job A/ })).toBeNull();
+  });
 });
 
 describe("Markdown and active-wait thread filtering", () => {

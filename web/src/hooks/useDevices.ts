@@ -35,11 +35,10 @@ interface DeviceRuntime {
   hasOpenedStream: boolean;
   healthRequestId: number;
   appliedHealthRequestId: number;
-  refreshRequestId: number;
-  appliedRefreshRequestId: number;
   refreshTimer: number | null;
   reconnectTimer: number | null;
   fullRefreshPending: boolean;
+  fullSyncFailed: boolean;
   dirtyJobIds: Set<string>;
   selectedJobRefreshPending: boolean;
   eventsReloadMode: EventsReloadMode;
@@ -220,9 +219,12 @@ function createDeviceController(
 ) {
   let devices: DeviceInfo[] = [];
   let disposed = false;
-  let nextJobSeq = 0;
-  const appliedJobSeq = new Map<string, number>();
+  let nextSeq = 0;
+  const deviceAppliedSeq = new Map<string, number>();
+  const jobAppliedSeq = new Map<string, number>();
   const runtimes = new Map<string, DeviceRuntime>();
+
+  const reserveJobSeq = () => ++nextSeq;
 
   const commit = (next: DeviceInfo[]) => {
     devices = next;
@@ -248,11 +250,10 @@ function createDeviceController(
         hasOpenedStream: false,
         healthRequestId: 0,
         appliedHealthRequestId: 0,
-        refreshRequestId: 0,
-        appliedRefreshRequestId: 0,
         refreshTimer: null,
         reconnectTimer: null,
         fullRefreshPending: false,
+        fullSyncFailed: false,
         dirtyJobIds: new Set(),
         selectedJobRefreshPending: false,
         eventsReloadMode: "none",
@@ -284,16 +285,21 @@ function createDeviceController(
       rt.reconnectTimer = null;
     }
     runtimes.delete(deviceId);
+    deviceAppliedSeq.delete(deviceId);
+    const prefix = `${deviceId}:`;
+    for (const key of [...jobAppliedSeq.keys()]) {
+      if (key.startsWith(prefix)) jobAppliedSeq.delete(key);
+    }
   };
 
   const applyJobStatus = (deviceId: string, status: JobStatus, reqSeq?: number): boolean => {
     const key = `${deviceId}:${status.job_id}`;
-    const applied = appliedJobSeq.get(key) ?? 0;
+    const floor = Math.max(jobAppliedSeq.get(key) ?? 0, deviceAppliedSeq.get(deviceId) ?? 0);
     if (reqSeq !== undefined) {
-      if (reqSeq < applied) return false;
-      appliedJobSeq.set(key, reqSeq);
+      if (reqSeq < floor) return false;
+      jobAppliedSeq.set(key, reqSeq);
     } else {
-      appliedJobSeq.set(key, ++nextJobSeq);
+      jobAppliedSeq.set(key, ++nextSeq);
     }
     updateDevice(deviceId, (d) => upsertJobInDevice(d, status));
     syncRef.current?.onJobStatus(deviceId, status);
@@ -319,7 +325,7 @@ function createDeviceController(
     const dev = devices.find((d) => d.id === deviceId);
     if (!dev) return;
     const rt = getRuntime(deviceId);
-    const requestId = ++rt.refreshRequestId;
+    const reqSeq = ++nextSeq;
     const [{ jobs, truncated }, openWaits] = await Promise.all([
       fetchAllJobs(dev.baseUrl),
       fetchOpenWaits(dev.baseUrl),
@@ -334,16 +340,47 @@ function createDeviceController(
         /* best effort */
       }
     }
-    if (disposed || runtimes.get(deviceId) !== rt || requestId < rt.appliedRefreshRequestId) return;
-    rt.appliedRefreshRequestId = requestId;
-    updateDevice(deviceId, (d) => ({
-      ...d,
-      jobs,
-      jobsTruncated: truncated,
-      openWaits,
-      workflowMap,
-      loaded: true,
-    }));
+    if (disposed || runtimes.get(deviceId) !== rt) return;
+    if (reqSeq < (deviceAppliedSeq.get(deviceId) ?? 0)) return;
+    deviceAppliedSeq.set(deviceId, reqSeq);
+    rt.fullSyncFailed = false;
+
+    const prefix = `${deviceId}:`;
+    const newerJobIds = new Set<string>();
+    for (const [key, seq] of jobAppliedSeq) {
+      if (seq > reqSeq && key.startsWith(prefix)) {
+        newerJobIds.add(key.slice(prefix.length));
+      }
+    }
+
+    updateDevice(deviceId, (d) => {
+      if (newerJobIds.size === 0) {
+        return { ...d, jobs, jobsTruncated: truncated, openWaits, workflowMap, loaded: true };
+      }
+      const preservedJobs = new Map(
+        d.jobs.filter((j) => newerJobIds.has(j.job_id)).map((j) => [j.job_id, j]),
+      );
+      const seen = new Set<string>();
+      const mergedJobs = jobs.map((j) => {
+        seen.add(j.job_id);
+        return preservedJobs.get(j.job_id) ?? j;
+      });
+      for (const [id, preserved] of preservedJobs) {
+        if (!seen.has(id)) mergedJobs.unshift(preserved);
+      }
+      const mergedWaits = [
+        ...openWaits.filter((w) => !newerJobIds.has(w.job_id)),
+        ...d.openWaits.filter((w) => newerJobIds.has(w.job_id)),
+      ];
+      return {
+        ...d,
+        jobs: mergedJobs,
+        jobsTruncated: truncated,
+        openWaits: mergedWaits,
+        workflowMap,
+        loaded: true,
+      };
+    });
   };
 
   const scheduleRefresh = (
@@ -378,7 +415,7 @@ function createDeviceController(
       const dev = devices.find((d) => d.id === deviceId);
       if (!dev) return;
 
-      if (full || dirtyIds.length > FULL_REFRESH_JOB_THRESHOLD) {
+      if (full || rt.fullSyncFailed || dirtyIds.length > FULL_REFRESH_JOB_THRESHOLD) {
         try {
           await refreshDevice(deviceId);
           if (!disposed) {
@@ -386,6 +423,7 @@ function createDeviceController(
           }
         } catch (err) {
           if (disposed) return;
+          rt.fullSyncFailed = true;
           if (!dev.loaded) {
             updateDevice(deviceId, (d) => ({
               ...d,
@@ -408,7 +446,7 @@ function createDeviceController(
 
       const results = await Promise.allSettled(
         dirtyIds.map(async (jobId) => {
-          const reqSeq = ++nextJobSeq;
+          const reqSeq = ++nextSeq;
           return { status: await fetchJobDetail(dev.baseUrl, jobId), reqSeq };
         }),
       );
@@ -505,7 +543,9 @@ function createDeviceController(
                 }),
           )
           .catch((err: unknown) => {
-            if (!disposed && syncRef.current?.getSelected().deviceId === deviceId) {
+            if (disposed) return;
+            rt.fullSyncFailed = true;
+            if (syncRef.current?.getSelected().deviceId === deviceId) {
               syncRef.current?.onError(
                 deviceId,
                 `Stream resync failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -518,6 +558,14 @@ function createDeviceController(
         const sel = syncRef.current?.getSelected();
         const isSelected = sel?.deviceId === deviceId && ev.job_id === sel?.jobId;
         if (isSelected) syncRef.current?.onSseEvent(deviceId, ev);
+        if (rt.fullSyncFailed) {
+          scheduleRefresh(deviceId, {
+            full: true,
+            refreshSelected: sel?.deviceId === deviceId,
+            reloadEvents: "incremental",
+          });
+          return;
+        }
         const jobKnown =
           devices.find((d) => d.id === deviceId)?.jobs.some((j) => j.job_id === ev.job_id) ?? false;
         if (needsJobRefreshForEvent(ev, isSelected, jobKnown)) {
@@ -538,6 +586,7 @@ function createDeviceController(
 
   return {
     getDevices: () => devices,
+    reserveJobSeq,
     applyJobStatus,
     checkLocalHealth: () => {
       const local = devices.find((d) => d.isLocal);
@@ -605,6 +654,7 @@ export function useDevices(syncRef: RefObject<DeviceSyncListener | null>) {
     bootError,
     localHealth,
     getDevices: ctrl.getDevices,
+    reserveJobSeq: ctrl.reserveJobSeq,
     applyJobStatus: ctrl.applyJobStatus,
     checkLocalHealth: ctrl.checkLocalHealth,
     addDevice: ctrl.addDevice,

@@ -32,6 +32,8 @@ export interface SelectionState {
   job: JobStatus | null;
   events: RunEvent[];
   eventsTruncated: boolean;
+  /** Highest seq loaded contiguously from seq 1, or null until an HTTP load from 0 succeeds. */
+  contiguousEventSeq: number | null;
   selectedWaitId: string | null;
   notFound: NotFoundState | null;
   errorBanner: string | null;
@@ -44,11 +46,21 @@ const INITIAL_SELECTION: SelectionState = {
   job: null,
   events: [],
   eventsTruncated: false,
+  contiguousEventSeq: null,
   selectedWaitId: null,
   notFound: null,
   errorBanner: null,
   dockError: "",
 };
+
+function advanceContiguousSeq(base: number, sortedEvents: RunEvent[]): number {
+  let seq = base;
+  for (const ev of sortedEvents) {
+    if (ev.seq === seq + 1) seq = ev.seq;
+    else if (ev.seq > seq + 1) break;
+  }
+  return seq;
+}
 
 function parseHashSelection(): {
   jobId: string | null;
@@ -97,7 +109,8 @@ function invalidUuidNotFound(jobId: string, deviceId: string | null): NotFoundSt
 
 export function useJobSelection(opts: {
   getDevices: () => DeviceInfo[];
-  applyJobStatus: (deviceId: string, status: JobStatus) => boolean;
+  reserveJobSeq: () => number;
+  applyJobStatus: (deviceId: string, status: JobStatus, reqSeq?: number) => boolean;
   syncRef: RefObject<DeviceSyncListener | null>;
   viewRef: RefObject<ViewFilterState>;
   onFallbackScope: (nextScope: string) => void;
@@ -156,16 +169,28 @@ export function useJobSelection(opts: {
       curr.deviceId === dev.id &&
       curr.jobId === jobId &&
       !curr.eventsTruncated &&
-      curr.events.length > 0;
-    const afterSeq = canIncremental ? curr.events[curr.events.length - 1].seq : 0;
+      curr.contiguousEventSeq !== null;
+    const afterSeq = canIncremental ? curr.contiguousEventSeq! : 0;
     const evRes = await fetchJobEvents(dev.baseUrl, jobId, afterSeq);
     if (asyncRef.current.disposed) return;
     if (selectionRef.current.deviceId !== dev.id || selectionRef.current.jobId !== jobId) return;
-    patchSelection((prev) => ({
-      ...prev,
-      events: mergeEvents(prev.events, evRes.events, jobId),
-      eventsTruncated: canIncremental ? evRes.truncated || prev.eventsTruncated : evRes.truncated,
-    }));
+    let httpMaxSeq = afterSeq;
+    for (const ev of evRes.events) {
+      if (ev.seq > httpMaxSeq) httpMaxSeq = ev.seq;
+    }
+    patchSelection((prev) => {
+      const merged = mergeEvents(prev.events, evRes.events, jobId);
+      const baseSeq =
+        prev.contiguousEventSeq !== null
+          ? Math.max(prev.contiguousEventSeq, httpMaxSeq)
+          : httpMaxSeq;
+      return {
+        ...prev,
+        events: merged,
+        eventsTruncated: canIncremental ? evRes.truncated || prev.eventsTruncated : evRes.truncated,
+        contiguousEventSeq: advanceContiguousSeq(baseSeq, merged),
+      };
+    });
   };
 
   const reloadSelectedEventsSafe = async (dev: DeviceInfo, jobId: string) => {
@@ -190,15 +215,16 @@ export function useJobSelection(opts: {
       commitSelection(INITIAL_SELECTION);
       return;
     }
-    try {
-      const [job] = await Promise.all([
-        fetchJobDetail(dev.baseUrl, jobId),
-        reloadEvents !== "none" ? reloadSelectedEvents(dev, jobId, reloadEvents) : Promise.resolve(),
-      ]);
+    const reqSeq = optsRef.current.reserveJobSeq();
+    const detailTask = fetchJobDetail(dev.baseUrl, jobId).then((job) => {
       if (asyncRef.current.disposed) return;
       if (selectionRef.current.deviceId !== dev.id || selectionRef.current.jobId !== jobId) return;
-      if (asyncRef.current.detailLoadSeq !== loadId) return;
-      optsRef.current.applyJobStatus(dev.id, job);
+      optsRef.current.applyJobStatus(dev.id, job, reqSeq);
+    });
+    const eventsTask =
+      reloadEvents !== "none" ? reloadSelectedEvents(dev, jobId, reloadEvents) : Promise.resolve();
+    try {
+      await Promise.all([detailTask, eventsTask]);
     } catch (err) {
       if (
         !asyncRef.current.disposed &&
@@ -462,11 +488,13 @@ export function useJobSelection(opts: {
       if (selectionRef.current.deviceId !== deviceId || selectionRef.current.jobId !== ev.job_id) {
         return;
       }
-      patchSelection((s) =>
-        s.events.some((x) => x.seq === ev.seq)
-          ? s
-          : { ...s, events: [...s.events, ev].sort((a, b) => a.seq - b.seq) },
-      );
+      patchSelection((s) => {
+        if (s.events.some((x) => x.seq === ev.seq)) return s;
+        const events = [...s.events, ev].sort((a, b) => a.seq - b.seq);
+        const contiguousEventSeq =
+          s.contiguousEventSeq !== null ? advanceContiguousSeq(s.contiguousEventSeq, events) : null;
+        return { ...s, events, contiguousEventSeq };
+      });
     },
     onJobStatus: (deviceId, status) => {
       if (
@@ -496,6 +524,10 @@ export function useJobSelection(opts: {
     },
     onDeviceSynced: async (deviceId, { refreshSelected, reloadEvents }) => {
       if (selectionRef.current.jobId === null) {
+        patchSelection((s) => {
+          const next = clearTransientRefreshError(s.errorBanner);
+          return next === s.errorBanner ? s : { ...s, errorBanner: next };
+        });
         await maybeAutoSelect();
         return;
       }

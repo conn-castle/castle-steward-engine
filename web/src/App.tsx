@@ -79,6 +79,7 @@ export function App() {
 
   const jobState = useJobSelection({
     getDevices: devicesState.getDevices,
+    reserveJobSeq: devicesState.reserveJobSeq,
     applyJobStatus: devicesState.applyJobStatus,
     syncRef,
     viewRef,
