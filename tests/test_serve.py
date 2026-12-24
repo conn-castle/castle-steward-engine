@@ -1077,6 +1077,36 @@ def test_dispatch_validation(tmp_path: Path) -> None:
                 assert client.post(route, json=payload).status_code == 422, (route, payload)
 
 
+def test_stateless_dispatch_with_fake_agent_layer(tmp_path: Path) -> None:
+    from starlette.applications import Starlette
+
+    from castle_steward_engine.dispatch_api import dispatch_routes
+    from castle_steward_engine.testing import FakeAgentLayer
+
+    (tmp_path / ".agent-layer").mkdir()
+    fake = FakeAgentLayer({}, lambda ctx: "completed" if ctx.list_tools() == [] else "failed")
+    app = Starlette(routes=dispatch_routes(fake))
+    with TestClient(app, base_url="http://testserver/api/dispatch/") as client:
+
+        def post(route: str, **fields: Any) -> Any:
+            response = client.post(route, json={"workdir": str(tmp_path), **fields})
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        first = post("reserve")
+        handle, inv = first["handle"], first["invocation_id"]
+        start = dict(reservation_handle=handle, invocation_id=inv, agent={"agent": "codex"})
+        assert post("start", prompt="start", **start)["state"] == "running"
+        assert post("wait", invocation_id=inv)["state"] == "completed"
+        next_id = post("reserve", handle=handle)["invocation_id"]
+        post("continue", handle=handle, reservation_id=next_id, prompt="continue")
+        assert fake.inspect(tmp_path, next_id, timeout=1).handle == handle
+        assert [(c.is_continue, c.prompt) for c in fake.calls] == [
+            (False, "start"),
+            (True, "continue"),
+        ]
+
+
 def test_dispatch_during_drain(tmp_path: Path) -> None:
     from castle_steward_engine.errors import AgentLayerError, WaitDetachedError
 
@@ -1122,6 +1152,7 @@ elif command == "inspect":
         invocation_id=args[0],
         state="completed" if done else "running",
         termination_confirmed=done,
+        usage={"input_tokens": 10} if done else "invalid",
     )
 elif command == "wait":
     if args[0] != "i":
@@ -1164,7 +1195,9 @@ print(json.dumps(result))
             def post(route: str, status: int = 200, /, **fields: Any) -> dict[str, Any]:
                 response = client.post(route, json={"workdir": str(tmp_path), **fields})
                 assert response.status_code == status, response.text
-                return response.json()
+                result: dict[str, Any] = response.json()
+                assert not {"raw_usage", "usage_warning"} & result.keys()
+                return result
 
             assert post("options") == options
             (agent,) = options["agents"]

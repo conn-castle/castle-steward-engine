@@ -194,7 +194,8 @@ def _post[M: _WorkdirRequest](
             return _dispatch_error_response(exc)
         except WaitDetachedError as exc:
             return JSONResponse({"error": type(exc).__name__, "message": str(exc)}, status_code=503)
-        return JSONResponse(result.model_dump(mode="json"))
+        # raw_usage and usage_warning are engine-internal DispatchResult telemetry.
+        return JSONResponse(result.model_dump(mode="json", exclude={"raw_usage", "usage_warning"}))
 
     async def endpoint(request: Request) -> JSONResponse:
         body = await request.body()
