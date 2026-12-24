@@ -1,10 +1,9 @@
 import { useId, useLayoutEffect, useRef, useState } from "react";
-import { api, safeHref } from "../api";
+import { openWaitReview, safeHref } from "../api";
 import { findWaitAgentLabel, formatAge, formatSessionLabel, waitBadge, waitStepLabel } from "../format";
 import type {
   Answer,
   JobStatus,
-  OpenReviewRequest,
   PendingWait,
   Question,
   ReplyRequest,
@@ -227,15 +226,8 @@ export function WaitDock({
     onSetDockError("");
     const popup = window.open("", "_blank");
     if (popup) popup.opener = null;
-    api<{ url?: string }>(
-      "POST",
-      `/api/jobs/${jobId}/waits/${encodeURIComponent(waitId)}/open-review`,
-      { alternate } satisfies OpenReviewRequest,
-      device.baseUrl,
-    )
-      .then((res) => {
-        const href = safeHref(res.url);
-        if (!href) throw new Error("Review launcher returned an invalid URL");
+    openWaitReview(device.baseUrl, jobId, waitId, alternate)
+      .then((href) => {
         if (popup && !popup.closed) {
           popup.location.href = href;
           setBlockedLinks((prev) => {

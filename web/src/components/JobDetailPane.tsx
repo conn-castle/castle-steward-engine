@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef } from "react";
-import { parseCodingStats } from "../api";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { copyToClipboard, parseCodingStats } from "../api";
 import { computeDagLayout } from "../dag";
 import {
   formatAge,
@@ -10,27 +10,18 @@ import {
   PAUSABLE,
   RESUMABLE,
 } from "../format";
-import type {
-  JobStatus,
-  JobWarningEvent,
-  PendingWait,
-  ReplyRequest,
-  RunEvent,
-  WorkflowDescription,
-} from "../types";
-import type { DeviceInfo, WaitDraft } from "../view-types";
+import type { JobStatus, JobWarningEvent, RunEvent } from "../types";
+import {
+  type DeviceInfo,
+  type NotFoundState,
+  readPreference,
+  savePreference,
+} from "../view-types";
 import { DagSvg } from "./DagSvg";
 import { CopyIcon, PhasePill, PrLink, WarnIcon } from "./Shared";
 import { TimelineThread, WarningsPanel } from "./Timeline";
-import { WaitDock } from "./WaitDock";
 
-export interface NotFoundState {
-  jobId: string;
-  deviceId: string | null;
-  heading: string;
-  detail: string;
-  retryable: boolean;
-}
+export type { NotFoundState };
 
 function formatCheckoutName(location: string): string {
   const trimmed = location.trim();
@@ -45,77 +36,68 @@ export function JobDetailPane({
   errorBanner,
   device,
   job,
-  workflow,
   events,
   eventsTruncated,
-  warnings,
-  warningsOpen,
-  dagOpen,
-  nodeFilter,
-  replyableWaits,
-  selectedWaitId,
-  activeDraft,
   mobileDetailOpen,
   busyAction,
   openingDiff,
-  submittingWait,
-  dockError,
-  copyStatus,
+  waitDock,
   onRetryUnlisted,
   onBackToDashboard,
   onMobileBack,
-  onToggleWarnings,
-  onToggleDag,
-  onToggleNode,
-  onClearNodeFilter,
   onOpenDiff,
   onControlAction,
-  onCopyJobId,
   onViewArtifact,
-  onSelectWait,
-  onUpdateDraft,
-  onSetDockError,
-  onSubmitReply,
 }: {
   bootError: string | null;
   notFound: NotFoundState | null;
   errorBanner: string | null;
   device: DeviceInfo | null;
   job: JobStatus | null;
-  workflow: WorkflowDescription | undefined;
   events: RunEvent[];
   eventsTruncated: boolean;
-  warnings: JobWarningEvent[];
-  warningsOpen: boolean;
-  dagOpen: boolean;
-  nodeFilter: string | null;
-  replyableWaits: PendingWait[];
-  selectedWaitId: string | null;
-  activeDraft: WaitDraft;
   mobileDetailOpen: boolean;
   busyAction: boolean;
   openingDiff: boolean;
-  submittingWait: boolean;
-  dockError: string;
-  copyStatus: string;
+  waitDock: ReactNode;
   onRetryUnlisted: () => void;
   onBackToDashboard: () => void;
   onMobileBack: () => void;
-  onToggleWarnings: () => void;
-  onToggleDag: () => void;
-  onToggleNode: (nodeName: string) => void;
-  onClearNodeFilter: () => void;
   onOpenDiff: () => void;
   onControlAction: (action: "pause" | "resume" | "abandon") => void;
-  onCopyJobId: (jobId: string) => void;
   onViewArtifact: (name: string, label: string) => void;
-  onSelectWait: (waitId: string) => void;
-  onUpdateDraft: (waitId: string, patch: Partial<WaitDraft>) => void;
-  onSetDockError: (msg: string) => void;
-  onSubmitReply: (waitId: string, value: ReplyRequest["value"]) => Promise<void>;
 }) {
+  const [dagOpen, setDagOpen] = useState(() => readPreference("stew.dagOpen") === "1");
+  const [warningsOpen, setWarningsOpen] = useState(false);
+  const [nodeFilterState, setNodeFilterState] = useState<{
+    jobKey: string;
+    node: string;
+  } | null>(null);
+  const [copyFeedback, setCopyFeedback] = useState<{ jobId: string; message: string } | null>(null);
+
   const dagScrollRef = useRef<HTMLDivElement>(null);
   const lastCenteredJobRef = useRef<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    savePreference("stew.dagOpen", dagOpen ? "1" : "0");
+  }, [dagOpen]);
+
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    },
+    [],
+  );
+
+  const jobKey = device && job ? `${device.id}:${job.job_id}` : "";
+  const nodeFilter = nodeFilterState?.jobKey === jobKey ? nodeFilterState.node : null;
+  const workflow = device && job ? device.workflowMap.get(job.workflow) : undefined;
+  const warnings = useMemo(
+    () => events.filter((ev): ev is JobWarningEvent => ev.type === "job_warning"),
+    [events],
+  );
+
   const dagLayout = useMemo(
     () => (workflow && job && dagOpen ? computeDagLayout(workflow, job, events, nodeFilter) : null),
     [workflow, job, events, nodeFilter, dagOpen],
@@ -135,6 +117,26 @@ export function JobDetailPane({
     el.scrollLeft = Math.max(0, focusNodeX - el.clientWidth / 2);
     el.scrollTop = Math.max(0, focusNodeY - el.clientHeight / 2);
   }, [dagOpen, job, focusNodeX, focusNodeY]);
+
+  const handleToggleNode = (nodeName: string) => {
+    if (!jobKey) return;
+    setNodeFilterState((prev) =>
+      prev?.jobKey === jobKey && prev.node === nodeName ? null : { jobKey, node: nodeName },
+    );
+  };
+
+  const handleCopyJobId = (id: string) => {
+    const showFeedback = (message: string) => {
+      setCopyFeedback({ jobId: id, message });
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopyFeedback((curr) => (curr?.jobId === id ? null : curr));
+      }, 1400);
+    };
+    void copyToClipboard(id)
+      .then(() => showFeedback("Copied job ID"))
+      .catch(() => showFeedback("Copy failed"));
+  };
 
   if (bootError) {
     return (
@@ -194,6 +196,7 @@ export function JobDetailPane({
   const showCheckout = Boolean(checkoutName && checkoutName !== job.group);
   const coding = parseCodingStats(job.workflow_stats);
   const copyLabel = `Copy job ID: ${job.job_id}`;
+  const copyStatus = copyFeedback?.jobId === job.job_id ? copyFeedback.message : "";
   const warnCount = warnings.length;
   const devDotClass =
     device.status === "live" ? "live" : device.status === "offline" ? "offline" : "reconnecting";
@@ -213,7 +216,7 @@ export function JobDetailPane({
             </h2>
           </div>
           <div className="detail-actions">
-            {replyableWaits.length > 0 && (
+            {waitDock && (
               <button
                 type="button"
                 className="text-btn reply-jump-btn"
@@ -232,7 +235,7 @@ export function JobDetailPane({
               <button
                 type="button"
                 className={`text-btn ${dagOpen ? "active" : ""}`}
-                onClick={onToggleDag}
+                onClick={() => setDagOpen((v) => !v)}
               >
                 DAG
               </button>
@@ -283,7 +286,7 @@ export function JobDetailPane({
               className="text-btn copy-id-btn"
               aria-label={copyLabel}
               title={copyLabel}
-              onClick={() => onCopyJobId(job.job_id)}
+              onClick={() => handleCopyJobId(job.job_id)}
             >
               <CopyIcon />
             </button>
@@ -292,7 +295,12 @@ export function JobDetailPane({
         <div className="detail-meta">
           <PhasePill phase={job.phase} />
           {job.cost_usd != null && (
-            <span className="job-cost" title="Tracked cost for priced turns only. May include API-equivalent estimates.">{formatCost(job.cost_usd)}</span>
+            <span
+              className="job-cost"
+              title="Tracked cost for priced turns only. May include API-equivalent estimates."
+            >
+              {formatCost(job.cost_usd)}
+            </span>
           )}
           {coding && <PrLink coding={coding} />}
           <span title={`Workflow: ${job.workflow}`}>{job.group}</span>
@@ -310,7 +318,7 @@ export function JobDetailPane({
               type="button"
               className="warn-chip"
               title="Toggle non-fatal warnings"
-              onClick={onToggleWarnings}
+              onClick={() => setWarningsOpen((v) => !v)}
             >
               <WarnIcon /> {warnCount} warning{warnCount === 1 ? "" : "s"}
             </button>
@@ -350,7 +358,7 @@ export function JobDetailPane({
             </div>
           </div>
           <div className="dag-scroll" ref={dagScrollRef}>
-            <DagSvg layout={dagLayout} onToggleNode={onToggleNode} />
+            <DagSvg layout={dagLayout} onToggleNode={handleToggleNode} />
           </div>
         </div>
       )}
@@ -360,7 +368,11 @@ export function JobDetailPane({
           <span>
             Filtered to step: <strong>{humanizeNode(nodeFilter)}</strong> <code>{nodeFilter}</code>
           </span>
-          <button type="button" className="text-btn" onClick={onClearNodeFilter}>
+          <button
+            type="button"
+            className="text-btn"
+            onClick={() => setNodeFilterState(null)}
+          >
             Show All
           </button>
         </div>
@@ -377,7 +389,11 @@ export function JobDetailPane({
         </div>
       )}
 
-      <WarningsPanel warnings={warnings} open={warningsOpen} onToggle={onToggleWarnings} />
+      <WarningsPanel
+        warnings={warnings}
+        open={warningsOpen}
+        onToggle={() => setWarningsOpen((v) => !v)}
+      />
 
       <div className="detail-scroll">
         <TimelineThread
@@ -389,21 +405,7 @@ export function JobDetailPane({
           onViewArtifact={onViewArtifact}
         />
 
-        <WaitDock
-          device={device}
-          job={job}
-          events={events}
-          waits={replyableWaits}
-          selectedWaitId={selectedWaitId}
-          draft={activeDraft}
-          submittingWait={submittingWait}
-          dockError={dockError}
-          onSelectWait={onSelectWait}
-          onUpdateDraft={onUpdateDraft}
-          onSetDockError={onSetDockError}
-          onSubmitReply={onSubmitReply}
-          onViewArtifact={onViewArtifact}
-        />
+        {waitDock}
       </div>
     </section>
   );

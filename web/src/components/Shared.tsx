@@ -1,7 +1,7 @@
 import { Fragment } from "react";
 import { safeHref } from "../api";
 import { relativeDisplayPath } from "../format";
-import type { ChoiceOption, Question, CodingWorkflowStats, JobStatus, CodeDiff, HtmlTarget, WaitLink } from "../types";
+import type { ChoiceOption, CodeDiff, CodingWorkflowStats, HtmlTarget, JobStatus, Phase, Question, WaitLink } from "../types";
 
 export function PrLink({ coding }: { coding: CodingWorkflowStats }) {
   if (coding.pr_url === null && coding.pr_number === null) return null;
@@ -173,7 +173,7 @@ export function WarnIcon() {
   );
 }
 
-export function PhasePill({ phase }: { phase: string }) {
+export function PhasePill({ phase }: { phase: Phase }) {
   return (
     <span className={`phase-pill ${phase}`}>
       <span className="phase-dot" />

@@ -35,7 +35,48 @@ export interface WaitDraft {
   summary: string;
 }
 
+export interface NotFoundState {
+  jobId: string;
+  deviceId: string | null;
+  heading: string;
+  detail: string;
+  retryable: boolean;
+}
+
+export interface ViewFilterState {
+  scope: string;
+  groupTab: GroupTab;
+  sortBy: SortBy;
+  deviceFilter: string | null;
+}
+
 export type ModalState =
   | { kind: "manage_devices"; name: string; url: string }
   | { kind: "abandon"; deviceId: string; job: JobStatus }
   | { kind: "view_artifact"; name: string; label: string; content: string; loading: boolean };
+
+export const EMPTY_DRAFT: WaitDraft = { answers: [], summary: "" };
+
+export function hasWaitDraft(draft: WaitDraft | undefined): boolean {
+  return (
+    draft !== undefined &&
+    (draft.summary !== "" ||
+      draft.answers.some((answer) => answer.mode !== null || answer.text !== ""))
+  );
+}
+
+export function readPreference(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+export function savePreference(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Keep preferences in memory when browser storage is unavailable.
+  }
+}

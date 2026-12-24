@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
+import { fetchAllJobs, fetchJobArtifact, fetchJobEvents, mergeEvents } from "./api";
 import { App } from "./App";
 import { Markdown } from "./components/Markdown";
 import { Rail } from "./components/Rail";
@@ -158,6 +159,62 @@ describe("format and DAG helpers", () => {
     const timeline = buildTimelineItems(events);
     expect(timeline).toHaveLength(1);
     expect(timeline[0].kind === "step-group" && timeline[0].steps).toHaveLength(2);
+  });
+
+  it("paginates jobs/events, merges events by seq, and loads artifacts via api.ts", async () => {
+    const mkSum = (n: number): JobSummary => ({
+      ...jobSummaryDefaults,
+      job_id: `j-${n}`,
+      workflow: "code",
+      group: "repo",
+      phase: "running",
+      warning_count: 0,
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+    });
+    const page1 = Array.from({ length: 500 }, (_, i) => mkSum(i));
+    const page2 = [mkSum(499), mkSum(500)];
+    const calls: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      calls.push(url);
+      if (url === "/api/jobs?limit=500&offset=0") return jsonResponse({ jobs: page1 });
+      if (url === "/api/jobs?limit=500&offset=500") return jsonResponse({ jobs: page2 });
+      if (url === "/api/jobs/j-1/events?after_seq=5&limit=2000") {
+        return jsonResponse({
+          events: [{ seq: 6, job_id: "j-1", ts: "2026-01-01T00:00:06Z", type: "step_started", node: "a" }],
+        });
+      }
+      if (url === "/api/jobs/j-1/artifacts/report.md") return new Response("# Report", { status: 200 });
+      if (url === "/api/jobs/j-1/artifacts/missing.md") {
+        return jsonResponse({ message: "Artifact not found" }, 404);
+      }
+      return jsonResponse({}, 404);
+    }));
+
+    const jobsRes = await fetchAllJobs("");
+    expect(jobsRes.truncated).toBe(false);
+    expect(jobsRes.jobs).toHaveLength(501);
+
+    const evRes = await fetchJobEvents("", "j-1", 5);
+    expect(evRes).toEqual({
+      events: [{ seq: 6, job_id: "j-1", ts: "2026-01-01T00:00:06Z", type: "step_started", node: "a" }],
+      truncated: false,
+    });
+    expect(await fetchJobArtifact("", "j-1", "report.md")).toBe("# Report");
+    await expect(fetchJobArtifact("", "j-1", "missing.md")).rejects.toThrow("Artifact not found");
+
+    const ev = (seq: number, job_id: string, node: string): RunEvent => ({
+      seq, job_id, ts: "2026-01-01T00:00:00Z", type: "step_started", node,
+    });
+    const merged = mergeEvents(
+      [ev(3, "j-1", "old3"), ev(1, "j-1", "n1"), ev(2, "other", "skip")],
+      [ev(3, "j-1", "new3"), ev(2, "j-1", "n2")],
+      "j-1",
+    );
+    expect(merged.map((e) => [e.seq, e.type === "step_started" ? e.node : ""])).toEqual([
+      [1, "n1"], [2, "n2"], [3, "new3"],
+    ]);
   });
 });
 
@@ -858,6 +915,131 @@ describe("App lifecycle", () => {
     fireEvent.click(screen.getByRole("button", { name: "Back to dashboard" }));
     await waitFor(() => expect(screen.getByRole("heading", { name: "Fix header" })).toBeTruthy());
     expect(screen.getByText("feat-header")).toBeTruthy();
+  });
+
+  it("applies incremental SSE and mutation updates without full device refetches", async () => {
+    const { instances } = installMockEventSource();
+    const mkJob = (n: number, title: string, phase: Phase): JobStatus => ({
+      ...jobDefaults,
+      job_id: `22222222-2222-4222-8222-22222222222${n}`,
+      workflow: "code",
+      group: "repo",
+      title,
+      phase,
+      created_at: `2026-01-01T00:00:0${n}Z`,
+      updated_at: `2026-01-01T00:00:0${n}Z`,
+      warning_count: 0,
+    });
+    const wait = { wait_id: "w1", node: "ask_ok", opened_at: "2026-01-01T00:00:05Z", wait: textWait("Proceed?") };
+    const jobs = new Map<string, JobStatus>([
+      [mkJob(1, "Selected job", "waiting").job_id, { ...mkJob(1, "Selected job", "waiting"), pending_waits: [wait] }],
+      [mkJob(2, "Background job", "running").job_id, mkJob(2, "Background job", "running")],
+    ]);
+    const [selId, bgId] = [...jobs.keys()];
+    const eventsByJob = new Map<string, RunEvent[]>([
+      [selId, [{ seq: 1, job_id: selId, ts: "2026-01-01T00:00:01Z", type: "step_started", node: "setup" }]],
+    ]);
+    const fetched: string[] = [];
+
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method || "GET";
+      fetched.push(`${method} ${url}`);
+      if (url === "/api/devices") return jsonResponse({ self: { name: "Local" }, devices: [] });
+      if (url === "/api/workflows") return jsonResponse({ workflows: [] });
+      if (url.startsWith("/api/jobs?")) return jsonResponse({ jobs: [...jobs.values()] });
+      if (url === "/api/waits") {
+        return jsonResponse({
+          waits: [...jobs.values()].flatMap((j) =>
+            j.pending_waits.map((w) => ({ ...w, job_id: j.job_id, workflow: j.workflow, group: j.group })),
+          ),
+        });
+      }
+      if (url === "/api/health") {
+        return jsonResponse({ status: "ok", latest_event_id: 1, version: "0.1.9", draining_for: null });
+      }
+      const evMatch = url.match(/^\/api\/jobs\/([^/]+)\/events\?after_seq=(\d+)/);
+      if (evMatch) {
+        const after = Number(evMatch[2]);
+        return jsonResponse({ events: (eventsByJob.get(evMatch[1]) || []).filter((e) => e.seq > after) });
+      }
+      if (method === "POST" && url === `/api/jobs/${selId}/pause`) {
+        const next = { ...jobs.get(selId)!, phase: "paused" as const, desired_state: "paused" as const };
+        jobs.set(selId, next);
+        return jsonResponse(next);
+      }
+      if (method === "POST" && url === `/api/jobs/${selId}/waits/w1/reply`) {
+        const next = { ...jobs.get(selId)!, phase: "running" as const, pending_waits: [] };
+        jobs.set(selId, next);
+        eventsByJob.get(selId)!.push({
+          seq: 3, job_id: selId, ts: "2026-01-01T00:00:09Z", type: "reply_recorded",
+          wait_id: "w1", node: "ask_ok", reply: { type: "questions", answers: [{ text: "Go" }] },
+        });
+        return jsonResponse(next);
+      }
+      const job = jobs.get(url.replace("/api/jobs/", ""));
+      return job ? jsonResponse(job) : jsonResponse({}, 404);
+    }));
+
+    render(<App />);
+    await screen.findByRole("heading", { name: "Selected job" });
+    fetched.length = 0;
+
+    // 1. Silent non-selected events and selected step_started trigger zero HTTP calls.
+    const es = instances[0];
+    const emit = (ev: Record<string, unknown>) => act(() => es.emit(String(ev.type), JSON.stringify(ev)));
+    const baseTs = "2026-01-01T00:00:08Z";
+    emit({ seq: 1, job_id: bgId, ts: baseTs, type: "step_started", node: "build" });
+    emit({ seq: 2, job_id: bgId, ts: baseTs, type: "step_completed", node: "build" });
+    emit({
+      seq: 3, job_id: bgId, ts: baseTs, type: "turn_started", node: "code",
+      session_name: "coder", turn_key: "t1", turn_index: 0, attempt: 1, agent: { agent: "codex" },
+    });
+    emit({
+      seq: 4, job_id: bgId, ts: baseTs, type: "turn_completed", node: "code",
+      session_name: "coder", turn_key: "t1", turn_index: 0, attempt: 1,
+      agent: { agent: "codex" }, status: "completed", outcome: "submission",
+    });
+    emit({ seq: 2, job_id: selId, ts: baseTs, type: "step_started", node: "lint_code" });
+    await new Promise((r) => setTimeout(r, 180));
+    expect(fetched).toEqual([]);
+    expect(screen.getByText("Lint code")).toBeTruthy();
+
+    // 2. Lifecycle + wait events on a background job coalesce into one single-job fetch.
+    const bgWait = { wait_id: "w-bg", node: "ask_bg", opened_at: baseTs, wait: textWait("Bg?") };
+    jobs.set(bgId, { ...jobs.get(bgId)!, phase: "waiting", pending_waits: [bgWait] });
+    emit({ seq: 5, job_id: bgId, ts: baseTs, type: "wait_opened", wait_id: "w-bg", node: "ask_bg", wait: bgWait.wait });
+    emit({ seq: 6, job_id: bgId, ts: baseTs, type: "job_waiting" });
+    await waitFor(() =>
+      expect(within(screen.getByRole("region", { name: "Job list" })).getByRole("link", { name: /Background job/ })).toBeTruthy(),
+    );
+    expect(fetched).toEqual([`GET /api/jobs/${bgId}`]);
+    fetched.length = 0;
+
+    // 3. Control action applies returned JobStatus directly with zero follow-up refetches.
+    fireEvent.click(screen.getByRole("button", { name: "Pause" }));
+    await screen.findByRole("button", { name: "Resume" });
+    expect(fetched).toEqual([`POST /api/jobs/${selId}/pause`]);
+    fetched.length = 0;
+
+    // 4. Wait reply applies returned JobStatus directly and fetches only incremental events.
+    fireEvent.change(screen.getByLabelText("Reply"), { target: { value: "Go" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send Reply" }));
+    await waitFor(() => expect(screen.queryByRole("region", { name: "Reply to open wait" })).toBeNull());
+    expect(fetched).toEqual([
+      `POST /api/jobs/${selId}/waits/w1/reply`,
+      `GET /api/jobs/${selId}/events?after_seq=2&limit=2000`,
+    ]);
+    fetched.length = 0;
+
+    // 5. A burst of >5 distinct dirty jobs coalesces into one full device refresh.
+    for (let i = 3; i <= 8; i++) {
+      const extra = mkJob(i, `Burst ${i}`, "running");
+      jobs.set(extra.job_id, extra);
+      emit({ seq: 1, job_id: extra.job_id, ts: baseTs, type: "job_created", workflow: "code", group: "repo", title: extra.title });
+    }
+    await waitFor(() => expect(fetched.some((u) => u.startsWith("GET /api/jobs?"))).toBe(true));
+    expect(fetched.filter((u) => u.startsWith("GET /api/jobs/"))).toEqual([]);
   });
 });
 
