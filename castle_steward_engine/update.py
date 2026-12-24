@@ -341,11 +341,16 @@ class Updater:
             self._pending_target = self._pending_epoch = None
             self._supervisor.clear_drain()
             return False
+        self._review_bridge.prune_stale_sessions()
+        if self._stop_event.is_set():
+            return False
         if active := self._review_bridge.active_sessions():
             logger.info(
                 "Deferring upgrade to %s while review sessions are active: %s",
                 target,
-                ", ".join(f"{s.job_id}/{s.wait_id}" for s in active),
+                ", ".join(
+                    f"{s.job_id}/{s.wait_id}{' (alternate)' if s.alternate else ''}" for s in active
+                ),
             )
             return False
 
