@@ -54,6 +54,7 @@ _RECHECK = _option(models.PrDecisionAction.WAIT, "Recheck PR status")
 _FIX = _option(
     models.PrDecisionAction.FIX, "Send back to the coding agent (1 turn)", waits.NotePolicy.OPTIONAL
 )
+_FIX_REQUIRED = _FIX.model_copy(update={"note": waits.NotePolicy.REQUIRED})
 
 
 def _pr_subject(readiness: github.PrReadiness) -> waits.Link | None:
@@ -602,7 +603,7 @@ def _approval_pr_decision(
         ),
         stats=tuple(stats),
         context="\n\n".join(parts),
-        options=(_MERGE, _option(_FIX.id, _FIX.label, waits.NotePolicy.REQUIRED), _STOP),
+        options=(_MERGE, _FIX_REQUIRED, _STOP),
     )
 
 

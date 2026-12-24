@@ -34,6 +34,7 @@ _NonEmptyStr = Annotated[str, StringConstraints(min_length=1)]
 # and MergeStateStatus (BLOCKED/UNSTABLE/UNKNOWN remain transient while checks are still pending).
 _PENDING_STATUSES = frozenset({"IN_PROGRESS", "QUEUED", "PENDING", "WAITING", "REQUESTED"})
 _PENDING_MERGE_STATES = frozenset({"BLOCKED", "UNSTABLE", "UNKNOWN"})
+_CHECK_DETAIL_OVERRIDES = {"SUCCESS": "passed", "FAILURE": "failed"}
 _CHECK_REGISTRATION_SECONDS = 30.0
 _IDLE_PENDING_STATUS_SECONDS = 60.0
 
@@ -477,7 +478,7 @@ def probe_ship_pr(
 
 def _human_check_detail(raw: str) -> str:
     key = raw.strip().upper()
-    return {"SUCCESS": "passed", "FAILURE": "failed"}.get(key, key.lower().replace("_", " "))
+    return _CHECK_DETAIL_OVERRIDES.get(key, key.lower().replace("_", " "))
 
 
 def pending_check_reason(name: str, state: str) -> str:

@@ -474,10 +474,12 @@ def test_ship_resumes_after_opening_pr(tmp_path: Path, monkeypatch: pytest.Monke
 
     p = AgentProfiles()
     no_simp = QuotaSnapshot(
+        # Keep Neon xhigh on pace as coder so Opus and Muse can both review.
+        by_agent={p.neon_xhigh.agent: QuotaReading(pace_ratio=0.5)},
         by_model={
             s.agent: {str(s.model): QuotaReading(blocked=True)}
             for s in (p.fable_high, p.astra_high, p.neon_high)
-        }
+        },
     )
     al = fake_al(gh=gh, quota=no_simp)
     inputs.update(difficulty="high", orchestrator=p.opus_high.model_dump())
