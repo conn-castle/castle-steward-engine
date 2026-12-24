@@ -19,20 +19,13 @@ from typing import Any
 from urllib.parse import urljoin, urlsplit
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict
 
 from castle_steward_engine.errors import (
-    EngineError,
-    JobNotFoundError,
-    JobStateError,
     ReviewLaunchError,
     ReviewRequestError,
     ReviewUnavailableError,
-    UnknownWaitError,
 )
-from castle_steward_engine.events import JobWarningEvent
-from castle_steward_engine.status import DesiredState
-from castle_steward_engine.store import validate_job_replyable
 from castle_steward_engine.supervisor import Supervisor
 from castle_steward_engine.urls import is_loopback_url
 from castle_steward_engine.waits import (
@@ -47,7 +40,6 @@ from castle_steward_engine.waits import (
     PatchFile,
     WaitReply,
     WorkingTreeDiff,
-    parse_wait,
 )
 
 logger = logging.getLogger(__name__)
@@ -210,7 +202,7 @@ class ReviewBridge:
 
     def __init__(self, supervisor: Supervisor) -> None:
         self._supervisor = supervisor
-        self._state_dir = supervisor.store.job_dir.reviews_dir
+        self._state_dir = supervisor.reviews_dir
         self._lock = threading.Lock()
         self._sessions: dict[_SessionKey, _Session] = {}
         self._launching: dict[_Session, _SessionKey] = {}
@@ -232,22 +224,11 @@ class ReviewBridge:
 
     def _wait_is_stale(self, job_id: UUID, wait_id: str) -> bool:
         """Return True when the wait is answered or its job ended, is abandoning, or is missing."""
-        store = self._supervisor.store
         try:
-            job = store.get_job(job_id)
-        except JobNotFoundError:
-            return True
+            return not self._supervisor.is_wait_pending(job_id, wait_id, allow_failed=True)
         except Exception as exc:
             logger.warning("Failed to check review wait %s/%s: %s", job_id, wait_id, exc)
             return False
-        if job.ended_at is not None or job.desired_state == DesiredState.ABANDONED:
-            return True
-        try:
-            row = store.get_wait(job_id, wait_id)
-        except Exception as exc:
-            logger.warning("Failed to check review wait %s/%s: %s", job_id, wait_id, exc)
-            return False
-        return row is None or row.answered_at is not None
 
     def prune_stale_sessions(self) -> None:
         """Close non-settling sessions whose wait is answered or whose job ended/abandoned."""
@@ -265,16 +246,7 @@ class ReviewBridge:
         self._close_matching(lambda k, s: k[:2] in stale and not s.settling)
 
     def _load_wait(self, job_id: UUID, wait_id: str) -> CodeReviewWait | HtmlReviewWait:
-        job = self._supervisor.store.get_job(job_id)
-        if job.ended_at is not None or job.desired_state == DesiredState.ABANDONED:
-            raise JobStateError(f"Cannot open review for ended or abandoned job {job_id}")
-        row = self._supervisor.store.get_wait(job_id, wait_id)
-        if row is None or row.answered_at is not None:
-            raise UnknownWaitError(f"Wait {wait_id!r} is not pending on job {job_id}")
-        try:
-            wait = parse_wait(row.wait_json)
-        except ValidationError as exc:
-            raise EngineError(f"Corrupt wait {wait_id!r} on job {job_id}: {exc}") from exc
+        wait = self._supervisor.review_wait(job_id, wait_id)
         if not isinstance(wait, (CodeReviewWait, HtmlReviewWait)):
             raise ReviewRequestError(f"Wait {wait_id!r} is not a code or HTML review wait")
         return wait
@@ -451,7 +423,7 @@ class ReviewBridge:
             except Exception as exc:
                 if session.done or self._closed:
                     logger.info("Closed review %s/%s ended: %s", job_id, wait_id, exc)
-                elif self._wait_replyable(job_id, wait_id):
+                elif self._supervisor.is_wait_pending(job_id, wait_id):
                     _close_session(session)
                     self._report_collect_failure(job_id, wait_id, session.kind, exc)
                 else:
@@ -467,23 +439,13 @@ class ReviewBridge:
 
         threading.Thread(target=_watch, daemon=True, name=f"review-{job_id}").start()
 
-    def _wait_replyable(self, job_id: UUID, wait_id: str) -> bool:
-        store = self._supervisor.store
-        try:
-            validate_job_replyable(store.get_job(job_id))
-        except JobNotFoundError, JobStateError:
-            return False
-        row = store.get_wait(job_id, wait_id)
-        return row is not None and row.answered_at is None
-
     def _report_collect_failure(
         self, job_id: UUID, wait_id: str, kind: str, exc: Exception
     ) -> None:
         logger.error("Failed to collect %s review for %s/%s", kind, job_id, wait_id, exc_info=exc)
         try:
-            self._supervisor.store.append_event(
+            self._supervisor.record_warning(
                 job_id,
-                JobWarningEvent,
                 code="review_collect_failed",
                 message=(
                     f"{_KIND_LABELS[kind]} review feedback was not recorded ({type(exc).__name__}: "

@@ -8,6 +8,7 @@ import sqlite3
 import threading
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
+from itertools import batched
 from pathlib import Path
 from typing import Any, cast
 from uuid import UUID, uuid4
@@ -24,6 +25,7 @@ from castle_steward_engine.agent_layer import AgentLayer, AgentLayerClient
 from castle_steward_engine.errors import (
     EngineError,
     JobBusyError,
+    JobNotFoundError,
     JobStateError,
     NoProviderConversationError,
     StaleWaitError,
@@ -51,7 +53,6 @@ from castle_steward_engine.status import (
     DesiredState,
     DrainReason,
     JobStatus,
-    JobSummary,
     PendingWait,
     Phase,
     RunResult,
@@ -64,6 +65,7 @@ from castle_steward_engine.store import (
     SQLITE_PRAGMAS,
     JobRecord,
     Store,
+    WaitRecord,
     validate_job_replyable,
 )
 from castle_steward_engine.turns import (
@@ -78,6 +80,7 @@ from castle_steward_engine.waits import CodeDiff, Wait, WaitReply, parse_wait, v
 from castle_steward_engine.workflow import Workflow, load_workflow, load_workflows
 
 _JSON_ADAPTER: TypeAdapter[Any] = TypeAdapter(Any)
+_STATS_BATCH_SIZE = 200
 logger = logging.getLogger(__name__)
 
 
@@ -224,6 +227,7 @@ class Engine:
         installed_version: str | None = None,
     ) -> None:
         self.store = Store(state_dir, create=create)
+        self.list_jobs = self.store.list_jobs
         self.agent_layer: AgentLayerClient = agent_layer or AgentLayer()
         self.default_workdir = default_workdir.resolve() if default_workdir is not None else None
         self._installed_version = installed_version
@@ -441,6 +445,30 @@ class Engine:
             title=label.title,
         )
 
+    def _pending_wait(self, job_id: UUID, wait_id: str, *, allow_failed: bool) -> WaitRecord:
+        job = self.store.get_job(job_id)
+        if allow_failed:
+            if job.ended_at is not None or job.desired_state == DesiredState.ABANDONED:
+                raise JobStateError(f"Cannot open review for ended or abandoned job {job_id}")
+        else:
+            validate_job_replyable(job)
+        row = self.store.get_wait(job_id, wait_id)
+        if row is None or row.answered_at is not None:
+            raise UnknownWaitError(f"Wait {wait_id!r} is not pending on job {job_id}")
+        return row
+
+    def review_wait(self, job_id: UUID, wait_id: str) -> Wait:
+        """Failed jobs can still have an open review, but cannot accept replies."""
+        row = self._pending_wait(job_id, wait_id, allow_failed=True)
+        return _decode_stored_wait(job_id, wait_id, row.wait_json)
+
+    def is_wait_pending(self, job_id: UUID, wait_id: str, *, allow_failed: bool = False) -> bool:
+        try:
+            self._pending_wait(job_id, wait_id, allow_failed=allow_failed)
+        except JobNotFoundError, JobStateError, UnknownWaitError:
+            return False
+        return True
+
     def reply(
         self,
         job_id: UUID,
@@ -450,11 +478,7 @@ class Engine:
         version: str | None = None,
     ) -> None:
         """Validate and record a reply strictly against the persisted `waits` row."""
-        job = self.store.get_job(job_id)
-        validate_job_replyable(job)
-        wait_row = self.store.get_wait(job_id, wait_id)
-        if wait_row is None or wait_row.answered_at is not None:
-            raise UnknownWaitError(f"Wait {wait_id!r} is not pending on job {job_id}")
+        wait_row = self._pending_wait(job_id, wait_id, allow_failed=False)
         wait_spec = _decode_stored_wait(job_id, wait_id, wait_row.wait_json)
         if version is not None and wait_spec.version != version:
             raise StaleWaitError(
@@ -896,9 +920,9 @@ class Engine:
         summary = _decode_checkpoint_summary(self.store.get_job(job_id))
         return summary.diff if summary is not None else None
 
-    def _workflow_stats(self, job: JobSummary) -> dict[str, JsonValue] | None:
+    def _workflow_stats(self, job: JobRecord) -> dict[str, JsonValue] | None:
         try:
-            summary = _decode_checkpoint_summary(self.store.get_job(job.job_id))
+            summary = _decode_checkpoint_summary(job)
         except EngineError as exc:
             logger.warning("Job %s workflow stats unavailable: %s", job.job_id, exc)
             return None
@@ -914,21 +938,26 @@ class Engine:
     ) -> list[JobStats]:
         """Derive statistics rows, newest first, for jobs created in `[since, until)`."""
         now = datetime.now(UTC)
-        jobs = self.store.list_jobs(group=group, workflow=workflow, since=since, until=until)
-        evaluations = self.store.list_evaluations([job.job_id for job in jobs])
-        return [
-            derive_job_stats(
-                job,
-                (
-                    parse_run_event(e.payload_json)
-                    for e in self.store.list_job_events(job.job_id, types=ACTIVITY_EVENT_TYPES)
-                ),
-                now=now,
-                workflow_stats=self._workflow_stats(job),
-                evaluations=evaluations.get(job.job_id),
-            )
-            for job in jobs
-        ]
+        jobs = self.store.list_job_snapshots(
+            group=group, workflow=workflow, since=since, until=until
+        )
+        rows: list[JobStats] = []
+        for batch in batched(jobs, _STATS_BATCH_SIZE, strict=False):
+            job_ids = [job.job_id for job, _ in batch]
+            evaluations = self.store.list_evaluations(job_ids)
+            events = self.store.event_payloads_for_jobs(job_ids, types=ACTIVITY_EVENT_TYPES)
+            for job, record in batch:
+                rows.append(
+                    derive_job_stats(
+                        job,
+                        map(parse_run_event, events.pop(job.job_id, ())),
+                        now=now,
+                        workflow_stats=self._workflow_stats(record),
+                        evaluations=evaluations.pop(job.job_id, None),
+                    )
+                )
+            del events, evaluations
+        return rows
 
     def check_active_jobs(self) -> CheckResult:
         """Verify every owned active job's checkpoint loads cleanly against current code."""

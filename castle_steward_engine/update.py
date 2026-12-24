@@ -327,9 +327,7 @@ class Updater:
             for name in (self._supervisor.draining_for, self._pending_target):
                 if name is not None:
                     keep.add(name)
-            for job in self._supervisor.store.list_active_jobs():
-                if job.engine_version is not None:
-                    keep.add(job.engine_version)
+            keep.update(self._supervisor.active_engine_versions())
             prune_versions(self._install_root, keep)
         except Exception:
             logger.exception("Failed to prune unused engine versions")

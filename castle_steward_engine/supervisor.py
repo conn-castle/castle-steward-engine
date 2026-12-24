@@ -14,7 +14,10 @@ from pathlib import Path
 from typing import Any, Protocol
 from uuid import UUID
 
+from pydantic import JsonValue
+
 from castle_steward_engine.agent_layer import AgentLayer, AgentLayerClient
+from castle_steward_engine.devices import DeviceStore
 from castle_steward_engine.engine import Engine
 from castle_steward_engine.errors import (
     EngineDrainingError,
@@ -23,7 +26,7 @@ from castle_steward_engine.errors import (
     JobBusyError,
     SupervisorBusyError,
 )
-from castle_steward_engine.events import JobFailedEvent
+from castle_steward_engine.events import JobFailedEvent, JobWarningEvent
 from castle_steward_engine.fsutil import LOCK_FILE_MODE
 from castle_steward_engine.job_dir import JobDir
 from castle_steward_engine.status import (
@@ -128,6 +131,21 @@ class Supervisor:
             self._release_lock()
             raise
         self.store = self.engine.store
+        devices = DeviceStore(self.store.db_engine)
+        self.list_devices = devices.list_devices
+        self.add_device = devices.add_device
+        self.remove_device = devices.remove_device
+
+        # Bind the daemon's read operations without duplicating their signatures.
+        self.list_workflows = self.engine.list_workflows
+        self.list_jobs = self.engine.list_jobs
+        self.inspect = self.engine.inspect
+        self.stats = self.engine.stats
+        self.resolve_job_diff = self.engine.resolve_job_diff
+        self.review_wait = self.engine.review_wait
+        self.is_wait_pending = self.engine.is_wait_pending
+        self.list_open_waits = self.store.list_open_waits
+        self.latest_event_id = self.store.latest_event_id
         self._custom_spawner = spawner
 
         self._cond = threading.Condition(threading.Lock())
@@ -426,9 +444,51 @@ class Supervisor:
         return self.engine.inspect(job_id)
 
     @property
+    def reviews_dir(self) -> Path:
+        """Canonical directory for review bridge session state."""
+        return self.store.job_dir.reviews_dir
+
+    @property
     def agent_layer_executable(self) -> str | None:
         """Configured Agent Layer executable override for this supervisor, if any."""
         return self._agent_layer_executable
+
+    def job_event_payloads(
+        self, job_id: UUID, *, after_seq: int = 0, limit: int | None = None
+    ) -> list[str]:
+        """Return persisted event JSON payloads for `job_id` as stored for HTTP replay."""
+        self.store.get_job(job_id)
+        return [
+            row.payload_json
+            for row in self.store.list_job_events(job_id, after_seq=after_seq, limit=limit)
+        ]
+
+    def events_after(self, *, after_id: int, limit: int) -> list[tuple[int, str, str]]:
+        """Return persisted `(event_id, event_type, payload_json)` rows for SSE replay."""
+        events: list[tuple[int, str, str]] = []
+        for row in self.store.list_events_after(after_id=after_id, limit=limit):
+            assert row.id is not None
+            events.append((row.id, row.type, row.payload_json))
+        return events
+
+    def job_artifacts_dir(self, job_id: UUID) -> Path:
+        self.store.get_job(job_id)
+        return self.store.job_dir.artifacts_path(job_id)
+
+    def record_warning(
+        self, job_id: UUID, *, code: str, message: str, details: dict[str, JsonValue]
+    ) -> None:
+        self.store.append_event(
+            job_id, JobWarningEvent, code=code, message=message, details=details
+        )
+
+    def active_engine_versions(self) -> set[str]:
+        """Return pinned `engine_version` strings across all non-ended jobs."""
+        return {
+            job.engine_version
+            for job in self.store.list_active_jobs()
+            if job.engine_version is not None
+        }
 
     @property
     def running_version(self) -> str:

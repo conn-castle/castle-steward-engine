@@ -63,7 +63,6 @@ from castle_steward_engine.errors import (
 )
 from castle_steward_engine.review_bridge import ReviewBridge
 from castle_steward_engine.status import Phase
-from castle_steward_engine.store import Store
 from castle_steward_engine.supervisor import Supervisor
 from castle_steward_engine.update import (
     DEFAULT_RELEASE_URL,
@@ -260,12 +259,11 @@ async def _validate_body[M: BaseModel](
 _MAX_ARTIFACT_VIEW_BYTES = 512 * 1024
 
 
-def _read_job_artifact(store: Store, job_id: UUID, name: str) -> str:
+def _read_job_artifact(supervisor: Supervisor, job_id: UUID, name: str) -> str:
     """Read a plain non-symlink file from `job_id`'s canonical artifacts directory."""
-    store.get_job(job_id)
+    artifacts_dir = supervisor.job_artifacts_dir(job_id)
     if not is_safe_artifact_name(name):
         raise HTTPException(status_code=400, detail="Invalid artifact filename")
-    artifacts_dir = store.job_dir.artifacts_path(job_id)
     target = artifacts_dir / name
     if (
         not artifacts_dir.is_dir()
@@ -407,7 +405,7 @@ def _validate_cors_settings(settings: ServeSettings) -> tuple[list[str], str | N
 
 
 class _ApiHandlers:
-    """HTTP and wake-only SSE handlers reading directly from `engine.db`."""
+    """HTTP and wake-only SSE handlers routed through `Supervisor`."""
 
     def __init__(
         self, supervisor: Supervisor, bridge: ReviewBridge, *, batch_size: int, device_name: str
@@ -418,7 +416,7 @@ class _ApiHandlers:
         self._device_name = device_name
 
     async def get_health(self, _request: Request) -> Response:
-        latest = await run_in_threadpool(self._supervisor.store.latest_event_id)
+        latest = await run_in_threadpool(self._supervisor.latest_event_id)
         payload = HealthResponse(
             latest_event_id=latest,
             version=self._supervisor.running_version,
@@ -427,7 +425,7 @@ class _ApiHandlers:
         return JSONResponse(payload.model_dump(mode="json"))
 
     async def get_devices(self, _request: Request) -> Response:
-        rows = await run_in_threadpool(self._supervisor.store.list_devices)
+        rows = await run_in_threadpool(self._supervisor.list_devices)
         return JSONResponse(
             {
                 "self": {"name": self._device_name},
@@ -437,31 +435,31 @@ class _ApiHandlers:
 
     async def post_devices(self, request: Request) -> Response:
         payload = await _validate_body(AddDeviceRequest, request)
-        row = await run_in_threadpool(self._supervisor.store.add_device, payload.name, payload.url)
+        row = await run_in_threadpool(self._supervisor.add_device, payload.name, payload.url)
         return JSONResponse(row.model_dump(mode="json"), status_code=201)
 
     async def delete_device(self, request: Request) -> Response:
         device_id: UUID = request.path_params["device_id"]
-        removed = await run_in_threadpool(self._supervisor.store.remove_device, device_id)
+        removed = await run_in_threadpool(self._supervisor.remove_device, device_id)
         if not removed:
             raise HTTPException(status_code=404, detail=f"Unknown device: {device_id}")
         return JSONResponse({"deleted": True, "device_id": str(device_id)})
 
     async def get_discover_devices(self, _request: Request) -> Response:
-        existing = {row.url for row in await run_in_threadpool(self._supervisor.store.list_devices)}
+        existing = {row.url for row in await run_in_threadpool(self._supervisor.list_devices)}
         peers = await run_in_threadpool(_discover_tailscale_peers, existing)
         return JSONResponse({"peers": [peer.model_dump(mode="json") for peer in peers]})
 
     async def get_workflows(self, _request: Request) -> Response:
         workflows = [
-            wf.describe().model_dump(mode="json") for wf in self._supervisor.engine.list_workflows()
+            wf.describe().model_dump(mode="json") for wf in self._supervisor.list_workflows()
         ]
         return JSONResponse({"workflows": workflows})
 
     async def get_jobs(self, request: Request) -> Response:
         query = _validate_query(_JobsQuery, request)
         jobs = await run_in_threadpool(
-            self._supervisor.store.list_jobs,
+            self._supervisor.list_jobs,
             phase=query.phase,
             group=query.group,
             workflow=query.workflow,
@@ -492,22 +490,21 @@ class _ApiHandlers:
 
     async def get_job(self, request: Request) -> Response:
         job_id: UUID = request.path_params["job_id"]
-        status = await run_in_threadpool(self._supervisor.engine.inspect, job_id)
+        status = await run_in_threadpool(self._supervisor.inspect, job_id)
         return JSONResponse(status.model_dump(mode="json"))
 
     async def get_job_events(self, request: Request) -> Response:
         job_id: UUID = request.path_params["job_id"]
         query = _validate_query(_JobEventsQuery, request)
-        await run_in_threadpool(self._supervisor.store.get_job, job_id)
-        rows = await run_in_threadpool(
-            self._supervisor.store.list_job_events,
+        payloads = await run_in_threadpool(
+            self._supervisor.job_event_payloads,
             job_id,
             after_seq=query.after_seq,
             limit=query.limit,
         )
         return JSONResponse(
             {
-                "events": [json.loads(row.payload_json) for row in rows],
+                "events": [json.loads(payload) for payload in payloads],
                 "after_seq": query.after_seq,
                 "limit": query.limit,
             }
@@ -516,7 +513,7 @@ class _ApiHandlers:
     async def get_job_artifact(self, request: Request) -> Response:
         job_id: UUID = request.path_params["job_id"]
         name: str = request.path_params["name"]
-        text = await run_in_threadpool(_read_job_artifact, self._supervisor.store, job_id, name)
+        text = await run_in_threadpool(_read_job_artifact, self._supervisor, job_id, name)
         return PlainTextResponse(text, media_type="text/plain; charset=utf-8")
 
     async def post_reply(self, request: Request) -> Response:
@@ -560,7 +557,7 @@ class _ApiHandlers:
     async def post_open_diff(self, request: Request) -> Response:
         job_id: UUID = request.path_params["job_id"]
         return_url, use_tailscale = self._review_launch_options(request, job_id)
-        diff = await run_in_threadpool(self._supervisor.engine.resolve_job_diff, job_id)
+        diff = await run_in_threadpool(self._supervisor.resolve_job_diff, job_id)
         if diff is None:
             raise ReviewRequestError("Job has no diff to display")
         url = await run_in_threadpool(
@@ -580,14 +577,14 @@ class _ApiHandlers:
     async def get_waits(self, request: Request) -> Response:
         query = _validate_query(_WaitsQuery, request)
         waits = await run_in_threadpool(
-            self._supervisor.store.list_open_waits, group=query.group, workflow=query.workflow
+            self._supervisor.list_open_waits, group=query.group, workflow=query.workflow
         )
         return JSONResponse({"waits": [wait.model_dump(mode="json") for wait in waits]})
 
     async def get_stats(self, request: Request) -> Response:
         query = _validate_query(_StatsQuery, request)
         rows = await run_in_threadpool(
-            self._supervisor.engine.stats,
+            self._supervisor.stats,
             group=query.group,
             workflow=query.workflow,
             since=query.since,
@@ -604,7 +601,7 @@ class _ApiHandlers:
 
         unsubscribe = self._supervisor.subscribe(_wake)
         try:
-            latest = await run_in_threadpool(self._supervisor.store.latest_event_id)
+            latest = await run_in_threadpool(self._supervisor.latest_event_id)
             last_draining = self._supervisor.draining_for
             cursor, initial = _initial_sse_frame(latest, request.headers.get("last-event-id"))
             if initial is not None:
@@ -613,14 +610,12 @@ class _ApiHandlers:
                 wake_event.clear()
                 while True:
                     batch = await run_in_threadpool(
-                        self._supervisor.store.list_events_after,
+                        self._supervisor.events_after,
                         after_id=cursor,
                         limit=self._batch_size,
                     )
-                    for row in batch:
-                        assert row.id is not None
-                        cursor = row.id
-                        yield {"event": row.type, "id": str(row.id), "data": row.payload_json}
+                    for cursor, event_type, payload_json in batch:
+                        yield {"event": event_type, "id": str(cursor), "data": payload_json}
                     if len(batch) < self._batch_size:
                         break
                 current_draining = self._supervisor.draining_for

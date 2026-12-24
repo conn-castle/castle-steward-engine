@@ -5,18 +5,19 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Collection, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import lru_cache
 from itertools import batched, groupby
 from pathlib import Path
 from typing import Any, Literal
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from pydantic import ValidationError
 from sqlalchemy import (
     Column,
+    ColumnElement,
     Connection,
     Engine,
     ForeignKey,
@@ -31,15 +32,14 @@ from sqlalchemy import (
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import URL
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import aliased, registry
-from sqlmodel import Field, MetaData, Session, SQLModel, col, create_engine, or_, select, update
+from sqlalchemy.orm import aliased
+from sqlmodel import Field, Session, col, create_engine, or_, select, update
 from sqlmodel.sql.expression import SelectOfScalar
 from sqlmodel.sql.sqltypes import AutoString
 
+from castle_steward_engine.db import StoreBase, all_metadata, utc_now
 from castle_steward_engine.errors import (
-    DuplicateDeviceError,
     EngineError,
-    InvalidDeviceError,
     JobNotFoundError,
     JobStateError,
     SchemaVersionError,
@@ -61,7 +61,6 @@ from castle_steward_engine.status import (
     TurnStatus,
     derive_phase,
 )
-from castle_steward_engine.urls import normalize_device_url
 from castle_steward_engine.version import SCHEMA_EPOCH
 from castle_steward_engine.waits import parse_wait
 from castle_steward_engine.workflow import (
@@ -81,37 +80,16 @@ SQLITE_PRAGMAS: tuple[str, ...] = (
     "PRAGMA foreign_keys=ON",
 )
 
-_NAMING_CONVENTION: dict[str, str] = {
-    "ix": "ix_%(column_0_label)s",
-    "uq": "uq_%(table_name)s_%(column_0_name)s",
-    "ck": "ck_%(table_name)s_%(constraint_name)s",
-    "fk": "fk_%(table_name)s_%(column_0_name)s_%(referred_table_name)s",
-    "pk": "pk_%(table_name)s",
-}
+# Shared SQLModel metadata; use `db.all_metadata()` when reflecting every engine table.
+METADATA = StoreBase.metadata
+
+# Stay below SQLite's default 999 host-parameter limit when batching IN (...) queries.
+_SQLITE_IN_BATCH = 900
+_SQLITE_MAX_INT = (1 << 63) - 1
+_EXACT_SQL_PHASES = frozenset({Phase.COMPLETED, Phase.ABANDONED, Phase.ABANDONING})
 
 
-class _StoreBase(
-    SQLModel,
-    registry=registry(metadata=MetaData(naming_convention=_NAMING_CONVENTION)),
-):
-    pass
-
-
-METADATA = _StoreBase.metadata
-
-
-class DeviceRecord(_StoreBase, table=True):
-    __tablename__ = "devices"
-    __table_args__ = (UniqueConstraint("url", name="uq_devices_url"),)
-
-    device_id: UUID = Field(primary_key=True)
-    name: str
-    url: str
-    created_at: str
-    updated_at: str
-
-
-class StepQueueEntry(_StoreBase, table=True):
+class StepQueueEntry(StoreBase, table=True):
     """SQLite assigns IDs in insertion order, independent of the wall clock."""
 
     __tablename__ = "step_queue"
@@ -130,7 +108,7 @@ class StepQueueEntry(_StoreBase, table=True):
     started_at: str | None = None
 
 
-class JobRecord(_StoreBase, table=True):
+class JobRecord(StoreBase, table=True):
     __tablename__ = "jobs"
     __table_args__ = (
         Index(
@@ -167,7 +145,7 @@ def validate_job_replyable(job: JobRecord) -> None:
         raise JobStateError(f"Cannot reply to failed job {job.job_id}. Resume the job first.")
 
 
-class EventRecord(_StoreBase, table=True):
+class EventRecord(StoreBase, table=True):
     __tablename__ = "events"
     __table_args__ = (
         UniqueConstraint("job_id", "seq", name="uq_events_job_seq"),
@@ -183,7 +161,7 @@ class EventRecord(_StoreBase, table=True):
     payload_json: str
 
 
-class WaitRecord(_StoreBase, table=True):
+class WaitRecord(StoreBase, table=True):
     __tablename__ = "waits"
     __table_args__ = (
         UniqueConstraint("job_id", "task_id", "ordinal", name="uq_waits_job_task_ordinal"),
@@ -212,7 +190,7 @@ class _StoredSessionConfig(AgentSpec):
     sandbox: SandboxMode = SandboxMode.HOST
 
 
-class SessionRecord(_StoreBase, table=True):
+class SessionRecord(StoreBase, table=True):
     __tablename__ = "sessions"
 
     job_id: UUID = Field(primary_key=True)
@@ -258,7 +236,7 @@ class SessionRecord(_StoreBase, table=True):
         return validate_allowed_skills(json.loads(self.allowed_skills_json))
 
 
-class TurnRecord(_StoreBase, table=True):
+class TurnRecord(StoreBase, table=True):
     __tablename__ = "turns"
 
     job_id: UUID = Field(primary_key=True)
@@ -281,7 +259,7 @@ class TurnRecord(_StoreBase, table=True):
         return Path(self.prompt_path)
 
 
-class EvaluationRecord(_StoreBase, table=True):
+class EvaluationRecord(StoreBase, table=True):
     __tablename__ = "evaluations"
     __table_args__ = (
         UniqueConstraint("job_id", "kind", "rater", name="uq_evaluations_job_kind_rater"),
@@ -300,7 +278,7 @@ class EvaluationRecord(_StoreBase, table=True):
     created_at: str
 
 
-class EvaluationScoreRecord(_StoreBase, table=True):
+class EvaluationScoreRecord(StoreBase, table=True):
     __tablename__ = "evaluation_scores"
 
     evaluation_id: int = Field(
@@ -351,18 +329,10 @@ class RunningTransition:
     desired_state: DesiredState
 
 
-INCLUDE_TABLES: frozenset[str] = frozenset(METADATA.tables)
-
-
 def include_name(name: str | None, type_: str, parent_names: Mapping[Any, str | None]) -> bool:
     """Filter Alembic reflection strictly to engine-owned tables (ignoring LangGraph tables)."""
     del parent_names
-    return type_ != "table" or name in INCLUDE_TABLES
-
-
-def utc_now() -> str:
-    """Return current UTC timestamp in ISO-8601 format."""
-    return datetime.now(UTC).isoformat()
+    return type_ != "table" or name in all_metadata().tables
 
 
 def _migrations_dir() -> Path:
@@ -459,6 +429,11 @@ class Store:
         except BaseException:
             self._engine.dispose()
             raise
+
+    @property
+    def db_engine(self) -> Engine:
+        """Share the migrated database and connection pool with other repositories."""
+        return self._engine
 
     def session_dir(self, session_id: str) -> Path:
         return self.job_dir.session_dir(session_id)
@@ -756,7 +731,93 @@ class Store:
                 ).all()
             )
 
-    def list_jobs(
+    @staticmethod
+    def _phase_candidates(phase: Phase) -> tuple[ColumnElement[bool], ...]:
+        """Filter persisted state in SQL. Only the runner lock remains to be checked."""
+        ended = col(JobRecord.ended_at).is_not(None)
+        abandoned = col(JobRecord.desired_state) == DesiredState.ABANDONED
+        active = col(JobRecord.desired_state) == DesiredState.ACTIVE
+        paused = col(JobRecord.desired_state) == DesiredState.PAUSED
+        failed = col(JobRecord.last_error).is_not(None)
+        waiting = (
+            select(WaitRecord.job_id)
+            .where(
+                col(WaitRecord.job_id) == col(JobRecord.job_id),
+                col(WaitRecord.answered_at).is_(None),
+            )
+            .exists()
+        )
+        return {
+            Phase.COMPLETED: (ended, ~abandoned),
+            Phase.ABANDONED: (ended, abandoned),
+            Phase.ABANDONING: (~ended, abandoned),
+            Phase.RUNNING: (~ended, active),
+            Phase.PAUSING: (~ended, paused),
+            Phase.FAILED: (~ended, ~abandoned, failed),
+            Phase.PAUSED: (~ended, paused, ~failed),
+            Phase.WAITING: (~ended, active, ~failed, waiting),
+            Phase.QUEUED: (~ended, active, ~failed, ~waiting),
+        }[phase]
+
+    def _job_page(
+        self,
+        session: Session,
+        stmt: SelectOfScalar[JobRecord],
+        phase: Phase | None,
+        limit: int | None,
+        offset: int,
+    ) -> list[tuple[JobRecord, Phase]]:
+        if offset > _SQLITE_MAX_INT:
+            return []
+        if phase is not None:
+            stmt = stmt.where(*self._phase_candidates(phase))
+        if phase is not None and phase not in _EXACT_SQL_PHASES:
+            # Locks can change the phase, so count only matches toward the requested page.
+            running = phase in (Phase.RUNNING, Phase.PAUSING)
+            page = []
+            with closing(session.exec(stmt.execution_options(yield_per=100))) as result:
+                for row in result:
+                    if self.is_running(row.job_id) != running:
+                        continue
+                    if offset:
+                        offset -= 1
+                        continue
+                    page.append((row, phase))
+                    if len(page) == limit:
+                        break
+            return page
+
+        if limit is not None:
+            stmt = stmt.limit(min(limit, _SQLITE_MAX_INT))
+        rows = session.exec(stmt.offset(offset)).all()
+        if phase is not None:
+            return [(row, phase) for row in rows]
+
+        open_ids = (row.job_id for row in rows if row.ended_at is None)
+        unanswered = {
+            job_id
+            for batch in batched(open_ids, _SQLITE_IN_BATCH, strict=False)
+            for job_id in session.exec(
+                select(WaitRecord.job_id)
+                .where(col(WaitRecord.job_id).in_(batch), col(WaitRecord.answered_at).is_(None))
+                .distinct()
+            )
+        }
+        return [
+            (
+                row,
+                derive_phase(
+                    ended_at=row.ended_at,
+                    desired_state=row.desired_state,
+                    running=row.ended_at is None and self.is_running(row.job_id),
+                    last_error=row.last_error,
+                    has_unanswered_waits=row.job_id in unanswered,
+                ),
+            )
+            for row in rows
+        ]
+
+    def list_job_snapshots(
         self,
         *,
         phase: Phase | None = None,
@@ -766,8 +827,8 @@ class Store:
         until: datetime | None = None,
         limit: int | None = None,
         offset: int = 0,
-    ) -> list[JobSummary]:
-        """List jobs with canonical phases derived directly from SQLite and per-job locks.
+    ) -> list[tuple[JobSummary, JobRecord]]:
+        """Pair each summary with the job row already read for its checkpoint data.
 
         `since` (inclusive) and `until` (exclusive) bound `created_at`.
         """
@@ -789,42 +850,30 @@ class Store:
         if until is not None:
             stmt = stmt.where(col(JobRecord.created_at) < until.astimezone(UTC).isoformat())
         stmt = stmt.order_by(col(JobRecord.created_at).desc(), col(JobRecord.job_id).desc())
+        warning_counts: dict[UUID, int] = {}
+        cost_totals: dict[UUID, float | None] = {}
         with self._read_session() as session:
-            rows = list(session.exec(stmt).all())
-            unanswered_ids = set(
-                session.exec(
-                    select(WaitRecord.job_id)
-                    .where(col(WaitRecord.answered_at).is_(None))
-                    .distinct()
-                ).all()
-            )
-            warning_counts = dict(
-                session.exec(
-                    select(EventRecord.job_id, func.count())
-                    .where(col(EventRecord.type) == "job_warning")
-                    .group_by(col(EventRecord.job_id))
-                ).all()
-            )
-            cost_totals = dict(
-                session.exec(
-                    select(TurnRecord.job_id, func.sum(TurnRecord.cost_usd)).group_by(
-                        col(TurnRecord.job_id)
-                    )
-                ).all()
-            )
-        summaries: list[JobSummary] = []
-        for row in rows:
-            derived = derive_phase(
-                ended_at=row.ended_at,
-                desired_state=row.desired_state,
-                running=False if row.ended_at is not None else self.is_running(row.job_id),
-                last_error=row.last_error,
-                has_unanswered_waits=row.job_id in unanswered_ids,
-            )
-            if phase is not None and derived != phase:
-                continue
-            raw_cost = cost_totals.get(row.job_id)
-            summaries.append(
+            page = self._job_page(session, stmt, phase, limit, offset)
+            for batch in batched((row.job_id for row, _ in page), _SQLITE_IN_BATCH, strict=False):
+                warning_counts.update(
+                    session.exec(
+                        select(EventRecord.job_id, func.count())
+                        .where(
+                            col(EventRecord.job_id).in_(batch),
+                            col(EventRecord.type) == "job_warning",
+                        )
+                        .group_by(col(EventRecord.job_id))
+                    ).all()
+                )
+                cost_totals.update(
+                    session.exec(
+                        select(TurnRecord.job_id, func.sum(TurnRecord.cost_usd))
+                        .where(col(TurnRecord.job_id).in_(batch))
+                        .group_by(col(TurnRecord.job_id))
+                    ).all()
+                )
+        return [
+            (
                 JobSummary(
                     job_id=row.job_id,
                     workflow=row.workflow,
@@ -833,15 +882,44 @@ class Store:
                     phase=derived,
                     desired_state=row.desired_state,
                     last_error=row.last_error,
-                    warning_count=int(warning_counts.get(row.job_id, 0)),
-                    cost_usd=float(raw_cost) if raw_cost is not None else None,
+                    warning_count=warning_counts.get(row.job_id, 0),
+                    cost_usd=cost_totals.get(row.job_id),
                     created_at=row.created_at,
                     updated_at=row.updated_at,
                     ended_at=row.ended_at,
-                )
+                ),
+                row,
             )
-        sliced = summaries[offset:]
-        return sliced[:limit] if limit is not None else sliced
+            for row, derived in page
+        ]
+
+    def list_jobs(
+        self,
+        *,
+        phase: Phase | None = None,
+        group: str | None = None,
+        workflow: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[JobSummary]:
+        """List jobs with canonical phases derived directly from SQLite and per-job locks.
+
+        `since` (inclusive) and `until` (exclusive) bound `created_at`.
+        """
+        return [
+            summary
+            for summary, _ in self.list_job_snapshots(
+                phase=phase,
+                group=group,
+                workflow=workflow,
+                since=since,
+                until=until,
+                limit=limit,
+                offset=offset,
+            )
+        ]
 
     def list_open_waits(
         self, *, group: str | None = None, workflow: str | None = None
@@ -950,6 +1028,29 @@ class Store:
             stmt = stmt.limit(limit)
         with self._read_session() as session:
             return list(session.exec(stmt).all())
+
+    def event_payloads_for_jobs(
+        self, job_ids: Sequence[UUID], *, types: Collection[str]
+    ) -> dict[UUID, list[str]]:
+        """Batch event payloads by job, preserving each job's sequence order."""
+        result: dict[UUID, list[str]] = {}
+        type_filter = tuple(dict.fromkeys(types))
+        if not type_filter:
+            return result
+        batch_size = max(1, _SQLITE_IN_BATCH - len(type_filter))
+        with self._read_session() as session:
+            for batch in batched(dict.fromkeys(job_ids), batch_size, strict=False):
+                stmt = (
+                    select(EventRecord.job_id, EventRecord.payload_json)
+                    .where(
+                        col(EventRecord.job_id).in_(batch),
+                        col(EventRecord.type).in_(type_filter),
+                    )
+                    .order_by(col(EventRecord.job_id), col(EventRecord.seq))
+                )
+                for job_id, payload in session.exec(stmt):
+                    result.setdefault(job_id, []).append(payload)
+        return result
 
     def list_events_after(self, *, after_id: int = 0, limit: int = 500) -> list[EventRecord]:
         """Return persisted event rows across all jobs with `id > after_id`."""
@@ -1296,7 +1397,7 @@ class Store:
         with self._write_session() as session:
             record = session.get(SessionRecord, (job_id, session_name))
             if record is None:
-                raise LookupError(f"Unknown session {session_name!r} for job {job_id}")
+                raise EngineError(f"Unknown session {session_name!r} for job {job_id}")
             record.al_handle = al_handle
             session.add(turn)
             session.commit()
@@ -1350,7 +1451,7 @@ class Store:
                 raise JobNotFoundError(f"Unknown job: {job_id}")
             turn = session.get(TurnRecord, (job_id, turn_key, attempt))
             if turn is None:
-                raise LookupError(f"Unknown turn {turn_key!r} (attempt {attempt}) for job {job_id}")
+                raise EngineError(f"Unknown turn {turn_key!r} (attempt {attempt}) for job {job_id}")
             if job.ended_at is not None or job.desired_state != DesiredState.ACTIVE:
                 cancelled_now = False
                 if cancel_if_inactive and turn.status == TurnStatus.RESERVED:
@@ -1387,7 +1488,7 @@ class Store:
                 raise JobNotFoundError(f"Unknown job: {job_id}")
             turn = session.get(TurnRecord, (job_id, turn_key, attempt))
             if turn is None:
-                raise LookupError(f"Unknown turn {turn_key!r} (attempt {attempt}) for job {job_id}")
+                raise EngineError(f"Unknown turn {turn_key!r} (attempt {attempt}) for job {job_id}")
             if turn.status != TurnStatus.RESERVED:
                 return RunningTransition(
                     transitioned=False,
@@ -1409,52 +1510,12 @@ class Store:
         with self._write_session() as session:
             turn = session.get(TurnRecord, (job_id, turn_key, attempt))
             if turn is None:
-                raise LookupError(f"Unknown turn {turn_key!r} (attempt {attempt}) for job {job_id}")
+                raise EngineError(f"Unknown turn {turn_key!r} (attempt {attempt}) for job {job_id}")
             turn.status = TurnStatus.FAILED
             if turn.completed_at is None:
                 turn.completed_at = utc_now()
             session.commit()
             return turn
-
-    def list_devices(self) -> list[DeviceRecord]:
-        """Return configured remote devices ordered by display name."""
-        with self._read_session() as session:
-            stmt = select(DeviceRecord).order_by(
-                col(DeviceRecord.name).asc(), col(DeviceRecord.created_at).asc()
-            )
-            return list(session.exec(stmt).all())
-
-    def add_device(self, name: str, url: str) -> DeviceRecord:
-        """Persist a new remote device origin (`DuplicateDeviceError` on duplicate URL)."""
-        clean_name = name.strip()
-        if not clean_name:
-            raise InvalidDeviceError("Device name cannot be blank")
-        clean_url = normalize_device_url(url)
-        now = utc_now()
-        record = DeviceRecord(
-            device_id=uuid4(), name=clean_name, url=clean_url, created_at=now, updated_at=now
-        )
-        with self._write_session() as session:
-            session.add(record)
-            try:
-                session.commit()
-            except IntegrityError as exc:
-                session.rollback()
-                raise DuplicateDeviceError(
-                    f"Device URL {clean_url!r} is already registered"
-                ) from exc
-            session.refresh(record)
-            return record
-
-    def remove_device(self, device_id: UUID) -> bool:
-        """Delete a remote device by ID, returning True iff a row was removed."""
-        with self._write_session() as session:
-            record = session.get(DeviceRecord, device_id)
-            if record is None:
-                return False
-            session.delete(record)
-            session.commit()
-            return True
 
     def sync_evaluations(self, job_id: UUID, evaluations: Sequence[Evaluation]) -> None:
         """Insert any completed evaluations not yet persisted for `job_id`."""
@@ -1508,7 +1569,7 @@ class Store:
             return {}
         result: dict[UUID, list[EvaluationStats]] = {}
         with self._read_session() as session:
-            for batch in batched(dict.fromkeys(job_ids), 900, strict=False):
+            for batch in batched(dict.fromkeys(job_ids), _SQLITE_IN_BATCH, strict=False):
                 # Evaluation requires scores and sync_evaluations commits them with the rating.
                 rows = session.exec(
                     select(EvaluationRecord, EvaluationScoreRecord)
