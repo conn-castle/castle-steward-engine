@@ -506,6 +506,21 @@ def test_supervisor_resume_concurrent_reply_pause_and_stop(
             assert queue_failed.wait(timeout=5.0)
             time.sleep(0.1)
             assert queue_failures == 1 and w_id not in spawned
+
+        # A transient DB error while _try_spawn reads waits must also keep the retry pending
+        # without busy-looping until a later poll succeeds.
+        wait_failures = 0
+
+        def _failing_list_waits(_job_id: UUID) -> Any:
+            nonlocal wait_failures
+            wait_failures += 1
+            raise RuntimeError("database is locked")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(sup.store, "list_waits", _failing_list_waits)
+            sup.poll_once()
+            time.sleep(0.1)
+            assert wait_failures == 1 and w_id not in spawned
         sup.poll_once()
         assert len(spawned[w_id]) == 1
 

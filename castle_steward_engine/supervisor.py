@@ -160,8 +160,10 @@ class Supervisor:
         self._active: dict[UUID, RunHandle | None] = {}
         # Jobs mid-`resume`; reaping and spawning skip them so `_cond` is not held across its I/O.
         self._resuming: set[UUID] = set()
-        # Set when work is deferred for a resuming job so the watcher retries without sleeping.
-        self._needs_poll = False
+        # Set when work is deferred for a resuming job or an inspection error so a later poll runs.
+        self._needs_schedule = False
+        # Set only when work was skipped for `_resuming`, so the watcher retries once immediately.
+        self._wake_poll = False
         # Superseded handles reaped silently so stale exit codes never fail a resumed run.
         self._retired: list[RunHandle] = []
         self._subscribers: set[Callable[[], None]] = set()
@@ -323,7 +325,8 @@ class Supervisor:
             if self._stopped:
                 return
             if job_id in self._resuming:
-                self._needs_poll = True
+                self._needs_schedule = True
+                self._wake_poll = True
                 return
             if job_id in self._active or len(self._active) >= self._max_runners:
                 return
@@ -336,6 +339,7 @@ class Supervisor:
                 runnable = self._is_runnable(job)
             except Exception:
                 logger.exception("Skipping spawn for uninspectable job %s", job_id)
+                self._needs_schedule = True
                 return
             if not runnable:
                 return
@@ -419,7 +423,8 @@ class Supervisor:
             rc = None
         with self._cond:
             if job_id in self._resuming:
-                self._needs_poll = True
+                self._needs_schedule = True
+                self._wake_poll = True
                 return False
             if self._active.get(job_id, _UNSET) is not handle:
                 return False
@@ -443,9 +448,10 @@ class Supervisor:
             had_retired = bool(self._retired)
             self._retired = [handle for handle in self._retired if handle.poll() is None]
             retired_drained = had_retired and not self._retired
-            needs_schedule = self._needs_poll
-            if needs_schedule and not self._resuming:
-                self._needs_poll = False
+            needs_schedule = self._needs_schedule
+            if not self._resuming:
+                self._needs_schedule = False
+                self._wake_poll = False
         try:
             finished = [job_id for job_id, handle in snapshot if self._reap_runner(job_id, handle)]
 
@@ -459,37 +465,34 @@ class Supervisor:
                 or needs_schedule
                 or latest_event > self._scheduled_event_id
             ):
-                self._scheduled_event_id = latest_event
                 self._schedule_runnable()
+                self._scheduled_event_id = latest_event
         except Exception:
             if needs_schedule:
                 with self._cond:
-                    self._needs_poll = True
+                    self._needs_schedule = True
             raise
         self._sync_events_and_notify(force=bool(finished) or retired_drained)
 
-    def _wait_for_cycle(self, *, after_error: bool = False) -> bool:
+    def _wait_for_cycle(self) -> bool:
         with self._cond:
             if self._stopped:
                 return False
-            if self._needs_poll and not self._resuming and not after_error:
+            if self._wake_poll and not self._resuming:
                 return True
             timeout = (
                 self._poll_interval_seconds
-                if (self._active or self._retired or self._needs_poll)
+                if (self._active or self._retired or self._needs_schedule)
                 else max(self._poll_interval_seconds, _IDLE_POLL_INTERVAL_SECONDS)
             )
             self._cond.wait(timeout=timeout)
             return not self._stopped
 
     def _watch_loop(self) -> None:
-        after_error = False
-        while self._wait_for_cycle(after_error=after_error):
+        while self._wait_for_cycle():
             try:
                 self.poll_once()
-                after_error = False
             except Exception:
-                after_error = True
                 logger.exception("Supervisor watcher cycle failed")
 
     def _spawn_and_inspect(self, job_id: UUID) -> JobStatus:
