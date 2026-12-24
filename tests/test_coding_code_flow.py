@@ -19,8 +19,8 @@ from castle_steward_coding import (
     RoleSkills,
     worktree,
 )
-from castle_steward_coding import code as coding_code
 from castle_steward_coding import retrospective as coding_retrospective
+from castle_steward_coding import setup as coding_setup
 from castle_steward_coding.github import DiffStats
 from castle_steward_coding.stats import CodingWorkflowStats
 from castle_steward_coding.tools import TaskCheck
@@ -75,9 +75,7 @@ from tests.conftest import init_worktree as _init_worktree
 pytestmark = pytest.mark.usefixtures("isolate_git_env")
 
 
-def test_setup_filters_session_mcp_pricing_approvals_and_unignored_mirror(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_setup_filters_session_mcp_pricing_approvals_and_unignored_mirror(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path)
     al = fake_al(
         lambda _c: None,
@@ -88,13 +86,10 @@ def test_setup_filters_session_mcp_pricing_approvals_and_unignored_mirror(
         raw_legacy = base_input(repo, orchestrator=AgentSpec(agent="legacy"))
         run_error(eng, "code-and-ship", raw_legacy, ValueError, "session_mcp")
         unpriced = AgentSpec(agent="muse", model="muse-wonder-full-1.0")
-        for profile in ("hydrogen_xhigh", "muse"):
-            raw = base_input(repo, config={"routing": {"profiles": {profile: unpriced}}})
+        manual = manual_setup_payload()
+        manual["reviewers"][1]["model"] = unpriced.model
+        for raw in (base_input(repo, orchestrator=unpriced), base_input(repo, manual_setup=manual)):
             run_error(eng, "code", raw, ValueError, r"muse/muse-wonder-full-1\.0.*estimated")
-        with monkeypatch.context() as patch:
-            bad_rater = (("extra", AgentSpec(agent="muse", model="openai/muse-wonder-1.0")),)
-            patch.setattr(coding_retrospective, "RATERS", bad_rater)
-            run_error(eng, "code-and-ship", base_input(repo), ValueError, "muse/openai/muse-wonder")
 
         approval_err = r'approvals.mode = "all".*mode = "yolo".*approvals.*config.toml.*al sync'
         trust = ReadinessOption(ready=False, reason="trust missing", fix="trust checkout")
@@ -141,11 +136,19 @@ def test_clean_code_reviews_and_local_code_workflow(
         )
     )
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=WORKFLOWS) as eng:
+        unpriced = AgentSpec(agent="muse", model="muse-wonder-full-1.0")
+        monkeypatch.setattr(coding_retrospective, "RATERS", (("extra", unpriced),))
         raw = base_input(repo, orchestrator=override_orch, config={"allow_unattended_merge": True})
         jid = eng.start("code-and-ship", raw).job_id
         st = eng.run(jid)
         assert st.phase == "completed" and st.state is not None
         data = cast(dict[str, Any], st.state)
+        assert any(
+            isinstance(e, events.JobWarningEvent)
+            and e.code == "pr_retrospective_skipped"
+            and "muse/muse-wonder-full-1.0" in e.message
+            for e in eng.events(jid)
+        )
         revs = CodeAndShipState.model_validate(data).code_reviews
         assert all(r.approved and r.non_blocking_findings == ("code nit",) for r in revs)
         assert "code nit" in (eng.store.artifacts_dir(jid) / "merge-context-a1.md").read_text()
@@ -170,9 +173,13 @@ def test_clean_code_reviews_and_local_code_workflow(
             payload["blocking_findings"] = ["missing guard"]
         ctx.call_tool("submit_code_review", payload)
 
-    al_code = fake_al(coding_handler(heads=heads, submit_code_review=_on_review))
+    al_code = fake_al(
+        coding_handler(heads=heads, submit_code_review=_on_review),
+        quota=QuotaSnapshot(by_agent={"muse": QuotaReading(blocked=True)}),
+    )
     with Engine(state_dir=tmp_path / "st-code", agent_layer=al_code, workflows=WORKFLOWS) as eng:
-        jid2 = eng.start("code", base_input(code_repo)).job_id
+        config = {"routing": {"profiles": {"muse": unpriced}}}
+        jid2 = eng.start("code", base_input(code_repo, config=config)).job_id
         st2 = eng.run(jid2)
         state = CodeState.model_validate(st2.state)
         assert st2.phase == "completed" and len(state.revisions) == 1
@@ -729,11 +736,7 @@ def test_agent_layer_preflight(tmp_path: Path) -> None:
 @pytest.mark.parametrize("ship", [False, True])
 def test_resolve_setup_requires_a_routable_team(tmp_path: Path, ship: bool) -> None:
     repo = _init_repo(tmp_path)
-    resolve = (
-        coding_code.step_resolve_code_and_ship_setup
-        if ship
-        else coding_code.step_resolve_code_setup
-    )
+    resolve = coding_setup.step_resolve_code_setup
     state_type = CodeAndShipState if ship else CodeState
     state = state_type(input=CodeInput(task="Add feature", checkout=repo))
     job = Mock()
