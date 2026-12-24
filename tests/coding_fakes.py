@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 import os
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -29,7 +30,12 @@ from castle_steward_engine import (
     retry,
     waits,
 )
-from castle_steward_engine.testing import FakeAgentLayer, FakeTurnContext, FakeTurnOutcome
+from castle_steward_engine.testing import (
+    FakeAgentLayer,
+    FakeCallRecord,
+    FakeTurnContext,
+    FakeTurnOutcome,
+)
 from tests import _fake_gh_cli
 from tests.conftest import commit, fake_inspect, git, init_worktree, priced_agent
 
@@ -90,15 +96,21 @@ def install_fake_gh(gh_dir: Path, monkeypatch: pytest.MonkeyPatch, state: dict[s
 
 
 type TurnHandler = Callable[[FakeTurnContext], FakeTurnOutcome | str | None]
+type Payload = dict[str, Any]
 
 
 def fake_al(
-    handler: TurnHandler,
+    handler: TurnHandler | None = None,
     *,
     project_skills: tuple[str, ...] = (),
     available_agents: dict[str, AvailableAgent] | None = None,
     quota: QuotaSnapshot | Callable[[Path | None], QuotaSnapshot] | None = None,
+    **turns: Any,
 ) -> FakeAgentLayer:
+    if handler is None:
+        handler = coding_handler(**turns)
+    elif turns:
+        raise ValueError("Custom handlers cannot be combined with coding turn overrides")
     return FakeAgentLayer(
         WORKFLOWS,
         handler,
@@ -108,12 +120,40 @@ def fake_al(
     )
 
 
-def coding_engine(tmp_path: Path, name: str, handler: TurnHandler, **al_kwargs: Any) -> Engine:
-    return Engine(
-        state_dir=tmp_path / f"st-{name}",
-        agent_layer=fake_al(handler, **al_kwargs),
-        workflows=WORKFLOWS,
-    )
+def coding_engine(tmp_path: Path, al: FakeAgentLayer) -> Engine:
+    return Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=WORKFLOWS)
+
+
+@contextmanager
+def coding_job(
+    tmp_path: Path, workflow: str, inputs: dict[str, Any], al: FakeAgentLayer
+) -> Iterator[tuple[Engine, UUID]]:
+    with coding_engine(tmp_path, al) as eng:
+        yield eng, eng.start(workflow, inputs).job_id
+
+
+def fresh_orchestrators(al: FakeAgentLayer) -> list[FakeCallRecord]:
+    calls = [c for c in al.calls if c.role == "orchestrator"]
+    assert all(not c.is_continue for c in calls)
+    assert len({c.handle for c in calls}) == len(calls)
+    return calls
+
+
+def coder_session(al: FakeAgentLayer) -> list[FakeCallRecord]:
+    calls = [c for c in al.calls if c.role == "coder"]
+    assert len({c.handle for c in calls}) == 1
+    assert not calls[0].is_continue and all(c.is_continue for c in calls[1:])
+    return calls
+
+
+def reviewer_sessions(al: FakeAgentLayer) -> Iterator[tuple[FakeCallRecord, FakeCallRecord]]:
+    calls = [c for c in al.calls if c.role == "reviewer"]
+    handles = {c.handle for c in calls}
+    assert len(handles) == 2
+    for handle in handles:
+        first, second = (c for c in calls if c.handle == handle)
+        assert not first.is_continue and second.is_continue
+        yield first, second
 
 
 def run_error(
@@ -139,16 +179,6 @@ def expect_wait(
     return w
 
 
-def submit_retro(ctx: FakeTurnContext, **overrides: Any) -> None:
-    assert not ctx.call_tool("submit_pr_retrospective", {**RETRO_PAYLOAD, **overrides}).is_error
-
-
-def gate_tool(ctx: FakeTurnContext, decision: str = "merge", reason: str = "ok") -> None:
-    assert not ctx.call_tool(
-        "submit_gate_decision", {"decision": decision, "reason": reason}
-    ).is_error
-
-
 def reply_choice(
     eng: Engine,
     jid: UUID,
@@ -167,9 +197,9 @@ def ctx_doc(repo: Path, prompt: str) -> str:
     return (repo / ref).read_text(encoding="utf-8")
 
 
-def fix_all(ctx: FakeTurnContext) -> dict[str, Any]:
+def respond_all(ctx: FakeTurnContext, disposition: str = "fixed", **extra: str) -> dict[str, Any]:
     fids = cast(list[str], ctx.active_turn.context["finding_ids"])
-    return {"responses": [{"finding_id": fid, "disposition": "fixed"} for fid in fids]}
+    return {"responses": [{"finding_id": fid, "disposition": disposition, **extra} for fid in fids]}
 
 
 def coding_handler(
@@ -181,9 +211,10 @@ def coding_handler(
     failed_reviewer: str | None = None,
     gates: Sequence[str | tuple[str, str]] | None = None,
     heads: list[str] | None = None,
-    **overrides: Callable[[FakeTurnContext], object],
+    gate_docs: list[str] | None = None,
+    **overrides: Callable[[FakeTurnContext], Payload | FakeTurnOutcome | None] | Payload,
 ) -> TurnHandler:
-    """Default happy-path turn handler for coding workflow tests with per-tool/check overrides."""
+    """Override a turn with a tool payload or a callback that submits or returns one."""
     commits = 0
     gate_iter = iter(gates) if gates is not None else None
 
@@ -196,42 +227,47 @@ def coding_handler(
 
     def handler(ctx: FakeTurnContext) -> FakeTurnOutcome | str | None:
         key = ctx.active_turn.expects_tool or ctx.active_turn.expects_check or ""
+        payload: Payload
         if key in overrides:
-            res = overrides[key](ctx)
-            return res if isinstance(res, (FakeTurnOutcome, str)) else None
-        if key == "submit_assessment":
-            assessment = {
+            override = overrides[key]
+            result = override(ctx) if callable(override) else override
+            if not isinstance(result, dict):
+                return result
+            payload = result
+        elif key == "submit_assessment":
+            payload = {
                 "difficulty": difficulty,
                 "branch_name": branch_name,
                 "rationale": f"{difficulty} change",
             }
-            assert not ctx.call_tool(key, assessment).is_error
         elif key == "submit_task_check":
-            assert not ctx.call_tool(key, {"proceed": True}).is_error
+            payload = {"proceed": True}
         elif key == "commit":
             if ctx.active_turn.context.get("require_new_commit", True):
                 _bump(ctx.workdir)
-            assert not ctx.call_tool("check_done", {}).is_error
+            key, payload = "check_done", {}
         elif key == "submit_code_review":
             if ctx.agent.agent == failed_reviewer:
                 return FakeTurnOutcome(state="failed", error="API error 429")
-            assert not ctx.call_tool(key, {"summary": "ok"}).is_error
-        elif key == "submit_review_response":
+            payload = {"summary": "ok"}
+        elif key in ("submit_review_response", "submit_pr_resolution"):
             _bump(ctx.workdir)
-            assert not ctx.call_tool(key, fix_all(ctx)).is_error
-        elif key == "submit_pr_resolution":
-            _bump(ctx.workdir)
-            assert not ctx.call_tool(key, {"responses": []}).is_error
+            payload = respond_all(ctx) if key == "submit_review_response" else {"responses": []}
         elif key == "pr":
             assert gh is not None
             gh.update(headRefOid=git(ctx.workdir, "rev-parse", "HEAD"), no_pr=False)
-            assert not ctx.call_tool("check_done", {}).is_error
+            key, payload = "check_done", {}
         elif key == "submit_gate_decision":
+            if gate_docs is not None:
+                gate_docs.append(ctx_doc(ctx.workdir, ctx.prompt))
             item = next(gate_iter) if gate_iter is not None else ("merge", "clean")
             dec, reason = item if isinstance(item, tuple) else (item, "ok")
-            gate_tool(ctx, dec, reason)
+            payload = {"decision": dec, "reason": reason}
         elif key == "submit_pr_retrospective":
-            submit_retro(ctx)
+            payload = RETRO_PAYLOAD
+        else:
+            pytest.fail(f"Unexpected coding turn: {key}")
+        assert not ctx.call_tool(key, payload).is_error
         return None
 
     return handler
@@ -330,15 +366,14 @@ def make_comment(github_id: int = 1, **overrides: Any) -> PrComment:
 def ship_fixture(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    name: str,
     num: int,
     *,
     config: dict[str, Any] | None = None,
     **gh_extra: Any,
 ) -> tuple[Path, str, FakeGh, dict[str, Any]]:
-    repo = init_worktree(tmp_path, name)
+    repo = init_worktree(tmp_path)
     head0 = commit(repo, "app.py", "x = 1\n", "init")
-    gh = install_fake_gh(tmp_path / f"gh-{name}", monkeypatch, gh_pr_state(num, head0, **gh_extra))
+    gh = install_fake_gh(tmp_path / "gh", monkeypatch, gh_pr_state(num, head0, **gh_extra))
     cfg = {**POLL_CONFIG, "allow_unattended_merge": True, **(config or {})}
     return repo, head0, gh, {"checkout": repo, "difficulty": "low", "config": cfg}
 
@@ -367,6 +402,10 @@ def manual_setup_payload(**overrides: Any) -> dict[str, Any]:
         "simplifier": None,
         **overrides,
     }
+
+
+def job_warnings(eng: Engine, jid: UUID, code: str) -> list[events.JobWarningEvent]:
+    return [e for e in eng.events(jid) if isinstance(e, events.JobWarningEvent) and e.code == code]
 
 
 def node_summaries(eng: Engine, jid: UUID) -> dict[str, list[NodeSummary]]:

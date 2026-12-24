@@ -19,6 +19,7 @@ from castle_steward_coding.github import (
     MergeMethodPreference,
     MergeOutcome,
     MergeResult,
+    PrComment,
     PrReadiness,
     fetch_pr_comments,
     merge_pr_exact_head,
@@ -209,40 +210,21 @@ def test_fetch_pr_comments_pagination_grouping_and_filtering(
     assert (th.location, th.outdated, th.updated_at) == ("a.py:7", True, "2026T03:30Z")
     assert th.body == "root note\n\nFollow-up (rev1):\nstill need fix"
 
+    def merge_after_edit(previous: tuple[PrComment, ...]) -> MergeOutcome:
+        gh.write(gh_st)
+        keys = frozenset(github.feedback_keys(previous))
+        return _merge(repo, 19, sha, expected_comment_keys=keys, excluded_reply_ids=excl)
+
     gh_st["review_pages"][0][2]["body"] = "split AND rename"
-    gh.write(gh_st)
-    updated = _merge(
-        repo,
-        19,
-        sha,
-        expected_comment_keys=frozenset(github.feedback_keys(comments)),
-        excluded_reply_ids=excl,
-    )
+    updated = merge_after_edit(comments)
     assert isinstance(updated, tuple) and updated[2].key != comments[2].key
 
     gh_st["review_pages"][0][2]["body"] = "split"
     approval = gh_st["review_pages"][1].pop()
-    gh.write(gh_st)
-    reopened = _merge(
-        repo,
-        19,
-        sha,
-        expected_comment_keys=frozenset(github.feedback_keys(comments)),
-        excluded_reply_ids=excl,
-    )
+    reopened = merge_after_edit(comments)
     assert isinstance(reopened, tuple) and reopened[3].required
     gh_st["review_pages"][1].append(approval)
-    gh.write(gh_st)
-    assert isinstance(
-        _merge(
-            repo,
-            19,
-            sha,
-            expected_comment_keys=frozenset(github.feedback_keys(reopened)),
-            excluded_reply_ids=excl,
-        ),
-        MergeResult,
-    )
+    assert isinstance(merge_after_edit(reopened), MergeResult)
 
     for bad_page, pattern in (
         (_gql(gh_thread(gh_tcomment(10, "huge"), has_next=True)), "exceeds 100 comments"),
@@ -401,13 +383,10 @@ def test_reply_deduplication_is_scoped_to_a_job(
 ) -> None:
     install_fake_gh(tmp_path / "gh", monkeypatch, gh_pr_state(7, "abc"))
     comment = make_comment(12, kind="comment", body="Feedback", url="", required=False)
-    assert post_pr_comment_reply(tmp_path, 7, comment, "Thanks") != post_pr_comment_reply(
-        tmp_path, 7, comment, "Thanks"
-    )
+    reply = partial(post_pr_comment_reply, tmp_path, 7, comment, "Thanks")
+    assert reply() != reply()
     jid = uuid4()
-    assert post_pr_comment_reply(
-        tmp_path, 7, comment, "Thanks", job_id=jid
-    ) == post_pr_comment_reply(tmp_path, 7, comment, "Thanks", job_id=jid)
+    assert reply(job_id=jid) == reply(job_id=jid)
 
 
 @pytest.mark.parametrize("cancel", [False, True])
@@ -515,21 +494,19 @@ def test_check_registration_window(
     delays = fake_polling_clock(monkeypatch)
     gh = install_fake_gh(tmp_path / "gh", monkeypatch, gh_pr_state(1, "sha"))
     run = {"name": "review", "status": "IN_PROGRESS", "conclusion": ""}
-    started = {
-        "check_suites_by_view": {"1": [gh_suite("Review App")]},
-        "checks_by_view": {"2": [run]},
-    }
-    mid_poll = {
-        "check_suites_by_view": {"1": [{**gh_suite("Review App"), "latest_check_runs_count": 1}]},
-        "checks_by_view": {"2": [run]},
-    }
+
+    def registering(**fields: Any) -> dict[str, Any]:
+        suite = {**gh_suite("Review App"), **fields}
+        return {"check_suites_by_view": {"1": [suite]}, "checks_by_view": {"2": [run]}}
+
     silent = {"check_suites": [gh_suite("Preview App")]}
     opt = {"name": "optional", "status": "COMPLETED", "conclusion": "SUCCESS"}
     blocked = {"mergeStateStatus": "BLOCKED", "checks": [opt]}
+    wait = partial(wait_for_readiness, tmp_path, head="sha", pr_number=1, timeout_seconds=1800)
     for extra, poll, reg, waited, ready in (
         ({}, 5, True, 0, True),
-        (started, 5, True, 10, True),
-        (mid_poll, 5, True, 5, True),
+        (registering(), 5, True, 10, True),
+        (registering(latest_check_runs_count=1), 5, True, 5, True),
         ({"check_suites_error": "HTTP 403: missing Checks: read"}, 5, True, 0, True),
         (silent, 90, True, 30, True),
         (silent, 5, False, 0, True),
@@ -539,14 +516,7 @@ def test_check_registration_window(
     ):
         delays.clear()
         gh.write(gh_pr_state(1, "sha", **extra))
-        r = wait_for_readiness(
-            tmp_path,
-            head="sha",
-            pr_number=1,
-            poll_seconds=poll,
-            timeout_seconds=1800,
-            wait_for_registration=reg,
-        )
+        r = wait(poll_seconds=poll, wait_for_registration=reg)
         assert (r.eligible, r.pending, sum(delays)) == (ready, False, waited)
     assert "Preview App" in caplog.text and "HTTP 403" in caplog.text
     gh.write(gh_pr_state(1, "sha", **silent))
@@ -568,33 +538,22 @@ def test_retarget_stops_base_update(tmp_path: Path, monkeypatch: pytest.MonkeyPa
 def test_idle_pending_status_window(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     delays = fake_polling_clock(monkeypatch)
     repo, head = tmp_path, "sha"
-    gh = install_fake_gh(tmp_path / "gh", monkeypatch, gh_pr_state(61, head))
     parked = [_CI_OK, {"context": "ready-for-merge", "state": "PENDING"}]
+    state = partial(gh_pr_state, 61, head, mergeStateStatus="BLOCKED", checks=parked)
+    gh = install_fake_gh(tmp_path / "gh", monkeypatch, state())
+    wait = partial(wait_for_readiness, repo, head=head, pr_number=61, timeout_seconds=120)
     for extra in (
         {"name": "e2e", "status": "IN_PROGRESS"},
         {"context": "deploy", "state": "EXPECTED"},
     ):
         delays.clear()
-        gh.write(gh_pr_state(61, head, mergeStateStatus="BLOCKED", checks=[*parked, extra]))
-        assert wait_for_readiness(
-            repo, head=head, pr_number=61, poll_seconds=90, timeout_seconds=120
-        ).pending
+        gh.write(state(checks=[*parked, extra]))
+        assert wait(poll_seconds=90).pending
         assert sum(delays) == 120
     delays.clear()
-    gh.write(
-        gh_pr_state(
-            61,
-            head,
-            mergeStateStatus="BLOCKED",
-            checks=parked,
-            pending_views=1,
-            pending_merge_state="BLOCKED",
-            pending_checks=[{"context": "other", "state": "PENDING"}],
-        )
-    )
-    changed = wait_for_readiness(
-        repo, head=head, pr_number=61, poll_seconds=30, timeout_seconds=120
-    )
+    other = [{"context": "other", "state": "PENDING"}]
+    gh.write(state(pending_views=1, pending_merge_state="BLOCKED", pending_checks=other))
+    changed = wait(poll_seconds=30)
     assert not changed.pending and not changed.ready and sum(delays) == 90
 
 
