@@ -1,6 +1,5 @@
-import { parseCodingStats, PrLink } from "./CodingStats";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
-import { copyToClipboard } from "../api";
+import { copyToClipboard, parseCodingStats } from "../api";
 import { computeDagLayout } from "../dag";
 import {
   formatAge,
@@ -14,7 +13,7 @@ import {
 import type { JobStatus, JobWarningEvent, RunEvent } from "../types";
 import { type DeviceInfo, type NotFoundState, readPreference, savePreference } from "../view-types";
 import { DagSvg } from "./DagSvg";
-import { CopyIcon, PhasePill, WarnIcon } from "./Shared";
+import { CopyIcon, PhasePill, PrLink, WarnIcon } from "./Shared";
 import { TimelineThread, WarningsPanel } from "./Timeline";
 
 function formatCheckoutName(location: string): string {

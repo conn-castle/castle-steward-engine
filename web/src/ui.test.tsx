@@ -1,8 +1,7 @@
 import { useState } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
-import { fetchJobArtifact } from "./api";
-import type { CodingWorkflowStats } from "./components/CodingStats";
+import { type CodingWorkflowStats, fetchJobArtifact } from "./api";
 import { App } from "./App";
 import { Markdown } from "./components/Markdown";
 import { Rail } from "./components/Rail";

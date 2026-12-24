@@ -18,7 +18,6 @@ from castle_steward_engine.serve import (
     JobsResponse,
     LauncherResponse,
     OpenReviewRequest,
-    ReadyEvent,
     ReplyRequest,
     StatsResponse,
     WaitsResponse,
@@ -67,11 +66,11 @@ if __name__ == "__main__":
         LauncherResponse,
         WorkflowsResponse,
         ErrorResponse,
-        ReadyEvent,
     )
     requests = (AddDeviceRequest, OpenReviewRequest, ReplyRequest[WaitReply])
     roots, schema = TypeAdapter.json_schemas(
         [
+            ("RunEvent", "serialization", TypeAdapter(RunEvent)),
             *((model.__name__, "serialization", TypeAdapter(model)) for model in responses),
             *((model.__name__, "validation", TypeAdapter(model)) for model in requests),
         ],

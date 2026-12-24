@@ -1,7 +1,6 @@
 import { SSE_TYPES } from "./format";
 import type {
   AddDeviceRequest,
-  DeleteDeviceResponse,
   DeviceSummary,
   DevicesResponse,
   DiscoverResponse,
@@ -254,10 +253,16 @@ export async function fetchStats(
   });
 }
 
-export const isObj = (v: unknown): v is Record<string, unknown> =>
+const isObj = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
-export const isNonNegInt = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 0;
-export const isOptStr = (v: unknown) => v === null || typeof v === "string";
+const isNonNegInt = (v: unknown): v is number =>
+  typeof v === "number" && Number.isInteger(v) && v >= 0;
+const hasInts = <K extends string>(keys: readonly K[]) => (v: unknown): v is Record<K, number> =>
+  isObj(v) && keys.every((k) => isNonNegInt(v[k]));
+const isDiffOrNull = (v: unknown) => v === null || hasInts(["files", "added", "deleted"])(v);
+const isOptStr = (v: unknown) => v === null || typeof v === "string";
+const isOptInt = (v: unknown) => v === null || isNonNegInt(v);
+
 const nonBlank = (v: unknown) => typeof v === "string" && v.trim().length > 0;
 const EVALUATION_SHAPE: Record<keyof EvaluationStats, (v: unknown) => boolean> = {
   kind: nonBlank,
@@ -274,6 +279,45 @@ const EVALUATION_SHAPE: Record<keyof EvaluationStats, (v: unknown) => boolean> =
 
 function isEvaluation(raw: unknown): raw is EvaluationStats {
   return isObj(raw) && Object.entries(EVALUATION_SHAPE).every(([k, check]) => check(raw[k]));
+}
+
+const CODING_STATS_SHAPE = {
+  difficulty: (v: unknown) => v === null || v === "low" || v === "medium" || v === "high",
+  coder_model: isOptStr,
+  simplifier_model: isOptStr,
+  stage1_review_rounds: isNonNegInt,
+  stage1_findings: hasInts(["blocking", "non_blocking", "fixed", "deferred", "disagreed"]),
+  stage3_fix_rounds: isNonNegInt,
+  pr_number: isOptInt,
+  pr_url: isOptStr,
+  pr_merged: (v: unknown) => typeof v === "boolean",
+  pr_comments: hasInts(["total", "fixed", "deferred", "disagreed", "open"]),
+  commit_count: isOptInt,
+  pre_simplify_diff: isDiffOrNull,
+  post_simplify_diff: isDiffOrNull,
+  final_diff: isDiffOrNull,
+};
+
+/** The backend does not type `workflow_stats`, so this type is whatever the checks above accept. */
+export type CodingWorkflowStats = {
+  [K in keyof typeof CODING_STATS_SHAPE]: (typeof CODING_STATS_SHAPE)[K] extends (
+    v: unknown,
+  ) => v is infer T
+    ? T
+    : never;
+};
+
+export const CODING_WORKFLOWS = new Set(["code", "ship", "code-and-ship", "single-agent-code"]);
+
+/** Narrows a coding job's `workflow_stats`; `null` means it is not that workflow or shape. */
+export function parseCodingStats(
+  job: Pick<JobStatus, "workflow" | "workflow_stats">,
+): CodingWorkflowStats | null {
+  const raw = job.workflow_stats;
+  if (!CODING_WORKFLOWS.has(job.workflow) || !isObj(raw)) return null;
+  return Object.entries(CODING_STATS_SHAPE).every(([k, check]) => check(raw[k]))
+    ? (raw as unknown as CodingWorkflowStats)
+    : null;
 }
 
 export async function fetchDiscoverPeers(): Promise<DiscoveredPeer[]> {
@@ -294,7 +338,7 @@ export function addDevice(payload: AddDeviceRequest): Promise<DeviceSummary> {
 }
 
 export async function removeDevice(deviceId: string): Promise<void> {
-  await api<DeleteDeviceResponse>("DELETE", `/api/devices/${encodeURIComponent(deviceId)}`);
+  await api("DELETE", `/api/devices/${encodeURIComponent(deviceId)}`);
 }
 
 export interface DeviceEventHandlers {

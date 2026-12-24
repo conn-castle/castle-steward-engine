@@ -196,10 +196,6 @@ class ErrorResponse(_Response):
     message: str
 
 
-class ReadyEvent(_Response):
-    latest_event_id: int
-
-
 class CreateJobRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -401,7 +397,7 @@ def _initial_sse_frame(latest: int, last_event_id: str | None) -> tuple[int, dic
         return latest, {
             "event": "ready",
             "id": str(latest),
-            "data": ReadyEvent(latest_event_id=latest).model_dump_json(),
+            "data": json.dumps({"latest_event_id": latest}),
         }
     cleaned = last_event_id.strip()
     if not cleaned.isascii() or not cleaned.isdigit():
@@ -685,10 +681,7 @@ class _ApiHandlers:
                 current_draining = self._supervisor.draining_for
                 if current_draining != last_draining:
                     last_draining = current_draining
-                    yield {
-                        "event": "ready",
-                        "data": ReadyEvent(latest_event_id=cursor).model_dump_json(),
-                    }
+                    yield {"event": "ready", "data": json.dumps({"latest_event_id": cursor})}
                 await wake_event.wait()
         finally:
             unsubscribe()

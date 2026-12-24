@@ -1,3 +1,4 @@
+import type { CodingWorkflowStats } from "./api";
 import type {
   AgentSpec,
   CodeComment,
@@ -224,7 +225,9 @@ export function plural(count: number, noun: string): string {
   return `${count} ${noun}${Math.abs(count) === 1 ? "" : "s"}`;
 }
 
-export const mean = (values: number[]) => values.reduce((sum, n) => sum + n, 0) / values.length;
+export function formatDiffStats(diff: CodingWorkflowStats["final_diff"]): string {
+  return diff ? `${diff.files}f +${diff.added}/-${diff.deleted}` : "\u2014";
+}
 
 export type StatsStatus = "completed" | "merged_with_issue" | "failed" | "abandoned" | "ongoing";
 
