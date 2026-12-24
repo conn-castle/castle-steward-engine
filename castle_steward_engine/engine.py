@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import sqlite3
 import threading
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
@@ -13,8 +12,6 @@ from pathlib import Path
 from typing import Any, cast
 from uuid import UUID, uuid4
 
-from langgraph.channels.delta import DeltaChannel
-from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.errors import GraphDrained
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.runtime import RunControl
@@ -22,6 +19,7 @@ from langgraph.types import Command, StateSnapshot
 from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 
 from castle_steward_engine.agent_layer import AgentLayer, AgentLayerClient
+from castle_steward_engine.checkpoints import CheckpointAdapter
 from castle_steward_engine.errors import (
     EngineError,
     JobBusyError,
@@ -61,8 +59,6 @@ from castle_steward_engine.status import (
     parse_checkpoint_summary,
 )
 from castle_steward_engine.store import (
-    SQLITE_BUSY_TIMEOUT_SECONDS,
-    SQLITE_PRAGMAS,
     JobRecord,
     Store,
     WaitRecord,
@@ -198,19 +194,6 @@ def _is_complete(snapshot: StateSnapshot) -> bool:
     return snapshot.created_at is not None and not snapshot.next and not snapshot.interrupts
 
 
-def open_checkpointer_conn(db_path: Path) -> sqlite3.Connection:
-    """Open a dedicated SQLite connection for LangGraph's SqliteSaver."""
-    conn = sqlite3.connect(
-        str(db_path),
-        timeout=SQLITE_BUSY_TIMEOUT_SECONDS,
-        check_same_thread=False,
-        isolation_level="DEFERRED",
-    )
-    for pragma in SQLITE_PRAGMAS:
-        conn.execute(pragma)
-    return conn
-
-
 class Engine:
     """Durable workflow runner backed by SQLite + LangGraph checkpointing."""
 
@@ -231,8 +214,7 @@ class Engine:
         self._installed_version = installed_version
         self._workflows: dict[str, Workflow] = dict(workflows) if workflows is not None else {}
         self._allow_entry_points = workflows is None
-        self._checkpointer_conn = open_checkpointer_conn(self.store.db_path)
-        self._checkpointer = SqliteSaver(self._checkpointer_conn)
+        self._checkpoints = CheckpointAdapter(self.store.db_path)
         self._graphs: dict[str, CompiledStateGraph[Any, RunContext, Any, Any]] = {}
         self._graph_lock = threading.Lock()
 
@@ -241,8 +223,7 @@ class Engine:
         return job.engine_version is None or job.engine_version == self._installed_version
 
     def close(self) -> None:
-        with self._checkpointer.lock:
-            self._checkpointer_conn.close()
+        self._checkpoints.close()
         self.store.close()
 
     def detach(self) -> None:
@@ -274,7 +255,7 @@ class Engine:
         with self._graph_lock:
             graph = self._graphs.get(workflow.name)
             if graph is None:
-                graph = build_state_graph(workflow, self._checkpointer)
+                graph = build_state_graph(workflow, self._checkpoints.saver)
                 self._graphs[workflow.name] = graph
             return graph
 
@@ -626,14 +607,13 @@ class Engine:
         Every row is kept unless the latest checkpoint loads and no saved checkpoint in the
         thread records DeltaChannel history, which is rebuilt from ancestor rows.
         """
-        thread_id = str(job_id)
         try:
             job = self.store.get_job(job_id)
             if not self.owns_job_checkpoint(job):
                 logger.warning("Job %s checkpoint cleanup skipped: unowned checkpoint", job_id)
                 return
             graph = self._get_graph(self._get_workflow(job.workflow))
-            if any(isinstance(ch, DeltaChannel) for ch in graph.channels.values()):
+            if self._checkpoints.uses_delta_channels(graph):
                 logger.warning(
                     "Job %s checkpoint cleanup skipped: workflow %r uses DeltaChannel",
                     job_id,
@@ -655,32 +635,7 @@ class Engine:
             latest_checkpoint_id = snapshot.config["configurable"].get("checkpoint_id")
             if latest_checkpoint_id is None:
                 return
-            with self._checkpointer.cursor(transaction=False) as cur, self._checkpointer_conn:
-                # The workflow may have changed since these rows were written, so trust the
-                # marker LangGraph saved with them rather than the current channel types.
-                needs_ancestors = cur.execute(
-                    "SELECT 1 FROM checkpoints WHERE thread_id = ? AND json_extract("
-                    "CAST(metadata AS TEXT), '$.counters_since_delta_snapshot') IS NOT NULL "
-                    "LIMIT 1",
-                    (thread_id,),
-                ).fetchone()
-                if needs_ancestors is not None:
-                    logger.warning(
-                        "Job %s checkpoint cleanup skipped: saved DeltaChannel history "
-                        "depends on earlier checkpoints",
-                        job_id,
-                    )
-                    return
-                cur.execute(
-                    "UPDATE checkpoints SET parent_checkpoint_id = NULL "
-                    "WHERE thread_id = ? AND checkpoint_ns = '' AND checkpoint_id = ?",
-                    (thread_id, latest_checkpoint_id),
-                )
-                for table in ("checkpoints", "writes"):
-                    cur.execute(
-                        f"DELETE FROM {table} WHERE thread_id = ? AND checkpoint_id < ?",
-                        (thread_id, latest_checkpoint_id),
-                    )
+            self._checkpoints.prune_before(job_id, latest_checkpoint_id)
         except WorkflowNotFoundError as exc:
             logger.warning("Job %s checkpoint cleanup skipped: %s", job_id, exc)
         except Exception:
@@ -978,28 +933,14 @@ class Engine:
                     parse_wait(wait_row.wait_json)
                     if wait_row.node not in workflow.graph.nodes:
                         missing_nodes.add(wait_row.node)
-                # Use the graph's allowlisted checkpointer so strict msgpack deserializes cleanly.
-                saved = graph._state_checkpointer(config).get_tuple(config)
+                saved = self._checkpoints.saved_channels(graph, config)
                 stale_fields: list[str] = []
                 if saved is not None:
                     snapshot = graph.get_state(config)
                     workflow.state.model_validate(snapshot.values)
-                    values = saved.checkpoint.get("channel_values", {})
-                    pending = {
-                        key.removeprefix("branch:to:")
-                        for key in values
-                        if key.startswith("branch:to:")
-                    }
-                    pending |= {
-                        node
-                        for send in values.get("__pregel_tasks", ())
-                        if isinstance(node := getattr(send, "node", None), str)
-                    }
+                    pending, saved_fields = saved
                     missing_nodes |= pending - set(workflow.graph.nodes)
-                    stale_fields = sorted(
-                        {key for key in values if not key.startswith(("__", "branch:"))}
-                        - set(workflow.state.model_fields)
-                    )
+                    stale_fields = sorted(saved_fields - set(workflow.state.model_fields))
                 if missing_nodes:
                     issues.append(
                         CompatibilityIssue(
