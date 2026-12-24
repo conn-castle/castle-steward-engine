@@ -13,7 +13,11 @@ from uuid import UUID, uuid4
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StringConstraints
 
 from castle_steward_coding import git_ops, github_client
-from castle_steward_coding.github_client import GitHubError, TransientGitHubError
+from castle_steward_coding._git_cli import (
+    COMMAND_TIMEOUT_SECONDS,
+    GitHubError,
+    TransientGitHubError,
+)
 from castle_steward_engine import NonBlankStr, retry
 
 logger = logging.getLogger(__name__)
@@ -29,24 +33,6 @@ _PENDING_STATUSES = frozenset({"IN_PROGRESS", "QUEUED", "PENDING", "WAITING", "R
 _PENDING_MERGE_STATES = frozenset({"BLOCKED", "UNSTABLE", "UNKNOWN"})
 _CHECK_REGISTRATION_SECONDS = 30.0
 _IDLE_PENDING_STATUS_SECONDS = 60.0
-
-_CHECK_DETAIL_LABELS: dict[str, str] = {
-    "IN_PROGRESS": "in progress",
-    "QUEUED": "queued",
-    "PENDING": "pending",
-    "WAITING": "waiting",
-    "REQUESTED": "requested",
-    "EXPECTED": "expected",
-    "SUCCESS": "passed",
-    "NEUTRAL": "neutral",
-    "SKIPPED": "skipped",
-    "FAILURE": "failed",
-    "TIMED_OUT": "timed out",
-    "CANCELLED": "cancelled",
-    "ACTION_REQUIRED": "action required",
-    "STALE": "stale",
-    "ERROR": "error",
-}
 
 
 class BranchUpdateRejected(GitHubError):
@@ -157,24 +143,6 @@ class PrComment(BaseModel):
     @property
     def key(self) -> tuple[str, str]:
         return (self.id, self.version)
-
-
-class ExistingPr(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-    number: StrictInt = Field(gt=0)
-    url: NonBlankStr
-    head: NonBlankStr
-    updates: tuple[BaseUpdate, ...]
-
-
-class PrFeedbackChanged(BaseModel):
-    """Returned by exact-head merge when live PR feedback diverged from the gated snapshot."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-    comments: tuple[PrComment, ...]
-
-
-type MergeOutcome = MergeResult | PrReadiness | PrFeedbackChanged
 
 
 def feedback_keys(comments: Sequence[PrComment]) -> tuple[tuple[str, str], ...]:
@@ -359,7 +327,7 @@ def request_base_update(
     except GitHubError as exc:
         failure = exc
     # Reserve one command timeout for reconciliation after the last poll.
-    limit = min(retry.current_deadline() - git_ops.COMMAND_TIMEOUT_SECONDS, time.monotonic() + 60)
+    limit = min(retry.current_deadline() - COMMAND_TIMEOUT_SECONDS, time.monotonic() + 60)
     while True:
         view = github_client.view_pr(checkout, number)
         live = _eval_pr_readiness(checkout, view, expected.head_sha)
@@ -386,6 +354,14 @@ def request_base_update(
         retry.interruptible_sleep(min(remaining, max(0.2, poll_seconds)), check_stop)
 
 
+class ExistingPr(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    number: StrictInt = Field(gt=0)
+    url: NonBlankStr
+    head: NonBlankStr
+    updates: tuple[BaseUpdate, ...]
+
+
 def probe_ship_pr(
     checkout: Path,
     *,
@@ -398,7 +374,7 @@ def probe_ship_pr(
     if expected_pr is not None:
         pr = github_client.view_pr(checkout, expected_pr)
     else:
-        items = github_client.list_open_prs(checkout, branch, limit=2)
+        items = github_client.list_open_prs(checkout, branch)
         if not items:
             return None
         if len(items) > 1:
@@ -417,6 +393,25 @@ def probe_ship_pr(
             return None  # The local branch has unpublished commits.
         updates = sync_base_updates(checkout, expected_head, _eval_readiness(pr, expected_head))
     return ExistingPr(number=pr_number, head=remote_head, url=pr.url, updates=updates)
+
+
+_CHECK_DETAIL_LABELS: dict[str, str] = {
+    "IN_PROGRESS": "in progress",
+    "QUEUED": "queued",
+    "PENDING": "pending",
+    "WAITING": "waiting",
+    "REQUESTED": "requested",
+    "EXPECTED": "expected",
+    "SUCCESS": "passed",
+    "NEUTRAL": "neutral",
+    "SKIPPED": "skipped",
+    "FAILURE": "failed",
+    "TIMED_OUT": "timed out",
+    "CANCELLED": "cancelled",
+    "ACTION_REQUIRED": "action required",
+    "STALE": "stale",
+    "ERROR": "error",
+}
 
 
 def _human_check_detail(raw: str) -> str:
@@ -1042,6 +1037,9 @@ def post_pr_comment_reply(
     return retry.retry_external(f"post PR #{pr_number} reply", post_reply, reconcile=find_reply)
 
 
+type MergeOutcome = MergeResult | PrReadiness | tuple[PrComment, ...]
+
+
 def merge_readiness(checkout: Path, expected: PrReadiness) -> MergeResult | PrReadiness:
     """Recognize a merge that already succeeded, including after a lost response."""
     pr, head = expected.pr_number, expected.head_sha
@@ -1100,7 +1098,7 @@ def merge_pr_exact_head(
         if live.eligible:
             comments = fetch_pr_comments(checkout, pr, excluded_reply_ids=excluded_reply_ids)
             if not expected_comment_keys.issuperset(feedback_keys(comments)):
-                return PrFeedbackChanged(comments=comments)
+                return comments
         return None if live.ready else live
 
     if (result := check_inputs()) is not None:
@@ -1113,9 +1111,8 @@ def merge_pr_exact_head(
         live = merge_readiness(checkout, expected)
         if isinstance(live, MergeResult) or not live.ready:
             return live
-        proc = github_client.merge_pr_once(checkout, pr, method=resolved_method, head_sha=head)
-        if proc.returncode:
-            detail = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
+        detail = github_client.merge_pr_once(checkout, pr, method=resolved_method, head_sha=head)
+        if detail is not None:
             rejection = GitHubError(f"gh pr merge #{pr} failed in {checkout}: {detail}")
             # A concurrent change can explain the rejection. An unsuccessful lookup
             # leaves the rejection in effect, even if the lookup failed transiently.

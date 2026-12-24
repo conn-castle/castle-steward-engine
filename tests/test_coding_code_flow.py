@@ -52,15 +52,14 @@ from tests.coding_fakes import (
     WORKFLOWS,
     base_input,
     coding_engine,
+    coding_handler,
     ctx_doc,
     expect_wait,
-    failing_reviewer,
     fake_al,
     fix_all,
     gate_tool,
     gh_pr_state,
     install_fake_gh,
-    make_coding_handler,
     manual_setup_payload,
     node_summaries,
     quota_snap,
@@ -135,14 +134,11 @@ def test_clean_code_reviews_and_local_code_workflow(
     override_orch = AgentSpec(agent="claude", model="opus", reasoning_effort="high")
     review_ok = {"summary": "lgtm", "non_blocking_findings": ["code nit"]}
     al = fake_al(
-        make_coding_handler(
-            repo,
+        coding_handler(
             gh=gh,
             difficulty="medium",
             commit_file="clean.py",
-            overrides={
-                "submit_code_review": lambda c: c.call_tool("submit_code_review", review_ok)
-            },
+            submit_code_review=lambda c: c.call_tool("submit_code_review", review_ok),
         )
     )
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=WORKFLOWS) as eng:
@@ -175,9 +171,7 @@ def test_clean_code_reviews_and_local_code_workflow(
             payload["blocking_findings"] = ["missing guard"]
         ctx.call_tool("submit_code_review", payload)
 
-    al_code = fake_al(
-        make_coding_handler(code_repo, heads=heads, overrides={"submit_code_review": _on_review})
-    )
+    al_code = fake_al(coding_handler(heads=heads, submit_code_review=_on_review))
     with Engine(state_dir=tmp_path / "st-code", agent_layer=al_code, workflows=WORKFLOWS) as eng:
         jid2 = eng.start("code", base_input(code_repo)).job_id
         st2 = eng.run(jid2)
@@ -185,6 +179,7 @@ def test_clean_code_reviews_and_local_code_workflow(
         assert st2.phase == "completed" and len(state.revisions) == 1
         assert state.revisions[0].head_sha == heads[-1] and len(state.code_reviews) == 4
         assert state.code_reviews_clean(head_sha=heads[-1])
+        assert state.revisions[0].review_rounds == 2 and not state.review_escalations
         assert not (code_repo / ".agent-layer").exists()
         assert not any(c.expects_tool == "submit_gate_decision" for c in al_code.calls)
         rev_calls = [c for c in al_code.calls if c.role == "reviewer"]
@@ -249,16 +244,13 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
         assert first_ctx is (gates == 1)
         gate_tool(ctx, "request_changes" if gates == 1 else "request_human_approval", f"g{gates}")
 
-    h_esc = make_coding_handler(
-        r_esc,
+    h_esc = coding_handler(
         gh=gh,
-        overrides={
-            "commit": _on_commit,
-            "submit_pr_resolution": _on_resolve,
-            "submit_review_response": _on_addr,
-            "submit_code_review": _on_review,
-            "submit_gate_decision": _on_gate,
-        },
+        commit=_on_commit,
+        submit_pr_resolution=_on_resolve,
+        submit_review_response=_on_addr,
+        submit_code_review=_on_review,
+        submit_gate_decision=_on_gate,
     )
     with coding_engine(tmp_path, "esc", h_esc) as eng:
         cfg = {"allow_unattended_merge": True, "max_code_review_rounds": 1, "simplify_min_lines": 0}
@@ -301,15 +293,12 @@ def test_bounded_code_review_escalations_retry_proceed_and_abort(
         assert not ctx.call_tool("submit_review_response", {"responses": resps}).is_error
 
     al_ab = fake_al(
-        make_coding_handler(
-            r_ab,
-            overrides={
-                "commit": _ab_commit,
-                "submit_code_review": lambda c: c.call_tool(
-                    "submit_code_review", {"summary": "r", "blocking_findings": ["x"]}
-                ),
-                "submit_review_response": _ab_addr,
-            },
+        coding_handler(
+            commit=_ab_commit,
+            submit_code_review=lambda c: c.call_tool(
+                "submit_code_review", {"summary": "r", "blocking_findings": ["x"]}
+            ),
+            submit_review_response=_ab_addr,
         )
     )
     with Engine(state_dir=tmp_path / "st-ab", agent_layer=al_ab, workflows=WORKFLOWS) as eng:
@@ -342,7 +331,9 @@ def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo = _init_worktree(tmp_path, "acct")
-    gh = install_fake_gh(tmp_path / "gh-acct", monkeypatch, gh_pr_state(61, flip_dirty_on_view=5))
+    gh = install_fake_gh(
+        tmp_path / "gh-acct", monkeypatch, gh_pr_state(61, flip_dirty_on_views=[5])
+    )
     gates = addressed = 0
     rev_handles: list[str] = []
     declined_ids: list[str] = []
@@ -419,15 +410,11 @@ def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
         assert "recheck-fix" not in doc
         gate_tool(ctx, "request_human_approval" if gates == 1 else "escalate", f"g{gates}")
 
-    handler = make_coding_handler(
-        repo,
+    handler = coding_handler(
         gh=gh,
-        merge_state="CLEAN",
-        overrides={
-            "submit_code_review": _on_review,
-            "submit_review_response": _on_addr,
-            "submit_gate_decision": _on_gate,
-        },
+        submit_code_review=_on_review,
+        submit_review_response=_on_addr,
+        submit_gate_decision=_on_gate,
     )
     with coding_engine(tmp_path, "acct", handler) as eng:
         jid = eng.start(
@@ -447,6 +434,8 @@ def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
         reply_choice(eng, jid, w2, "stop")
         done = eng.run(jid)
         assert done.phase == "completed" and gh.read()["state"] == "OPEN"
+        reloaded = CodeAndShipState.model_validate(done.state)
+        assert {d.text for d in reloaded.deferred_findings()} == {"acc-defer"}
         d = node_summaries(eng, jid)
         assert "2 fixed · 1 deferred · 1 disagreed" in (d["address_review"][0].summary or "")
         assert [s.summary for s in d["collect_code_reviews"]] == [
@@ -460,49 +449,60 @@ def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
         ]
 
 
-def test_human_code_review_skip_approve_and_comments_follow_up(
+@pytest.mark.parametrize("case", ["off", "approve", "decline", "comment"])
+def test_human_code_review_without_new_commits(tmp_path: Path, case: str) -> None:
+    repo = _init_worktree(tmp_path, gitignore_path=None)
+    base = _git(repo, "rev-parse", "HEAD")
+
+    def no_change(ctx: FakeTurnContext) -> None:
+        assert '"approved": true' in ctx.prompt
+        result = ctx.call_tool("submit_human_review_response", {"summary": "No code change needed"})
+        assert not result.is_error
+
+    def decline(ctx: FakeTurnContext) -> None:
+        replies = fix_all(ctx)
+        for response in replies["responses"]:
+            response.update(disposition="disagreed", reason="not a bug")
+        assert not ctx.call_tool("submit_review_response", replies).is_error
+
+    if case == "decline":
+        review = {"summary": "review", "blocking_findings": ["nit"]}
+        handler = coding_handler(
+            submit_code_review=lambda c: c.call_tool("submit_code_review", review),
+            submit_review_response=decline,
+        )
+    else:
+        handler = coding_handler(submit_human_review_response=no_change)
+    al = fake_al(handler)
+    with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=WORKFLOWS) as eng:
+        raw = base_input(repo, config={"require_human_code_review": case != "off"})
+        jid = eng.start("code", raw).job_id
+        result = eng.run(jid)
+        if case != "off":
+            w = expect_wait(result, "human_code_review", waits.CodeReviewWait, escalation=False)
+            assert isinstance(w.wait, waits.CodeReviewWait) and isinstance(
+                w.wait.diff, waits.CommitDiff
+            )
+            assert (w.wait.diff.base, w.wait.diff.head) == (base, _git(repo, "rev-parse", "HEAD"))
+            if case == "decline":
+                assert any(
+                    d.label.startswith("Disagreed findings (") and "not a bug" in d.body
+                    for d in w.wait.details
+                )
+            reply = (
+                {"approved": True, "summary": "nit"} if case == "comment" else {"approved": True}
+            )
+            eng.reply(jid, w.wait_id, reply, version=w.wait.version)
+            result = eng.run(jid)
+        assert result.phase == "completed" and not result.pending_waits
+    tools = [c.expects_tool for c in al.calls]
+    assert ("submit_human_review_response" in tools) == (case == "comment")
+    assert "submit_human_follow_up_triage" not in tools
+
+
+def test_human_code_review_comments_follow_up(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def _submit_no_change(ctx: FakeTurnContext) -> None:
-        assert '"approved": true' in ctx.prompt
-        res = ctx.call_tool("submit_human_review_response", {"summary": "No code change needed"})
-        assert not res.is_error
-
-    def _run_code(
-        name: str, *, require_human: bool = True, reply: dict[str, Any] | None = None
-    ) -> tuple[Any, FakeAgentLayer]:
-        repo = _init_worktree(tmp_path, name, gitignore_path=None)
-        base = _git(repo, "rev-parse", "HEAD")
-        al = fake_al(
-            make_coding_handler(repo, overrides={"submit_human_review_response": _submit_no_change})
-        )
-        with Engine(state_dir=tmp_path / f"st-{name}", agent_layer=al, workflows=WORKFLOWS) as eng:
-            raw = base_input(repo, config={"require_human_code_review": require_human})
-            jid = eng.start("code", raw).job_id
-            st = eng.run(jid)
-            if reply is not None:
-                w = expect_wait(st, "human_code_review", waits.CodeReviewWait, escalation=False)
-                assert isinstance(w.wait, waits.CodeReviewWait)
-                assert isinstance(w.wait.diff, waits.CommitDiff)
-                assert (w.wait.diff.base, w.wait.diff.head) == (
-                    base,
-                    _git(repo, "rev-parse", "HEAD"),
-                )
-                eng.reply(jid, w.wait_id, reply, version=w.wait.version)
-                st = eng.run(jid)
-            return st, al
-
-    st_off, al_off = _run_code("hcr-off", require_human=False)
-    assert st_off.phase == "completed" and not st_off.pending_waits
-    assert all(c.expects_tool != "submit_human_review_response" for c in al_off.calls)
-    st_clean, al_clean = _run_code("hcr-clean", reply={"approved": True})
-    assert st_clean.phase == "completed"
-    assert all(c.expects_tool != "submit_human_review_response" for c in al_clean.calls)
-    st_zero, al_zero = _run_code("hcr-appr-zero", reply={"approved": True, "summary": "nit"})
-    assert st_zero.phase == "completed"
-    assert any(c.expects_tool == "submit_human_review_response" for c in al_zero.calls)
-    assert all(c.expects_tool != "submit_human_follow_up_triage" for c in al_zero.calls)
-
     for name, needs_cr, needs_hr in (("hcr-small", False, False), ("hcr-big", True, True)):
         repo = _init_worktree(tmp_path, name)
         gh = install_fake_gh(tmp_path / f"gh-{name}", monkeypatch, gh_pr_state(55))
@@ -540,17 +540,14 @@ def test_human_code_review_skip_approve_and_comments_follow_up(
             gate_tool(ctx, "request_changes" if (not hr and len(docs) == 1) else "merge", "gate")
 
         al = fake_al(
-            make_coding_handler(
-                repo,
+            coding_handler(
                 gh=gh,
                 commit_file="app.py",
                 heads=heads,
-                overrides={
-                    "submit_code_review": _on_review,
-                    "submit_human_review_response": _on_human_resp,
-                    "submit_human_follow_up_triage": _on_triage,
-                    "submit_gate_decision": _on_gate,
-                },
+                submit_code_review=_on_review,
+                submit_human_review_response=_on_human_resp,
+                submit_human_follow_up_triage=_on_triage,
+                submit_gate_decision=_on_gate,
             )
         )
         with Engine(state_dir=tmp_path / f"st-{name}", agent_layer=al, workflows=WORKFLOWS) as eng:
@@ -619,19 +616,14 @@ def test_human_code_review_request_changes_cap_and_zero_commit_loop(tmp_path: Pa
         "needs_human_review": False,
         "reason": "agent tried to waive",
     }
-    h_cap = make_coding_handler(
-        r_cap,
+    h_cap = coding_handler(
         heads=heads,
-        overrides={
-            "submit_code_review": lambda c: c.call_tool(
-                "submit_code_review",
-                {"summary": "r", "blocking_findings": [] if len(heads) == 1 else ["x"]},
-            ),
-            "submit_human_review_response": _cap_human,
-            "submit_human_follow_up_triage": lambda c: c.call_tool(
-                "submit_human_follow_up_triage", waive
-            ),
-        },
+        submit_code_review=lambda c: c.call_tool(
+            "submit_code_review",
+            {"summary": "r", "blocking_findings": [] if len(heads) == 1 else ["x"]},
+        ),
+        submit_human_review_response=_cap_human,
+        submit_human_follow_up_triage=lambda c: c.call_tool("submit_human_follow_up_triage", waive),
     )
     with coding_engine(tmp_path, "cap", h_cap) as eng:
         cfg = {
@@ -663,13 +655,10 @@ def test_human_code_review_request_changes_cap_and_zero_commit_loop(tmp_path: Pa
     base_zero = _git(r_zero, "rev-parse", "HEAD")
     no_commit = {"summary": "Already guarded upstream"}
     al_zero = fake_al(
-        make_coding_handler(
-            r_zero,
-            overrides={
-                "submit_human_review_response": lambda c: c.call_tool(
-                    "submit_human_review_response", no_commit
-                )
-            },
+        coding_handler(
+            submit_human_review_response=lambda c: c.call_tool(
+                "submit_human_review_response", no_commit
+            )
         )
     )
     with Engine(state_dir=tmp_path / "st-zero", agent_layer=al_zero, workflows=WORKFLOWS) as eng:
@@ -795,7 +784,7 @@ def test_role_skills_validation_routing_and_fail_fast(
     monkeypatch.delenv("STEW_ENGINE_CODING_ALLOWED_SKILLS")
 
     repo = _init_worktree(tmp_path, "skills", gitignore_path=None)
-    handler = make_coding_handler(repo)
+    handler = coding_handler()
     no_sec = {
         n: i.model_copy(update={"session_skills": n != "muse"})
         for n, i in AGENTS_WITHOUT_SKILLS.items()
@@ -842,7 +831,7 @@ def test_role_skills_validation_routing_and_fail_fast(
         assert not al_f.calls
 
     null_repo = _init_worktree(tmp_path, "skills-null", gitignore_path=None)
-    al_null = fake_al(make_coding_handler(null_repo), available_agents=AGENTS_WITHOUT_SKILLS)
+    al_null = fake_al(coding_handler(), available_agents=AGENTS_WITHOUT_SKILLS)
     with Engine(state_dir=tmp_path / "null", agent_layer=al_null, workflows=WORKFLOWS) as eng:
         raw = base_input(null_repo, config={"allowed_skills": all_skills})
         assert eng.run(eng.start("code", raw).job_id).phase == "completed"
@@ -870,12 +859,12 @@ def test_mid_run_reviewer_quota_block_hands_off_findings(tmp_path: Path) -> None
         quota = quota_snap(claude=(False, 0.2), antigravity=(False, 0.3), muse=(True, None))
 
     al = fake_al(
-        make_coding_handler(
-            repo,
+        coding_handler(
             difficulty="medium",
             commit_file="a.py",
             heads=heads,
-            overrides={"submit_code_review": on_review, "submit_review_response": on_response},
+            submit_code_review=on_review,
+            submit_review_response=on_response,
         ),
         quota=lambda _wd: quota,
     )
@@ -928,7 +917,7 @@ def test_runtime_reviewer_failure_recovery(
 ) -> None:
     repo = _init_worktree(tmp_path, "reviewer-failure")
     al = fake_al(
-        make_coding_handler(repo, difficulty=difficulty, overrides=failing_reviewer(failed_agent)),
+        coding_handler(difficulty=difficulty, failed_reviewer=failed_agent),
         quota=quota,
     )
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=WORKFLOWS) as eng:
@@ -974,7 +963,7 @@ def test_simplify_gate_rechecks_simplifier(
         blocked = {s.agent: {str(s.model): QuotaReading(blocked=True)} for s in specs}
         return quota_snap(claude=(False, 0.2)).model_copy(update={"by_model": blocked})
 
-    al = fake_al(make_coding_handler(repo, overrides=failing_reviewer(review_failure)), quota=quota)
+    al = fake_al(coding_handler(failed_reviewer=review_failure), quota=quota)
     job = base_input(repo, config={"simplify_min_lines": 0})
     if manual:
         job["manual_setup"] = manual_setup_payload(
@@ -1008,7 +997,7 @@ def test_explicit_resume_retries_failed_reviewers(tmp_path: Path) -> None:
         return None
 
     al = fake_al(
-        make_coding_handler(repo, difficulty="medium", overrides={"submit_code_review": on_review}),
+        coding_handler(difficulty="medium", submit_code_review=on_review),
         quota=quota,
     )
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=WORKFLOWS) as eng:
@@ -1074,12 +1063,10 @@ def test_simplify_pass_threshold_and_behavior(tmp_path: Path) -> None:
             pre_head = _commit(repo, "extra.py", body, "addr")
             assert not ctx.call_tool("submit_review_response", fix_all(ctx)).is_error
 
-        overrides = {
-            "commit": _on_commit,
-            "submit_code_review": _on_review,
-            "submit_review_response": _on_addr,
-        }
-        with coding_engine(tmp_path, name, make_coding_handler(repo, overrides=overrides)) as eng:
+        handler = coding_handler(
+            commit=_on_commit, submit_code_review=_on_review, submit_review_response=_on_addr
+        )
+        with coding_engine(tmp_path, name, handler) as eng:
             jid = eng.start("code", base_input(repo)).job_id
             st = eng.run(jid)
             assert st.phase == "completed"
@@ -1130,9 +1117,7 @@ def test_manual_setup_runs_exact_team_without_coordination_or_substitution(
     )
     simplifier = {"agent": "antigravity", "model": "gemini-4-carbon-high"}
     manual, quota = manual_setup_payload(simplifier=simplifier), quota_snap(muse=(True, None))
-    al = fake_al(
-        make_coding_handler(repo, gh=gh), project_skills=("s0", "s1"), quota=lambda _wd: quota
-    )
+    al = fake_al(coding_handler(gh=gh), project_skills=("s0", "s1"), quota=lambda _wd: quota)
     with Engine(state_dir=tmp_path / "st-manual", agent_layer=al, workflows=WORKFLOWS) as eng:
         cfg = {
             "allow_unattended_merge": True,
@@ -1191,9 +1176,7 @@ def test_manual_setup_runs_exact_team_without_coordination_or_substitution(
         code_quota = quota_snap(muse=(True, None))
 
     al_code = fake_al(
-        make_coding_handler(
-            wt, overrides={"commit": _on_code_commit, "submit_code_review": _on_review}
-        ),
+        coding_handler(commit=_on_code_commit, submit_code_review=_on_review),
         quota=_code_quota,
     )
     with Engine(state_dir=tmp_path / "st-code", agent_layer=al_code, workflows=WORKFLOWS) as eng:
@@ -1274,7 +1257,7 @@ def test_coding_wait_gatekeeper_reviews_questions_and_html_waits(tmp_path: Path)
                 }
                 assert not ctx.call_tool("request_human_html_review", req_h).is_error
             return
-        make_coding_handler(repo)(ctx)
+        coding_handler()(ctx)
 
     with coding_engine(tmp_path, "gk", handler) as eng:
         jid = eng.start("code", base_input(repo)).job_id
@@ -1314,7 +1297,7 @@ def test_task_checker_high_only_continuation_and_override(tmp_path: Path) -> Non
 
     for diff, expect_check in (("medium", False), ("high", True)):
         repo = _init_worktree(tmp_path, f"tc-{diff}")
-        al = fake_al(make_coding_handler(repo, difficulty=diff))
+        al = fake_al(coding_handler(difficulty=diff))
         with Engine(state_dir=tmp_path / f"st-{diff}", agent_layer=al, workflows=WORKFLOWS) as eng:
             assert eng.run(eng.start("code", base_input(repo)).job_id).phase == "completed"
         checks = [c for c in al.calls if c.expects_tool == "submit_task_check"]
@@ -1329,12 +1312,9 @@ def test_task_checker_high_only_continuation_and_override(tmp_path: Path) -> Non
     for choice, expect_impl in (("stop", False), ("proceed", True)):
         repo, _ = _init_repo_with_origin(tmp_path, f"tc-{choice}")
         al = fake_al(
-            make_coding_handler(
-                repo,
+            coding_handler(
                 difficulty="high",
-                overrides={
-                    "submit_task_check": lambda c: c.call_tool("submit_task_check", tc_resp)
-                },
+                submit_task_check=lambda c: c.call_tool("submit_task_check", tc_resp),
             )
         )
         with Engine(

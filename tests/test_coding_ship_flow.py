@@ -51,6 +51,7 @@ from castle_steward_engine import (
     waits,
 )
 from castle_steward_engine.testing import FakeTurnContext, FakeTurnOutcome
+from tests._fake_gh_cli import gh_comment, gh_tcomment
 from tests.coding_fakes import (
     AGENTS_WITH_SKILLS,
     ASSESS_LOW,
@@ -58,20 +59,18 @@ from tests.coding_fakes import (
     WORKFLOWS,
     base_input,
     coding_engine,
+    coding_handler,
     ctx_doc,
     expect_wait,
     fake_al,
     fake_polling_clock,
     fix_all,
     gate_tool,
-    gh_comment,
     gh_pr_state,
     gh_review,
     gh_suite,
-    gh_tcomment,
     gh_thread,
     install_fake_gh,
-    make_coding_handler,
     make_readiness,
     node_summaries,
     pr_resp,
@@ -102,14 +101,18 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
     sibling.parent.mkdir(parents=True, exist_ok=True)
     sibling.write_text("keep\n", encoding="utf-8")
     code_commits = 0
-    job_ctx: dict[str, Any] = {}
 
     def _on_assess(ctx: FakeTurnContext) -> None:
         assert ctx.role == "orchestrator"
         assert ctx.agent == AgentSpec(agent="antigravity", model="gemini-4-neon-high")
-        assert not ctx.call_tool(
-            "submit_assessment", {**ASSESS_LOW, "difficulty": "medium"}
-        ).is_error
+        good = {**ASSESS_LOW, "difficulty": "medium"}
+        for bad in (
+            {**good, "difficulty": "extreme"},
+            {**good, "extra": 1},
+            {"difficulty": "low", "rationale": "test"},
+        ):
+            assert ctx.call_tool("submit_assessment", bad).is_error
+        assert not ctx.call_tool("submit_assessment", good).is_error
 
     def _on_commit(ctx: FakeTurnContext) -> None:
         nonlocal code_commits
@@ -125,6 +128,10 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
 
     def _on_addr(ctx: FakeTurnContext) -> None:
         nonlocal code_commits
+        _git(repo, "switch", "-c", "feat/older", baseline_sha)
+        rejected = ctx.call_tool("submit_review_response", fix_all(ctx))
+        assert rejected.is_error and "not a descendant" in rejected.text.lower()
+        _git(repo, "switch", "feat/task")
         _commit(repo, "feature.py", "x = 2\n", "address review")
         code_commits = 2
         assert not ctx.call_tool("submit_review_response", fix_all(ctx)).is_error
@@ -133,13 +140,13 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
         if not checks_done["ship_mismatch"]:
             checks_done["ship_mismatch"] = True
             assert "does not match expected commit" in ctx.call_tool("check_done", {}).text
-        gh.sync_head(_git(repo, "rev-parse", "HEAD"))
+        gh.update(headRefOid=_git(repo, "rev-parse", "HEAD"))
         assert not ctx.call_tool("check_done", {}).is_error
 
     def _on_gate(ctx: FakeTurnContext) -> None:
         rel_ref = ctx.prompt.split("Context file:\n", 1)[1].splitlines()[0]
-        assert rel_ref == f".agent-layer/cache/steward-engine/{job_ctx['jid']}/merge-context-a1.md"
-        mirror, canonical = repo / rel_ref, job_ctx["artifacts_dir"] / "merge-context-a1.md"
+        assert rel_ref == f".agent-layer/cache/steward-engine/{jid}/merge-context-a1.md"
+        mirror, canonical = repo / rel_ref, eng.store.artifacts_dir(jid) / "merge-context-a1.md"
         assert stat.S_IMODE(mirror.stat().st_mode) == 0o444
         assert (
             mirror.read_text() == canonical.read_text()
@@ -148,23 +155,20 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
         gate_tool(ctx, "merge", "ready")
 
     al = fake_al(
-        make_coding_handler(
-            repo,
+        coding_handler(
             gh=gh,
-            overrides={
-                "submit_assessment": _on_assess,
-                "submit_code_review": lambda c: c.call_tool(
-                    "submit_code_review",
-                    {
-                        "summary": "nit",
-                        "blocking_findings": ["tighten check"] if code_commits == 1 else [],
-                    },
-                ),
-                "commit": _on_commit,
-                "submit_review_response": _on_addr,
-                "pr": _on_pr,
-                "submit_gate_decision": _on_gate,
-            },
+            submit_assessment=_on_assess,
+            submit_code_review=lambda c: c.call_tool(
+                "submit_code_review",
+                {
+                    "summary": "nit",
+                    "blocking_findings": ["tighten check"] if code_commits == 1 else [],
+                },
+            ),
+            commit=_on_commit,
+            submit_review_response=_on_addr,
+            pr=_on_pr,
+            submit_gate_decision=_on_gate,
         ),
         quota=QuotaSnapshot(
             by_agent={
@@ -178,7 +182,6 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
         jid = eng.start(
             "code-and-ship", base_input(repo, config={"allow_unattended_merge": True})
         ).job_id
-        job_ctx.update(jid=jid, artifacts_dir=eng.store.artifacts_dir(jid))
         st = eng.run(jid)
         data = cast(dict[str, Any], st.state)
         attempt, rev0, code_revs = (
@@ -288,59 +291,54 @@ def test_merge_context_artifacts_validations_pending_ci_session_continuity_and_m
         )
 
 
-def test_approval_request_human_approval_and_readiness_changed(
+@pytest.mark.parametrize("approve", [False, True])
+def test_human_merge_decision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, approve: bool
+) -> None:
+    _, _, gh, inputs = ship_fixture(
+        tmp_path,
+        monkeypatch,
+        "approval",
+        7,
+        config={"allow_unattended_merge": approve},
+        flip_dirty_on_views=[4] if approve else [],
+    )
+    gate = "request_human_approval" if approve else "merge"
+    al = fake_al(coding_handler(gh=gh, gates=(gate,)))
+    with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=WORKFLOWS) as eng:
+        jid = eng.start("ship", inputs).job_id
+        wait = expect_wait(eng.run(jid), "ask_pr_decision", escalation=False)
+        reply_choice(eng, jid, wait, "merge" if approve else "stop")
+        done = eng.run(jid)
+    assert done.phase == "completed" and gh.read()["state"] == ("MERGED" if approve else "OPEN")
+    if approve:
+        assert sum(c.expects_tool == "submit_gate_decision" for c in al.calls) == 1
+        attempts = cast(dict[str, Any], done.state)["pr"]["attempts"]
+        assert [a["merge"]["status"] for a in attempts[1:]] == ["readiness_changed", "merged"]
+
+
+def test_readiness_change_restarts_gate_before_escalation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def _run(
-        name: str,
-        *,
-        unattended: bool,
-        gates: tuple[tuple[str, str], ...],
-        approve: bool,
-        flip_view: int,
-    ) -> tuple[Any, dict[str, Any], list[Any]]:
-        cfg = {"allow_unattended_merge": unattended}
-        repo, _, gh, inputs = ship_fixture(
-            tmp_path, monkeypatch, name, 7, config=cfg, flip_dirty_on_view=flip_view
-        )
-        al = fake_al(make_coding_handler(repo, gh=gh, gates=gates))
-        with Engine(state_dir=tmp_path / f"st-{name}", agent_layer=al, workflows=WORKFLOWS) as eng:
-            jid = eng.start("ship", inputs).job_id
-            st = eng.run(jid)
-            w = expect_wait(st, "ask_pr_decision", escalation=len(gates) > 1)
-            reply_choice(eng, jid, w, "merge" if (approve and len(gates) == 1) else "stop")
-            done = eng.run(jid)
-            gcalls = [c for c in al.calls if c.expects_tool == "submit_gate_decision"]
-            return (st if len(gates) > 1 else done), gh.read(), gcalls
-
-    st_no, gh_no, _ = _run(
-        "no", unattended=False, gates=(("merge", "g"),), approve=False, flip_view=0
-    )
-    assert st_no.phase == "completed" and gh_no["state"] == "OPEN"
-
-    st_yes, gh_yes, g_yes = _run(
-        "yes", unattended=True, gates=(("request_human_approval", "g"),), approve=True, flip_view=4
-    )
-    att = cast(dict[str, Any], st_yes.state)["pr"]["attempts"]
-    assert st_yes.phase == "completed" and len(g_yes) == 1 and gh_yes["state"] == "MERGED"
-    assert len(att) == 3 and (att[1]["merge"]["status"], att[2]["merge"]["status"]) == (
-        "readiness_changed",
-        "merged",
-    )
-
-    esc_gates = (("merge", "g"), ("escalate", "architecture mismatch"))
-    st_esc, gh_esc, g_esc = _run(
-        "restart", unattended=True, gates=esc_gates, approve=True, flip_view=2
-    )
-    ew = st_esc.pending_waits[0].wait
-    ed = cast(dict[str, Any], st_esc.state)
+    gates = (("merge", "g"), ("escalate", "architecture mismatch"))
+    _, _, gh, inputs = ship_fixture(tmp_path, monkeypatch, "restart", 7, flip_dirty_on_views=[2])
+    al = fake_al(coding_handler(gh=gh, gates=gates))
+    with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=WORKFLOWS) as eng:
+        jid = eng.start("ship", inputs).job_id
+        paused = eng.run(jid)
+        wait = expect_wait(paused, "ask_pr_decision", escalation=True)
+        reply_choice(eng, jid, wait, "stop")
+        assert eng.run(jid).phase == "completed"
+    ew = wait.wait
+    ed = cast(dict[str, Any], paused.state)
+    g_esc = [c for c in al.calls if c.expects_tool == "submit_gate_decision"]
     assert (
         len(g_esc) == 2
         and all(not c.is_continue for c in g_esc)
         and len({c.handle for c in g_esc}) == 2
     )
     assert (
-        gh_esc["state"] == "OPEN"
+        gh.read()["state"] == "OPEN"
         and ed["retries"]["readiness_checks"] == 1
         and len(ed["pr"]["attempts"]) == 2
     )
@@ -402,16 +400,13 @@ def test_pr_feedback_direct_ship_and_bounded_fix_decision(
         gate_tool(ctx, *plan[gates - 1])
 
     al = fake_al(
-        make_coding_handler(
-            repo,
+        coding_handler(
             gh=gh,
             commit_file="f.txt",
             heads=heads,
-            overrides={
-                "submit_pr_resolution": _on_resolve,
-                "pr": _on_pr,
-                "submit_gate_decision": _on_gate,
-            },
+            submit_pr_resolution=_on_resolve,
+            pr=_on_pr,
+            submit_gate_decision=_on_gate,
         )
     )
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=WORKFLOWS) as eng:
@@ -473,9 +468,7 @@ def test_checkpointed_policy_immunity_and_bounded_readiness(
         "config": {"require_human_code_review": False, "allowed_skills": {"reviewer": None}},
     }
     gates = (("request_changes", "g1"), ("merge", "g2"), ("merge", "g3"), ("merge", "g4"))
-    handler = make_coding_handler(
-        repo, gh=gh, commit_file="e.txt", merge_state="CLEAN", gates=gates
-    )
+    handler = coding_handler(gh=gh, commit_file="e.txt", gates=gates)
     with coding_engine(tmp_path, "env", handler, project_skills=("lint", "build")) as eng:
         jid = eng.start("code-and-ship", job).job_id
         st = eng.run(jid)
@@ -521,7 +514,7 @@ def test_stop_interrupts_ci_polling_and_resumes_to_merge(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     assert CodingConfig().readiness_timeout_seconds == 3600.0
-    repo, _, gh, inputs = ship_fixture(
+    _, _, gh, inputs = ship_fixture(
         tmp_path,
         monkeypatch,
         "pause-ci",
@@ -531,7 +524,7 @@ def test_stop_interrupts_ci_polling_and_resumes_to_merge(
         pending_merge_state="BLOCKED",
         checks=_CI_OK,
     )
-    with coding_engine(tmp_path, "pause", make_coding_handler(repo, gh=gh)) as eng:
+    with coding_engine(tmp_path, "pause", coding_handler(gh=gh)) as eng:
         jid = eng.start("ship", inputs).job_id
         holder: dict[str, Any] = {}
         t = threading.Thread(target=lambda: holder.setdefault("st", eng.run(jid)))
@@ -559,21 +552,20 @@ def test_stop_interrupts_ci_polling_and_resumes_to_merge(
         )
 
 
-def test_ship_workflow_flows_resume_and_fail_fast_setup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    cfg = base_input(tmp_path, config={"allow_unattended_merge": True})["config"]
-
-    # 1. No-PR branch -> ship_pr opens PR -> pause -> fresh Engine resume + merge.
-    r_new = _init_worktree(tmp_path, "no-pr")
-    h_new = _commit(r_new, "a.py", "a = 1\n", "init")
-    gh_new = install_fake_gh(
-        tmp_path / "gh-new", monkeypatch, gh_pr_state(33, "", no_pr=True, checks=_CI_OK)
+def test_ship_resumes_after_opening_pr(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, head, gh, inputs = ship_fixture(
+        tmp_path,
+        monkeypatch,
+        "no-pr",
+        33,
+        config={"allow_unattended_merge": False},
+        no_pr=True,
+        checks=_CI_OK,
     )
 
     def _on_open_pr(ctx: FakeTurnContext) -> None:
         assert "existing PR" not in ctx.prompt
-        gh_new.sync_head(h_new)
+        gh.update(headRefOid=head, no_pr=False)
         assert not ctx.call_tool("check_done", {}).is_error
 
     p = AgentProfiles()
@@ -583,41 +575,32 @@ def test_ship_workflow_flows_resume_and_fail_fast_setup(
             for s in (p.fable_high, p.astra_high, p.neon_high)
         }
     )
-    al_new = fake_al(
-        make_coding_handler(r_new, gh=gh_new, overrides={"pr": _on_open_pr}), quota=no_simp
-    )
+    al = fake_al(coding_handler(gh=gh, pr=_on_open_pr), quota=no_simp)
     st_dir = tmp_path / "st-resume"
-    with Engine(state_dir=st_dir, agent_layer=al_new, workflows=WORKFLOWS) as eng:
-        raw_new = {
-            "checkout": r_new,
-            "difficulty": "high",
-            "orchestrator": p.opus_high.model_dump(),
-            "config": {**cfg, "allow_unattended_merge": False},
-        }
-        jid = eng.start("ship", raw_new).job_id
+    with Engine(state_dir=st_dir, agent_layer=al, workflows=WORKFLOWS) as eng:
+        inputs.update(difficulty="high", orchestrator=p.opus_high.model_dump())
+        jid = eng.start("ship", inputs).job_id
         pw = expect_wait(eng.run(jid), "ask_pr_decision", escalation=False)
-    with Engine(state_dir=st_dir, agent_layer=al_new, workflows=WORKFLOWS) as eng2:
+    with Engine(state_dir=st_dir, agent_layer=al, workflows=WORKFLOWS) as eng2:
         reply_choice(eng2, jid, pw, "merge")
         done = eng2.run(jid)
-        d1 = cast(dict[str, Any], done.state)
-        assert done.phase == "completed" and d1["pr"]["number"] == 33
-        assert d1["pr"]["attempts"][-1]["merge"]["status"] == "merged"
+        data = cast(dict[str, Any], done.state)
+        assert done.phase == "completed" and data["pr"]["number"] == 33
+        assert data["pr"]["attempts"][-1]["merge"]["status"] == "merged"
 
-    # 2. Explicit pr_number=55 on unpushed branch -> direct PR repair -> ship_pr (coder continuity).
-    r_rep = _init_worktree(tmp_path, "unpushed")
-    _commit(r_rep, "auth.py", "ok = 1\n", "Add auth fix")
-    gh_rep = install_fake_gh(
-        tmp_path / "gh-rep",
-        monkeypatch,
-        gh_pr_state(55, _git(r_rep, "rev-parse", "HEAD^"), checks=_CI_OK),
-    )
+
+def test_ship_unpushed_branch_keeps_coder_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, _, gh, inputs = ship_fixture(tmp_path, monkeypatch, "unpushed", 55, checks=_CI_OK)
+    gh.update(headRefOid=_git(repo, "rev-parse", "HEAD^"))
     ships = gates = 0
 
     def _rep_pr(ctx: FakeTurnContext) -> None:
         nonlocal ships
         ships += 1
         assert "existing PR #55" in ctx.prompt
-        gh_rep.sync_head(_git(r_rep, "rev-parse", "HEAD"))
+        gh.update(headRefOid=_git(repo, "rev-parse", "HEAD"))
         assert not ctx.call_tool("check_done", {}).is_error
 
     def _rep_gate(ctx: FakeTurnContext) -> None:
@@ -626,23 +609,18 @@ def test_ship_workflow_flows_resume_and_fail_fast_setup(
         assert prompt_templates.SHIP_DEFAULT_TASK in ctx.prompt
         gate_tool(ctx, "request_changes" if gates == 1 else "merge", f"g{gates}")
 
-    al_rep = fake_al(
-        make_coding_handler(
-            r_rep,
-            gh=gh_rep,
-            commit_file="auth.py",
-            overrides={"pr": _rep_pr, "submit_gate_decision": _rep_gate},
-        )
+    al = fake_al(
+        coding_handler(gh=gh, commit_file="auth.py", pr=_rep_pr, submit_gate_decision=_rep_gate)
     )
-    with Engine(state_dir=tmp_path / "st-rep", agent_layer=al_rep, workflows=WORKFLOWS) as eng:
-        jid2 = eng.start(
-            "ship", {"checkout": r_rep, "difficulty": "low", "pr_number": 55, "config": cfg}
-        ).job_id
-        d2 = cast(dict[str, Any], eng.run(jid2).state)
-        assert ships == gates == 2 and d2["pr"]["number"] == 55 and len(d2["pr"]["attempts"]) == 2
-        assert d2["pr"]["attempts"][-1]["merge"]["status"] == "merged"
-        assert not (r_rep / ".agent-layer/cache/steward-engine" / str(jid2)).exists()
-        coder = [c for c in al_rep.calls if c.role == "coder"]
+    with Engine(state_dir=tmp_path / "st-rep", agent_layer=al, workflows=WORKFLOWS) as eng:
+        jid = eng.start("ship", {**inputs, "pr_number": 55}).job_id
+        data = cast(dict[str, Any], eng.run(jid).state)
+        assert (
+            ships == gates == 2 and data["pr"]["number"] == 55 and len(data["pr"]["attempts"]) == 2
+        )
+        assert data["pr"]["attempts"][-1]["merge"]["status"] == "merged"
+        assert not (repo / ".agent-layer/cache/steward-engine" / str(jid)).exists()
+        coder = [c for c in al.calls if c.role == "coder"]
         assert len({c.handle for c in coder}) == 1 and [c.is_continue for c in coder] == [
             False,
             True,
@@ -654,64 +632,63 @@ def test_ship_workflow_flows_resume_and_fail_fast_setup(
             "pr",
         ]
 
-    # 3. Existing open PR at HEAD -> skips ship_pr, syncs before inspect & mirror writes.
-    r_open, _, gh_open, ship_open = ship_fixture(
-        tmp_path, monkeypatch, "open-pr", 77, checks=_CI_OK
-    )
-    al_skip = fake_al(make_coding_handler(r_open, gh=gh_open))
+
+def test_ship_open_pr_syncs_before_inspection_and_mirror_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, _, gh, inputs = ship_fixture(tmp_path, monkeypatch, "open-pr", 77, checks=_CI_OK)
+    al = fake_al(coding_handler(gh=gh))
     write_artifact, mirrored = coding_ship.atomic_write_text, []
 
     def _inspect_synced(path: Path) -> Any:
-        assert al_skip.synced_workdirs == [path] == [r_open]
+        assert al.synced_workdirs == [path] == [repo]
         return fake_inspect()
 
     def _write_after_sync(path: Path, text: str, *, mode: int | None = None) -> None:
-        if path.is_relative_to(r_open):
-            assert al_skip.synced_workdirs == [r_open]
+        if path.is_relative_to(repo):
+            assert al.synced_workdirs == [repo]
             mirrored.append(path)
         write_artifact(path, text, mode=mode)
 
-    monkeypatch.setattr(al_skip, "inspect_config", _inspect_synced)
+    monkeypatch.setattr(al, "inspect_config", _inspect_synced)
     monkeypatch.setattr(coding_ship, "atomic_write_text", _write_after_sync)
-    with Engine(state_dir=tmp_path / "st-open", agent_layer=al_skip, workflows=WORKFLOWS) as eng:
-        st3 = eng.run(eng.start("ship", ship_open).job_id)
-        d3 = cast(dict[str, Any], st3.state)
-        assert st3.phase == "completed" and mirrored and "coordination" not in d3
-        assert [c.role for c in al_skip.calls] == ["orchestrator", "retrospective", "retrospective"]
-        r3 = ShipState.model_validate(d3)
-        assert r3.task_text is None and task_summary(r3) == prompt_templates.SHIP_DEFAULT_TASK
-
-    # 4. Fail-fast setup rejections (0 agent calls).
-    r_fail = _init_worktree(tmp_path, "fail-fast")
-    h_fail = _commit(r_fail, "x.py", "x = 1\n", "c")
-    al_none = fake_al(lambda _c: pytest.fail("agent must not run"))
-    gh_fail = install_fake_gh(tmp_path / "gh-fail", monkeypatch, gh_pr_state(99, h_fail))
-    for name, extra, pr_num, exc_cls, pat in (
-        ("err", {"gh_error": "auth"}, None, GitHubError, "auth"),
-        ("closed", {"state": "CLOSED"}, 99, ValueError, "expected OPEN"),
-        ("branch", {"headRefName": "other"}, 99, ValueError, "branch"),
-    ):
-        gh_fail.write(gh_pr_state(99, h_fail, **extra))
-        raw = {
-            "checkout": r_fail,
-            "difficulty": "low",
-            "config": cfg,
-            **({"pr_number": pr_num} if pr_num else {}),
-        }
-        with Engine(
-            state_dir=tmp_path / f"st-{name}", agent_layer=al_none, workflows=WORKFLOWS
-        ) as eng:
-            run_error(eng, "ship", raw, exc_cls, pat)
-    _git(r_fail, "checkout", "--detach", "HEAD")
-    with Engine(state_dir=tmp_path / "st-detach", agent_layer=al_none, workflows=WORKFLOWS) as eng:
-        run_error(
-            eng,
-            "ship",
-            {"checkout": r_fail, "difficulty": "low", "config": cfg},
-            ValueError,
-            "detached HEAD",
+    with Engine(state_dir=tmp_path / "st-open", agent_layer=al, workflows=WORKFLOWS) as eng:
+        done = eng.run(eng.start("ship", inputs).job_id)
+        data = cast(dict[str, Any], done.state)
+        assert done.phase == "completed" and mirrored and "coordination" not in data
+        assert (
+            data["pr"]["number"] == 77 and data["pr"]["attempts"][0]["merge"]["status"] == "merged"
         )
-    assert not al_none.calls
+        assert [c.role for c in al.calls] == ["orchestrator", "retrospective", "retrospective"]
+        state = ShipState.model_validate(data)
+        assert state.task_text is None and task_summary(state) == prompt_templates.SHIP_DEFAULT_TASK
+
+
+@pytest.mark.parametrize(
+    ("pr", "extra", "error", "pattern"),
+    [
+        (None, {"gh_error": "auth"}, GitHubError, "auth"),
+        (99, {"state": "CLOSED"}, ValueError, "expected OPEN"),
+        (99, {"headRefName": "other"}, ValueError, "branch"),
+        (None, None, ValueError, "detached HEAD"),
+    ],
+    ids=["auth", "closed", "wrong-branch", "detached"],
+)
+def test_ship_setup_fails_before_dispatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pr: int | None,
+    extra: dict[str, Any] | None,
+    error: type[Exception],
+    pattern: str,
+) -> None:
+    repo, _, _, inputs = ship_fixture(tmp_path, monkeypatch, "fail-fast", 99, **(extra or {}))
+    if extra is None:
+        _git(repo, "checkout", "--detach", "HEAD")
+    al = fake_al(lambda _c: pytest.fail("agent must not run"))
+    with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=WORKFLOWS) as eng:
+        run_error(eng, "ship", {**inputs, "pr_number": pr}, error, pattern)
+    assert not al.calls
 
 
 def test_ship_merge_after_merging_main_and_empty_feedback_summaries(
@@ -730,9 +707,7 @@ def test_ship_merge_after_merging_main_and_empty_feedback_summaries(
         assert not ctx.call_tool("submit_pr_resolution", {"responses": []}).is_error
 
     gates = ("request_changes", "request_changes", "merge")
-    handler = make_coding_handler(
-        repo, gh=gh, gates=gates, overrides={"submit_pr_resolution": _on_resolve}
-    )
+    handler = coding_handler(gh=gh, gates=gates, submit_pr_resolution=_on_resolve)
     with coding_engine(tmp_path, "merge-main", handler) as eng:
         jid = eng.start("ship", ship_in).job_id
         assert eng.run(jid).phase == "completed"
@@ -754,7 +729,7 @@ def test_merge_gate_repair_refreshes_late_feedback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, decision: str, late_comment: bool
 ) -> None:
     blocked = decision == "merge"
-    repo, _, gh, ship_in = ship_fixture(
+    _, _, gh, ship_in = ship_fixture(
         tmp_path,
         monkeypatch,
         "late-feedback",
@@ -783,9 +758,7 @@ def test_merge_gate_repair_refreshes_late_feedback(
             "submit_pr_resolution", {"responses": [pr_resp("thread-101")]}
         ).is_error
 
-    handler = make_coding_handler(
-        repo, gh=gh, overrides={"submit_gate_decision": gate, "submit_pr_resolution": resolve}
-    )
+    handler = coding_handler(gh=gh, submit_gate_decision=gate, submit_pr_resolution=resolve)
     with coding_engine(tmp_path, "late", handler) as eng:
         result = eng.run(eng.start("ship", ship_in).job_id)
         state = ShipState.model_validate(result.state)
@@ -797,9 +770,7 @@ def test_merge_gate_repair_refreshes_late_feedback(
         assert bool(state.posted_pr_replies) == late_comment
 
 
-def test_pr_feedback_end_to_end_replies_deferrals_and_reply_only_escalation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_pr_feedback_replies_and_deferrals(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(retry, "interruptible_sleep", lambda _d, _s=None: None)
     feedback = "guard zero\n\n```python\ndef first():\n    pass\n\n\ndef second():\n    pass\n```"
     indented_code = "      pass\n\n\n  def second():"
@@ -859,11 +830,7 @@ def test_pr_feedback_end_to_end_replies_deferrals_and_reply_only_escalation(
         assert not ctx.call_tool("submit_pr_resolution", {"responses": resps}).is_error
 
     al = fake_al(
-        make_coding_handler(
-            repo,
-            gh=gh,
-            overrides={"submit_gate_decision": _on_gate, "submit_pr_resolution": _on_resolve},
-        )
+        coding_handler(gh=gh, submit_gate_decision=_on_gate, submit_pr_resolution=_on_resolve)
     )
     with Engine(state_dir=tmp_path / "st-e2e", agent_layer=al, workflows=WORKFLOWS) as eng:
         jid = eng.start("ship", ship_in).job_id
@@ -874,7 +841,11 @@ def test_pr_feedback_end_to_end_replies_deferrals_and_reply_only_escalation(
             "submit_pr_resolution"
         ]
 
-        gh.append_thread_reply(101, gh_tcomment(102, "actually required now", ts="2026T05Z"))
+        live = gh.read()
+        live["review_threads"][0]["comments"]["nodes"].append(
+            gh_tcomment(102, "actually required now", ts="2026T05Z")
+        )
+        gh.write(live)
         reply_choice(eng, jid, w1, "merge")
         w2 = expect_wait(eng.run(jid), "ask_pr_decision")
         assert not any(d.label.startswith("Deferred") for d in w2.wait.details)
@@ -911,7 +882,10 @@ def test_pr_feedback_end_to_end_replies_deferrals_and_reply_only_escalation(
         assert ws.pr_comments == PrCommentCounts(total=2, fixed=1, disagreed=1)
         assert ws.final_diff == DiffStats(files=1, added=1, deleted=1)
         d = node_summaries(eng, jid)
-        assert (d["resolve_ship_setup"][0].summary or "").endswith("Auto-merge: on · PR #51")
+        assert d["resolve_ship_setup"][0].summary in (
+            "Orchestrator: gemini-4-neon-high · Auto-merge: on · PR #51",
+            "Orchestrator: gpt-6.3-astra high · Auto-merge: on · PR #51",
+        )
         assert [s.summary for s in d["check_readiness"]] == [
             "**Ready** · 2 open comments",
             "**Ready**",
@@ -947,7 +921,10 @@ def test_pr_feedback_end_to_end_replies_deferrals_and_reply_only_escalation(
             waits.Link(url=AnyHttpUrl("https://example.test/pr/51"), label="PR #51"),
         )
 
-    # Reply-only escalation expires fix note; new thread fixed at HEAD skips ship_pr.
+
+def test_reply_only_escalation_expires_fix_note_and_skips_ship(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     r_esc, esc_head, gh_esc, ship_esc = ship_fixture(
         tmp_path,
         monkeypatch,
@@ -976,11 +953,10 @@ def test_pr_feedback_end_to_end_replies_deferrals_and_reply_only_escalation(
             resps = [pr_resp("comment-99", "deferred", "skip"), pr_resp("thread-31")]
         assert not ctx.call_tool("submit_pr_resolution", {"responses": resps}).is_error
 
-    h_esc = make_coding_handler(
-        r_esc,
+    h_esc = coding_handler(
         gh=gh_esc,
         gates=("escalate", "request_changes", "merge"),
-        overrides={"submit_pr_resolution": _on_reply_esc_resolve},
+        submit_pr_resolution=_on_reply_esc_resolve,
     )
     with coding_engine(tmp_path, "reply-esc", h_esc) as eng:
         jid = eng.start("ship", ship_esc).job_id
@@ -1001,10 +977,10 @@ def test_pr_feedback_end_to_end_replies_deferrals_and_reply_only_escalation(
         assert rep["body"].startswith(f"Fixed in {esc_head}.\n\n<!-- castle-steward-reply:")
 
 
-def test_pr_decision_merge_certifies_snapshot_and_handles_pending_timeout(
+def test_pr_decision_rechecks_and_certifies_snapshot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repo, _, gh, inputs = ship_fixture(
+    _, _, gh, inputs = ship_fixture(
         tmp_path,
         monkeypatch,
         "merge-cert",
@@ -1014,7 +990,7 @@ def test_pr_decision_merge_certifies_snapshot_and_handles_pending_timeout(
         title="Fix header",
     )
     gates = (("request_changes", "g1"), ("request_changes", "g2"), ("merge", "g3"))
-    with coding_engine(tmp_path, "recheck", make_coding_handler(repo, gh=gh, gates=gates)) as eng:
+    with coding_engine(tmp_path, "recheck", coding_handler(gh=gh, gates=gates)) as eng:
         jid = eng.start("ship", {**inputs, "pr_number": 55}).job_id
         w1 = expect_wait(eng.run(jid), "ask_pr_decision", escalation=True)
         assert isinstance(w1.wait, waits.QuestionsWait)
@@ -1036,65 +1012,71 @@ def test_pr_decision_merge_certifies_snapshot_and_handles_pending_timeout(
         w3 = expect_wait(eng.run(jid), "ask_pr_decision", escalation=False)
         assert isinstance(w3.wait, waits.QuestionsWait)
         assert w3.wait.badge == waits.WaitBadge(label="Ready to Merge", tone="ready")
+        assert w3.wait.questions[0].options[0].label == "Approve & merge PR"
         assert w3.wait.questions[0].options[1].note is waits.NotePolicy.REQUIRED
         with pytest.raises(ValueError, match="note"):
             reply_choice(eng, jid, w3, "fix")
         reply_choice(eng, jid, w3, "merge")
         assert eng.run(jid).phase == "completed" and gh.read()["state"] == "MERGED"
 
-    # Pending timeout routes to ask_ci_wait; new comment voids certification.
-    cfg2 = {
+
+def test_pending_timeout_and_new_comment_voids_certification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = {
         "allow_unattended_merge": False,
         "max_auto_resolutions": 0,
         "readiness_timeout_seconds": 0.0,
     }
-    repo2, head2, gh_p, in2 = ship_fixture(
-        tmp_path, monkeypatch, "pending-wait", 56, config=cfg2, pending_views=2
+    _, _, gh, inputs = ship_fixture(
+        tmp_path, monkeypatch, "pending-wait", 56, config=config, pending_views=2
     )
     gate_ctxs: list[str] = []
 
-    def _on_gate2(ctx: FakeTurnContext) -> None:
+    def gate(ctx: FakeTurnContext) -> None:
         gate_ctxs.append(ctx_doc(ctx.workdir, ctx.prompt))
         gate_tool(ctx)
 
-    h2 = make_coding_handler(repo2, gh=gh_p, overrides={"submit_gate_decision": _on_gate2})
-    with coding_engine(tmp_path, "pending", h2) as eng2:
-        jid2 = eng2.start("ship", {**in2, "pr_number": 56}).job_id
-        wp = expect_wait(eng2.run(jid2), "ask_ci_wait")
+    handler = coding_handler(gh=gh, submit_gate_decision=gate)
+    with coding_engine(tmp_path, "pending", handler) as eng:
+        jid = eng.start("ship", {**inputs, "pr_number": 56}).job_id
+        wp = expect_wait(eng.run(jid), "ask_ci_wait")
         assert isinstance(wp.wait, waits.QuestionsWait) and not gate_ctxs
         assert [o.id for o in wp.wait.questions[0].options] == ["wait", "fix", "stop"]
         assert wp.wait.questions[0].options[0].label == "Recheck PR status"
         assert wp.wait.questions[0].options[1].label == "Send back to the coding agent (1 turn)"
         assert wp.wait.context and "merge gate" in wp.wait.context
-        gh_p.update(pending_views=0)
-        reply_choice(eng2, jid2, wp, "wait")
-        wp2 = expect_wait(eng2.run(jid2), "ask_pr_decision")
+        gh.update(pending_views=0)
+        reply_choice(eng, jid, wp, "wait")
+        wp2 = expect_wait(eng.run(jid), "ask_pr_decision")
         assert len(gate_ctxs) == 1 and "Human PR Decision History" not in gate_ctxs[0]
-        gh_p.update(review_threads=[gh_thread(gh_tcomment(701, "new blocker"))])
-        reply_choice(eng2, jid2, wp2, "merge")
-        wp3 = expect_wait(eng2.run(jid2), "ask_pr_decision")
+        gh.update(review_threads=[gh_thread(gh_tcomment(701, "new blocker"))])
+        reply_choice(eng, jid, wp2, "merge")
+        wp3 = expect_wait(eng.run(jid), "ask_pr_decision")
         assert len(gate_ctxs) == 2
-        reply_choice(eng2, jid2, wp3, "merge")
-        assert eng2.run(jid2).phase == "completed" and len(gate_ctxs) == 2
-        assert gh_p.read()["state"] == "MERGED"
+        reply_choice(eng, jid, wp3, "merge")
+        assert eng.run(jid).phase == "completed" and len(gate_ctxs) == 2
+        assert gh.read()["state"] == "MERGED"
 
-    # Un-gated MERGE decision cannot certify merge; gated MERGE survives a WAIT recheck.
-    snap = make_readiness(58, head2)
+
+def test_merge_certification_requires_verdict_and_survives_wait(tmp_path: Path) -> None:
+    head = "a" * 40
+    snap = make_readiness(58, head)
     dec_m = PrDecisionRecord(
-        revision=0, head_sha=head2, target=snap.target, fix_round=0, action=PrDecisionAction.MERGE
+        revision=0, head_sha=head, target=snap.target, fix_round=0, action=PrDecisionAction.MERGE
     )
     ungated = ShipState(
-        input=ShipInput(checkout=repo2, difficulty="low", pr_number=58),
-        pr=PullRequest(number=58, attempts=(PrAttempt(head_sha=head2, readiness=snap),)),
+        input=ShipInput(checkout=tmp_path, difficulty="low", pr_number=58),
+        pr=PullRequest(number=58, attempts=(PrAttempt(head_sha=head, readiness=snap),)),
         pr_decisions=[dec_m],
     )
     assert not ungated.merge_certified_for_current_snapshot()
     dec_w = dec_m.model_copy(update={"action": PrDecisionAction.WAIT})
-    att_ok = PrAttempt(head_sha=head2, verdict=MergeGateDecision(decision="merge", reason="ok"))
+    att_ok = PrAttempt(head_sha=head, verdict=MergeGateDecision(decision="merge", reason="ok"))
     gated = ungated.model_copy(
         update={
             "pr": PullRequest(
-                number=58, attempts=(att_ok, PrAttempt(head_sha=head2, readiness=snap))
+                number=58, attempts=(att_ok, PrAttempt(head_sha=head, readiness=snap))
             ),
             "pr_decisions": [dec_m, dec_w],
         }
@@ -1142,11 +1124,9 @@ def test_pr_retrospective_skill_validation_and_best_effort_execution(
     def _run_retro(
         name: str, num: int, on_retro: Any = None, **al_kw: Any
     ) -> tuple[Any, list[Any], list[Any], dict[str, Any]]:
-        repo, _, gh, ship_in = ship_fixture(tmp_path, monkeypatch, name, num)
-        overrides = {"submit_pr_retrospective": on_retro} if on_retro else None
-        with coding_engine(
-            tmp_path, name, make_coding_handler(repo, gh=gh, overrides=overrides), **al_kw
-        ) as eng:
+        _, _, gh, ship_in = ship_fixture(tmp_path, monkeypatch, name, num)
+        handler = coding_handler(gh=gh, submit_pr_retrospective=on_retro or submit_retro)
+        with coding_engine(tmp_path, name, handler, **al_kw) as eng:
             jid = eng.start("ship", ship_in).job_id
             done = eng.run(jid)
             assert done.phase == "completed" and "cleanup" in node_summaries(eng, jid)
@@ -1433,12 +1413,12 @@ def test_ship_registration_and_idle_pending_status_settle_to_merge(
         "readiness_poll_seconds": 10.0,
         "readiness_timeout_seconds": 1800.0,
     }
-    repo, _, gh, inputs = ship_fixture(
+    _, _, gh, inputs = ship_fixture(
         tmp_path, monkeypatch, "reg-flow", 44, config=cfg, check_suites=[gh_suite("Silent App")]
     )
     delays = fake_polling_clock(monkeypatch)
     with coding_engine(
-        tmp_path, "reg-flow", make_coding_handler(repo, gh=gh, gates=("request_changes", "merge"))
+        tmp_path, "reg-flow", coding_handler(gh=gh, gates=("request_changes", "merge"))
     ) as eng:
         jid = eng.start("ship", inputs).job_id
         w = expect_wait(eng.run(jid), "ask_pr_decision")
@@ -1453,7 +1433,7 @@ def test_ship_registration_and_idle_pending_status_settle_to_merge(
         "readiness_poll_seconds": 90.0,
         "readiness_timeout_seconds": 1800.0,
     }
-    repo2, head2, gh2, in2 = ship_fixture(
+    _, head2, gh2, in2 = ship_fixture(
         tmp_path,
         monkeypatch,
         "idle-status",
@@ -1474,11 +1454,7 @@ def test_ship_registration_and_idle_pending_status_settle_to_merge(
         gh2.write(gh_pr_state(61, head2, mergeStateStatus="CLEAN", checks=ok))
         ctx.call_tool("submit_pr_resolution", {"responses": []})
 
-    h2 = make_coding_handler(
-        repo2,
-        gh=gh2,
-        overrides={"submit_gate_decision": _idle_gate, "submit_pr_resolution": _idle_resolve},
-    )
+    h2 = coding_handler(gh=gh2, submit_gate_decision=_idle_gate, submit_pr_resolution=_idle_resolve)
     with coding_engine(tmp_path, "idle", h2) as eng2:
         assert eng2.run(eng2.start("ship", {**in2, "pr_number": 61}).job_id).phase == "completed"
     assert sum(delays) == 60 and gh2.read()["state"] == "MERGED"
@@ -1492,7 +1468,7 @@ def test_fresh_snapshot_before_ask_pr_decision(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     cfg = {"allow_unattended_merge": False, "max_auto_resolutions": 1, "max_readiness_retries": 1}
-    repo, _, gh, inputs = ship_fixture(tmp_path, monkeypatch, case, 45, config=cfg)
+    _, _, gh, inputs = ship_fixture(tmp_path, monkeypatch, case, 45, config=cfg)
     gates = 0
 
     def gate(ctx: FakeTurnContext) -> None:
@@ -1513,13 +1489,12 @@ def test_fresh_snapshot_before_ask_pr_decision(
         gate_tool(ctx, "request_human_approval" if case == "approval_pending" else "merge")
 
     reply = {"responses": [pr_resp("thread-901", "disagreed", "ok")]}
-    overrides = {
-        "submit_gate_decision": gate,
-        "submit_pr_resolution": lambda c: c.call_tool("submit_pr_resolution", reply),
-    }
-    with coding_engine(
-        tmp_path, case, make_coding_handler(repo, gh=gh, overrides=overrides)
-    ) as eng:
+    handler = coding_handler(
+        gh=gh,
+        submit_gate_decision=gate,
+        submit_pr_resolution=lambda c: c.call_tool("submit_pr_resolution", reply),
+    )
+    with coding_engine(tmp_path, case, handler) as eng:
         paused = eng.run(eng.start("ship", inputs).job_id)
     expect_wait(paused, "ask_pr_decision", escalation=case == "retry_limit")
     assert gates == 2
@@ -1535,7 +1510,7 @@ def test_human_approval_verdict_on_blocked_pr_reaches_human(
 ) -> None:
     failed = [{"name": "external", "status": "COMPLETED", "conclusion": "FAILURE"}]
     threads = [gh_thread(gh_tcomment(901, "why?"))]
-    repo, _, gh, inputs = ship_fixture(
+    _, _, gh, inputs = ship_fixture(
         tmp_path,
         monkeypatch,
         case,
@@ -1559,10 +1534,8 @@ def test_human_approval_verdict_on_blocked_pr_reaches_human(
         req = cast(list[str], ctx.active_turn.context["required_comment_ids"])
         ctx.call_tool("submit_pr_resolution", {"responses": [pr_resp(i) for i in req]})
 
-    overrides = {"submit_gate_decision": gate, "submit_pr_resolution": resolve}
-    with coding_engine(
-        tmp_path, case, make_coding_handler(repo, gh=gh, overrides=overrides)
-    ) as eng:
+    handler = coding_handler(gh=gh, submit_gate_decision=gate, submit_pr_resolution=resolve)
+    with coding_engine(tmp_path, case, handler) as eng:
         jid = eng.start("ship", inputs).job_id
         paused = eng.run(jid)
         pending = expect_wait(paused, "ask_pr_decision")

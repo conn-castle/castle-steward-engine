@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import quote
@@ -22,8 +23,8 @@ from pydantic import (
     field_validator,
 )
 
-from castle_steward_coding import git_ops
-from castle_steward_engine import NonBlankStr, TransientExternalError, retry
+from castle_steward_coding._git_cli import GitHubError, run_once
+from castle_steward_engine import NonBlankStr, retry
 
 logger = logging.getLogger(__name__)
 
@@ -56,14 +57,6 @@ _PR_THREADS_QUERY = """query($owner: String!, $repo: String!, $pr: Int!, $endCur
     }
   }
 }"""
-
-
-class GitHubError(RuntimeError):
-    """Raised when a `gh` CLI or GitHub API operation fails unexpectedly."""
-
-
-class TransientGitHubError(GitHubError, TransientExternalError):
-    """A temporary failure contacting GitHub."""
 
 
 def _coerce_positive_int(raw: Any) -> int:
@@ -270,50 +263,14 @@ _REST_REPLY_PAGES_ADAPTER = TypeAdapter(tuple[tuple[RestReply, ...], ...])
 _CHECK_SUITES_PAGES_ADAPTER = TypeAdapter(tuple[CheckSuitesPage, ...])
 
 
-def _parse_model[M: BaseModel](stdout: str, model: type[M], context: str) -> M:
+def _parse_json[T](stdout: str, validate: Callable[[str], T], context: str) -> T:
     try:
-        return model.model_validate_json(stdout)
+        return validate(stdout)
     except ValidationError as exc:
         raise GitHubError(f"Invalid JSON from {context}: {exc}") from exc
 
 
-def _parse_json[T](stdout: str, adapter: TypeAdapter[T], context: str) -> T:
-    try:
-        return adapter.validate_json(stdout)
-    except ValidationError as exc:
-        raise GitHubError(f"Invalid JSON from {context}: {exc}") from exc
-
-
-def run_gh_once(checkout: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    """Run one `gh` invocation with active deadline clamping and transient error detection."""
-    # Use the operation name in errors without including request bodies or remote arguments.
-    label = " ".join(("gh", *args[: 2 if args[0] != "api" else 1]))
-    timeout = retry.remaining_seconds(git_ops.COMMAND_TIMEOUT_SECONDS)
-    try:
-        proc = subprocess.run(
-            ["gh", *args],
-            cwd=str(checkout),
-            env=git_ops.scrubbed_git_env(),
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=timeout,
-        )
-    except FileNotFoundError as exc:
-        raise GitHubError(f"gh executable or working directory missing for {label}") from exc
-    except subprocess.TimeoutExpired as exc:
-        raise TransientGitHubError(f"{label} timed out in {checkout} after {timeout:g}s") from exc
-    if proc.returncode:
-        # A failed check can return JSON on stdout. Only stderr carries transport diagnostics.
-        transient = git_ops.is_transient_cli_failure(proc.stderr.strip())
-        if check or transient:
-            detail = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
-            error = TransientGitHubError if transient else GitHubError
-            raise error(f"{label} failed in {checkout}: {detail}")
-    return proc
-
-
-def run_gh(
+def _run_gh(
     checkout: Path,
     *args: str,
     check: bool = True,
@@ -322,7 +279,7 @@ def run_gh(
     """Run `gh` with interruptible backoff on transient transport/API errors."""
     return retry.retry_external(
         "gh api" if args[0] == "api" else f"gh {args[0]} {args[1]}",
-        lambda: run_gh_once(checkout, *args, check=check),
+        lambda: run_once(checkout, "gh", *args, check=check),
         attempts=attempts,
     )
 
@@ -331,8 +288,8 @@ def _fetch_rest_pages[T](
     checkout: Path, endpoint: str, adapter: TypeAdapter[tuple[tuple[T, ...], ...]]
 ) -> list[T]:
     """Fetch and flatten paginated GitHub REST JSON array pages."""
-    proc = run_gh(checkout, "api", "--paginate", "--slurp", endpoint)
-    pages = _parse_json(proc.stdout, adapter, f"gh api {endpoint}")
+    proc = _run_gh(checkout, "api", "--paginate", "--slurp", endpoint)
+    pages = _parse_json(proc.stdout, adapter.validate_json, f"gh api {endpoint}")
     return [item for page in pages for item in page]
 
 
@@ -343,14 +300,14 @@ def view_pr(
     if pr_number is not None:
         args.append(str(pr_number))
     args.extend(["--json", _PR_VIEW_FIELDS])
-    return _parse_model(
-        run_gh(checkout, *args, attempts=attempts).stdout,
-        PrView,
+    return _parse_json(
+        _run_gh(checkout, *args, attempts=attempts).stdout,
+        PrView.model_validate_json,
         f"gh {' '.join(args)} in {checkout}",
     )
 
 
-def list_open_prs(checkout: Path, head_branch: str, *, limit: int = 2) -> tuple[PrView, ...]:
+def list_open_prs(checkout: Path, head_branch: str) -> tuple[PrView, ...]:
     args = (
         "pr",
         "list",
@@ -359,20 +316,20 @@ def list_open_prs(checkout: Path, head_branch: str, *, limit: int = 2) -> tuple[
         "--state",
         "open",
         "--limit",
-        str(limit),
+        "2",
         "--json",
         _PR_VIEW_FIELDS,
     )
     return _parse_json(
-        run_gh(checkout, *args).stdout,
-        _PR_LIST_ADAPTER,
+        _run_gh(checkout, *args).stdout,
+        _PR_LIST_ADAPTER.validate_json,
         f"gh {' '.join(args)} in {checkout}",
     )
 
 
 def fetch_required_checks(checkout: Path, pr_number: int) -> tuple[RequiredCheck, ...] | None:
     """Fetch required PR checks via `gh pr checks --required`, or None if unavailable."""
-    proc = run_gh(
+    proc = _run_gh(
         checkout,
         "pr",
         "checks",
@@ -384,20 +341,23 @@ def fetch_required_checks(checkout: Path, pr_number: int) -> tuple[RequiredCheck
     )
     if proc.returncode != 0:
         return None
-    return _parse_json(proc.stdout, _REQUIRED_CHECKS_ADAPTER, "gh pr checks --required") or None
+    return (
+        _parse_json(proc.stdout, _REQUIRED_CHECKS_ADAPTER.validate_json, "gh pr checks --required")
+        or None
+    )
 
 
 def fetch_check_suites(checkout: Path, head_sha: str) -> tuple[CheckSuite, ...]:
     """Fetch commit check suites; warn and return empty on non-transient API errors."""
     endpoint = f"repos/{{owner}}/{{repo}}/commits/{quote(head_sha, safe='')}/check-suites"
-    proc = run_gh(checkout, "api", "--paginate", "--slurp", endpoint, check=False)
+    proc = _run_gh(checkout, "api", "--paginate", "--slurp", endpoint, check=False)
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
-        logger.warning(
-            "Could not query check suites for %s: %s", git_ops.short_sha(head_sha), detail
-        )
+        logger.warning("Could not query check suites for %s: %s", head_sha[:12], detail)
         return ()
-    pages = _parse_json(proc.stdout, _CHECK_SUITES_PAGES_ADAPTER, f"gh api {endpoint}")
+    pages = _parse_json(
+        proc.stdout, _CHECK_SUITES_PAGES_ADAPTER.validate_json, f"gh api {endpoint}"
+    )
     return tuple(suite for page in pages for suite in page.check_suites)
 
 
@@ -406,7 +366,7 @@ def compare_commits(checkout: Path, head_sha: str, base_branch: str) -> CompareP
     encoded_base = quote(base_branch, safe="")
     try:
         with retry.scope(timeout=_COMPARE_TIMEOUT_SECONDS):
-            proc = run_gh(
+            proc = _run_gh(
                 checkout,
                 "api",
                 f"repos/{{owner}}/{{repo}}/compare/{head_sha}...{encoded_base}",
@@ -432,8 +392,9 @@ def compare_commits(checkout: Path, head_sha: str, base_branch: str) -> CompareP
 
 def update_pr_branch_once(checkout: Path, pr_number: int, *, expected_head_sha: str) -> None:
     """Issue one unretried GitHub update-branch PUT (callers reconcile asynchronously)."""
-    run_gh_once(
+    run_once(
         checkout,
+        "gh",
         "api",
         f"repos/{{owner}}/{{repo}}/pulls/{pr_number}/update-branch",
         "--method",
@@ -444,7 +405,7 @@ def update_pr_branch_once(checkout: Path, pr_number: int, *, expected_head_sha: 
 
 
 def fetch_review_thread_pages(checkout: Path, pr_number: int) -> tuple[GraphQlPage, ...]:
-    proc = run_gh(
+    proc = _run_gh(
         checkout,
         "api",
         "--paginate",
@@ -459,7 +420,7 @@ def fetch_review_thread_pages(checkout: Path, pr_number: int) -> tuple[GraphQlPa
         "-f",
         f"query={_PR_THREADS_QUERY}",
     )
-    return _parse_json(proc.stdout, _GRAPHQL_PAGES_ADAPTER, "gh api graphql")
+    return _parse_json(proc.stdout, _GRAPHQL_PAGES_ADAPTER.validate_json, "gh api graphql")
 
 
 def fetch_pr_reviews(checkout: Path, pr_number: int) -> list[RestReview]:
@@ -488,7 +449,9 @@ def fetch_comment_replies(checkout: Path, pr_number: int, *, is_thread: bool) ->
 
 
 def fetch_viewer_login(checkout: Path) -> str:
-    viewer = _parse_model(run_gh(checkout, "api", "user").stdout, Actor, "gh api user")
+    viewer = _parse_json(
+        _run_gh(checkout, "api", "user").stdout, Actor.model_validate_json, "gh api user"
+    )
     if not viewer.login:
         raise GitHubError("Could not identify the authenticated GitHub user")
     return viewer.login
@@ -506,25 +469,26 @@ def post_comment_once(
         endpoint = f"repos/{{owner}}/{{repo}}/pulls/{pr_number}/comments/{thread_root_id}/replies"
     else:
         endpoint = f"repos/{{owner}}/{{repo}}/issues/{pr_number}/comments"
-    proc = run_gh_once(checkout, "api", endpoint, "-f", f"body={body}")
-    return _parse_model(proc.stdout, ReplyPayload, f"gh api {endpoint} in {checkout}").id
+    proc = run_once(checkout, "gh", "api", endpoint, "-f", f"body={body}")
+    return _parse_json(
+        proc.stdout, ReplyPayload.model_validate_json, f"gh api {endpoint} in {checkout}"
+    ).id
 
 
 def view_repo_merge_methods(checkout: Path) -> RepoMergeMethods:
     args = ("repo", "view", "--json", _REPO_MERGE_FIELDS)
-    return _parse_model(
-        run_gh(checkout, *args).stdout,
-        RepoMergeMethods,
+    return _parse_json(
+        _run_gh(checkout, *args).stdout,
+        RepoMergeMethods.model_validate_json,
         f"gh {' '.join(args)} in {checkout}",
     )
 
 
-def merge_pr_once(
-    checkout: Path, pr_number: int, *, method: str, head_sha: str
-) -> subprocess.CompletedProcess[str]:
-    """Issue one unretried exact-head merge command without raising on non-transient rejection."""
-    return run_gh_once(
+def merge_pr_once(checkout: Path, pr_number: int, *, method: str, head_sha: str) -> str | None:
+    """Attempt one exact-head merge and return any non-transient rejection detail."""
+    proc = run_once(
         checkout,
+        "gh",
         "pr",
         "merge",
         str(pr_number),
@@ -533,12 +497,15 @@ def merge_pr_once(
         head_sha,
         check=False,
     )
+    if proc.returncode:
+        return (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
+    return None
 
 
 def fetch_pr_merge_details(checkout: Path, pr_number: int) -> PullRequestMergeDetails:
     endpoint = f"repos/{{owner}}/{{repo}}/pulls/{pr_number}"
-    return _parse_model(
-        run_gh(checkout, "api", endpoint).stdout,
-        PullRequestMergeDetails,
+    return _parse_json(
+        _run_gh(checkout, "api", endpoint).stdout,
+        PullRequestMergeDetails.model_validate_json,
         f"gh api {endpoint} in {checkout}",
     )

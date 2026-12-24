@@ -77,7 +77,7 @@ def current_deadline() -> float:
 
 def remaining_seconds(cap: float | None = None) -> float:
     """Return non-negative seconds remaining before the active retry deadline."""
-    remaining = max(0.0, _deadline.get() - time.monotonic())
+    remaining = max(0.0, current_deadline() - time.monotonic())
     return remaining if cap is None else min(cap, remaining)
 
 
@@ -89,7 +89,10 @@ def scope(
     deadline: float | None = None,
     timeout: float | None = None,
 ) -> Iterator[None]:
-    """Narrow retry stop checks, attempt caps, or deadlines for a block."""
+    """Scope retries to a stop callback, attempt cap, and monotonic deadline or timeout.
+
+    Nested scopes inherit the callback unless replaced and can only tighten limits.
+    """
     if deadline is not None and timeout is not None:
         raise ValueError("Pass either deadline or timeout, not both")
     if max_attempts is not None and max_attempts < 1:
@@ -102,7 +105,7 @@ def scope(
         if timeout is not None:
             deadline = time.monotonic() + timeout
         if deadline is not None:
-            stack.enter_context(_deadline.set(min(_deadline.get(), deadline)))
+            stack.enter_context(_deadline.set(min(current_deadline(), deadline)))
         yield
 
 
@@ -160,7 +163,7 @@ def retry_external[T](
                 pending_reconciliation = False
             return run()
         except TransientExternalError as exc:
-            remaining = _deadline.get() - time.monotonic()
+            remaining = remaining_seconds()
             if remaining <= 0:
                 raise
             if attempt == attempts:
@@ -174,7 +177,7 @@ def retry_external[T](
             wait = min(max(delay, exc.retry_after), remaining)
             _report_retry(job, operation, attempt + 1, wait)
             interruptible_sleep(wait, check_stop)
-            if time.monotonic() >= _deadline.get():
+            if time.monotonic() >= current_deadline():
                 raise
             delay = min(delay * 2, max_delay)
     raise ValueError("attempts must be positive")

@@ -8,17 +8,9 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from castle_steward_coding import (
-    git_ops,
-    github,
-    models,
-    prompts,
-    retrospective,
-    summaries,
-    tools,
-    worktree,
-)
+from castle_steward_coding import github, models, prompts, retrospective, summaries, tools, worktree
 from castle_steward_coding import waits as coding_waits
+from castle_steward_coding.git_ops import head_sha, is_ignored
 from castle_steward_coding.roles import (
     CODER,
     ORCHESTRATOR,
@@ -48,7 +40,7 @@ def artifact_mirror_rel_path(mirror_root: Path, job_id: UUID, name: str) -> Path
 
 
 def require_ignored_artifact_path(checkout: Path, mirror_root: Path, rel_path: Path) -> None:
-    if not git_ops.is_ignored(checkout, rel_path):
+    if not is_ignored(checkout, rel_path):
         raise ValueError(
             f"Artifact cache path {rel_path.as_posix()!r} is not gitignored in {checkout}; "
             f"ensure {mirror_root.as_posix()!r} is ignored by Git."
@@ -240,12 +232,9 @@ def _merge_in_turn(state: models.ShipStateBase, job: JobInfo, deadline: float) -
         )
         if isinstance(outcome, github.MergeResult):
             return {"pr": pr.update_current(merge=outcome)}
-        if isinstance(outcome, github.PrFeedbackChanged):
+        if isinstance(outcome, tuple):
             return _merge_blocked(
-                state,
-                pr,
-                ("PR feedback changed since readiness check",),
-                comments=outcome.comments,
+                state, pr, ("PR feedback changed since readiness check",), comments=outcome
             )
 
         moved = outcome.head_sha != pr.current.head_sha
@@ -458,7 +447,7 @@ def _resolve_pr_feedback_turn(state: models.ShipStateBase) -> Turn:
 def _on_pr_resolution(
     state: models.ShipStateBase, resp: tools.PrResolutionSubmission
 ) -> dict[str, Any]:
-    head = git_ops.head_sha(state.workdir)
+    head = head_sha(state.workdir)
     by_id = {c.id: c for c in state.pr_comments}
     statuses = [
         models.PrCommentStatus(

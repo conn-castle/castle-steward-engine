@@ -104,96 +104,65 @@ def test_store_never_imports_sqlite3() -> None:
 def test_coding_import_boundaries() -> None:
     import castle_steward_engine
 
-    engine_public = set(castle_steward_engine.__all__)
     coding_files = sorted(CODING_DIR.rglob("*.py"))
-    assert CODING_DIR / "git_ops.py" in coding_files
-    assert CODING_DIR / "github_client.py" in coding_files
-    assert CODING_DIR / "models.py" in coding_files
-    assert CODING_DIR / "routing.py" in coding_files
-    assert CODING_DIR / "tools.py" in coding_files
-    assert CODING_DIR / "waits.py" in coding_files
-    assert CODING_DIR / "prompt_templates.py" in coding_files
+    for module in (
+        "git_ops",
+        "github_client",
+        "models",
+        "routing",
+        "tools",
+        "waits",
+        "prompt_templates",
+    ):
+        assert CODING_DIR / f"{module}.py" in coding_files
     tpl_tree = ast.parse((CODING_DIR / "prompt_templates.py").read_text(encoding="utf-8"))
     for node in ast.walk(tpl_tree):
         assert not isinstance(
             node, (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
         ), f"prompt_templates.py must contain only pure text constants, found {type(node).__name__}"
     allowed = {"jinja2", "pydantic", "pydantic_settings", "castle_steward_coding"}
-    forbidden_siblings: dict[str, set[str]] = {
-        "git_ops.py": {"github_client", "github", "ship", "worktree"},
-        "github_client.py": {"github", "ship", "worktree"},
-        "ship.py": {"github_client"},
-        "review.py": {"github", "github_client"},
-        "tools.py": {"github", "github_client"},
-        "single_agent.py": {"github", "github_client"},
-    }
-    forbidden_stdlib: dict[str, set[str]] = {
-        "github.py": {"subprocess"},
+    git_layers = {"git_ops", "github_client", "github", "ship", "worktree"}
+    blocked = {
+        "_git_cli": git_layers,
+        "git_ops": git_layers - {"git_ops"},
+        "github_client": git_layers - {"github_client"},
+        "ship": {"github_client"},
+        **{name: {"github", "github_client"} for name in ("review", "tools", "single_agent")},
     }
     for path in coding_files:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        blocked = forbidden_siblings.get(path.name, set())
-        blocked_stdlib = forbidden_stdlib.get(path.name, set())
         engine_aliases: set[str] = set()
         for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    top = alias.name.split(".")[0]
-                    assert top not in {"langgraph", "sqlalchemy", "sqlmodel", "alembic"}, (
-                        f"{path} must not import {alias.name}"
-                    )
-                    assert top not in blocked_stdlib, f"{path.name} must not import {alias.name}"
-                    if top == "castle_steward_engine":
-                        assert alias.name == "castle_steward_engine", (
-                            f"{path} must import only top-level castle_steward_engine, "
-                            f"not {alias.name}"
-                        )
-                        engine_aliases.add(alias.asname or alias.name)
-                    else:
-                        assert top in STDLIB or top in allowed, (
-                            f"{path} unexpected import: {alias.name}"
-                        )
-            elif isinstance(node, ast.ImportFrom):
-                assert node.level <= 1, f"{path} has escaping relative import level={node.level}"
-                mod = node.module or ""
-                if node.level == 1:
-                    imported = {mod.split(".")[0]} if mod else {a.name for a in node.names}
-                    assert not (imported & blocked), (
-                        f"{path.name} must not import {sorted(imported & blocked)}"
-                    )
-                    continue
-                top = mod.split(".")[0]
-                assert top not in {"langgraph", "sqlalchemy", "sqlmodel", "alembic"}, (
-                    f"{path} must not import {mod}"
-                )
-                assert top not in blocked_stdlib, f"{path.name} must not import {mod}"
+            if not isinstance(node, (ast.Import, ast.ImportFrom)):
+                continue
+            for alias in node.names:
+                mod = alias.name
+                if isinstance(node, ast.ImportFrom):
+                    assert node.level <= 1, f"{path} has escaping relative import"
+                    mod = node.module or ""
+                    if node.level:
+                        mod = f"castle_steward_coding.{mod}"
+                top, _, sub = mod.partition(".")
                 if top == "castle_steward_engine":
-                    assert mod == "castle_steward_engine", (
-                        f"{path} must import only top-level castle_steward_engine, not {mod}"
-                    )
-                    for alias in node.names:
-                        assert not alias.name.startswith("_") and alias.name in engine_public, (
-                            f"{path} must import only public castle_steward_engine exports, "
-                            f"not {alias.name!r}"
-                        )
-                        engine_aliases.add(alias.asname or alias.name)
+                    assert not sub, f"{path} must import only top-level {top}, not {mod}"
+                    if isinstance(node, ast.ImportFrom):
+                        assert not alias.name.startswith("_"), (path, alias.name)
+                        assert alias.name in castle_steward_engine.__all__, (path, alias.name)
+                    engine_aliases.add(alias.asname or alias.name)
                 else:
                     assert top in STDLIB or top in allowed, f"{path} unexpected import: {mod}"
                     if top == "castle_steward_coding":
-                        parts = mod.split(".")
-                        imported = {parts[1]} if len(parts) > 1 else {a.name for a in node.names}
-                        assert not (imported & blocked), (
-                            f"{path.name} must not import {sorted(imported & blocked)}"
-                        )
-            elif (
+                        sibling = (sub or alias.name).split(".")[0]
+                        assert sibling not in blocked.get(path.stem, set()), (path, sibling)
+                    if path.stem == "github":
+                        assert top != "subprocess", path
+        for node in ast.walk(tree):
+            if (
                 isinstance(node, ast.Attribute)
                 and isinstance(node.value, ast.Name)
                 and node.value.id in engine_aliases
-                and node.attr.startswith("_")
             ):
-                raise AssertionError(
-                    f"{path} must not access private engine attribute {node.value.id}.{node.attr}"
-                )
+                assert not node.attr.startswith("_"), (path, ast.unparse(node))
 
 
 def test_prompt_template_context_matches_render_calls() -> None:

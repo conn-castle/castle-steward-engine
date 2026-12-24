@@ -8,7 +8,35 @@ from pathlib import Path
 from typing import Any
 
 
-def _save(sf: Path, data: dict[str, Any]) -> None:
+def gh_comment(
+    cid: int, body: str, user: str = "alice", ts: str = "2026T01Z", **kw: Any
+) -> dict[str, Any]:
+    utype = "Bot" if kw.pop("bot", False) else "User"
+    return {
+        "id": cid,
+        "body": body,
+        "user": {"login": user, "type": utype},
+        "created_at": ts,
+        "updated_at": kw.pop("updated_at", ts),
+        "html_url": f"https://example.test/c/{cid}",
+        **kw,
+    }
+
+
+def gh_tcomment(
+    cid: int, body: str, author: str = "alice", ts: str = "2026T01Z", updated_at: str | None = None
+) -> dict[str, Any]:
+    return {
+        "fullDatabaseId": str(cid),
+        "author": {"login": author},
+        "body": body,
+        "url": f"https://example.test/c/{cid}",
+        "createdAt": ts,
+        "updatedAt": updated_at or ts,
+    }
+
+
+def save(sf: Path, data: dict[str, Any]) -> None:
     tmp = sf.with_suffix(".tmp")
     tmp.write_text(json.dumps(data), encoding="utf-8")
     tmp.replace(sf)
@@ -19,31 +47,23 @@ def _fail(msg: str, code: int = 1) -> None:
     sys.exit(code)
 
 
-def _pr_json(st: dict[str, Any], **overrides: Any) -> dict[str, Any]:
-    out: dict[str, Any] = {
-        "number": st["number"],
-        "title": st.get("title", ""),
-        "url": st["url"],
-        "state": st["state"],
+def _pr_json(st: dict[str, Any], args: list[str], **overrides: Any) -> dict[str, Any]:
+    data = {
+        **st,
+        "number": st.get("view_number", st["number"]),
         "isDraft": st.get("isDraft", False),
         "mergeStateStatus": st.get("mergeStateStatus", "CLEAN"),
-        "headRefOid": st["headRefOid"],
-        "headRefName": st["headRefName"],
-        "baseRefName": st["baseRefName"],
-        "baseRefOid": st.get("baseRefOid"),
-        "reviewDecision": st.get("reviewDecision"),
         "statusCheckRollup": st.get("checks", []),
         "mergeCommit": {"oid": st.get("mergeCommit", "deadbeef")},
         **overrides,
     }
-    if "mergeable" in st:
-        out["mergeable"] = st["mergeable"]
-    return out
+    fields = args[args.index("--json") + 1].split(",")
+    return {key: data[key] for key in fields if key in data}
 
 
 def _pr_view(sf: Path, st: dict[str, Any], args: list[str]) -> None:
     if error := st.pop("gh_error_once", None):
-        _save(sf, st)
+        save(sf, st)
         _fail(error)
     if st.get("gh_error"):
         _fail(str(st["gh_error"]))
@@ -62,17 +82,17 @@ def _pr_view(sf: Path, st: dict[str, Any], args: list[str]) -> None:
         mstatus = st.get("pending_merge_state", "UNKNOWN")
     else:
         checks = st.get("checks", [])
-    if st.get("flip_dirty_on_view") == v or v in st.get("flip_dirty_on_views", []):
+    if v in st.get("flip_dirty_on_views", []):
         mstatus = "DIRTY"
-    _save(sf, st)
-    print(json.dumps(_pr_json(st, mergeStateStatus=mstatus, statusCheckRollup=checks)))
+    save(sf, st)
+    print(json.dumps(_pr_json(st, args, mergeStateStatus=mstatus, statusCheckRollup=checks)))
 
 
 def _pr_merge(sf: Path, st: dict[str, Any], args: list[str]) -> None:
     st["merge_attempts"] = st.get("merge_attempts", 0) + 1
     if failure := st.pop("merge_failure", None):
         st.update(failure[1])
-        _save(sf, st)
+        save(sf, st)
         _fail(f"gh: Merge failed (HTTP {failure[0]})")
     methods = [m for m in ("--squash", "--merge", "--rebase") if m in args]
     if len(methods) != 1:
@@ -80,7 +100,7 @@ def _pr_merge(sf: Path, st: dict[str, Any], args: list[str]) -> None:
     if args[args.index("--match-head-commit") + 1] != st["headRefOid"]:
         _fail("head sha mismatch")
     st.update(state="MERGED", merge_method=methods[0], merges=st.get("merges", 0) + 1)
-    _save(sf, st)
+    save(sf, st)
     print("merged")
 
 
@@ -138,31 +158,15 @@ def _api_post(sf: Path, st: dict[str, Any], ep: str, rest: list[str]) -> None:
     posted.append({"endpoint": ep, "id": rid, "body": body})
     if ep.endswith("/replies"):
         root = str(int(ep.split("/")[-2]))
-        node = {
-            "fullDatabaseId": str(rid),
-            "author": {"login": "pr-owner"},
-            "body": body,
-            "url": f"https://example.test/c/{rid}",
-            "createdAt": ts,
-            "updatedAt": ts,
-        }
+        node = gh_tcomment(rid, body, "pr-owner", ts)
         for t in st.get("review_threads", []):
             nodes = t.setdefault("comments", {}).setdefault("nodes", [])
             if nodes and nodes[0].get("fullDatabaseId") == root:
                 nodes.append(node)
                 break
     else:
-        st.setdefault("issue_comments", []).append(
-            {
-                "id": rid,
-                "body": body,
-                "user": {"login": "pr-owner", "type": "User"},
-                "created_at": ts,
-                "updated_at": ts,
-                "html_url": f"https://example.test/i/{rid}",
-            }
-        )
-    _save(sf, st)
+        st.setdefault("issue_comments", []).append(gh_comment(rid, body, "pr-owner", ts))
+    save(sf, st)
     if st.get("reply_error_after_post") and len(posted) == 1:
         _fail("gh: Server Error (HTTP 502)")
     print(json.dumps({"id": rid}))
@@ -183,7 +187,7 @@ def _api(sf: Path, st: dict[str, Any], args: list[str]) -> None:
             pending_checks=[],
             pending_merge_state="BLOCKED",
         )
-        _save(sf, st)
+        save(sf, st)
     elif ep == "user":
         print(json.dumps({"login": "pr-owner"}))
     elif "/compare/" in ep:
@@ -211,7 +215,7 @@ def _api(sf: Path, st: dict[str, Any], args: list[str]) -> None:
 
 
 def main() -> None:
-    sf, args = Path(sys.argv[1]), sys.argv[2:]
+    sf, args = Path(__file__).with_name("gh_state.json"), sys.argv[1:]
     st: dict[str, Any] = json.loads(sf.read_text(encoding="utf-8"))
     cmd = args[:2]
     if cmd == ["pr", "view"]:
@@ -223,10 +227,10 @@ def main() -> None:
         empty = (
             st.get("no_pr") or st.get("state") != "OPEN" or (head and head != st.get("headRefName"))
         )
-        print("[]" if empty else json.dumps([_pr_json(st)]))
+        print("[]" if empty else json.dumps([_pr_json(st, args)]))
     elif cmd == ["repo", "view"]:
         st["repo_views"] = st.get("repo_views", 0) + 1
-        _save(sf, st)
+        save(sf, st)
         print(
             json.dumps(
                 {

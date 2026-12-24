@@ -93,13 +93,12 @@ def coding_label(job_input: models._CheckoutInput) -> JobLabel:
         title = next((line.strip() for line in job_input.task.splitlines() if line.strip()), None)
     elif isinstance(job_input, models.ShipInput):
         branch: str | None = None
-        if job_input.checkout.is_dir():
+        if checkout.is_dir():
             try:
-                candidate = git_ops.current_branch(job_input.checkout)
+                name = git_ops.current_branch(checkout)
+                branch = None if name == "HEAD" else name
             except git_ops.GitError:
-                candidate = "HEAD"
-            if candidate != "HEAD":
-                branch = candidate
+                branch = None
         pr = f"PR #{job_input.pr_number}" if job_input.pr_number is not None else None
         title = f"{pr} ({branch})" if pr and branch else pr or branch
     lock_path = (

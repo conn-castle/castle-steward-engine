@@ -29,10 +29,10 @@ from tests.coding_fakes import (
     WORKFLOWS,
     base_input,
     coding_engine,
+    coding_handler,
     fake_al,
     gh_pr_state,
     install_fake_gh,
-    make_coding_handler,
     run_error,
 )
 from tests.conftest import commit as _commit
@@ -146,9 +146,7 @@ def test_review_checkout_invalidation_caches_and_no_branch(tmp_path: Path) -> No
             (repo / name).touch()
         ctx.call_tool("submit_code_review", {"summary": "fresh" if restored else "suspect"})
 
-    with coding_engine(
-        tmp_path, "rev", make_coding_handler(repo, overrides={"submit_code_review": on_review})
-    ) as eng:
+    with coding_engine(tmp_path, "rev", coding_handler(submit_code_review=on_review)) as eng:
         jid = eng.start("code", base_input(repo)).job_id
         with pytest.raises(ValueError, match="uncommitted"):
             eng.run(jid)
@@ -203,7 +201,7 @@ def test_worktree_creation_from_dirty_main_and_merge_cleanup(
         monkeypatch,
         gh_pr_state(41, headRefName="feat/engine-owned-worktrees", baseRefName=target),
     )
-    base = make_coding_handler(repo, gh=gh, branch_name="feat/engine-owned-worktrees")
+    base = coding_handler(gh=gh, branch_name="feat/engine-owned-worktrees")
     seen_workdirs: list[tuple[str, Path]] = []
     real_run_git = worktree.run_git
 
@@ -412,7 +410,7 @@ def test_worktree_collisions_branch_validation_and_lock_release(
 def test_concurrent_jobs_share_repo_root_and_lock_effective_worktrees(tmp_path: Path) -> None:
     repo, _ = _init_repo_with_origin(tmp_path, "concurrent-repo")
     barrier = threading.Barrier(2, timeout=10.0)
-    base = make_coding_handler(repo, branch_name="feat/same-slug")
+    base = coding_handler(branch_name="feat/same-slug")
 
     def parallel_handler(ctx: FakeTurnContext) -> Any:
         res = base(ctx)

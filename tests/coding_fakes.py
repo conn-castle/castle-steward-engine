@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import stat
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -21,6 +20,7 @@ from castle_steward_engine import (
     AgentPricing,
     AvailableAgent,
     Engine,
+    JobStatus,
     NodeSummary,
     PendingWait,
     QuotaReading,
@@ -30,9 +30,9 @@ from castle_steward_engine import (
     waits,
 )
 from castle_steward_engine.testing import FakeAgentLayer, FakeTurnContext, FakeTurnOutcome
+from tests import _fake_gh_cli
 from tests.conftest import commit, fake_inspect, git, init_worktree, priced_agent
 
-_FAKE_GH_SCRIPT = Path(__file__).with_name("_fake_gh_cli.py").resolve()
 ASSESS_LOW: dict[str, Any] = {"difficulty": "low", "rationale": "small", "branch_name": "feat/task"}
 RETRO_PAYLOAD: dict[str, Any] = {
     "value": 8,
@@ -71,53 +71,29 @@ class FakeGh:
         return cast(dict[str, Any], json.loads(self.path.read_text(encoding="utf-8")))
 
     def write(self, data: dict[str, Any]) -> None:
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data), encoding="utf-8")
-        tmp.replace(self.path)
+        _fake_gh_cli.save(self.path, data)
 
-    def update(self, **fields: Any) -> dict[str, Any]:
-        data = {**self.read(), **fields}
-        self.write(data)
-        return data
-
-    def sync_head(self, sha: str, *, merge_state: str | None = None) -> None:
-        data = self.read()
-        data["headRefOid"] = sha
-        data.pop("no_pr", None)
-        if merge_state is not None:
-            data["mergeStateStatus"] = merge_state
-        self.write(data)
-
-    def append_thread_reply(self, root_id: int, reply: dict[str, Any]) -> None:
-        data = self.read()
-        for t in data.get("review_threads", []):
-            nodes = t["comments"]["nodes"]
-            if nodes and nodes[0]["fullDatabaseId"] == str(root_id):
-                nodes.append(reply)
-                break
-        self.write(data)
+    def update(self, **fields: Any) -> None:
+        self.write({**self.read(), **fields})
 
 
 def install_fake_gh(gh_dir: Path, monkeypatch: pytest.MonkeyPatch, state: dict[str, Any]) -> FakeGh:
     gh_dir.mkdir(parents=True, exist_ok=True)
     gh = FakeGh(gh_dir / "gh_state.json")
     gh.write(state)
-    bin_dir = gh_dir / "bin"
-    bin_dir.mkdir(exist_ok=True)
-    wrapper = bin_dir / "gh"
-    wrapper.write_text(
-        f"#!{sys.executable}\nimport os, sys\n"
-        f"os.execv(sys.executable, [sys.executable, {str(_FAKE_GH_SCRIPT)!r}, "
-        f"{str(gh.path)!r}, *sys.argv[1:]])\n",
-        encoding="utf-8",
-    )
-    wrapper.chmod(wrapper.stat().st_mode | stat.S_IEXEC)
-    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+    binary = gh_dir / "gh"
+    script = Path(_fake_gh_cli.__file__).read_text(encoding="utf-8")
+    binary.write_text(f"#!{sys.executable}\n{script}", encoding="utf-8")
+    binary.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{gh_dir}{os.pathsep}{os.environ['PATH']}")
     return gh
 
 
+type TurnHandler = Callable[[FakeTurnContext], FakeTurnOutcome | str | None]
+
+
 def fake_al(
-    handler: Any,
+    handler: TurnHandler,
     *,
     project_skills: tuple[str, ...] = (),
     available_agents: dict[str, AvailableAgent] | None = None,
@@ -132,7 +108,7 @@ def fake_al(
     )
 
 
-def coding_engine(tmp_path: Path, name: str, handler: Any, **al_kwargs: Any) -> Engine:
+def coding_engine(tmp_path: Path, name: str, handler: TurnHandler, **al_kwargs: Any) -> Engine:
     return Engine(
         state_dir=tmp_path / f"st-{name}",
         agent_layer=fake_al(handler, **al_kwargs),
@@ -149,14 +125,14 @@ def run_error(
 
 
 def expect_wait(
-    status: Any,
+    status: JobStatus,
     node: str,
     wait_cls: type[waits.Wait] = waits.QuestionsWait,
     *,
     escalation: bool | None = None,
 ) -> PendingWait:
     assert status.phase == "waiting" and status.pending_waits
-    w = cast(PendingWait, status.pending_waits[0])
+    w = status.pending_waits[0]
     assert w.node == node and isinstance(w.wait, wait_cls)
     if escalation is not None:
         assert w.wait.is_escalation is escalation
@@ -196,64 +172,59 @@ def fix_all(ctx: FakeTurnContext) -> dict[str, Any]:
     return {"responses": [{"finding_id": fid, "disposition": "fixed"} for fid in fids]}
 
 
-def make_coding_handler(
-    repo: Path,
+def coding_handler(
     *,
     gh: FakeGh | None = None,
     difficulty: str = "low",
     branch_name: str = "feat/task",
     commit_file: str = "f.py",
-    merge_state: str | None = None,
+    failed_reviewer: str | None = None,
     gates: Sequence[str | tuple[str, str]] | None = None,
     heads: list[str] | None = None,
-    resolve_commits: bool = True,
-    overrides: dict[str, Any] | None = None,
-) -> Any:
+    **overrides: Callable[[FakeTurnContext], object],
+) -> TurnHandler:
     """Default happy-path turn handler for coding workflow tests with per-tool/check overrides."""
     commits = 0
     gate_iter = iter(gates) if gates is not None else None
-    custom = overrides or {}
 
-    def _bump(workdir: Path) -> str:
+    def _bump(workdir: Path) -> None:
         nonlocal commits
         commits += 1
         sha = commit(workdir, commit_file, f"auto = {commits}\n", f"c{commits}")
         if heads is not None:
             heads.append(sha)
-        return sha
 
     def handler(ctx: FakeTurnContext) -> FakeTurnOutcome | str | None:
-        key = ctx.active_turn.expects_tool or ctx.active_turn.expects_check
-        if key in custom:
-            res = custom[key](ctx)
+        key = ctx.active_turn.expects_tool or ctx.active_turn.expects_check or ""
+        if key in overrides:
+            res = overrides[key](ctx)
             return res if isinstance(res, (FakeTurnOutcome, str)) else None
         if key == "submit_assessment":
-            ctx.call_tool(
-                key,
-                {
-                    "difficulty": difficulty,
-                    "rationale": f"{difficulty} change",
-                    "branch_name": branch_name,
-                },
-            )
+            assessment = {
+                "difficulty": difficulty,
+                "branch_name": branch_name,
+                "rationale": f"{difficulty} change",
+            }
+            assert not ctx.call_tool(key, assessment).is_error
         elif key == "submit_task_check":
-            ctx.call_tool(key, {"proceed": True})
+            assert not ctx.call_tool(key, {"proceed": True}).is_error
         elif key == "commit":
             if ctx.active_turn.context.get("require_new_commit", True):
                 _bump(ctx.workdir)
             assert not ctx.call_tool("check_done", {}).is_error
         elif key == "submit_code_review":
-            ctx.call_tool(key, {"summary": "ok"})
+            if ctx.agent.agent == failed_reviewer:
+                return FakeTurnOutcome(state="failed", error="API error 429")
+            assert not ctx.call_tool(key, {"summary": "ok"}).is_error
         elif key == "submit_review_response":
             _bump(ctx.workdir)
             assert not ctx.call_tool(key, fix_all(ctx)).is_error
         elif key == "submit_pr_resolution":
-            if resolve_commits:
-                _bump(ctx.workdir)
+            _bump(ctx.workdir)
             assert not ctx.call_tool(key, {"responses": []}).is_error
         elif key == "pr":
             assert gh is not None
-            gh.sync_head(git(ctx.workdir, "rev-parse", "HEAD"), merge_state=merge_state)
+            gh.update(headRefOid=git(ctx.workdir, "rev-parse", "HEAD"), no_pr=False)
             assert not ctx.call_tool("check_done", {}).is_error
         elif key == "submit_gate_decision":
             item = next(gate_iter) if gate_iter is not None else ("merge", "clean")
@@ -266,12 +237,11 @@ def make_coding_handler(
     return handler
 
 
+POLL_CONFIG = {"readiness_poll_seconds": 0.01, "readiness_timeout_seconds": 1.0}
+
+
 def base_input(repo: Path, *, config: dict[str, Any] | None = None, **extra: Any) -> dict[str, Any]:
-    cfg: dict[str, Any] = {
-        "readiness_poll_seconds": 0.01,
-        "readiness_timeout_seconds": 1.0,
-        **(config or {}),
-    }
+    cfg = {**POLL_CONFIG, **(config or {})}
     return {"task": "Add feature", "checkout": repo, "config": cfg, **extra}
 
 
@@ -287,21 +257,6 @@ def gh_pr_state(num: int, head: str = "", **extra: Any) -> dict[str, Any]:
     }
 
 
-def gh_comment(
-    cid: int, body: str, user: str = "alice", ts: str = "2026T01Z", **kw: Any
-) -> dict[str, Any]:
-    utype = "Bot" if kw.pop("bot", False) else "User"
-    return {
-        "id": cid,
-        "body": body,
-        "user": {"login": user, "type": utype},
-        "created_at": ts,
-        "updated_at": kw.pop("updated_at", ts),
-        "html_url": f"https://example.test/c/{cid}",
-        **kw,
-    }
-
-
 def gh_review(
     rid: int, state: str, commit_id: str, body: str = "", user: str = "bob", ts: str = "2026T01Z"
 ) -> dict[str, Any]:
@@ -313,19 +268,6 @@ def gh_review(
         "submitted_at": ts,
         "user": {"login": user},
         "html_url": f"https://example.test/r/{rid}",
-    }
-
-
-def gh_tcomment(
-    cid: int, body: str, author: str = "alice", ts: str = "2026T01Z", updated_at: str | None = None
-) -> dict[str, Any]:
-    return {
-        "fullDatabaseId": str(cid),
-        "author": {"login": author},
-        "body": body,
-        "url": f"https://example.test/c/{cid}",
-        "createdAt": ts,
-        "updatedAt": updated_at or ts,
     }
 
 
@@ -397,7 +339,7 @@ def ship_fixture(
     repo = init_worktree(tmp_path, name)
     head0 = commit(repo, "app.py", "x = 1\n", "init")
     gh = install_fake_gh(tmp_path / f"gh-{name}", monkeypatch, gh_pr_state(num, head0, **gh_extra))
-    cfg = base_input(repo, config={"allow_unattended_merge": True, **(config or {})})["config"]
+    cfg = {**POLL_CONFIG, "allow_unattended_merge": True, **(config or {})}
     return repo, head0, gh, {"checkout": repo, "difficulty": "low", "config": cfg}
 
 
@@ -407,16 +349,6 @@ def quota_snap(**entries: tuple[bool, float | None]) -> QuotaSnapshot:
             a: QuotaReading(status="ok", blocked=b, pace_ratio=r) for a, (b, r) in entries.items()
         }
     )
-
-
-def failing_reviewer(agent: str | None) -> dict[str, Any]:
-    return {
-        "submit_code_review": lambda ctx: (
-            FakeTurnOutcome(state="failed", error="API error 429")
-            if ctx.agent.agent == agent
-            else ctx.call_tool("submit_code_review", {"summary": "ok"})
-        )
-    }
 
 
 def manual_setup_payload(**overrides: Any) -> dict[str, Any]:
