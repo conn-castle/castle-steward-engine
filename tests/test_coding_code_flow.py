@@ -784,7 +784,7 @@ def test_mid_run_reviewer_quota_block_hands_off_findings(tmp_path: Path) -> None
             "high",
             "muse",
             quota_snap(claude=(False, 0.6), muse=(False, 0.2)),
-            ("astra_medium", "opus_high"),
+            ("astra_medium", "neon_high"),
             id="drop-to-two",
         ),
         pytest.param(
