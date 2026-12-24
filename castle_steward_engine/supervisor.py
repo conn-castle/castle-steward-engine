@@ -255,8 +255,15 @@ class Supervisor:
     def _finalize_if_abandoning(self, job_id: UUID) -> None:
         try:
             job = self.store.get_job(job_id)
-            if job.ended_at is None and job.desired_state == DesiredState.ABANDONED:
-                self.engine.abandon(job_id)
+            if (
+                job.ended_at is None
+                and job.desired_state == DesiredState.ABANDONED
+                and self.engine.abandon(job_id).phase == Phase.ABANDONING
+            ):
+                with self._cond:
+                    if not self._stopped:
+                        self._active.setdefault(job_id, None)
+                        self._cond.notify_all()
         except Exception:
             logger.exception("Failed to finalize abandoning job %s", job_id)
 
@@ -608,6 +615,7 @@ class Supervisor:
             self._busy.add(job_id)
             prior = self._active.get(job_id, _UNSET)
         resumed_phase: Phase | None = None
+        dropped_handle = False
         try:
             resumed_phase = self.engine.resume(job_id).phase
         finally:
@@ -622,12 +630,20 @@ class Supervisor:
                         and self._active.get(job_id, _UNSET) is prior
                     ):
                         old = self._active.pop(job_id, None)
+                        dropped_handle = True
                         if not self._stopped and old is not None and old.poll() is None:
                             self._retired.append(old)
                 finally:
                     self._busy.discard(job_id)
                     self._cond.notify_all()
-        return self._spawn_and_inspect(job_id)
+        if dropped_handle:
+            self._finalize_if_abandoning(job_id)
+            self.store.advance_queues()
+        self._try_spawn(job_id)
+        if dropped_handle:
+            self._schedule_runnable()
+        self._sync_events_and_notify()
+        return self.engine.inspect(job_id)
 
     def abandon(self, job_id: UUID) -> JobStatus:
         try:

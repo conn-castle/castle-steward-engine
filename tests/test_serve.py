@@ -510,6 +510,75 @@ def test_supervisor_resume_releases_cond_without_stale_crash_overwrite(
             res_fut2.result(timeout=5.0)
         assert sup.engine.inspect(j1).phase != Phase.FAILED and len(spawned[j1]) == 3
 
+        # 3) Concurrent abandon() while resume() holds job_lock still finalizes ABANDONED.
+        monkeypatch.setattr(sup, "_record_runner_crash", orig_crash)
+        sup.store.set_last_error(j1, "boom2")
+        spawned[j1][-1].rc = 1
+        entered.clear()
+        release.clear()
+        orig_append = sup.store.append_event
+
+        def _paused_append(job_id: UUID, event_cls: Any, **fields: Any) -> Any:
+            if job_id == j1 and fields.get("type") == "job_resumed":
+                entered.set()
+                assert release.wait(timeout=5.0)
+            return orig_append(job_id, event_cls, **fields)
+
+        monkeypatch.setattr(sup.store, "append_event", _paused_append)
+        res_fut3 = pool.submit(sup.resume, j1)
+        assert entered.wait(timeout=5.0)
+        try:
+            assert sup.abandon(j1).phase == Phase.ABANDONING
+        finally:
+            release.set()
+            res_fut3.result(timeout=5.0)
+        assert sup.engine.inspect(j1).phase == Phase.ABANDONED
+
+    # 4) resume() dropping a stale handle to WAITING schedules queued jobs even after mid-poll.
+    spawned2: dict[UUID, list[_FakeHandle]] = {}
+
+    def _spawner2(job_id: UUID) -> _FakeHandle:
+        spawned2.setdefault(job_id, []).append(handle := _FakeHandle(rc=None))
+        return handle
+
+    with (
+        Supervisor(
+            tmp_path / "st2",
+            max_runners=1,
+            poll_interval_seconds=60.0,
+            workflows={"demo": _wait_workflow()},
+            spawner=_spawner2,
+        ) as sup2,
+        ThreadPoolExecutor(max_workers=1) as pool2,
+    ):
+        w1 = sup2.create_job("demo", {"name": "wait"}).job_id
+        assert sup2.engine.run(w1).phase == Phase.WAITING
+        assert sup2.pause(w1).phase == Phase.PAUSED
+        spawned2[w1][-1].rc = 0
+        q2 = sup2.create_job("demo", {"name": "queued"}).job_id
+        assert q2 not in spawned2
+
+        w_entered, w_release = threading.Event(), threading.Event()
+        orig_resume2 = sup2.engine.resume
+
+        def _paused_resume2(job_id: UUID) -> Any:
+            status = orig_resume2(job_id)
+            w_entered.set()
+            assert w_release.wait(timeout=5.0)
+            return status
+
+        monkeypatch.setattr(sup2.engine, "resume", _paused_resume2)
+        fut = pool2.submit(sup2.resume, w1)
+        assert w_entered.wait(timeout=5.0)
+        try:
+            sup2.poll_once()
+            assert q2 not in spawned2
+        finally:
+            w_release.set()
+            fut.result(timeout=5.0)
+        sup2.poll_once()
+        assert len(spawned2[q2]) == 1
+
 
 def test_bind_host_guard_and_settings_precedence(monkeypatch: pytest.MonkeyPatch) -> None:
     validate_bind_host("127.0.0.1", allow_non_loopback=False)
