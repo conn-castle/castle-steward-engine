@@ -14,6 +14,7 @@ import threading
 import time
 import urllib.request
 from contextlib import suppress
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 from uuid import UUID, uuid4
@@ -1045,6 +1046,58 @@ def test_dispatch_validation(tmp_path: Path) -> None:
                 assert client.post(route, json=payload).status_code == 422, (route, payload)
 
 
+def _dispatch_post(
+    client: TestClient, workdir: Path, route: str, status: int = 200, /, **fields: Any
+) -> dict[str, Any]:
+    response = client.post(route, json={"workdir": str(workdir), **fields})
+    assert response.status_code == status, response.text
+    result = response.json()
+    assert not {"raw_usage", "usage_warning"} & result.keys()
+    return result
+
+
+def test_stateless_dispatch(tmp_path: Path) -> None:
+    from starlette.applications import Starlette
+
+    from castle_steward_engine.dispatch_api import dispatch_routes
+    from castle_steward_engine.events import TurnUsage
+    from castle_steward_engine.testing import FakeAgentLayer, FakeTurnContext, FakeTurnOutcome
+
+    (tmp_path / ".agent-layer").mkdir()
+    usage = TurnUsage(model="test", input_tokens=10, output_tokens=5)
+
+    def handler(ctx: FakeTurnContext) -> FakeTurnOutcome:
+        assert ctx.list_tools() == []
+        return FakeTurnOutcome(usage=usage)
+
+    fake = FakeAgentLayer({}, handler)
+    app = Starlette(routes=dispatch_routes(fake))
+    with TestClient(app, base_url="http://testserver/api/dispatch/") as client:
+        post = partial(_dispatch_post, client, tmp_path)
+        first = post("reserve")
+        handle, inv = first["handle"], first["invocation_id"]
+        start = post(
+            "start",
+            reservation_handle=handle,
+            invocation_id=inv,
+            agent={"agent": "codex"},
+            prompt="  start\n",
+        )
+        assert start["state"] == "running"
+        assert post("wait", invocation_id=inv)["usage"] == usage.model_dump(mode="json")
+        next_id = post("reserve", handle=handle)["invocation_id"]
+        assert next_id != inv
+        post("continue", handle=handle, reservation_id=next_id, prompt="  continue\n")
+        assert post("inspect", invocation_id=next_id)["termination_confirmed"]
+        assert fake.inspect(tmp_path, next_id, timeout=1).handle == handle
+        assert [(c.is_continue, c.prompt) for c in fake.calls] == [
+            (False, "  start\n"),
+            (True, "  continue\n"),
+        ]
+        pending = post("reserve")
+        assert post("cancel", invocation_id=pending["invocation_id"])["state"] == "cancelled"
+
+
 def test_dispatch_during_drain(tmp_path: Path) -> None:
     from castle_steward_engine.errors import AgentLayerError, WaitDetachedError
 
@@ -1090,6 +1143,7 @@ elif command == "inspect":
         invocation_id=args[0],
         state="completed" if done else "running",
         termination_confirmed=done,
+        usage={"input_tokens": 10} if done else "invalid",
     )
 elif command == "wait":
     if args[0] != "i":
@@ -1128,12 +1182,7 @@ print(json.dumps(result))
         app = create_app(sup, settings=ServeSettings(), dispatch_client=al)
         sup.drain("9.9.9")
         with TestClient(app, base_url="http://127.0.0.1/api/dispatch/") as client:
-
-            def post(route: str, status: int = 200, /, **fields: Any) -> dict[str, Any]:
-                response = client.post(route, json={"workdir": str(tmp_path), **fields})
-                assert response.status_code == status, response.text
-                return response.json()
-
+            post = partial(_dispatch_post, client, tmp_path)
             assert post("options") == options
             (agent,) = options["agents"]
             assert agent["agent"] == "codex" and agent["unavailable_reason"] == "offline"
