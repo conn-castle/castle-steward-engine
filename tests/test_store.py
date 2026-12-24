@@ -469,6 +469,15 @@ def test_list_jobs_covers_all_phases_and_scopes_aggregations(tmp_path: Path) -> 
                         if table in q:
                             assert "IN (" in q, q
 
+                # Offsets above SQLite's signed 64-bit integer range return an empty page cleanly.
+                queries.clear()
+                assert store.list_jobs(offset=1 << 63) == []
+                assert store.list_jobs(phase=Phase.COMPLETED, offset=1 << 63) == []
+                assert queries == []
+                assert len(store.list_jobs(limit=1 << 63)) == len(Phase)
+                with pytest.raises(ValueError, match="limit"):
+                    store.list_jobs(offset=1 << 63, limit=0)
+
                 # Empty result must return after the single jobs query with zero aggregation scans.
                 queries.clear()
                 assert store.list_jobs(workflow="nonexistent") == []

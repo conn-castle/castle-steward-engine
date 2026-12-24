@@ -178,6 +178,8 @@ def test_http_api_lifecycle_security_and_sse_replay(tmp_path: Path) -> None:
             assert [
                 j["job_id"] for j in client.get("/api/jobs?phase=waiting&group=grp").json()["jobs"]
             ] == [job_id]
+            overflow_page = client.get("/api/jobs?offset=9223372036854775808")
+            assert overflow_page.status_code == 200 and overflow_page.json()["jobs"] == []
 
             waits_out = client.get("/api/waits?group=grp").json()["waits"]
             assert len(waits_out) == 1 and waits_out[0]["job_id"] == job_id

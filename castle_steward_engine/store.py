@@ -71,6 +71,7 @@ logger = logging.getLogger(__name__)
 
 # Stay below SQLite's default 999 host-parameter limit when batching IN (...) queries.
 _SQLITE_IN_BATCH = 900
+_SQLITE_MAX_INT = (1 << 63) - 1
 _EXACT_SQL_PHASES = frozenset({Phase.COMPLETED, Phase.ABANDONED, Phase.ABANDONING})
 
 
@@ -751,7 +752,6 @@ class Store:
         limit: int | None,
         offset: int,
     ) -> SelectOfScalar[JobRecord]:
-        cls._validate_list_jobs_args(since=since, until=until, limit=limit, offset=offset)
         stmt = select(JobRecord)
         if group is not None:
             stmt = stmt.where(col(JobRecord.group_name) == group)
@@ -769,7 +769,7 @@ class Store:
             if offset:
                 stmt = stmt.offset(offset)
             if limit is not None:
-                stmt = stmt.limit(limit)
+                stmt = stmt.limit(min(limit, _SQLITE_MAX_INT))
         return stmt
 
     @staticmethod
@@ -872,6 +872,9 @@ class Store:
         offset: int = 0,
     ) -> list[tuple[JobSummary, str | None]]:
         """List jobs paired with their persisted `checkpoint_summary_json`."""
+        self._validate_list_jobs_args(since=since, until=until, limit=limit, offset=offset)
+        if offset > _SQLITE_MAX_INT:
+            return []
         stmt = self._build_jobs_stmt(
             phase=phase,
             group=group,
