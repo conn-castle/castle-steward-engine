@@ -180,6 +180,7 @@ def _chunk_live_wait_ids(chunk: Mapping[str, Any]) -> list[str]:
     return [
         intr["id"]
         for task in chunk.get("tasks") or ()
+        if "result" not in task
         for intr in task.get("interrupts") or ()
         if intr.get("id")
     ]
@@ -360,15 +361,11 @@ class Engine:
         if next_nodes == ["__start__"]:
             return
         try:
-            live_wait_ids = _chunk_live_wait_ids(chunk)
-            if not live_wait_ids:
-                prior = _decode_checkpoint_summary(self.store.get_job(job_id))
-                live_wait_ids = list(prior.live_wait_ids) if prior is not None else []
             summary = _summarize_values(
                 workflow,
                 values,
                 next_nodes=next_nodes,
-                live_wait_ids=live_wait_ids,
+                live_wait_ids=_chunk_live_wait_ids(chunk),
                 job_id=job_id,
             )
             self.store.save_checkpoint_summary(job_id, summary)

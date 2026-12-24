@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, cast
@@ -436,6 +437,78 @@ def test_supervisor_max_runners_crash_recording_and_startup_reconcile(tmp_path: 
         Supervisor(st, max_runners=1, poll_interval_seconds=60.0, workflows={}, spawner=_spawner),
     ):
         pass
+
+
+def test_supervisor_resume_releases_cond_without_stale_crash_overwrite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spawned: dict[UUID, list[_FakeHandle]] = {}
+
+    def _spawner(job_id: UUID) -> _FakeHandle:
+        spawned.setdefault(job_id, []).append(handle := _FakeHandle(rc=None))
+        return handle
+
+    with (
+        Supervisor(
+            tmp_path / "st",
+            max_runners=2,
+            poll_interval_seconds=60.0,
+            workflows={"demo": _wait_workflow()},
+            spawner=_spawner,
+        ) as sup,
+        ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+        j1 = sup.create_job("demo", {"name": "one"}).job_id
+        j2 = sup.create_job("demo", {"name": "two"}).job_id
+        entered, release = threading.Event(), threading.Event()
+
+        # 1) resume() releases _cond during DB/lock I/O while shielding j1 from stale exit.
+        sup.store.set_last_error(j1, "boom")
+        spawned[j1][-1].rc, spawned[j2][-1].rc = 1, 0
+        orig_resume = sup.engine.resume
+
+        def _paused_resume(job_id: UUID) -> Any:
+            status = orig_resume(job_id)
+            entered.set()
+            assert release.wait(timeout=5.0)
+            return status
+
+        monkeypatch.setattr(sup.engine, "resume", _paused_resume)
+        res_fut = pool.submit(sup.resume, j1)
+        assert entered.wait(timeout=5.0)
+        try:
+            sup.poll_once()
+            assert len(spawned[j2]) == 2
+        finally:
+            release.set()
+            res_fut.result(timeout=5.0)
+        sup.poll_once()
+        assert sup.engine.inspect(j1).phase != Phase.FAILED and len(spawned[j1]) == 2
+
+        # 2) Reverse order: crash recording releases _cond and serializes with resume().
+        monkeypatch.setattr(sup.engine, "resume", orig_resume)
+        spawned[j1][-1].rc, spawned[j2][-1].rc = 137, 0
+        entered.clear()
+        release.clear()
+        orig_crash = sup._record_runner_crash
+
+        def _paused_crash(job_id: UUID, message: str) -> None:
+            entered.set()
+            assert release.wait(timeout=5.0)
+            orig_crash(job_id, message)
+
+        monkeypatch.setattr(sup, "_record_runner_crash", _paused_crash)
+        poll_fut = pool.submit(sup.poll_once)
+        assert entered.wait(timeout=5.0)
+        res_fut2 = pool.submit(sup.resume, j1)
+        try:
+            sup.store.mark_ended(j2)
+            assert len(spawned[sup.create_job("demo", {"name": "three"}).job_id]) == 1
+        finally:
+            release.set()
+            poll_fut.result(timeout=5.0)
+            res_fut2.result(timeout=5.0)
+        assert sup.engine.inspect(j1).phase != Phase.FAILED and len(spawned[j1]) == 3
 
 
 def test_bind_host_guard_and_settings_precedence(monkeypatch: pytest.MonkeyPatch) -> None:
