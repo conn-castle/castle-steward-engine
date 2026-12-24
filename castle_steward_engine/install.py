@@ -132,8 +132,7 @@ def _read_extra_wheel(path: Path) -> ExtraWheel:
     return ExtraWheel(resolved.name, data, hashlib.sha256(data).hexdigest()[:12])
 
 
-def _cached_wheel(install_dir: Path, version: str, subdir: str) -> Path | None:
-    wheel_dir = version_dir(install_dir, version) / subdir
+def _cached_wheel(wheel_dir: Path) -> Path | None:
     wheels = sorted(wheel_dir.glob("*.whl")) if wheel_dir.is_dir() else []
     if len(wheels) > 1:
         raise EngineError(f"Expected at most one wheel in {wheel_dir}, found {len(wheels)}")
@@ -144,7 +143,7 @@ def stored_extra_wheel(install_dir: Path, version: str) -> ExtraWheel | None:
     """Load and verify the cached extra wheel for `versions/<version>`, if active."""
     if not (fp := split_env_id(version)[1]):
         return None
-    wheel = _cached_wheel(install_dir.resolve(), version, _EXTRA_WHEEL_DIR)
+    wheel = _cached_wheel(version_dir(install_dir.resolve(), version) / _EXTRA_WHEEL_DIR)
     if wheel is None:
         raise EngineError(
             f"Stored extra wheel for {version!r} is missing; "
@@ -169,7 +168,9 @@ def _read_venv_version_info(venv_python: Path) -> VersionInfo:
         raise EngineError(f"Staged venv returned invalid version JSON: {exc}") from exc
 
 
-def _smoke_check_venv(venv_python: Path, expected_version: str, *, uv_executable: str) -> None:
+def _smoke_check_venv(
+    venv_python: Path, expected_version: str, *, has_extra: bool, uv_executable: str
+) -> None:
     _run_cmd("Dependency check", [uv_executable, "pip", "check", "--python", str(venv_python)])
     _run_cmd(
         "Engine import and UI check",
@@ -187,6 +188,11 @@ def _smoke_check_venv(venv_python: Path, expected_version: str, *, uv_executable
         raise EngineError(
             f"Staged venv reported version {info.version!r}, expected {expected_version!r}"
         )
+    if has_extra and not info.extra_wheel_pinning:
+        raise EngineError(
+            f"Engine wheel {expected_version!r} does not support extra-wheel "
+            "environment pinning; pass --clear-extra-wheel to install without an extra wheel"
+        )
     _run_cmd(
         "Workflow discovery", [str(venv_python), "-I", "-m", "castle_steward_engine", "workflows"]
     )
@@ -198,34 +204,6 @@ def installed_schema_epoch(install_dir: Path, version: str) -> int:
     if not python_path.is_file():
         raise EngineError(f"Installed version {version!r} not found at {python_path}")
     return _read_venv_version_info(python_path).schema_epoch
-
-
-def _repair_cached_wheels(
-    resolved_dir: Path,
-    env_id: str,
-    resolved_wheel: Path,
-    extra_wheel: ExtraWheel | None,
-) -> None:
-    target_dir = version_dir(resolved_dir, env_id)
-    if _cached_wheel(resolved_dir, env_id, _ENGINE_WHEEL_DIR) is None:
-        atomic_write_bytes(
-            target_dir / _ENGINE_WHEEL_DIR / resolved_wheel.name,
-            resolved_wheel.read_bytes(),
-            mode=0o644,
-        )
-    if extra_wheel is None:
-        return
-    cached_extra = _cached_wheel(resolved_dir, env_id, _EXTRA_WHEEL_DIR)
-    if cached_extra is None:
-        atomic_write_bytes(
-            target_dir / _EXTRA_WHEEL_DIR / extra_wheel.name, extra_wheel.data, mode=0o644
-        )
-    elif _read_extra_wheel(cached_extra).fingerprint != extra_wheel.fingerprint:
-        if cached_extra.name != extra_wheel.name:
-            raise EngineError(
-                f"Stored extra wheel {cached_extra} does not match {extra_wheel.name!r}"
-            )
-        atomic_write_bytes(cached_extra, extra_wheel.data, mode=0o644)
 
 
 def install_wheel(
@@ -240,11 +218,25 @@ def install_wheel(
     resolved_wheel = wheel_path.expanduser().resolve()
     version, python_version, requirements_bytes = _inspect_wheel(resolved_wheel)
     env_id = _format_env_id(version, extra_wheel.fingerprint if extra_wheel is not None else None)
+    target_dir = version_dir(resolved_dir, env_id)
     if version_python(resolved_dir, env_id).is_file():
-        _repair_cached_wheels(resolved_dir, env_id, resolved_wheel, extra_wheel)
+        # Re-supplied wheels restore the cache used by later updates.
+        engine_dir = target_dir / _ENGINE_WHEEL_DIR
+        if _cached_wheel(engine_dir) is None:
+            atomic_write_bytes(
+                engine_dir / resolved_wheel.name, resolved_wheel.read_bytes(), mode=0o644
+            )
+        if extra_wheel is not None:
+            extra_dir = target_dir / _EXTRA_WHEEL_DIR
+            cached = _cached_wheel(extra_dir)
+            if cached is None or _read_extra_wheel(cached).fingerprint != extra_wheel.fingerprint:
+                if cached is not None and cached.name != extra_wheel.name:
+                    raise EngineError(
+                        f"Stored extra wheel {cached} does not match {extra_wheel.name!r}"
+                    )
+                atomic_write_bytes(extra_dir / extra_wheel.name, extra_wheel.data, mode=0o644)
         return env_id, False
 
-    target_dir = version_dir(resolved_dir, env_id)
     versions_dir = target_dir.parent
     if target_dir.exists() or target_dir.is_symlink():
         raise EngineError(f"Version {env_id!r} is already installed at {target_dir}")
@@ -253,9 +245,8 @@ def install_wheel(
     staging_dir = versions_dir / f".staging-{env_id}-{secrets.token_hex(6)}"
     staging_dir.mkdir(mode=0o755)
     try:
-        engine_dir = staging_dir / _ENGINE_WHEEL_DIR
-        engine_dir.mkdir(mode=0o755)
-        staged_wheel = engine_dir / resolved_wheel.name
+        staged_wheel = staging_dir / _ENGINE_WHEEL_DIR / resolved_wheel.name
+        staged_wheel.parent.mkdir(mode=0o755)
         shutil.copyfile(resolved_wheel, staged_wheel)
         venv_dir = staging_dir / "venv"
         venv_python = venv_dir / "bin" / "python"
@@ -280,16 +271,17 @@ def install_wheel(
                     timeout=_INSTALL_TIMEOUT_SECONDS,
                 )
             else:
-                extra_dir = staging_dir / _EXTRA_WHEEL_DIR
-                extra_dir.mkdir(mode=0o755)
-                staged_extra = extra_dir / extra_wheel.name
+                staged_extra = staging_dir / _EXTRA_WHEEL_DIR / extra_wheel.name
+                staged_extra.parent.mkdir(mode=0o755)
                 staged_extra.write_bytes(extra_wheel.data)
                 _run_cmd(
                     "Engine and extra wheel installation",
                     [*pip_install, "-c", str(req_path), str(staged_wheel), str(staged_extra)],
                     timeout=_INSTALL_TIMEOUT_SECONDS,
                 )
-        _smoke_check_venv(venv_python, version, uv_executable=uv_executable)
+        _smoke_check_venv(
+            venv_python, version, has_extra=extra_wheel is not None, uv_executable=uv_executable
+        )
         if target_dir.exists() or target_dir.is_symlink():
             raise EngineError(f"Version {env_id!r} is already installed at {target_dir}")
         os.rename(staging_dir, target_dir)
@@ -400,7 +392,7 @@ def install_and_activate(
         current = read_link_version(resolved_dir, "current")
         if wheel_path is None:
             wheel_path = (
-                _cached_wheel(resolved_dir, current, _ENGINE_WHEEL_DIR)
+                _cached_wheel(version_dir(resolved_dir, current) / _ENGINE_WHEEL_DIR)
                 if current is not None
                 else None
             )

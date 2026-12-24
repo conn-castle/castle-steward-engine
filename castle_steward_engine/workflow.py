@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import operator
+from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -10,7 +11,7 @@ from enum import StrEnum
 from importlib.metadata import EntryPoint, entry_points
 from pathlib import Path
 from types import MappingProxyType
-from typing import Annotated, Any, Final, Literal, Protocol, Self, TypeVar, overload
+from typing import Annotated, Any, Final, Literal, Self, TypeVar, overload
 from uuid import UUID
 
 from pydantic import (
@@ -349,35 +350,32 @@ class QuotaSnapshot(BaseModel):
         )
 
 
-class JobInfo(Protocol):
+@dataclass(frozen=True)
+class JobInfo(ABC):
     """Read-only job metadata and host capabilities passed to step nodes."""
 
-    @property
-    def job_id(self) -> UUID: ...
-
-    @property
-    def artifacts_dir(self) -> Path: ...
-
+    job_id: UUID
+    artifacts_dir: Path
     # Original start time of the serialized step, including on replay.
-    @property
-    def step_started_at(self) -> datetime | None: ...
+    step_started_at: datetime | None = field(default=None, kw_only=True)
 
-    def agent_layer_inspect(self, workdir: Path) -> AgentLayerInspect:
-        """Inspect Agent Layer configuration in the given checkout."""
+    @abstractmethod
+    def agent_layer_inspect(self, workdir: Path) -> AgentLayerInspect: ...
 
-    def dispatch_options(self, workdir: Path | None = None) -> DispatchOptions:
-        """Discover all providers and dispatch prerequisites for this checkout."""
+    @abstractmethod
+    def dispatch_options(self, workdir: Path | None = None) -> DispatchOptions: ...
 
     def available_agents(self, workdir: Path | None = None) -> dict[str, AvailableAgent]:
         """Return available agents reported by Agent Layer for `workdir`."""
         return self.dispatch_options(workdir).available_agents()
 
-    def agent_quota(self, workdir: Path | None = None) -> QuotaSnapshot:
-        """Return current agent quota telemetry reported by Agent Layer for `workdir`."""
+    @abstractmethod
+    def agent_quota(self, workdir: Path | None = None) -> QuotaSnapshot: ...
 
-    def check_stop(self) -> None:
-        """Raise cooperatively to stop the step if a stop has been requested."""
+    @abstractmethod
+    def check_stop(self) -> None: ...
 
+    @abstractmethod
     def warn(
         self,
         code: str,
@@ -385,20 +383,19 @@ class JobInfo(Protocol):
         *,
         provider: str | None = None,
         details: Mapping[str, JsonValue] | None = None,
-    ) -> None:
-        """Record a non-fatal structured warning event for this job."""
+    ) -> None: ...
 
-    def claim_target_path(self, path: Path) -> None:
-        """Atomically update display `target_path` and exclusively claim `lock_path`."""
+    @abstractmethod
+    def claim_target_path(self, path: Path) -> None: ...
 
-    def claimed_target_path(self) -> Path | None:
-        """Return the checkout path currently claimed by this job, if any."""
+    @abstractmethod
+    def claimed_target_path(self) -> Path | None: ...
 
-    def sync_worktree_if_unsynced(self, workdir: Path) -> None:
-        """Run Agent Layer's initial sync for `workdir` if needed."""
+    @abstractmethod
+    def sync_worktree_if_unsynced(self, workdir: Path) -> None: ...
 
-    def failed_agents_since_resume(self, node: str) -> frozenset[str]:
-        """Return agents whose `node` turns failed or were cancelled since the last resume."""
+    @abstractmethod
+    def failed_agents_since_resume(self, node: str) -> frozenset[str]: ...
 
 
 @dataclass(frozen=True)
