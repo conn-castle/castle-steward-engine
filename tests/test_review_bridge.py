@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,7 @@ from castle_steward_engine import (
     Workflow,
     waits,
 )
+from castle_steward_engine.errors import JobStateError, UnknownWaitError
 from castle_steward_engine.events import JobWarningEvent
 from castle_steward_engine.review_bridge import (
     ActiveReviewSession,
@@ -437,6 +439,113 @@ def test_open_review_bridges_code_html_external_link_and_errors(
                         bridge.close_wait(rjid, rwid)
                 finally:
                     stop_file.write_text("1")
+
+            # 5c. Settling watchers (slow/failing reply or answered-but-still-settling dual diff)
+            # stay active past the post-exit grace window, preserve warnings, and serialize reopen.
+            orig_reply = sup.reply
+
+            def _verify_settling(*, fail_reply: bool) -> None:
+                gate_file.unlink(missing_ok=True)
+                alt_gate.unlink(missing_ok=True)
+                cancelled.clear()
+                started, mid_answered, release = (
+                    threading.Event(),
+                    threading.Event(),
+                    threading.Event(),
+                )
+                release_answer = threading.Event()
+                target = str(patch_file) if fail_reply else "dual"
+                sj = client.post(
+                    "/api/jobs", json={"workflow": "cr", "input": {"target": target}}
+                ).json()
+                sjid, swid = UUID(sj["job_id"]), sj["pending_waits"][0]["wait_id"]
+                sopen = f"/api/jobs/{sjid}/waits/{swid}/open-review"
+                assert client.post(sopen, json={}, headers=headers).status_code == 200
+                if not fail_reply:
+                    assert (
+                        client.post(sopen, json={"alternate": True}, headers=headers).status_code
+                        == 200
+                    )
+
+                def _slow_reply(
+                    jid: UUID, wid: str, val: Any, *, version: str | None = None
+                ) -> Any:
+                    started.set()
+                    release_answer.wait(timeout=5.0)
+                    if fail_reply:
+                        raise RuntimeError("database is locked")
+                    sup.engine.reply(jid, wid, val, version=version)
+                    mid_answered.set()
+                    release.wait(timeout=5.0)
+                    return sup._spawn_and_inspect(jid)
+
+                monkeypatch.setattr(sup, "reply", _slow_reply)
+                (gate_file if fail_reply else alt_gate).write_text("go")
+                assert started.wait(timeout=5.0)
+                time.sleep(0.08)  # Exceed `_EXITED_WATCHER_GRACE_SECONDS` (0.05s).
+                expected = ActiveReviewSession(
+                    job_id=sjid,
+                    wait_id=swid,
+                    kind=ReviewKind.CODE,
+                    alternate=not fail_reply,
+                    state=ReviewSessionState.SETTLING,
+                )
+                if fail_reply:
+                    assert bridge.active_sessions() == (expected,)
+
+                reopen_out: list[str | Exception] = []
+
+                def _reopen() -> None:
+                    try:
+                        reopen_out.append(
+                            bridge.open_review(
+                                sjid,
+                                swid,
+                                alternate=not fail_reply,
+                                return_url=f"http://127.0.0.1:8420/#job={sjid}",
+                            )
+                        )
+                    except Exception as exc:
+                        reopen_out.append(exc)
+
+                reopen_thread = threading.Thread(target=_reopen)
+                reopen_thread.start()
+                time.sleep(0.05)
+                assert reopen_thread.is_alive()  # Waits out settling watcher instead of clobbering.
+                gate_file.unlink(missing_ok=True)
+                release_answer.set()
+                if not fail_reply:
+                    assert mid_answered.wait(timeout=5.0)
+                    # Wait is now answered in DB while watcher is still settling: keep `sess-alt`
+                    # active and uncancelled while pruning only the sibling `sess1`.
+                    assert bridge.active_sessions() == (expected,)
+                    assert cancelled == ["http://127.0.0.1:19991/sess1/"]
+                    release.set()
+                reopen_thread.join(timeout=5.0)
+                assert not reopen_thread.is_alive()
+                monkeypatch.setattr(sup, "reply", orig_reply)
+
+                if fail_reply:
+                    assert reopen_out == ["http://127.0.0.1:19991/sess1/"]
+                    warnings = [
+                        e for e in sup.engine.events(sjid) if isinstance(e, JobWarningEvent)
+                    ]
+                    assert [(w.code, w.details) for w in warnings] == [
+                        ("review_collect_failed", {"wait_id": swid})
+                    ]
+                    bridge.close_wait(sjid, swid)
+                else:
+                    assert len(reopen_out) == 1 and isinstance(
+                        reopen_out[0], (UnknownWaitError, JobStateError)
+                    )
+                    deadline = time.monotonic() + 5.0
+                    while bridge.active_sessions() and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    assert bridge.active_sessions() == ()
+                    assert cancelled == ["http://127.0.0.1:19991/sess1/"]
+
+            _verify_settling(fail_reply=True)
+            _verify_settling(fail_reply=False)
 
             # 6. Failing launcher maps to 502 on retry; missing runtime maps to 503.
             fake_code.write_text("#!/usr/bin/env python3\nimport sys; sys.exit(1)\n")

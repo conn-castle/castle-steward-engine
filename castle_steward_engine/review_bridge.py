@@ -79,6 +79,7 @@ class ReviewSessionState(StrEnum):
 
     LAUNCHING = "launching"
     OPEN = "open"
+    SETTLING = "settling"
     CLOSING = "closing"
 
 
@@ -238,12 +239,13 @@ class _Session:
     proc: subprocess.Popen[Any] | None = None
     watcher: threading.Thread | None = None
     launching: bool = False
+    settling: bool = False
     closing: bool = False
     done: bool = False
 
     @property
     def in_flight(self) -> bool:
-        return self.launching or self.closing
+        return self.launching or self.settling or self.closing
 
     def process_alive(self) -> bool:
         return self.launching or (self.proc is not None and self.proc.poll() is None)
@@ -260,6 +262,8 @@ class _Session:
         state = (
             ReviewSessionState.CLOSING
             if self.closing
+            else ReviewSessionState.SETTLING
+            if self.settling
             else ReviewSessionState.LAUNCHING
             if self.launching
             else ReviewSessionState.OPEN
@@ -291,15 +295,22 @@ class ReviewBridge:
     def __init__(self, supervisor: Supervisor) -> None:
         self._supervisor = supervisor
         self._state_dir = supervisor.store.job_dir.reviews_dir
-        self._lock = threading.Lock()
+        self._cond = threading.Condition()
         self._sessions: dict[_SessionKey, _Session] = {}
-        # Sessions currently launching or closing; invariant: s in _in_flight <=> launching|closing.
+        # Sessions launching, settling, or closing; invariant: s in _in_flight <=> s.in_flight.
         self._in_flight: set[_Session] = set()
         self._diff_sessions: dict[UUID, _DiffSession] = {}
         self._closed = False
 
     def _is_idle_locked(self) -> bool:
         return not self._sessions and not self._in_flight
+
+    def _has_settling_wait_locked(self, job_id: UUID, wait_id: str) -> bool:
+        return any(
+            s.settling
+            for s in (*self._sessions.values(), *self._in_flight)
+            if s.key[0] == job_id and s.key[1] == wait_id
+        )
 
     def _detach_locked(self, predicate: Callable[[_SessionKey, _Session], bool]) -> list[_Session]:
         keys = [k for k, s in self._sessions.items() if predicate(k, s)]
@@ -308,6 +319,8 @@ class ReviewBridge:
             session.done = True
             session.closing = True
             self._in_flight.add(session)
+        if detached:
+            self._cond.notify_all()
         return detached
 
     def _finish_closing(self, sessions: list[_Session]) -> None:
@@ -317,52 +330,70 @@ class ReviewBridge:
             for session in sessions:
                 _close_resources(session.kind, session.url, session.proc)
         finally:
-            with self._lock:
+            with self._cond:
                 for session in sessions:
                     session.closing = False
                     if not session.in_flight:
                         self._in_flight.discard(session)
+                self._cond.notify_all()
                 became_idle = self._is_idle_locked()
             if became_idle:
                 self._supervisor.notify()
 
-    def _stale_reason(self, session: _Session, *, launching: bool) -> str | None:
+    def _stale_reason(self, session: _Session, *, launching: bool, settling: bool) -> str | None:
         job_id, wait_id, _ = session.key
         if session.done:
             return "already_closed"
+        if settling:
+            return None
         if not self._wait_replyable(job_id, wait_id):
             return "wait_not_replyable"
         if not launching and (session.proc is None or session.proc.poll() is not None):
             return "process_exited"
         return None
 
-    def _watcher_dropped(self, session: _Session) -> bool:
-        """Give a finishing watcher a brief window to persist a reply and drop `session`."""
+    def _wait_for_watcher_locked(self, session: _Session) -> bool:
+        """Wait briefly for a post-exit watcher to drop `session` or enter settling.
+
+        Caller holds `self._cond`. Returns True when the watcher took ownership (dropped or
+        settling), so callers must not prune or replace `session` as `process_exited`.
+        """
         watcher = session.watcher
         if watcher is None or watcher is threading.current_thread() or not watcher.is_alive():
-            return False
-        watcher.join(timeout=_EXITED_WATCHER_GRACE_SECONDS)
-        with self._lock:
-            return self._sessions.get(session.key) is not session
+            return session.settling or self._sessions.get(session.key) is not session
+        deadline = time.monotonic() + _EXITED_WATCHER_GRACE_SECONDS
+        while (
+            not self._closed
+            and not session.settling
+            and self._sessions.get(session.key) is session
+            and watcher.is_alive()
+        ):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            self._cond.wait(timeout=min(remaining, 0.05))
+        return session.settling or self._sessions.get(session.key) is not session
 
     def _reconcile_stale_sessions(self) -> None:
-        with self._lock:
-            candidates = [(s, s.launching) for s in self._sessions.values()]
+        with self._cond:
+            candidates = [(s, s.launching, s.settling) for s in self._sessions.values()]
 
         stale_reasons: dict[_Session, str] = {}
-        for session, launching in candidates:
-            reason = self._stale_reason(session, launching=launching)
+        for session, launching, settling in candidates:
+            reason = self._stale_reason(session, launching=launching, settling=settling)
             if reason is None:
                 continue
-            if reason == "process_exited" and self._watcher_dropped(session):
-                continue
+            if reason == "process_exited":
+                with self._cond:
+                    if self._wait_for_watcher_locked(session):
+                        continue
             stale_reasons[session] = reason
 
         if not stale_reasons:
             return
-        with self._lock:
+        with self._cond:
             pre_snapshots = {s: s.snapshot() for s in stale_reasons}
-            to_close = self._detach_locked(lambda _k, s: s in stale_reasons)
+            to_close = self._detach_locked(lambda _k, s: s in stale_reasons and not s.settling)
         if to_close:
             details = ", ".join(
                 f"{pre_snapshots[s].describe()} [{stale_reasons[s]}]" for s in to_close
@@ -373,7 +404,7 @@ class ReviewBridge:
     def active_sessions(self) -> tuple[ActiveReviewSession, ...]:
         """Reconcile stale review sessions and return genuinely active interactive sessions."""
         self._reconcile_stale_sessions()
-        with self._lock:
+        with self._cond:
             tracked = dict.fromkeys((*self._sessions.values(), *self._in_flight))
             snapshots = [s.snapshot() for s in tracked]
         return tuple(
@@ -401,17 +432,25 @@ class ReviewBridge:
 
     def _acquire_session(self, key: _SessionKey, kind: ReviewKind) -> tuple[bool, _Session]:
         stale: list[_Session] = []
-        with self._lock:
-            if self._closed:
-                raise ReviewLaunchError("Review bridge is shutting down")
-            existing = self._sessions.get(key)
-            if existing is not None and not existing.done and existing.process_alive():
-                return False, existing
-            if existing is not None:
-                stale = self._detach_locked(lambda _k, s: s is existing)
-            session = _Session(key=key, kind=kind, launching=True)
-            self._sessions[key] = session
-            self._in_flight.add(session)
+        with self._cond:
+            while True:
+                if self._closed:
+                    raise ReviewLaunchError("Review bridge is shutting down")
+                if self._has_settling_wait_locked(key[0], key[1]):
+                    self._cond.wait(timeout=0.05)
+                    continue
+                existing = self._sessions.get(key)
+                if existing is not None and not existing.done:
+                    if existing.process_alive():
+                        return False, existing
+                    if self._wait_for_watcher_locked(existing):
+                        continue
+                if existing is not None:
+                    stale = self._detach_locked(lambda k, s: k == key and not s.settling)
+                session = _Session(key=key, kind=kind, launching=True)
+                self._sessions[key] = session
+                self._in_flight.add(session)
+                break
         self._finish_closing(stale)
         return True, session
 
@@ -464,26 +503,29 @@ class ReviewBridge:
             self._finish_launch(session)
 
     def _finish_launch(self, session: _Session) -> None:
-        with self._lock:
+        with self._cond:
             session.launching = False
             if not session.in_flight:
                 self._in_flight.discard(session)
+            self._cond.notify_all()
             became_idle = self._is_idle_locked()
         if became_idle:
             self._supervisor.notify()
 
     def _close_matching(self, predicate: Callable[[_SessionKey, _Session], bool]) -> None:
-        with self._lock:
+        with self._cond:
             sessions = self._detach_locked(predicate)
         self._finish_closing(sessions)
 
     def close_wait(self, job_id: UUID, wait_id: str, *, exclude: _Session | None = None) -> None:
         """Cancel and reap any open review sessions for `(job_id, wait_id)`."""
-        self._close_matching(lambda k, s: k[0] == job_id and k[1] == wait_id and s is not exclude)
+        self._close_matching(
+            lambda k, s: k[0] == job_id and k[1] == wait_id and s is not exclude and not s.settling
+        )
 
     def close_job(self, job_id: UUID) -> None:
         """Cancel and reap any open interactive review sessions for `job_id`."""
-        self._close_matching(lambda k, _s: k[0] == job_id)
+        self._close_matching(lambda k, s: k[0] == job_id and not s.settling)
 
     def _register_session(
         self,
@@ -492,7 +534,7 @@ class ReviewBridge:
         proc: subprocess.Popen[Any],
         url: str | None = None,
     ) -> None:
-        with self._lock:
+        with self._cond:
             aborted = self._closed or session.done or self._sessions.get(session.key) is not session
             if not aborted:
                 session.proc = proc
@@ -503,10 +545,35 @@ class ReviewBridge:
             raise ReviewLaunchError("Wait is no longer pending or bridge is shutting down")
 
     def _drop(self, session: _Session) -> None:
-        with self._lock:
+        with self._cond:
             session.done = True
             if self._sessions.get(session.key) is session:
                 self._sessions.pop(session.key, None)
+            self._cond.notify_all()
+            became_idle = self._is_idle_locked()
+        if became_idle:
+            self._supervisor.notify()
+
+    def _begin_settling(self, session: _Session) -> bool:
+        """Mark `session` settling under lock; return False if already closed."""
+        with self._cond:
+            if session.done or self._closed:
+                return False
+            if not session.settling:
+                session.settling = True
+                self._in_flight.add(session)
+                self._cond.notify_all()
+            return True
+
+    def _finish_watch(self, session: _Session) -> None:
+        with self._cond:
+            session.done = True
+            session.settling = False
+            if self._sessions.get(session.key) is session:
+                self._sessions.pop(session.key, None)
+            if not session.in_flight:
+                self._in_flight.discard(session)
+            self._cond.notify_all()
             became_idle = self._is_idle_locked()
         if became_idle:
             self._supervisor.notify()
@@ -523,10 +590,12 @@ class ReviewBridge:
             settled = False
             try:
                 if (reply := collect()) is not None:
+                    if not self._begin_settling(session):
+                        return
                     self._supervisor.reply(job_id, wait_id, reply, version=version)
                     settled = True
             except Exception as exc:
-                if session.done or self._closed:
+                if not self._begin_settling(session):
                     logger.info("Closed review %s/%s ended: %s", job_id, wait_id, exc)
                 elif self._wait_replyable(job_id, wait_id):
                     _close_resources(session.kind, session.url, session.proc)
@@ -540,10 +609,10 @@ class ReviewBridge:
             finally:
                 if settled:
                     self.close_wait(job_id, wait_id, exclude=session)
-                self._drop(session)
+                self._finish_watch(session)
 
         thread = threading.Thread(target=_watch, daemon=True, name=f"review-{job_id}")
-        with self._lock:
+        with self._cond:
             session.watcher = thread
         thread.start()
 
@@ -586,7 +655,7 @@ class ReviewBridge:
     ) -> str:
         """Open a fresh view-only `code_review.py --read-only` diff, replacing any prior one."""
         session = _DiffSession()
-        with self._lock:
+        with self._cond:
             if self._closed:
                 raise ReviewLaunchError("Review bridge is shutting down")
             prev = self._diff_sessions.get(job_id)
@@ -597,7 +666,7 @@ class ReviewBridge:
             url, _ = self._start_code_review(
                 job_id, diff, read_only=True, return_url=return_url, tailscale=tailscale
             )
-            with self._lock:
+            with self._cond:
                 aborted = self._closed or self._diff_sessions.get(job_id) is not session
                 if not aborted:
                     session.url = url
@@ -606,7 +675,7 @@ class ReviewBridge:
                 raise ReviewLaunchError("Diff session was superseded or bridge is shutting down")
             return url
         except Exception:
-            with self._lock:
+            with self._cond:
                 if self._diff_sessions.get(job_id) is session:
                     self._diff_sessions.pop(job_id, None)
             raise
@@ -805,7 +874,7 @@ class ReviewBridge:
 
     def close(self) -> None:
         """Cancel owned code reviews and reap active subprocesses on daemon shutdown."""
-        with self._lock:
+        with self._cond:
             self._closed = True
             sessions = list(dict.fromkeys((*self._sessions.values(), *self._in_flight)))
             diff_urls = [d.url for d in self._diff_sessions.values() if d.url]
@@ -813,6 +882,7 @@ class ReviewBridge:
                 session.done = True
             self._sessions.clear()
             self._diff_sessions.clear()
+            self._cond.notify_all()
         for session in sessions:
             _close_resources(session.kind, session.url, session.proc)
         for url in diff_urls:
