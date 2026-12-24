@@ -1,0 +1,222 @@
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import { App } from "../App";
+import type { JobStatus, Phase } from "../types";
+import { makeJob, textWait } from "./fixtures";
+import { jsonResponse, mockDashboard } from "./dashboard";
+
+describe("App navigation and job selection", () => {
+  it.each<[Phase, Partial<JobStatus>, string[]]>([
+    ["failed", { last_error: "runner failed" }, ["Stopped ship"]],
+    ["abandoning", { desired_state: "abandoned" }, []],
+  ])("excludes %s jobs from open-wait badges and hides reply controls", async (phase, fields, attentionTitles) => {
+    const wait = { wait_id: "w1", node: "ask_ok", opened_at: "2026-01-01T00:00:05Z", wait: { ...textWait("Proceed?"), is_escalation: true } };
+    const mkJob = (n: number, title: string, phase: Phase) =>
+      makeJob(`11111111-1111-4111-8111-11111111111${n}`, title, {
+        workflow: "ship", phase, updated_at: wait.opened_at, pending_waits: [wait],
+      });
+    const closedJob = { ...mkJob(1, "Stopped ship", phase), ...fields };
+    const jobs = [closedJob, mkJob(2, "Paused ship", "paused")];
+    mockDashboard({ jobs });
+
+    render(<App />);
+    await screen.findByRole("heading", { name: closedJob.title! });
+    const listRegion = screen.getByRole("region", { name: "Job list" });
+    const list = within(listRegion);
+    expect(screen.getByRole("button", { name: /Needs Attention/i }).querySelector(".nav-count")?.textContent).toBe(
+      String(attentionTitles.length),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /All Active Jobs/i }));
+    const pausedLink = list.getByRole("link", { name: /Paused ship/ });
+    expect(list.getByRole("link", { name: /Stopped ship/ }).querySelector(".row-age.urgent")).toBeNull();
+    expect(pausedLink.querySelector(".row-age.urgent")).not.toBeNull();
+    expect(pausedLink.getAttribute("href")).toBe(`#job=${jobs[1].job_id}`);
+    expect(screen.queryByRole("region", { name: "Reply to open wait" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reply ↓" })).toBeNull();
+    expect(fireEvent.click(pausedLink, { ctrlKey: true })).toBe(true);
+    expect(screen.getByRole("heading", { name: closedJob.title! })).toBeTruthy();
+    fireEvent.click(pausedLink);
+    await screen.findByRole("heading", { name: "Paused ship" });
+    expect(screen.getByRole("region", { name: "Reply to open wait" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Reply ↓" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Resume" })).toBeTruthy();
+
+    // Failed jobs need attention (with red, non-urgent cards); paused jobs stay in All Active Jobs only.
+    fireEvent.click(screen.getByRole("button", { name: /Needs Attention/i }));
+    const rows = [...listRegion.querySelectorAll(".row-item")];
+    expect(rows.map((r) => r.querySelector(".row-title")?.textContent)).toEqual(attentionTitles);
+    for (const row of rows) {
+      expect(row.querySelector(".phase-pill.failed")).not.toBeNull();
+      expect(row.querySelector(".row-age.urgent")).toBeNull();
+    }
+  });
+
+  it("toggles desktop sidebar directly and opens drawer on narrow viewports", async () => {
+    mockDashboard();
+    vi.stubGlobal("innerWidth", 1440);
+    const { unmount } = render(<App />);
+    const shell = document.querySelector(".shell")!;
+    fireEvent.click(screen.getByRole("button", { name: "Hide sidebar" }));
+    expect(shell.className).toContain("rail-collapsed");
+    expect(localStorage.getItem("stew.railPinned")).toBe("0");
+    fireEvent.click(screen.getByRole("button", { name: "Show sidebar" }));
+    expect(shell.className).not.toContain("rail-collapsed");
+    expect(localStorage.getItem("stew.railPinned")).toBe("1");
+    unmount();
+
+    vi.stubGlobal("innerWidth", 900);
+    render(<App />);
+    const narrowShell = document.querySelector(".shell")!;
+    fireEvent.click(screen.getByRole("button", { name: "Open navigation" }));
+    expect(narrowShell.className).toContain("rail-open");
+    fireEvent.click(screen.getByRole("button", { name: "Close navigation" }));
+    expect(narrowShell.className).not.toContain("rail-open");
+  });
+
+  it("falls back to Active and auto-selects when a remote device is offline", async () => {
+    const remoteUrl = "https://offline.example.ts.net";
+    const jobId = "44444444-4444-4444-8444-444444444444";
+    mockDashboard({
+      offlineOrigin: remoteUrl,
+      devices: [{ device_id: "rem-1", name: "Offline", url: remoteUrl }],
+      jobs: [makeJob(jobId, "Build dashboard")],
+    });
+
+    render(<App />);
+    await waitFor(() =>
+      expect(screen.getByRole("heading", { name: "Build dashboard" })).toBeTruthy(),
+    );
+    expect(screen.getByText("All Active Jobs", { selector: ".list-heading" })).toBeTruthy();
+  });
+
+  it("lets only a waiting job claim the detail pane while other devices are still loading", async () => {
+    const remoteUrl = "https://slow.example.ts.net";
+    const failed = makeJob("77777777-7777-4777-8777-777777777771", "Broken run", {
+      phase: "failed", updated_at: "2026-01-01T00:00:01Z",
+    });
+    const waiting = makeJob("77777777-7777-4777-8777-777777777772", "Needs reply", {
+      phase: "waiting", updated_at: "2026-01-01T00:00:02Z",
+    });
+    let releaseRemote!: () => void;
+    const remoteReady = new Promise<void>((resolve) => (releaseRemote = resolve));
+    mockDashboard({
+      devices: [{ device_id: "rem-1", name: "Slow", url: remoteUrl }],
+      jobs: [failed],
+      respond(url) {
+        if (url.startsWith(`${remoteUrl}/api/jobs?`)) return remoteReady.then(() => jsonResponse({ jobs: [waiting] }));
+        if (url === `${remoteUrl}/api/jobs/${waiting.job_id}`) return jsonResponse(waiting);
+      },
+    });
+
+    render(<App />);
+    const list = within(screen.getByRole("region", { name: "Job list" }));
+    await list.findByRole("link", { name: /Broken run/ });
+    expect(screen.queryByRole("heading", { name: "Broken run" })).toBeNull();
+    releaseRemote();
+    await screen.findByRole("heading", { name: "Needs reply" });
+    const link = list.getByRole<HTMLAnchorElement>("link", { name: /Needs reply/ });
+    expect(link.hash).toBe(`#device=rem-1&job=${waiting.job_id}`);
+  });
+
+  it("shows Job not found for invalid/missing hash and recovers via Back to dashboard", async () => {
+    const missingId = "99999999-9999-4999-8999-999999999999";
+    const liveId = "55555555-5555-4555-8555-555555555555";
+    window.history.replaceState(null, "", `/#job=${missingId}`);
+    mockDashboard({ jobs: [makeJob(liveId, "Fix header", { target_path: "/tmp/worktrees/feat-header" })] });
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByText("Job not found")).toBeTruthy());
+    expect(screen.getByText(missingId)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Back to dashboard" }));
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Fix header" })).toBeTruthy());
+    expect(screen.getByText("feat-header")).toBeTruthy();
+  });
+
+  it("renders both transient error banner and job last_error without hiding last_error", async () => {
+    const jobId = "66666666-6666-4666-8666-666666666666";
+    mockDashboard({
+      jobs: [makeJob(jobId, "Broken run", { phase: "failed", last_error: "Worker crashed with exit code 2" })],
+      respond(url) {
+        if (url === `/api/jobs/${jobId}/resume`) return jsonResponse({ message: "Resume failed" }, 500);
+      },
+    });
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByText("Worker crashed with exit code 2")).toBeTruthy());
+    expect(screen.queryByRole("button", { name: "Resume" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Abandon" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(screen.getByText("Resume failed")).toBeTruthy());
+    expect(screen.getByText("Worker crashed with exit code 2")).toBeTruthy();
+  });
+
+  it("traps and restores modal focus safely and focuses Display name on Manage Devices", async () => {
+    const jobId = "77777777-7777-4777-8777-777777777777";
+    const remoteUrl = "https://remote.example.ts.net";
+    mockDashboard({
+      devices: [{ device_id: "rem-1", name: "Remote", url: remoteUrl }],
+      jobs: [makeJob(jobId, "Active task", { group: "repo-a" })],
+    });
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Active task" })).toBeTruthy());
+
+    // Manage Devices opens with focus on Display name (NOT the destructive Remove button).
+    fireEvent.click(screen.getByTitle("Manage devices"));
+    const nameInput = screen.getByLabelText("Display name");
+    expect(document.activeElement).toBe(nameInput);
+    fireEvent.keyDown(document, { key: "Escape" });
+
+    // Abandon opens with focus on Cancel, traps Tab/Shift+Tab, and restores focus on Escape.
+    const abandonBtn = screen.getByRole("button", { name: "Abandon" });
+    abandonBtn.focus();
+    fireEvent.click(abandonBtn);
+    const dialog = screen.getByRole("dialog");
+    const cancelBtn = screen.getByRole("button", { name: "Cancel" });
+    const confirmBtn = screen.getByRole("button", { name: "Abandon Job" });
+    expect(dialog.getAttribute("aria-labelledby")).toBeTruthy();
+    expect(document.documentElement.dataset.scrollLocked).toBe("1");
+    expect(document.activeElement).toBe(cancelBtn);
+    fireEvent.keyDown(document, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(confirmBtn);
+    fireEvent.keyDown(document, { key: "Tab" });
+    expect(document.activeElement).toBe(cancelBtn);
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.documentElement.dataset.scrollLocked).toBeUndefined();
+    expect(document.activeElement).toBe(abandonBtn);
+  });
+
+  it("clears stale detail when switching to an empty scope and preserves explicit scope across refreshes", async () => {
+    const jobId = "88888888-8888-4888-8888-888888888888";
+    const job = makeJob(jobId, "Running task", { group: "repo-a" });
+    const job2 = {
+      ...job,
+      job_id: "88888888-8888-4888-8888-888888888889",
+      title: "Second running task",
+    };
+    let jobsFetchCount = 0;
+    const { instances } = mockDashboard({
+      jobs: [job],
+      respond(url) {
+        if (url.startsWith("/api/jobs?") && ++jobsFetchCount > 1) return jsonResponse({ jobs: [job, job2] });
+      },
+    });
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Running task" })).toBeTruthy());
+
+    // Explicitly choose empty Needs Attention -> clears detail and stays on Needs Attention after SSE refresh renders new active count.
+    fireEvent.click(screen.getByRole("button", { name: /Needs Attention/i }));
+    await waitFor(() =>
+      expect(screen.getByText(/Select a job to inspect its graph/i)).toBeTruthy(),
+    );
+    instances[0].emit("ready");
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /All Active Jobs\s*2/i })).toBeTruthy(),
+    );
+    expect(screen.getByText("Needs Attention", { selector: ".list-heading" })).toBeTruthy();
+    expect(screen.getByText(/Select a job to inspect its graph/i)).toBeTruthy();
+  });
+});

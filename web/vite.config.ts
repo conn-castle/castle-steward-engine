@@ -14,6 +14,18 @@ export default defineConfig({
     emptyOutDir: true,
   },
   test: {
-    environment: "jsdom",
+    projects: [
+      { test: { name: "node", include: ["src/**/*.test.ts"], unstubGlobals: true } },
+      {
+        extends: true,
+        test: {
+          name: "dom",
+          include: ["src/**/*.test.tsx"],
+          environment: "jsdom",
+          isolate: false,
+          setupFiles: ["./src/test/setup.ts"],
+        },
+      },
+    ],
   },
 });

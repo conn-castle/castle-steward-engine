@@ -1,0 +1,214 @@
+import { execFileSync } from "node:child_process";
+import { resolve } from "node:path";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import { type CodingWorkflowStats, parseCodingStats } from "../api";
+import { App } from "../App";
+import { StatsPane } from "../components/StatsPane";
+import { getDetailScrollContainer } from "../components/Timeline";
+import type { JobStats, Phase } from "../types";
+import { makeWaitJob, makeLocalDevice, jobSummaryDefaults } from "./fixtures";
+import { jsonResponse, mockDashboard } from "./dashboard";
+
+describe("Statistics pane", () => {
+  const rating = (model: string, n: number) => ({
+    kind: "pr_retrospective", rubric_version: 1, rater: model + "_medium",
+    agent: "agent", model, reasoning_effort: "medium", created_at: "2026-01-01T00:00:00Z",
+    scores: { value: n, correctness: n, risk_control: n, reversibility: n,
+      code_health: n, verification: n, strategy: n },
+    summary: `Review by ${model}.`,
+  });
+
+  it.each([
+    { evaluations: {} },
+    { evaluations: null },
+    { evaluations: [null] },
+    { evaluations: [{ ...rating("astra", 8), model: null }] },
+    { evaluations: [{ ...rating("astra", 8), scores: {} }] },
+    { evaluations: [{ ...rating("astra", 8), scores: { value: "8" } }] },
+  ])("isolates malformed peer evaluations ($evaluations) from older peers", async (bad) => {
+    const localDevice = makeLocalDevice();
+    const peer = { ...makeLocalDevice(), id: "remote", name: "Remote", baseUrl: "https://remote" };
+    const job = { ...makeWaitJob(), title: "Older peer job", workflow_stats: null,
+      engine_seconds: 5, human_wait_seconds: 0, planned_wait_count: 0, escalation_wait_count: 0 };
+    vi.stubGlobal("fetch", async (url: string) =>
+      jsonResponse({ stats: [new URL(url, location.origin).origin === peer.baseUrl ? { ...job, ...bad } : job] }));
+    render(<StatsPane devices={[localDevice, peer]} group={null} onSelectJob={vi.fn()} onMobileBack={vi.fn()} />);
+    expect((await screen.findByRole("alert")).textContent).toContain("Remote: Malformed /api/stats evaluations");
+    expect(screen.getByText("Older peer job")).toBeTruthy();
+    expect(screen.getByText("Avg Retro").nextElementSibling?.textContent).toBe("—");
+  });
+
+  it("accepts stats serialized by the coding plugin", () => {
+    const raw = execFileSync(resolve("../.venv/bin/python"), ["-c",
+      "from castle_steward_coding.stats import CodingWorkflowStats; print(CodingWorkflowStats().model_dump_json())",
+    ], { encoding: "utf8" });
+    expect(parseCodingStats(JSON.parse(raw))).not.toBeNull();
+  });
+
+  it("toggles from the list header, scopes /api/stats, derives statuses, and opens a job", async () => {
+    const coding: CodingWorkflowStats = {
+      difficulty: "high",
+      coder_model: "gpt-6.2-sol",
+      simplifier_model: null,
+      stage1_review_rounds: 2,
+      stage1_findings: { blocking: 3, non_blocking: 1, fixed: 2, deferred: 1, disagreed: 0 },
+      stage3_fix_rounds: 1,
+      pr_number: 42,
+      pr_url: "https://github.com/o/r/pull/42",
+      pr_merged: true,
+      pr_comments: { total: 4, fixed: 2, deferred: 1, disagreed: 0, open: 1 },
+      commit_count: 5,
+      pre_simplify_diff: { files: 3, added: 120, deleted: 4 },
+      post_simplify_diff: null,
+      final_diff: { files: 4, added: 130, deleted: 9 },
+    };
+    const stat = (day: number, title: string, phase: Phase, ws: JobStats["workflow_stats"]): JobStats => ({
+      ...jobSummaryDefaults,
+      job_id: `0000000${day}-0000-4000-8000-000000000000`,
+      workflow: "code",
+      group: "repo-a",
+      title,
+      phase,
+      created_at: `2026-01-0${day}T00:00:00Z`,
+      updated_at: `2026-01-0${day}T00:00:00Z`,
+      warning_count: 0,
+      cost_usd: day === 1 ? 1.5 : null,
+      engine_seconds: 125,
+      human_wait_seconds: 3600,
+      planned_wait_count: 2,
+      escalation_wait_count: day === 1 ? 1 : 0,
+      workflow_stats: ws,
+      evaluations: [],
+    });
+    // Served oldest-first; the pane must show newest-first.
+    const stats = [
+      { ...stat(1, "Shipped", "completed", { ...coding }), workflow: "code-v2" },
+      stat(2, "Merged then failed", "failed", { ...coding, pr_url: "javascript:alert(1)" }),
+      { ...stat(3, "Broke", "failed", { runs: 2 }), workflow: "demo", evaluations: [rating("other", 1)] },
+      { ...stat(4, "Dropped", "abandoned", { ...coding, pr_merged: false }), workflow: "single-agent-code" },
+      stat(5, "In flight", "running", { unexpected: 1 }),
+    ];
+    stats[0].evaluations = [rating("astra", 8), rating("neon", 10)];
+    stats[0].evaluations[0].scores.value = 6;
+    stats[1].evaluations = [rating("astra", 6), { ...rating("other", 1), kind: "other" }];
+    const listed = { ...stats[4], workflow: "code-v2", pending_waits: [], cost_usd: 3.25, workflow_stats: { ...coding } };
+    const statsUrls: string[] = [];
+    let failStats = false;
+    mockDashboard({
+      jobs: [listed],
+      respond(url) {
+        if (url.startsWith("/api/stats")) {
+          statsUrls.push(url);
+          if (!failStats && url.includes("since=")) {
+            return jsonResponse({ stats: stats.map((job) => ({ ...job, evaluations: undefined })) });
+          }
+          return failStats ? jsonResponse({ error: "boom" }, 500) : jsonResponse({ stats });
+        }
+        const job = [listed, ...stats].find((s) => url === `/api/jobs/${s.job_id}`);
+        if (job) return jsonResponse({ ...job, pending_waits: [] });
+      },
+    });
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("heading", { name: "In flight" })).toBeTruthy());
+    const list = within(screen.getByRole("region", { name: "Job list" }));
+    expect(list.getByText("code-v2 · 00000005")).toBeTruthy();
+    expect(list.queryByText("$3.25")).toBeNull();
+    expect(list.queryByText("#42")).toBeNull();
+    const detail = within(screen.getByRole("region", { name: "Job detail" }));
+    expect(detail.getByText("$3.25")).toBeTruthy();
+    expect(detail.getByRole("link", { name: "#42" }).getAttribute("href")).toBe(coding.pr_url);
+    const toggle = screen.getByRole("button", { name: "Statistics" });
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    await waitFor(() => expect(screen.getByText("Shipped")).toBeTruthy());
+    expect(statsUrls).toEqual(["/api/stats"]);
+
+    const rows = screen.getAllByRole("row").slice(1);
+    expect(rows.map((r) => within(r).getByRole("img").getAttribute("aria-label"))).toEqual([
+      "Ongoing", "Abandoned", "Failed", "Merged with issue", "Completed",
+    ]);
+    expect(screen.getByText("Failed", { selector: ".stats-count" }).textContent).toBe("Failed1");
+
+    const shipped = rows[4];
+    const title = within(shipped).getByRole("link", { name: "Shipped" });
+    expect(title).toMatchObject({ title: "Shipped", hash: `#job=${stats[0].job_id}` });
+    expect(within(shipped).getByText("code-v2")).toBeTruthy();
+    for (const text of [
+      "2m 5s", "1h", "2 planned · 1 esc", "$1.50", "high", "gpt-6.2-sol",
+      "3 blk / 1 non-blk", "2 fix · 1 def · 0 dis · 1 open", "3f +120/-4",
+    ]) {
+      expect(shipped.textContent).toContain(text);
+    }
+    expect(within(shipped).getByRole("link", { name: "#42" }).getAttribute("href")).toBe(coding.pr_url);
+    expect(within(rows[3]).queryByRole("link", { name: "#42" })).toBeNull();
+    expect(within(rows[3]).getByText("#42")).toBeTruthy();
+    expect(within(rows[2]).getAllByText("\u2014")).toHaveLength(6);
+    expect(screen.getByText("7.4 (N=2)")).toBeTruthy();
+    expect(rows[3].querySelector("summary")?.textContent).toBe("6.0 · 1/2 raters");
+    const details = shipped.querySelector("details")!;
+    details.scrollIntoView = vi.fn();
+    fireEvent.click(within(shipped).getByText("8.9"));
+    expect(details.open).toBe(true);
+    expect(within(shipped).getByText("astra · 7.7")).toBeTruthy();
+    expect(within(shipped).getByText("neon · 10.0")).toBeTruthy();
+    expect(within(shipped).getByText("Review by neon.")).toBeTruthy();
+    expect(shipped.querySelectorAll(".retro-rating .stat-kv")).toHaveLength(14);
+    expect(screen.getByRole("table")).toBeTruthy();
+    expect(within(rows[2]).queryByText("Unrecognized stats")).toBeNull();
+    expect(within(rows[0]).getByText("Unrecognized stats")).toBeTruthy();
+
+    fireEvent.click(within(screen.getByLabelText("Scopes and groups")).getByRole("button", { name: /repo-a/ }));
+    await waitFor(() => expect(statsUrls.at(-1)).toBe("/api/stats?group=repo-a"));
+    fireEvent.click(await screen.findByRole("button", { name: "24h" }));
+    await waitFor(() => expect(statsUrls.at(-1)).toContain("since="));
+    const params = new URL(statsUrls.at(-1)!, "http://x").searchParams;
+    expect(params.get("group")).toBe("repo-a");
+    expect(params.get("since")).toMatch(/Z$/);
+    expect(Math.abs(Date.now() - 24 * 3_600_000 - Date.parse(params.get("since")!))).toBeLessThan(60_000);
+
+    await waitFor(() => expect(screen.getByText("Avg Retro").nextElementSibling?.textContent).toBe("—"));
+    failStats = true;
+    fireEvent.click(screen.getByRole("button", { name: "7d" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("Could not load statistics");
+    expect(screen.queryByText(/No jobs in this scope/)).toBeNull();
+    expect(screen.queryByText("Engine time")).toBeNull();
+    failStats = false;
+    fireEvent.click(screen.getByRole("button", { name: "All" }));
+    const shippedLink = await screen.findByRole("link", { name: "Shipped" });
+    expect(fireEvent.click(shippedLink, { metaKey: true })).toBe(true);
+    expect(screen.getByRole("table")).toBeTruthy();
+    vi.stubGlobal("innerWidth", 390);
+    fireEvent.click(shippedLink);
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Shipped" })).toBeTruthy());
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    expect(screen.queryByRole("table")).toBeNull();
+
+    const thread = document.querySelector<HTMLElement>(".thread")!;
+    const scroll = thread.closest<HTMLElement>(".detail-scroll")!;
+    const pane = thread.closest<HTMLElement>(".detail-pane")!;
+    scroll.style.overflowY = "auto";
+    expect(getDetailScrollContainer(thread)).toBe(scroll);
+    scroll.style.overflowY = "visible";
+    pane.style.overflowY = "auto";
+    expect(getDetailScrollContainer(thread)).toBe(pane);
+    pane.style.overflowY = "visible";
+    expect(getDetailScrollContainer(thread)).toBe(document.documentElement);
+
+    // Mobile back button closes Stats and returns to the job list.
+    fireEvent.click(toggle);
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Statistics" })).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: /← Jobs/ }));
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    expect(screen.queryByRole("heading", { name: "Statistics" })).toBeNull();
+
+    // Non-link cells in Stats still select the job on modifier clicks.
+    fireEvent.click(toggle);
+    const shippedCell = within((await screen.findByRole("link", { name: "Shipped" })).closest("tr")!).getByText("$1.50");
+    expect(fireEvent.click(shippedCell, { metaKey: true })).toBe(true);
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Shipped" })).toBeTruthy());
+    expect(screen.queryByRole("table")).toBeNull();
+  });
+});
