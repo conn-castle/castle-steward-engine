@@ -24,6 +24,7 @@ from castle_steward_coding import (
     ShipState,
     code,
     github,
+    markdown,
     prompt_templates,
     ship,
     summaries,
@@ -882,3 +883,7 @@ def test_wait_builders_use_fetched_git_data_and_human_fix_keeps_auto_budget(tmp_
     update = coding_waits.on_pr_decision(state, fix)
     assert update["retries"].auto_resolutions == 0
     assert not state.model_copy(update={"pr_decisions": update["pr_decisions"]}).can_auto_resolve()
+
+    for bad_url in (None, "", "ftp://example.test", "https://", "http://bad host"):
+        assert markdown.http_link(bad_url, "PR #1") is None
+    assert markdown.http_link(" https://example.test/pr/1 ", "PR #1") is not None

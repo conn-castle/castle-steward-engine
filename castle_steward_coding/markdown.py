@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from pathlib import Path
 
-from pydantic import AnyHttpUrl
+from pydantic import AnyHttpUrl, ValidationError
 
 from castle_steward_engine import waits
 
@@ -24,7 +24,11 @@ def http_link(url: str | None, label: str) -> waits.Link | None:
     url = (url or "").strip()
     if not url.startswith(("http://", "https://")):
         return None
-    return waits.Link(url=AnyHttpUrl(url), label=label)
+    try:
+        parsed = AnyHttpUrl(url)
+    except ValidationError:
+        return None
+    return waits.Link(url=parsed, label=label)
 
 
 def merge_gate_context(context_ref: str | None) -> waits.Artifact | None:
