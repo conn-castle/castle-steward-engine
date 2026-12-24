@@ -21,8 +21,15 @@ from pydantic import ValidationError
 
 from castle_steward_engine.errors import EngineError
 from castle_steward_engine.fsutil import LOCK_FILE_MODE, atomic_write_bytes, atomic_write_text
-from castle_steward_engine.version import PACKAGE_NAME, VersionInfo, version_dir, version_python
+from castle_steward_engine.version import (
+    PACKAGE_NAME,
+    VersionInfo,
+    validate_version,
+    version_dir,
+    version_python,
+)
 
+_COMMAND_TIMEOUT_SECONDS = 300.0
 _REQUIREMENTS_MEMBER = "castle_steward_engine/_install_meta/requirements.txt"
 _PYTHON_VERSION_MEMBER = "castle_steward_engine/_install_meta/python-version.txt"
 _ENV_SEP = "+extra+"
@@ -32,7 +39,13 @@ _EXTRA_WHEEL_DIR = "extra-wheel"
 
 def _run_cmd(cmd: list[str]) -> subprocess.CompletedProcess[str]:
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, check=False, timeout=_COMMAND_TIMEOUT_SECONDS
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise EngineError(
+            f"Command {' '.join(cmd[:3])!r} timed out after {exc.timeout:g} seconds"
+        ) from exc
     except OSError as exc:
         raise EngineError(f"Failed to execute {cmd[0]!r}: {exc}") from exc
     if proc.returncode != 0:
@@ -59,7 +72,7 @@ def _inspect_wheel(wheel_path: Path) -> tuple[str, str, bytes]:
                 )
             meta = Parser().parsestr(zf.read(metadata_members[0]).decode("utf-8"))
             version = (meta.get("Version") or "").strip()
-            version_dir(Path(), version)
+            validate_version(version)
             if _ENV_SEP in version:
                 raise EngineError(f"Engine wheel version {version!r} cannot contain {_ENV_SEP!r}")
             try:

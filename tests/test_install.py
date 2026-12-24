@@ -58,6 +58,15 @@ def test_install_activate_rollback_launcher_and_cli(
     root = xdg / "castle-steward-engine"
     monkeypatch.setenv("XDG_DATA_HOME", str(xdg))
     monkeypatch.setenv("HOME", str(home))
+    w1, w2 = make_test_wheel(tmp_path, "1.0.0"), make_test_wheel(tmp_path, "2.0.0")
+    slow_uv = tmp_path / "slow-uv"
+    slow_uv.write_text("#!/bin/sh\nexec sleep 2\n")
+    slow_uv.chmod(0o755)
+    with monkeypatch.context() as patch:
+        patch.setattr(inst, "_COMMAND_TIMEOUT_SECONDS", 0.05)
+        with pytest.raises(EngineError, match=r"slow-uv venv .*timed out"):
+            inst.ensure_installed(root, wheel_path=w1, uv_executable=str(slow_uv))
+
     uv, orig_iw = _stub_uv(tmp_path / "uv"), inst.install_wheel
     monkeypatch.setattr(
         inst,
@@ -82,7 +91,6 @@ def test_install_activate_rollback_launcher_and_cli(
     assert cli_main(["update", "--extra-wheel", str(tmp_path / "missing.whl")]) == 1
     assert "No cached engine wheel" in json.loads(capsys.readouterr().err)["message"]
 
-    w1, w2 = make_test_wheel(tmp_path, "1.0.0"), make_test_wheel(tmp_path, "2.0.0")
     with pytest.raises(EngineError, match=r"missing bundled .*install metadata"):
         orig_iw(root, wheel_path=make_test_wheel(tmp_path, "3.0.0", meta=False), uv_executable=uv)
     bad_uv = _stub_uv(tmp_path / "bad_uv", reported="wrong")
