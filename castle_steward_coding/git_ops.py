@@ -8,29 +8,12 @@ import subprocess
 from collections.abc import Collection
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt
-
 from castle_steward_coding._git_cli import GitError, run_once
 from castle_steward_engine import retry
 
 logger = logging.getLogger(__name__)
 
 SHORT_SHA_LENGTH = 12
-
-
-class DiffStats(BaseModel):
-    """Size of a Git diff."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
-
-    files: StrictInt = Field(ge=0)
-    added: StrictInt = Field(ge=0)
-    deleted: StrictInt = Field(ge=0)
-
-    # A plain property: checkpoints round-trip `model_dump()` through `extra="forbid"`.
-    @property
-    def total(self) -> int:
-        return self.added + self.deleted
 
 
 def short_sha(sha: str) -> str:
@@ -117,8 +100,8 @@ def is_ancestor(checkout: Path, ancestor: str, descendant: str) -> bool:
     )
 
 
-def diff_stats(checkout: Path, base_sha: str, head_sha: str) -> DiffStats:
-    """Return files changed and lines added/deleted in `base_sha..head_sha`."""
+def diff_counts(checkout: Path, base_sha: str, head_sha: str) -> tuple[int, int, int]:
+    """Return `(files, added, deleted)` in `base_sha..head_sha`."""
     out = run_git(
         checkout, "diff", "--no-renames", "--numstat", "-z", f"{base_sha}..{head_sha}"
     ).stdout
@@ -132,7 +115,7 @@ def diff_stats(checkout: Path, base_sha: str, head_sha: str) -> DiffStats:
         if file_added != "-" and file_deleted != "-":
             added += int(file_added)
             deleted += int(file_deleted)
-    return DiffStats(files=files, added=added, deleted=deleted)
+    return files, added, deleted
 
 
 def local_commit(checkout: Path, ref: str) -> str | None:
@@ -160,10 +143,10 @@ def commit_count(checkout: Path, base_sha: str, head_sha: str) -> int:
     return int(run_git(checkout, "rev-list", "--count", f"{base_sha}..{head_sha}").stdout)
 
 
-def merge_base_diff_stats(checkout: Path, base_sha: str, head_sha: str) -> DiffStats:
-    """Return diff stats from merge-base(`base_sha`, `head_sha`) to `head_sha`."""
+def merge_base_diff_counts(checkout: Path, base_sha: str, head_sha: str) -> tuple[int, int, int]:
+    """Return `(files, added, deleted)` from merge-base(`base_sha`, `head_sha`) to `head_sha`."""
     mb = run_git(checkout, "merge-base", base_sha, head_sha).stdout.strip()
-    return diff_stats(checkout, mb, head_sha)
+    return diff_counts(checkout, mb, head_sha)
 
 
 def list_commits(

@@ -23,7 +23,7 @@ from pydantic import (
     field_validator,
 )
 
-from castle_steward_coding._git_cli import GitHubError, run_once
+from castle_steward_coding._git_cli import GitHubError, cli_label, run_once
 from castle_steward_engine import NonBlankStr, retry
 
 logger = logging.getLogger(__name__)
@@ -278,7 +278,7 @@ def _run_gh(
 ) -> subprocess.CompletedProcess[str]:
     """Run `gh` with interruptible backoff on transient transport/API errors."""
     return retry.retry_external(
-        "gh api" if args[0] == "api" else f"gh {args[0]} {args[1]}",
+        cli_label("gh", *args),
         lambda: run_once(checkout, "gh", *args, check=check),
         attempts=attempts,
     )

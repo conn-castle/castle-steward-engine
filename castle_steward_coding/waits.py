@@ -183,7 +183,7 @@ def _commit_delta(
     pr_bases: Iterable[str] | None = None,
     exclude_shas: Sequence[str] = (),
     use_merge_base_diff: bool = False,
-) -> tuple[int, git_ops.DiffStats | None, tuple[tuple[str, str], ...]]:
+) -> tuple[int, github.DiffStats | None, tuple[tuple[str, str], ...]]:
     if not head:
         return 0, None, ()
     try:
@@ -214,13 +214,13 @@ def _commit_delta(
         if count <= 0:
             return 0, None, ()
         if merge_base:
-            diff: git_ops.DiffStats | None = git_ops.merge_base_diff_stats(
-                state.workdir, base, head
+            diff: github.DiffStats | None = github.DiffStats.from_counts(
+                git_ops.merge_base_diff_counts(state.workdir, base, head)
             )
         elif has_merges:
             diff = None
         else:
-            diff = git_ops.diff_stats(state.workdir, base, head)
+            diff = github.DiffStats.from_counts(git_ops.diff_counts(state.workdir, base, head))
         return count, diff, subjects
     except git_ops.GitError as exc:
         ref = baseline or head
@@ -234,7 +234,7 @@ def _commits_detail(
     baseline: str | None,
     head: str,
     total_count: int,
-    diff: git_ops.DiffStats | None,
+    diff: github.DiffStats | None,
     subjects: Sequence[tuple[str, str]],
     approved_baseline: bool = False,
 ) -> waits.DetailSection | None:
@@ -835,7 +835,7 @@ def _planned_pr_decision(
     *,
     prior_approval: models.PrDecisionRecord | None,
     commit_count: int,
-    diff: git_ops.DiffStats | None,
+    diff: github.DiffStats | None,
     disagreed_comments: Sequence[models.PrCommentStatus],
     deferred_comments: Sequence[models.PrCommentStatus],
     disagreed_findings: Sequence[models.FindingStatus],

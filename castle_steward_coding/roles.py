@@ -92,6 +92,6 @@ def final_diff_update(state: models.WorkflowState, *, head: str | None = None) -
         base = state.pr.updates[-1].base
     target = head or revision_of(state).head_sha
     return {
-        "final_diff": git_ops.diff_stats(checkout, base, target),
+        "final_diff": github.DiffStats.from_counts(git_ops.diff_counts(checkout, base, target)),
         "commit_count": git_ops.commit_count(checkout, base, target),
     }

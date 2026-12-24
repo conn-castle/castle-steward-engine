@@ -29,7 +29,7 @@ def _sha(sha: str) -> str:
     return f"`{sha[:7]}`"
 
 
-def _diff(diff: git_ops.DiffStats) -> str:
+def _diff(diff: github.DiffStats) -> str:
     return f"`{_plural(diff.files, 'file')}, +{diff.added} / -{diff.deleted}`"
 
 
@@ -41,7 +41,7 @@ def _changes(
             head = git_ops.head_sha(state.workdir)
         if base == head:
             return None
-        diff = _diff(git_ops.diff_stats(state.workdir, base, head))
+        diff = _diff(github.DiffStats.from_counts(git_ops.diff_counts(state.workdir, base, head)))
     except git_ops.GitError as exc:
         logger.warning("Cannot summarize changes from %s in %s: %s", base, state.workdir, exc)
         diff = "diff unavailable"
@@ -221,7 +221,7 @@ def address_review(
 def simplify_gate(state: models.CodeStateBase, update: dict[str, Any]) -> NodeSummary:
     if state.revision != 0:
         return _summary("skipped (runs only on the first revision)")
-    diff: git_ops.DiffStats = update["revisions"][-1].pre_simplify_diff
+    diff: github.DiffStats = update["revisions"][-1].pre_simplify_diff
     if state.simplifier_agent() is None:
         return _summary(_diff(diff), "skipped (no simplifier assigned)")
     min_lines = setup_of(state).config.simplify_min_lines

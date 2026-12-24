@@ -1,4 +1,7 @@
-"""PR domain models and readiness, comment/reply, base-update, and merge orchestration."""
+"""PR domain models and readiness, comment/reply, base-update, and merge orchestration.
+
+GitHub CLI/API failures raise `GitHubError`; local Git operations raise `git_ops.GitError`.
+"""
 
 from __future__ import annotations
 
@@ -48,6 +51,27 @@ class BranchChangedError(GitHubError):
             "state is restored. Otherwise abandon this job and start a fresh ship "
             "from a clean checkout at the reviewed PR head."
         )
+
+
+# Kept in `github` so pre-upgrade checkpoints preserve its strict-msgpack module path.
+class DiffStats(BaseModel):
+    """Size of a Git diff."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
+
+    files: StrictInt = Field(ge=0)
+    added: StrictInt = Field(ge=0)
+    deleted: StrictInt = Field(ge=0)
+
+    @classmethod
+    def from_counts(cls, counts: tuple[int, int, int]) -> DiffStats:
+        files, added, deleted = counts
+        return cls(files=files, added=added, deleted=deleted)
+
+    # A plain property: checkpoints round-trip `model_dump()` through `extra="forbid"`.
+    @property
+    def total(self) -> int:
+        return self.added + self.deleted
 
 
 class PrCheck(BaseModel):
@@ -1129,9 +1153,7 @@ def merge_pr_exact_head(
     return retry.retry_external(f"merge PR #{pr}", merge, reconcile=check_inputs)
 
 
-def verify_pr_merged(
-    checkout: Path, pr: int, head: str
-) -> tuple[MergeResult, git_ops.DiffStats, int]:
+def verify_pr_merged(checkout: Path, pr: int, head: str) -> tuple[MergeResult, DiffStats, int]:
     """Verify the merged PR's exact head and return GitHub's PR diff and commit count."""
     pr_details = github_client.fetch_pr_merge_details(checkout, pr)
     if not pr_details.is_merged:
@@ -1141,7 +1163,7 @@ def verify_pr_merged(
     merge = MergeResult(
         status="merged", pr_number=pr, head_sha=head, merge_commit_sha=pr_details.merge_commit_sha
     )
-    diff = git_ops.DiffStats(
+    diff = DiffStats(
         files=pr_details.files_changed,
         added=pr_details.lines_added,
         deleted=pr_details.lines_deleted,

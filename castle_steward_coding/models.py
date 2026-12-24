@@ -23,9 +23,10 @@ from pydantic import (
 )
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from castle_steward_coding.git_ops import DiffStats, short_sha
+from castle_steward_coding.git_ops import short_sha
 from castle_steward_coding.github import (
     BaseUpdate,
+    DiffStats,
     MergeMethodPreference,
     MergeResult,
     PrComment,

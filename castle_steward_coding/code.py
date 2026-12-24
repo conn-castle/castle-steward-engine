@@ -449,7 +449,7 @@ def _refresh_simplifier(state: models.CodeStateBase, job: JobInfo) -> dict[str, 
     }
 
 
-def _should_simplify(state: models.CodeStateBase, diff: git_ops.DiffStats | None) -> bool:
+def _should_simplify(state: models.CodeStateBase, diff: github.DiffStats | None) -> bool:
     return routing.should_simplify(
         revision=state.revision,
         has_simplifier=state.simplifier_agent() is not None,
@@ -462,7 +462,9 @@ def _step_simplify_gate(state: models.CodeStateBase, job: JobInfo) -> dict[str, 
     if state.revision != 0:
         return {}
     rev = revision_of(state)
-    diff = git_ops.diff_stats(state.workdir, rev.base_sha, rev.head_sha)
+    diff = github.DiffStats.from_counts(
+        git_ops.diff_counts(state.workdir, rev.base_sha, rev.head_sha)
+    )
     update = replace_latest_revision(state, pre_simplify_sha=rev.head_sha, pre_simplify_diff=diff)
     if _should_simplify(state, diff):
         update.update(_refresh_simplifier(state, job))
@@ -481,7 +483,9 @@ def _simplifier_agent(state: models.CodeStateBase) -> AgentSpec:
 
 
 def _on_simplified(state: models.CodeStateBase, commit: models.VerifiedCommit) -> dict[str, Any]:
-    diff = git_ops.diff_stats(state.workdir, revision_of(state).base_sha, commit.head_sha)
+    diff = github.DiffStats.from_counts(
+        git_ops.diff_counts(state.workdir, revision_of(state).base_sha, commit.head_sha)
+    )
     return replace_latest_revision(state, head_sha=commit.head_sha, post_simplify_diff=diff)
 
 

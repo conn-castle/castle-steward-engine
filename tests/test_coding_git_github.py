@@ -596,3 +596,65 @@ def test_idle_pending_status_window(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         repo, head=head, pr_number=61, poll_seconds=30, timeout_seconds=120
     )
     assert not changed.pending and not changed.ready and sum(delays) == 90
+
+
+def test_cli_label_and_single_arg_gh_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from castle_steward_coding import _git_cli, github_client
+
+    cases: tuple[tuple[Literal["git", "gh"], tuple[str, ...], str], ...] = (
+        ("git", (), "git"),
+        ("git", ("fetch", "origin", "abc"), "git fetch"),
+        ("gh", (), "gh"),
+        ("gh", ("status",), "gh status"),
+        ("gh", ("api", "repos/o/r"), "gh api"),
+        ("gh", ("pr", "view", "1"), "gh pr view"),
+    )
+    for program, args, expected in cases:
+        assert _git_cli.cli_label(program, *args) == expected
+
+    def fail_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 1, "", "HTTP 401")
+
+    monkeypatch.setattr(subprocess, "run", fail_run)
+    with pytest.raises(GitHubError, match="gh status failed"):
+        github_client._run_gh(tmp_path, "status", attempts=1)
+
+
+def test_pre_upgrade_diff_stats_checkpoint_deserializes_under_strict_msgpack() -> None:
+    import sqlite3
+
+    import ormsgpack
+    from langgraph.checkpoint.serde.jsonplus import EXT_PYDANTIC_V2, _msgpack_enc
+    from langgraph.checkpoint.sqlite import SqliteSaver
+
+    from castle_steward_engine import load_workflows
+    from castle_steward_engine.graph_builder import build_state_graph
+
+    old_payload = ormsgpack.packb(
+        {
+            "final_diff": ormsgpack.Ext(
+                EXT_PYDANTIC_V2,
+                _msgpack_enc(
+                    (
+                        "castle_steward_coding.github",
+                        "DiffStats",
+                        {"files": 2, "added": 10, "deleted": 3},
+                        "model_validate_json",
+                    )
+                ),
+            )
+        }
+    )
+    conn = sqlite3.connect(":memory:")
+    try:
+        saver = SqliteSaver(conn)
+        for name, wf in sorted(load_workflows().items()):
+            graph = build_state_graph(wf, checkpointer=saver)
+            cp = graph._state_checkpointer({"configurable": {"thread_id": name}})
+            decoded = cp.serde.loads_typed(("msgpack", old_payload))
+            assert decoded["final_diff"] == github.DiffStats(files=2, added=10, deleted=3)
+            assert isinstance(decoded["final_diff"], github.DiffStats)
+    finally:
+        conn.close()

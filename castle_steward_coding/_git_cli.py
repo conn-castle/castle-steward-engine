@@ -70,6 +70,12 @@ def _is_transient_cli_failure(detail: str) -> bool:
     )
 
 
+def cli_label(program: Literal["git", "gh"], *args: str) -> str:
+    """Return a concise operation label without remote arguments or request bodies."""
+    count = 2 if program == "gh" and args[:1] != ("api",) else 1
+    return " ".join((program, *args[:count]))
+
+
 def run_once(
     checkout: Path,
     program: Literal["git", "gh"],
@@ -78,15 +84,14 @@ def run_once(
     external: bool = True,
 ) -> subprocess.CompletedProcess[str]:
     # Keep remote arguments and request bodies out of operation labels.
+    label = cli_label(program, *args)
     failure: type[RuntimeError]
     temporary: type[TransientExternalError]
     if program == "git":
         command = ["git", "-C", str(checkout), *args]
-        label = " ".join(("git", *args[:1]))
         failure, temporary = GitError, TransientGitError
     else:
         command = ["gh", *args]
-        label = "gh api" if args[0] == "api" else f"gh {args[0]} {args[1]}"
         failure, temporary = GitHubError, TransientGitHubError
     timeout = (
         retry.remaining_seconds(COMMAND_TIMEOUT_SECONDS) if external else COMMAND_TIMEOUT_SECONDS

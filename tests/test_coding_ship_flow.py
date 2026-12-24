@@ -25,8 +25,7 @@ from castle_steward_coding import (
 )
 from castle_steward_coding import retrospective as coding_retrospective
 from castle_steward_coding import ship as coding_ship
-from castle_steward_coding.git_ops import DiffStats
-from castle_steward_coding.github import GitHubError, pr_readiness
+from castle_steward_coding.github import DiffStats, GitHubError, pr_readiness
 from castle_steward_coding.models import (
     CodingWorkflowStats,
     PrAttempt,
