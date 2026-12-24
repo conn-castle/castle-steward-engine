@@ -200,6 +200,34 @@ def installed_schema_epoch(install_dir: Path, version: str) -> int:
     return _read_venv_version_info(python_path).schema_epoch
 
 
+def _repair_cached_wheels(
+    resolved_dir: Path,
+    env_id: str,
+    resolved_wheel: Path,
+    extra_wheel: ExtraWheel | None,
+) -> None:
+    target_dir = version_dir(resolved_dir, env_id)
+    if _cached_wheel(resolved_dir, env_id, _ENGINE_WHEEL_DIR) is None:
+        atomic_write_bytes(
+            target_dir / _ENGINE_WHEEL_DIR / resolved_wheel.name,
+            resolved_wheel.read_bytes(),
+            mode=0o644,
+        )
+    if extra_wheel is None:
+        return
+    cached_extra = _cached_wheel(resolved_dir, env_id, _EXTRA_WHEEL_DIR)
+    if cached_extra is None:
+        atomic_write_bytes(
+            target_dir / _EXTRA_WHEEL_DIR / extra_wheel.name, extra_wheel.data, mode=0o644
+        )
+    elif _read_extra_wheel(cached_extra).fingerprint != extra_wheel.fingerprint:
+        if cached_extra.name != extra_wheel.name:
+            raise EngineError(
+                f"Stored extra wheel {cached_extra} does not match {extra_wheel.name!r}"
+            )
+        atomic_write_bytes(cached_extra, extra_wheel.data, mode=0o644)
+
+
 def install_wheel(
     install_dir: Path,
     *,
@@ -212,27 +240,11 @@ def install_wheel(
     resolved_wheel = wheel_path.expanduser().resolve()
     version, python_version, requirements_bytes = _inspect_wheel(resolved_wheel)
     env_id = _format_env_id(version, extra_wheel.fingerprint if extra_wheel is not None else None)
-    target_dir = version_dir(resolved_dir, env_id)
     if version_python(resolved_dir, env_id).is_file():
-        # Later updates can reuse the cached wheels even when no paths are supplied.
-        if _cached_wheel(resolved_dir, env_id, _ENGINE_WHEEL_DIR) is None:
-            atomic_write_bytes(
-                target_dir / _ENGINE_WHEEL_DIR / resolved_wheel.name,
-                resolved_wheel.read_bytes(),
-                mode=0o644,
-            )
-        if extra_wheel is not None:
-            cached = _cached_wheel(resolved_dir, env_id, _EXTRA_WHEEL_DIR)
-            if cached is None or _read_extra_wheel(cached).fingerprint != extra_wheel.fingerprint:
-                if cached is not None and cached.name != extra_wheel.name:
-                    raise EngineError(
-                        f"Stored extra wheel {cached} does not match {extra_wheel.name!r}"
-                    )
-                atomic_write_bytes(
-                    target_dir / _EXTRA_WHEEL_DIR / extra_wheel.name, extra_wheel.data, mode=0o644
-                )
+        _repair_cached_wheels(resolved_dir, env_id, resolved_wheel, extra_wheel)
         return env_id, False
 
+    target_dir = version_dir(resolved_dir, env_id)
     versions_dir = target_dir.parent
     if target_dir.exists() or target_dir.is_symlink():
         raise EngineError(f"Version {env_id!r} is already installed at {target_dir}")

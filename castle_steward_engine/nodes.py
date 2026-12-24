@@ -113,7 +113,7 @@ def _emit_job_warning(
 
 
 def _emit_quota_warnings(
-    context: RunContext, job: JobInfo, workdir: Path | None, snapshot: QuotaSnapshot
+    context: RunContext, node_name: str, workdir: Path | None, snapshot: QuotaSnapshot
 ) -> None:
     target_dir = workdir or context.default_workdir
     needs_sign_in = any(r.status in _SIGN_IN_STATUSES for r in snapshot.by_agent.values())
@@ -137,9 +137,11 @@ def _emit_quota_warnings(
                     hint = f" — {sign_in_guidance(agent, sign_in_dir)}"
                 else:
                     hint = ""
-                job.warn(
+                _emit_job_warning(
+                    context,
                     code="quota_unavailable",
                     message=f"{agent} quota {status}{reason_suffix}{hint}",
+                    node=node_name,
                     provider=agent,
                     details={
                         "status": status,
@@ -148,12 +150,14 @@ def _emit_quota_warnings(
                     },
                 )
             elif state[0] == "blocked":
-                job.warn(
+                _emit_job_warning(
+                    context,
                     code="quota_blocked",
                     message=(
                         f"{agent} subscription quota reports blocked "
                         "(model-specific overrides may still be eligible)"
                     ),
+                    node=node_name,
                     provider=agent,
                     details={"blocked": True},
                 )
@@ -191,6 +195,22 @@ def _raise_if_draining(runtime: Runtime[RunContext]) -> None:
         raise GraphDrained(runtime.drain_reason or DrainReason.PAUSE_REQUESTED)
 
 
+def _failed_agents_since_resume(context: RunContext, node: str) -> frozenset[str]:
+    agents: set[str] = set()
+    for row in context.store.list_job_events(
+        context.job_id, types=("job_resumed", "turn_completed")
+    ):
+        if row.type == "job_resumed":
+            agents.clear()
+            continue
+        ev = TurnCompletedEvent.model_validate_json(
+            row.payload_json, extra="ignore", context={"stored": True}
+        )
+        if ev.node == node and ev.outcome in (TurnOutcome.FAILED, TurnOutcome.CANCELLED):
+            agents.add(ev.agent.agent)
+    return frozenset(agents)
+
+
 @dataclass(frozen=True)
 class _JobInfo(JobInfo):
     _runtime: Runtime[RunContext] = field(repr=False)
@@ -212,9 +232,8 @@ class _JobInfo(JobInfo):
         return self._runtime.context.agent_layer.options(workdir)
 
     def agent_quota(self, workdir: Path | None = None) -> QuotaSnapshot:
-        context = self._runtime.context
-        snapshot = context.agent_layer.quota(workdir)
-        _emit_quota_warnings(context, self, workdir, snapshot)
+        snapshot = self._runtime.context.agent_layer.quota(workdir)
+        _emit_quota_warnings(self._runtime.context, self._node, workdir, snapshot)
         return snapshot
 
     def check_stop(self) -> None:
@@ -247,20 +266,7 @@ class _JobInfo(JobInfo):
         self._runtime.context.agent_layer.sync_if_unsynced(workdir)
 
     def failed_agents_since_resume(self, node: str) -> frozenset[str]:
-        context = self._runtime.context
-        agents: set[str] = set()
-        for row in context.store.list_job_events(
-            context.job_id, types=("job_resumed", "turn_completed")
-        ):
-            if row.type == "job_resumed":
-                agents.clear()
-                continue
-            ev = TurnCompletedEvent.model_validate_json(
-                row.payload_json, extra="ignore", context={"stored": True}
-            )
-            if ev.node == node and ev.outcome in (TurnOutcome.FAILED, TurnOutcome.CANCELLED):
-                agents.add(ev.agent.agent)
-        return frozenset(agents)
+        return _failed_agents_since_resume(self._runtime.context, node)
 
 
 def _missing_outcome_nudge(expects_tool: str | None) -> str:
@@ -769,7 +775,7 @@ def make_step_runner(
     def _run(state: Any, runtime: Runtime[RunContext]) -> dict[str, Any]:
         _raise_if_draining(runtime)
         context = runtime.context
-        started_at = None
+        job = _JobInfo(runtime, node.name)
         if node.serialize_by is not None:
             assert runtime.execution_info is not None
             started_at = context.store.start_queue_turn(
@@ -779,9 +785,9 @@ def make_step_runner(
             )
             if started_at is None:
                 raise GraphDrained(DrainReason.QUEUED)
+            job = replace(job, step_started_at=started_at)
             _raise_if_draining(runtime)
         context.emit(StepEvent, type="step_started", node=node.name)
-        job = _JobInfo(runtime, node.name, started_at)
         with _current_job.set(job):
             update = _validate_state_update(node.name, validators, node.fn(state, job))
         summary = _node_summary(context, node.name, node.summary, state, update)

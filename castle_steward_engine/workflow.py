@@ -358,22 +358,25 @@ class JobInfo(Protocol):
     @property
     def artifacts_dir(self) -> Path: ...
 
+    # Original start time of the serialized step, including on replay.
     @property
-    def step_started_at(self) -> datetime | None:
-        """Original start time of the serialized step, including on replay."""
-        ...
+    def step_started_at(self) -> datetime | None: ...
 
-    def agent_layer_inspect(self, workdir: Path) -> AgentLayerInspect: ...
+    def agent_layer_inspect(self, workdir: Path) -> AgentLayerInspect:
+        """Inspect Agent Layer configuration in the given checkout."""
 
-    def dispatch_options(self, workdir: Path | None = None) -> DispatchOptions: ...
+    def dispatch_options(self, workdir: Path | None = None) -> DispatchOptions:
+        """Discover all providers and dispatch prerequisites for this checkout."""
 
     def available_agents(self, workdir: Path | None = None) -> dict[str, AvailableAgent]:
         """Return available agents reported by Agent Layer for `workdir`."""
         return self.dispatch_options(workdir).available_agents()
 
-    def agent_quota(self, workdir: Path | None = None) -> QuotaSnapshot: ...
+    def agent_quota(self, workdir: Path | None = None) -> QuotaSnapshot:
+        """Return current agent quota telemetry reported by Agent Layer for `workdir`."""
 
-    def check_stop(self) -> None: ...
+    def check_stop(self) -> None:
+        """Raise cooperatively to stop the step if a stop has been requested."""
 
     def warn(
         self,
@@ -382,15 +385,20 @@ class JobInfo(Protocol):
         *,
         provider: str | None = None,
         details: Mapping[str, JsonValue] | None = None,
-    ) -> None: ...
+    ) -> None:
+        """Record a non-fatal structured warning event for this job."""
 
-    def claim_target_path(self, path: Path) -> None: ...
+    def claim_target_path(self, path: Path) -> None:
+        """Atomically update display `target_path` and exclusively claim `lock_path`."""
 
-    def claimed_target_path(self) -> Path | None: ...
+    def claimed_target_path(self) -> Path | None:
+        """Return the checkout path currently claimed by this job, if any."""
 
-    def sync_worktree_if_unsynced(self, workdir: Path) -> None: ...
+    def sync_worktree_if_unsynced(self, workdir: Path) -> None:
+        """Run Agent Layer's initial sync for `workdir` if needed."""
 
-    def failed_agents_since_resume(self, node: str) -> frozenset[str]: ...
+    def failed_agents_since_resume(self, node: str) -> frozenset[str]:
+        """Return agents whose `node` turns failed or were cancelled since the last resume."""
 
 
 @dataclass(frozen=True)
