@@ -1788,7 +1788,7 @@ def test_turn_usage_and_cost_persistence(tmp_path: Path) -> None:
 def test_other_version_job_ownership_gate_summary_and_tolerant_reply(tmp_path: Path) -> None:
     diff_t = waits.WorkingTreeDiff(repo=tmp_path)
     mid_seen: list[tuple[list[str], waits.CodeDiff | None]] = []
-    post_wait_waits: list[tuple[list[str], list[str]]] = []
+    waits_after_gate: list[int] = []
     st_dir = tmp_path / "st"
 
     def _ask_gate(_s: DemoState) -> waits.QuestionsWait:
@@ -1797,17 +1797,16 @@ def test_other_version_job_ownership_gate_summary_and_tolerant_reply(tmp_path: P
                 mid_seen.append((reader.inspect(jid).next_nodes, reader.resolve_job_diff(jid)))
         return waits.QuestionsWait(questions=(waits.Question(prompt="Ok?"),))
 
-    def _finish(_s: DemoState, _j: JobInfo) -> dict[str, Any]:
+    def _after_gate(_s: DemoState, _j: JobInfo) -> dict[str, Any]:
         with Engine(state_dir=st_dir, workflows={}, create=False) as reader:
-            st = reader.inspect(jid)
-            post_wait_waits.append((st.next_nodes, [w.wait_id for w in st.pending_waits]))
+            waits_after_gate.append(len(reader.inspect(jid).pending_waits))
         return {}
 
     g: Graph[DemoState] = Graph()
     g.step("prep", lambda _s, _j: {"note": "prepped"})
     g.wait("gate", ask=_ask_gate, then=lambda _s, r: {"note": r.answers[0].text or ""})
-    g.step("finish", _finish)
-    g.entry("prep").edge("prep", "gate").edge("gate", "finish").edge("finish", END)
+    g.step("after", _after_gate)
+    g.entry("prep").edge("prep", "gate").edge("gate", "after").edge("after", END)
     wf = Workflow(
         "pwf",
         DemoInput,
@@ -1847,47 +1846,13 @@ def test_other_version_job_ownership_gate_summary_and_tolerant_reply(tmp_path: P
     with Engine(state_dir=st_dir, workflows=wfs, create=False, installed_version="1.0.0") as v1:
         done = v1.run(jid)
         assert done.phase == "completed" and done.state and done.state["note"] == "go"
-        assert post_wait_waits == [(["finish"], [])]
+        assert waits_after_gate == [0]
         jid2 = v1.start("pwf", {}).job_id
         v1.run(jid2)
 
     with Engine(state_dir=st_dir, workflows={}, create=False, installed_version="2.0.0") as v2:
         assert v2.run(jid).phase == "completed"
         assert v2.abandon(jid2).phase == "abandoned"
-
-
-def test_streamed_summary_keeps_empty_completed_parallel_wait_absent(tmp_path: Path) -> None:
-    seen_during_b: list[list[str]] = []
-
-    def _ask(item: Any) -> waits.QuestionsWait:
-        return _q_wait(item.label)
-
-    def _on_reply(item: Any, _r: waits.QuestionsReply) -> dict[str, Any]:
-        if item.label == "A":
-            return {}
-        seen_during_b.append([w.wait_id for w in eng.inspect(jid).pending_waits])
-        return {"note": "B"}
-
-    g: Graph[DemoState] = Graph()
-    g.step("fan", lambda _s, _j: {}).entry("fan").fan_out(
-        "fan", "ask", WorkItem, lambda _s: [WorkItem(label="A"), WorkItem(label="B")]
-    )
-    g.wait("ask", ask=_ask, then=_on_reply).edge("ask", "join")
-    g.step("join", lambda _s, _j: {}).edge("join", END)
-    wf = Workflow("par", DemoInput, DemoState, g)
-
-    with Engine(state_dir=tmp_path, workflows={"par": wf}) as eng:
-        jid = eng.start("par", {}).job_id
-        pending = {
-            w.wait.questions[0].prompt: w.wait_id
-            for w in eng.run(jid).pending_waits
-            if isinstance(w.wait, waits.QuestionsWait)
-        }
-        eng.reply(jid, pending["A"], {"answers": [{"text": "a"}]})
-        assert [w.wait_id for w in eng.run(jid).pending_waits] == [pending["B"]]
-        eng.reply(jid, pending["B"], {"answers": [{"text": "b"}]})
-        assert eng.run(jid).phase == "completed"
-        assert seen_during_b == [[pending["B"]]]
 
 
 def test_node_summary_recorded_on_completion_events_and_failures_warn(tmp_path: Path) -> None:

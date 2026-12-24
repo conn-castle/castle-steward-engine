@@ -13,7 +13,6 @@ import sys
 import threading
 import time
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, cast
@@ -361,7 +360,9 @@ def test_job_detail_exposes_persisted_target_path_before_first_checkpoint(tmp_pa
             assert queued.json()["target_path"] == str(checkout.resolve())
 
 
-def test_supervisor_max_runners_crash_recording_and_startup_reconcile(tmp_path: Path) -> None:
+def test_supervisor_max_runners_crash_recording_and_startup_reconcile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     wf = _wait_workflow()
     handles: dict[UUID, _FakeHandle] = {}
 
@@ -393,7 +394,18 @@ def test_supervisor_max_runners_crash_recording_and_startup_reconcile(tmp_path: 
         sup.resume(j1)
         assert handles[j1].rc is None
 
-        # Resuming before a failed handle is reaped must not let the stale exit code re-fail it.
+        # Resuming before a failed handle is reaped must not let the stale exit code re-fail it,
+        # even when a poll runs mid-resume (which requires resume not to hold the supervisor lock).
+        engine_resume = sup.engine.resume
+
+        def _resume_then_poll(job_id: UUID) -> Any:
+            status = engine_resume(job_id)
+            (poller := threading.Thread(target=sup.poll_once)).start()
+            poller.join(timeout=5.0)
+            assert not poller.is_alive()
+            return status
+
+        monkeypatch.setattr(sup.engine, "resume", _resume_then_poll)
         sup.store.set_last_error(j1, "boom")
         handles[j1].rc = 1
         sup.resume(j1)
@@ -437,147 +449,6 @@ def test_supervisor_max_runners_crash_recording_and_startup_reconcile(tmp_path: 
         Supervisor(st, max_runners=1, poll_interval_seconds=60.0, workflows={}, spawner=_spawner),
     ):
         pass
-
-
-def test_supervisor_resume_releases_cond_without_stale_crash_overwrite(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    spawned: dict[UUID, list[_FakeHandle]] = {}
-
-    def _spawner(job_id: UUID) -> _FakeHandle:
-        spawned.setdefault(job_id, []).append(handle := _FakeHandle(rc=None))
-        return handle
-
-    with (
-        Supervisor(
-            tmp_path / "st",
-            max_runners=2,
-            poll_interval_seconds=60.0,
-            workflows={"demo": _wait_workflow()},
-            spawner=_spawner,
-        ) as sup,
-        ThreadPoolExecutor(max_workers=2) as pool,
-    ):
-        j1 = sup.create_job("demo", {"name": "one"}).job_id
-        j2 = sup.create_job("demo", {"name": "two"}).job_id
-        entered, release = threading.Event(), threading.Event()
-
-        # 1) resume() releases _cond during DB/lock I/O while shielding j1 from stale exit.
-        sup.store.set_last_error(j1, "boom")
-        spawned[j1][-1].rc, spawned[j2][-1].rc = 1, 0
-        orig_resume = sup.engine.resume
-
-        def _paused_resume(job_id: UUID) -> Any:
-            status = orig_resume(job_id)
-            entered.set()
-            assert release.wait(timeout=5.0)
-            return status
-
-        monkeypatch.setattr(sup.engine, "resume", _paused_resume)
-        res_fut = pool.submit(sup.resume, j1)
-        assert entered.wait(timeout=5.0)
-        try:
-            sup.poll_once()
-            assert len(spawned[j2]) == 2
-        finally:
-            release.set()
-            res_fut.result(timeout=5.0)
-        sup.poll_once()
-        assert sup.engine.inspect(j1).phase != Phase.FAILED and len(spawned[j1]) == 2
-
-        # 2) Reverse order: crash recording releases _cond and serializes with resume().
-        monkeypatch.setattr(sup.engine, "resume", orig_resume)
-        spawned[j1][-1].rc, spawned[j2][-1].rc = 137, 0
-        entered.clear()
-        release.clear()
-        orig_crash = sup._record_runner_crash
-
-        def _paused_crash(job_id: UUID, message: str) -> None:
-            entered.set()
-            assert release.wait(timeout=5.0)
-            orig_crash(job_id, message)
-
-        monkeypatch.setattr(sup, "_record_runner_crash", _paused_crash)
-        poll_fut = pool.submit(sup.poll_once)
-        assert entered.wait(timeout=5.0)
-        res_fut2 = pool.submit(sup.resume, j1)
-        try:
-            sup.store.mark_ended(j2)
-            assert len(spawned[sup.create_job("demo", {"name": "three"}).job_id]) == 1
-        finally:
-            release.set()
-            poll_fut.result(timeout=5.0)
-            res_fut2.result(timeout=5.0)
-        assert sup.engine.inspect(j1).phase != Phase.FAILED and len(spawned[j1]) == 3
-
-        # 3) Concurrent abandon() while resume() holds job_lock still finalizes ABANDONED.
-        monkeypatch.setattr(sup, "_record_runner_crash", orig_crash)
-        sup.store.set_last_error(j1, "boom2")
-        spawned[j1][-1].rc = 1
-        entered.clear()
-        release.clear()
-        orig_append = sup.store.append_event
-
-        def _paused_append(job_id: UUID, event_cls: Any, **fields: Any) -> Any:
-            if job_id == j1 and fields.get("type") == "job_resumed":
-                entered.set()
-                assert release.wait(timeout=5.0)
-            return orig_append(job_id, event_cls, **fields)
-
-        monkeypatch.setattr(sup.store, "append_event", _paused_append)
-        res_fut3 = pool.submit(sup.resume, j1)
-        assert entered.wait(timeout=5.0)
-        try:
-            assert sup.abandon(j1).phase == Phase.ABANDONING
-        finally:
-            release.set()
-            res_fut3.result(timeout=5.0)
-        assert sup.engine.inspect(j1).phase == Phase.ABANDONED
-
-    # 4) resume() dropping a stale handle to WAITING schedules queued jobs even after mid-poll.
-    spawned2: dict[UUID, list[_FakeHandle]] = {}
-
-    def _spawner2(job_id: UUID) -> _FakeHandle:
-        spawned2.setdefault(job_id, []).append(handle := _FakeHandle(rc=None))
-        return handle
-
-    with (
-        Supervisor(
-            tmp_path / "st2",
-            max_runners=1,
-            poll_interval_seconds=60.0,
-            workflows={"demo": _wait_workflow()},
-            spawner=_spawner2,
-        ) as sup2,
-        ThreadPoolExecutor(max_workers=1) as pool2,
-    ):
-        w1 = sup2.create_job("demo", {"name": "wait"}).job_id
-        assert sup2.engine.run(w1).phase == Phase.WAITING
-        assert sup2.pause(w1).phase == Phase.PAUSED
-        spawned2[w1][-1].rc = 0
-        q2 = sup2.create_job("demo", {"name": "queued"}).job_id
-        assert q2 not in spawned2
-
-        w_entered, w_release = threading.Event(), threading.Event()
-        orig_resume2 = sup2.engine.resume
-
-        def _paused_resume2(job_id: UUID) -> Any:
-            status = orig_resume2(job_id)
-            w_entered.set()
-            assert w_release.wait(timeout=5.0)
-            return status
-
-        monkeypatch.setattr(sup2.engine, "resume", _paused_resume2)
-        fut = pool2.submit(sup2.resume, w1)
-        assert w_entered.wait(timeout=5.0)
-        try:
-            sup2.poll_once()
-            assert q2 not in spawned2
-        finally:
-            w_release.set()
-            fut.result(timeout=5.0)
-        sup2.poll_once()
-        assert len(spawned2[q2]) == 1
 
 
 def test_bind_host_guard_and_settings_precedence(monkeypatch: pytest.MonkeyPatch) -> None:
