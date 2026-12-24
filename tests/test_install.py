@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import select
 import stat
 import subprocess
 import sys
@@ -60,12 +61,20 @@ def test_install_activate_rollback_launcher_and_cli(
     monkeypatch.setenv("HOME", str(home))
     w1, w2 = make_test_wheel(tmp_path, "1.0.0"), make_test_wheel(tmp_path, "2.0.0")
     slow_uv = tmp_path / "slow-uv"
-    slow_uv.write_text("#!/bin/sh\nexec sleep 2\n")
+    fifo = slow_uv.with_suffix(".pipe")
+    os.mkfifo(fifo)
+    slow_uv.write_text('#!/bin/sh\nsleep 5 > "$0.pipe" &\nwait\n')
     slow_uv.chmod(0o755)
-    with monkeypatch.context() as patch:
-        patch.setattr(inst, "_COMMAND_TIMEOUT_SECONDS", 0.05)
-        with pytest.raises(EngineError, match=r"slow-uv venv .*timed out"):
+    with (
+        monkeypatch.context() as patch,
+        os.fdopen(os.open(fifo, os.O_RDONLY | os.O_NONBLOCK), "rb") as reader,
+    ):
+        patch.setattr(inst, "_INSTALL_TIMEOUT_SECONDS", 0.5)
+        with pytest.raises(EngineError, match="Virtual environment creation timed out"):
             inst.ensure_installed(root, wheel_path=w1, uv_executable=str(slow_uv))
+        # EOF means the backend closed its pipe even though the shell was killed.
+        assert select.select([reader], [], [], 1)[0] and reader.read() == b""
+    assert not list((root / "versions").glob(".staging-*"))
 
     uv, orig_iw = _stub_uv(tmp_path / "uv"), inst.install_wheel
     monkeypatch.setattr(

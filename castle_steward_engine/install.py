@@ -7,6 +7,7 @@ import hashlib
 import os
 import secrets
 import shutil
+import signal
 import subprocess
 import tempfile
 import zipfile
@@ -29,7 +30,8 @@ from castle_steward_engine.version import (
     version_python,
 )
 
-_COMMAND_TIMEOUT_SECONDS = 300.0
+_INSTALL_TIMEOUT_SECONDS = 1800.0
+_CHECK_TIMEOUT_SECONDS = 300.0
 _REQUIREMENTS_MEMBER = "castle_steward_engine/_install_meta/requirements.txt"
 _PYTHON_VERSION_MEMBER = "castle_steward_engine/_install_meta/python-version.txt"
 _ENV_SEP = "+extra+"
@@ -37,21 +39,26 @@ _ENGINE_WHEEL_DIR = "engine-wheel"
 _EXTRA_WHEEL_DIR = "extra-wheel"
 
 
-def _run_cmd(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+def _run_cmd(step: str, cmd: list[str], *, timeout: float = _CHECK_TIMEOUT_SECONDS) -> str:
     try:
-        proc = subprocess.run(
-            cmd, capture_output=True, text=True, check=False, timeout=_COMMAND_TIMEOUT_SECONDS
-        )
+        with subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True
+        ) as proc:
+            try:
+                stdout, stderr = proc.communicate(timeout=timeout)
+            except BaseException:
+                # Stop build backends too before the caller removes the staging directory.
+                with suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                raise
     except subprocess.TimeoutExpired as exc:
-        raise EngineError(
-            f"Command {' '.join(cmd[:3])!r} timed out after {exc.timeout:g} seconds"
-        ) from exc
+        raise EngineError(f"{step} timed out after {timeout:g} seconds") from exc
     except OSError as exc:
-        raise EngineError(f"Failed to execute {cmd[0]!r}: {exc}") from exc
+        raise EngineError(f"Failed to execute {cmd[0]!r} for {step}: {exc}") from exc
     if proc.returncode != 0:
-        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
-        raise EngineError(f"Command {' '.join(cmd[:3])!r} failed: {detail}")
-    return proc
+        detail = stderr.strip() or stdout.strip() or f"exit code {proc.returncode}"
+        raise EngineError(f"{step} failed: {detail}")
+    return stdout
 
 
 def _inspect_wheel(wheel_path: Path) -> tuple[str, str, bytes]:
@@ -153,9 +160,11 @@ def stored_extra_wheel(install_dir: Path, version: str) -> ExtraWheel | None:
 
 
 def _read_venv_version_info(venv_python: Path) -> VersionInfo:
-    proc = _run_cmd([str(venv_python), "-P", "-m", "castle_steward_engine", "version"])
+    stdout = _run_cmd(
+        "Engine version check", [str(venv_python), "-P", "-m", "castle_steward_engine", "version"]
+    )
     try:
-        return VersionInfo.model_validate_json(proc.stdout)
+        return VersionInfo.model_validate_json(stdout)
     except ValidationError as exc:
         raise EngineError(f"Staged venv returned invalid version JSON: {exc}") from exc
 
@@ -163,8 +172,9 @@ def _read_venv_version_info(venv_python: Path) -> VersionInfo:
 def _smoke_check_venv(
     venv_python: Path, expected_version: str, *, has_extra: bool, uv_executable: str
 ) -> None:
-    _run_cmd([uv_executable, "pip", "check", "--python", str(venv_python)])
+    _run_cmd("Dependency check", [uv_executable, "pip", "check", "--python", str(venv_python)])
     _run_cmd(
+        "Engine import and UI check",
         [
             str(venv_python),
             "-P",
@@ -172,7 +182,7 @@ def _smoke_check_venv(
             "import castle_steward_engine.serve; "
             "from importlib import resources; "
             "assert resources.files('castle_steward_engine').joinpath('ui/index.html').is_file()",
-        ]
+        ],
     )
     info = _read_venv_version_info(venv_python)
     if info.version != expected_version:
@@ -184,7 +194,9 @@ def _smoke_check_venv(
             f"Engine wheel {expected_version!r} does not support extra-wheel "
             "environment pinning; pass --clear-extra-wheel to install without an extra wheel"
         )
-    _run_cmd([str(venv_python), "-I", "-m", "castle_steward_engine", "workflows"])
+    _run_cmd(
+        "Workflow discovery", [str(venv_python), "-I", "-m", "castle_steward_engine", "workflows"]
+    )
 
 
 def installed_schema_epoch(install_dir: Path, version: str) -> int:
@@ -255,21 +267,35 @@ def install_wheel(
         venv_dir = staging_dir / "venv"
         venv_python = venv_dir / "bin" / "python"
         _run_cmd(
-            [uv_executable, "venv", "--relocatable", "--python", python_version, str(venv_dir)]
+            "Virtual environment creation",
+            [uv_executable, "venv", "--relocatable", "--python", python_version, str(venv_dir)],
+            timeout=_INSTALL_TIMEOUT_SECONDS,
         )
         with tempfile.TemporaryDirectory(prefix="stew-engine-install-") as tmp_dir:
             req_path = Path(tmp_dir) / "requirements.txt"
             req_path.write_bytes(requirements_bytes)
             pip_install = [uv_executable, "pip", "install", "--python", str(venv_python)]
-            _run_cmd([*pip_install, "--require-hashes", "-r", str(req_path)])
+            _run_cmd(
+                "Dependency installation",
+                [*pip_install, "--require-hashes", "-r", str(req_path)],
+                timeout=_INSTALL_TIMEOUT_SECONDS,
+            )
             if extra_wheel is None:
-                _run_cmd([*pip_install, "--no-deps", str(staged_wheel)])
+                _run_cmd(
+                    "Engine wheel installation",
+                    [*pip_install, "--no-deps", str(staged_wheel)],
+                    timeout=_INSTALL_TIMEOUT_SECONDS,
+                )
             else:
                 extra_dir = staging_dir / _EXTRA_WHEEL_DIR
                 extra_dir.mkdir(mode=0o755)
                 staged_extra = extra_dir / extra_wheel.name
                 staged_extra.write_bytes(extra_wheel.data)
-                _run_cmd([*pip_install, "-c", str(req_path), str(staged_wheel), str(staged_extra)])
+                _run_cmd(
+                    "Engine and extra wheel installation",
+                    [*pip_install, "-c", str(req_path), str(staged_wheel), str(staged_extra)],
+                    timeout=_INSTALL_TIMEOUT_SECONDS,
+                )
         _smoke_check_venv(
             venv_python, version, has_extra=extra_wheel is not None, uv_executable=uv_executable
         )
