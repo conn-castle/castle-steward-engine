@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from castle_steward_engine.agent_layer import (
+    _COMMAND_TIMEOUT_SECONDS,
     TERMINAL_DISPATCH_STATES,
     DispatchOutput,
     DispatchResult,
@@ -69,6 +70,8 @@ class FakeTurnOutcome:
 
 @dataclass(frozen=True)
 class FakeCallRecord:
+    """Stateless calls have no workflow turn, so turn_key and attempt are None."""
+
     handle: str
     invocation_id: str
     role: str
@@ -96,21 +99,48 @@ class FakeTurnContext:
     is_continue: bool
     _host: SessionToolHost | None = field(repr=False)
 
+    def __init__(
+        self,
+        handle: str,
+        invocation_id: str,
+        role: str,
+        agent: AgentSpec,
+        workdir: Path,
+        prompt: str,
+        session_dir: Path | None,
+        active_turn: ActiveTurn | None,
+        is_continue: bool,
+        _host: SessionToolHost | None,
+    ) -> None:
+        self.handle = handle
+        self.invocation_id = invocation_id
+        self.role = role
+        self.agent = agent
+        self.workdir = workdir
+        self.prompt = prompt
+        self._session_dir = session_dir
+        self._active_turn = active_turn
+        self.is_continue = is_continue
+        self._host = _host
+
     @property
     def session_dir(self) -> Path:
-        assert self._session_dir is not None, "Stateless dispatch has no session directory"
+        if self._session_dir is None:
+            raise AssertionError("Stateless dispatch has no session directory")
         return self._session_dir
 
     @property
     def active_turn(self) -> ActiveTurn:
-        assert self._active_turn is not None, "Stateless dispatch has no active turn"
+        if self._active_turn is None:
+            raise AssertionError("Stateless dispatch has no active turn")
         return self._active_turn
 
     def list_tools(self) -> list[str]:
         return [tool.name for tool in self._host.list_tools()] if self._host else []
 
     def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> ToolCallResult:
-        assert self._host is not None, "Stateless dispatch has no MCP tools"
+        if self._host is None:
+            raise AssertionError("Stateless dispatch has no MCP tools")
         return self._host.call_tool(name, arguments)
 
 
@@ -355,8 +385,8 @@ class FakeAgentLayer:
             agent=info.agent,
             workdir=workdir,
             prompt=prompt,
-            _session_dir=info.session_dir,
-            _active_turn=active_turn,
+            session_dir=info.session_dir,
+            active_turn=active_turn,
             is_continue=is_continue,
             _host=host,
         )
@@ -465,7 +495,9 @@ class FakeAgentLayer:
             self._outcomes[invocation_id] = cancelled
             return cancelled
 
-    def inspect(self, workdir: Path, invocation_id: str, *, timeout: float = 0) -> DispatchResult:
+    def inspect(
+        self, workdir: Path, invocation_id: str, *, timeout: float = _COMMAND_TIMEOUT_SECONDS
+    ) -> DispatchResult:
         del workdir, timeout
         with self._lock:
             outcome = self._outcomes.get(invocation_id)

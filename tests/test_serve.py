@@ -1057,7 +1057,9 @@ def test_stateless_dispatch_with_fake_agent_layer(tmp_path: Path) -> None:
     with TestClient(app, base_url="http://testserver/api/dispatch/") as client:
 
         def post(route: str, **fields: Any) -> Any:
-            return client.post(route, json={"workdir": str(tmp_path), **fields}).json()
+            response = client.post(route, json={"workdir": str(tmp_path), **fields})
+            assert response.status_code == 200, response.text
+            return response.json()
 
         first = post("reserve")
         handle, inv = first["handle"], first["invocation_id"]
