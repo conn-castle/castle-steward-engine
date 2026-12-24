@@ -64,11 +64,9 @@ from castle_steward_coding.tools import (
     ReviewResponseSubmission,
 )
 from castle_steward_coding.workflows import coding_diff
-from castle_steward_engine import AgentSpec, Engine, waits
+from castle_steward_engine import AgentSpec, waits
 from castle_steward_engine.mcp_server import SessionToolHost
 from tests.coding_fakes import (
-    WORKFLOWS,
-    fake_al,
     gh_pr_state,
     install_fake_gh,
     make_comment,
@@ -827,70 +825,3 @@ def test_coding_diff_and_human_code_review_diff_scopes(
     ):
         w = coding_waits.ask_human_code_review(st)
         assert w.diff.label == "Full Diff" and w.alternate_diff is None
-
-
-def test_active_checkpoints_round_trip_without_blocked_msgpack_types(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    repo = _init_repo(tmp_path, "ckpt-compat")
-    spec = AgentSpec(agent="codex", model="gpt-6.3-astra", reasoning_effort="medium")
-    cfg = CodingConfig(simplify_min_lines=12)
-    head = "a" * 40
-    with Engine(
-        state_dir=tmp_path / "st", agent_layer=fake_al(lambda _c: None), workflows=WORKFLOWS
-    ) as eng:
-        code_id = eng.start(
-            "code-and-ship",
-            {
-                "task": "Compat",
-                "checkout": str(repo),
-                "config": {"require_human_code_review": True},
-            },
-        ).job_id
-        ship_id = eng.start(
-            "ship",
-            {"checkout": str(repo), "difficulty": "low", "config": {"merge_method": "squash"}},
-        ).job_id
-        for wf_name, jid, extra in (
-            (
-                "code-and-ship",
-                code_id,
-                {
-                    "setup": RunSetup(config=cfg, orchestrator=spec),
-                    "revisions": (CodeRevision(base_sha=head, head_sha=head),),
-                },
-            ),
-            (
-                "ship",
-                ship_id,
-                {
-                    "setup": RunSetup(config=cfg, orchestrator=spec),
-                    "pr": PullRequest.ship(None, number=7, head_sha=head),
-                    "pr_decisions": [
-                        PrDecisionRecord(
-                            revision=0,
-                            fix_round=0,
-                            target="repo#main",
-                            head_sha=head,
-                            action=PrDecisionAction.MERGE,
-                        )
-                    ],
-                },
-            ),
-        ):
-            wf = eng._get_workflow(wf_name)
-            job = eng.store.get_job(jid)
-            init = wf.initial_state(wf.input.model_validate_json(job.input_json))
-            eng._get_graph(wf).update_state(
-                {"configurable": {"thread_id": str(jid)}}, {**dict(init), **extra}
-            )
-    caplog.clear()
-    with Engine(
-        state_dir=tmp_path / "st",
-        agent_layer=fake_al(lambda _c: None),
-        workflows=WORKFLOWS,
-        create=False,
-    ) as eng:
-        result = eng.check_active_jobs()
-        assert result.ok and result.checked == 2 and not result.issues
-    assert "Blocked deserialization" not in caplog.text

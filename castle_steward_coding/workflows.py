@@ -12,16 +12,23 @@ from castle_steward_coding import (
     retrospective,
     review,
     ship,
-    state,
     stats,
     summaries,
     worktree,
 )
+from castle_steward_coding.state import (
+    CodeAndShipState,
+    CodeBaseStateUpdate,
+    CodeState,
+    CodeStateBase,
+    ShipState,
+    WorkflowStateUpdate,
+)
 from castle_steward_engine import END, Graph, JobInfo, JobLabel, Workflow, waits
 
 
-def _build_code_and_ship_graph() -> Graph[state.CodeAndShipState]:
-    g: Graph[state.CodeAndShipState] = Graph()
+def _build_code_and_ship_graph() -> Graph[CodeAndShipState]:
+    g: Graph[CodeAndShipState] = Graph()
     code.add_code_stage(
         g,
         after_review="human_review_gate",
@@ -35,8 +42,8 @@ def _build_code_and_ship_graph() -> Graph[state.CodeAndShipState]:
     return g
 
 
-def _build_code_graph() -> Graph[state.CodeState]:
-    g: Graph[state.CodeState] = Graph()
+def _build_code_graph() -> Graph[CodeState]:
+    g: Graph[CodeState] = Graph()
     code.add_code_stage(
         g,
         after_review="human_review_gate",
@@ -48,10 +55,10 @@ def _build_code_graph() -> Graph[state.CodeState]:
     return g
 
 
-def build_single_agent_code_graph[S: state.CodeStateBase](
+def build_single_agent_code_graph[S: CodeStateBase](
     *,
-    resolve_setup: Callable[[S, JobInfo], state.CodeBaseStateUpdate],
-    assign_agents: Callable[[S, JobInfo], state.WorkflowStateUpdate],
+    resolve_setup: Callable[[S, JobInfo], CodeBaseStateUpdate],
+    assign_agents: Callable[[S, JobInfo], WorkflowStateUpdate],
 ) -> Graph[S]:
     g: Graph[S] = Graph()
     code.add_code_stage(
@@ -68,9 +75,9 @@ def build_single_agent_code_graph[S: state.CodeStateBase](
     return g
 
 
-def _build_ship_graph() -> Graph[state.ShipState]:
-    g: Graph[state.ShipState] = Graph()
-    g.step("resolve_ship_setup", code.step_resolve_ship_setup, summary=summaries.resolve_ship_setup)
+def _build_ship_graph() -> Graph[ShipState]:
+    g: Graph[ShipState] = Graph()
+    g.step("resolve_ship_setup", code.step_resolve_ship_setup, summary=summaries.resolve_setup)
     ship.add_ship_stage(g)
     g.entry("resolve_ship_setup")
     g.branch(
@@ -118,26 +125,26 @@ def coding_label(job_input: models._CheckoutInput) -> JobLabel:
     )
 
 
-def coding_diff(wf_state: state.CodeStateBase | state.ShipState) -> waits.CodeDiff | None:
+def coding_diff(state: CodeStateBase | ShipState) -> waits.CodeDiff | None:
     """Derive a view-only diff target for coding and ship workflow states."""
-    if isinstance(wf_state, state.CodeState) and wf_state.worktree is None:
+    if isinstance(state, CodeState) and state.worktree is None:
         return None
-    checkout = wf_state.workdir
+    checkout = state.workdir
     worktree_present = checkout.is_dir()
-    commit_repo = checkout if worktree_present else wf_state.input.checkout
+    commit_repo = checkout if worktree_present else state.input.checkout
     if not commit_repo.is_dir():
         return None
     if (
-        isinstance(wf_state, (state.ShipState, state.CodeAndShipState))
-        and wf_state.pr
-        and wf_state.pr.current.readiness
-        and (isinstance(wf_state, state.ShipState) or wf_state.pr.updates)
+        isinstance(state, (ShipState, CodeAndShipState))
+        and state.pr
+        and state.pr.current.readiness
+        and (isinstance(state, ShipState) or state.pr.updates)
     ):
-        readiness = wf_state.pr.current.readiness
-        head = wf_state.head
-        if not head or wf_state.pr.covers_commit(head):
+        readiness = state.pr.current.readiness
+        head = state.head
+        if not head or state.pr.covers_commit(head):
             head = readiness.head_sha
-        base = next(github.pr_base_commits(commit_repo, readiness, wf_state.pr.updates), None)
+        base = next(github.pr_base_commits(commit_repo, readiness, state.pr.updates), None)
         if base and head:
             return waits.CommitDiff(
                 repo=commit_repo,
@@ -146,9 +153,9 @@ def coding_diff(wf_state: state.CodeStateBase | state.ShipState) -> waits.CodeDi
                 merge_base=True,
                 label=f"Diff {git_ops.short_sha(base)}..{git_ops.short_sha(head)}",
             )
-    if wf_state.revisions:
-        base = wf_state.revisions[0].base_sha
-        head = wf_state.revisions[-1].head_sha
+    if state.revisions:
+        base = state.revisions[0].base_sha
+        head = state.revisions[-1].head_sha
         if head != base:
             return waits.CommitDiff(
                 repo=commit_repo,
@@ -164,7 +171,7 @@ def coding_diff(wf_state: state.CodeStateBase | state.ShipState) -> waits.CodeDi
 CODE_AND_SHIP_WORKFLOW = Workflow(
     name="code-and-ship",
     input=models.CodeInput,
-    state=state.CodeAndShipState,
+    state=CodeAndShipState,
     graph=_build_code_and_ship_graph(),
     label=coding_label,
     diff=coding_diff,
@@ -175,7 +182,7 @@ CODE_AND_SHIP_WORKFLOW = Workflow(
 CODE_WORKFLOW = Workflow(
     name="code",
     input=models.CodeInput,
-    state=state.CodeState,
+    state=CodeState,
     graph=_build_code_graph(),
     label=coding_label,
     diff=coding_diff,
@@ -185,7 +192,7 @@ CODE_WORKFLOW = Workflow(
 SHIP_WORKFLOW = Workflow(
     name="ship",
     input=models.ShipInput,
-    state=state.ShipState,
+    state=ShipState,
     graph=_build_ship_graph(),
     label=coding_label,
     diff=coding_diff,

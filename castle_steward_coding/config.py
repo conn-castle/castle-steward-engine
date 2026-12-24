@@ -4,23 +4,19 @@ from __future__ import annotations
 
 import os
 import tomllib
-from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from types import MappingProxyType, UnionType
-from typing import Annotated, Any, Literal, Union, get_args, get_origin
+from typing import Annotated, Any, Literal
 
 from pydantic import (
     AfterValidator,
     BaseModel,
-    BeforeValidator,
     ConfigDict,
     Field,
-    PlainValidator,
     StrictStr,
-    WrapValidator,
     create_model,
     field_validator,
 )
+from pydantic.fields import FieldInfo
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from castle_steward_coding.github import MergeMethodPreference
@@ -29,7 +25,6 @@ from castle_steward_coding.worktree import github_origin, is_github_repo, reposi
 from castle_steward_engine import AgentSpec, validate_allowed_skills
 
 _CONFIG_MODEL_CONFIG = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
-_VALIDATOR_METADATA = (AfterValidator, BeforeValidator, PlainValidator, WrapValidator)
 
 AllowedSkills = Annotated[tuple[StrictStr, ...] | None, AfterValidator(validate_allowed_skills)]
 RoleName = Literal["orchestrator", "coder", "reviewer"]
@@ -87,54 +82,33 @@ class CodingConfig(BaseModel):
     readiness_timeout_seconds: float = Field(default=3600.0, ge=0.0)
 
 
-def _allows_none(annotation: Any) -> bool:
-    return get_origin(annotation) in (UnionType, Union) and type(None) in get_args(annotation)
+def _optional(info: FieldInfo) -> Any:
+    """Make a field's type optional: validators stay on the value, constraints wrap the result."""
+    validators = [item for item in info.metadata if isinstance(item, AfterValidator)]
+    constraints = [item for item in info.metadata if not isinstance(item, AfterValidator)]
+    value: Any = Annotated[(info.annotation, *validators)] if validators else info.annotation
+    return Annotated[(value | None, *constraints)] if constraints else value | None
 
 
-def _override_annotation(annotation: Any, metadata: Sequence[Any]) -> Any:
-    validators = [item for item in metadata if isinstance(item, _VALIDATOR_METADATA)]
-    constraints = [item for item in metadata if not isinstance(item, _VALIDATOR_METADATA)]
-    base = Annotated[(annotation, *validators)] if validators else annotation
-    optional = base if _allows_none(base) else base | None
-    return Annotated[(optional, *constraints)] if constraints else optional
+def _derive_from_config[M: BaseModel](cls: type[M]) -> type[M]:
+    """Add each `CodingConfig` field that `cls` does not declare as an optional override."""
+    fields: dict[str, Any] = {
+        name: (_optional(info), None)
+        for name, info in CodingConfig.model_fields.items()
+        if name not in cls.model_fields
+    }
+    return create_model(
+        cls.__name__, __base__=cls, __module__=cls.__module__, __doc__=cls.__doc__, **fields
+    )
 
 
-def _derive_overrides[M: BaseModel](
-    source: type[BaseModel],
-    *,
-    field_types: Mapping[str, Any] = MappingProxyType({}),
-) -> Callable[[type[M]], type[M]]:
-    """Derive optional override fields directly from `source` without duplicating definitions."""
-
-    def _decorate(cls: type[M]) -> type[M]:
-        fields: dict[str, Any] = {
-            name: (
-                field_types[name]
-                if name in field_types
-                else _override_annotation(info.annotation, info.metadata),
-                Field(default=None),
-            )
-            for name, info in source.model_fields.items()
-        }
-        return create_model(
-            cls.__name__,
-            __base__=cls,
-            __module__=cls.__module__,
-            __doc__=cls.__doc__,
-            **fields,
-        )
-
-    return _decorate
-
-
-@_derive_overrides(
-    CodingConfig,
-    field_types={"allowed_skills": dict[RoleName, AllowedSkills] | None},
-)
+@_derive_from_config
 class CodingConfigOverrides(BaseModel):
     """Partial policy or per-job overrides applied during setup."""
 
     model_config = _CONFIG_MODEL_CONFIG
+
+    allowed_skills: dict[RoleName, AllowedSkills] | None = None  # Merged per role by `apply_to`
 
     def specified_fields(self) -> dict[str, Any]:
         """Return all override fields set to non-None values."""

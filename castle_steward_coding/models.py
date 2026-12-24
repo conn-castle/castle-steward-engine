@@ -6,9 +6,9 @@ remain in this module so pre-upgrade checkpoints preserve their strict-msgpack m
 
 from __future__ import annotations
 
-from enum import Enum, StrEnum, auto
+from enum import StrEnum
 from pathlib import Path
-from typing import Annotated, Any, Final, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import (
     AfterValidator,
@@ -45,16 +45,7 @@ from castle_steward_coding.worktree import require_distinct_branch
 from castle_steward_engine import AgentSpec, NonBlankStr, waits
 
 _NonEmptyStr = Annotated[str, StringConstraints(min_length=1)]
-STATE_MODEL_CONFIG = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
-
-
-class UnsetType(Enum):
-    """Sentinel type distinguishing omitted optional replace parameters from explicit `None`."""
-
-    UNSET = auto()
-
-
-UNSET: Final = UnsetType.UNSET
+_STATE_MODEL_CONFIG = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
 
 
 class ReviewEscalationAction(StrEnum):
@@ -84,7 +75,7 @@ def validated_replace[M: BaseModel](model: M, **changes: Any) -> M:
 
 
 class _CheckoutInput(BaseModel):
-    model_config = STATE_MODEL_CONFIG
+    model_config = _STATE_MODEL_CONFIG
 
     checkout: Path
 
@@ -117,7 +108,7 @@ _ManualAgent = Annotated[AgentSpec, AfterValidator(_require_model)]
 class ManualSetup(BaseModel):
     """Complete caller-supplied assessment and team, replacing coordination and auto-routing."""
 
-    model_config = STATE_MODEL_CONFIG
+    model_config = _STATE_MODEL_CONFIG
 
     assessment: TaskAssessment
     orchestrator: _ManualAgent
@@ -143,18 +134,16 @@ class CodeInput(_WorkflowInput, _TaskInput):
 
     @model_validator(mode="after")
     def _reject_manual_setup_conflicts(self) -> CodeInput:
-        if self.manual_setup is None:
-            return self
-        require_distinct_branch(self.manual_setup.assessment.branch_name, self.base_branch)
-        conflicts: list[str] = []
-        if self.orchestrator is not None:
-            conflicts.append("orchestrator")
-        if self.config is not None:
-            specified = self.config.specified_fields()
-            conflicts.extend(
-                f"config.{name}" for name in ("orchestrator", "routing") if name in specified
-            )
-        if conflicts:
+        if self.manual_setup:
+            require_distinct_branch(self.manual_setup.assessment.branch_name, self.base_branch)
+        config = self.config.specified_fields() if self.config else {}
+        overrides = {
+            "orchestrator": self.orchestrator,
+            "config.orchestrator": config.get("orchestrator"),
+            "config.routing": config.get("routing"),
+        }
+        conflicts = [name for name, value in overrides.items() if value is not None]
+        if self.manual_setup is not None and conflicts:
             raise ValueError(f"manual_setup cannot be combined with: {', '.join(conflicts)}")
         return self
 
@@ -172,7 +161,7 @@ class ShipInput(_WorkflowInput):
 class RunSetup(BaseModel):
     """Resolved runtime configuration and orchestrator agent captured once at job start."""
 
-    model_config = STATE_MODEL_CONFIG
+    model_config = _STATE_MODEL_CONFIG
 
     # Resolved runtime config snapshot (settings + policy + input.config overrides)
     config: CodingConfig
@@ -182,7 +171,7 @@ class RunSetup(BaseModel):
 class Finding(BaseModel):
     """Code review finding with a stable, deterministic identifier."""
 
-    model_config = STATE_MODEL_CONFIG
+    model_config = _STATE_MODEL_CONFIG
 
     id: NonBlankStr  # Stable finding ID ({reviewer}-{short_sha(head)}-{i})
     text: NonBlankStr  # Concrete problem description reported by the reviewer
@@ -191,7 +180,7 @@ class Finding(BaseModel):
 class CodeReview(BaseModel):
     """Single reviewer verdict for a code commit."""
 
-    model_config = STATE_MODEL_CONFIG
+    model_config = _STATE_MODEL_CONFIG
 
     revision: int = Field(ge=0)  # Code revision index active during review
     head_sha: NonBlankStr  # Reviewed commit SHA
@@ -212,7 +201,7 @@ class CodeReview(BaseModel):
 class ReviewInvalidation(BaseModel):
     """Discard verdicts for this target through a position in the append-only review history."""
 
-    model_config = STATE_MODEL_CONFIG
+    model_config = _STATE_MODEL_CONFIG
 
     revision: int = Field(ge=0)
     head_sha: NonBlankStr
@@ -223,7 +212,7 @@ class ReviewInvalidation(BaseModel):
 class ReviewerFailure(BaseModel):
     """Recorded runtime failure for one reviewer turn (excluded until an explicit resume)."""
 
-    model_config = STATE_MODEL_CONFIG
+    model_config = _STATE_MODEL_CONFIG
 
     revision: int = Field(ge=0)
     head_sha: NonBlankStr
@@ -235,7 +224,7 @@ class ReviewerFailure(BaseModel):
 class FindingStatus(BaseModel):
     """Derived view pairing a code review finding with its latest coder disposition."""
 
-    model_config = STATE_MODEL_CONFIG
+    model_config = _STATE_MODEL_CONFIG
 
     id: NonBlankStr  # Stable finding identifier
     reviewer: NonBlankStr  # Reviewer profile that raised the finding
@@ -262,7 +251,7 @@ class FindingStatus(BaseModel):
 class HumanCodeReview(BaseModel):
     """Recorded human code review reply and optional coder response summary."""
 
-    model_config = STATE_MODEL_CONFIG
+    model_config = _STATE_MODEL_CONFIG
 
     head_sha: NonBlankStr  # Commit SHA reviewed by the human
     reply: waits.CodeReviewReply  # Validated human CodeReviewReply payload
@@ -272,7 +261,7 @@ class HumanCodeReview(BaseModel):
 class CodeRevision(BaseModel):
     """Git revision lineage (base..head) and optional post-repair or human-follow-up triage."""
 
-    model_config = STATE_MODEL_CONFIG
+    model_config = _STATE_MODEL_CONFIG
 
     base_sha: NonBlankStr  # Pre-revision commit SHA (lineage & diff base for verify/review/triage)
     head_sha: NonBlankStr  # Latest verified SHA (== base_sha at baseline before implement)
@@ -284,39 +273,11 @@ class CodeRevision(BaseModel):
     max_review_rounds: int | None = Field(default=None, ge=1)  # Optional per-revision round cap
     human_triage: HumanFollowUpTriage | None = None  # Post-human-review delta triage
 
-    def with_changes(
-        self,
-        *,
-        head_sha: str | UnsetType = UNSET,
-        review_branch: str | UnsetType | None = UNSET,
-        pre_simplify_sha: str | UnsetType | None = UNSET,
-        pre_simplify_diff: DiffStats | UnsetType | None = UNSET,
-        post_simplify_diff: DiffStats | UnsetType | None = UNSET,
-        review_rounds: int | UnsetType = UNSET,
-        max_review_rounds: int | UnsetType | None = UNSET,
-        human_triage: HumanFollowUpTriage | UnsetType | None = UNSET,
-    ) -> CodeRevision:
-        changes: dict[str, Any] = {
-            name: value
-            for name, value in (
-                ("head_sha", head_sha),
-                ("review_branch", review_branch),
-                ("pre_simplify_sha", pre_simplify_sha),
-                ("pre_simplify_diff", pre_simplify_diff),
-                ("post_simplify_diff", post_simplify_diff),
-                ("review_rounds", review_rounds),
-                ("max_review_rounds", max_review_rounds),
-                ("human_triage", human_triage),
-            )
-            if value is not UNSET
-        }
-        return validated_replace(self, **changes) if changes else self
-
 
 class PrCommentStatus(BaseModel):
     """Coder's recorded disposition for a specific GitHub PR comment snapshot."""
 
-    model_config = STATE_MODEL_CONFIG
+    model_config = _STATE_MODEL_CONFIG
 
     comment: PrComment  # Exact PR comment snapshot (id + version) that was answered
     disposition: Disposition  # Coder disposition ('fixed', 'deferred', or 'disagreed')
@@ -344,7 +305,7 @@ class PrCommentStatus(BaseModel):
 class PostedPrReply(BaseModel):
     """Durable record of one GitHub PR reply posted by the workflow."""
 
-    model_config = STATE_MODEL_CONFIG
+    model_config = _STATE_MODEL_CONFIG
 
     comment_id: NonBlankStr  # Target PrComment.id (e.g., 'thread-123')
     target_version: NonBlankStr  # Target PrComment.version answered by this reply
@@ -359,7 +320,7 @@ class PostedPrReply(BaseModel):
 class PrAttempt(BaseModel):
     """Chronological record of one PR shipment through readiness, gate, and merge."""
 
-    model_config = STATE_MODEL_CONFIG
+    model_config = _STATE_MODEL_CONFIG
 
     head_sha: NonBlankStr  # Verified PR head, including any clean base updates
     url: NonBlankStr | None = None
@@ -377,7 +338,7 @@ class PrAttempt(BaseModel):
 class PullRequest(BaseModel):
     """PR number and chronological shipment attempts (append-only, never overwritten)."""
 
-    model_config = STATE_MODEL_CONFIG
+    model_config = _STATE_MODEL_CONFIG
 
     number: StrictInt = Field(gt=0)  # GitHub PR number opened or updated by ship_pr
     updates: tuple[BaseUpdate, ...] = ()
@@ -406,35 +367,9 @@ class PullRequest(BaseModel):
         attempts = (attempt,) if existing is None else (*existing.attempts, attempt)
         return cls(number=number, attempts=attempts, updates=existing.updates if existing else ())
 
-    def update_current(
-        self,
-        *,
-        head_sha: str | UnsetType = UNSET,
-        url: str | UnsetType | None = UNSET,
-        readiness: PrReadiness | UnsetType | None = UNSET,
-        repair_readiness: PrReadiness | UnsetType | None = UNSET,
-        context_ref: str | UnsetType | None = UNSET,
-        verdict: MergeGateDecision | UnsetType | None = UNSET,
-        merge: MergeResult | UnsetType | None = UNSET,
-    ) -> PullRequest:
-        changes: dict[str, Any] = {
-            name: value
-            for name, value in (
-                ("head_sha", head_sha),
-                ("url", url),
-                ("readiness", readiness),
-                ("repair_readiness", repair_readiness),
-                ("context_ref", context_ref),
-                ("verdict", verdict),
-                ("merge", merge),
-            )
-            if value is not UNSET
-        }
-        updated = validated_replace(self.current, **changes) if changes else self.current
+    def update_current(self, **changes: Any) -> PullRequest:
+        updated = validated_replace(self.current, **changes)
         return validated_replace(self, attempts=(*self.attempts[:-1], updated))
-
-    def with_updates(self, updates: tuple[BaseUpdate, ...]) -> PullRequest:
-        return validated_replace(self, updates=updates)
 
     def covers_commit(self, commit: str) -> bool:
         """Does the current PR differ from this commit only by verified base merges?"""
@@ -451,7 +386,7 @@ class PullRequest(BaseModel):
 class RepairCause(BaseModel):
     """Structured cause explaining why the latest PR attempt requires resolution or escalation."""
 
-    model_config = STATE_MODEL_CONFIG
+    model_config = _STATE_MODEL_CONFIG
 
     kind: Literal["readiness_changed", "gate_verdict", "pr_not_ready", "pr_comments"]
     details: tuple[str, ...] = ()
@@ -460,7 +395,7 @@ class RepairCause(BaseModel):
 class PrDecisionRecord(BaseModel):
     """Recorded human PR decision and the exact snapshot it certified."""
 
-    model_config = STATE_MODEL_CONFIG
+    model_config = _STATE_MODEL_CONFIG
 
     revision: int = Field(ge=0)  # Revision index active when the human decided
     fix_round: int = Field(ge=0)
@@ -485,7 +420,7 @@ class PrDecisionRecord(BaseModel):
 class ReviewEscalationRecord(BaseModel):
     """Recorded human escalation pause and reply for the code-review loop."""
 
-    model_config = STATE_MODEL_CONFIG
+    model_config = _STATE_MODEL_CONFIG
 
     revision: int = Field(ge=0)
     head_sha: NonBlankStr
@@ -513,35 +448,17 @@ class ReviewEscalationRecord(BaseModel):
 class RetryCounters(BaseModel):
     """Retry budgets for PR resolution and readiness bounces."""
 
-    model_config = STATE_MODEL_CONFIG
+    model_config = _STATE_MODEL_CONFIG
 
     # Auto PR resolutions counted against max_auto_resolutions (human 'fix' grants 1 bounded turn)
     auto_resolutions: int = Field(default=0, ge=0)
     readiness_checks: int = Field(default=0, ge=0)  # Merge readiness bounces since start or Merge
 
-    def increment_auto_resolutions(self) -> RetryCounters:
-        return RetryCounters(
-            auto_resolutions=self.auto_resolutions + 1,
-            readiness_checks=self.readiness_checks,
-        )
-
-    def increment_readiness_checks(self) -> RetryCounters:
-        return RetryCounters(
-            auto_resolutions=self.auto_resolutions,
-            readiness_checks=self.readiness_checks + 1,
-        )
-
-    def reset_readiness_checks(self) -> RetryCounters:
-        return RetryCounters(
-            auto_resolutions=self.auto_resolutions,
-            readiness_checks=0,
-        )
-
 
 class VerifiedCommit(BaseModel):
     """Verified clean Git commit SHA captured by the `commit` completion check."""
 
-    model_config = STATE_MODEL_CONFIG
+    model_config = _STATE_MODEL_CONFIG
 
     head_sha: NonBlankStr
 
@@ -549,7 +466,7 @@ class VerifiedCommit(BaseModel):
 class PrRetrospectiveRating(BaseModel):
     """One completed PR retrospective rating emitted by a fixed rater."""
 
-    model_config = STATE_MODEL_CONFIG
+    model_config = _STATE_MODEL_CONFIG
 
     rater: NonBlankStr
     agent: AgentSpec

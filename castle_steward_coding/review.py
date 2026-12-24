@@ -286,7 +286,7 @@ def add_code_review_loop[S: CodeStateBase](
             workdir=item.checkout,
             allowed_skills=item.allowed_skills,
         ),
-        then=lambda item, r: CodeBaseStateUpdate(code_reviews=[item.to_review(r)]),
+        then=lambda item, r: {"code_reviews": [item.to_review(r)]},
         on_failed=_on_review_failed if allow_reviewer_fallback else None,
         summary=summaries.review_code,
     )

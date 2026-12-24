@@ -5,7 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TypedDict
+from typing import Any, TypedDict
 
 from pydantic import BaseModel, Field, StrictInt
 
@@ -19,8 +19,7 @@ from castle_steward_coding.github import (
     feedback_keys,
 )
 from castle_steward_coding.models import (
-    STATE_MODEL_CONFIG,
-    UNSET,
+    _STATE_MODEL_CONFIG,
     CodeInput,
     CodeReview,
     CodeRevision,
@@ -41,16 +40,15 @@ from castle_steward_coding.models import (
     ReviewInvalidation,
     RunSetup,
     ShipInput,
-    UnsetType,
     _CheckoutInput,
     _TaskInput,
     _WorkflowInput,
+    validated_replace,
 )
 from castle_steward_coding.routing import AssignedReviewer, Assignment, _AssignmentBase
 from castle_steward_coding.tools import (
     Disposition,
     FindingResponse,
-    HumanFollowUpTriage,
     TaskAssessment,
     TaskCheck,
 )
@@ -113,7 +111,7 @@ class _CodeReviewChannels(BaseModel):
     solely to preserve pre-refactor active-job checkpoint compatibility.
     """
 
-    model_config = STATE_MODEL_CONFIG
+    model_config = _STATE_MODEL_CONFIG
 
     code_reviews: AppendList[CodeReview] = Field(default_factory=list)  # Parallel code reviews
     review_invalidations: AppendList[ReviewInvalidation] = Field(default_factory=list)
@@ -131,7 +129,7 @@ class _CodeReviewChannels(BaseModel):
 class WorkflowState(BaseModel, ABC):
     """Shared durable checkpoint core for `code`, `ship`, and `code-and-ship` workflows."""
 
-    model_config = STATE_MODEL_CONFIG
+    model_config = _STATE_MODEL_CONFIG
 
     # --- Setup & assignment (each written once) ---
     input: _CheckoutInput  # Validated job request (engine-required)
@@ -215,18 +213,18 @@ class CodeStateBase(WorkflowState, _CodeReviewChannels):
         return self.input.task
 
     @property
-    def valid_code_reviews(self) -> tuple[CodeReview, ...]:
+    def valid_code_reviews(self) -> list[CodeReview]:
         cutoffs = {(r.revision, r.head_sha): r.review_count for r in self.review_invalidations}
-        return tuple(
+        return [
             r
             for i, r in enumerate(self.code_reviews)
             if i >= cutoffs.get((r.revision, r.head_sha), 0)
-        )
+        ]
 
-    def code_reviews_for(self, revision: int, head_sha: str) -> tuple[CodeReview, ...]:
-        return tuple(
+    def code_reviews_for(self, revision: int, head_sha: str) -> list[CodeReview]:
+        return [
             r for r in self.valid_code_reviews if r.revision == revision and r.head_sha == head_sha
-        )
+        ]
 
     def code_reviews_clean(self, *, head_sha: str | None) -> bool:
         reviewers = {r.profile for r in self.require_assignment().reviewers}
@@ -266,22 +264,12 @@ class CodeStateBase(WorkflowState, _CodeReviewChannels):
             return last.revision, last.head_sha
         return None
 
-    def blocking_code_reviews(self, *, exclude_head: str | None = None) -> tuple[CodeReview, ...]:
-        valid = self.valid_code_reviews
-        head = next(
-            (
-                r.head_sha
-                for r in reversed(valid)
-                if r.revision == self.revision and r.head_sha != exclude_head
-            ),
-            None,
-        )
-        if head is None:
-            return ()
-        return tuple(
-            r
-            for r in valid
-            if r.revision == self.revision and r.head_sha == head and not r.approved
+    def blocking_code_reviews(self, *, exclude_head: str | None = None) -> list[CodeReview]:
+        head = self.latest_code_review_head(exclude_head=exclude_head)
+        return (
+            [r for r in self.code_reviews_for(self.revision, head) if not r.approved]
+            if head
+            else []
         )
 
     def latest_finding_responses(self) -> dict[str, FindingResponse]:
@@ -295,8 +283,8 @@ class CodeStateBase(WorkflowState, _CodeReviewChannels):
             for f in r.blocking_findings
         )
 
-    def findings_by_disposition(
-        self, *dispositions: Disposition, revision: int | None = None
+    def _findings_by_dispositions(
+        self, dispositions: tuple[Disposition, ...], *, revision: int | None = None
     ) -> tuple[FindingStatus, ...]:
         responses = self.latest_finding_responses()
         seen: set[str] = set()
@@ -315,15 +303,15 @@ class CodeStateBase(WorkflowState, _CodeReviewChannels):
 
     def deferred_findings(self) -> tuple[FindingStatus, ...]:
         """Return code review findings whose latest coder disposition is `deferred`."""
-        return self.findings_by_disposition("deferred")
+        return self._findings_by_dispositions(("deferred",))
 
     def disagreed_findings(self) -> tuple[FindingStatus, ...]:
         """Return code review findings whose latest coder disposition is `disagreed`."""
-        return self.findings_by_disposition("disagreed")
+        return self._findings_by_dispositions(("disagreed",))
 
     def declined_findings(self, *, revision: int | None = None) -> tuple[FindingStatus, ...]:
         """Return findings whose latest coder disposition is `deferred` or `disagreed`."""
-        return self.findings_by_disposition("deferred", "disagreed", revision=revision)
+        return self._findings_by_dispositions(("deferred", "disagreed"), revision=revision)
 
     def address_review_instructions(self) -> str | None:
         last = self.review_escalations[-1] if self.review_escalations else None
@@ -361,49 +349,37 @@ class CodeStateBase(WorkflowState, _CodeReviewChannels):
         ]
         return "\n".join(notes) if head and notes else None
 
-    def simplify_retry_notes(self) -> tuple[str, ...]:
-        return tuple(
+    def simplify_retry_notes(self) -> list[str]:
+        return [
             e.instructions
             for e in self.review_escalations
             if e.revision == self.revision
             and e.action is ReviewEscalationAction.RETRY
             and e.instructions is not None
-        )
+        ]
 
     def unresolved_findings(self) -> tuple[FindingStatus, ...]:
         """Return findings from blocking reviews that the human chose to proceed past."""
-        targets = [
-            (esc.revision, esc.head_sha)
-            for esc in self.review_escalations
-            if esc.action
-            in (
-                ReviewEscalationAction.PROCEED,
-                ReviewEscalationAction.PROCEED_WITH_INSTRUCTIONS,
-            )
-        ]
-        if not targets:
-            return ()
-        by_target: dict[tuple[int, str], list[CodeReview]] = {}
-        for rec in self.valid_code_reviews:
-            if not rec.approved:
-                by_target.setdefault((rec.revision, rec.head_sha), []).append(rec)
         responses = self.latest_finding_responses()
         seen: set[str] = set()
         unresolved: list[FindingStatus] = []
-        candidates = (
-            (rec.reviewer, finding)
-            for target in targets
-            for rec in by_target.get(target, ())
-            for finding in rec.blocking_findings
-        )
-        for reviewer, finding in candidates:
-            resp = responses.get(finding.id)
-            if finding.id in seen or (
-                resp is not None and resp.disposition in ("deferred", "disagreed")
+        for esc in self.review_escalations:
+            if esc.action not in (
+                ReviewEscalationAction.PROCEED,
+                ReviewEscalationAction.PROCEED_WITH_INSTRUCTIONS,
             ):
                 continue
-            seen.add(finding.id)
-            unresolved.append(FindingStatus.from_finding(reviewer, finding, resp))
+            for rec in self.code_reviews_for(esc.revision, esc.head_sha):
+                if rec.approved:
+                    continue
+                for finding in rec.blocking_findings:
+                    if finding.id in seen:
+                        continue
+                    resp = responses.get(finding.id)
+                    if resp is not None and resp.disposition in ("deferred", "disagreed"):
+                        continue
+                    seen.add(finding.id)
+                    unresolved.append(FindingStatus.from_finding(rec.reviewer, finding, resp))
         return tuple(unresolved)
 
 
@@ -420,22 +396,16 @@ class CodeState(CodeStateBase):
     def workdir(self) -> Path:
         return self.worktree or self.input.checkout
 
-    def require_assignment(self) -> Assignment:
-        if self.assignment is None:
-            raise RuntimeError("Workflow agent assignment has not been resolved")
-        return self.assignment
-
-    def needs_human_code_review(self, *, human_triage: HumanFollowUpTriage | None = None) -> bool:
+    def needs_human_code_review(self) -> bool:
         if not self.require_config().require_human_code_review:
             return False
         if not self.human_code_reviews or not self.human_code_reviews[-1].reply.approved:
             return True
         rev = self.current_revision
-        triage = human_triage if human_triage is not None else (rev.human_triage if rev else None)
         return (
             rev is not None
-            and triage is not None
-            and triage.needs_human_review
+            and rev.human_triage is not None
+            and rev.human_triage.needs_human_review
             and self.human_code_reviews[-1].head_sha != rev.head_sha
         )
 
@@ -462,11 +432,6 @@ class ShipStateBase(WorkflowState):
     @property
     def initial_pr_number(self) -> int | None:
         return None
-
-    def require_assignment(self) -> Assignment:
-        if self.assignment is None:
-            raise RuntimeError("Workflow agent assignment has not been resolved")
-        return self.assignment
 
     def require_pr(self) -> PullRequest:
         if self.pr is None:
@@ -642,30 +607,10 @@ def final_diff_update(state: WorkflowState, *, head: str | None = None) -> Workf
     }
 
 
-def replace_latest_revision(
-    state: WorkflowState,
-    *,
-    head_sha: str | UnsetType = UNSET,
-    review_branch: str | UnsetType | None = UNSET,
-    pre_simplify_sha: str | UnsetType | None = UNSET,
-    pre_simplify_diff: DiffStats | UnsetType | None = UNSET,
-    post_simplify_diff: DiffStats | UnsetType | None = UNSET,
-    review_rounds: int | UnsetType = UNSET,
-    max_review_rounds: int | UnsetType | None = UNSET,
-    human_triage: HumanFollowUpTriage | UnsetType | None = UNSET,
-) -> WorkflowStateUpdate:
-    """Return a validated state patch updating the latest revision (and whole-job diff on HEAD)."""
-    updated = state.require_revision().with_changes(
-        head_sha=head_sha,
-        review_branch=review_branch,
-        pre_simplify_sha=pre_simplify_sha,
-        pre_simplify_diff=pre_simplify_diff,
-        post_simplify_diff=post_simplify_diff,
-        review_rounds=review_rounds,
-        max_review_rounds=max_review_rounds,
-        human_triage=human_triage,
-    )
+def replace_latest_revision(state: WorkflowState, **changes: Any) -> WorkflowStateUpdate:
+    """Return a state patch updating the latest revision (and the whole-job diff on a new head)."""
+    updated = validated_replace(state.require_revision(), **changes)
     update: WorkflowStateUpdate = {"revisions": (*state.revisions[:-1], updated)}
-    if head_sha is not UNSET:
+    if "head_sha" in changes:
         update.update(final_diff_update(state, head=updated.head_sha))
     return update

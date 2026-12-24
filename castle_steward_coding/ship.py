@@ -133,7 +133,7 @@ def _refresh_pr(
                 pr = pr.update_current(repair_readiness=observed)
             else:
                 pr = pr.update_current(head_sha=head, readiness=observed)
-            return pr.with_updates(updates)
+            return models.validated_replace(pr, updates=updates)
         prior = observed
     raise github.GitHubError(f"PR #{pr.number} kept moving while checking readiness")
 
@@ -279,7 +279,9 @@ def _merge_blocked(
     if comments is not None:
         update["pr_comments"] = comments
     if not recheck:
-        update["retries"] = state.retries.increment_readiness_checks()
+        update["retries"] = models.validated_replace(
+            state.retries, readiness_checks=state.retries.readiness_checks + 1
+        )
     return update
 
 
@@ -442,7 +444,9 @@ def _on_pr_resolution(state: ShipStateBase, resp: tools.PrResolutionSubmission) 
         for r in resp.responses
     ]
     update: ShipStateUpdate = {
-        "retries": state.retries.increment_auto_resolutions(),
+        "retries": models.validated_replace(
+            state.retries, auto_resolutions=state.retries.auto_resolutions + 1
+        ),
         "pr_fix_rounds": state.pr_fix_rounds + 1,
     }
     if statuses:
@@ -457,14 +461,6 @@ def _on_pr_resolution(state: ShipStateBase, resp: tools.PrResolutionSubmission) 
     return update
 
 
-def _on_ship_pr(state: ShipStateBase, pr: github.ExistingPr) -> ShipStateUpdate:
-    update: ShipStateUpdate = {
-        "pr": models.PullRequest.ship(state.pr, number=pr.number, head_sha=pr.head, url=pr.url),
-    }
-    update.update(final_diff_update(state))
-    return update
-
-
 def add_ship_stage[S: ShipStateBase](g: Graph[S]) -> None:
     g.agent(
         "ship_pr",
@@ -472,7 +468,10 @@ def add_ship_stage[S: ShipStateBase](g: Graph[S]) -> None:
         expects=github.ExistingPr,
         check="pr",
         ask=_ship_pr_turn,
-        then=_on_ship_pr,
+        then=lambda s, r: {
+            "pr": models.PullRequest.ship(s.pr, number=r.number, head_sha=r.head, url=r.url),
+            **final_diff_update(s),
+        },
         summary=summaries.ship_pr,
     )
     g.step("post_pr_replies", _step_post_pr_replies, summary=summaries.post_pr_replies)
@@ -488,7 +487,7 @@ def add_ship_stage[S: ShipStateBase](g: Graph[S]) -> None:
             workdir=s.workdir,
             allowed_skills=s.require_config().allowed_skills.orchestrator,
         ),
-        then=lambda s, r: ShipStateUpdate(pr=s.require_pr().update_current(verdict=r)),
+        then=lambda s, r: {"pr": s.require_pr().update_current(verdict=r)},
         summary=summaries.merge_gate,
     )
     g.step("confirm_pr_ready", _step_confirm_pr_ready, summary=summaries.confirm_pr_ready)

@@ -1010,7 +1010,7 @@ def on_pr_decision(state: ShipStateBase, reply: waits.QuestionsReply) -> ShipSta
         ]
     }
     if action in (models.PrDecisionAction.MERGE, models.PrDecisionAction.WAIT):
-        update["retries"] = state.retries.reset_readiness_checks()
+        update["retries"] = models.validated_replace(state.retries, readiness_checks=0)
     elif action is models.PrDecisionAction.FIX:
         update["retries"] = models.RetryCounters(
             auto_resolutions=max(cfg.max_auto_resolutions - 1, 0),

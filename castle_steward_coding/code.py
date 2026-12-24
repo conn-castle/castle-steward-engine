@@ -6,9 +6,6 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from castle_steward_coding import (
-    config as coding_config,
-)
-from castle_steward_coding import (
     git_ops,
     github,
     models,
@@ -22,6 +19,7 @@ from castle_steward_coding import (
     worktree,
 )
 from castle_steward_coding import waits as coding_waits
+from castle_steward_coding.config import CodingConfig, CodingSettings, RoleSkills
 from castle_steward_coding.roles import CODER, ORCHESTRATOR
 from castle_steward_coding.state import (
     CodeBaseStateUpdate,
@@ -74,9 +72,7 @@ def require_session_skills(
         )
 
 
-def _require_ignored_mirror(
-    checkout: Path, config: coding_config.CodingConfig, job: JobInfo
-) -> None:
+def _require_ignored_mirror(checkout: Path, config: CodingConfig, job: JobInfo) -> None:
     ship.require_ignored_artifact_path(
         checkout,
         config.artifact_mirror_dir,
@@ -87,7 +83,7 @@ def _require_ignored_mirror(
 
 
 def _require_agent_layer_setup(
-    checkout: Path, report: AgentLayerInspect, allowed_skills: coding_config.RoleSkills
+    checkout: Path, report: AgentLayerInspect, allowed_skills: RoleSkills
 ) -> None:
     problems: list[str] = []
     if report.user_config.status != "active":
@@ -115,7 +111,7 @@ def _require_agent_layer_setup(
 
 
 def checked_available_agents(
-    checkout: Path, job: JobInfo, config: coding_config.CodingConfig, *, uses_codex: bool
+    checkout: Path, job: JobInfo, config: CodingConfig, *, uses_codex: bool
 ) -> dict[str, AvailableAgent]:
     _require_agent_layer_setup(checkout, job.agent_layer_inspect(checkout), config.allowed_skills)
     return _checked_dispatch(checkout, job, uses_codex=uses_codex)
@@ -137,15 +133,13 @@ def _checked_dispatch(
     return options.available_agents()
 
 
-def _profile_specs(
-    state: CodeState | ShipStateBase, config: coding_config.CodingConfig
-) -> tuple[AgentSpec, ...]:
+def _profile_specs(state: CodeState | ShipStateBase, config: CodingConfig) -> tuple[AgentSpec, ...]:
     profiles = () if state.is_manual_setup() else config.routing.profiles
     raters = retrospective.RATERS if isinstance(state, ShipStateBase) else ()
     return tuple(spec for _, spec in (*profiles, *raters))
 
 
-def _uses_codex(state: CodeState | ShipStateBase, config: coding_config.CodingConfig) -> bool:
+def _uses_codex(state: CodeState | ShipStateBase, config: CodingConfig) -> bool:
     manual = state.input.manual_setup if isinstance(state.input, models.CodeInput) else None
     candidates: list[AgentSpec | None] = list(_profile_specs(state, config))
     if manual:
@@ -158,9 +152,9 @@ def _uses_codex(state: CodeState | ShipStateBase, config: coding_config.CodingCo
 
 def _resolve_config(
     state: CodeState | ShipStateBase, job: JobInfo
-) -> tuple[Path, coding_config.CodingConfig, dict[str, AvailableAgent]]:
+) -> tuple[Path, CodingConfig, dict[str, AvailableAgent]]:
     checkout = git_ops.verify_checkout_root(state.input.checkout)
-    base_config = coding_config.CodingSettings().to_config(checkout)
+    base_config = CodingSettings().to_config(checkout)
     config = (
         state.input.config.apply_to(base_config) if state.input.config is not None else base_config
     )
@@ -181,7 +175,7 @@ def _resolve_config(
 
 def _resolve_orchestrator(
     state: CodeState | ShipStateBase,
-    config: coding_config.CodingConfig,
+    config: CodingConfig,
     available: dict[str, AvailableAgent],
     quota: QuotaSnapshot,
 ) -> AgentSpec:
@@ -203,7 +197,7 @@ def _resolve_orchestrator(
 
 def _manual_assignment(
     manual: models.ManualSetup,
-    skills: coding_config.RoleSkills,
+    skills: RoleSkills,
     available: Mapping[str, AvailableAgent],
     quota: QuotaSnapshot,
 ) -> routing.Assignment:
@@ -577,7 +571,7 @@ def _add_task_check[S: CodeStateBase](g: Graph[S], *, after: str) -> None:
             workdir=s.input.checkout,
             allowed_skills=s.require_config().allowed_skills.orchestrator,
         ),
-        then=lambda _s, r: CodeBaseStateUpdate(task_check=r),
+        then=lambda _s, r: {"task_check": r},
         summary=summaries.task_check,
     )
     g.wait(
@@ -628,7 +622,7 @@ def add_code_stage[S: CodeStateBase](
             workdir=s.input.checkout,
             allowed_skills=s.require_config().allowed_skills.orchestrator,
         ),
-        then=lambda _s, r: CodeBaseStateUpdate(coordination=r),
+        then=lambda _s, r: {"coordination": r},
         summary=summaries.coordinate,
     )
     if safe_worktree:

@@ -110,7 +110,7 @@ def render_merge_gate_context(
     readiness = pr.current.readiness
     code_state = state if isinstance(state, CodeAndShipState) else None
     target = code_state.latest_code_review_target() if code_state is not None else None
-    reviews = code_state.code_reviews_for(*target) if code_state and target is not None else ()
+    reviews = code_state.code_reviews_for(*target) if code_state and target is not None else []
     finding_responses = code_state.latest_finding_responses() if code_state is not None else {}
     revision = state.current_revision
     return _render(
@@ -190,7 +190,7 @@ def review_code_prompt(item: CodeReviewItem) -> str:
 
 def address_review_prompt(state: CodeStateBase) -> str:
     head = state.latest_code_review_head()
-    reviews = state.code_reviews_for(state.revision, head) if head is not None else ()
+    reviews = state.code_reviews_for(state.revision, head) if head is not None else []
     return _render(
         tpl.ADDRESS_REVIEW,
         head=state.head,
