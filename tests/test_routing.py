@@ -180,17 +180,31 @@ def test_medium_difficulty_primary_fallbacks_and_exhaustion() -> None:
 
 def test_high_difficulty_opus_gate_and_fallbacks() -> None:
     policy = RoutingPolicy()
+    neon_reviewers = ["astra_medium", "opus_high", "muse"]
+    neon_xhigh_blocked = _quota(
+        {"claude": (True, None)}, models={"antigravity": {"gemini-4-neon-xhigh": (True, None)}}
+    )
     for quota, expected, reviewers in (
-        (_quota(models={"claude": {"opus": (False, 0.49)}}), "opus_xhigh", 3),
-        (_quota({"claude": (False, 0.5)}), "neon_xhigh", 3),
-        (_quota({"claude": (False, 0.9)}), "neon_xhigh", 3),
-        (_quota(), "neon_xhigh", 3),
-        (_quota(models={"claude": {"opus": (True, 0.1)}}), "neon_xhigh", 2),
-        (_quota({"claude": (False, 0.8), "antigravity": (True, None)}), "astra_high", 2),
+        (
+            _quota(models={"claude": {"opus": (False, 0.49)}}),
+            "opus_xhigh",
+            ["astra_medium", "neon_high", "muse"],
+        ),
+        (_quota({"claude": (False, 0.5)}), "neon_xhigh", neon_reviewers),
+        (_quota({"claude": (False, 0.9)}), "neon_xhigh", neon_reviewers),
+        (_quota(), "neon_xhigh", neon_reviewers),
+        (_quota(models={"claude": {"opus": (True, 0.1)}}), "neon_xhigh", ["astra_medium", "muse"]),
+        (
+            _quota({"claude": (False, 0.8), "antigravity": (True, None)}),
+            "astra_high",
+            ["opus_high", "muse"],
+        ),
+        (neon_xhigh_blocked, "astra_high", ["neon_high", "muse"]),
     ):
         res = assign_agents(difficulty="high", policy=policy, available=_available(), quota=quota)
         assert (res.coder_profile, res.coder) == policy.profiles.entry(expected)
-        _assert_assignment_invariants(res, expected_reviewers=reviewers)
+        assert [r.profile for r in res.reviewers] == reviewers
+        _assert_assignment_invariants(res, expected_reviewers=len(reviewers))
 
     with pytest.raises(ValueError, match="No usable coder"):
         assign_agents(
