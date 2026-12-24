@@ -13,7 +13,7 @@ from typing import Any
 
 from pydantic import AnyHttpUrl
 
-from castle_steward_coding import github, models, routing, tools
+from castle_steward_coding import git_ops, github, models, routing, tools
 from castle_steward_coding.roles import replace_latest_revision, revision_of, setup_of
 from castle_steward_engine import AgentSpec, DetailSection, NodeSummary, waits
 
@@ -29,7 +29,7 @@ def _sha(sha: str) -> str:
     return f"`{sha[:7]}`"
 
 
-def _diff(diff: github.DiffStats) -> str:
+def _diff(diff: git_ops.DiffStats) -> str:
     return f"`{_plural(diff.files, 'file')}, +{diff.added} / -{diff.deleted}`"
 
 
@@ -38,11 +38,11 @@ def _changes(
 ) -> str | None:
     try:
         if head is None:
-            head = github.head_sha(state.workdir)
+            head = git_ops.head_sha(state.workdir)
         if base == head:
             return None
-        diff = _diff(github.diff_stats(state.workdir, base, head))
-    except github.GitHubError as exc:
+        diff = _diff(git_ops.diff_stats(state.workdir, base, head))
+    except git_ops.GitError as exc:
         logger.warning("Cannot summarize changes from %s in %s: %s", base, state.workdir, exc)
         diff = "diff unavailable"
     return f"{_sha(head)} · {diff}" if show_head and head else diff
@@ -221,7 +221,7 @@ def address_review(
 def simplify_gate(state: models.CodeStateBase, update: dict[str, Any]) -> NodeSummary:
     if state.revision != 0:
         return _summary("skipped (runs only on the first revision)")
-    diff: github.DiffStats = update["revisions"][-1].pre_simplify_diff
+    diff: git_ops.DiffStats = update["revisions"][-1].pre_simplify_diff
     if state.simplifier_agent() is None:
         return _summary(_diff(diff), "skipped (no simplifier assigned)")
     min_lines = setup_of(state).config.simplify_min_lines

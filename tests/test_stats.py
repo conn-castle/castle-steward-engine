@@ -10,7 +10,7 @@ from uuid import uuid4
 
 import pytest
 
-from castle_steward_coding import github as coding_github
+from castle_steward_coding import git_ops
 from castle_steward_engine import JobSummary, Phase, RunEvent
 from castle_steward_engine.events import parse_run_event
 from castle_steward_engine.stats import derive_job_stats
@@ -187,11 +187,9 @@ def test_store_rejects_naive_bounds_and_diff_stats_counts_binary_files(
         store.close()
 
     repo = init_repo(tmp_path)
-    base = coding_github.head_sha(repo)
+    base = git_ops.head_sha(repo)
     (repo / "img.bin").write_bytes(b"\x00\x01\x02\x03")
     git(repo, "add", "img.bin")
     commit(repo, "note.txt", "a\nb\n", "add binary and text")
-    head = coding_github.head_sha(repo)
-    assert coding_github.diff_stats(repo, base, head) == coding_github.DiffStats(
-        files=2, added=2, deleted=0
-    )
+    head = git_ops.head_sha(repo)
+    assert git_ops.diff_stats(repo, base, head) == git_ops.DiffStats(files=2, added=2, deleted=0)

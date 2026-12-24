@@ -8,6 +8,7 @@ from typing import Any
 
 from castle_steward_coding import (
     code,
+    git_ops,
     github,
     models,
     retrospective,
@@ -85,7 +86,7 @@ def coding_label(job_input: models._CheckoutInput) -> JobLabel:
     checkout = job_input.checkout
     try:
         group = worktree.repository_name(checkout) or "coding"
-    except github.GitHubError:
+    except git_ops.GitError:
         group = checkout.name or "coding"
     title: str | None = None
     if isinstance(job_input, models._TaskInput):
@@ -93,11 +94,12 @@ def coding_label(job_input: models._CheckoutInput) -> JobLabel:
     elif isinstance(job_input, models.ShipInput):
         branch: str | None = None
         if job_input.checkout.is_dir():
-            proc = github.run_git(
-                job_input.checkout, "symbolic-ref", "--quiet", "HEAD", check=False
-            )
-            if proc.returncode == 0 and (ref := proc.stdout.strip()):
-                branch = ref.removeprefix("refs/heads/")
+            try:
+                candidate = git_ops.current_branch(job_input.checkout)
+            except git_ops.GitError:
+                candidate = "HEAD"
+            if candidate != "HEAD":
+                branch = candidate
         pr = f"PR #{job_input.pr_number}" if job_input.pr_number is not None else None
         title = f"{pr} ({branch})" if pr and branch else pr or branch
     lock_path = (
@@ -143,7 +145,7 @@ def coding_diff(state: models.CodeStateBase | models.ShipState) -> waits.CodeDif
                 base=base,
                 head=head,
                 merge_base=True,
-                label=f"Diff {github.short_sha(base)}..{github.short_sha(head)}",
+                label=f"Diff {git_ops.short_sha(base)}..{git_ops.short_sha(head)}",
             )
     if state.revisions:
         base = state.revisions[0].base_sha
@@ -153,7 +155,7 @@ def coding_diff(state: models.CodeStateBase | models.ShipState) -> waits.CodeDif
                 repo=commit_repo,
                 base=base,
                 head=head,
-                label=f"Diff {github.short_sha(base)}..{github.short_sha(head)}",
+                label=f"Diff {git_ops.short_sha(base)}..{git_ops.short_sha(head)}",
             )
     if not worktree_present:
         return None

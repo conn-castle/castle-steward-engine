@@ -8,7 +8,16 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from castle_steward_coding import github, models, prompts, retrospective, summaries, tools, worktree
+from castle_steward_coding import (
+    git_ops,
+    github,
+    models,
+    prompts,
+    retrospective,
+    summaries,
+    tools,
+    worktree,
+)
 from castle_steward_coding import waits as coding_waits
 from castle_steward_coding.roles import (
     CODER,
@@ -16,7 +25,7 @@ from castle_steward_coding.roles import (
     final_diff_update,
     setup_of,
 )
-from castle_steward_engine import END, Graph, JobInfo, Turn, _retry, atomic_write_text
+from castle_steward_engine import END, Graph, JobInfo, Turn, atomic_write_text, retry
 
 _READ_ONLY_FILE_MODE = 0o444
 PROBE_ARTIFACT_NAME = "probe.md"
@@ -39,7 +48,7 @@ def artifact_mirror_rel_path(mirror_root: Path, job_id: UUID, name: str) -> Path
 
 
 def require_ignored_artifact_path(checkout: Path, mirror_root: Path, rel_path: Path) -> None:
-    if not github.is_ignored(checkout, rel_path):
+    if not git_ops.is_ignored(checkout, rel_path):
         raise ValueError(
             f"Artifact cache path {rel_path.as_posix()!r} is not gitignored in {checkout}; "
             f"ensure {mirror_root.as_posix()!r} is ignored by Git."
@@ -62,7 +71,7 @@ def _remove_mirror_dir(checkout: Path, mirror_root: Path, job_id: UUID) -> None:
         shutil.rmtree(mirror_dir)
 
 
-def _step_post_pr_replies(state: models.ShipStateBase, _job: JobInfo) -> dict[str, Any]:
+def _step_post_pr_replies(state: models.ShipStateBase, job: JobInfo) -> dict[str, Any]:
     pending = state.unposted_pr_replies()
     if not pending:
         return {}
@@ -73,6 +82,7 @@ def _step_post_pr_replies(state: models.ShipStateBase, _job: JobInfo) -> dict[st
         pr.number,
         item.comment,
         item.reply_body(pr.current.live_head),
+        job_id=job.job_id,
     )
     return {
         "posted_pr_replies": [
@@ -116,7 +126,7 @@ def _refresh_pr(
             head = observed.head_sha
         if for_repair:
             # Take one snapshot with normal GitHub retries, without polling pending CI.
-            with _retry.stop_check.set(job.check_stop):
+            with retry.scope(stop_check=job.check_stop):
                 observed = github.pr_readiness(
                     state.workdir,
                     head,
@@ -176,7 +186,7 @@ def _step_confirm_pr_ready(state: models.ShipStateBase, job: JobInfo) -> dict[st
     """
     pr = _pr(state)
     gated = _readiness(state)
-    with _retry.stop_check.set(job.check_stop):
+    with retry.scope(stop_check=job.check_stop):
         live = github.pr_readiness(
             state.workdir, gated.head_sha, pr.number, expected_base=state.base_branch
         )
@@ -207,7 +217,7 @@ def _step_merge_exact_head(state: models.ShipStateBase, job: JobInfo) -> dict[st
     # A restart must not reset the CI budget. Leave time for individual API calls.
     elapsed = max(0.0, time.time() - job.step_started_at.timestamp())
     deadline = time.monotonic() + cfg.readiness_timeout_seconds - elapsed
-    with _retry.deadline.set(max(deadline, time.monotonic()) + 60):
+    with retry.scope(deadline=max(deadline, time.monotonic()) + 60):
         return _merge_in_turn(state, job, deadline)
 
 
@@ -230,9 +240,12 @@ def _merge_in_turn(state: models.ShipStateBase, job: JobInfo, deadline: float) -
         )
         if isinstance(outcome, github.MergeResult):
             return {"pr": pr.update_current(merge=outcome)}
-        if isinstance(outcome, tuple):
+        if isinstance(outcome, github.PrFeedbackChanged):
             return _merge_blocked(
-                state, pr, ("PR feedback changed since readiness check",), comments=outcome
+                state,
+                pr,
+                ("PR feedback changed since readiness check",),
+                comments=outcome.comments,
             )
 
         moved = outcome.head_sha != pr.current.head_sha
@@ -445,7 +458,7 @@ def _resolve_pr_feedback_turn(state: models.ShipStateBase) -> Turn:
 def _on_pr_resolution(
     state: models.ShipStateBase, resp: tools.PrResolutionSubmission
 ) -> dict[str, Any]:
-    head = github.head_sha(state.workdir)
+    head = git_ops.head_sha(state.workdir)
     by_id = {c.id: c for c in state.pr_comments}
     statuses = [
         models.PrCommentStatus(

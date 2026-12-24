@@ -1,7 +1,8 @@
-"""Interruptible backoff for external operations."""
+"""Public interruptible backoff and retry scoping for external operations."""
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import http.client
 import logging
@@ -10,25 +11,38 @@ import socket
 import ssl
 import time
 import urllib.error
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextvars import ContextVar
 
 from castle_steward_engine.errors import TransientExternalError
 from castle_steward_engine.workflow import JobInfo
 
 DEFAULT_ATTEMPTS = 17
-current_job: ContextVar[JobInfo | None] = ContextVar("external_retry_job", default=None)
-stop_check: ContextVar[Callable[[], None] | None] = ContextVar("external_retry_stop", default=None)
-attempt_limit: ContextVar[int] = ContextVar(
+_current_job: ContextVar[JobInfo | None] = ContextVar("external_retry_job", default=None)
+_stop_check: ContextVar[Callable[[], None] | None] = ContextVar("external_retry_stop", default=None)
+_attempt_limit: ContextVar[int] = ContextVar(
     "external_retry_attempt_limit", default=DEFAULT_ATTEMPTS
 )
-deadline: ContextVar[float] = ContextVar("external_retry_deadline", default=float("inf"))
+_deadline: ContextVar[float] = ContextVar("external_retry_deadline", default=float("inf"))
 logger = logging.getLogger(__name__)
 _RATE_LIMIT = re.compile(
     r"\b(?:rate[- ]limit(?:s)? (?:exceeded|reached)|exceeded [^.\n]*rate[- ]limit|"
     r"secondary rate[- ]limit|rate[_ -]limited)\b",
     re.IGNORECASE,
 )
+
+__all__ = [
+    "DEFAULT_ATTEMPTS",
+    "TransientExternalError",
+    "current_deadline",
+    "interruptible_sleep",
+    "is_rate_limit",
+    "is_transient_http",
+    "is_transient_network_error",
+    "remaining_seconds",
+    "retry_external",
+    "scope",
+]
 
 
 def is_rate_limit(message: str) -> bool:
@@ -56,13 +70,50 @@ def is_transient_network_error(exc: BaseException) -> bool:
     )
 
 
-def interruptible_sleep(delay: float, check_stop: Callable[[], None] | None) -> None:
-    if check_stop is None:
+def current_deadline() -> float:
+    """Return the active monotonic retry deadline (`inf` when unbounded)."""
+    return _deadline.get()
+
+
+def remaining_seconds(cap: float | None = None) -> float:
+    """Return non-negative seconds remaining before the active retry deadline."""
+    remaining = max(0.0, _deadline.get() - time.monotonic())
+    return remaining if cap is None else min(cap, remaining)
+
+
+@contextlib.contextmanager
+def scope(
+    *,
+    stop_check: Callable[[], None] | None = None,
+    max_attempts: int | None = None,
+    deadline: float | None = None,
+    timeout: float | None = None,
+) -> Iterator[None]:
+    """Narrow retry stop checks, attempt caps, or deadlines for a block."""
+    if deadline is not None and timeout is not None:
+        raise ValueError("Pass either deadline or timeout, not both")
+    if max_attempts is not None and max_attempts < 1:
+        raise ValueError("max_attempts must be positive")
+    with contextlib.ExitStack() as stack:
+        if stop_check is not None:
+            stack.enter_context(_stop_check.set(stop_check))
+        if max_attempts is not None:
+            stack.enter_context(_attempt_limit.set(min(_attempt_limit.get(), max_attempts)))
+        if timeout is not None:
+            deadline = time.monotonic() + timeout
+        if deadline is not None:
+            stack.enter_context(_deadline.set(min(_deadline.get(), deadline)))
+        yield
+
+
+def interruptible_sleep(delay: float, check_stop: Callable[[], None] | None = None) -> None:
+    stop = check_stop or _stop_check.get()
+    if stop is None:
         time.sleep(delay)
         return
     deadline = time.monotonic() + delay
     while True:
-        check_stop()
+        stop()
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return
@@ -92,9 +143,9 @@ def retry_external[T](
     max_delay: float = 600.0,
 ) -> T:
     """Retry transient failures, optionally checking a write's outcome before replay."""
-    job = current_job.get()
-    check_stop = check_stop or stop_check.get() or (job.check_stop if job is not None else None)
-    attempts = min(attempts, attempt_limit.get())
+    job = _current_job.get()
+    check_stop = check_stop or _stop_check.get() or (job.check_stop if job is not None else None)
+    attempts = min(attempts, _attempt_limit.get())
     delay = min(initial_delay, max_delay)
     pending_reconciliation = False
     for attempt in range(1, attempts + 1):
@@ -102,19 +153,19 @@ def retry_external[T](
             check_stop()
         try:
             if pending_reconciliation and reconcile is not None:
-                with attempt_limit.set(1):
+                with scope(max_attempts=1):
                     result = reconcile()
                 if result is not None:
                     return result
                 pending_reconciliation = False
             return run()
         except TransientExternalError as exc:
-            remaining = deadline.get() - time.monotonic()
+            remaining = _deadline.get() - time.monotonic()
             if remaining <= 0:
                 raise
             if attempt == attempts:
                 if not pending_reconciliation and reconcile is not None:
-                    with attempt_limit.set(1):
+                    with scope(max_attempts=1):
                         result = reconcile()
                     if result is not None:
                         return result
@@ -123,7 +174,7 @@ def retry_external[T](
             wait = min(max(delay, exc.retry_after), remaining)
             _report_retry(job, operation, attempt + 1, wait)
             interruptible_sleep(wait, check_stop)
-            if time.monotonic() >= deadline.get():
+            if time.monotonic() >= _deadline.get():
                 raise
             delay = min(delay * 2, max_delay)
     raise ValueError("attempts must be positive")

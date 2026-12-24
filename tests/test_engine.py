@@ -48,8 +48,8 @@ from castle_steward_engine import (
     UnknownWaitError,
     WaitGatekeeper,
     Workflow,
-    _retry,
     events,
+    retry,
     waits,
 )
 from castle_steward_engine.cli import main as cli_main
@@ -544,7 +544,7 @@ def test_check_only_completion_nudge_invalidation_and_inactive_tool(tmp_path: Pa
 
     def _check(ctx: dict[str, Any]) -> WorkResult:
         nonlocal pause_during_check
-        if pause_during_check and (job := _retry.current_job.get()) is not None:
+        if pause_during_check and (job := retry._current_job.get()) is not None:
             pause_during_check = False
             eng4.pause(job.job_id)
             job.check_stop()
