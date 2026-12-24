@@ -1855,6 +1855,52 @@ def test_other_version_job_ownership_gate_summary_and_tolerant_reply(tmp_path: P
         assert v2.abandon(jid2).phase == "abandoned"
 
 
+def test_streamed_summary_live_waits_across_empty_parallel_and_retry(tmp_path: Path) -> None:
+    seen: list[list[str]] = []
+    failed_once = False
+
+    def _ask(item: Any) -> waits.QuestionsWait:
+        return _q_wait(item.label)
+
+    def _on_reply(item: Any, _r: waits.QuestionsReply) -> dict[str, Any]:
+        nonlocal failed_once
+        if item.label == "A":
+            return {}
+        seen.append([w.wait_id for w in eng.inspect(jid).pending_waits])
+        if not failed_once:
+            failed_once = True
+            raise RuntimeError("transient handler error")
+        return {"note": "B"}
+
+    def _join(_s: DemoState, _j: JobInfo) -> dict[str, Any]:
+        seen.append([w.wait_id for w in eng.inspect(jid).pending_waits])
+        return {}
+
+    g: Graph[DemoState] = Graph()
+    g.step("fan", lambda _s, _j: {}).entry("fan").fan_out(
+        "fan", "ask", WorkItem, lambda _s: [WorkItem(label="A"), WorkItem(label="B")]
+    )
+    g.wait("ask", ask=_ask, then=_on_reply).edge("ask", "join")
+    g.step("join", _join).edge("join", END)
+    wf = Workflow("par", DemoInput, DemoState, g)
+
+    with Engine(state_dir=tmp_path, workflows={"par": wf}) as eng:
+        jid = eng.start("par", {}).job_id
+        pending = {
+            w.wait.questions[0].prompt: w.wait_id
+            for w in eng.run(jid).pending_waits
+            if isinstance(w.wait, waits.QuestionsWait)
+        }
+        eng.reply(jid, pending["A"], {"answers": [{"text": "a"}]})
+        assert [w.wait_id for w in eng.run(jid).pending_waits] == [pending["B"]]
+        eng.reply(jid, pending["B"], {"answers": [{"text": "b"}]})
+        with pytest.raises(RuntimeError, match="transient handler error"):
+            eng.run(jid)
+        eng.resume(jid)
+        assert eng.run(jid).phase == "completed"
+        assert seen == [[pending["B"]], [pending["B"]], []]
+
+
 def test_node_summary_recorded_on_completion_events_and_failures_warn(tmp_path: Path) -> None:
     def boom(_state: DemoState, _update: dict[str, Any]) -> NodeSummary:
         raise RuntimeError("bad summary")

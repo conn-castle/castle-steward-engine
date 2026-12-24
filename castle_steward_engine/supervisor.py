@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from pathlib import Path
@@ -44,6 +45,7 @@ logger = logging.getLogger(__name__)
 
 _WATCHER_JOIN_TIMEOUT_SECONDS = 5.0
 _IDLE_POLL_INTERVAL_SECONDS = 1.0
+_UNSET = object()
 
 
 class RunHandle(Protocol):
@@ -149,6 +151,7 @@ class Supervisor:
         self._custom_spawner = spawner
 
         self._cond = threading.Condition(threading.Lock())
+        self._poll_lock = threading.Lock()
         self._sub_lock = threading.Lock()
         self._admission_lock = threading.Lock()
         self._draining_for: str | None = None
@@ -157,6 +160,8 @@ class Supervisor:
         self._active: dict[UUID, RunHandle | None] = {}
         # Jobs mid-`resume`; reaping and spawning skip them so `_cond` is not held across its I/O.
         self._resuming: set[UUID] = set()
+        # Set when work is deferred for a resuming job so the watcher retries without sleeping.
+        self._needs_poll = False
         # Superseded handles reaped silently so stale exit codes never fail a resumed run.
         self._retired: list[RunHandle] = []
         self._subscribers: set[Callable[[], None]] = set()
@@ -254,8 +259,15 @@ class Supervisor:
     def _finalize_if_abandoning(self, job_id: UUID) -> None:
         try:
             job = self.store.get_job(job_id)
-            if job.ended_at is None and job.desired_state == DesiredState.ABANDONED:
-                self.engine.abandon(job_id)
+            if (
+                job.ended_at is None
+                and job.desired_state == DesiredState.ABANDONED
+                and self.engine.abandon(job_id).phase == Phase.ABANDONING
+            ):
+                with self._cond:
+                    if not self._stopped:
+                        self._active.setdefault(job_id, None)
+                        self._cond.notify_all()
         except Exception:
             logger.exception("Failed to finalize abandoning job %s", job_id)
 
@@ -308,9 +320,12 @@ class Supervisor:
 
     def _try_spawn(self, job_id: UUID) -> None:
         with self._cond:
-            if self._stopped or job_id in self._active or len(self._active) >= self._max_runners:
+            if self._stopped:
                 return
             if job_id in self._resuming:
+                self._needs_poll = True
+                return
+            if job_id in self._active or len(self._active) >= self._max_runners:
                 return
             if self.store.is_running(job_id):
                 self._active[job_id] = None
@@ -374,61 +389,91 @@ class Supervisor:
         if thread is not None:
             thread.join(timeout=_WATCHER_JOIN_TIMEOUT_SECONDS)
             loop_alive = thread.is_alive()
+        deadline = time.monotonic() + _WATCHER_JOIN_TIMEOUT_SECONDS
         with self._cond:
+            while self._resuming:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._cond.wait(timeout=remaining)
+            resuming_alive = bool(self._resuming)
             self._active.clear()
             self._retired.clear()
-        if loop_alive:
+        if loop_alive or resuming_alive:
             logger.warning(
-                "Supervisor watcher did not exit within %.1fs; leaving engine open",
+                "Supervisor watcher or resume did not exit within %.1fs; leaving engine open",
                 _WATCHER_JOIN_TIMEOUT_SECONDS,
             )
         else:
             self.engine.close()
         self._release_lock()
 
+    def _reap_runner(self, job_id: UUID, handle: RunHandle | None) -> bool:
+        if handle is not None:
+            rc = handle.poll()
+            if rc is None:
+                return False
+        elif self.store.is_running(job_id):
+            return False
+        else:
+            rc = None
+        with self._cond:
+            if job_id in self._resuming:
+                self._needs_poll = True
+                return False
+            if self._active.get(job_id, _UNSET) is not handle:
+                return False
+            del self._active[job_id]
+            if rc not in (None, 0):
+                logger.warning("Job %s detached runner exited with code %s", job_id, rc)
+                try:
+                    self._record_runner_crash(job_id, f"Runner exited with code {rc}")
+                except Exception:
+                    logger.exception("Failed to record crash for job %s", job_id)
+            return True
+
     def poll_once(self) -> None:
         """Reap exited/adopted runners, finalize dead abandons, wake SSE, and fill open slots."""
-        finished: list[tuple[UUID, int | None]] = []
+        with self._poll_lock:
+            self._poll_once_locked()
+
+    def _poll_once_locked(self) -> None:
         with self._cond:
             snapshot = list(self._active.items())
             had_retired = bool(self._retired)
             self._retired = [handle for handle in self._retired if handle.poll() is None]
             retired_drained = had_retired and not self._retired
-        for job_id, handle in snapshot:
-            if handle is not None:
-                rc = handle.poll()
-                if rc is None:
-                    continue
-            elif self.store.is_running(job_id):
-                continue
-            else:
-                rc = None
-            with self._cond:
-                if job_id in self._resuming:
-                    continue
-                if job_id in self._active and self._active[job_id] is handle:
-                    del self._active[job_id]
-                    if rc not in (None, 0):
-                        logger.warning("Job %s detached runner exited with code %s", job_id, rc)
-                        try:
-                            self._record_runner_crash(job_id, f"Runner exited with code {rc}")
-                        except Exception:
-                            logger.exception("Failed to record crash for job %s", job_id)
-                    finished.append((job_id, rc))
+            needs_schedule = self._needs_poll
+            if needs_schedule and not self._resuming:
+                self._needs_poll = False
+        finished = [job_id for job_id, handle in snapshot if self._reap_runner(job_id, handle)]
 
-        for job_id, _rc in finished:
+        for job_id in finished:
             self._finalize_if_abandoning(job_id)
 
-        latest_event = self.store.latest_event_id()
-        if self.store.advance_queues() or finished or latest_event > self._scheduled_event_id:
-            self._scheduled_event_id = latest_event
-            self._schedule_runnable()
+        try:
+            latest_event = self.store.latest_event_id()
+            if (
+                self.store.advance_queues()
+                or finished
+                or needs_schedule
+                or latest_event > self._scheduled_event_id
+            ):
+                self._scheduled_event_id = latest_event
+                self._schedule_runnable()
+        except Exception:
+            if needs_schedule:
+                with self._cond:
+                    self._needs_poll = True
+            raise
         self._sync_events_and_notify(force=bool(finished) or retired_drained)
 
     def _wait_for_cycle(self) -> bool:
         with self._cond:
             if self._stopped:
                 return False
+            if self._needs_poll and not self._resuming:
+                return True
             timeout = (
                 self._poll_interval_seconds
                 if (self._active or self._retired)
@@ -594,24 +639,43 @@ class Supervisor:
             while job_id in self._resuming:
                 self._cond.wait()
             self._resuming.add(job_id)
-        acquired = False
+            prior = self._active.get(job_id, _UNSET)
+        status: JobStatus | None = None
+        dropped_handle = False
+        stopped = False
         try:
-            acquired = self.engine.resume(job_id).phase != Phase.RUNNING
+            status = self.engine.resume(job_id)
         finally:
             with self._cond:
-                self._resuming.discard(job_id)
-                # If resume acquired the job lock (not RUNNING), retire any stale handle so its
-                # exit code cannot overwrite the freshly resumed job and a fresh runner spawns.
-                if acquired:
-                    old = self._active.pop(job_id, None)
-                    if old is not None and old.poll() is None:
-                        self._retired.append(old)
-                self._cond.notify_all()
-        # An abandon or poll that ran mid-resume left this job's finalization and freed slot to us.
-        self._finalize_if_abandoning(job_id)
-        status = self._spawn_and_inspect(job_id)
-        self._schedule_runnable()
-        return status
+                try:
+                    self._resuming.discard(job_id)
+                    stopped = self._stopped
+                    # If resume acquired the job lock (not RUNNING), retire any stale pre-resume
+                    # handle without popping a `None` added concurrently by `pause`/`abandon`.
+                    if (
+                        status is not None
+                        and status.phase != Phase.RUNNING
+                        and prior is not _UNSET
+                        and self._active.get(job_id, _UNSET) is prior
+                    ):
+                        old = self._active.pop(job_id, None)
+                        dropped_handle = True
+                        if not stopped and old is not None and old.poll() is None:
+                            self._retired.append(old)
+                finally:
+                    self._cond.notify_all()
+        if stopped:
+            assert status is not None
+            return status
+        # An abandon, pause, or poll that ran mid-resume left cleanup/slot-fill to us.
+        if dropped_handle:
+            self._finalize_if_abandoning(job_id)
+            self.store.advance_queues()
+        self._try_spawn(job_id)
+        if dropped_handle:
+            self._schedule_runnable()
+        self._sync_events_and_notify(force=dropped_handle)
+        return self.engine.inspect(job_id)
 
     def abandon(self, job_id: UUID) -> JobStatus:
         try:

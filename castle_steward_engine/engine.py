@@ -176,13 +176,11 @@ def _summarize_checkpoint(
     )
 
 
-def _chunk_live_wait_ids(chunk: Mapping[str, Any]) -> list[str]:
-    return [
-        intr["id"]
+def _chunk_needs_live_snapshot(chunk: Mapping[str, Any]) -> bool:
+    return any(
+        task.get("error") or any(intr.get("id") for intr in task.get("interrupts") or ())
         for task in chunk.get("tasks") or ()
-        for intr in task.get("interrupts") or ()
-        if intr.get("id")
-    ]
+    )
 
 
 def _to_run_result(status: JobStatus, state: dict[str, JsonValue] | None) -> RunResult:
@@ -353,20 +351,30 @@ class Engine:
         )
 
     def _save_streamed_summary(
-        self, job_id: UUID, workflow: Workflow, chunk: Mapping[str, Any]
+        self,
+        job_id: UUID,
+        workflow: Workflow,
+        graph: CompiledStateGraph[Any, RunContext, Any, Any],
+        config: Any,
+        chunk: Mapping[str, Any],
     ) -> None:
         next_nodes = list(chunk.get("next") or ())
-        values = chunk.get("values")
         if next_nodes == ["__start__"]:
             return
         try:
-            summary = _summarize_values(
-                workflow,
-                values,
-                next_nodes=next_nodes,
-                live_wait_ids=_chunk_live_wait_ids(chunk),
-                job_id=job_id,
-            )
+            # `stream_mode="checkpoints"` reports step-record interrupts (`live=False`), which
+            # include completed parallel tasks with empty `{}` updates and omit interrupts on
+            # errored tasks. Re-read the live snapshot whenever a chunk has interrupts or errors.
+            if _chunk_needs_live_snapshot(chunk):
+                summary = _summarize_checkpoint(workflow, graph.get_state(config), job_id=job_id)
+            else:
+                summary = _summarize_values(
+                    workflow,
+                    chunk.get("values"),
+                    next_nodes=next_nodes,
+                    live_wait_ids=(),
+                    job_id=job_id,
+                )
             self.store.save_checkpoint_summary(job_id, summary)
         except Exception:
             logger.exception("Job %s mid-run checkpoint summary refresh failed", job_id)
@@ -885,7 +893,7 @@ class Engine:
                 ):
                     # Queue ownership follows the checkpoint even if the summary fails.
                     self.store.release_completed_step(job_id, [t["id"] for t in chunk["tasks"]])
-                    self._save_streamed_summary(job_id, workflow, chunk)
+                    self._save_streamed_summary(job_id, workflow, graph, config, chunk)
             except GraphDrained as exc:
                 drain_reason = exc.reason
             except Exception as exc:
