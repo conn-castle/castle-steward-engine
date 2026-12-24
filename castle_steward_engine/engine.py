@@ -613,6 +613,13 @@ class Engine:
                 logger.warning("Job %s checkpoint cleanup skipped: unowned checkpoint", job_id)
                 return
             graph = self._get_graph(self._get_workflow(job.workflow))
+            if self._checkpoints.uses_delta_channels(graph):
+                logger.warning(
+                    "Job %s checkpoint cleanup skipped: workflow %r uses DeltaChannel",
+                    job_id,
+                    job.workflow,
+                )
+                return
             if snapshot is None:
                 try:
                     snapshot = graph.get_state(cast(Any, self._thread_config(job_id)))
@@ -628,7 +635,9 @@ class Engine:
             latest_checkpoint_id = snapshot.config["configurable"].get("checkpoint_id")
             if latest_checkpoint_id is None:
                 return
-            self._checkpoints.prune_before(graph, job_id, latest_checkpoint_id)
+            self._checkpoints.prune_before(
+                graph, job_id, latest_checkpoint_id, workflow_name=job.workflow
+            )
         except WorkflowNotFoundError as exc:
             logger.warning("Job %s checkpoint cleanup skipped: %s", job_id, exc)
         except Exception:
