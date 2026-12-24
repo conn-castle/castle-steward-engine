@@ -378,20 +378,35 @@ def test_crash_recovery_all_boundaries_and_immutable_session_id(tmp_path: Path) 
 
         def fail_setup(target: object, write: str, *, cancel_fails: bool = False) -> None:
             prior = eng.store.get_session(jid, "lead")
+            prior_active = (
+                SessionDir(eng.store.session_dir(prior.session_id)).read_active_turn()
+                if prior is not None
+                else None
+            )
             before = set(al._reservations)
             cancelled = list(al.cancelled)
             on_cancel.side_effect = AgentLayerError("cancel failed") if cancel_fails else None
-            with (
-                patch.object(target, write, side_effect=OSError("setup write failed")),
-                pytest.raises(OSError, match="setup write failed"),
-            ):
-                eng.run(jid)
+            try:
+                with (
+                    patch.object(target, write, side_effect=OSError("setup write failed")),
+                    pytest.raises(OSError, match="setup write failed"),
+                ):
+                    eng.run(jid)
+            finally:
+                on_cancel.side_effect = None
             [invocation] = set(al._reservations) - before
             assert al.cancelled == [*cancelled, invocation]
             if not cancel_fails:
                 assert al.inspect(tmp_path, invocation).state == "cancelled"
             assert eng.store.list_active_turns(jid) == []
             assert eng.store.get_session(jid, "lead") == prior
+            if prior is None:
+                assert list((tmp_path / "sessions").iterdir()) == []
+            else:
+                assert (
+                    SessionDir(eng.store.session_dir(prior.session_id)).read_active_turn()
+                    == prior_active
+                )
             eng.resume(jid)
 
         fail_setup(SessionDir, "init")
