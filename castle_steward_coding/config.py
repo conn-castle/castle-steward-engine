@@ -10,9 +10,12 @@ from typing import Annotated, Any, Literal
 from pydantic import (
     AfterValidator,
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
+    PlainValidator,
     StrictStr,
+    WrapValidator,
     create_model,
     field_validator,
 )
@@ -25,6 +28,7 @@ from castle_steward_coding.worktree import github_origin, is_github_repo, reposi
 from castle_steward_engine import AgentSpec, validate_allowed_skills
 
 _CONFIG_MODEL_CONFIG = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
+_VALIDATOR_METADATA = (AfterValidator, BeforeValidator, PlainValidator, WrapValidator)
 
 AllowedSkills = Annotated[tuple[StrictStr, ...] | None, AfterValidator(validate_allowed_skills)]
 RoleName = Literal["orchestrator", "coder", "reviewer"]
@@ -84,8 +88,8 @@ class CodingConfig(BaseModel):
 
 def _optional(info: FieldInfo) -> Any:
     """Make a field's type optional: validators stay on the value, constraints wrap the result."""
-    validators = [item for item in info.metadata if isinstance(item, AfterValidator)]
-    constraints = [item for item in info.metadata if not isinstance(item, AfterValidator)]
+    validators = [item for item in info.metadata if isinstance(item, _VALIDATOR_METADATA)]
+    constraints = [item for item in info.metadata if not isinstance(item, _VALIDATOR_METADATA)]
     value: Any = Annotated[(info.annotation, *validators)] if validators else info.annotation
     return Annotated[(value | None, *constraints)] if constraints else value | None
 

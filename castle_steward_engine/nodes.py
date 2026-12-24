@@ -697,10 +697,10 @@ def _run_agent_turns(
         round_index += 1
 
 
-def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[RunContext]) -> dict[str, Any]:
+def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[RunContext]) -> Mapping[str, Any]:
     assert runtime.execution_info is not None
     return cast(
-        dict[str, Any], _run_agent_turns(node, state, runtime, runtime.execution_info.task_id)
+        Mapping[str, Any], _run_agent_turns(node, state, runtime, runtime.execution_info.task_id)
     )
 
 

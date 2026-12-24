@@ -318,8 +318,8 @@ def _step_prepare_worktree(
     assert state.coordination is not None
     checkout = git_ops.verify_checkout_root(state.input.checkout)
     created = worktree.should_create_worktree(checkout, state.base_branch)
-    cfg = state.require_config()
     if created:
+        cfg = state.require_config()
         checkout = worktree.create_linked_worktree(
             checkout,
             branch_name=state.coordination.branch_name,

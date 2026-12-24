@@ -1818,7 +1818,7 @@ describe("Statistics pane", () => {
 
   it("accepts stats serialized by the coding plugin", () => {
     const raw = execFileSync(resolve("../.venv/bin/python"), ["-c",
-      "from castle_steward_coding.models import CodingWorkflowStats; print(CodingWorkflowStats().model_dump_json())",
+      "from castle_steward_coding.stats import CodingWorkflowStats; print(CodingWorkflowStats().model_dump_json())",
     ], { encoding: "utf8" });
     expect(parseCodingStats(JSON.parse(raw))).not.toBeNull();
   });
