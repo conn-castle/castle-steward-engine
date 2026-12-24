@@ -13,18 +13,20 @@ from jinja2 import Environment, StrictUndefined, Template
 from castle_steward_coding import prompt_templates as tpl
 from castle_steward_coding.github import PrComment
 from castle_steward_coding.models import (
-    CodeAndShipState,
     CodeReview,
     CodeReviewItem,
     CodeRevision,
-    CodeState,
-    CodeStateBase,
     FindingStatus,
     HumanCodeReview,
     PrDecisionAction,
     PrRetrospectiveItem,
     PullRequest,
     RepairCause,
+)
+from castle_steward_coding.state import (
+    CodeAndShipState,
+    CodeState,
+    CodeStateBase,
     ShipStateBase,
     WorkflowState,
 )
@@ -77,15 +79,6 @@ def _render_code_reviews(
     ).removesuffix("\n")
 
 
-def _latest_code_review_target(state: WorkflowState) -> tuple[int, str] | None:
-    if (head := state.latest_code_review_head()) is not None:
-        return state.revision, head
-    if state.code_reviews:
-        last = state.code_reviews[-1]
-        return last.revision, last.head_sha
-    return None
-
-
 def _render_pr_comments(items: Sequence[PrComment]) -> str:
     return _render(tpl.PR_COMMENTS, comments=items, indent_body=indent).removesuffix("\n")
 
@@ -115,8 +108,10 @@ def render_merge_gate_context(
 ) -> str:
     """Render the per-attempt Markdown context artifact read by `merge_gate`."""
     readiness = pr.current.readiness
-    target = _latest_code_review_target(state)
-    reviews = state.code_reviews_for(*target) if target is not None else []
+    code_state = state if isinstance(state, CodeAndShipState) else None
+    target = code_state.latest_code_review_target() if code_state is not None else None
+    reviews = code_state.code_reviews_for(*target) if code_state and target is not None else []
+    finding_responses = code_state.latest_finding_responses() if code_state is not None else {}
     revision = state.current_revision
     return _render(
         tpl.MERGE_CONTEXT,
@@ -133,14 +128,14 @@ def render_merge_gate_context(
         ],
         reviews_from_prior_revision=target is not None and target[0] != state.revision,
         human_triage=revision.human_triage if revision is not None else None,
-        escalation=state.proceed_with_instructions_escalation(),
-        reviews=_render_code_reviews(
-            reviews, state.latest_finding_responses(), include_non_blocking=True
+        escalation=(
+            code_state.proceed_with_instructions_escalation() if code_state is not None else None
         ),
+        reviews=_render_code_reviews(reviews, finding_responses, include_non_blocking=True),
         human_follow_up=_human_review_follow_up(state),
-        unresolved_findings=state.unresolved_findings(),
-        deferred_findings=state.deferred_findings(),
-        disagreed_findings=state.disagreed_findings(),
+        unresolved_findings=code_state.unresolved_findings() if code_state is not None else (),
+        deferred_findings=code_state.deferred_findings() if code_state is not None else (),
+        disagreed_findings=code_state.disagreed_findings() if code_state is not None else (),
         finding_line=format_finding_status,
         open_comments=_render_pr_comments(state.open_pr_comments(pr_comments)),
         deferred_comments=state.deferred_pr_comments(),
@@ -193,7 +188,7 @@ def review_code_prompt(item: CodeReviewItem) -> str:
     )
 
 
-def address_review_prompt(state: WorkflowState) -> str:
+def address_review_prompt(state: CodeStateBase) -> str:
     head = state.latest_code_review_head()
     reviews = state.code_reviews_for(state.revision, head) if head is not None else []
     return _render(
@@ -216,12 +211,13 @@ def ship_pr_prompt(state: ShipStateBase) -> str:
 
 
 def merge_gate_prompt(state: ShipStateBase) -> str:
-    assert state.pr is not None and state.pr.current.context_ref is not None
-    attempt = state.pr.current
+    pr = state.require_pr()
+    attempt = pr.current
+    assert attempt.context_ref is not None
     pr_head_sha = attempt.readiness.head_sha if attempt.readiness else attempt.head_sha
     return _render(
         tpl.MERGE_GATE,
-        pr_number=state.pr.number,
+        pr_number=pr.number,
         pr_head_sha=pr_head_sha,
         task=task_summary(state),
         context_ref=attempt.context_ref,
@@ -233,8 +229,8 @@ def format_repair_cause(cause: RepairCause) -> str:
 
 
 def resolve_pr_feedback_prompt(state: ShipStateBase) -> str:
-    assert state.pr is not None
-    attempt = state.pr.current
+    pr = state.require_pr()
+    attempt = pr.current
     readiness = attempt.repair_readiness or attempt.readiness
     blockers = readiness.blockers if readiness else ()
     if attempt.merge and not attempt.repair_readiness:
@@ -242,7 +238,7 @@ def resolve_pr_feedback_prompt(state: ShipStateBase) -> str:
     verdict = attempt.verdict
     return _render(
         tpl.RESOLVE_PR_FEEDBACK,
-        pr_number=state.pr.number,
+        pr_number=pr.number,
         head=attempt.live_head,
         task=state.task_text,
         human_instructions=state.repair_instructions(),

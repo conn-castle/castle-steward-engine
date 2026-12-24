@@ -1,11 +1,11 @@
-"""Internal config, input, and durable state models for coding workflows."""
+"""Input schemas and durable checkpoint domain records for coding workflows.
+
+Classes persisted directly in LangGraph checkpoint channels, fan-out payloads, or enums
+remain in this module so pre-upgrade checkpoints preserve their strict-msgpack module path.
+"""
 
 from __future__ import annotations
 
-import os
-import tomllib
-from abc import ABC, abstractmethod
-from collections.abc import Sequence
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -16,31 +16,22 @@ from pydantic import (
     ConfigDict,
     Field,
     StrictInt,
-    StrictStr,
     StringConstraints,
     field_validator,
     model_validator,
 )
-from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from castle_steward_coding.config import AllowedSkills, CodingConfig, CodingConfigOverrides
 from castle_steward_coding.git_ops import short_sha
 from castle_steward_coding.github import (
     BaseUpdate,
     DiffStats,
-    MergeMethodPreference,
     MergeResult,
     PrComment,
     PrCommentKind,
     PrReadiness,
-    feedback_keys,
 )
-from castle_steward_coding.routing import (
-    AssignedReviewer,
-    Assignment,
-    Difficulty,
-    RoutingPolicy,
-    _AssignmentBase,
-)
+from castle_steward_coding.routing import Difficulty
 from castle_steward_coding.tools import (
     BaseBranch,
     CodeReviewFindings,
@@ -49,21 +40,9 @@ from castle_steward_coding.tools import (
     HumanFollowUpTriage,
     MergeGateDecision,
     TaskAssessment,
-    TaskCheck,
 )
-from castle_steward_coding.worktree import (
-    github_origin,
-    is_github_repo,
-    repository_name,
-    require_distinct_branch,
-)
-from castle_steward_engine import (
-    AgentSpec,
-    AppendList,
-    NonBlankStr,
-    validate_allowed_skills,
-    waits,
-)
+from castle_steward_coding.worktree import require_distinct_branch
+from castle_steward_engine import AgentSpec, NonBlankStr, waits
 
 _NonEmptyStr = Annotated[str, StringConstraints(min_length=1)]
 _STATE_MODEL_CONFIG = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
@@ -92,195 +71,7 @@ def validated_replace[M: BaseModel](model: M, **changes: Any) -> M:
     return type(model).model_validate({**dict(model), **changes})
 
 
-AllowedSkills = Annotated[tuple[StrictStr, ...] | None, AfterValidator(validate_allowed_skills)]
-
-
-# --- Configuration & Input ---
-
-
-RoleName = Literal["orchestrator", "coder", "reviewer"]
-
-
-class RoleSkills(BaseModel):
-    """Per-role repository skill allowlists passed through to Agent Layer.
-
-    Each role defaults to `()` (default-deny: `--no-skills`); a non-empty tuple whitelists
-    skills via `--allow-skill`, and explicit `None` loads all repository skills.
-    """
-
-    model_config = _STATE_MODEL_CONFIG
-
-    orchestrator: AllowedSkills = ()
-    coder: AllowedSkills = ()
-    reviewer: AllowedSkills = ()
-
-    def items(self) -> tuple[tuple[str, tuple[str, ...] | None], ...]:
-        """Return `(role_name, allowed_skills)` pairs for every configured role."""
-        return tuple((name, getattr(self, name)) for name in type(self).model_fields)
-
-
-def _validate_relative_mirror_dir(value: Path) -> Path:
-    if value.is_absolute():
-        raise ValueError(f"artifact_mirror_dir must be a relative path, got {str(value)!r}")
-    if not value.parts:
-        raise ValueError(f"artifact_mirror_dir must not be empty or '.', got {str(value)!r}")
-    if ".." in value.parts:
-        raise ValueError(f"artifact_mirror_dir must not contain '..' segments, got {str(value)!r}")
-    return value
-
-
-class CodingConfig(BaseModel):
-    """Plain frozen runtime configuration persisted inside workflow checkpoints."""
-
-    model_config = _STATE_MODEL_CONFIG
-
-    orchestrator: AgentSpec | None = None
-    simplify_min_lines: int = Field(default=50, ge=0)
-    routing: RoutingPolicy = Field(default_factory=RoutingPolicy)
-    allowed_skills: RoleSkills = Field(default_factory=RoleSkills)
-    artifact_mirror_dir: Path = Path(".agent-layer/cache/steward-engine")
-    allow_unattended_merge: bool = False
-    require_human_code_review: bool = False
-    max_code_review_rounds: int = Field(default=3, ge=1)
-    max_follow_up_review_rounds: int = Field(default=2, ge=1)
-    max_auto_resolutions: int = Field(default=3, ge=0)
-    max_readiness_retries: int = Field(default=3, ge=0)
-    merge_method: MergeMethodPreference = "auto"
-    readiness_poll_seconds: float = Field(default=5.0, ge=0.0)
-    readiness_timeout_seconds: float = Field(default=3600.0, ge=0.0)
-
-    @field_validator("artifact_mirror_dir")
-    @classmethod
-    def _validate_artifact_mirror_dir(cls, value: Path) -> Path:
-        return _validate_relative_mirror_dir(value)
-
-
-class CodingConfigOverrides(BaseModel):
-    """Partial policy or per-job overrides applied during setup."""
-
-    model_config = _STATE_MODEL_CONFIG
-
-    orchestrator: AgentSpec | None = None
-    simplify_min_lines: int | None = Field(default=None, ge=0)
-    routing: RoutingPolicy | None = None
-    allowed_skills: dict[RoleName, AllowedSkills] | None = None
-    artifact_mirror_dir: Path | None = None
-    allow_unattended_merge: bool | None = None
-    require_human_code_review: bool | None = None
-    max_code_review_rounds: int | None = Field(default=None, ge=1)
-    max_follow_up_review_rounds: int | None = Field(default=None, ge=1)
-    max_auto_resolutions: int | None = Field(default=None, ge=0)
-    max_readiness_retries: int | None = Field(default=None, ge=0)
-    merge_method: MergeMethodPreference | None = None
-    readiness_poll_seconds: float | None = Field(default=None, ge=0.0)
-    readiness_timeout_seconds: float | None = Field(default=None, ge=0.0)
-
-    @field_validator("artifact_mirror_dir")
-    @classmethod
-    def _validate_artifact_mirror_dir(cls, value: Path | None) -> Path | None:
-        return None if value is None else _validate_relative_mirror_dir(value)
-
-    def apply_to(self, base: CodingConfig) -> CodingConfig:
-        """Overlay non-None fields onto `base` and return a validated `CodingConfig`.
-
-        `allowed_skills` merges per role so scoping one role preserves other roles'
-        allowlists from `base` (explicit `None` for a role loads all repository skills for it).
-        """
-        updates: dict[str, Any] = {}
-        for name in type(self).model_fields:
-            val = getattr(self, name)
-            if val is None:
-                continue
-            if name == "allowed_skills":
-                updates[name] = base.allowed_skills.model_copy(update=val)
-            else:
-                updates[name] = val
-        if not updates:
-            return base
-        merged = {name: getattr(base, name) for name in CodingConfig.model_fields} | updates
-        return CodingConfig.model_validate(merged)
-
-
-def _validate_repo_key(key: str) -> str:
-    if "/" in key:
-        if not is_github_repo(key):
-            raise ValueError("Use a GitHub owner/repo without the .git suffix")
-    elif not key or key != key.strip():
-        raise ValueError("Use a nonempty directory name without surrounding whitespace")
-    return key
-
-
-_RepoKey = Annotated[str, AfterValidator(_validate_repo_key)]
-
-
-class _CodingPolicies(BaseModel):
-    model_config = _STATE_MODEL_CONFIG
-
-    defaults: CodingConfigOverrides = Field(default_factory=CodingConfigOverrides)
-    repos: dict[_RepoKey, CodingConfigOverrides] = Field(default_factory=dict)
-
-    @field_validator("repos")
-    @classmethod
-    def _unique_github_keys(
-        cls, repos: dict[str, CodingConfigOverrides]
-    ) -> dict[str, CodingConfigOverrides]:
-        seen = set()
-        for key in repos:
-            if "/" in key:
-                if key.casefold() in seen:
-                    raise ValueError(f"Duplicate GitHub repository {key!r} (case-insensitive)")
-                seen.add(key.casefold())
-        return repos
-
-    def apply_to(self, checkout: Path, base: CodingConfig) -> CodingConfig:
-        config = self.defaults.apply_to(base)
-        if not self.repos:
-            return config
-        name = repository_name(checkout)
-        origin = github_origin(checkout)
-        matches = [key for key in self.repos if key == name or key.casefold() == origin]
-        if len(matches) > 1:
-            raise ValueError(f"Ambiguous repository policies for {checkout}: {matches}")
-        return self.repos[matches[0]].apply_to(config) if matches else config
-
-
-class CodingSettings(BaseSettings, CodingConfig):
-    """Environment-backed loader (`STEW_ENGINE_CODING_*`) for default `CodingConfig`.
-
-    Never stored in workflow input or state; call `to_config()` once in
-    setup so resumed jobs keep their checkpointed configuration.
-    """
-
-    model_config = SettingsConfigDict(env_prefix="STEW_ENGINE_CODING_", extra="forbid", frozen=True)
-
-    policy_file: Path | None = Field(default=None, exclude=True)
-
-    @field_validator("policy_file", mode="before")
-    @classmethod
-    def _empty_policy_file(cls, value: object) -> object:
-        return None if value == "" else value
-
-    def to_config(self, checkout: Path | None = None) -> CodingConfig:
-        """Resolve settings and, for repository jobs, user policy defaults."""
-        base = CodingConfig.model_validate(self.model_dump())
-        if checkout is None:
-            return base
-        path = self.policy_file
-        if path is None:
-            root = Path(os.environ.get("XDG_CONFIG_HOME", ""))
-            if not root.is_absolute():
-                root = Path.home() / ".config"
-            path = root / "castle-steward-engine" / "coding-policies.toml"
-        try:
-            with path.expanduser().open("rb") as source:
-                policies = _CodingPolicies.model_validate(tomllib.load(source))
-            return policies.apply_to(checkout, base)
-        except FileNotFoundError:
-            if self.policy_file is None:
-                return base
-            raise
-        except (OSError, ValueError) as exc:
-            raise ValueError(f"Invalid coding policy {path}: {exc}") from exc
+# --- Workflow inputs ---
 
 
 class _CheckoutInput(BaseModel):
@@ -345,10 +136,11 @@ class CodeInput(_WorkflowInput, _TaskInput):
     def _reject_manual_setup_conflicts(self) -> CodeInput:
         if self.manual_setup:
             require_distinct_branch(self.manual_setup.assessment.branch_name, self.base_branch)
+        config = self.config.specified_fields() if self.config else {}
         overrides = {
             "orchestrator": self.orchestrator,
-            "config.orchestrator": self.config.orchestrator if self.config else None,
-            "config.routing": self.config.routing if self.config else None,
+            "config.orchestrator": config.get("orchestrator"),
+            "config.routing": config.get("routing"),
         }
         conflicts = [name for name, value in overrides.items() if value is not None]
         if self.manual_setup is not None and conflicts:
@@ -363,7 +155,7 @@ class ShipInput(_WorkflowInput):
     pr_number: StrictInt | None = Field(default=None, gt=0)
 
 
-# --- State & domain records ---
+# --- Durable domain records ---
 
 
 class RunSetup(BaseModel):
@@ -671,280 +463,6 @@ class VerifiedCommit(BaseModel):
     head_sha: NonBlankStr
 
 
-class WorkflowState(BaseModel, ABC):
-    """Shared durable checkpoint core for `code`, `ship`, and `code-and-ship` workflows."""
-
-    model_config = _STATE_MODEL_CONFIG
-
-    # --- Setup & assignment (each written once) ---
-    input: _CheckoutInput  # Validated job request (engine-required)
-    setup: RunSetup | None = None  # Resolved config and orchestrator agent
-    assignment: _AssignmentBase | None = None  # Coder and reviewer assignments
-
-    # --- Append-only revision & review records ---
-    revisions: tuple[CodeRevision, ...] = ()  # Git revisions (base..head + optional triage)
-    code_reviews: AppendList[CodeReview] = Field(default_factory=list)  # Parallel code reviews
-    review_invalidations: AppendList[ReviewInvalidation] = Field(default_factory=list)
-    review_failures: AppendList[ReviewerFailure] = Field(
-        default_factory=list
-    )  # Append-only runtime reviewer turn failure history
-    finding_responses: AppendList[FindingResponse] = Field(
-        default_factory=list
-    )  # Coder responses to blocking findings
-    review_escalations: AppendList[ReviewEscalationRecord] = Field(
-        default_factory=list
-    )  # Human escalations in the code-review loop
-
-    # --- Whole-job diff (first base_sha..head), replaced with PR stats after verified merge
-    final_diff: DiffStats | None = None
-    commit_count: StrictInt | None = Field(default=None, ge=0)
-
-    @property
-    @abstractmethod
-    def task_text(self) -> str | None: ...
-
-    @property
-    def workdir(self) -> Path:
-        """Checkout where this job's agents and Git commands run."""
-        return self.input.checkout
-
-    @property
-    def base_branch(self) -> str | None:
-        return self.input.base_branch if isinstance(self.input, CodeInput) else None
-
-    def is_manual_setup(self) -> bool:
-        """True iff this job was started with an all-or-nothing `manual_setup` plan."""
-        return isinstance(self.input, CodeInput) and self.input.manual_setup is not None
-
-    @property
-    def head(self) -> str | None:
-        return self.revisions[-1].head_sha if self.revisions else None
-
-    @property
-    def diff_base(self) -> str | None:
-        return self.revisions[-1].base_sha if self.revisions else None
-
-    @property
-    def current_revision(self) -> CodeRevision | None:
-        return self.revisions[-1] if self.revisions else None
-
-    @property
-    def revision(self) -> int:
-        return max(0, len(self.revisions) - 1)
-
-    def coder_agent(self) -> AgentSpec:
-        assert self.assignment is not None
-        return self.assignment.coder
-
-    def simplifier_agent(self) -> AgentSpec | None:
-        assert self.assignment is not None
-        return self.assignment.simplifier
-
-    @property
-    def valid_code_reviews(self) -> list[CodeReview]:
-        cutoffs = {(r.revision, r.head_sha): r.review_count for r in self.review_invalidations}
-        return [
-            r
-            for i, r in enumerate(self.code_reviews)
-            if i >= cutoffs.get((r.revision, r.head_sha), 0)
-        ]
-
-    def code_reviews_clean(self, *, head_sha: str | None) -> bool:
-        assert self.assignment is not None
-        reviewers = {r.profile for r in self.assignment.reviewers}
-        if not reviewers or head_sha is None:
-            return False
-        latest = {r.reviewer: r for r in self.code_reviews_for(self.revision, head_sha)}
-        return reviewers.issubset(latest) and all(latest[name].approved for name in reviewers)
-
-    def code_reviews_for(self, revision: int, head_sha: str) -> list[CodeReview]:
-        return [
-            r for r in self.valid_code_reviews if r.revision == revision and r.head_sha == head_sha
-        ]
-
-    def reviewer_session(self, reviewer: str) -> str:
-        """Return the session name for `reviewer`, rotating only before its first review."""
-        for review in self.code_reviews:
-            if review.reviewer == reviewer:
-                return review.session or f"reviewer:{reviewer}"
-        prior_failures = sum(1 for f in self.review_failures if f.reviewer == reviewer)
-        if prior_failures:
-            return f"reviewer:{reviewer}:retry-{prior_failures}"
-        return f"reviewer:{reviewer}"
-
-    def completed_reviewer_profiles(self, revision: int, head_sha: str) -> frozenset[str]:
-        return frozenset(r.reviewer for r in self.code_reviews_for(revision, head_sha))
-
-    def missing_reviewers_for(self, revision: int, head_sha: str) -> tuple[AssignedReviewer, ...]:
-        assert self.assignment is not None
-        completed = self.completed_reviewer_profiles(revision, head_sha)
-        return tuple(r for r in self.assignment.reviewers if r.profile not in completed)
-
-    def latest_code_review_head(self, *, exclude_head: str | None = None) -> str | None:
-        for r in reversed(self.valid_code_reviews):
-            if r.revision == self.revision and r.head_sha != exclude_head:
-                return r.head_sha
-        return None
-
-    def blocking_code_reviews(self, *, exclude_head: str | None = None) -> list[CodeReview]:
-        head = self.latest_code_review_head(exclude_head=exclude_head)
-        return (
-            [r for r in self.code_reviews_for(self.revision, head) if not r.approved]
-            if head
-            else []
-        )
-
-    def latest_finding_responses(self) -> dict[str, FindingResponse]:
-        return {resp.finding_id: resp for resp in self.finding_responses}
-
-    def blocking_findings(self, *, exclude_head: str | None = None) -> tuple[FindingStatus, ...]:
-        responses = self.latest_finding_responses()
-        return tuple(
-            FindingStatus.from_finding(r.reviewer, f, responses.get(f.id))
-            for r in self.blocking_code_reviews(exclude_head=exclude_head)
-            for f in r.blocking_findings
-        )
-
-    def _findings_by_dispositions(
-        self, dispositions: tuple[Disposition, ...], *, revision: int | None = None
-    ) -> tuple[FindingStatus, ...]:
-        responses = self.latest_finding_responses()
-        seen: set[str] = set()
-        matched: list[FindingStatus] = []
-        for rec in self.valid_code_reviews:
-            if revision is not None and rec.revision != revision:
-                continue
-            for finding in rec.blocking_findings:
-                if finding.id in seen:
-                    continue
-                resp = responses.get(finding.id)
-                if resp is not None and resp.disposition in dispositions:
-                    seen.add(finding.id)
-                    matched.append(FindingStatus.from_finding(rec.reviewer, finding, resp))
-        return tuple(matched)
-
-    def deferred_findings(self) -> tuple[FindingStatus, ...]:
-        """Return code review findings whose latest coder disposition is `deferred`."""
-        return self._findings_by_dispositions(("deferred",))
-
-    def disagreed_findings(self) -> tuple[FindingStatus, ...]:
-        """Return code review findings whose latest coder disposition is `disagreed`."""
-        return self._findings_by_dispositions(("disagreed",))
-
-    def declined_findings(self, *, revision: int | None = None) -> tuple[FindingStatus, ...]:
-        """Return findings whose latest coder disposition is `deferred` or `disagreed`."""
-        return self._findings_by_dispositions(("deferred", "disagreed"), revision=revision)
-
-    def address_review_instructions(self) -> str | None:
-        last = self.review_escalations[-1] if self.review_escalations else None
-        if (
-            last
-            and last.action
-            in (ReviewEscalationAction.RETRY, ReviewEscalationAction.PROCEED_WITH_INSTRUCTIONS)
-            and last.revision == self.revision
-            and last.head_sha == self.head
-        ):
-            return last.instructions
-        return None
-
-    def proceed_with_instructions_escalation(self) -> ReviewEscalationRecord | None:
-        # Compare to latest_code_review_head() because address_review may advance self.head.
-        last = self.review_escalations[-1] if self.review_escalations else None
-        if (
-            last
-            and last.action is ReviewEscalationAction.PROCEED_WITH_INSTRUCTIONS
-            and last.revision == self.revision
-            and last.head_sha == self.latest_code_review_head()
-        ):
-            return last
-        return None
-
-    def review_code_instructions(self) -> str | None:
-        head = self.latest_code_review_head(exclude_head=self.head)
-        notes = [
-            e.instructions
-            for e in self.review_escalations
-            if e.action is ReviewEscalationAction.RETRY
-            and e.revision == self.revision
-            and e.head_sha == head
-            and e.instructions
-        ]
-        return "\n".join(notes) if head and notes else None
-
-    def unresolved_findings(self) -> tuple[FindingStatus, ...]:
-        """Return findings from blocking reviews that the human chose to proceed past."""
-        responses = self.latest_finding_responses()
-        seen: set[str] = set()
-        unresolved: list[FindingStatus] = []
-        for esc in self.review_escalations:
-            if esc.action not in (
-                ReviewEscalationAction.PROCEED,
-                ReviewEscalationAction.PROCEED_WITH_INSTRUCTIONS,
-            ):
-                continue
-            for rec in self.code_reviews_for(esc.revision, esc.head_sha):
-                if rec.approved:
-                    continue
-                for finding in rec.blocking_findings:
-                    if finding.id in seen:
-                        continue
-                    resp = responses.get(finding.id)
-                    if resp is not None and resp.disposition in ("deferred", "disagreed"):
-                        continue
-                    seen.add(finding.id)
-                    unresolved.append(FindingStatus.from_finding(rec.reviewer, finding, resp))
-        return tuple(unresolved)
-
-
-class CodeStateBase(WorkflowState):
-    """Shared coordination channel for code-stage workflows."""
-
-    input: _TaskInput
-    coordination: TaskAssessment | None = None  # Difficulty, rationale, and branch name
-    task_check: TaskCheck | None = None  # Pre-implementation check (high difficulty only)
-
-    def simplify_retry_notes(self) -> list[str]:
-        return [
-            e.instructions
-            for e in self.review_escalations
-            if e.revision == self.revision
-            and e.action is ReviewEscalationAction.RETRY
-            and e.instructions is not None
-        ]
-
-    @property
-    def task_text(self) -> str:
-        return self.input.task
-
-
-class CodeState(CodeStateBase):
-    """Durable checkpoint state for `code`."""
-
-    input: CodeInput
-    worktree: Path | None = None  # Linked worktree the job works in (set by prepare_worktree)
-    worktree_created: bool = False  # True iff prepare_worktree created `worktree`; else reused
-    assignment: Assignment | None = None
-    human_code_reviews: tuple[HumanCodeReview, ...] = ()  # Chronological human code reviews
-
-    @property
-    def workdir(self) -> Path:
-        return self.worktree or self.input.checkout
-
-    def needs_human_code_review(self) -> bool:
-        assert self.setup is not None
-        if not self.setup.config.require_human_code_review:
-            return False
-        if not self.human_code_reviews or not self.human_code_reviews[-1].reply.approved:
-            return True
-        rev = self.current_revision
-        return (
-            rev is not None
-            and rev.human_triage is not None
-            and rev.human_triage.needs_human_review
-            and self.human_code_reviews[-1].head_sha != rev.head_sha
-        )
-
-
 class PrRetrospectiveRating(BaseModel):
     """One completed PR retrospective rating emitted by a fixed rater."""
 
@@ -970,150 +488,6 @@ class PrRetrospectiveItem(BaseModel):
     head_sha: NonBlankStr
     merge_commit_sha: NonBlankStr | None = None
     allowed_skills: AllowedSkills = None
-
-
-class ShipStateBase(WorkflowState):
-    """Shared PR, feedback, escalation, and retry channels for `ship` and `code-and-ship`."""
-
-    input: _WorkflowInput
-    assignment: Assignment | None = None
-    pr: PullRequest | None = None  # PR number + chronological shipment attempts
-    pr_comments: tuple[PrComment, ...] = ()  # Latest fetched PR feedback snapshot
-    pr_comment_responses: AppendList[PrCommentStatus] = Field(
-        default_factory=list
-    )  # Coder PR comment dispositions
-    posted_pr_replies: AppendList[PostedPrReply] = Field(
-        default_factory=list
-    )  # Workflow-posted PR replies
-    pr_decisions: AppendList[PrDecisionRecord] = Field(default_factory=list)  # Human PR decisions
-    retries: RetryCounters = Field(default_factory=RetryCounters)  # Resolution & readiness counts
-    pr_fix_rounds: StrictInt = Field(default=0, ge=0)  # Completed resolve_pr_feedback turns
-    pr_retrospective_targets: tuple[PrRetrospectiveItem, ...] = ()
-    pr_retrospectives: AppendList[PrRetrospectiveRating] = Field(default_factory=list)
-
-    @property
-    def initial_pr_number(self) -> int | None:
-        return None
-
-    def excluded_reply_ids(self) -> dict[PrCommentKind, set[int]]:
-        """Map workflow-posted reply IDs into GitHub's REST comment namespaces."""
-        excluded: dict[PrCommentKind, set[int]] = {"thread": set(), "comment": set()}
-        for posted in self.posted_pr_replies:
-            bucket: PrCommentKind = "thread" if posted.kind == "thread" else "comment"
-            excluded[bucket].add(posted.reply_id)
-        return excluded
-
-    def open_pr_comments(
-        self, comments: Sequence[PrComment] | None = None
-    ) -> tuple[PrComment, ...]:
-        answered = {r.comment.key for r in self.pr_comment_responses}
-        source = self.pr_comments if comments is None else comments
-        return tuple(c for c in source if c.key not in answered)
-
-    def open_required_pr_comments(self) -> tuple[PrComment, ...]:
-        return tuple(c for c in self.open_pr_comments() if c.required)
-
-    def unposted_pr_replies(self) -> tuple[PrCommentStatus, ...]:
-        posted = {p.target_key for p in self.posted_pr_replies}
-        latest_by_id = {r.comment.id: r for r in self.pr_comment_responses}
-        return tuple(r for r in latest_by_id.values() if r.comment.key not in posted)
-
-    def _pr_comments_by_disposition(self, disposition: Disposition) -> tuple[PrCommentStatus, ...]:
-        latest_by_id = {r.comment.id: r for r in self.pr_comment_responses}
-        return tuple(r for r in latest_by_id.values() if r.disposition == disposition)
-
-    def deferred_pr_comments(self) -> tuple[PrCommentStatus, ...]:
-        return self._pr_comments_by_disposition("deferred")
-
-    def disagreed_pr_comments(self) -> tuple[PrCommentStatus, ...]:
-        return self._pr_comments_by_disposition("disagreed")
-
-    def repair_cause(self) -> RepairCause | None:
-        if self.pr is None:
-            return None
-        attempt = self.pr.current
-        if attempt.merge and attempt.merge.status != "merged":
-            return RepairCause(kind="readiness_changed", details=attempt.merge.reasons)
-        if attempt.verdict and attempt.verdict.decision in ("request_changes", "escalate"):
-            return RepairCause(kind="gate_verdict", details=(attempt.verdict.reason,))
-        readiness = attempt.repair_readiness or attempt.readiness
-        if readiness and not readiness.eligible:
-            return RepairCause(kind="pr_not_ready", details=readiness.reasons)
-        if open_req := self.open_required_pr_comments():
-            return RepairCause(
-                kind="pr_comments",
-                details=tuple(f"{c.id} ({c.author})" for c in open_req),
-            )
-        return None
-
-    def has_merge_approval_for_current_head(self) -> bool:
-        """True when a prior MERGE decision certifies the gated current head & comments."""
-        if self.pr is None:
-            return False
-        last = next(
-            (d for d in reversed(self.pr_decisions) if d.action is not PrDecisionAction.WAIT),
-            None,
-        )
-        readiness = self.pr.current.readiness
-        if (
-            last is None
-            or last.action is not PrDecisionAction.MERGE
-            or readiness is None
-            or last.target != readiness.target
-            or last.revision != self.revision
-            or readiness.head_sha != self.pr.current.head_sha
-            or not self.pr.covers_commit(last.head_sha)
-            or not any(
-                a.verdict is not None and self.pr.covers_commit(a.head_sha)
-                for a in self.pr.attempts
-            )
-        ):
-            return False
-        return set(last.comment_keys).issuperset(feedback_keys(self.pr_comments))
-
-    def merge_certified_for_current_snapshot(self) -> bool:
-        """True when the current eligible snapshot is certified by a prior MERGE decision."""
-        return (
-            self.pr is not None
-            and self.pr.current.readiness is not None
-            and self.pr.current.readiness.eligible
-            and self.has_merge_approval_for_current_head()
-        )
-
-    def pending_fix(self) -> PrDecisionRecord | None:
-        if (
-            self.pr_decisions
-            and (last := self.pr_decisions[-1]).action is PrDecisionAction.FIX
-            and last.revision == self.revision
-            and last.fix_round == self.pr_fix_rounds
-        ):
-            return last
-        return None
-
-    def repair_instructions(self) -> str | None:
-        fix = self.pending_fix()
-        return fix.instructions if fix else None
-
-
-class ShipState(ShipStateBase):
-    """Durable checkpoint state for `ship`."""
-
-    input: ShipInput
-
-    @property
-    def task_text(self) -> None:
-        return None
-
-    @property
-    def initial_pr_number(self) -> int | None:
-        return self.input.pr_number
-
-
-class CodeAndShipState(CodeState, ShipStateBase):
-    """Durable checkpoint state for `code-and-ship`."""
-
-    # Pin `input` explicitly so base-class MRO order never alters the input schema.
-    input: CodeInput
 
 
 class CodeReviewItem(BaseModel):
@@ -1162,53 +536,3 @@ class CodeReviewItem(BaseModel):
             blocking_findings=blocking_findings,
             non_blocking_findings=findings.non_blocking_findings,
         )
-
-
-_STATS_MODEL_CONFIG = ConfigDict(
-    extra="forbid", frozen=True, json_schema_serialization_defaults_required=True
-)
-
-
-class FindingCounts(BaseModel):
-    """Local code-review findings and the coder's latest disposition of the blocking ones."""
-
-    model_config = _STATS_MODEL_CONFIG
-
-    blocking: int = Field(default=0, ge=0)
-    non_blocking: int = Field(default=0, ge=0)
-    fixed: int = Field(default=0, ge=0)
-    deferred: int = Field(default=0, ge=0)
-    disagreed: int = Field(default=0, ge=0)
-
-
-class PrCommentCounts(BaseModel):
-    """PR comments split into unanswered (`open`) and the coder's latest disposition."""
-
-    model_config = _STATS_MODEL_CONFIG
-
-    total: int = Field(default=0, ge=0)
-    fixed: int = Field(default=0, ge=0)
-    deferred: int = Field(default=0, ge=0)
-    disagreed: int = Field(default=0, ge=0)
-    open: int = Field(default=0, ge=0)
-
-
-class CodingWorkflowStats(BaseModel):
-    """Statistics projected from a coding workflow's durable state."""
-
-    model_config = _STATS_MODEL_CONFIG
-
-    difficulty: Difficulty | None = None
-    coder_model: NonBlankStr | None = None
-    simplifier_model: NonBlankStr | None = None
-    stage1_review_rounds: int = Field(default=0, ge=0)
-    stage1_findings: FindingCounts = Field(default_factory=FindingCounts)
-    stage3_fix_rounds: int = Field(default=0, ge=0)
-    pr_number: int | None = None
-    pr_url: NonBlankStr | None = None
-    pr_merged: bool = False
-    pr_comments: PrCommentCounts = Field(default_factory=PrCommentCounts)
-    commit_count: int | None = None
-    pre_simplify_diff: DiffStats | None = None
-    post_simplify_diff: DiffStats | None = None
-    final_diff: DiffStats | None = None

@@ -697,10 +697,10 @@ def _run_agent_turns(
         round_index += 1
 
 
-def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[RunContext]) -> dict[str, Any]:
+def _run_agent_node(node: AgentNode, state: Any, runtime: Runtime[RunContext]) -> Mapping[str, Any]:
     assert runtime.execution_info is not None
     return cast(
-        dict[str, Any], _run_agent_turns(node, state, runtime, runtime.execution_info.task_id)
+        Mapping[str, Any], _run_agent_turns(node, state, runtime, runtime.execution_info.task_id)
     )
 
 
@@ -715,9 +715,9 @@ def _validate_state_update(
     node_name: str, validators: dict[str, TypeAdapter[Any]], update: Any
 ) -> dict[str, Any]:
     """Validate each returned field against its `FieldInfo`."""
-    if not isinstance(update, dict):
+    if not isinstance(update, Mapping):
         raise EngineError(
-            f"Node {node_name!r} must return a dict state update, got {type(update).__name__}"
+            f"Node {node_name!r} must return a mapping state update, got {type(update).__name__}"
         )
     if unknown := sorted(str(key) for key in set(update) - set(validators)):
         raise EngineError(f"Node {node_name!r} returned unknown state key(s): {', '.join(unknown)}")
@@ -790,6 +790,7 @@ def make_agent_runner(
 ) -> Callable[[Any, Runtime[RunContext]], dict[str, Any]]:
     def _run(state: Any, runtime: Runtime[RunContext]) -> dict[str, Any]:
         _raise_if_draining(runtime)
+        update: Mapping[str, Any]
         try:
             update = _run_agent_node(node, state, runtime)
         except (TurnFailedError, IncompleteWorkError) as exc:

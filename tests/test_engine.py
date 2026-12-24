@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import os
 import threading
+from collections.abc import Mapping
 from dataclasses import replace
 from itertools import pairwise
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Literal
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -557,17 +559,19 @@ def test_node_state_update_validation_rejects_unknown_keys_and_invalid_values(
     tmp_path: Path,
 ) -> None:
     bad_updates: list[tuple[Any, str]] = [
-        ("not-a-dict", r"'bad'.*dict"),
+        ("not-a-dict", r"'bad'.*mapping"),
         ({"bogus": 1}, r"'bad'.*bogus"),
+        (MappingProxyType({"bogus": 1}), r"'bad'.*bogus"),
         ({"n": -1}, r"'bad'.*'n'"),
+        (MappingProxyType({"n": -1}), r"'bad'.*'n'"),
         ({"inner": _StrictInner(count=0).model_copy(update={"count": -1})}, r"'bad'.*'inner'"),
         ({"tagged": {"kind": "c"}}, r"'bad'.*'tagged'[\s\S]*union_tag_invalid"),
     ]
     for i, (payload, pattern) in enumerate(bad_updates):
         g: Graph[_StrictState] = Graph()
 
-        def _ok(_s: _StrictState, _j: JobInfo) -> dict[str, Any]:
-            return {"n": 2, "tagged": {"kind": "b"}}
+        def _ok(_s: _StrictState, _j: JobInfo) -> Mapping[str, Any]:
+            return MappingProxyType({"n": 2, "tagged": {"kind": "b"}})
 
         def _bad(_s: _StrictState, _j: JobInfo, p: Any = payload) -> Any:
             return p
@@ -1788,6 +1792,7 @@ def test_turn_usage_and_cost_persistence(tmp_path: Path) -> None:
 def test_other_version_job_ownership_gate_summary_and_tolerant_reply(tmp_path: Path) -> None:
     diff_t = waits.WorkingTreeDiff(repo=tmp_path)
     mid_seen: list[tuple[list[str], waits.CodeDiff | None]] = []
+    waits_after_gate: list[int] = []
     st_dir = tmp_path / "st"
 
     def _ask_gate(_s: DemoState) -> waits.QuestionsWait:
@@ -1796,10 +1801,16 @@ def test_other_version_job_ownership_gate_summary_and_tolerant_reply(tmp_path: P
                 mid_seen.append((reader.inspect(jid).next_nodes, reader.resolve_job_diff(jid)))
         return waits.QuestionsWait(questions=(waits.Question(prompt="Ok?"),))
 
+    def _after_gate(_s: DemoState, _j: JobInfo) -> dict[str, Any]:
+        with Engine(state_dir=st_dir, workflows={}, create=False) as reader:
+            waits_after_gate.append(len(reader.inspect(jid).pending_waits))
+        return {}
+
     g: Graph[DemoState] = Graph()
     g.step("prep", lambda _s, _j: {"note": "prepped"})
     g.wait("gate", ask=_ask_gate, then=lambda _s, r: {"note": r.answers[0].text or ""})
-    g.entry("prep").edge("prep", "gate").edge("gate", END)
+    g.step("after", _after_gate)
+    g.entry("prep").edge("prep", "gate").edge("gate", "after").edge("after", END)
     wf = Workflow(
         "pwf",
         DemoInput,
@@ -1839,12 +1850,59 @@ def test_other_version_job_ownership_gate_summary_and_tolerant_reply(tmp_path: P
     with Engine(state_dir=st_dir, workflows=wfs, create=False, installed_version="1.0.0") as v1:
         done = v1.run(jid)
         assert done.phase == "completed" and done.state and done.state["note"] == "go"
+        assert waits_after_gate == [0]
         jid2 = v1.start("pwf", {}).job_id
         v1.run(jid2)
 
     with Engine(state_dir=st_dir, workflows={}, create=False, installed_version="2.0.0") as v2:
         assert v2.run(jid).phase == "completed"
         assert v2.abandon(jid2).phase == "abandoned"
+
+
+def test_streamed_summary_live_waits_across_empty_parallel_and_retry(tmp_path: Path) -> None:
+    seen: list[list[str]] = []
+    failed_once = False
+
+    def _ask(item: Any) -> waits.QuestionsWait:
+        return _q_wait(item.label)
+
+    def _on_reply(item: Any, _r: waits.QuestionsReply) -> dict[str, Any]:
+        nonlocal failed_once
+        if item.label == "A":
+            return {}
+        seen.append([w.wait_id for w in eng.inspect(jid).pending_waits])
+        if not failed_once:
+            failed_once = True
+            raise RuntimeError("transient handler error")
+        return {"note": "B"}
+
+    def _join(_s: DemoState, _j: JobInfo) -> dict[str, Any]:
+        seen.append([w.wait_id for w in eng.inspect(jid).pending_waits])
+        return {}
+
+    g: Graph[DemoState] = Graph()
+    g.step("fan", lambda _s, _j: {}).entry("fan").fan_out(
+        "fan", "ask", WorkItem, lambda _s: [WorkItem(label="A"), WorkItem(label="B")]
+    )
+    g.wait("ask", ask=_ask, then=_on_reply).edge("ask", "join")
+    g.step("join", _join).edge("join", END)
+    wf = Workflow("par", DemoInput, DemoState, g)
+
+    with Engine(state_dir=tmp_path, workflows={"par": wf}) as eng:
+        jid = eng.start("par", {}).job_id
+        pending = {
+            w.wait.questions[0].prompt: w.wait_id
+            for w in eng.run(jid).pending_waits
+            if isinstance(w.wait, waits.QuestionsWait)
+        }
+        eng.reply(jid, pending["A"], {"answers": [{"text": "a"}]})
+        assert [w.wait_id for w in eng.run(jid).pending_waits] == [pending["B"]]
+        eng.reply(jid, pending["B"], {"answers": [{"text": "b"}]})
+        with pytest.raises(RuntimeError, match="transient handler error"):
+            eng.run(jid)
+        eng.resume(jid)
+        assert eng.run(jid).phase == "completed"
+        assert seen == [[pending["B"]], [pending["B"]], []]
 
 
 def test_node_summary_recorded_on_completion_events_and_failures_warn(tmp_path: Path) -> None:

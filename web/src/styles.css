@@ -465,7 +465,7 @@ button.ref-link:hover { text-decoration: underline; }
 .wait-stat-dot.tone-info { background: var(--running); }
 .wait-stat-dot.tone-blocked { background: var(--danger); }
 /* Place separators in the gap so the first one on each wrapped line is clipped. */
-.wait-meta { grid-area: meta; overflow-x: clip; overflow-clip-margin: 4px; display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 3ch; min-width: 0; font: 11px/1.4 var(--mono); color: var(--text-3); }
+.wait-meta { grid-area: meta; overflow: hidden; margin: -4px; padding: 4px; display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 3ch; min-width: 0; font: 11px/1.4 var(--mono); color: var(--text-3); }
 .wait-meta-group { position: relative; display: inline-flex; align-items: center; min-width: 0; max-width: min(56ch, 100%); }
 .wait-meta-item { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .wait-sep-dot { position: absolute; inset-inline-start: -2ch; user-select: none; }

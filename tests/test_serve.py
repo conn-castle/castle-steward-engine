@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, cast
@@ -372,7 +373,9 @@ def test_job_detail_exposes_persisted_target_path_before_first_checkpoint(tmp_pa
             assert queued.json()["target_path"] == str(checkout.resolve())
 
 
-def test_supervisor_max_runners_crash_recording_and_startup_reconcile(tmp_path: Path) -> None:
+def test_supervisor_max_runners_crash_recording_and_startup_reconcile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     wf = _wait_workflow()
     handles: dict[UUID, _FakeHandle] = {}
 
@@ -404,10 +407,21 @@ def test_supervisor_max_runners_crash_recording_and_startup_reconcile(tmp_path: 
         sup.resume(j1)
         assert handles[j1].rc is None
 
-        # Resuming before a failed handle is reaped must not let the stale exit code re-fail it.
-        sup.store.set_last_error(j1, "boom")
-        handles[j1].rc = 1
-        sup.resume(j1)
+        # Resuming before a failed handle is reaped must not let the stale exit code re-fail it,
+        # even when a poll runs mid-resume (which requires resume not to hold the supervisor lock).
+        engine_resume = sup.engine.resume
+
+        def _resume_then_poll(job_id: UUID) -> Any:
+            status = engine_resume(job_id)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(sup.poll_once).result(timeout=5.0)
+            return status
+
+        with monkeypatch.context() as mp:
+            mp.setattr(sup.engine, "resume", _resume_then_poll)
+            sup.store.set_last_error(j1, "boom")
+            handles[j1].rc = 1
+            sup.resume(j1)
         sup.poll_once()
         assert sup.engine.inspect(j1).phase != Phase.FAILED and handles[j1].rc is None
 
@@ -448,6 +462,139 @@ def test_supervisor_max_runners_crash_recording_and_startup_reconcile(tmp_path: 
         Supervisor(st, max_runners=1, poll_interval_seconds=60.0, workflows={}, spawner=_spawner),
     ):
         pass
+
+
+def test_supervisor_resume_concurrent_reply_pause_and_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spawned: dict[UUID, list[_FakeHandle]] = {}
+
+    def _spawner(job_id: UUID) -> _FakeHandle:
+        spawned.setdefault(job_id, []).append(handle := _FakeHandle(rc=None))
+        return handle
+
+    with (
+        Supervisor(
+            tmp_path / "st",
+            max_runners=2,
+            poll_interval_seconds=60.0,
+            workflows={"demo": _wait_workflow()},
+            spawner=_spawner,
+        ) as sup,
+        ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+        # 1) Reply + poll during a failed resume still schedules the answered job on next poll,
+        # and a persistent DB error in the watcher waits instead of busy-looping.
+        w_id = sup.engine.start("demo", {"name": "wait"}).job_id
+        wait_id = sup.engine.run(w_id).pending_waits[0].wait_id
+        entered, release = threading.Event(), threading.Event()
+        queue_failed = threading.Event()
+        queue_failures = 0
+
+        def _failing_resume(_job_id: UUID) -> Any:
+            entered.set()
+            assert release.wait(timeout=5.0)
+            raise RuntimeError("sqlite busy")
+
+        def _failing_advance_queues() -> bool:
+            nonlocal queue_failures
+            queue_failures += 1
+            queue_failed.set()
+            raise RuntimeError("queue down")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(sup.engine, "resume", _failing_resume)
+            res_fut = pool.submit(sup.resume, w_id)
+            assert entered.wait(timeout=5.0)
+            try:
+                sup.reply(w_id, wait_id, {"answers": [{"text": "ok"}]})
+                sup.poll_once()
+                assert w_id not in spawned
+                mp.setattr(sup.store, "advance_queues", _failing_advance_queues)
+            finally:
+                release.set()
+                with pytest.raises(RuntimeError, match="sqlite busy"):
+                    res_fut.result(timeout=5.0)
+            assert queue_failed.wait(timeout=5.0)
+            time.sleep(0.1)
+            assert queue_failures == 1 and w_id not in spawned
+
+        # A transient DB error while _try_spawn reads waits must also keep the retry pending
+        # without busy-looping until a later poll succeeds.
+        wait_failures = 0
+
+        def _failing_list_waits(_job_id: UUID) -> Any:
+            nonlocal wait_failures
+            wait_failures += 1
+            raise RuntimeError("database is locked")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(sup.store, "list_waits", _failing_list_waits)
+            sup.poll_once()
+            time.sleep(0.1)
+            assert wait_failures == 1 and w_id not in spawned
+        sup.poll_once()
+        assert len(spawned[w_id]) == 1
+
+        # 2) Pause during resume (holding job_lock, no prior handle) keeps its PAUSING placeholder.
+        p_id = sup.engine.start("demo", {"name": "pause"}).job_id
+        sup.engine.pause(p_id)
+        entered.clear()
+        release.clear()
+        orig_append = sup.store.append_event
+
+        def _paused_append(job_id: UUID, event_cls: Any, **fields: Any) -> Any:
+            if job_id == p_id and fields.get("type") == "job_resumed":
+                entered.set()
+                assert release.wait(timeout=5.0)
+            return orig_append(job_id, event_cls, **fields)
+
+        notified = threading.Event()
+        sup.subscribe(notified.set)
+        with monkeypatch.context() as mp:
+            mp.setattr(sup.store, "append_event", _paused_append)
+            res_fut2 = pool.submit(sup.resume, p_id)
+            assert entered.wait(timeout=5.0)
+            try:
+                assert sup.pause(p_id).phase == Phase.PAUSING
+                notified.clear()
+            finally:
+                release.set()
+                res_fut2.result(timeout=5.0)
+        sup.poll_once()
+        assert notified.is_set() and sup.engine.inspect(p_id).phase == Phase.PAUSED
+
+    # 3) stop() waits for an in-flight resume instead of closing the engine underneath it.
+    sup2 = Supervisor(
+        tmp_path / "st2",
+        max_runners=1,
+        poll_interval_seconds=60.0,
+        workflows={"demo": _wait_workflow()},
+        spawner=_spawner,
+    )
+    sup2.start()
+    s_id = sup2.engine.start("demo", {"name": "stop"}).job_id
+    sup2.engine.pause(s_id)
+    s_entered, s_release = threading.Event(), threading.Event()
+    orig_resume2 = sup2.engine.resume
+
+    def _slow_resume(job_id: UUID) -> Any:
+        s_entered.set()
+        assert s_release.wait(timeout=5.0)
+        return orig_resume2(job_id)
+
+    with ThreadPoolExecutor(max_workers=2) as pool2, monkeypatch.context() as mp:
+        mp.setattr(sup2.engine, "resume", _slow_resume)
+        res_fut3 = pool2.submit(sup2.resume, s_id)
+        assert s_entered.wait(timeout=5.0)
+        stop_fut = pool2.submit(sup2.stop)
+        deadline = time.monotonic() + 5.0
+        while not sup2._stopped and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert sup2._stopped and not stop_fut.done()
+        s_release.set()
+        assert res_fut3.result(timeout=5.0).phase == Phase.QUEUED
+        stop_fut.result(timeout=5.0)
 
 
 def test_bind_host_guard_and_settings_precedence(monkeypatch: pytest.MonkeyPatch) -> None:

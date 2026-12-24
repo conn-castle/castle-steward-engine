@@ -111,6 +111,20 @@ def test_settings_overrides_repository_and_separate_git_dir_policies(
     assert cleared.apply_to(merged).allowed_skills == RoleSkills(
         orchestrator=None, coder=("x",), reviewer=("r",)
     )
+    assert (
+        CodingConfigOverrides.model_validate(
+            {"artifact_mirror_dir": None, "max_code_review_rounds": None, "allowed_skills": None}
+        ).apply_to(cfg)
+        == cfg
+    )
+    for bad_override in (
+        {"artifact_mirror_dir": "/abs"},
+        {"max_code_review_rounds": 0},
+        {"readiness_poll_seconds": -0.5},
+        {"unknown_key": 1},
+    ):
+        with pytest.raises(ValidationError):
+            CodingConfigOverrides.model_validate(bad_override)
     monkeypatch.delenv("STEW_ENGINE_CODING_ALLOWED_SKILLS")
 
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -692,7 +706,11 @@ def test_ask_pr_decision_plain_english_summary_and_title(
     assert with_manual.context and "2 new commits landed since approval." in with_manual.context
 
     without_prior = _ask(moved_pr, revisions=(CodeRevision(base_sha=new_head, head_sha=new_head),))
-    for decision in (with_prior, without_prior):
+    with monkeypatch.context() as patch:
+        patch.setattr(coding_waits.git_ops, "list_commits", lambda *a, **kw: (0, ()))
+        filtered = _ask(moved_pr)
+    assert not any(d.label.startswith("Commit") for d in filtered.details)
+    for decision in (with_prior, without_prior, filtered):
         assert "Full diff: 2 files (+2/-0)" in decision.meta
     assert any(s.label == "2 commits" for s in without_prior.stats)
     np_sec = next(d for d in without_prior.details if d.label == "Commits (2)")
@@ -700,6 +718,14 @@ def test_ask_pr_decision_plain_english_summary_and_title(
         s in np_sec.body for s in ("2 files (`+2/-0`)", "Coder follow-up fix", "PR initial change")
     )
     assert "Main commit" not in np_sec.body and "Merge base" not in np_sec.body
+
+    missing = moved_r.model_copy(update={"base_branch": "missing", "base_sha": "f" * 40})
+    job = CodeAndShipState(
+        input=CodeInput(checkout=repo, task="Fix"),
+        revisions=(CodeRevision(base_sha=auto_merge_sha, head_sha=new_head),),
+        pr=PullRequest(number=42, attempts=(moved_att,)).update_current(readiness=missing),
+    )
+    assert coding_waits.ask_pr_decision(job).meta == ("feat/delta-test → missing", new_head[:12])
 
     ci_r = moved_r.model_copy(
         update={
