@@ -692,6 +692,8 @@ def test_ask_pr_decision_plain_english_summary_and_title(
     assert with_manual.context and "2 new commits landed since approval." in with_manual.context
 
     without_prior = _ask(moved_pr, revisions=(CodeRevision(base_sha=new_head, head_sha=new_head),))
+    for decision in (with_prior, without_prior):
+        assert "Full diff: 2 files (+2/-0)" in decision.meta
     assert any(s.label == "2 commits" for s in without_prior.stats)
     np_sec = next(d for d in without_prior.details if d.label == "Commits (2)")
     assert all(
@@ -789,10 +791,10 @@ def test_coding_diff_and_human_code_review_diff_scopes(
     gone = {"worktree": tmp_path / "deleted-wt", "worktree_created": True}
     assert coding_diff(_cs(**gone, revisions=revs)) == cdiff and coding_diff(_cs(**gone)) is None
 
-    b, h1, h2 = "a" * 40, "b" * 40, "c" * 40
-    s1 = _cs(worktree=tmp_path, revisions=(CodeRevision(base_sha=b, head_sha=h1),))
+    b, h1, h2 = tracked, pushed, local
+    s1 = _cs(worktree=wt, revisions=(CodeRevision(base_sha=b, head_sha=h1),))
     w1 = coding_waits.ask_human_code_review(s1)
-    assert w1.diff == waits.CommitDiff(repo=tmp_path, base=b, head=h1, label="Full Diff")
+    assert w1.diff == waits.CommitDiff(repo=wt, base=b, head=h1, label="Full Diff")
     assert w1.alternate_diff is None
     prior = HumanCodeReview(head_sha=h1, reply=waits.CodeReviewReply(approved=False, summary="fix"))
     s2 = s1.model_copy(
@@ -803,8 +805,11 @@ def test_coding_diff_and_human_code_review_diff_scopes(
         }
     )
     w2 = coding_waits.ask_human_code_review(s2)
-    assert w2.diff == waits.CommitDiff(repo=tmp_path, base=h1, head=h2, label="Since Last Round")
-    assert w2.alternate_diff == waits.CommitDiff(repo=tmp_path, base=b, head=h2, label="Full Diff")
+    assert w2.diff == waits.CommitDiff(repo=wt, base=h1, head=h2, label="Since Last Round")
+    assert w2.alternate_diff == waits.CommitDiff(repo=wt, base=b, head=h2, label="Full Diff")
+    for review in (w1, w2):
+        assert "Full diff: 1 file (+1/-0)" in review.meta
+    assert w2.context and "+1/-1" in w2.context
     for st in (
         s1.model_copy(update={"human_code_reviews": (prior,)}),
         s2.model_copy(update={"human_code_reviews": (prior.model_copy(update={"head_sha": b}),)}),
