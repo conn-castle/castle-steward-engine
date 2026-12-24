@@ -257,6 +257,18 @@ def test_http_api_lifecycle_security_and_sse_replay(tmp_path: Path) -> None:
                 == 500
             )
 
+            with client.stream("GET", "/api/events") as stream:
+                lines = stream.iter_lines()
+                for draining in (False, True):
+                    if draining:
+                        sup.drain("2.0.0")
+                    assert "event: ready" in lines
+                    data = next(line for line in lines if line.startswith("data: "))
+                    assert json.loads(data.removeprefix("data: ")) == {
+                        "latest_event_id": sup.latest_event_id()
+                    }
+                sup.clear_drain()
+
             # SSE: Last-Event-ID replay (paged across batch_size=2) preserves legacy events
             # without blocking later events, and resets on invalid ID.
             seen_events: list[str] = []
@@ -760,6 +772,7 @@ def test_devices_crud_cors_and_tailscale_discovery(
         assert created.status_code == 201
         assert created.headers.get("access-control-allow-origin") == "https://hub.example.ts.net"
         dev = created.json()
+        assert set(dev) == {"device_id", "name", "url", "created_at", "updated_at"}
         assert dev["url"] == "https://laptop.example.ts.net"
         assert dev["updated_at"] == dev["created_at"]
         assert client.get("/api/devices").json()["devices"] == [dev]

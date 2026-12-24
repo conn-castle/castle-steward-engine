@@ -1,5 +1,6 @@
+import type { RunEvent } from "./view-types";
 import { computeNodeRounds, getReplyableWaits, humanizeNode, TERMINAL } from "./format";
-import type { JobStatus, NodeDescription, RunEvent, WorkflowDescription } from "./types";
+import type { JobStatus, NodeDescription, WorkflowDescription } from "./types";
 
 const END_NODE = "__end__";
 export const NODE_W = 148;

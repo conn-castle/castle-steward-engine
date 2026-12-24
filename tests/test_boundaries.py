@@ -25,7 +25,7 @@ def _imports(path: Path) -> list[tuple[int, str]]:
 
 
 def test_engine_never_imports_coding_or_workflows() -> None:
-    for path in sorted(ENGINE_DIR.rglob("*.py")):
+    for path in [*ENGINE_DIR.rglob("*.py"), *ROOT.glob("web/scripts/*.py")]:
         for level, mod in _imports(path):
             assert level <= 1, f"{path} has escaping relative import level={level}"
             assert not mod.startswith("castle_steward_coding"), f"{path} imports {mod}"

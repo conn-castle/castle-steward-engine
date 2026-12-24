@@ -9,9 +9,10 @@ import {
   replyToWait,
 } from "../api";
 import { errorText, getReplyableWaits, jobHash, TERMINAL } from "../format";
-import type { JobStatus, ReplyRequest, RunEvent } from "../types";
+import type { JobStatus, ReplyRequest } from "../types";
 import {
   type DeviceInfo,
+  type RunEvent,
   EMPTY_DRAFT,
   type GroupTab,
   type NotFoundState,
