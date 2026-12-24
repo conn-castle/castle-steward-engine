@@ -5,13 +5,15 @@ import { TimelineThread } from "../components/Timeline";
 import { WaitDock } from "../components/WaitDock";
 import type { PendingWait, QuestionsWait, RunEvent } from "../types";
 import type { WaitDraft } from "../view-types";
-import { baseWaitJob, localDevice } from "./fixtures";
+import { makeWaitJob, makeLocalDevice } from "./fixtures";
 
 function renderDock(
   pending: Omit<PendingWait, "opened_at">,
   initial: WaitDraft = { answers: [], summary: "" },
   target_path: string | null = null,
 ) {
+  const localDevice = makeLocalDevice();
+  const baseWaitJob = makeWaitJob();
   const waits = [{ ...pending, opened_at: baseWaitJob.created_at }];
   const job = { ...baseWaitJob, target_path, pending_waits: waits };
   const onSetDockError = vi.fn();
@@ -52,6 +54,7 @@ describe("WaitDock", () => {
       ],
       recommendation: { option_id: "daily", rationale: "Reports can wait." },
     }] };
+    const baseWaitJob = makeWaitJob();
     const event = { job_id: baseWaitJob.job_id, wait_id: "w", node: "implement", ts: baseWaitJob.created_at };
     renderDock({ ...event, session_name: "coder", wait });
     expect(screen.getByText("Question").classList.contains("tone-input")).toBe(true);
@@ -165,7 +168,7 @@ describe("WaitDock", () => {
       { seq: 2, job_id: "j1", ts: "2026-01-01T00:01:00Z", type: "reply_recorded", wait_id: "w-old", node: "ask_ci_wait", reply: { type: "questions", answers: [{ choice: "wait" }] } },
     ];
     const { container } = render(
-      <TimelineThread events={events} job={baseWaitJob} nodeFilter={null} eventsTruncated={false} onViewArtifact={vi.fn()} />,
+      <TimelineThread events={events} job={makeWaitJob()} nodeFilter={null} eventsTruncated={false} onViewArtifact={vi.fn()} />,
     );
     expect(container.textContent).toContain("Answered · CI Timeout · CI wait");
     expect(container.querySelector(".bubble-foot")).toBeNull();

@@ -7,7 +7,7 @@ import { jsonResponse, mockDashboard } from "./dashboard";
 
 describe("App live updates", () => {
   const buildWorkflow = {
-    ...workflowDefaults, name: "code", entry_node: "build", nodes: [{ name: "build", kind: "step" }], edges: [],
+    ...workflowDefaults(), name: "code", entry_node: "build", nodes: [{ name: "build", kind: "step" }], edges: [],
   };
   const settle = () => act(() => new Promise((done) => setTimeout(done, 160)));
 

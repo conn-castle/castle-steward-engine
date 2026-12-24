@@ -7,7 +7,7 @@ import { makeJob, textWait, workflowDefaults } from "./fixtures";
 describe("DAG layout", () => {
   it("computes DAG node states, back-edge lanes, and timeline pairings", () => {
     const wf: WorkflowDescription = {
-      ...workflowDefaults,
+      ...workflowDefaults(),
       name: "ship",
       entry_node: "check",
       nodes: [
@@ -55,7 +55,7 @@ describe("DAG layout", () => {
 
   it("marks failed and cancelled DAG turns accurately even with checkpointed next_nodes", () => {
     const wf: WorkflowDescription = {
-      ...workflowDefaults,
+      ...workflowDefaults(),
       name: "code",
       entry_node: "implement",
       nodes: [

@@ -7,13 +7,13 @@ import { App } from "../App";
 import { StatsPane } from "../components/StatsPane";
 import { getDetailScrollContainer } from "../components/Timeline";
 import type { JobStats, Phase } from "../types";
-import { baseWaitJob, localDevice, jobSummaryDefaults } from "./fixtures";
+import { makeWaitJob, makeLocalDevice, jobSummaryDefaults } from "./fixtures";
 import { jsonResponse, mockDashboard } from "./dashboard";
 
 describe("Statistics pane", () => {
   const rating = (model: string, n: number) => ({
     kind: "pr_retrospective", rubric_version: 1, rater: model + "_medium",
-    agent: "agent", model, reasoning_effort: "medium", created_at: baseWaitJob.created_at,
+    agent: "agent", model, reasoning_effort: "medium", created_at: "2026-01-01T00:00:00Z",
     scores: { value: n, correctness: n, risk_control: n, reversibility: n,
       code_health: n, verification: n, strategy: n },
     summary: `Review by ${model}.`,
@@ -27,11 +27,12 @@ describe("Statistics pane", () => {
     { evaluations: [{ ...rating("astra", 8), scores: {} }] },
     { evaluations: [{ ...rating("astra", 8), scores: { value: "8" } }] },
   ])("isolates malformed peer evaluations ($evaluations) from older peers", async (bad) => {
-    const peer = { ...localDevice, id: "remote", name: "Remote", baseUrl: "https://remote" };
-    const job = { ...baseWaitJob, title: "Older peer job", workflow_stats: null,
+    const localDevice = makeLocalDevice();
+    const peer = { ...makeLocalDevice(), id: "remote", name: "Remote", baseUrl: "https://remote" };
+    const job = { ...makeWaitJob(), title: "Older peer job", workflow_stats: null,
       engine_seconds: 5, human_wait_seconds: 0, planned_wait_count: 0, escalation_wait_count: 0 };
     vi.stubGlobal("fetch", async (url: string) =>
-      jsonResponse({ stats: [url.startsWith(peer.baseUrl) ? { ...job, ...bad } : job] }));
+      jsonResponse({ stats: [new URL(url, location.origin).origin === peer.baseUrl ? { ...job, ...bad } : job] }));
     render(<StatsPane devices={[localDevice, peer]} group={null} onSelectJob={vi.fn()} onMobileBack={vi.fn()} />);
     expect((await screen.findByRole("alert")).textContent).toContain("Remote: Malformed /api/stats evaluations");
     expect(screen.getByText("Older peer job")).toBeTruthy();

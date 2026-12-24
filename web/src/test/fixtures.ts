@@ -19,17 +19,17 @@ export function makeJob(job_id: string, title: string | null, fields: Partial<Jo
   };
 }
 
-export const baseWaitJob = makeJob("11111111-1111-4111-8111-111111111111", null, {
+export const makeWaitJob = () => makeJob("11111111-1111-4111-8111-111111111111", null, {
   workflow: "ship", phase: "waiting",
 });
 
-export const workflowDefaults = { branches: [], fan_outs: [], input_schema: {} };
+export const workflowDefaults = () => ({ branches: [], fan_outs: [], input_schema: {} });
 
 export function textWait(prompt: string): QuestionsWait {
   return { type: "questions", questions: [{ prompt }] };
 }
 
-export const localDevice: DeviceInfo = {
+export const makeLocalDevice = (): DeviceInfo => ({
   id: "local",
   isLocal: true,
   name: "host",
@@ -41,4 +41,4 @@ export const localDevice: DeviceInfo = {
   workflowMap: new Map(),
   jobsTruncated: false,
   drainingFor: null,
-};
+});

@@ -21,7 +21,7 @@ function installMockEventSource(opts: DashboardOptions) {
       const reconnect = openedUrls.includes(url);
       openedUrls.push(url);
       instances.push(this);
-      const offline = opts.offlinePrefixes?.some((p) => url.startsWith(p));
+      const offline = new URL(url, location.origin).origin === opts.offlineOrigin;
       queueMicrotask(() => {
         if (this.readyState === FakeEventSource.CLOSED) return;
         if (offline) {
@@ -47,7 +47,7 @@ function installMockEventSource(opts: DashboardOptions) {
 interface DashboardOptions {
   devices?: Pick<DeviceSummary, "device_id" | "name" | "url">[];
   jobs?: Pick<JobStatus, "job_id" | "pending_waits">[];
-  offlinePrefixes?: string[];
+  offlineOrigin?: string;
   omitReconnectReady?: boolean;
   respond?: (url: string, method: string) => Response | Promise<Response> | undefined;
 }
@@ -57,6 +57,7 @@ export function mockDashboard(options: DashboardOptions = {}) {
   const fetched: string[] = [];
   const held = new Map<string, Promise<Response>>();
   function hold(key: string) {
+    if (held.has(key)) throw new Error(`Already holding ${key}`);
     let release!: (response: Response) => void;
     held.set(key, new Promise((resolve) => { release = resolve; }));
     return (body: unknown, status = 200) => act(async () => release(jsonResponse(body, status)));
@@ -64,6 +65,8 @@ export function mockDashboard(options: DashboardOptions = {}) {
 
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
+    const parsed = new URL(url, location.origin);
+    if (parsed.origin === options.offlineOrigin) throw new Error("network down");
     const method = init?.method ?? "GET";
     const key = `${method} ${url}`;
     fetched.push(key);
@@ -85,7 +88,7 @@ export function mockDashboard(options: DashboardOptions = {}) {
     if (url.endsWith("/api/waits")) {
       return jsonResponse({ waits: jobs.flatMap(j => j.pending_waits.map(w => ({ ...w, job_id: j.job_id }))) });
     }
-    if (url.endsWith("/events?after_seq=0&limit=2000")) return jsonResponse({ events: [] });
+    if (/^\/api\/jobs\/[^/]+\/events$/.test(parsed.pathname)) return jsonResponse({ events: [] });
     const job = jobs.find(j => url === `/api/jobs/${j.job_id}`);
     return job ? jsonResponse(job) : jsonResponse({ message: "Not found" }, 404);
   });

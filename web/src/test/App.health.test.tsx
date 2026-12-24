@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { describe, expect, it, vi } from "vitest";
 import { App } from "../App";
 import type { HealthResponse } from "../types";
-import { baseWaitJob, textWait, workflowDefaults } from "./fixtures";
+import { makeWaitJob, textWait, workflowDefaults } from "./fixtures";
 import { jsonResponse, mockDashboard } from "./dashboard";
 
 describe("App health and refresh", () => {
@@ -13,6 +13,7 @@ describe("App health and refresh", () => {
     const browserLocation = window.location;
     const reload = vi.fn(() => browserLocation.hash);
     vi.stubGlobal("location", { ...browserLocation, get hash() { return browserLocation.hash; }, reload });
+    const baseWaitJob = makeWaitJob();
     const wait = { wait_id: "w1", node: "ask", opened_at: baseWaitJob.updated_at, wait: waitRequest };
     const job = { ...baseWaitJob, title: "Waiting task", pending_waits: [wait] };
     const { instances, hold: holdRequest } = mockDashboard({
@@ -23,7 +24,7 @@ describe("App health and refresh", () => {
         if (url === "/api/health") return jsonResponse(localHealth);
         if (url === `${remoteUrl}/api/health`) return jsonResponse(remoteHealth);
         if (url.endsWith("/api/workflows")) return jsonResponse({ workflows: [
-          { ...workflowDefaults, name: job.workflow, entry_node: "ask", nodes: [{ name: "ask", kind: "wait" }], edges: [] },
+          { ...workflowDefaults(), name: job.workflow, entry_node: "ask", nodes: [{ name: "ask", kind: "wait" }], edges: [] },
         ] });
         if (url === `/api/jobs/${job.job_id}/waits/w1/reply`) {
           return jsonResponse(Object.assign(job, { phase: "running", pending_waits: [] }));
@@ -189,17 +190,13 @@ describe("App health and refresh", () => {
     render(<App />);
     await screen.findByRole("heading", { name: job.title });
     vi.useFakeTimers();
-    try {
-      localHealth.version = "0.2.0";
-      instances[0].close();
-      await act(async () => {
-        instances[0].onerror?.();
-        await vi.advanceTimersByTimeAsync(5000);
-      });
-      expect(reload).toHaveBeenCalledTimes(1);
-    } finally {
-      vi.useRealTimers();
-    }
+    localHealth.version = "0.2.0";
+    instances[0].close();
+    await act(async () => {
+      instances[0].onerror?.();
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(reload).toHaveBeenCalledTimes(1);
   });
 
   it("protects device edits and blocks reload while the add request is pending", async () => {

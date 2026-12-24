@@ -3,12 +3,12 @@ import { describe, expect, it, vi } from "vitest";
 import { Rail } from "../components/Rail";
 import type { Phase } from "../types";
 import type { DeviceInfo } from "../view-types";
-import { localDevice, makeJob } from "./fixtures";
+import { makeLocalDevice, makeJob } from "./fixtures";
 
 describe("Rail counts", () => {
   it("shows active job counts and failure-first attention indicators", () => {
     const job = (id: string, group: string, phase: Phase) => makeJob(id, null, { group, phase });
-    const baseDev = { ...localDevice, isLocal: false };
+    const baseDev = { ...makeLocalDevice(), isLocal: false };
     const devices: DeviceInfo[] = [
       {
         ...baseDev,

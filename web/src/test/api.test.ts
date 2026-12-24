@@ -2,7 +2,6 @@ import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import { fetchAllJobEvents, fetchDevices, fetchJobArtifact } from "../api";
 import { SSE_TYPES } from "../format";
 import type { JobEventsResponse, RunEvent } from "../types";
-import { jsonResponse } from "./dashboard";
 
 describe("Dashboard API", () => {
   it("keeps older turns and later known events across an unknown replay type", async () => {
@@ -13,13 +12,13 @@ describe("Dashboard API", () => {
       { ...base, seq: 2, type: "future_event" },
       { ...base, seq: 3, type: "job_completed" },
     ] };
-    vi.stubGlobal("fetch", async () => jsonResponse(page));
+    vi.stubGlobal("fetch", async () => Response.json(page));
     const { events } = await fetchAllJobEvents("", "j1");
     expect(events).toMatchObject([page.events[0], { originalType: "future_event" }, page.events[2]]);
   });
 
   it("labels a device with an empty hostname", async () => {
-    vi.stubGlobal("fetch", async () => jsonResponse({ self: { name: "" }, devices: [] }));
+    vi.stubGlobal("fetch", async () => Response.json({ self: { name: "" }, devices: [] }));
     expect((await fetchDevices()).selfName).toBe("This device");
   });
 
@@ -31,7 +30,7 @@ describe("Dashboard API", () => {
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) =>
       String(input) === "/api/jobs/j-1/artifacts/report.md"
         ? new Response("# Report")
-        : jsonResponse({ message: "Artifact not found" }, 404),
+        : Response.json({ message: "Artifact not found" }, { status: 404 }),
     ));
     expect(await fetchJobArtifact("", "j-1", "report.md")).toBe("# Report");
     await expect(fetchJobArtifact("", "j-1", "missing.md")).rejects.toThrow("Artifact not found");

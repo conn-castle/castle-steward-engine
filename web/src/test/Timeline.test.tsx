@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { TimelineThread, WarningsPanel } from "../components/Timeline";
 import { formatClock, humanizeNode } from "../format";
 import type { JobStatus, JobWarningEvent, NodeSummary, RunEvent } from "../types";
-import { baseWaitJob, makeJob, textWait } from "./fixtures";
+import { makeWaitJob, makeJob, textWait } from "./fixtures";
 
 describe("WarningsPanel", () => {
   it.each([false, true])("shows the raw count and expands occurrences (same second: %s)", (sameSecond) => {
@@ -48,7 +48,7 @@ describe("TimelineThread", () => {
   it("hides active waits while rendering answered multi-question bubbles and label fallbacks", () => {
     const live = { wait_id: "w-live", node: "escalate_pr_stuck", wait: textWait("Live wait question") };
     const opened_at = "2026-01-01T00:01:00Z";
-    const job = { ...baseWaitJob, pending_waits: [{ ...live, opened_at, answered: false }] };
+    const job = { ...makeWaitJob(), pending_waits: [{ ...live, opened_at, answered: false }] };
     const base = { job_id: job.job_id, ts: "2026-01-01T00:00:10Z", node: "ask_pr_approval" };
     const events: RunEvent[] = [
       {

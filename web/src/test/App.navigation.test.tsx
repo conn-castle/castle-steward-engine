@@ -77,12 +77,9 @@ describe("App navigation and job selection", () => {
     const remoteUrl = "https://offline.example.ts.net";
     const jobId = "44444444-4444-4444-8444-444444444444";
     mockDashboard({
-      offlinePrefixes: [remoteUrl],
+      offlineOrigin: remoteUrl,
       devices: [{ device_id: "rem-1", name: "Offline", url: remoteUrl }],
       jobs: [makeJob(jobId, "Build dashboard")],
-      respond(url) {
-        if (url.startsWith(remoteUrl)) throw new Error("network down");
-      },
     });
 
     render(<App />);
