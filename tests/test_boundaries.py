@@ -105,6 +105,40 @@ def test_store_never_imports_sqlite3() -> None:
             assert mod not in {"castle_steward_engine.devices", "castle_steward_engine.store"}
 
 
+def test_checkpointer_internals_stay_in_checkpoints_module() -> None:
+    checkpoints_path = ENGINE_DIR / "checkpoints.py"
+    graph_builder_path = ENGINE_DIR / "graph_builder.py"
+    internal_tokens = ("branch:to:", "__pregel", "counters_since_delta_snapshot")
+    saver_attrs = {"checkpointer", "get_tuple", "put_writes", "delete_thread"}
+    for path in sorted(ENGINE_DIR.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute):
+                assert node.attr != "_state_checkpointer", f"{path}:{node.lineno}"
+                if path != checkpoints_path:
+                    assert node.attr not in saver_attrs, f"{path}:{node.lineno} uses .{node.attr}"
+                    if path != ENGINE_DIR / "store.py":
+                        assert node.attr != "cursor", f"{path}:{node.lineno} uses .cursor"
+                    assert not (
+                        isinstance(node.value, ast.Attribute) and node.value.attr == "saver"
+                    ), f"{path}:{node.lineno} uses .saver.{node.attr}"
+            elif (
+                path != checkpoints_path
+                and isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+            ):
+                assert not [t for t in internal_tokens if t in node.value], f"{path}:{node.lineno}"
+        if path == checkpoints_path:
+            continue
+        for _level, mod in _imports(path):
+            assert mod != "sqlite3", f"{path} imports sqlite3"
+            assert not mod.startswith("langgraph.channels"), f"{path} imports {mod}"
+            if mod.startswith("langgraph.checkpoint"):
+                assert path == graph_builder_path and mod == "langgraph.checkpoint.sqlite", (
+                    f"{path} imports {mod}"
+                )
+
+
 def test_daemon_callers_route_through_supervisor_and_engine() -> None:
     for filename in ("serve.py", "review_bridge.py", "cli.py", "update.py"):
         path = ENGINE_DIR / filename

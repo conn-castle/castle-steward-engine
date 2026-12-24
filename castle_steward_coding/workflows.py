@@ -11,6 +11,7 @@ from castle_steward_coding import (
     models,
     retrospective,
     review,
+    setup,
     ship,
     stats,
     summaries,
@@ -33,9 +34,8 @@ def _build_code_and_ship_graph() -> Graph[CodeAndShipState]:
         g,
         after_review="human_review_gate",
         on_review_limit=review.STUCK_REVIEW_NODE,
-        resolve_setup=code.step_resolve_code_and_ship_setup,
-        assign_agents=code.step_assign_agents,
-        require_mirror=True,
+        resolve_setup=setup.step_resolve_code_setup,
+        assign_agents=setup.step_assign_agents,
     )
     code.add_human_code_review_stage(g, after_human_review="ship_pr")
     ship.add_ship_stage(g)
@@ -48,8 +48,8 @@ def _build_code_graph() -> Graph[CodeState]:
         g,
         after_review="human_review_gate",
         on_review_limit=review.STUCK_REVIEW_NODE,
-        resolve_setup=code.step_resolve_code_setup,
-        assign_agents=code.step_assign_agents,
+        resolve_setup=setup.step_resolve_code_setup,
+        assign_agents=setup.step_assign_agents,
     )
     code.add_human_code_review_stage(g, after_human_review=END)
     return g
@@ -77,7 +77,7 @@ def build_single_agent_code_graph[S: CodeStateBase](
 
 def _build_ship_graph() -> Graph[ShipState]:
     g: Graph[ShipState] = Graph()
-    g.step("resolve_ship_setup", code.step_resolve_ship_setup, summary=summaries.resolve_setup)
+    g.step("resolve_ship_setup", setup.step_resolve_ship_setup, summary=summaries.resolve_setup)
     ship.add_ship_stage(g)
     g.entry("resolve_ship_setup")
     g.branch(

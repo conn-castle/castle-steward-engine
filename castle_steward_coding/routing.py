@@ -188,12 +188,30 @@ def _coder_steps(difficulty: Difficulty, policy: RoutingPolicy) -> tuple[_CoderS
     return tuple(steps)
 
 
+def _has_pricing(spec: AgentSpec, available: Mapping[str, AvailableAgent]) -> bool:
+    agent = available.get(spec.agent)
+    if agent is None:
+        return False
+    model = spec.model or agent.default_model
+    return model is not None and agent.covers_model_pricing(model)
+
+
+def _priced_profiles(
+    policy: RoutingPolicy, names: Sequence[str], available: Mapping[str, AvailableAgent]
+) -> tuple[ProfileEntry, ...]:
+    return tuple(
+        (name, spec)
+        for name, spec in map(policy.profiles.entry, names)
+        if _has_pricing(spec, available)
+    )
+
+
 def _is_step_eligible(
     step: _CoderStep,
     available: Mapping[str, AvailableAgent],
     quota: QuotaSnapshot,
 ) -> bool:
-    if not is_usable(step.spec, available, quota):
+    if not is_usable(step.spec, available, quota) or not _has_pricing(step.spec, available):
         return False
     if step.max_ratio is None:
         return True
@@ -255,12 +273,11 @@ def _select_primary_reviewers(
 
 
 def _reviewer_pools(
-    policy: RoutingPolicy,
+    policy: RoutingPolicy, available: Mapping[str, AvailableAgent]
 ) -> tuple[tuple[ProfileEntry, ...], tuple[ProfileEntry, ...]]:
-    p = policy.profiles
     return (
-        tuple(p.entry(name) for name in _TOP_TIER_REVIEWERS),
-        tuple(p.entry(name) for name in _SECONDARY_REVIEWERS),
+        _priced_profiles(policy, _TOP_TIER_REVIEWERS, available),
+        _priced_profiles(policy, _SECONDARY_REVIEWERS, available),
     )
 
 
@@ -278,7 +295,7 @@ def select_reviewers(
     Return two for high difficulty when only two reviewer families are usable.
     Raise ValueError if fewer than two can be selected.
     """
-    top_tier, secondary_pool = _reviewer_pools(policy)
+    top_tier, secondary_pool = _reviewer_pools(policy, available)
     picker = rng if rng is not None else random.Random()
     target = 3 if difficulty == "high" else 2
 
@@ -323,7 +340,7 @@ def select_orchestrator(
 ) -> ProfileEntry:
     """Select the lower-usage usable orchestrator from `_ORCHESTRATOR_PAIR`."""
     scoped = filter_for_skills("orchestrator", available, required=require_skills)
-    pair = tuple(policy.profiles.entry(name) for name in _ORCHESTRATOR_PAIR)
+    pair = _priced_profiles(policy, _ORCHESTRATOR_PAIR, scoped)
     pick = lowest_ratio(pair, available=scoped, quota=quota, rng=rng)
     if pick is None:
         names = ", ".join(_ORCHESTRATOR_PAIR)
@@ -341,12 +358,9 @@ def select_gatekeeper(
 ) -> ProfileEntry:
     """Select a fresh-eyes gatekeeper from `GATEKEEPER_PAIR`, preferring a cross-family model."""
     pair = tuple(
-        (name, spec)
-        for name, spec in map(policy.profiles.entry, GATEKEEPER_PAIR)
-        if (agent := available.get(spec.agent)) is not None
-        and agent.session_skills
-        and (model := spec.model or agent.default_model) is not None
-        and agent.covers_model_pricing(model)
+        entry
+        for entry in _priced_profiles(policy, GATEKEEPER_PAIR, available)
+        if available[entry[1].agent].session_skills
     )
     other = tuple(entry for entry in pair if entry[1].agent != caller.agent)
     pick = lowest_ratio(other, available=available, quota=quota, rng=rng) or lowest_ratio(
@@ -377,10 +391,10 @@ def select_simplifier(
 
     Raise ValueError if none of the three is usable.
     """
-    pair = tuple(policy.profiles.entry(name) for name in _SIMPLIFIER_PAIR)
+    pair = _priced_profiles(policy, _SIMPLIFIER_PAIR, available)
     other_family = [entry for entry in pair if entry[1].agent != coder.agent]
     same_family = [entry for entry in pair if entry[1].agent == coder.agent]
-    fallback = [policy.profiles.entry(_SIMPLIFIER_FALLBACK)]
+    fallback = _priced_profiles(policy, (_SIMPLIFIER_FALLBACK,), available)
     for tier in (other_family, same_family, fallback):
         if pick := lowest_ratio(tier, available=available, quota=quota, rng=rng):
             return pick[0], resolve_agent(pick[1], available)
@@ -543,7 +557,7 @@ def _team_availability(
         elif require_skills and not agent.session_skills:
             status = "missing session_skills"
         else:
-            status = "usable"
+            status = "usable" if _has_pricing(spec, available) else "missing model or pricing"
         providers.setdefault(spec.agent, set()).add(status)
     return "; ".join(
         f"{name}: {', '.join(sorted(statuses))}" for name, statuses in providers.items()
@@ -571,7 +585,9 @@ def reassign_reviewers(
     removed: list[AssignedReviewer] = []
     for rev in assignment.reviewers:
         if rev.profile not in done and (
-            rev.agent.agent in burned or not is_usable(rev.agent, reviewer_available, quota)
+            rev.agent.agent in burned
+            or not is_usable(rev.agent, reviewer_available, quota)
+            or not _has_pricing(rev.agent, reviewer_available)
         ):
             removed.append(rev)
         else:
@@ -579,7 +595,7 @@ def reassign_reviewers(
     if not removed:
         return ReassignmentResult(assignment=assignment)
 
-    top_tier, secondary_pool = _reviewer_pools(policy)
+    top_tier, secondary_pool = _reviewer_pools(policy, reviewer_available)
     used_agents = {
         assignment.coder.agent,
         *(r.agent.agent for r in removed),
@@ -602,7 +618,7 @@ def reassign_reviewers(
         raise ValueError(
             f"Need at least 2 distinct cross-family reviewers for coder {assignment.coder.agent!r} "
             f"after removing {rem}; found {len(chosen)} ({left}){burned_note} "
-            "(restore credentials or quota and resume to retry, or abandon and run ship)"
+            "(restore credentials, pricing or quota and resume to retry, or abandon and run ship)"
         )
 
     replacements = [

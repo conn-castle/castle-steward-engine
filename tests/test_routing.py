@@ -22,6 +22,7 @@ from castle_steward_coding.routing import (
     select_simplifier,
 )
 from castle_steward_engine import (
+    AgentPricing,
     AgentSpec,
     AvailableAgent,
     Candidate,
@@ -401,6 +402,30 @@ def test_routing_policy_validation() -> None:
         AgentProfiles.model_validate({"unknown_profile": AgentSpec(agent="codex")})
     with pytest.raises(KeyError):
         AgentProfiles().entry("unknown_profile")
+
+
+def test_automatic_assignment_skips_unpriced_models() -> None:
+    available = _available()
+    available["antigravity"] = priced_agent(
+        agent="antigravity",
+        pricing=AgentPricing(kind="estimated_api_equivalent", models=("gemini-4-neon-high",)),
+    )
+    policy = RoutingPolicy()
+    team = assign_agents(difficulty="high", policy=policy, available=available, quota=_quota())
+    assert team.coder_profile == "opus_xhigh"
+    assert "neon_high" in {r.profile for r in team.reviewers}
+
+    available["muse"] = priced_agent(agent="muse", pricing=None)
+    updated = reassign_reviewers(team, policy=policy, available=available, quota=_quota())
+    assert updated.dropped_profiles == ("muse",)
+    assert len(updated.assignment.reviewers) == 2
+
+    # The only spare family lacks pricing, so losing a reviewer breaks the minimum.
+    low = assign_agents(difficulty="low", policy=policy, available=available, quota=_quota())
+    with pytest.raises(ValueError, match="at least 2 distinct cross-family reviewers"):
+        reassign_reviewers(
+            low, policy=policy, available=available, quota=_quota({"claude": (True, None)})
+        )
 
 
 def test_assignment_candidates_and_skill_filter_with_unfiltered_available() -> None:
