@@ -32,6 +32,7 @@ from castle_steward_engine import (
     SchemaVersionError,
     waits,
 )
+from castle_steward_engine.db import all_metadata
 from castle_steward_engine.devices import DeviceStore
 from castle_steward_engine.engine import open_checkpointer_conn
 from castle_steward_engine.errors import InvalidDeviceError
@@ -50,7 +51,6 @@ from castle_steward_engine.status import (
     parse_checkpoint_summary,
 )
 from castle_steward_engine.store import (
-    METADATA,
     SQLITE_BUSY_TIMEOUT_SECONDS,
     Store,
     TurnRecord,
@@ -90,10 +90,11 @@ def test_alembic_metadata_parity_ignores_langgraph_tables(tmp_path: Path) -> Non
         finally:
             cp_conn.close()
 
-        assert "devices" in METADATA.tables
+        metadata = all_metadata()
+        assert "devices" in metadata.tables
         with store._read_engine.connect() as conn:
             ctx = MigrationContext.configure(conn, opts={"include_name": include_name})
-            assert compare_metadata(ctx, METADATA) == []
+            assert compare_metadata(ctx, metadata) == []
     finally:
         store.close()
 
@@ -465,8 +466,10 @@ def test_job_pages_filter_phases_and_scope_aggregates(tmp_path: Path) -> None:
 
 
 def test_stats_batches_activity_and_reuses_job_summaries(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import castle_steward_engine.engine as engine_mod
+
     with Engine(state_dir=tmp_path, workflows={}) as engine:
         store = engine.store
         ids = [uuid4() for _ in range(10)]
@@ -487,6 +490,22 @@ def test_stats_batches_activity_and_reuses_job_summaries(
         assert rows[ids[0]].workflow_stats is None
         assert "workflow stats unavailable" in caplog.text
         assert rows[ids[1]].workflow_stats == {"n": 1}
+
+        # Verify large histories are processed and released in bounded batches.
+        batch_sizes: list[int] = []
+        orig_payloads = store.event_payloads_for_jobs
+
+        def _track_batches(job_ids: Any, *, types: Any) -> dict[Any, list[str]]:
+            batch_sizes.append(len(job_ids))
+            return orig_payloads(job_ids, types=types)
+
+        monkeypatch.setattr(engine_mod, "_STATS_BATCH_SIZE", 4)
+        monkeypatch.setattr(store, "event_payloads_for_jobs", _track_batches)
+        batched_rows = {row.job_id: row for row in engine.stats()}
+        assert batch_sizes == [4, 4, 2]
+        assert batched_rows.keys() == rows.keys()
+        assert batched_rows[ids[1]].workflow_stats == {"n": 1}
+
         queries.clear()
         assert engine.stats(group="missing") == []
         assert len(queries) == 1

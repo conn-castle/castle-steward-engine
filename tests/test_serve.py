@@ -210,10 +210,32 @@ def test_http_api_lifecycle_security_and_sse_replay(tmp_path: Path) -> None:
             assert [e["seq"] for e in ev_page] == [2, 3]
             assert client.get(f"/api/jobs/{uuid4()}").status_code == 404
 
-            # Control endpoints on a paused job (pause / abandon).
+            # Control endpoints on a paused job (pause / abandon) plus legacy event replay.
             j2_id = sup.engine.start("demo", {"name": "beta"}).job_id
             assert client.post(f"/api/jobs/{j2_id}/pause", json={}).json()["phase"] == "paused"
+            legacy_turn = {
+                "seq": 3,
+                "ts": "2026-12-01T00:00:00Z",
+                "job_id": str(j2_id),
+                "type": "turn_started",
+                "node": "ask",
+                "session_name": "lead",
+                "turn_key": "t1:0",
+                "attempt": 1,
+                "agent": {"agent": "codex"},
+                "extra_legacy": True,
+            }
+            with sup.store.db_engine.begin() as conn:
+                conn.exec_driver_sql(
+                    "INSERT INTO events (job_id, seq, ts, type, payload_json) "
+                    "VALUES (?, 3, ?, 'turn_started', ?)",
+                    (j2_id.hex, legacy_turn["ts"], json.dumps(legacy_turn)),
+                )
             assert client.post(f"/api/jobs/{j2_id}/abandon", json={}).json()["phase"] == "abandoned"
+            j2_ev_resp = client.get(f"/api/jobs/{j2_id}/events")
+            assert j2_ev_resp.status_code == 200
+            j2_events = j2_ev_resp.json()["events"]
+            assert legacy_turn in j2_events and j2_events[-1]["type"] == "job_abandoned"
 
             # Corrupted persisted wait JSON must surface as 500 (server fault), never 422.
             j3_id = sup.engine.start("demo", {"name": "corrupt"}).job_id
@@ -235,15 +257,22 @@ def test_http_api_lifecycle_security_and_sse_replay(tmp_path: Path) -> None:
                 == 500
             )
 
-            # SSE: Last-Event-ID replay (paged across batch_size=2) and reset on invalid ID.
+            # SSE: Last-Event-ID replay (paged across batch_size=2) preserves legacy events
+            # without blocking later events, and resets on invalid ID.
             seen_events: list[str] = []
+            seen_data: list[str] = []
             with client.stream("GET", "/api/events", headers={"Last-Event-ID": "0"}) as stream:
                 for line in stream.iter_lines():
                     if line.startswith("event: "):
                         seen_events.append(line.removeprefix("event: "))
-                        if seen_events[-1] == "job_abandoned":
+                    elif line.startswith("data: "):
+                        seen_data.append(line.removeprefix("data: "))
+                        if seen_events and seen_events[-1] == "job_abandoned":
                             break
-            assert "job_created" in seen_events and "job_completed" in seen_events
+            assert {"job_created", "job_completed", "turn_started", "job_abandoned"} <= set(
+                seen_events
+            )
+            assert any(json.loads(raw) == legacy_turn for raw in seen_data)
 
             reset_lines: list[str] = []
             with client.stream(

@@ -8,6 +8,7 @@ import sqlite3
 import threading
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
+from itertools import batched
 from pathlib import Path
 from typing import Any, cast
 from uuid import UUID, uuid4
@@ -79,6 +80,7 @@ from castle_steward_engine.waits import CodeDiff, Wait, WaitReply, parse_wait, v
 from castle_steward_engine.workflow import Workflow, load_workflow, load_workflows
 
 _JSON_ADAPTER: TypeAdapter[Any] = TypeAdapter(Any)
+_STATS_BATCH_SIZE = 200
 logger = logging.getLogger(__name__)
 
 
@@ -939,19 +941,22 @@ class Engine:
         jobs = self.store.list_job_snapshots(
             group=group, workflow=workflow, since=since, until=until
         )
-        job_ids = [job.job_id for job, _ in jobs]
-        evaluations = self.store.list_evaluations(job_ids)
-        events = self.store.event_payloads_for_jobs(job_ids, types=ACTIVITY_EVENT_TYPES)
-        return [
-            derive_job_stats(
-                job,
-                map(parse_run_event, events.get(job.job_id, ())),
-                now=now,
-                workflow_stats=self._workflow_stats(record),
-                evaluations=evaluations.get(job.job_id),
+        rows: list[JobStats] = []
+        for batch in batched(jobs, _STATS_BATCH_SIZE, strict=False):
+            job_ids = [job.job_id for job, _ in batch]
+            evaluations = self.store.list_evaluations(job_ids)
+            events = self.store.event_payloads_for_jobs(job_ids, types=ACTIVITY_EVENT_TYPES)
+            rows.extend(
+                derive_job_stats(
+                    job,
+                    map(parse_run_event, events.get(job.job_id, ())),
+                    now=now,
+                    workflow_stats=self._workflow_stats(record),
+                    evaluations=evaluations.get(job.job_id),
+                )
+                for job, record in batch
             )
-            for job, record in jobs
-        ]
+        return rows
 
     def check_active_jobs(self) -> CheckResult:
         """Verify every owned active job's checkpoint loads cleanly against current code."""

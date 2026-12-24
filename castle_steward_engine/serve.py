@@ -496,15 +496,15 @@ class _ApiHandlers:
     async def get_job_events(self, request: Request) -> Response:
         job_id: UUID = request.path_params["job_id"]
         query = _validate_query(_JobEventsQuery, request)
-        events = await run_in_threadpool(
-            self._supervisor.events,
+        payloads = await run_in_threadpool(
+            self._supervisor.job_event_payloads,
             job_id,
             after_seq=query.after_seq,
             limit=query.limit,
         )
         return JSONResponse(
             {
-                "events": [event.model_dump(mode="json") for event in events],
+                "events": [json.loads(payload) for payload in payloads],
                 "after_seq": query.after_seq,
                 "limit": query.limit,
             }
@@ -614,12 +614,8 @@ class _ApiHandlers:
                         after_id=cursor,
                         limit=self._batch_size,
                     )
-                    for cursor, event in batch:
-                        yield {
-                            "event": event.type,
-                            "id": str(cursor),
-                            "data": event.model_dump_json(),
-                        }
+                    for cursor, event_type, payload_json in batch:
+                        yield {"event": event_type, "id": str(cursor), "data": payload_json}
                     if len(batch) < self._batch_size:
                         break
                 current_draining = self._supervisor.draining_for

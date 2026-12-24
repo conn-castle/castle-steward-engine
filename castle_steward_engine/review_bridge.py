@@ -456,7 +456,7 @@ class ReviewBridge:
             )
         except Exception:
             logger.exception("Failed to record review failure warning for %s/%s", job_id, wait_id)
-            self._supervisor.notify()
+        self._supervisor.notify()
 
     def open_diff(
         self,

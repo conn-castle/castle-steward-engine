@@ -26,7 +26,7 @@ from castle_steward_engine.errors import (
     JobBusyError,
     SupervisorBusyError,
 )
-from castle_steward_engine.events import JobFailedEvent, JobWarningEvent, RunEvent, parse_run_event
+from castle_steward_engine.events import JobFailedEvent, JobWarningEvent
 from castle_steward_engine.fsutil import LOCK_FILE_MODE
 from castle_steward_engine.job_dir import JobDir
 from castle_steward_engine.status import (
@@ -140,7 +140,6 @@ class Supervisor:
         self.list_workflows = self.engine.list_workflows
         self.list_jobs = self.engine.list_jobs
         self.inspect = self.engine.inspect
-        self.events = self.engine.events
         self.stats = self.engine.stats
         self.resolve_job_diff = self.engine.resolve_job_diff
         self.review_wait = self.engine.review_wait
@@ -454,12 +453,22 @@ class Supervisor:
         """Configured Agent Layer executable override for this supervisor, if any."""
         return self._agent_layer_executable
 
-    def events_after(self, *, after_id: int, limit: int) -> list[tuple[int, RunEvent]]:
-        """Read validated events with their global SSE cursors."""
-        events = []
+    def job_event_payloads(
+        self, job_id: UUID, *, after_seq: int = 0, limit: int | None = None
+    ) -> list[str]:
+        """Return persisted event JSON payloads for `job_id` as stored for HTTP replay."""
+        self.store.get_job(job_id)
+        return [
+            row.payload_json
+            for row in self.store.list_job_events(job_id, after_seq=after_seq, limit=limit)
+        ]
+
+    def events_after(self, *, after_id: int, limit: int) -> list[tuple[int, str, str]]:
+        """Return persisted `(event_id, event_type, payload_json)` rows for SSE replay."""
+        events: list[tuple[int, str, str]] = []
         for row in self.store.list_events_after(after_id=after_id, limit=limit):
             assert row.id is not None
-            events.append((row.id, parse_run_event(row.payload_json)))
+            events.append((row.id, row.type, row.payload_json))
         return events
 
     def job_artifacts_dir(self, job_id: UUID) -> Path:
@@ -472,7 +481,6 @@ class Supervisor:
         self.store.append_event(
             job_id, JobWarningEvent, code=code, message=message, details=details
         )
-        self._sync_events_and_notify()
 
     def active_engine_versions(self) -> set[str]:
         """Return pinned `engine_version` strings across all non-ended jobs."""

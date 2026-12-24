@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Collection, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import lru_cache
@@ -37,7 +37,7 @@ from sqlmodel import Field, Session, col, create_engine, or_, select, update
 from sqlmodel.sql.expression import SelectOfScalar
 from sqlmodel.sql.sqltypes import AutoString
 
-from castle_steward_engine.db import StoreBase, utc_now
+from castle_steward_engine.db import StoreBase, all_metadata, utc_now
 from castle_steward_engine.errors import (
     EngineError,
     JobNotFoundError,
@@ -80,6 +80,7 @@ SQLITE_PRAGMAS: tuple[str, ...] = (
     "PRAGMA foreign_keys=ON",
 )
 
+# Shared SQLModel metadata; use `db.all_metadata()` when reflecting every engine table.
 METADATA = StoreBase.metadata
 
 # Stay below SQLite's default 999 host-parameter limit when batching IN (...) queries.
@@ -331,7 +332,7 @@ class RunningTransition:
 def include_name(name: str | None, type_: str, parent_names: Mapping[Any, str | None]) -> bool:
     """Filter Alembic reflection strictly to engine-owned tables (ignoring LangGraph tables)."""
     del parent_names
-    return type_ != "table" or name in METADATA.tables
+    return type_ != "table" or name in all_metadata().tables
 
 
 def _migrations_dir() -> Path:
@@ -774,15 +775,16 @@ class Store:
             # Locks can change the phase, so count only matches toward the requested page.
             running = phase in (Phase.RUNNING, Phase.PAUSING)
             page = []
-            for row in session.exec(stmt.execution_options(yield_per=100)):
-                if self.is_running(row.job_id) != running:
-                    continue
-                if offset:
-                    offset -= 1
-                    continue
-                page.append((row, phase))
-                if len(page) == limit:
-                    break
+            with closing(session.exec(stmt.execution_options(yield_per=100))) as result:
+                for row in result:
+                    if self.is_running(row.job_id) != running:
+                        continue
+                    if offset:
+                        offset -= 1
+                        continue
+                    page.append((row, phase))
+                    if len(page) == limit:
+                        break
             return page
 
         if limit is not None:
@@ -1032,13 +1034,18 @@ class Store:
     ) -> dict[UUID, list[str]]:
         """Batch event payloads by job, preserving each job's sequence order."""
         result: dict[UUID, list[str]] = {}
-        if not types:
+        type_filter = tuple(dict.fromkeys(types))
+        if not type_filter:
             return result
+        batch_size = max(1, _SQLITE_IN_BATCH - len(type_filter))
         with self._read_session() as session:
-            for batch in batched(dict.fromkeys(job_ids), _SQLITE_IN_BATCH, strict=False):
+            for batch in batched(dict.fromkeys(job_ids), batch_size, strict=False):
                 stmt = (
                     select(EventRecord.job_id, EventRecord.payload_json)
-                    .where(col(EventRecord.job_id).in_(batch), col(EventRecord.type).in_(types))
+                    .where(
+                        col(EventRecord.job_id).in_(batch),
+                        col(EventRecord.type).in_(type_filter),
+                    )
                     .order_by(col(EventRecord.job_id), col(EventRecord.seq))
                 )
                 for job_id, payload in session.exec(stmt):

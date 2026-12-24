@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 from datetime import UTC, datetime
 
 from sqlalchemy.orm import registry
@@ -21,6 +22,13 @@ class StoreBase(
     registry=registry(metadata=MetaData(naming_convention=_NAMING_CONVENTION)),
 ):
     pass
+
+
+def all_metadata() -> MetaData:
+    """Import all engine ORM table modules and return the complete `engine.db` MetaData."""
+    importlib.import_module("castle_steward_engine.devices")
+    importlib.import_module("castle_steward_engine.store")
+    return StoreBase.metadata
 
 
 def utc_now() -> str:
