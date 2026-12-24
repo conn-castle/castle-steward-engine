@@ -10,9 +10,12 @@ import sys
 import threading
 from collections.abc import Callable, Mapping
 from contextlib import suppress
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
 from uuid import UUID
+
+from pydantic import JsonValue
 
 from castle_steward_engine.agent_layer import AgentLayer, AgentLayerClient
 from castle_steward_engine.engine import Engine
@@ -23,18 +26,21 @@ from castle_steward_engine.errors import (
     JobBusyError,
     SupervisorBusyError,
 )
-from castle_steward_engine.events import JobFailedEvent
+from castle_steward_engine.events import JobFailedEvent, JobWarningEvent, RunEvent, StoredEvent
 from castle_steward_engine.fsutil import LOCK_FILE_MODE
 from castle_steward_engine.job_dir import JobDir
+from castle_steward_engine.stats import JobStats
 from castle_steward_engine.status import (
     DesiredState,
     JobStatus,
+    JobSummary,
+    OpenWait,
     Phase,
     parse_checkpoint_summary,
 )
 from castle_steward_engine.store import JobRecord, Store
 from castle_steward_engine.version import engine_version, version_python
-from castle_steward_engine.waits import WaitReply
+from castle_steward_engine.waits import CodeDiff, Wait, WaitReply
 from castle_steward_engine.workflow import Workflow
 
 logger = logging.getLogger(__name__)
@@ -426,9 +432,112 @@ class Supervisor:
         return self.engine.inspect(job_id)
 
     @property
+    def reviews_dir(self) -> Path:
+        """Canonical directory for review bridge session state."""
+        return JobDir(self.state_dir).reviews_dir
+
+    @property
     def agent_layer_executable(self) -> str | None:
         """Configured Agent Layer executable override for this supervisor, if any."""
         return self._agent_layer_executable
+
+    def list_workflows(self) -> list[Workflow]:
+        return self.engine.list_workflows()
+
+    def list_jobs(
+        self,
+        *,
+        phase: Phase | None = None,
+        group: str | None = None,
+        workflow: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[JobSummary]:
+        return self.engine.list_jobs(
+            phase=phase,
+            group=group,
+            workflow=workflow,
+            since=since,
+            until=until,
+            limit=limit,
+            offset=offset,
+        )
+
+    def inspect(self, job_id: UUID) -> JobStatus:
+        return self.engine.inspect(job_id)
+
+    def events(
+        self,
+        job_id: UUID,
+        *,
+        after_seq: int = 0,
+        limit: int | None = None,
+    ) -> list[RunEvent]:
+        return self.engine.events(job_id, after_seq=after_seq, limit=limit)
+
+    def events_after(self, *, after_id: int = 0, limit: int = 500) -> list[StoredEvent]:
+        return self.engine.events_after(after_id=after_id, limit=limit)
+
+    def latest_event_id(self) -> int:
+        return self.engine.latest_event_id()
+
+    def list_open_waits(
+        self, *, group: str | None = None, workflow: str | None = None
+    ) -> list[OpenWait]:
+        return self.engine.list_open_waits(group=group, workflow=workflow)
+
+    def stats(
+        self,
+        *,
+        group: str | None = None,
+        workflow: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+    ) -> list[JobStats]:
+        return self.engine.stats(group=group, workflow=workflow, since=since, until=until)
+
+    def resolve_job_diff(self, job_id: UUID) -> CodeDiff | None:
+        return self.engine.resolve_job_diff(job_id)
+
+    def job_artifacts_dir(self, job_id: UUID) -> Path:
+        return self.engine.job_artifacts_dir(job_id)
+
+    def get_pending_wait(self, job_id: UUID, wait_id: str, *, allow_failed: bool = False) -> Wait:
+        return self.engine.get_pending_wait(job_id, wait_id, allow_failed=allow_failed)
+
+    def is_wait_pending(self, job_id: UUID, wait_id: str, *, allow_failed: bool = False) -> bool:
+        return self.engine.is_wait_pending(job_id, wait_id, allow_failed=allow_failed)
+
+    def record_warning(
+        self,
+        job_id: UUID,
+        *,
+        code: str,
+        message: str,
+        node: str | None = None,
+        provider: str | None = None,
+        details: dict[str, JsonValue] | None = None,
+    ) -> JobWarningEvent:
+        event = self.engine.record_warning(
+            job_id,
+            code=code,
+            message=message,
+            node=node,
+            provider=provider,
+            details=details,
+        )
+        self._sync_events_and_notify()
+        return event
+
+    def active_engine_versions(self) -> set[str]:
+        """Return pinned `engine_version` strings across all non-ended jobs."""
+        return {
+            job.engine_version
+            for job in self.store.list_active_jobs()
+            if job.engine_version is not None
+        }
 
     @property
     def running_version(self) -> str:

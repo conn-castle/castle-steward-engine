@@ -22,6 +22,7 @@ from castle_steward_engine.agent_layer import (
     DispatchResult,
     resolve_turn_usage,
 )
+from castle_steward_engine.db import utc_now
 from castle_steward_engine.errors import (
     AgentLayerError,
     EngineError,
@@ -50,7 +51,7 @@ from castle_steward_engine.status import (
     DrainReason,
     TurnStatus,
 )
-from castle_steward_engine.store import JobRecord, SessionRecord, Store, TurnRecord, utc_now
+from castle_steward_engine.store import JobRecord, SessionRecord, Store, TurnRecord
 from castle_steward_engine.workflow import AgentNode, NodeSummary, SandboxMode, Turn, Workflow
 
 logger = logging.getLogger(__name__)

@@ -23,6 +23,8 @@ from sqlalchemy.engine import URL
 
 from castle_steward_engine import (
     AgentSpec,
+    DuplicateDeviceError,
+    EngineError,
     Evaluation,
     JobNotFoundError,
     JobStateError,
@@ -30,23 +32,25 @@ from castle_steward_engine import (
     SchemaVersionError,
     waits,
 )
+from castle_steward_engine.db import (
+    SQLITE_BUSY_TIMEOUT_SECONDS,
+    all_metadata,
+    create_sqlite_engine,
+    include_name,
+)
+from castle_steward_engine.devices import DeviceStore
 from castle_steward_engine.engine import open_checkpointer_conn
+from castle_steward_engine.errors import InvalidDeviceError
 from castle_steward_engine.events import (
     AgentWaitOpenedEvent,
     JobEvent,
+    JobWarningEvent,
     ReplyRecordedEvent,
     WaitOpenedEvent,
     parse_run_event,
 )
 from castle_steward_engine.status import DesiredState, TurnStatus, parse_checkpoint_summary
-from castle_steward_engine.store import (
-    METADATA,
-    SQLITE_BUSY_TIMEOUT_SECONDS,
-    Store,
-    TurnRecord,
-    create_sqlite_engine,
-    include_name,
-)
+from castle_steward_engine.store import Store, TurnRecord
 from castle_steward_engine.version import SCHEMA_EPOCH
 from castle_steward_engine.waits import (
     CodeReviewWait,
@@ -80,9 +84,11 @@ def test_alembic_metadata_parity_ignores_langgraph_tables(tmp_path: Path) -> Non
         finally:
             cp_conn.close()
 
+        metadata = all_metadata()
+        assert "devices" in metadata.tables
         with store._read_engine.connect() as conn:
             ctx = MigrationContext.configure(conn, opts={"include_name": include_name})
-            assert compare_metadata(ctx, METADATA) == []
+            assert compare_metadata(ctx, metadata) == []
     finally:
         store.close()
 
@@ -325,11 +331,27 @@ def test_store_reads_do_not_block_and_errors_are_typed(tmp_path: Path) -> None:
             )
         with pytest.raises(JobNotFoundError):
             store.set_last_error(missing, "boom")
-        with pytest.raises(LookupError):
+        with pytest.raises(EngineError, match="Unknown session"):
             store.update_session_handle_and_create_turn(missing, "lead", "h2", orphan_turn)
         assert store.get_latest_turn(missing, "k:0") is None
-        with pytest.raises(LookupError):
+        with pytest.raises(EngineError, match="Unknown turn"):
             store.mark_turn_failed(missing, "k:0", 1)
+        with pytest.raises(EngineError, match="Unknown turn"):
+            store.claim_turn_for_launch(jid, "k:0", 1, cancel_if_inactive=False)
+        with pytest.raises(EngineError, match="Unknown turn"):
+            store.mark_turn_running(jid, "k:0", 1, al_handle="h1", al_invocation_id="inv1")
+
+        # DeviceStore manages devices independently of Store against the same engine.db.
+        with DeviceStore(store.db_path) as devices:
+            with pytest.raises(InvalidDeviceError):
+                devices.add_device("   ", "https://peer.example.ts.net")
+            added = devices.add_device("Peer", "HTTPS://Peer.Example.TS.NET:443/")
+            assert added.url == "https://peer.example.ts.net"
+            assert [d.device_id for d in devices.list_devices()] == [added.device_id]
+            with pytest.raises(DuplicateDeviceError):
+                devices.add_device("Dup", "https://peer.example.ts.net")
+            assert devices.remove_device(added.device_id) is True
+            assert devices.remove_device(added.device_id) is False
     finally:
         store.close()
 
@@ -369,6 +391,90 @@ def test_store_lists_jobs_and_sequences_events(tmp_path: Path) -> None:
             (2, j2, 1),
             (3, j1, 2),
         ]
+        assert store.list_events_for_jobs([]) == {}
+        assert store.list_events_for_jobs([j1], types=()) == {}
+        grouped = store.list_events_for_jobs([j1, j2, j1], types=("job_started", "job_waiting"))
+        assert [row.seq for row in grouped[j1]] == [1, 2]
+        assert j2 not in grouped
+    finally:
+        store.close()
+
+
+def test_list_jobs_covers_all_phases_and_scopes_aggregations(tmp_path: Path) -> None:
+    store = Store(tmp_path)
+    try:
+        q_wait = QuestionsWait(questions=(Question(prompt="ok?"),)).model_dump_json()
+        by_phase: dict[Phase, Any] = {}
+        for phase in Phase:
+            jid = uuid4()
+            store.create_job(jid, workflow="demo", input_json="{}", group="g")
+            by_phase[phase] = jid
+            store.append_event(jid, JobWarningEvent, code="w", message="warn")
+
+        store.mark_ended(by_phase[Phase.COMPLETED])
+        store.transition_desired_state(
+            by_phase[Phase.ABANDONED], DesiredState.ABANDONED, allowed_from=(DesiredState.ACTIVE,)
+        )
+        store.mark_ended(
+            by_phase[Phase.ABANDONED], expected_desired_states=(DesiredState.ABANDONED,)
+        )
+        store.transition_desired_state(
+            by_phase[Phase.ABANDONING], DesiredState.ABANDONED, allowed_from=(DesiredState.ACTIVE,)
+        )
+        store.transition_desired_state(
+            by_phase[Phase.PAUSING], DesiredState.PAUSED, allowed_from=(DesiredState.ACTIVE,)
+        )
+        store.transition_desired_state(
+            by_phase[Phase.PAUSED], DesiredState.PAUSED, allowed_from=(DesiredState.ACTIVE,)
+        )
+        store.set_last_error(by_phase[Phase.FAILED], "boom")
+        store.record_wait(
+            job_id=by_phase[Phase.WAITING],
+            wait_id="w1",
+            node="ask",
+            task_id="t1",
+            ordinal=0,
+            wait_json=q_wait,
+        )
+
+        queries: list[str] = []
+
+        def _capture(_c: Any, _cur: Any, stmt: str, *_a: Any) -> None:
+            queries.append(stmt)
+
+        sa.event.listen(store._engine, "before_cursor_execute", _capture)
+        try:
+            with (
+                store.job_lock(by_phase[Phase.RUNNING]),
+                store.job_lock(by_phase[Phase.PAUSING]),
+            ):
+                for phase, expected_id in by_phase.items():
+                    got = store.list_jobs(phase=phase)
+                    assert [(j.job_id, j.phase, j.warning_count) for j in got] == [
+                        (expected_id, phase, 1)
+                    ]
+
+                all_jobs = store.list_jobs()
+                assert len(all_jobs) == len(Phase)
+                assert [j.job_id for j in store.list_jobs(offset=2)] == [
+                    j.job_id for j in all_jobs[2:]
+                ]
+
+                # Scoped page query must push LIMIT to SQL and filter aggregations with IN (...).
+                queries.clear()
+                assert len(store.list_jobs(limit=2, offset=1)) == 2
+                assert any("LIMIT" in q and "OFFSET" in q for q in queries)
+                for table in ("FROM events", "FROM turns", "FROM waits"):
+                    for q in queries:
+                        if table in q:
+                            assert "IN (" in q, q
+
+                # Empty result must return after the single jobs query with zero aggregation scans.
+                queries.clear()
+                assert store.list_jobs(workflow="nonexistent") == []
+                assert len(queries) == 1
+        finally:
+            sa.event.remove(store._engine, "before_cursor_execute", _capture)
     finally:
         store.close()
 

@@ -338,6 +338,13 @@ def _dispatch_engine_command(engine: Engine, args: argparse.Namespace) -> tuple[
     if args.command == "events":
         events = engine.events(UUID(args.job_id), after_seq=args.after_seq, limit=args.limit)
         return json.dumps([event.model_dump(mode="json") for event in events], indent=2), 0
+    if args.command == "jobs":
+        jobs = engine.list_jobs(
+            phase=Phase(args.phase) if args.phase is not None else None,
+            group=args.group,
+            workflow=args.workflow,
+        )
+        return json.dumps([job.model_dump(mode="json") for job in jobs], indent=2), 0
     if args.command == "check":
         result = engine.check_active_jobs()
         return result.model_dump_json(indent=2), 0 if result.ok else 1
@@ -361,21 +368,8 @@ def _run_command(args: argparse.Namespace) -> tuple[str, int]:
     state_dir = args.state_dir or settings.state_dir or default_state_dir()
     db_exists = JobDir(state_dir).db_path.is_file()
 
-    if args.command == "jobs":
-        if not db_exists:
-            return "[]", 0
-        from castle_steward_engine.store import Store
-
-        store = Store(state_dir, create=False)
-        try:
-            jobs = store.list_jobs(
-                phase=Phase(args.phase) if args.phase is not None else None,
-                group=args.group,
-                workflow=args.workflow,
-            )
-            return json.dumps([job.model_dump(mode="json") for job in jobs], indent=2), 0
-        finally:
-            store.close()
+    if args.command == "jobs" and not db_exists:
+        return "[]", 0
 
     if args.command == "check" and not db_exists:
         return CheckResult(ok=True, checked=0, issues=[]).model_dump_json(indent=2), 0

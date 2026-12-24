@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 import pytest
+import sqlalchemy as sa
 
 from castle_steward_coding import github as coding_github
-from castle_steward_engine import JobSummary, Phase, RunEvent
-from castle_steward_engine.events import parse_run_event
+from castle_steward_engine import AgentSpec, Engine, Evaluation, JobSummary, Phase, RunEvent
+from castle_steward_engine.events import JobEvent, parse_run_event
 from castle_steward_engine.stats import derive_job_stats
-from castle_steward_engine.status import DesiredState
+from castle_steward_engine.status import CheckpointSummary, DesiredState
 from castle_steward_engine.store import Store
 from tests.conftest import commit, git, init_repo
 
@@ -195,3 +197,57 @@ def test_store_rejects_naive_bounds_and_diff_stats_counts_binary_files(
     assert coding_github.diff_stats(repo, base, head) == coding_github.DiffStats(
         files=2, added=2, deleted=0
     )
+
+
+def test_engine_stats_batches_queries_without_n_plus_one(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    rating = Evaluation(
+        kind="pr_retrospective",
+        rubric_version=1,
+        rater="r1",
+        agent=AgentSpec(agent="codex", model="m1"),
+        scores={"value": 9},
+        summary="Good.",
+    )
+    with Engine(state_dir=tmp_path / "st", workflows={}) as engine:
+        job_ids = [uuid4() for _ in range(15)]
+        for idx, jid in enumerate(job_ids):
+            engine.store.create_job(jid, workflow="demo", input_json="{}", group="grp")
+            engine.store.append_event(jid, JobEvent, type="job_started")
+            engine.store.append_event(jid, JobEvent, type="job_completed")
+            engine.store.mark_ended(jid)
+            engine.store.save_checkpoint_summary(
+                jid, CheckpointSummary(workflow_stats={"rounds": idx})
+            )
+            engine.store.sync_evaluations(jid, [rating])
+        # Corrupt one summary to verify graceful fallback without failing the whole query.
+        with engine.store._engine.begin() as conn:
+            conn.exec_driver_sql(
+                "UPDATE jobs SET checkpoint_summary_json = '{bad' WHERE job_id = ?",
+                (job_ids[0].hex,),
+            )
+
+        queries: list[str] = []
+
+        def _capture(_c: Any, _cur: Any, stmt: str, *_a: Any) -> None:
+            queries.append(stmt)
+
+        sa.event.listen(engine.store._engine, "before_cursor_execute", _capture)
+        try:
+            with caplog.at_level(logging.WARNING, logger="castle_steward_engine.engine"):
+                rows = engine.stats(group="grp")
+            assert len(rows) == 15
+            # Constant batched queries (jobs, warnings, costs, evaluations, events) — no N+1.
+            assert len(queries) <= 6, f"Expected batched queries, got {len(queries)}: {queries}"
+            by_id = {row.job_id: row for row in rows}
+            assert by_id[job_ids[0]].workflow_stats is None
+            assert by_id[job_ids[1]].workflow_stats == {"rounds": 1}
+            assert len(by_id[job_ids[1]].evaluations) == 1
+            assert "workflow stats unavailable" in caplog.text
+
+            queries.clear()
+            assert engine.stats(group="missing") == []
+            assert len(queries) == 1
+        finally:
+            sa.event.remove(engine.store._engine, "before_cursor_execute", _capture)
