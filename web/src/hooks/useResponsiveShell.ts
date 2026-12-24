@@ -14,12 +14,10 @@ function queryNarrowViewport(): boolean {
 
 export function useResponsiveShell({
   modalOpen,
-  statsOpen,
   onEscape,
   onVisible,
 }: {
   modalOpen: boolean;
-  statsOpen: boolean;
   onEscape: () => void;
   onVisible: () => void;
 }) {
@@ -33,6 +31,7 @@ export function useResponsiveShell({
   const [isNarrowViewport, setIsNarrowViewport] = useState<boolean>(queryNarrowViewport);
   const [railPinned, setRailPinned] = useState(() => readPreference("stew.railPinned") !== "0");
   const [showMobileDetail, setShowMobileDetail] = useState(false);
+  const [statsOpen, setStatsOpen] = useState(false);
   // formatAge reads the current time on render, even when no job events arrive.
   const [, refreshAges] = useReducer((tick: number) => tick + 1, 0);
 
@@ -181,6 +180,8 @@ export function useResponsiveShell({
     isNarrowViewport,
     showMobileDetail,
     setShowMobileDetail,
+    statsOpen,
+    setStatsOpen,
     toggleNav,
     navToggleLabel,
     menuBtnRef,

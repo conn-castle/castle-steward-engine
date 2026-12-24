@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { safeHref } from "../api";
 import {
   buildTimelineItems,
@@ -132,70 +132,65 @@ function WarningRow({ warnings }: { warnings: JobWarningEvent[] }) {
   );
 }
 
-type ReviewReplyCommentsProps =
-  | { kind: "code_review"; comments: CodeComment[] }
-  | { kind: "html_review"; comments: HtmlComment[] };
-
-function ReviewReplyComments(props: ReviewReplyCommentsProps) {
-  const { comments } = props;
+function ReviewReplyComments({
+  comments,
+  kind,
+}: {
+  comments: CodeComment[] | HtmlComment[];
+  kind: "code_review" | "html_review";
+}) {
   if (comments.length === 0) return null;
-  const renderComment = (idx: number, body: string, quote: string | undefined, head: ReactNode) => (
-    <div key={idx} className="reply-comment">
-      {head}
-      {quote && <pre className="reply-comment-quote">{quote}</pre>}
-      <Markdown text={body} className="reply-comment-body" />
-    </div>
-  );
   const list = (
     <div className="reply-comments">
-      {props.kind === "code_review"
-        ? props.comments.map((c, idx) =>
-            renderComment(
-              idx,
-              c.body,
-              c.selected_text?.trim(),
+      {comments.map((comment, idx) => {
+        if (kind === "code_review") {
+          const c = comment as CodeComment;
+          const quote = c.selected_text?.trim();
+          return (
+            <div key={idx} className="reply-comment">
               <div className="reply-comment-head">
                 <span className="reply-comment-loc">{formatCodeCommentLocation(c)}</span>
-              </div>,
-            ),
-          )
-        : props.comments.map((c, idx) => {
-            const urlHref = c.page_url ? safeHref(c.page_url) : null;
-            const hasAnchors = Boolean(
-              c.selector?.trim() ||
-                c.page_url?.trim() ||
-                (c.iframe_path && c.iframe_path.length > 0),
-            );
-            return renderComment(
-              idx,
-              c.body,
-              c.selected_text?.trim(),
-              hasAnchors && (
-                <div className="reply-comment-head">
-                  {c.selector?.trim() && (
-                    <span className="reply-comment-loc">{c.selector.trim()}</span>
-                  )}
-                  {c.page_url?.trim() &&
-                    (urlHref ? (
-                      <a
-                        className="reply-comment-loc ext-link"
-                        href={urlHref}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                      >
-                        <span>{c.page_url.trim()}</span>
-                        <ExtLinkIcon />
-                      </a>
-                    ) : (
-                      <span className="reply-comment-loc">{c.page_url.trim()}</span>
-                    ))}
-                  {c.iframe_path && c.iframe_path.length > 0 && (
-                    <span className="reply-comment-loc">iframe: {c.iframe_path.join(" > ")}</span>
-                  )}
-                </div>
-              ),
-            );
-          })}
+              </div>
+              {quote && <pre className="reply-comment-quote">{quote}</pre>}
+              <Markdown text={c.body} className="reply-comment-body" />
+            </div>
+          );
+        }
+        const c = comment as HtmlComment;
+        const urlHref = c.page_url ? safeHref(c.page_url) : null;
+        const quote = c.selected_text?.trim();
+        const hasAnchors = Boolean(
+          c.selector?.trim() || c.page_url?.trim() || (c.iframe_path && c.iframe_path.length > 0),
+        );
+        return (
+          <div key={idx} className="reply-comment">
+            {hasAnchors && (
+              <div className="reply-comment-head">
+                {c.selector?.trim() && <span className="reply-comment-loc">{c.selector.trim()}</span>}
+                {c.page_url?.trim() &&
+                  (urlHref ? (
+                    <a
+                      className="reply-comment-loc ext-link"
+                      href={urlHref}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      <span>{c.page_url.trim()}</span>
+                      <ExtLinkIcon />
+                    </a>
+                  ) : (
+                    <span className="reply-comment-loc">{c.page_url.trim()}</span>
+                  ))}
+                {c.iframe_path && c.iframe_path.length > 0 && (
+                  <span className="reply-comment-loc">iframe: {c.iframe_path.join(" > ")}</span>
+                )}
+              </div>
+            )}
+            {quote && <pre className="reply-comment-quote">{quote}</pre>}
+            <Markdown text={c.body} className="reply-comment-body" />
+          </div>
+        );
+      })}
     </div>
   );
   if (comments.length <= 3) return list;
@@ -638,11 +633,8 @@ function TimelineRow({
                   r.comments.length > 0 &&
                   ` · ${r.comments.length} comment${r.comments.length === 1 ? "" : "s"}`}
                 {r.summary && <Markdown text={r.summary} className="bubble-detail" />}
-                {r.type === "code_review" && r.comments && r.comments.length > 0 && (
-                  <ReviewReplyComments comments={r.comments} kind="code_review" />
-                )}
-                {r.type === "html_review" && r.comments && r.comments.length > 0 && (
-                  <ReviewReplyComments comments={r.comments} kind="html_review" />
+                {r.comments && r.comments.length > 0 && (
+                  <ReviewReplyComments comments={r.comments} kind={r.type} />
                 )}
               </>
             )}

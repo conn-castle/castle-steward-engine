@@ -2,13 +2,13 @@ import { type RefObject, useEffect, useRef, useState } from "react";
 import {
   type ApiError,
   controlJob,
+  fetchAllJobEvents,
   fetchJobDetail,
-  fetchJobEvents,
   mergeEvents,
   openJobDiff,
   replyToWait,
 } from "../api";
-import { getReplyableWaits, jobHash, TERMINAL } from "../format";
+import { errorText, getReplyableWaits, jobHash, TERMINAL } from "../format";
 import type { JobStatus, ReplyRequest, RunEvent } from "../types";
 import {
   type DeviceInfo,
@@ -18,13 +18,8 @@ import {
   type ViewFilterState,
   type WaitDraft,
 } from "../view-types";
-import {
-  buildOldestWaitMap,
-  buildVisiblePool,
-  type DeviceSyncListener,
-  type EventsReloadMode,
-  filterAndSortJobs,
-} from "./useDevices";
+import { buildOldestWaitMap, buildVisiblePool, filterAndSortJobs, type useDevices } from "./useDevices";
+import type { useResponsiveShell } from "./useResponsiveShell";
 
 export interface SelectionState {
   deviceId: string | null;
@@ -32,8 +27,6 @@ export interface SelectionState {
   job: JobStatus | null;
   events: RunEvent[];
   eventsTruncated: boolean;
-  /** Highest seq loaded contiguously from seq 1, or null until an HTTP load from 0 succeeds. */
-  contiguousEventSeq: number | null;
   selectedWaitId: string | null;
   notFound: NotFoundState | null;
   errorBanner: string | null;
@@ -46,21 +39,11 @@ const INITIAL_SELECTION: SelectionState = {
   job: null,
   events: [],
   eventsTruncated: false,
-  contiguousEventSeq: null,
   selectedWaitId: null,
   notFound: null,
   errorBanner: null,
   dockError: "",
 };
-
-function advanceContiguousSeq(base: number, sortedEvents: RunEvent[]): number {
-  let seq = base;
-  for (const ev of sortedEvents) {
-    if (ev.seq === seq + 1) seq = ev.seq;
-    else if (ev.seq > seq + 1) break;
-  }
-  return seq;
-}
 
 function parseHashSelection(): {
   jobId: string | null;
@@ -86,15 +69,10 @@ function findJobInDevices(
   devices: DeviceInfo[],
   jobId: string,
   preferredDeviceId: string | null,
-): { device: DeviceInfo; jobId: string } | null {
-  if (preferredDeviceId) {
-    const dev = devices.find((d) => d.id === preferredDeviceId);
-    if (dev?.jobs.some((j) => j.job_id === jobId)) return { device: dev, jobId };
-  }
-  for (const dev of devices) {
-    if (dev.jobs.some((j) => j.job_id === jobId)) return { device: dev, jobId };
-  }
-  return null;
+): DeviceInfo | undefined {
+  const hasJob = (dev: DeviceInfo) => dev.jobs.some((j) => j.job_id === jobId);
+  const preferred = devices.find((d) => d.id === preferredDeviceId);
+  return preferred && hasJob(preferred) ? preferred : devices.find(hasJob);
 }
 
 function invalidUuidNotFound(jobId: string, deviceId: string | null): NotFoundState {
@@ -107,20 +85,18 @@ function invalidUuidNotFound(jobId: string, deviceId: string | null): NotFoundSt
   };
 }
 
-export function useJobSelection(opts: {
-  getDevices: () => DeviceInfo[];
-  reserveJobSeq: () => number;
-  applyJobStatus: (deviceId: string, status: JobStatus, reqSeq?: number) => boolean;
-  syncRef: RefObject<DeviceSyncListener | null>;
+// The hook arguments are only used through refs and stable callbacks, so async work may keep
+// calling the ones it captured.
+export function useJobSelection({
+  devices,
+  shell,
+  viewRef,
+  onFallbackScope,
+}: {
+  devices: ReturnType<typeof useDevices>;
+  shell: ReturnType<typeof useResponsiveShell>;
   viewRef: RefObject<ViewFilterState>;
   onFallbackScope: (nextScope: string) => void;
-  onDeviceRemoved: (deviceId: string) => void;
-  onRequestAbandonModal: (deviceId: string, job: JobStatus) => void;
-  onCloseAbandonModal: () => void;
-  onOpenMobileDetail: () => void;
-  onCloseMobileDetail: () => void;
-  onCloseRail: () => void;
-  onCloseStats: () => void;
 }) {
   const [selection, setSelection] = useState<SelectionState>(INITIAL_SELECTION);
   const [drafts, setDrafts] = useState<Record<string, WaitDraft>>({});
@@ -137,105 +113,52 @@ export function useJobSelection(opts: {
     // Only fall back from default empty "attention" scope once during initial boot.
     bootFallbackDone: false,
   });
-  const optsRef = useRef(opts);
-  optsRef.current = opts;
 
-  const commitSelection = (next: SelectionState) => {
-    if (next === selectionRef.current) return;
+  const commit = (next: SelectionState) => {
     selectionRef.current = next;
     setSelection(next);
   };
-
-  const patchSelection = (updater: (curr: SelectionState) => SelectionState) => {
-    commitSelection(updater(selectionRef.current));
+  const patch = (changes: Partial<SelectionState>) => commit({ ...selectionRef.current, ...changes });
+  const isSelected = (deviceId: string, jobId: string) =>
+    selectionRef.current.deviceId === deviceId && selectionRef.current.jobId === jobId;
+  const selectedDevice = () =>
+    devices.getDevices().find((d) => d.id === selectionRef.current.deviceId);
+  const showMobileDetail = () => {
+    if (window.innerWidth <= 860) shell.setShowMobileDetail(true);
   };
 
   const cancelUnlistedLookup = () => {
     asyncRef.current.unlistedSeq += 1;
-    if (asyncRef.current.unlistedInFlight) {
-      asyncRef.current.unlistedInFlight.controller.abort();
-      asyncRef.current.unlistedInFlight = null;
-    }
+    asyncRef.current.unlistedInFlight?.controller.abort();
+    asyncRef.current.unlistedInFlight = null;
   };
 
-  const reloadSelectedEvents = async (
-    dev: DeviceInfo,
-    jobId: string,
-    mode: "incremental" | "full",
-  ) => {
-    const curr = selectionRef.current;
-    const canIncremental =
-      mode === "incremental" &&
-      curr.deviceId === dev.id &&
-      curr.jobId === jobId &&
-      !curr.eventsTruncated &&
-      curr.contiguousEventSeq !== null;
-    const afterSeq = canIncremental ? curr.contiguousEventSeq! : 0;
-    const evRes = await fetchJobEvents(dev.baseUrl, jobId, afterSeq);
-    if (asyncRef.current.disposed) return;
-    if (selectionRef.current.deviceId !== dev.id || selectionRef.current.jobId !== jobId) return;
-    let httpMaxSeq = afterSeq;
-    for (const ev of evRes.events) {
-      if (ev.seq > httpMaxSeq) httpMaxSeq = ev.seq;
-    }
-    patchSelection((prev) => {
-      const merged = mergeEvents(prev.events, evRes.events, jobId);
-      const baseSeq =
-        prev.contiguousEventSeq !== null
-          ? Math.max(prev.contiguousEventSeq, httpMaxSeq)
-          : httpMaxSeq;
-      return {
-        ...prev,
-        events: merged,
-        eventsTruncated: canIncremental ? evRes.truncated || prev.eventsTruncated : evRes.truncated,
-        contiguousEventSeq: advanceContiguousSeq(baseSeq, merged),
-      };
-    });
-  };
-
-  const reloadSelectedEventsSafe = async (dev: DeviceInfo, jobId: string) => {
-    if (selectionRef.current.deviceId !== dev.id || selectionRef.current.jobId !== jobId) return;
-    try {
-      await reloadSelectedEvents(dev, jobId, "incremental");
-    } catch (err) {
-      if (selectionRef.current.deviceId === dev.id && selectionRef.current.jobId === jobId) {
-        patchSelection((s) => ({
-          ...s,
-          errorBanner: err instanceof Error ? err.message : String(err),
-        }));
-      }
-    }
-  };
-
-  const refreshSelectedJob = async (reloadEvents: EventsReloadMode = "none") => {
-    const { deviceId, jobId } = selectionRef.current;
-    const dev = optsRef.current.getDevices().find((d) => d.id === deviceId) || null;
+  const refreshSelectedJob = async (reloadEvents = false) => {
+    const { jobId } = selectionRef.current;
+    const dev = selectedDevice();
     const loadId = ++asyncRef.current.detailLoadSeq;
     if (!dev || !jobId) {
-      commitSelection(INITIAL_SELECTION);
+      patch({ job: null, events: [], eventsTruncated: false });
       return;
     }
-    const reqSeq = optsRef.current.reserveJobSeq();
-    const detailTask = fetchJobDetail(dev.baseUrl, jobId).then((job) => {
-      if (asyncRef.current.disposed) return;
-      if (selectionRef.current.deviceId !== dev.id || selectionRef.current.jobId !== jobId) return;
-      optsRef.current.applyJobStatus(dev.id, job, reqSeq);
-    });
-    const eventsTask =
-      reloadEvents !== "none" ? reloadSelectedEvents(dev, jobId, reloadEvents) : Promise.resolve();
     try {
-      await Promise.all([detailTask, eventsTask]);
+      const [, evRes] = await Promise.all([
+        devices.refreshJob(dev.id, jobId),
+        reloadEvents ? fetchAllJobEvents(dev.baseUrl, jobId) : null,
+      ]);
+      if (evRes && !asyncRef.current.disposed && isSelected(dev.id, jobId)) {
+        patch({
+          events: mergeEvents(selectionRef.current.events, evRes.events, jobId),
+          eventsTruncated: evRes.truncated,
+        });
+      }
     } catch (err) {
       if (
         !asyncRef.current.disposed &&
-        selectionRef.current.deviceId === dev.id &&
-        selectionRef.current.jobId === jobId &&
+        isSelected(dev.id, jobId) &&
         asyncRef.current.detailLoadSeq === loadId
       ) {
-        patchSelection((s) => ({
-          ...s,
-          errorBanner: err instanceof Error ? err.message : String(err),
-        }));
+        patch({ errorBanner: errorText(err) });
       }
     }
   };
@@ -249,13 +172,9 @@ export function useJobSelection(opts: {
     }: { openMobileDetail?: boolean; historyMode?: "push" | "replace" | "none" } = {},
   ) => {
     cancelUnlistedLookup();
-    const sameJob =
-      selectionRef.current.deviceId === deviceId && selectionRef.current.jobId === jobId;
-    commitSelection(
-      sameJob
-        ? selectionRef.current.notFound
-          ? { ...selectionRef.current, notFound: null }
-          : selectionRef.current
+    commit(
+      isSelected(deviceId, jobId)
+        ? { ...selectionRef.current, notFound: null }
         : { ...INITIAL_SELECTION, deviceId, jobId },
     );
     if (historyMode !== "none") {
@@ -266,22 +185,27 @@ export function useJobSelection(opts: {
         else history.replaceState(null, "", target);
       }
     }
-    if (openMobileDetail && window.innerWidth <= 860) optsRef.current.onOpenMobileDetail();
-    optsRef.current.onCloseRail();
-    await refreshSelectedJob(sameJob ? "incremental" : "full");
+    if (openMobileDetail) showMobileDetail();
+    shell.setRailOpen(false);
+    await refreshSelectedJob(true);
   };
 
-  const resolveUnlistedJob = async (
-    hash: { deviceId: string | null; jobId: string },
-    { openMobileDetail = false } = {},
-  ): Promise<boolean> => {
+  const showNotFound = (notFound: NotFoundState) => {
+    commit({ ...INITIAL_SELECTION, notFound });
+    showMobileDetail();
+  };
+
+  const resolveUnlistedJob = async (hash: {
+    deviceId: string | null;
+    jobId: string;
+  }): Promise<boolean> => {
     const lookupKey = `${hash.deviceId || ""}:${hash.jobId}`;
     if (asyncRef.current.unlistedInFlight?.key === lookupKey) return false;
     cancelUnlistedLookup();
     const seq = asyncRef.current.unlistedSeq;
     const controller = new AbortController();
     asyncRef.current.unlistedInFlight = { key: lookupKey, controller };
-    const allDevices = optsRef.current.getDevices();
+    const allDevices = devices.getDevices();
     const preferred = hash.deviceId ? allDevices.find((d) => d.id === hash.deviceId) : null;
     const candidates = preferred
       ? [preferred, ...allDevices.filter((d) => d.id !== preferred.id)]
@@ -305,17 +229,14 @@ export function useJobSelection(opts: {
     if (asyncRef.current.disposed || asyncRef.current.unlistedSeq !== seq) return false;
     const hit = results.find((r) => r.found);
     if (hit) {
-      await selectJob(hit.dev.id, hash.jobId, { openMobileDetail, historyMode: "none" });
+      await selectJob(hit.dev.id, hash.jobId, { historyMode: "none" });
       return true;
     }
     const failed = results.filter((r) => r.status !== 404).map((r) => r.dev.name);
-    const any404 = results.some((r) => r.status === 404);
-    commitSelection({
-      ...INITIAL_SELECTION,
-      notFound: any404
+    showNotFound(
+      results.some((r) => r.status === 404)
         ? {
-            jobId: hash.jobId,
-            deviceId: hash.deviceId,
+            ...hash,
             heading: "Job not found",
             detail:
               failed.length > 0
@@ -324,8 +245,7 @@ export function useJobSelection(opts: {
             retryable: failed.length > 0,
           }
         : {
-            jobId: hash.jobId,
-            deviceId: hash.deviceId,
+            ...hash,
             heading: "Could not load job",
             detail:
               failed.length > 0
@@ -333,42 +253,31 @@ export function useJobSelection(opts: {
                 : "Could not reach any device to check for this job.",
             retryable: true,
           },
-    });
-    if (window.innerWidth <= 860) optsRef.current.onOpenMobileDetail();
+    );
     return false;
   };
 
   const maybeAutoSelect = async (): Promise<boolean> => {
     if (selectionRef.current.jobId || selectionRef.current.notFound) return false;
-    const currentDevices = optsRef.current.getDevices();
+    const currentDevices = devices.getDevices();
     const hash = parseHashSelection();
     if (hash.invalidJobId) {
       cancelUnlistedLookup();
-      commitSelection({
-        ...INITIAL_SELECTION,
-        notFound: invalidUuidNotFound(hash.invalidJobId, hash.deviceId),
-      });
-      if (window.innerWidth <= 860) optsRef.current.onOpenMobileDetail();
+      showNotFound(invalidUuidNotFound(hash.invalidJobId, hash.deviceId));
       return false;
     }
     if (hash.jobId) {
       const match = findJobInDevices(currentDevices, hash.jobId, hash.deviceId);
       if (match) {
-        await selectJob(match.device.id, match.jobId, {
-          openMobileDetail: window.innerWidth <= 860,
-          historyMode: "none",
-        });
+        await selectJob(match.id, hash.jobId, { historyMode: "none" });
         return true;
       }
       if (currentDevices.some((d) => !d.loaded)) return false;
-      return resolveUnlistedJob(
-        { deviceId: hash.deviceId, jobId: hash.jobId },
-        { openMobileDetail: window.innerWidth <= 860 },
-      );
+      return resolveUnlistedJob({ deviceId: hash.deviceId, jobId: hash.jobId });
     }
 
     const allLoaded = currentDevices.every((d) => d.loaded);
-    const view = optsRef.current.viewRef.current;
+    const view = viewRef.current;
     const pool = buildVisiblePool(currentDevices, view.deviceFilter);
     const waitMap = buildOldestWaitMap(currentDevices, view.deviceFilter);
     let currentScope = view.scope;
@@ -377,7 +286,7 @@ export function useJobSelection(opts: {
       asyncRef.current.bootFallbackDone = true;
       if (visible.length === 0 && currentScope === "attention" && pool.length > 0) {
         currentScope = pool.some((j) => !TERMINAL.has(j.phase)) ? "active" : "history";
-        optsRef.current.onFallbackScope(currentScope);
+        onFallbackScope(currentScope);
         visible = filterAndSortJobs(pool, waitMap, currentScope, view.groupTab, view.sortBy);
       }
     }
@@ -401,7 +310,7 @@ export function useJobSelection(opts: {
   const clearSelection = () => {
     asyncRef.current.detailLoadSeq += 1;
     cancelUnlistedLookup();
-    commitSelection(INITIAL_SELECTION);
+    commit(INITIAL_SELECTION);
     const cleanUrl = window.location.pathname + window.location.search;
     if (window.location.hash) history.replaceState(null, "", cleanUrl);
   };
@@ -411,151 +320,81 @@ export function useJobSelection(opts: {
     nextGroupTab: GroupTab,
     nextDeviceFilter: string | null,
   ) => {
-    const devices = optsRef.current.getDevices();
+    const currentDevices = devices.getDevices();
     const nextVisible = filterAndSortJobs(
-      buildVisiblePool(devices, nextDeviceFilter),
-      buildOldestWaitMap(devices, nextDeviceFilter),
+      buildVisiblePool(currentDevices, nextDeviceFilter),
+      buildOldestWaitMap(currentDevices, nextDeviceFilter),
       nextScope,
       nextGroupTab,
-      optsRef.current.viewRef.current.sortBy,
+      viewRef.current.sortBy,
     );
-    const { deviceId: currDev, jobId: currJob } = selectionRef.current;
-    if (
-      currDev !== null &&
-      currJob !== null &&
-      nextVisible.some((j) => j._device.id === currDev && j.job_id === currJob)
-    ) {
-      return;
-    }
+    if (nextVisible.some((j) => isSelected(j._device.id, j.job_id))) return;
     clearSelection();
     if (nextVisible.length > 0 && window.innerWidth > 860) {
-      void selectJob(nextVisible[0]._device.id, nextVisible[0].job_id, {
-        openMobileDetail: false,
-        historyMode: "replace",
-      });
+      void selectJob(nextVisible[0]._device.id, nextVisible[0].job_id, { openMobileDetail: false });
     }
   };
 
   const onHashChangeRef = useRef<() => void>(() => {});
   onHashChangeRef.current = () => {
-    optsRef.current.onCloseStats();
+    shell.setStatsOpen(false);
     cancelUnlistedLookup();
     const hash = parseHashSelection();
     if (hash.invalidJobId) {
-      commitSelection({
-        ...INITIAL_SELECTION,
-        notFound: invalidUuidNotFound(hash.invalidJobId, hash.deviceId),
-      });
-      if (window.innerWidth <= 860) optsRef.current.onOpenMobileDetail();
+      showNotFound(invalidUuidNotFound(hash.invalidJobId, hash.deviceId));
       return;
     }
     if (!hash.jobId) {
-      patchSelection((s) => (s.notFound ? { ...s, notFound: null } : s));
-      optsRef.current.onCloseMobileDetail();
+      patch({ notFound: null });
+      shell.setShowMobileDetail(false);
       return;
     }
-    const currentDevices = optsRef.current.getDevices();
+    const currentDevices = devices.getDevices();
     if (currentDevices.length === 0) return;
-    const targetDeviceId = hash.deviceId || "local";
     if (
       selectionRef.current.jobId === hash.jobId &&
-      (!hash.deviceId || selectionRef.current.deviceId === targetDeviceId)
+      (!hash.deviceId || selectionRef.current.deviceId === hash.deviceId)
     ) {
-      if (window.innerWidth <= 860) optsRef.current.onOpenMobileDetail();
+      showMobileDetail();
       return;
     }
     const match = findJobInDevices(currentDevices, hash.jobId, hash.deviceId);
-    if (match) {
-      void selectJob(match.device.id, match.jobId, {
-        openMobileDetail: window.innerWidth <= 860,
-        historyMode: "none",
-      });
-    } else {
-      void resolveUnlistedJob(
-        { deviceId: hash.deviceId, jobId: hash.jobId },
-        { openMobileDetail: window.innerWidth <= 860 },
-      );
-    }
+    if (match) void selectJob(match.id, hash.jobId, { historyMode: "none" });
+    else void resolveUnlistedJob({ deviceId: hash.deviceId, jobId: hash.jobId });
   };
 
-  // Wire live device sync callbacks into useDevices.
-  opts.syncRef.current = {
-    getSelected: () => ({
-      deviceId: selectionRef.current.deviceId,
-      jobId: selectionRef.current.jobId,
-    }),
-    onSseEvent: (deviceId, ev) => {
-      if (selectionRef.current.deviceId !== deviceId || selectionRef.current.jobId !== ev.job_id) {
-        return;
-      }
-      patchSelection((s) => {
-        if (s.events.some((x) => x.seq === ev.seq)) return s;
-        const events = [...s.events, ev].sort((a, b) => a.seq - b.seq);
-        const contiguousEventSeq =
-          s.contiguousEventSeq !== null ? advanceContiguousSeq(s.contiguousEventSeq, events) : null;
-        return { ...s, events, contiguousEventSeq };
+  devices.listenerRef.current = {
+    onEvent: (deviceId, ev) => {
+      const { events } = selectionRef.current;
+      if (!isSelected(deviceId, ev.job_id) || events.some((x) => x.seq === ev.seq)) return;
+      patch({ events: [...events, ev].sort((a, b) => a.seq - b.seq) });
+    },
+    onJob: (deviceId, job) => {
+      if (!isSelected(deviceId, job.job_id)) return;
+      const prev = selectionRef.current;
+      const waits = getReplyableWaits(job);
+      const selectedWaitId = waits.some((w) => w.wait_id === prev.selectedWaitId)
+        ? prev.selectedWaitId
+        : (waits[0]?.wait_id ?? null);
+      patch({
+        job,
+        errorBanner: clearTransientRefreshError(prev.errorBanner),
+        selectedWaitId,
+        dockError: selectedWaitId === prev.selectedWaitId ? prev.dockError : "",
       });
     },
-    onJobStatus: (deviceId, status) => {
-      if (
-        selectionRef.current.deviceId !== deviceId ||
-        selectionRef.current.jobId !== status.job_id
-      ) {
-        return;
+    onRefreshed: async (deviceId, { full, reloadEvents, error }) => {
+      const { deviceId: selectedId, jobId, notFound, errorBanner } = selectionRef.current;
+      const onDevice = selectedId === deviceId;
+      if (error) {
+        const dev = devices.getDevices().find((d) => d.id === deviceId);
+        if (onDevice || dev?.isLocal) patch({ errorBanner: error });
+      } else {
+        if (full && notFound?.retryable) patch({ notFound: null });
+        if (full && onDevice && jobId) await refreshSelectedJob(reloadEvents);
+        else if (onDevice || !jobId) patch({ errorBanner: clearTransientRefreshError(errorBanner) });
       }
-      patchSelection((s) => {
-        const waits = getReplyableWaits(status);
-        const nextWaitId = waits.some((w) => w.wait_id === s.selectedWaitId)
-          ? s.selectedWaitId
-          : (waits[0]?.wait_id ?? null);
-        return {
-          ...s,
-          job: status,
-          errorBanner: clearTransientRefreshError(s.errorBanner),
-          selectedWaitId: nextWaitId,
-          dockError: nextWaitId !== s.selectedWaitId ? "" : s.dockError,
-        };
-      });
-    },
-    onDeviceReady: () => {
-      if (selectionRef.current.notFound?.retryable) {
-        patchSelection((s) => ({ ...s, notFound: null }));
-      }
-    },
-    onDeviceSynced: async (deviceId, { refreshSelected, reloadEvents }) => {
-      if (selectionRef.current.jobId === null) {
-        patchSelection((s) => {
-          const next = clearTransientRefreshError(s.errorBanner);
-          return next === s.errorBanner ? s : { ...s, errorBanner: next };
-        });
-        await maybeAutoSelect();
-        return;
-      }
-      if (refreshSelected && selectionRef.current.deviceId === deviceId) {
-        await refreshSelectedJob(reloadEvents);
-      } else if (selectionRef.current.deviceId === deviceId) {
-        patchSelection((s) => {
-          const next = clearTransientRefreshError(s.errorBanner);
-          return next === s.errorBanner ? s : { ...s, errorBanner: next };
-        });
-      }
-    },
-    onDeviceLoadSettled: async () => {
       await maybeAutoSelect();
-    },
-    onError: (deviceId, message) => {
-      if (message !== null) {
-        patchSelection((s) => (s.errorBanner === message ? s : { ...s, errorBanner: message }));
-      } else if (selectionRef.current.deviceId === deviceId) {
-        patchSelection((s) => {
-          const next = clearTransientRefreshError(s.errorBanner);
-          return next === s.errorBanner ? s : { ...s, errorBanner: next };
-        });
-      }
-    },
-    onDeviceRemoved: (deviceId) => {
-      optsRef.current.onDeviceRemoved(deviceId);
-      if (selectionRef.current.deviceId === deviceId) clearSelection();
     },
   };
 
@@ -573,51 +412,36 @@ export function useJobSelection(opts: {
     };
   }, []);
 
-  const handleControlAction = async (action: "pause" | "resume" | "abandon") => {
-    const { deviceId, job } = selectionRef.current;
-    const dev = optsRef.current.getDevices().find((d) => d.id === deviceId);
+  const handleControlAction = async (action: "pause" | "resume") => {
+    const { job } = selectionRef.current;
+    const dev = selectedDevice();
     if (!dev || !job || busyAction) return;
-    if (action === "abandon") {
-      optsRef.current.onRequestAbandonModal(dev.id, job);
-      return;
-    }
-    const jobId = job.job_id;
     setBusyAction(true);
-    patchSelection((s) => ({ ...s, errorBanner: null }));
+    patch({ errorBanner: null });
     try {
-      const updated = await controlJob(dev.baseUrl, jobId, action);
-      asyncRef.current.detailLoadSeq += 1;
-      optsRef.current.applyJobStatus(dev.id, updated);
+      devices.applyJob(dev.id, await controlJob(dev.baseUrl, job.job_id, action));
     } catch (err) {
-      if (selectionRef.current.deviceId === dev.id && selectionRef.current.jobId === jobId) {
-        patchSelection((s) => ({
-          ...s,
-          errorBanner: err instanceof Error ? err.message : String(err),
-        }));
-      }
+      if (isSelected(dev.id, job.job_id)) patch({ errorBanner: errorText(err) });
     } finally {
       setBusyAction(false);
     }
   };
 
-  const handleConfirmAbandon = async (deviceId: string, jobId: string) => {
-    const dev = optsRef.current.getDevices().find((d) => d.id === deviceId);
+  const abandonJob = async (deviceId: string, jobId: string) => {
+    const dev = devices.getDevices().find((d) => d.id === deviceId);
     if (!dev) return;
-    const updated = await controlJob(dev.baseUrl, jobId, "abandon");
-    optsRef.current.onCloseAbandonModal();
-    asyncRef.current.detailLoadSeq += 1;
-    optsRef.current.applyJobStatus(dev.id, updated);
-    await reloadSelectedEventsSafe(dev, jobId);
+    devices.applyJob(dev.id, await controlJob(dev.baseUrl, jobId, "abandon"));
+    if (isSelected(dev.id, jobId)) void refreshSelectedJob(true);
   };
 
   const handleSubmitWaitReply = async (waitId: string, value: ReplyRequest["value"]) => {
-    const { deviceId, job } = selectionRef.current;
-    const dev = optsRef.current.getDevices().find((d) => d.id === deviceId);
+    const { job } = selectionRef.current;
+    const dev = selectedDevice();
     const pending = getReplyableWaits(job).find((w) => w.wait_id === waitId);
     if (!dev || !job || !pending || submittingWait) return;
     const jobId = job.job_id;
     setSubmittingWait(true);
-    patchSelection((s) => ({ ...s, dockError: "" }));
+    patch({ dockError: "" });
     try {
       const payload: ReplyRequest = pending.wait.version
         ? { value, version: pending.wait.version }
@@ -629,16 +453,12 @@ export function useJobSelection(opts: {
         delete next[draftKey];
         return next;
       });
-      asyncRef.current.detailLoadSeq += 1;
-      optsRef.current.applyJobStatus(dev.id, updated);
-      await reloadSelectedEventsSafe(dev, jobId);
+      devices.applyJob(dev.id, updated);
+      if (isSelected(dev.id, jobId)) await refreshSelectedJob(true);
     } catch (err) {
-      if (selectionRef.current.deviceId === dev.id && selectionRef.current.jobId === jobId) {
-        patchSelection((s) => ({
-          ...s,
-          dockError: err instanceof Error ? err.message : String(err),
-        }));
-        if ((err as ApiError).status === 409) await refreshSelectedJob("incremental");
+      if (isSelected(dev.id, jobId)) {
+        patch({ dockError: errorText(err) });
+        if ((err as ApiError).status === 409) await refreshSelectedJob(true);
       }
     } finally {
       setSubmittingWait(false);
@@ -646,31 +466,24 @@ export function useJobSelection(opts: {
   };
 
   const handleOpenDiff = () => {
-    const { deviceId, jobId } = selectionRef.current;
-    const dev = optsRef.current.getDevices().find((d) => d.id === deviceId);
+    const { jobId } = selectionRef.current;
+    const dev = selectedDevice();
     if (!dev || !jobId || openingDiffJobId !== null) return;
     setOpeningDiffJobId(jobId);
-    patchSelection((s) => ({ ...s, errorBanner: null }));
+    patch({ errorBanner: null });
     const popup = window.open("", "_blank");
     if (popup) popup.opener = null;
+    const showError = (errorBanner: string) => {
+      if (selectionRef.current.jobId === jobId) patch({ errorBanner });
+    };
     openJobDiff(dev.baseUrl, jobId)
       .then((href) => {
         if (popup && !popup.closed) popup.location.href = href;
-        else if (selectionRef.current.jobId === jobId) {
-          patchSelection((s) => ({
-            ...s,
-            errorBanner: `Popup blocked — open diff manually: ${href}`,
-          }));
-        }
+        else showError(`Popup blocked — open diff manually: ${href}`);
       })
       .catch((err: unknown) => {
         if (popup && !popup.closed) popup.close();
-        if (selectionRef.current.jobId === jobId) {
-          patchSelection((s) => ({
-            ...s,
-            errorBanner: err instanceof Error ? err.message : String(err),
-          }));
-        }
+        showError(errorText(err));
       })
       .finally(() => setOpeningDiffJobId((curr) => (curr === jobId ? null : curr)));
   };
@@ -686,36 +499,31 @@ export function useJobSelection(opts: {
     markBootFallbackDone: () => {
       asyncRef.current.bootFallbackDone = true;
     },
+    deselectDevice: (deviceId: string) => {
+      if (selectionRef.current.deviceId === deviceId) clearSelection();
+    },
     handleBackToDashboard: () => {
       clearSelection();
-      optsRef.current.onCloseMobileDetail();
+      shell.setShowMobileDetail(false);
       void maybeAutoSelect();
     },
     handleRetryUnlisted: () => {
       const curr = selectionRef.current.notFound;
-      if (!curr || !curr.retryable) return;
-      patchSelection((s) => ({ ...s, notFound: null }));
-      void resolveUnlistedJob(
-        { deviceId: curr.deviceId, jobId: curr.jobId },
-        { openMobileDetail: window.innerWidth <= 860 },
-      );
+      if (!curr?.retryable) return;
+      patch({ notFound: null });
+      void resolveUnlistedJob({ deviceId: curr.deviceId, jobId: curr.jobId });
     },
     handleControlAction,
-    handleConfirmAbandon,
+    abandonJob,
     handleSubmitWaitReply,
     handleOpenDiff,
-    handleSelectWait: (waitId: string) =>
-      patchSelection((s) => ({ ...s, selectedWaitId: waitId, dockError: "" })),
-    setDockError: (message: string) =>
-      patchSelection((s) => (s.dockError === message ? s : { ...s, dockError: message })),
-    updateDraft: (waitId: string, patch: Partial<WaitDraft>) => {
+    handleSelectWait: (waitId: string) => patch({ selectedWaitId: waitId, dockError: "" }),
+    setDockError: (dockError: string) => patch({ dockError }),
+    updateDraft: (waitId: string, changes: Partial<WaitDraft>) => {
       const { deviceId, jobId } = selectionRef.current;
       if (!deviceId || !jobId) return;
       const key = `${deviceId}:${jobId}:${waitId}`;
-      setDrafts((prev) => ({
-        ...prev,
-        [key]: { ...(prev[key] || EMPTY_DRAFT), ...patch },
-      }));
+      setDrafts((prev) => ({ ...prev, [key]: { ...(prev[key] || EMPTY_DRAFT), ...changes } }));
     },
   };
 }

@@ -2,36 +2,26 @@ import type {
   AgentSpec,
   CodeComment,
   DiffStats,
-  ErrorKind,
   JobStatus,
   JobSummary,
   NodeSummary,
   PendingWait,
   Phase,
   RunEvent,
-  TurnOutcome,
-  TurnTerminalStatus,
   TurnUsage,
   Wait,
   WaitBadge,
 } from "./types";
 import type { SortBy } from "./view-types";
 
-export const TERMINAL: ReadonlySet<Phase> = new Set<Phase>(["completed", "abandoned"]);
-export const PAUSABLE: ReadonlySet<Phase> = new Set<Phase>(["queued", "running", "waiting"]);
-export const RESUMABLE: ReadonlySet<Phase> = new Set<Phase>(["paused", "failed"]);
-export const NON_ABANDONABLE: ReadonlySet<Phase> = new Set<Phase>([
-  "completed",
-  "abandoned",
-  "abandoning",
-]);
-export const NEEDS_ATTENTION: ReadonlySet<Phase> = new Set<Phase>(["waiting", "failed"]);
-export const NON_REPLYABLE: ReadonlySet<Phase> = new Set<Phase>([
-  "completed",
-  "abandoned",
-  "abandoning",
-  "failed",
-]);
+export const TERMINAL = new Set(["completed", "abandoned"]);
+export const PAUSABLE = new Set(["queued", "running", "waiting"]);
+export const RESUMABLE = new Set(["paused", "failed"]);
+export const NON_ABANDONABLE = new Set(["completed", "abandoned", "abandoning"]);
+export const NEEDS_ATTENTION = new Set<Phase>(["waiting", "failed"]);
+export const NON_REPLYABLE = new Set<Phase>(["completed", "abandoned", "abandoning", "failed"]);
+
+export const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 export function getReplyableWaits(job: JobStatus | null): PendingWait[] {
   return job && !NON_REPLYABLE.has(job.phase)
@@ -274,12 +264,10 @@ export function formatAgentModel(agent: AgentSpec | null | undefined): string {
   return agent.reasoning_effort ? `${model} · ${agent.reasoning_effort}` : model;
 }
 
-export type TimelineTurnStatus = "running" | TurnTerminalStatus;
-
 export function formatOutcomeLabel(
-  status: TimelineTurnStatus,
-  outcome: TurnOutcome | null | undefined,
-  errorKind: ErrorKind | null | undefined,
+  status: string,
+  outcome: string | null | undefined,
+  errorKind: string | null | undefined,
 ): string {
   if (status === "running") return "running";
   if (status === "failed") {
@@ -288,7 +276,7 @@ export function formatOutcomeLabel(
       : "failed";
   }
   if (status === "cancelled") return "cancelled";
-  const labels: Record<TurnOutcome, string> = {
+  const labels: Record<string, string> = {
     submission: "submitted",
     question: "asked human",
     missing: "nudge needed",
@@ -395,10 +383,10 @@ export interface TimelineTurnItem {
   agent?: AgentSpec | null;
   startedAt: string;
   endedAt: string | null;
-  status: TimelineTurnStatus;
-  outcome: TurnOutcome | null;
+  status: string;
+  outcome: string | null;
   error: string | null;
-  errorKind: ErrorKind | null;
+  errorKind: string | null;
   usage: TurnUsage | null;
   summary: NodeSummary | null;
 }
@@ -556,17 +544,17 @@ export function buildTimelineItems(events: RunEvent[]): TimelineItem[] {
   while (i < items.length) {
     const first = items[i];
     if (first.kind === "step" && first.status === "completed") {
-      const run: TimelineStepItem[] = [first];
       let j = i + 1;
-      while (j < items.length) {
-        const next = items[j];
-        if (next.kind !== "step" || next.status !== "completed" || next.node !== first.node) {
-          break;
-        }
-        run.push(next);
+      while (
+        j < items.length &&
+        items[j].kind === "step" &&
+        (items[j] as TimelineStepItem).status === "completed" &&
+        items[j].node === first.node
+      ) {
         j += 1;
       }
-      if (run.length >= 2) {
+      if (j - i >= 2) {
+        const run = items.slice(i, j) as TimelineStepItem[];
         grouped.push({
           kind: "step-group",
           key: `step-group-${run[0].key}`,

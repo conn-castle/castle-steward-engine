@@ -11,17 +11,10 @@ import {
   RESUMABLE,
 } from "../format";
 import type { JobStatus, JobWarningEvent, RunEvent } from "../types";
-import {
-  type DeviceInfo,
-  type NotFoundState,
-  readPreference,
-  savePreference,
-} from "../view-types";
+import { type DeviceInfo, type NotFoundState, readPreference, savePreference } from "../view-types";
 import { DagSvg } from "./DagSvg";
 import { CopyIcon, PhasePill, PrLink, WarnIcon } from "./Shared";
 import { TimelineThread, WarningsPanel } from "./Timeline";
-
-export type { NotFoundState };
 
 function formatCheckoutName(location: string): string {
   const trimmed = location.trim();
@@ -76,7 +69,7 @@ export function JobDetailPane({
   const [prevJobKey, setPrevJobKey] = useState(jobKey);
   if (jobKey !== prevJobKey) {
     setPrevJobKey(jobKey);
-    if (nodeFilter !== null) setNodeFilter(null);
+    setNodeFilter(null);
   }
 
   const dagScrollRef = useRef<HTMLDivElement>(null);
@@ -294,12 +287,7 @@ export function JobDetailPane({
         <div className="detail-meta">
           <PhasePill phase={job.phase} />
           {job.cost_usd != null && (
-            <span
-              className="job-cost"
-              title="Tracked cost for priced turns only. May include API-equivalent estimates."
-            >
-              {formatCost(job.cost_usd)}
-            </span>
+            <span className="job-cost" title="Tracked cost for priced turns only. May include API-equivalent estimates.">{formatCost(job.cost_usd)}</span>
           )}
           {coding && <PrLink coding={coding} />}
           <span title={`Workflow: ${job.workflow}`}>{job.group}</span>
@@ -367,11 +355,7 @@ export function JobDetailPane({
           <span>
             Filtered to step: <strong>{humanizeNode(nodeFilter)}</strong> <code>{nodeFilter}</code>
           </span>
-          <button
-            type="button"
-            className="text-btn"
-            onClick={() => setNodeFilter(null)}
-          >
+          <button type="button" className="text-btn" onClick={() => setNodeFilter(null)}>
             Show All
           </button>
         </div>
@@ -388,11 +372,7 @@ export function JobDetailPane({
         </div>
       )}
 
-      <WarningsPanel
-        warnings={warnings}
-        open={warningsOpen}
-        onToggle={() => setWarningsOpen((v) => !v)}
-      />
+      <WarningsPanel warnings={warnings} open={warningsOpen} onToggle={() => setWarningsOpen((v) => !v)} />
 
       <div className="detail-scroll">
         <TimelineThread

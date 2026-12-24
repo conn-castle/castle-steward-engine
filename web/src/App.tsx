@@ -7,13 +7,12 @@ import { Rail } from "./components/Rail";
 import { MenuIcon, SidebarToggleIcon } from "./components/Shared";
 import { StatsPane } from "./components/StatsPane";
 import { WaitDock } from "./components/WaitDock";
-import { getReplyableWaits, TERMINAL } from "./format";
+import { errorText, getReplyableWaits, TERMINAL } from "./format";
 import { useAutoReload } from "./hooks/useAutoReload";
 import {
   buildOldestWaitMap,
   buildVisiblePool,
   computeLivePill,
-  type DeviceSyncListener,
   filterAndSortJobs,
   getActiveDevices,
   useDevices,
@@ -23,11 +22,16 @@ import { useResponsiveShell } from "./hooks/useResponsiveShell";
 import {
   EMPTY_DRAFT,
   type GroupTab,
-  hasWaitDraft,
   type ModalState,
   type SortBy,
   type ViewFilterState,
+  type WaitDraft,
 } from "./view-types";
+
+function hasWaitDraft(draft: WaitDraft | undefined): boolean {
+  return draft !== undefined &&
+    (draft.summary !== "" || draft.answers.some((answer) => answer.mode !== null || answer.text !== ""));
+}
 
 const INITIAL_VIEW: ViewFilterState = {
   scope: "attention",
@@ -38,14 +42,12 @@ const INITIAL_VIEW: ViewFilterState = {
 
 export function App() {
   const [view, setView] = useState<ViewFilterState>(INITIAL_VIEW);
-  const [statsOpen, setStatsOpen] = useState(false);
   const [modal, setModal] = useState<ModalState | null>(null);
   const [modalError, setModalError] = useState("");
   const [submittingModal, setSubmittingModal] = useState(false);
 
   const viewRef = useRef<ViewFilterState>(INITIAL_VIEW);
-  const syncRef = useRef<DeviceSyncListener | null>(null);
-  const artifactAbortRef = useRef<AbortController | null>(null);
+  const artifactReqRef = useRef<symbol | null>(null);
 
   const updateView = (patch: Partial<ViewFilterState>) => {
     const next = { ...viewRef.current, ...patch };
@@ -54,48 +56,27 @@ export function App() {
     return next;
   };
 
-  const closeModal = () => {
-    artifactAbortRef.current?.abort();
-    artifactAbortRef.current = null;
-    setModal(null);
-    setModalError("");
-  };
-
-  const openModal = (next: ModalState) => {
-    artifactAbortRef.current?.abort();
-    artifactAbortRef.current = null;
+  const setModalState = (next: ModalState | null) => {
+    artifactReqRef.current = null;
     setModalError("");
     setModal(next);
   };
 
-  const devicesState = useDevices(syncRef);
-
+  const devicesState = useDevices();
   const shell = useResponsiveShell({
     modalOpen: modal !== null,
-    statsOpen,
-    onEscape: closeModal,
+    onEscape: () => setModalState(null),
     onVisible: devicesState.checkLocalHealth,
   });
-
   const jobState = useJobSelection({
-    getDevices: devicesState.getDevices,
-    reserveJobSeq: devicesState.reserveJobSeq,
-    applyJobStatus: devicesState.applyJobStatus,
-    syncRef,
+    devices: devicesState,
+    shell,
     viewRef,
-    onFallbackScope: (nextScope) => updateView({ scope: nextScope }),
-    onDeviceRemoved: (deviceId) => {
-      if (viewRef.current.deviceFilter === deviceId) updateView({ deviceFilter: null });
-    },
-    onRequestAbandonModal: (deviceId, job) => openModal({ kind: "abandon", deviceId, job }),
-    onCloseAbandonModal: () => setModal(null),
-    onOpenMobileDetail: () => shell.setShowMobileDetail(true),
-    onCloseMobileDetail: () => shell.setShowMobileDetail(false),
-    onCloseRail: () => shell.setRailOpen(false),
-    onCloseStats: () => setStatsOpen(false),
+    onFallbackScope: (scope) => updateView({ scope }),
   });
 
   const { devices, bootError } = devicesState;
+  const { statsOpen, setStatsOpen } = shell;
   const { selection, drafts } = jobState;
 
   const activeDevices = useMemo(
@@ -148,83 +129,64 @@ export function App() {
   });
 
   const handleViewArtifact = async (name: string, label: string) => {
-    const dev = devicesState.getDevices().find((d) => d.id === selection.deviceId);
-    const jobId = selection.jobId;
-    if (!dev || !jobId) return;
-    artifactAbortRef.current?.abort();
-    const controller = new AbortController();
-    artifactAbortRef.current = controller;
-    setModal({ kind: "view_artifact", name, label: label || name, content: "", loading: true });
+    const { jobId } = selection;
+    if (!selectedDevice || !jobId) return;
+    const reqId = Symbol("artifact");
+    artifactReqRef.current = reqId;
+    const show = (content: string, loading = false) => {
+      if (artifactReqRef.current !== reqId) return;
+      setModal({ kind: "view_artifact", name, label: label || name, content, loading });
+    };
+    show("", true);
     try {
-      const text = await fetchJobArtifact(dev.baseUrl, jobId, name, controller.signal);
-      if (artifactAbortRef.current !== controller) return;
-      setModal({
-        kind: "view_artifact",
-        name,
-        label: label || name,
-        content: text,
-        loading: false,
-      });
+      show(await fetchJobArtifact(selectedDevice.baseUrl, jobId, name));
     } catch (err) {
-      if (artifactAbortRef.current !== controller) return;
-      setModal({
-        kind: "view_artifact",
-        name,
-        label: label || name,
-        content: `Could not load artifact: ${err instanceof Error ? err.message : String(err)}`,
-        loading: false,
-      });
+      show(`Could not load artifact: ${errorText(err)}`);
+    }
+  };
+
+  const runModalAction = async (action: () => Promise<void>, errorPrefix = "") => {
+    if (submittingModal) return;
+    setSubmittingModal(true);
+    setModalError("");
+    try {
+      await action();
+    } catch (err) {
+      setModalError(errorPrefix + errorText(err));
+    } finally {
+      setSubmittingModal(false);
     }
   };
 
   const handleAddDevice = async (name: string, url: string) => {
-    if (submittingModal) return;
     if (url.replace(/\/+$/, "") === window.location.origin) {
-      setModalError("This host is already connected locally.");
+      if (!submittingModal) setModalError("This host is already connected locally.");
       return;
     }
-    setSubmittingModal(true);
-    setModalError("");
-    try {
+    await runModalAction(async () => {
       await devicesState.addDevice(name, url);
       setModal((m) =>
         m?.kind === "manage_devices" && m.name.trim() === name && m.url.trim() === url
           ? { ...m, name: "", url: "" }
           : m,
       );
-    } catch (err) {
-      setModalError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSubmittingModal(false);
-    }
+    });
   };
 
   const handleRemoveDevice = async (deviceId: string) => {
-    const dev = devicesState.getDevices().find((d) => d.id === deviceId);
-    if (!dev || dev.isLocal || submittingModal) return;
-    setSubmittingModal(true);
-    setModalError("");
-    try {
+    if (!devices.some((d) => d.id === deviceId && !d.isLocal)) return;
+    await runModalAction(async () => {
       await devicesState.removeDevice(deviceId);
-    } catch (err) {
-      setModalError(`Failed to remove device: ${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      setSubmittingModal(false);
-    }
+      if (viewRef.current.deviceFilter === deviceId) updateView({ deviceFilter: null });
+      jobState.deselectDevice(deviceId);
+    }, "Failed to remove device: ");
   };
 
-  const handleConfirmAbandon = async (deviceId: string, jobId: string) => {
-    if (submittingModal) return;
-    setSubmittingModal(true);
-    setModalError("");
-    try {
-      await jobState.handleConfirmAbandon(deviceId, jobId);
-    } catch (err) {
-      setModalError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSubmittingModal(false);
-    }
-  };
+  const handleConfirmAbandon = (deviceId: string, jobId: string) =>
+    runModalAction(async () => {
+      await jobState.abandonJob(deviceId, jobId);
+      setModal(null);
+    });
 
   const handleMobileBack = () => {
     shell.setShowMobileDetail(false);
@@ -318,7 +280,7 @@ export function App() {
             type="button"
             className={`live-pill ${livePill.className}`.trim()}
             title="Manage devices"
-            onClick={() => openModal({ kind: "manage_devices", name: "", url: "" })}
+            onClick={() => setModalState({ kind: "manage_devices", name: "", url: "" })}
           >
             <span className="live-dot" />
             <span>
@@ -475,7 +437,12 @@ export function App() {
             onBackToDashboard={jobState.handleBackToDashboard}
             onMobileBack={handleMobileBack}
             onOpenDiff={jobState.handleOpenDiff}
-            onControlAction={(action) => void jobState.handleControlAction(action)}
+            onControlAction={(action) => {
+              if (action !== "abandon") void jobState.handleControlAction(action);
+              else if (selectedDevice && selection.job) {
+                setModalState({ kind: "abandon", deviceId: selectedDevice.id, job: selection.job });
+              }
+            }}
             onViewArtifact={(name, label) => void handleViewArtifact(name, label)}
           />
         )}
@@ -487,7 +454,7 @@ export function App() {
         modalError={modalError}
         submittingModal={submittingModal}
         updateBanner={updateBanner}
-        onClose={closeModal}
+        onClose={() => setModalState(null)}
         onEditDevice={(name, url) =>
           setModal((m) => (m?.kind === "manage_devices" ? { ...m, name, url } : m))
         }

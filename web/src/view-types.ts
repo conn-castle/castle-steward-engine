@@ -57,14 +57,6 @@ export type ModalState =
 
 export const EMPTY_DRAFT: WaitDraft = { answers: [], summary: "" };
 
-export function hasWaitDraft(draft: WaitDraft | undefined): boolean {
-  return (
-    draft !== undefined &&
-    (draft.summary !== "" ||
-      draft.answers.some((answer) => answer.mode !== null || answer.text !== ""))
-  );
-}
-
 export function readPreference(key: string): string | null {
   try {
     return localStorage.getItem(key);

@@ -20,44 +20,13 @@ export interface ApiError extends Error {
   status?: number;
 }
 
-export interface DeviceEventHandlers {
-  onOpen: () => void;
-  onError: (closed: boolean) => void;
-  onReady: () => void;
-  onReset: () => void;
-  onEvent: (event: RunEvent) => void;
-  onParseError: () => void;
-}
-
-const isObj = (v: unknown): v is Record<string, unknown> =>
-  typeof v === "object" && v !== null && !Array.isArray(v);
-
-function expectObj(raw: unknown, label: string): Record<string, unknown> {
-  if (!isObj(raw)) throw new Error(`Malformed ${label} response`);
-  return raw;
-}
-
-function readArrayField<T>(raw: unknown, key: string, label: string): T[] {
-  const obj = expectObj(raw, label);
-  const val = obj[key];
-  if (val === undefined) return [];
-  if (!Array.isArray(val)) throw new Error(`Malformed ${label} response`);
-  return val as T[];
-}
-
-function parseLaunchUrl(raw: unknown, invalidMsg: string): string {
-  const href = isObj(raw) ? safeHref(raw.url) : null;
-  if (!href) throw new Error(invalidMsg);
-  return href;
-}
-
-async function requestJson(
+async function api<T = unknown>(
   method: string,
   path: string,
   body?: unknown,
   baseUrl = "",
   signal?: AbortSignal,
-): Promise<unknown> {
+): Promise<T> {
   const headers: Record<string, string> = {};
   const opts: RequestInit = { method, headers, ...(signal ? { signal } : {}) };
   if (method !== "GET" && method !== "HEAD") {
@@ -66,23 +35,22 @@ async function requestJson(
   }
   const res = await fetch(`${baseUrl}${path}`, opts);
   const text = await res.text();
-  let data: unknown = null;
+  let data: Record<string, unknown> | null = null;
   if (text) {
     try {
-      data = JSON.parse(text);
+      data = JSON.parse(text) as Record<string, unknown>;
     } catch {
       data = { message: text };
     }
   }
   if (!res.ok) {
     const msg =
-      (isObj(data) && typeof data.message === "string" && data.message) ||
-      `${res.status} ${res.statusText}`;
+      (typeof data?.message === "string" && data.message) || `${res.status} ${res.statusText}`;
     const err: ApiError = new Error(msg);
     err.status = res.status;
     throw err;
   }
-  return data;
+  return data as T;
 }
 
 export function safeHref(raw: unknown): string | null {
@@ -109,44 +77,19 @@ export async function copyToClipboard(text: string): Promise<void> {
   if (!ok) throw new Error("Clipboard copy failed");
 }
 
-export async function fetchDevices(): Promise<{ selfName: string; devices: DeviceRecord[] }> {
-  const raw = expectObj(await requestJson("GET", "/api/devices"), "/api/devices");
-  const selfName =
-    isObj(raw.self) && typeof raw.self.name === "string" && raw.self.name
-      ? raw.self.name
-      : "This device";
-  const devices = readArrayField<DeviceRecord>(raw, "devices", "/api/devices");
-  return { selfName, devices };
-}
-
-export async function addDevice(payload: AddDeviceRequest): Promise<DeviceRecord> {
-  const raw = expectObj(await requestJson("POST", "/api/devices", payload), "/api/devices");
-  return raw as unknown as DeviceRecord;
-}
-
-export async function removeDevice(deviceId: string): Promise<void> {
-  await requestJson("DELETE", `/api/devices/${encodeURIComponent(deviceId)}`);
-}
-
-export async function fetchDiscoverPeers(): Promise<DiscoveredPeer[]> {
-  return readArrayField<DiscoveredPeer>(
-    await requestJson("GET", "/api/devices/discover"),
-    "peers",
-    "/api/devices/discover",
-  );
-}
-
 export async function fetchAllJobs(
   baseUrl: string,
 ): Promise<{ jobs: JobSummary[]; truncated: boolean }> {
   const byId = new Map<string, JobSummary>();
   let truncated = false;
   for (let page = 0; page < 20; page++) {
-    const batch = readArrayField<JobSummary>(
-      await requestJson("GET", `/api/jobs?limit=500&offset=${page * 500}`, undefined, baseUrl),
-      "jobs",
-      "/api/jobs",
+    const res = await api<{ jobs?: JobSummary[] }>(
+      "GET",
+      `/api/jobs?limit=500&offset=${page * 500}`,
+      undefined,
+      baseUrl,
     );
+    const batch = res.jobs || [];
     for (const job of batch) byId.set(job.job_id, job);
     if (batch.length < 500) return { jobs: [...byId.values()], truncated: false };
     truncated = true;
@@ -156,51 +99,44 @@ export async function fetchAllJobs(
 
 export async function fetchDeviceHealth(baseUrl: string): Promise<HealthResponse | null> {
   try {
-    const raw = await requestJson("GET", "/api/health", undefined, baseUrl);
-    return isObj(raw) ? (raw as unknown as HealthResponse) : null;
+    return await api<HealthResponse>("GET", "/api/health", undefined, baseUrl);
   } catch {
     return null;
   }
 }
 
 export async function fetchOpenWaits(baseUrl: string): Promise<OpenWait[]> {
-  return readArrayField<OpenWait>(
-    await requestJson("GET", "/api/waits", undefined, baseUrl),
-    "waits",
-    "/api/waits",
-  );
+  const res = await api<{ waits?: OpenWait[] }>("GET", "/api/waits", undefined, baseUrl);
+  return res.waits || [];
 }
 
 export async function fetchDeviceWorkflows(
   baseUrl: string,
 ): Promise<Map<string, WorkflowDescription>> {
-  const workflows = readArrayField<WorkflowDescription>(
-    await requestJson("GET", "/api/workflows", undefined, baseUrl),
-    "workflows",
+  const res = await api<{ workflows?: WorkflowDescription[] }>(
+    "GET",
     "/api/workflows",
+    undefined,
+    baseUrl,
   );
-  return new Map(workflows.map((wf) => [wf.name, wf]));
+  return new Map((res.workflows || []).map((wf) => [wf.name, wf]));
 }
 
-export async function fetchJobEvents(
+export async function fetchAllJobEvents(
   baseUrl: string,
   jobId: string,
-  initialAfterSeq = 0,
 ): Promise<{ events: RunEvent[]; truncated: boolean }> {
   const all: RunEvent[] = [];
-  let afterSeq = initialAfterSeq;
+  let afterSeq = 0;
   let truncated = false;
   for (let page = 0; page < 20; page++) {
-    const batch = readArrayField<RunEvent>(
-      await requestJson(
-        "GET",
-        `/api/jobs/${jobId}/events?after_seq=${afterSeq}&limit=2000`,
-        undefined,
-        baseUrl,
-      ),
-      "events",
-      "/api/jobs/events",
+    const res = await api<{ events?: RunEvent[] }>(
+      "GET",
+      `/api/jobs/${jobId}/events?after_seq=${afterSeq}&limit=2000`,
+      undefined,
+      baseUrl,
     );
+    const batch = res.events || [];
     all.push(...batch);
     if (batch.length < 2000) return { events: all, truncated: false };
     afterSeq = batch[batch.length - 1].seq;
@@ -214,89 +150,71 @@ export async function fetchJobDetail(
   jobId: string,
   signal?: AbortSignal,
 ): Promise<JobStatus> {
-  const raw = expectObj(
-    await requestJson("GET", `/api/jobs/${jobId}`, undefined, baseUrl, signal),
-    "/api/jobs",
-  );
-  return raw as unknown as JobStatus;
+  return api<JobStatus>("GET", `/api/jobs/${jobId}`, undefined, baseUrl, signal);
 }
 
 export async function fetchJobArtifact(
   baseUrl: string,
   jobId: string,
   name: string,
-  signal?: AbortSignal,
 ): Promise<string> {
-  const res = await fetch(
-    `${baseUrl}/api/jobs/${jobId}/artifacts/${encodeURIComponent(name)}`,
-    signal ? { signal } : undefined,
-  );
+  const res = await fetch(`${baseUrl}/api/jobs/${jobId}/artifacts/${encodeURIComponent(name)}`);
   const text = await res.text();
-  if (!res.ok) {
-    let msg = `${res.status} ${res.statusText}`;
-    try {
-      const parsed: unknown = JSON.parse(text);
-      if (isObj(parsed) && typeof parsed.message === "string" && parsed.message) {
-        msg = parsed.message;
-      }
-    } catch {
-      /* ignore non-JSON error body */
-    }
-    const err: ApiError = new Error(msg);
-    err.status = res.status;
-    throw err;
+  if (res.ok) return text;
+  let msg = `${res.status} ${res.statusText}`;
+  try {
+    msg = (JSON.parse(text) as { message?: string }).message || msg;
+  } catch {
+    /* ignore */
   }
-  return text;
+  throw new Error(msg);
 }
 
-export async function controlJob(
+export function controlJob(
   baseUrl: string,
   jobId: string,
   action: "pause" | "resume" | "abandon",
 ): Promise<JobStatus> {
-  const raw = expectObj(
-    await requestJson("POST", `/api/jobs/${jobId}/${action}`, undefined, baseUrl),
-    `/api/jobs/${action}`,
-  );
-  return raw as unknown as JobStatus;
+  return api<JobStatus>("POST", `/api/jobs/${jobId}/${action}`, undefined, baseUrl);
 }
 
-export async function replyToWait(
+export function replyToWait(
   baseUrl: string,
   jobId: string,
   waitId: string,
   payload: ReplyRequest,
 ): Promise<JobStatus> {
-  const raw = expectObj(
-    await requestJson(
-      "POST",
-      `/api/jobs/${jobId}/waits/${encodeURIComponent(waitId)}/reply`,
-      payload,
-      baseUrl,
-    ),
-    "/api/jobs/waits/reply",
+  return api<JobStatus>(
+    "POST",
+    `/api/jobs/${jobId}/waits/${encodeURIComponent(waitId)}/reply`,
+    payload,
+    baseUrl,
   );
-  return raw as unknown as JobStatus;
 }
 
-export async function openJobDiff(baseUrl: string, jobId: string): Promise<string> {
-  const raw = await requestJson("POST", `/api/jobs/${jobId}/open-diff`, undefined, baseUrl);
-  return parseLaunchUrl(raw, "Diff launcher returned an invalid URL");
+async function openLauncher(label: string, path: string, body: unknown, baseUrl: string) {
+  const res = await api<{ url?: string }>("POST", path, body, baseUrl);
+  const href = safeHref(res.url);
+  if (!href) throw new Error(`${label} launcher returned an invalid URL`);
+  return href;
 }
 
-export async function openWaitReview(
+export function openJobDiff(baseUrl: string, jobId: string): Promise<string> {
+  return openLauncher("Diff", `/api/jobs/${jobId}/open-diff`, undefined, baseUrl);
+}
+
+export function openWaitReview(
   baseUrl: string,
   jobId: string,
   waitId: string,
   alternate: boolean,
 ): Promise<string> {
-  const raw = await requestJson(
-    "POST",
+  return openLauncher(
+    "Review",
     `/api/jobs/${jobId}/waits/${encodeURIComponent(waitId)}/open-review`,
     { alternate } satisfies OpenReviewRequest,
     baseUrl,
   );
-  return parseLaunchUrl(raw, "Review launcher returned an invalid URL");
 }
 
 export async function fetchStats(
@@ -308,14 +226,14 @@ export async function fetchStats(
   if (filters.group) params.set("group", filters.group);
   if (filters.since) params.set("since", filters.since);
   const query = params.toString();
-  const res = await requestJson(
+  const res = await api<{ stats?: JobStats[] }>(
     "GET",
     `/api/stats${query ? `?${query}` : ""}`,
     undefined,
     baseUrl,
     signal,
   );
-  if (!isObj(res) || !Array.isArray(res.stats)) throw new Error("Malformed /api/stats response");
+  if (!Array.isArray(res?.stats)) throw new Error("Malformed /api/stats response");
   return res.stats.map((job) => {
     if (!isObj(job)) throw new Error("Malformed /api/stats row");
     // Older peers omit evaluations. Explicit null or invalid ratings are peer errors.
@@ -323,56 +241,12 @@ export async function fetchStats(
     if (!Array.isArray(evaluations) || !evaluations.every(isEvaluation)) {
       throw new Error("Malformed /api/stats evaluations");
     }
-    return { ...(job as unknown as JobStats), evaluations };
+    return { ...job, evaluations };
   });
 }
 
-export function subscribeDeviceEvents(
-  baseUrl: string,
-  handlers: DeviceEventHandlers,
-): () => void {
-  const es = new EventSource(`${baseUrl}/api/events`);
-  let disposed = false;
-
-  es.onopen = () => {
-    if (!disposed) handlers.onOpen();
-  };
-  es.onerror = () => {
-    if (!disposed) handlers.onError(es.readyState === EventSource.CLOSED);
-  };
-  es.addEventListener("ready", () => {
-    if (!disposed) handlers.onReady();
-  });
-  es.addEventListener("reset", () => {
-    if (!disposed) handlers.onReset();
-  });
-
-  for (const type of SSE_TYPES) {
-    es.addEventListener(type, (msg) => {
-      if (disposed) return;
-      try {
-        const parsed: unknown = JSON.parse((msg as MessageEvent).data);
-        if (
-          !isObj(parsed) ||
-          typeof parsed.job_id !== "string" ||
-          typeof parsed.seq !== "number"
-        ) {
-          handlers.onParseError();
-          return;
-        }
-        handlers.onEvent(parsed as unknown as RunEvent);
-      } catch {
-        handlers.onParseError();
-      }
-    });
-  }
-
-  return () => {
-    disposed = true;
-    es.close();
-  };
-}
-
+const isObj = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
 const isNonNegInt = (v: unknown) => typeof v === "number" && Number.isInteger(v) && v >= 0;
 const hasInts = (keys: readonly string[]) => (v: unknown) =>
   isObj(v) && keys.every((k) => isNonNegInt(v[k]));
@@ -388,9 +262,7 @@ const EVALUATION_SHAPE: Record<keyof EvaluationStats, (v: unknown) => boolean> =
   agent: nonBlank,
   model: nonBlank,
   reasoning_effort: isOptStr,
-  scores: (v) =>
-    isObj(v) &&
-    Object.keys(v).length > 0 &&
+  scores: (v) => isObj(v) && Object.keys(v).length > 0 &&
     Object.entries(v).every(([axis, score]) => nonBlank(axis) && Number.isFinite(score)),
   summary: nonBlank,
   created_at: nonBlank,
@@ -423,6 +295,57 @@ export function parseCodingStats(raw: unknown): CodingWorkflowStats | null {
   return Object.entries(CODING_STATS_SHAPE).every(([k, check]) => check(raw[k]))
     ? (raw as unknown as CodingWorkflowStats)
     : null;
+}
+
+export async function fetchDiscoverPeers(): Promise<DiscoveredPeer[]> {
+  const res = await api<{ peers?: DiscoveredPeer[] }>("GET", "/api/devices/discover");
+  return res.peers || [];
+}
+
+export async function fetchDevices(): Promise<{ selfName: string; devices: DeviceRecord[] }> {
+  const res = await api<{ self?: { name?: string }; devices?: DeviceRecord[] }>(
+    "GET",
+    "/api/devices",
+  );
+  return { selfName: res.self?.name || "This device", devices: res.devices || [] };
+}
+
+export function addDevice(payload: AddDeviceRequest): Promise<DeviceRecord> {
+  return api<DeviceRecord>("POST", "/api/devices", payload);
+}
+
+export async function removeDevice(deviceId: string): Promise<void> {
+  await api("DELETE", `/api/devices/${encodeURIComponent(deviceId)}`);
+}
+
+export interface DeviceEventHandlers {
+  onOpen: () => void;
+  onError: (closed: boolean) => void;
+  onReady: () => void;
+  onReset: () => void;
+  onEvent: (event: RunEvent) => void;
+  onParseError: () => void;
+}
+
+export function subscribeDeviceEvents(baseUrl: string, handlers: DeviceEventHandlers): () => void {
+  const es = new EventSource(`${baseUrl}/api/events`);
+  es.onopen = handlers.onOpen;
+  es.onerror = () => handlers.onError(es.readyState === EventSource.CLOSED);
+  es.addEventListener("ready", handlers.onReady);
+  es.addEventListener("reset", handlers.onReset);
+  for (const type of SSE_TYPES) {
+    es.addEventListener(type, (msg) => {
+      let event: RunEvent;
+      try {
+        event = JSON.parse((msg as MessageEvent).data) as RunEvent;
+      } catch {
+        handlers.onParseError();
+        return;
+      }
+      handlers.onEvent(event);
+    });
+  }
+  return () => es.close();
 }
 
 export function mergeEvents(existing: RunEvent[], incoming: RunEvent[], jobId: string): RunEvent[] {

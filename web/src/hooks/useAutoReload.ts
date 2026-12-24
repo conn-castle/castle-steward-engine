@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 function reloadAttemptKey(version: string): string {
   return `stew.reloadAttempt:${version}`;
@@ -11,7 +11,8 @@ export function useAutoReload(
   const [updateVersion, setUpdateVersion] = useState<string | null>(null);
   const loadedVersionRef = useRef<string | null>(null);
 
-  useEffect(() => {
+  // Layout effect: the update banner must not lag the health response by a frame.
+  useLayoutEffect(() => {
     const version = localHealth?.version;
     if (!version) return;
     const firstVersion = loadedVersionRef.current === null;
