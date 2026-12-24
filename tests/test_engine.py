@@ -9,6 +9,7 @@ from dataclasses import replace
 from itertools import pairwise
 from pathlib import Path
 from typing import Any, Literal
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import pytest
@@ -24,6 +25,7 @@ from pydantic import (
 
 from castle_steward_engine import (
     END,
+    AgentLayerError,
     AgentSpec,
     CostKind,
     DetailSection,
@@ -53,6 +55,7 @@ from castle_steward_engine import (
     waits,
 )
 from castle_steward_engine.cli import main as cli_main
+from castle_steward_engine.mcp_server import SessionDir
 from castle_steward_engine.store import JobRecord
 from castle_steward_engine.testing import (
     FakeAgentLayer,
@@ -361,15 +364,40 @@ def test_crash_recovery_all_boundaries_and_immutable_session_id(tmp_path: Path) 
             return True
         return False
 
+    on_cancel = Mock(return_value=None)
     al = FakeAgentLayer(
         {"demo": wf},
         handler,
+        on_cancel=on_cancel,
         crash_before_launch=crash_before,
         crash_after_launch=crash_after,
         crash_on_wait=crash_wait,
     )
     with Engine(state_dir=tmp_path, agent_layer=al, workflows={"demo": wf}) as eng:
         jid = eng.start("demo", {"items": ["a"]}).job_id
+
+        def fail_setup(target: object, write: str, *, cancel_fails: bool = False) -> None:
+            prior = eng.store.get_session(jid, "lead")
+            before = set(al._reservations)
+            cancelled = list(al.cancelled)
+            on_cancel.side_effect = AgentLayerError("cancel failed") if cancel_fails else None
+            with (
+                patch.object(target, write, side_effect=OSError("setup write failed")),
+                pytest.raises(OSError, match="setup write failed"),
+            ):
+                eng.run(jid)
+            [invocation] = set(al._reservations) - before
+            assert al.cancelled == [*cancelled, invocation]
+            if not cancel_fails:
+                assert al.inspect(tmp_path, invocation).state == "cancelled"
+            assert eng.store.list_active_turns(jid) == []
+            assert eng.store.get_session(jid, "lead") == prior
+            eng.resume(jid)
+
+        fail_setup(SessionDir, "init")
+        fail_setup(SessionDir, "prepare_turn")
+        fail_setup(eng.store, "create_session_and_turn", cancel_fails=True)
+        fail_setup(eng.store, "create_session_and_turn")
         with pytest.raises(SimulatedCrash):
             eng.run(jid)
         sess1 = eng.store.get_session(jid, "lead")
@@ -380,6 +408,8 @@ def test_crash_recovery_all_boundaries_and_immutable_session_id(tmp_path: Path) 
         with pytest.raises(TurnFailedError):
             eng.run(jid)
 
+        fail_setup(SessionDir, "prepare_turn")
+        fail_setup(eng.store, "update_session_handle_and_create_turn")
         with pytest.raises(SimulatedCrash):
             eng.run(jid)
         sess2 = eng.store.get_session(jid, "lead")
@@ -396,12 +426,16 @@ def test_crash_recovery_all_boundaries_and_immutable_session_id(tmp_path: Path) 
 
         with pytest.raises(TurnFailedError, match="provider exploded"):
             eng.run(jid)
+        fail_setup(SessionDir, "prepare_turn")
+        fail_setup(eng.store, "create_turn")
         with pytest.raises(SimulatedCrash):
             eng.run(jid)
         st = eng.run(jid)
         assert st.phase == "completed" and counts["finish"] == 2 and len(al.adopted) == 2
         lead_calls = [(c.is_continue, c.allowed_skills) for c in al.calls if c.role == "lead"]
         assert lead_calls[:2] == [(False, ("alpha", "beta")), (False, ("alpha", "beta"))]
+        assert lead_calls[-1] == (True, None)
+        assert st.state and st.state["note"] == "ok"
         assert {(c.role, c.sandbox) for c in al.calls} == {("lead", "isolated"), ("worker", "host")}
         ws = eng.store.get_session(jid, "w-a")
         assert ws is not None and AgentSpec.model_validate_json(ws.agent_json) == SPEC

@@ -5,9 +5,8 @@ from __future__ import annotations
 import logging
 import os
 import subprocess
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import cached_property, partial
 from pathlib import Path
@@ -437,29 +436,6 @@ def cancel_untracked_reservation(
         )
 
 
-@contextmanager
-def _cancel_reservation_on_error(
-    agent_layer: AgentLayerClient,
-    workdir: Path,
-    invocation_id: str,
-    *,
-    job_id: UUID,
-    session_name: str,
-) -> Iterator[None]:
-    """Cancel an untracked reservation if post-reserve disk or DB setup fails."""
-    try:
-        yield
-    except Exception:
-        cancel_untracked_reservation(
-            agent_layer,
-            workdir,
-            invocation_id,
-            job_id=job_id,
-            session_name=session_name,
-        )
-        raise
-
-
 def _fresh_retry_target(
     store: Store,
     job: JobRecord,
@@ -567,13 +543,7 @@ def reserve_fresh_retry_turn(
             )
     reservation = agent_layer.reserve_start(session.workdir_path)
     attempt = failed_turn.attempt + 1
-    with _cancel_reservation_on_error(
-        agent_layer,
-        session.workdir_path,
-        reservation.invocation_id,
-        job_id=job_id,
-        session_name=session.session_name,
-    ):
+    try:
         _, prompt_path = SessionDir(store.session_dir(session.session_id)).prepare_turn(
             turn_key=failed_turn.turn_key,
             attempt=attempt,
@@ -581,19 +551,15 @@ def reserve_fresh_retry_turn(
             prompt=prompt,
             activate=False,
         )
-        turn_record = TurnRecord(
+    except Exception:
+        cancel_untracked_reservation(
+            agent_layer,
+            session.workdir_path,
+            reservation.invocation_id,
             job_id=job_id,
-            turn_key=failed_turn.turn_key,
-            attempt=attempt,
-            turn_index=failed_turn.turn_index,
-            node=failed_turn.node,
             session_name=session.session_name,
-            al_handle=reservation.handle,
-            al_invocation_id=reservation.invocation_id,
-            status=TurnStatus.RESERVED,
-            prompt_path=str(prompt_path),
-            created_at=utc_now(),
         )
+        raise
     logger.warning(
         "Job %s: confirmed fresh retry reserved a replacement handle for session %r "
         "(turn %s attempt %d)",
@@ -602,7 +568,19 @@ def reserve_fresh_retry_turn(
         failed_turn.turn_key,
         attempt,
     )
-    return session.workdir_path, turn_record
+    return session.workdir_path, TurnRecord(
+        job_id=job_id,
+        turn_key=failed_turn.turn_key,
+        attempt=attempt,
+        turn_index=failed_turn.turn_index,
+        node=failed_turn.node,
+        session_name=session.session_name,
+        al_handle=reservation.handle,
+        al_invocation_id=reservation.invocation_id,
+        status=TurnStatus.RESERVED,
+        prompt_path=str(prompt_path),
+        created_at=utc_now(),
+    )
 
 
 def _prepare_reserved_turn(
@@ -663,13 +641,7 @@ def _reserve_new_session(
     assert turn.workdir is not None
     store = context.store
     reservation = context.agent_layer.reserve_start(turn.workdir)
-    with _cancel_reservation_on_error(
-        context.agent_layer,
-        turn.workdir,
-        reservation.invocation_id,
-        job_id=context.job_id,
-        session_name=turn.session,
-    ):
+    try:
         session_id = str(uuid4())
         session_dir = SessionDir(store.session_dir(session_id))
         session_dir.init(workflow=context.workflow.name, role=node.role.name)
@@ -699,7 +671,16 @@ def _reserve_new_session(
             created_at=now,
         )
         store.create_session_and_turn(session, turn_record)
-        return session, turn_record
+    except Exception:
+        cancel_untracked_reservation(
+            context.agent_layer,
+            turn.workdir,
+            reservation.invocation_id,
+            job_id=context.job_id,
+            session_name=turn.session,
+        )
+        raise
+    return session, turn_record
 
 
 def _reserve_existing_session(
@@ -736,13 +717,7 @@ def _reserve_existing_session(
             raise
         reservation = agent_layer.reserve_start(session.workdir_path)
         replaced_handle = True
-    with _cancel_reservation_on_error(
-        agent_layer,
-        session.workdir_path,
-        reservation.invocation_id,
-        job_id=context.job_id,
-        session_name=turn.session,
-    ):
+    try:
         session_dir = SessionDir(store.session_dir(session.session_id))
         turn_record = _prepare_reserved_turn(
             context,
@@ -762,7 +737,16 @@ def _reserve_existing_session(
             )
             return updated_session, turn_record
         store.create_turn(turn_record)
-        return session, turn_record
+    except Exception:
+        cancel_untracked_reservation(
+            agent_layer,
+            session.workdir_path,
+            reservation.invocation_id,
+            job_id=context.job_id,
+            session_name=turn.session,
+        )
+        raise
+    return session, turn_record
 
 
 def _reserve_turn(
