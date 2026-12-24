@@ -604,15 +604,23 @@ class Engine:
         """Delete a newly ended job's LangGraph checkpoints and writes older than its latest one.
 
         `snapshot` is the latest state the caller already read; pass None to read it here.
-        Keep every row if the latest checkpoint cannot be read.
+        Every row is kept unless the latest checkpoint loads and no saved checkpoint in the
+        thread records DeltaChannel history, which is rebuilt from ancestor rows.
         """
         try:
             job = self.store.get_job(job_id)
             if not self.owns_job_checkpoint(job):
                 logger.warning("Job %s checkpoint cleanup skipped: unowned checkpoint", job_id)
                 return
+            graph = self._get_graph(self._get_workflow(job.workflow))
+            if self._checkpoints.uses_delta_channels(graph):
+                logger.warning(
+                    "Job %s checkpoint cleanup skipped: workflow %r uses DeltaChannel",
+                    job_id,
+                    job.workflow,
+                )
+                return
             if snapshot is None:
-                graph = self._get_graph(self._get_workflow(job.workflow))
                 try:
                     snapshot = graph.get_state(cast(Any, self._thread_config(job_id)))
                     _dump_json_state(snapshot.values)

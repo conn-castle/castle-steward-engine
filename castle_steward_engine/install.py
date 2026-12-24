@@ -21,7 +21,7 @@ from typing import NamedTuple
 from pydantic import ValidationError
 
 from castle_steward_engine.errors import EngineError
-from castle_steward_engine.fsutil import LOCK_FILE_MODE, atomic_write_text
+from castle_steward_engine.fsutil import LOCK_FILE_MODE, atomic_write_bytes, atomic_write_text
 from castle_steward_engine.version import (
     PACKAGE_NAME,
     VersionInfo,
@@ -212,10 +212,27 @@ def install_wheel(
     resolved_wheel = wheel_path.expanduser().resolve()
     version, python_version, requirements_bytes = _inspect_wheel(resolved_wheel)
     env_id = _format_env_id(version, extra_wheel.fingerprint if extra_wheel is not None else None)
+    target_dir = version_dir(resolved_dir, env_id)
     if version_python(resolved_dir, env_id).is_file():
+        # Later updates can reuse the cached wheels even when no paths are supplied.
+        if _cached_wheel(resolved_dir, env_id, _ENGINE_WHEEL_DIR) is None:
+            atomic_write_bytes(
+                target_dir / _ENGINE_WHEEL_DIR / resolved_wheel.name,
+                resolved_wheel.read_bytes(),
+                mode=0o644,
+            )
+        if extra_wheel is not None:
+            cached = _cached_wheel(resolved_dir, env_id, _EXTRA_WHEEL_DIR)
+            if cached is None or _read_extra_wheel(cached).fingerprint != extra_wheel.fingerprint:
+                if cached is not None and cached.name != extra_wheel.name:
+                    raise EngineError(
+                        f"Stored extra wheel {cached} does not match {extra_wheel.name!r}"
+                    )
+                atomic_write_bytes(
+                    target_dir / _EXTRA_WHEEL_DIR / extra_wheel.name, extra_wheel.data, mode=0o644
+                )
         return env_id, False
 
-    target_dir = version_dir(resolved_dir, env_id)
     versions_dir = target_dir.parent
     if target_dir.exists() or target_dir.is_symlink():
         raise EngineError(f"Version {env_id!r} is already installed at {target_dir}")

@@ -86,7 +86,9 @@ def test_install_activate_rollback_launcher_and_cli(
     )
 
     assert cli_main(["version"]) == 0
-    assert json.loads(capsys.readouterr().out)["schema_epoch"] == SCHEMA_EPOCH
+    version = json.loads(capsys.readouterr().out)
+    assert version["schema_epoch"] == SCHEMA_EPOCH
+    assert version["extra_wheel_pinning"] is True
     assert cli_main(["install-launcher"]) == 0
     launcher = Path(json.loads(capsys.readouterr().out)["launcher"])
     assert launcher == home / ".local/bin/stew-engine"
@@ -184,6 +186,6 @@ def test_install_activate_rollback_launcher_and_cli(
     # Reject reserved `+extra+` Engine versions and ambiguous caches.
     with pytest.raises(EngineError, match=r"cannot contain '\+extra\+'"):
         orig_iw(root, wheel_path=make_test_wheel(tmp_path, "0.3.0+extra+local"), uv_executable=uv)
-    (root / "versions/2.0.0/engine-wheel/second-1.0.0-py3-none-any.whl").write_bytes(b"dup")
+    (root / "versions/1.0.0/engine-wheel/second-1.0.0-py3-none-any.whl").write_bytes(b"dup")
     with pytest.raises(EngineError, match="Expected at most one wheel"):
-        inst.install_and_activate(root, uv_executable=uv)
+        orig_iw(root, wheel_path=w1, uv_executable=uv)

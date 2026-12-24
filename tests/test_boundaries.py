@@ -108,7 +108,7 @@ def test_store_never_imports_sqlite3() -> None:
 def test_checkpointer_internals_stay_in_checkpoints_module() -> None:
     checkpoints_path = ENGINE_DIR / "checkpoints.py"
     graph_builder_path = ENGINE_DIR / "graph_builder.py"
-    internal_tokens = ("branch:to:", "__pregel")
+    internal_tokens = ("branch:to:", "__pregel", "counters_since_delta_snapshot")
     saver_attrs = {"checkpointer", "get_tuple", "put_writes", "delete_thread"}
     for path in sorted(ENGINE_DIR.rglob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))

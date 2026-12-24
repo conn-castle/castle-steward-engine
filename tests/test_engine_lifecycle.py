@@ -8,9 +8,11 @@ import threading
 import time
 from contextlib import closing
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 import pytest
+from langgraph.channels.delta import DeltaChannel
+from pydantic import create_model
 
 from castle_steward_engine import (
     END,
@@ -160,13 +162,26 @@ def test_wait_resume_does_not_recall_ask_and_reconciles_stale_waits(tmp_path: Pa
         assert [parent for _, parent in cps] == [None] and writes == [(cps[0][0], "__interrupt__")]
 
 
-def test_abandon_keeps_checkpoints_when_latest_is_unreadable(tmp_path: Path) -> None:
-    ask = waits.QuestionsWait(questions=(waits.Question(prompt="ok?"),))
-    graph: Graph[DemoState] = Graph()
-    graph.wait("confirm", ask=lambda _state: ask, then=lambda _state, _reply: {})
-    graph.entry("confirm").edge("confirm", END)
-    workflow = Workflow(name="w", input=DemoInput, state=DemoState, graph=graph)
-    with Engine(state_dir=tmp_path / "state", workflows={"w": workflow}) as engine:
+def test_ended_job_keeps_checkpoints_it_cannot_prove_obsolete(tmp_path: Path) -> None:
+    def _engine(items_type: Any) -> Engine:
+        state = create_model("State", input=(DemoInput, ...), items=(items_type, []))
+        ask = waits.QuestionsWait(questions=(waits.Question(prompt="ok?"),))
+        graph: Graph[Any] = Graph()
+        graph.step("add", lambda _state, _job: {"items": ["kept-value"]})
+        graph.wait("confirm", ask=lambda _state: ask, then=lambda _state, _reply: {})
+        graph.entry("add").edge("add", "confirm").edge("confirm", END)
+        workflow = Workflow(name="w", input=DemoInput, state=state, graph=graph)
+        return Engine(state_dir=tmp_path / "state", workflows={"w": workflow})
+
+    delta = Annotated[list[str], DeltaChannel(lambda old, new: old + [x for w in new for x in w])]
+    with _engine(delta) as engine:
+        job_id = engine.start("w", {}).job_id
+        wait_id = engine.run(job_id).pending_waits[0].wait_id
+    # The job completes under a workflow whose channels no longer need earlier checkpoints.
+    with _engine(list[str]) as engine:
+        engine.reply(job_id, wait_id, {"answers": [{"text": "yes"}]})
+        assert engine.run(job_id).phase == "completed"
+
         damaged_id = engine.start("w", {}).job_id
         engine.run(damaged_id)
         rows = _checkpoint_rows(engine, damaged_id)
@@ -177,6 +192,9 @@ def test_abandon_keeps_checkpoints_when_latest_is_unreadable(tmp_path: Path) -> 
             )
         assert engine.abandon(damaged_id).phase == "abandoned"
         assert _checkpoint_rows(engine, damaged_id) == rows
+    with _engine(delta) as engine:
+        state = engine.read_checkpoint_state(job_id)
+        assert state is not None and state["items"] == ["kept-value"]
 
 
 def test_pause_cancels_active_turn_guards_resume_while_pausing_and_retries_attempt_plus_one(

@@ -31,6 +31,7 @@ class VersionInfo(BaseModel):
     version: str
     schema_epoch: int
     install_root: str | None = None
+    extra_wheel_pinning: bool = False
 
 
 def engine_version() -> str:
