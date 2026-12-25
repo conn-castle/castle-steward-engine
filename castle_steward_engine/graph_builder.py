@@ -15,11 +15,20 @@ from castle_steward_engine.errors import EngineError
 from castle_steward_engine.nodes import (
     build_field_validators,
     make_agent_runner,
+    make_jobs_runner,
     make_step_runner,
     make_wait_runner,
 )
 from castle_steward_engine.turns import RunContext
-from castle_steward_engine.workflow import END, BranchEdge, FanOutEdge, StepNode, WaitNode, Workflow
+from castle_steward_engine.workflow import (
+    END,
+    BranchEdge,
+    FanOutEdge,
+    JobsNode,
+    StepNode,
+    WaitNode,
+    Workflow,
+)
 
 
 def _make_branch_router(branch: BranchEdge) -> Callable[[Any], str]:
@@ -65,6 +74,8 @@ def build_state_graph(
             runner = make_step_runner(node, validators)
         elif isinstance(node, WaitNode):
             runner = make_wait_runner(node, validators)
+        elif isinstance(node, JobsNode):
+            runner = make_jobs_runner(node, validators)
         else:
             runner = make_agent_runner(node, validators)
         if input_schema is not None:

@@ -109,6 +109,7 @@ class JobSummary(BaseModel):
     workflow: str
     group: str
     title: str | None = None
+    parent_job_id: UUID | None = None  # Set when another job's `jobs` node created this one
     phase: Phase
     desired_state: DesiredState
     last_error: str | None = None

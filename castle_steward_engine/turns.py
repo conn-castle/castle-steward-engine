@@ -6,7 +6,7 @@ import logging
 import os
 import shutil
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import cached_property, partial
@@ -53,7 +53,14 @@ from castle_steward_engine.status import (
     TurnStatus,
 )
 from castle_steward_engine.store import JobRecord, SessionRecord, Store, TurnRecord
-from castle_steward_engine.workflow import AgentNode, NodeSummary, SandboxMode, Turn, Workflow
+from castle_steward_engine.workflow import (
+    AgentNode,
+    ChildJob,
+    NodeSummary,
+    SandboxMode,
+    Turn,
+    Workflow,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -130,6 +137,7 @@ class RunContext:
     workflow: Workflow
     job_id: UUID
     artifacts_dir: Path
+    create_child_jobs: Callable[[str, Sequence[ChildJob]], None]
     quota_warning_lock: Lock = field(default_factory=Lock, repr=False, compare=False)
 
     @cached_property

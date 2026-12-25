@@ -276,15 +276,15 @@ class Supervisor:
     def _is_runnable(self, job: JobRecord) -> bool:
         """Decide from SQLite alone whether to spawn a runner for `job`.
 
-        Requires an active, non-ended job with no error, then returns True when no unanswered waits
-        exist, active turns exist, no checkpoint summary is saved yet, a live blocking wait was
-        answered, or an unanswered wait is outside `live_wait_ids`.
+        Requires an active, non-ended job with no error and no open child jobs, then returns True
+        when no unanswered waits exist, active turns exist, no checkpoint summary is saved yet, a
+        live blocking wait was answered, or an unanswered wait is outside `live_wait_ids`.
         """
         if job.ended_at is not None or job.desired_state != DesiredState.ACTIVE:
             return False
         if job.last_error is not None or self.store.is_running(job.job_id):
             return False
-        if self.store.waiting_in_queue(job.job_id):
+        if self.store.waiting_in_queue(job.job_id) or self.store.has_open_child_jobs(job.job_id):
             return False
         waits = self.store.list_waits(job.job_id)
         unanswered = [wait for wait in waits if wait.answered_at is None]

@@ -21,7 +21,7 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.testclient import TestClient
 
 from castle_steward_coding import CODE_WORKFLOW
@@ -29,6 +29,10 @@ from castle_steward_engine import (
     END,
     AgentLayer,
     AgentSpec,
+    AppendList,
+    ChildJob,
+    ChildResult,
+    Engine,
     EngineError,
     Evaluation,
     Graph,
@@ -36,6 +40,7 @@ from castle_steward_engine import (
     JobInfo,
     JobLabel,
     JobStateError,
+    NodeSummary,
     Phase,
     ServeSettings,
     Supervisor,
@@ -45,7 +50,8 @@ from castle_steward_engine import (
 )
 from castle_steward_engine.serve import build_allowed_hosts, create_app, validate_bind_host
 from castle_steward_engine.status import CheckpointSummary, DesiredState
-from tests.conftest import init_repo
+from castle_steward_engine.testing import SimulatedCrash
+from tests.conftest import add_job, init_repo
 
 
 class _DemoInput(BaseModel):
@@ -875,11 +881,7 @@ def test_get_job_artifact_serves_canonical_and_rejects_unsafe(tmp_path: Path) ->
     secret.write_text("do not leak", encoding="utf-8")
 
     with Supervisor(tmp_path / "st", max_runners=1, poll_interval_seconds=60.0) as sup:
-        job_id = sup.store.create_job(
-            UUID("00000000-0000-4000-8000-000000000042"),
-            workflow="ship",
-            input_json="{}",
-        ).job_id
+        job_id = add_job(sup.store, UUID("00000000-0000-4000-8000-000000000042"), workflow="ship")
         art_dir = sup.store.artifacts_dir(job_id)
         (art_dir / "merge-context-a1.md").write_text("# Context\nok", encoding="utf-8")
         (art_dir / "link.md").symlink_to(secret)
@@ -905,7 +907,7 @@ def test_supervisor_other_version_spawning_and_isolation(tmp_path: Path) -> None
     st, spawned = tmp_path / "st", []
 
     def _mk(s: Store, w: str = "gone", ver: str | None = "1.0.0", inp: str = "{}") -> UUID:
-        return s.create_job(uuid4(), workflow=w, input_json=inp, engine_version=ver).job_id
+        return add_job(s, workflow=w, input_json=inp, engine_version=ver)
 
     def _spawn(job_id: UUID) -> _FakeHandle:
         spawned.append(job_id)
@@ -915,9 +917,11 @@ def test_supervisor_other_version_spawning_and_isolation(tmp_path: Path) -> None
         open_j = _mk(store, "demo", "2.0.0", '{"name":"a"}')
         other_ver = _mk(store)
 
-    with _sup(
-        st, max_runners=16, spawner=_spawn, installed_version="2.0.0", install_root=tmp_path / "i"
-    ) as sup:
+    options = {"installed_version": "2.0.0", "install_root": tmp_path / "i"}
+    with (
+        _sup(st, max_runners=16, spawner=_spawn, **options) as sup,
+        sup._poll_lock,  # Only the explicit `_try_spawn` calls may spawn.
+    ):
         assert set(spawned) == {open_j, other_ver}
 
         w_json = waits.QuestionsWait(questions=(waits.Question(prompt="Q?"),)).model_dump_json()
@@ -1079,9 +1083,7 @@ def test_stopping_runner_does_not_mask_wakeup_on_another_key(tmp_path: Path) -> 
 
     store = Store(tmp_path)
     try:
-        a, b, c = [
-            store.create_job(uuid4(), workflow="demo", input_json="{}").job_id for _ in range(3)
-        ]
+        a, b, c = [add_job(store) for _ in range(3)]
         with store.job_lock(a):
             assert store.start_queue_turn(a, "a", "one")
             assert store.start_queue_turn(b, "b", "two")
@@ -1093,6 +1095,139 @@ def test_stopping_runner_does_not_mask_wakeup_on_another_key(tmp_path: Path) -> 
             assert store.start_queue_turn(c, "c", "two")
     finally:
         store.close()
+
+
+class _BatchInput(BaseModel):
+    waves: list[str]
+
+
+class _BatchState(BaseModel):
+    input: _BatchInput
+    wave: int = 0
+    results: AppendList[ChildResult] = Field(default_factory=list)
+
+
+def _batch_workflows(asked: list[str], broken: set[str]) -> dict[str, Workflow]:
+    """`batch` spawns one `demo` job per letter of each wave; letters in `broken` fail once."""
+
+    def ask(state: _BatchState) -> list[ChildJob]:
+        asked.append(state.input.waves[state.wave])
+        return [ChildJob(workflow="demo", input={"name": name}) for name in asked[-1]]
+
+    def work(state: _DemoState, _job: JobInfo) -> dict[str, str]:
+        if state.input.name in broken:
+            broken.remove(state.input.name)
+            raise RuntimeError("broken")
+        return {"answer": state.input.name.upper()}
+
+    batch: Graph[_BatchState] = Graph()
+    batch.jobs(
+        "spawn",
+        ask=ask,
+        then=lambda s, results: {"wave": s.wave + 1, "results": list(results)},
+        summary=lambda _s, results: NodeSummary(summary=f"{len(results)} ended"),
+    ).entry("spawn")
+    batch.branch(
+        "spawn", lambda s: str(s.wave < len(s.input.waves)), {"True": "spawn", "False": END}
+    )
+    demo: Graph[_DemoState] = Graph()
+    demo.step("work", work).entry("work").edge("work", END)
+    return {
+        "batch": Workflow("batch", _BatchInput, _BatchState, batch),
+        "demo": Workflow(
+            name="demo",
+            input=_DemoInput,
+            state=_DemoState,
+            graph=demo,
+            label=lambda i: JobLabel(group="grp", title=i.name, lock_path=f"/{i.name}"),
+            stats=lambda state: state,
+        ),
+    }
+
+
+def test_jobs_node_sleeps_without_a_slot_and_wakes_with_ordered_results(tmp_path: Path) -> None:
+    asked: list[str] = []
+    spawned: list[UUID] = []
+
+    def spawn(job_id: UUID) -> _FakeHandle:
+        spawned.append(job_id)
+        try:
+            sup.engine.run(job_id)
+        except RuntimeError:
+            return _FakeHandle(1)
+        return _FakeHandle(0)
+
+    def settle() -> dict[str | None, str]:
+        for _ in range(4):
+            sup.poll_once()
+        return {j.title: j.phase for j in sup.list_jobs() if j.parent_job_id == parent}
+
+    workflows = _batch_workflows(asked, {"a", "c"})
+    sup = Supervisor(
+        tmp_path, max_runners=1, poll_interval_seconds=60, workflows=workflows, spawner=spawn
+    )
+    try:
+        parent = sup.create_job("batch", {"waves": ["ab", "", "c"]}).job_id
+        assert settle() == {"a": "failed", "b": "completed"}
+        _, a, b = spawned  # The single slot was free for both children.
+        assert sup.pause(parent).phase == Phase.PAUSED
+        assert sup.resume(parent).phase == Phase.QUEUED
+        assert settle() == {"a": "failed", "b": "completed"} and len(spawned) == 3
+
+        sup.resume(a)
+        assert settle() == {"a": "completed", "b": "completed", "c": "failed"}
+        c = spawned[-1]
+        assert spawned[3:] == [a, parent, c]
+        sup.abandon(c)
+        settle()
+        done = sup.engine.run(parent)
+        assert done.phase == Phase.COMPLETED and asked == ["ab", "", "c"]
+        assert [
+            (r["job_id"], r["phase"], r["workflow_stats"]["answer"])
+            for r in cast(Any, done.state)["results"]
+        ] == [(str(a), "completed", "A"), (str(b), "completed", "B"), (str(c), "abandoned", "")]
+        steps = [cast(Any, e) for e in sup.engine.events(parent) if e.type.startswith("step_")]
+        assert [e.type for e in steps] == ["step_started", "step_completed"] * 3
+        assert [e.summary.summary for e in steps[1::2]] == ["2 ended", "0 ended", "1 ended"]
+
+        parent = sup.create_job("batch", {"waves": ["d"]}).job_id
+        assert sup.abandon(parent).phase == Phase.ABANDONED
+        assert settle() == {"d": "completed"}
+    finally:
+        sup.stop()
+
+
+def test_jobs_node_creates_its_batch_exactly_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[str] = []
+    workflows = _batch_workflows(asked, set())
+    with Engine(state_dir=tmp_path, workflows=workflows, installed_version="1.0.0") as engine:
+        holder = engine.start("demo", {"name": "b"}).job_id
+        parent = engine.start("batch", {"waves": ["ab"]}).job_id
+        # The second child's checkout is locked, so the first must not be created either.
+        with pytest.raises(JobStateError, match=str(holder)):
+            engine.run(parent)
+        assert {j.job_id for j in engine.list_jobs()} == {holder, parent}
+        engine.abandon(holder)
+
+        create_jobs = engine.store.create_jobs
+
+        def crash_after_commit(jobs: Any) -> None:
+            create_jobs(jobs)
+            raise SimulatedCrash
+
+        with monkeypatch.context() as patch, pytest.raises(SimulatedCrash):
+            patch.setattr(engine.store, "create_jobs", crash_after_commit)
+            engine.run(parent)
+        assert engine.run(parent).phase == Phase.QUEUED
+        children = [j.job_id for j in engine.list_jobs() if j.parent_job_id == parent]
+        assert len(children) == 2 and asked == ["ab", "ab"]
+        for child in children:
+            assert [e.type for e in engine.events(child)] == ["job_created"]
+            assert engine.store.get_job(child).engine_version == "1.0.0"
+            engine.run(child)
+        assert engine.run(parent).phase == Phase.COMPLETED
 
 
 _DISPATCH_URL = "http://127.0.0.1/api/dispatch/"

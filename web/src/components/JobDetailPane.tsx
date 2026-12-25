@@ -5,10 +5,12 @@ import {
   formatAge,
   formatCost,
   humanizeNode,
+  jobHash,
   jobTitle,
   NON_ABANDONABLE,
   PAUSABLE,
   RESUMABLE,
+  shortId,
 } from "../format";
 import type { JobStatus, JobWarningEvent } from "../types";
 import { type RunEvent, type DeviceInfo, type NotFoundState, readPreference, savePreference } from "../view-types";
@@ -183,6 +185,11 @@ export function JobDetailPane({
   const checkoutPath = typeof job.target_path === "string" ? job.target_path.trim() : "";
   const checkoutName = formatCheckoutName(checkoutPath);
   const showCheckout = Boolean(checkoutName && checkoutName !== job.group);
+  const parentId = job.parent_job_id;
+  const parent = device.jobs.find((j) => j.job_id === parentId);
+  const childJobs = device.jobs
+    .filter((j) => j.parent_job_id === job.job_id)
+    .sort((a, b) => (a.created_at < b.created_at ? -1 : 1));
   const coding = parseCodingStats(job.workflow_stats);
   const copyLabel = `Copy job ID: ${job.job_id}`;
   const copyStatus = copyFeedback?.jobId === job.job_id ? copyFeedback.message : "";
@@ -287,6 +294,11 @@ export function JobDetailPane({
             <span className="job-cost" title="Tracked cost for priced turns only. May include API-equivalent estimates.">{formatCost(job.cost_usd)}</span>
           )}
           {coding && <PrLink coding={coding} />}
+          {parentId && (
+            <a className="detail-parent" href={jobHash(device.id, parentId)} title="Open parent job">
+              {"\u2191"} {parent ? jobTitle(parent) : shortId(parentId)}
+            </a>
+          )}
           <span title={`Workflow: ${job.workflow}`}>{job.group}</span>
           <span className="device-tag" title={`Running on ${device.name} (${device.status})`}>
             <span className={`dev-dot ${devDotClass}`} />
@@ -309,6 +321,16 @@ export function JobDetailPane({
           )}
           <span title={job.updated_at}>{formatAge(job.updated_at)}</span>
         </div>
+        {childJobs.length > 0 && (
+          <nav className="child-jobs" aria-label="Child jobs">
+            {childJobs.map((child) => (
+              <a key={child.job_id} href={jobHash(device.id, child.job_id)} title={jobTitle(child)}>
+                <PhasePill phase={child.phase} />
+                <span className="child-job-title">{jobTitle(child)}</span>
+              </a>
+            ))}
+          </nav>
+        )}
         <div className="copy-id-status" role="status">
           {copyStatus}
         </div>

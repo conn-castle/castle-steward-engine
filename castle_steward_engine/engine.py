@@ -7,10 +7,11 @@ import logging
 import threading
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
+from functools import partial
 from itertools import batched
 from pathlib import Path
 from typing import Any, cast
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
 from langgraph.errors import GraphDrained
 from langgraph.graph.state import CompiledStateGraph
@@ -20,6 +21,7 @@ from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 
 from castle_steward_engine.agent_layer import AgentLayer, AgentLayerClient
 from castle_steward_engine.checkpoints import CheckpointAdapter
+from castle_steward_engine.db import utc_now
 from castle_steward_engine.errors import (
     EngineError,
     JobBusyError,
@@ -33,7 +35,6 @@ from castle_steward_engine.errors import (
     WorkflowNotFoundError,
 )
 from castle_steward_engine.events import (
-    JobCreatedEvent,
     JobEvent,
     JobFailedEvent,
     ReplyRecordedEvent,
@@ -73,7 +74,7 @@ from castle_steward_engine.turns import (
     reserve_fresh_retry_turn,
 )
 from castle_steward_engine.waits import CodeDiff, Wait, WaitReply, parse_wait, validate_wait_reply
-from castle_steward_engine.workflow import Workflow, load_workflow, load_workflows
+from castle_steward_engine.workflow import ChildJob, Workflow, load_workflow, load_workflows
 
 _JSON_ADAPTER: TypeAdapter[Any] = TypeAdapter(Any)
 _STATS_BATCH_SIZE = 200
@@ -309,6 +310,7 @@ class Engine:
             workflow=job.workflow,
             group=job.group_name,
             title=job.title,
+            parent_job_id=job.parent_job_id,
             target_path=job.target_path,
             diff=summary.diff if summary is not None else None,
             phase=phase,
@@ -390,6 +392,32 @@ class Engine:
         snapshot = self._get_graph(workflow).get_state(cast(Any, self._thread_config(job_id)))
         return _dump_json_state(snapshot.values)
 
+    def _new_job(
+        self, workflow: str, raw_input: BaseModel | dict[str, Any], *, job_id: UUID, **parent: Any
+    ) -> JobRecord:
+        """Validate input and build a queued job row pinned to this engine version."""
+        workflow_def = self._get_workflow(workflow)
+        validated = (
+            raw_input
+            if isinstance(raw_input, workflow_def.input)
+            else workflow_def.input.model_validate(raw_input)
+        )
+        label = workflow_def.resolve_label(validated)
+        now = utc_now()
+        return JobRecord(
+            job_id=job_id,
+            workflow=workflow_def.name,
+            input_json=validated.model_dump_json(),
+            group_name=label.group,
+            title=label.title,
+            target_path=label.target_path,
+            lock_path=label.lock_path,
+            created_at=now,
+            updated_at=now,
+            engine_version=self._installed_version,
+            **parent,
+        )
+
     def start(
         self,
         workflow: str,
@@ -398,36 +426,27 @@ class Engine:
         job_id: UUID | None = None,
     ) -> StartResult:
         """Validate input, record a queued job in SQLite, and emit `job_created`."""
-        workflow_def = self._get_workflow(workflow)
-        validated = (
-            raw_input
-            if isinstance(raw_input, workflow_def.input)
-            else workflow_def.input.model_validate(raw_input)
-        )
-        label = workflow_def.resolve_label(validated)
-        resolved_id = job_id if job_id is not None else uuid4()
-        self.store.create_job(
-            resolved_id,
-            workflow=workflow_def.name,
-            input_json=validated.model_dump_json(),
-            group=label.group,
-            title=label.title,
-            target_path=label.target_path,
-            lock_path=label.lock_path,
-            engine_version=self._installed_version,
-        )
-        self._emit(
-            resolved_id,
-            JobCreatedEvent,
-            workflow=workflow_def.name,
-            group=label.group,
-            title=label.title,
-        )
+        job = self._new_job(workflow, raw_input, job_id=job_id if job_id is not None else uuid4())
+        self.store.create_jobs([job])
         return StartResult(
-            job_id=resolved_id,
-            workflow=workflow_def.name,
-            group=label.group,
-            title=label.title,
+            job_id=job.job_id, workflow=job.workflow, group=job.group_name, title=job.title
+        )
+
+    def _create_child_jobs(
+        self, parent_job_id: UUID, task_id: str, children: Sequence[ChildJob]
+    ) -> None:
+        self.store.create_jobs(
+            [
+                self._new_job(
+                    child.workflow,
+                    child.input,
+                    job_id=uuid5(parent_job_id, f"{task_id}:{index}"),
+                    parent_job_id=parent_job_id,
+                    parent_task_id=task_id,
+                    child_index=index,
+                )
+                for index, child in enumerate(children)
+            ]
         )
 
     def _pending_wait(self, job_id: UUID, wait_id: str, *, allow_failed: bool) -> WaitRecord:
@@ -833,6 +852,7 @@ class Engine:
                 workflow=workflow,
                 job_id=job_id,
                 artifacts_dir=self.store.artifacts_dir(job_id),
+                create_child_jobs=partial(self._create_child_jobs, job_id),
             )
             control = _StoreRunControl(self.store, job_id, self.agent_layer)
             drain_reason: str | None = None
