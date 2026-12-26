@@ -1225,19 +1225,20 @@ _BAD_CLEANUP_PATHS = (
 # In a plan, "m" is an item whose job merges a PR and "b" one whose job stops at the task check.
 # Expected waves are the phase initial and the number of merged PRs.
 @pytest.mark.parametrize(
-    ("audits", "plans", "expected"),
+    ("config", "audits", "plans", "expected"),
     [
-        ([True, False], ["mb", "m", "", "m"], "i1 i0 c1 c0 d1"),
-        ([False], ["m", "m", ""], "i0 c1 c1 d0"),
-        ([True], ["b", "b", "b"], "i0 c0 d0"),
+        ({"simplify_min_lines": 7}, [True, False], ["mb", "m", "", "m"], "i1 i0 c1 c0 d1"),
+        ({}, [False], ["m", "m", "m", ""], "i0 c1 c1 c1 d0"),
+        ({"max_condense_waves": 2}, [False], ["m", "m", ""], "i0 c1 c1 d0"),
+        ({}, [True], ["b", "b", "b"], "i0 c0 d0"),
     ],
-    ids=["full", "condense-cap", "nothing-merged"],
+    ids=["full", "default-condense-cap", "custom-condense-cap", "nothing-merged"],
 )
 def test_cleanup_phases(
-    tmp_path: Path, audits: list[bool], plans: list[str], expected: str
+    tmp_path: Path, config: dict[str, Any], audits: list[bool], plans: list[str], expected: str
 ) -> None:
     repo, _ = _init_repo_with_origin(tmp_path)
-    inputs = {"checkout": repo, "base_branch": "main", "config": {"max_condense_waves": 2}}
+    inputs = {"checkout": repo, "base_branch": "main", "config": config}
     audit_results, items = iter(audits), enumerate(plans, 1)
     reports: list[Path] = []
 
