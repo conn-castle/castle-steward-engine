@@ -8,6 +8,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import Mock
+from uuid import UUID, uuid4
 
 import pytest
 from pydantic import ValidationError
@@ -22,22 +23,32 @@ from castle_steward_coding import (
 )
 from castle_steward_coding import retrospective as coding_retrospective
 from castle_steward_coding import setup as coding_setup
-from castle_steward_coding.github import DiffStats
-from castle_steward_coding.stats import CodingWorkflowStats
+from castle_steward_coding.cleanup.state import CleanupOutcome, CleanupState
+from castle_steward_coding.cleanup.tools import CleanupItem
+from castle_steward_coding.github import DiffStats, MergeResult
+from castle_steward_coding.models import PrAttempt, PullRequest
+from castle_steward_coding.stats import CodingWorkflowStats, coding_stats
 from castle_steward_coding.tools import TaskCheck
 from castle_steward_engine import (
+    END,
+    AgentLayerInspect,
     AgentSpec,
     AvailableAgent,
+    ChildResult,
     DispatchAgentOption,
     DispatchOptions,
+    Graph,
+    JobInfo,
     NodeSummary,
     PendingWait,
     QuotaReading,
     QuotaSnapshot,
     ReadinessOption,
     TurnFailedError,
+    Workflow,
     waits,
 )
+from castle_steward_engine.supervisor import Supervisor
 from castle_steward_engine.testing import (
     FakeAgentLayer,
     FakeTurnContext,
@@ -379,6 +390,7 @@ def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
         assert "/pr/61" in str(w1.wait.subject.url) and w1.wait.context and "g1" in w1.wait.context
         d1 = {d.label: d.body for d in w1.wait.details}
         assert "acc-defer" in d1["Deferred (1)"] and "no-fix" in d1["Disagreements (1)"]
+        assert "recheck-fix" in d1["Fixed (2)"] and "r1-only" in d1["Fixed (2)"]
         assert any(
             isinstance(r, waits.Artifact) and r.name == "merge-context-a1.md" for r in w1.wait.links
         )
@@ -637,6 +649,30 @@ def test_agent_layer_preflight(tmp_path: Path) -> None:
         with coding_engine(tmp_path / str(i), al) as eng:
             run_error(eng, "code", job, ValueError, pattern)
         assert not al.calls
+
+    with coding_engine(tmp_path, FakeAgentLayer(WORKFLOWS, Mock())) as eng:  # Cannot inspect
+        run_error(eng, "cleanup", {"checkout": repo}, ValueError, "cannot share")
+
+
+@pytest.mark.parametrize(
+    ("skill_in_base", "error"),
+    [
+        (False, "cleanup-.* interface-audit: missing"),
+        (True, "or choose a different orchestrator"),
+    ],
+)
+def test_cleanup_checks_agent_layer_in_its_worktree(
+    tmp_path: Path, skill_in_base: bool, error: str
+) -> None:
+    repo, _ = _init_repo_with_origin(tmp_path)
+
+    def inspect(path: Path) -> AgentLayerInspect:
+        return fake_inspect(*(["interface-audit"] if (path != repo) is skill_in_base else []))
+
+    al = FakeAgentLayer(WORKFLOWS, Mock(), inspect=inspect, available_agents=AGENTS_WITHOUT_SKILLS)
+    inputs = {"checkout": repo, "config": {"orchestrator": OPUS_HIGH}}
+    with coding_engine(tmp_path, al) as eng:
+        run_error(eng, "cleanup", inputs, ValueError, error)
 
 
 @pytest.mark.parametrize("ship", [False, True])
@@ -1189,4 +1225,166 @@ def test_task_check_override(tmp_path: Path, choice: str, expect_impl: bool) -> 
         done = eng.run(jid)
         assert done.phase == "completed"
         assert (cast(dict[str, Any], done.state).get("worktree") is not None) is expect_impl
+        assert done.workflow_stats is not None
+        assert done.workflow_stats["task_check_concern"] == (None if expect_impl else summary)
         assert any(c.expects_check == "commit" for c in al.calls) is expect_impl
+
+
+OPUS_HIGH = {"agent": "claude", "model": "opus", "reasoning_effort": "high"}
+
+
+# In a plan, "m" is an item whose job merges a PR and "b" one whose job stops at the task check.
+# Expected waves are the phase initial and the number of merged PRs.
+@pytest.mark.parametrize(
+    ("config", "audits", "plans", "expected"),
+    [
+        ({"simplify_min_lines": 7}, [True, False], ["mb", "m", "", "m", ""], "i1 i1 i0 i0 c1 c0"),
+        ({}, [True, True], ["m", "b", "", ""], "i1 i0 i0 c0"),
+        ({}, [False], [""], "i0 c0"),
+        ({}, [False], ["m", "m", "m"], "i0 c1 c1 c1"),
+        (
+            {"max_condense_waves": 2, "orchestrator": OPUS_HIGH},
+            [False],
+            ["m", "m"],
+            "i0 c1 c1",
+        ),
+        ({}, [True], ["b", "b"], "i0 c0"),
+    ],
+    ids=["full", "stalled-update", "clean", "default-cap", "custom-cap", "nothing-merged"],
+)
+def test_cleanup_phases(
+    tmp_path: Path, config: dict[str, Any], audits: list[bool], plans: list[str], expected: str
+) -> None:
+    repo, _ = _init_repo_with_origin(tmp_path)
+    inputs = {"checkout": repo, "base_branch": "main", "config": config}
+    audit_results, items = iter(audits), enumerate(plans, 1)
+    reports: list[Path] = []
+    prompts: list[str] = []
+
+    def child(state: CodeAndShipState, _job: JobInfo) -> dict[str, Any]:
+        assert state.input.model_dump(exclude={"task"}, exclude_none=True) == inputs
+        name = state.task_text.splitlines()[0]
+        if name.startswith("b"):
+            return {"task_check": TaskCheck(proceed=False, summary=f"{name} is too broad")}
+        sha = _commit(repo, name, name, name)
+        _git(repo, "push")
+        merge = MergeResult(status="merged", pr_number=7, head_sha=sha)
+        return {"pr": PullRequest(number=7, attempts=(PrAttempt(head_sha=sha, merge=merge),))}
+
+    def agent(ctx: FakeTurnContext) -> None:
+        tool = ctx.active_turn.expects_tool
+        assert tool is not None
+        payload: dict[str, Any] = {"summary": "Reviewed the repository."}
+        if tool != "submit_wait_review":
+            assert not _git(ctx.workdir, "status", "--porcelain")
+            assert not _git(ctx.workdir, "branch", "--show-current")
+            assert _git(ctx.workdir, "rev-parse", "HEAD") == _git(repo, "rev-parse", "main")
+        if tool == "submit_wait_review":
+            assert "cleanup tasks" in ctx.prompt
+            payload = {"approved": True}
+        elif tool == "submit_interface_audit":
+            assert "`has_findings_to_fix`" in ctx.prompt
+            report = Path(str(ctx.active_turn.context["report_path"]))
+            payload["has_findings_to_fix"] = next(audit_results)
+            assert (f"--update {report}`" in ctx.prompt) is bool(reports)
+            if reports:
+                assert report.read_text() == reports[-1].read_text()
+                assert "Update the audit report" in ctx.call_tool(tool, payload).text
+            else:
+                assert "Write the audit report" in ctx.call_tool(tool, payload).text
+            reports.append(report)
+            report.write_text(f"audit-{len(reports)}")
+            scratch = ctx.workdir / "scratch"
+            scratch.write_text("left by an agent")
+            assert "uncommitted changes" in ctx.call_tool(tool, payload).text
+            scratch.unlink()
+        elif not any(c.role == "wait_gatekeeper" for c in al.calls):
+            prompts.append(ctx.prompt)
+            ctx.call_tool("request_human_input", {"questions": [{"prompt": "Drop the shim?"}]})
+            return
+        else:
+            if not ctx.is_continue:
+                prompts.append(ctx.prompt)
+            index, plan = next(items)
+            rows = {}
+            if "`audit_rows`" in prompts[-1]:
+                assert f"Read the interface audit at `{reports[-1]}`" in prompts[-1]
+                rows = {"audit_rows": ["C3", "B2"]}
+            payload["items"] = [
+                {"title": f"{kind}{index}", "task": "Simplify", **rows} for kind in plan
+            ]
+            for name in ("README.md", "scratch"):  # The next wave must not see these
+                (ctx.workdir / name).write_text("left by an agent")
+        result = ctx.call_tool(tool, payload)
+        assert not result.is_error, result.text
+
+    graph: Graph[CodeAndShipState] = Graph()
+    graph.step("work", child).entry("work").edge("work", END)
+    stub = Workflow("code-and-ship", CodeInput, CodeAndShipState, graph, stats=coding_stats)
+
+    def spawn(job_id: UUID) -> Mock:
+        sup.engine.run(job_id)
+        return Mock(**{"poll.return_value": 0})
+
+    al = fake_al(agent, project_skills=("interface-audit",))
+    sup = Supervisor(
+        tmp_path / "st",
+        max_runners=1,
+        poll_interval_seconds=60,
+        agent_layer=al,
+        workflows={**WORKFLOWS, "code-and-ship": stub},
+        spawner=spawn,
+    )
+    try:
+        status = sup.create_job("cleanup", inputs)
+        jid, wait = status.job_id, expect_wait(status, "plan_wave")
+        sup.reply(jid, wait.wait_id, {"answers": [{"text": "Yes"}]})
+        for _ in range(12):
+            sup.poll_once()
+        assert sup.inspect(jid).phase == "completed", sup.inspect(jid).last_error
+        assert len(reports) == len(audits) and len(prompts) == len(plans)
+        if plans[0] == "mb":
+            assert "Already merged in this audit" in prompts[2]
+            assert "[C3, B2] m1 (PR #7)" in prompts[2] and "m2 (PR #7)" in prompts[2]
+            assert "[C3, B2] b1 — stopped by task check: b1 is too broad" in prompts[-1]
+            assert "Already merged in this phase" in prompts[-1]
+            assert "m4 (PR #7)" in prompts[-1] and "m1" not in prompts[-1]
+        if audits == [True, True]:
+            assert "Already merged" not in prompts[2] and "b2 is too broad" in prompts[2]
+        waves = CleanupState.model_validate(sup.engine.read_checkpoint_state(jid)).waves
+        assert " ".join(f"{w.phase[0]}{len(w.merged)}" for w in waves) == expected
+        outcomes = [o for w in waves for o in w.outcomes]
+        concerns = [o.task_check_concern for o in outcomes if not o.pr_merged]
+        assert concerns == [f"{o.item.title} is too broad" for o in outcomes if not o.pr_merged]
+        assert len(concerns) == "".join(plans).count("b") and {o.job_id for o in outcomes} == {
+            j.job_id for j in sup.list_jobs() if j.parent_job_id == jid
+        }
+        assert all(
+            o.task_check_concern in prompts[-1]
+            for w in waves[:-1]
+            for o in w.outcomes
+            if o.task_check_concern
+        )
+        if chosen := config.get("orchestrator"):
+            planners = [c for c in al.calls if c.role != "wait_gatekeeper"]
+            assert all(c.agent == AgentSpec.model_validate(chosen) for c in planners)
+        skills = {c.role: c.allowed_skills for c in al.calls if not c.is_continue}
+        assert skills["cleanup_planner"] == ()
+        assert skills["interface_auditor"] == ("interface-audit",)
+        assert sum(c.is_continue for c in al.calls) == 1  # Only after the human reply
+        merged = [o.item.title for o in outcomes if o.pr_merged]
+        finish = node_summaries(sup.engine, jid)["finish"][0]
+        assert (finish.body or "").count("PR #7") == len(merged)
+        assert all(title in (finish.body or "") for title in merged)
+        assert len(_git(repo, "worktree", "list").splitlines()) == 1
+    finally:
+        sup.stop()
+
+
+def test_cleanup_requires_stats_from_completed_jobs() -> None:
+    item = CleanupItem(title="Trim", task="Trim it")
+    jid = uuid4()
+    abandoned = CleanupOutcome.from_result(item, ChildResult(job_id=jid, phase="abandoned"))
+    assert abandoned.phase == "abandoned" and not abandoned.pr_merged
+    with pytest.raises(ValueError, match=f"{jid} .* completed without workflow stats"):
+        CleanupOutcome.from_result(item, ChildResult(job_id=jid, phase="completed"))

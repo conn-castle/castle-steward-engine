@@ -91,9 +91,12 @@ class _TaskInput(_CheckoutInput):
     task: NonBlankStr
 
 
-class _WorkflowInput(_CheckoutInput):
-    orchestrator: AgentSpec | None = None
+class _ConfigInput(_CheckoutInput):
     config: CodingConfigOverrides | None = None
+
+
+class _WorkflowInput(_ConfigInput):
+    orchestrator: AgentSpec | None = None
 
 
 def _require_model(spec: AgentSpec) -> AgentSpec:

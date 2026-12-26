@@ -4,10 +4,21 @@ from __future__ import annotations
 
 import shutil
 import time
+from contextlib import suppress
+from functools import partial
 from pathlib import Path
 from uuid import UUID
 
-from castle_steward_coding import github, models, prompts, retrospective, summaries, tools, worktree
+from castle_steward_coding import (
+    git_ops,
+    github,
+    models,
+    prompts,
+    retrospective,
+    summaries,
+    tools,
+    worktree,
+)
 from castle_steward_coding import waits as coding_waits
 from castle_steward_coding.git_ops import head_sha, is_ignored
 from castle_steward_coding.roles import CODER, ORCHESTRATOR
@@ -17,11 +28,22 @@ from castle_steward_coding.state import (
     ShipStateUpdate,
     final_diff_update,
 )
-from castle_steward_engine import END, Graph, JobInfo, Turn, atomic_write_text, retry, waits
+from castle_steward_engine import (
+    END,
+    Graph,
+    JobInfo,
+    Turn,
+    atomic_write_text,
+    merge_review_base,
+    retry,
+    waits,
+)
 
 _READ_ONLY_FILE_MODE = 0o444
 PROBE_ARTIFACT_NAME = "probe.md"
 _MERGE_CONTEXT_ARTIFACT_TEMPLATE = "merge-context-a{attempt}.md"
+_MERGE_IN_PROGRESS_SECONDS = 120.0
+_MERGE_IN_PROGRESS_POLL_SECONDS = 10.0
 
 
 def artifact_mirror_rel_path(mirror_root: Path, job_id: UUID, name: str) -> Path:
@@ -126,6 +148,10 @@ def _refresh_pr(
                 check_stop=job.check_stop,
                 wait_for_registration=head not in seen_heads,
             )
+        if (observed.pr_number, observed.url) != (pr.number, pr.url):
+            raise github.BranchChangedError(
+                f"Expected PR #{pr.number} at {pr.url}, got #{observed.pr_number} at {observed.url}"
+            )
         if prior:
             prior.require_same_pr(observed)
         if observed.head_sha == head:
@@ -146,6 +172,8 @@ def _step_check_readiness(state: ShipStateBase, job: JobInfo) -> ShipStateUpdate
         pr = models.PullRequest.ship(pr, number=pr.number, head_sha=pr.current.live_head)
     deadline = time.monotonic() + cfg.readiness_timeout_seconds
     updated_pr = _refresh_pr(state, job, pr, deadline=deadline)
+    if updated_pr.current.readiness and updated_pr.current.readiness.merged:
+        return {"pr": updated_pr}
     comments = _fetch_pr_comments(state)
     context_ref = _write_artifact(
         checkout,
@@ -171,8 +199,10 @@ def _step_confirm_pr_ready(state: ShipStateBase, job: JobInfo) -> ShipStateUpdat
         live = github.pr_readiness(
             state.workdir, gated.head_sha, pr.number, expected_base=state.base_branch
         )
+        gated.require_same_pr(live)
+        if live.merged:
+            return _merge_blocked(state, pr, live.reasons, recheck=True)
         comments = _fetch_pr_comments(state)
-    gated.require_same_pr(live)
     new_feedback = not frozenset(github.feedback_keys(state.pr_comments)).issuperset(
         github.feedback_keys(comments)
     )
@@ -187,19 +217,54 @@ def _step_confirm_pr_ready(state: ShipStateBase, job: JobInfo) -> ShipStateUpdat
 
 
 def _step_refresh_pr_comments(state: ShipStateBase, job: JobInfo) -> ShipStateUpdate:
-    comments = _fetch_pr_comments(state)
     pr = _refresh_pr(state, job, state.require_pr(), deadline=0, for_repair=True)
-    return {"pr": pr, "pr_comments": comments}
+    if pr.current.repair_readiness and pr.current.repair_readiness.merged:
+        if state.pending_fix():
+            job.warn(
+                "pr_fix_skipped", f"Requested fix not applied: PR #{pr.number} is already merged"
+            )
+        return {"pr": pr}
+    return {"pr": pr, "pr_comments": _fetch_pr_comments(state)}
 
 
 def _step_merge_exact_head(state: ShipStateBase, job: JobInfo) -> ShipStateUpdate:
     assert job.step_started_at is not None
     cfg = state.require_config()
-    # A restart must not reset the CI budget. Leave time for individual API calls.
+    # A restart must not reset the CI budget. Leave time for API calls and a merge lock.
     elapsed = max(0.0, time.time() - job.step_started_at.timestamp())
     deadline = time.monotonic() + cfg.readiness_timeout_seconds - elapsed
-    with retry.scope(deadline=max(deadline, time.monotonic()) + 60):
+    limit = max(deadline, time.monotonic()) + 60 + _MERGE_IN_PROGRESS_SECONDS
+    with retry.scope(deadline=limit):
         return _merge_in_turn(state, job, deadline)
+
+
+def _merge_past_lock(
+    state: ShipStateBase, job: JobInfo, readiness: github.PrReadiness
+) -> github.MergeOutcome | None:
+    """Merge the exact head. Return None if GitHub's merge lock outlasts the wait."""
+    # Every call rechecks the PR and its feedback before merging.
+    merge = partial(
+        github.merge_pr_exact_head,
+        state.workdir,
+        expected=readiness,
+        merge_method=state.require_config().merge_method,
+        expected_comment_keys=frozenset(github.feedback_keys(state.pr_comments)),
+        excluded_reply_ids=state.excluded_reply_ids(),
+    )
+    with suppress(github.MergeInProgressError):
+        return merge()
+    job.warn(
+        "merge_in_progress",
+        f"GitHub is already processing a merge for PR #{readiness.pr_number}. "
+        f"Retrying for up to {_MERGE_IN_PROGRESS_SECONDS:g}s.",
+    )
+    # The scope also bounds API retries, so an outage cannot extend the wait.
+    with retry.scope(timeout=_MERGE_IN_PROGRESS_SECONDS):
+        while retry.remaining_seconds() > _MERGE_IN_PROGRESS_POLL_SECONDS:
+            retry.interruptible_sleep(_MERGE_IN_PROGRESS_POLL_SECONDS, job.check_stop)
+            with suppress(github.MergeInProgressError, retry.TransientExternalError):
+                return merge()
+    return None
 
 
 def _merge_in_turn(state: ShipStateBase, job: JobInfo, deadline: float) -> ShipStateUpdate:
@@ -207,18 +272,14 @@ def _merge_in_turn(state: ShipStateBase, job: JobInfo, deadline: float) -> ShipS
     pr = state.require_pr()
     cfg = state.require_config()
     readiness = state.require_readiness()
-    keys = frozenset(github.feedback_keys(state.pr_comments))
     # Zero disables CI polling, but still permits one update and an immediate check.
     remaining = 1 + cfg.max_readiness_retries if cfg.readiness_timeout_seconds else 1
     while True:
         job.check_stop()
-        outcome = github.merge_pr_exact_head(
-            state.workdir,
-            expected=readiness,
-            merge_method=cfg.merge_method,
-            expected_comment_keys=keys,
-            excluded_reply_ids=state.excluded_reply_ids(),
-        )
+        outcome = _merge_past_lock(state, job, readiness)
+        if outcome is None:
+            reason = f"Could not confirm that GitHub finished an earlier merge of PR #{pr.number}."
+            return _merge_blocked(state, pr, (reason,), recheck=True)
         if isinstance(outcome, github.MergeResult):
             return {"pr": pr.update_current(merge=outcome)}
         if isinstance(outcome, tuple):
@@ -316,14 +377,20 @@ def _route_post_pr_replies(state: ShipStateBase) -> str:
 
 
 def _route_check_readiness(state: ShipStateBase) -> str:
+    readiness = state.require_readiness()
+    if readiness.merged:
+        return "merged"
     if state.merge_certified_for_current_snapshot():
         return "merge"
-    if state.require_readiness().pending:
+    if readiness.pending:
         return "wait_ci"
     return "gate"
 
 
 def _route_refresh_pr_comments(state: ShipStateBase) -> str:
+    live = state.require_pr().current.repair_readiness
+    if live and live.merged:
+        return "check"
     if state.pending_fix() or state.repair_cause():
         return "resolve"
     return "check"
@@ -358,6 +425,8 @@ def _route_confirm_pr_ready(state: ShipStateBase) -> str:
     assert attempt.verdict is not None
     if attempt.merge is None:
         return "ask"
+    if attempt.merge.status == "recheck_required":
+        return "check"
     if state.retries.readiness_checks > cfg.max_readiness_retries:
         return "ask"
     if attempt.verdict.decision == "request_human_approval":
@@ -460,6 +529,33 @@ def _on_pr_resolution(state: ShipStateBase, resp: tools.PrResolutionSubmission) 
     return update
 
 
+def _pr_review_delta(
+    state: ShipStateBase, pr_base: str | None, head: str
+) -> tuple[waits.CommitDiff | None, bool]:
+    """Compare against the reviewed code with the same upstream changes as the PR."""
+    if not isinstance(state, CodeAndShipState) or not state.human_code_reviews:
+        return None, False
+    base = state.human_code_reviews[-1].head_sha
+    if base == head:
+        return None, False
+    repo = state.workdir
+    parents = None
+    conflicts = False
+    if pr_base:
+        upstream = git_ops.run_git(repo, "merge-base", pr_base, head).stdout.strip()
+        if not git_ops.is_ancestor(repo, upstream, base):
+            parents = (base, upstream)
+            base, conflicts = merge_review_base(repo, *parents)
+    before, after = git_ops.run_git(
+        repo, "rev-parse", f"{base}^{{tree}}", f"{head}^{{tree}}"
+    ).stdout.splitlines()
+    if before == after:
+        return None, False
+    return waits.CommitDiff(
+        repo=repo, base=base, head=head, base_parents=parents, label="Since Last Review"
+    ), conflicts
+
+
 def ask_pr_decision(state: ShipStateBase) -> waits.QuestionsWait:
     """Fetch the Git and GitHub data the PR decision wait displays, then build it."""
     pr = state.require_pr()
@@ -488,6 +584,7 @@ def ask_pr_decision(state: ShipStateBase) -> waits.QuestionsWait:
         behind_base = github.newer_base_commits(
             state.workdir, readiness.head_sha, readiness.base_branch
         )
+    review_delta, conflicts = _pr_review_delta(state, pr_base, readiness.head_sha)
     return coding_waits.ask_pr_decision(
         state,
         coding_waits.GitSummary(
@@ -496,6 +593,9 @@ def ask_pr_decision(state: ShipStateBase) -> waits.QuestionsWait:
             subjects=subjects,
             full_diff=full_diff,
             behind_base=behind_base,
+            pr_base=pr_base,
+            review_delta=review_delta,
+            review_conflicts=conflicts,
         ),
     )
 
@@ -577,7 +677,12 @@ def add_ship_stage[S: ShipStateBase](g: Graph[S]) -> None:
     g.branch(
         "check_readiness",
         _route_check_readiness,
-        {"merge": "merge_exact_head", "wait_ci": "ask_ci_wait", "gate": "merge_gate"},
+        {
+            "merged": "verify_merge",
+            "merge": "merge_exact_head",
+            "wait_ci": "ask_ci_wait",
+            "gate": "merge_gate",
+        },
     )
     g.branch(
         "merge_gate",

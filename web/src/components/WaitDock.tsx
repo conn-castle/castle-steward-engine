@@ -140,24 +140,23 @@ export function WaitDock({
   const openLinks = reviewLinks[waitKey];
   const primaryHref = openLinks?.primary ?? null;
   const alternateHref = openLinks?.alternate ?? null;
-  const alternateDiff = w.type === "code_review" ? (w.alternate_diff ?? null) : null;
+  const alternateDiff = w.type !== "html_review" ? (w.alternate_diff ?? null) : null;
+  const reviewVerb = w.type === "questions" ? "View" : "Review";
+  const primaryLabel = w.type === "questions" ? w.diff?.label ?? "Diff"
+    : w.type === "code_review" ? w.diff.label : null;
+  const alternateLabel = alternateDiff?.label ?? "Alternate Diff";
   const bothOpen = Boolean(alternateDiff && primaryHref && alternateHref);
   const blocked = blockedLinks[waitKey];
   const blockedEntries = [
     blocked?.primary
       ? {
           href: blocked.primary,
-          label:
-            alternateDiff && w.type === "code_review" && w.diff.label
-              ? `Open ${w.diff.label}`
-              : "Open active review",
+          label: primaryLabel && (alternateDiff || w.type === "questions")
+            ? `Open ${primaryLabel}` : "Open active review",
         }
       : null,
     blocked?.alternate && alternateDiff
-      ? {
-          href: blocked.alternate,
-          label: alternateDiff.label ? `Open ${alternateDiff.label}` : "Open alternate review",
-        }
+      ? { href: blocked.alternate, label: `Open ${alternateLabel}` }
       : null,
   ].filter((item): item is { href: string; label: string } => item !== null);
 
@@ -548,21 +547,18 @@ export function WaitDock({
           </form>
         )}
 
-        {(w.type === "code_review" || w.type === "html_review") && (
+        {(w.type !== "questions" || w.diff) && (
           <div className="compose-row review-actions">
             <button
               type="button"
-              className="primary ext-link"
+              className={`${w.type === "questions" ? "secondary" : "primary"} ext-link`}
               aria-pressed={primaryHref ? true : undefined}
               disabled={submittingWait || openingReview}
               onClick={() => handleOpenReview(false)}
             >
               <span>
-                {w.type === "code_review"
-                  ? w.diff.label
-                    ? `Review ${w.diff.label}`
-                    : "Open Code Review"
-                  : "Open HTML Review"}
+                {primaryLabel ? `${reviewVerb} ${primaryLabel}`
+                  : w.type === "html_review" ? "Open HTML Review" : "Open Code Review"}
               </span>
               <ExtLinkIcon />
             </button>
@@ -574,30 +570,32 @@ export function WaitDock({
                 disabled={submittingWait || openingReview}
                 onClick={() => handleOpenReview(true)}
               >
-                <span>
-                  {alternateDiff.label ? `Review ${alternateDiff.label}` : "Review Alternate Diff"}
-                </span>
+                <span>{reviewVerb} {alternateLabel}</span>
                 <ExtLinkIcon />
               </button>
             )}
-            <button
-              type="button"
-              className="secondary"
-              disabled={submittingWait}
-              onClick={() => handleQuickReview(w.type, true)}
-            >
-              Quick Approve
-            </button>
-            <button
-              type="button"
-              className="secondary"
-              disabled={submittingWait}
-              onClick={() => handleQuickReview(w.type, false)}
-            >
-              Request Changes
-            </button>
-            {bothOpen && (
-              <span className="review-both-hint">Both open — only the tab you submit is sent</span>
+            {w.type !== "questions" && (
+              <>
+                <button
+                  type="button"
+                  className="secondary"
+                  disabled={submittingWait}
+                  onClick={() => handleQuickReview(w.type, true)}
+                >
+                  Quick Approve
+                </button>
+                <button
+                  type="button"
+                  className="secondary"
+                  disabled={submittingWait}
+                  onClick={() => handleQuickReview(w.type, false)}
+                >
+                  Request Changes
+                </button>
+                {bothOpen && (
+                  <span className="review-both-hint">Both open — only the tab you submit is sent</span>
+                )}
+              </>
             )}
             {blockedEntries.length > 0 && (
               <span className="wait-links">

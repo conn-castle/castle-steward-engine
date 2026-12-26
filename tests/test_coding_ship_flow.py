@@ -261,6 +261,47 @@ def test_human_merge_decision(
         assert [a["merge"]["status"] for a in attempts[1:]] == ["readiness_changed", "merged"]
 
 
+_MERGE_LOCK = "GraphQL: Merge already in progress (mergePullRequest)"
+
+
+@pytest.mark.parametrize(
+    "case", ["merged", "open", "blocked", "other_head", "stuck", "late", "outage"]
+)
+def test_merge_in_progress(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    _, head, gh, inputs = ship_fixture(tmp_path, monkeypatch, 7, merge_failure=[502, {}])
+    delays = fake_polling_clock(monkeypatch)
+
+    def sleep(delay: float, _stop: object = None) -> None:
+        delays.append(delay)
+        if len(delays) == 1 or case in ("stuck", "late"):
+            gh.update(merge_failure=[_MERGE_LOCK, {}])
+        elif case in ("merged", "other_head"):
+            gh.update(state="MERGED", headRefOid=head if case == "merged" else "f" * 40)
+        elif case == "blocked":
+            gh.update(reviewDecision="CHANGES_REQUESTED")
+        elif case == "outage":
+            gh.update(gh_error="HTTP 503")
+
+    monkeypatch.setattr(retry, "interruptible_sleep", sleep)
+    with coding_job(tmp_path, "ship", inputs, fake_al(gates=("merge", "escalate"))) as (eng, jid):
+        if case == "other_head":
+            with pytest.raises(github.BranchChangedError, match="f" * 40):
+                eng.run(jid)
+            return
+        done = eng.run(jid)
+        if case in ("stuck", "late", "outage"):
+            wait = expect_wait(done, "ask_pr_decision")
+            assert "GitHub finished an earlier merge" in str(wait.wait) and sum(delays) <= 125
+            state = "MERGED" if case == "late" else "OPEN"
+            gh.update(merge_failure=None, gh_error=None, state=state)
+            reply_choice(eng, jid, wait, "merge")
+            done = eng.run(jid)
+        assert done.phase == ("waiting" if case == "blocked" else "completed")
+        assert gh.read()["merge_attempts"] == {"open": 3, "stuck": 14, "late": 13, "outage": 3}.get(
+            case, 2
+        )
+
+
 def test_readiness_change_restarts_gate_before_escalation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -555,10 +596,12 @@ def test_ship_open_pr_syncs_before_inspection_and_mirror_writes(
     [
         (None, {"gh_error": "auth"}, GitHubError, "auth"),
         (99, {"state": "CLOSED"}, ValueError, "expected OPEN"),
+        (99, {"state": "MERGED"}, ValueError, "already merged"),
+        (None, {"on_view": {"state": "MERGED", "url": "fork"}}, github.BranchChangedError, "fork"),
         (99, {"headRefName": "other"}, ValueError, "branch"),
         (None, None, ValueError, "detached HEAD"),
     ],
-    ids=["auth", "closed", "wrong-branch", "detached"],
+    ids=["auth", "closed", "merged", "wrong-repo", "wrong-branch", "detached"],
 )
 def test_ship_setup_fails_before_dispatch(
     tmp_path: Path,
@@ -568,13 +611,13 @@ def test_ship_setup_fails_before_dispatch(
     error: type[Exception],
     pattern: str,
 ) -> None:
-    repo, _, _, inputs = ship_fixture(tmp_path, monkeypatch, 99, **(extra or {}))
+    repo, head, _, inputs = ship_fixture(tmp_path, monkeypatch, 99, **(extra or {}))
     if extra is None:
         _git(repo, "checkout", "--detach", "HEAD")
     al = fake_al(lambda _c: pytest.fail("agent must not run"))
     with coding_engine(tmp_path, al) as eng:
         run_error(eng, "ship", {**inputs, "pr_number": pr}, error, pattern)
-    assert not al.calls
+    assert not al.calls and _git(repo, "rev-parse", "feat/task") == head
 
 
 def test_ship_merge_after_merging_main_and_empty_feedback_summaries(
@@ -714,6 +757,7 @@ def test_pr_feedback_replies_and_deferrals(tmp_path: Path, monkeypatch: pytest.M
         reply_choice(eng, jid, w1, "merge")
         w2 = expect_wait(eng.run(jid), "ask_pr_decision")
         assert not any(d.label.startswith("Deferred") for d in w2.wait.details)
+        assert any(d.label == "Fixed (1)" and "thread-101" in d.body for d in w2.wait.details)
         reply_choice(eng, jid, w2, "merge")
         done = eng.run(jid)
         first, second, third, last = docs
@@ -846,7 +890,7 @@ def test_pr_decision_rechecks_and_certifies_snapshot(
         monkeypatch,
         55,
         config={"allow_unattended_merge": False, "max_auto_resolutions": 0},
-        checks=[{"name": "mar", "status": "COMPLETED", "conclusion": "FAILURE"}],
+        checks=_CI_FAIL,
         title="Fix header",
     )
     gates = (("request_changes", "g1"), ("request_changes", "g2"), ("merge", "g3"))
@@ -867,9 +911,11 @@ def test_pr_decision_rechecks_and_certifies_snapshot(
             waits.NotePolicy.NONE,
             waits.NotePolicy.NONE,
         ]
+        gh.update(state="CLOSED")
         reply_choice(eng, jid, w1, "wait")
-        w2 = expect_wait(eng.run(jid), "ask_pr_decision")
-        gh.update(checks=[{"name": "mar", "status": "COMPLETED", "conclusion": "SUCCESS"}])
+        w2 = expect_wait(eng.run(jid), "ask_pr_decision", escalation=True)
+        assert "state is CLOSED, expected OPEN" in (w2.wait.context or "")
+        gh.update(state="OPEN", checks=_CI_OK)
         reply_choice(eng, jid, w2, "wait")
         w3 = expect_wait(eng.run(jid), "ask_pr_decision", escalation=False)
         assert isinstance(w3.wait, waits.QuestionsWait)
@@ -880,6 +926,39 @@ def test_pr_decision_rechecks_and_certifies_snapshot(
             reply_choice(eng, jid, w3, "fix")
         reply_choice(eng, jid, w3, "merge")
         assert eng.run(jid).phase == "completed" and gh.read()["state"] == "MERGED"
+
+
+@pytest.mark.parametrize("case", ["confirm", "auto_repair", "wait", "fix", "wrong_head"])
+def test_external_merge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    _, _, gh, inputs = ship_fixture(tmp_path, monkeypatch, 57, checks=_CI_FAIL)
+    merged_at_gate = case in ("confirm", "auto_repair")
+    # Fetching comments fails on a thread this long, so a merged PR must never need them.
+    long_thread = gh_thread(gh_tcomment(101, "long"), has_next=True)
+
+    def gate(_ctx: FakeTurnContext) -> dict[str, Any]:
+        if merged_at_gate:
+            gh.update(state="MERGED", review_threads=[long_thread])
+        decision = "request_changes" if case == "auto_repair" else "request_human_approval"
+        return {"decision": decision, "reason": "Host is down."}
+
+    al = fake_al(submit_gate_decision=gate)
+    with coding_job(tmp_path, "ship", inputs, al) as (eng, jid):
+        if not merged_at_gate:
+            wait = expect_wait(eng.run(jid), "ask_pr_decision")
+            gh.update(state="MERGED", review_threads=[long_thread])
+            reply_choice(eng, jid, wait, "fix" if case == "fix" else "wait")
+        if case == "wrong_head":
+            gh.update(headRefOid="0" * 40)
+            with pytest.raises(github.BranchChangedError, match="Cannot verify PR #57"):
+                eng.run(jid)
+            return
+        assert eng.run(jid).phase == "completed" and "merge_attempts" not in gh.read()
+        nodes = node_summaries(eng, jid)
+        assert nodes["check_readiness"][-1].summary == "**Already merged**"
+        assert {"verify_merge", "pr_retrospective", "cleanup"} <= nodes.keys()
+        assert ("refresh_pr_comments" in nodes) == (case in ("auto_repair", "fix"))
+        assert not any(c.role == "coder" for c in al.calls)
+        assert bool(job_warnings(eng, jid, "pr_fix_skipped")) == (case == "fix")
 
 
 def test_pending_timeout_and_new_comment_voids_certification(
@@ -1129,7 +1208,10 @@ def update_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, move: str) -> It
         wait = engine.run(job).pending_waits[0]
         assert "merges" not in gh.read()
         if move == "at_merge":
-            _change(merge_failure=[422, {"mergeStateStatus": "BEHIND"}], updated_head=new)
+            # After the base update, the lock wait outlasts the CI budget.
+            delays = fake_polling_clock(monkeypatch)
+            behind = {"mergeStateStatus": "BEHIND", "merge_failure": [_MERGE_LOCK, {}]}
+            _change(merge_failure=[422, behind], updated_head=new)
         elif move == "fix_unexpected_push":
             pushed = _git(
                 main, "commit-tree", _git(main, "rev-parse", "HEAD^{tree}"), "-p", head, "-m", "ext"
@@ -1161,6 +1243,8 @@ def update_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, move: str) -> It
                     "time",
                     SimpleNamespace(time=lambda: time.time() + 3600, monotonic=time.monotonic),
                 )
+        elif move == "merged_while_paused":
+            _change(state="MERGED", headRefOid=new, merges=1)
         elif move == "retarget":
             _change(baseRefName="release")
         elif move not in ("in_turn", "no_poll", "refused"):
@@ -1251,6 +1335,7 @@ def test_base_update_waits_before_merge(update_job: UpdateJob, move: str) -> Non
         "replay",
         "merged",
         "merged_in_turn",
+        "merged_while_paused",
         "registering",
     ],
 )
