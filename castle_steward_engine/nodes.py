@@ -70,6 +70,7 @@ from castle_steward_engine.workflow import (
     AgentNode,
     ChildResult,
     DispatchOptions,
+    GraphNode,
     JobInfo,
     JobsNode,
     NodeSummary,
@@ -831,7 +832,6 @@ def make_jobs_runner(
         task_id = runtime.execution_info.task_id
         children = context.store.list_child_jobs(context.job_id, task_id)
         if not children:
-            context.emit(StepEvent, type="step_started", node=node.name)
             for index, spec in enumerate(node.ask(state)):
                 job_id = uuid5(context.job_id, f"{task_id}:{index}")
                 child = context.new_job(job_id, spec.workflow, spec.input)
@@ -843,6 +843,7 @@ def make_jobs_runner(
                 context.store.create_jobs(children)
         if any(child.ended_at is None for child in children):
             raise GraphDrained(DrainReason.QUEUED)
+        context.emit(StepEvent, type="step_started", node=node.name)
         results = tuple(_child_result(child) for child in children)
         update = _validate_state_update(node.name, validators, node.then(state, results))
         summary = _node_summary(context, node.name, node.summary, state, results)
@@ -877,3 +878,16 @@ def make_agent_runner(
         return _validate_state_update(node.name, validators, update)
 
     return _run
+
+
+def make_node_runner(
+    node: GraphNode, validators: dict[str, TypeAdapter[Any]]
+) -> Callable[[Any, Runtime[RunContext]], dict[str, Any]]:
+    """Build the LangGraph callable for any kind of workflow node."""
+    if isinstance(node, StepNode):
+        return make_step_runner(node, validators)
+    if isinstance(node, WaitNode):
+        return make_wait_runner(node, validators)
+    if isinstance(node, JobsNode):
+        return make_jobs_runner(node, validators)
+    return make_agent_runner(node, validators)

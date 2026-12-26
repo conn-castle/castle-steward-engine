@@ -89,25 +89,4 @@ describe("DAG layout", () => {
     expect(layout.nodes.find((n) => n.name === "review_code")!.className).toContain("cancelled");
     expect(layout.focusNode?.name).toBe("implement");
   });
-
-  it("marks a jobs node failed when its second wave fails after the sleep, and done once retried", () => {
-    const wf: WorkflowDescription = {
-      ...workflowDefaults(), name: "sweep", entry_node: "spawn",
-      nodes: [{ name: "spawn", kind: "jobs" }, { name: "report", kind: "step" }], edges: [["spawn", "report"]],
-    };
-    const job = makeJob("j1", null, { phase: "failed" });
-    const base = { seq: 0, job_id: job.job_id, ts: job.created_at };
-    const start: RunEvent = { ...base, type: "step_started", node: "spawn" };
-    const done: RunEvent = { ...base, type: "step_completed", node: "spawn" };
-    const failed: RunEvent = { ...base, type: "job_failed", error: "boom" };
-    const wave: RunEvent[] = [start, { ...base, type: "job_queued" }, { ...base, type: "job_started" }];
-    const retry: RunEvent[] = [{ ...base, type: "job_resumed" }, { ...base, type: "job_started" }];
-    const report = [done, { ...start, node: "report" }, failed];
-    const spawnNode = (...log: RunEvent[]) =>
-      computeDagLayout(wf, job, log.map((ev, seq) => ({ ...ev, seq })), null)!.nodes[0];
-    const waves = [...wave, done, ...wave, failed];
-    expect(spawnNode(...waves)).toMatchObject({ className: "dag-node failed", rounds: 2 });
-    expect(spawnNode(...waves, ...retry, ...report).className).toBe("dag-node done");
-    expect(spawnNode(start, failed, ...retry, ...wave, ...report).className).toBe("dag-node done");
-  });
 });

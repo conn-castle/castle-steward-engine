@@ -1163,7 +1163,9 @@ def test_jobs_node_replays_atomic_waves_and_releases_the_runner(
         with monkeypatch.context() as patch, pytest.raises(SimulatedCrash):
             patch.setattr(sup.store, "create_jobs", crash_after_commit)
             engine.run(parent)
-        assert engine.run(parent).phase == Phase.QUEUED
+        asleep = engine.run(parent)
+        assert (asleep.phase, asleep.next_nodes) == (Phase.QUEUED, ["spawn"])
+        assert not any(isinstance(e, StepEvent) for e in engine.events(parent))
         children = [j for j in sup.list_jobs() if j.parent_job_id == parent]
         first, second = sorted(children, key=lambda j: j.title or "")
         assert (first.title, second.title) == ("a", "b")
@@ -1193,7 +1195,7 @@ def test_jobs_node_replays_atomic_waves_and_releases_the_runner(
             (r.job_id, r.phase, r.workflow_stats and r.workflow_stats["answer"]) for r in received
         ] == [(a, "completed", "A"), (b, "completed", "B"), (c, "abandoned", "")]
         steps = [e for e in engine.events(parent) if isinstance(e, StepEvent)]
-        assert [e.type for e in steps] == ["step_started"] + ["step_started", "step_completed"] * 3
+        assert [e.type for e in steps] == ["step_started", "step_completed"] * 3
         assert [e.summary.summary for e in steps if e.summary] == ["2 ended", "0 ended", "1 ended"]
 
         sup.poll_once()
