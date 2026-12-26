@@ -93,7 +93,8 @@ def _pr_merge(sf: Path, st: dict[str, Any], args: list[str]) -> None:
     if failure := st.pop("merge_failure", None):
         st.update(failure[1])
         save(sf, st)
-        _fail(f"gh: Merge failed (HTTP {failure[0]})")
+        code = failure[0]
+        _fail(code if isinstance(code, str) else f"gh: Merge failed (HTTP {code})")
     methods = [m for m in ("--squash", "--merge", "--rebase") if m in args]
     if len(methods) != 1:
         _fail("merge method flag required", 2)

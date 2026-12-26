@@ -261,6 +261,49 @@ def test_human_merge_decision(
         assert [a["merge"]["status"] for a in attempts[1:]] == ["readiness_changed", "merged"]
 
 
+_MERGE_LOCK = ["GraphQL: Merge already in progress (mergePullRequest)", {}]
+
+
+@pytest.mark.parametrize(
+    ("during_wait", "attempts", "outcome"),
+    [
+        ({"state": "MERGED"}, 2, "completed"),
+        ({}, 3, "completed"),
+        ({"reviewDecision": "CHANGES_REQUESTED"}, 2, "waiting"),
+        ({"state": "MERGED", "headRefOid": "f" * 40}, 2, "f" * 40),
+        ({"merge_failure": _MERGE_LOCK}, 14, "Merge already in progress"),
+    ],
+    ids=["merged", "cleared", "blocked", "other_head", "stuck"],
+)
+def test_merge_in_progress(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    during_wait: dict[str, Any],
+    attempts: int,
+    outcome: str,
+) -> None:
+    lock_after_502 = [502, {"merge_failure": _MERGE_LOCK}]
+    *_, gh, inputs = ship_fixture(tmp_path, monkeypatch, 7, merge_failure=lock_after_502)
+    delays = fake_polling_clock(monkeypatch)
+    clock = SimpleNamespace(time=time.time, monotonic=lambda: sum(delays))
+    monkeypatch.setattr(coding_ship, "time", clock)
+
+    def sleep(delay: float, _stop: object = None) -> None:
+        delays.append(delay)
+        if "merge_failure" not in gh.read():
+            gh.update(**during_wait)
+
+    monkeypatch.setattr(coding_ship.retry, "interruptible_sleep", sleep)
+    al = fake_al(gh=gh, gates=("merge", "escalate"))
+    with coding_job(tmp_path, "ship", inputs, al) as (eng, jid):
+        if outcome in ("completed", "waiting"):
+            assert eng.run(jid).phase == outcome
+        else:
+            with pytest.raises(RuntimeError, match=outcome):
+                eng.run(jid)
+    assert gh.read()["merge_attempts"] == attempts
+
+
 def test_readiness_change_restarts_gate_before_escalation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

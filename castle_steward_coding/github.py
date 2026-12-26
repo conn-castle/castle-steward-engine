@@ -37,10 +37,17 @@ _PENDING_MERGE_STATES = frozenset({"BLOCKED", "UNSTABLE", "UNKNOWN"})
 _CHECK_DETAIL_OVERRIDES = {"SUCCESS": "passed", "FAILURE": "failed"}
 _CHECK_REGISTRATION_SECONDS = 30.0
 _IDLE_PENDING_STATUS_SECONDS = 60.0
+# Approved exception to the no-text-matching convention: GitHub reports its merge lock only in
+# this message, with no HTTP status or distinct error code.
+_MERGE_IN_PROGRESS_MESSAGE = "Merge already in progress"
 
 
 class BranchUpdateRejected(GitHubError):
     """GitHub refused an update and the branch still needs it."""
+
+
+class MergeInProgressError(GitHubError):
+    """GitHub refused a merge because it is still processing an earlier one."""
 
 
 class BranchChangedError(GitHubError):
@@ -1129,7 +1136,8 @@ def merge_pr_exact_head(
             return live
         detail = github_client.merge_pr_once(checkout, pr, method=resolved_method, head_sha=head)
         if detail is not None:
-            rejection = GitHubError(f"gh pr merge #{pr} failed in {checkout}: {detail}")
+            failure = MergeInProgressError if _MERGE_IN_PROGRESS_MESSAGE in detail else GitHubError
+            rejection = failure(f"gh pr merge #{pr} failed in {checkout}: {detail}")
             # A concurrent change can explain the rejection. An unsuccessful lookup
             # leaves the rejection in effect, even if the lookup failed transiently.
             try:

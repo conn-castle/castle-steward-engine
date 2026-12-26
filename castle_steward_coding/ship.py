@@ -22,6 +22,8 @@ from castle_steward_engine import END, Graph, JobInfo, Turn, atomic_write_text, 
 _READ_ONLY_FILE_MODE = 0o444
 PROBE_ARTIFACT_NAME = "probe.md"
 _MERGE_CONTEXT_ARTIFACT_TEMPLATE = "merge-context-a{attempt}.md"
+_MERGE_IN_PROGRESS_SECONDS = 120.0
+_MERGE_IN_PROGRESS_POLL_SECONDS = 10.0
 
 
 def artifact_mirror_rel_path(mirror_root: Path, job_id: UUID, name: str) -> Path:
@@ -198,8 +200,26 @@ def _step_merge_exact_head(state: ShipStateBase, job: JobInfo) -> ShipStateUpdat
     # A restart must not reset the CI budget. Leave time for individual API calls.
     elapsed = max(0.0, time.time() - job.step_started_at.timestamp())
     deadline = time.monotonic() + cfg.readiness_timeout_seconds - elapsed
-    with retry.scope(deadline=max(deadline, time.monotonic()) + 60):
-        return _merge_in_turn(state, job, deadline)
+    lock_deadline: float | None = None
+    while True:
+        # Each pass rechecks the merge, head, readiness, and feedback before merging.
+        try:
+            with retry.scope(deadline=max(deadline, time.monotonic()) + 60):
+                return _merge_in_turn(state, job, deadline)
+        except github.MergeInProgressError:
+            now = time.monotonic()
+            if lock_deadline is None:
+                lock_deadline = now + _MERGE_IN_PROGRESS_SECONDS
+                job.warn(
+                    "merge_in_progress",
+                    f"GitHub is already processing a merge for PR #{state.require_pr().number}. "
+                    f"Retrying for up to {_MERGE_IN_PROGRESS_SECONDS:g}s.",
+                )
+            if now >= lock_deadline:
+                raise
+        retry.interruptible_sleep(
+            min(_MERGE_IN_PROGRESS_POLL_SECONDS, lock_deadline - now), job.check_stop
+        )
 
 
 def _merge_in_turn(state: ShipStateBase, job: JobInfo, deadline: float) -> ShipStateUpdate:
