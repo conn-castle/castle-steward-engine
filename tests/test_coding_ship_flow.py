@@ -928,6 +928,21 @@ def test_pr_merged_or_closed_outside_engine(
         assert bool(job_warnings(eng, jid, "pr_fix_skipped")) == (choice == "fix")
 
 
+def test_first_check_rejects_merged_pr_from_another_repository(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, head, gh, inputs = ship_fixture(tmp_path, monkeypatch, 58)
+
+    def switch_repository(_workdir: Path | None) -> QuotaSnapshot:
+        """Setup reads quota after recording the PR and before the first readiness check."""
+        gh.update(state="MERGED", url="https://example.test/fork/pr/58")
+        return QuotaSnapshot()
+
+    with coding_engine(tmp_path, fake_al(quota=switch_repository)) as eng:
+        run_error(eng, "ship", inputs, github.BranchChangedError, "recorded as .*/fork/pr/58")
+    assert _git(repo, "rev-parse", "feat/task") == head
+
+
 def test_pending_timeout_and_new_comment_voids_certification(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

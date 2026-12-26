@@ -126,6 +126,11 @@ def _refresh_pr(
                 check_stop=job.check_stop,
                 wait_for_registration=head not in seen_heads,
             )
+        # The first check has no prior snapshot, only the URL recorded at setup or by `ship_pr`.
+        if observed.url != pr.url:
+            raise github.BranchChangedError(
+                f"PR #{pr.number} was recorded as {pr.url}, but GitHub returned {observed.url}"
+            )
         if prior:
             prior.require_same_pr(observed)
         if observed.head_sha == head:
