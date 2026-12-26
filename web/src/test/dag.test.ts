@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { computeDagLayout } from "../dag";
 import { buildTimelineItems } from "../format";
-import type { JobStatus, RunEvent, TurnCompletedEvent, WorkflowDescription } from "../types";
+import type { JobStatus, Phase, RunEvent, TurnCompletedEvent, WorkflowDescription } from "../types";
 import { makeJob, textWait, workflowDefaults } from "./fixtures";
 
 describe("DAG layout", () => {
@@ -88,5 +88,26 @@ describe("DAG layout", () => {
     expect(layout.nodes.find((n) => n.name === "implement")!.className).not.toContain("current");
     expect(layout.nodes.find((n) => n.name === "review_code")!.className).toContain("cancelled");
     expect(layout.focusNode?.name).toBe("implement");
+  });
+
+  it("marks a jobs node failed when its second wave fails after the sleep, and done once retried", () => {
+    const wf: WorkflowDescription = {
+      ...workflowDefaults(), name: "sweep", entry_node: "spawn",
+      nodes: [{ name: "spawn", kind: "jobs" }, { name: "report", kind: "step" }], edges: [["spawn", "report"]],
+    };
+    const wave = ["step_started spawn", "job_queued", "job_started"];
+    const failedWave = ["job_started", ...wave, "step_completed spawn", ...wave, "job_failed"];
+    const spawnNode = (phase: Phase, log: string[]) => {
+      const events = log.map((entry, seq) => {
+        const [type, node] = entry.split(" ");
+        return { seq, job_id: "j1", ts: "2026-01-01T00:00:00Z", type, node } as RunEvent;
+      });
+      return computeDagLayout(wf, makeJob("j1", null, { phase }), events, null)!.nodes[0];
+    };
+    expect(spawnNode("failed", failedWave)).toMatchObject({ className: "dag-node failed", rounds: 2 });
+    const reportFailed = ["job_resumed", "job_started", "step_completed spawn", "step_started report", "job_failed"];
+    expect(spawnNode("failed", [...failedWave, ...reportFailed]).className).toBe("dag-node done");
+    const askRetried = ["job_started", "step_started spawn", "job_failed", "job_resumed", ...wave];
+    expect(spawnNode("failed", [...askRetried, ...reportFailed.slice(2)]).className).toBe("dag-node done");
   });
 });

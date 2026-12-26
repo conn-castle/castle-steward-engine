@@ -141,10 +141,12 @@ function computePositions(
 }
 
 function deriveNodeStates(
+  workflow: WorkflowDescription,
   job: JobStatus,
   events: RunEvent[],
   roundBySeq: Map<number, number>,
 ) {
+  const jobsNodes = new Set(workflow.nodes.filter((n) => n.kind === "jobs").map((n) => n.name));
   const waitNodes = new Set(getReplyableWaits(job).map((w) => w.node));
   const activeTurnNodes = new Set((job.active_turns || []).map((t) => t.node));
   const nextNodes = new Set(job.next_nodes || []);
@@ -155,9 +157,13 @@ function deriveNodeStates(
 
   for (const ev of events || []) {
     if (ev.type === "job_started" || ev.type === "job_resumed") {
-      openStepCounts.clear();
+      // Interrupted steps emit step_started again, but a jobs node that slept stays open.
+      for (const node of openStepCounts.keys()) {
+        if (!jobsNodes.has(node)) openStepCounts.delete(node);
+      }
     } else if (ev.type === "step_started") {
-      openStepCounts.set(ev.node, (openStepCounts.get(ev.node) || 0) + 1);
+      // A jobs node is never fanned out, so a repeated start is a retry of the same visit.
+      openStepCounts.set(ev.node, jobsNodes.has(ev.node) ? 1 : (openStepCounts.get(ev.node) || 0) + 1);
     } else if (ev.type === "step_completed") {
       const next = (openStepCounts.get(ev.node) || 0) - 1;
       if (next <= 0) openStepCounts.delete(ev.node);
@@ -219,6 +225,7 @@ export function computeDagLayout(
   const { pos, width, height } = computePositions(workflow, rawEdges);
   const { counts: nodeCounts, roundBySeq } = computeNodeRounds(events);
   const { waitNodes, activeTurnNodes, nextNodes, terminalState } = deriveNodeStates(
+    workflow,
     job,
     events,
     roundBySeq,
