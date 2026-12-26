@@ -868,6 +868,7 @@ def test_reply_only_escalation_expires_fix_note_and_skips_ship(
         reply_choice(
             eng, jid, expect_wait(eng.run(jid), "ask_pr_decision"), "fix", "keep-scope-tight"
         )
+        assert esc_resolves == 0
         w_esc2 = expect_wait(eng.run(jid), "ask_pr_decision")
         live = gh_esc.read()
         live["review_threads"].append(gh_thread(gh_tcomment(31, "guard empty input")))
@@ -1444,18 +1445,22 @@ def test_fresh_snapshot_before_ask_pr_decision(
         assert pr.current.merge and len(pr.current.merge.reasons) == 2
 
 
-@pytest.mark.parametrize("case", ["failing_check", "open_comment", "check_clears", "new_comment"])
+@pytest.mark.parametrize(
+    "case", ["failing_check", "open_comment", "exhausted", "check_clears", "new_comment"]
+)
 def test_human_approval_verdict_on_blocked_pr_reaches_human(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     failed = [{"name": "external", "status": "COMPLETED", "conclusion": "FAILURE"}]
     threads = [gh_thread(gh_tcomment(901, "why?"))]
+    initial_comment = case in ("open_comment", "exhausted")
     _, _, gh, inputs = ship_fixture(
         tmp_path,
         monkeypatch,
         77,
-        checks=[] if case == "open_comment" else failed,
-        review_threads=threads if case == "open_comment" else [],
+        config={"max_auto_resolutions": 0 if case == "exhausted" else 2},
+        checks=[] if initial_comment else failed,
+        review_threads=threads if initial_comment else [],
     )
     gates = 0
 
@@ -1477,18 +1482,21 @@ def test_human_approval_verdict_on_blocked_pr_reaches_human(
     with coding_job(tmp_path, "ship", inputs, al) as (eng, jid):
         paused = eng.run(jid)
         pending = expect_wait(paused, "ask_pr_decision")
-        assert ShipState.model_validate(paused.state).pr_fix_rounds == 0
-        assert gates == (2 if case == "new_comment" else 1)
+        resolved = case in ("open_comment", "new_comment")
+        assert ShipState.model_validate(paused.state).pr_fix_rounds == int(resolved)
+        assert len(gh.read().get("posted_replies", [])) == int(resolved)
+        assert gates == 1 + int(case == "new_comment") + int(resolved)
         w = pending.wait
-        cleared, mergeable = case == "check_clears", case in ("check_clears", "open_comment")
+        cleared = case in ("check_clears", "open_comment")
+        mergeable = cleared or initial_comment
         assert isinstance(w, waits.QuestionsWait) and w.badge and w.context
         assert w.badge.label == ("Needs Judgment" if cleared else "Blocked")
         assert [o.id for o in w.questions[0].options] == (
             ["merge", "fix", "stop"] if mergeable else ["fix", "wait", "stop"]
         )
         assert "Host is down." in w.context
-        assert ("CI check `external` failed." in w.context) is not mergeable
-        assert ("1 open review comment" in w.context) is case.endswith("_comment")
+        assert ("CI check `external` failed" in w.context) is not mergeable
+        assert ("1 open review comment" in w.context) is (case == "exhausted")
         if case == "failing_check":
             reply_choice(eng, jid, pending, "fix")
             assert ShipState.model_validate(eng.run(jid).state).pr_fix_rounds == 1

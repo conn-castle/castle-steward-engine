@@ -409,8 +409,10 @@ def _route_merge_gate(state: ShipStateBase) -> str:
     ready = bool(attempt.readiness and attempt.readiness.eligible)
     if decision == "escalate":
         return "ask"
-    # The human must get this request even when the PR is blocked.
     if decision == "request_human_approval":
+        # Only unanswered required comments can delay an approval request.
+        if state.open_required_pr_comments() and state.can_auto_resolve():
+            return "resolve"
         return "confirm"
     if decision == "request_changes" or not ready or state.open_required_pr_comments():
         return "resolve" if state.can_auto_resolve() else "ask"
