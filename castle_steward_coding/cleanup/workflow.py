@@ -55,6 +55,8 @@ def _step_start_wave(state: CleanupState, job: JobInfo) -> CleanupStateUpdate:
         state.input.checkout,
         base_branch=state.base_branch,
         job_id=job.job_id,
+        claim_path=job.claim_target_path,
+        claimed_path=job.claimed_target_path,
         check_stop=job.check_stop,
     )
     job.sync_worktree_if_unsynced(workdir)
@@ -127,6 +129,13 @@ def _outcomes(state: CleanupState, results: Sequence[ChildResult]) -> tuple[Clea
     assert state.plan is not None
     outcomes = []
     for item, result in zip(state.plan.items, results, strict=True):
+        # A job abandoned before its first checkpoint has no stats. A completed one always should.
+        if result.workflow_stats is None and result.phase == "completed":
+            raise ValueError(
+                f"Job {result.job_id} ({item.title}) completed without workflow stats, so cleanup "
+                "cannot tell whether its PR merged. Check that job's PR and the engine log, then "
+                "abandon this cleanup and start a new one."
+            )
         # The child may have run on an engine version with other stats fields.
         stats = CodingWorkflowStats.model_validate(result.workflow_stats or {}, extra="ignore")
         outcomes.append(
@@ -148,9 +157,11 @@ def _on_wave(state: CleanupState, results: Sequence[ChildResult]) -> CleanupStat
     return _finished_wave(state, state.plan.summary, _outcomes(state, results))
 
 
-def _step_finish(state: CleanupState, _job: JobInfo) -> CleanupStateUpdate:
+def _step_finish(state: CleanupState, job: JobInfo) -> CleanupStateUpdate:
     assert state.worktree is not None
-    worktree.remove_detached_worktree(state.input.checkout, state.worktree)
+    worktree.remove_detached_worktree(
+        state.input.checkout, state.worktree, claimed=job.claimed_target_path()
+    )
     return {}
 
 

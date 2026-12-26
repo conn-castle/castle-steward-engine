@@ -446,29 +446,40 @@ def create_linked_worktree(
         return retry.retry_external("prepare linked worktree", create)
 
 
+def _require_own_detached_worktree(path: Path, repo_root: Path, claimed: Path | None) -> None:
+    """Refuse to discard anything at `path` except the detached worktree this job claimed."""
+    if claimed != path.resolve() or not _can_reuse_claimed_worktree(path, "HEAD", repo_root):
+        raise GitError(
+            f"Refusing to reset or remove {path}: it is not this job's detached worktree. "
+            "Move it elsewhere, then resume the job."
+        )
+
+
 def refresh_detached_worktree(
     checkout: Path,
     *,
     base_branch: str | None = None,
     job_id: UUID,
+    claim_path: Callable[[Path], None],
+    claimed_path: Callable[[], Path | None],
     check_stop: Callable[[], None],
 ) -> tuple[Path, str]:
-    """Create or reset this job's detached worktree at the fetched origin base branch.
+    """Create and claim, or reset, this job's detached worktree at the fetched origin base branch.
 
     Return its path and HEAD. The worktree is for reading only, so any changes left in it are lost.
     """
     repo_root = _primary_repo_root(checkout)
-    path = repo_root / _WORKTREES_REL_DIR / f"cleanup-{job_id.hex[:8]}"
+    path = repo_root / _WORKTREES_REL_DIR / f"cleanup-{job_id}"
 
     def refresh() -> None:
         with _repo_lock(repo_root, check_stop), retry.scope(max_attempts=1):
             start_ref = _fetch_base(repo_root, base_branch)
-            if path.exists():
-                # Without this check, Git would reset the primary checkout if `path` lost its .git.
-                verify_checkout_root(path)
+            if os.path.lexists(path):
+                _require_own_detached_worktree(path, repo_root, claimed_path())
                 run_git(path, "checkout", "--force", "--detach", start_ref)
                 run_git(path, "clean", "-fd")
             else:
+                claim_path(path)
                 # --force replaces the registration left behind if the directory was deleted.
                 run_git(repo_root, "worktree", "add", "--force", "--detach", str(path), start_ref)
 
@@ -477,9 +488,10 @@ def refresh_detached_worktree(
     return path, head_sha(path)
 
 
-def remove_detached_worktree(checkout: Path, path: Path) -> None:
+def remove_detached_worktree(checkout: Path, path: Path, *, claimed: Path | None) -> None:
     """Remove a worktree from `refresh_detached_worktree`, if it still exists."""
-    if any(entry == path.resolve() for entry, _ in _worktree_entries(checkout)):
+    if os.path.lexists(path):
+        _require_own_detached_worktree(path, _primary_repo_root(checkout), claimed)
         run_git(checkout, "worktree", "remove", "--force", str(path))
 
 

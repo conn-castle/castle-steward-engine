@@ -8,7 +8,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import Mock
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from pydantic import ValidationError
@@ -23,6 +23,7 @@ from castle_steward_coding import (
 )
 from castle_steward_coding import retrospective as coding_retrospective
 from castle_steward_coding import setup as coding_setup
+from castle_steward_coding.cleanup import CLEANUP_WORKFLOW
 from castle_steward_coding.cleanup.state import CleanupState
 from castle_steward_coding.github import DiffStats, MergeResult
 from castle_steward_coding.models import PrAttempt, PullRequest
@@ -32,6 +33,7 @@ from castle_steward_engine import (
     END,
     AgentSpec,
     AvailableAgent,
+    ChildResult,
     DispatchAgentOption,
     DispatchOptions,
     Graph,
@@ -1319,6 +1321,23 @@ def test_cleanup_phases(
         assert len(_git(repo, "worktree", "list").splitlines()) == 1
     finally:
         sup.stop()
+
+
+def test_cleanup_requires_stats_from_completed_jobs() -> None:
+    items = [{"title": "Trim", "task": "Trim it", "paths": ["a"]}]
+    state = CleanupState.model_validate(
+        {
+            "input": {"checkout": "/repo"},
+            "base_sha": "abc",
+            "plan": {"summary": "One job", "items": items},
+        }
+    )
+    then = cast(Any, CLEANUP_WORKFLOW.graph.nodes["run_wave"]).then
+    jid = uuid4()
+    abandoned = then(state, [ChildResult(job_id=jid, phase="abandoned")])["waves"][0]
+    assert abandoned.outcomes[0].phase == "abandoned" and not abandoned.merged
+    with pytest.raises(ValueError, match=f"{jid} .* completed without workflow stats"):
+        then(state, [ChildResult(job_id=jid, phase="completed")])
 
 
 @pytest.mark.parametrize(
