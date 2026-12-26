@@ -15,7 +15,13 @@ from uuid import UUID
 
 import pytest
 
-from castle_steward_coding import CODE_AND_SHIP_WORKFLOW, CODE_WORKFLOW, SHIP_WORKFLOW, github
+from castle_steward_coding import (
+    CODE_AND_SHIP_WORKFLOW,
+    CODE_WORKFLOW,
+    SHIP_WORKFLOW,
+    github,
+    ship,
+)
 from castle_steward_coding.cleanup import CLEANUP_WORKFLOW
 from castle_steward_coding.github import PrComment, PrReadiness
 from castle_steward_engine import (
@@ -443,9 +449,10 @@ def node_summaries(eng: Engine, jid: UUID) -> dict[str, list[NodeSummary]]:
 
 
 def fake_polling_clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
-    """Patch `github.time`, `retry.time`, and `retry.interruptible_sleep` to a virtual clock."""
+    """Use one virtual clock for shipping, GitHub polling and retries."""
     delays: list[float] = []
-    clock = SimpleNamespace(monotonic=lambda: sum(delays), sleep=delays.append)
+    clock = SimpleNamespace(time=ship.time.time, monotonic=lambda: sum(delays), sleep=delays.append)
+    monkeypatch.setattr(ship, "time", clock)
     monkeypatch.setattr(github, "time", clock)
     monkeypatch.setattr(retry, "time", clock)
     monkeypatch.setattr(retry, "interruptible_sleep", lambda d, _s=None: delays.append(d))
