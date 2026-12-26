@@ -143,6 +143,8 @@ def _ask_args_model(model: type[BaseModel]) -> type[_AskArgs]:
         if name not in _AGENT_FORBIDDEN_ASK_FIELDS and name != "links"
     }
     if model is QuestionsWait:
+        # Only workflow-built questions may attach review targets.
+        del fields["diff"], fields["alternate_diff"]
         agent_question = Annotated[Question, AfterValidator(_validate_agent_question)]
         fields["questions"] = (tuple[agent_question, ...], model.model_fields["questions"])
     return create_model(model.__name__, __base__=_AskArgs, **fields)

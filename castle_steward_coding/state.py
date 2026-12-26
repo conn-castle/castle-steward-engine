@@ -301,6 +301,9 @@ class CodeStateBase(WorkflowState, _CodeReviewChannels):
                     matched.append(FindingStatus.from_finding(rec.reviewer, finding, resp))
         return tuple(matched)
 
+    def fixed_findings(self) -> tuple[FindingStatus, ...]:
+        return self._findings_by_dispositions(("fixed",))
+
     def deferred_findings(self) -> tuple[FindingStatus, ...]:
         """Return code review findings whose latest coder disposition is `deferred`."""
         return self._findings_by_dispositions(("deferred",))

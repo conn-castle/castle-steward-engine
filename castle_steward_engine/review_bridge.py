@@ -38,6 +38,7 @@ from castle_steward_engine.waits import (
     HtmlReviewWait,
     Link,
     PatchFile,
+    QuestionsWait,
     WaitReply,
     WorkingTreeDiff,
 )
@@ -245,13 +246,19 @@ class ReviewBridge:
         )
         self._close_matching(lambda k, s: k[:2] in stale and not s.settling)
 
-    def _load_wait(self, job_id: UUID, wait_id: str) -> CodeReviewWait | HtmlReviewWait:
+    def _load_wait(
+        self, job_id: UUID, wait_id: str
+    ) -> CodeReviewWait | HtmlReviewWait | QuestionsWait:
         wait = self._supervisor.review_wait(job_id, wait_id)
+        if isinstance(wait, QuestionsWait) and wait.diff is not None:
+            return wait
         if not isinstance(wait, (CodeReviewWait, HtmlReviewWait)):
             raise ReviewRequestError(f"Wait {wait_id!r} is not a code or HTML review wait")
         return wait
 
-    def _select_code_diff(self, wait: CodeReviewWait, wait_id: str, *, alternate: bool) -> CodeDiff:
+    def _select_code_diff(
+        self, wait: CodeReviewWait | QuestionsWait, wait_id: str, *, alternate: bool
+    ) -> CodeDiff:
         diff = wait.alternate_diff if alternate else wait.diff
         if diff is None:
             raise ReviewRequestError(f"Wait {wait_id!r} has no alternate diff")
@@ -270,7 +277,7 @@ class ReviewBridge:
         wait = self._load_wait(job_id, wait_id)
         diff = (
             self._select_code_diff(wait, wait_id, alternate=alternate)
-            if isinstance(wait, CodeReviewWait)
+            if isinstance(wait, (CodeReviewWait, QuestionsWait))
             else None
         )
         if isinstance(wait, HtmlReviewWait):
@@ -302,13 +309,14 @@ class ReviewBridge:
             # Re-verify pending state after inserting `session` so a concurrent reply+close_wait
             # cannot slip between the initial DB check and `_sessions[key] = session`.
             self._load_wait(job_id, wait_id)
-            if isinstance(wait, CodeReviewWait):
+            if isinstance(wait, (CodeReviewWait, QuestionsWait)):
                 assert diff is not None
                 url = self._launch_code(
                     key,
                     diff,
                     wait.version,
                     session,
+                    marks_only=isinstance(wait, QuestionsWait),
                     return_url=return_url,
                     tailscale=tailscale,
                 )
@@ -505,6 +513,7 @@ class ReviewBridge:
         diff: CodeDiff,
         *,
         read_only: bool,
+        marks_only: bool = False,
         return_url: str | None,
         tailscale: bool,
     ) -> tuple[str, str]:
@@ -522,6 +531,8 @@ class ReviewBridge:
             cmd.append("--read-only")
         elif isinstance(diff, CommitDiff):
             cmd.append(f"--review-sequence={job_id}")
+        if marks_only:
+            cmd.append("--marks-only")
         if tailscale:
             cmd.append("--tailscale")
         if return_url:
@@ -555,12 +566,18 @@ class ReviewBridge:
         version: str | None,
         session: _Session,
         *,
+        marks_only: bool,
         return_url: str | None,
         tailscale: bool,
     ) -> str:
         py, script, state_dir = self._code_review_env()
         url, review_id = self._start_code_review(
-            key[0], diff, read_only=False, return_url=return_url, tailscale=tailscale
+            key[0],
+            diff,
+            read_only=False,
+            marks_only=marks_only,
+            return_url=return_url,
+            tailscale=tailscale,
         )
         try:
             waiter = subprocess.Popen(
@@ -598,7 +615,7 @@ class ReviewBridge:
             # Matches html_review.mjs: cancel and idle expiry end a review with nothing submitted.
             if (status := data.get("status")) in ("cancelled", "expired"):
                 return None
-            if status != "submitted":
+            if marks_only or status != "submitted":
                 raise ReviewLaunchError(f"Code review ended with status {status!r}")
             comments = [
                 {k: c[k] for k in _CODE_COMMENT_KEYS if c.get(k) not in (None, "")}

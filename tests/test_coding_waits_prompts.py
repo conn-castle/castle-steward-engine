@@ -60,6 +60,7 @@ from castle_steward_coding.prompts import (
 )
 from castle_steward_coding.tools import (
     CodeReviewFindings,
+    Disposition,
     FindingResponse,
     MergeGateDecision,
     PrCommentResponse,
@@ -783,7 +784,10 @@ def test_coding_diff_and_human_code_review_diff_scopes(
             label=f"Diff {expected[:12]}..{local[:12]}",
         )
         assert coding_diff(state) == want
-        assert any(s.label == "1 commit" for s in ship.ask_pr_decision(state).stats)
+        decision = ship.ask_pr_decision(state)
+        assert any(s.label == "1 commit" for s in decision.stats)
+        assert decision.diff == want.model_copy(update={"head": pushed, "label": "Full Diff"})
+        assert decision.alternate_diff is None
 
     def _cs(**f: Any) -> CodeState:
         return CodeState(input=CodeInput(checkout=tmp_path, task="t"), **f)
@@ -816,6 +820,42 @@ def test_coding_diff_and_human_code_review_diff_scopes(
     w2 = code.ask_human_code_review(s2)
     assert w2.diff == waits.CommitDiff(repo=wt, base=h1, head=h2, label="Since Last Round")
     assert w2.alternate_diff == waits.CommitDiff(repo=wt, base=b, head=h2, label="Full Diff")
+    dispositions: tuple[Disposition, ...] = ("fixed", "disagreed", "deferred")
+    decision = ship.ask_pr_decision(
+        CodeAndShipState(
+            input=s2.input,
+            worktree=wt,
+            revisions=s2.revisions,
+            human_code_reviews=(prior,),
+            pr=PullRequest.ship(None, number=9, head_sha=h2).update_current(
+                readiness=make_readiness(9, h2),
+                verdict=MergeGateDecision(decision="merge", reason="Ready."),
+            ),
+            code_reviews=[
+                CodeReview(
+                    revision=0,
+                    head_sha=h1,
+                    reviewer="muse",
+                    approved=False,
+                    summary="Fix",
+                    blocking_findings=(Finding(id="a", text="Check bounds"),),
+                )
+            ],
+            finding_responses=[FindingResponse(finding_id="a", disposition="fixed")],
+            pr_comment_responses=[
+                PrCommentStatus(comment=make_comment(i), disposition=d, reason=f"reply {i}")
+                for i, d in enumerate(dispositions, 1)
+            ],
+        )
+    )
+    assert decision.badge and decision.badge.label == "Ready to Merge"
+    assert decision.diff == w2.alternate_diff
+    assert decision.alternate_diff == waits.CommitDiff(
+        repo=wt, base=h1, head=h2, label="Since Last Review"
+    )
+    details = {d.label: d.body for d in decision.details}
+    assert "Check bounds" in details["Fixed (2)"] and "reply 1" in details["Fixed (2)"]
+    assert "reply 2" in details["Disagreements (1)"] and "reply 3" in details["Deferred (1)"]
     for review in (w1, w2):
         assert "Full diff: 1 file (+1/-0)" in review.meta
     assert w2.context and "+1/-1" in w2.context

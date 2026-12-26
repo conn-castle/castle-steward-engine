@@ -62,6 +62,8 @@ if 'start' in args:
     sequence = [a for a in args if a.startswith('--review-sequence')]
     assert sequence == ([f'--review-sequence={job}'] if commit and not readonly else [])
     sid = 'sess-alt' if commit else 'sess1'
+    if '--marks-only' in args:
+        sid = 'marks'
     if readonly:
         sid = f'ro-{secrets.token_hex(4)}'
     url = f'http://127.0.0.1:{19993 if readonly else 19991}/{sid}/'
@@ -142,7 +144,10 @@ def _workflows(tmp_path: Path) -> dict[str, Workflow]:
     text_g: Graph[_State] = Graph()
     text_g.wait(
         "tx",
-        ask=lambda _s: waits.QuestionsWait(questions=(waits.Question(prompt="Say hi"),)),
+        ask=lambda s: waits.QuestionsWait(
+            questions=(waits.Question(prompt="Say hi"),),
+            diff=full if s.input.target == "pr" else None,
+        ),
         then=lambda _s, _r: {},
     ).entry("tx").edge("tx", END)
 
@@ -292,6 +297,13 @@ class TestReviewBridge:
         self.start("hr", url)
         response = self.open_review()
         assert response.status_code == 200 and response.json() == {"url": url}
+
+    def test_question_diff_tracks_marks_without_reply(self) -> None:
+        self.start("tx", "pr")
+        assert self.open_review().json() == {"url": "http://127.0.0.1:19991/marks/"}
+        self.gate.write_text("expired")
+        self.wait_closed()
+        assert self.client.get(self.job_url).json()["pending_waits"]
 
     def test_questions_have_no_review_or_diff(self) -> None:
         self.start("tx", "x")

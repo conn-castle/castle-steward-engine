@@ -496,6 +496,7 @@ def ask_pr_decision(state: ShipStateBase) -> waits.QuestionsWait:
             subjects=subjects,
             full_diff=full_diff,
             behind_base=behind_base,
+            pr_base=pr_base,
         ),
     )
 

@@ -659,6 +659,7 @@ class Review:
         self.session = args.session
         self.expires_at = None
         self.read_only = bool(getattr(args, "read_only", False))
+        self.marks_only = args.marks_only
         self.return_url = validate_return_url(args.return_url)
         self.scope, comparison, self.files = snapshot(args)
         self.assets = {name: ("text/javascript", (ASSETS / name).read_bytes())
@@ -709,6 +710,7 @@ class Review:
             "comments": [] if self.read_only else list(payload["comments"].values()),
             "reviewed": [False] * len(self.files) if self.read_only else [file["reviewed"] for file in self.file_statuses(db)],
             **({"read_only": True} if self.read_only else {}),
+            **({"marks_only": True} if self.marks_only else {}),
             **({"return_url": self.return_url} if self.return_url else {}),
         })
         before, after = self.document
@@ -750,6 +752,8 @@ class Review:
                 ((self.scope, file.key, file.version) for file in files),
             )
             return {"reviewed": flag}
+        if self.marks_only and route != "cancel":
+            raise ValueError("Only reviewed marks can be changed in this diff view")
         comments = payload["comments"]
         if route == "comment":
             body = data.get("body")
@@ -1012,6 +1016,8 @@ def start(args):
         command.append("--tailscale")
     if args.read_only:
         command.append("--read-only")
+    if args.marks_only:
+        command.append("--marks-only")
     if return_url:
         command.append(f"--return-url={return_url}")
     with log_path.open("xb") as log:
@@ -1085,7 +1091,9 @@ def main():
         command.add_argument("--review-sequence", help="Share reviewed marks across heads for this sequence (requires --head)")
         command.add_argument("--merge-base", action="store_true", help="Compare from the merge base of --base and --head")
         command.add_argument("--tailscale", action="store_true", help="Share privately on the tailnet over HTTPS using Tailscale Serve")
-        command.add_argument("--read-only", action="store_true", help="Open a view-only diff without comments, reviewed marks, or review submission")
+        mode = command.add_mutually_exclusive_group()
+        mode.add_argument("--marks-only", action="store_true", help="Allow reviewed marks without comments or review submission")
+        mode.add_argument("--read-only", action="store_true", help="Open a view-only diff without comments, reviewed marks, or review submission")
         command.add_argument("--return-url", help="Optional http(s) URL linked from the post-submit completion screen or read-only header")
     worker.add_argument("--session")
     read = commands.add_parser("result", help="Print the review status, verdict, summary, and submitted comments as JSON")

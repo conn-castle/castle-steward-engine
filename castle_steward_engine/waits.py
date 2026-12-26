@@ -392,6 +392,8 @@ class QuestionsWait(_WaitBase):
     review_before_human: ClassVar[bool] = True
 
     type: Literal["questions"] = "questions"
+    diff: CommitDiff | None = None
+    alternate_diff: CommitDiff | None = None
     questions: tuple[Question, ...] = Field(
         min_length=1,
         description=(
