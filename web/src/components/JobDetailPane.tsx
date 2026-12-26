@@ -9,10 +9,11 @@ import {
   jobTitle,
   NON_ABANDONABLE,
   PAUSABLE,
+  PHASES_BY_URGENCY,
   RESUMABLE,
   shortId,
 } from "../format";
-import type { JobStatus, JobWarningEvent } from "../types";
+import type { JobStatus, JobWarningEvent, Phase } from "../types";
 import { type RunEvent, type DeviceInfo, type NotFoundState, readPreference, savePreference } from "../view-types";
 import { DagSvg } from "./DagSvg";
 import { CopyIcon, PhasePill, PrLink, WarnIcon } from "./Shared";
@@ -73,6 +74,7 @@ export function JobDetailPane({
   onViewArtifact: (name: string, label: string) => void;
 }) {
   const [dagOpen, setDagOpen] = useState(() => readPreference("stew.dagOpen") === "1");
+  const [childrenOpen, setChildrenOpen] = useState(false);
   const [copyFeedback, setCopyFeedback] = useState<{ jobId: string; message: string } | null>(null);
 
   const dagScrollRef = useRef<HTMLDivElement>(null);
@@ -189,7 +191,13 @@ export function JobDetailPane({
   const parent = device.jobs.find((j) => j.job_id === parentId);
   const childJobs = device.jobs
     .filter((j) => j.parent_job_id === job.job_id)
-    .sort((a, b) => (a.created_at < b.created_at ? -1 : 1));
+    .sort(
+      (a, b) =>
+        PHASES_BY_URGENCY.indexOf(a.phase) - PHASES_BY_URGENCY.indexOf(b.phase) ||
+        (a.created_at < b.created_at ? -1 : 1),
+    );
+  const childCounts = new Map<Phase, number>();
+  for (const { phase } of childJobs) childCounts.set(phase, (childCounts.get(phase) ?? 0) + 1);
   const coding = parseCodingStats(job.workflow_stats);
   const copyLabel = `Copy job ID: ${job.job_id}`;
   const copyStatus = copyFeedback?.jobId === job.job_id ? copyFeedback.message : "";
@@ -322,14 +330,27 @@ export function JobDetailPane({
           <span title={job.updated_at}>{formatAge(job.updated_at)}</span>
         </div>
         {childJobs.length > 0 && (
-          <nav className="child-jobs" aria-label="Child jobs">
-            {childJobs.map((child) => (
-              <a key={child.job_id} href={jobHash(device.id, child.job_id)} title={jobTitle(child)}>
-                <PhasePill phase={child.phase} />
-                <span className="child-job-title">{jobTitle(child)}</span>
-              </a>
-            ))}
-          </nav>
+          <details
+            className="tl-details child-jobs"
+            open={childrenOpen}
+            onToggle={(e) => setChildrenOpen(e.currentTarget.open)}
+          >
+            <summary className="tl-details-summary">
+              <span className="tl-group-caret" aria-hidden="true" />
+              {childJobs.length} child job{childJobs.length === 1 ? "" : "s"}
+              {[...childCounts].map(([phase, count]) => (
+                <PhasePill key={phase} phase={phase} count={count} />
+              ))}
+            </summary>
+            <nav aria-label="Child jobs">
+              {childJobs.map((child) => (
+                <a key={child.job_id} href={jobHash(device.id, child.job_id)} title={jobTitle(child)}>
+                  <PhasePill phase={child.phase} />
+                  <span className="child-job-title">{jobTitle(child)}</span>
+                </a>
+              ))}
+            </nav>
+          </details>
         )}
         <div className="copy-id-status" role="status">
           {copyStatus}

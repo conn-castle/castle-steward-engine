@@ -228,10 +228,12 @@ section.detail-pane { display: flex; flex-direction: column; min-height: 0; min-
 .detail-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; font-family: var(--mono); font-size: 11px; color: var(--text-3); text-transform: var(--caps); }
 .detail-title, .detail-meta { overflow-wrap: anywhere; }
 .detail-checkout, .detail-parent { text-transform: none; max-width: min(32ch, 100%); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); }
-.child-jobs { display: flex; flex-wrap: wrap; gap: 6px; max-height: 116px; overflow-y: auto; font-family: var(--mono); font-size: 11px; }
-.child-jobs a { display: inline-flex; align-items: center; gap: 6px; max-width: min(52ch, 100%); padding: 2px 8px 2px 2px; border: 1px solid var(--line-soft); border-radius: var(--radius-ctl); color: var(--text-2); text-decoration: none; }
+.child-jobs > summary { flex-wrap: wrap; }
+.child-jobs nav { display: grid; grid-template-columns: max-content minmax(0, 1fr); max-height: min(260px, 36vh); margin-top: 6px; overflow-y: auto; border: 1px solid var(--line-soft); border-radius: var(--radius-ctl); }
+.child-jobs a { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: center; justify-items: start; column-gap: 8px; padding: 3px 8px; color: var(--text-2); text-decoration: none; }
+.child-jobs a:not(:last-child) { border-bottom: 1px solid var(--line-soft); }
 .child-jobs a:hover { background: var(--hover); color: var(--text); }
-.child-job-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.child-job-title { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .detail-actions { display: flex; flex-wrap: wrap; gap: 6px; max-width: 100%; flex-shrink: 0; align-items: center; justify-content: flex-end; margin-inline-start: auto; }
 .text-btn { border: 1px solid var(--control-border); border-radius: var(--radius-ctl); background: var(--canvas); padding: 4px 9px; min-height: 26px; font-family: var(--mono); font-size: 11px; text-transform: var(--caps); cursor: pointer; color: var(--text); font-weight: 600; }
 [data-family="classic"] .text-btn { padding: 4px 10px; font-family: var(--font); font-size: 12px; color: var(--text-2); }
@@ -641,6 +643,7 @@ button.primary:disabled, button.secondary:disabled { opacity: 0.45; cursor: not-
   .wait-tab { min-height: 32px; padding: 5px 10px; }
   .wait-links button.ref-link, .wait-links a { min-height: 36px; }
   .wait-details > summary { line-height: 32px; }
+  .child-jobs > summary, .child-jobs a { min-height: 32px; }
   .opt-row { gap: 0; }
   .opt-label { min-height: 38px; padding: 6px 4px; align-items: flex-start; }
   .opt-label input[type="radio"] { margin-top: 2px; }

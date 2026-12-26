@@ -173,11 +173,11 @@ export function WarnIcon() {
   );
 }
 
-export function PhasePill({ phase }: { phase: string }) {
+export function PhasePill({ phase, count }: { phase: string; count?: number }) {
   return (
     <span className={`phase-pill ${phase}`}>
       <span className="phase-dot" />
-      {phase}
+      {count === undefined ? phase : `${count} ${phase}`}
     </span>
   );
 }

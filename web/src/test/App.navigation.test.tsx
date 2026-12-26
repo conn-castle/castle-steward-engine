@@ -51,18 +51,22 @@ describe("App navigation and job selection", () => {
     }
   });
 
-  it("links a parent job and its children in both directions", async () => {
+  it("summarizes child jobs by phase and links parent and children in both directions", async () => {
     const id = (n: number) => `22222222-2222-4222-8222-22222222222${n}`;
     const child = (n: number, title: string, phase: Phase) =>
       makeJob(id(n), title, { phase, parent_job_id: id(0), created_at: `2026-01-01T00:00:0${n}Z` });
     const parent = makeJob(id(0), "Batch", { phase: "queued", updated_at: "2026-01-02T00:00:00Z" });
-    mockDashboard({ jobs: [child(2, "Second", "failed"), child(1, "First", "completed"), parent] });
+    const children = [child(3, "Third", "failed"), child(2, "Second", "failed"), child(1, "First", "completed")];
+    mockDashboard({ jobs: [...children, parent] });
     location.hash = `#job=${id(0)}`;
 
     render(<App />);
+    const summary = await screen.findByText("3 child jobs");
+    expect(summary.textContent).toBe("3 child jobs2 failed1 completed");
+    fireEvent.click(summary);
     const links = within(await screen.findByRole("navigation", { name: "Child jobs" })).getAllByRole("link");
-    expect(links.map((a) => a.textContent)).toEqual(["completedFirst", "failedSecond"]);
-    fireEvent.click(links[1]);
+    expect(links.map((a) => a.textContent)).toEqual(["failedSecond", "failedThird", "completedFirst"]);
+    fireEvent.click(links[0]);
     await screen.findByRole("heading", { name: "Second" });
     expect(screen.queryByRole("navigation", { name: "Child jobs" })).toBeNull();
     fireEvent.click(screen.getByRole("link", { name: "↑ Batch" }));
