@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { computeDagLayout } from "../dag";
 import { buildTimelineItems } from "../format";
-import type { JobStatus, Phase, RunEvent, TurnCompletedEvent, WorkflowDescription } from "../types";
+import type { JobStatus, RunEvent, TurnCompletedEvent, WorkflowDescription } from "../types";
 import { makeJob, textWait, workflowDefaults } from "./fixtures";
 
 describe("DAG layout", () => {
@@ -95,19 +95,19 @@ describe("DAG layout", () => {
       ...workflowDefaults(), name: "sweep", entry_node: "spawn",
       nodes: [{ name: "spawn", kind: "jobs" }, { name: "report", kind: "step" }], edges: [["spawn", "report"]],
     };
-    const wave = ["step_started spawn", "job_queued", "job_started"];
-    const failedWave = ["job_started", ...wave, "step_completed spawn", ...wave, "job_failed"];
-    const spawnNode = (phase: Phase, log: string[]) => {
-      const events = log.map((entry, seq) => {
-        const [type, node] = entry.split(" ");
-        return { seq, job_id: "j1", ts: "2026-01-01T00:00:00Z", type, node } as RunEvent;
-      });
-      return computeDagLayout(wf, makeJob("j1", null, { phase }), events, null)!.nodes[0];
-    };
-    expect(spawnNode("failed", failedWave)).toMatchObject({ className: "dag-node failed", rounds: 2 });
-    const reportFailed = ["job_resumed", "job_started", "step_completed spawn", "step_started report", "job_failed"];
-    expect(spawnNode("failed", [...failedWave, ...reportFailed]).className).toBe("dag-node done");
-    const askRetried = ["job_started", "step_started spawn", "job_failed", "job_resumed", ...wave];
-    expect(spawnNode("failed", [...askRetried, ...reportFailed.slice(2)]).className).toBe("dag-node done");
+    const job = makeJob("j1", null, { phase: "failed" });
+    const base = { seq: 0, job_id: job.job_id, ts: job.created_at };
+    const start: RunEvent = { ...base, type: "step_started", node: "spawn" };
+    const done: RunEvent = { ...base, type: "step_completed", node: "spawn" };
+    const failed: RunEvent = { ...base, type: "job_failed", error: "boom" };
+    const wave: RunEvent[] = [start, { ...base, type: "job_queued" }, { ...base, type: "job_started" }];
+    const retry: RunEvent[] = [{ ...base, type: "job_resumed" }, { ...base, type: "job_started" }];
+    const report = [done, { ...start, node: "report" }, failed];
+    const spawnNode = (...log: RunEvent[]) =>
+      computeDagLayout(wf, job, log.map((ev, seq) => ({ ...ev, seq })), null)!.nodes[0];
+    const waves = [...wave, done, ...wave, failed];
+    expect(spawnNode(...waves)).toMatchObject({ className: "dag-node failed", rounds: 2 });
+    expect(spawnNode(...waves, ...retry, ...report).className).toBe("dag-node done");
+    expect(spawnNode(start, failed, ...retry, ...wave, ...report).className).toBe("dag-node done");
   });
 });

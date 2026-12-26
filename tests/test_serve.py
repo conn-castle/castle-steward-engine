@@ -11,7 +11,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from functools import partial
@@ -21,7 +21,7 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict
 from starlette.testclient import TestClient
 
 from castle_steward_coding import CODE_WORKFLOW
@@ -29,10 +29,8 @@ from castle_steward_engine import (
     END,
     AgentLayer,
     AgentSpec,
-    AppendList,
     ChildJob,
     ChildResult,
-    Engine,
     EngineError,
     Evaluation,
     Graph,
@@ -48,10 +46,11 @@ from castle_steward_engine import (
     Workflow,
     waits,
 )
+from castle_steward_engine.events import StepEvent
 from castle_steward_engine.serve import build_allowed_hosts, create_app, validate_bind_host
 from castle_steward_engine.status import CheckpointSummary, DesiredState
 from castle_steward_engine.testing import SimulatedCrash
-from tests.conftest import add_job, init_repo
+from tests.conftest import DemoInput, DemoState, add_job, init_repo
 
 
 class _DemoInput(BaseModel):
@@ -99,13 +98,9 @@ def _free_port() -> int:
 
 def _sup(path: Path, max_runners: int = 1, **options: Any) -> Supervisor:
     # Keep background polls out of tests that explicitly drive the supervisor.
-    return Supervisor(
-        path,
-        max_runners=max_runners,
-        poll_interval_seconds=60,
-        workflows={"demo": _wait_workflow()},
-        **options,
-    )
+    if "workflows" not in options:
+        options["workflows"] = {"demo": _wait_workflow()}
+    return Supervisor(path, max_runners=max_runners, poll_interval_seconds=60, **options)
 
 
 @pytest.fixture(name="sup")
@@ -1097,137 +1092,117 @@ def test_stopping_runner_does_not_mask_wakeup_on_another_key(tmp_path: Path) -> 
         store.close()
 
 
-class _BatchInput(BaseModel):
-    waves: list[str]
+def test_jobs_node_replays_atomic_waves_and_releases_the_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[str] = []
+    received: list[ChildResult] = []
+    spawned: list[UUID] = []
+    broken = {"a", "c"}
 
+    def ask(state: DemoState) -> list[ChildJob]:
+        wave = state.input.items[state.iteration]
+        asked.append(wave)
+        return [ChildJob(workflow="demo", input=_DemoInput(name=name)) for name in wave]
 
-class _BatchState(BaseModel):
-    input: _BatchInput
-    wave: int = 0
-    results: AppendList[ChildResult] = Field(default_factory=list)
-
-
-def _batch_workflows(asked: list[str], broken: set[str]) -> dict[str, Workflow]:
-    """`batch` spawns one `demo` job per letter of each wave; letters in `broken` fail once."""
-
-    def ask(state: _BatchState) -> list[ChildJob]:
-        asked.append(state.input.waves[state.wave])
-        return [ChildJob(workflow="demo", input={"name": name}) for name in asked[-1]]
+    def then(state: DemoState, results: Sequence[ChildResult]) -> dict[str, int]:
+        received.extend(results)
+        return {"iteration": state.iteration + 1}
 
     def work(state: _DemoState, _job: JobInfo) -> dict[str, str]:
-        if state.input.name in broken:
-            broken.remove(state.input.name)
-            raise RuntimeError("broken")
-        return {"answer": state.input.name.upper()}
-
-    batch: Graph[_BatchState] = Graph()
-    batch.jobs(
-        "spawn",
-        ask=ask,
-        then=lambda s, results: {"wave": s.wave + 1, "results": list(results)},
-        summary=lambda _s, results: NodeSummary(summary=f"{len(results)} ended"),
-    ).entry("spawn")
-    batch.branch(
-        "spawn", lambda s: str(s.wave < len(s.input.waves)), {"True": "spawn", "False": END}
-    )
-    demo: Graph[_DemoState] = Graph()
-    demo.step("work", work).entry("work").edge("work", END)
-    return {
-        "batch": Workflow("batch", _BatchInput, _BatchState, batch),
-        "demo": Workflow(
-            name="demo",
-            input=_DemoInput,
-            state=_DemoState,
-            graph=demo,
-            label=lambda i: JobLabel(group="grp", title=i.name, lock_path=f"/{i.name}"),
-            stats=lambda state: state,
-        ),
-    }
-
-
-def test_jobs_node_sleeps_without_a_slot_and_wakes_with_ordered_results(tmp_path: Path) -> None:
-    asked: list[str] = []
-    spawned: list[UUID] = []
+        name = state.input.name
+        if name in broken:
+            broken.remove(name)
+            raise SimulatedCrash
+        return {"answer": name.upper()}
 
     def spawn(job_id: UUID) -> _FakeHandle:
         spawned.append(job_id)
         try:
-            sup.engine.run(job_id)
-        except RuntimeError:
+            engine.run(job_id)
+        except SimulatedCrash:
             return _FakeHandle(1)
         return _FakeHandle(0)
 
-    def settle() -> dict[str | None, str]:
-        for _ in range(4):
-            sup.poll_once()
-        return {j.title: j.phase for j in sup.list_jobs() if j.parent_job_id == parent}
-
-    workflows = _batch_workflows(asked, {"a", "c"})
-    sup = Supervisor(
-        tmp_path, max_runners=1, poll_interval_seconds=60, workflows=workflows, spawner=spawn
+    batch: Graph[DemoState] = Graph()
+    batch.jobs(
+        "spawn", ask=ask, then=then, summary=lambda _, r: NodeSummary(summary=f"{len(r)} ended")
+    ).entry("spawn").branch(
+        "spawn",
+        lambda s: "more" if s.iteration < len(s.input.items) else "done",
+        {"more": "spawn", "done": END},
     )
+    demo: Graph[_DemoState] = Graph()
+    demo.step("work", work).entry("work").edge("work", END)
+
+    def label(i: _DemoInput) -> JobLabel:
+        return JobLabel(group="grp", title=i.name, lock_path=f"/{i.name}")
+
+    workflows = {
+        "batch": Workflow("batch", DemoInput, DemoState, batch),
+        "demo": Workflow("demo", _DemoInput, _DemoState, demo, label=label, stats=lambda s: s),
+    }
+    sup = _sup(tmp_path, workflows=workflows, spawner=spawn, installed_version="1.0.0")
+    engine = sup.engine
     try:
-        parent = sup.create_job("batch", {"waves": ["ab", "", "c"]}).job_id
-        assert settle() == {"a": "failed", "b": "completed"}
-        _, a, b = spawned  # The single slot was free for both children.
-        assert sup.pause(parent).phase == Phase.PAUSED
-        assert sup.resume(parent).phase == Phase.QUEUED
-        assert settle() == {"a": "failed", "b": "completed"} and len(spawned) == 3
-
-        sup.resume(a)
-        assert settle() == {"a": "completed", "b": "completed", "c": "failed"}
-        c = spawned[-1]
-        assert spawned[3:] == [a, parent, c]
-        sup.abandon(c)
-        settle()
-        done = sup.engine.run(parent)
-        assert done.phase == Phase.COMPLETED and asked == ["ab", "", "c"]
-        assert [
-            (r["job_id"], r["phase"], r["workflow_stats"]["answer"])
-            for r in cast(Any, done.state)["results"]
-        ] == [(str(a), "completed", "A"), (str(b), "completed", "B"), (str(c), "abandoned", "")]
-        steps = [cast(Any, e) for e in sup.engine.events(parent) if e.type.startswith("step_")]
-        assert [e.type for e in steps] == ["step_started", "step_completed"] * 3
-        assert [e.summary.summary for e in steps[1::2]] == ["2 ended", "0 ended", "1 ended"]
-
-        parent = sup.create_job("batch", {"waves": ["d"]}).job_id
-        assert sup.abandon(parent).phase == Phase.ABANDONED
-        assert settle() == {"d": "completed"}
-    finally:
-        sup.stop()
-
-
-def test_jobs_node_creates_its_batch_exactly_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    asked: list[str] = []
-    workflows = _batch_workflows(asked, set())
-    with Engine(state_dir=tmp_path, workflows=workflows, installed_version="1.0.0") as engine:
+        # A conflict on the second child must roll back the first child and its event.
         holder = engine.start("demo", {"name": "b"}).job_id
-        parent = engine.start("batch", {"waves": ["ab"]}).job_id
-        # The second child's checkout is locked, so the first must not be created either.
+        parent = engine.start("batch", {"items": ["ab", "", "c"]}).job_id
         with pytest.raises(JobStateError, match=str(holder)):
             engine.run(parent)
-        assert {j.job_id for j in engine.list_jobs()} == {holder, parent}
-        engine.abandon(holder)
+        assert {j.job_id for j in sup.list_jobs()} == {holder, parent}
+        assert {e.job_id for e in sup.store.list_events_after(after_id=0)} == {holder, parent}
+        sup.abandon(holder)
 
-        create_jobs = engine.store.create_jobs
+        create_jobs = sup.store.create_jobs
 
         def crash_after_commit(jobs: Any) -> None:
             create_jobs(jobs)
             raise SimulatedCrash
 
         with monkeypatch.context() as patch, pytest.raises(SimulatedCrash):
-            patch.setattr(engine.store, "create_jobs", crash_after_commit)
+            patch.setattr(sup.store, "create_jobs", crash_after_commit)
             engine.run(parent)
         assert engine.run(parent).phase == Phase.QUEUED
-        children = [j.job_id for j in engine.list_jobs() if j.parent_job_id == parent]
-        assert len(children) == 2 and asked == ["ab", "ab"]
-        for child in children:
+        children = [j for j in sup.list_jobs() if j.parent_job_id == parent]
+        first, second = sorted(children, key=lambda j: j.title or "")
+        assert (first.title, second.title) == ("a", "b")
+        a, b = first.job_id, second.job_id
+        for child in (a, b):
             assert [e.type for e in engine.events(child)] == ["job_created"]
-            assert engine.store.get_job(child).engine_version == "1.0.0"
-            engine.run(child)
-        assert engine.run(parent).phase == Phase.COMPLETED
+            assert sup.store.get_job(child).engine_version == "1.0.0"
+
+        assert sup.pause(parent).phase == Phase.PAUSED
+        sup.poll_once()  # Child a can run even while the parent is paused.
+        assert spawned == [a]
+        assert sup.resume(parent).phase == Phase.QUEUED
+        sup.poll_once()  # Run b.
+        sup.poll_once()  # A failed child still holds the parent.
+        assert spawned == [a, b] and sup.inspect(a).phase == Phase.FAILED
+        assert sup.inspect(b).phase == Phase.COMPLETED
+        sup.resume(a)
+        sup.poll_once()  # Wake the parent, skip the empty wave and spawn c.
+        sup.poll_once()
+        sup.poll_once()
+        c = spawned[-1]
+        assert spawned[2:] == [a, parent, c] and sup.inspect(c).phase == Phase.FAILED
+        sup.abandon(c)
+        sup.poll_once()
+        assert sup.inspect(parent).phase == Phase.COMPLETED and asked == ["ab", "ab", "", "c"]
+        assert [
+            (r.job_id, r.phase, r.workflow_stats and r.workflow_stats["answer"]) for r in received
+        ] == [(a, "completed", "A"), (b, "completed", "B"), (c, "abandoned", "")]
+        steps = [e for e in engine.events(parent) if isinstance(e, StepEvent)]
+        assert [e.type for e in steps] == ["step_started"] + ["step_started", "step_completed"] * 3
+        assert [e.summary.summary for e in steps if e.summary] == ["2 ended", "0 ended", "1 ended"]
+
+        sup.poll_once()
+        other = sup.create_job("batch", {"items": ["d"]}).job_id
+        assert sup.abandon(other).phase == Phase.ABANDONED
+        sup.poll_once()
+        assert [j.phase for j in sup.list_jobs() if j.parent_job_id == other] == [Phase.COMPLETED]
+    finally:
+        sup.stop()
 
 
 _DISPATCH_URL = "http://127.0.0.1/api/dispatch/"

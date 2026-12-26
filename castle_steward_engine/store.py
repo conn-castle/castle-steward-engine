@@ -563,27 +563,27 @@ class Store:
         return self.job_dir.is_running(job_id)
 
     @staticmethod
-    def _commit_jobs(session: Session, jobs: Sequence[JobRecord], *, conflict: str) -> None:
-        """Commit `jobs`, turning a unique-index violation into `JobStateError`.
+    def _flush_job(session: Session, job: JobRecord, *, conflict: str) -> None:
+        """Flush `job`, turning a unique-index violation into `JobStateError`.
 
         `uq_jobs_active_lock_path` is what enforces checkout exclusivity; this only names the
-        active job that holds a requested `lock_path`, falling back to `conflict` when none does.
+        active job that holds `job.lock_path`, falling back to `conflict` when none does.
         """
-        job_ids = [job.job_id for job in jobs]
-        lock_paths = [job.lock_path for job in jobs if job.lock_path is not None]
+        job_id, lock_path = job.job_id, job.lock_path
         try:
-            session.commit()
+            session.flush()
         except IntegrityError as exc:
             session.rollback()
-            held = session.exec(
-                select(JobRecord.lock_path, JobRecord.job_id).where(
-                    col(JobRecord.ended_at).is_(None),
-                    col(JobRecord.lock_path).in_(lock_paths),
-                    col(JobRecord.job_id).not_in(job_ids),
-                )
-            ).first()
-            if held is not None:
-                conflict = f"Checkout {held[0]} is already locked by active job {held[1]}"
+            if lock_path is not None:
+                holder = session.exec(
+                    select(JobRecord.job_id).where(
+                        col(JobRecord.ended_at).is_(None),
+                        col(JobRecord.lock_path) == lock_path,
+                        col(JobRecord.job_id) != job_id,
+                    )
+                ).first()
+                if holder is not None:
+                    conflict = f"Checkout {lock_path} is already locked by active job {holder}"
             raise JobStateError(conflict) from exc
 
     def create_jobs(self, jobs: Sequence[JobRecord]) -> None:
@@ -599,35 +599,27 @@ class Store:
                     title=job.title,
                 )
                 session.add_all((job, _event_record(created)))
-            conflict = (
-                f"Job {jobs[0].job_id} already exists"
-                if len(jobs) == 1
-                else f"{len(jobs)} jobs not created: one already exists or two share a lock path"
-            )
-            self._commit_jobs(session, jobs, conflict=conflict)
+                self._flush_job(
+                    session, job, conflict=f"Job {job.job_id} already exists or shares a lock path"
+                )
+            session.commit()
 
     def list_child_jobs(self, job_id: UUID, task_id: str) -> list[JobRecord]:
-        """Return the jobs that one `jobs` node task created, in the order it requested them."""
-        with self._read_session() as session:
-            return list(
-                session.exec(
-                    select(JobRecord)
-                    .where(
-                        col(JobRecord.parent_job_id) == job_id,
-                        col(JobRecord.parent_task_id) == task_id,
-                    )
-                    .order_by(col(JobRecord.child_index).asc())
-                ).all()
-            )
-
-    def has_open_child_jobs(self, job_id: UUID) -> bool:
+        """Return one task's children in request order."""
         stmt = (
-            select(JobRecord.job_id)
-            .where(col(JobRecord.parent_job_id) == job_id, col(JobRecord.ended_at).is_(None))
-            .limit(1)
+            select(JobRecord)
+            .where(JobRecord.parent_job_id == job_id, JobRecord.parent_task_id == task_id)
+            .order_by(col(JobRecord.child_index))
         )
         with self._read_session() as session:
-            return session.exec(stmt).first() is not None
+            return list(session.exec(stmt))
+
+    def has_open_child_jobs(self, job_id: UUID) -> bool:
+        children = select(JobRecord.job_id).where(
+            JobRecord.parent_job_id == job_id, col(JobRecord.ended_at).is_(None)
+        )
+        with self._read_session() as session:
+            return session.exec(select(children.exists())).one()
 
     def save_checkpoint_summary(self, job_id: UUID, summary: CheckpointSummary) -> None:
         """Persist the runner-owned `CheckpointSummary` for `job_id`."""
@@ -737,9 +729,10 @@ class Store:
             job.target_path = resolved
             job.lock_path = resolved
             job.updated_at = utc_now()
-            self._commit_jobs(
-                session, [job], conflict=f"Checkout {resolved} is already locked by another job"
+            self._flush_job(
+                session, job, conflict=f"Checkout {resolved} is already locked by another job"
             )
+            session.commit()
 
     def get_job(self, job_id: UUID) -> JobRecord:
         with self._read_session() as session:

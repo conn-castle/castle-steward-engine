@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Annotated, Any, cast
+from uuid import uuid5
 
 from langgraph.errors import GraphDrained, GraphInterrupt
 from langgraph.runtime import Runtime
@@ -812,15 +813,11 @@ def make_wait_runner(
 
 
 def _child_result(child: JobRecord) -> ChildResult:
-    summary_json = child.checkpoint_summary_json
+    raw = child.checkpoint_summary_json
     return ChildResult(
         job_id=child.job_id,
         phase="abandoned" if child.desired_state == DesiredState.ABANDONED else "completed",
-        workflow_stats=(
-            parse_checkpoint_summary(summary_json).workflow_stats
-            if summary_json is not None
-            else None
-        ),
+        workflow_stats=parse_checkpoint_summary(raw).workflow_stats if raw is not None else None,
     )
 
 
@@ -835,10 +832,16 @@ def make_jobs_runner(
         children = context.store.list_child_jobs(context.job_id, task_id)
         if not children:
             context.emit(StepEvent, type="step_started", node=node.name)
-            if requested := node.ask(state):
-                context.create_child_jobs(task_id, requested)
-                raise GraphDrained(DrainReason.QUEUED)
-        elif any(child.ended_at is None for child in children):
+            for index, spec in enumerate(node.ask(state)):
+                job_id = uuid5(context.job_id, f"{task_id}:{index}")
+                child = context.new_job(job_id, spec.workflow, spec.input)
+                child.parent_job_id = context.job_id
+                child.parent_task_id = task_id
+                child.child_index = index
+                children.append(child)
+            if children:
+                context.store.create_jobs(children)
+        if any(child.ended_at is None for child in children):
             raise GraphDrained(DrainReason.QUEUED)
         results = tuple(_child_result(child) for child in children)
         update = _validate_state_update(node.name, validators, node.then(state, results))

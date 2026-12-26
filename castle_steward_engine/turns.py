@@ -16,6 +16,7 @@ from typing import Any, Literal, NoReturn
 from uuid import UUID, uuid4
 
 from langgraph.errors import GraphDrained
+from pydantic import BaseModel
 
 from castle_steward_engine.agent_layer import (
     EXIT_RESERVATION_EXPIRED,
@@ -53,14 +54,7 @@ from castle_steward_engine.status import (
     TurnStatus,
 )
 from castle_steward_engine.store import JobRecord, SessionRecord, Store, TurnRecord
-from castle_steward_engine.workflow import (
-    AgentNode,
-    ChildJob,
-    NodeSummary,
-    SandboxMode,
-    Turn,
-    Workflow,
-)
+from castle_steward_engine.workflow import AgentNode, NodeSummary, SandboxMode, Turn, Workflow
 
 logger = logging.getLogger(__name__)
 
@@ -137,7 +131,7 @@ class RunContext:
     workflow: Workflow
     job_id: UUID
     artifacts_dir: Path
-    create_child_jobs: Callable[[str, Sequence[ChildJob]], None]
+    new_job: Callable[[UUID, str, BaseModel | dict[str, Any]], JobRecord]
     quota_warning_lock: Lock = field(default_factory=Lock, repr=False, compare=False)
 
     @cached_property

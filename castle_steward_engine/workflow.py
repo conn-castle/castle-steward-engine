@@ -701,11 +701,10 @@ class Graph[S: BaseModel]:
         then: Callable[[S, Sequence[ChildResult]], Mapping[str, Any]],
         summary: Callable[[S, Sequence[ChildResult]], NodeSummary | None] | None = None,
     ) -> Self:
-        """Create a batch of independent jobs and sleep until every one has ended.
+        """Run independent jobs once per visit and pass results to `then` in `ask` order.
 
-        Results arrive in `ask` order. A failed job has not ended, so the node keeps sleeping until
-        that job is resumed or abandoned. `ask` is not called again once its jobs exist. The
-        `step_completed` event records `summary(state, results)`.
+        Failed children block until resumed or abandoned. The `step_completed` event records
+        `summary(state, results)`.
         """
         self._register_node(JobsNode(name=name, ask=ask, then=then, summary=summary))
         return self
