@@ -656,6 +656,8 @@ def test_pr_decision_after_base_merge(tmp_path: Path, monkeypatch: pytest.Monkey
     # Base-branch merge followed by main advancing excludes main's commits and keeps exact diffs.
     base_branch = _git(repo, "rev-parse", "--abbrev-ref", "HEAD")
     _git(repo, "checkout", "-b", "feat/delta-test")
+    original = _git(repo, "rev-parse", "HEAD")
+    reviewed_sha = _commit(repo, "pr1.txt", "draft\n", "First draft")
     approved_sha = _commit(repo, "pr1.txt", "one\n", "PR initial change")
     _git(repo, "checkout", base_branch)
     for name in ("m1", "m2"):
@@ -680,18 +682,40 @@ def test_pr_decision_after_base_merge(tmp_path: Path, monkeypatch: pytest.Monkey
     assert manual.context and "2 new commits landed since approval." in manual.context
     update = BaseUpdate(previous=approved_sha, base=m1, head=auto_merge_sha)
     merged = pr.model_copy(update={"updates": (update,)})
+    for reviewed, head, expected in (
+        (approved_sha, auto_merge_sha, None),
+        (approved_sha, new_head, (auto_merge_sha, new_head)),
+        (reviewed_sha, auto_merge_sha, (reviewed_sha, approved_sha)),
+        (reviewed_sha, new_head, None),
+    ):
+        state = CodeAndShipState(
+            input=CodeInput(checkout=repo, task="Fix"),
+            revisions=(CodeRevision(base_sha=original, head_sha=approved_sha),),
+            human_code_reviews=(
+                HumanCodeReview(head_sha=reviewed, reply=waits.CodeReviewReply(approved=True)),
+            ),
+            pr=merged.update_current(
+                head_sha=head, readiness=snap.model_copy(update={"head_sha": head})
+            ),
+        )
+        card = ship.ask_pr_decision(state)
+        assert card.diff == waits.CommitDiff(
+            repo=repo, base=m2, head=head, merge_base=True, label="Full Diff"
+        )
+        inc = card.alternate_diff
+        assert ((inc.base, inc.head) if inc else None) == expected
     delta = _ask(repo, merged, pr_decisions=prior)
     assert delta.context and "1 new commit landed since approval." in delta.context
     assert "changed" not in delta.context
     full = _ask(repo, merged, revisions=(CodeRevision(base_sha=new_head, head_sha=new_head),))
-    assert any(s.label == "2 commits" for s in full.stats)
+    assert any(s.label == "3 commits" for s in full.stats)
     with monkeypatch.context() as patch:
         patch.setattr(coding_waits.git_ops, "list_commits", lambda *a, **kw: (0, ()))
         filtered = _ask(repo, merged)
     assert not any(d.label.startswith("Commit") for d in filtered.details)
     for decision in (delta, full, filtered):
         assert "Full diff: 2 files (+2/-0)" in decision.meta
-    for decision, label in ((delta, "Commit (1)"), (full, "Commits (2)")):
+    for decision, label in ((delta, "Commit (1)"), (full, "Commits (3)")):
         body = next(d.body for d in decision.details if d.label == label)
         assert (
             "Coder follow-up fix" in body and "Main commit" not in body and "Merge base" not in body
@@ -807,7 +831,7 @@ def test_coding_diff_and_human_code_review_diff_scopes(
     b, h1, h2 = tracked, pushed, local
     s1 = _cs(worktree=wt, revisions=(CodeRevision(base_sha=b, head_sha=h1),))
     w1 = code.ask_human_code_review(s1)
-    assert w1.diff == waits.CommitDiff(repo=wt, base=b, head=h1, label="Full Diff")
+    assert w1.diff == waits.CommitDiff(repo=wt, base=b, head=h1, merge_base=True, label="Full Diff")
     assert w1.alternate_diff is None
     prior = HumanCodeReview(head_sha=h1, reply=waits.CodeReviewReply(approved=False, summary="fix"))
     s2 = s1.model_copy(
@@ -819,7 +843,9 @@ def test_coding_diff_and_human_code_review_diff_scopes(
     )
     w2 = code.ask_human_code_review(s2)
     assert w2.diff == waits.CommitDiff(repo=wt, base=h1, head=h2, label="Since Last Round")
-    assert w2.alternate_diff == waits.CommitDiff(repo=wt, base=b, head=h2, label="Full Diff")
+    assert w2.alternate_diff == waits.CommitDiff(
+        repo=wt, base=b, head=h2, merge_base=True, label="Full Diff"
+    )
     dispositions: tuple[Disposition, ...] = ("fixed", "disagreed", "deferred")
     decision = ship.ask_pr_decision(
         CodeAndShipState(

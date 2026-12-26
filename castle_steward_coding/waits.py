@@ -352,6 +352,13 @@ def human_code_review_diff_base(state: CodeState, head: str) -> str:
     return last_review.head_sha
 
 
+def _full_review_diff(state: CodeState | ShipStateBase, base: str, head: str) -> waits.CommitDiff:
+    # The viewer shares marks across moving merge bases, separate from fixed-base deltas.
+    return waits.CommitDiff(
+        repo=state.workdir, base=base, head=head, merge_base=True, label="Full Diff"
+    )
+
+
 def ask_human_code_review(state: CodeState, git: GitSummary) -> waits.CodeReviewWait:
     """Request planned pre-PR human code review of the current diff or follow-up delta."""
     rev = state.require_revision()
@@ -393,20 +400,18 @@ def ask_human_code_review(state: CodeState, git: GitSummary) -> waits.CodeReview
     unresolved = state.unresolved_findings()
     deferred = state.deferred_findings()
     disagreed = state.disagreed_findings()
+    full = _full_review_diff(state, full_base, head)
     return waits.CodeReviewWait(
         question=question,
         context="\n\n".join(lines) or None,
-        diff=waits.CommitDiff(
-            repo=state.workdir,
-            base=diff_base,
-            head=head,
-            label="Since Last Round" if has_delta else "Full Diff",
-        ),
-        alternate_diff=(
-            waits.CommitDiff(repo=state.workdir, base=full_base, head=head, label="Full Diff")
+        diff=(
+            waits.CommitDiff(
+                repo=state.workdir, base=diff_base, head=head, label="Since Last Round"
+            )
             if has_delta
-            else None
+            else full
         ),
+        alternate_diff=full if has_delta else None,
         badge=waits.WaitBadge(label="Code Review", tone="input"),
         stats=_present(
             _stat(count, "commit", plural=True),
@@ -659,6 +664,27 @@ def _ready_pr_decision(
     )
 
 
+def _pr_review_delta(state: CodeAndShipState, head: str) -> waits.CommitDiff | None:
+    since = human_code_review_diff_base(state, head)
+    if since == state.revisions[0].base_sha:
+        return None
+
+    # Trim verified base merges from either end. A merge between coder commits
+    # cannot be excluded from a single two-commit comparison.
+    pr = state.require_pr()
+    for update in pr.updates:
+        if update.previous == since:
+            since = update.head
+        elif pr.covers_commit(update.head):
+            head = update.previous
+            break
+        else:
+            return None
+    if since == head:
+        return None
+    return waits.CommitDiff(repo=state.workdir, base=since, head=head, label="Since Last Review")
+
+
 def ask_pr_decision(state: ShipStateBase, git: GitSummary) -> waits.QuestionsWait:
     """Human PR checkpoint: a Blocked escalation, Needs Judgment, or Ready to Merge approval."""
     pr = state.require_pr()
@@ -673,21 +699,14 @@ def ask_pr_decision(state: ShipStateBase, git: GitSummary) -> waits.QuestionsWai
     deferred_comments = state.deferred_pr_comments()
     disagreed_comments = state.disagreed_pr_comments()
 
-    # Match the original review's fixed base and sequence scope across PR fixes.
     head = readiness.head_sha
-    full = delta = None
+    base = git.pr_base
+    delta = None
     if code_state and code_state.revisions:
-        base = code_state.revisions[0].base_sha
-        full = waits.CommitDiff(repo=state.workdir, base=base, head=head, label="Full Diff")
-        since = human_code_review_diff_base(code_state, head)
-        if since != base:
-            delta = waits.CommitDiff(
-                repo=state.workdir, base=since, head=head, label="Since Last Review"
-            )
-    elif git.pr_base:
-        full = waits.CommitDiff(
-            repo=state.workdir, base=git.pr_base, head=head, merge_base=True, label="Full Diff"
-        )
+        if not pr.updates:
+            base = code_state.revisions[0].base_sha
+        delta = _pr_review_delta(code_state, head)
+    full = _full_review_diff(state, base, head) if base else None
 
     prior_approval = state.prior_merge_approval(readiness)
     verdict = attempt.verdict
