@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import sys
-import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -441,10 +440,11 @@ def node_summaries(eng: Engine, jid: UUID) -> dict[str, list[NodeSummary]]:
 
 
 def fake_polling_clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
-    """Patch `github`, `ship`, and `retry` clocks and `interruptible_sleep` to virtual time."""
+    """Use one virtual clock for shipping, GitHub polling and retries."""
     delays: list[float] = []
-    clock = SimpleNamespace(time=time.time, monotonic=lambda: sum(delays), sleep=delays.append)
-    for module in (github, ship, retry):
-        monkeypatch.setattr(module, "time", clock)
+    clock = SimpleNamespace(time=ship.time.time, monotonic=lambda: sum(delays), sleep=delays.append)
+    monkeypatch.setattr(ship, "time", clock)
+    monkeypatch.setattr(github, "time", clock)
+    monkeypatch.setattr(retry, "time", clock)
     monkeypatch.setattr(retry, "interruptible_sleep", lambda d, _s=None: delays.append(d))
     return delays
