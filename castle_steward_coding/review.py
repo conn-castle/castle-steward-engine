@@ -196,9 +196,7 @@ def _route_code_reviews(state: CodeStateBase) -> str:
         return "retry"
     if state.code_reviews_clean(head_sha=state.head):
         return "clean"
-    if rev.review_rounds < (rev.max_review_rounds or state.require_config().max_code_review_rounds):
-        return "address"
-    return "limit"
+    return "limit" if rev.review_rounds >= state.review_round_limit() else "address"
 
 
 def _route_address_review(state: CodeStateBase) -> str:

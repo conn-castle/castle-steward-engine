@@ -23,7 +23,9 @@ from castle_steward_coding import (
 )
 from castle_steward_coding import retrospective as coding_retrospective
 from castle_steward_coding import setup as coding_setup
-from castle_steward_coding.cleanup.state import CleanupOutcome, CleanupState
+from castle_steward_coding.cleanup.prompts import plan_wave_prompt
+from castle_steward_coding.cleanup.state import CleanupOutcome, CleanupState, CleanupWave
+from castle_steward_coding.cleanup.summaries import merged_prs
 from castle_steward_coding.cleanup.tools import CleanupItem
 from castle_steward_coding.github import DiffStats, MergeResult
 from castle_steward_coding.models import PrAttempt, PullRequest
@@ -307,6 +309,8 @@ def test_review_limit_choices(
         done = eng.run(jid)
         state = CodeState.model_validate(done.state)
         assert done.phase == "completed" and len(al.calls) == n_before + turns_after
+        stats = CodingWorkflowStats.model_validate(done.workflow_stats)
+        assert bool(stats.stop_reason) == (choice_id == "abort")
         assert state.review_escalations[-1].action == choice_id
         assert state.revisions[0].head_sha == heads[-1]
         assert (state.revisions[0].post_simplify_diff is not None) is (choice_id != "abort")
@@ -1140,8 +1144,20 @@ def test_manual_team_branch_changes_and_reviewer_retry(
     assert sorted(reviewed_by) == ["antigravity", "muse", "muse"]
 
 
-def test_coding_wait_gatekeeper_reviews_questions_and_html_waits(tmp_path: Path) -> None:
+@pytest.mark.parametrize("workflow", ["code", "cleanup-task"])
+def test_coding_wait_gatekeeper_reviews_questions_and_html_waits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workflow: str
+) -> None:
     repo = _init_worktree(tmp_path, "gk", gitignore_path=None)
+    cleanup = workflow == "cleanup-task"
+    gh = install_fake_gh(tmp_path / "gh", monkeypatch, gh_pr_state(15)) if cleanup else None
+    if cleanup:
+        policy = tmp_path / "coding-policies.toml"
+        monkeypatch.setenv("STEW_ENGINE_CODING_POLICY_FILE", str(policy))
+        policy.write_text(
+            "[defaults]\nallow_unattended_merge = true\n"
+            "[repos.gk-main]\nrequire_human_code_review = true\nallow_unattended_merge = false\n"
+        )
     preview = repo / ".agent-layer/working/preview.html"
     preview.parent.mkdir(parents=True, exist_ok=True)
     preview.write_text("<h1>Before / After</h1>", encoding="utf-8")
@@ -1165,8 +1181,8 @@ def test_coding_wait_gatekeeper_reviews_questions_and_html_waits(tmp_path: Path)
             tool, payload = request
             assert not ctx.call_tool(tool, payload).is_error
 
-    al = fake_al(commit=ask, submit_wait_review={"approved": True})
-    with coding_job(tmp_path, "code", base_input(repo), al) as (eng, jid):
+    al = fake_al(gh=gh, commit=ask, submit_wait_review={"approved": True})
+    with coding_job(tmp_path, workflow, base_input(repo), al) as (eng, jid):
         replies: list[dict[str, Any]] = [{"answers": [{"text": "Compact"}]}, {"approved": True}]
         for i, reply in enumerate(replies, 1):
             paused = eng.run(jid)
@@ -1176,8 +1192,19 @@ def test_coding_wait_gatekeeper_reviews_questions_and_html_waits(tmp_path: Path)
             review = reviews[-1]
             assert review.agent.agent in ("codex", "antigravity") and review.agent.agent != coder
             eng.reply(jid, paused.pending_waits[0].wait_id, reply)
-        assert eng.run(jid).phase == "completed"
+        if cleanup:
+            w = expect_wait(eng.run(jid), "human_code_review", waits.CodeReviewWait)
+            eng.reply(jid, w.wait_id, {"approved": True}, version=w.wait.version)
+            pending = eng.run(jid)
+            assert CodingWorkflowStats.model_validate(pending.workflow_stats).stop_reason is None
+            reply_choice(eng, jid, expect_wait(pending, "ask_pr_decision"), "stop")
+        done = eng.run(jid)
+        assert done.phase == "completed"
+        if cleanup:
+            reason = CodingWorkflowStats.model_validate(done.workflow_stats).stop_reason
+            assert reason and "PR #15 (https://example.test/pr/15) left open" in reason
     first, second = (c.prompt for c in reviews)
+    assert ("opportunistic cleanup" in first) is cleanup
     assert "Pick a layout?" in first and "Task:\n" in first
     assert "Do not edit, create, or delete any files in the repository." in first
     assert "Do not inspect repository files" not in first
@@ -1225,9 +1252,47 @@ def test_task_check_override(tmp_path: Path, choice: str, expect_impl: bool) -> 
         done = eng.run(jid)
         assert done.phase == "completed"
         assert (cast(dict[str, Any], done.state).get("worktree") is not None) is expect_impl
-        assert done.workflow_stats is not None
-        assert done.workflow_stats["task_check_concern"] == (None if expect_impl else summary)
+        stats = CodingWorkflowStats.model_validate(done.workflow_stats)
+        assert stats.stop_reason == (None if expect_impl else f"stopped by task check: {summary}")
         assert any(c.expects_check == "commit" for c in al.calls) is expect_impl
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("check", "stopped by task check: too broad"),
+        ("review", "blocking findings: loses data"),
+        ("ci", "PR #7 (https://example.test/pr/7) left open, CI still pending"),
+    ],
+)
+def test_cleanup_task_stops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, reason: str
+) -> None:
+    repo = _init_worktree(tmp_path)
+    gh = None
+    if case == "check":
+        al = fake_al(
+            difficulty="high", submit_task_check={"proceed": False, "summary": "too broad"}
+        )
+    elif case == "review":
+        al = fake_al(submit_code_review={"summary": "review", "blocking_findings": ["loses data"]})
+    else:
+        gh = install_fake_gh(tmp_path / "gh", monkeypatch, gh_pr_state(7, pending_views=100))
+        al = fake_al(gh=gh)
+    raw = base_input(repo, config={"max_code_review_rounds": 1, "readiness_timeout_seconds": 0})
+    with coding_job(tmp_path, "cleanup-task", raw, al) as (eng, jid):
+        done = eng.run(jid)
+    assert done.phase == "completed" and (gh is None or gh.read()["state"] == "OPEN")
+    stats = CodingWorkflowStats.model_validate(done.workflow_stats)
+    assert stats.stop_reason and reason in stats.stop_reason
+    assert stats.pr_number == (7 if case == "ci" else None)
+    result = ChildResult(job_id=jid, phase="completed", workflow_stats=done.workflow_stats)
+    outcome = CleanupOutcome.from_result(CleanupItem(title="Trim", task="Trim it"), result)
+    wave = CleanupWave(report_path=tmp_path / "audit.md", outcomes=(outcome,))
+    parent = CleanupState.model_validate({"input": {"checkout": repo}, "waves": [wave]})
+    assert stats.stop_reason in plan_wave_prompt(parent)
+    if case == "ci":
+        assert (merged_prs([outcome]).body or "").count("PR #7") == 1
 
 
 OPUS_HIGH = {"agent": "claude", "model": "opus", "reasoning_effort": "high"}
@@ -1320,7 +1385,7 @@ def test_cleanup_phases(
 
     graph: Graph[CodeAndShipState] = Graph()
     graph.step("work", child).entry("work").edge("work", END)
-    stub = Workflow("code-and-ship", CodeInput, CodeAndShipState, graph, stats=coding_stats)
+    stub = Workflow("cleanup-task", CodeInput, CodeAndShipState, graph, stats=coding_stats)
 
     def spawn(job_id: UUID) -> Mock:
         sup.engine.run(job_id)
@@ -1332,7 +1397,7 @@ def test_cleanup_phases(
         max_runners=1,
         poll_interval_seconds=60,
         agent_layer=al,
-        workflows={**WORKFLOWS, "code-and-ship": stub},
+        workflows={**WORKFLOWS, stub.name: stub},
         spawner=spawn,
     )
     try:
@@ -1354,16 +1419,14 @@ def test_cleanup_phases(
         waves = CleanupState.model_validate(sup.engine.read_checkpoint_state(jid)).waves
         assert " ".join(f"{w.phase[0]}{len(w.merged)}" for w in waves) == expected
         outcomes = [o for w in waves for o in w.outcomes]
-        concerns = [o.task_check_concern for o in outcomes if not o.pr_merged]
-        assert concerns == [f"{o.item.title} is too broad" for o in outcomes if not o.pr_merged]
-        assert len(concerns) == "".join(plans).count("b") and {o.job_id for o in outcomes} == {
+        stopped = [o for o in outcomes if not o.pr_merged]
+        for o in stopped:
+            assert o.stop_reason == f"stopped by task check: {o.item.title} is too broad"
+        assert len(stopped) == "".join(plans).count("b") and {o.job_id for o in outcomes} == {
             j.job_id for j in sup.list_jobs() if j.parent_job_id == jid
         }
         assert all(
-            o.task_check_concern in prompts[-1]
-            for w in waves[:-1]
-            for o in w.outcomes
-            if o.task_check_concern
+            o.stop_reason in prompts[-1] for w in waves[:-1] for o in w.outcomes if o.stop_reason
         )
         if chosen := config.get("orchestrator"):
             planners = [c for c in al.calls if c.role != "wait_gatekeeper"]

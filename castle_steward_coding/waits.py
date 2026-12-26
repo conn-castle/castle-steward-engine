@@ -274,7 +274,7 @@ def on_task_check(state: CodeStateBase, reply: waits.QuestionsReply) -> CodeBase
 def ask_code_review_stuck(state: CodeStateBase) -> waits.QuestionsWait:
     """Prompt the human when local code review hits its round limit."""
     rev = state.require_revision()
-    max_rounds = rev.max_review_rounds or state.require_config().max_code_review_rounds
+    max_rounds = state.review_round_limit()
     base_short, head_short = git_ops.short_sha(rev.base_sha), git_ops.short_sha(rev.head_sha)
     blocking = state.blocking_findings()
     latest_reviews = state.code_reviews_for(state.revision, rev.head_sha)

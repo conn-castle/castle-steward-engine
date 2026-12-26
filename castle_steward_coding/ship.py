@@ -600,7 +600,7 @@ def ask_pr_decision(state: ShipStateBase) -> waits.QuestionsWait:
     )
 
 
-def add_ship_stage[S: ShipStateBase](g: Graph[S]) -> None:
+def add_ship_stage[S: ShipStateBase](g: Graph[S], *, confirm_ci_wait: bool = True) -> None:
     g.agent(
         "ship_pr",
         role=CODER,
@@ -639,16 +639,13 @@ def add_ship_stage[S: ShipStateBase](g: Graph[S]) -> None:
         summary=summaries.resolve_pr_feedback,
     )
     g.step("refresh_pr_comments", _step_refresh_pr_comments, summary=summaries.refresh_pr_comments)
-    g.wait(
-        "ask_ci_wait",
-        ask=coding_waits.ask_ci_wait,
-        then=coding_waits.on_pr_decision,
-    )
-    g.wait(
-        "ask_pr_decision",
-        ask=ask_pr_decision,
-        then=coding_waits.on_pr_decision,
-    )
+    ci_wait = "ask_ci_wait" if confirm_ci_wait else END
+    choices = {"check": "check_readiness", "fix": "refresh_pr_comments", "stop": END}
+    if confirm_ci_wait:
+        g.wait(ci_wait, ask=coding_waits.ask_ci_wait, then=coding_waits.on_pr_decision)
+        g.branch(ci_wait, _route_pr_decision, choices)
+    g.wait("ask_pr_decision", ask=ask_pr_decision, then=coding_waits.on_pr_decision)
+    g.branch("ask_pr_decision", _route_pr_decision, choices)
     g.step(
         "merge_exact_head",
         _step_merge_exact_head,
@@ -680,7 +677,7 @@ def add_ship_stage[S: ShipStateBase](g: Graph[S]) -> None:
         {
             "merged": "verify_merge",
             "merge": "merge_exact_head",
-            "wait_ci": "ask_ci_wait",
+            "wait_ci": ci_wait,
             "gate": "merge_gate",
         },
     )
@@ -709,16 +706,6 @@ def add_ship_stage[S: ShipStateBase](g: Graph[S]) -> None:
         {"post_replies": "post_pr_replies", "ship": "ship_pr"},
     )
     g.branch(
-        "ask_ci_wait",
-        _route_pr_decision,
-        {"check": "check_readiness", "fix": "refresh_pr_comments", "stop": END},
-    )
-    g.branch(
-        "ask_pr_decision",
-        _route_pr_decision,
-        {"check": "check_readiness", "fix": "refresh_pr_comments", "stop": END},
-    )
-    g.branch(
         "refresh_pr_comments",
         _route_refresh_pr_comments,
         {"resolve": "resolve_pr_feedback", "check": "check_readiness"},
@@ -729,7 +716,7 @@ def add_ship_stage[S: ShipStateBase](g: Graph[S]) -> None:
         {
             "readiness_changed": "check_readiness",
             "merged": "verify_merge",
-            "wait_ci": "ask_ci_wait",
+            "wait_ci": ci_wait,
             "ask": "ask_pr_decision",
         },
     )

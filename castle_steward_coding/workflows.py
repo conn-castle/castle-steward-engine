@@ -28,17 +28,18 @@ from castle_steward_coding.state import (
 from castle_steward_engine import END, Graph, JobInfo, JobLabel, Workflow, waits
 
 
-def _build_code_and_ship_graph() -> Graph[CodeAndShipState]:
+def build_code_and_ship_graph(*, stop_on_stall: bool = False) -> Graph[CodeAndShipState]:
     g: Graph[CodeAndShipState] = Graph()
     code.add_code_stage(
         g,
         after_review="human_review_gate",
-        on_review_limit=review.STUCK_REVIEW_NODE,
+        on_review_limit=END if stop_on_stall else review.STUCK_REVIEW_NODE,
+        confirm_task_check=not stop_on_stall,
         resolve_setup=setup.step_resolve_code_setup,
         assign_agents=setup.step_assign_agents,
     )
     code.add_human_code_review_stage(g, after_human_review="ship_pr")
-    ship.add_ship_stage(g)
+    ship.add_ship_stage(g, confirm_ci_wait=not stop_on_stall)
     return g
 
 
@@ -172,7 +173,7 @@ CODE_AND_SHIP_WORKFLOW = Workflow(
     name="code-and-ship",
     input=models.CodeInput,
     state=CodeAndShipState,
-    graph=_build_code_and_ship_graph(),
+    graph=build_code_and_ship_graph(),
     label=coding_label,
     diff=coding_diff,
     stats=stats.coding_stats,

@@ -1,9 +1,11 @@
-"""Planned waves of parallel code-and-ship jobs."""
+"""Planned waves of parallel cleanup tasks."""
 
 from __future__ import annotations
 
 import shutil
 from collections.abc import Sequence
+from dataclasses import replace
+from functools import partial
 
 from castle_steward_coding import code, models, setup, workflows, worktree
 from castle_steward_coding.cleanup import prompts, summaries
@@ -22,10 +24,21 @@ from castle_steward_engine import (
     Graph,
     JobInfo,
     Turn,
+    WaitGatekeeper,
     Workflow,
 )
 
 AUDIT_SKILLS = ("interface-audit",)
+
+
+# Only child tasks use opportunistic question review. Audit and planning keep the standard gate.
+CLEANUP_WAIT_GATEKEEPER = WaitGatekeeper(ask=partial(code.gatekeeper_turn, cleanup=True))
+CLEANUP_TASK_WORKFLOW = replace(
+    workflows.CODE_AND_SHIP_WORKFLOW,
+    name="cleanup-task",
+    graph=workflows.build_code_and_ship_graph(stop_on_stall=True),
+    wait_gatekeeper=CLEANUP_WAIT_GATEKEEPER,
+)
 
 
 def _step_start_wave(state: CleanupState, job: JobInfo) -> CleanupStateUpdate:
@@ -66,7 +79,7 @@ def _child_jobs(state: CleanupState) -> list[ChildJob]:
     inputs = state.input.model_dump()
     return [
         ChildJob(
-            workflow=workflows.CODE_AND_SHIP_WORKFLOW.name,
+            workflow=CLEANUP_TASK_WORKFLOW.name,
             # The dashboard shows the task's first line as the job title.
             input={**inputs, "task": f"{item.title}\n\n{item.task}"},
         )
