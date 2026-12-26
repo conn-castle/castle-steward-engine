@@ -45,9 +45,13 @@ describe("TimelineThread", () => {
     <TimelineThread events={events} job={job} nodeFilter={nodeFilter} eventsTruncated={false} onViewArtifact={vi.fn()} />
   );
 
-  it("expands the full multiline input at job creation before later events", () => {
-    const task = "First line\n" + "Long task ".repeat(100) + "\nLast line";
-    const job = makeJob("j", "Short title", { input: { task } });
+  const task = "First line\n" + "Long task ".repeat(100) + "\nLast line";
+  it.each<[unknown, string]>([
+    [{ task }, task],
+    [["one", "two"], '[\n  "one",\n  "two"\n]'],
+    ["hello", "hello"], [false, "false"], [0, "0"], [null, "null"], [{}, "{}"],
+  ])("expands the complete input at job creation (case %#)", (input, expected) => {
+    const job = makeJob("j", "Short title", { input });
     const base = { job_id: "j", ts: job.created_at };
     const { container } = render(thread([
       { ...base, type: "job_created", seq: 1, workflow: "code", group: "repo" },
@@ -58,7 +62,7 @@ describe("TimelineThread", () => {
     expect(first.textContent).toContain("Job created");
     fireEvent.click(toggle);
     expect(first.open).toBe(true);
-    expect(first.querySelector("dd")?.textContent).toBe(task);
+    expect(within(first).getByText(expected, { normalizer: (text) => text })).toBeTruthy();
   });
 
   it("hides active waits while rendering answered multi-question bubbles and label fallbacks", () => {

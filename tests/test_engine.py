@@ -22,6 +22,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    RootModel,
     ValidationError,
     ValidationInfo,
     model_validator,
@@ -89,7 +90,7 @@ def _job(
     state_dir: Path,
     wf: Workflow,
     handler: Callable[[FakeTurnContext], FakeTurnOutcome | str | None] = lambda _: None,
-    inputs: dict[str, Any] | None = None,
+    inputs: BaseModel | dict[str, Any] | None = None,
     **hooks: Any,
 ) -> Iterator[tuple[Engine, UUID, FakeAgentLayer]]:
     workflows = {wf.name: wf}
@@ -174,6 +175,17 @@ def _make_workflow(
     )
     g.edge("finish", END)
     return Workflow(name="demo", input=DemoInput, state=DemoState, graph=g)
+
+
+def test_inspect_list_input(tmp_path: Path) -> None:
+    class State(BaseModel):
+        input: RootModel[list[str]]
+
+    graph = Graph[State]().step("done", lambda *_: {}).entry("done").edge("done", END)
+    wf = Workflow("list", RootModel[list[str]], State, graph)
+    with _job(tmp_path, wf, inputs=RootModel[list[str]](["one", "two"])) as (eng, job_id, _):
+        assert eng.inspect(job_id).input == ["one", "two"]
+        assert eng.run(job_id).input == ["one", "two"]
 
 
 def test_fanout_parallel_ask_partial_reply_exclusivity_and_loop(tmp_path: Path) -> None:

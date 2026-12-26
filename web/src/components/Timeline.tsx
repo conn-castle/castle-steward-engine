@@ -323,6 +323,10 @@ function summarizeRecordedReply(replyEv: ReplyRecordedEvent, wait: Wait): string
   return r.approved ? "Approved" : "Changes requested";
 }
 
+function inputText(value: unknown): string {
+  return typeof value === "string" && value.length ? value : JSON.stringify(value, null, 2);
+}
+
 function TimelineRow({
   item,
   job,
@@ -441,8 +445,11 @@ function TimelineRow({
   switch (ev.type) {
     case "job_created": {
       const created = `Job created · ${ev.workflow} · ${ev.group} · ${time}`;
-      const fields = Object.entries(job?.input ?? {});
-      if (!fields.length) return <div className="sys-note">{created}</div>;
+      const input = job?.input;
+      if (input === undefined) return <div className="sys-note">{created}</div>;
+      const fields = input !== null && typeof input === "object" && !Array.isArray(input)
+        ? Object.entries(input)
+        : [];
       return (
         <details className="tl-details job-input">
           <summary className="tl-details-summary">
@@ -450,14 +457,18 @@ function TimelineRow({
             <strong>Job input</strong>
             <span className="sys-note">{created}</span>
           </summary>
-          <dl className="tl-details-body">
-            {fields.map(([key, value]) => (
-              <Fragment key={key}>
-                <dt>{key}</dt>
-                <dd>{typeof value === "string" ? value : JSON.stringify(value, null, 2)}</dd>
-              </Fragment>
-            ))}
-          </dl>
+          {fields.length ? (
+            <dl className="tl-details-body">
+              {fields.map(([key, value]) => (
+                <Fragment key={key}>
+                  <dt>{key}</dt>
+                  <dd>{inputText(value)}</dd>
+                </Fragment>
+              ))}
+            </dl>
+          ) : (
+            <div className="tl-details-body">{inputText(input)}</div>
+          )}
         </details>
       );
     }
