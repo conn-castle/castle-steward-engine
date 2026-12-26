@@ -27,18 +27,12 @@ class _AuditContext(BaseModel):
     base_sha: NonBlankStr
 
 
-class _PlanContext(BaseModel):
-    model_config = STRICT_CONTEXT_CONFIG
-
-    max_items: int | None = None
-
-
 class InterfaceAudit(BaseModel):
     """Submit the result of the interface audit after writing its report."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    has_candidates: StrictBool = Field(
+    has_findings_to_fix: StrictBool = Field(
         description="True if the report has improvements or bugs worth fixing."
     )
     summary: NonBlankStr = Field(description="Short summary of the audit (1-2 sentences).")
@@ -61,6 +55,10 @@ class CleanupItem(BaseModel):
 
     title: NonBlankStr = Field(description="Short name for the change.")
     task: NonBlankStr = Field(description="What is wrong and what the result should be.")
+    audit_rows: tuple[NonBlankStr, ...] = Field(
+        default=(),
+        description="Row IDs from the interface audit that this task addresses, when applicable.",
+    )
 
 
 class CleanupPlan(BaseModel):
@@ -72,13 +70,6 @@ class CleanupPlan(BaseModel):
     items: tuple[CleanupItem, ...] = Field(
         description="Tasks to run at the same time (may be empty)."
     )
-
-    @model_validator(mode="after")
-    def _limit_items(self, info: ValidationInfo) -> Self:
-        limit = _validate_ctx(info, _PlanContext).max_items
-        if limit is not None and len(self.items) > limit:
-            raise ValueError(f"This phase allows at most {limit} item, got {len(self.items)}")
-        return self
 
 
 AUDITOR = Role("interface_auditor", {"submit_interface_audit": InterfaceAudit}, can_ask_human=False)

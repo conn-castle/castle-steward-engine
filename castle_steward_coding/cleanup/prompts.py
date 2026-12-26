@@ -20,5 +20,6 @@ def plan_wave_prompt(state: CleanupState) -> str:
         tpl.PLAN_WAVE,
         phase=state.phase,
         report_path=state.report_path,
+        merged=state.merged_for(state.active_report),
         unmerged=[o for wave in state.waves for o in wave.outcomes if not o.pr_merged],
     )

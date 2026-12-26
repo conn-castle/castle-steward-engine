@@ -1237,17 +1237,26 @@ OPUS_HIGH = {"agent": "claude", "model": "opus", "reasoning_effort": "high"}
 @pytest.mark.parametrize(
     ("config", "audits", "plans", "expected"),
     [
-        ({"simplify_min_lines": 7}, [True, False], ["mb", "m", "", "m"], "i1 i0 c1 c0 d1"),
-        ({}, [False], ["m", "m", "m", ""], "i0 c1 c1 c1 d0"),
+        ({"simplify_min_lines": 7}, [True, False], ["mb", "m", "", "m", ""], "i1 i1 i0 i0 c1 c0"),
+        ({}, [True, True], ["m", "b", "", ""], "i1 i0 i0 c0"),
+        ({}, [False], [""], "i0 c0"),
+        ({}, [False], ["m", "m", "m"], "i0 c1 c1 c1"),
         (
             {"max_condense_waves": 2, "orchestrator": OPUS_HIGH},
             [False],
-            ["m", "m", ""],
-            "i0 c1 c1 d0",
+            ["m", "m"],
+            "i0 c1 c1",
         ),
-        ({}, [True], ["b", "b", "b"], "i0 c0 d0"),
+        ({}, [True], ["b", "b"], "i0 c0"),
     ],
-    ids=["full", "default-condense-cap", "custom-condense-cap", "nothing-merged"],
+    ids=[
+        "full",
+        "stalled-update",
+        "clean",
+        "default-condense-cap",
+        "custom-condense-cap",
+        "nothing-merged",
+    ],
 )
 def test_cleanup_phases(
     tmp_path: Path, config: dict[str, Any], audits: list[bool], plans: list[str], expected: str
@@ -1256,6 +1265,7 @@ def test_cleanup_phases(
     inputs = {"checkout": repo, "base_branch": "main", "config": config}
     audit_results, items = iter(audits), enumerate(plans, 1)
     reports: list[Path] = []
+    prompts: list[str] = []
 
     def child(state: CodeAndShipState, _job: JobInfo) -> dict[str, Any]:
         assert state.input.model_dump(exclude={"task"}, exclude_none=True) == inputs
@@ -1271,17 +1281,21 @@ def test_cleanup_phases(
         tool = ctx.active_turn.expects_tool
         assert tool is not None
         payload: dict[str, Any] = {"summary": "Reviewed the repository."}
+        if tool != "submit_wait_review":
+            assert not _git(ctx.workdir, "status", "--porcelain")
+            assert not _git(ctx.workdir, "branch", "--show-current")
+            assert _git(ctx.workdir, "rev-parse", "HEAD") == _git(repo, "rev-parse", "main")
         if tool == "submit_wait_review":
             assert "cleanup tasks" in ctx.prompt
             payload = {"approved": True}
         elif tool == "submit_interface_audit":
-            assert not _git(ctx.workdir, "status", "--porcelain")
-            assert not _git(ctx.workdir, "branch", "--show-current")
-            assert _git(ctx.workdir, "rev-parse", "HEAD") == _git(repo, "rev-parse", "main")
+            assert "`has_findings_to_fix`" in ctx.prompt
             report = Path(str(ctx.active_turn.context["report_path"]))
-            payload["has_candidates"] = next(audit_results)
+            payload["has_findings_to_fix"] = next(audit_results)
             assert (f"--update {report}`" in ctx.prompt) is bool(reports)
-            assert all(f"is at `{previous}`. Copy it" in ctx.prompt for previous in reports[-1:])
+            assert all(
+                f"copying `{previous}` to `{report}`" in ctx.prompt for previous in reports[-1:]
+            )
             assert "Write the audit report" in ctx.call_tool(tool, payload).text
             reports.append(report)
             report.write_text("audit")
@@ -1289,17 +1303,24 @@ def test_cleanup_phases(
             scratch.write_text("left by an agent")
             assert "uncommitted changes" in ctx.call_tool(tool, payload).text
             scratch.unlink()
-        elif not any(c.role == "wait_gatekeeper" for c in al.calls):
-            ctx.call_tool("request_human_input", {"questions": [{"prompt": "Drop the shim?"}]})
-            return
         else:
+            if not ctx.is_continue:
+                prompts.append(ctx.prompt)
+                if len(prompts) == 1:
+                    ctx.call_tool(
+                        "request_human_input", {"questions": [{"prompt": "Drop the shim?"}]}
+                    )
+                    return
             index, plan = next(items)
-            if index == len(plans):  # Dead code
-                bad = [{"title": "t", "task": "t"}] * 2
-                assert "at most 1 item" in ctx.call_tool(tool, {**payload, "items": bad}).text
-            names = [f"{kind}{index}" for kind in plan]
-            payload["items"] = [{"title": n, "task": "Simplify"} for n in names]
-            for name in ("README.md", "scratch"):  # The next audit must not see these
+            prompt = prompts[-1]
+            rows = {}
+            if "`audit_rows`" in prompt:
+                assert f"Read the interface audit at `{reports[-1]}`" in prompt
+                rows = {"audit_rows": ["C3", "B2"]}
+            payload["items"] = [
+                {"title": f"{kind}{index}", "task": "Simplify", **rows} for kind in plan
+            ]
+            for name in ("README.md", "scratch"):  # The next wave must not see these
                 (ctx.workdir / name).write_text("left by an agent")
         result = ctx.call_tool(tool, payload)
         assert not result.is_error, result.text
@@ -1328,6 +1349,15 @@ def test_cleanup_phases(
         for _ in range(12):
             sup.poll_once()
         assert sup.inspect(jid).phase == "completed", sup.inspect(jid).last_error
+        assert len(reports) == len(audits) and len(prompts) == len(plans)
+        if plans[0] == "mb":
+            assert "Already merged in this audit" in prompts[2]
+            assert "[C3, B2] m1 (PR #7)" in prompts[2] and "m2 (PR #7)" in prompts[2]
+            assert "[C3, B2] b1 — stopped by task check: b1 is too broad" in prompts[-1]
+            assert "Already merged in this phase" in prompts[-1]
+            assert "m4 (PR #7)" in prompts[-1] and "m1" not in prompts[-1]
+        if audits == [True, True]:
+            assert "Already merged" not in prompts[2] and "b2 is too broad" in prompts[2]
         waves = CleanupState.model_validate(sup.engine.read_checkpoint_state(jid)).waves
         assert " ".join(f"{w.phase[0]}{len(w.merged)}" for w in waves) == expected
         outcomes = [o for w in waves for o in w.outcomes]
@@ -1336,9 +1366,8 @@ def test_cleanup_phases(
         assert len(concerns) == "".join(plans).count("b") and {o.job_id for o in outcomes} == {
             j.job_id for j in sup.list_jobs() if j.parent_job_id == jid
         }
-        last_plan = [c for c in al.calls if c.expects_tool == "submit_cleanup_plan"][-1]
         assert all(
-            o.task_check_concern in last_plan.prompt
+            o.task_check_concern in prompts[-1]
             for w in waves[:-1]
             for o in w.outcomes
             if o.task_check_concern
