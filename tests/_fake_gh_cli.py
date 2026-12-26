@@ -72,6 +72,7 @@ def _pr_view(sf: Path, st: dict[str, Any], args: list[str]) -> None:
     if st.get("no_pr"):
         _fail(f'no pull requests found for branch "{st.get("headRefName", "feat/task")}"')
     v = st["views"] = st.get("views", 0) + 1
+    st.update(st.pop("on_view", {}))
     mstatus = st.get("mergeStateStatus", "CLEAN")
     if str(v) in st.get("checks_by_view", {}):
         checks = st["checks_by_view"][str(v)]

@@ -126,6 +126,10 @@ def _refresh_pr(
                 check_stop=job.check_stop,
                 wait_for_registration=head not in seen_heads,
             )
+        if (observed.pr_number, observed.url) != (pr.number, pr.url):
+            raise github.BranchChangedError(
+                f"Expected PR #{pr.number} at {pr.url}, got #{observed.pr_number} at {observed.url}"
+            )
         if prior:
             prior.require_same_pr(observed)
         if observed.head_sha == head:
@@ -146,6 +150,8 @@ def _step_check_readiness(state: ShipStateBase, job: JobInfo) -> ShipStateUpdate
         pr = models.PullRequest.ship(pr, number=pr.number, head_sha=pr.current.live_head)
     deadline = time.monotonic() + cfg.readiness_timeout_seconds
     updated_pr = _refresh_pr(state, job, pr, deadline=deadline)
+    if updated_pr.current.readiness and updated_pr.current.readiness.merged:
+        return {"pr": updated_pr}
     comments = _fetch_pr_comments(state)
     context_ref = _write_artifact(
         checkout,
@@ -171,8 +177,10 @@ def _step_confirm_pr_ready(state: ShipStateBase, job: JobInfo) -> ShipStateUpdat
         live = github.pr_readiness(
             state.workdir, gated.head_sha, pr.number, expected_base=state.base_branch
         )
+        gated.require_same_pr(live)
+        if live.merged:
+            return _merge_blocked(state, pr, live.reasons, recheck=True)
         comments = _fetch_pr_comments(state)
-    gated.require_same_pr(live)
     new_feedback = not frozenset(github.feedback_keys(state.pr_comments)).issuperset(
         github.feedback_keys(comments)
     )
@@ -187,9 +195,14 @@ def _step_confirm_pr_ready(state: ShipStateBase, job: JobInfo) -> ShipStateUpdat
 
 
 def _step_refresh_pr_comments(state: ShipStateBase, job: JobInfo) -> ShipStateUpdate:
-    comments = _fetch_pr_comments(state)
     pr = _refresh_pr(state, job, state.require_pr(), deadline=0, for_repair=True)
-    return {"pr": pr, "pr_comments": comments}
+    if pr.current.repair_readiness and pr.current.repair_readiness.merged:
+        if state.pending_fix():
+            job.warn(
+                "pr_fix_skipped", f"Requested fix not applied: PR #{pr.number} is already merged"
+            )
+        return {"pr": pr}
+    return {"pr": pr, "pr_comments": _fetch_pr_comments(state)}
 
 
 def _step_merge_exact_head(state: ShipStateBase, job: JobInfo) -> ShipStateUpdate:
@@ -316,14 +329,20 @@ def _route_post_pr_replies(state: ShipStateBase) -> str:
 
 
 def _route_check_readiness(state: ShipStateBase) -> str:
+    readiness = state.require_readiness()
+    if readiness.merged:
+        return "merged"
     if state.merge_certified_for_current_snapshot():
         return "merge"
-    if state.require_readiness().pending:
+    if readiness.pending:
         return "wait_ci"
     return "gate"
 
 
 def _route_refresh_pr_comments(state: ShipStateBase) -> str:
+    live = state.require_pr().current.repair_readiness
+    if live and live.merged:
+        return "check"
     if state.pending_fix() or state.repair_cause():
         return "resolve"
     return "check"
@@ -358,6 +377,8 @@ def _route_confirm_pr_ready(state: ShipStateBase) -> str:
     assert attempt.verdict is not None
     if attempt.merge is None:
         return "ask"
+    if attempt.merge.status == "recheck_required":
+        return "check"
     if state.retries.readiness_checks > cfg.max_readiness_retries:
         return "ask"
     if attempt.verdict.decision == "request_human_approval":
@@ -577,7 +598,12 @@ def add_ship_stage[S: ShipStateBase](g: Graph[S]) -> None:
     g.branch(
         "check_readiness",
         _route_check_readiness,
-        {"merge": "merge_exact_head", "wait_ci": "ask_ci_wait", "gate": "merge_gate"},
+        {
+            "merged": "verify_merge",
+            "merge": "merge_exact_head",
+            "wait_ci": "ask_ci_wait",
+            "gate": "merge_gate",
+        },
     )
     g.branch(
         "merge_gate",

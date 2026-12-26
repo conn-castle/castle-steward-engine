@@ -269,6 +269,8 @@ def check_readiness(state: ShipStateBase, update: dict[str, Any]) -> NodeSummary
     pr: models.PullRequest = update["pr"]
     readiness = pr.current.readiness
     assert readiness is not None
+    if readiness.merged:
+        return _pr_summary(pr.url, f"PR #{pr.number}", "**Already merged**")
     timeout_s = state.require_config().readiness_timeout_seconds
     pending_label = "Checks still pending" if timeout_s <= 0 else "Timed out waiting for checks"
     status = (
@@ -292,7 +294,10 @@ def check_readiness(state: ShipStateBase, update: dict[str, Any]) -> NodeSummary
 
 
 def refresh_pr_comments(state: ShipStateBase, update: dict[str, Any]) -> NodeSummary:
-    live_head = update["pr"].current.live_head
+    attempt: models.PrAttempt = update["pr"].current
+    if attempt.repair_readiness and attempt.repair_readiness.merged:
+        return _summary("**Already merged**")
+    live_head = attempt.live_head
     open_comments = len(state.open_pr_comments(update["pr_comments"]))
     return _summary(
         md.plural(open_comments, "open comment"),

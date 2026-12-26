@@ -12,7 +12,7 @@ from uuid import uuid4
 
 import pytest
 
-from castle_steward_coding import git_ops, github, worktree
+from castle_steward_coding import git_ops, github, github_client, worktree
 from castle_steward_coding.git_ops import GitError, is_ignored, run_git, verify_commit_lineage
 from castle_steward_coding.github import (
     GitHubError,
@@ -113,6 +113,8 @@ def test_readiness_and_shipped_pr_validation(
     gh.write(base_pr)
     v = verify_shipped_pr(repo, expected_head=sha, expected_pr=11)
     assert (v.number, v.head, v.url) == (11, sha, base_pr["url"])
+    gh.update(state="MERGED")
+    assert verify_shipped_pr(repo, expected_head=sha, expected_pr=11) == v
 
 
 def test_local_git_errors(tmp_path: Path) -> None:
@@ -133,6 +135,7 @@ def test_local_git_errors(tmp_path: Path) -> None:
         ({"baseRefName": "dev"}, "targets 'dev'.*expected base_branch 'main'"),
         ({"isDraft": True}, "draft"),
         ({"state": "CLOSED"}, "expected OPEN"),
+        ({"state": "MERGED", "headRefOid": "0" * 40}, "already merged at 0000"),
         ({"headRefOid": "0" * 40}, "does not match expected commit"),
         ({"headRefName": "other-branch"}, "does not match checked-out branch"),
         ({"number": 99}, "pull request not found"),
@@ -312,10 +315,37 @@ def test_github_wire_validation_and_unstable_checks(
         assert not res.ready and not res.pending and any(substr in r for r in res.reasons)
 
 
+_INTERNAL = "Something went wrong while executing your query."
+
+
 @pytest.mark.parametrize(
     ("command", "failure", "retries"),
     [
         ("gh", "HTTP 502", True),
+        (
+            "gh",
+            "GraphQL: Something went wrong while executing your query on "
+            "2026-12-26T15:46:54Z. Please include `abc` when reporting this issue.",
+            True,
+        ),
+        ("gh", "gh: Something went wrong while executing your query. Please include ID.", True),
+        (
+            "gh",
+            "warning\nrequest failed: GraphQL: Something went wrong while executing your query. "
+            "This may be the result of a timeout, or it could be a GitHub bug.",
+            True,
+        ),
+        ("gh", f"graphql: {_INTERNAL.lower()}", True),
+        ("gh", f"GraphQL: {_INTERNAL}, Unknown field", False),
+        ("gh", f"GraphQL: Unknown field, {_INTERNAL}", False),
+        ("gh", f"gh: {_INTERNAL}\nResource not accessible by integration", False),
+        ("graphql", [{"message": _INTERNAL}], True),
+        ("graphql", [{"type": "INTERNAL", "message": "Server error"}], True),
+        ("graphql", [{"message": _INTERNAL}, {"type": "FORBIDDEN"}], False),
+        ("graphql", [{"message": _INTERNAL, "extensions": {"code": "undefinedField"}}], False),
+        ("gh", "gh: Could not resolve to a Repository", False),
+        ("gh", "GraphQL: Resource not accessible by integration", False),
+        ("gh", "GraphQL: Field 'unknown' does not exist on type 'Query'", False),
         ("gh", "HTTP 429", True),
         ("gh", "API rate limit exceeded (HTTP 403)", True),
         *[("gh", f"HTTP {code}", False) for code in (400, 401, 403, 404, 422)],
@@ -333,13 +363,19 @@ def test_external_command_retry(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     command: str,
-    failure: str | Exception,
+    failure: str | Exception | list[dict[str, Any]],
     retries: bool,
 ) -> None:
     sleeps: list[float] = []
     ready = gh_pr_state(1, "abc", isDraft=False, mergeStateStatus="CLEAN")
 
     def run(args: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        if isinstance(failure, list):
+            if sleeps:
+                return subprocess.CompletedProcess(args, 0, "[]", "")
+            body = json.dumps([{"errors": failure}])
+            detail = failure[0].get("message", "Request failed")
+            return subprocess.CompletedProcess(args, 1, body, f"gh: {detail}")
         if sleeps:
             return subprocess.CompletedProcess(args, 0, json.dumps(ready), "")
         if isinstance(failure, Exception):
@@ -348,15 +384,17 @@ def test_external_command_retry(
 
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(retry, "interruptible_sleep", lambda d, _s=None: sleeps.append(d))
-    op = (
-        partial(pr_readiness, tmp_path, "abc", 1)
-        if command == "gh"
-        else partial(run_git, tmp_path, command, "origin")
-    )
+    op: partial[Any]
+    if command == "graphql":
+        op = partial(github_client.fetch_review_thread_pages, tmp_path, 1)
+    elif command == "gh":
+        op = partial(pr_readiness, tmp_path, "abc", 1)
+    else:
+        op = partial(run_git, tmp_path, command, "origin")
     if retries:
         op()
     else:
-        with pytest.raises(GitHubError if command == "gh" else GitError):
+        with pytest.raises(GitHubError if command in ("gh", "graphql") else GitError):
             op()
     assert sleeps == ([5] if retries else [])
 
