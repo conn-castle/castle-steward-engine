@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -15,7 +16,7 @@ from uuid import UUID
 
 import pytest
 
-from castle_steward_coding import CODE_AND_SHIP_WORKFLOW, CODE_WORKFLOW, SHIP_WORKFLOW, github
+from castle_steward_coding import CODE_AND_SHIP_WORKFLOW, CODE_WORKFLOW, SHIP_WORKFLOW, github, ship
 from castle_steward_coding.github import PrComment, PrReadiness
 from castle_steward_engine import (
     AgentPricing,
@@ -440,10 +441,10 @@ def node_summaries(eng: Engine, jid: UUID) -> dict[str, list[NodeSummary]]:
 
 
 def fake_polling_clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
-    """Patch `github.time`, `retry.time`, and `retry.interruptible_sleep` to a virtual clock."""
+    """Patch `github`, `ship`, and `retry` clocks and `interruptible_sleep` to virtual time."""
     delays: list[float] = []
-    clock = SimpleNamespace(monotonic=lambda: sum(delays), sleep=delays.append)
-    monkeypatch.setattr(github, "time", clock)
-    monkeypatch.setattr(retry, "time", clock)
+    clock = SimpleNamespace(time=time.time, monotonic=lambda: sum(delays), sleep=delays.append)
+    for module in (github, ship, retry):
+        monkeypatch.setattr(module, "time", clock)
     monkeypatch.setattr(retry, "interruptible_sleep", lambda d, _s=None: delays.append(d))
     return delays
