@@ -64,6 +64,8 @@ def _is_transient_cli_failure(detail: str) -> bool:
         return retry.is_transient_http(int(match[1]), rate_limited=retry.is_rate_limit(detail))
     return (
         retry.is_rate_limit(detail)
+        # GitHub can return an internal GraphQL error over HTTP 200.
+        or detail.startswith("GraphQL: Something went wrong while executing your query on ")
         or detail.lower().endswith((": eof", "\neof"))
         or detail.lower() == "eof"
         or _NETWORK_ERROR.search(detail) is not None

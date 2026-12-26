@@ -316,6 +316,14 @@ def test_github_wire_validation_and_unstable_checks(
     ("command", "failure", "retries"),
     [
         ("gh", "HTTP 502", True),
+        (
+            "gh",
+            "GraphQL: Something went wrong while executing your query on "
+            "2026-12-26T15:46:54Z. Please include `abc` when reporting this issue.",
+            True,
+        ),
+        ("gh", "GraphQL: Resource not accessible by integration", False),
+        ("gh", "GraphQL: Field 'unknown' does not exist on type 'Query'", False),
         ("gh", "HTTP 429", True),
         ("gh", "API rate limit exceeded (HTTP 403)", True),
         *[("gh", f"HTTP {code}", False) for code in (400, 401, 403, 404, 422)],
