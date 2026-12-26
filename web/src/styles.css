@@ -372,6 +372,12 @@ section.detail-pane { display: flex; flex-direction: column; min-height: 0; min-
 /* ========= THREAD & INLINE SCROLL ========= */
 .detail-scroll { flex: 1 1 260px; min-height: 220px; overflow-y: auto; display: flex; flex-direction: column; scrollbar-width: thin; scrollbar-color: var(--control-border) transparent; }
 .thread { flex: 1 0 auto; min-height: 0; overflow: visible; border-top: 1px solid var(--line-soft); padding: 14px 22px 18px; display: flex; flex-direction: column; gap: 12px; }
+.job-input > summary { display: flex; flex-wrap: wrap; gap: 6px; }
+.job-input .sys-note { margin-left: auto; overflow-wrap: anywhere; }
+.job-input dl { margin-bottom: 0; font-size: 13px; }
+.job-input dt { font: 600 11px var(--mono); color: var(--text-2); }
+.job-input dd { margin: 3px 0 0; white-space: pre-wrap; }
+.job-input dd + dt { margin-top: 10px; }
 .sys-note { align-self: center; font-family: var(--mono); font-size: 11px; color: var(--text-3); }
 .stage-line { display: flex; align-items: center; gap: 10px; font-family: var(--mono); font-size: 10.5px; text-transform: var(--caps); letter-spacing: 0.06em; color: var(--text-3); margin: 4px 0 2px; }
 .stage-line::before, .stage-line::after { content: ""; flex: 1; height: 1px; background: var(--line-soft); }

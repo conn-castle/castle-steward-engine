@@ -69,7 +69,9 @@ def _wait_workflow() -> Workflow:
     g.wait(
         "ask",
         ask=lambda s: waits.QuestionsWait(
-            questions=(waits.Question(prompt=f"Approve {s.input.name}?"),), version="v1"
+            questions=(waits.Question(prompt=f"Approve {s.input.name}?"),),
+            badge=waits.WaitBadge(label="Task Check", tone="warning"),
+            version="v1",
         ),
         then=lambda _s, reply: {"answer": reply.answers[0].text},
     ).entry("ask").edge("ask", END)
@@ -209,6 +211,8 @@ def test_http_lifecycle_and_sse_replay(tmp_path: Path) -> None:
 
             waits_out = client.get("/api/waits?group=grp").json()["waits"]
             assert len(waits_out) == 1 and waits_out[0]["job_id"] == job_id
+            assert waits_out[0]["wait"]["badge"] == {"label": "Task Check", "tone": "warning"}
+            assert client.get(f"/api/jobs/{job_id}").json()["input"] == {"name": "alpha"}
             wait_id = waits_out[0]["wait_id"]
 
             # Stale wait version -> 409; valid reply -> completes job cleanly.

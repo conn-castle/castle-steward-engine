@@ -14,7 +14,7 @@ export function makeJob(job_id: string, title: string | null, fields: Partial<Jo
   return {
     ...jobSummaryDefaults, job_id, title, workflow: "code", group: "repo", phase: "running",
     created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z", warning_count: 0,
-    workflow_stats: null, target_path: null, diff: null,
+    input: {}, workflow_stats: null, target_path: null, diff: null,
     next_nodes: [], pending_waits: [], active_turns: [],
     ...fields,
   };

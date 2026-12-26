@@ -1,5 +1,5 @@
 import type { RunEvent } from "../view-types";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { safeHref } from "../api";
 import {
   buildTimelineItems,
@@ -439,12 +439,28 @@ function TimelineRow({
   const time = formatClock(ev.ts);
 
   switch (ev.type) {
-    case "job_created":
+    case "job_created": {
+      const created = `Job created · ${ev.workflow} · ${ev.group} · ${time}`;
+      const fields = Object.entries(job?.input ?? {});
+      if (!fields.length) return <div className="sys-note">{created}</div>;
       return (
-        <div className="sys-note">
-          Job created · {ev.workflow} · {ev.group} · {time}
-        </div>
+        <details className="tl-details job-input">
+          <summary className="tl-details-summary">
+            <span className="tl-group-caret" aria-hidden="true" />
+            <strong>Job input</strong>
+            <span className="sys-note">{created}</span>
+          </summary>
+          <dl className="tl-details-body">
+            {fields.map(([key, value]) => (
+              <Fragment key={key}>
+                <dt>{key}</dt>
+                <dd>{typeof value === "string" ? value : JSON.stringify(value, null, 2)}</dd>
+              </Fragment>
+            ))}
+          </dl>
+        </details>
       );
+    }
     case "job_warning":
       return (
         <div className="tl-warn-row">

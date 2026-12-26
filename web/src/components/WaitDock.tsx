@@ -10,7 +10,7 @@ import type {
 } from "../types";
 import type { RunEvent, DeviceInfo, QuestionDraft, WaitDraft } from "../view-types";
 import { BreakableText, Markdown } from "./Markdown";
-import { ExtLinkIcon, hasDecisionDetails, OptionContent, RefItem, RefList } from "./Shared";
+import { ExtLinkIcon, hasDecisionDetails, OptionContent, RefItem, RefList, WaitPill } from "./Shared";
 
 const EMPTY_QUESTION_DRAFT: QuestionDraft = { mode: null, choice: "", text: "" };
 
@@ -388,7 +388,7 @@ export function WaitDock({
           }`}
         >
           <span className="wait-dock-title">
-            {badge && <span className={`wait-badge tone-${badge.tone}`}>{badge.label}</span>}
+            {badge && <WaitPill badge={badge} />}
             {showStepLabel && <span className="wait-step-label">{headingText}</span>}
             {sessionLabel && <span className="tl-chip">{sessionLabel}</span>}
           </span>

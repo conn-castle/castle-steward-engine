@@ -45,6 +45,22 @@ describe("TimelineThread", () => {
     <TimelineThread events={events} job={job} nodeFilter={nodeFilter} eventsTruncated={false} onViewArtifact={vi.fn()} />
   );
 
+  it("expands the full multiline input at job creation before later events", () => {
+    const task = "First line\n" + "Long task ".repeat(100) + "\nLast line";
+    const job = makeJob("j", "Short title", { input: { task } });
+    const base = { job_id: "j", ts: job.created_at };
+    const { container } = render(thread([
+      { ...base, type: "job_created", seq: 1, workflow: "code", group: "repo" },
+      { ...base, type: "job_started", seq: 2 },
+    ], job));
+    const first = container.querySelector<HTMLDetailsElement>(".thread > :first-child")!;
+    const toggle = within(first).getByText("Job input");
+    expect(first.textContent).toContain("Job created");
+    fireEvent.click(toggle);
+    expect(first.open).toBe(true);
+    expect(first.querySelector("dd")?.textContent).toBe(task);
+  });
+
   it("hides active waits while rendering answered multi-question bubbles and label fallbacks", () => {
     const live = { wait_id: "w-live", node: "escalate_pr_stuck", wait: textWait("Live wait question") };
     const opened_at = "2026-01-01T00:01:00Z";

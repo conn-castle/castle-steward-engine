@@ -11,9 +11,9 @@ import {
   removeDevice as apiRemoveDevice,
   subscribeDeviceEvents,
 } from "../api";
-import { errorText, getReplyableWaits, NEEDS_ATTENTION, NON_REPLYABLE, TERMINAL } from "../format";
+import { errorText, getReplyableWaits, NEEDS_ATTENTION, NON_REPLYABLE, TERMINAL, waitBadge } from "../format";
 import type { DeviceSummary, JobStatus } from "../types";
-import type { RunEvent, DeviceInfo, DeviceStatus, GroupTab, JobWithDevice, SortBy } from "../view-types";
+import type { RunEvent, DeviceInfo, DeviceStatus, GroupTab, JobWithDevice, OldestWaitMap, SortBy } from "../view-types";
 
 export interface DeviceSyncListener {
   onEvent(deviceId: string, ev: RunEvent): void;
@@ -100,8 +100,8 @@ export function buildVisiblePool(
 export function buildOldestWaitMap(
   devices: DeviceInfo[],
   deviceFilter: string | null,
-): Map<string, number> {
-  const map = new Map<string, number>();
+): OldestWaitMap {
+  const map: OldestWaitMap = new Map();
   for (const dev of getActiveDevices(devices, deviceFilter)) {
     // Filter against current job phase so SSE phase transitions and older remote
     // devices cannot briefly display waits from stopped jobs before /api/waits refreshes.
@@ -112,7 +112,9 @@ export function buildOldestWaitMap(
       if (!replyable.has(w.job_id)) continue;
       const key = `${dev.id}:${w.job_id}`;
       const ts = Date.parse(w.opened_at);
-      if (!Number.isNaN(ts) && (map.get(key) ?? Infinity) > ts) map.set(key, ts);
+      if (!Number.isNaN(ts) && (map.get(key)?.timestamp ?? Infinity) > ts) {
+        map.set(key, { timestamp: ts, badge: waitBadge(w.wait, Boolean(w.session_name)) });
+      }
     }
   }
   return map;
@@ -120,7 +122,7 @@ export function buildOldestWaitMap(
 
 export function filterAndSortJobs(
   pool: JobWithDevice[],
-  waitMap: Map<string, number>,
+  waitMap: OldestWaitMap,
   scope: string,
   groupTab: GroupTab,
   sortBy: SortBy,
@@ -140,8 +142,8 @@ export function filterAndSortJobs(
   return list.sort((a, b) => {
     if (sortBy === "created") return Date.parse(b.created_at) - Date.parse(a.created_at);
     if (sortBy === "wait_age") {
-      const wa = waitMap.get(`${a._device.id}:${a.job_id}`) ?? Infinity;
-      const wb = waitMap.get(`${b._device.id}:${b.job_id}`) ?? Infinity;
+      const wa = waitMap.get(`${a._device.id}:${a.job_id}`)?.timestamp ?? Infinity;
+      const wb = waitMap.get(`${b._device.id}:${b.job_id}`)?.timestamp ?? Infinity;
       if (wa !== wb) return wa - wb;
     }
     return Date.parse(b.updated_at) - Date.parse(a.updated_at);
