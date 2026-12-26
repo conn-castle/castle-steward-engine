@@ -141,6 +141,7 @@ export function WaitDock({
   const primaryHref = openLinks?.primary ?? null;
   const alternateHref = openLinks?.alternate ?? null;
   const alternateDiff = w.type !== "html_review" ? (w.alternate_diff ?? null) : null;
+  const reviewVerb = w.type === "questions" ? "View" : "Review";
   const bothOpen = Boolean(alternateDiff && primaryHref && alternateHref);
   const blocked = blockedLinks[waitKey];
   const blockedEntries = [
@@ -148,7 +149,7 @@ export function WaitDock({
       ? {
           href: blocked.primary,
           label:
-            w.type !== "html_review" && w.diff?.label
+            alternateDiff && w.type !== "html_review" && w.diff?.label
               ? `Open ${w.diff.label}`
               : "Open active review",
         }
@@ -550,26 +551,36 @@ export function WaitDock({
 
         {(w.type !== "questions" || w.diff) && (
           <div className="compose-row review-actions">
-            {[w.type === "html_review" ? w.page : w.diff, alternateDiff].map((target, index) => {
-              if (!target) return null;
-              const alternate = index === 1;
-              const label = w.type === "html_review" ? "Open HTML Review"
-                : w.type === "questions" ? `View ${target.label ?? "Diff"}`
-                : target.label ? `Review ${target.label}` : "Open Code Review";
-              return (
-                <button
-                  key={index}
-                  type="button"
-                  className={`${alternate || w.type === "questions" ? "secondary" : "primary"} ext-link`}
-                  aria-pressed={(alternate ? alternateHref : primaryHref) ? true : undefined}
-                  disabled={submittingWait || openingReview}
-                  onClick={() => handleOpenReview(alternate)}
-                >
-                  <span>{label}</span>
-                  <ExtLinkIcon />
-                </button>
-              );
-            })}
+            <button
+              type="button"
+              className={`${w.type === "questions" ? "secondary" : "primary"} ext-link`}
+              aria-pressed={primaryHref ? true : undefined}
+              disabled={submittingWait || openingReview}
+              onClick={() => handleOpenReview(false)}
+            >
+              <span>
+                {w.type !== "html_review"
+                  ? w.diff?.label
+                    ? `${reviewVerb} ${w.diff.label}`
+                    : "Open Code Review"
+                  : "Open HTML Review"}
+              </span>
+              <ExtLinkIcon />
+            </button>
+            {alternateDiff && (
+              <button
+                type="button"
+                className="secondary ext-link"
+                aria-pressed={alternateHref ? true : undefined}
+                disabled={submittingWait || openingReview}
+                onClick={() => handleOpenReview(true)}
+              >
+                <span>
+                  {alternateDiff.label ? `${reviewVerb} ${alternateDiff.label}` : "Review Alternate Diff"}
+                </span>
+                <ExtLinkIcon />
+              </button>
+            )}
             {w.type !== "questions" && (
               <>
                 <button

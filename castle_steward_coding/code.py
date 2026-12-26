@@ -388,7 +388,7 @@ def ask_human_code_review(state: CodeState) -> waits.CodeReviewWait:
     """Fetch the diff sizes the human code review wait displays, then build it."""
     head = state.require_revision().head_sha
     full_base = state.revisions[0].base_sha
-    diff_base = coding_waits.human_code_review_diff_base(state, head)
+    diff_base = coding_waits.human_code_review_diff_base(state)
     count, diff, _ = github.commit_delta(state.workdir, diff_base, head)
     full_diff = (
         diff if diff_base == full_base else github.diff_stats(state.workdir, full_base, head)

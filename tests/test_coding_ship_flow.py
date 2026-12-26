@@ -714,6 +714,7 @@ def test_pr_feedback_replies_and_deferrals(tmp_path: Path, monkeypatch: pytest.M
         reply_choice(eng, jid, w1, "merge")
         w2 = expect_wait(eng.run(jid), "ask_pr_decision")
         assert not any(d.label.startswith("Deferred") for d in w2.wait.details)
+        assert any(d.label == "Fixed (1)" and "thread-101" in d.body for d in w2.wait.details)
         reply_choice(eng, jid, w2, "merge")
         done = eng.run(jid)
         first, second, third, last = docs

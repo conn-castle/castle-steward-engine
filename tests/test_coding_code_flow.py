@@ -379,6 +379,7 @@ def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
         assert "/pr/61" in str(w1.wait.subject.url) and w1.wait.context and "g1" in w1.wait.context
         d1 = {d.label: d.body for d in w1.wait.details}
         assert "acc-defer" in d1["Deferred (1)"] and "no-fix" in d1["Disagreements (1)"]
+        assert "recheck-fix" in d1["Fixed (2)"] and "r1-only" in d1["Fixed (2)"]
         assert any(
             isinstance(r, waits.Artifact) and r.name == "merge-context-a1.md" for r in w1.wait.links
         )

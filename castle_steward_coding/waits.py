@@ -343,20 +343,14 @@ def on_code_review_stuck(state: CodeStateBase, reply: waits.QuestionsReply) -> C
     return update
 
 
-def human_code_review_diff_base(state: CodeState, head: str) -> str:
+def human_code_review_diff_base(state: CodeState) -> str:
     """Return the base of the diff to review: the last reviewed head once commits follow it."""
+    head = state.require_revision().head_sha
     full_base = state.revisions[0].base_sha
     last_review = state.human_code_reviews[-1] if state.human_code_reviews else None
     if last_review is None or last_review.head_sha in (head, full_base):
         return full_base
     return last_review.head_sha
-
-
-def _full_review_diff(state: CodeState | ShipStateBase, base: str, head: str) -> waits.CommitDiff:
-    # The viewer shares marks across moving merge bases, separate from fixed-base deltas.
-    return waits.CommitDiff(
-        repo=state.workdir, base=base, head=head, merge_base=True, label="Full Diff"
-    )
 
 
 def ask_human_code_review(state: CodeState, git: GitSummary) -> waits.CodeReviewWait:
@@ -367,7 +361,7 @@ def ask_human_code_review(state: CodeState, git: GitSummary) -> waits.CodeReview
     last_review = state.human_code_reviews[-1] if state.human_code_reviews else None
     full_base = state.revisions[0].base_sha
     no_new_commits = last_review is not None and head == last_review.head_sha
-    diff_base = human_code_review_diff_base(state, head)
+    diff_base = human_code_review_diff_base(state)
     has_delta = diff_base != full_base
     if last_review is None:
         question = "Review the code changes before opening a PR?"
@@ -400,18 +394,24 @@ def ask_human_code_review(state: CodeState, git: GitSummary) -> waits.CodeReview
     unresolved = state.unresolved_findings()
     deferred = state.deferred_findings()
     disagreed = state.disagreed_findings()
-    full = _full_review_diff(state, full_base, head)
     return waits.CodeReviewWait(
         question=question,
         context="\n\n".join(lines) or None,
-        diff=(
+        diff=waits.CommitDiff(
+            repo=state.workdir,
+            base=diff_base,
+            head=head,
+            # Merge-base full diffs share reviewed marks with the PR decision's full diff.
+            merge_base=not has_delta,
+            label="Since Last Round" if has_delta else "Full Diff",
+        ),
+        alternate_diff=(
             waits.CommitDiff(
-                repo=state.workdir, base=diff_base, head=head, label="Since Last Round"
+                repo=state.workdir, base=full_base, head=head, merge_base=True, label="Full Diff"
             )
             if has_delta
-            else full
+            else None
         ),
-        alternate_diff=full if has_delta else None,
         badge=waits.WaitBadge(label="Code Review", tone="input"),
         stats=_present(
             _stat(count, "commit", plural=True),
@@ -664,13 +664,13 @@ def _ready_pr_decision(
     )
 
 
-def _pr_review_delta(state: CodeAndShipState, head: str) -> waits.CommitDiff | None:
-    since = human_code_review_diff_base(state, head)
-    if since == state.revisions[0].base_sha:
+def _pr_review_delta(state: ShipStateBase, head: str) -> waits.CommitDiff | None:
+    """Return the diff since the last human code review, without verified base merges."""
+    reviews = state.human_code_reviews if isinstance(state, CodeAndShipState) else ()
+    if not reviews:
         return None
-
-    # Trim verified base merges from either end. A merge between coder commits
-    # cannot be excluded from a single two-commit comparison.
+    since = reviews[-1].head_sha
+    # Trim base merges from either end; one between coder commits cannot be excluded.
     pr = state.require_pr()
     for update in pr.updates:
         if update.previous == since:
@@ -700,13 +700,13 @@ def ask_pr_decision(state: ShipStateBase, git: GitSummary) -> waits.QuestionsWai
     disagreed_comments = state.disagreed_pr_comments()
 
     head = readiness.head_sha
-    base = git.pr_base
-    delta = None
-    if code_state and code_state.revisions:
-        if not pr.updates:
-            base = code_state.revisions[0].base_sha
-        delta = _pr_review_delta(code_state, head)
-    full = _full_review_diff(state, base, head) if base else None
+    full = (
+        waits.CommitDiff(
+            repo=state.workdir, base=git.pr_base, head=head, merge_base=True, label="Full Diff"
+        )
+        if git.pr_base
+        else None
+    )
 
     prior_approval = state.prior_merge_approval(readiness)
     verdict = attempt.verdict
@@ -733,7 +733,7 @@ def ask_pr_decision(state: ShipStateBase, git: GitSummary) -> waits.QuestionsWai
     return waits.QuestionsWait(
         questions=_question(spec.prompt, *spec.options),
         diff=full,
-        alternate_diff=delta,
+        alternate_diff=_pr_review_delta(state, head) if full else None,
         context="\n\n".join(filter(None, (spec.context, behind_text))),
         links=_pr_links(attempt),
         badge=spec.badge,

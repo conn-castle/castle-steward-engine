@@ -8,19 +8,19 @@ description: >-
 ---
 
 Use `python3 <skill-directory>/scripts/code_review.py start --help` to choose a
-source. Add `--tailscale` for private HTTPS access from another tailnet device.
-Use `--marks-only` to let the reviewer check and uncheck files without comments
-or review submission. Use `--read-only` to hide reviewed marks as well.
-An optional `--return-url URL` (`http://` or `https://`) adds a Return link after
-submission or in the header for either inspection mode.
-Image previews are limited to 32 MiB per image and 128 MiB per
+source. Add `--tailscale` for private HTTPS access from another tailnet device,
+`--read-only` to open a view-only diff without comments, reviewed marks, or
+review submission, `--marks-only` to keep reviewed marks but still disable
+comments and submission, and optionally `--return-url URL` (`http://`/`https://`) to
+show a Return link (after submission, or in the header when `--read-only` or
+`--marks-only` is set). Image previews are limited to 32 MiB per image and 128 MiB per
 review. If `start` reports that the comparison is too large, tell the user the
 numbers and ask how to narrow it.
 
 Share the returned URL and keep the session ID. For `--read-only` and
-`--marks-only` sessions, submission is disabled.
-Do not run `code_review.py result --wait` or ask the
-user to submit. Share the URL for inspection and either let the session expire
+`--marks-only` sessions, no
+submission is possible: do not run `code_review.py result --wait` or ask the
+user to submit; share the URL for inspection and either let the session expire
 or stop it with `POST <url>cancel` (sending `Origin: <scheme>://<host>`,
 `Content-Type: application/json`, and body `{}`).
 

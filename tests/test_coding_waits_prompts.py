@@ -60,7 +60,6 @@ from castle_steward_coding.prompts import (
 )
 from castle_steward_coding.tools import (
     CodeReviewFindings,
-    Disposition,
     FindingResponse,
     MergeGateDecision,
     PrCommentResponse,
@@ -656,8 +655,6 @@ def test_pr_decision_after_base_merge(tmp_path: Path, monkeypatch: pytest.Monkey
     # Base-branch merge followed by main advancing excludes main's commits and keeps exact diffs.
     base_branch = _git(repo, "rev-parse", "--abbrev-ref", "HEAD")
     _git(repo, "checkout", "-b", "feat/delta-test")
-    original = _git(repo, "rev-parse", "HEAD")
-    reviewed_sha = _commit(repo, "pr1.txt", "draft\n", "First draft")
     approved_sha = _commit(repo, "pr1.txt", "one\n", "PR initial change")
     _git(repo, "checkout", base_branch)
     for name in ("m1", "m2"):
@@ -682,23 +679,24 @@ def test_pr_decision_after_base_merge(tmp_path: Path, monkeypatch: pytest.Monkey
     assert manual.context and "2 new commits landed since approval." in manual.context
     update = BaseUpdate(previous=approved_sha, base=m1, head=auto_merge_sha)
     merged = pr.model_copy(update={"updates": (update,)})
-    for reviewed, head, expected in (
-        (approved_sha, auto_merge_sha, None),
-        (approved_sha, new_head, (auto_merge_sha, new_head)),
-        (reviewed_sha, auto_merge_sha, (reviewed_sha, approved_sha)),
-        (reviewed_sha, new_head, None),
+    earlier = "e" * 40
+    for shipped, reviewed, head, expected in (
+        (pr, approved_sha, new_head, (approved_sha, new_head)),
+        (merged, approved_sha, auto_merge_sha, None),
+        (merged, approved_sha, new_head, (auto_merge_sha, new_head)),
+        (merged, earlier, auto_merge_sha, (earlier, approved_sha)),
+        (merged, earlier, new_head, None),
     ):
-        state = CodeAndShipState(
-            input=CodeInput(checkout=repo, task="Fix"),
-            revisions=(CodeRevision(base_sha=original, head_sha=approved_sha),),
-            human_code_reviews=(
-                HumanCodeReview(head_sha=reviewed, reply=waits.CodeReviewReply(approved=True)),
-            ),
-            pr=merged.update_current(
-                head_sha=head, readiness=snap.model_copy(update={"head_sha": head})
-            ),
+        review = HumanCodeReview(head_sha=reviewed, reply=waits.CodeReviewReply(approved=True))
+        card = ship.ask_pr_decision(
+            CodeAndShipState(
+                input=CodeInput(checkout=repo, task="Fix"),
+                human_code_reviews=(review,),
+                pr=shipped.update_current(
+                    head_sha=head, readiness=snap.model_copy(update={"head_sha": head})
+                ),
+            )
         )
-        card = ship.ask_pr_decision(state)
         assert card.diff == waits.CommitDiff(
             repo=repo, base=m2, head=head, merge_base=True, label="Full Diff"
         )
@@ -708,14 +706,14 @@ def test_pr_decision_after_base_merge(tmp_path: Path, monkeypatch: pytest.Monkey
     assert delta.context and "1 new commit landed since approval." in delta.context
     assert "changed" not in delta.context
     full = _ask(repo, merged, revisions=(CodeRevision(base_sha=new_head, head_sha=new_head),))
-    assert any(s.label == "3 commits" for s in full.stats)
+    assert any(s.label == "2 commits" for s in full.stats)
     with monkeypatch.context() as patch:
         patch.setattr(coding_waits.git_ops, "list_commits", lambda *a, **kw: (0, ()))
         filtered = _ask(repo, merged)
     assert not any(d.label.startswith("Commit") for d in filtered.details)
     for decision in (delta, full, filtered):
         assert "Full diff: 2 files (+2/-0)" in decision.meta
-    for decision, label in ((delta, "Commit (1)"), (full, "Commits (3)")):
+    for decision, label in ((delta, "Commit (1)"), (full, "Commits (2)")):
         body = next(d.body for d in decision.details if d.label == label)
         assert (
             "Coder follow-up fix" in body and "Main commit" not in body and "Merge base" not in body
@@ -808,10 +806,7 @@ def test_coding_diff_and_human_code_review_diff_scopes(
             label=f"Diff {expected[:12]}..{local[:12]}",
         )
         assert coding_diff(state) == want
-        decision = ship.ask_pr_decision(state)
-        assert any(s.label == "1 commit" for s in decision.stats)
-        assert decision.diff == want.model_copy(update={"head": pushed, "label": "Full Diff"})
-        assert decision.alternate_diff is None
+        assert any(s.label == "1 commit" for s in ship.ask_pr_decision(state).stats)
 
     def _cs(**f: Any) -> CodeState:
         return CodeState(input=CodeInput(checkout=tmp_path, task="t"), **f)
@@ -843,45 +838,7 @@ def test_coding_diff_and_human_code_review_diff_scopes(
     )
     w2 = code.ask_human_code_review(s2)
     assert w2.diff == waits.CommitDiff(repo=wt, base=h1, head=h2, label="Since Last Round")
-    assert w2.alternate_diff == waits.CommitDiff(
-        repo=wt, base=b, head=h2, merge_base=True, label="Full Diff"
-    )
-    dispositions: tuple[Disposition, ...] = ("fixed", "disagreed", "deferred")
-    decision = ship.ask_pr_decision(
-        CodeAndShipState(
-            input=s2.input,
-            worktree=wt,
-            revisions=s2.revisions,
-            human_code_reviews=(prior,),
-            pr=PullRequest.ship(None, number=9, head_sha=h2).update_current(
-                readiness=make_readiness(9, h2),
-                verdict=MergeGateDecision(decision="merge", reason="Ready."),
-            ),
-            code_reviews=[
-                CodeReview(
-                    revision=0,
-                    head_sha=h1,
-                    reviewer="muse",
-                    approved=False,
-                    summary="Fix",
-                    blocking_findings=(Finding(id="a", text="Check bounds"),),
-                )
-            ],
-            finding_responses=[FindingResponse(finding_id="a", disposition="fixed")],
-            pr_comment_responses=[
-                PrCommentStatus(comment=make_comment(i), disposition=d, reason=f"reply {i}")
-                for i, d in enumerate(dispositions, 1)
-            ],
-        )
-    )
-    assert decision.badge and decision.badge.label == "Ready to Merge"
-    assert decision.diff == w2.alternate_diff
-    assert decision.alternate_diff == waits.CommitDiff(
-        repo=wt, base=h1, head=h2, label="Since Last Review"
-    )
-    details = {d.label: d.body for d in decision.details}
-    assert "Check bounds" in details["Fixed (2)"] and "reply 1" in details["Fixed (2)"]
-    assert "reply 2" in details["Disagreements (1)"] and "reply 3" in details["Deferred (1)"]
+    assert w2.alternate_diff == w1.diff.model_copy(update={"head": h2})
     for review in (w1, w2):
         assert "Full diff: 1 file (+1/-0)" in review.meta
     assert w2.context and "+1/-1" in w2.context
