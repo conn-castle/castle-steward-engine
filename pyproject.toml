@@ -71,7 +71,7 @@ max-complexity = 11
 [tool.ruff.lint.per-file-ignores]
 # Prose for agents: long lines inside prompt templates are deliberate.
 "castle_steward_coding/prompt_templates.py" = ["E501"]
-"castle_steward_coding/cleanup/prompts.py" = ["E501"]
+"castle_steward_coding/cleanup/prompt_templates.py" = ["E501"]
 # End-to-end workflow tests use multi-turn FakeAgentLayer dispatch closures.
 "tests/*" = ["C901"]
 

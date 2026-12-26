@@ -277,18 +277,16 @@ def test_coding_import_boundaries() -> None:
                 assert node.attr in pure_wait_helpers[git_mod], (path, ast.unparse(node))
 
 
-@pytest.mark.parametrize(
-    ("source", "module"),
-    [("prompts.py", "prompt_templates"), ("cleanup/workflow.py", "cleanup.prompts")],
-)
-def test_prompt_template_context_matches_render_calls(source: str, module: str) -> None:
+@pytest.mark.parametrize("package", ["castle_steward_coding", "castle_steward_coding.cleanup"])
+def test_prompt_template_context_matches_render_calls(package: str) -> None:
     from jinja2 import meta
 
     from castle_steward_coding.prompts import _ENV
 
-    prompt_templates = import_module(f"castle_steward_coding.{module}")
+    prompt_templates = import_module(f"{package}.prompt_templates")
     templates = {name: value for name, value in vars(prompt_templates).items() if name.isupper()}
-    tree = ast.parse((CODING_DIR / source).read_text(encoding="utf-8"))
+    source = ROOT.joinpath(*package.split("."), "prompts.py")
+    tree = ast.parse(source.read_text(encoding="utf-8"))
     referenced = {
         node.attr
         for node in ast.walk(tree)

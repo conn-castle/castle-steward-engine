@@ -24,10 +24,6 @@ class CleanupPhase(StrEnum):
     DEAD_CODE = "dead_code"
 
 
-MAX_CONDENSE_WAVES = 3
-_MAX_WAVES = {CleanupPhase.CONDENSE: MAX_CONDENSE_WAVES, CleanupPhase.DEAD_CODE: 1}
-
-
 class CleanupInput(_ConfigInput):
     """Validated input accepted when starting a `cleanup` job."""
 
@@ -118,7 +114,13 @@ class CleanupState(WorkflowState):
         """The first phase that is not finished, or None when all are."""
         for phase in CleanupPhase:
             waves = [wave for wave in self.waves if wave.phase is phase]
-            if not waves or (waves[-1].merged and len(waves) != _MAX_WAVES.get(phase)):
+            if not waves:
+                return phase
+            limits = {
+                CleanupPhase.CONDENSE: self.require_config().max_condense_waves,
+                CleanupPhase.DEAD_CODE: 1,
+            }
+            if waves[-1].merged and len(waves) != limits.get(phase):
                 return phase
         return None
 

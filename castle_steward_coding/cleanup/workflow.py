@@ -5,9 +5,8 @@ from __future__ import annotations
 import shutil
 from collections.abc import Sequence
 
-from castle_steward_coding import code, models, routing, setup, summaries, workflows, worktree
-from castle_steward_coding import markdown as md
-from castle_steward_coding.cleanup import prompts as tpl
+from castle_steward_coding import code, models, routing, setup, workflows, worktree
+from castle_steward_coding.cleanup import prompts, summaries
 from castle_steward_coding.cleanup.state import (
     CleanupInput,
     CleanupOutcome,
@@ -16,23 +15,20 @@ from castle_steward_coding.cleanup.state import (
     CleanupStateUpdate,
 )
 from castle_steward_coding.cleanup.tools import AUDITOR, PLANNER, CleanupPlan, InterfaceAudit
-from castle_steward_coding.prompts import _render
 from castle_steward_engine import (
     END,
     ChildJob,
     ChildResult,
     Graph,
     JobInfo,
-    NodeSummary,
     Turn,
     Workflow,
-    waits,
 )
 
 AUDIT_SKILLS = ("interface-audit",)
 
 
-def _start_wave(state: CleanupState, job: JobInfo) -> CleanupStateUpdate:
+def _step_start_wave(state: CleanupState, job: JobInfo) -> CleanupStateUpdate:
     checkout = state.input.checkout
     if state.setup:
         config = state.setup.config
@@ -64,16 +60,12 @@ def _start_wave(state: CleanupState, job: JobInfo) -> CleanupStateUpdate:
     return update
 
 
-def _outcome_line(outcome: CleanupOutcome) -> str:
-    return _render(tpl.OUTCOME, outcome=outcome)
-
-
 def _child_jobs(state: CleanupState) -> list[ChildJob]:
     inputs = state.input.model_dump()
     return [
         ChildJob(
             workflow=workflows.CODE_AND_SHIP_WORKFLOW.name,
-            input={**inputs, "task": _render(tpl.CHILD_TASK, item=item)},
+            input={**inputs, "task": prompts.child_task(item)},
         )
         for item in state.require_plan().items
     ]
@@ -86,14 +78,7 @@ def _outcomes(state: CleanupState, results: Sequence[ChildResult]) -> tuple[Clea
     )
 
 
-def _summarize_outcomes(outcomes: Sequence[CleanupOutcome]) -> NodeSummary:
-    return NodeSummary(
-        summary=f"{md.plural(sum(o.pr_merged for o in outcomes), 'PR')} merged",
-        body=md.bullets(map(_outcome_line, outcomes)) or None,
-    )
-
-
-def _finish(state: CleanupState, job: JobInfo) -> CleanupStateUpdate:
+def _step_finish(state: CleanupState, job: JobInfo) -> CleanupStateUpdate:
     assert state.worktree is not None
     worktree.remove_detached_worktree(state.input.checkout, job, state.worktree)
     return {}
@@ -105,16 +90,7 @@ def _route_next(state: CleanupState) -> str:
 
 def _build_graph() -> Graph[CleanupState]:
     g: Graph[CleanupState] = Graph()
-    g.step(
-        "start_wave",
-        _start_wave,
-        summary=lambda s, update: summaries._summary(
-            f"Wave {len(s.waves) + 1}",
-            f"`{s.phase}`",
-            f"base {summaries._sha(update['base_sha'])}",
-            f"Planner: {summaries._agent(update['setup'].orchestrator)}",
-        ),
-    )
+    g.step("start_wave", _step_start_wave, summary=summaries.start_wave)
     g.agent(
         "audit_interfaces",
         role=AUDITOR,
@@ -125,19 +101,10 @@ def _build_graph() -> Graph[CleanupState]:
             workdir=s.workdir,
             allowed_skills=AUDIT_SKILLS,
             context={"report_path": str(s.report_path)},
-            prompt=_render(
-                tpl.AUDIT_INTERFACES,
-                base_sha=s.base_sha,
-                report_path=s.report_path,
-                update=bool(s.waves),
-            ),
+            prompt=prompts.audit_interfaces_prompt(s),
         ),
         then=lambda s, audit: {} if audit.has_candidates else s.finish_wave(audit.summary),
-        summary=lambda s, audit: NodeSummary(
-            summary="Candidates found" if audit.has_candidates else "No candidates",
-            body=audit.summary,
-            links=(waits.Artifact(name=s.report_path.name, label="Interface audit"),),
-        ),
+        summary=summaries.audit_interfaces,
     )
     g.agent(
         "plan_wave",
@@ -149,32 +116,21 @@ def _build_graph() -> Graph[CleanupState]:
             workdir=s.workdir,
             allowed_skills=(),
             context={"max_items": 1 if s.phase is CleanupPhase.DEAD_CODE else None},
-            prompt=_render(
-                tpl.PLAN_WAVE,
-                phase=s.phase,
-                base_sha=s.base_sha,
-                report_path=s.report_path,
-                history=s.waves,
-                outcome_line=_outcome_line,
-            ),
+            prompt=prompts.plan_wave_prompt(s),
         ),
         then=lambda s, plan: {"plan": plan} if plan.items else s.finish_wave(plan.summary),
-        summary=lambda _s, plan: NodeSummary(
-            summary=md.plural(len(plan.items), "job"),
-            body=plan.summary,
-            details=summaries._section("Jobs", [f"**{i.title}** — {i.task}" for i in plan.items]),
-        ),
+        summary=summaries.plan_wave,
     )
     g.jobs(
         "run_wave",
         ask=_child_jobs,
         then=lambda s, results: s.finish_wave(s.require_plan().summary, _outcomes(s, results)),
-        summary=lambda s, results: _summarize_outcomes(_outcomes(s, results)),
+        summary=lambda s, results: summaries.merged_prs(_outcomes(s, results)),
     )
     g.step(
         "finish",
-        _finish,
-        summary=lambda s, _update: _summarize_outcomes([o for w in s.waves for o in w.merged]),
+        _step_finish,
+        summary=lambda s, _update: summaries.merged_prs([o for w in s.waves for o in w.merged]),
     )
     g.entry("start_wave")
     g.branch(

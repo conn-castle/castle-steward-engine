@@ -1228,7 +1228,7 @@ _BAD_CLEANUP_PATHS = (
     ("audits", "plans", "expected"),
     [
         ([True, False], ["mb", "m", "", "m"], "i1 i0 c1 c0 d1"),
-        ([False], ["m", "m", "m", ""], "i0 c1 c1 c1 d0"),
+        ([False], ["m", "m", ""], "i0 c1 c1 d0"),
         ([True], ["b", "b", "b"], "i0 c0 d0"),
     ],
     ids=["full", "condense-cap", "nothing-merged"],
@@ -1237,7 +1237,7 @@ def test_cleanup_phases(
     tmp_path: Path, audits: list[bool], plans: list[str], expected: str
 ) -> None:
     repo, _ = _init_repo_with_origin(tmp_path)
-    inputs = {"checkout": repo, "base_branch": "main", "config": {"simplify_min_lines": 7}}
+    inputs = {"checkout": repo, "base_branch": "main", "config": {"max_condense_waves": 2}}
     audit_results, items = iter(audits), enumerate(plans, 1)
     reports: list[Path] = []
 

@@ -356,6 +356,19 @@ def _repo_lock(repo_root: Path, check_stop: Callable[[], None]) -> Iterator[None
         os.close(fd)  # Closing the descriptor releases the flock.
 
 
+def _prepare_worktree[T](
+    repo_root: Path, prepare: Callable[[], T], check_stop: Callable[[], None]
+) -> T:
+    """Run `prepare` under the repository lock, releasing it between retries."""
+
+    def attempt() -> T:
+        with _repo_lock(repo_root, check_stop), retry.scope(max_attempts=1):
+            return prepare()
+
+    with retry.scope(stop_check=check_stop):
+        return retry.retry_external("prepare worktree", attempt)
+
+
 def _fetch_base(repo: Path, base_branch: str | None) -> str:
     base = base_branch or _origin_default_branch(repo)
     tracking = f"refs/remotes/origin/{base}"
@@ -406,44 +419,38 @@ def create_linked_worktree(
     ]
 
     def create() -> Path:
-        with _repo_lock(repo_root, check_stop), retry.scope(max_attempts=1):
-            ordered = candidates
-            if (claimed := claimed_path()) is not None:
-                ordered = sorted(
-                    candidates, key=lambda candidate: candidate[1].resolve() != claimed
-                )
-                branch, path = ordered[0]
-                if (
-                    path.exists()
-                    and path.resolve() == claimed
-                    and _can_reuse_claimed_worktree(path, branch, repo_root)
-                ):
-                    return path
-
-            start_ref = _fetch_base(repo_root, base_branch)
-            for branch, path in ordered:
-                if (
-                    os.path.lexists(path)
-                    or _local_branch_exists(repo_root, branch)
-                    or _origin_branch_tip(repo_root, branch) is not None
-                ):
-                    continue
-                try:
-                    claim_path(path)
-                except JobStateError:
-                    continue
-                path.parent.mkdir(parents=True, exist_ok=True)
-                run_git(
-                    repo_root, "worktree", "add", "--no-track", "-b", branch, str(path), start_ref
-                )
+        ordered = candidates
+        if (claimed := claimed_path()) is not None:
+            ordered = sorted(candidates, key=lambda candidate: candidate[1].resolve() != claimed)
+            branch, path = ordered[0]
+            if (
+                path.exists()
+                and path.resolve() == claimed
+                and _can_reuse_claimed_worktree(path, branch, repo_root)
+            ):
                 return path
+
+        start_ref = _fetch_base(repo_root, base_branch)
+        for branch, path in ordered:
+            if (
+                os.path.lexists(path)
+                or _local_branch_exists(repo_root, branch)
+                or _origin_branch_tip(repo_root, branch) is not None
+            ):
+                continue
+            try:
+                claim_path(path)
+            except JobStateError:
+                continue
+            path.parent.mkdir(parents=True, exist_ok=True)
+            run_git(repo_root, "worktree", "add", "--no-track", "-b", branch, str(path), start_ref)
+            return path
         raise GitError(
             f"Cannot create worktree: branch {branch!r} or directory {path} already exists "
             "or is locked by another job"
         )
 
-    with retry.scope(stop_check=check_stop):
-        return retry.retry_external("prepare linked worktree", create)
+    return _prepare_worktree(repo_root, create, check_stop)
 
 
 def _require_own_detached_worktree(path: Path, repo_root: Path, job: JobInfo) -> None:
@@ -465,18 +472,17 @@ def refresh_detached_worktree(
     path = repo_root / _WORKTREES_REL_DIR / f"cleanup-{job.job_id}"
 
     def refresh() -> None:
-        with _repo_lock(repo_root, job.check_stop), retry.scope(max_attempts=1):
-            start_ref = _fetch_base(repo_root, base_branch)
-            if os.path.lexists(path):
-                _require_own_detached_worktree(path, repo_root, job)
-                run_git(path, "checkout", "--force", "--detach", start_ref)
-                run_git(path, "clean", "-fd")
-            else:
-                job.claim_target_path(path)
-                # --force replaces the registration left behind if the directory was deleted.
-                run_git(repo_root, "worktree", "add", "--force", "--detach", str(path), start_ref)
+        start_ref = _fetch_base(repo_root, base_branch)
+        if os.path.lexists(path):
+            _require_own_detached_worktree(path, repo_root, job)
+            run_git(path, "checkout", "--force", "--detach", start_ref)
+            run_git(path, "clean", "-fd")
+        else:
+            job.claim_target_path(path)
+            # --force replaces the registration left behind if the directory was deleted.
+            run_git(repo_root, "worktree", "add", "--force", "--detach", str(path), start_ref)
 
-    retry.retry_external("refresh detached worktree", refresh, check_stop=job.check_stop)
+    _prepare_worktree(repo_root, refresh, job.check_stop)
     return path, head_sha(path)
 
 
