@@ -11,7 +11,6 @@ from pydantic import (
     ConfigDict,
     Field,
     StrictBool,
-    StrictInt,
     ValidationInfo,
     field_validator,
     model_validator,
@@ -30,7 +29,7 @@ class _AuditContext(BaseModel):
 class _PlanContext(BaseModel):
     model_config = STRICT_CONTEXT_CONFIG
 
-    max_items: StrictInt | None = None
+    max_items: int | None = None
 
 
 class InterfaceAudit(BaseModel):
@@ -38,12 +37,7 @@ class InterfaceAudit(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    has_candidates: StrictBool = Field(
-        description=(
-            "True if the report has credible improvement candidates or bugs worth fixing; false "
-            "if it concludes no-material-improvement and no bugs remain."
-        )
-    )
+    has_candidates: StrictBool = Field(description="Any improvements or bugs worth fixing?")
     summary: NonBlankStr = Field(description="Short summary of the audit (1-2 sentences).")
 
     @model_validator(mode="after")
@@ -63,9 +57,7 @@ class CleanupItem(BaseModel):
     task: NonBlankStr = Field(description="Short, outcome-first task for the coder.")
     paths: tuple[NonBlankStr, ...] = Field(
         min_length=1,
-        description=(
-            "Every file or directory the job may touch, relative to the repository root (no globs)."
-        ),
+        description="All files or directories the job may touch, relative to the root (no globs).",
     )
 
     @field_validator("paths")
@@ -100,13 +92,5 @@ class CleanupPlan(BaseModel):
         return self
 
 
-AUDITOR = Role(
-    name="interface_auditor",
-    tools={"submit_interface_audit": InterfaceAudit},
-    can_ask_human=False,
-)
-PLANNER = Role(
-    name="cleanup_planner",
-    tools={"submit_cleanup_plan": CleanupPlan},
-    can_ask_human=True,
-)
+AUDITOR = Role("interface_auditor", {"submit_interface_audit": InterfaceAudit}, can_ask_human=False)
+PLANNER = Role("cleanup_planner", {"submit_cleanup_plan": CleanupPlan})

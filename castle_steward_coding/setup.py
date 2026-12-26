@@ -71,12 +71,14 @@ def _require_ignored_mirror(checkout: Path, config: CodingConfig, job: JobInfo) 
 
 
 def _require_agent_layer_setup(
-    checkout: Path, report: AgentLayerInspect, allowed_skills: RoleSkills
+    checkout: Path, report: AgentLayerInspect, allowed_skills: RoleSkills, *extra_skills: str
 ) -> None:
     problems: list[str] = []
     if report.user_config.status != "active":
         problems.append("enable Agent Layer User Config")
-    skills = {REQUIRED_SKILL}.union(*(allowed or () for _, allowed in allowed_skills.items()))
+    skills = {REQUIRED_SKILL, *extra_skills}.union(
+        *(allowed or () for _, allowed in allowed_skills.items())
+    )
     required = [("user instruction", n, report.instructions) for n in REQUIRED_USER_INSTRUCTIONS]
     required += [("skill", n, report.skills) for n in sorted(skills)]
     for kind, name, entries in required:
@@ -99,9 +101,11 @@ def _require_agent_layer_setup(
 
 
 def checked_available_agents(
-    checkout: Path, job: JobInfo, config: CodingConfig, *, uses_codex: bool
+    checkout: Path, job: JobInfo, config: CodingConfig, *extra_skills: str, uses_codex: bool
 ) -> dict[str, AvailableAgent]:
-    _require_agent_layer_setup(checkout, job.agent_layer_inspect(checkout), config.allowed_skills)
+    _require_agent_layer_setup(
+        checkout, job.agent_layer_inspect(checkout), config.allowed_skills, *extra_skills
+    )
     return _checked_dispatch(checkout, job, uses_codex=uses_codex)
 
 
@@ -140,7 +144,7 @@ def _uses_codex(state: WorkflowState, config: CodingConfig) -> bool:
 
 
 def _resolve_config(
-    state: WorkflowState, job: JobInfo
+    state: WorkflowState, job: JobInfo, *extra_skills: str
 ) -> tuple[Path, CodingConfig, dict[str, AvailableAgent]]:
     assert isinstance(state.input, models._ConfigInput)
     checkout = git_ops.verify_checkout_root(state.input.checkout)
@@ -153,7 +157,7 @@ def _resolve_config(
         job.claim_target_path(checkout)
         job.sync_worktree_if_unsynced(checkout)
     available = checked_available_agents(
-        checkout, job, config, uses_codex=_uses_codex(state, config)
+        checkout, job, config, *extra_skills, uses_codex=_uses_codex(state, config)
     )
     return checkout, config, available
 

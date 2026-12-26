@@ -1,16 +1,5 @@
-"""Jinja2 templates and rendering for the `cleanup` workflow."""
+"""Jinja2 templates for the cleanup workflow."""
 
-from __future__ import annotations
-
-from castle_steward_coding import markdown as md
-from castle_steward_coding.cleanup.state import CleanupOutcome, CleanupState
-from castle_steward_coding.cleanup.tools import CleanupItem
-from castle_steward_coding.prompts import _render
-
-# Placeholders:
-#   base_sha    = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
-#   report_path = "/abs/path/to/artifacts/interface-audit-w1.md"
-#   update      = False  # True when `report_path` holds a copy of the previous wave's report
 AUDIT_INTERFACES = """
 Use the `interface-audit` skill to audit this repository at `{{ base_sha }}`.
 
@@ -30,12 +19,6 @@ Call `submit_interface_audit` with:
 Then confirm with `check_done` before ending your turn.
 """
 
-# Placeholders:
-#   phase       = "interfaces"  # or "condense" or "dead_code"
-#   base_sha    = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
-#   report_path = "/abs/path/to/artifacts/interface-audit-w1.md"  # used only for "interfaces"
-#   history     = sequence of CleanupWave, oldest first
-# Renderer callable: outcome_line = outcome_line
 PLAN_WAVE = """
 Plan the next wave of parallel `code-and-ship` jobs for this repository at `{{ base_sha }}`. Each item becomes one job that implements, reviews and merges its own pull request. Do not modify any repository files or Git state.
 
@@ -74,52 +57,19 @@ Find unused code, tests, styles, and config. Before proposing a deletion, check 
 Call `submit_cleanup_plan` with a short `summary` and your `items`, then confirm with `check_done` before ending your turn.
 """
 
-# Placeholders:
-#   title = "Merge the duplicate config loaders"
-#   task  = "Load config in one place. Keep the CLI flags unchanged."
-#   paths = "- `src/config`\n- `tests/test_config.py`"
 CHILD_TASK = """
-{{ title }}
+{{ item.title }}
 
-{{ task }}
+{{ item.task }}
 
 Planned scope (other cleanup jobs may be changing the rest of the repository in parallel):
-{{ paths }}
+{% for path in item.paths %}
+- `{{ path }}`
+{% endfor %}
 """
 
-# Placeholders:
-#   outcome = CleanupOutcome
 OUTCOME = """
 {{ outcome.item.title }} — {{ 'merged' if outcome.pr_merged else outcome.phase ~ ' without merging' }}
 {%- if outcome.pr_number %} (PR #{{ outcome.pr_number }}{% if outcome.pr_url %}, {{ outcome.pr_url }}{% endif %}){% endif %}
 {%- if outcome.task_check_concern %}. Stopped by the task check: {{ outcome.task_check_concern }}{% endif %}
 """
-
-
-def audit_interfaces_prompt(state: CleanupState) -> str:
-    return _render(
-        AUDIT_INTERFACES,
-        base_sha=state.base_sha,
-        report_path=state.report_path,
-        update=bool(state.waves),
-    )
-
-
-def plan_wave_prompt(state: CleanupState) -> str:
-    return _render(
-        PLAN_WAVE,
-        phase=state.phase,
-        base_sha=state.base_sha,
-        report_path=state.report_path,
-        history=state.waves,
-        outcome_line=outcome_line,
-    )
-
-
-def child_task(item: CleanupItem) -> str:
-    paths = md.bullets(f"`{path}`" for path in item.paths)
-    return _render(CHILD_TASK, title=item.title, task=item.task, paths=paths)
-
-
-def outcome_line(outcome: CleanupOutcome) -> str:
-    return _render(OUTCOME, outcome=outcome)

@@ -278,25 +278,25 @@ def test_coding_import_boundaries() -> None:
 
 
 @pytest.mark.parametrize(
-    ("source", "module", "prefix"),
-    [("prompts.py", "prompt_templates", "tpl."), ("cleanup/prompts.py", "cleanup.prompts", "")],
+    ("source", "module"),
+    [("prompts.py", "prompt_templates"), ("cleanup/workflow.py", "cleanup.prompts")],
 )
-def test_prompt_template_context_matches_render_calls(
-    source: str, module: str, prefix: str
-) -> None:
+def test_prompt_template_context_matches_render_calls(source: str, module: str) -> None:
     from jinja2 import meta
 
     from castle_steward_coding.prompts import _ENV
 
-    constants = vars(import_module(f"castle_steward_coding.{module}"))
-    templates = {prefix + name: value for name, value in constants.items() if name.isupper()}
+    prompt_templates = import_module(f"castle_steward_coding.{module}")
+    templates = {name: value for name, value in vars(prompt_templates).items() if name.isupper()}
     tree = ast.parse((CODING_DIR / source).read_text(encoding="utf-8"))
     referenced = {
-        ast.unparse(node)
+        node.attr
         for node in ast.walk(tree)
-        if isinstance(node, (ast.Attribute, ast.Name)) and isinstance(node.ctx, ast.Load)
+        if isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "tpl"
     }
-    assert templates.keys() <= referenced
+    assert referenced == templates.keys()
     for call in ast.walk(tree):
         if not (
             isinstance(call, ast.Call)
@@ -304,9 +304,10 @@ def test_prompt_template_context_matches_render_calls(
             and call.func.id == "_render"
         ):
             continue
-        template = ast.unparse(call.args[0])
-        expected = meta.find_undeclared_variables(_ENV.parse(templates[template]))
-        assert {kw.arg for kw in call.keywords} == expected, template
+        template = call.args[0]
+        assert isinstance(template, ast.Attribute) and template.attr in templates
+        expected = meta.find_undeclared_variables(_ENV.parse(templates[template.attr]))
+        assert {kw.arg for kw in call.keywords} == expected, template.attr
 
 
 def test_lazy_top_level_and_mcp_never_load_langgraph_sqlite_or_testing() -> None:

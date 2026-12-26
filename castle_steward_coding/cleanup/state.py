@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from enum import StrEnum
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Self
 from uuid import UUID
 
 from pydantic import BaseModel, Field
@@ -13,7 +13,7 @@ from castle_steward_coding.cleanup.tools import CleanupItem, CleanupPlan
 from castle_steward_coding.models import _STATE_MODEL_CONFIG, _ConfigInput
 from castle_steward_coding.state import WorkflowState, WorkflowStateUpdate
 from castle_steward_coding.tools import BaseBranch
-from castle_steward_engine import AppendList, NonBlankStr
+from castle_steward_engine import AppendList, ChildResult, NonBlankStr
 
 
 class CleanupPhase(StrEnum):
@@ -45,7 +45,25 @@ class CleanupOutcome(BaseModel):
     pr_number: int | None = None
     pr_url: NonBlankStr | None = None
     pr_merged: bool = False
-    task_check_concern: NonBlankStr | None = None  # Why the child stopped at `check_task`
+    task_check_concern: NonBlankStr | None = None
+
+    @classmethod
+    def from_result(cls, item: CleanupItem, result: ChildResult) -> Self:
+        # Jobs abandoned before their first checkpoint have no stats.
+        if result.workflow_stats is None and result.phase == "completed":
+            raise ValueError(
+                f"Job {result.job_id} ({item.title}) completed without workflow stats. "
+                "Cannot determine whether its PR merged. Check the PR and the engine log."
+            )
+        return cls.model_validate(
+            {
+                **(result.workflow_stats or {}),
+                "item": item,
+                "job_id": result.job_id,
+                "phase": result.phase,
+            },
+            extra="ignore",  # Project only the child stats needed for cleanup.
+        )
 
 
 class CleanupWave(BaseModel):
@@ -69,7 +87,7 @@ class CleanupStateUpdate(WorkflowStateUpdate, total=False):
     worktree: Path
     base_sha: str
     report_path: Path
-    plan: CleanupPlan
+    plan: CleanupPlan | None
     waves: list[CleanupWave]
 
 
@@ -80,7 +98,7 @@ class CleanupState(WorkflowState):
     worktree: Path | None = None  # Detached worktree the audit and planning agents read
     base_sha: NonBlankStr | None = None  # Base commit of the current wave
     report_path: Path | None = None  # Latest interface audit report
-    plan: CleanupPlan | None = None  # Latest submitted plan
+    plan: CleanupPlan | None = None  # Pending jobs for this wave
     waves: AppendList[CleanupWave] = Field(default_factory=list)
 
     @property
@@ -103,3 +121,16 @@ class CleanupState(WorkflowState):
             if not waves or (waves[-1].merged and len(waves) != _MAX_WAVES.get(phase)):
                 return phase
         return None
+
+    def require_plan(self) -> CleanupPlan:
+        if self.plan is None:
+            raise RuntimeError("No cleanup plan to run")
+        return self.plan
+
+    def finish_wave(
+        self, summary: str, outcomes: tuple[CleanupOutcome, ...] = ()
+    ) -> CleanupStateUpdate:
+        phase = self.phase
+        assert phase is not None and self.base_sha is not None
+        wave = CleanupWave(phase=phase, base_sha=self.base_sha, summary=summary, outcomes=outcomes)
+        return {"waves": [wave], "plan": None}

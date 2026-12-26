@@ -1,4 +1,4 @@
-"""End-to-end tests for coding setup, reviews, simplify pass, routing, and cleanup waves."""
+"""End-to-end tests for coding setup, review loop, simplify pass, human review, and routing."""
 
 from __future__ import annotations
 
@@ -23,8 +23,8 @@ from castle_steward_coding import (
 )
 from castle_steward_coding import retrospective as coding_retrospective
 from castle_steward_coding import setup as coding_setup
-from castle_steward_coding.cleanup import CLEANUP_WORKFLOW
-from castle_steward_coding.cleanup.state import CleanupState
+from castle_steward_coding.cleanup.state import CleanupOutcome, CleanupState
+from castle_steward_coding.cleanup.tools import CleanupItem
 from castle_steward_coding.github import DiffStats, MergeResult
 from castle_steward_coding.models import PrAttempt, PullRequest
 from castle_steward_coding.stats import CodingWorkflowStats, coding_stats
@@ -648,6 +648,17 @@ def test_agent_layer_preflight(tmp_path: Path) -> None:
             run_error(eng, "code", job, ValueError, pattern)
         assert not al.calls
 
+    with coding_engine(tmp_path, fake_al()) as eng:
+        run_error(
+            eng,
+            "cleanup",
+            {"checkout": _init_repo(tmp_path)},
+            ValueError,
+            "interface-audit: missing",
+        )
+    with coding_engine(tmp_path, fake_al(project_skills=("interface-audit",))) as eng:
+        run_error(eng, "cleanup", {"checkout": repo}, ValueError, "cannot share")
+
 
 @pytest.mark.parametrize("ship", [False, True])
 def test_resolve_setup_requires_a_routable_team(tmp_path: Path, ship: bool) -> None:
@@ -1227,7 +1238,8 @@ def test_cleanup_phases(
 ) -> None:
     repo, _ = _init_repo_with_origin(tmp_path)
     inputs = {"checkout": repo, "base_branch": "main", "config": {"simplify_min_lines": 7}}
-    audit_results, items, asked = iter(audits), iter(plans), False
+    audit_results, items = iter(audits), enumerate(plans, 1)
+    reports: list[Path] = []
 
     def child(state: CodeAndShipState, _job: JobInfo) -> dict[str, Any]:
         assert state.input.model_dump(exclude={"task"}, exclude_none=True) == inputs
@@ -1240,7 +1252,6 @@ def test_cleanup_phases(
         return {"pr": PullRequest(number=7, attempts=(PrAttempt(head_sha=sha, merge=merge),))}
 
     def agent(ctx: FakeTurnContext) -> None:
-        nonlocal asked
         tool = ctx.active_turn.expects_tool
         assert tool is not None
         payload: dict[str, Any] = {"summary": "Reviewed the repository."}
@@ -1249,26 +1260,31 @@ def test_cleanup_phases(
             payload = {"approved": True}
         elif tool == "submit_interface_audit":
             assert not _git(ctx.workdir, "status", "--porcelain")
+            assert not _git(ctx.workdir, "branch", "--show-current")
             assert _git(ctx.workdir, "rev-parse", "HEAD") == _git(repo, "rev-parse", "main")
             report = Path(str(ctx.active_turn.context["report_path"]))
-            assert ("--update" in ctx.prompt) is report.exists()
             payload["has_candidates"] = next(audit_results)
-            if not report.exists():
+            assert report not in reports and ("--update" in ctx.prompt) is bool(reports)
+            if reports:
+                assert report.read_text() == "audit"
+            else:
+                assert not report.exists()
                 assert "Write the audit report" in ctx.call_tool(tool, payload).text
+            reports.append(report)
             report.write_text("audit")
             for name in ("README.md", "scratch"):
                 (ctx.workdir / name).write_text("left by an agent")
-        elif not asked:
-            asked = True
+        elif not any(c.role == "wait_gatekeeper" for c in al.calls):
             ctx.call_tool("request_human_input", {"questions": [{"prompt": "Drop the shim?"}]})
             return
         else:
-            one_item = ctx.active_turn.context["max_items"] == 1
-            rejected = [(["a"], ["b"], "at most 1 item")] if one_item else _BAD_CLEANUP_PATHS
+            index, plan = next(items)
+            dead_code = index == len(plans)
+            rejected = [(["a"], ["b"], "at most 1 item")] if dead_code else _BAD_CLEANUP_PATHS
             for *paths, error in rejected:
                 bad = [{"title": "t", "task": "t", "paths": p} for p in paths]
                 assert error in ctx.call_tool(tool, {**payload, "items": bad}).text
-            names = [f"{kind}{len(al.calls)}" for kind in next(items)]
+            names = [f"{kind}{index}" for kind in plan]
             payload["items"] = [{"title": n, "task": "Simplify", "paths": [n]} for n in names]
         result = ctx.call_tool(tool, payload)
         assert not result.is_error, result.text
@@ -1276,10 +1292,9 @@ def test_cleanup_phases(
     graph: Graph[CodeAndShipState] = Graph()
     graph.step("work", child).entry("work").edge("work", END)
     stub = Workflow("code-and-ship", CodeInput, CodeAndShipState, graph, stats=coding_stats)
-    results: dict[UUID, Any] = {}
 
     def spawn(job_id: UUID) -> Mock:
-        results[job_id] = sup.engine.run(job_id)
+        sup.engine.run(job_id)
         return Mock(**{"poll.return_value": 0})
 
     al = fake_al(agent, project_skills=("interface-audit",))
@@ -1292,14 +1307,13 @@ def test_cleanup_phases(
         spawner=spawn,
     )
     try:
-        jid = sup.engine.start("cleanup", inputs).job_id
-        sup.poll_once()
-        wait = sup.inspect(jid).pending_waits[0]
+        status = sup.create_job("cleanup", inputs)
+        jid, wait = status.job_id, expect_wait(status, "plan_wave")
         sup.reply(jid, wait.wait_id, {"answers": [{"text": "Yes"}]})
         for _ in range(12):
             sup.poll_once()
         assert sup.inspect(jid).phase == "completed", sup.inspect(jid).last_error
-        waves = CleanupState.model_validate(results[jid].state).waves
+        waves = CleanupState.model_validate(sup.engine.read_checkpoint_state(jid)).waves
         assert " ".join(f"{w.phase[0]}{len(w.merged)}" for w in waves) == expected
         outcomes = [o for w in waves for o in w.outcomes]
         concerns = [o.task_check_concern for o in outcomes if not o.pr_merged]
@@ -1324,29 +1338,9 @@ def test_cleanup_phases(
 
 
 def test_cleanup_requires_stats_from_completed_jobs() -> None:
-    items = [{"title": "Trim", "task": "Trim it", "paths": ["a"]}]
-    state = CleanupState.model_validate(
-        {
-            "input": {"checkout": "/repo"},
-            "base_sha": "abc",
-            "plan": {"summary": "One job", "items": items},
-        }
-    )
-    then = cast(Any, CLEANUP_WORKFLOW.graph.nodes["run_wave"]).then
+    item = CleanupItem(title="Trim", task="Trim it", paths=("a",))
     jid = uuid4()
-    abandoned = then(state, [ChildResult(job_id=jid, phase="abandoned")])["waves"][0]
-    assert abandoned.outcomes[0].phase == "abandoned" and not abandoned.merged
+    abandoned = CleanupOutcome.from_result(item, ChildResult(job_id=jid, phase="abandoned"))
+    assert abandoned.phase == "abandoned" and not abandoned.pr_merged
     with pytest.raises(ValueError, match=f"{jid} .* completed without workflow stats"):
-        then(state, [ChildResult(job_id=jid, phase="completed")])
-
-
-@pytest.mark.parametrize(
-    ("feature", "skills", "error"),
-    [(True, ("interface-audit",), "cannot share"), (False, (), "skill interface-audit: missing")],
-)
-def test_cleanup_preflight(
-    tmp_path: Path, feature: bool, skills: tuple[str, ...], error: str
-) -> None:
-    repo = _init_worktree(tmp_path) if feature else _init_repo_with_origin(tmp_path)[0]
-    with coding_engine(tmp_path, fake_al(project_skills=skills)) as eng:
-        run_error(eng, "cleanup", {"checkout": repo}, ValueError, error)
+        CleanupOutcome.from_result(item, ChildResult(job_id=jid, phase="completed"))
