@@ -1249,14 +1249,7 @@ OPUS_HIGH = {"agent": "claude", "model": "opus", "reasoning_effort": "high"}
         ),
         ({}, [True], ["b", "b"], "i0 c0"),
     ],
-    ids=[
-        "full",
-        "stalled-update",
-        "clean",
-        "default-condense-cap",
-        "custom-condense-cap",
-        "nothing-merged",
-    ],
+    ids=["full", "stalled-update", "clean", "default-cap", "custom-cap", "nothing-merged"],
 )
 def test_cleanup_phases(
     tmp_path: Path, config: dict[str, Any], audits: list[bool], plans: list[str], expected: str
@@ -1293,9 +1286,7 @@ def test_cleanup_phases(
             report = Path(str(ctx.active_turn.context["report_path"]))
             payload["has_findings_to_fix"] = next(audit_results)
             assert (f"--update {report}`" in ctx.prompt) is bool(reports)
-            assert all(
-                f"copying `{previous}` to `{report}`" in ctx.prompt for previous in reports[-1:]
-            )
+            assert all(f"copying `{old}` to `{report}`" in ctx.prompt for old in reports[-1:])
             assert "Write the audit report" in ctx.call_tool(tool, payload).text
             reports.append(report)
             report.write_text("audit")
@@ -1303,19 +1294,17 @@ def test_cleanup_phases(
             scratch.write_text("left by an agent")
             assert "uncommitted changes" in ctx.call_tool(tool, payload).text
             scratch.unlink()
+        elif not any(c.role == "wait_gatekeeper" for c in al.calls):
+            prompts.append(ctx.prompt)
+            ctx.call_tool("request_human_input", {"questions": [{"prompt": "Drop the shim?"}]})
+            return
         else:
             if not ctx.is_continue:
                 prompts.append(ctx.prompt)
-                if len(prompts) == 1:
-                    ctx.call_tool(
-                        "request_human_input", {"questions": [{"prompt": "Drop the shim?"}]}
-                    )
-                    return
             index, plan = next(items)
-            prompt = prompts[-1]
             rows = {}
-            if "`audit_rows`" in prompt:
-                assert f"Read the interface audit at `{reports[-1]}`" in prompt
+            if "`audit_rows`" in prompts[-1]:
+                assert f"Read the interface audit at `{reports[-1]}`" in prompts[-1]
                 rows = {"audit_rows": ["C3", "B2"]}
             payload["items"] = [
                 {"title": f"{kind}{index}", "task": "Simplify", **rows} for kind in plan
