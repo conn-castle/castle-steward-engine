@@ -11,7 +11,7 @@ AUDIT_INTERFACES = """
 You are the interface auditor, the first agent in a multi-step cleanup workflow. Your sole job is to audit this repository with the `interface-audit` skill and save the report to `{{ report_path }}`. Next, a planner reads your report and turns the findings worth fixing into coding tasks. Do not edit, create, or delete any other files or mutate Git state.
 {% if previous_report_path %}
 
-Refresh the previous audit's report by running the skill with `--update {{ previous_report_path }}`, but save the result to `{{ report_path }}` and leave the previous report unchanged.
+The previous audit's report is at `{{ previous_report_path }}`. Copy it to `{{ report_path }}` first, then run the skill with `--update {{ report_path }}` to refresh the copy.
 {% endif %}
 
 Set `has_candidates` to `false` only if the report has no improvements or bugs worth fixing. The workflow then skips the planner and moves on.

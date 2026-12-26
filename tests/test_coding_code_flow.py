@@ -1280,8 +1280,8 @@ def test_cleanup_phases(
             assert _git(ctx.workdir, "rev-parse", "HEAD") == _git(repo, "rev-parse", "main")
             report = Path(str(ctx.active_turn.context["report_path"]))
             payload["has_candidates"] = next(audit_results)
-            assert ("--update" in ctx.prompt) is bool(reports)
-            assert all(f"--update {previous}`" in ctx.prompt for previous in reports[-1:])
+            assert (f"--update {report}`" in ctx.prompt) is bool(reports)
+            assert all(f"is at `{previous}`. Copy it" in ctx.prompt for previous in reports[-1:])
             assert "Write the audit report" in ctx.call_tool(tool, payload).text
             reports.append(report)
             report.write_text("audit")
