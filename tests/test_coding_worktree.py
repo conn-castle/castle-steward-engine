@@ -297,6 +297,28 @@ def test_worktree_retry_checks_registration(
     assert create_wt() == fallback and claims == [claimed, fallback]
 
 
+@pytest.mark.parametrize("change", ["branch", "clone", "unclaimed"])
+def test_detached_worktree_keeps_unowned_checkout(tmp_path: Path, change: str) -> None:
+    repo, origin = _init_repo_with_origin(tmp_path)
+    job = Mock(job_id=uuid4())
+    refresh = partial(worktree.refresh_detached_worktree, repo, job, None)
+    path, _ = refresh()
+    job.claim_target_path.assert_called_once_with(path)
+    job.claimed_target_path.return_value = None if change == "unclaimed" else path
+    if change == "branch":
+        _git(path, "switch", "-c", "feat/other")
+    elif change == "clone":
+        path.rename(tmp_path / "moved")
+        _git(repo, "clone", str(origin), str(path))
+        _git(path, "switch", "--detach")
+    (path / "README.md").write_text("unsaved", encoding="utf-8")
+    with pytest.raises(GitError, match="not this job's detached worktree"):
+        refresh()
+    with pytest.raises(GitError, match="not this job's detached worktree"):
+        worktree.remove_detached_worktree(repo, job, path)
+    assert (path / "README.md").read_text(encoding="utf-8") == "unsaved"
+
+
 def test_worktree_collisions_branch_validation_and_lock_release(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

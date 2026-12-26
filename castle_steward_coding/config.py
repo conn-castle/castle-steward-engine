@@ -81,6 +81,7 @@ class CodingConfig(BaseModel):
     max_follow_up_review_rounds: int = Field(default=2, ge=1)
     max_auto_resolutions: int = Field(default=3, ge=0)
     max_readiness_retries: int = Field(default=3, ge=0)
+    max_condense_waves: int = Field(default=3, ge=1)
     merge_method: MergeMethodPreference = "auto"
     readiness_poll_seconds: float = Field(default=5.0, ge=0.0)
     readiness_timeout_seconds: float = Field(default=3600.0, ge=0.0)
