@@ -28,6 +28,10 @@ _HTTP_STATUS = re.compile(
     r"(?:\bHTTP(?:/[\d.]+)?[ :]+|\breturned error: |\bstatus code: )([45]\d\d)\b",
     re.IGNORECASE,
 )
+# GitHub can return an internal error over HTTP 200. gh api and gh pr use different prefixes.
+_GRAPHQL_INTERNAL_ERROR = re.compile(
+    r"\b(?:GraphQL|gh): Something went wrong while executing your query(?:\.| on )"
+)
 _NETWORK_ERROR = re.compile(
     r"\b(?:could not resolve (?:host(?:name)?|proxy)|no such host|"
     r"temporary failure in name resolution|"
@@ -64,8 +68,7 @@ def _is_transient_cli_failure(detail: str) -> bool:
         return retry.is_transient_http(int(match[1]), rate_limited=retry.is_rate_limit(detail))
     return (
         retry.is_rate_limit(detail)
-        # GitHub can return an internal GraphQL error over HTTP 200.
-        or detail.startswith("GraphQL: Something went wrong while executing your query on ")
+        or _GRAPHQL_INTERNAL_ERROR.search(detail) is not None
         or detail.lower().endswith((": eof", "\neof"))
         or detail.lower() == "eof"
         or _NETWORK_ERROR.search(detail) is not None

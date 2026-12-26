@@ -322,6 +322,14 @@ def test_github_wire_validation_and_unstable_checks(
             "2026-12-26T15:46:54Z. Please include `abc` when reporting this issue.",
             True,
         ),
+        ("gh", "gh: Something went wrong while executing your query. Please include ID.", True),
+        (
+            "gh",
+            "warning\nrequest failed: GraphQL: Something went wrong while executing your query. "
+            "This may be the result of a timeout, or it could be a GitHub bug.",
+            True,
+        ),
+        ("gh", "gh: Could not resolve to a Repository", False),
         ("gh", "GraphQL: Resource not accessible by integration", False),
         ("gh", "GraphQL: Field 'unknown' does not exist on type 'Query'", False),
         ("gh", "HTTP 429", True),
