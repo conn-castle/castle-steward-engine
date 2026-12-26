@@ -49,7 +49,7 @@ Already merged in this {% if phase == 'interfaces' %}audit{% else %}phase{% endi
 
 Earlier tasks that were stopped or abandoned (do not resubmit an abandoned task; only resubmit a stopped task if you re-scope it to address the concern):
 {% for outcome in unmerged %}
-- {% if outcome.item.audit_rows %}[{{ outcome.item.audit_rows | join(', ') }}] {% endif %}{{ outcome.item.title }} — {% if outcome.task_check_concern %}stopped by task check: {{ outcome.task_check_concern }}{% else %}abandoned by human{% endif +%}
+- {% if outcome.item.audit_rows %}[{{ outcome.item.audit_rows | join(', ') }}] {% endif %}{{ outcome.item.title }} — {% if outcome.phase == 'abandoned' %}abandoned by human{% elif outcome.task_check_concern %}stopped by task check: {{ outcome.task_check_concern }}{% else %}stopped without merging{% endif +%}
 {% endfor %}
 {% endif %}
 
