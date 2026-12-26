@@ -1215,6 +1215,9 @@ def test_task_check_override(tmp_path: Path, choice: str, expect_impl: bool) -> 
         assert any(c.expects_check == "commit" for c in al.calls) is expect_impl
 
 
+OPUS_HIGH = {"agent": "claude", "model": "opus", "reasoning_effort": "high"}
+
+
 # In a plan, "m" is an item whose job merges a PR and "b" one whose job stops at the task check.
 # Expected waves are the phase initial and the number of merged PRs.
 @pytest.mark.parametrize(
@@ -1222,7 +1225,12 @@ def test_task_check_override(tmp_path: Path, choice: str, expect_impl: bool) -> 
     [
         ({"simplify_min_lines": 7}, [True, False], ["mb", "m", "", "m"], "i1 i0 c1 c0 d1"),
         ({}, [False], ["m", "m", "m", ""], "i0 c1 c1 c1 d0"),
-        ({"max_condense_waves": 2}, [False], ["m", "m", ""], "i0 c1 c1 d0"),
+        (
+            {"max_condense_waves": 2, "orchestrator": OPUS_HIGH},
+            [False],
+            ["m", "m", ""],
+            "i0 c1 c1 d0",
+        ),
         ({}, [True], ["b", "b", "b"], "i0 c0 d0"),
     ],
     ids=["full", "default-condense-cap", "custom-condense-cap", "nothing-merged"],
@@ -1320,6 +1328,9 @@ def test_cleanup_phases(
             for o in w.outcomes
             if o.task_check_concern
         )
+        if chosen := config.get("orchestrator"):
+            planners = [c for c in al.calls if c.role != "wait_gatekeeper"]
+            assert all(c.agent == AgentSpec.model_validate(chosen) for c in planners)
         skills = {c.role: c.allowed_skills for c in al.calls if not c.is_continue}
         assert skills["cleanup_planner"] == ()
         assert skills["interface_auditor"] == ("interface-audit",)

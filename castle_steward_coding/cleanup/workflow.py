@@ -5,7 +5,7 @@ from __future__ import annotations
 import shutil
 from collections.abc import Sequence
 
-from castle_steward_coding import code, models, routing, setup, workflows, worktree
+from castle_steward_coding import code, models, setup, workflows, worktree
 from castle_steward_coding.cleanup import prompts, summaries
 from castle_steward_coding.cleanup.state import (
     CleanupInput,
@@ -41,11 +41,8 @@ def _step_start_wave(state: CleanupState, job: JobInfo) -> CleanupStateUpdate:
             )
     workdir, base_sha = worktree.refresh_detached_worktree(checkout, job, state.base_branch)
     job.sync_worktree_if_unsynced(workdir)
-    _, planner = routing.select_orchestrator(
-        policy=config.routing,
-        available=job.available_agents(workdir),
-        quota=job.agent_quota(workdir),
-        require_skills=True,
+    planner = setup._resolve_orchestrator(
+        state, config, job.available_agents(workdir), job.agent_quota(workdir), *AUDIT_SKILLS
     )
     update: CleanupStateUpdate = {
         "setup": models.RunSetup(config=config, orchestrator=planner),

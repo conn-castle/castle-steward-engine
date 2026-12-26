@@ -125,6 +125,11 @@ def _checked_dispatch(
     return options.available_agents()
 
 
+def _explicit_orchestrator(state: WorkflowState, config: CodingConfig) -> AgentSpec | None:
+    given = state.input.orchestrator if isinstance(state.input, models._WorkflowInput) else None
+    return given or config.orchestrator
+
+
 def _uses_codex(state: WorkflowState, config: CodingConfig) -> bool:
     """Check trust for potential Codex sessions, including optional post-merge raters."""
     manual = state.input.manual_setup if isinstance(state.input, models.CodeInput) else None
@@ -136,10 +141,7 @@ def _uses_codex(state: WorkflowState, config: CodingConfig) -> bool:
         candidates.extend((manual.orchestrator, manual.coder, manual.simplifier, *manual.reviewers))
     else:
         candidates.extend(spec for _, spec in config.routing.profiles)
-        explicit = (
-            state.input.orchestrator if isinstance(state.input, models._WorkflowInput) else None
-        )
-        candidates.append(explicit or config.orchestrator)
+        candidates.append(_explicit_orchestrator(state, config))
     return any(spec.agent == "codex" for spec in candidates if spec)
 
 
@@ -163,23 +165,23 @@ def _resolve_config(
 
 
 def _resolve_orchestrator(
-    state: CodeState | ShipStateBase,
+    state: WorkflowState,
     config: CodingConfig,
     available: dict[str, AvailableAgent],
     quota: QuotaSnapshot,
+    *extra_skills: str,
 ) -> AgentSpec:
-    explicit_orchestrator = state.input.orchestrator or config.orchestrator
+    allowed_skills = extra_skills or config.allowed_skills.orchestrator
+    explicit_orchestrator = _explicit_orchestrator(state, config)
     if explicit_orchestrator is not None:
         orchestrator = resolve_agent(explicit_orchestrator, available)
-        require_session_skills(
-            ORCHESTRATOR.name, orchestrator, config.allowed_skills.orchestrator, available
-        )
+        require_session_skills(ORCHESTRATOR.name, orchestrator, allowed_skills, available)
     else:
         _, orchestrator = routing.select_orchestrator(
             policy=config.routing,
             available=available,
             quota=quota,
-            require_skills=config.allowed_skills.orchestrator is not None,
+            require_skills=allowed_skills is not None,
         )
     return orchestrator
 

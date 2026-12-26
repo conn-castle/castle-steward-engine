@@ -1,10 +1,20 @@
-"""Jinja2 templates for the cleanup workflow."""
+"""Jinja2 templates for the cleanup workflow.
+
+Every wave starts a new auditor session and a new planner session, both on the agent `start_wave`
+picks. A session continues only within its own step (e.g., after a human reply).
+"""
 
 # Placeholders:
 #   report_path = "/jobs/1f0c/artifacts/interface-audit-w1.md"
 #   update      = False  # True once an earlier audit's report has been copied to report_path
 AUDIT_INTERFACES = """
-Use the `interface-audit` skill{% if update %} with `--update {{ report_path }}`{% endif %} to audit this repository, and save the report to `{{ report_path }}`. Do not edit, create, or delete any other files or mutate Git state.
+You are the interface auditor, the first agent in a multi-step cleanup workflow. Your sole job is to audit this repository with the `interface-audit` skill and save the report to `{{ report_path }}`. Next, a planner reads your report and turns the findings worth fixing into coding tasks. Do not edit, create, or delete any other files or mutate Git state.
+{% if update %}
+
+An earlier report is already saved there. Run the skill with `--update {{ report_path }}` to refresh it.
+{% endif %}
+
+Set `has_candidates` to `false` only if the report has no improvements or bugs worth fixing. The workflow then skips the planner and moves on.
 
 Call `submit_interface_audit`, then confirm with `check_done` before ending your turn.
 """
@@ -14,18 +24,18 @@ Call `submit_interface_audit`, then confirm with `check_done` before ending your
 #   report_path = "/jobs/1f0c/artifacts/interface-audit-w1.md"
 #   unmerged    = (CleanupOutcome(...),)  # earlier tasks that ended without a merged PR
 PLAN_WAVE = """
+You are the planner in a multi-step cleanup workflow. Your sole job is to decide what to clean up and write the coding tasks. After you submit, each task starts its own coding workflow, where other agents implement it, review it, and merge it as a separate pull request. Do not edit, create, or delete any files in the repository or mutate Git state.
+
 {% if phase == 'interfaces' %}
-Read the interface audit at `{{ report_path }}` and decide which improvements and bug fixes are worth making. Submit one task for each.
+Another agent just audited this repository's interfaces. Read its report at `{{ report_path }}` and decide which improvements and bug fixes are worth making. Submit one task for each.
 {% elif phase == 'condense' %}
 Find production code and tests in this repository that can be made significantly smaller without changing behavior or losing meaningful test coverage. Submit one task for each opportunity.
 {% elif phase == 'dead_code' %}
 Find production code, tests, styles, and config in this repository that nothing uses. Check exports, dynamic imports, and external callers before deciding that something is unused. Submit one task to delete all of it.
 {% endif %}
 
-A separate coder implements each task and opens its own pull request. Do not edit, create, or delete any files in the repository or mutate Git state.
-
 - `title` — Short name for the change (e.g., "Merge the two retry helpers").
-- `task` — What is wrong and what the result should be, in a few sentences. Let the coder decide how to implement it.{% if phase == 'interfaces' %} Include the audit report path and row ID.{% endif +%}
+- `task` — What is wrong and what the result should be, in a few sentences. The coder has not seen your research, so include what they need to know, but let them decide how to implement it.{% if phase == 'interfaces' %} Include the audit report path and row ID.{% endif +%}
 
 Only submit tasks that are clearly worth a pull request. If there are none, submit an empty `items` list.
 {% if unmerged %}
