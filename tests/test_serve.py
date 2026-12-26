@@ -1150,6 +1150,7 @@ def test_jobs_node_replays_atomic_waves_and_releases_the_runner(
         parent = engine.start("batch", {"items": ["ab", "", "c"]}).job_id
         with pytest.raises(JobStateError, match=str(holder)):
             engine.run(parent)
+        assert [e.type for e in engine.events(parent)][-2:] == ["step_started", "job_failed"]
         assert {j.job_id for j in sup.list_jobs()} == {holder, parent}
         assert {e.job_id for e in sup.store.list_events_after(after_id=0)} == {holder, parent}
         sup.abandon(holder)
@@ -1165,7 +1166,7 @@ def test_jobs_node_replays_atomic_waves_and_releases_the_runner(
             engine.run(parent)
         asleep = engine.run(parent)
         assert (asleep.phase, asleep.next_nodes) == (Phase.QUEUED, ["spawn"])
-        assert not any(isinstance(e, StepEvent) for e in engine.events(parent))
+        assert [e.type for e in engine.events(parent)][-2:] == ["job_started", "job_queued"]
         children = [j for j in sup.list_jobs() if j.parent_job_id == parent]
         first, second = sorted(children, key=lambda j: j.title or "")
         assert (first.title, second.title) == ("a", "b")
@@ -1195,7 +1196,9 @@ def test_jobs_node_replays_atomic_waves_and_releases_the_runner(
             (r.job_id, r.phase, r.workflow_stats and r.workflow_stats["answer"]) for r in received
         ] == [(a, "completed", "A"), (b, "completed", "B"), (c, "abandoned", "")]
         steps = [e for e in engine.events(parent) if isinstance(e, StepEvent)]
-        assert [e.type for e in steps] == ["step_started", "step_completed"] * 3
+        # Both failed spawns are attributed to the node, then each wave starts and completes once.
+        spawn_failures, waves = ["step_started"] * 2, ["step_started", "step_completed"] * 3
+        assert [e.type for e in steps] == spawn_failures + waves
         assert [e.summary.summary for e in steps if e.summary] == ["2 ended", "0 ended", "1 ended"]
 
         sup.poll_once()

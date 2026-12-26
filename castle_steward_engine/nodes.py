@@ -832,15 +832,20 @@ def make_jobs_runner(
         task_id = runtime.execution_info.task_id
         children = context.store.list_child_jobs(context.job_id, task_id)
         if not children:
-            for index, spec in enumerate(node.ask(state)):
-                job_id = uuid5(context.job_id, f"{task_id}:{index}")
-                child = context.new_job(job_id, spec.workflow, spec.input)
-                child.parent_job_id = context.job_id
-                child.parent_task_id = task_id
-                child.child_index = index
-                children.append(child)
-            if children:
-                context.store.create_jobs(children)
+            try:
+                for index, spec in enumerate(node.ask(state)):
+                    job_id = uuid5(context.job_id, f"{task_id}:{index}")
+                    child = context.new_job(job_id, spec.workflow, spec.input)
+                    child.parent_job_id = context.job_id
+                    child.parent_task_id = task_id
+                    child.child_index = index
+                    children.append(child)
+                if children:
+                    context.store.create_jobs(children)
+            except Exception:
+                # Attribute the failure to this node; a successful spawn starts when it wakes.
+                context.emit(StepEvent, type="step_started", node=node.name)
+                raise
         if any(child.ended_at is None for child in children):
             raise GraphDrained(DrainReason.QUEUED)
         context.emit(StepEvent, type="step_started", node=node.name)
