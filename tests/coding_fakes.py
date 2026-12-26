@@ -22,7 +22,7 @@ from castle_steward_coding import (
     github,
     ship,
 )
-from castle_steward_coding.cleanup import CLEANUP_WORKFLOW
+from castle_steward_coding.cleanup import CLEANUP_TASK_WORKFLOW, CLEANUP_WORKFLOW
 from castle_steward_coding.github import PrComment, PrReadiness
 from castle_steward_engine import (
     AgentPricing,
@@ -73,7 +73,14 @@ AGENTS_WITH_SKILLS = {
     n: a.model_copy(update={"session_skills": True}) for n, a in AGENTS_WITHOUT_SKILLS.items()
 }
 WORKFLOWS = {
-    w.name: w for w in (CODE_AND_SHIP_WORKFLOW, CODE_WORKFLOW, SHIP_WORKFLOW, CLEANUP_WORKFLOW)
+    w.name: w
+    for w in (
+        CODE_AND_SHIP_WORKFLOW,
+        CODE_WORKFLOW,
+        SHIP_WORKFLOW,
+        CLEANUP_TASK_WORKFLOW,
+        CLEANUP_WORKFLOW,
+    )
 }
 
 

@@ -31,6 +31,7 @@ stew-engine = "castle_steward_engine.cli:main"
 code-and-ship = "castle_steward_coding:CODE_AND_SHIP_WORKFLOW"
 code = "castle_steward_coding:CODE_WORKFLOW"
 ship = "castle_steward_coding:SHIP_WORKFLOW"
+cleanup-task = "castle_steward_coding.cleanup:CLEANUP_TASK_WORKFLOW"
 cleanup = "castle_steward_coding.cleanup:CLEANUP_WORKFLOW"
 single-agent-code = "castle_steward_coding.single_agent:SINGLE_AGENT_CODE_WORKFLOW"
 

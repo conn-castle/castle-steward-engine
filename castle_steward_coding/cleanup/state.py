@@ -40,7 +40,7 @@ class CleanupOutcome(BaseModel):
     pr_number: int | None = None
     pr_url: NonBlankStr | None = None
     pr_merged: bool = False
-    task_check_concern: NonBlankStr | None = None
+    stop_reason: NonBlankStr | None = None
 
     @classmethod
     def from_result(cls, item: CleanupItem, result: ChildResult) -> Self:

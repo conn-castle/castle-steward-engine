@@ -8,7 +8,43 @@
       "run_wave",
       "start_wave"
     ],
-    "state_schema_sha256": "7fe51b9fc564ce16"
+    "state_schema_sha256": "bccd415c16ed47b5"
+  },
+  "cleanup-task": {
+    "input_schema_sha256": "11d8e8d4454f6ddc",
+    "nodes": [
+      "address_human_review",
+      "address_review",
+      "ask_pr_decision",
+      "assign_agents",
+      "check_readiness",
+      "check_task",
+      "cleanup",
+      "collect_code_reviews",
+      "confirm_pr_ready",
+      "coordinate",
+      "dispatch_code_review",
+      "human_code_review",
+      "human_review_gate",
+      "implement",
+      "merge_exact_head",
+      "merge_gate",
+      "post_pr_replies",
+      "pr_retrospective",
+      "prepare_pr_retrospective",
+      "prepare_worktree",
+      "record_baseline",
+      "refresh_pr_comments",
+      "resolve_pr_feedback",
+      "resolve_setup",
+      "review_code",
+      "ship_pr",
+      "simplify_gate",
+      "simplify_pass",
+      "triage_human_follow_up",
+      "verify_merge"
+    ],
+    "state_schema_sha256": "4a12c9dc761ad818"
   },
   "code": {
     "input_schema_sha256": "11d8e8d4454f6ddc",

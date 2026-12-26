@@ -7,6 +7,10 @@ from castle_steward_coding.cleanup.state import CleanupState
 from castle_steward_coding.prompts import _render
 
 
+def gatekeeper_questions_prompt(task: str, request_json: str) -> str:
+    return _render(tpl.GATEKEEPER_QUESTIONS, task=task, request_json=request_json)
+
+
 def audit_interfaces_prompt(state: CleanupState) -> str:
     return _render(
         tpl.AUDIT_INTERFACES,

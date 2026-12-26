@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from collections import Counter
+from textwrap import shorten
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from castle_steward_coding.github import DiffStats
+from castle_steward_coding.models import ReviewEscalationAction
 from castle_steward_coding.routing import Difficulty
 from castle_steward_coding.state import CodeStateBase, ShipState, ShipStateBase, WorkflowState
 from castle_steward_engine import NonBlankStr
@@ -46,7 +48,7 @@ class CodingWorkflowStats(BaseModel):
     model_config = _STATS_MODEL_CONFIG
 
     difficulty: Difficulty | None = None
-    task_check_concern: NonBlankStr | None = None  # Set only while the task check blocks the job
+    stop_reason: NonBlankStr | None = None
     coder_model: NonBlankStr | None = None
     simplifier_model: NonBlankStr | None = None
     stage1_review_rounds: int = Field(default=0, ge=0)
@@ -95,6 +97,41 @@ def _pr_comment_counts(state: ShipStateBase) -> PrCommentCounts:
     )
 
 
+def _stop_reason(state: WorkflowState) -> str | None:
+    if isinstance(state, ShipStateBase) and state.pr:
+        attempt = state.pr.current
+        ready = attempt.readiness
+        if not ready or ready.merged or (attempt.merge and attempt.merge.status == "merged"):
+            return None
+        if ready.pending or not ready.eligible:
+            reason = "CI still pending" if ready.pending else "not ready to merge"
+            detail = shorten("; ".join(ready.reasons), width=240)
+            return f"PR #{state.pr.number} ({ready.url}) left open, {reason}" + (
+                f": {detail}" if detail else ""
+            )
+    elif isinstance(state, CodeStateBase):
+        if state.task_check and not state.task_check.proceed:
+            return f"stopped by task check: {state.task_check.summary}"
+        rev = state.current_revision
+        if rev and rev.review_rounds >= state.review_round_limit():
+            last = state.review_escalations[-1] if state.review_escalations else None
+            if (
+                last
+                and last.revision == state.revision
+                and last.action
+                in (
+                    ReviewEscalationAction.PROCEED,
+                    ReviewEscalationAction.PROCEED_WITH_INSTRUCTIONS,
+                )
+            ):
+                return None
+            findings = state.blocking_findings()
+            if findings:
+                detail = shorten("; ".join(dict.fromkeys(f.text for f in findings)), width=240)
+                return f"local review limit reached with blocking findings: {detail}"
+    return None
+
+
 def coding_stats(state: WorkflowState) -> CodingWorkflowStats:
     """Project dashboard metrics from a coding workflow state."""
     code_state = state if isinstance(state, CodeStateBase) else None
@@ -104,13 +141,12 @@ def coding_stats(state: WorkflowState) -> CodingWorkflowStats:
         difficulty = code_state.coordination.difficulty
     elif isinstance(state, ShipState):
         difficulty = state.input.difficulty
-    task_check = code_state.task_check if code_state is not None else None
     simplifier = state.assignment.simplifier if state.assignment else None
     stage1 = state.revisions[0] if state.revisions else None
     pr = ship_state.pr if ship_state is not None else None
     return CodingWorkflowStats(
         difficulty=difficulty,
-        task_check_concern=task_check.summary if task_check and not task_check.proceed else None,
+        stop_reason=_stop_reason(state),
         coder_model=state.assignment.coder.model if state.assignment else None,
         simplifier_model=simplifier.model if simplifier else None,
         stage1_review_rounds=(

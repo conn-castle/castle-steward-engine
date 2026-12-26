@@ -49,9 +49,25 @@ Already merged in this {% if phase == 'interfaces' %}audit{% else %}phase{% endi
 
 Earlier tasks that were stopped or abandoned (do not resubmit an abandoned task; only resubmit a stopped task if you re-scope it to address the concern):
 {% for outcome in unmerged %}
-- {% if outcome.item.audit_rows %}[{{ outcome.item.audit_rows | join(', ') }}] {% endif %}{{ outcome.item.title }} — {% if outcome.phase == 'abandoned' %}abandoned by human{% elif outcome.task_check_concern %}stopped by task check: {{ outcome.task_check_concern }}{% else %}stopped without merging{% endif +%}
+- {% if outcome.item.audit_rows %}[{{ outcome.item.audit_rows | join(', ') }}] {% endif %}{{ outcome.item.title }} — {% if outcome.phase == 'abandoned' %}abandoned by human{% elif outcome.stop_reason %}{{ outcome.stop_reason }}{% else %}stopped without merging{% endif +%}
 {% endfor %}
 {% endif %}
 
 Call `submit_cleanup_plan`, then confirm with `check_done` before ending your turn.
+"""
+
+GATEKEEPER_QUESTIONS = """
+You are the human-input gatekeeper for opportunistic cleanup. When the objective and available evidence support a clear choice, send the request back for the agent to decide independently. If worthwhile progress would require disproportionate complexity or unjustified risk, tell the agent to stop cleanly and explain why.
+
+Approve only when the human's judgment or authority is genuinely necessary and deferring the work would be materially worse. The request must be concise, plain, and self-contained.
+
+Do not edit, create, or delete any files in the repository.
+
+Task:
+{{ task }}
+
+Request (JSON):
+{{ request_json }}
+
+Call `submit_wait_review` with approval or actionable findings, then confirm with `check_done`.
 """

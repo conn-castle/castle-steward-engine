@@ -41,8 +41,8 @@ def plan_wave(_state: CleanupState, plan: CleanupPlan) -> NodeSummary:
 def _outcome(outcome: CleanupOutcome) -> str:
     pr = f"PR #{outcome.pr_number} " if outcome.pr_number else ""
     result = "merged" if outcome.pr_merged else "not merged"
-    concern = f": {outcome.task_check_concern}" if outcome.task_check_concern else ""
-    return f"**{outcome.item.title}** — {pr}{result}{concern}"
+    reason = f": {outcome.stop_reason}" if outcome.stop_reason else ""
+    return f"**{outcome.item.title}** — {pr}{result}{reason}"
 
 
 def merged_prs(outcomes: Sequence[CleanupOutcome]) -> NodeSummary:

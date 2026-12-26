@@ -226,6 +226,12 @@ class CodeStateBase(WorkflowState, _CodeReviewChannels):
             r for r in self.valid_code_reviews if r.revision == revision and r.head_sha == head_sha
         ]
 
+    def review_round_limit(self) -> int:
+        return (
+            self.require_revision().max_review_rounds
+            or self.require_config().max_code_review_rounds
+        )
+
     def code_reviews_clean(self, *, head_sha: str | None) -> bool:
         reviewers = {r.profile for r in self.require_assignment().reviewers}
         if not reviewers or head_sha is None:

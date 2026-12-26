@@ -1,11 +1,21 @@
-"""Planned waves of parallel code-and-ship jobs."""
+"""Planned waves of parallel cleanup tasks."""
 
 from __future__ import annotations
 
 import shutil
 from collections.abc import Sequence
+from functools import partial
 
-from castle_steward_coding import code, models, setup, workflows, worktree
+from castle_steward_coding import (
+    code,
+    models,
+    retrospective,
+    setup,
+    ship,
+    stats,
+    workflows,
+    worktree,
+)
 from castle_steward_coding.cleanup import prompts, summaries
 from castle_steward_coding.cleanup.state import (
     CleanupInput,
@@ -15,6 +25,7 @@ from castle_steward_coding.cleanup.state import (
     CleanupStateUpdate,
 )
 from castle_steward_coding.cleanup.tools import AUDITOR, PLANNER, CleanupPlan, InterfaceAudit
+from castle_steward_coding.state import CodeAndShipState
 from castle_steward_engine import (
     END,
     ChildJob,
@@ -22,10 +33,42 @@ from castle_steward_engine import (
     Graph,
     JobInfo,
     Turn,
+    WaitGatekeeper,
     Workflow,
 )
 
 AUDIT_SKILLS = ("interface-audit",)
+
+
+def _build_task_graph() -> Graph[CodeAndShipState]:
+    g: Graph[CodeAndShipState] = Graph()
+    code.add_code_stage(
+        g,
+        after_review="human_review_gate",
+        on_review_limit=END,
+        confirm_task_check=False,
+        resolve_setup=setup.step_resolve_code_setup,
+        assign_agents=setup.step_assign_agents,
+    )
+    code.add_human_code_review_stage(g, after_human_review="ship_pr")
+    ship.add_ship_stage(g, confirm_ci_wait=False)
+    return g
+
+
+CLEANUP_WAIT_GATEKEEPER = WaitGatekeeper(
+    ask=partial(code.gatekeeper_turn, questions_prompt=prompts.gatekeeper_questions_prompt)
+)
+CLEANUP_TASK_WORKFLOW = Workflow(
+    name="cleanup-task",
+    input=models.CodeInput,
+    state=CodeAndShipState,
+    graph=_build_task_graph(),
+    label=workflows.coding_label,
+    diff=workflows.coding_diff,
+    stats=stats.coding_stats,
+    evaluations=retrospective.coding_evaluations,
+    wait_gatekeeper=CLEANUP_WAIT_GATEKEEPER,
+)
 
 
 def _step_start_wave(state: CleanupState, job: JobInfo) -> CleanupStateUpdate:
@@ -66,7 +109,7 @@ def _child_jobs(state: CleanupState) -> list[ChildJob]:
     inputs = state.input.model_dump()
     return [
         ChildJob(
-            workflow=workflows.CODE_AND_SHIP_WORKFLOW.name,
+            workflow=CLEANUP_TASK_WORKFLOW.name,
             # The dashboard shows the task's first line as the job title.
             input={**inputs, "task": f"{item.title}\n\n{item.task}"},
         )
