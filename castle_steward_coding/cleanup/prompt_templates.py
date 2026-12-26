@@ -1,10 +1,14 @@
-"""Jinja2 templates for the cleanup workflow."""
+"""Jinja2 templates for the cleanup workflow.
+
+Every wave starts a new auditor session and a new planner session, both on the agent `start_wave`
+picks. A session continues only within its own step (e.g., after a human reply).
+"""
 
 # Placeholders:
-#   report_path          = "/jobs/1f0c/artifacts/interface-audit-w3.md"
-#   previous_report_path = "/jobs/1f0c/artifacts/interface-audit-w1.md"  # None on the first audit
+#   report_path = "/jobs/1f0c/artifacts/interface-audit-w1.md"
+#   update      = False  # True once an earlier audit's report has been copied to report_path
 AUDIT_INTERFACES = """
-Use the `interface-audit` skill{% if previous_report_path %} by copying `{{ previous_report_path }}` to `{{ report_path }}` and running `--update {{ report_path }}`{% else %} to audit this repository and save the report to `{{ report_path }}`{% endif %}. Do not edit, create, or delete any other files or mutate Git state.
+Use the `interface-audit` skill{% if update %} with `--update {{ report_path }}`{% endif %} to audit this repository, and save the report to `{{ report_path }}`. Do not edit, create, or delete any other files or mutate Git state.
 
 Set `has_findings_to_fix` to `false` only if the report has no improvements or bugs worth fixing.
 
@@ -14,8 +18,8 @@ Call `submit_interface_audit`, then confirm with `check_done` before ending your
 # Placeholders:
 #   phase       = "interfaces"  # or "condense"
 #   report_path = "/jobs/1f0c/artifacts/interface-audit-w1.md"
-#   merged      = (CleanupOutcome(...),)  # this audit or condense phase
-#   unmerged    = (CleanupOutcome(...),)  # earlier tasks that ended without a merged PR
+#   merged      = (CleanupOutcome(...),)  # merged tasks since the current audit (interfaces) or phase
+#   unmerged    = (CleanupOutcome(...),)  # earlier tasks that were stopped or abandoned
 PLAN_WAVE = """
 {% if phase == 'interfaces' %}
 Read the interface audit at `{{ report_path }}` and decide which improvements and bug fixes should be done in this batch.

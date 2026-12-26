@@ -1286,10 +1286,13 @@ def test_cleanup_phases(
             report = Path(str(ctx.active_turn.context["report_path"]))
             payload["has_findings_to_fix"] = next(audit_results)
             assert (f"--update {report}`" in ctx.prompt) is bool(reports)
-            assert all(f"copying `{old}` to `{report}`" in ctx.prompt for old in reports[-1:])
-            assert "Write the audit report" in ctx.call_tool(tool, payload).text
+            if reports:
+                assert report.read_text() == reports[-1].read_text()
+                assert "Update the audit report" in ctx.call_tool(tool, payload).text
+            else:
+                assert "Write the audit report" in ctx.call_tool(tool, payload).text
             reports.append(report)
-            report.write_text("audit")
+            report.write_text(f"audit-{len(reports)}")
             scratch = ctx.workdir / "scratch"
             scratch.write_text("left by an agent")
             assert "uncommitted changes" in ctx.call_tool(tool, payload).text

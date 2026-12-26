@@ -23,6 +23,7 @@ class _AuditContext(BaseModel):
     model_config = STRICT_CONTEXT_CONFIG
 
     report_path: NonBlankStr
+    previous_report_path: NonBlankStr | None = None
     worktree: NonBlankStr
     base_sha: NonBlankStr
 
@@ -43,6 +44,11 @@ class InterfaceAudit(BaseModel):
         report = Path(ctx.report_path)
         if not report.is_file() or not report.stat().st_size:
             raise ValueError(f"Write the audit report to {report} before submitting")
+        if (
+            ctx.previous_report_path is not None
+            and report.read_bytes() == Path(ctx.previous_report_path).read_bytes()
+        ):
+            raise ValueError(f"Update the audit report at {report} before submitting")
         # The planner reads this checkout next, so it must still match the base.
         require_clean_head(Path(ctx.worktree), ctx.base_sha, allow_python_caches=True)
         return self

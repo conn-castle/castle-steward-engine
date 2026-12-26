@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 from collections.abc import Sequence
 
 from castle_steward_coding import code, models, setup, workflows, worktree
@@ -53,8 +54,11 @@ def _step_start_wave(state: CleanupState, job: JobInfo) -> CleanupStateUpdate:
         "base_sha": base_sha,
     }
     if state.needs_audit:
+        report = job.artifacts_dir / f"interface-audit-w{len(state.waves) + 1}.md"
+        if state.report_path is not None:
+            shutil.copyfile(state.report_path, report)
         update["previous_report_path"] = state.report_path
-        update["report_path"] = job.artifacts_dir / f"interface-audit-w{len(state.waves) + 1}.md"
+        update["report_path"] = report
     return update
 
 
@@ -101,6 +105,9 @@ def _build_graph() -> Graph[CleanupState]:
             allowed_skills=AUDIT_SKILLS,
             context={
                 "report_path": str(s.report_path),
+                "previous_report_path": str(s.previous_report_path)
+                if s.previous_report_path is not None
+                else None,
                 "worktree": str(s.workdir),
                 "base_sha": s.base_sha,
             },
