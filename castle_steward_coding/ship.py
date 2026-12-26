@@ -407,6 +407,10 @@ def _route_confirm_pr_ready(state: ShipStateBase) -> str:
 def _route_pr_decision(state: ShipStateBase) -> str:
     assert state.pr_decisions
     action = state.pr_decisions[-1].action
+    merge = state.require_pr().current.merge
+    if action is models.PrDecisionAction.MERGE and merge and merge.status == "recheck_required":
+        # The PR may have merged during the pause. This step checks before merging again.
+        return "merge"
     if action in (models.PrDecisionAction.MERGE, models.PrDecisionAction.WAIT):
         return "check"
     if action is models.PrDecisionAction.FIX:
@@ -648,7 +652,12 @@ def add_ship_stage[S: ShipStateBase](g: Graph[S]) -> None:
     g.branch(
         "ask_pr_decision",
         _route_pr_decision,
-        {"check": "check_readiness", "fix": "refresh_pr_comments", "stop": END},
+        {
+            "merge": "merge_exact_head",
+            "check": "check_readiness",
+            "fix": "refresh_pr_comments",
+            "stop": END,
+        },
     )
     g.branch(
         "refresh_pr_comments",

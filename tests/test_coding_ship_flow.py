@@ -265,15 +265,16 @@ _MERGE_LOCK = ["GraphQL: Merge already in progress (mergePullRequest)", {}]
 
 
 @pytest.mark.parametrize(
-    ("during_wait", "attempts", "outcome"),
+    ("during_wait", "attempts", "outcome", "during_pause"),
     [
-        ({"state": "MERGED"}, 2, "completed"),
-        ({}, 3, "completed"),
-        ({"reviewDecision": "CHANGES_REQUESTED"}, 2, "waiting"),
-        ({"state": "MERGED", "headRefOid": "f" * 40}, 2, "f" * 40),
-        ({"merge_failure": _MERGE_LOCK}, 14, "waiting"),
+        ({"state": "MERGED"}, 2, "completed", None),
+        ({}, 3, "completed", None),
+        ({"reviewDecision": "CHANGES_REQUESTED"}, 2, "waiting", None),
+        ({"state": "MERGED", "headRefOid": "f" * 40}, 2, "f" * 40, None),
+        ({"merge_failure": _MERGE_LOCK}, 14, "waiting", {}),
+        ({"merge_failure": _MERGE_LOCK}, 14, "waiting", {"state": "MERGED"}),
     ],
-    ids=["merged", "cleared", "blocked", "other_head", "stuck"],
+    ids=["merged", "cleared", "blocked", "other_head", "stuck", "stuck_then_merged"],
 )
 def test_merge_in_progress(
     tmp_path: Path,
@@ -281,6 +282,7 @@ def test_merge_in_progress(
     during_wait: dict[str, Any],
     attempts: int,
     outcome: str,
+    during_pause: dict[str, Any] | None,
 ) -> None:
     lock_after_502 = [502, {"merge_failure": _MERGE_LOCK}]
     *_, gh, inputs = ship_fixture(tmp_path, monkeypatch, 7, merge_failure=lock_after_502)
@@ -300,12 +302,13 @@ def test_merge_in_progress(
             return
         done = eng.run(jid)
         assert (done.phase, gh.read()["merge_attempts"]) == (outcome, attempts)
-        if "merge_failure" in during_wait:
+        if during_pause is not None:
             wait = expect_wait(done, "ask_pr_decision")
             assert "still processing an earlier merge" in str(wait.wait)
-            gh.update(merge_failure=None)
+            gh.update(merge_failure=None, **during_pause)
             reply_choice(eng, jid, wait, "merge")
             assert eng.run(jid).phase == "completed"
+            assert gh.read()["merge_attempts"] == attempts + (not during_pause)
 
 
 def test_readiness_change_restarts_gate_before_escalation(
