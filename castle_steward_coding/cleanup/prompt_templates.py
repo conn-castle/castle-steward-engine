@@ -37,6 +37,10 @@ Find production code, tests, styles, and config in this repository that nothing 
 - `title` — Short name for the change (e.g., "Merge the two retry helpers").
 - `task` — What is wrong and what the result should be, in a few sentences. The coder has not seen your research, so include what they need to know, but let them decide how to implement it.{% if phase == 'interfaces' %} Include the audit report path and row ID.{% endif +%}
 
+{% if phase != 'dead_code' %}
+All tasks run at the same time, so do your best to avoid ones that would cause non-trivial merge conflicts with each other. Some file overlap is fine.
+
+{% endif %}
 Only submit tasks that are clearly worth a pull request. If there are none, submit an empty `items` list.
 {% if unmerged %}
 
