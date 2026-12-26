@@ -26,6 +26,7 @@ from castle_steward_engine.errors import (
     ReviewRequestError,
     ReviewUnavailableError,
 )
+from castle_steward_engine.review_git import ensure_review_base
 from castle_steward_engine.supervisor import Supervisor
 from castle_steward_engine.urls import is_loopback_url
 from castle_steward_engine.waits import (
@@ -38,6 +39,7 @@ from castle_steward_engine.waits import (
     HtmlReviewWait,
     Link,
     PatchFile,
+    QuestionsWait,
     WaitReply,
     WorkingTreeDiff,
 )
@@ -107,9 +109,14 @@ def _with_output(message: str, output: str) -> str:
     return f"{message}: {detail}" if (detail := output.strip()) else message
 
 
-def _diff_args(diff: CommitDiff | WorkingTreeDiff | PatchFile) -> list[str]:
+def _diff_args(diff: CodeDiff, *, review_sequence: UUID | None) -> list[str]:
     if isinstance(diff, CommitDiff):
+        ensure_review_base(diff)
         args = ["--repo", str(diff.repo), f"--base={diff.base}", f"--head={diff.head}"]
+        if review_sequence is not None:
+            args.append(f"--review-sequence={review_sequence}")
+            if diff.review_base is not None:
+                args.append(f"--review-base={diff.review_base}")
         return [*args, "--merge-base"] if diff.merge_base else args
     if isinstance(diff, WorkingTreeDiff):
         return ["--repo", str(diff.repo), f"--base={diff.base}"]
@@ -245,13 +252,19 @@ class ReviewBridge:
         )
         self._close_matching(lambda k, s: k[:2] in stale and not s.settling)
 
-    def _load_wait(self, job_id: UUID, wait_id: str) -> CodeReviewWait | HtmlReviewWait:
+    def _load_wait(
+        self, job_id: UUID, wait_id: str
+    ) -> CodeReviewWait | HtmlReviewWait | QuestionsWait:
         wait = self._supervisor.review_wait(job_id, wait_id)
+        if isinstance(wait, QuestionsWait) and wait.diff is not None:
+            return wait
         if not isinstance(wait, (CodeReviewWait, HtmlReviewWait)):
             raise ReviewRequestError(f"Wait {wait_id!r} is not a code or HTML review wait")
         return wait
 
-    def _select_code_diff(self, wait: CodeReviewWait, wait_id: str, *, alternate: bool) -> CodeDiff:
+    def _select_code_diff(
+        self, wait: CodeReviewWait | QuestionsWait, wait_id: str, *, alternate: bool
+    ) -> CodeDiff:
         diff = wait.alternate_diff if alternate else wait.diff
         if diff is None:
             raise ReviewRequestError(f"Wait {wait_id!r} has no alternate diff")
@@ -270,7 +283,7 @@ class ReviewBridge:
         wait = self._load_wait(job_id, wait_id)
         diff = (
             self._select_code_diff(wait, wait_id, alternate=alternate)
-            if isinstance(wait, CodeReviewWait)
+            if isinstance(wait, (CodeReviewWait, QuestionsWait))
             else None
         )
         if isinstance(wait, HtmlReviewWait):
@@ -302,13 +315,14 @@ class ReviewBridge:
             # Re-verify pending state after inserting `session` so a concurrent reply+close_wait
             # cannot slip between the initial DB check and `_sessions[key] = session`.
             self._load_wait(job_id, wait_id)
-            if isinstance(wait, CodeReviewWait):
+            if isinstance(wait, (CodeReviewWait, QuestionsWait)):
                 assert diff is not None
                 url = self._launch_code(
                     key,
                     diff,
                     wait.version,
                     session,
+                    marks_only=isinstance(wait, QuestionsWait),
                     return_url=return_url,
                     tailscale=tailscale,
                 )
@@ -407,6 +421,8 @@ class ReviewBridge:
         session: _Session,
         version: str | None,
         collect: Callable[[], WaitReply | None],
+        *,
+        marks_only: bool = False,
     ) -> None:
         job_id, wait_id, _ = key
 
@@ -425,7 +441,9 @@ class ReviewBridge:
                     logger.info("Closed review %s/%s ended: %s", job_id, wait_id, exc)
                 elif self._supervisor.is_wait_pending(job_id, wait_id):
                     _close_session(session)
-                    self._report_collect_failure(job_id, wait_id, session.kind, exc)
+                    self._report_collect_failure(
+                        job_id, wait_id, "diff" if marks_only else session.kind, exc
+                    )
                 else:
                     # Answered, ended, or the reply was recorded before a later error.
                     settled = True
@@ -443,15 +461,19 @@ class ReviewBridge:
         self, job_id: UUID, wait_id: str, kind: str, exc: Exception
     ) -> None:
         logger.error("Failed to collect %s review for %s/%s", kind, job_id, wait_id, exc_info=exc)
+        if kind == "diff":
+            message = f"Diff viewer failed ({exc}). Reopen the diff from the dashboard to continue."
+        else:
+            message = (
+                f"{_KIND_LABELS[kind]} review feedback was not recorded ({type(exc).__name__}: "
+                f"{exc}). The wait is still pending. Reopen the review from the dashboard "
+                "and submit again."
+            )
         try:
             self._supervisor.record_warning(
                 job_id,
                 code="review_collect_failed",
-                message=(
-                    f"{_KIND_LABELS[kind]} review feedback was not recorded ({type(exc).__name__}: "
-                    f"{exc}). The wait is still pending. Reopen the review from the dashboard "
-                    "and submit again."
-                ),
+                message=message,
                 details={"wait_id": wait_id},
             )
         except Exception:
@@ -505,6 +527,7 @@ class ReviewBridge:
         diff: CodeDiff,
         *,
         read_only: bool,
+        marks_only: bool = False,
         return_url: str | None,
         tailscale: bool,
     ) -> tuple[str, str]:
@@ -516,12 +539,12 @@ class ReviewBridge:
             "--state-dir",
             str(state_dir),
             "start",
-            *_diff_args(diff),
+            *_diff_args(diff, review_sequence=None if read_only else job_id),
         ]
         if read_only:
             cmd.append("--read-only")
-        elif isinstance(diff, CommitDiff):
-            cmd.append(f"--review-sequence={job_id}")
+        if marks_only:
+            cmd.append("--marks-only")
         if tailscale:
             cmd.append("--tailscale")
         if return_url:
@@ -555,12 +578,18 @@ class ReviewBridge:
         version: str | None,
         session: _Session,
         *,
+        marks_only: bool,
         return_url: str | None,
         tailscale: bool,
     ) -> str:
         py, script, state_dir = self._code_review_env()
         url, review_id = self._start_code_review(
-            key[0], diff, read_only=False, return_url=return_url, tailscale=tailscale
+            key[0],
+            diff,
+            read_only=False,
+            marks_only=marks_only,
+            return_url=return_url,
+            tailscale=tailscale,
         )
         try:
             waiter = subprocess.Popen(
@@ -598,7 +627,7 @@ class ReviewBridge:
             # Matches html_review.mjs: cancel and idle expiry end a review with nothing submitted.
             if (status := data.get("status")) in ("cancelled", "expired"):
                 return None
-            if status != "submitted":
+            if marks_only or status != "submitted":
                 raise ReviewLaunchError(f"Code review ended with status {status!r}")
             comments = [
                 {k: c[k] for k in _CODE_COMMENT_KEYS if c.get(k) not in (None, "")}
@@ -613,7 +642,7 @@ class ReviewBridge:
                 }
             )
 
-        self._spawn_watcher(key, session, version, _collect)
+        self._spawn_watcher(key, session, version, _collect, marks_only=marks_only)
         return url
 
     def _launch_html(

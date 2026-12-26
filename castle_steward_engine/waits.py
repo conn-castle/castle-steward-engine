@@ -87,6 +87,9 @@ class Artifact(BaseModel):
         return self
 
 
+_CommitId = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{40}([0-9a-f]{24})?$")]
+
+
 class CommitDiff(BaseModel):
     """Git commit-range comparison between `base` and `head`."""
 
@@ -96,6 +99,14 @@ class CommitDiff(BaseModel):
     repo: _NonBlankPath = Field(description="Absolute path to the Git checkout.")
     base: NonBlankStr
     head: NonBlankStr
+    base_parents: tuple[_CommitId, _CommitId] | None = Field(
+        default=None,
+        description="Reviewed and upstream commits to recreate a temporary comparison base.",
+    )
+    review_base: NonBlankStr | None = Field(
+        default=None,
+        description="Original full review base for sharing file marks as the PR base moves.",
+    )
     merge_base: bool = Field(
         default=False,
         description=(
@@ -104,6 +115,12 @@ class CommitDiff(BaseModel):
         ),
     )
     label: NonBlankStr | None = None
+
+    @model_validator(mode="after")
+    def _validate_review_base(self) -> CommitDiff:
+        if self.review_base is not None and not self.merge_base:
+            raise ValueError("review_base requires a merge-base comparison")
+        return self
 
 
 class WorkingTreeDiff(BaseModel):
@@ -392,6 +409,8 @@ class QuestionsWait(_WaitBase):
     review_before_human: ClassVar[bool] = True
 
     type: Literal["questions"] = "questions"
+    diff: CommitDiff | None = None
+    alternate_diff: CommitDiff | None = None
     questions: tuple[Question, ...] = Field(
         min_length=1,
         description=(
@@ -399,6 +418,12 @@ class QuestionsWait(_WaitBase):
             "raise substantive tradeoffs one at a time rather than bundling them."
         ),
     )
+
+    @model_validator(mode="after")
+    def _validate_alternate_diff(self) -> QuestionsWait:
+        if self.alternate_diff is not None and self.diff is None:
+            raise ValueError("QuestionsWait alternate_diff requires a primary diff")
+        return self
 
 
 class CodeReviewWait(_ReviewWaitBase):

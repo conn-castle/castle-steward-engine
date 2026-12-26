@@ -27,6 +27,9 @@ class GitSummary(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    pr_base: str | None = None
+    review_delta: waits.CommitDiff | None = None
+    review_conflicts: bool = False
     commit_count: int = 0
     diff: github.DiffStats | None = None
     subjects: tuple[tuple[str, str], ...] = ()
@@ -673,6 +676,28 @@ def ask_pr_decision(state: ShipStateBase, git: GitSummary) -> waits.QuestionsWai
     deferred_comments = state.deferred_pr_comments()
     disagreed_comments = state.disagreed_pr_comments()
 
+    head = readiness.head_sha
+    full = (
+        waits.CommitDiff(
+            repo=state.workdir,
+            base=git.pr_base,
+            head=head,
+            merge_base=True,
+            label="Full Diff",
+            review_base=code_state.revisions[0].base_sha
+            if code_state and code_state.revisions
+            else None,
+        )
+        if git.pr_base
+        else None
+    )
+
+    delta = git.review_delta
+    conflict_note = (
+        "Since Last Review may show conflict markers on the removed side of conflicted files."
+        if git.review_conflicts
+        else None
+    )
     prior_approval = state.prior_merge_approval(readiness)
     verdict = attempt.verdict
     if cause is not None:
@@ -697,13 +722,20 @@ def ask_pr_decision(state: ShipStateBase, git: GitSummary) -> waits.QuestionsWai
 
     return waits.QuestionsWait(
         questions=_question(spec.prompt, *spec.options),
-        context="\n\n".join(filter(None, (spec.context, behind_text))),
+        diff=full or delta,
+        alternate_diff=delta if full else None,
+        context="\n\n".join(filter(None, (spec.context, behind_text, conflict_note))),
         links=_pr_links(attempt),
         badge=spec.badge,
         subject=_pr_subject(readiness),
         stats=spec.stats,
         meta=_pr_meta(readiness) + _full_diff_meta(git.full_diff),
         details=_present(
+            _findings_section(
+                "Fixed",
+                code_state.fixed_findings() if code_state else (),
+                state.pr_comments_by_disposition("fixed"),
+            ),
             _findings_section("Disagreements", disagreed_findings, disagreed_comments),
             _findings_section("Deferred", deferred_findings, deferred_comments),
             _findings_section("Unresolved findings", unresolved),

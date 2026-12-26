@@ -301,6 +301,10 @@ class CodeStateBase(WorkflowState, _CodeReviewChannels):
                     matched.append(FindingStatus.from_finding(rec.reviewer, finding, resp))
         return tuple(matched)
 
+    def fixed_findings(self) -> tuple[FindingStatus, ...]:
+        """Return code review findings whose latest coder disposition is `fixed`."""
+        return self._findings_by_dispositions(("fixed",))
+
     def deferred_findings(self) -> tuple[FindingStatus, ...]:
         """Return code review findings whose latest coder disposition is `deferred`."""
         return self._findings_by_dispositions(("deferred",))
@@ -472,8 +476,11 @@ class ShipStateBase(WorkflowState):
         )
 
     def pr_comments_by_disposition(self, disposition: Disposition) -> tuple[PrCommentStatus, ...]:
+        reopened = {comment.id for comment in self.open_pr_comments()}
         return tuple(
-            r for r in self.latest_pr_comment_responses().values() if r.disposition == disposition
+            r
+            for key, r in self.latest_pr_comment_responses().items()
+            if key not in reopened and r.disposition == disposition
         )
 
     def deferred_pr_comments(self) -> tuple[PrCommentStatus, ...]:
