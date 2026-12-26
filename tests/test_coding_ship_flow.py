@@ -264,7 +264,9 @@ def test_human_merge_decision(
 _MERGE_LOCK = "GraphQL: Merge already in progress (mergePullRequest)"
 
 
-@pytest.mark.parametrize("case", ["merged", "open", "blocked", "other_head", "stuck", "late"])
+@pytest.mark.parametrize(
+    "case", ["merged", "open", "blocked", "other_head", "stuck", "late", "outage"]
+)
 def test_merge_in_progress(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
     _, head, gh, inputs = ship_fixture(tmp_path, monkeypatch, 7, merge_failure=[502, {}])
     delays = fake_polling_clock(monkeypatch)
@@ -277,6 +279,8 @@ def test_merge_in_progress(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case
             gh.update(state="MERGED", headRefOid=head if case == "merged" else "f" * 40)
         elif case == "blocked":
             gh.update(reviewDecision="CHANGES_REQUESTED")
+        elif case == "outage":
+            gh.update(gh_error="HTTP 503")
 
     monkeypatch.setattr(retry, "interruptible_sleep", sleep)
     with coding_job(tmp_path, "ship", inputs, fake_al(gates=("merge", "escalate"))) as (eng, jid):
@@ -285,15 +289,17 @@ def test_merge_in_progress(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case
                 eng.run(jid)
             return
         done = eng.run(jid)
-        if case in ("stuck", "late"):
+        if case in ("stuck", "late", "outage"):
             wait = expect_wait(done, "ask_pr_decision")
-            assert "still processing an earlier merge" in str(wait.wait)
-            assert delays == [5] + [10] * 12 and gh.read()["merge_attempts"] == 14
-            gh.update(merge_failure=None, state="MERGED" if case == "late" else "OPEN")
+            assert "GitHub finished an earlier merge" in str(wait.wait) and sum(delays) <= 125
+            state = "MERGED" if case == "late" else "OPEN"
+            gh.update(merge_failure=None, gh_error=None, state=state)
             reply_choice(eng, jid, wait, "merge")
             done = eng.run(jid)
         assert done.phase == ("waiting" if case == "blocked" else "completed")
-        assert gh.read()["merge_attempts"] == {"open": 3, "stuck": 15, "late": 14}.get(case, 2)
+        assert gh.read()["merge_attempts"] == {"open": 3, "stuck": 14, "late": 13, "outage": 3}.get(
+            case, 2
+        )
 
 
 def test_readiness_change_restarts_gate_before_escalation(
@@ -1201,12 +1207,10 @@ def update_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, move: str) -> It
         wait = engine.run(job).pending_waits[0]
         assert "merges" not in gh.read()
         if move == "at_merge":
-            # The lock clears, the base update lands, then a new lock outlasts the CI budget.
+            # After the base update, the lock wait outlasts the CI budget.
             delays = fake_polling_clock(monkeypatch)
-            monkeypatch.setattr(coding_ship, "_MERGE_IN_PROGRESS_SECONDS", 3.0)
             behind = {"mergeStateStatus": "BEHIND", "merge_failure": [_MERGE_LOCK, {}]}
-            lock = [_MERGE_LOCK, {"merge_failure": [422, behind]}]
-            _change(merge_failure=lock, updated_head=new)
+            _change(merge_failure=[422, behind], updated_head=new)
         elif move == "fix_unexpected_push":
             pushed = _git(
                 main, "commit-tree", _git(main, "rev-parse", "HEAD^{tree}"), "-p", head, "-m", "ext"

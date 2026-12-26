@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import shutil
 import time
+from contextlib import suppress
+from functools import partial
 from pathlib import Path
 from uuid import UUID
 
@@ -210,57 +212,56 @@ def _step_refresh_pr_comments(state: ShipStateBase, job: JobInfo) -> ShipStateUp
 def _step_merge_exact_head(state: ShipStateBase, job: JobInfo) -> ShipStateUpdate:
     assert job.step_started_at is not None
     cfg = state.require_config()
-    # A restart must not reset the CI budget.
+    # A restart must not reset the CI budget. Leave time for API calls and a merge lock.
     elapsed = max(0.0, time.time() - job.step_started_at.timestamp())
     deadline = time.monotonic() + cfg.readiness_timeout_seconds - elapsed
+    limit = max(deadline, time.monotonic()) + 60 + _MERGE_IN_PROGRESS_SECONDS
+    with retry.scope(deadline=limit):
+        return _merge_in_turn(state, job, deadline)
+
+
+def _merge_past_lock(
+    state: ShipStateBase, job: JobInfo, readiness: github.PrReadiness
+) -> github.MergeOutcome | None:
+    """Merge the exact head. Return None if GitHub's merge lock outlasts the wait."""
+    # Every call rechecks the PR and its feedback before merging.
+    merge = partial(
+        github.merge_pr_exact_head,
+        state.workdir,
+        expected=readiness,
+        merge_method=state.require_config().merge_method,
+        expected_comment_keys=frozenset(github.feedback_keys(state.pr_comments)),
+        excluded_reply_ids=state.excluded_reply_ids(),
+    )
+    with suppress(github.MergeInProgressError):
+        return merge()
+    job.warn(
+        "merge_in_progress",
+        f"GitHub is already processing a merge for PR #{readiness.pr_number}. "
+        f"Retrying for up to {_MERGE_IN_PROGRESS_SECONDS:g}s.",
+    )
+    # The scope also bounds API retries, so an outage cannot extend the wait.
+    with retry.scope(timeout=_MERGE_IN_PROGRESS_SECONDS):
+        while retry.remaining_seconds() > _MERGE_IN_PROGRESS_POLL_SECONDS:
+            retry.interruptible_sleep(_MERGE_IN_PROGRESS_POLL_SECONDS, job.check_stop)
+            with suppress(github.MergeInProgressError, retry.TransientExternalError):
+                return merge()
+    return None
+
+
+def _merge_in_turn(state: ShipStateBase, job: JobInfo, deadline: float) -> ShipStateUpdate:
+    """Keep the turn for routine updates and CI. Return other blockers to the workflow."""
+    pr = state.require_pr()
+    cfg = state.require_config()
+    readiness = state.require_readiness()
     # Zero disables CI polling, but still permits one update and an immediate check.
     remaining = 1 + cfg.max_readiness_retries if cfg.readiness_timeout_seconds else 1
-    pr = state.require_pr()
-    lock_deadline: float | None = None
     while True:
         job.check_stop()
-        try:
-            result = _merge_attempt(state, job, pr, deadline, remaining)
-        except github.MergeInProgressError:
-            now = time.monotonic()
-            if lock_deadline is None:
-                lock_deadline = now + _MERGE_IN_PROGRESS_SECONDS
-                job.warn(
-                    "merge_in_progress",
-                    f"GitHub is already processing a merge for PR #{pr.number}. "
-                    f"Retrying for up to {_MERGE_IN_PROGRESS_SECONDS:g}s.",
-                )
-            if now >= lock_deadline:
-                reason = f"GitHub is still processing an earlier merge of PR #{pr.number}."
-                return _merge_blocked(state, pr, (reason,), recheck=True)
-            retry.interruptible_sleep(
-                min(_MERGE_IN_PROGRESS_POLL_SECONDS, lock_deadline - now), job.check_stop
-            )
-            continue
-        if not isinstance(result, models.PullRequest):
-            return result
-        pr = result
-        remaining -= 1
-        lock_deadline = None
-
-
-def _merge_attempt(
-    state: ShipStateBase, job: JobInfo, pr: models.PullRequest, deadline: float, remaining: int
-) -> ShipStateUpdate | models.PullRequest:
-    """Return a refreshed eligible PR to retry in this turn, or the final step update."""
-    cfg = state.require_config()
-    readiness = pr.current.readiness
-    assert readiness is not None
-    keys = frozenset(github.feedback_keys(state.pr_comments))
-    # Leave time for API calls even if a merge lock outlasted the CI budget.
-    with retry.scope(deadline=max(deadline, time.monotonic()) + 60):
-        outcome = github.merge_pr_exact_head(
-            state.workdir,
-            expected=readiness,
-            merge_method=cfg.merge_method,
-            expected_comment_keys=keys,
-            excluded_reply_ids=state.excluded_reply_ids(),
-        )
+        outcome = _merge_past_lock(state, job, readiness)
+        if outcome is None:
+            reason = f"Could not confirm that GitHub finished an earlier merge of PR #{pr.number}."
+            return _merge_blocked(state, pr, (reason,), recheck=True)
         if isinstance(outcome, github.MergeResult):
             return {"pr": pr.update_current(merge=outcome)}
         if isinstance(outcome, tuple):
@@ -274,6 +275,7 @@ def _merge_attempt(
         expired = not remaining or (
             cfg.readiness_timeout_seconds > 0 and time.monotonic() >= deadline
         )
+        remaining -= 1
         if not expired and outcome.needs_update:
             try:
                 outcome = github.request_base_update(
@@ -288,7 +290,7 @@ def _merge_attempt(
         assert pr.current.readiness is not None
         readiness = pr.current.readiness
         if not expired and readiness.eligible:
-            return pr
+            continue
         # Another actor may have merged the verified head during polling, or a
         # crash after merging an updated head may have left the checkpoint behind.
         result = github.merge_readiness(state.workdir, readiness)
@@ -419,10 +421,6 @@ def _route_confirm_pr_ready(state: ShipStateBase) -> str:
 def _route_pr_decision(state: ShipStateBase) -> str:
     assert state.pr_decisions
     action = state.pr_decisions[-1].action
-    merge = state.require_pr().current.merge
-    if action is models.PrDecisionAction.MERGE and merge and merge.status == "recheck_required":
-        # The PR may have merged during the pause. This step checks before merging again.
-        return "merge"
     if action in (models.PrDecisionAction.MERGE, models.PrDecisionAction.WAIT):
         return "check"
     if action is models.PrDecisionAction.FIX:
@@ -669,12 +667,7 @@ def add_ship_stage[S: ShipStateBase](g: Graph[S]) -> None:
     g.branch(
         "ask_pr_decision",
         _route_pr_decision,
-        {
-            "merge": "merge_exact_head",
-            "check": "check_readiness",
-            "fix": "refresh_pr_comments",
-            "stop": END,
-        },
+        {"check": "check_readiness", "fix": "refresh_pr_comments", "stop": END},
     )
     g.branch(
         "refresh_pr_comments",
