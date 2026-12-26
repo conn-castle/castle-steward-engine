@@ -25,6 +25,7 @@ from castle_steward_coding.state import (
     ShipState,
     ShipStateBase,
     ShipStateUpdate,
+    WorkflowState,
     WorkflowStateUpdate,
 )
 from castle_steward_engine import (
@@ -45,17 +46,24 @@ def require_session_skills(
     spec: AgentSpec,
     allowed_skills: tuple[str, ...] | None,
     available: Mapping[str, AvailableAgent],
+    *,
+    configurable: bool = True,
 ) -> None:
+    """Require skill scoping. `configurable` is False if the workflow sets `allowed_skills`."""
     if allowed_skills is None:
         return
     avail = available.get(spec.agent)
     if avail is None or not avail.session_skills:
+        alternative = (
+            f"set allowed_skills.{role_name} to null to load all repository skills"
+            if configurable
+            else f"choose a different {role_name}"
+        )
         raise ValueError(
             f"Role {role_name!r} scopes repository skills (allowed_skills={allowed_skills!r}; "
             f"the default () disables them), but agent {spec.agent!r} does not report "
             f"session_skills support (session_skills=False). Upgrade agent-layer to a version "
-            f"supporting per-session skill scoping or set allowed_skills.{role_name} to null "
-            f"to load all repository skills."
+            f"supporting per-session skill scoping or {alternative}."
         )
 
 
@@ -70,12 +78,14 @@ def _require_ignored_mirror(checkout: Path, config: CodingConfig, job: JobInfo) 
 
 
 def _require_agent_layer_setup(
-    checkout: Path, report: AgentLayerInspect, allowed_skills: RoleSkills
+    checkout: Path, report: AgentLayerInspect, allowed_skills: RoleSkills, *extra_skills: str
 ) -> None:
     problems: list[str] = []
     if report.user_config.status != "active":
         problems.append("enable Agent Layer User Config")
-    skills = {REQUIRED_SKILL}.union(*(allowed or () for _, allowed in allowed_skills.items()))
+    skills = {REQUIRED_SKILL, *extra_skills}.union(
+        *(allowed or () for _, allowed in allowed_skills.items())
+    )
     required = [("user instruction", n, report.instructions) for n in REQUIRED_USER_INSTRUCTIONS]
     required += [("skill", n, report.skills) for n in sorted(skills)]
     for kind, name, entries in required:
@@ -98,9 +108,11 @@ def _require_agent_layer_setup(
 
 
 def checked_available_agents(
-    checkout: Path, job: JobInfo, config: CodingConfig, *, uses_codex: bool
+    checkout: Path, job: JobInfo, config: CodingConfig, *extra_skills: str, uses_codex: bool
 ) -> dict[str, AvailableAgent]:
-    _require_agent_layer_setup(checkout, job.agent_layer_inspect(checkout), config.allowed_skills)
+    _require_agent_layer_setup(
+        checkout, job.agent_layer_inspect(checkout), config.allowed_skills, *extra_skills
+    )
     return _checked_dispatch(checkout, job, uses_codex=uses_codex)
 
 
@@ -120,7 +132,12 @@ def _checked_dispatch(
     return options.available_agents()
 
 
-def _uses_codex(state: CodeState | ShipStateBase, config: CodingConfig) -> bool:
+def _explicit_orchestrator(state: WorkflowState, config: CodingConfig) -> AgentSpec | None:
+    given = state.input.orchestrator if isinstance(state.input, models._WorkflowInput) else None
+    return given or config.orchestrator
+
+
+def _uses_codex(state: WorkflowState, config: CodingConfig) -> bool:
     """Check trust for potential Codex sessions, including optional post-merge raters."""
     manual = state.input.manual_setup if isinstance(state.input, models.CodeInput) else None
     candidates: list[AgentSpec | None] = []
@@ -131,13 +148,14 @@ def _uses_codex(state: CodeState | ShipStateBase, config: CodingConfig) -> bool:
         candidates.extend((manual.orchestrator, manual.coder, manual.simplifier, *manual.reviewers))
     else:
         candidates.extend(spec for _, spec in config.routing.profiles)
-        candidates.append(state.input.orchestrator or config.orchestrator)
+        candidates.append(_explicit_orchestrator(state, config))
     return any(spec.agent == "codex" for spec in candidates if spec)
 
 
 def _resolve_config(
-    state: CodeState | ShipStateBase, job: JobInfo
+    state: WorkflowState, job: JobInfo
 ) -> tuple[Path, CodingConfig, dict[str, AvailableAgent]]:
+    assert isinstance(state.input, models._ConfigInput)
     checkout = git_ops.verify_checkout_root(state.input.checkout)
     base_config = CodingSettings().to_config(checkout)
     config = (
@@ -154,23 +172,29 @@ def _resolve_config(
 
 
 def _resolve_orchestrator(
-    state: CodeState | ShipStateBase,
+    state: WorkflowState,
     config: CodingConfig,
     available: dict[str, AvailableAgent],
     quota: QuotaSnapshot,
+    *extra_skills: str,
 ) -> AgentSpec:
-    explicit_orchestrator = state.input.orchestrator or config.orchestrator
+    allowed_skills = extra_skills or config.allowed_skills.orchestrator
+    explicit_orchestrator = _explicit_orchestrator(state, config)
     if explicit_orchestrator is not None:
         orchestrator = resolve_agent(explicit_orchestrator, available)
         require_session_skills(
-            ORCHESTRATOR.name, orchestrator, config.allowed_skills.orchestrator, available
+            ORCHESTRATOR.name,
+            orchestrator,
+            allowed_skills,
+            available,
+            configurable=not extra_skills,
         )
     else:
         _, orchestrator = routing.select_orchestrator(
             policy=config.routing,
             available=available,
             quota=quota,
-            require_skills=config.allowed_skills.orchestrator is not None,
+            require_skills=allowed_skills is not None,
         )
     return orchestrator
 

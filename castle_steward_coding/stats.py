@@ -46,6 +46,7 @@ class CodingWorkflowStats(BaseModel):
     model_config = _STATS_MODEL_CONFIG
 
     difficulty: Difficulty | None = None
+    task_check_concern: NonBlankStr | None = None  # Set only while the task check blocks the job
     coder_model: NonBlankStr | None = None
     simplifier_model: NonBlankStr | None = None
     stage1_review_rounds: int = Field(default=0, ge=0)
@@ -103,11 +104,13 @@ def coding_stats(state: WorkflowState) -> CodingWorkflowStats:
         difficulty = code_state.coordination.difficulty
     elif isinstance(state, ShipState):
         difficulty = state.input.difficulty
+    task_check = code_state.task_check if code_state is not None else None
     simplifier = state.assignment.simplifier if state.assignment else None
     stage1 = state.revisions[0] if state.revisions else None
     pr = ship_state.pr if ship_state is not None else None
     return CodingWorkflowStats(
         difficulty=difficulty,
+        task_check_concern=task_check.summary if task_check and not task_check.proceed else None,
         coder_model=state.assignment.coder.model if state.assignment else None,
         simplifier_model=simplifier.model if simplifier else None,
         stage1_review_rounds=(

@@ -5,7 +5,10 @@ from __future__ import annotations
 import ast
 import subprocess
 import sys
+from importlib import import_module
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 ENGINE_DIR = ROOT / "castle_steward_engine"
@@ -241,6 +244,8 @@ def test_coding_import_boundaries() -> None:
                     if top == "castle_steward_coding":
                         sibling = (sub or alias.name).split(".")[0]
                         assert sibling not in blocked.get(path.stem, set()), (path, sibling)
+                        if path.parent == CODING_DIR:
+                            assert sibling != "cleanup", (path, sibling)
                         if path.stem == "waits":
                             if isinstance(node, ast.ImportFrom):
                                 assert alias.name != "*", (path, mod)
@@ -272,14 +277,16 @@ def test_coding_import_boundaries() -> None:
                 assert node.attr in pure_wait_helpers[git_mod], (path, ast.unparse(node))
 
 
-def test_prompt_template_context_matches_render_calls() -> None:
+@pytest.mark.parametrize("package", ["castle_steward_coding", "castle_steward_coding.cleanup"])
+def test_prompt_template_context_matches_render_calls(package: str) -> None:
     from jinja2 import meta
 
-    from castle_steward_coding import prompt_templates
     from castle_steward_coding.prompts import _ENV
 
+    prompt_templates = import_module(f"{package}.prompt_templates")
     templates = {name: value for name, value in vars(prompt_templates).items() if name.isupper()}
-    tree = ast.parse((CODING_DIR / "prompts.py").read_text(encoding="utf-8"))
+    source = ROOT.joinpath(*package.split("."), "prompts.py")
+    tree = ast.parse(source.read_text(encoding="utf-8"))
     referenced = {
         node.attr
         for node in ast.walk(tree)
@@ -316,8 +323,8 @@ def test_lazy_top_level_and_mcp_never_load_langgraph_sqlite_or_testing() -> None
         "assert issubclass(castle_steward_engine.TransientExternalError, RuntimeError); "
         "assert 'castle_steward_coding' not in sys.modules; "
         "assert [castle_steward_engine.load_workflow(n).name for n in "
-        "('code-and-ship', 'code', 'ship', 'single-agent-code')] == "
-        "['code-and-ship', 'code', 'ship', 'single-agent-code']; "
+        "('code-and-ship', 'code', 'ship', 'single-agent-code', 'cleanup')] == "
+        "['code-and-ship', 'code', 'ship', 'single-agent-code', 'cleanup']; "
         "bad = [m for m in ('langgraph', 'sqlite3', 'sqlalchemy', 'sqlmodel', 'alembic', "
         "'castle_steward_engine.serve', 'castle_steward_engine.supervisor', "
         "'castle_steward_engine.testing') "
