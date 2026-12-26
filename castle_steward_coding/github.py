@@ -101,6 +101,7 @@ class PrReadiness(BaseModel):
     base_sha: str = ""
     needs_update: bool = False
     ready: bool
+    merged: bool = False  # GitHub reports MERGED; callers must still verify `head_sha`
     pending: bool = False
     reasons: tuple[str, ...] = ()
     checks: tuple[PrCheck, ...] = ()
@@ -280,14 +281,27 @@ def commit_delta(
         return 0, None, ()
 
 
-def _validate_open_branch_pr(
-    pr: github_client.PrView, *, branch: str, expected_pr: int | None = None
+def _not_open_reason(pr: github_client.PrView) -> str | None:
+    if pr.state == "OPEN":
+        return None
+    if pr.state == "MERGED":
+        return f"PR #{pr.number} is already merged at {pr.headRefOid or 'an unknown head'}"
+    return f"PR #{pr.number} state is {pr.state or 'UNKNOWN'}, expected OPEN"
+
+
+def _validate_branch_pr(
+    pr: github_client.PrView,
+    *,
+    branch: str,
+    expected_pr: int | None = None,
+    merged_head: str | None = None,
 ) -> int:
+    """Require an open PR for `branch`, or one already merged at exactly `merged_head`."""
     if expected_pr is not None and pr.number != expected_pr:
         raise ValueError(f"PR #{pr.number} does not match expected PR #{expected_pr}")
-    state = pr.state or ""
-    if state != "OPEN":
-        raise ValueError(f"PR #{pr.number} state is {state or 'UNKNOWN'}, expected OPEN")
+    shipped = pr.state == "MERGED" and merged_head is not None and pr.headRefOid == merged_head
+    if not shipped and (reason := _not_open_reason(pr)):
+        raise ValueError(reason)
     head_branch = pr.headRefName or ""
     if head_branch != branch:
         raise ValueError(
@@ -308,7 +322,7 @@ def verify_shipped_pr(
     expected_pr: int | None = None,
     expected_base: str | None = None,
 ) -> ExistingPr:
-    """Verify clean checkout at `expected_head` and an open non-draft PR on GitHub at that SHA."""
+    """Verify a clean checkout and an open non-draft (or merged) PR, both at `expected_head`."""
     try:
         git_ops.require_clean_checkout(checkout)
         head = git_ops.head_sha(checkout)
@@ -322,7 +336,9 @@ def verify_shipped_pr(
     except GitHubError as exc:
         raise ValueError(f"Could not read pull request via gh: {exc}") from exc
 
-    pr_number = _validate_open_branch_pr(pr, branch=branch, expected_pr=expected_pr)
+    pr_number = _validate_branch_pr(
+        pr, branch=branch, expected_pr=expected_pr, merged_head=expected_head
+    )
     require_pr_base(pr_number, pr.baseRefName, expected_base)
     if pr.isDraft:
         raise ValueError(f"PR #{pr_number} is still a draft; mark it ready for review")
@@ -464,7 +480,7 @@ def probe_ship_pr(
             )
         pr = items[0]
 
-    pr_number = _validate_open_branch_pr(pr, branch=branch, expected_pr=expected_pr)
+    pr_number = _validate_branch_pr(pr, branch=branch, expected_pr=expected_pr)
     remote_head = pr.headRefOid or ""
     if pr.isDraft:
         return None
@@ -593,14 +609,13 @@ def _eval_readiness(
     silent_apps: Sequence[str] = (),
 ) -> PrReadiness:
     pr_head = pr.headRefOid or ""
-    state = pr.state or ""
     merge_state = (pr.mergeStateStatus or "").strip().upper()
 
     pending_reasons: list[str] = []
     checks: list[PrCheck] = []
     blockers: list[str] = []
-    if state != "OPEN":
-        blockers.append(f"PR #{pr.number} state is {state or 'UNKNOWN'}, expected OPEN")
+    if reason := _not_open_reason(pr):
+        blockers.append(reason)
     if pr.isDraft:
         blockers.append(f"PR #{pr.number} is still a draft")
     if pr_head != head:
@@ -640,6 +655,7 @@ def _eval_readiness(
         head_branch=pr.headRefName or "",
         base_branch=pr.baseRefName,
         ready=not reasons and not behind,
+        merged=pr.state == "MERGED",
         needs_update=behind,
         base_sha=pr.baseRefOid or "",
         pending=bool(pending_reasons) and not terminal_pr_issue,

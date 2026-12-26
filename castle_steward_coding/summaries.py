@@ -272,7 +272,9 @@ def check_readiness(state: ShipStateBase, update: dict[str, Any]) -> NodeSummary
     timeout_s = state.require_config().readiness_timeout_seconds
     pending_label = "Checks still pending" if timeout_s <= 0 else "Timed out waiting for checks"
     status = (
-        "Ready (behind base)"
+        "Already merged"
+        if readiness.merged
+        else "Ready (behind base)"
         if readiness.needs_update
         else "Ready"
         if readiness.ready
@@ -280,8 +282,9 @@ def check_readiness(state: ShipStateBase, update: dict[str, Any]) -> NodeSummary
         if readiness.pending
         else "Not ready"
     )
-    settled = readiness.ready and not readiness.pending
-    open_comments = len(state.open_pr_comments(update["pr_comments"]))
+    settled = readiness.merged or (readiness.ready and not readiness.pending)
+    # A merged PR skips the comment fetch.
+    open_comments = len(state.open_pr_comments(update.get("pr_comments", ())))
     return _pr_summary(
         pr.url,
         f"PR #{readiness.pr_number}",

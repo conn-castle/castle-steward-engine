@@ -113,6 +113,8 @@ def test_readiness_and_shipped_pr_validation(
     gh.write(base_pr)
     v = verify_shipped_pr(repo, expected_head=sha, expected_pr=11)
     assert (v.number, v.head, v.url) == (11, sha, base_pr["url"])
+    gh.update(state="MERGED")
+    assert verify_shipped_pr(repo, expected_head=sha, expected_pr=11) == v
 
 
 def test_local_git_errors(tmp_path: Path) -> None:
@@ -133,6 +135,7 @@ def test_local_git_errors(tmp_path: Path) -> None:
         ({"baseRefName": "dev"}, "targets 'dev'.*expected base_branch 'main'"),
         ({"isDraft": True}, "draft"),
         ({"state": "CLOSED"}, "expected OPEN"),
+        ({"state": "MERGED", "headRefOid": "0" * 40}, "already merged at 0000"),
         ({"headRefOid": "0" * 40}, "does not match expected commit"),
         ({"headRefName": "other-branch"}, "does not match checked-out branch"),
         ({"number": 99}, "pull request not found"),
