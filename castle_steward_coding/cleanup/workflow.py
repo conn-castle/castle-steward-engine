@@ -65,7 +65,8 @@ def _child_jobs(state: CleanupState) -> list[ChildJob]:
     return [
         ChildJob(
             workflow=workflows.CODE_AND_SHIP_WORKFLOW.name,
-            input={**inputs, "task": prompts.child_task(item)},
+            # The dashboard shows the task's first line as the job title.
+            input={**inputs, "task": f"{item.title}\n\n{item.task}"},
         )
         for item in state.require_plan().items
     ]

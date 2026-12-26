@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from itertools import combinations, product
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Self
 
 from pydantic import (
@@ -12,7 +11,6 @@ from pydantic import (
     Field,
     StrictBool,
     ValidationInfo,
-    field_validator,
     model_validator,
 )
 
@@ -55,20 +53,8 @@ class CleanupItem(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    title: NonBlankStr = Field(description="Short title.")
-    task: NonBlankStr = Field(description="What the task should achieve, in a few sentences.")
-    paths: tuple[NonBlankStr, ...] = Field(
-        min_length=1,
-        description="Files or directories the task may change, relative to the root (no globs).",
-    )
-
-    @field_validator("paths")
-    @classmethod
-    def _require_repo_relative(cls, paths: tuple[str, ...]) -> tuple[str, ...]:
-        for path in map(PurePosixPath, paths):
-            if path.is_absolute() or ".." in path.parts:
-                raise ValueError(f"paths must be repository-relative without '..', got '{path}'")
-        return paths
+    title: NonBlankStr = Field(description="Short name for the change.")
+    task: NonBlankStr = Field(description="What is wrong and what the result should be.")
 
 
 class CleanupPlan(BaseModel):
@@ -82,17 +68,10 @@ class CleanupPlan(BaseModel):
     )
 
     @model_validator(mode="after")
-    def _check_items(self, info: ValidationInfo) -> Self:
+    def _limit_items(self, info: ValidationInfo) -> Self:
         limit = _validate_ctx(info, _PlanContext).max_items
         if limit is not None and len(self.items) > limit:
             raise ValueError(f"This phase allows at most {limit} item, got {len(self.items)}")
-        for first, second in combinations(self.items, 2):
-            for a, b in product(map(PurePosixPath, first.paths), map(PurePosixPath, second.paths)):
-                if a.is_relative_to(b) or b.is_relative_to(a):
-                    raise ValueError(
-                        f"Items {first.title!r} and {second.title!r} have overlapping paths: "
-                        f"'{a}' and '{b}'"
-                    )
         return self
 
 

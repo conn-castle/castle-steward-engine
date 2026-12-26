@@ -1215,13 +1215,6 @@ def test_task_check_override(tmp_path: Path, choice: str, expect_impl: bool) -> 
         assert any(c.expects_check == "commit" for c in al.calls) is expect_impl
 
 
-_BAD_CLEANUP_PATHS = (
-    (["/etc"], ["b"], "repository-relative"),
-    (["src/../b"], ["c"], "repository-relative"),
-    (["src"], ["b", "./src/a.py"], "overlapping paths"),
-)
-
-
 # In a plan, "m" is an item whose job merges a PR and "b" one whose job stops at the task check.
 # Expected waves are the phase initial and the number of merged PRs.
 @pytest.mark.parametrize(
@@ -1280,13 +1273,11 @@ def test_cleanup_phases(
             return
         else:
             index, plan = next(items)
-            dead_code = index == len(plans)
-            rejected = [(["a"], ["b"], "at most 1 item")] if dead_code else _BAD_CLEANUP_PATHS
-            for *paths, error in rejected:
-                bad = [{"title": "t", "task": "t", "paths": p} for p in paths]
-                assert error in ctx.call_tool(tool, {**payload, "items": bad}).text
+            if index == len(plans):  # Dead code
+                bad = [{"title": "t", "task": "t"}] * 2
+                assert "at most 1 item" in ctx.call_tool(tool, {**payload, "items": bad}).text
             names = [f"{kind}{index}" for kind in plan]
-            payload["items"] = [{"title": n, "task": "Simplify", "paths": [n]} for n in names]
+            payload["items"] = [{"title": n, "task": "Simplify"} for n in names]
         result = ctx.call_tool(tool, payload)
         assert not result.is_error, result.text
 
@@ -1343,7 +1334,7 @@ def test_cleanup_phases(
 
 
 def test_cleanup_requires_stats_from_completed_jobs() -> None:
-    item = CleanupItem(title="Trim", task="Trim it", paths=("a",))
+    item = CleanupItem(title="Trim", task="Trim it")
     jid = uuid4()
     abandoned = CleanupOutcome.from_result(item, ChildResult(job_id=jid, phase="abandoned"))
     assert abandoned.phase == "abandoned" and not abandoned.pr_merged

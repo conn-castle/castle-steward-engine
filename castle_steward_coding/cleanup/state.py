@@ -105,7 +105,7 @@ class CleanupState(WorkflowState):
 
     @property
     def task_text(self) -> str:
-        return f"Choose `{self.phase}` cleanup tasks for other agents to do in this repository."
+        return f"Plan `{self.phase}` cleanup tasks for this repository."
 
     @property
     def phase(self) -> CleanupPhase | None:

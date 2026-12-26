@@ -4,7 +4,7 @@
 #   report_path = "/jobs/1f0c/artifacts/interface-audit-w1.md"
 #   update      = False  # True once an earlier audit's report has been copied to report_path
 AUDIT_INTERFACES = """
-Use the `interface-audit` skill{% if update %} with `--update {{ report_path }}`{% endif %} to audit this repository, and save the report to `{{ report_path }}`. Do not change any other files or Git state.
+Use the `interface-audit` skill{% if update %} with `--update {{ report_path }}`{% endif %} to audit this repository, and save the report to `{{ report_path }}`. Do not edit, create, or delete any other files or mutate Git state.
 
 Call `submit_interface_audit`, then confirm with `check_done` before ending your turn.
 """
@@ -14,39 +14,27 @@ Call `submit_interface_audit`, then confirm with `check_done` before ending your
 #   report_path = "/jobs/1f0c/artifacts/interface-audit-w1.md"
 #   unmerged    = (CleanupOutcome(...),)  # earlier tasks that ended without a merged PR
 PLAN_WAVE = """
-Choose cleanup tasks in this repository for other agents to do. Your job is only to plan: do not change any files or Git state. After you submit, each task goes to its own coding agent, and they all work at the same time.
-
 {% if phase == 'interfaces' %}
-Read the interface audit at `{{ report_path }}` and choose which of its findings are worth fixing. In each task, name the finding and give the report path so the coding agent can read it.
+Read the interface audit at `{{ report_path }}` and decide which improvements and bug fixes are worth making. Submit one task for each.
 {% elif phase == 'condense' %}
-Look for code and tests that could be much shorter without changing behavior or losing useful test coverage.
+Find production code and tests in this repository that can be made significantly smaller without changing behavior or losing meaningful test coverage. Submit one task for each opportunity.
 {% elif phase == 'dead_code' %}
-Look for code, tests, styles, and config that nothing uses. Check for indirect uses, such as dynamic imports and external callers. Submit at most one task.
+Find production code, tests, styles, and config in this repository that nothing uses. Check exports, dynamic imports, and external callers before deciding that something is unused. Submit one task to delete all of it.
 {% endif %}
 
-Only choose work that is clearly worth doing. Choosing nothing is fine. Describe what each task should achieve and let the coding agent decide how. No two tasks may change the same files.
+A separate coder implements each task and opens its own pull request. Do not edit, create, or delete any files in the repository or mutate Git state.
+
+- `title` — Short name for the change (e.g., "Merge the two retry helpers").
+- `task` — What is wrong and what the result should be, in a few sentences. Let the coder decide how to implement it.{% if phase == 'interfaces' %} Include the audit report path and row ID.{% endif +%}
+
+Only submit tasks that are clearly worth a pull request. If there are none, submit an empty `items` list.
 {% if unmerged %}
 
-These earlier tasks were not merged. Only choose one again if you change it to fix what went wrong:
-
+Previous tasks that did not merge (do not resubmit one unless your version fixes what went wrong):
 {% for outcome in unmerged %}
 - {{ outcome.item.title }}{% if outcome.task_check_concern %}: {{ outcome.task_check_concern }}{% endif +%}
 {% endfor %}
 {% endif %}
 
 Call `submit_cleanup_plan`, then confirm with `check_done` before ending your turn.
-"""
-
-# The task given to each coding job. The first line is also the job's title in the dashboard.
-# Placeholders:
-#   item = CleanupItem(title="Merge the two retry helpers", task="...", paths=("src/retry.py",))
-CHILD_TASK = """
-{{ item.title }}
-
-{{ item.task }}
-
-Other agents are changing this repository at the same time. To avoid conflicts, keep your changes to these paths where you can:
-{% for path in item.paths %}
-- `{{ path }}`
-{% endfor %}
 """
