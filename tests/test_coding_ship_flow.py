@@ -1474,7 +1474,7 @@ def test_human_approval_verdict_on_blocked_pr_reaches_human(
         return {"decision": "request_human_approval", "reason": "Host is down."}
 
     def resolve(ctx: FakeTurnContext) -> dict[str, Any]:
-        assert "Host is down." in ctx.prompt
+        assert ("Host is down." in ctx.prompt) is (case == "failing_check")
         req = cast(list[str], ctx.active_turn.context["required_comment_ids"])
         return {"responses": [pr_resp(i) for i in req]}
 
