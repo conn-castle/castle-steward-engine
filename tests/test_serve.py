@@ -1151,6 +1151,17 @@ def test_jobs_node_replays_atomic_waves_and_releases_the_runner(
         with pytest.raises(JobStateError, match=str(holder)):
             engine.run(parent)
         assert [e.type for e in engine.events(parent)][-2:] == ["step_started", "job_failed"]
+        append_event = sup.store.append_event
+
+        def reject_steps(job_id: UUID, event_cls: Any, **fields: Any) -> Any:
+            if event_cls is StepEvent:
+                raise OSError("disk full")
+            return append_event(job_id, event_cls, **fields)
+
+        with monkeypatch.context() as patch, pytest.raises(JobStateError, match=str(holder)):
+            patch.setattr(sup.store, "append_event", reject_steps)
+            engine.run(parent)
+        assert str(holder) in (engine.inspect(parent).last_error or "")
         assert {j.job_id for j in sup.list_jobs()} == {holder, parent}
         assert {e.job_id for e in sup.store.list_events_after(after_id=0)} == {holder, parent}
         sup.abandon(holder)
@@ -1191,7 +1202,7 @@ def test_jobs_node_replays_atomic_waves_and_releases_the_runner(
         assert spawned[2:] == [a, parent, c] and sup.inspect(c).phase == Phase.FAILED
         sup.abandon(c)
         sup.poll_once()
-        assert sup.inspect(parent).phase == Phase.COMPLETED and asked == ["ab", "ab", "", "c"]
+        assert sup.inspect(parent).phase == Phase.COMPLETED and asked == ["ab"] * 3 + ["", "c"]
         assert [
             (r.job_id, r.phase, r.workflow_stats and r.workflow_stats["answer"]) for r in received
         ] == [(a, "completed", "A"), (b, "completed", "B"), (c, "abandoned", "")]

@@ -74,7 +74,7 @@ export function JobDetailPane({
   onViewArtifact: (name: string, label: string) => void;
 }) {
   const [dagOpen, setDagOpen] = useState(() => readPreference("stew.dagOpen") === "1");
-  const [childrenOpen, setChildrenOpen] = useState(false);
+  const [childrenOpenFor, setChildrenOpenFor] = useState<string | null>(null);
   const [copyFeedback, setCopyFeedback] = useState<{ jobId: string; message: string } | null>(null);
 
   const dagScrollRef = useRef<HTMLDivElement>(null);
@@ -194,7 +194,8 @@ export function JobDetailPane({
     .sort(
       (a, b) =>
         PHASES_BY_URGENCY.indexOf(a.phase) - PHASES_BY_URGENCY.indexOf(b.phase) ||
-        (a.created_at < b.created_at ? -1 : 1),
+        a.created_at.localeCompare(b.created_at) ||
+        a.job_id.localeCompare(b.job_id),
     );
   const childCounts = new Map<Phase, number>();
   for (const { phase } of childJobs) childCounts.set(phase, (childCounts.get(phase) ?? 0) + 1);
@@ -331,9 +332,10 @@ export function JobDetailPane({
         </div>
         {childJobs.length > 0 && (
           <details
+            key={job.job_id}
             className="tl-details child-jobs"
-            open={childrenOpen}
-            onToggle={(e) => setChildrenOpen(e.currentTarget.open)}
+            open={childrenOpenFor === job.job_id}
+            onToggle={(e) => setChildrenOpenFor(e.currentTarget.open ? job.job_id : null)}
           >
             <summary className="tl-details-summary">
               <span className="tl-group-caret" aria-hidden="true" />

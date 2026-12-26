@@ -842,9 +842,12 @@ def make_jobs_runner(
                     children.append(child)
                 if children:
                     context.store.create_jobs(children)
-            except Exception:
+            except Exception as exc:
                 # Attribute the failure to this node; a successful spawn starts when it wakes.
-                context.emit(StepEvent, type="step_started", node=node.name)
+                try:
+                    context.emit(StepEvent, type="step_started", node=node.name)
+                except Exception as emit_exc:
+                    exc.add_note(f"Failed to append StepEvent: {emit_exc}")
                 raise
         if any(child.ended_at is None for child in children):
             raise GraphDrained(DrainReason.QUEUED)

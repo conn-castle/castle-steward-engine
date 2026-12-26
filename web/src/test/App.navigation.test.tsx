@@ -53,24 +53,32 @@ describe("App navigation and job selection", () => {
 
   it("summarizes child jobs by phase and links parent and children in both directions", async () => {
     const id = (n: number) => `22222222-2222-4222-8222-22222222222${n}`;
-    const child = (n: number, title: string, phase: Phase) =>
-      makeJob(id(n), title, { phase, parent_job_id: id(0), created_at: `2026-01-01T00:00:0${n}Z` });
+    const child = (n: number, title: string, phase: Phase, second = 1, parent = 0) =>
+      makeJob(id(n), title, { phase, parent_job_id: id(parent), created_at: `2026-01-01T00:00:0${second}Z` });
     const parent = makeJob(id(0), "Batch", { phase: "queued", updated_at: "2026-01-02T00:00:00Z" });
-    const children = [child(3, "Third", "failed"), child(2, "Second", "failed"), child(1, "First", "completed")];
-    mockDashboard({ jobs: [...children, parent] });
+    const children = [
+      child(1, "Latest", "failed", 2), child(3, "Third", "failed"), child(2, "Second", "failed"),
+      child(6, "Done", "completed", 0),
+    ];
+    const other = makeJob(id(4), "Other", { phase: "queued" });
+    mockDashboard({ jobs: [...children, parent, other, child(5, "Fifth", "failed", 1, 4)] });
     location.hash = `#job=${id(0)}`;
 
     render(<App />);
-    const summary = await screen.findByText("3 child jobs");
-    expect(summary.textContent).toBe("3 child jobs2 failed1 completed");
+    const summary = await screen.findByText("4 child jobs");
+    expect(summary.textContent).toBe("4 child jobs3 failed1 completed");
     fireEvent.click(summary);
     const links = within(await screen.findByRole("navigation", { name: "Child jobs" })).getAllByRole("link");
-    expect(links.map((a) => a.textContent)).toEqual(["failedSecond", "failedThird", "completedFirst"]);
+    expect(links.map((a) => a.textContent)).toEqual(["failedSecond", "failedThird", "failedLatest", "completedDone"]);
     fireEvent.click(links[0]);
     await screen.findByRole("heading", { name: "Second" });
     expect(screen.queryByRole("navigation", { name: "Child jobs" })).toBeNull();
     fireEvent.click(screen.getByRole("link", { name: "↑ Batch" }));
     await screen.findByRole("heading", { name: "Batch" });
+    expect(document.querySelector<HTMLDetailsElement>(".child-jobs")!.open).toBe(true);
+    location.hash = `#job=${id(4)}`;
+    await screen.findByRole("heading", { name: "Other" });
+    expect(document.querySelector<HTMLDetailsElement>(".child-jobs")!.open).toBe(false);
   });
 
   it("toggles desktop sidebar directly and opens drawer on narrow viewports", async () => {
