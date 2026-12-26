@@ -11,7 +11,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from functools import partial
@@ -29,6 +29,8 @@ from castle_steward_engine import (
     END,
     AgentLayer,
     AgentSpec,
+    ChildJob,
+    ChildResult,
     EngineError,
     Evaluation,
     Graph,
@@ -36,6 +38,7 @@ from castle_steward_engine import (
     JobInfo,
     JobLabel,
     JobStateError,
+    NodeSummary,
     Phase,
     ServeSettings,
     Supervisor,
@@ -43,9 +46,11 @@ from castle_steward_engine import (
     Workflow,
     waits,
 )
+from castle_steward_engine.events import StepEvent
 from castle_steward_engine.serve import build_allowed_hosts, create_app, validate_bind_host
 from castle_steward_engine.status import CheckpointSummary, DesiredState
-from tests.conftest import init_repo
+from castle_steward_engine.testing import SimulatedCrash
+from tests.conftest import DemoInput, DemoState, add_job, init_repo
 
 
 class _DemoInput(BaseModel):
@@ -93,13 +98,9 @@ def _free_port() -> int:
 
 def _sup(path: Path, max_runners: int = 1, **options: Any) -> Supervisor:
     # Keep background polls out of tests that explicitly drive the supervisor.
-    return Supervisor(
-        path,
-        max_runners=max_runners,
-        poll_interval_seconds=60,
-        workflows={"demo": _wait_workflow()},
-        **options,
-    )
+    if "workflows" not in options:
+        options["workflows"] = {"demo": _wait_workflow()}
+    return Supervisor(path, max_runners=max_runners, poll_interval_seconds=60, **options)
 
 
 @pytest.fixture(name="sup")
@@ -875,11 +876,7 @@ def test_get_job_artifact_serves_canonical_and_rejects_unsafe(tmp_path: Path) ->
     secret.write_text("do not leak", encoding="utf-8")
 
     with Supervisor(tmp_path / "st", max_runners=1, poll_interval_seconds=60.0) as sup:
-        job_id = sup.store.create_job(
-            UUID("00000000-0000-4000-8000-000000000042"),
-            workflow="ship",
-            input_json="{}",
-        ).job_id
+        job_id = add_job(sup.store, UUID("00000000-0000-4000-8000-000000000042"), workflow="ship")
         art_dir = sup.store.artifacts_dir(job_id)
         (art_dir / "merge-context-a1.md").write_text("# Context\nok", encoding="utf-8")
         (art_dir / "link.md").symlink_to(secret)
@@ -905,7 +902,7 @@ def test_supervisor_other_version_spawning_and_isolation(tmp_path: Path) -> None
     st, spawned = tmp_path / "st", []
 
     def _mk(s: Store, w: str = "gone", ver: str | None = "1.0.0", inp: str = "{}") -> UUID:
-        return s.create_job(uuid4(), workflow=w, input_json=inp, engine_version=ver).job_id
+        return add_job(s, workflow=w, input_json=inp, engine_version=ver)
 
     def _spawn(job_id: UUID) -> _FakeHandle:
         spawned.append(job_id)
@@ -915,9 +912,11 @@ def test_supervisor_other_version_spawning_and_isolation(tmp_path: Path) -> None
         open_j = _mk(store, "demo", "2.0.0", '{"name":"a"}')
         other_ver = _mk(store)
 
-    with _sup(
-        st, max_runners=16, spawner=_spawn, installed_version="2.0.0", install_root=tmp_path / "i"
-    ) as sup:
+    options = {"installed_version": "2.0.0", "install_root": tmp_path / "i"}
+    with (
+        _sup(st, max_runners=16, spawner=_spawn, **options) as sup,
+        sup._poll_lock,  # Only the explicit `_try_spawn` calls may spawn.
+    ):
         assert set(spawned) == {open_j, other_ver}
 
         w_json = waits.QuestionsWait(questions=(waits.Question(prompt="Q?"),)).model_dump_json()
@@ -1079,9 +1078,7 @@ def test_stopping_runner_does_not_mask_wakeup_on_another_key(tmp_path: Path) -> 
 
     store = Store(tmp_path)
     try:
-        a, b, c = [
-            store.create_job(uuid4(), workflow="demo", input_json="{}").job_id for _ in range(3)
-        ]
+        a, b, c = [add_job(store) for _ in range(3)]
         with store.job_lock(a):
             assert store.start_queue_turn(a, "a", "one")
             assert store.start_queue_turn(b, "b", "two")
@@ -1093,6 +1090,135 @@ def test_stopping_runner_does_not_mask_wakeup_on_another_key(tmp_path: Path) -> 
             assert store.start_queue_turn(c, "c", "two")
     finally:
         store.close()
+
+
+def test_jobs_node_replays_atomic_waves_and_releases_the_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[str] = []
+    received: list[ChildResult] = []
+    spawned: list[UUID] = []
+    broken = {"a", "c"}
+
+    def ask(state: DemoState) -> list[ChildJob]:
+        wave = state.input.items[state.iteration]
+        asked.append(wave)
+        return [ChildJob(workflow="demo", input=_DemoInput(name=name)) for name in wave]
+
+    def then(state: DemoState, results: Sequence[ChildResult]) -> dict[str, int]:
+        received.extend(results)
+        return {"iteration": state.iteration + 1}
+
+    def work(state: _DemoState, _job: JobInfo) -> dict[str, str]:
+        name = state.input.name
+        if name in broken:
+            broken.remove(name)
+            raise SimulatedCrash
+        return {"answer": name.upper()}
+
+    def spawn(job_id: UUID) -> _FakeHandle:
+        spawned.append(job_id)
+        try:
+            engine.run(job_id)
+        except SimulatedCrash:
+            return _FakeHandle(1)
+        return _FakeHandle(0)
+
+    batch: Graph[DemoState] = Graph()
+    batch.jobs(
+        "spawn", ask=ask, then=then, summary=lambda _, r: NodeSummary(summary=f"{len(r)} ended")
+    ).entry("spawn").branch(
+        "spawn",
+        lambda s: "more" if s.iteration < len(s.input.items) else "done",
+        {"more": "spawn", "done": END},
+    )
+    demo: Graph[_DemoState] = Graph()
+    demo.step("work", work).entry("work").edge("work", END)
+
+    def label(i: _DemoInput) -> JobLabel:
+        return JobLabel(group="grp", title=i.name, lock_path=f"/{i.name}")
+
+    workflows = {
+        "batch": Workflow("batch", DemoInput, DemoState, batch),
+        "demo": Workflow("demo", _DemoInput, _DemoState, demo, label=label, stats=lambda s: s),
+    }
+    sup = _sup(tmp_path, workflows=workflows, spawner=spawn, installed_version="1.0.0")
+    engine = sup.engine
+    try:
+        # A conflict on the second child must roll back the first child and its event.
+        holder = engine.start("demo", {"name": "b"}).job_id
+        parent = engine.start("batch", {"items": ["ab", "", "c"]}).job_id
+        with pytest.raises(JobStateError, match=str(holder)):
+            engine.run(parent)
+        assert [e.type for e in engine.events(parent)][-2:] == ["step_started", "job_failed"]
+        append_event = sup.store.append_event
+
+        def reject_steps(job_id: UUID, event_cls: Any, **fields: Any) -> Any:
+            if event_cls is StepEvent:
+                raise OSError("disk full")
+            return append_event(job_id, event_cls, **fields)
+
+        with monkeypatch.context() as patch, pytest.raises(JobStateError, match=str(holder)):
+            patch.setattr(sup.store, "append_event", reject_steps)
+            engine.run(parent)
+        assert str(holder) in (engine.inspect(parent).last_error or "")
+        assert {j.job_id for j in sup.list_jobs()} == {holder, parent}
+        assert {e.job_id for e in sup.store.list_events_after(after_id=0)} == {holder, parent}
+        sup.abandon(holder)
+
+        create_jobs = sup.store.create_jobs
+
+        def crash_after_commit(jobs: Any) -> None:
+            create_jobs(jobs)
+            raise SimulatedCrash
+
+        with monkeypatch.context() as patch, pytest.raises(SimulatedCrash):
+            patch.setattr(sup.store, "create_jobs", crash_after_commit)
+            engine.run(parent)
+        asleep = engine.run(parent)
+        assert (asleep.phase, asleep.next_nodes) == (Phase.QUEUED, ["spawn"])
+        assert [e.type for e in engine.events(parent)][-2:] == ["job_started", "job_queued"]
+        children = [j for j in sup.list_jobs() if j.parent_job_id == parent]
+        first, second = sorted(children, key=lambda j: j.title or "")
+        assert (first.title, second.title) == ("a", "b")
+        a, b = first.job_id, second.job_id
+        for child in (a, b):
+            assert [e.type for e in engine.events(child)] == ["job_created"]
+            assert sup.store.get_job(child).engine_version == "1.0.0"
+
+        assert sup.pause(parent).phase == Phase.PAUSED
+        sup.poll_once()  # Child a can run even while the parent is paused.
+        assert spawned == [a]
+        assert sup.resume(parent).phase == Phase.QUEUED
+        sup.poll_once()  # Run b.
+        sup.poll_once()  # A failed child still holds the parent.
+        assert spawned == [a, b] and sup.inspect(a).phase == Phase.FAILED
+        assert sup.inspect(b).phase == Phase.COMPLETED
+        sup.resume(a)
+        sup.poll_once()  # Wake the parent, skip the empty wave and spawn c.
+        sup.poll_once()
+        sup.poll_once()
+        c = spawned[-1]
+        assert spawned[2:] == [a, parent, c] and sup.inspect(c).phase == Phase.FAILED
+        sup.abandon(c)
+        sup.poll_once()
+        assert sup.inspect(parent).phase == Phase.COMPLETED and asked == ["ab"] * 3 + ["", "c"]
+        assert [
+            (r.job_id, r.phase, r.workflow_stats and r.workflow_stats["answer"]) for r in received
+        ] == [(a, "completed", "A"), (b, "completed", "B"), (c, "abandoned", "")]
+        steps = [e for e in engine.events(parent) if isinstance(e, StepEvent)]
+        # Both failed spawns are attributed to the node, then each wave starts and completes once.
+        spawn_failures, waves = ["step_started"] * 2, ["step_started", "step_completed"] * 3
+        assert [e.type for e in steps] == spawn_failures + waves
+        assert [e.summary.summary for e in steps if e.summary] == ["2 ended", "0 ended", "1 ended"]
+
+        sup.poll_once()
+        other = sup.create_job("batch", {"items": ["d"]}).job_id
+        assert sup.abandon(other).phase == Phase.ABANDONED
+        sup.poll_once()
+        assert [j.phase for j in sup.list_jobs() if j.parent_job_id == other] == [Phase.COMPLETED]
+    finally:
+        sup.stop()
 
 
 _DISPATCH_URL = "http://127.0.0.1/api/dispatch/"

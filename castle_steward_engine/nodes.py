@@ -1,4 +1,4 @@
-"""Step, wait, and agent node runners plus state-update validation and canonical wait replay."""
+"""Node runners for every node kind plus state-update validation and canonical wait replay."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Annotated, Any, cast
+from uuid import uuid5
 
 from langgraph.errors import GraphDrained, GraphInterrupt
 from langgraph.runtime import Runtime
@@ -37,8 +38,8 @@ from castle_steward_engine.mcp_server import (
     format_validation_error,
 )
 from castle_steward_engine.retry import _current_job
-from castle_steward_engine.status import DrainReason
-from castle_steward_engine.store import SessionRecord
+from castle_steward_engine.status import DesiredState, DrainReason, parse_checkpoint_summary
+from castle_steward_engine.store import JobRecord, SessionRecord
 from castle_steward_engine.turns import (
     ExecutedTurn,
     QuotaWarningState,
@@ -67,8 +68,11 @@ from castle_steward_engine.workflow import (
     WAIT_GATEKEEPER_ROLE,
     AgentLayerInspect,
     AgentNode,
+    ChildResult,
     DispatchOptions,
+    GraphNode,
     JobInfo,
+    JobsNode,
     NodeSummary,
     QuotaSnapshot,
     StepNode,
@@ -809,6 +813,54 @@ def make_wait_runner(
     return _run
 
 
+def _child_result(child: JobRecord) -> ChildResult:
+    raw = child.checkpoint_summary_json
+    return ChildResult(
+        job_id=child.job_id,
+        phase="abandoned" if child.desired_state == DesiredState.ABANDONED else "completed",
+        workflow_stats=parse_checkpoint_summary(raw).workflow_stats if raw is not None else None,
+    )
+
+
+def make_jobs_runner(
+    node: JobsNode, validators: dict[str, TypeAdapter[Any]]
+) -> Callable[[Any, Runtime[RunContext]], dict[str, Any]]:
+    def _run(state: Any, runtime: Runtime[RunContext]) -> dict[str, Any]:
+        _raise_if_draining(runtime)
+        context = runtime.context
+        assert runtime.execution_info is not None
+        task_id = runtime.execution_info.task_id
+        children = context.store.list_child_jobs(context.job_id, task_id)
+        if not children:
+            try:
+                for index, spec in enumerate(node.ask(state)):
+                    job_id = uuid5(context.job_id, f"{task_id}:{index}")
+                    child = context.new_job(job_id, spec.workflow, spec.input)
+                    child.parent_job_id = context.job_id
+                    child.parent_task_id = task_id
+                    child.child_index = index
+                    children.append(child)
+                if children:
+                    context.store.create_jobs(children)
+            except Exception as exc:
+                # Attribute the failure to this node; a successful spawn starts when it wakes.
+                try:
+                    context.emit(StepEvent, type="step_started", node=node.name)
+                except Exception as emit_exc:
+                    exc.add_note(f"Failed to append StepEvent: {emit_exc}")
+                raise
+        if any(child.ended_at is None for child in children):
+            raise GraphDrained(DrainReason.QUEUED)
+        context.emit(StepEvent, type="step_started", node=node.name)
+        results = tuple(_child_result(child) for child in children)
+        update = _validate_state_update(node.name, validators, node.then(state, results))
+        summary = _node_summary(context, node.name, node.summary, state, results)
+        context.emit(StepEvent, type="step_completed", node=node.name, summary=summary)
+        return update
+
+    return _run
+
+
 def make_agent_runner(
     node: AgentNode, validators: dict[str, TypeAdapter[Any]]
 ) -> Callable[[Any, Runtime[RunContext]], dict[str, Any]]:
@@ -834,3 +886,16 @@ def make_agent_runner(
         return _validate_state_update(node.name, validators, update)
 
     return _run
+
+
+def make_node_runner(
+    node: GraphNode, validators: dict[str, TypeAdapter[Any]]
+) -> Callable[[Any, Runtime[RunContext]], dict[str, Any]]:
+    """Build the LangGraph callable for any kind of workflow node."""
+    if isinstance(node, StepNode):
+        return make_step_runner(node, validators)
+    if isinstance(node, WaitNode):
+        return make_wait_runner(node, validators)
+    if isinstance(node, JobsNode):
+        return make_jobs_runner(node, validators)
+    return make_agent_runner(node, validators)

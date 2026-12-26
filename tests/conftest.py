@@ -12,6 +12,7 @@ from collections.abc import Iterator
 from functools import partial
 from pathlib import Path
 from typing import Any
+from uuid import UUID, uuid4
 
 import pytest
 from pydantic import BaseModel, ConfigDict, Field
@@ -27,6 +28,8 @@ from castle_steward_engine import (
     AvailableAgent,
     Role,
 )
+from castle_steward_engine.db import utc_now
+from castle_steward_engine.store import JobRecord, Store
 
 priced_agent = partial(
     AvailableAgent,
@@ -115,6 +118,15 @@ def isolate_git_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GIT_AUTHOR_EMAIL", "test@example.com")
     monkeypatch.setenv("GIT_COMMITTER_NAME", "Test User")
     monkeypatch.setenv("GIT_COMMITTER_EMAIL", "test@example.com")
+
+
+def add_job(store: Store, job_id: UUID | None = None, **fields: Any) -> UUID:
+    """Create a queued job row without a registered workflow."""
+    now = utc_now()
+    row = {"workflow": "demo", "group_name": "grp", "input_json": "{}", **fields}
+    job = JobRecord(job_id=job_id or uuid4(), created_at=now, updated_at=now, **row)
+    store.create_jobs([job])
+    return job.job_id
 
 
 def git(repo: Path, *args: str) -> str:

@@ -66,6 +66,7 @@ from castle_steward_engine.waits import (
     parse_wait,
     validate_wait_reply,
 )
+from tests.conftest import add_job
 
 _PRIOR_REVISION = "49ded16b5c4b"
 _EPOCH_INTRO_REVISION = "b8c9d0e1f2a3"
@@ -204,7 +205,7 @@ def test_breaking_epoch_migration_requires_zero_open_jobs(
 
     store = Store(tmp_path)
     jid = uuid4()
-    store.create_job(jid, workflow="demo", input_json="{}")
+    add_job(store, jid)
     store.close()
 
     monkeypatch.setattr(store_mod, "SCHEMA_EPOCH", SCHEMA_EPOCH + 1)
@@ -299,9 +300,9 @@ def test_store_reads_do_not_block_and_errors_are_typed(tmp_path: Path) -> None:
     store = Store(tmp_path)
     try:
         jid = uuid4()
-        store.create_job(jid, workflow="demo", input_json="{}")
+        add_job(store, jid)
         with pytest.raises(JobStateError, match="already exists"):
-            store.create_job(jid, workflow="demo", input_json="{}")
+            add_job(store, jid)
 
         writer = sqlite3.connect(str(store.db_path), timeout=0.1, isolation_level=None)
         try:
@@ -357,8 +358,8 @@ def test_store_lists_jobs_and_sequences_events(tmp_path: Path) -> None:
     store = Store(tmp_path)
     try:
         j1, j2 = uuid4(), uuid4()
-        store.create_job(j1, workflow="alpha", input_json="{}", group="repo-a", title="first")
-        store.create_job(j2, workflow="beta", input_json="{}", group="repo-b", title="second")
+        add_job(store, j1, workflow="alpha", group_name="repo-a", title="first")
+        add_job(store, j2, workflow="beta", group_name="repo-b", title="second")
         store.record_wait(
             job_id=j1,
             wait_id="w1",
@@ -381,19 +382,19 @@ def test_store_lists_jobs_and_sequences_events(tmp_path: Path) -> None:
         e1 = store.append_event(j1, JobEvent, type="job_started")
         e2 = store.append_event(j2, JobEvent, type="job_completed")
         e3 = store.append_event(j1, JobEvent, type="job_waiting")
-        assert (e1.seq, e2.seq, e3.seq) == (1, 1, 2)
-        assert [row.seq for row in store.list_job_events(j1, after_seq=1)] == [2]
-        assert store.latest_event_id() == 3
-        assert [(row.id, row.job_id, row.seq) for row in store.list_events_after(after_id=1)] == [
-            (2, j2, 1),
-            (3, j1, 2),
+        assert (e1.seq, e2.seq, e3.seq) == (2, 2, 3)
+        assert [row.seq for row in store.list_job_events(j1, after_seq=2)] == [3]
+        assert store.latest_event_id() == 5
+        assert [(row.id, row.job_id, row.seq) for row in store.list_events_after(after_id=3)] == [
+            (4, j2, 2),
+            (5, j1, 3),
         ]
         assert store.event_payloads_for_jobs([], types=("job_started",)) == {}
         assert store.event_payloads_for_jobs([j1], types=()) == {}
         grouped = store.event_payloads_for_jobs(
             [j1, *(uuid4() for _ in range(1000)), j2, j1], types=("job_started", "job_waiting")
         )
-        assert [parse_run_event(raw).seq for raw in grouped[j1]] == [1, 2]
+        assert [parse_run_event(raw).seq for raw in grouped[j1]] == [2, 3]
         assert j2 not in grouped
     finally:
         store.close()
@@ -413,7 +414,7 @@ def test_job_pages_filter_phases_and_scope_aggregates(tmp_path: Path) -> None:
     with closing(Store(tmp_path)) as store:
         ids = {phase: uuid4() for phase in Phase}
         for jid in ids.values():
-            store.create_job(jid, workflow="demo", input_json="{}")
+            add_job(store, jid)
             store.append_event(jid, JobWarningEvent, code="w", message="warn")
         for state, phases in (
             (DesiredState.ABANDONED, (Phase.ABANDONED, Phase.ABANDONING)),
@@ -474,7 +475,7 @@ def test_stats_batches_activity_and_reuses_job_summaries(
         store = engine.store
         ids = [uuid4() for _ in range(10)]
         for index, jid in enumerate(ids):
-            store.create_job(jid, workflow="demo", input_json="{}")
+            add_job(store, jid)
             store.append_event(jid, JobEvent, type="job_started")
             store.append_event(jid, JobEvent, type="job_completed")
             store.mark_ended(jid)
@@ -535,8 +536,8 @@ def test_store_lock_path_exclusivity_and_claim_target_path(tmp_path: Path) -> No
         wt_a, wt_b = tmp_path / "wt-a", tmp_path / "wt-b"
         resolved_a = str(wt_a.resolve())
         j1, j2, j3 = uuid4(), uuid4(), uuid4()
-        store.create_job(j1, workflow="code", input_json="{}", target_path=str(tmp_path))
-        store.create_job(j2, workflow="code", input_json="{}", target_path=str(tmp_path))
+        add_job(store, j1, workflow="code", target_path=str(tmp_path))
+        add_job(store, j2, workflow="code", target_path=str(tmp_path))
 
         store.claim_target_path(j1, wt_a)
         store.claim_target_path(j1, wt_a)
@@ -546,11 +547,11 @@ def test_store_lock_path_exclusivity_and_claim_target_path(tmp_path: Path) -> No
         with pytest.raises(JobStateError, match=str(j1)):
             store.claim_target_path(j2, wt_a)
         with pytest.raises(JobStateError, match=str(j1)):
-            store.create_job(j3, workflow="ship", input_json="{}", lock_path=resolved_a)
+            add_job(store, j3, workflow="ship", lock_path=resolved_a)
 
         store.claim_target_path(j2, wt_b)
         store.mark_ended(j1)
-        store.create_job(j3, workflow="ship", input_json="{}", lock_path=resolved_a)
+        add_job(store, j3, workflow="ship", lock_path=resolved_a)
         assert store.get_job(j3).lock_path == resolved_a
         with pytest.raises(JobStateError, match="already ended"):
             store.claim_target_path(j1, wt_a)
@@ -709,7 +710,7 @@ def test_store_sync_evaluations_persists_typed_scores_idempotently(
     store = Store(tmp_path / "st")
     try:
         jid = uuid4()
-        store.create_job(jid, workflow="ship", input_json="{}")
+        add_job(store, jid, workflow="ship")
         astra = Evaluation(
             kind="pr_retrospective",
             rubric_version=1,
@@ -730,7 +731,7 @@ def test_store_sync_evaluations_persists_typed_scores_idempotently(
         store.sync_evaluations(jid, [astra, neon])
 
         other = uuid4()
-        store.create_job(other, workflow="ship", input_json="{}")
+        add_job(store, other, workflow="ship")
         store.sync_evaluations(other, [neon])
         assert store.list_evaluations([]) == {}
         ratings = store.list_evaluations([jid, *(uuid4() for _ in range(1000)), other, jid])

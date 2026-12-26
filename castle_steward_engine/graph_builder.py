@@ -12,14 +12,9 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Send
 
 from castle_steward_engine.errors import EngineError
-from castle_steward_engine.nodes import (
-    build_field_validators,
-    make_agent_runner,
-    make_step_runner,
-    make_wait_runner,
-)
+from castle_steward_engine.nodes import build_field_validators, make_node_runner
 from castle_steward_engine.turns import RunContext
-from castle_steward_engine.workflow import END, BranchEdge, FanOutEdge, StepNode, WaitNode, Workflow
+from castle_steward_engine.workflow import END, BranchEdge, FanOutEdge, Workflow
 
 
 def _make_branch_router(branch: BranchEdge) -> Callable[[Any], str]:
@@ -61,12 +56,7 @@ def build_state_graph(
 
     for node in graph.nodes.values():
         input_schema = fan_out_inputs.get(node.name)
-        if isinstance(node, StepNode):
-            runner = make_step_runner(node, validators)
-        elif isinstance(node, WaitNode):
-            runner = make_wait_runner(node, validators)
-        else:
-            runner = make_agent_runner(node, validators)
+        runner = make_node_runner(node, validators)
         if input_schema is not None:
             builder.add_node(node.name, cast(Any, runner), input_schema=cast(Any, input_schema))
         else:

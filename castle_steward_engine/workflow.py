@@ -18,6 +18,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    InstanceOf,
     JsonValue,
     StrictBool,
     StrictFloat,
@@ -84,7 +85,7 @@ class JobLabel(BaseModel):
         return str(value) if isinstance(value, Path) else value
 
 
-NodeKind = Literal["step", "agent", "wait"]
+NodeKind = Literal["step", "agent", "wait", "jobs"]
 
 
 class NodeDescription(BaseModel):
@@ -170,6 +171,25 @@ class NodeSummary(BaseModel):
     body: NonBlankStr | None = None  # Prose shown below the headline
     details: DetailSection | None = None
     links: WaitLinks = ()
+
+
+class ChildJob(BaseModel):
+    """One independent job for a `jobs` node to create."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    workflow: NonBlankStr
+    input: dict[str, Any] | InstanceOf[BaseModel]
+
+
+class ChildResult(BaseModel):
+    """How one job created by a `jobs` node ended."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    job_id: UUID
+    phase: Literal["completed", "abandoned"]
+    workflow_stats: dict[str, JsonValue] | None = None
 
 
 class AgentPricing(BaseModel):
@@ -673,6 +693,22 @@ class Graph[S: BaseModel]:
         self._register_node(WaitNode(name=name, ask=ask, then=then))
         return self
 
+    def jobs(
+        self,
+        name: str,
+        *,
+        ask: Callable[[S], Sequence[ChildJob]],
+        then: Callable[[S, Sequence[ChildResult]], Mapping[str, Any]],
+        summary: Callable[[S, Sequence[ChildResult]], NodeSummary | None] | None = None,
+    ) -> Self:
+        """Run independent jobs once per visit and pass results to `then` in `ask` order.
+
+        Failed children block until resumed or abandoned. The `step_completed` event records
+        `summary(state, results)`.
+        """
+        self._register_node(JobsNode(name=name, ask=ask, then=then, summary=summary))
+        return self
+
     def entry(self, name: str) -> Self:
         self.entry_node = name
         return self
@@ -750,6 +786,8 @@ class Graph[S: BaseModel]:
             target = nodes[fo.dst]
             if isinstance(target, StepNode) and target.serialize_by is not None:
                 raise ValueError(f"Serialized step {fo.dst!r} cannot be a fan-out target")
+            if isinstance(target, JobsNode):
+                raise ValueError(f"Jobs node {fo.dst!r} cannot be a fan-out target")
             if fan_out_types.setdefault(fo.dst, fo.item_type) is not fo.item_type:
                 raise ValueError(f"Conflicting fan_out item_type for {fo.dst!r}")
             adjacency[fo.src].add(fo.dst)
@@ -903,6 +941,8 @@ class Workflow:
                 nodes.append(NodeDescription(name=node.name, kind="step"))
             elif isinstance(node, WaitNode):
                 nodes.append(NodeDescription(name=node.name, kind="wait"))
+            elif isinstance(node, JobsNode):
+                nodes.append(NodeDescription(name=node.name, kind="jobs"))
             else:
                 nodes.append(NodeDescription(name=node.name, kind="agent", role=node.role.name))
         return WorkflowDescription(
@@ -987,7 +1027,15 @@ class WaitNode:
     then: Callable[[Any, Any], Mapping[str, Any]]
 
 
-GraphNode = StepNode | AgentNode | WaitNode
+@dataclass(frozen=True)
+class JobsNode:
+    name: str
+    ask: Callable[[Any], Sequence[ChildJob]]
+    then: Callable[[Any, Sequence[ChildResult]], Mapping[str, Any]]
+    summary: Callable[[Any, Sequence[ChildResult]], NodeSummary | None] | None = None
+
+
+GraphNode = StepNode | AgentNode | WaitNode | JobsNode
 
 
 @dataclass(frozen=True)

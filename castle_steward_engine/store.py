@@ -45,7 +45,13 @@ from castle_steward_engine.errors import (
     SchemaVersionError,
     TurnTerminalStatus,
 )
-from castle_steward_engine.events import EventBase, JobFailedEvent, TurnUsage, parse_run_event
+from castle_steward_engine.events import (
+    EventBase,
+    JobCreatedEvent,
+    JobFailedEvent,
+    TurnUsage,
+    parse_run_event,
+)
 from castle_steward_engine.job_dir import (
     DEFAULT_JOB_LOCK_RETRY_ATTEMPTS,
     JobDir,
@@ -117,6 +123,7 @@ class JobRecord(StoreBase, table=True):
             unique=True,
             sqlite_where=text("ended_at IS NULL AND lock_path IS NOT NULL"),
         ),
+        Index("ix_jobs_parent", "parent_job_id", "parent_task_id"),
     )
 
     job_id: UUID = Field(primary_key=True)
@@ -133,6 +140,10 @@ class JobRecord(StoreBase, table=True):
     ended_at: str | None = None
     engine_version: str | None = None
     checkpoint_summary_json: str | None = None
+    # Set together on jobs created by a `jobs` node: its job, its task, and the position in `ask`.
+    parent_job_id: UUID | None = None
+    parent_task_id: str | None = None
+    child_index: int | None = None
 
 
 def validate_job_replyable(job: JobRecord) -> None:
@@ -159,6 +170,16 @@ class EventRecord(StoreBase, table=True):
     ts: str
     type: str
     payload_json: str
+
+
+def _event_record(event: EventBase) -> EventRecord:
+    return EventRecord(
+        job_id=event.job_id,
+        seq=event.seq,
+        ts=event.ts.isoformat(),
+        type=event.type,
+        payload_json=event.model_dump_json(),
+    )
 
 
 class WaitRecord(StoreBase, table=True):
@@ -542,15 +563,15 @@ class Store:
         return self.job_dir.is_running(job_id)
 
     @staticmethod
-    def _commit_job(session: Session, job: JobRecord, *, conflict: str) -> None:
-        """Commit `job`, turning a unique-index violation into `JobStateError`.
+    def _flush_job(session: Session, job: JobRecord, *, conflict: str) -> None:
+        """Flush `job`, turning a unique-index violation into `JobStateError`.
 
         `uq_jobs_active_lock_path` is what enforces checkout exclusivity; this only names the
         active job that holds `job.lock_path`, falling back to `conflict` when none does.
         """
         job_id, lock_path = job.job_id, job.lock_path
         try:
-            session.commit()
+            session.flush()
         except IntegrityError as exc:
             session.rollback()
             if lock_path is not None:
@@ -565,36 +586,40 @@ class Store:
                     conflict = f"Checkout {lock_path} is already locked by active job {holder}"
             raise JobStateError(conflict) from exc
 
-    def create_job(
-        self,
-        job_id: UUID,
-        *,
-        workflow: str,
-        input_json: str,
-        group: str = "",
-        title: str | None = None,
-        target_path: str | None = None,
-        lock_path: str | None = None,
-        engine_version: str | None = None,
-    ) -> JobRecord:
-        now = utc_now()
-        job = JobRecord(
-            job_id=job_id,
-            workflow=workflow,
-            group_name=group,
-            title=title,
-            target_path=target_path,
-            lock_path=lock_path,
-            input_json=input_json,
-            desired_state=DesiredState.ACTIVE,
-            created_at=now,
-            updated_at=now,
-            engine_version=engine_version,
-        )
+    def create_jobs(self, jobs: Sequence[JobRecord]) -> None:
+        """Insert every job and its `job_created` event in one transaction."""
         with self._write_session() as session:
-            session.add(job)
-            self._commit_job(session, job, conflict=f"Job {job_id} already exists")
-        return job
+            for job in jobs:
+                created = JobCreatedEvent(
+                    seq=1,
+                    ts=datetime.now(UTC),
+                    job_id=job.job_id,
+                    workflow=job.workflow,
+                    group=job.group_name,
+                    title=job.title,
+                )
+                session.add_all((job, _event_record(created)))
+                self._flush_job(
+                    session, job, conflict=f"Job {job.job_id} already exists or shares a lock path"
+                )
+            session.commit()
+
+    def list_child_jobs(self, job_id: UUID, task_id: str) -> list[JobRecord]:
+        """Return one task's children in request order."""
+        stmt = (
+            select(JobRecord)
+            .where(JobRecord.parent_job_id == job_id, JobRecord.parent_task_id == task_id)
+            .order_by(col(JobRecord.child_index))
+        )
+        with self._read_session() as session:
+            return list(session.exec(stmt))
+
+    def has_open_child_jobs(self, job_id: UUID) -> bool:
+        children = select(JobRecord.job_id).where(
+            JobRecord.parent_job_id == job_id, col(JobRecord.ended_at).is_(None)
+        )
+        with self._read_session() as session:
+            return session.exec(select(children.exists())).one()
 
     def save_checkpoint_summary(self, job_id: UUID, summary: CheckpointSummary) -> None:
         """Persist the runner-owned `CheckpointSummary` for `job_id`."""
@@ -704,9 +729,10 @@ class Store:
             job.target_path = resolved
             job.lock_path = resolved
             job.updated_at = utc_now()
-            self._commit_job(
+            self._flush_job(
                 session, job, conflict=f"Checkout {resolved} is already locked by another job"
             )
+            session.commit()
 
     def get_job(self, job_id: UUID) -> JobRecord:
         with self._read_session() as session:
@@ -879,6 +905,7 @@ class Store:
                     workflow=row.workflow,
                     group=row.group_name,
                     title=row.title,
+                    parent_job_id=row.parent_job_id,
                     phase=derived,
                     desired_state=row.desired_state,
                     last_error=row.last_error,
@@ -977,15 +1004,7 @@ class Store:
             ).one()
             seq = int(latest or 0) + 1
             event = event_cls(seq=seq, ts=datetime.now(UTC), job_id=job_id, **fields)
-            session.add(
-                EventRecord(
-                    job_id=job_id,
-                    seq=seq,
-                    ts=event.ts.isoformat(),
-                    type=event.type,
-                    payload_json=event.model_dump_json(),
-                )
-            )
+            session.add(_event_record(event))
             session.commit()
         return event
 

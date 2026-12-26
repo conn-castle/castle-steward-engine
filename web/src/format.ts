@@ -18,6 +18,10 @@ export const PAUSABLE = new Set(["queued", "running", "waiting"]);
 export const RESUMABLE = new Set(["paused", "failed"]);
 export const NON_ABANDONABLE = new Set(["completed", "abandoned", "abandoning"]);
 export const NEEDS_ATTENTION = new Set<Phase>(["waiting", "failed"]);
+/** Most urgent first, for scanning a batch of child jobs. */
+export const PHASES_BY_URGENCY: Phase[] = [
+  "failed", "waiting", "running", "queued", "pausing", "paused", "abandoning", "abandoned", "completed",
+];
 export const NON_REPLYABLE = new Set<Phase>(["completed", "abandoned", "abandoning", "failed"]);
 
 export const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));

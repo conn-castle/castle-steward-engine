@@ -6,7 +6,7 @@ import logging
 import os
 import shutil
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import cached_property, partial
@@ -16,6 +16,7 @@ from typing import Any, Literal, NoReturn
 from uuid import UUID, uuid4
 
 from langgraph.errors import GraphDrained
+from pydantic import BaseModel
 
 from castle_steward_engine.agent_layer import (
     EXIT_RESERVATION_EXPIRED,
@@ -130,6 +131,7 @@ class RunContext:
     workflow: Workflow
     job_id: UUID
     artifacts_dir: Path
+    new_job: Callable[[UUID, str, BaseModel | dict[str, Any]], JobRecord]
     quota_warning_lock: Lock = field(default_factory=Lock, repr=False, compare=False)
 
     @cached_property

@@ -30,7 +30,7 @@ from castle_steward_engine.review_bridge import ReviewBridge, _Session
 from castle_steward_engine.serve import create_app
 from castle_steward_engine.update import ReleaseInfo, Updater
 from castle_steward_engine.version import SCHEMA_EPOCH
-from tests.conftest import DemoInput, DemoState, LocalReleaseServer, make_test_wheel
+from tests.conftest import DemoInput, DemoState, LocalReleaseServer, add_job, make_test_wheel
 
 
 def _wf() -> Workflow:
@@ -115,7 +115,7 @@ def test_updater_guardrails_reject_cache_review_wake_and_pruner(
     try:
         restarted = threading.Event()
         with _sup(tmp_path, root) as sup:
-            sup.store.create_job(uuid4(), workflow="demo", input_json="{}", engine_version="0.8.0")
+            add_job(sup.store, engine_version="0.8.0")
             bridge = ReviewBridge(sup)
             updater = Updater(
                 install_root=root,

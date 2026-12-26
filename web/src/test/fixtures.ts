@@ -4,6 +4,7 @@ import type { DeviceInfo } from "../view-types";
 export const jobSummaryDefaults = {
   desired_state: "active",
   title: null,
+  parent_job_id: null,
   last_error: null,
   ended_at: null,
   cost_usd: null,
