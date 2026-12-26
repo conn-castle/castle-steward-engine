@@ -214,12 +214,7 @@ def _address_human_review_turn(state: CodeState) -> Turn:
 
 
 def gatekeeper_turn(
-    state: WorkflowState,
-    wait: Wait,
-    caller: AgentSpec,
-    job: JobInfo,
-    *,
-    questions_prompt: Callable[[str, str], str] = prompts.gatekeeper_questions_prompt,
+    state: WorkflowState, wait: Wait, caller: AgentSpec, job: JobInfo, *, cleanup: bool = False
 ) -> Turn:
     """Build a fresh-context gatekeeper turn for an agent-authored wait."""
     workdir = state.workdir
@@ -232,7 +227,7 @@ def gatekeeper_turn(
     )
     return Turn(
         session="gatekeeper",
-        prompt=prompts.gatekeeper_prompt(state, wait, questions_prompt),
+        prompt=prompts.gatekeeper_prompt(state, wait, cleanup=cleanup),
         agent=spec,
         workdir=workdir,
         allowed_skills=(),
@@ -261,28 +256,20 @@ def _add_task_check[S: CodeStateBase](g: Graph[S], *, after: str, confirm_task_c
         then=lambda _s, r: {"task_check": r},
         summary=summaries.task_check,
     )
-    if confirm_task_check:
-        g.wait(
-            "confirm_task_check",
-            ask=coding_waits.ask_task_check,
-            then=coding_waits.on_task_check,
-        )
     g.branch(
         "coordinate",
         lambda s: "check" if s.coordination and s.coordination.difficulty == "high" else "proceed",
         {"check": "check_task", "proceed": after},
     )
-    g.branch(
-        "check_task",
-        lambda s: "proceed" if s.task_check and s.task_check.proceed else "confirm",
-        {"proceed": after, "confirm": "confirm_task_check" if confirm_task_check else END},
-    )
+
+    def route(state: S) -> str:
+        return "proceed" if state.task_check and state.task_check.proceed else "blocked"
+
+    blocked = "confirm_task_check" if confirm_task_check else END
+    g.branch("check_task", route, {"proceed": after, "blocked": blocked})
     if confirm_task_check:
-        g.branch(
-            "confirm_task_check",
-            lambda s: "proceed" if s.task_check and s.task_check.proceed else "stop",
-            {"proceed": after, "stop": END},
-        )
+        g.wait(blocked, ask=coding_waits.ask_task_check, then=coding_waits.on_task_check)
+        g.branch(blocked, route, {"proceed": after, "blocked": END})
 
 
 def add_code_stage[S: CodeStateBase](

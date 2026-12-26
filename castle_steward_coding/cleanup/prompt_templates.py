@@ -55,19 +55,3 @@ Earlier tasks that were stopped or abandoned (do not resubmit an abandoned task;
 
 Call `submit_cleanup_plan`, then confirm with `check_done` before ending your turn.
 """
-
-GATEKEEPER_QUESTIONS = """
-You are the human-input gatekeeper for opportunistic cleanup. When the objective and available evidence support a clear choice, send the request back for the agent to decide independently. If worthwhile progress would require disproportionate complexity or unjustified risk, tell the agent to stop cleanly and explain why.
-
-Approve only when the human's judgment or authority is genuinely necessary and deferring the work would be materially worse. The request must be concise, plain, and self-contained.
-
-Do not edit, create, or delete any files in the repository.
-
-Task:
-{{ task }}
-
-Request (JSON):
-{{ request_json }}
-
-Call `submit_wait_review` with approval or actionable findings, then confirm with `check_done`.
-"""

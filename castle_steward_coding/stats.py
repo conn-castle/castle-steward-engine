@@ -8,7 +8,7 @@ from textwrap import shorten
 from pydantic import BaseModel, ConfigDict, Field
 
 from castle_steward_coding.github import DiffStats
-from castle_steward_coding.models import ReviewEscalationAction
+from castle_steward_coding.models import PullRequest, ReviewEscalationAction
 from castle_steward_coding.routing import Difficulty
 from castle_steward_coding.state import CodeStateBase, ShipState, ShipStateBase, WorkflowState
 from castle_steward_engine import NonBlankStr
@@ -97,38 +97,30 @@ def _pr_comment_counts(state: ShipStateBase) -> PrCommentCounts:
     )
 
 
-def _stop_reason(state: WorkflowState) -> str | None:
-    if isinstance(state, ShipStateBase) and state.pr:
-        attempt = state.pr.current
-        ready = attempt.readiness
-        if not ready or ready.merged or (attempt.merge and attempt.merge.status == "merged"):
+def _stop_reason(state: CodeStateBase | None, pr: PullRequest | None) -> str | None:
+    if pr:
+        ready = pr.current.readiness
+        if not ready or ready.merged or (ready.eligible and not ready.pending):
             return None
-        if ready.pending or not ready.eligible:
-            reason = "CI still pending" if ready.pending else "not ready to merge"
-            detail = shorten("; ".join(ready.reasons), width=240)
-            return f"PR #{state.pr.number} ({ready.url}) left open, {reason}" + (
-                f": {detail}" if detail else ""
-            )
-    elif isinstance(state, CodeStateBase):
-        if state.task_check and not state.task_check.proceed:
-            return f"stopped by task check: {state.task_check.summary}"
-        rev = state.current_revision
-        if rev and rev.review_rounds >= state.review_round_limit():
-            last = state.review_escalations[-1] if state.review_escalations else None
-            if (
-                last
-                and last.revision == state.revision
-                and last.action
-                in (
-                    ReviewEscalationAction.PROCEED,
-                    ReviewEscalationAction.PROCEED_WITH_INSTRUCTIONS,
-                )
-            ):
-                return None
-            findings = state.blocking_findings()
-            if findings:
-                detail = shorten("; ".join(dict.fromkeys(f.text for f in findings)), width=240)
-                return f"local review limit reached with blocking findings: {detail}"
+        reason = "CI still pending" if ready.pending else "not ready to merge"
+        if ready.reasons:
+            reason += ": " + shorten("; ".join(ready.reasons), width=240)
+        return f"PR #{pr.number} ({ready.url}) left open, {reason}"
+    if state is None:
+        return None
+    if state.task_check and not state.task_check.proceed:
+        return f"stopped by task check: {state.task_check.summary}"
+    rev = state.current_revision
+    if not rev or rev.review_rounds < state.review_round_limit():
+        return None
+    proceed = (ReviewEscalationAction.PROCEED, ReviewEscalationAction.PROCEED_WITH_INSTRUCTIONS)
+    if any(e.revision == state.revision and e.action in proceed for e in state.review_escalations):
+        return None
+    findings = dict.fromkeys(f.text for f in state.blocking_findings())
+    if findings:
+        return "local review limit reached with blocking findings: " + shorten(
+            "; ".join(findings), width=240
+        )
     return None
 
 
@@ -144,9 +136,10 @@ def coding_stats(state: WorkflowState) -> CodingWorkflowStats:
     simplifier = state.assignment.simplifier if state.assignment else None
     stage1 = state.revisions[0] if state.revisions else None
     pr = ship_state.pr if ship_state is not None else None
+    merged = bool(pr and pr.current.merge and pr.current.merge.status == "merged")
     return CodingWorkflowStats(
         difficulty=difficulty,
-        stop_reason=_stop_reason(state),
+        stop_reason=None if merged else _stop_reason(code_state, pr),
         coder_model=state.assignment.coder.model if state.assignment else None,
         simplifier_model=simplifier.model if simplifier else None,
         stage1_review_rounds=(
@@ -158,7 +151,7 @@ def coding_stats(state: WorkflowState) -> CodingWorkflowStats:
         stage3_fix_rounds=ship_state.pr_fix_rounds if ship_state is not None else 0,
         pr_number=pr.number if pr is not None else None,
         pr_url=pr.url if pr else None,
-        pr_merged=bool(pr and pr.current.merge and pr.current.merge.status == "merged"),
+        pr_merged=merged,
         pr_comments=_pr_comment_counts(ship_state) if ship_state is not None else PrCommentCounts(),
         commit_count=state.commit_count,
         pre_simplify_diff=stage1.pre_simplify_diff if stage1 else None,
