@@ -198,7 +198,7 @@ def require_clean_head(
         if dirty and not caches:
             raise ValueError(
                 f"Worktree {checkout} has uncommitted changes: {', '.join(dirty[:5])}. "
-                "Inspect the changes before resuming review."
+                "Inspect the changes before continuing."
             )
     except GitError as exc:
         raise ValueError(str(exc)) from exc
@@ -489,8 +489,9 @@ def refresh_detached_worktree(
 def remove_detached_worktree(checkout: Path, job: JobInfo, path: Path) -> None:
     """Remove a worktree from `refresh_detached_worktree`, if it still exists."""
     if os.path.lexists(path):
-        _require_own_detached_worktree(path, _primary_repo_root(checkout), job)
-        run_git(checkout, "worktree", "remove", "--force", str(path))
+        repo_root = _primary_repo_root(checkout)
+        _require_own_detached_worktree(path, repo_root, job)
+        run_git(repo_root, "worktree", "remove", "--force", str(path))
 
 
 def _deletable_merged_branch(repo: Path, pr: int) -> str | None:

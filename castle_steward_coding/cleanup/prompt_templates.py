@@ -5,13 +5,13 @@ picks. A session continues only within its own step (e.g., after a human reply).
 """
 
 # Placeholders:
-#   report_path = "/jobs/1f0c/artifacts/interface-audit-w1.md"
-#   update      = False  # True once an earlier audit's report has been copied to report_path
+#   report_path          = "/jobs/1f0c/artifacts/interface-audit-w2.md"
+#   previous_report_path = "/jobs/1f0c/artifacts/interface-audit-w1.md"  # None on the first audit
 AUDIT_INTERFACES = """
 You are the interface auditor, the first agent in a multi-step cleanup workflow. Your sole job is to audit this repository with the `interface-audit` skill and save the report to `{{ report_path }}`. Next, a planner reads your report and turns the findings worth fixing into coding tasks. Do not edit, create, or delete any other files or mutate Git state.
-{% if update %}
+{% if previous_report_path %}
 
-An earlier report is already saved there. Run the skill with `--update {{ report_path }}` to refresh it.
+Refresh the previous audit's report by running the skill with `--update {{ previous_report_path }}`, but save the result to `{{ report_path }}` and leave the previous report unchanged.
 {% endif %}
 
 Set `has_candidates` to `false` only if the report has no improvements or bugs worth fixing. The workflow then skips the planner and moves on.

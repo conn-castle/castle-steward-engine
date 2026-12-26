@@ -11,7 +11,7 @@ def audit_interfaces_prompt(state: CleanupState) -> str:
     return _render(
         tpl.AUDIT_INTERFACES,
         report_path=state.report_path,
-        update=bool(state.waves),
+        previous_report_path=state.previous_report_path,
     )
 
 

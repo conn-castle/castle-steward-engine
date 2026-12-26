@@ -46,17 +46,24 @@ def require_session_skills(
     spec: AgentSpec,
     allowed_skills: tuple[str, ...] | None,
     available: Mapping[str, AvailableAgent],
+    *,
+    configurable: bool = True,
 ) -> None:
+    """Require skill scoping. `configurable` is False if the workflow sets `allowed_skills`."""
     if allowed_skills is None:
         return
     avail = available.get(spec.agent)
     if avail is None or not avail.session_skills:
+        alternative = (
+            f"set allowed_skills.{role_name} to null to load all repository skills"
+            if configurable
+            else f"choose a different {role_name}"
+        )
         raise ValueError(
             f"Role {role_name!r} scopes repository skills (allowed_skills={allowed_skills!r}; "
             f"the default () disables them), but agent {spec.agent!r} does not report "
             f"session_skills support (session_skills=False). Upgrade agent-layer to a version "
-            f"supporting per-session skill scoping or set allowed_skills.{role_name} to null "
-            f"to load all repository skills."
+            f"supporting per-session skill scoping or {alternative}."
         )
 
 
@@ -146,7 +153,7 @@ def _uses_codex(state: WorkflowState, config: CodingConfig) -> bool:
 
 
 def _resolve_config(
-    state: WorkflowState, job: JobInfo, *extra_skills: str
+    state: WorkflowState, job: JobInfo
 ) -> tuple[Path, CodingConfig, dict[str, AvailableAgent]]:
     assert isinstance(state.input, models._ConfigInput)
     checkout = git_ops.verify_checkout_root(state.input.checkout)
@@ -159,7 +166,7 @@ def _resolve_config(
         job.claim_target_path(checkout)
         job.sync_worktree_if_unsynced(checkout)
     available = checked_available_agents(
-        checkout, job, config, *extra_skills, uses_codex=_uses_codex(state, config)
+        checkout, job, config, uses_codex=_uses_codex(state, config)
     )
     return checkout, config, available
 
@@ -175,7 +182,13 @@ def _resolve_orchestrator(
     explicit_orchestrator = _explicit_orchestrator(state, config)
     if explicit_orchestrator is not None:
         orchestrator = resolve_agent(explicit_orchestrator, available)
-        require_session_skills(ORCHESTRATOR.name, orchestrator, allowed_skills, available)
+        require_session_skills(
+            ORCHESTRATOR.name,
+            orchestrator,
+            allowed_skills,
+            available,
+            configurable=not extra_skills,
+        )
     else:
         _, orchestrator = routing.select_orchestrator(
             policy=config.routing,

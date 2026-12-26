@@ -31,6 +31,7 @@ from castle_steward_coding.stats import CodingWorkflowStats, coding_stats
 from castle_steward_coding.tools import TaskCheck
 from castle_steward_engine import (
     END,
+    AgentLayerInspect,
     AgentSpec,
     AvailableAgent,
     ChildResult,
@@ -648,16 +649,29 @@ def test_agent_layer_preflight(tmp_path: Path) -> None:
             run_error(eng, "code", job, ValueError, pattern)
         assert not al.calls
 
-    with coding_engine(tmp_path, fake_al()) as eng:
-        run_error(
-            eng,
-            "cleanup",
-            {"checkout": _init_repo(tmp_path)},
-            ValueError,
-            "interface-audit: missing",
-        )
-    with coding_engine(tmp_path, fake_al(project_skills=("interface-audit",))) as eng:
+    with coding_engine(tmp_path, FakeAgentLayer(WORKFLOWS, Mock())) as eng:  # Cannot inspect
         run_error(eng, "cleanup", {"checkout": repo}, ValueError, "cannot share")
+
+
+@pytest.mark.parametrize(
+    ("skill_in_base", "error"),
+    [
+        (False, "cleanup-.* interface-audit: missing"),
+        (True, "or choose a different orchestrator"),
+    ],
+)
+def test_cleanup_checks_agent_layer_in_its_worktree(
+    tmp_path: Path, skill_in_base: bool, error: str
+) -> None:
+    repo, _ = _init_repo_with_origin(tmp_path)
+
+    def inspect(path: Path) -> AgentLayerInspect:
+        return fake_inspect(*(["interface-audit"] if (path != repo) is skill_in_base else []))
+
+    al = FakeAgentLayer(WORKFLOWS, Mock(), inspect=inspect, available_agents=AGENTS_WITHOUT_SKILLS)
+    inputs = {"checkout": repo, "config": {"orchestrator": OPUS_HIGH}}
+    with coding_engine(tmp_path, al) as eng:
+        run_error(eng, "cleanup", inputs, ValueError, error)
 
 
 @pytest.mark.parametrize("ship", [False, True])
@@ -1266,16 +1280,15 @@ def test_cleanup_phases(
             assert _git(ctx.workdir, "rev-parse", "HEAD") == _git(repo, "rev-parse", "main")
             report = Path(str(ctx.active_turn.context["report_path"]))
             payload["has_candidates"] = next(audit_results)
-            assert report not in reports and ("--update" in ctx.prompt) is bool(reports)
-            if reports:
-                assert report.read_text() == "audit"
-            else:
-                assert not report.exists()
-                assert "Write the audit report" in ctx.call_tool(tool, payload).text
+            assert ("--update" in ctx.prompt) is bool(reports)
+            assert all(f"--update {previous}`" in ctx.prompt for previous in reports[-1:])
+            assert "Write the audit report" in ctx.call_tool(tool, payload).text
             reports.append(report)
             report.write_text("audit")
-            for name in ("README.md", "scratch"):
-                (ctx.workdir / name).write_text("left by an agent")
+            scratch = ctx.workdir / "scratch"
+            scratch.write_text("left by an agent")
+            assert "uncommitted changes" in ctx.call_tool(tool, payload).text
+            scratch.unlink()
         elif not any(c.role == "wait_gatekeeper" for c in al.calls):
             ctx.call_tool("request_human_input", {"questions": [{"prompt": "Drop the shim?"}]})
             return
@@ -1286,6 +1299,8 @@ def test_cleanup_phases(
                 assert "at most 1 item" in ctx.call_tool(tool, {**payload, "items": bad}).text
             names = [f"{kind}{index}" for kind in plan]
             payload["items"] = [{"title": n, "task": "Simplify"} for n in names]
+            for name in ("README.md", "scratch"):  # The next audit must not see these
+                (ctx.workdir / name).write_text("left by an agent")
         result = ctx.call_tool(tool, payload)
         assert not result.is_error, result.text
 

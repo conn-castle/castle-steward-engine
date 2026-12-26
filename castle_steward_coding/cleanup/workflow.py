@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import shutil
 from collections.abc import Sequence
 
 from castle_steward_coding import code, models, setup, workflows, worktree
@@ -33,16 +32,20 @@ def _step_start_wave(state: CleanupState, job: JobInfo) -> CleanupStateUpdate:
     if state.setup:
         config = state.setup.config
     else:
-        _, config, _ = setup._resolve_config(state, job, *AUDIT_SKILLS)
-        if not worktree.should_create_worktree(checkout):
+        if not worktree.should_create_worktree(checkout, state.base_branch):
             raise ValueError(
                 f"Parallel cleanup jobs cannot share feature worktree {checkout}. "
                 "Pass the primary checkout instead."
             )
+        _, config, _ = setup._resolve_config(state, job)
     workdir, base_sha = worktree.refresh_detached_worktree(checkout, job, state.base_branch)
     job.sync_worktree_if_unsynced(workdir)
+    # The fetched base can have different skills than the caller's checkout.
+    available = setup.checked_available_agents(
+        workdir, job, config, *AUDIT_SKILLS, uses_codex=setup._uses_codex(state, config)
+    )
     planner = setup._resolve_orchestrator(
-        state, config, job.available_agents(workdir), job.agent_quota(workdir), *AUDIT_SKILLS
+        state, config, available, job.agent_quota(workdir), *AUDIT_SKILLS
     )
     update: CleanupStateUpdate = {
         "setup": models.RunSetup(config=config, orchestrator=planner),
@@ -50,10 +53,8 @@ def _step_start_wave(state: CleanupState, job: JobInfo) -> CleanupStateUpdate:
         "base_sha": base_sha,
     }
     if state.phase is CleanupPhase.INTERFACES:
-        report = job.artifacts_dir / f"interface-audit-w{len(state.waves) + 1}.md"
-        if state.report_path is not None:
-            shutil.copyfile(state.report_path, report)
-        update["report_path"] = report
+        update["previous_report_path"] = state.report_path
+        update["report_path"] = job.artifacts_dir / f"interface-audit-w{len(state.waves) + 1}.md"
     return update
 
 
@@ -98,7 +99,11 @@ def _build_graph() -> Graph[CleanupState]:
             agent=s.require_setup().orchestrator,
             workdir=s.workdir,
             allowed_skills=AUDIT_SKILLS,
-            context={"report_path": str(s.report_path)},
+            context={
+                "report_path": str(s.report_path),
+                "worktree": str(s.workdir),
+                "base_sha": s.base_sha,
+            },
             prompt=prompts.audit_interfaces_prompt(s),
         ),
         then=lambda s, audit: {} if audit.has_candidates else s.finish_wave(),

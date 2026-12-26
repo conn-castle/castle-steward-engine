@@ -15,6 +15,7 @@ from pydantic import (
 )
 
 from castle_steward_coding.tools import STRICT_CONTEXT_CONFIG, _validate_ctx
+from castle_steward_coding.worktree import require_clean_head
 from castle_steward_engine import NonBlankStr, Role
 
 
@@ -22,6 +23,8 @@ class _AuditContext(BaseModel):
     model_config = STRICT_CONTEXT_CONFIG
 
     report_path: NonBlankStr
+    worktree: NonBlankStr
+    base_sha: NonBlankStr
 
 
 class _PlanContext(BaseModel):
@@ -41,10 +44,13 @@ class InterfaceAudit(BaseModel):
     summary: NonBlankStr = Field(description="Short summary of the audit (1-2 sentences).")
 
     @model_validator(mode="after")
-    def _require_report(self, info: ValidationInfo) -> Self:
-        report = Path(_validate_ctx(info, _AuditContext).report_path)
+    def _require_report_only(self, info: ValidationInfo) -> Self:
+        ctx = _validate_ctx(info, _AuditContext)
+        report = Path(ctx.report_path)
         if not report.is_file() or not report.stat().st_size:
             raise ValueError(f"Write the audit report to {report} before submitting")
+        # The planner reads this checkout next, so it must still match the base.
+        require_clean_head(Path(ctx.worktree), ctx.base_sha, allow_python_caches=True)
         return self
 
 

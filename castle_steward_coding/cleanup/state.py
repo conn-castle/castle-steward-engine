@@ -80,6 +80,7 @@ class CleanupStateUpdate(WorkflowStateUpdate, total=False):
 
     worktree: Path
     base_sha: str
+    previous_report_path: Path | None
     report_path: Path
     plan: CleanupPlan | None
     waves: list[CleanupWave]
@@ -91,6 +92,7 @@ class CleanupState(WorkflowState):
     input: CleanupInput
     worktree: Path | None = None  # Detached worktree the audit and planning agents read
     base_sha: NonBlankStr | None = None  # Base commit of the current wave
+    previous_report_path: Path | None = None  # Report the latest interface audit refreshes
     report_path: Path | None = None  # Latest interface audit report
     plan: CleanupPlan | None = None  # Pending jobs for this wave
     waves: AppendList[CleanupWave] = Field(default_factory=list)
