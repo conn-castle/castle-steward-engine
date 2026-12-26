@@ -305,6 +305,7 @@ class Engine:
             has_unanswered_waits=any(not wait.answered for wait in pending_waits),
         )
         return JobStatus(
+            input=json.loads(job.input_json),
             job_id=job_id,
             workflow=job.workflow,
             group=job.group_name,

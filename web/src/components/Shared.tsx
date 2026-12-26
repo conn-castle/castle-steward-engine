@@ -1,7 +1,7 @@
 import { Fragment } from "react";
 import { type CodingWorkflowStats, safeHref } from "../api";
 import { relativeDisplayPath } from "../format";
-import type { ChoiceOption, Question, JobStatus, CodeDiff, HtmlTarget, WaitLink } from "../types";
+import type { ChoiceOption, Question, JobStatus, CodeDiff, HtmlTarget, WaitBadge, WaitLink } from "../types";
 
 export function PrLink({ coding }: { coding: CodingWorkflowStats }) {
   if (coding.pr_url === null && coding.pr_number === null) return null;
@@ -171,6 +171,10 @@ export function WarnIcon() {
       <circle cx={8} cy={11.5} r={0.75} fill="currentColor" stroke="none" />
     </svg>
   );
+}
+
+export function WaitPill({ badge }: { badge: WaitBadge }) {
+  return <span className={`wait-badge tone-${badge.tone}`}>{badge.label}</span>;
 }
 
 export function PhasePill({ phase, count }: { phase: string; count?: number }) {

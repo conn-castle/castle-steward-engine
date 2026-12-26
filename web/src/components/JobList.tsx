@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { formatAge, isPlainLeftClick, jobHash, jobTitle, shortId, SORT_LABELS } from "../format";
-import type { DeviceInfo, GroupTab, JobWithDevice, SortBy } from "../view-types";
-import { PhasePill, StatsIcon, WarnIcon } from "./Shared";
+import type { DeviceInfo, GroupTab, JobWithDevice, OldestWaitMap, SortBy } from "../view-types";
+import { PhasePill, StatsIcon, WaitPill, WarnIcon } from "./Shared";
 
 const SCOPE_HEADINGS: Record<string, string> = {
   attention: "Needs Attention",
@@ -26,7 +26,7 @@ export function JobList({
   onSelectJob,
 }: {
   jobs: JobWithDevice[];
-  waitMap: Map<string, number>;
+  waitMap: OldestWaitMap;
   scope: string;
   groupTab: GroupTab;
   sortBy: SortBy;
@@ -142,8 +142,9 @@ export function JobList({
         ) : (
           jobs.map((job) => {
             const key = `${job._device.id}:${job.job_id}`;
-            const waitTs = waitMap.get(key);
-            const ageIso = waitTs ? new Date(waitTs).toISOString() : job.updated_at;
+            const wait = waitMap.get(key);
+            const badge = job.phase === "waiting" && wait?.badge;
+            const ageIso = wait ? new Date(wait.timestamp).toISOString() : job.updated_at;
             const selected =
               job._device.id === selectedDeviceId && job.job_id === selectedJobId;
             return (
@@ -159,14 +160,14 @@ export function JobList({
               >
                 <div className="row-top">
                   <span className="row-group">{job.group}</span>
-                  <span className={`row-age ${waitTs !== undefined ? "urgent" : ""}`}>
+                  <span className={`row-age ${wait ? "urgent" : ""}`}>
                     {formatAge(ageIso)}
                   </span>
                 </div>
                 <div className="row-title">{jobTitle(job)}</div>
                 <div className="row-meta">
                   <span className="row-meta-left">
-                    <PhasePill phase={job.phase} />
+                    {badge ? <WaitPill badge={badge} /> : <PhasePill phase={job.phase} />}
                     {job.warning_count > 0 && (
                       <span
                         className="warn-pill"

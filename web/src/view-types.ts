@@ -1,4 +1,4 @@
-import type { JobStatus, JobSummary, OpenWait, RunEvent as CurrentEvent, WorkflowDescription } from "./types";
+import type { JobStatus, JobSummary, OpenWait, WaitBadge, RunEvent as CurrentEvent, WorkflowDescription } from "./types";
 
 // Replayed turns can predate the turn index. An absent index does not establish a new round.
 type StoredEvent<T> = T extends { turn_index: number }
@@ -15,6 +15,8 @@ export type ColorMode = "light" | "dark";
 export type SortBy = "updated" | "created" | "wait_age";
 export type GroupTab = "active" | "history";
 export type DeviceStatus = "connecting" | "live" | "reconnecting" | "offline";
+
+export type OldestWaitMap = Map<string, { timestamp: number; badge: WaitBadge | null }>;
 
 export interface DeviceInfo {
   id: string;

@@ -1,5 +1,5 @@
 import type { RunEvent } from "../view-types";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { safeHref } from "../api";
 import {
   buildTimelineItems,
@@ -323,6 +323,10 @@ function summarizeRecordedReply(replyEv: ReplyRecordedEvent, wait: Wait): string
   return r.approved ? "Approved" : "Changes requested";
 }
 
+function inputText(value: unknown): string {
+  return typeof value === "string" && value.length ? value : JSON.stringify(value, null, 2);
+}
+
 function TimelineRow({
   item,
   job,
@@ -439,12 +443,35 @@ function TimelineRow({
   const time = formatClock(ev.ts);
 
   switch (ev.type) {
-    case "job_created":
+    case "job_created": {
+      const created = `Job created · ${ev.workflow} · ${ev.group} · ${time}`;
+      const input = job?.input;
+      if (input === undefined) return <div className="sys-note">{created}</div>;
+      const fields = input !== null && typeof input === "object" && !Array.isArray(input)
+        ? Object.entries(input)
+        : [];
       return (
-        <div className="sys-note">
-          Job created · {ev.workflow} · {ev.group} · {time}
-        </div>
+        <details className="tl-details job-input">
+          <summary className="tl-details-summary">
+            <span className="tl-group-caret" aria-hidden="true" />
+            <strong>Job input</strong>
+            <span className="sys-note">{created}</span>
+          </summary>
+          {fields.length ? (
+            <dl className="tl-details-body">
+              {fields.map(([key, value]) => (
+                <Fragment key={key}>
+                  <dt>{key}</dt>
+                  <dd>{inputText(value)}</dd>
+                </Fragment>
+              ))}
+            </dl>
+          ) : (
+            <div className="tl-details-body">{inputText(input)}</div>
+          )}
+        </details>
       );
+    }
     case "job_warning":
       return (
         <div className="tl-warn-row">

@@ -121,6 +121,7 @@ class JobSummary(BaseModel):
 
 
 class JobStatus(JobSummary):
+    input: JsonValue
     workflow_stats: dict[str, JsonValue] | None = None
     target_path: str | None = None
     diff: CodeDiff | None = None

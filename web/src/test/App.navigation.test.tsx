@@ -6,6 +6,22 @@ import { makeJob, textWait } from "./fixtures";
 import { jsonResponse, mockDashboard } from "./dashboard";
 
 describe("App navigation and job selection", () => {
+  it.each([
+    ["Ready to Merge", "ready"], ["Code Review", "input"], ["Needs Judgment", "input"],
+    ["Task Check", "warning"], ["Blocked", "blocked"], ["waiting", null],
+  ] as const)("shows %s on the waiting row", async (label, tone) => {
+    const wait = { ...textWait("Proceed?"), badge: tone && { label, tone } };
+    const job = makeJob("11111111-1111-4111-8111-111111111111", "Ship", {
+      phase: "waiting",
+      pending_waits: [{ wait, wait_id: "w", node: "ask", opened_at: "2026-01-01T00:00:05Z" }],
+    });
+    mockDashboard({ jobs: [job] });
+    render(<App />);
+    const list = within(screen.getByRole("region", { name: "Job list" }));
+    const pill = await list.findByText(label);
+    expect(pill.classList.contains(tone ? `tone-${tone}` : "phase-pill")).toBe(true);
+  });
+
   it.each<[Phase, Partial<JobStatus>, string[]]>([
     ["failed", { last_error: "runner failed" }, ["Stopped ship"]],
     ["abandoning", { desired_state: "abandoned" }, []],
