@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -28,9 +29,9 @@ _HTTP_STATUS = re.compile(
     r"(?:\bHTTP(?:/[\d.]+)?[ :]+|\breturned error: |\bstatus code: )([45]\d\d)\b",
     re.IGNORECASE,
 )
-# GitHub can return an internal error over HTTP 200. gh api and gh pr use different prefixes.
+_GRAPHQL_PREFIX = re.compile(r"\b(?:GraphQL|gh): ", re.IGNORECASE)
 _GRAPHQL_INTERNAL_ERROR = re.compile(
-    r"\b(?:GraphQL|gh): Something went wrong while executing your query(?:\.| on )"
+    r"Something went wrong while executing your query(?:\.| on )", re.IGNORECASE
 )
 _NETWORK_ERROR = re.compile(
     r"\b(?:could not resolve (?:host(?:name)?|proxy)|no such host|"
@@ -62,13 +63,49 @@ class TransientGitHubError(GitHubError, TransientExternalError):
     """A temporary failure contacting GitHub."""
 
 
-def _is_transient_cli_failure(detail: str) -> bool:
+def _transient_graphql_message(message: str) -> bool:
+    return _GRAPHQL_INTERNAL_ERROR.match(message) is not None or retry.is_rate_limit(message)
+
+
+def _transient_graphql_error(error: object) -> bool:
+    match error:
+        case {"type": str(code)} | {"extensions": {"code": str(code)}}:
+            return code in ("INTERNAL", "INTERNAL_SERVER_ERROR", "RATE_LIMITED")
+        case {"message": str(message)}:
+            return _transient_graphql_message(message)
+        case _:
+            return False
+
+
+def _graphql_retry(stdout: str) -> bool | None:
+    """Inspect errors across gh api graphql --slurp pages, if present."""
+    try:
+        pages = json.loads(stdout)
+    except json.JSONDecodeError:
+        return None
+    found = False
+    for page in pages if isinstance(pages, list) else [pages]:
+        if isinstance(page, dict) and (errors := page.get("errors")):
+            if not isinstance(errors, list) or not all(map(_transient_graphql_error, errors)):
+                return False
+            found = True
+    return True if found else None
+
+
+def _is_transient_cli_failure(detail: str, graphql_stdout: str = "") -> bool:
     # Git and gh report transport failures in their diagnostics, including HTTP status codes.
     if match := _HTTP_STATUS.search(detail):
         return retry.is_transient_http(int(match[1]), rate_limited=retry.is_rate_limit(detail))
+    if graphql_stdout and (decision := _graphql_retry(graphql_stdout)) is not None:
+        return decision
+    # gh pr joins errors with commas. gh api prints one per line. The timeout
+    # explanation contains a comma, so split only after a completed message or path.
+    if prefix := _GRAPHQL_PREFIX.search(detail):
+        messages = re.split(r"(?<=[.)]), |\n", detail[prefix.end() :])
+        if any(_GRAPHQL_INTERNAL_ERROR.match(m) for m in messages):
+            return all(map(_transient_graphql_message, messages))
     return (
         retry.is_rate_limit(detail)
-        or _GRAPHQL_INTERNAL_ERROR.search(detail) is not None
         or detail.lower().endswith((": eof", "\neof"))
         or detail.lower() == "eof"
         or _NETWORK_ERROR.search(detail) is not None
@@ -121,8 +158,11 @@ def run_once(
         error = temporary if external else failure
         raise error(f"{label} timed out in {checkout} after {timeout:g}s") from exc
     if proc.returncode:
-        # A failed check can return JSON on stdout. Only stderr carries transport diagnostics.
-        transient = external and _is_transient_cli_failure(proc.stderr.strip())
+        # Other commands can return unrelated JSON on stdout even on failure.
+        graphql = program == "gh" and args[:1] == ("api",) and "graphql" in args
+        transient = external and _is_transient_cli_failure(
+            proc.stderr.strip(), proc.stdout if graphql else ""
+        )
         if check or transient:
             detail = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
             error = temporary if transient else failure
