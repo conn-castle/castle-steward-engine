@@ -556,10 +556,11 @@ def test_ship_open_pr_syncs_before_inspection_and_mirror_writes(
         (None, {"gh_error": "auth"}, GitHubError, "auth"),
         (99, {"state": "CLOSED"}, ValueError, "expected OPEN"),
         (99, {"state": "MERGED"}, ValueError, "already merged"),
+        (None, {"on_view": {"state": "MERGED", "url": "fork"}}, github.BranchChangedError, "fork"),
         (99, {"headRefName": "other"}, ValueError, "branch"),
         (None, None, ValueError, "detached HEAD"),
     ],
-    ids=["auth", "closed", "merged", "wrong-branch", "detached"],
+    ids=["auth", "closed", "merged", "wrong-repo", "wrong-branch", "detached"],
 )
 def test_ship_setup_fails_before_dispatch(
     tmp_path: Path,
@@ -569,13 +570,13 @@ def test_ship_setup_fails_before_dispatch(
     error: type[Exception],
     pattern: str,
 ) -> None:
-    repo, _, _, inputs = ship_fixture(tmp_path, monkeypatch, 99, **(extra or {}))
+    repo, head, _, inputs = ship_fixture(tmp_path, monkeypatch, 99, **(extra or {}))
     if extra is None:
         _git(repo, "checkout", "--detach", "HEAD")
     al = fake_al(lambda _c: pytest.fail("agent must not run"))
     with coding_engine(tmp_path, al) as eng:
         run_error(eng, "ship", {**inputs, "pr_number": pr}, error, pattern)
-    assert not al.calls
+    assert not al.calls and _git(repo, "rev-parse", "feat/task") == head
 
 
 def test_ship_merge_after_merging_main_and_empty_feedback_summaries(
@@ -847,7 +848,7 @@ def test_pr_decision_rechecks_and_certifies_snapshot(
         monkeypatch,
         55,
         config={"allow_unattended_merge": False, "max_auto_resolutions": 0},
-        checks=[{"name": "mar", "status": "COMPLETED", "conclusion": "FAILURE"}],
+        checks=_CI_FAIL,
         title="Fix header",
     )
     gates = (("request_changes", "g1"), ("request_changes", "g2"), ("merge", "g3"))
@@ -868,9 +869,11 @@ def test_pr_decision_rechecks_and_certifies_snapshot(
             waits.NotePolicy.NONE,
             waits.NotePolicy.NONE,
         ]
+        gh.update(state="CLOSED")
         reply_choice(eng, jid, w1, "wait")
-        w2 = expect_wait(eng.run(jid), "ask_pr_decision")
-        gh.update(checks=[{"name": "mar", "status": "COMPLETED", "conclusion": "SUCCESS"}])
+        w2 = expect_wait(eng.run(jid), "ask_pr_decision", escalation=True)
+        assert "state is CLOSED, expected OPEN" in (w2.wait.context or "")
+        gh.update(state="OPEN", checks=_CI_OK)
         reply_choice(eng, jid, w2, "wait")
         w3 = expect_wait(eng.run(jid), "ask_pr_decision", escalation=False)
         assert isinstance(w3.wait, waits.QuestionsWait)
@@ -883,64 +886,32 @@ def test_pr_decision_rechecks_and_certifies_snapshot(
         assert eng.run(jid).phase == "completed" and gh.read()["state"] == "MERGED"
 
 
-@pytest.mark.parametrize(
-    ("when", "choice"),
-    [
-        ("paused", "wait"),
-        ("paused", "fix"),
-        ("gate", None),
-        ("mismatched", "wait"),
-        ("closed", "wait"),
-    ],
-)
-def test_pr_merged_or_closed_outside_engine(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str, choice: str | None
-) -> None:
+@pytest.mark.parametrize("case", ["merged_at_gate", "wait", "fix", "wrong_head"])
+def test_external_merge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
     _, _, gh, inputs = ship_fixture(tmp_path, monkeypatch, 57, checks=_CI_FAIL)
 
     def gate(_ctx: FakeTurnContext) -> dict[str, Any]:
-        if when == "gate":
+        if case == "merged_at_gate":
             gh.update(state="MERGED")
         return {"decision": "request_human_approval", "reason": "Host is down."}
 
-    al = fake_al(gh=gh, submit_gate_decision=gate)
-    with coding_job(tmp_path, "ship", {**inputs, "pr_number": 57}, al) as (eng, jid):
-        done = eng.run(jid)
-        if choice:
-            wait = expect_wait(done, "ask_pr_decision")
-            moved = {"headRefOid": "0" * 40} if when == "mismatched" else {}
-            gh.update(state="CLOSED" if when == "closed" else "MERGED", **moved)
-            reply_choice(eng, jid, wait, choice)
-            if when == "mismatched":
-                with pytest.raises(github.BranchChangedError, match="Cannot verify PR #57"):
-                    eng.run(jid)
-                return
-            done = eng.run(jid)
-        if when == "closed":
-            blocked = expect_wait(done, "ask_pr_decision", escalation=True)
-            assert "state is CLOSED, expected OPEN" in (blocked.wait.context or "")
+    al = fake_al(submit_gate_decision=gate)
+    with coding_job(tmp_path, "ship", inputs, al) as (eng, jid):
+        if case != "merged_at_gate":
+            wait = expect_wait(eng.run(jid), "ask_pr_decision")
+            gh.update(state="MERGED")
+            reply_choice(eng, jid, wait, "fix" if case == "fix" else "wait")
+        if case == "wrong_head":
+            gh.update(headRefOid="0" * 40)
+            with pytest.raises(github.BranchChangedError, match="Cannot verify PR #57"):
+                eng.run(jid)
             return
+        assert eng.run(jid).phase == "completed" and "merge_attempts" not in gh.read()
         nodes = node_summaries(eng, jid)
-        assert done.phase == "completed" and "merge_attempts" not in gh.read()
         assert nodes["check_readiness"][-1].summary == "**Already merged**"
         assert {"verify_merge", "pr_retrospective", "cleanup"} <= nodes.keys()
-        assert not [c for c in al.calls if c.role == "coder"]
-        assert bool(job_warnings(eng, jid, "pr_fix_skipped")) == (choice == "fix")
-
-
-def test_first_check_rejects_merged_pr_from_another_repository(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repo, head, gh, inputs = ship_fixture(tmp_path, monkeypatch, 58)
-
-    def switch_repository(_workdir: Path | None) -> QuotaSnapshot:
-        """Setup reads quota after recording the PR and before the first readiness check."""
-        gh.update(state="MERGED", url="https://example.test/fork/pr/58")
-        return QuotaSnapshot()
-
-    with coding_engine(tmp_path, fake_al(quota=switch_repository)) as eng:
-        run_error(eng, "ship", inputs, github.BranchChangedError, "recorded as .*/fork/pr/58")
-    assert _git(repo, "rev-parse", "feat/task") == head
+        assert not any(c.role == "coder" for c in al.calls)
+        assert bool(job_warnings(eng, jid, "pr_fix_skipped")) == (case == "fix")
 
 
 def test_pending_timeout_and_new_comment_voids_certification(

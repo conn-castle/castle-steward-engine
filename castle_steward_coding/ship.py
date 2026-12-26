@@ -126,10 +126,9 @@ def _refresh_pr(
                 check_stop=job.check_stop,
                 wait_for_registration=head not in seen_heads,
             )
-        # The first check has no prior snapshot, only the URL recorded at setup or by `ship_pr`.
-        if observed.url != pr.url:
+        if (observed.pr_number, observed.url) != (pr.number, pr.url):
             raise github.BranchChangedError(
-                f"PR #{pr.number} was recorded as {pr.url}, but GitHub returned {observed.url}"
+                f"Expected PR #{pr.number} at {pr.url}, got #{observed.pr_number} at {observed.url}"
             )
         if prior:
             prior.require_same_pr(observed)
@@ -151,14 +150,8 @@ def _step_check_readiness(state: ShipStateBase, job: JobInfo) -> ShipStateUpdate
         pr = models.PullRequest.ship(pr, number=pr.number, head_sha=pr.current.live_head)
     deadline = time.monotonic() + cfg.readiness_timeout_seconds
     updated_pr = _refresh_pr(state, job, pr, deadline=deadline)
-    readiness = updated_pr.current.readiness
-    assert readiness is not None
-    if readiness.merged:
-        # Merged outside the Engine. `_refresh_pr` already verified the PR and its head.
-        merge = github.MergeResult(
-            status="merged", pr_number=readiness.pr_number, head_sha=readiness.head_sha
-        )
-        return {"pr": updated_pr.update_current(merge=merge)}
+    if updated_pr.current.readiness and updated_pr.current.readiness.merged:
+        return {"pr": updated_pr}
     comments = _fetch_pr_comments(state)
     context_ref = _write_artifact(
         checkout,
@@ -184,20 +177,20 @@ def _step_confirm_pr_ready(state: ShipStateBase, job: JobInfo) -> ShipStateUpdat
         live = github.pr_readiness(
             state.workdir, gated.head_sha, pr.number, expected_base=state.base_branch
         )
+        gated.require_same_pr(live)
+        if live.merged:
+            return _merge_blocked(state, pr, live.reasons, recheck=True)
         comments = _fetch_pr_comments(state)
-    gated.require_same_pr(live)
     new_feedback = not frozenset(github.feedback_keys(state.pr_comments)).issuperset(
         github.feedback_keys(comments)
     )
-    newly_blocked = (
-        live.merged or live.head_sha != gated.head_sha or (gated.eligible and not live.eligible)
-    )
+    newly_blocked = live.head_sha != gated.head_sha or (gated.eligible and not live.eligible)
     if newly_blocked or new_feedback:
         reasons = (
             *(live.reasons if not live.eligible else ()),
             *(("PR feedback changed since merge gate",) if new_feedback else ()),
         )
-        return _merge_blocked(state, pr, reasons, comments=comments, recheck=live.merged)
+        return _merge_blocked(state, pr, reasons, comments=comments)
     return {"pr": pr.update_current(readiness=live), "pr_comments": comments}
 
 
@@ -334,11 +327,12 @@ def _route_post_pr_replies(state: ShipStateBase) -> str:
 
 
 def _route_check_readiness(state: ShipStateBase) -> str:
-    if state.require_readiness().merged:
+    readiness = state.require_readiness()
+    if readiness.merged:
         return "merged"
     if state.merge_certified_for_current_snapshot():
         return "merge"
-    if state.require_readiness().pending:
+    if readiness.pending:
         return "wait_ci"
     return "gate"
 

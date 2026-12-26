@@ -269,12 +269,12 @@ def check_readiness(state: ShipStateBase, update: dict[str, Any]) -> NodeSummary
     pr: models.PullRequest = update["pr"]
     readiness = pr.current.readiness
     assert readiness is not None
+    if readiness.merged:
+        return _pr_summary(pr.url, f"PR #{pr.number}", "**Already merged**")
     timeout_s = state.require_config().readiness_timeout_seconds
     pending_label = "Checks still pending" if timeout_s <= 0 else "Timed out waiting for checks"
     status = (
-        "Already merged"
-        if readiness.merged
-        else "Ready (behind base)"
+        "Ready (behind base)"
         if readiness.needs_update
         else "Ready"
         if readiness.ready
@@ -282,9 +282,8 @@ def check_readiness(state: ShipStateBase, update: dict[str, Any]) -> NodeSummary
         if readiness.pending
         else "Not ready"
     )
-    settled = readiness.merged or (readiness.ready and not readiness.pending)
-    # A merged PR skips the comment fetch.
-    open_comments = len(state.open_pr_comments(update.get("pr_comments", ())))
+    settled = readiness.ready and not readiness.pending
+    open_comments = len(state.open_pr_comments(update["pr_comments"]))
     return _pr_summary(
         pr.url,
         f"PR #{readiness.pr_number}",

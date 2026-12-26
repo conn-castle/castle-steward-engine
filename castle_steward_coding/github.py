@@ -281,10 +281,12 @@ def commit_delta(
         return 0, None, ()
 
 
-def _not_open_reason(pr: github_client.PrView) -> str | None:
+def _pr_state_blocker(pr: github_client.PrView, merged_head: str | None = None) -> str | None:
     if pr.state == "OPEN":
         return None
     if pr.state == "MERGED":
+        if merged_head and pr.headRefOid == merged_head:
+            return None
         return f"PR #{pr.number} is already merged at {pr.headRefOid or 'an unknown head'}"
     return f"PR #{pr.number} state is {pr.state or 'UNKNOWN'}, expected OPEN"
 
@@ -299,8 +301,7 @@ def _validate_branch_pr(
     """Require an open PR for `branch`, or one already merged at exactly `merged_head`."""
     if expected_pr is not None and pr.number != expected_pr:
         raise ValueError(f"PR #{pr.number} does not match expected PR #{expected_pr}")
-    shipped = pr.state == "MERGED" and merged_head is not None and pr.headRefOid == merged_head
-    if not shipped and (reason := _not_open_reason(pr)):
+    if reason := _pr_state_blocker(pr, merged_head):
         raise ValueError(reason)
     head_branch = pr.headRefName or ""
     if head_branch != branch:
@@ -614,7 +615,7 @@ def _eval_readiness(
     pending_reasons: list[str] = []
     checks: list[PrCheck] = []
     blockers: list[str] = []
-    if reason := _not_open_reason(pr):
+    if reason := _pr_state_blocker(pr):
         blockers.append(reason)
     if pr.isDraft:
         blockers.append(f"PR #{pr.number} is still a draft")
@@ -1078,7 +1079,7 @@ def merge_readiness(checkout: Path, expected: PrReadiness) -> MergeResult | PrRe
     view = github_client.view_pr(checkout, pr)
     live = _eval_pr_readiness(checkout, view, head)
     expected.require_same_pr(live)
-    if view.state == "MERGED" and live.head_sha == head:
+    if live.merged and live.head_sha == head:
         return MergeResult(
             status="merged", pr_number=pr, head_sha=head, merge_commit_sha=view.merge_commit_sha
         )
