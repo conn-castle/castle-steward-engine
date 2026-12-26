@@ -195,12 +195,14 @@ def _step_confirm_pr_ready(state: ShipStateBase, job: JobInfo) -> ShipStateUpdat
 
 
 def _step_refresh_pr_comments(state: ShipStateBase, job: JobInfo) -> ShipStateUpdate:
-    comments = _fetch_pr_comments(state)
     pr = _refresh_pr(state, job, state.require_pr(), deadline=0, for_repair=True)
-    live = pr.current.repair_readiness
-    if live and live.merged and state.pending_fix():
-        job.warn("pr_fix_skipped", f"Requested fix not applied: PR #{pr.number} is already merged")
-    return {"pr": pr, "pr_comments": comments}
+    if pr.current.repair_readiness and pr.current.repair_readiness.merged:
+        if state.pending_fix():
+            job.warn(
+                "pr_fix_skipped", f"Requested fix not applied: PR #{pr.number} is already merged"
+            )
+        return {"pr": pr}
+    return {"pr": pr, "pr_comments": _fetch_pr_comments(state)}
 
 
 def _step_merge_exact_head(state: ShipStateBase, job: JobInfo) -> ShipStateUpdate:

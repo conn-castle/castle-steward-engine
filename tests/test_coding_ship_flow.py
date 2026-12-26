@@ -886,20 +886,24 @@ def test_pr_decision_rechecks_and_certifies_snapshot(
         assert eng.run(jid).phase == "completed" and gh.read()["state"] == "MERGED"
 
 
-@pytest.mark.parametrize("case", ["merged_at_gate", "wait", "fix", "wrong_head"])
+@pytest.mark.parametrize("case", ["confirm", "auto_repair", "wait", "fix", "wrong_head"])
 def test_external_merge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
     _, _, gh, inputs = ship_fixture(tmp_path, monkeypatch, 57, checks=_CI_FAIL)
+    merged_at_gate = case in ("confirm", "auto_repair")
+    # Fetching comments fails on a thread this long, so a merged PR must never need them.
+    long_thread = gh_thread(gh_tcomment(101, "long"), has_next=True)
 
     def gate(_ctx: FakeTurnContext) -> dict[str, Any]:
-        if case == "merged_at_gate":
-            gh.update(state="MERGED")
-        return {"decision": "request_human_approval", "reason": "Host is down."}
+        if merged_at_gate:
+            gh.update(state="MERGED", review_threads=[long_thread])
+        decision = "request_changes" if case == "auto_repair" else "request_human_approval"
+        return {"decision": decision, "reason": "Host is down."}
 
     al = fake_al(submit_gate_decision=gate)
     with coding_job(tmp_path, "ship", inputs, al) as (eng, jid):
-        if case != "merged_at_gate":
+        if not merged_at_gate:
             wait = expect_wait(eng.run(jid), "ask_pr_decision")
-            gh.update(state="MERGED")
+            gh.update(state="MERGED", review_threads=[long_thread])
             reply_choice(eng, jid, wait, "fix" if case == "fix" else "wait")
         if case == "wrong_head":
             gh.update(headRefOid="0" * 40)
@@ -910,6 +914,7 @@ def test_external_merge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: s
         nodes = node_summaries(eng, jid)
         assert nodes["check_readiness"][-1].summary == "**Already merged**"
         assert {"verify_merge", "pr_retrospective", "cleanup"} <= nodes.keys()
+        assert ("refresh_pr_comments" in nodes) == (case in ("auto_repair", "fix"))
         assert not any(c.role == "coder" for c in al.calls)
         assert bool(job_warnings(eng, jid, "pr_fix_skipped")) == (case == "fix")
 
