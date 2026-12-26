@@ -31,6 +31,7 @@ from castle_steward_engine import (
 AUDIT_SKILLS = ("interface-audit",)
 
 
+# Only child tasks use opportunistic question review. Audit and planning keep the standard gate.
 CLEANUP_WAIT_GATEKEEPER = WaitGatekeeper(ask=partial(code.gatekeeper_turn, cleanup=True))
 CLEANUP_TASK_WORKFLOW = replace(
     workflows.CODE_AND_SHIP_WORKFLOW,

@@ -8,7 +8,7 @@ from textwrap import shorten
 from pydantic import BaseModel, ConfigDict, Field
 
 from castle_steward_coding.github import DiffStats
-from castle_steward_coding.models import PullRequest, ReviewEscalationAction
+from castle_steward_coding.models import PrDecisionAction, ReviewEscalationAction
 from castle_steward_coding.routing import Difficulty
 from castle_steward_coding.state import CodeStateBase, ShipState, ShipStateBase, WorkflowState
 from castle_steward_engine import NonBlankStr
@@ -97,16 +97,23 @@ def _pr_comment_counts(state: ShipStateBase) -> PrCommentCounts:
     )
 
 
-def _stop_reason(state: CodeStateBase | None, pr: PullRequest | None) -> str | None:
-    if pr:
+def _stop_reason(state: WorkflowState) -> str | None:
+    """Project the current blocker at each checkpoint. Cleanup consumes it on completion."""
+    if isinstance(state, ShipStateBase) and state.pr:
+        pr = state.pr
         ready = pr.current.readiness
-        if not ready or ready.merged or (ready.eligible and not ready.pending):
+        if not ready or ready.merged:
             return None
-        reason = "CI still pending" if ready.pending else "not ready to merge"
+        if ready.pending or not ready.eligible:
+            reason = "CI still pending" if ready.pending else "not ready to merge"
+        elif state.pr_decisions and state.pr_decisions[-1].action is PrDecisionAction.STOP:
+            reason = "stopped by human at PR decision"
+        else:
+            return None
         if ready.reasons:
             reason += ": " + shorten("; ".join(ready.reasons), width=240)
         return f"PR #{pr.number} ({ready.url}) left open, {reason}"
-    if state is None:
+    if not isinstance(state, CodeStateBase):
         return None
     if state.task_check and not state.task_check.proceed:
         return f"stopped by task check: {state.task_check.summary}"
@@ -139,7 +146,7 @@ def coding_stats(state: WorkflowState) -> CodingWorkflowStats:
     merged = bool(pr and pr.current.merge and pr.current.merge.status == "merged")
     return CodingWorkflowStats(
         difficulty=difficulty,
-        stop_reason=None if merged else _stop_reason(code_state, pr),
+        stop_reason=None if merged else _stop_reason(state),
         coder_model=state.assignment.coder.model if state.assignment else None,
         simplifier_model=simplifier.model if simplifier else None,
         stage1_review_rounds=(

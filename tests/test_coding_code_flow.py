@@ -25,6 +25,7 @@ from castle_steward_coding import retrospective as coding_retrospective
 from castle_steward_coding import setup as coding_setup
 from castle_steward_coding.cleanup.prompts import plan_wave_prompt
 from castle_steward_coding.cleanup.state import CleanupOutcome, CleanupState, CleanupWave
+from castle_steward_coding.cleanup.summaries import merged_prs
 from castle_steward_coding.cleanup.tools import CleanupItem
 from castle_steward_coding.github import DiffStats, MergeResult
 from castle_steward_coding.models import PrAttempt, PullRequest
@@ -402,7 +403,7 @@ def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
         assert w2.wait.context and "g2" in w2.wait.context
         reply_choice(eng, jid, w2, "stop")
         done = eng.run(jid)
-        assert done.phase == "completed" and (gh is None or gh.read()["state"] == "OPEN")
+        assert done.phase == "completed" and gh.read()["state"] == "OPEN"
         for doc in docs:
             assert (
                 "## Deferred Code Review Findings" in doc
@@ -1194,8 +1195,14 @@ def test_coding_wait_gatekeeper_reviews_questions_and_html_waits(
         if cleanup:
             w = expect_wait(eng.run(jid), "human_code_review", waits.CodeReviewWait)
             eng.reply(jid, w.wait_id, {"approved": True}, version=w.wait.version)
-            reply_choice(eng, jid, expect_wait(eng.run(jid), "ask_pr_decision"), "stop")
-        assert eng.run(jid).phase == "completed"
+            pending = eng.run(jid)
+            assert CodingWorkflowStats.model_validate(pending.workflow_stats).stop_reason is None
+            reply_choice(eng, jid, expect_wait(pending, "ask_pr_decision"), "stop")
+        done = eng.run(jid)
+        assert done.phase == "completed"
+        if cleanup:
+            reason = CodingWorkflowStats.model_validate(done.workflow_stats).stop_reason
+            assert reason and "PR #15 (https://example.test/pr/15) left open" in reason
     first, second = (c.prompt for c in reviews)
     assert ("opportunistic cleanup" in first) is cleanup
     assert "Pick a layout?" in first and "Task:\n" in first
@@ -1284,6 +1291,8 @@ def test_cleanup_task_stops(
     wave = CleanupWave(report_path=tmp_path / "audit.md", outcomes=(outcome,))
     parent = CleanupState.model_validate({"input": {"checkout": repo}, "waves": [wave]})
     assert stats.stop_reason in plan_wave_prompt(parent)
+    if case == "ci":
+        assert (merged_prs([outcome]).body or "").count("PR #7") == 1
 
 
 OPUS_HIGH = {"agent": "claude", "model": "opus", "reasoning_effort": "high"}
