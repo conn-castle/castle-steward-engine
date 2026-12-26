@@ -51,7 +51,9 @@ For commit reviews with changing head SHAs, pass the same nonblank
 `--review-sequence ID` with `--head` and reuse the same state directory across
 rounds. Linked worktrees share marks for unchanged files. Fixed bases keep
 incremental and full reviews separate. With `--merge-base`, marks can carry
-over when the merge base moves. Use a distinct ID for each review sequence.
+over when the merge base moves. To continue a fixed-base full review as a PR
+comparison, add `--review-base` with the original full review base. The viewer
+reuses only matching file versions. Use a distinct ID for each review sequence.
 
 Without a sequence ID, reuse the same comparison scope (and
 `--state-dir`, if set) so unchanged files keep their reviewed checkmarks: update

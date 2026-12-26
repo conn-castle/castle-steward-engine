@@ -295,6 +295,16 @@ describe("WaitDock", () => {
       { alternate: false }, { alternate: true },
     ]);
     cleanup();
+    renderDock({ ...wait, node: "ask_pr_decision", wait: {
+      type: "questions", questions: [{ prompt: "Merge?" }],
+      diff: { ...inc, label: "Since Last Review" },
+    } });
+    expect(screen.queryByText("View Full Diff")).toBeNull();
+    vi.spyOn(window, "open").mockReturnValue(null);
+    fireEvent.click(screen.getByRole("button", { name: "View Since Last Review" }));
+    await screen.findByRole("link", { name: "Open Since Last Review" });
+    expect(JSON.parse(String(fetchMock.mock.calls.at(-1)?.[1]?.body))).toEqual({ alternate: false });
+    cleanup();
     renderDock({ ...wait, wait: { type: "code_review", question: "R1", diff: full } });
     expect(screen.getByRole("button", { name: "Review Full Diff" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: /Since Last Round/ })).toBeNull();

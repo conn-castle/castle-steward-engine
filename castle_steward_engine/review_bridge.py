@@ -108,9 +108,13 @@ def _with_output(message: str, output: str) -> str:
     return f"{message}: {detail}" if (detail := output.strip()) else message
 
 
-def _diff_args(diff: CommitDiff | WorkingTreeDiff | PatchFile) -> list[str]:
+def _diff_args(diff: CodeDiff, *, review_sequence: UUID | None) -> list[str]:
     if isinstance(diff, CommitDiff):
         args = ["--repo", str(diff.repo), f"--base={diff.base}", f"--head={diff.head}"]
+        if review_sequence is not None:
+            args.append(f"--review-sequence={review_sequence}")
+            if diff.review_base is not None:
+                args.append(f"--review-base={diff.review_base}")
         return [*args, "--merge-base"] if diff.merge_base else args
     if isinstance(diff, WorkingTreeDiff):
         return ["--repo", str(diff.repo), f"--base={diff.base}"]
@@ -415,6 +419,8 @@ class ReviewBridge:
         session: _Session,
         version: str | None,
         collect: Callable[[], WaitReply | None],
+        *,
+        marks_only: bool = False,
     ) -> None:
         job_id, wait_id, _ = key
 
@@ -433,7 +439,9 @@ class ReviewBridge:
                     logger.info("Closed review %s/%s ended: %s", job_id, wait_id, exc)
                 elif self._supervisor.is_wait_pending(job_id, wait_id):
                     _close_session(session)
-                    self._report_collect_failure(job_id, wait_id, session.kind, exc)
+                    self._report_collect_failure(
+                        job_id, wait_id, "diff" if marks_only else session.kind, exc
+                    )
                 else:
                     # Answered, ended, or the reply was recorded before a later error.
                     settled = True
@@ -451,15 +459,19 @@ class ReviewBridge:
         self, job_id: UUID, wait_id: str, kind: str, exc: Exception
     ) -> None:
         logger.error("Failed to collect %s review for %s/%s", kind, job_id, wait_id, exc_info=exc)
+        if kind == "diff":
+            message = f"Diff viewer failed ({exc}). Reopen the diff from the dashboard to continue."
+        else:
+            message = (
+                f"{_KIND_LABELS[kind]} review feedback was not recorded ({type(exc).__name__}: "
+                f"{exc}). The wait is still pending. Reopen the review from the dashboard "
+                "and submit again."
+            )
         try:
             self._supervisor.record_warning(
                 job_id,
                 code="review_collect_failed",
-                message=(
-                    f"{_KIND_LABELS[kind]} review feedback was not recorded ({type(exc).__name__}: "
-                    f"{exc}). The wait is still pending. Reopen the review from the dashboard "
-                    "and submit again."
-                ),
+                message=message,
                 details={"wait_id": wait_id},
             )
         except Exception:
@@ -525,12 +537,10 @@ class ReviewBridge:
             "--state-dir",
             str(state_dir),
             "start",
-            *_diff_args(diff),
+            *_diff_args(diff, review_sequence=None if read_only else job_id),
         ]
         if read_only:
             cmd.append("--read-only")
-        elif isinstance(diff, CommitDiff):
-            cmd.append(f"--review-sequence={job_id}")
         if marks_only:
             cmd.append("--marks-only")
         if tailscale:
@@ -630,7 +640,7 @@ class ReviewBridge:
                 }
             )
 
-        self._spawn_watcher(key, session, version, _collect)
+        self._spawn_watcher(key, session, version, _collect, marks_only=marks_only)
         return url
 
     def _launch_html(

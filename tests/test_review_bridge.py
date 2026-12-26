@@ -63,6 +63,7 @@ if 'start' in args:
     assert sequence == ([f'--review-sequence={job}'] if commit and not readonly else [])
     sid = 'sess-alt' if commit else 'sess1'
     if '--marks-only' in args:
+        assert '--review-base=original' in args and '--merge-base' in args
         sid = 'marks'
     if readonly:
         sid = f'ro-{secrets.token_hex(4)}'
@@ -146,7 +147,9 @@ def _workflows(tmp_path: Path) -> dict[str, Workflow]:
         "tx",
         ask=lambda s: waits.QuestionsWait(
             questions=(waits.Question(prompt="Say hi"),),
-            diff=full if s.input.target == "pr" else None,
+            diff=full.model_copy(update={"merge_base": True, "review_base": "original"})
+            if s.input.target == "pr"
+            else None,
         ),
         then=lambda _s, _r: {},
     ).entry("tx").edge("tx", END)
@@ -299,10 +302,12 @@ class TestReviewBridge:
         assert response.status_code == 200 and response.json() == {"url": url}
 
     def test_question_diff_tracks_marks_without_reply(self) -> None:
-        self.start("tx", "pr")
+        jid, _ = self.start("tx", "pr")
         assert self.open_review().json() == {"url": "http://127.0.0.1:19991/marks/"}
-        self.gate.write_text("expired")
+        self.gate.write_text("fail")
         self.wait_closed()
+        (warning,) = [e for e in self.sup.engine.events(jid) if isinstance(e, JobWarningEvent)]
+        assert "Reopen the diff" in warning.message and "submit" not in warning.message
         assert self.client.get(self.job_url).json()["pending_waits"]
 
     def test_questions_have_no_review_or_diff(self) -> None:

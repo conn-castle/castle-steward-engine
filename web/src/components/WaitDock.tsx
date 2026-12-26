@@ -142,23 +142,21 @@ export function WaitDock({
   const alternateHref = openLinks?.alternate ?? null;
   const alternateDiff = w.type !== "html_review" ? (w.alternate_diff ?? null) : null;
   const reviewVerb = w.type === "questions" ? "View" : "Review";
+  const primaryLabel = w.type === "questions" ? w.diff?.label ?? "Diff"
+    : w.type === "code_review" ? w.diff.label : null;
+  const alternateLabel = alternateDiff?.label ?? "Alternate Diff";
   const bothOpen = Boolean(alternateDiff && primaryHref && alternateHref);
   const blocked = blockedLinks[waitKey];
   const blockedEntries = [
     blocked?.primary
       ? {
           href: blocked.primary,
-          label:
-            alternateDiff && w.type !== "html_review" && w.diff?.label
-              ? `Open ${w.diff.label}`
-              : "Open active review",
+          label: primaryLabel && (alternateDiff || w.type === "questions")
+            ? `Open ${primaryLabel}` : "Open active review",
         }
       : null,
     blocked?.alternate && alternateDiff
-      ? {
-          href: blocked.alternate,
-          label: alternateDiff.label ? `Open ${alternateDiff.label}` : "Open alternate review",
-        }
+      ? { href: blocked.alternate, label: `Open ${alternateLabel}` }
       : null,
   ].filter((item): item is { href: string; label: string } => item !== null);
 
@@ -559,11 +557,8 @@ export function WaitDock({
               onClick={() => handleOpenReview(false)}
             >
               <span>
-                {w.type !== "html_review"
-                  ? w.diff?.label
-                    ? `${reviewVerb} ${w.diff.label}`
-                    : "Open Code Review"
-                  : "Open HTML Review"}
+                {primaryLabel ? `${reviewVerb} ${primaryLabel}`
+                  : w.type === "html_review" ? "Open HTML Review" : "Open Code Review"}
               </span>
               <ExtLinkIcon />
             </button>
@@ -575,9 +570,7 @@ export function WaitDock({
                 disabled={submittingWait || openingReview}
                 onClick={() => handleOpenReview(true)}
               >
-                <span>
-                  {alternateDiff.label ? `${reviewVerb} ${alternateDiff.label}` : "Review Alternate Diff"}
-                </span>
+                <span>{reviewVerb} {alternateLabel}</span>
                 <ExtLinkIcon />
               </button>
             )}

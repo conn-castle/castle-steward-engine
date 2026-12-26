@@ -401,14 +401,10 @@ def ask_human_code_review(state: CodeState, git: GitSummary) -> waits.CodeReview
             repo=state.workdir,
             base=diff_base,
             head=head,
-            # Merge-base full diffs share reviewed marks with the PR decision's full diff.
-            merge_base=not has_delta,
             label="Since Last Round" if has_delta else "Full Diff",
         ),
         alternate_diff=(
-            waits.CommitDiff(
-                repo=state.workdir, base=full_base, head=head, merge_base=True, label="Full Diff"
-            )
+            waits.CommitDiff(repo=state.workdir, base=full_base, head=head, label="Full Diff")
             if has_delta
             else None
         ),
@@ -702,12 +698,20 @@ def ask_pr_decision(state: ShipStateBase, git: GitSummary) -> waits.QuestionsWai
     head = readiness.head_sha
     full = (
         waits.CommitDiff(
-            repo=state.workdir, base=git.pr_base, head=head, merge_base=True, label="Full Diff"
+            repo=state.workdir,
+            base=git.pr_base,
+            head=head,
+            merge_base=True,
+            label="Full Diff",
+            review_base=code_state.revisions[0].base_sha
+            if code_state and code_state.revisions
+            else None,
         )
         if git.pr_base
         else None
     )
 
+    delta = _pr_review_delta(state, head)
     prior_approval = state.prior_merge_approval(readiness)
     verdict = attempt.verdict
     if cause is not None:
@@ -732,8 +736,8 @@ def ask_pr_decision(state: ShipStateBase, git: GitSummary) -> waits.QuestionsWai
 
     return waits.QuestionsWait(
         questions=_question(spec.prompt, *spec.options),
-        diff=full,
-        alternate_diff=_pr_review_delta(state, head) if full else None,
+        diff=full or delta,
+        alternate_diff=delta if full else None,
         context="\n\n".join(filter(None, (spec.context, behind_text))),
         links=_pr_links(attempt),
         badge=spec.badge,

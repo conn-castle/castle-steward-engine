@@ -336,14 +336,24 @@ class ReviewPage(unittest.TestCase):
         self.assertEqual(dict(zip(files, progress["reviewed"])), {"a": False, "c": False})
         self.post(delta, "reviewed", {"files": ["0", "1"], "reviewed": True})
 
-        second = self.start("--base", "base", "--head", "HEAD", "--review-sequence", "job", "--marks-only")["url"]
+        self.git("switch", "-c", "upstream", "base")
+        (self.repo / "upstream").write_text("main")
+        self.commit()
+        self.git("switch", "-")
+        self.git("merge", "--no-edit", "upstream")
+        second = self.start("--base", "upstream", "--head", "HEAD", "--review-sequence", "job",
+                            "--merge-base", "--review-base", "base", "--marks-only")["url"]
+        with self.assertRaises(urllib.error.HTTPError) as unknown:
+            self.post(second, "unknown-route", {})
+        with unknown.exception as response:
+            self.assertEqual(response.code, 404)
         for route in ("comment", "delete", "submit"):
             self.assertIn("Only reviewed marks", self.post_error(second, route, {}))
         files, progress = self.page(second)
         self.assertEqual(dict(zip(files, progress["reviewed"])), {"a": False, "b": True, "c": False})
-        self.assertEqual(self.page(open_round("HEAD", sequence="other"))[1]["reviewed"], [False] * 3)
+        self.assertEqual(self.page(open_round("first", sequence="other"))[1]["reviewed"], [False, False])
         self.post(second, "reviewed", {"file": str(list(files).index("b")), "reviewed": False})
-        self.assertEqual(self.page(open_round("HEAD"))[1]["reviewed"], [False] * 3)
+        self.assertEqual(self.page(open_round("first"))[1]["reviewed"], [True, False])
 
     def test_reviewer_progress_is_saved_as_it_is_made_and_returned(self):
         lines = [f"line {number}" for number in range(1, 41)]

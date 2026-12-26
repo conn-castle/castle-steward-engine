@@ -641,7 +641,9 @@ def test_ask_pr_decision_plain_english_summary_and_title(
         body="**Codex (primary)**\n\n### Title",
         location="a.py:9",
     )
-    wc = _ask(repo, pr.update_current(verdict=None), pr_comments=(c,))
+    fixed = PrCommentStatus(comment=make_comment(1), disposition="fixed")
+    wc = _ask(repo, pr.update_current(verdict=None), pr_comments=(c,), pr_comment_responses=[fixed])
+    assert not any(d.label.startswith("Fixed") for d in wc.details)
     body = next(d.body for d in wc.details if d.label == "Open comment (1)")
     assert wc.is_escalation and "https://example.test/t/1" in body and "a.py:9" in body
     assert "Codex" not in body
@@ -691,6 +693,7 @@ def test_pr_decision_after_base_merge(tmp_path: Path, monkeypatch: pytest.Monkey
         card = ship.ask_pr_decision(
             CodeAndShipState(
                 input=CodeInput(checkout=repo, task="Fix"),
+                revisions=(CodeRevision(base_sha=earlier, head_sha=approved_sha),),
                 human_code_reviews=(review,),
                 pr=shipped.update_current(
                     head_sha=head, readiness=snap.model_copy(update={"head_sha": head})
@@ -698,7 +701,7 @@ def test_pr_decision_after_base_merge(tmp_path: Path, monkeypatch: pytest.Monkey
             )
         )
         assert card.diff == waits.CommitDiff(
-            repo=repo, base=m2, head=head, merge_base=True, label="Full Diff"
+            repo=repo, base=m2, head=head, merge_base=True, review_base=earlier, label="Full Diff"
         )
         inc = card.alternate_diff
         assert ((inc.base, inc.head) if inc else None) == expected
@@ -724,9 +727,17 @@ def test_pr_decision_after_base_merge(tmp_path: Path, monkeypatch: pytest.Monkey
     job = CodeAndShipState(
         input=CodeInput(checkout=repo, task="Fix"),
         revisions=(CodeRevision(base_sha=auto_merge_sha, head_sha=new_head),),
+        human_code_reviews=(
+            HumanCodeReview(head_sha=auto_merge_sha, reply=waits.CodeReviewReply(approved=True)),
+        ),
         pr=pr.update_current(readiness=missing),
     )
-    assert ship.ask_pr_decision(job).meta == ("feat/delta-test → missing", new_head[:12])
+    card = ship.ask_pr_decision(job)
+    assert card.alternate_diff is None
+    assert card.diff == waits.CommitDiff(
+        repo=repo, base=auto_merge_sha, head=new_head, label="Since Last Review"
+    )
+    assert card.meta == ("feat/delta-test → missing", new_head[:12])
 
 
 def test_ci_timeout_summarizes_checks_and_blockers(tmp_path: Path) -> None:
@@ -826,7 +837,7 @@ def test_coding_diff_and_human_code_review_diff_scopes(
     b, h1, h2 = tracked, pushed, local
     s1 = _cs(worktree=wt, revisions=(CodeRevision(base_sha=b, head_sha=h1),))
     w1 = code.ask_human_code_review(s1)
-    assert w1.diff == waits.CommitDiff(repo=wt, base=b, head=h1, merge_base=True, label="Full Diff")
+    assert w1.diff == waits.CommitDiff(repo=wt, base=b, head=h1, label="Full Diff")
     assert w1.alternate_diff is None
     prior = HumanCodeReview(head_sha=h1, reply=waits.CodeReviewReply(approved=False, summary="fix"))
     s2 = s1.model_copy(
