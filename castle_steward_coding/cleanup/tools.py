@@ -37,7 +37,9 @@ class InterfaceAudit(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    has_candidates: StrictBool = Field(description="Any improvements or bugs worth fixing?")
+    has_candidates: StrictBool = Field(
+        description="True if the report has improvements or bugs worth fixing."
+    )
     summary: NonBlankStr = Field(description="Short summary of the audit (1-2 sentences).")
 
     @model_validator(mode="after")
@@ -49,15 +51,15 @@ class InterfaceAudit(BaseModel):
 
 
 class CleanupItem(BaseModel):
-    """One `code-and-ship` job to run in the next wave."""
+    """One cleanup task for a coding agent."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    title: NonBlankStr = Field(description="Short title shown on the job.")
-    task: NonBlankStr = Field(description="Short, outcome-first task for the coder.")
+    title: NonBlankStr = Field(description="Short title.")
+    task: NonBlankStr = Field(description="What the task should achieve, in a few sentences.")
     paths: tuple[NonBlankStr, ...] = Field(
         min_length=1,
-        description="All files or directories the job may touch, relative to the root (no globs).",
+        description="Files or directories the task may change, relative to the root (no globs).",
     )
 
     @field_validator("paths")
@@ -70,12 +72,14 @@ class CleanupItem(BaseModel):
 
 
 class CleanupPlan(BaseModel):
-    """Submit the next wave of parallel cleanup jobs, or no items if none are worth their cost."""
+    """Submit cleanup tasks for coding agents, or no items if nothing is worth doing."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     summary: NonBlankStr = Field(description="Short summary of the plan (1-2 sentences).")
-    items: tuple[CleanupItem, ...] = Field(description="Jobs to run in parallel (may be empty).")
+    items: tuple[CleanupItem, ...] = Field(
+        description="Tasks to run at the same time (may be empty)."
+    )
 
     @model_validator(mode="after")
     def _check_items(self, info: ValidationInfo) -> Self:

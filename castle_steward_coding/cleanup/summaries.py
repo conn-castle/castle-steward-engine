@@ -6,7 +6,6 @@ from collections.abc import Sequence
 from typing import Any
 
 from castle_steward_coding import markdown as md
-from castle_steward_coding.cleanup.prompts import format_outcome
 from castle_steward_coding.cleanup.state import CleanupOutcome, CleanupState
 from castle_steward_coding.cleanup.tools import CleanupPlan, InterfaceAudit
 from castle_steward_coding.summaries import _agent, _section, _sha, _summary
@@ -39,8 +38,17 @@ def plan_wave(_state: CleanupState, plan: CleanupPlan) -> NodeSummary:
     )
 
 
+def _outcome(outcome: CleanupOutcome) -> str:
+    pr = f"PR #{outcome.pr_number} " if outcome.pr_number else ""
+    result = "merged" if outcome.pr_merged else "not merged"
+    concern = f": {outcome.task_check_concern}" if outcome.task_check_concern else ""
+    return f"**{outcome.item.title}** — {pr}{result}{concern}"
+
+
 def merged_prs(outcomes: Sequence[CleanupOutcome]) -> NodeSummary:
+    links = (md.http_link(o.pr_url, f"PR #{o.pr_number}") for o in outcomes)
     return _summary(
         f"{md.plural(sum(o.pr_merged for o in outcomes), 'PR')} merged",
-        body=md.bullets(map(format_outcome, outcomes)) or None,
+        body=md.bullets(map(_outcome, outcomes)) or None,
+        links=tuple(filter(None, links)),
     )

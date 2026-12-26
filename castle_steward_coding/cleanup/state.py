@@ -68,8 +68,6 @@ class CleanupWave(BaseModel):
     model_config = _STATE_MODEL_CONFIG
 
     phase: CleanupPhase
-    base_sha: NonBlankStr
-    summary: NonBlankStr  # From the plan, or from the audit if it found no candidates
     outcomes: tuple[CleanupOutcome, ...] = ()
 
     @property
@@ -107,7 +105,7 @@ class CleanupState(WorkflowState):
 
     @property
     def task_text(self) -> str:
-        return f"Plan the next `{self.phase}` wave of cleanup jobs for this repository."
+        return f"Choose `{self.phase}` cleanup tasks for other agents to do in this repository."
 
     @property
     def phase(self) -> CleanupPhase | None:
@@ -129,10 +127,6 @@ class CleanupState(WorkflowState):
             raise RuntimeError("No cleanup plan to run")
         return self.plan
 
-    def finish_wave(
-        self, summary: str, outcomes: tuple[CleanupOutcome, ...] = ()
-    ) -> CleanupStateUpdate:
-        phase = self.phase
-        assert phase is not None and self.base_sha is not None
-        wave = CleanupWave(phase=phase, base_sha=self.base_sha, summary=summary, outcomes=outcomes)
-        return {"waves": [wave], "plan": None}
+    def finish_wave(self, outcomes: tuple[CleanupOutcome, ...] = ()) -> CleanupStateUpdate:
+        assert self.phase is not None
+        return {"waves": [CleanupWave(phase=self.phase, outcomes=outcomes)], "plan": None}

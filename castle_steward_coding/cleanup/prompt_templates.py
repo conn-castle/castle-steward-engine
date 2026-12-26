@@ -1,75 +1,52 @@
 """Jinja2 templates for the cleanup workflow."""
 
+# Placeholders:
+#   report_path = "/jobs/1f0c/artifacts/interface-audit-w1.md"
+#   update      = False  # True once an earlier audit's report has been copied to report_path
 AUDIT_INTERFACES = """
-Use the `interface-audit` skill to audit this repository at `{{ base_sha }}`.
+Use the `interface-audit` skill{% if update %} with `--update {{ report_path }}`{% endif %} to audit this repository, and save the report to `{{ report_path }}`. Do not change any other files or Git state.
 
-{% if update %}
-Run it with `--update {{ report_path }}` to refresh the existing report in place.
-{% else %}
-Run a fresh audit and save the report at `{{ report_path }}`.
-{% endif %}
-
-Do not modify any repository files or Git state. Write only the report at `{{ report_path }}`.
-
-Call `submit_interface_audit` with:
-
-- `has_candidates` — `true` if the report has credible improvement candidates or bugs worth fixing. `false` if it concludes `no-material-improvement` and no bugs remain.
-- `summary` — A short summary of the result.
-
-Then confirm with `check_done` before ending your turn.
+Call `submit_interface_audit`, then confirm with `check_done` before ending your turn.
 """
 
+# Placeholders:
+#   phase       = "interfaces"  # or "condense" or "dead_code"
+#   report_path = "/jobs/1f0c/artifacts/interface-audit-w1.md"
+#   unmerged    = (CleanupOutcome(...),)  # earlier tasks that ended without a merged PR
 PLAN_WAVE = """
-Plan the next wave of parallel `code-and-ship` jobs for this repository at `{{ base_sha }}`. Each item becomes one job that implements, reviews and merges its own pull request. Do not modify any repository files or Git state.
-
-# Goal
+Choose cleanup tasks in this repository for other agents to do. Your job is only to plan: do not change any files or Git state. After you submit, each task goes to its own coding agent, and they all work at the same time.
 
 {% if phase == 'interfaces' %}
-Improve the interfaces between components. Work from the improvement candidates and any bugs in the audit report at `{{ report_path }}`. Point each task to that report path and the relevant row IDs.
+Read the interface audit at `{{ report_path }}` and choose which of its findings are worth fixing. In each task, name the finding and give the report path so the coding agent can read it.
 {% elif phase == 'condense' %}
-Find production code and tests that can be made meaningfully smaller without changing behavior or losing behavioral coverage. Each item should target a clear net reduction in lines of code.
-{% else %}
-Find unused code, tests, styles, and config. Before proposing a deletion, check dynamic entry points, exports, and external callers to verify that nothing uses it. Submit at most one deletion item, or none if only trivial dead lines remain.
+Look for code and tests that could be much shorter without changing behavior or losing useful test coverage.
+{% elif phase == 'dead_code' %}
+Look for code, tests, styles, and config that nothing uses. Check for indirect uses, such as dynamic imports and external callers. Submit at most one task.
 {% endif %}
 
-# Rules
+Only choose work that is clearly worth doing. Choosing nothing is fine. Describe what each task should achieve and let the coding agent decide how. No two tasks may change the same files.
+{% if unmerged %}
 
-- Keep each `task` short and lead with the outcome. Let the coder pick the structure.
-- Include only items that are clearly worth their cost. If there are none, submit an empty list.
-- Separate standalone bug fixes from structural refactors.
-- Keep `paths` strictly disjoint across items, because the jobs run in parallel. Include the callers, shared schemas, and shared tests each item touches. Hold overlapping work for a later wave.
-- Do not propose an item again if a human stopped or abandoned it, unless you re-scope it to address the recorded reason.
-- Use `request_human_input` only for a real architectural tradeoff that would be costly to undo.
-{% if history %}
+These earlier tasks were not merged. Only choose one again if you change it to fix what went wrong:
 
-# Earlier waves
-
-{% for wave in history %}
-- Wave {{ loop.index }} (`{{ wave.phase }}` at `{{ wave.base_sha }}`): {{ wave.summary }}
-{% for outcome in wave.outcomes %}
-  - {{ outcome_line(outcome) }}
-{% endfor %}
+{% for outcome in unmerged %}
+- {{ outcome.item.title }}{% if outcome.task_check_concern %}: {{ outcome.task_check_concern }}{% endif +%}
 {% endfor %}
 {% endif %}
 
-# Finish
-
-Call `submit_cleanup_plan` with a short `summary` and your `items`, then confirm with `check_done` before ending your turn.
+Call `submit_cleanup_plan`, then confirm with `check_done` before ending your turn.
 """
 
+# The task given to each coding job. The first line is also the job's title in the dashboard.
+# Placeholders:
+#   item = CleanupItem(title="Merge the two retry helpers", task="...", paths=("src/retry.py",))
 CHILD_TASK = """
 {{ item.title }}
 
 {{ item.task }}
 
-Planned scope (other cleanup jobs may be changing the rest of the repository in parallel):
+Other agents are changing this repository at the same time. To avoid conflicts, keep your changes to these paths where you can:
 {% for path in item.paths %}
 - `{{ path }}`
 {% endfor %}
-"""
-
-OUTCOME = """
-{{ outcome.item.title }} — {{ 'merged' if outcome.pr_merged else outcome.phase ~ ' without merging' }}
-{%- if outcome.pr_number %} (PR #{{ outcome.pr_number }}{% if outcome.pr_url %}, {{ outcome.pr_url }}{% endif %}){% endif %}
-{%- if outcome.task_check_concern %}. Stopped by the task check: {{ outcome.task_check_concern }}{% endif %}
 """

@@ -103,7 +103,7 @@ def _build_graph() -> Graph[CleanupState]:
             context={"report_path": str(s.report_path)},
             prompt=prompts.audit_interfaces_prompt(s),
         ),
-        then=lambda s, audit: {} if audit.has_candidates else s.finish_wave(audit.summary),
+        then=lambda s, audit: {} if audit.has_candidates else s.finish_wave(),
         summary=summaries.audit_interfaces,
     )
     g.agent(
@@ -118,13 +118,13 @@ def _build_graph() -> Graph[CleanupState]:
             context={"max_items": 1 if s.phase is CleanupPhase.DEAD_CODE else None},
             prompt=prompts.plan_wave_prompt(s),
         ),
-        then=lambda s, plan: {"plan": plan} if plan.items else s.finish_wave(plan.summary),
+        then=lambda s, plan: {"plan": plan} if plan.items else s.finish_wave(),
         summary=summaries.plan_wave,
     )
     g.jobs(
         "run_wave",
         ask=_child_jobs,
-        then=lambda s, results: s.finish_wave(s.require_plan().summary, _outcomes(s, results)),
+        then=lambda s, results: s.finish_wave(_outcomes(s, results)),
         summary=lambda s, results: summaries.merged_prs(_outcomes(s, results)),
     )
     g.step(

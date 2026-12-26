@@ -1257,7 +1257,7 @@ def test_cleanup_phases(
         assert tool is not None
         payload: dict[str, Any] = {"summary": "Reviewed the repository."}
         if tool == "submit_wait_review":
-            assert "cleanup jobs" in ctx.prompt
+            assert "cleanup tasks" in ctx.prompt
             payload = {"approved": True}
         elif tool == "submit_interface_audit":
             assert not _git(ctx.workdir, "status", "--porcelain")
@@ -1323,8 +1323,12 @@ def test_cleanup_phases(
             j.job_id for j in sup.list_jobs() if j.parent_job_id == jid
         }
         last_plan = [c for c in al.calls if c.expects_tool == "submit_cleanup_plan"][-1]
-        for outcome in (o for w in waves[:-1] for o in w.outcomes):
-            assert (outcome.task_check_concern or outcome.item.title) in last_plan.prompt
+        assert all(
+            o.task_check_concern in last_plan.prompt
+            for w in waves[:-1]
+            for o in w.outcomes
+            if o.task_check_concern
+        )
         skills = {c.role: c.allowed_skills for c in al.calls if not c.is_continue}
         assert skills["cleanup_planner"] == ()
         assert skills["interface_auditor"] == ("interface-audit",)
