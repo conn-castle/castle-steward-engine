@@ -87,6 +87,9 @@ class Artifact(BaseModel):
         return self
 
 
+_CommitId = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{40}([0-9a-f]{24})?$")]
+
+
 class CommitDiff(BaseModel):
     """Git commit-range comparison between `base` and `head`."""
 
@@ -96,6 +99,10 @@ class CommitDiff(BaseModel):
     repo: _NonBlankPath = Field(description="Absolute path to the Git checkout.")
     base: NonBlankStr
     head: NonBlankStr
+    base_parents: tuple[_CommitId, _CommitId] | None = Field(
+        default=None,
+        description="Reviewed and upstream commits to recreate a temporary comparison base.",
+    )
     review_base: NonBlankStr | None = Field(
         default=None,
         description="Original full review base for sharing file marks as the PR base moves.",

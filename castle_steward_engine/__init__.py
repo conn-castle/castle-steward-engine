@@ -87,6 +87,7 @@ if TYPE_CHECKING:
     )
     from castle_steward_engine.fsutil import atomic_write_text
     from castle_steward_engine.job_dir import JobDir
+    from castle_steward_engine.review_git import merge_review_base
     from castle_steward_engine.serve import ServeSettings
     from castle_steward_engine.stats import JobStats
     from castle_steward_engine.status import (
@@ -139,6 +140,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "TurnFailedError": ("castle_steward_engine.errors", "TurnFailedError"),
     "UnknownWaitError": ("castle_steward_engine.errors", "UnknownWaitError"),
     "WaitDetachedError": ("castle_steward_engine.errors", "WaitDetachedError"),
+    "merge_review_base": ("castle_steward_engine.review_git", "merge_review_base"),
     "atomic_write_text": ("castle_steward_engine.fsutil", "atomic_write_text"),
 }
 
@@ -223,6 +225,7 @@ __all__ = [
     "load_workflow",
     "load_workflows",
     "lowest_ratio",
+    "merge_review_base",
     "resolve_agent",
     "retry",
     "validate_allowed_skills",

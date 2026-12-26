@@ -7,7 +7,16 @@ import time
 from pathlib import Path
 from uuid import UUID
 
-from castle_steward_coding import github, models, prompts, retrospective, summaries, tools, worktree
+from castle_steward_coding import (
+    git_ops,
+    github,
+    models,
+    prompts,
+    retrospective,
+    summaries,
+    tools,
+    worktree,
+)
 from castle_steward_coding import waits as coding_waits
 from castle_steward_coding.git_ops import head_sha, is_ignored
 from castle_steward_coding.roles import CODER, ORCHESTRATOR
@@ -17,7 +26,16 @@ from castle_steward_coding.state import (
     ShipStateUpdate,
     final_diff_update,
 )
-from castle_steward_engine import END, Graph, JobInfo, Turn, atomic_write_text, retry, waits
+from castle_steward_engine import (
+    END,
+    Graph,
+    JobInfo,
+    Turn,
+    atomic_write_text,
+    merge_review_base,
+    retry,
+    waits,
+)
 
 _READ_ONLY_FILE_MODE = 0o444
 PROBE_ARTIFACT_NAME = "probe.md"
@@ -460,6 +478,33 @@ def _on_pr_resolution(state: ShipStateBase, resp: tools.PrResolutionSubmission) 
     return update
 
 
+def _pr_review_delta(
+    state: ShipStateBase, pr_base: str | None, head: str
+) -> tuple[waits.CommitDiff | None, bool]:
+    """Compare against the reviewed code with the same upstream changes as the PR."""
+    if not isinstance(state, CodeAndShipState) or not state.human_code_reviews:
+        return None, False
+    base = state.human_code_reviews[-1].head_sha
+    if base == head:
+        return None, False
+    repo = state.workdir
+    parents = None
+    conflicts = False
+    if pr_base:
+        upstream = git_ops.run_git(repo, "merge-base", pr_base, head).stdout.strip()
+        if not git_ops.is_ancestor(repo, upstream, base):
+            parents = (base, upstream)
+            base, conflicts = merge_review_base(repo, *parents)
+    before, after = git_ops.run_git(
+        repo, "rev-parse", f"{base}^{{tree}}", f"{head}^{{tree}}"
+    ).stdout.splitlines()
+    if before == after:
+        return None, False
+    return waits.CommitDiff(
+        repo=repo, base=base, head=head, base_parents=parents, label="Since Last Review"
+    ), conflicts
+
+
 def ask_pr_decision(state: ShipStateBase) -> waits.QuestionsWait:
     """Fetch the Git and GitHub data the PR decision wait displays, then build it."""
     pr = state.require_pr()
@@ -488,6 +533,7 @@ def ask_pr_decision(state: ShipStateBase) -> waits.QuestionsWait:
         behind_base = github.newer_base_commits(
             state.workdir, readiness.head_sha, readiness.base_branch
         )
+    review_delta, conflicts = _pr_review_delta(state, pr_base, readiness.head_sha)
     return coding_waits.ask_pr_decision(
         state,
         coding_waits.GitSummary(
@@ -497,6 +543,8 @@ def ask_pr_decision(state: ShipStateBase) -> waits.QuestionsWait:
             full_diff=full_diff,
             behind_base=behind_base,
             pr_base=pr_base,
+            review_delta=review_delta,
+            review_conflicts=conflicts,
         ),
     )
 

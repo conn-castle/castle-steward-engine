@@ -28,6 +28,8 @@ class GitSummary(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     pr_base: str | None = None
+    review_delta: waits.CommitDiff | None = None
+    review_conflicts: bool = False
     commit_count: int = 0
     diff: github.DiffStats | None = None
     subjects: tuple[tuple[str, str], ...] = ()
@@ -660,27 +662,6 @@ def _ready_pr_decision(
     )
 
 
-def _pr_review_delta(state: ShipStateBase, head: str) -> waits.CommitDiff | None:
-    """Return the diff since the last human code review, without verified base merges."""
-    reviews = state.human_code_reviews if isinstance(state, CodeAndShipState) else ()
-    if not reviews:
-        return None
-    since = reviews[-1].head_sha
-    # Trim base merges from either end; one between coder commits cannot be excluded.
-    pr = state.require_pr()
-    for update in pr.updates:
-        if update.previous == since:
-            since = update.head
-        elif pr.covers_commit(update.head):
-            head = update.previous
-            break
-        else:
-            return None
-    if since == head:
-        return None
-    return waits.CommitDiff(repo=state.workdir, base=since, head=head, label="Since Last Review")
-
-
 def ask_pr_decision(state: ShipStateBase, git: GitSummary) -> waits.QuestionsWait:
     """Human PR checkpoint: a Blocked escalation, Needs Judgment, or Ready to Merge approval."""
     pr = state.require_pr()
@@ -711,7 +692,12 @@ def ask_pr_decision(state: ShipStateBase, git: GitSummary) -> waits.QuestionsWai
         else None
     )
 
-    delta = _pr_review_delta(state, head)
+    delta = git.review_delta
+    conflict_note = (
+        "Since Last Review may show conflict markers on the removed side of conflicted files."
+        if git.review_conflicts
+        else None
+    )
     prior_approval = state.prior_merge_approval(readiness)
     verdict = attempt.verdict
     if cause is not None:
@@ -738,7 +724,7 @@ def ask_pr_decision(state: ShipStateBase, git: GitSummary) -> waits.QuestionsWai
         questions=_question(spec.prompt, *spec.options),
         diff=full or delta,
         alternate_diff=delta if full else None,
-        context="\n\n".join(filter(None, (spec.context, behind_text))),
+        context="\n\n".join(filter(None, (spec.context, behind_text, conflict_note))),
         links=_pr_links(attempt),
         badge=spec.badge,
         subject=_pr_subject(readiness),

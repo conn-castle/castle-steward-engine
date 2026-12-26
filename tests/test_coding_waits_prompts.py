@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import pytest
 from jinja2 import UndefinedError
@@ -23,6 +25,7 @@ from castle_steward_coding import (
     ShipInput,
     ShipState,
     code,
+    git_ops,
     github,
     markdown,
     prompt_templates,
@@ -67,8 +70,9 @@ from castle_steward_coding.tools import (
     ReviewResponseSubmission,
 )
 from castle_steward_coding.workflows import coding_diff
-from castle_steward_engine import AgentSpec, waits
+from castle_steward_engine import AgentSpec, Supervisor, waits
 from castle_steward_engine.mcp_server import SessionToolHost
+from castle_steward_engine.review_bridge import ReviewBridge
 from tests.coding_fakes import (
     gh_pr_state,
     install_fake_gh,
@@ -681,13 +685,13 @@ def test_pr_decision_after_base_merge(tmp_path: Path, monkeypatch: pytest.Monkey
     assert manual.context and "2 new commits landed since approval." in manual.context
     update = BaseUpdate(previous=approved_sha, base=m1, head=auto_merge_sha)
     merged = pr.model_copy(update={"updates": (update,)})
-    earlier = "e" * 40
+    earlier = _git(repo, "rev-parse", f"{approved_sha}^")
     for shipped, reviewed, head, expected in (
-        (pr, approved_sha, new_head, (approved_sha, new_head)),
-        (merged, approved_sha, auto_merge_sha, None),
-        (merged, approved_sha, new_head, (auto_merge_sha, new_head)),
-        (merged, earlier, auto_merge_sha, (earlier, approved_sha)),
-        (merged, earlier, new_head, None),
+        (pr, earlier, new_head, ["pr1.txt", "pr2.txt"]),
+        (merged, approved_sha, auto_merge_sha, []),
+        (merged, approved_sha, new_head, ["pr2.txt"]),
+        (merged, earlier, auto_merge_sha, ["pr1.txt"]),
+        (merged, earlier, new_head, ["pr1.txt", "pr2.txt"]),
     ):
         review = HumanCodeReview(head_sha=reviewed, reply=waits.CodeReviewReply(approved=True))
         card = ship.ask_pr_decision(
@@ -704,7 +708,12 @@ def test_pr_decision_after_base_merge(tmp_path: Path, monkeypatch: pytest.Monkey
             repo=repo, base=m2, head=head, merge_base=True, review_base=earlier, label="Full Diff"
         )
         inc = card.alternate_diff
-        assert ((inc.base, inc.head) if inc else None) == expected
+        if expected:
+            assert inc and inc.head == head
+            assert _git(repo, "diff", "--name-only", inc.base, inc.head).splitlines() == expected
+            assert "conflict markers" not in (card.context or "")
+        else:
+            assert inc is None
     delta = _ask(repo, merged, pr_decisions=prior)
     assert delta.context and "1 new commit landed since approval." in delta.context
     assert "changed" not in delta.context
@@ -738,6 +747,40 @@ def test_pr_decision_after_base_merge(tmp_path: Path, monkeypatch: pytest.Monkey
         repo=repo, base=auto_merge_sha, head=new_head, label="Since Last Review"
     )
     assert card.meta == ("feat/delta-test → missing", new_head[:12])
+
+
+def test_review_delta_reopens_resolved_conflict_after_gc(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    reviewed = _commit(repo, "README.md", "feature\n", "Reviewed")
+    _git(repo, "checkout", "main")
+    upstream = _commit(repo, "README.md", "upstream\n", "Main")
+    _git(repo, "checkout", "feat/task")
+    assert git_ops.run_git(repo, "merge", "main", check=False).returncode == 1
+    head = _commit(repo, "README.md", "resolved\n", "Resolve conflict")
+    pr = PullRequest.ship(None, number=42, head_sha=head).update_current(
+        readiness=make_readiness(42, head, base_sha=upstream),
+        verdict=MergeGateDecision(decision="merge", reason="Ready."),
+    )
+    review = HumanCodeReview(head_sha=reviewed, reply=waits.CodeReviewReply(approved=True))
+    card = ship.ask_pr_decision(
+        CodeAndShipState(
+            input=CodeInput(checkout=repo, task="Fix"), human_code_reviews=(review,), pr=pr
+        )
+    )
+    inc = card.alternate_diff
+    assert inc and inc.head == head and "conflict markers" in (card.context or "")
+    assert "<<<<<<<" in _git(repo, "show", f"{inc.base}:README.md")
+    _git(repo, "prune", "--expire=now")
+    assert git_ops.local_commit(repo, inc.base) is None
+    with (
+        Supervisor(
+            tmp_path / "state", workflows={}, max_runners=1, poll_interval_seconds=60
+        ) as sup,
+        closing(ReviewBridge(sup)) as bridge,
+    ):
+        bridge.open_diff(uuid4(), inc)
+        assert "resolved" in _git(repo, "diff", inc.base, head)
+    assert _git(repo, "rev-parse", "HEAD") == head and not _git(repo, "status", "--porcelain")
 
 
 def test_ci_timeout_summarizes_checks_and_blockers(tmp_path: Path) -> None:

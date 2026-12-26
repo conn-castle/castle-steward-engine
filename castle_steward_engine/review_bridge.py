@@ -26,6 +26,7 @@ from castle_steward_engine.errors import (
     ReviewRequestError,
     ReviewUnavailableError,
 )
+from castle_steward_engine.review_git import ensure_review_base
 from castle_steward_engine.supervisor import Supervisor
 from castle_steward_engine.urls import is_loopback_url
 from castle_steward_engine.waits import (
@@ -110,6 +111,7 @@ def _with_output(message: str, output: str) -> str:
 
 def _diff_args(diff: CodeDiff, *, review_sequence: UUID | None) -> list[str]:
     if isinstance(diff, CommitDiff):
+        ensure_review_base(diff)
         args = ["--repo", str(diff.repo), f"--base={diff.base}", f"--head={diff.head}"]
         if review_sequence is not None:
             args.append(f"--review-sequence={review_sequence}")
