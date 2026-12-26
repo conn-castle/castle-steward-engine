@@ -1,7 +1,8 @@
-"""Three phases of planned waves of parallel code-and-ship jobs."""
+"""Planned waves of parallel code-and-ship jobs."""
 
 from __future__ import annotations
 
+import shutil
 from collections.abc import Sequence
 
 from castle_steward_coding import code, models, setup, workflows, worktree
@@ -52,9 +53,12 @@ def _step_start_wave(state: CleanupState, job: JobInfo) -> CleanupStateUpdate:
         "worktree": workdir,
         "base_sha": base_sha,
     }
-    if state.phase is CleanupPhase.INTERFACES:
+    if state.needs_audit:
+        report = job.artifacts_dir / f"interface-audit-w{len(state.waves) + 1}.md"
+        if state.report_path is not None:
+            shutil.copyfile(state.report_path, report)
         update["previous_report_path"] = state.report_path
-        update["report_path"] = job.artifacts_dir / f"interface-audit-w{len(state.waves) + 1}.md"
+        update["report_path"] = report
     return update
 
 
@@ -101,12 +105,15 @@ def _build_graph() -> Graph[CleanupState]:
             allowed_skills=AUDIT_SKILLS,
             context={
                 "report_path": str(s.report_path),
+                "previous_report_path": str(s.previous_report_path)
+                if s.previous_report_path is not None
+                else None,
                 "worktree": str(s.workdir),
                 "base_sha": s.base_sha,
             },
             prompt=prompts.audit_interfaces_prompt(s),
         ),
-        then=lambda s, audit: {} if audit.has_candidates else s.finish_wave(),
+        then=lambda s, audit: {} if audit.has_findings_to_fix else s.finish_wave(),
         summary=summaries.audit_interfaces,
     )
     g.agent(
@@ -118,7 +125,6 @@ def _build_graph() -> Graph[CleanupState]:
             agent=s.require_setup().orchestrator,
             workdir=s.workdir,
             allowed_skills=(),
-            context={"max_items": 1 if s.phase is CleanupPhase.DEAD_CODE else None},
             prompt=prompts.plan_wave_prompt(s),
         ),
         then=lambda s, plan: {"plan": plan} if plan.items else s.finish_wave(),
@@ -138,7 +144,7 @@ def _build_graph() -> Graph[CleanupState]:
     g.entry("start_wave")
     g.branch(
         "start_wave",
-        lambda s: "audit" if s.phase is CleanupPhase.INTERFACES else "plan",
+        lambda s: "audit" if s.needs_audit else "plan",
         {"audit": "audit_interfaces", "plan": "plan_wave"},
     )
     g.branch(

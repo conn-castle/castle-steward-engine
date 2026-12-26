@@ -24,7 +24,7 @@ def start_wave(state: CleanupState, update: dict[str, Any]) -> NodeSummary:
 def audit_interfaces(state: CleanupState, audit: InterfaceAudit) -> NodeSummary:
     assert state.report_path is not None
     return _summary(
-        "Candidates found" if audit.has_candidates else "No candidates",
+        "Findings to fix" if audit.has_findings_to_fix else "No findings to fix",
         body=audit.summary,
         links=(waits.Artifact(name=state.report_path.name, label="Interface audit"),),
     )

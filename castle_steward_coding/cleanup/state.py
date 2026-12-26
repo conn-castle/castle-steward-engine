@@ -21,7 +21,6 @@ class CleanupPhase(StrEnum):
 
     INTERFACES = "interfaces"
     CONDENSE = "condense"
-    DEAD_CODE = "dead_code"
 
 
 class CleanupInput(_ConfigInput):
@@ -67,8 +66,12 @@ class CleanupWave(BaseModel):
 
     model_config = _STATE_MODEL_CONFIG
 
-    phase: CleanupPhase
+    report_path: Path | None  # None for condense waves
     outcomes: tuple[CleanupOutcome, ...] = ()
+
+    @property
+    def phase(self) -> CleanupPhase:
+        return CleanupPhase.INTERFACES if self.report_path else CleanupPhase.CONDENSE
 
     @property
     def merged(self) -> tuple[CleanupOutcome, ...]:
@@ -112,17 +115,31 @@ class CleanupState(WorkflowState):
     @property
     def phase(self) -> CleanupPhase | None:
         """The first phase that is not finished, or None when all are."""
-        for phase in CleanupPhase:
-            waves = [wave for wave in self.waves if wave.phase is phase]
-            if not waves:
-                return phase
-            limits = {
-                CleanupPhase.CONDENSE: self.require_config().max_condense_waves,
-                CleanupPhase.DEAD_CODE: 1,
-            }
-            if waves[-1].merged and len(waves) != limits.get(phase):
-                return phase
+        if not self.waves:
+            return CleanupPhase.INTERFACES
+        last = self.waves[-1]
+        if last.phase is CleanupPhase.INTERFACES:
+            # An exhausted audit needs confirmation only if it led to merges.
+            if self.merged_for(last.report_path):
+                return CleanupPhase.INTERFACES
+            return CleanupPhase.CONDENSE
+        count = sum(w.phase is CleanupPhase.CONDENSE for w in self.waves)
+        if last.merged and count < self.require_config().max_condense_waves:
+            return CleanupPhase.CONDENSE
         return None
+
+    @property
+    def needs_audit(self) -> bool:
+        return self.phase is CleanupPhase.INTERFACES and (
+            not self.waves or not self.waves[-1].merged
+        )
+
+    @property
+    def active_report(self) -> Path | None:
+        return self.report_path if self.phase is CleanupPhase.INTERFACES else None
+
+    def merged_for(self, report_path: Path | None) -> list[CleanupOutcome]:
+        return [o for w in self.waves if w.report_path == report_path for o in w.merged]
 
     def require_plan(self) -> CleanupPlan:
         if self.plan is None:
@@ -131,4 +148,7 @@ class CleanupState(WorkflowState):
 
     def finish_wave(self, outcomes: tuple[CleanupOutcome, ...] = ()) -> CleanupStateUpdate:
         assert self.phase is not None
-        return {"waves": [CleanupWave(phase=self.phase, outcomes=outcomes)], "plan": None}
+        return {
+            "waves": [CleanupWave(report_path=self.active_report, outcomes=outcomes)],
+            "plan": None,
+        }
