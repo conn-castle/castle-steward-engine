@@ -1,4 +1,15 @@
 {
+  "cleanup": {
+    "input_schema_sha256": "26128e05213da221",
+    "nodes": [
+      "audit_interfaces",
+      "finish",
+      "plan_wave",
+      "run_wave",
+      "start_wave"
+    ],
+    "state_schema_sha256": "0282378afa3badde"
+  },
   "code": {
     "input_schema_sha256": "fa6d7bf270f374d1",
     "nodes": [

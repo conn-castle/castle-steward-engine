@@ -446,6 +446,43 @@ def create_linked_worktree(
         return retry.retry_external("prepare linked worktree", create)
 
 
+def refresh_detached_worktree(
+    checkout: Path,
+    *,
+    base_branch: str | None = None,
+    job_id: UUID,
+    check_stop: Callable[[], None],
+) -> tuple[Path, str]:
+    """Create or reset this job's detached worktree at the fetched origin base branch.
+
+    Return its path and HEAD. The worktree is for reading only, so any changes left in it are lost.
+    """
+    repo_root = _primary_repo_root(checkout)
+    path = repo_root / _WORKTREES_REL_DIR / f"cleanup-{job_id.hex[:8]}"
+
+    def refresh() -> None:
+        with _repo_lock(repo_root, check_stop), retry.scope(max_attempts=1):
+            start_ref = _fetch_base(repo_root, base_branch)
+            if path.exists():
+                # Without this check, Git would reset the primary checkout if `path` lost its .git.
+                verify_checkout_root(path)
+                run_git(path, "checkout", "--force", "--detach", start_ref)
+                run_git(path, "clean", "-fd")
+            else:
+                # --force replaces the registration left behind if the directory was deleted.
+                run_git(repo_root, "worktree", "add", "--force", "--detach", str(path), start_ref)
+
+    with retry.scope(stop_check=check_stop):
+        retry.retry_external("refresh detached worktree", refresh)
+    return path, head_sha(path)
+
+
+def remove_detached_worktree(checkout: Path, path: Path) -> None:
+    """Remove a worktree from `refresh_detached_worktree`, if it still exists."""
+    if any(entry == path.resolve() for entry, _ in _worktree_entries(checkout)):
+        run_git(checkout, "worktree", "remove", "--force", str(path))
+
+
 def _deletable_merged_branch(repo: Path, pr: int) -> str | None:
     """Return merged `pr`'s head branch if it still exists locally.
 

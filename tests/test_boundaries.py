@@ -5,7 +5,10 @@ from __future__ import annotations
 import ast
 import subprocess
 import sys
+from importlib import import_module
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 ENGINE_DIR = ROOT / "castle_steward_engine"
@@ -241,6 +244,8 @@ def test_coding_import_boundaries() -> None:
                     if top == "castle_steward_coding":
                         sibling = (sub or alias.name).split(".")[0]
                         assert sibling not in blocked.get(path.stem, set()), (path, sibling)
+                        if path.parent == CODING_DIR:
+                            assert sibling != "cleanup", (path, sibling)
                         if path.stem == "waits":
                             if isinstance(node, ast.ImportFrom):
                                 assert alias.name != "*", (path, mod)
@@ -272,22 +277,26 @@ def test_coding_import_boundaries() -> None:
                 assert node.attr in pure_wait_helpers[git_mod], (path, ast.unparse(node))
 
 
-def test_prompt_template_context_matches_render_calls() -> None:
+@pytest.mark.parametrize(
+    ("source", "module", "prefix"),
+    [("prompts.py", "prompt_templates", "tpl."), ("cleanup/prompts.py", "cleanup.prompts", "")],
+)
+def test_prompt_template_context_matches_render_calls(
+    source: str, module: str, prefix: str
+) -> None:
     from jinja2 import meta
 
-    from castle_steward_coding import prompt_templates
     from castle_steward_coding.prompts import _ENV
 
-    templates = {name: value for name, value in vars(prompt_templates).items() if name.isupper()}
-    tree = ast.parse((CODING_DIR / "prompts.py").read_text(encoding="utf-8"))
+    constants = vars(import_module(f"castle_steward_coding.{module}"))
+    templates = {prefix + name: value for name, value in constants.items() if name.isupper()}
+    tree = ast.parse((CODING_DIR / source).read_text(encoding="utf-8"))
     referenced = {
-        node.attr
+        ast.unparse(node)
         for node in ast.walk(tree)
-        if isinstance(node, ast.Attribute)
-        and isinstance(node.value, ast.Name)
-        and node.value.id == "tpl"
+        if isinstance(node, (ast.Attribute, ast.Name)) and isinstance(node.ctx, ast.Load)
     }
-    assert referenced == templates.keys()
+    assert templates.keys() <= referenced
     for call in ast.walk(tree):
         if not (
             isinstance(call, ast.Call)
@@ -295,10 +304,9 @@ def test_prompt_template_context_matches_render_calls() -> None:
             and call.func.id == "_render"
         ):
             continue
-        template = call.args[0]
-        assert isinstance(template, ast.Attribute) and template.attr in templates
-        expected = meta.find_undeclared_variables(_ENV.parse(templates[template.attr]))
-        assert {kw.arg for kw in call.keywords} == expected, template.attr
+        template = ast.unparse(call.args[0])
+        expected = meta.find_undeclared_variables(_ENV.parse(templates[template]))
+        assert {kw.arg for kw in call.keywords} == expected, template
 
 
 def test_lazy_top_level_and_mcp_never_load_langgraph_sqlite_or_testing() -> None:
@@ -316,8 +324,8 @@ def test_lazy_top_level_and_mcp_never_load_langgraph_sqlite_or_testing() -> None
         "assert issubclass(castle_steward_engine.TransientExternalError, RuntimeError); "
         "assert 'castle_steward_coding' not in sys.modules; "
         "assert [castle_steward_engine.load_workflow(n).name for n in "
-        "('code-and-ship', 'code', 'ship', 'single-agent-code')] == "
-        "['code-and-ship', 'code', 'ship', 'single-agent-code']; "
+        "('code-and-ship', 'code', 'ship', 'single-agent-code', 'cleanup')] == "
+        "['code-and-ship', 'code', 'ship', 'single-agent-code', 'cleanup']; "
         "bad = [m for m in ('langgraph', 'sqlite3', 'sqlalchemy', 'sqlmodel', 'alembic', "
         "'castle_steward_engine.serve', 'castle_steward_engine.supervisor', "
         "'castle_steward_engine.testing') "

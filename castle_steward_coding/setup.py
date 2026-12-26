@@ -25,6 +25,7 @@ from castle_steward_coding.state import (
     ShipState,
     ShipStateBase,
     ShipStateUpdate,
+    WorkflowState,
     WorkflowStateUpdate,
 )
 from castle_steward_engine import (
@@ -120,7 +121,7 @@ def _checked_dispatch(
     return options.available_agents()
 
 
-def _uses_codex(state: CodeState | ShipStateBase, config: CodingConfig) -> bool:
+def _uses_codex(state: WorkflowState, config: CodingConfig) -> bool:
     """Check trust for potential Codex sessions, including optional post-merge raters."""
     manual = state.input.manual_setup if isinstance(state.input, models.CodeInput) else None
     candidates: list[AgentSpec | None] = []
@@ -131,13 +132,17 @@ def _uses_codex(state: CodeState | ShipStateBase, config: CodingConfig) -> bool:
         candidates.extend((manual.orchestrator, manual.coder, manual.simplifier, *manual.reviewers))
     else:
         candidates.extend(spec for _, spec in config.routing.profiles)
-        candidates.append(state.input.orchestrator or config.orchestrator)
+        explicit = (
+            state.input.orchestrator if isinstance(state.input, models._WorkflowInput) else None
+        )
+        candidates.append(explicit or config.orchestrator)
     return any(spec.agent == "codex" for spec in candidates if spec)
 
 
 def _resolve_config(
-    state: CodeState | ShipStateBase, job: JobInfo
+    state: WorkflowState, job: JobInfo
 ) -> tuple[Path, CodingConfig, dict[str, AvailableAgent]]:
+    assert isinstance(state.input, models._ConfigInput)
     checkout = git_ops.verify_checkout_root(state.input.checkout)
     base_config = CodingSettings().to_config(checkout)
     config = (
