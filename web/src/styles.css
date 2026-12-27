@@ -551,7 +551,8 @@ ul.decision-options { list-style: none; margin: 0; padding: 0; }
 .option-advice strong { color: var(--accent-ink); }
 .opt-label input[type="radio"] { width: 15px; height: 15px; margin: 2px 0 0; flex-shrink: 0; accent-color: var(--accent); }
 .compose-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-input[type="text"], textarea { flex: 1; min-width: 180px; width: 100%; font-family: var(--font); font-size: 13px; padding: 8px 10px; border: 1px solid var(--control-border); border-radius: var(--radius-ctl); background: var(--canvas); color: var(--text); }
+input[type="text"] { flex: 1; }
+input[type="text"], textarea { min-width: 180px; width: 100%; font-family: var(--font); font-size: 13px; padding: 8px 10px; border: 1px solid var(--control-border); border-radius: var(--radius-ctl); background: var(--canvas); color: var(--text); }
 .wait-dock textarea { min-width: 0; resize: vertical; line-height: 1.45; }
 input[type="text"]::placeholder, textarea::placeholder { color: var(--text-3); opacity: 1; }
 [data-family="swiss"] input[type="text"], [data-family="swiss"] textarea { font-family: var(--mono); font-size: 12px; }

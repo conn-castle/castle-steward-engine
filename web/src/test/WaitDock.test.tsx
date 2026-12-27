@@ -5,33 +5,38 @@ import { TimelineThread } from "../components/Timeline";
 import { WaitDock } from "../components/WaitDock";
 import type { PendingWait, QuestionsWait, RunEvent } from "../types";
 import type { WaitDraft } from "../view-types";
+import styles from "../styles.css?raw";
 import { makeWaitJob, makeLocalDevice } from "./fixtures";
 
 function renderDock(
   pending: Omit<PendingWait, "opened_at">,
   initial: WaitDraft = { answers: [], summary: "" },
   target_path: string | null = null,
+  otherWaitIds: string[] = [],
 ) {
   const localDevice = makeLocalDevice();
   const baseWaitJob = makeWaitJob();
-  const waits = [{ ...pending, opened_at: baseWaitJob.created_at }];
+  const waits = [pending.wait_id, ...otherWaitIds].map((wait_id) => ({
+    ...pending, wait_id, opened_at: baseWaitJob.created_at,
+  }));
   const job = { ...baseWaitJob, target_path, pending_waits: waits };
   const onSetDockError = vi.fn();
   const onSubmitReply = vi.fn().mockResolvedValue(undefined);
   const onViewArtifact = vi.fn();
   function Harness() {
     const [draft, setDraft] = useState<WaitDraft>(initial);
+    const [selectedWaitId, setSelectedWaitId] = useState(pending.wait_id);
     return (
       <WaitDock
         device={localDevice}
         job={job}
         events={[]}
         waits={waits}
-        selectedWaitId={pending.wait_id}
+        selectedWaitId={selectedWaitId}
         draft={draft}
         submittingWait={false}
         dockError=""
-        onSelectWait={vi.fn()}
+        onSelectWait={setSelectedWaitId}
         onUpdateDraft={(_id, patch) => setDraft((prev) => ({ ...prev, ...patch }))}
         onSetDockError={onSetDockError}
         onSubmitReply={onSubmitReply}
@@ -44,6 +49,23 @@ function renderDock(
 }
 
 describe("WaitDock", () => {
+  it.each<PendingWait["wait"]>([
+    { type: "questions", questions: [{ prompt: "Why?" }] },
+    { type: "html_review", question: "Looks right?", page: { type: "link", url: "https://example.test/" } },
+  ])("lets a dragged height size only the current $type textarea", (wait) => {
+    render(<style>{styles}</style>);
+    renderDock({ wait_id: "w", node: "ask", session_name: "coder", wait }, undefined, null, ["w2"]);
+    const textarea = screen.getByRole("textbox");
+    // The resize handle sets an inline height, which a non-auto flex-basis would override.
+    const { flexBasis, resize } = getComputedStyle(textarea);
+    expect({ flexBasis, resize }).toEqual({ flexBasis: "auto", resize: "vertical" });
+    textarea.style.height = "500px";
+    fireEvent.change(textarea, { target: { value: "draft" } });
+    expect(screen.getByRole("textbox").style.height).toBe("500px");
+    fireEvent.click(screen.getByRole("button", { name: "2. Ask" }));
+    expect(screen.getByRole("textbox").style.height).toBe("");
+  });
+
   it("keeps advice separate from the chosen answer in the dock and history", () => {
     const wait: QuestionsWait = { type: "questions", questions: [{
       prompt: "Report frequency?",

@@ -336,6 +336,7 @@ export function WaitDock({
               {textField.label}
             </label>
             <textarea
+              key={waitKey}
               id={inputId}
               rows={textField.rows}
               placeholder={textField.placeholder}
@@ -512,6 +513,7 @@ export function WaitDock({
                 Review summary (optional for Quick Approve, required for Request Changes)
               </label>
               <textarea
+                key={waitKey}
                 id={summaryInputId}
                 rows={2}
                 placeholder="Add a short summary, or open a review below for inline comments..."
