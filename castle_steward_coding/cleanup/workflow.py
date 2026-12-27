@@ -147,7 +147,9 @@ def _build_graph() -> Graph[CleanupState]:
     g.jobs(
         "run_wave",
         ask=_child_jobs,
-        then=lambda s, results: s.finish_wave(_outcomes(s, results)),
+        then=lambda s, results: s.finish_wave(
+            _outcomes(s, results), final_wave=s.require_plan().final_wave
+        ),
         summary=lambda s, results: summaries.merged_prs(_outcomes(s, results)),
     )
     g.step(

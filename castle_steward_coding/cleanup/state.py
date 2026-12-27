@@ -68,6 +68,7 @@ class CleanupWave(BaseModel):
 
     report_path: Path | None  # None for condense waves
     outcomes: tuple[CleanupOutcome, ...] = ()
+    final_wave: bool = False
 
     @property
     def phase(self) -> CleanupPhase:
@@ -124,14 +125,14 @@ class CleanupState(WorkflowState):
                 return CleanupPhase.INTERFACES
             return CleanupPhase.CONDENSE
         count = sum(w.phase is CleanupPhase.CONDENSE for w in self.waves)
-        if last.merged and count < self.require_config().max_condense_waves:
+        if last.merged and not last.final_wave and count < self.require_config().max_condense_waves:
             return CleanupPhase.CONDENSE
         return None
 
     @property
     def needs_audit(self) -> bool:
         return self.phase is CleanupPhase.INTERFACES and (
-            not self.waves or not self.waves[-1].merged
+            not self.waves or not self.waves[-1].merged or self.waves[-1].final_wave
         )
 
     @property
@@ -146,9 +147,17 @@ class CleanupState(WorkflowState):
             raise RuntimeError("No cleanup plan to run")
         return self.plan
 
-    def finish_wave(self, outcomes: tuple[CleanupOutcome, ...] = ()) -> CleanupStateUpdate:
+    def finish_wave(
+        self, outcomes: tuple[CleanupOutcome, ...] = (), *, final_wave: bool = False
+    ) -> CleanupStateUpdate:
         assert self.phase is not None
         return {
-            "waves": [CleanupWave(report_path=self.active_report, outcomes=outcomes)],
+            "waves": [
+                CleanupWave(
+                    report_path=self.active_report,
+                    outcomes=outcomes,
+                    final_wave=final_wave,
+                )
+            ],
             "plan": None,
         }

@@ -34,7 +34,7 @@ class InterfaceAudit(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     has_findings_to_fix: StrictBool = Field(
-        description="True if the report has improvements or bugs worth fixing."
+        description="True if the report has material interface improvements worth fixing."
     )
     summary: NonBlankStr = Field(description="Short summary of the audit (1-2 sentences).")
 
@@ -74,6 +74,9 @@ class CleanupPlan(BaseModel):
     summary: NonBlankStr = Field(description="Short summary of the plan (1-2 sentences).")
     items: tuple[CleanupItem, ...] = Field(
         description="Tasks to run at the same time (may be empty)."
+    )
+    final_wave: StrictBool = Field(
+        description="True if this is the final wave for the current audit or phase."
     )
 
 

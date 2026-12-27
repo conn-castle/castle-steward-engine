@@ -1321,12 +1321,14 @@ def test_cleanup_task_stops(
 OPUS_HIGH = {"agent": "claude", "model": "opus", "reasoning_effort": "high"}
 
 
-# In a plan, "m" is an item whose job merges a PR and "b" one whose job stops at the task check.
+# In a plan, "m" is an item whose job merges a PR, "b" one whose job stops at the task check,
+# and a trailing "!" marks `final_wave=True`.
 # Expected waves are the phase initial and the number of merged PRs.
 @pytest.mark.parametrize(
     ("config", "audits", "plans", "expected"),
     [
         ({"simplify_min_lines": 7}, [True, False], ["mb", "m", "", "m", ""], "i1 i1 i0 i0 c1 c0"),
+        ({}, [True, False], ["m!", "m!"], "i1 i0 c1"),
         ({}, [True, True], ["m", "b", "", ""], "i1 i0 i0 c0"),
         ({}, [False], [""], "i0 c0"),
         ({}, [False], ["m", "m", "m"], "i0 c1 c1 c1"),
@@ -1338,7 +1340,15 @@ OPUS_HIGH = {"agent": "claude", "model": "opus", "reasoning_effort": "high"}
         ),
         ({}, [True], ["b", "b"], "i0 c0"),
     ],
-    ids=["full", "stalled-update", "clean", "default-cap", "custom-cap", "nothing-merged"],
+    ids=[
+        "full",
+        "final-wave",
+        "stalled-update",
+        "clean",
+        "default-cap",
+        "custom-cap",
+        "nothing-merged",
+    ],
 )
 def test_cleanup_phases(
     tmp_path: Path, config: dict[str, Any], audits: list[bool], plans: list[str], expected: str
@@ -1393,7 +1403,9 @@ def test_cleanup_phases(
         else:
             if not ctx.is_continue:
                 prompts.append(ctx.prompt)
-            index, plan = next(items)
+            index, raw_plan = next(items)
+            final_wave = raw_plan.endswith("!")
+            plan = raw_plan.removesuffix("!")
             rows = {}
             if "`audit_rows`" in prompts[-1]:
                 assert f"Read the interface audit at `{reports[-1]}`" in prompts[-1]
@@ -1401,6 +1413,7 @@ def test_cleanup_phases(
             payload["items"] = [
                 {"title": f"{kind}{index}", "task": "Simplify", **rows} for kind in plan
             ]
+            payload["final_wave"] = final_wave or not plan
             for name in ("README.md", "scratch"):  # The next wave must not see these
                 (ctx.workdir / name).write_text("left by an agent")
         result = ctx.call_tool(tool, payload)
@@ -1459,6 +1472,11 @@ def test_cleanup_phases(
         assert skills["interface_auditor"] == ("interface-audit",)
         assert sum(c.is_continue for c in al.calls) == 1  # Only after the human reply
         merged = [o.item.title for o in outcomes if o.pr_merged]
+        if any(p.endswith("!") for p in plans):
+            plan_summaries = [s.summary for s in node_summaries(sup.engine, jid)["plan_wave"]]
+            assert sum("final wave" in (s or "") for s in plan_summaries) == sum(
+                p.endswith("!") for p in plans
+            )
         finish = node_summaries(sup.engine, jid)["finish"][0]
         assert (finish.body or "").count("PR #7") == len(merged)
         assert all(title in (finish.body or "") for title in merged)

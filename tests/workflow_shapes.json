@@ -8,7 +8,7 @@
       "run_wave",
       "start_wave"
     ],
-    "state_schema_sha256": "bccd415c16ed47b5"
+    "state_schema_sha256": "9e44769e493ca9cd"
   },
   "cleanup-task": {
     "input_schema_sha256": "11d8e8d4454f6ddc",

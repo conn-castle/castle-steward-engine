@@ -10,7 +10,7 @@ picks. A session continues only within its own step (e.g., after a human reply).
 AUDIT_INTERFACES = """
 Use the `interface-audit` skill{% if update %} with `--update {{ report_path }}`{% endif %} to audit this repository, and save the report to `{{ report_path }}`. Do not edit, create, or delete any other files or mutate Git state.
 
-Set `has_findings_to_fix` to `false` only if the report has no improvements or bugs worth fixing.
+Set `has_findings_to_fix` to `true` only if the report has material interface improvements clearly worth dedicated pull requests; otherwise set it to `false`.
 
 Call `submit_interface_audit`, then confirm with `check_done` before ending your turn.
 """
@@ -34,10 +34,11 @@ Each task starts its own coding workflow to implement, review, and merge a separ
 {% if phase == 'interfaces' %}
 - `audit_rows` — Row IDs from the interface audit that this task addresses (e.g., `["C3"]`).
 {% endif %}
+- `final_wave` — Set to `true` if this batch should be the last wave {% if phase == 'interfaces' %}on the current audit{% else %}in this phase{% endif %} (or if `items` is empty).
 
-All tasks in this batch run in parallel, so do your best to avoid ones that depend on each other or would cause non-trivial merge conflicts (some file overlap is fine). Hold conflicting or dependent work for the next round—you will be called again after this batch merges.
+All tasks in this batch run in parallel, so do your best to avoid ones that depend on each other or would cause non-trivial merge conflicts (some file overlap is fine). Hold conflicting or dependent work for the next round.
 
-Only submit tasks that are clearly worth doing. If there are none, submit an empty `items` list.
+Only submit tasks that are clearly worth doing.{% if phase == 'interfaces' %} Each merged wave makes the audit report and its scores more out of date, so keep that in mind when deciding whether to keep going; ending this audit cycle triggers an updated interface audit so the workflow can re-evaluate the codebase and continue if anything material remains.{% else %} If there are none, submit an empty `items` list.{% endif %}
 {% if merged %}
 
 Already merged in this {% if phase == 'interfaces' %}audit (treat these as done unless a recorded audit finding is still unresolved; confirm any finding still exists in current code before proposing it){% else %}phase (treat these as done){% endif %}:

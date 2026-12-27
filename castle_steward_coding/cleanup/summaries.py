@@ -31,8 +31,11 @@ def audit_interfaces(state: CleanupState, audit: InterfaceAudit) -> NodeSummary:
 
 
 def plan_wave(_state: CleanupState, plan: CleanupPlan) -> NodeSummary:
+    parts = [md.plural(len(plan.items), "job")]
+    if plan.items and plan.final_wave:
+        parts.append("final wave")
     return _summary(
-        md.plural(len(plan.items), "job"),
+        *parts,
         body=plan.summary,
         details=_section("Jobs", [f"**{item.title}** — {item.task}" for item in plan.items]),
     )
