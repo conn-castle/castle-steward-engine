@@ -491,7 +491,7 @@ def _ship_pr_turn(state: ShipStateBase) -> Turn:
 def _resolve_pr_feedback_turn(state: ShipStateBase) -> Turn:
     checkout = state.workdir
     worktree.require_safe_worktree(checkout, state.base_branch)
-    shown = state.pr_comments_for_resolution()
+    shown = state.open_pr_comments()
     return Turn(
         session="coder",
         prompt=prompts.resolve_pr_feedback_prompt(state),

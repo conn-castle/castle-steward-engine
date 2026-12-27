@@ -252,7 +252,7 @@ def resolve_pr_feedback_prompt(state: ShipStateBase) -> str:
             if check.required and check.status == "failed"
         ),
         gate_feedback=verdict.reason if verdict and verdict.decision != "merge" else None,
-        pr_comments=_render_pr_comments(state.pr_comments_for_resolution()),
+        pr_comments=_render_pr_comments(state.open_pr_comments()),
     )
 
 

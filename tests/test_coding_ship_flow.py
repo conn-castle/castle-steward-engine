@@ -1480,10 +1480,17 @@ def test_human_approval_verdict_on_blocked_pr_reaches_human(
 
     def resolve(ctx: FakeTurnContext) -> dict[str, Any]:
         manual = case in ("failing_check", "gone")
-        for text in ("Host is down.", "## Failed checks", "optional note"):
+        assert "optional note" in ctx.prompt
+        for text in ("Host is down.", "## Failed checks"):
             assert (text in ctx.prompt) is manual
         if not manual:
-            assert ctx.active_turn.context["known_comment_ids"] == ["thread-901"]
+            assert ctx.prompt.startswith("Address the open PR comments on PR #77.")
+            context = ctx.active_turn.context
+            assert set(cast(list[str], context["known_comment_ids"])) == {
+                "thread-901",
+                "comment-902",
+            }
+            assert context["required_comment_ids"] == ["thread-901"]
         req = cast(list[str], ctx.active_turn.context["required_comment_ids"])
         return {"responses": [pr_resp(i) for i in req]}
 

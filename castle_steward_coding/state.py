@@ -499,11 +499,6 @@ class ShipStateBase(WorkflowState):
             verdict and verdict.decision == "request_human_approval" and not self.pending_fix()
         )
 
-    def pr_comments_for_resolution(self) -> tuple[PrComment, ...]:
-        if self.approval_pending():
-            return self.open_required_pr_comments()
-        return self.open_pr_comments()
-
     def unposted_pr_replies(self) -> tuple[PrCommentStatus, ...]:
         posted = {p.target_key for p in self.posted_pr_replies}
         return tuple(
