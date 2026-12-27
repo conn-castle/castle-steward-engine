@@ -19,6 +19,7 @@ from castle_steward_coding.github import (
     MergeMethodPreference,
     MergeOutcome,
     MergeResult,
+    PrCheck,
     PrComment,
     PrReadiness,
     fetch_pr_comments,
@@ -295,6 +296,7 @@ def test_github_wire_validation_and_unstable_checks(
         repo, head=sha, pr_number=22, poll_seconds=0.01, timeout_seconds=1
     ).ready
 
+    req_fail = {"name": "ci", "state": "FAILURE", "bucket": "fail"}
     for substr, extra in (
         ("mergeStateStatus is UNSTABLE", {}),
         (
@@ -304,7 +306,7 @@ def test_github_wire_validation_and_unstable_checks(
         ("mergeStateStatus is UNSTABLE", {"required_checks": []}),
         (
             "check 'ci' concluded FAILURE",
-            {"required_checks": [{"name": "ci", "state": "FAILURE", "bucket": "fail"}]},
+            {"required_checks": [{**req_fail, "link": "https://example.test/ci"}]},
         ),
         ("state is CLOSED", {"state": "CLOSED", "mergeStateStatus": "UNKNOWN"}),
     ):
@@ -313,6 +315,9 @@ def test_github_wire_validation_and_unstable_checks(
         )
         res = pr_readiness(repo, sha, 23)
         assert not res.ready and not res.pending and any(substr in r for r in res.reasons)
+        if substr.startswith("check 'ci'"):
+            assert res.checks[0].url == "https://example.test/ci"
+            assert res.check_results[0] == PrCheck(name="ci", status="failed", detail="failed")
 
 
 _INTERNAL = "Something went wrong while executing your query."

@@ -1435,8 +1435,12 @@ def test_fresh_snapshot_before_ask_pr_decision(
     assert gates == 2
     if case == "retry_limit":
         pr = ShipState.model_validate(paused.state).pr
-        assert pr and pr.current.readiness and pr.current.readiness.ready
+        assert pr and pr.current.readiness and pr.current.readiness.pending
         assert pr.current.merge and len(pr.current.merge.reasons) == 2
+        card = expect_wait(paused, "ask_pr_decision", escalation=True).wait
+        assert isinstance(card, waits.QuestionsWait) and card.context
+        assert [o.id for o in card.questions[0].options] == ["fix", "wait", "stop"]
+        assert "Still pending" in card.context and card.context.count("late") == 1
 
 
 @pytest.mark.parametrize(

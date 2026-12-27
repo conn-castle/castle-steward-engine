@@ -89,12 +89,15 @@ class RollupItem(_WireModel):
     status: str | None = None
     conclusion: str | None = None
     state: str | None = None
+    detailsUrl: str | None = None  # CheckRun page
+    targetUrl: str | None = None  # StatusContext page
 
 
 class RequiredCheck(_WireModel):
     name: str
     state: str
     bucket: str
+    link: str = ""
 
 
 class PrView(_WireModel):

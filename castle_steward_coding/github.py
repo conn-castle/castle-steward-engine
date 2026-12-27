@@ -94,6 +94,7 @@ class PrCheck(BaseModel):
     status: _CheckStatus
     detail: str = ""
     required: StrictBool = True
+    url: str = ""  # GitHub check run or commit status page
 
 
 class PrReadiness(BaseModel):
@@ -117,6 +118,11 @@ class PrReadiness(BaseModel):
     @property
     def eligible(self) -> bool:
         return self.ready or self.needs_update
+
+    @property
+    def check_results(self) -> tuple[PrCheck, ...]:
+        """Checks without URLs, for comparing snapshots: a new link is not a new result."""
+        return tuple(c.model_copy(update={"url": ""}) for c in self.checks)
 
     @property
     def target(self) -> str:
@@ -514,9 +520,11 @@ def _classify_check(item: github_client.RollupItem) -> tuple[PrCheck, str]:
     name = (item.name or item.context or "check").strip() or "check"
     status = (item.status or "").upper()
     state = (item.state or "").upper()
+    url = item.detailsUrl or item.targetUrl or ""
 
     def result(kind: _CheckStatus, raw: str, reason: str = "") -> tuple[PrCheck, str]:
-        return PrCheck(name=name, status=kind, detail=_human_check_detail(raw)), reason
+        detail = _human_check_detail(raw)
+        return PrCheck(name=name, status=kind, detail=detail, url=url), reason
 
     if status in _PENDING_STATUSES or state in ("PENDING", "EXPECTED"):
         raw = status or state
@@ -549,17 +557,19 @@ def _collect_required_check_reasons(
         seen_names.add(name)
         if bucket in ("pass", "skipping"):
             detail = "skipped" if bucket == "skipping" else "passed"
-            checks.append(PrCheck(name=name, status="passed", detail=detail))
+            checks.append(PrCheck(name=name, status="passed", detail=detail, url=check.link))
             continue
         if bucket == "pending":
             raw = check.state or "PENDING"
-            checks.append(PrCheck(name=name, status="pending", detail=_human_check_detail(raw)))
+            detail = _human_check_detail(raw)
+            checks.append(PrCheck(name=name, status="pending", detail=detail, url=check.link))
             msg = pending_check_reason(name, raw)
             if msg not in pending_reasons:
                 pending_reasons.append(msg)
         else:
             raw = check.state or bucket.upper()
-            checks.append(PrCheck(name=name, status="failed", detail=_human_check_detail(raw)))
+            detail = _human_check_detail(raw)
+            checks.append(PrCheck(name=name, status="failed", detail=detail, url=check.link))
             failures.append(f"check {check.name!r} concluded {raw}")
     for item in pr.statusCheckRollup or ():
         parsed, reason = _classify_check(item)
@@ -760,7 +770,7 @@ def _next_idle_window(
 ) -> tuple[tuple[str, tuple[str, ...], tuple[PrCheck, ...]] | None, float | None, bool]:
     if not idle_pending:
         return None, None, False
-    sig = (readiness.head_sha, readiness.reasons, readiness.checks)
+    sig = (readiness.head_sha, readiness.reasons, readiness.check_results)
     if sig != prev_sig or prev_end is None:
         return sig, now + _IDLE_PENDING_STATUS_SECONDS, False
     return sig, prev_end, now >= prev_end

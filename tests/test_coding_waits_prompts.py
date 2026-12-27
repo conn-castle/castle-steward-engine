@@ -656,6 +656,37 @@ def test_ask_pr_decision_plain_english_summary_and_title(
     assert _ask(repo, pr, pr_decisions=history).questions[0].prompt == "Approve merging this PR?"
 
 
+@pytest.mark.parametrize(
+    ("merge_state", "check", "label"),
+    [
+        ("DIRTY", {"status": "COMPLETED", "conclusion": "SUCCESS"}, "Merge blocked"),
+        ("BLOCKED", {"status": "IN_PROGRESS"}, "Still pending"),
+        ("UNSTABLE", {"status": "COMPLETED", "conclusion": "FAILURE"}, "Failed checks"),
+    ],
+)
+def test_blocked_card_explains_missing_merge_and_links_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, merge_state: str, check: Any, label: str
+) -> None:
+    repo = _init_repo(tmp_path)
+    head = _git(repo, "rev-parse", "HEAD")
+    checks = [
+        {"name": "ci", **check, "detailsUrl": "https://example.test/ci"},
+        {"context": "lint", "state": "SUCCESS", "targetUrl": "https://example.test/lint"},
+        {"context": "bare", "state": "SUCCESS"},
+    ]
+    live = gh_pr_state(42, head, mergeStateStatus=merge_state, checks=checks)
+    install_fake_gh(tmp_path / "gh", monkeypatch, live)
+    pr = PullRequest.ship(None, number=42, head_sha=head)
+    card = _ask(repo, pr.update_current(readiness=pr_readiness(repo, head, 42)))
+    context = card.context or ""
+    labels = ("Merge blocked", "Still pending", "Failed checks")
+    assert [name for name in labels if f"**{name}:**" in context] == [label]
+    assert "merge the PR there yourself" in context and "**Recheck PR status**" in context
+    body = next(d.body for d in card.details if d.label == "Checks (3)")
+    assert "[`ci`](https://example.test/ci)" in body and "- `bare` — passed" in body
+    assert "[`lint`](https://example.test/lint)" in body
+
+
 def test_pr_decision_after_base_merge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo = _init_repo(tmp_path)
     # Base-branch merge followed by main advancing excludes main's commits and keeps exact diffs.

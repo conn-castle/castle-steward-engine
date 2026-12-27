@@ -213,7 +213,6 @@ def test_coding_import_boundaries() -> None:
             "PrComment",
             "PrReadiness",
             "feedback_keys",
-            "pending_check_reason",
         },
     }
     for path in coding_files:
