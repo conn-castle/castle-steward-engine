@@ -621,7 +621,6 @@ def test_ask_pr_decision_plain_english_summary_and_title(
         ({"reviewDecision": "CHANGES_REQUESTED"}, "merge blockers"),
         ({"checks": [*fail_chk, {"name": "slow", "status": "QUEUED"}]}, "Wait for GitHub"),
         ({"required_checks": [{"name": "ci", "state": "FAILURE", "bucket": "fail"}]}, "passing"),
-        ({"checks": fail_chk * 2}, "duplicate checks"),
         ({}, "review comments"),
     ):
         st = {"mergeStateStatus": "UNSTABLE", "checks": fail_chk, **change}

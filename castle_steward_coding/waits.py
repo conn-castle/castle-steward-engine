@@ -147,10 +147,10 @@ def _checks_detail(readiness: github.PrReadiness) -> waits.DetailSection | None:
     if readiness.checks:
         order = {"failed": 0, "pending": 1, "passed": 2}
         ordered = sorted(readiness.checks, key=lambda c: (not c.required, order[c.status]))
-        lines = [
-            f"- `{c.name}` — {c.detail or c.status}" + ("" if c.required else " (optional)")
-            for c in ordered
-        ]
+        lines = []
+        for c in ordered:
+            name = f"[`{c.name}`](<{c.url}>)" if c.url else f"`{c.name}`"
+            lines.append(f"- {name} — {c.detail or c.status}{'' if c.required else ' (optional)'}")
         return _detail_section("Checks", lines, count=len(ordered))
     if readiness.reasons:
         return _detail_section("Readiness details", [f"- {r}" for r in readiness.reasons])
@@ -573,7 +573,7 @@ def _blocked_pr_decision(
     options: tuple[waits.Option, ...]
     if readiness.eligible:
         options = (_MERGE, _FIX, _STOP)
-    elif readiness.failed_checks_only and not (readiness.ambiguous_failures or open_req):
+    elif readiness.failed_checks_only and not open_req:
         options = (_MERGE_BYPASS, _FIX, _RECHECK, _STOP)
         parts.append(
             "GitHub allows merging with your approval. The override covers only the failed "
@@ -585,8 +585,6 @@ def _blocked_pr_decision(
             reason = "Resolve the merge blockers above or merge directly on GitHub"
         elif readiness.pending or any(c.status == "pending" for c in readiness.checks):
             reason = "Wait for GitHub to finish checking the PR"
-        elif readiness.ambiguous_failures:
-            reason = "GitHub lists duplicate checks without distinct links. Get them passing"
         elif readiness.failed_checks_only:
             reason = "Resolve the open review comments on GitHub"
         else:

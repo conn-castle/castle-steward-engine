@@ -925,6 +925,7 @@ def test_pr_decision_rechecks_and_certifies_snapshot(
 
 _OTHER_RUN = {**_CI_FAIL[0], "detailsUrl": "https://example.test/other"}
 _BOTH_FAILED = [*_CI_FAIL, _OTHER_RUN]
+_RERUN = {**_CI_FAIL[0], "completedAt": "2026-01-01T00:05:00Z"}
 _REQUIRED_PASS = [{"name": "policy", "state": "SUCCESS", "bucket": "pass"}]
 
 
@@ -935,7 +936,7 @@ _REQUIRED_PASS = [{"name": "policy", "state": "SUCCESS", "bucket": "pass"}]
         ({}, []),
         ({"checks": _BOTH_FAILED}, ["merge", "fix", "wait", "stop"]),
         ({"checks": [*_CI_OK, _OTHER_RUN]}, ["merge", "fix", "wait", "stop"]),
-        ({"checks": [*_CI_FAIL, *_CI_OK]}, ["fix", "wait", "stop"]),
+        ({"checks": [_RERUN]}, ["merge", "fix", "wait", "stop"]),
         ({"checks": _BOTH_FAILED, "required_checks": _REQUIRED_PASS}, ["merge", "fix", "stop"]),
         ({"mergeStateStatus": "BLOCKED"}, ["fix", "wait", "stop"]),
         ({"mergeStateStatus": "BEHIND", "checks": _CI_OK}, ["merge", "fix", "stop"]),
@@ -959,6 +960,7 @@ def test_human_bypass_covers_only_the_approved_snapshot(
         assert isinstance(first.wait, waits.QuestionsWait) and "merge_attempts" not in gh.read()
         label = first.wait.questions[0].options[0].label
         assert label == "Approve & merge anyway (bypass failed checks)"
+        assert "[`ci`](<https://example.test/other>) — passed" in first.wait.details[-1].body
         gh.update(on_view={"on_view": change} if late else change)
         reply_choice(eng, jid, first, "merge")
         done = eng.run(jid)

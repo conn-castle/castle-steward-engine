@@ -8,7 +8,6 @@ from __future__ import annotations
 import hashlib
 import logging
 import time
-from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Annotated, Literal
@@ -95,7 +94,8 @@ class PrCheck(BaseModel):
     status: _CheckStatus
     detail: str = ""
     required: StrictBool = True
-    url: str = ""  # Distinguishes runs that share a name
+    url: str = ""
+    failed_at: str = ""  # Tells a new failure from an approved one, even if the URL is reused
 
 
 class PrReadiness(BaseModel):
@@ -116,7 +116,6 @@ class PrReadiness(BaseModel):
     checks: tuple[PrCheck, ...] = ()
     blockers: tuple[str, ...] = ()
     failed_checks: tuple[PrCheck, ...] = ()  # Every failure. `checks` hides repeated names
-    ambiguous_failures: tuple[str, ...] = ()  # Failed names whose runs share a name and link
     failed_checks_only: StrictBool = False  # GitHub allows the merge despite failed checks
 
     @property
@@ -127,11 +126,7 @@ class PrReadiness(BaseModel):
         """A bypass covers only the approved failures, even if the PR becomes eligible."""
         if not bypass:
             return self.eligible
-        return (
-            (self.ready or self.failed_checks_only)
-            and not self.ambiguous_failures
-            and set(self.failed_checks) <= set(bypass)
-        )
+        return (self.ready or self.failed_checks_only) and set(self.failed_checks) <= set(bypass)
 
     @property
     def target(self) -> str:
@@ -539,9 +534,14 @@ def _classify_check(item: github_client.RollupItem) -> tuple[PrCheck, str]:
     state = (item.state or "").upper()
 
     def result(kind: _CheckStatus, raw: str, reason: str = "") -> tuple[PrCheck, str]:
-        url = item.detailsUrl or item.targetUrl or ""
-        detail = _human_check_detail(raw)
-        return PrCheck(name=name, status=kind, detail=detail, url=url), reason
+        check = PrCheck(
+            name=name,
+            status=kind,
+            detail=_human_check_detail(raw),
+            url=item.detailsUrl or item.targetUrl or "",
+            failed_at=(item.completedAt or item.startedAt or "") if kind == "failed" else "",
+        )
+        return check, reason
 
     if status in _PENDING_STATUSES or state in ("PENDING", "EXPECTED"):
         raw = status or state
@@ -687,8 +687,6 @@ def _eval_readiness(
         rollup = checks
     behind = merge_state == "BEHIND" and not failures and not pending_reasons
     reasons = tuple(failures + pending_reasons)
-    failed_checks = tuple(check for check in rollup if check.status == "failed")
-    runs = Counter((check.name, check.url) for check in rollup)
     return PrReadiness(
         pr_number=pr.number,
         title=(pr.title or "").strip(),
@@ -704,11 +702,9 @@ def _eval_readiness(
         reasons=reasons,
         checks=tuple(checks),
         blockers=tuple(blockers),
-        failed_checks=failed_checks,
-        ambiguous_failures=tuple(
-            sorted({c.name for c in failed_checks if runs[c.name, c.url] > 1})
-        ),
-        # With known required checks, the PR is either already eligible or truly blocked.
+        failed_checks=tuple(check for check in rollup if check.status == "failed"),
+        # UNSTABLE means GitHub would merge despite failures. It reports BLOCKED for a failed
+        # required check. With known required checks, the PR is already eligible or truly blocked.
         failed_checks_only=merge_state == "UNSTABLE"
         and required_checks is None
         and not blockers
