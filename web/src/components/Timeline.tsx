@@ -12,7 +12,7 @@ import {
   formatTurnCost,
   formatTurnTokens,
   getReplyableWaits,
-  humanizeNode,
+  humanizeName,
   type TimelineItem,
   type TimelineStepGroupItem,
   waitBadge,
@@ -101,7 +101,7 @@ function WarningRow({ warnings }: { warnings: JobWarningEvent[] }) {
         <span>{first.message}</span>
         <span className="warning-item-meta">
           {first.provider && <span className="tl-chip warn">{first.provider}</span>}
-          {!repeated && first.node && <span className="tl-chip">{humanizeNode(first.node)}</span>}
+          {!repeated && first.node && <span className="tl-chip">{humanizeName(first.node)}</span>}
           <span className="tl-chip">{first.code}</span>
           {repeated && <span className="tl-chip round">×{warnings.length}</span>}
           <span className="tl-time">
@@ -121,7 +121,7 @@ function WarningRow({ warnings }: { warnings: JobWarningEvent[] }) {
       <ul className="warning-occurrences">
         {warnings.map((warning) => (
           <li key={warning.seq} className="warning-item-meta">
-            {warning.node && <span className="tl-chip">{humanizeNode(warning.node)}</span>}
+            {warning.node && <span className="tl-chip">{humanizeName(warning.node)}</span>}
             <time className="tl-time" dateTime={warning.ts} title={warning.ts}>
               {formatClock(warning.ts)}
             </time>
@@ -263,7 +263,7 @@ function StepGroupRow({
         <span className="tl-group-caret" aria-hidden="true">
           {open ? "\u25BE" : "\u25B8"}
         </span>
-        <span className="tl-step-name">{humanizeNode(item.node)}</span>
+        <span className="tl-step-name">{humanizeName(item.node)}</span>
         <span className="tl-chip round">
           {"\u00D7"}
           {item.steps.length}
@@ -359,7 +359,7 @@ function TimelineRow({
     return (
       <div className={`tl-step ${tone}`} title={item.node}>
         <span className="tl-icon">{STEP_ICONS[tone]}</span>
-        <span className="tl-step-name">{humanizeNode(item.node)}</span>
+        <span className="tl-step-name">{humanizeName(item.node)}</span>
         {item.nodeTotal > 1 && <span className="tl-chip round">Round {item.round}</span>}
         <NodeSummaryView summary={item.summary} job={job} onViewArtifact={onViewArtifact} />
         <span className="tl-step-right">
@@ -398,7 +398,7 @@ function TimelineRow({
             <span className={`tl-icon ${tone}`}>
               {tone === "warn" ? <WarnIcon /> : TURN_ICONS[tone]}
             </span>
-            <strong>{humanizeNode(item.node)}</strong>
+            <strong>{humanizeName(item.node)}</strong>
             {item.nodeTotal > 1 && <span className="tl-chip round">Round {item.round}</span>}
             {item.isFollowUp && <span className="tl-chip">Follow-up</span>}
             {item.attempt > 1 && <span className="tl-chip warn">Retry #{item.attempt}</span>}
@@ -858,8 +858,8 @@ export function TimelineThread({
         <div className="sys-note">
           {nodeFilter
             ? activeWaitNodes.has(nodeFilter)
-              ? `Active wait for "${humanizeNode(nodeFilter)}" is shown in the reply dock below.`
-              : `No events recorded for "${humanizeNode(nodeFilter)}" yet.`
+              ? `Active wait for "${humanizeName(nodeFilter)}" is shown in the reply dock below.`
+              : `No events recorded for "${humanizeName(nodeFilter)}" yet.`
             : "No events recorded yet."}
         </div>
       ) : (

@@ -23,6 +23,7 @@ from castle_steward_engine import (
     ChildResult,
     Graph,
     JobInfo,
+    JobLabel,
     Turn,
     WaitGatekeeper,
     Workflow,
@@ -176,11 +177,16 @@ def _build_graph() -> Graph[CleanupState]:
     return g
 
 
+def _cleanup_label(job_input: CleanupInput) -> JobLabel:
+    # Cleanup input has no task to name the job after, and the dashboard already shows the repo.
+    return workflows.coding_label(job_input).model_copy(update={"title": "Codebase cleanup"})
+
+
 CLEANUP_WORKFLOW = Workflow(
     name="cleanup",
     input=CleanupInput,
     state=CleanupState,
     graph=_build_graph(),
-    label=workflows.coding_label,
+    label=_cleanup_label,
     wait_gatekeeper=code.WAIT_GATEKEEPER,
 )

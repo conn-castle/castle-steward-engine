@@ -69,14 +69,14 @@ describe("App navigation and job selection", () => {
 
   it("summarizes child jobs by phase and links parent and children in both directions", async () => {
     const id = (n: number) => `22222222-2222-4222-8222-22222222222${n}`;
-    const child = (n: number, title: string, phase: Phase, second = 1, parent = 0) =>
+    const child = (n: number, title: string | null, phase: Phase, second = 1, parent = 0) =>
       makeJob(id(n), title, { phase, parent_job_id: id(parent), created_at: `2026-01-01T00:00:0${second}Z` });
     const parent = makeJob(id(0), "Batch", { phase: "queued", updated_at: "2026-01-02T00:00:00Z" });
     const children = [
-      child(1, "Latest", "failed", 2), child(3, "Third", "failed"), child(2, "Second", "failed"),
+      child(1, "Latest", "failed", 2), child(3, null, "failed"), child(2, "Second", "failed"),
       child(6, "Done", "completed", 0),
     ];
-    const other = makeJob(id(4), "Other", { phase: "queued" });
+    const other = makeJob(id(4), null, { phase: "queued" });
     mockDashboard({ jobs: [...children, parent, other, child(5, "Fifth", "failed", 1, 4)] });
     location.hash = `#job=${id(0)}`;
 
@@ -85,7 +85,7 @@ describe("App navigation and job selection", () => {
     expect(summary.textContent).toBe("4 child jobs3 failed1 completed");
     fireEvent.click(summary);
     const links = within(await screen.findByRole("navigation", { name: "Child jobs" })).getAllByRole("link");
-    expect(links.map((a) => a.textContent)).toEqual(["failedSecond", "failedThird", "failedLatest", "completedDone"]);
+    expect(links.map((a) => a.textContent)).toEqual(["failedSecond", "failedCode · 22222222", "failedLatest", "completedDone"]);
     fireEvent.click(links[0]);
     await screen.findByRole("heading", { name: "Second" });
     expect(screen.queryByRole("navigation", { name: "Child jobs" })).toBeNull();
@@ -93,7 +93,7 @@ describe("App navigation and job selection", () => {
     await screen.findByRole("heading", { name: "Batch" });
     expect(document.querySelector<HTMLDetailsElement>(".child-jobs")!.open).toBe(true);
     location.hash = `#job=${id(4)}`;
-    await screen.findByRole("heading", { name: "Other" });
+    await screen.findByRole("heading", { name: "Code · 22222222" });
     expect(document.querySelector<HTMLDetailsElement>(".child-jobs")!.open).toBe(false);
   });
 

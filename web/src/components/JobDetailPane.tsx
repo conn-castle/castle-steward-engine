@@ -2,11 +2,11 @@ import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { copyToClipboard, parseCodingStats } from "../api";
 import { computeDagLayout } from "../dag";
 import {
+  distinctJobTitle,
   formatAge,
   formatCost,
-  humanizeNode,
+  humanizeName,
   jobHash,
-  jobTitle,
   NON_ABANDONABLE,
   PAUSABLE,
   PHASES_BY_URGENCY,
@@ -183,7 +183,7 @@ export function JobDetailPane({
     );
   }
 
-  const titleText = jobTitle(job);
+  const titleText = distinctJobTitle(job);
   const checkoutPath = typeof job.target_path === "string" ? job.target_path.trim() : "";
   const checkoutName = formatCheckoutName(checkoutPath);
   const showCheckout = Boolean(checkoutName && checkoutName !== job.group);
@@ -305,7 +305,7 @@ export function JobDetailPane({
           {coding && <PrLink coding={coding} />}
           {parentId && (
             <a className="detail-parent" href={jobHash(device.id, parentId)} title="Open parent job">
-              {"\u2191"} {parent ? jobTitle(parent) : shortId(parentId)}
+              {"\u2191"} {parent ? distinctJobTitle(parent) : shortId(parentId)}
             </a>
           )}
           <span title={`Workflow: ${job.workflow}`}>{job.group}</span>
@@ -346,9 +346,9 @@ export function JobDetailPane({
             </summary>
             <nav aria-label="Child jobs">
               {childJobs.map((child) => (
-                <a key={child.job_id} href={jobHash(device.id, child.job_id)} title={jobTitle(child)}>
+                <a key={child.job_id} href={jobHash(device.id, child.job_id)} title={distinctJobTitle(child)}>
                   <PhasePill phase={child.phase} />
-                  <span className="child-job-title">{jobTitle(child)}</span>
+                  <span className="child-job-title">{distinctJobTitle(child)}</span>
                 </a>
               ))}
             </nav>
@@ -395,7 +395,7 @@ export function JobDetailPane({
       {nodeFilter && (
         <div className="filter-banner">
           <span>
-            Filtered to step: <strong>{humanizeNode(nodeFilter)}</strong> <code>{nodeFilter}</code>
+            Filtered to step: <strong>{humanizeName(nodeFilter)}</strong> <code>{nodeFilter}</code>
           </span>
           <button type="button" className="text-btn" onClick={onClearNodeFilter}>
             Show All
