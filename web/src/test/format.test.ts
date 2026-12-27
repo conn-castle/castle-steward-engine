@@ -7,6 +7,7 @@ describe("Formatting and timeline helpers", () => {
     expect(humanizeName("check_pr_ci")).toBe("Check PR CI");
     expect(waitStepLabel("escalate_pr_stuck")).toBe("PR stuck");
     expect(waitStepLabel("ask_html_review")).toBe("HTML review");
+    expect(humanizeName("constructor-check")).toBe("Constructor check");
     expect(jobTitle({ title: null, workflow: "code-and-ship" })).toBe("Code and ship");
     expect(jobTitle({ title: "Fix login", workflow: "code" })).toBe("Fix login");
     expect(jobHash("local", "a&b")).toBe("#job=a%26b");

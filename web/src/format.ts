@@ -61,13 +61,7 @@ export const SORT_LABELS: Record<SortBy, string> = {
   wait_age: "Longest waiting",
 };
 
-const ACRONYMS: Record<string, string> = {
-  pr: "PR",
-  html: "HTML",
-  ci: "CI",
-  mcp: "MCP",
-  api: "API",
-};
+const ACRONYMS = new Set(["PR", "HTML", "CI", "MCP", "API"]);
 
 /** Humanize a snake_case node name or kebab-case workflow name. */
 export function humanizeName(name: string | null | undefined): string {
@@ -76,8 +70,9 @@ export function humanizeName(name: string | null | undefined): string {
     .split(/[_-]/)
     .filter(Boolean)
     .map((word, idx) => {
+      const upper = word.toUpperCase();
+      if (ACRONYMS.has(upper)) return upper;
       const lower = word.toLowerCase();
-      if (ACRONYMS[lower]) return ACRONYMS[lower];
       return idx === 0 ? lower[0].toUpperCase() + lower.slice(1) : lower;
     })
     .join(" ");
@@ -94,8 +89,14 @@ export function shortId(id: string | null | undefined): string {
   return String(id || "").slice(0, 8);
 }
 
+/** Title for views that already show the job ID next to it. */
 export function jobTitle(job: Pick<JobSummary, "title" | "workflow">): string {
   return job.title || humanizeName(job.workflow);
+}
+
+/** Title for views without a job ID, where untitled jobs would otherwise look identical. */
+export function distinctJobTitle(job: Pick<JobSummary, "title" | "workflow" | "job_id">): string {
+  return job.title || `${jobTitle(job)} · ${shortId(job.job_id)}`;
 }
 
 export function jobHash(deviceId: string, jobId: string): string {
