@@ -267,12 +267,14 @@ def test_github_wire_validation_and_unstable_checks(
     assert _git(repo, "branch", "--list", "feat/task") != ""
 
     checks = [_CI_OK, {"name": "opt-fail", "status": "COMPLETED", "conclusion": "FAILURE"}]
-    req_pass = [{"name": "ci", "state": "SUCCESS", "bucket": "pass"}]
+    link = "https://example.test/ci"
+    req_pass = [{"name": "ci", "state": "SUCCESS", "bucket": "pass", "link": link}]
     gh.write(
         gh_pr_state(21, sha, mergeStateStatus="UNSTABLE", checks=checks, required_checks=req_pass)
     )
     ok = pr_readiness(repo, sha, 21)
     assert (ok.ready, ok.pending, ok.reasons) == (True, False, ())
+    assert ok.checks[0].url == link
     merged = _merge(repo, 21, sha, merge_method="squash")
     assert isinstance(merged, MergeResult) and merged.status == "merged"
 
@@ -590,7 +592,8 @@ def test_idle_pending_status_window(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         assert sum(delays) == 120
     delays.clear()
     other = [{"context": "other", "state": "PENDING"}]
-    gh.write(state(pending_views=1, pending_merge_state="BLOCKED", pending_checks=other))
+    linked = [_CI_OK, {**parked[1], "targetUrl": "https://example.test/ready"}]
+    gh.write(state(checks_by_view={"1": other, "2": linked}))
     changed = wait(poll_seconds=30)
     assert not changed.pending and not changed.ready and sum(delays) == 90
 
