@@ -206,7 +206,20 @@ def _step_confirm_pr_ready(state: ShipStateBase, job: JobInfo) -> ShipStateUpdat
     new_feedback = not frozenset(github.feedback_keys(state.pr_comments)).issuperset(
         github.feedback_keys(comments)
     )
-    newly_blocked = live.head_sha != gated.head_sha or (gated.eligible and not live.eligible)
+    # Polling clears the pending flag for settled idle statuses. Don't restart
+    # that wait when the same checks and reasons are still present.
+    pending_changed = live.pending and (
+        live.checks != gated.checks or live.reasons != gated.reasons
+    )
+    newly_blocked = (
+        live.head_sha != gated.head_sha
+        or pending_changed
+        or not set(live.blockers).issubset(gated.blockers)
+        or any(
+            check.required and check.status == "failed" and check not in gated.checks
+            for check in live.checks
+        )
+    )
     if newly_blocked or new_feedback:
         reasons = (
             *(live.reasons if not live.eligible else ()),
@@ -419,9 +432,9 @@ def _route_merge_gate(state: ShipStateBase) -> str:
         if state.open_required_pr_comments() and state.can_auto_resolve():
             return "resolve"
         return "confirm"
-    if decision == "request_changes" or not ready or state.open_required_pr_comments():
+    if decision == "request_changes" or state.open_required_pr_comments():
         return "resolve" if state.can_auto_resolve() else "ask"
-    if decision == "merge" and cfg.allow_unattended_merge:
+    if decision == "merge" and ready and cfg.allow_unattended_merge:
         return "merge"
     return "confirm"
 
@@ -431,7 +444,8 @@ def _route_confirm_pr_ready(state: ShipStateBase) -> str:
     attempt = state.require_pr().current
     assert attempt.verdict is not None
     if attempt.merge is None:
-        return "ask"
+        # Apply the same approval and comment guards to the refreshed snapshot.
+        return "merge" if _route_merge_gate(state) == "merge" else "ask"
     if attempt.merge.status == "recheck_required":
         return "check"
     if state.retries.readiness_checks > cfg.max_readiness_retries:
@@ -703,6 +717,7 @@ def add_ship_stage[S: ShipStateBase](g: Graph[S], *, confirm_ci_wait: bool = Tru
         "confirm_pr_ready",
         _route_confirm_pr_ready,
         {
+            "merge": "merge_exact_head",
             "ask": "ask_pr_decision",
             "check": "check_readiness",
             "refresh": "refresh_pr_comments",

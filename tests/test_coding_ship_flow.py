@@ -349,7 +349,7 @@ def test_pr_feedback_direct_ship_and_bounded_fix_decision(
         assert not ctx.call_tool("check_done", {}).is_error
 
     gates = (
-        ("merge", "stale-gate-1"),
+        ("request_changes", "gate-1"),
         ("escalate", "gate-2"),
         ("request_changes", "gate-3"),
         ("merge", "gate-4"),
@@ -385,7 +385,7 @@ def test_pr_feedback_direct_ship_and_bounded_fix_decision(
         assert "Prior Merge Gate Verdicts" not in call.prompt
     assert "add boundary guard" in docs[2] and "Prior Merge Gate Verdicts" in docs[2]
     ci, fix, retry_prompt = [c.prompt for c in al.calls if c.expects_tool == "submit_pr_resolution"]
-    assert "## Failed checks" in ci and "`ci` — failed" in ci and "stale-gate-1" not in ci
+    assert "## Failed checks" in ci and "`ci` — failed" in ci and "gate-1" in ci
     assert "gate-2" in fix and "add boundary guard" in fix and "## Failed checks" not in fix
     assert (
         "gate-3" in retry_prompt
@@ -650,11 +650,9 @@ def test_ship_merge_after_merging_main_and_empty_feedback_summaries(
         assert d["verify_merge"][0].summary == "`1 file, +1 / -0` · 2 commits"
 
 
-@pytest.mark.parametrize(
-    ("decision", "late_comment"), [("request_changes", True), ("merge", True), ("merge", False)]
-)
+@pytest.mark.parametrize("decision", ["request_changes", "merge"])
 def test_merge_gate_repair_refreshes_late_feedback(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, decision: str, late_comment: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, decision: str
 ) -> None:
     blocked = decision == "merge"
     _, _, gh, ship_in = ship_fixture(
@@ -669,18 +667,14 @@ def test_merge_gate_repair_refreshes_late_feedback(
     def gate(ctx: FakeTurnContext) -> dict[str, Any]:
         verdict = next(decisions)
         if verdict != "escalate":
-            extra = (
-                {"review_threads": [gh_thread(gh_tcomment(101, "guard zero"))]}
-                if late_comment
-                else {}
+            gh.update(
+                mergeStateStatus="CLEAN" if blocked else "DIRTY",
+                review_threads=[gh_thread(gh_tcomment(101, "guard zero"))],
             )
-            gh.update(mergeStateStatus="CLEAN" if blocked else "DIRTY", **extra)
         return {"decision": verdict, "reason": "review"}
 
     def resolve(ctx: FakeTurnContext) -> dict[str, Any]:
-        assert (
-            late_comment and "[thread-101] (required)" in ctx.prompt and "guard zero" in ctx.prompt
-        )
+        assert "[thread-101] (required)" in ctx.prompt and "guard zero" in ctx.prompt
         return {"responses": [pr_resp("thread-101")]}
 
     al = fake_al(gh=gh, submit_gate_decision=gate, submit_pr_resolution=resolve)
@@ -691,8 +685,8 @@ def test_merge_gate_repair_refreshes_late_feedback(
         first = state.pr.attempts[0]
         assert first.readiness and first.readiness.ready != blocked
         assert first.repair_readiness and first.repair_readiness.ready == blocked
-        assert state.retries.auto_resolutions == int(late_comment)
-        assert bool(state.posted_pr_replies) == late_comment
+        assert state.retries.auto_resolutions == 1
+        assert state.posted_pr_replies
 
 
 def test_pr_feedback_replies_and_deferrals(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1519,3 +1513,44 @@ def test_human_approval_verdict_on_blocked_pr_reaches_human(
         if case in ("failing_check", "gone"):
             reply_choice(eng, jid, pending, "fix")
             assert ShipState.model_validate(eng.run(jid).state).pr_fix_rounds == 1
+
+
+@pytest.mark.parametrize("case", ["persistent", "changed", "dirty", "pending", "clears", "manual"])
+def test_confirm_blocked_merge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    _, _, gh, inputs = ship_fixture(
+        tmp_path,
+        monkeypatch,
+        77,
+        checks=_CI_FAIL,
+        config={"allow_unattended_merge": case != "manual"},
+    )
+
+    def gate(ctx: FakeTurnContext) -> dict[str, Any]:
+        if case == "changed":
+            gh.update(checks=[{**_CI_FAIL[0], "name": "other"}])
+        elif case == "dirty":
+            gh.update(mergeStateStatus="DIRTY")
+        elif case == "pending":
+            view = gh.read()["views"] + 1
+            gh.update(
+                checks=_CI_OK, checks_by_view={str(view): [{"name": "ci", "status": "IN_PROGRESS"}]}
+            )
+        elif case != "persistent":
+            gh.update(checks=_CI_OK)
+        return {"decision": "merge", "reason": "Code complete."}
+
+    al = fake_al(gh=gh, submit_gate_decision=gate)
+    with coding_job(tmp_path, "ship", inputs, al) as (eng, jid):
+        result = eng.run(jid)
+        steps = node_summaries(eng, jid)
+        assert "resolve_pr_feedback" not in steps
+        new_blocker = case in ("changed", "dirty")
+        assert len(steps["merge_gate"]) == (2 if new_blocker or case == "pending" else 1)
+        assert len(steps["confirm_pr_ready"]) == (2 if new_blocker else 1)
+        if case in ("clears", "pending"):
+            assert result.phase == "completed" and gh.read()["state"] == "MERGED"
+        else:
+            expect_wait(result, "ask_pr_decision", escalation=case != "manual")
+            assert ShipState.model_validate(result.state).require_readiness().eligible is (
+                case == "manual"
+            )
