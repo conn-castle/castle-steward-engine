@@ -232,13 +232,15 @@ def format_repair_cause(cause: RepairCause) -> str:
 def resolve_pr_feedback_prompt(state: ShipStateBase) -> str:
     pr = state.require_pr()
     attempt = pr.current
+    comments_only = state.approval_pending()
     readiness = attempt.repair_readiness or attempt.readiness
     blockers = readiness.blockers if readiness else ()
     if attempt.merge and not attempt.repair_readiness:
         blockers = attempt.merge.reasons
-    verdict = attempt.verdict
+    verdict = state.effective_verdict()
     return _render(
         tpl.RESOLVE_PR_FEEDBACK,
+        comments_only=comments_only,
         pr_number=pr.number,
         head=attempt.live_head,
         task=state.task_text,
@@ -249,7 +251,7 @@ def resolve_pr_feedback_prompt(state: ShipStateBase) -> str:
             for check in (readiness.checks if readiness else ())
             if check.required and check.status == "failed"
         ),
-        gate_feedback=(verdict.reason if verdict and verdict.decision != "merge" else None),
+        gate_feedback=verdict.reason if verdict and verdict.decision != "merge" else None,
         pr_comments=_render_pr_comments(state.open_pr_comments()),
     )
 

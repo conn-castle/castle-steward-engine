@@ -218,13 +218,18 @@ Call `submit_gate_decision`, then confirm with `check_done` before ending your t
 #   pr_number          = 42
 #   head               = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
 #   task               = "Make the version selectable."  # absent for ship
+#   comments_only      = True
 #   blockers           = "- PR #42 has merge conflicts"
 #   failing_checks     = "- `ci` — failed"
 #   gate_feedback      = "The version is hard to read on mobile."
 #   pr_comments        = "- [thread-1] (required) alice, a.py:1:\n  Fix guard"  # empty string when no comments are open
 #   human_instructions = "Fix the timeout in test_deploy_cli instead of skipping the test."  # optional, None when unset
 RESOLVE_PR_FEEDBACK = """
+{% if comments_only %}
+Address the open PR comments on PR #{{ pr_number }}.
+{% else %}
 Your task is to get PR #{{ pr_number }} ready to merge.
+{% endif %}
 
 Start with the goal. What actually needs to work? The task and the reviews may both suggest an unnecessarily complicated way to get there. Fix the problem in the simplest way you can.
 
@@ -250,6 +255,7 @@ Follow these instructions even if they override earlier feedback. If the human a
 
 {{ human_instructions }}
 {% endif %}
+{% if not comments_only %}
 {% if blockers %}
 
 ## Merge blockers
@@ -273,6 +279,7 @@ Address these failed checks.
 The agent that checked whether the PR was ready to merge gave this reason. Verify it against the other context provided and address valid concerns in scope.
 
 {{ gate_feedback }}
+{% endif %}
 {% endif %}
 {% if pr_comments %}
 

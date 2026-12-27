@@ -380,6 +380,8 @@ def _route_check_readiness(state: ShipStateBase) -> str:
     readiness = state.require_readiness()
     if readiness.merged:
         return "merged"
+    if state.approval_pending():
+        return "ask" if readiness.pending else "gate"
     if state.merge_certified_for_current_snapshot():
         return "merge"
     if readiness.pending:
@@ -391,6 +393,8 @@ def _route_refresh_pr_comments(state: ShipStateBase) -> str:
     live = state.require_pr().current.repair_readiness
     if live and live.merged:
         return "check"
+    if state.approval_pending():
+        return "resolve" if state.open_required_pr_comments() else "check"
     if state.pending_fix() or state.repair_cause():
         return "resolve"
     return "check"
@@ -404,13 +408,16 @@ def _route_resolve_pr_feedback(state: ShipStateBase) -> str:
 def _route_merge_gate(state: ShipStateBase) -> str:
     attempt = state.require_pr().current
     cfg = state.require_config()
-    assert attempt.verdict is not None
-    decision = attempt.verdict.decision
+    verdict = state.effective_verdict()
+    assert verdict is not None
+    decision = verdict.decision
     ready = bool(attempt.readiness and attempt.readiness.eligible)
     if decision == "escalate":
         return "ask"
-    # The human must get this request even when the PR is blocked.
     if decision == "request_human_approval":
+        # Only unanswered required comments can delay an approval request.
+        if state.open_required_pr_comments() and state.can_auto_resolve():
+            return "resolve"
         return "confirm"
     if decision == "request_changes" or not ready or state.open_required_pr_comments():
         return "resolve" if state.can_auto_resolve() else "ask"
@@ -429,7 +436,7 @@ def _route_confirm_pr_ready(state: ShipStateBase) -> str:
         return "check"
     if state.retries.readiness_checks > cfg.max_readiness_retries:
         return "ask"
-    if attempt.verdict.decision == "request_human_approval":
+    if state.approval_pending():
         return "check"
     if state.open_required_pr_comments():
         return "refresh" if state.can_auto_resolve() else "ask"
@@ -678,6 +685,7 @@ def add_ship_stage[S: ShipStateBase](g: Graph[S], *, confirm_ci_wait: bool = Tru
             "merged": "verify_merge",
             "merge": "merge_exact_head",
             "wait_ci": ci_wait,
+            "ask": "ask_pr_decision",
             "gate": "merge_gate",
         },
     )
