@@ -412,9 +412,9 @@ def _route_merge_gate(state: ShipStateBase) -> str:
     # The human must get this request even when the PR is blocked.
     if decision == "request_human_approval":
         return "confirm"
-    if decision == "request_changes" or not ready or state.open_required_pr_comments():
+    if decision == "request_changes" or state.open_required_pr_comments():
         return "resolve" if state.can_auto_resolve() else "ask"
-    if decision == "merge" and cfg.allow_unattended_merge:
+    if decision == "merge" and ready and cfg.allow_unattended_merge:
         return "merge"
     return "confirm"
 

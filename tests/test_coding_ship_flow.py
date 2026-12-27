@@ -349,7 +349,7 @@ def test_pr_feedback_direct_ship_and_bounded_fix_decision(
         assert not ctx.call_tool("check_done", {}).is_error
 
     gates = (
-        ("merge", "stale-gate-1"),
+        ("request_changes", "gate-1"),
         ("escalate", "gate-2"),
         ("request_changes", "gate-3"),
         ("merge", "gate-4"),
@@ -385,7 +385,7 @@ def test_pr_feedback_direct_ship_and_bounded_fix_decision(
         assert "Prior Merge Gate Verdicts" not in call.prompt
     assert "add boundary guard" in docs[2] and "Prior Merge Gate Verdicts" in docs[2]
     ci, fix, retry_prompt = [c.prompt for c in al.calls if c.expects_tool == "submit_pr_resolution"]
-    assert "## Failed checks" in ci and "`ci` — failed" in ci and "stale-gate-1" not in ci
+    assert "## Failed checks" in ci and "`ci` — failed" in ci and "gate-1" in ci
     assert "gate-2" in fix and "add boundary guard" in fix and "## Failed checks" not in fix
     assert (
         "gate-3" in retry_prompt
@@ -650,11 +650,9 @@ def test_ship_merge_after_merging_main_and_empty_feedback_summaries(
         assert d["verify_merge"][0].summary == "`1 file, +1 / -0` · 2 commits"
 
 
-@pytest.mark.parametrize(
-    ("decision", "late_comment"), [("request_changes", True), ("merge", True), ("merge", False)]
-)
+@pytest.mark.parametrize("decision", ["request_changes", "merge"])
 def test_merge_gate_repair_refreshes_late_feedback(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, decision: str, late_comment: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, decision: str
 ) -> None:
     blocked = decision == "merge"
     _, _, gh, ship_in = ship_fixture(
@@ -669,18 +667,14 @@ def test_merge_gate_repair_refreshes_late_feedback(
     def gate(ctx: FakeTurnContext) -> dict[str, Any]:
         verdict = next(decisions)
         if verdict != "escalate":
-            extra = (
-                {"review_threads": [gh_thread(gh_tcomment(101, "guard zero"))]}
-                if late_comment
-                else {}
+            gh.update(
+                mergeStateStatus="CLEAN" if blocked else "DIRTY",
+                review_threads=[gh_thread(gh_tcomment(101, "guard zero"))],
             )
-            gh.update(mergeStateStatus="CLEAN" if blocked else "DIRTY", **extra)
         return {"decision": verdict, "reason": "review"}
 
     def resolve(ctx: FakeTurnContext) -> dict[str, Any]:
-        assert (
-            late_comment and "[thread-101] (required)" in ctx.prompt and "guard zero" in ctx.prompt
-        )
+        assert "[thread-101] (required)" in ctx.prompt and "guard zero" in ctx.prompt
         return {"responses": [pr_resp("thread-101")]}
 
     al = fake_al(gh=gh, submit_gate_decision=gate, submit_pr_resolution=resolve)
@@ -691,8 +685,8 @@ def test_merge_gate_repair_refreshes_late_feedback(
         first = state.pr.attempts[0]
         assert first.readiness and first.readiness.ready != blocked
         assert first.repair_readiness and first.repair_readiness.ready == blocked
-        assert state.retries.auto_resolutions == int(late_comment)
-        assert bool(state.posted_pr_replies) == late_comment
+        assert state.retries.auto_resolutions == 1
+        assert state.posted_pr_replies
 
 
 def test_pr_feedback_replies_and_deferrals(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1444,9 +1438,19 @@ def test_fresh_snapshot_before_ask_pr_decision(
         assert pr.current.merge and len(pr.current.merge.reasons) == 2
 
 
-@pytest.mark.parametrize("case", ["failing_check", "open_comment", "check_clears", "new_comment"])
-def test_human_approval_verdict_on_blocked_pr_reaches_human(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+@pytest.mark.parametrize(
+    ("decision", "case"),
+    [
+        ("request_human_approval", "failing_check"),
+        ("request_human_approval", "open_comment"),
+        ("request_human_approval", "check_clears"),
+        ("request_human_approval", "new_comment"),
+        ("merge", "failing_check"),
+        ("merge", "check_clears"),
+    ],
+)
+def test_blocked_pr_reaches_human(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, decision: str, case: str
 ) -> None:
     failed = [{"name": "external", "status": "COMPLETED", "conclusion": "FAILURE"}]
     threads = [gh_thread(gh_tcomment(901, "why?"))]
@@ -1466,10 +1470,10 @@ def test_human_approval_verdict_on_blocked_pr_reaches_human(
             gh.update(checks=[])
         elif case == "new_comment":
             gh.update(review_threads=threads)
-        return {"decision": "request_human_approval", "reason": "Host is down."}
+        return {"decision": decision, "reason": "Host is down."}
 
     def resolve(ctx: FakeTurnContext) -> dict[str, Any]:
-        assert "Host is down." in ctx.prompt
+        assert ("Host is down." in ctx.prompt) is (decision == "request_human_approval")
         req = cast(list[str], ctx.active_turn.context["required_comment_ids"])
         return {"responses": [pr_resp(i) for i in req]}
 
@@ -1482,7 +1486,12 @@ def test_human_approval_verdict_on_blocked_pr_reaches_human(
         w = pending.wait
         cleared, mergeable = case == "check_clears", case in ("check_clears", "open_comment")
         assert isinstance(w, waits.QuestionsWait) and w.badge and w.context
-        assert w.badge.label == ("Needs Judgment" if cleared else "Blocked")
+        if decision == "merge":
+            steps = node_summaries(eng, jid)
+            assert len(steps["confirm_pr_ready"]) == 1 and "resolve_pr_feedback" not in steps
+            assert ShipState.model_validate(paused.state).require_readiness().eligible is cleared
+        ready_label = "Ready to Merge" if decision == "merge" else "Needs Judgment"
+        assert w.badge.label == (ready_label if cleared else "Blocked")
         assert [o.id for o in w.questions[0].options] == (
             ["merge", "fix", "stop"] if mergeable else ["fix", "wait", "stop"]
         )
