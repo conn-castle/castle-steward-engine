@@ -613,8 +613,23 @@ def test_ask_pr_decision_plain_english_summary_and_title(
     assert "Second base commit" in base_sec.body and "(no commit message)" in base_sec.body
 
     fail_chk = [{"name": "ci", "status": "COMPLETED", "conclusion": "FAILURE"}]
-    gh.write(gh_pr_state(42, head, mergeStateStatus="BLOCKED", checks=fail_chk))
-    assert any("mergeStateStatus is BLOCKED" in b for b in pr_readiness(repo, head, 42).blockers)
+    for change, guidance in (
+        ({"mergeStateStatus": "BLOCKED"}, "mergeStateStatus is BLOCKED"),
+        ({"mergeStateStatus": "DIRTY"}, "merge blockers"),
+        ({"isDraft": True}, "merge blockers"),
+        ({"reviewDecision": "REVIEW_REQUIRED"}, "merge blockers"),
+        ({"reviewDecision": "CHANGES_REQUESTED"}, "merge blockers"),
+        ({"checks": [*fail_chk, {"name": "slow", "status": "QUEUED"}]}, "Wait for GitHub"),
+        ({"required_checks": [{"name": "ci", "state": "FAILURE", "bucket": "fail"}]}, "passing"),
+        ({"checks": fail_chk * 2}, "duplicate checks"),
+        ({}, "review comments"),
+    ):
+        st = {"mergeStateStatus": "UNSTABLE", "checks": fail_chk, **change}
+        gh.write(gh_pr_state(42, head, **st))
+        current = pr.update_current(readiness=pr_readiness(repo, head, 42))
+        card = _ask(repo, current, pr_comments=() if change else (make_comment(),))
+        assert [o.id for o in card.questions[0].options] == ["fix", "wait", "stop"]
+        assert card.context and guidance in card.context and "Recheck PR status" in card.context
     run_chk = [{"name": "ci", "status": "IN_PROGRESS", "conclusion": None}]
     gh.write(gh_pr_state(42, head, mergeStateStatus="UNSTABLE", checks=run_chk))
     pending_r = pr_readiness(repo, head, 42)
@@ -654,39 +669,6 @@ def test_ask_pr_decision_plain_english_summary_and_title(
 
     history = [_approval(sha, readiness.target) for sha in ("0" * 40, head)]
     assert _ask(repo, pr, pr_decisions=history).questions[0].prompt == "Approve merging this PR?"
-
-
-_CI_FAIL = {"name": "ci", "status": "COMPLETED", "conclusion": "FAILURE"}
-
-
-@pytest.mark.parametrize(
-    ("extra", "why"),
-    [
-        ({}, "You can still merge"),
-        ({"mergeStateStatus": "BLOCKED"}, "merge blockers"),
-        ({"mergeStateStatus": "DIRTY"}, "merge blockers"),
-        ({"isDraft": True}, "merge blockers"),
-        ({"reviewDecision": "REVIEW_REQUIRED"}, "merge blockers"),
-        ({"reviewDecision": "CHANGES_REQUESTED"}, "merge blockers"),
-        ({"checks": [_CI_FAIL, {"name": "slow", "status": "IN_PROGRESS"}]}, "waiting on checks"),
-        ({"required_checks": [{"name": "ci", "state": "FAILURE", "bucket": "fail"}]}, "must pass"),
-        ({"checks": [_CI_FAIL, {**_CI_FAIL, "conclusion": "SUCCESS"}]}, "without separate links"),
-        ({"open_comment": True}, "review comments"),
-    ],
-)
-def test_bypass_offered_only_when_nothing_but_failed_checks_blocks_merge(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: dict[str, Any], why: str
-) -> None:
-    repo = _init_repo(tmp_path)
-    head = _git(repo, "rev-parse", "HEAD")
-    st = {"mergeStateStatus": "UNSTABLE", "checks": [_CI_FAIL], **extra}
-    install_fake_gh(tmp_path / "gh", monkeypatch, gh_pr_state(42, head, **st))
-    pr = PullRequest.ship(None, number=42, head_sha=head)
-    pr = pr.update_current(readiness=pr_readiness(repo, head, 42))
-    card = _ask(repo, pr, pr_comments=(make_comment(),) if "open_comment" in extra else ())
-    offered = [] if extra else ["merge"]
-    assert [o.id for o in card.questions[0].options] == [*offered, "fix", "wait", "stop"]
-    assert card.context and why in card.context
 
 
 def test_pr_decision_after_base_merge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

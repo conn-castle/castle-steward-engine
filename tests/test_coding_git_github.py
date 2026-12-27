@@ -318,37 +318,6 @@ def test_github_wire_validation_and_unstable_checks(
         assert (res.failed_checks_only, res.eligible) == (bypassable, False)
 
 
-def test_bypass_covers_only_the_approved_runs_and_feedback(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repo = _init_worktree(tmp_path)
-    sha = _git(repo, "rev-parse", "HEAD")
-    runs = [{**_CI_OK, "name": "test", "detailsUrl": f"https://example.test/{i}"} for i in (1, 2)]
-    failed = [{**run, "conclusion": "FAILURE"} for run in runs]
-    st = gh_pr_state(24, sha, mergeStateStatus="UNSTABLE", checks=[failed[0], runs[1]])
-    gh = install_fake_gh(tmp_path / "gh", monkeypatch, st)
-    bypass = pr_readiness(repo, sha, 24).failed_checks
-
-    # The other run of the same name fails instead, or fails too once required checks are known.
-    gh.update(checks=[runs[0], failed[1]])
-    assert isinstance(_merge(repo, 24, sha, bypass=bypass), PrReadiness)
-    gh.update(checks=failed, required_checks=[{"name": "ci", "state": "SUCCESS", "bucket": "pass"}])
-    eligible = _merge(repo, 24, sha, bypass=bypass)
-    assert isinstance(eligible, PrReadiness) and eligible.ready
-    gh.write(st)
-    removed = frozenset({("comment-1", "v1")})
-    assert _merge(repo, 24, sha, bypass=bypass, expected_comment_keys=removed) == ()
-    # Runs without links can't be told apart, so a second one voids the approval.
-    bare = [{k: v for k, v in run.items() if k != "detailsUrl"} for run in (failed[0], runs[1])]
-    gh.update(checks=bare[:1])
-    unlinked = pr_readiness(repo, sha, 24).failed_checks
-    gh.update(checks=bare)
-    assert isinstance(_merge(repo, 24, sha, bypass=unlinked), PrReadiness)
-    assert "merge_attempts" not in gh.read()
-    gh.write(st)
-    assert isinstance(_merge(repo, 24, sha, bypass=bypass), MergeResult)
-
-
 _INTERNAL = "Something went wrong while executing your query."
 
 

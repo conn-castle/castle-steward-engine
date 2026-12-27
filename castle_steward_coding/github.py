@@ -124,11 +124,7 @@ class PrReadiness(BaseModel):
         return self.ready or self.needs_update
 
     def covered_by(self, bypass: Sequence[PrCheck]) -> bool:
-        """True when a merge approval still applies to this snapshot.
-
-        `bypass` lists the failed checks a human agreed to merge past, if any. A bypass never
-        covers another failure or a base update, even on an eligible PR.
-        """
+        """A bypass covers only the approved failures, even if the PR becomes eligible."""
         if not bypass:
             return self.eligible
         return (
@@ -570,7 +566,8 @@ def _collect_required_check_reasons(
     failures: list[str],
     pending_reasons: list[str],
     checks: list[PrCheck],
-) -> None:
+) -> list[PrCheck]:
+    """Return all runs for approval checks, even when the card groups them by name."""
     seen_names: set[str] = set()
     for check in required_checks:
         bucket = check.bucket.strip().lower()
@@ -590,13 +587,16 @@ def _collect_required_check_reasons(
             raw = check.state or bucket.upper()
             checks.append(PrCheck(name=name, status="failed", detail=_human_check_detail(raw)))
             failures.append(f"check {check.name!r} concluded {raw}")
+    rollup = []
     for item in pr.statusCheckRollup or ():
         parsed, reason = _classify_check(item)
+        rollup.append(parsed)
         if parsed.status == "pending" and reason not in pending_reasons:
             pending_reasons.append(reason)
         if parsed.name not in seen_names:
             checks.append(parsed.model_copy(update={"required": False}))
             seen_names.add(parsed.name)
+    return rollup
 
 
 def _collect_check_and_merge_blockers(
@@ -670,7 +670,9 @@ def _eval_readiness(
 
     failures = blockers.copy()
     if required_checks is not None:
-        _collect_required_check_reasons(pr, required_checks, failures, pending_reasons, checks)
+        rollup = _collect_required_check_reasons(
+            pr, required_checks, failures, pending_reasons, checks
+        )
     else:
         _collect_check_and_merge_blockers(
             pr,
@@ -682,9 +684,9 @@ def _eval_readiness(
             registering=registering,
             silent_apps=silent_apps,
         )
+        rollup = checks
     behind = merge_state == "BEHIND" and not failures and not pending_reasons
     reasons = tuple(failures + pending_reasons)
-    rollup = [_classify_check(item)[0] for item in pr.statusCheckRollup or ()]
     failed_checks = tuple(check for check in rollup if check.status == "failed")
     runs = Counter((check.name, check.url) for check in rollup)
     return PrReadiness(
@@ -706,8 +708,7 @@ def _eval_readiness(
         ambiguous_failures=tuple(
             sorted({c.name for c in failed_checks if runs[c.name, c.url] > 1})
         ),
-        # GitHub reports UNSTABLE when it would merge despite failed checks. If it also lists
-        # required checks, one of those failed (or the PR is ready), so nothing is bypassable.
+        # With known required checks, the PR is either already eligible or truly blocked.
         failed_checks_only=merge_state == "UNSTABLE"
         and required_checks is None
         and not blockers
@@ -1170,18 +1171,12 @@ def merge_pr_exact_head(
     excluded_reply_ids: Mapping[PrCommentKind, Collection[int]],
     bypass: Sequence[PrCheck] = (),
 ) -> MergeOutcome:
-    """Return the merge, the blocking readiness snapshot, or changed feedback.
-
-    `bypass` lists the only failed checks a human agreed to merge past. A bypass also requires
-    identical feedback, while other merges allow feedback to be removed.
-    """
+    """Return the merge, the blocking readiness snapshot, or changed feedback."""
     pr, head = expected.pr_number, expected.head_sha
 
     def check_inputs() -> MergeOutcome | None:
         live = merge_readiness(checkout, expected)
-        if isinstance(live, MergeResult):
-            return live
-        if not live.covered_by(bypass):
+        if isinstance(live, MergeResult) or not live.covered_by(bypass):
             return live
         # A merge and an automatic branch update both require unchanged feedback.
         comments = fetch_pr_comments(checkout, pr, excluded_reply_ids=excluded_reply_ids)

@@ -207,11 +207,9 @@ def _step_confirm_pr_ready(state: ShipStateBase, job: JobInfo) -> ShipStateUpdat
     new_feedback = not github.feedback_approved(
         github.feedback_keys(state.pr_comments), comments, exact=False
     )
-    moved = live.head_sha != gated.head_sha
-    if not moved:
-        # If no rechecks remain, the human decides next and must see the current status.
+    newly_blocked = live.head_sha != gated.head_sha or (gated.eligible and not live.eligible)
+    if live.head_sha == gated.head_sha:
         pr = pr.update_current(readiness=live)
-    newly_blocked = moved or (gated.eligible and not live.eligible)
     if newly_blocked or new_feedback:
         reasons = (
             *(live.reasons if not live.eligible else ()),
@@ -244,7 +242,10 @@ def _step_merge_exact_head(state: ShipStateBase, job: JobInfo) -> ShipStateUpdat
 
 
 def _merge_past_lock(
-    state: ShipStateBase, job: JobInfo, readiness: github.PrReadiness
+    state: ShipStateBase,
+    job: JobInfo,
+    readiness: github.PrReadiness,
+    bypass: tuple[github.PrCheck, ...],
 ) -> github.MergeOutcome | None:
     """Merge the exact head. Return None if GitHub's merge lock outlasts the wait."""
     # Every call rechecks the PR and its feedback before merging.
@@ -255,7 +256,7 @@ def _merge_past_lock(
         merge_method=state.require_config().merge_method,
         expected_comment_keys=frozenset(github.feedback_keys(state.pr_comments)),
         excluded_reply_ids=state.excluded_reply_ids(),
-        bypass=state.merge_bypass(),
+        bypass=bypass,
     )
     with suppress(github.MergeInProgressError):
         return merge()
@@ -278,12 +279,13 @@ def _merge_in_turn(state: ShipStateBase, job: JobInfo, deadline: float) -> ShipS
     pr = state.require_pr()
     cfg = state.require_config()
     readiness = state.require_readiness()
-    bypass = state.merge_bypass()
+    approval = state.merge_certified_for_current_snapshot()
+    bypass = approval.approved_failed_checks if approval else ()
     # Zero disables CI polling, but still permits one update and an immediate check.
     remaining = 1 + cfg.max_readiness_retries if cfg.readiness_timeout_seconds else 1
     while True:
         job.check_stop()
-        outcome = _merge_past_lock(state, job, readiness)
+        outcome = _merge_past_lock(state, job, readiness, bypass)
         if outcome is None:
             reason = f"Could not confirm that GitHub finished an earlier merge of PR #{pr.number}."
             return _merge_blocked(state, pr, (reason,), recheck=True)
@@ -295,14 +297,9 @@ def _merge_in_turn(state: ShipStateBase, job: JobInfo, deadline: float) -> ShipS
             )
 
         moved = outcome.head_sha != pr.current.head_sha
-        routine = not bypass and (outcome.needs_update or outcome.pending)
-        if not (moved or routine):
-            # Save the live snapshot so a human is never offered a merge based on the old one.
-            return _merge_blocked(
-                state,
-                pr.update_current(readiness=outcome),
-                outcome.reasons or (_BYPASS_VOID,),
-            )
+        if not moved and (bypass or not (outcome.needs_update or outcome.pending)):
+            pr = pr.update_current(readiness=outcome)
+            return _merge_blocked(state, pr, outcome.reasons or (_BYPASS_VOID,))
         expired = not remaining or (
             cfg.readiness_timeout_seconds > 0 and time.monotonic() >= deadline
         )

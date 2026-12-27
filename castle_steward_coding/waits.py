@@ -479,7 +479,7 @@ def ask_ci_wait(state: ShipStateBase) -> waits.QuestionsWait:
     next_step = (
         "Your earlier merge approval is preserved — continuing will merge once checks pass "
         "(if no new feedback arrives)."
-        if state.has_merge_approval_for_current_head()
+        if state.merge_approval_for_current_head()
         else "If you continue, the Engine will run the merge gate once checks settle."
     )
     context_parts.append(next_step)
@@ -550,40 +550,6 @@ def _pause_reason_parts(bullets: Sequence[str], reason: str) -> list[str]:
     return parts
 
 
-def _merge_unavailable_note(readiness: github.PrReadiness) -> str:
-    """Explain why the card has no merge option and what must change before a recheck helps."""
-    if readiness.blockers:
-        why = "this PR has merge blockers, listed above"
-        fix = "Resolve them, or merge the PR directly on GitHub"
-    elif readiness.pending or any(c.status == "pending" for c in readiness.checks):
-        why = "GitHub is still waiting on checks or working out whether the PR can merge"
-        fix = "Wait for GitHub to finish"
-    elif not readiness.failed_checks_only:
-        why = "checks that must pass before merging have failed"
-        fix = "Get them passing"
-    elif names := readiness.ambiguous_failures:
-        why = (
-            f"GitHub lists more than one check named {_format_check_names(names)} without separate "
-            "links, so the Engine can't limit your approval to the one that failed"
-        )
-        fix = "Get the failed checks passing, or merge the PR directly on GitHub"
-    else:
-        why = "open review comments still need a reply"
-        fix = "Resolve them on GitHub"
-    return (
-        f"**Why you can't merge here:** {why}. {fix}, then choose **{_RECHECK.label}**. "
-        "Rechecking only rereads the PR from GitHub, so it won't help until something changes."
-    )
-
-
-_BYPASS_NOTE = (
-    "**You can still merge:** only failed checks stand in the way, and GitHub allows merging "
-    "despite them. The Engine never does this without your approval. If another check fails, "
-    "a blocker appears, or new feedback arrives first, it won't merge and will check the PR again. "
-    f"**{_RECHECK.label}** only helps if the failed checks have been rerun."
-)
-
-
 @dataclass(frozen=True, slots=True)
 class _PrDecisionSpec:
     badge: waits.WaitBadge
@@ -610,10 +576,26 @@ def _blocked_pr_decision(
         options = (_MERGE, _FIX, _STOP)
     elif readiness.failed_checks_only and not (readiness.ambiguous_failures or open_req):
         options = (_MERGE_BYPASS, _FIX, _RECHECK, _STOP)
-        parts.append(_BYPASS_NOTE)
+        parts.append(
+            "GitHub allows merging with your approval. The override covers only the failed "
+            f"checks shown here. Choose **{_RECHECK.label}** after rerunning them."
+        )
     else:
         options = (_FIX, _RECHECK, _STOP)
-        parts.append(_merge_unavailable_note(readiness))
+        if readiness.blockers:
+            reason = "Resolve the merge blockers above or merge directly on GitHub"
+        elif readiness.pending or any(c.status == "pending" for c in readiness.checks):
+            reason = "Wait for GitHub to finish checking the PR"
+        elif readiness.ambiguous_failures:
+            reason = "GitHub lists duplicate checks without distinct links. Get them passing"
+        elif readiness.failed_checks_only:
+            reason = "Resolve the open review comments on GitHub"
+        else:
+            reason = "Get the failed checks passing"
+        parts.append(
+            f"**Merge unavailable.** {reason}, then choose **{_RECHECK.label}** "
+            "to refresh this card."
+        )
     return _PrDecisionSpec(
         badge=waits.WaitBadge(label="Blocked", tone="blocked"),
         prompt="How should the Engine proceed?",

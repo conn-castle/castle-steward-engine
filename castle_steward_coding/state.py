@@ -13,7 +13,6 @@ from castle_steward_coding import git_ops
 from castle_steward_coding.config import CodingConfig
 from castle_steward_coding.github import (
     DiffStats,
-    PrCheck,
     PrComment,
     PrCommentKind,
     PrReadiness,
@@ -534,10 +533,10 @@ class ShipStateBase(WorkflowState):
             )
         return None
 
-    def has_merge_approval_for_current_head(self) -> bool:
-        """True when a prior MERGE decision certifies the gated current head & comments."""
+    def merge_approval_for_current_head(self) -> PrDecisionRecord | None:
+        """Return the approval for the gated head and its feedback, even while CI is pending."""
         if self.pr is None:
-            return False
+            return None
         last = self.latest_non_wait_pr_decision()
         readiness = self.pr.current.readiness
         if (
@@ -553,29 +552,20 @@ class ShipStateBase(WorkflowState):
                 for a in self.pr.attempts
             )
         ):
-            return False
+            return None
         bypass = bool(last.approved_failed_checks)
         if bypass and last.head_sha != readiness.head_sha:
-            return False  # Unlike other approvals, a bypass doesn't survive a base update.
-        return feedback_approved(last.comment_keys, self.pr_comments, exact=bypass)
+            return None  # Only ordinary approvals survive a verified base update.
+        if not feedback_approved(last.comment_keys, self.pr_comments, exact=bypass):
+            return None
+        return last
 
-    def merge_certified_for_current_snapshot(self) -> bool:
-        """True when a prior MERGE decision covers the current snapshot and its failed checks."""
-        last = self.latest_non_wait_pr_decision()
-        readiness = self.pr.current.readiness if self.pr is not None else None
-        return (
-            last is not None
-            and readiness is not None
-            and self.has_merge_approval_for_current_head()
-            and readiness.covered_by(last.approved_failed_checks)
-        )
-
-    def merge_bypass(self) -> tuple[PrCheck, ...]:
-        """Failed checks a human let this merge ignore. Empty when it doesn't rely on a bypass."""
-        last = self.latest_non_wait_pr_decision()
-        if last is None or not self.merge_certified_for_current_snapshot():
-            return ()  # The merge gate authorized this merge under the ordinary rules.
-        return last.approved_failed_checks
+    def merge_certified_for_current_snapshot(self) -> PrDecisionRecord | None:
+        """Return the human approval that covers the current head, feedback and checks."""
+        approval = self.merge_approval_for_current_head()
+        if approval and self.require_readiness().covered_by(approval.approved_failed_checks):
+            return approval
+        return None
 
     def pending_fix(self) -> PrDecisionRecord | None:
         if (
