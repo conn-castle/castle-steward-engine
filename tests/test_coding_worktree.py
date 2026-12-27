@@ -467,9 +467,9 @@ def test_parallel_setup_coordinates_inspect_with_sync(
     waiting = threading.Event()
 
     def use_lock(operation: int) -> None:
-        """Lock like `al`: sync waits for its turn, but inspect fails if a writer is active."""
+        """Lock like `al`, but fail instead of waiting: the engine must prevent any contention."""
         with lock.open("a") as file:
-            fcntl.flock(file, operation)
+            fcntl.flock(file, operation | fcntl.LOCK_NB)
             time.sleep(0.02)
 
     def poll(delay: float) -> None:
@@ -477,7 +477,7 @@ def test_parallel_setup_coordinates_inspect_with_sync(
         time.sleep(delay)
 
     def inspect(_path: Path) -> AgentLayerInspect:
-        use_lock(fcntl.LOCK_SH | fcntl.LOCK_NB)
+        use_lock(fcntl.LOCK_SH)
         return fake_inspect()
 
     al = fake_al()
@@ -505,7 +505,14 @@ def test_parallel_setup_coordinates_inspect_with_sync(
             assert waiting.wait(timeout=10)
             eng.pause(jid)
             assert run.result(timeout=10).phase == "paused" and not failing.called
+        lock.unlink()
+        lock.symlink_to(tmp_path / "outside")
         eng.resume(jid)
+        with pytest.raises(OSError, match="symbolic links"):
+            eng.run(jid)
+        assert not (tmp_path / "outside").exists() and not failing.called
+        lock.unlink()
+        os.mkfifo(lock)  # Must not block.
         with pytest.raises(AgentLayerError, match="bad config"):
             eng.run(jid)
         failing.assert_called_once()

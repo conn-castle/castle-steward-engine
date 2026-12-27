@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import logging
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Annotated, Any, cast
@@ -204,18 +205,26 @@ class _JobInfo(JobInfo):
     _runtime: Runtime[RunContext] = field(repr=False, compare=False)
     _node: str = field(repr=False, compare=False)
 
-    def agent_layer_inspect(self, workdir: Path) -> AgentLayerInspect:
-        """Inspect while blocking Agent Layer writers.
+    @contextlib.contextmanager
+    def _agent_layer_lock(self, workdir: Path, operation: int) -> Iterator[None]:
+        """Coordinate Agent Layer syncs (`LOCK_EX`) and inspections (`LOCK_SH`) per repository.
 
-        `al inspect` fails at once if a writer, such as `al sync` or `al dispatch start` in any
-        worktree, holds the primary checkout's lock. Writers wait for a shared lock instead.
+        Jobs queue on the primary checkout's `.agent-layer` directory, where they can stop, because
+        `al sync` waits only 30 seconds for Agent Layer's own `sync.lock`. `al inspect` never
+        waits, so inspections also share `sync.lock` to hold off writers like `al dispatch start`.
         """
-        inspect = self._runtime.context.agent_layer.inspect_config
-        lock = primary_checkout(workdir) / ".agent-layer/sync.lock"
-        if not lock.parent.is_dir():
-            return inspect(workdir)  # Nothing to lock. Agent Layer reports the missing setup.
-        with hold_flock(lock, fcntl.LOCK_SH, self.check_stop, create=True):
-            return inspect(workdir)
+        config_dir = primary_checkout(workdir) / ".agent-layer"
+        with contextlib.ExitStack() as locks:
+            if config_dir.is_dir():  # Otherwise Agent Layer reports the missing setup.
+                locks.enter_context(hold_flock(config_dir, operation, self.check_stop))
+                if operation == fcntl.LOCK_SH:
+                    lock = config_dir / "sync.lock"
+                    locks.enter_context(hold_flock(lock, operation, self.check_stop, create=True))
+            yield
+
+    def agent_layer_inspect(self, workdir: Path) -> AgentLayerInspect:
+        with self._agent_layer_lock(workdir, fcntl.LOCK_SH):
+            return self._runtime.context.agent_layer.inspect_config(workdir)
 
     def dispatch_options(self, workdir: Path | None = None) -> DispatchOptions:
         return self._runtime.context.agent_layer.options(workdir)
@@ -252,7 +261,8 @@ class _JobInfo(JobInfo):
         return self._runtime.context.store.claimed_target_path(self.job_id)
 
     def sync_worktree_if_unsynced(self, workdir: Path) -> None:
-        self._runtime.context.agent_layer.sync_if_unsynced(workdir)
+        with self._agent_layer_lock(workdir, fcntl.LOCK_EX):
+            self._runtime.context.agent_layer.sync_if_unsynced(workdir)
 
     def failed_agents_since_resume(self, node: str) -> frozenset[str]:
         context = self._runtime.context

@@ -19,8 +19,13 @@ _FLOCK_POLL_SECONDS = 0.05
 def hold_flock(
     path: Path, operation: int, check_stop: Callable[[], None], *, create: bool = False
 ) -> Iterator[None]:
-    """Hold a `LOCK_SH` or `LOCK_EX` flock on `path`, calling `check_stop` while waiting for it."""
-    fd = os.open(path, os.O_RDONLY | (os.O_CREAT if create else 0), 0o644)
+    """Hold a `LOCK_SH` or `LOCK_EX` flock on `path`, calling `check_stop` while waiting for it.
+
+    `create` creates a missing lock file and refuses a symlink.
+    """
+    # Without O_NONBLOCK, opening a FIFO could hang before the first stop check.
+    flags = os.O_RDONLY | os.O_NONBLOCK | (os.O_CREAT | os.O_NOFOLLOW if create else 0)
+    fd = os.open(path, flags, 0o644)
     try:
         while True:
             check_stop()
