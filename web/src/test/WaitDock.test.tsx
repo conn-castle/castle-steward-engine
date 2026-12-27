@@ -5,6 +5,7 @@ import { TimelineThread } from "../components/Timeline";
 import { WaitDock } from "../components/WaitDock";
 import type { PendingWait, QuestionsWait, RunEvent } from "../types";
 import type { WaitDraft } from "../view-types";
+import styles from "../styles.css?raw";
 import { makeWaitJob, makeLocalDevice } from "./fixtures";
 
 function renderDock(
@@ -44,6 +45,17 @@ function renderDock(
 }
 
 describe("WaitDock", () => {
+  it.each<PendingWait["wait"]>([
+    { type: "questions", questions: [{ prompt: "Why?" }] },
+    { type: "html_review", question: "Looks right?", page: { type: "link", url: "https://example.test/" } },
+  ])("lets a dragged height size the $type textarea", (wait) => {
+    render(<style>{styles}</style>);
+    renderDock({ wait_id: "w", node: "ask", session_name: "coder", wait });
+    // The resize handle sets an inline height, which a non-auto flex-basis would override.
+    const { flexBasis, resize } = getComputedStyle(screen.getByRole("textbox"));
+    expect({ flexBasis, resize }).toEqual({ flexBasis: "auto", resize: "vertical" });
+  });
+
   it("keeps advice separate from the chosen answer in the dock and history", () => {
     const wait: QuestionsWait = { type: "questions", questions: [{
       prompt: "Report frequency?",
