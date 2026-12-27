@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { TimelineThread, WarningsPanel } from "../components/Timeline";
-import { formatClock, humanizeNode } from "../format";
+import { formatClock, humanizeName } from "../format";
 import type { JobStatus, JobWarningEvent, NodeSummary, RunEvent } from "../types";
 import { makeWaitJob, makeJob, textWait } from "./fixtures";
 
@@ -34,7 +34,7 @@ describe("WarningsPanel", () => {
     const occurrences = within(group).getAllByRole("listitem");
     expect(occurrences).toHaveLength(2);
     for (const [i, warning] of [warnings[0], warnings[2]].entries()) {
-      expect(within(occurrences[i]).getByText(humanizeNode(warning.node))).toBeTruthy();
+      expect(within(occurrences[i]).getByText(humanizeName(warning.node))).toBeTruthy();
       expect(within(occurrences[i]).getByText(formatClock(warning.ts)).getAttribute("datetime")).toBe(warning.ts);
     }
   });

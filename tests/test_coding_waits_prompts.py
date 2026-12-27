@@ -33,6 +33,7 @@ from castle_steward_coding import (
     summaries,
 )
 from castle_steward_coding import waits as coding_waits
+from castle_steward_coding.cleanup import CLEANUP_WORKFLOW
 from castle_steward_coding.github import BaseUpdate, MergeResult, PrCheck, pr_readiness
 from castle_steward_coding.models import (
     CodeReview,
@@ -540,6 +541,9 @@ def test_coding_label_handles_repos_worktrees_and_untruncated_titles(tmp_path: P
         CODE_WORKFLOW.resolve_label(CodeInput(task="t", checkout=wt, base_branch="dev")).lock_path
         is None
     )
+
+    cleanup_label = CLEANUP_WORKFLOW.resolve_label(CLEANUP_WORKFLOW.input(checkout=wt))
+    assert (cleanup_label.group, cleanup_label.title) == ("alpha-repo", "Codebase cleanup")
 
     def _ship_lbl(path: Path, pr: int | None = None) -> tuple[str | None, str | None]:
         lbl = SHIP_WORKFLOW.resolve_label(ShipInput(checkout=path, difficulty="low", pr_number=pr))

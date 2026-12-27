@@ -69,10 +69,11 @@ const ACRONYMS: Record<string, string> = {
   api: "API",
 };
 
-export function humanizeNode(name: string | null | undefined): string {
+/** Humanize a snake_case node name or kebab-case workflow name. */
+export function humanizeName(name: string | null | undefined): string {
   if (!name) return "";
   return String(name)
-    .split("_")
+    .split(/[_-]/)
     .filter(Boolean)
     .map((word, idx) => {
       const lower = word.toLowerCase();
@@ -86,15 +87,15 @@ export function waitStepLabel(node: string | null | undefined): string {
   let raw = String(node || "");
   if (raw.startsWith("escalate_")) raw = raw.slice("escalate_".length);
   else if (raw.startsWith("ask_")) raw = raw.slice("ask_".length);
-  return humanizeNode(raw);
+  return humanizeName(raw);
 }
 
 export function shortId(id: string | null | undefined): string {
   return String(id || "").slice(0, 8);
 }
 
-export function jobTitle(job: Pick<JobSummary, "title" | "workflow" | "job_id">): string {
-  return job.title || `${job.workflow} · ${shortId(job.job_id)}`;
+export function jobTitle(job: Pick<JobSummary, "title" | "workflow">): string {
+  return job.title || humanizeName(job.workflow);
 }
 
 export function jobHash(deviceId: string, jobId: string): string {

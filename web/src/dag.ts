@@ -1,5 +1,5 @@
 import type { RunEvent } from "./view-types";
-import { computeNodeRounds, getReplyableWaits, humanizeNode, TERMINAL } from "./format";
+import { computeNodeRounds, getReplyableWaits, humanizeName, TERMINAL } from "./format";
 import type { JobStatus, NodeDescription, WorkflowDescription } from "./types";
 
 const END_NODE = "__end__";
@@ -307,7 +307,7 @@ export function computeDagLayout(
     const kindText = node.role ? `${node.kind} · ${node.role}` : node.kind;
     const rounds = nodeCounts.get(node.name) || 0;
     const roundSuffix = rounds > 1 ? ` · ${rounds} rounds` : "";
-    const titleText = `${humanizeNode(node.name)} (${kindText}) — ${state}${roundSuffix}`;
+    const titleText = `${humanizeName(node.name)} (${kindText}) — ${state}${roundSuffix}`;
     const badgeLabel = `\u00D7${rounds}`;
     const badgeW = Math.max(22, badgeLabel.length * 6.5 + 10);
 

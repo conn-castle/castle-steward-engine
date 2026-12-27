@@ -1,12 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { buildTimelineItems, computeNodeRounds, formatCodeCommentLocation, formatTurnCost, formatTurnTokens, humanizeNode, jobHash, waitStepLabel } from "../format";
+import { buildTimelineItems, computeNodeRounds, formatCodeCommentLocation, formatTurnCost, formatTurnTokens, humanizeName, jobHash, jobTitle, waitStepLabel } from "../format";
 import type { RunEvent } from "../types";
 
 describe("Formatting and timeline helpers", () => {
   it("humanizes acronyms, hashes, and strips wait step prefixes", () => {
-    expect(humanizeNode("check_pr_ci")).toBe("Check PR CI");
+    expect(humanizeName("check_pr_ci")).toBe("Check PR CI");
     expect(waitStepLabel("escalate_pr_stuck")).toBe("PR stuck");
     expect(waitStepLabel("ask_html_review")).toBe("HTML review");
+    expect(jobTitle({ title: null, workflow: "code-and-ship" })).toBe("Code and ship");
+    expect(jobTitle({ title: "Fix login", workflow: "code" })).toBe("Fix login");
     expect(jobHash("local", "a&b")).toBe("#job=a%26b");
     expect(jobHash("rem&1", "a&b")).toBe("#device=rem%261&job=a%26b");
   });

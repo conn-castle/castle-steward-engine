@@ -4,7 +4,7 @@ import { computeDagLayout } from "../dag";
 import {
   formatAge,
   formatCost,
-  humanizeNode,
+  humanizeName,
   jobHash,
   jobTitle,
   NON_ABANDONABLE,
@@ -395,7 +395,7 @@ export function JobDetailPane({
       {nodeFilter && (
         <div className="filter-banner">
           <span>
-            Filtered to step: <strong>{humanizeNode(nodeFilter)}</strong> <code>{nodeFilter}</code>
+            Filtered to step: <strong>{humanizeName(nodeFilter)}</strong> <code>{nodeFilter}</code>
           </span>
           <button type="button" className="text-btn" onClick={onClearNodeFilter}>
             Show All
