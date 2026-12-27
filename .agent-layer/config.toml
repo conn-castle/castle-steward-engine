@@ -66,6 +66,7 @@ enabled = false
 enabled = false
 
 [agents.grok]
+local_config_dir = true
 enabled = true
 model = "grok-4.7"
 reasoning_effort = "xhigh"
