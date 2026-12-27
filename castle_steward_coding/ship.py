@@ -225,8 +225,8 @@ def _step_confirm_pr_ready(state: ShipStateBase, job: JobInfo) -> ShipStateUpdat
             *(live.reasons if not live.eligible else ()),
             *(("PR feedback changed since merge gate",) if new_feedback else ()),
         )
-        if live.head_sha == gated.head_sha and not live.eligible:
-            # If retries run out, the human must see this problem, not the gate's snapshot.
+        if live.head_sha == gated.head_sha:
+            # If retries run out, the human must see the live status, not the gate's snapshot.
             pr = pr.update_current(readiness=live)
         return _merge_blocked(state, pr, reasons, comments=comments)
     return {"pr": pr.update_current(readiness=live), "pr_comments": comments}

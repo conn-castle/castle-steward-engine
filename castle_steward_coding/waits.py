@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -142,7 +143,11 @@ def _check_stats(readiness: github.PrReadiness) -> tuple[waits.WaitStat, ...]:
 
 def _check_label(name: str, url: str) -> str:
     link = md.http_link(url, name)
-    return f"[`{name}`]({link.url})" if link else f"`{name}`"
+    if link is None:
+        return f"`{name}`"
+    # An unescaped parenthesis can end the Markdown link early.
+    target = re.sub(r"([()\\])", r"\\\1", str(link.url))
+    return f"[`{name}`]({target})"
 
 
 def _checks_detail(readiness: github.PrReadiness) -> waits.DetailSection | None:

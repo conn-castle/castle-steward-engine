@@ -671,7 +671,7 @@ def test_blocked_card_explains_missing_merge_and_links_checks(
     head = _git(repo, "rev-parse", "HEAD")
     checks = [
         {"name": "ci", **check, "detailsUrl": "https://example.test/ci"},
-        {"context": "lint", "state": "SUCCESS", "targetUrl": "https://example.test/lint"},
+        {"context": "lint", "state": "SUCCESS", "targetUrl": "https://example.test/lint?b=fix)1"},
         {"context": "bare", "state": "SUCCESS"},
     ]
     live = gh_pr_state(42, head, mergeStateStatus=merge_state, checks=checks)
@@ -684,7 +684,7 @@ def test_blocked_card_explains_missing_merge_and_links_checks(
     assert "merge the PR there yourself" in context and "**Recheck PR status**" in context
     body = next(d.body for d in card.details if d.label == "Checks (3)")
     assert "[`ci`](https://example.test/ci)" in body and "- `bare` — passed" in body
-    assert "[`lint`](https://example.test/lint)" in body
+    assert r"[`lint`](https://example.test/lint?b=fix\)1)" in body
 
 
 def test_pr_decision_after_base_merge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

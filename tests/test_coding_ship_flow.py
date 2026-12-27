@@ -683,7 +683,7 @@ def test_merge_gate_repair_refreshes_late_feedback(
         state = ShipState.model_validate(result.state)
         assert result.phase == "waiting" and state.pr is not None
         first = state.pr.attempts[0]
-        assert first.readiness and first.readiness.ready != blocked
+        assert first.readiness and first.readiness.ready
         assert first.repair_readiness and first.repair_readiness.ready == blocked
         assert state.retries.auto_resolutions == 1
         assert state.posted_pr_replies
