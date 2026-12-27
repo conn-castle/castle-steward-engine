@@ -49,6 +49,7 @@ from castle_steward_coding.routing import AssignedReviewer, Assignment, _Assignm
 from castle_steward_coding.tools import (
     Disposition,
     FindingResponse,
+    MergeGateDecision,
     TaskAssessment,
     TaskCheck,
 )
@@ -474,6 +475,34 @@ class ShipStateBase(WorkflowState):
 
     def open_required_pr_comments(self) -> tuple[PrComment, ...]:
         return tuple(c for c in self.open_pr_comments() if c.required)
+
+    def effective_verdict(self) -> MergeGateDecision | None:
+        """A later merge verdict cannot dismiss a request for human approval."""
+        pr = self.require_pr()
+        current = pr.current.verdict
+        if current and current.decision != "merge":
+            return current
+        # A Fix on this attempt still needs the reason shown to the human.
+        start = 0
+        for decision in reversed(self.pr_decisions):
+            if decision.attempt < len(pr.attempts) and decision.action is not PrDecisionAction.WAIT:
+                start = decision.attempt
+                break
+        for attempt in reversed(pr.attempts[start:]):
+            if attempt.verdict and attempt.verdict.decision == "request_human_approval":
+                return attempt.verdict
+        return current
+
+    def approval_pending(self) -> bool:
+        verdict = self.effective_verdict()
+        return bool(
+            verdict and verdict.decision == "request_human_approval" and not self.pending_fix()
+        )
+
+    def pr_comments_for_resolution(self) -> tuple[PrComment, ...]:
+        if self.approval_pending():
+            return self.open_required_pr_comments()
+        return self.open_pr_comments()
 
     def unposted_pr_replies(self) -> tuple[PrCommentStatus, ...]:
         posted = {p.target_key for p in self.posted_pr_replies}

@@ -1446,7 +1446,7 @@ def test_fresh_snapshot_before_ask_pr_decision(
 
 
 @pytest.mark.parametrize(
-    "case", ["failing_check", "open_comment", "exhausted", "check_clears", "new_comment"]
+    "case", ["failing_check", "open_comment", "exhausted", "check_clears", "new_comment", "gone"]
 )
 def test_human_approval_verdict_on_blocked_pr_reaches_human(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
@@ -1460,21 +1460,30 @@ def test_human_approval_verdict_on_blocked_pr_reaches_human(
         77,
         config={"max_auto_resolutions": 0 if case == "exhausted" else 2},
         checks=[] if initial_comment else failed,
-        review_threads=threads if initial_comment else [],
+        review_threads=threads if initial_comment or case == "gone" else [],
+        issue_comments=[gh_comment(902, "optional note")],
     )
     gates = 0
 
     def gate(ctx: FakeTurnContext) -> dict[str, Any]:
         nonlocal gates
         gates += 1
-        if case == "check_clears":
+        if gates > 1:
+            return {"decision": "merge", "reason": "Looks good."}
+        if case == "gone":
+            gh.update(review_threads=[])
+        elif case == "check_clears":
             gh.update(checks=[])
         elif case == "new_comment":
             gh.update(review_threads=threads)
         return {"decision": "request_human_approval", "reason": "Host is down."}
 
     def resolve(ctx: FakeTurnContext) -> dict[str, Any]:
-        assert ("Host is down." in ctx.prompt) is (case == "failing_check")
+        manual = case in ("failing_check", "gone")
+        for text in ("Host is down.", "## Failed checks", "optional note"):
+            assert (text in ctx.prompt) is manual
+        if not manual:
+            assert ctx.active_turn.context["known_comment_ids"] == ["thread-901"]
         req = cast(list[str], ctx.active_turn.context["required_comment_ids"])
         return {"responses": [pr_resp(i) for i in req]}
 
@@ -1485,7 +1494,7 @@ def test_human_approval_verdict_on_blocked_pr_reaches_human(
         resolved = case in ("open_comment", "new_comment")
         assert ShipState.model_validate(paused.state).pr_fix_rounds == int(resolved)
         assert len(gh.read().get("posted_replies", [])) == int(resolved)
-        assert gates == 1 + int(case == "new_comment") + int(resolved)
+        assert gates == 1 + int(case in ("new_comment", "gone")) + int(resolved)
         w = pending.wait
         cleared = case in ("check_clears", "open_comment")
         mergeable = cleared or initial_comment
@@ -1497,6 +1506,9 @@ def test_human_approval_verdict_on_blocked_pr_reaches_human(
         assert "Host is down." in w.context
         assert ("CI check `external` failed" in w.context) is not mergeable
         assert ("1 open review comment" in w.context) is (case == "exhausted")
-        if case == "failing_check":
+        if case == "open_comment":
+            reply_choice(eng, jid, pending, "merge")
+            assert eng.run(jid).phase == "completed" and gh.read()["state"] == "MERGED"
+        if case in ("failing_check", "gone"):
             reply_choice(eng, jid, pending, "fix")
             assert ShipState.model_validate(eng.run(jid).state).pr_fix_rounds == 1
