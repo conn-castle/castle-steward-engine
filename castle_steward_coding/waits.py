@@ -561,13 +561,12 @@ class _PrDecisionSpec:
 
 def _blocked_pr_decision(
     state: ShipStateBase,
-    attempt: models.PrAttempt,
+    verdict_reason: str,
     readiness: github.PrReadiness,
     cause: models.RepairCause,
     open_req: Sequence[github.PrComment],
 ) -> _PrDecisionSpec:
     bullets = _blocked_bullets(state, readiness, cause)
-    verdict_reason = attempt.verdict.reason.strip() if attempt.verdict is not None else ""
     if not bullets and not verdict_reason:
         bullets.append(prompts.format_repair_cause(cause))
     parts = _pause_reason_parts(bullets, verdict_reason)
@@ -728,9 +727,11 @@ def ask_pr_decision(state: ShipStateBase, git: GitSummary) -> waits.QuestionsWai
         else None
     )
     prior_approval = state.prior_merge_approval(readiness)
-    verdict = attempt.verdict
+    verdict = state.effective_verdict()
     if cause is not None:
-        spec = _blocked_pr_decision(state, attempt, readiness, cause, open_req)
+        spec = _blocked_pr_decision(
+            state, verdict.reason.strip() if verdict else "", readiness, cause, open_req
+        )
     else:
         assert verdict is not None
         if verdict.decision == "request_human_approval":
@@ -791,6 +792,7 @@ def on_pr_decision(state: ShipStateBase, reply: waits.QuestionsReply) -> ShipSta
     update: ShipStateUpdate = {
         "pr_decisions": [
             models.PrDecisionRecord(
+                attempt=len(state.require_pr().attempts),
                 revision=state.revision,
                 head_sha=readiness.head_sha,
                 target=readiness.target,

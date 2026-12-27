@@ -401,6 +401,7 @@ class PrDecisionRecord(BaseModel):
 
     model_config = _STATE_MODEL_CONFIG
 
+    attempt: int = Field(default=0, ge=0)  # Number of PR attempts seen when deciding
     revision: int = Field(ge=0)  # Revision index active when the human decided
     fix_round: int = Field(ge=0)
     target: NonBlankStr

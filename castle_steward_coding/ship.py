@@ -207,7 +207,20 @@ def _step_confirm_pr_ready(state: ShipStateBase, job: JobInfo) -> ShipStateUpdat
     new_feedback = not github.feedback_approved(
         github.feedback_keys(state.pr_comments), comments, exact=False
     )
-    newly_blocked = live.head_sha != gated.head_sha or (gated.eligible and not live.eligible)
+    # Polling clears the pending flag for settled idle statuses. Don't restart
+    # that wait when the same checks and reasons are still present.
+    pending_changed = live.pending and (
+        live.checks != gated.checks or live.reasons != gated.reasons
+    )
+    newly_blocked = (
+        live.head_sha != gated.head_sha
+        or pending_changed
+        or not set(live.blockers).issubset(gated.blockers)
+        or any(
+            check.required and check.status == "failed" and check not in gated.checks
+            for check in live.checks
+        )
+    )
     if live.head_sha == gated.head_sha:
         pr = pr.update_current(readiness=live)
     if newly_blocked or new_feedback:
@@ -391,6 +404,8 @@ def _route_check_readiness(state: ShipStateBase) -> str:
     readiness = state.require_readiness()
     if readiness.merged:
         return "merged"
+    if state.approval_pending():
+        return "ask" if readiness.pending else "gate"
     if state.merge_certified_for_current_snapshot():
         return "merge"
     if readiness.pending:
@@ -402,6 +417,8 @@ def _route_refresh_pr_comments(state: ShipStateBase) -> str:
     live = state.require_pr().current.repair_readiness
     if live and live.merged:
         return "check"
+    if state.approval_pending():
+        return "resolve" if state.open_required_pr_comments() else "check"
     if state.pending_fix() or state.repair_cause():
         return "resolve"
     return "check"
@@ -415,17 +432,20 @@ def _route_resolve_pr_feedback(state: ShipStateBase) -> str:
 def _route_merge_gate(state: ShipStateBase) -> str:
     attempt = state.require_pr().current
     cfg = state.require_config()
-    assert attempt.verdict is not None
-    decision = attempt.verdict.decision
+    verdict = state.effective_verdict()
+    assert verdict is not None
+    decision = verdict.decision
     ready = bool(attempt.readiness and attempt.readiness.eligible)
     if decision == "escalate":
         return "ask"
-    # The human must get this request even when the PR is blocked.
     if decision == "request_human_approval":
+        # Only unanswered required comments can delay an approval request.
+        if state.open_required_pr_comments() and state.can_auto_resolve():
+            return "resolve"
         return "confirm"
-    if decision == "request_changes" or not ready or state.open_required_pr_comments():
+    if decision == "request_changes" or state.open_required_pr_comments():
         return "resolve" if state.can_auto_resolve() else "ask"
-    if decision == "merge" and cfg.allow_unattended_merge:
+    if decision == "merge" and ready and cfg.allow_unattended_merge:
         return "merge"
     return "confirm"
 
@@ -435,12 +455,13 @@ def _route_confirm_pr_ready(state: ShipStateBase) -> str:
     attempt = state.require_pr().current
     assert attempt.verdict is not None
     if attempt.merge is None:
-        return "ask"
+        # Apply the same approval and comment guards to the refreshed snapshot.
+        return "merge" if _route_merge_gate(state) == "merge" else "ask"
     if attempt.merge.status == "recheck_required":
         return "check"
     if state.retries.readiness_checks > cfg.max_readiness_retries:
         return "ask"
-    if attempt.verdict.decision == "request_human_approval":
+    if state.approval_pending():
         return "check"
     if state.open_required_pr_comments():
         return "refresh" if state.can_auto_resolve() else "ask"
@@ -689,6 +710,7 @@ def add_ship_stage[S: ShipStateBase](g: Graph[S], *, confirm_ci_wait: bool = Tru
             "merged": "verify_merge",
             "merge": "merge_exact_head",
             "wait_ci": ci_wait,
+            "ask": "ask_pr_decision",
             "gate": "merge_gate",
         },
     )
@@ -706,6 +728,7 @@ def add_ship_stage[S: ShipStateBase](g: Graph[S], *, confirm_ci_wait: bool = Tru
         "confirm_pr_ready",
         _route_confirm_pr_ready,
         {
+            "merge": "merge_exact_head",
             "ask": "ask_pr_decision",
             "check": "check_readiness",
             "refresh": "refresh_pr_comments",
