@@ -89,6 +89,8 @@ class RollupItem(_WireModel):
     status: str | None = None
     conclusion: str | None = None
     state: str | None = None
+    detailsUrl: str | None = None  # CheckRun
+    targetUrl: str | None = None  # StatusContext
 
 
 class RequiredCheck(_WireModel):

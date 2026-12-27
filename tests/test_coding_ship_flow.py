@@ -28,7 +28,7 @@ from castle_steward_coding import (
 )
 from castle_steward_coding import retrospective as coding_retrospective
 from castle_steward_coding import ship as coding_ship
-from castle_steward_coding.github import DiffStats, GitHubError, pr_readiness
+from castle_steward_coding.github import DiffStats, GitHubError, PrCheck, pr_readiness
 from castle_steward_coding.models import (
     PrAttempt,
     PrDecisionAction,
@@ -71,6 +71,7 @@ from tests.coding_fakes import (
     gh_thread,
     install_fake_gh,
     job_warnings,
+    make_comment,
     make_readiness,
     node_summaries,
     pr_resp,
@@ -936,10 +937,17 @@ def test_pr_decision_rechecks_and_certifies_snapshot(
             {"checks": [*_CI_FAIL, {**_CI_FAIL[0], "name": "lint"}]},
             ["merge", "fix", "wait", "stop"],
         ),
+        (
+            {
+                "checks": [*_CI_FAIL, {**_CI_FAIL[0], "name": "lint"}],
+                "required_checks": [{"name": "policy", "state": "SUCCESS", "bucket": "pass"}],
+            },
+            ["merge", "fix", "stop"],
+        ),
         ({"mergeStateStatus": "BLOCKED"}, ["fix", "wait", "stop"]),
         ({"issue_comments": [gh_comment(902, "hold on")]}, ["merge", "fix", "wait", "stop"]),
     ],
-    ids=["unchanged", "new_failure", "blocked", "new_feedback"],
+    ids=["unchanged", "new_failure", "eligible_with_new_failure", "blocked", "new_feedback"],
 )
 def test_human_bypass_covers_only_the_approved_snapshot(
     tmp_path: Path,
@@ -950,7 +958,8 @@ def test_human_bypass_covers_only_the_approved_snapshot(
     extra = {"checks": _CI_FAIL, "mergeStateStatus": "UNSTABLE"}
     cfg = {"allow_unattended_merge": True, "max_auto_resolutions": 0}
     _, _, gh, inputs = ship_fixture(tmp_path, monkeypatch, 59, config=cfg, **extra)
-    with coding_job(tmp_path, "ship", inputs, fake_al(gates=("merge", "merge"))) as (eng, jid):
+    al = fake_al(gates=("merge", "request_human_approval"))
+    with coding_job(tmp_path, "ship", inputs, al) as (eng, jid):
         first = expect_wait(eng.run(jid), "ask_pr_decision", escalation=True)
         assert "Approve & merge anyway (bypass failed checks)" in str(first.wait)
         assert "merge_attempts" not in gh.read()
@@ -961,7 +970,7 @@ def test_human_bypass_covers_only_the_approved_snapshot(
         if next_options is None:
             assert done.phase == "completed" and gh.read()["merges"] == 1
             return
-        second = expect_wait(done, "ask_pr_decision", escalation=True).wait
+        second = expect_wait(done, "ask_pr_decision").wait
         assert isinstance(second, waits.QuestionsWait) and "merge_attempts" not in gh.read()
         assert [o.id for o in second.questions[0].options] == next_options
         nodes = node_summaries(eng, jid)
@@ -1056,6 +1065,22 @@ def test_merge_certification_requires_verdict_and_survives_wait(tmp_path: Path) 
         }
     )
     assert gated.merge_certified_for_current_snapshot()
+
+    a, b = PrCheck(name="a", status="failed"), PrCheck(name="b", status="failed")
+    comment = make_comment(required=False)
+    bypass = dec_m.model_copy(
+        update={"approved_failed_checks": (a,), "comment_keys": github.feedback_keys([comment])}
+    )
+    for failures, comments, certified in (
+        ((a,), (comment,), True),
+        ((a, b), (comment,), False),
+        ((a,), (), False),
+    ):
+        # The PR is eligible, but the approval still covers only the failures and feedback shown.
+        live = PrAttempt(head_sha=head, readiness=make_readiness(58, head, failed_checks=failures))
+        pr = PullRequest(number=58, attempts=(att_ok, live))
+        update = {"pr": pr, "pr_decisions": [bypass], "pr_comments": comments}
+        assert gated.model_copy(update=update).merge_certified_for_current_snapshot() is certified
 
 
 def _eval_rows(eng: Engine) -> list[tuple[str, str, str | None, float]]:
@@ -1480,8 +1505,10 @@ def test_fresh_snapshot_before_ask_pr_decision(
     assert gates == 2
     if case == "retry_limit":
         pr = ShipState.model_validate(paused.state).pr
-        assert pr and pr.current.readiness and pr.current.readiness.ready
-        assert pr.current.merge and len(pr.current.merge.reasons) == 2
+        assert pr and pr.current.merge and len(pr.current.merge.reasons) == 2
+        card = paused.pending_waits[0].wait
+        assert isinstance(card, waits.QuestionsWait) and "waiting on checks" in (card.context or "")
+        assert [o.id for o in card.questions[0].options] == ["fix", "wait", "stop"]
 
 
 @pytest.mark.parametrize("case", ["failing_check", "open_comment", "check_clears", "new_comment"])

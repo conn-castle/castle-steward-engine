@@ -203,20 +203,21 @@ def _step_confirm_pr_ready(state: ShipStateBase, job: JobInfo) -> ShipStateUpdat
         if live.merged:
             return _merge_blocked(state, pr, live.reasons, recheck=True)
         comments = _fetch_pr_comments(state)
-    new_feedback = not frozenset(github.feedback_keys(state.pr_comments)).issuperset(
-        github.feedback_keys(comments)
+    new_feedback = not github.feedback_approved(
+        github.feedback_keys(state.pr_comments), comments, exact=False
     )
-    newly_blocked = live.head_sha != gated.head_sha or (gated.eligible and not live.eligible)
-    if live.head_sha == gated.head_sha and not gated.eligible:
-        # The human may be offered a bypass, so list the checks that are failing now.
+    moved = live.head_sha != gated.head_sha
+    if not moved:
+        # If no rechecks remain, the human decides next and must see the current status.
         pr = pr.update_current(readiness=live)
+    newly_blocked = moved or (gated.eligible and not live.eligible)
     if newly_blocked or new_feedback:
         reasons = (
             *(live.reasons if not live.eligible else ()),
             *(("PR feedback changed since merge gate",) if new_feedback else ()),
         )
         return _merge_blocked(state, pr, reasons, comments=comments)
-    return {"pr": pr.update_current(readiness=live), "pr_comments": comments}
+    return {"pr": pr, "pr_comments": comments}
 
 
 def _step_refresh_pr_comments(state: ShipStateBase, job: JobInfo) -> ShipStateUpdate:
@@ -253,7 +254,7 @@ def _merge_past_lock(
         merge_method=state.require_config().merge_method,
         expected_comment_keys=frozenset(github.feedback_keys(state.pr_comments)),
         excluded_reply_ids=state.excluded_reply_ids(),
-        approved_failed_checks=state.approved_failed_checks(readiness),
+        bypass=state.merge_bypass(readiness.head_sha),
     )
     with suppress(github.MergeInProgressError):
         return merge()
@@ -292,9 +293,14 @@ def _merge_in_turn(state: ShipStateBase, job: JobInfo, deadline: float) -> ShipS
             )
 
         moved = outcome.head_sha != pr.current.head_sha
-        if not (moved or outcome.needs_update or outcome.pending):
+        voided = outcome.eligible and not outcome.covered_by(state.merge_bypass(outcome.head_sha))
+        if voided or not (moved or outcome.needs_update or outcome.pending):
             # Save the live snapshot so a human is never offered a merge based on the old one.
-            return _merge_blocked(state, pr.update_current(readiness=outcome), outcome.reasons)
+            return _merge_blocked(
+                state,
+                pr.update_current(readiness=outcome),
+                outcome.reasons or ("A check failed that the merge approval did not cover",),
+            )
         expired = not remaining or (
             cfg.readiness_timeout_seconds > 0 and time.monotonic() >= deadline
         )
