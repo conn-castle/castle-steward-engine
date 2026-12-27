@@ -295,24 +295,34 @@ def test_github_wire_validation_and_unstable_checks(
         repo, head=sha, pr_number=22, poll_seconds=0.01, timeout_seconds=1
     ).ready
 
-    for substr, extra in (
-        ("mergeStateStatus is UNSTABLE", {}),
+    for substr, bypassable, extra in (
+        ("mergeStateStatus is UNSTABLE", True, {}),
         (
             "mergeStateStatus is UNSTABLE",
+            True,
             {"checks_exit": 8, "required_checks": [{"name": "HTTP 502"}]},
         ),
-        ("mergeStateStatus is UNSTABLE", {"required_checks": []}),
+        ("mergeStateStatus is UNSTABLE", True, {"required_checks": []}),
         (
             "check 'ci' concluded FAILURE",
+            False,
             {"required_checks": [{"name": "ci", "state": "FAILURE", "bucket": "fail"}]},
         ),
-        ("state is CLOSED", {"state": "CLOSED", "mergeStateStatus": "UNKNOWN"}),
+        ("state is CLOSED", False, {"state": "CLOSED", "mergeStateStatus": "UNKNOWN"}),
     ):
         gh.write(
             gh_pr_state(23, sha, **{"mergeStateStatus": "UNSTABLE", "checks": checks, **extra})
         )
         res = pr_readiness(repo, sha, 23)
         assert not res.ready and not res.pending and any(substr in r for r in res.reasons)
+        assert (res.failed_checks_only, res.eligible) == (bypassable, False)
+
+    # Approving one failed check does not cover a second failure with the same name.
+    gh.write(gh_pr_state(24, sha, mergeStateStatus="UNSTABLE", checks=[*checks, checks[1]]))
+    failed = pr_readiness(repo, sha, 24).failed_checks
+    refused = _merge(repo, 24, sha, approved_failed_checks=failed[:1])
+    assert isinstance(refused, PrReadiness) and "merge_attempts" not in gh.read()
+    assert isinstance(_merge(repo, 24, sha, approved_failed_checks=failed), MergeResult)
 
 
 _INTERNAL = "Something went wrong while executing your query."

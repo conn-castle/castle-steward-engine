@@ -13,6 +13,7 @@ from castle_steward_coding import git_ops
 from castle_steward_coding.config import CodingConfig
 from castle_steward_coding.github import (
     DiffStats,
+    PrCheck,
     PrComment,
     PrCommentKind,
     PrReadiness,
@@ -556,13 +557,29 @@ class ShipStateBase(WorkflowState):
         return set(last.comment_keys).issuperset(feedback_keys(self.pr_comments))
 
     def merge_certified_for_current_snapshot(self) -> bool:
-        """True when the current eligible snapshot is certified by a prior MERGE decision."""
+        """True when a prior MERGE decision certifies the current snapshot.
+
+        The snapshot must be eligible, or blocked only by failed checks the human approved.
+        """
+        readiness = self.pr.current.readiness if self.pr is not None else None
         return (
-            self.pr is not None
-            and self.pr.current.readiness is not None
-            and self.pr.current.readiness.eligible
+            readiness is not None
             and self.has_merge_approval_for_current_head()
+            and (
+                readiness.eligible or readiness.allows_merge(self.approved_failed_checks(readiness))
+            )
         )
+
+    def approved_failed_checks(self, readiness: PrReadiness) -> tuple[PrCheck, ...]:
+        """Return the failed checks a human agreed to bypass on this exact head."""
+        last = self.latest_non_wait_pr_decision()
+        if (
+            last is None
+            or last.head_sha != readiness.head_sha
+            or not self.has_merge_approval_for_current_head()
+        ):
+            return ()
+        return last.approved_failed_checks
 
     def pending_fix(self) -> PrDecisionRecord | None:
         if (

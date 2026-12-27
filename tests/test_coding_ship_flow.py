@@ -928,6 +928,46 @@ def test_pr_decision_rechecks_and_certifies_snapshot(
         assert eng.run(jid).phase == "completed" and gh.read()["state"] == "MERGED"
 
 
+@pytest.mark.parametrize(
+    ("change", "next_options"),
+    [
+        ({}, None),
+        (
+            {"checks": [*_CI_FAIL, {**_CI_FAIL[0], "name": "lint"}]},
+            ["merge", "fix", "wait", "stop"],
+        ),
+        ({"mergeStateStatus": "BLOCKED"}, ["fix", "wait", "stop"]),
+        ({"issue_comments": [gh_comment(902, "hold on")]}, ["merge", "fix", "wait", "stop"]),
+    ],
+    ids=["unchanged", "new_failure", "blocked", "new_feedback"],
+)
+def test_human_bypass_covers_only_the_approved_snapshot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: dict[str, Any],
+    next_options: list[str] | None,
+) -> None:
+    extra = {"checks": _CI_FAIL, "mergeStateStatus": "UNSTABLE"}
+    cfg = {"allow_unattended_merge": True, "max_auto_resolutions": 0}
+    _, _, gh, inputs = ship_fixture(tmp_path, monkeypatch, 59, config=cfg, **extra)
+    with coding_job(tmp_path, "ship", inputs, fake_al(gates=("merge", "merge"))) as (eng, jid):
+        first = expect_wait(eng.run(jid), "ask_pr_decision", escalation=True)
+        assert "Approve & merge anyway (bypass failed checks)" in str(first.wait)
+        assert "merge_attempts" not in gh.read()
+        # check_readiness reads the PR first, so nesting delays the change until the merge step.
+        gh.update(on_view={"on_view": change})
+        reply_choice(eng, jid, first, "merge")
+        done = eng.run(jid)
+        if next_options is None:
+            assert done.phase == "completed" and gh.read()["merges"] == 1
+            return
+        second = expect_wait(done, "ask_pr_decision", escalation=True).wait
+        assert isinstance(second, waits.QuestionsWait) and "merge_attempts" not in gh.read()
+        assert [o.id for o in second.questions[0].options] == next_options
+        nodes = node_summaries(eng, jid)
+        assert len(nodes["merge_exact_head"]) == 1 and len(nodes["check_readiness"]) == 3
+
+
 @pytest.mark.parametrize("case", ["confirm", "auto_repair", "wait", "fix", "wrong_head"])
 def test_external_merge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
     _, _, gh, inputs = ship_fixture(tmp_path, monkeypatch, 57, checks=_CI_FAIL)

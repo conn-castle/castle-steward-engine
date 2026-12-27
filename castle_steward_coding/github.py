@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import time
+from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Annotated, Literal
@@ -113,10 +114,23 @@ class PrReadiness(BaseModel):
     reasons: tuple[str, ...] = ()
     checks: tuple[PrCheck, ...] = ()
     blockers: tuple[str, ...] = ()
+    failed_checks_only: StrictBool = False  # GitHub allows the merge despite failed checks
 
     @property
     def eligible(self) -> bool:
         return self.ready or self.needs_update
+
+    @property
+    def failed_checks(self) -> tuple[PrCheck, ...]:
+        return tuple(c for c in self.checks if c.status == "failed")
+
+    def allows_merge(self, approved_failed_checks: Sequence[PrCheck]) -> bool:
+        """True when ready, or blocked only by failed checks that a human approved."""
+        # Compare counts because separate checks can share a name.
+        return self.ready or (
+            self.failed_checks_only
+            and Counter(self.failed_checks) <= Counter(approved_failed_checks)
+        )
 
     @property
     def target(self) -> str:
@@ -670,6 +684,12 @@ def _eval_readiness(
         reasons=reasons,
         checks=tuple(checks),
         blockers=tuple(blockers),
+        # GitHub reports UNSTABLE when it would merge despite failed checks. If it also lists
+        # required checks, one of those failed (or the PR is ready), so nothing is bypassable.
+        failed_checks_only=merge_state == "UNSTABLE"
+        and required_checks is None
+        and not blockers
+        and not pending_reasons,
     )
 
 
@@ -1126,8 +1146,12 @@ def merge_pr_exact_head(
     merge_method: MergeMethodPreference = "auto",
     expected_comment_keys: frozenset[tuple[str, str]],
     excluded_reply_ids: Mapping[PrCommentKind, Collection[int]],
+    approved_failed_checks: Sequence[PrCheck] = (),
 ) -> MergeOutcome:
-    """Return the merge, the blocking readiness snapshot, or changed feedback."""
+    """Return the merge, the blocking readiness snapshot, or changed feedback.
+
+    `approved_failed_checks` are the only failures a human agreed to merge past.
+    """
     pr, head = expected.pr_number, expected.head_sha
 
     def check_inputs() -> MergeOutcome | None:
@@ -1135,11 +1159,12 @@ def merge_pr_exact_head(
         if isinstance(live, MergeResult):
             return live
         # A merge and an automatic branch update both require unchanged feedback.
-        if live.eligible:
+        allowed = live.allows_merge(approved_failed_checks)
+        if live.eligible or allowed:
             comments = fetch_pr_comments(checkout, pr, excluded_reply_ids=excluded_reply_ids)
             if not expected_comment_keys.issuperset(feedback_keys(comments)):
                 return comments
-        return None if live.ready else live
+        return None if allowed else live
 
     if (result := check_inputs()) is not None:
         return result
@@ -1149,7 +1174,7 @@ def merge_pr_exact_head(
         _require_local_head(checkout, expected)
         # The head guard alone cannot detect a retarget during feedback or method lookup.
         live = merge_readiness(checkout, expected)
-        if isinstance(live, MergeResult) or not live.ready:
+        if isinstance(live, MergeResult) or not live.allows_merge(approved_failed_checks):
             return live
         detail = github_client.merge_pr_once(checkout, pr, method=resolved_method, head_sha=head)
         if detail is not None:

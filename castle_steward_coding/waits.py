@@ -52,6 +52,9 @@ def _question(prompt: str, *options: waits.Option) -> tuple[waits.Question]:
 
 
 _MERGE = _option(models.PrDecisionAction.MERGE, "Approve & merge PR")
+_MERGE_BYPASS = _option(
+    models.PrDecisionAction.MERGE, "Approve & merge anyway (bypass failed checks)"
+)
 _STOP = _option(models.PrDecisionAction.STOP, "Stop workflow")
 _RECHECK = _option(models.PrDecisionAction.WAIT, "Recheck PR status")
 _FIX = _option(
@@ -547,6 +550,34 @@ def _pause_reason_parts(bullets: Sequence[str], reason: str) -> list[str]:
     return parts
 
 
+def _merge_unavailable_note(readiness: github.PrReadiness) -> str:
+    """Explain why the card has no merge option and what must change before a recheck helps."""
+    if readiness.blockers:
+        why = "this PR has merge blockers, listed above"
+        fix = "Resolve them, or merge the PR directly on GitHub"
+    elif readiness.pending or any(c.status == "pending" for c in readiness.checks):
+        why = "GitHub is still waiting on checks or working out whether the PR can merge"
+        fix = "Wait for GitHub to finish"
+    elif readiness.failed_checks_only:
+        why = "open review comments still need a reply"
+        fix = "Resolve them on GitHub"
+    else:
+        why = "checks that must pass before merging have failed"
+        fix = "Get them passing"
+    return (
+        f"**Why you can't merge here:** {why}. {fix}, then choose **{_RECHECK.label}**. "
+        "Rechecking only rereads the PR from GitHub, so it won't help until something changes."
+    )
+
+
+_BYPASS_NOTE = (
+    "**You can still merge:** only failed checks stand in the way, and GitHub allows merging "
+    "despite them. The Engine never does this without your approval. If another check fails, "
+    "a blocker appears, or new feedback arrives first, it won't merge and will check the PR again. "
+    f"**{_RECHECK.label}** only helps if the failed checks have been rerun."
+)
+
+
 @dataclass(frozen=True, slots=True)
 class _PrDecisionSpec:
     badge: waits.WaitBadge
@@ -567,14 +598,24 @@ def _blocked_pr_decision(
     verdict_reason = attempt.verdict.reason.strip() if attempt.verdict is not None else ""
     if not bullets and not verdict_reason:
         bullets.append(prompts.format_repair_cause(cause))
+    parts = _pause_reason_parts(bullets, verdict_reason)
+    options: tuple[waits.Option, ...]
+    if readiness.eligible:
+        options = (_MERGE, _FIX, _STOP)
+    elif readiness.failed_checks_only and not open_req:
+        options = (_MERGE_BYPASS, _FIX, _RECHECK, _STOP)
+        parts.append(_BYPASS_NOTE)
+    else:
+        options = (_FIX, _RECHECK, _STOP)
+        parts.append(_merge_unavailable_note(readiness))
     return _PrDecisionSpec(
         badge=waits.WaitBadge(label="Blocked", tone="blocked"),
         prompt="How should the Engine proceed?",
         stats=_present(
             *_check_stats(readiness), _stat(len(open_req), "open comment", "blocked", plural=True)
         ),
-        context="\n\n".join(_pause_reason_parts(bullets, verdict_reason)),
-        options=(_MERGE, _FIX, _STOP) if readiness.eligible else (_FIX, _RECHECK, _STOP),
+        context="\n\n".join(parts),
+        options=options,
     )
 
 
@@ -770,6 +811,11 @@ def on_pr_decision(state: ShipStateBase, reply: waits.QuestionsReply) -> ShipSta
                 cause=state.repair_cause(),
                 action=action,
                 instructions=answer.text,
+                approved_failed_checks=(
+                    readiness.failed_checks
+                    if action is models.PrDecisionAction.MERGE and readiness.failed_checks_only
+                    else ()
+                ),
             )
         ]
     }

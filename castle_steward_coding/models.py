@@ -27,6 +27,7 @@ from castle_steward_coding.github import (
     BaseUpdate,
     DiffStats,
     MergeResult,
+    PrCheck,
     PrComment,
     PrCommentKind,
     PrReadiness,
@@ -407,6 +408,7 @@ class PrDecisionRecord(BaseModel):
     comment_keys: tuple[tuple[NonBlankStr, NonBlankStr], ...] = ()  # PR comment keys shown
     cause: RepairCause | None = None  # Stuck cause if escalated; None for planned approval
     action: PrDecisionAction  # Human PR decision
+    approved_failed_checks: tuple[PrCheck, ...] = ()  # Failed checks the human chose to bypass
     instructions: NonBlankStr | None = None  # Optional instructions when action is 'fix'
 
     @model_validator(mode="after")

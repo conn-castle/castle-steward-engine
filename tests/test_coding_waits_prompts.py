@@ -656,6 +656,38 @@ def test_ask_pr_decision_plain_english_summary_and_title(
     assert _ask(repo, pr, pr_decisions=history).questions[0].prompt == "Approve merging this PR?"
 
 
+_CI_FAIL = {"name": "ci", "status": "COMPLETED", "conclusion": "FAILURE"}
+
+
+@pytest.mark.parametrize(
+    ("extra", "why"),
+    [
+        ({}, "You can still merge"),
+        ({"mergeStateStatus": "BLOCKED"}, "merge blockers"),
+        ({"mergeStateStatus": "DIRTY"}, "merge blockers"),
+        ({"isDraft": True}, "merge blockers"),
+        ({"reviewDecision": "REVIEW_REQUIRED"}, "merge blockers"),
+        ({"reviewDecision": "CHANGES_REQUESTED"}, "merge blockers"),
+        ({"checks": [_CI_FAIL, {"name": "slow", "status": "IN_PROGRESS"}]}, "waiting on checks"),
+        ({"required_checks": [{"name": "ci", "state": "FAILURE", "bucket": "fail"}]}, "must pass"),
+        ({"open_comment": True}, "review comments"),
+    ],
+)
+def test_bypass_offered_only_when_nothing_but_failed_checks_blocks_merge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: dict[str, Any], why: str
+) -> None:
+    repo = _init_repo(tmp_path)
+    head = _git(repo, "rev-parse", "HEAD")
+    st = {"mergeStateStatus": "UNSTABLE", "checks": [_CI_FAIL], **extra}
+    install_fake_gh(tmp_path / "gh", monkeypatch, gh_pr_state(42, head, **st))
+    pr = PullRequest.ship(None, number=42, head_sha=head)
+    pr = pr.update_current(readiness=pr_readiness(repo, head, 42))
+    card = _ask(repo, pr, pr_comments=(make_comment(),) if "open_comment" in extra else ())
+    offered = [] if extra else ["merge"]
+    assert [o.id for o in card.questions[0].options] == [*offered, "fix", "wait", "stop"]
+    assert card.context and why in card.context
+
+
 def test_pr_decision_after_base_merge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo = _init_repo(tmp_path)
     # Base-branch merge followed by main advancing excludes main's commits and keeps exact diffs.
