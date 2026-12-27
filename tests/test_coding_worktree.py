@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import itertools
 import os
 import subprocess
 import threading
@@ -11,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import pytest
@@ -22,6 +23,7 @@ from castle_steward_coding.git_ops import GitError
 from castle_steward_coding.models import CodeRevision
 from castle_steward_coding.roles import CODER
 from castle_steward_engine import JobStateError, ReadinessOption, events, retry, waits
+from castle_steward_engine.errors import AgentLayerError
 from castle_steward_engine.testing import FakeTurnContext, fake_options
 from tests.coding_fakes import (
     AGENTS_WITH_SKILLS,
@@ -437,6 +439,51 @@ def test_concurrent_jobs_share_repo_root_and_lock_effective_worktrees(tmp_path: 
         assert wt1.is_dir() and eng.inspect(
             eng.start("code", base_input(wt1)).job_id
         ).target_path == str(wt1)
+
+
+def test_parallel_setup_coordinates_inspect_with_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, _ = _init_repo_with_origin(tmp_path)
+    lock = repo / ".agent-layer/sync.lock"
+    lock.parent.mkdir()
+    lock.touch()
+    al = fake_al()
+
+    def locked[T](mode: int, call: Callable[[Path], T], path: Path) -> T:
+        with lock.open("a") as file:
+            if mode == fcntl.LOCK_SH:
+                # A writer must already be excluded when inspect starts.
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(file, mode | fcntl.LOCK_NB)
+            return call(path)
+
+    monkeypatch.setattr(al, "sync_if_unsynced", partial(locked, fcntl.LOCK_EX, al.sync_if_unsynced))
+    monkeypatch.setattr(al, "inspect_config", partial(locked, fcntl.LOCK_SH, al.inspect_config))
+    raw = base_input(repo, config={"require_human_code_review": True})
+    with coding_engine(tmp_path, al) as eng, ThreadPoolExecutor(max_workers=8) as pool:
+        jobs = [eng.start("code-and-ship", raw).job_id for _ in range(8)]
+        assert {r.phase for r in pool.map(eng.run, jobs)} == {"waiting"}
+        assert len(al.synced_workdirs) == len(jobs)
+
+        failing = Mock(side_effect=AgentLayerError("bad config"))
+        monkeypatch.setattr(al, "inspect_config", failing)
+        jid = eng.start("code", raw).job_id
+        with lock.open() as writer, patch("castle_steward_engine.fsutil.time") as clock:
+            fcntl.flock(writer, fcntl.LOCK_EX)
+            clock.monotonic.return_value = 0.0
+            clock.sleep.side_effect = lambda _: eng.pause(jid)
+            assert eng.run(jid).phase == "paused" and not failing.called
+            # Agent Layer reports a writer that never finishes, or a lock that cannot be opened.
+            clock.sleep.side_effect = None
+            clock.monotonic.side_effect = itertools.count(step=10)
+            run_error(eng, "code", raw, AgentLayerError, "bad config")
+        lock.chmod(0)
+        run_error(eng, "code", raw, AgentLayerError, "bad config")
+        lock.unlink()
+        run_error(eng, "code", raw, AgentLayerError, "bad config")
+        assert failing.call_count == 3 and not lock.exists()
 
 
 def test_worktree_safety_guards_and_cleanup(

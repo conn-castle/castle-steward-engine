@@ -2,11 +2,8 @@
 
 from __future__ import annotations
 
-import contextlib
-import fcntl
 import os
 import re
-import time
 from collections.abc import Callable, Iterator
 from functools import lru_cache
 from pathlib import Path
@@ -21,11 +18,10 @@ from castle_steward_coding.git_ops import (
     verify_checkout_root,
 )
 from castle_steward_coding.github import merged_pr_head
-from castle_steward_engine import JobInfo, JobStateError, retry
+from castle_steward_engine import JobInfo, JobStateError, hold_flock, retry
 
 _WORKTREES_REL_DIR = Path(".agent-layer/worktrees")
 _DEFAULT_BRANCH_FALLBACKS = ("main", "master")
-_LOCK_POLL_SECONDS = 0.05
 _PYTHON_CACHE_DIRS = frozenset({"__pycache__", ".pytest_cache"})
 _BYTECODE_SUFFIXES = frozenset({".pyc", ".pyo"})
 
@@ -339,30 +335,13 @@ def _origin_branch_tip(repo: Path, branch: str) -> str | None:
     return None
 
 
-@contextlib.contextmanager
-def _repo_lock(repo_root: Path, check_stop: Callable[[], None]) -> Iterator[None]:
-    """Serialize fetch and worktree creation per repository with an advisory flock."""
-    fd = os.open(repo_root, os.O_RDONLY)
-    try:
-        while True:
-            check_stop()
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                time.sleep(_LOCK_POLL_SECONDS)
-        yield
-    finally:
-        os.close(fd)  # Closing the descriptor releases the flock.
-
-
 def _prepare_worktree[T](
     repo_root: Path, prepare: Callable[[], T], check_stop: Callable[[], None]
 ) -> T:
     """Run `prepare` under the repository lock, releasing it between retries."""
 
     def attempt() -> T:
-        with _repo_lock(repo_root, check_stop), retry.scope(max_attempts=1):
+        with hold_flock(repo_root, check_stop), retry.scope(max_attempts=1):
             return prepare()
 
     with retry.scope(stop_check=check_stop):

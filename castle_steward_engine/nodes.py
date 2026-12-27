@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Annotated, Any, cast
@@ -29,7 +30,7 @@ from castle_steward_engine.events import (
     TurnOutcome,
     WaitOpenedEvent,
 )
-from castle_steward_engine.fsutil import atomic_write_text
+from castle_steward_engine.fsutil import atomic_write_text, hold_flock
 from castle_steward_engine.mcp_server import (
     INVALID_OUTCOME_FILENAME,
     MISSING_OUTCOME_FILENAME,
@@ -84,6 +85,7 @@ from castle_steward_engine.workflow import (
 
 logger = logging.getLogger(__name__)
 _STEP_KEY = TypeAdapter(NonBlankStr)
+_AGENT_LAYER_LOCK_SECONDS = 30.0  # Agent Layer's writers wait this long for `sync.lock`.
 _SIGN_IN_STATUSES = ("credentials_unavailable", "login_expired")
 
 
@@ -203,8 +205,28 @@ class _JobInfo(JobInfo):
     _runtime: Runtime[RunContext] = field(repr=False, compare=False)
     _node: str = field(repr=False, compare=False)
 
+    @contextlib.contextmanager
+    def _agent_layer_lock(self, workdir: Path, *, inspect: bool = False) -> Iterator[None]:
+        """Queue syncs here so jobs can stop before `al sync` starts its own wait."""
+        config = primary_checkout(workdir) / ".agent-layer"
+        with contextlib.ExitStack() as locks:
+            # If locking fails, run `al` anyway: it uses the same files and reports any problem.
+            with contextlib.suppress(OSError):
+                locks.enter_context(hold_flock(config, self.check_stop, shared=inspect))
+                if inspect:
+                    # `al inspect` never waits. Exclude other writers such as `al dispatch`.
+                    lock = hold_flock(
+                        config / "sync.lock",
+                        self.check_stop,
+                        shared=True,
+                        timeout=_AGENT_LAYER_LOCK_SECONDS,
+                    )
+                    locks.enter_context(lock)
+            yield
+
     def agent_layer_inspect(self, workdir: Path) -> AgentLayerInspect:
-        return self._runtime.context.agent_layer.inspect_config(workdir)
+        with self._agent_layer_lock(workdir, inspect=True):
+            return self._runtime.context.agent_layer.inspect_config(workdir)
 
     def dispatch_options(self, workdir: Path | None = None) -> DispatchOptions:
         return self._runtime.context.agent_layer.options(workdir)
@@ -241,7 +263,8 @@ class _JobInfo(JobInfo):
         return self._runtime.context.store.claimed_target_path(self.job_id)
 
     def sync_worktree_if_unsynced(self, workdir: Path) -> None:
-        self._runtime.context.agent_layer.sync_if_unsynced(workdir)
+        with self._agent_layer_lock(workdir):
+            self._runtime.context.agent_layer.sync_if_unsynced(workdir)
 
     def failed_agents_since_resume(self, node: str) -> frozenset[str]:
         context = self._runtime.context

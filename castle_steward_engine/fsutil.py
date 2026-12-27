@@ -1,13 +1,49 @@
-"""Small filesystem primitives: atomic UTF-8 writes and lock file mode."""
+"""Small filesystem primitives: atomic UTF-8 writes and advisory file locks."""
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
+import math
 import os
 import tempfile
+import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 # Restrict lock files to owner read/write so sibling users cannot lock or overwrite them.
 LOCK_FILE_MODE = 0o600
+_FLOCK_POLL_SECONDS = 0.05
+
+
+@contextlib.contextmanager
+def hold_flock(
+    path: Path,
+    check_stop: Callable[[], None],
+    *,
+    shared: bool = False,
+    timeout: float = math.inf,
+) -> Iterator[None]:
+    """Hold a flock on an existing `path`, calling `check_stop` while waiting for it.
+
+    Raise `BlockingIOError` if another process still holds it after `timeout` seconds.
+    """
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)  # Opening a FIFO must not block.
+    operation = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            check_stop()
+            try:
+                fcntl.flock(fd, operation | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(_FLOCK_POLL_SECONDS)
+        yield
+    finally:
+        os.close(fd)  # Closing the descriptor releases the flock.
 
 
 def _fsync_directory(directory: Path) -> None:
