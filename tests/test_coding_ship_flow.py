@@ -937,6 +937,7 @@ _REQUIRED_PASS = [{"name": "policy", "state": "SUCCESS", "bucket": "pass"}]
         ({"checks": _BOTH_FAILED}, ["merge", "fix", "wait", "stop"]),
         ({"checks": [*_CI_OK, _OTHER_RUN]}, ["merge", "fix", "wait", "stop"]),
         ({"checks": [_RERUN]}, ["merge", "fix", "wait", "stop"]),
+        ({"checks": _CI_FAIL * 2}, ["merge", "fix", "wait", "stop"]),
         ({"checks": _BOTH_FAILED, "required_checks": _REQUIRED_PASS}, ["merge", "fix", "stop"]),
         ({"mergeStateStatus": "BLOCKED"}, ["fix", "wait", "stop"]),
         ({"mergeStateStatus": "BEHIND", "checks": _CI_OK}, ["merge", "fix", "stop"]),

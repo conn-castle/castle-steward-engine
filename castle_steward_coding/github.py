@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import time
+from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Annotated, Literal
@@ -126,7 +127,9 @@ class PrReadiness(BaseModel):
         """A bypass covers only the approved failures, even if the PR becomes eligible."""
         if not bypass:
             return self.eligible
-        return (self.ready or self.failed_checks_only) and set(self.failed_checks) <= set(bypass)
+        # Each approval covers one run, so count runs that GitHub reports identically.
+        approved = Counter(self.failed_checks) <= Counter(bypass)
+        return approved and (self.ready or self.failed_checks_only)
 
     @property
     def target(self) -> str:
