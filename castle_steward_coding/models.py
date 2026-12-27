@@ -421,15 +421,6 @@ class PrDecisionRecord(BaseModel):
             )
         return self
 
-    def bypass_for(self, head_sha: str) -> tuple[PrCheck, ...] | None:
-        """Failed checks this decision lets `head_sha` merge past, or None if it bypassed none.
-
-        No failures are covered on a head the human did not see.
-        """
-        if not self.approved_failed_checks:
-            return None
-        return self.approved_failed_checks if head_sha == self.head_sha else ()
-
 
 class ReviewEscalationRecord(BaseModel):
     """Recorded human escalation pause and reply for the code-review loop."""

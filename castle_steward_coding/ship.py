@@ -44,6 +44,7 @@ PROBE_ARTIFACT_NAME = "probe.md"
 _MERGE_CONTEXT_ARTIFACT_TEMPLATE = "merge-context-a{attempt}.md"
 _MERGE_IN_PROGRESS_SECONDS = 120.0
 _MERGE_IN_PROGRESS_POLL_SECONDS = 10.0
+_BYPASS_VOID = "The approval to bypass failed checks no longer matches this PR"
 
 
 def artifact_mirror_rel_path(mirror_root: Path, job_id: UUID, name: str) -> Path:
@@ -254,7 +255,7 @@ def _merge_past_lock(
         merge_method=state.require_config().merge_method,
         expected_comment_keys=frozenset(github.feedback_keys(state.pr_comments)),
         excluded_reply_ids=state.excluded_reply_ids(),
-        bypass=state.merge_bypass(readiness.head_sha),
+        bypass=state.merge_bypass(),
     )
     with suppress(github.MergeInProgressError):
         return merge()
@@ -277,6 +278,7 @@ def _merge_in_turn(state: ShipStateBase, job: JobInfo, deadline: float) -> ShipS
     pr = state.require_pr()
     cfg = state.require_config()
     readiness = state.require_readiness()
+    bypass = state.merge_bypass()
     # Zero disables CI polling, but still permits one update and an immediate check.
     remaining = 1 + cfg.max_readiness_retries if cfg.readiness_timeout_seconds else 1
     while True:
@@ -293,13 +295,13 @@ def _merge_in_turn(state: ShipStateBase, job: JobInfo, deadline: float) -> ShipS
             )
 
         moved = outcome.head_sha != pr.current.head_sha
-        voided = outcome.eligible and not outcome.covered_by(state.merge_bypass(outcome.head_sha))
-        if voided or not (moved or outcome.needs_update or outcome.pending):
+        routine = not bypass and (outcome.needs_update or outcome.pending)
+        if not (moved or routine):
             # Save the live snapshot so a human is never offered a merge based on the old one.
             return _merge_blocked(
                 state,
                 pr.update_current(readiness=outcome),
-                outcome.reasons or ("A check failed that the merge approval did not cover",),
+                outcome.reasons or (_BYPASS_VOID,),
             )
         expired = not remaining or (
             cfg.readiness_timeout_seconds > 0 and time.monotonic() >= deadline
@@ -318,7 +320,8 @@ def _merge_in_turn(state: ShipStateBase, job: JobInfo, deadline: float) -> ShipS
         pr = _refresh_pr(state, job, pr, deadline=0 if expired else deadline, observed=outcome)
         assert pr.current.readiness is not None
         readiness = pr.current.readiness
-        if not expired and readiness.eligible:
+        # A bypass covers one exact head, so a moved branch needs a new decision.
+        if not expired and readiness.eligible and not bypass:
             continue
         # Another actor may have merged the verified head during polling, or a
         # crash after merging an updated head may have left the checkpoint behind.
@@ -328,7 +331,7 @@ def _merge_in_turn(state: ShipStateBase, job: JobInfo, deadline: float) -> ShipS
         reasons = (
             ("Merge turn expired or branch kept moving. Recheck the latest head.",)
             if expired
-            else readiness.reasons
+            else readiness.reasons or (_BYPASS_VOID,)
         )
         return _merge_blocked(state, pr, reasons, recheck=expired or readiness.pending)
 

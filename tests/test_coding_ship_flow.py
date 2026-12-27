@@ -945,9 +945,10 @@ def test_pr_decision_rechecks_and_certifies_snapshot(
             ["merge", "fix", "stop"],
         ),
         ({"mergeStateStatus": "BLOCKED"}, ["fix", "wait", "stop"]),
+        ({"mergeStateStatus": "BEHIND", "checks": _CI_OK}, ["merge", "fix", "stop"]),
         ({"issue_comments": [gh_comment(902, "hold on")]}, ["merge", "fix", "wait", "stop"]),
     ],
-    ids=["unchanged", "new_failure", "eligible_with_new_failure", "blocked", "new_feedback"],
+    ids=["unchanged", "new_failure", "eligible_new_failure", "blocked", "behind", "new_feedback"],
 )
 def test_human_bypass_covers_only_the_approved_snapshot(
     tmp_path: Path,
@@ -1250,6 +1251,8 @@ def update_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, move: str) -> It
         _change(mergeStateStatus="BEHIND", updated_head=new, **err)
         ready = pr_readiness(repo, head, 42)
         assert ready.needs_update and not ready.ready and not ready.reasons
+    elif move.startswith("bypass"):
+        gh.update(mergeStateStatus="UNSTABLE", checks=_CI_FAIL)
 
     def resolve(ctx: FakeTurnContext) -> dict[str, Any]:
         assert new in ctx.prompt and _git(repo, "rev-parse", "HEAD") == new
@@ -1312,6 +1315,9 @@ def update_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, move: str) -> It
             _change(state="MERGED", headRefOid=new, merges=1)
         elif move == "retarget":
             _change(baseRefName="release")
+        elif move.startswith("bypass"):
+            passing = {"headRefOid": new, "mergeStateStatus": "CLEAN", "checks": _CI_OK}
+            _change(on_view={"on_view": passing} if move == "bypass_in_turn" else passing)
         elif move not in ("in_turn", "no_poll", "refused"):
             _change(headRefOid=new)
         if move == "replay":
@@ -1360,13 +1366,14 @@ def test_reject_unproven_update(update_job: UpdateJob, move: str, pattern: str) 
         assert "posted_replies" not in u.gh.read()
 
 
-@pytest.mark.parametrize("move", ["parked", "fix"])
+@pytest.mark.parametrize("move", ["parked", "fix", "bypass", "bypass_in_turn"])
 def test_updated_head_requires_new_decision(update_job: UpdateJob, move: str) -> None:
     u = update_job
     done = u.engine.run(u.jid)
     assert done.phase == "waiting" and u.gates == 2
-    if move == "fix":
+    if move != "parked":
         assert u.new in str(done.pending_waits[0].wait.version)
+        assert "merge_attempts" not in u.gh.read()
     else:
         wait = expect_wait(done, "ask_pr_decision")
         assert "CI check `policy` is still pending." in str(wait.wait)

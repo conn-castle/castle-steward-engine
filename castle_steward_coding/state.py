@@ -554,9 +554,10 @@ class ShipStateBase(WorkflowState):
             )
         ):
             return False
-        return feedback_approved(
-            last.comment_keys, self.pr_comments, exact=bool(last.approved_failed_checks)
-        )
+        bypass = bool(last.approved_failed_checks)
+        if bypass and last.head_sha != readiness.head_sha:
+            return False  # Unlike other approvals, a bypass doesn't survive a base update.
+        return feedback_approved(last.comment_keys, self.pr_comments, exact=bypass)
 
     def merge_certified_for_current_snapshot(self) -> bool:
         """True when a prior MERGE decision covers the current snapshot and its failed checks."""
@@ -566,15 +567,15 @@ class ShipStateBase(WorkflowState):
             last is not None
             and readiness is not None
             and self.has_merge_approval_for_current_head()
-            and readiness.covered_by(last.bypass_for(readiness.head_sha))
+            and readiness.covered_by(last.approved_failed_checks)
         )
 
-    def merge_bypass(self, head_sha: str) -> tuple[PrCheck, ...] | None:
-        """Failed checks a human let this merge ignore, or None if it doesn't rely on a bypass."""
+    def merge_bypass(self) -> tuple[PrCheck, ...]:
+        """Failed checks a human let this merge ignore. Empty when it doesn't rely on a bypass."""
         last = self.latest_non_wait_pr_decision()
         if last is None or not self.merge_certified_for_current_snapshot():
-            return None  # The merge gate authorized this merge under the ordinary rules.
-        return last.bypass_for(head_sha)
+            return ()  # The merge gate authorized this merge under the ordinary rules.
+        return last.approved_failed_checks
 
     def pending_fix(self) -> PrDecisionRecord | None:
         if (

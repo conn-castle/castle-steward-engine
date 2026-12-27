@@ -116,22 +116,25 @@ class PrReadiness(BaseModel):
     checks: tuple[PrCheck, ...] = ()
     blockers: tuple[str, ...] = ()
     failed_checks: tuple[PrCheck, ...] = ()  # Every failure. `checks` hides repeated names
+    ambiguous_failures: tuple[str, ...] = ()  # Failed names whose runs share a name and link
     failed_checks_only: StrictBool = False  # GitHub allows the merge despite failed checks
 
     @property
     def eligible(self) -> bool:
         return self.ready or self.needs_update
 
-    def covered_by(self, bypass: Sequence[PrCheck] | None) -> bool:
+    def covered_by(self, bypass: Sequence[PrCheck]) -> bool:
         """True when a merge approval still applies to this snapshot.
 
-        `bypass` lists the failed checks a human agreed to merge past. Any other failure voids
-        the approval, even on an eligible PR. None means the approval bypassed nothing.
+        `bypass` lists the failed checks a human agreed to merge past, if any. A bypass never
+        covers another failure or a base update, even on an eligible PR.
         """
-        if bypass is None:
+        if not bypass:
             return self.eligible
-        return (self.eligible or self.failed_checks_only) and (
-            Counter(self.failed_checks) <= Counter(bypass)
+        return (
+            (self.ready or self.failed_checks_only)
+            and not self.ambiguous_failures
+            and set(self.failed_checks) <= set(bypass)
         )
 
     @property
@@ -681,6 +684,9 @@ def _eval_readiness(
         )
     behind = merge_state == "BEHIND" and not failures and not pending_reasons
     reasons = tuple(failures + pending_reasons)
+    rollup = [_classify_check(item)[0] for item in pr.statusCheckRollup or ()]
+    failed_checks = tuple(check for check in rollup if check.status == "failed")
+    runs = Counter((check.name, check.url) for check in rollup)
     return PrReadiness(
         pr_number=pr.number,
         title=(pr.title or "").strip(),
@@ -696,10 +702,9 @@ def _eval_readiness(
         reasons=reasons,
         checks=tuple(checks),
         blockers=tuple(blockers),
-        failed_checks=tuple(
-            check
-            for check, _ in map(_classify_check, pr.statusCheckRollup or ())
-            if check.status == "failed"
+        failed_checks=failed_checks,
+        ambiguous_failures=tuple(
+            sorted({c.name for c in failed_checks if runs[c.name, c.url] > 1})
         ),
         # GitHub reports UNSTABLE when it would merge despite failed checks. If it also lists
         # required checks, one of those failed (or the PR is ready), so nothing is bypassable.
@@ -1163,7 +1168,7 @@ def merge_pr_exact_head(
     merge_method: MergeMethodPreference = "auto",
     expected_comment_keys: frozenset[tuple[str, str]],
     excluded_reply_ids: Mapping[PrCommentKind, Collection[int]],
-    bypass: Sequence[PrCheck] | None = None,
+    bypass: Sequence[PrCheck] = (),
 ) -> MergeOutcome:
     """Return the merge, the blocking readiness snapshot, or changed feedback.
 
@@ -1180,7 +1185,7 @@ def merge_pr_exact_head(
             return live
         # A merge and an automatic branch update both require unchanged feedback.
         comments = fetch_pr_comments(checkout, pr, excluded_reply_ids=excluded_reply_ids)
-        if not feedback_approved(expected_comment_keys, comments, exact=bypass is not None):
+        if not feedback_approved(expected_comment_keys, comments, exact=bool(bypass)):
             return comments
         return live if live.needs_update else None
 

@@ -558,12 +558,18 @@ def _merge_unavailable_note(readiness: github.PrReadiness) -> str:
     elif readiness.pending or any(c.status == "pending" for c in readiness.checks):
         why = "GitHub is still waiting on checks or working out whether the PR can merge"
         fix = "Wait for GitHub to finish"
-    elif readiness.failed_checks_only:
-        why = "open review comments still need a reply"
-        fix = "Resolve them on GitHub"
-    else:
+    elif not readiness.failed_checks_only:
         why = "checks that must pass before merging have failed"
         fix = "Get them passing"
+    elif names := readiness.ambiguous_failures:
+        why = (
+            f"GitHub lists more than one check named {_format_check_names(names)} without separate "
+            "links, so the Engine can't limit your approval to the one that failed"
+        )
+        fix = "Get the failed checks passing, or merge the PR directly on GitHub"
+    else:
+        why = "open review comments still need a reply"
+        fix = "Resolve them on GitHub"
     return (
         f"**Why you can't merge here:** {why}. {fix}, then choose **{_RECHECK.label}**. "
         "Rechecking only rereads the PR from GitHub, so it won't help until something changes."
@@ -602,7 +608,7 @@ def _blocked_pr_decision(
     options: tuple[waits.Option, ...]
     if readiness.eligible:
         options = (_MERGE, _FIX, _STOP)
-    elif readiness.failed_checks_only and not open_req:
+    elif readiness.failed_checks_only and not (readiness.ambiguous_failures or open_req):
         options = (_MERGE_BYPASS, _FIX, _RECHECK, _STOP)
         parts.append(_BYPASS_NOTE)
     else:

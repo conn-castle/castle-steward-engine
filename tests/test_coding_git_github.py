@@ -338,7 +338,14 @@ def test_bypass_covers_only_the_approved_runs_and_feedback(
     gh.write(st)
     removed = frozenset({("comment-1", "v1")})
     assert _merge(repo, 24, sha, bypass=bypass, expected_comment_keys=removed) == ()
+    # Runs without links can't be told apart, so a second one voids the approval.
+    bare = [{k: v for k, v in run.items() if k != "detailsUrl"} for run in (failed[0], runs[1])]
+    gh.update(checks=bare[:1])
+    unlinked = pr_readiness(repo, sha, 24).failed_checks
+    gh.update(checks=bare)
+    assert isinstance(_merge(repo, 24, sha, bypass=unlinked), PrReadiness)
     assert "merge_attempts" not in gh.read()
+    gh.write(st)
     assert isinstance(_merge(repo, 24, sha, bypass=bypass), MergeResult)
 
 

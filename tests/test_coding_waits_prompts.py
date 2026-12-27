@@ -670,6 +670,7 @@ _CI_FAIL = {"name": "ci", "status": "COMPLETED", "conclusion": "FAILURE"}
         ({"reviewDecision": "CHANGES_REQUESTED"}, "merge blockers"),
         ({"checks": [_CI_FAIL, {"name": "slow", "status": "IN_PROGRESS"}]}, "waiting on checks"),
         ({"required_checks": [{"name": "ci", "state": "FAILURE", "bucket": "fail"}]}, "must pass"),
+        ({"checks": [_CI_FAIL, {**_CI_FAIL, "conclusion": "SUCCESS"}]}, "without separate links"),
         ({"open_comment": True}, "review comments"),
     ],
 )
