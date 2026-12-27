@@ -226,7 +226,7 @@ Call `submit_gate_decision`, then confirm with `check_done` before ending your t
 #   human_instructions = "Fix the timeout in test_deploy_cli instead of skipping the test."  # optional, None when unset
 RESOLVE_PR_FEEDBACK = """
 {% if comments_only %}
-Address and reply only to the required review comments below on PR #{{ pr_number }}. Leave unrelated checks and merge blockers for human review.
+Address only the required comments on PR #{{ pr_number }}.
 {% else %}
 Your task is to get PR #{{ pr_number }} ready to merge.
 {% endif %}
