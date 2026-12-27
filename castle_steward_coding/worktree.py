@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import os
 import re
 from collections.abc import Callable, Iterator
@@ -342,7 +341,7 @@ def _prepare_worktree[T](
     """Run `prepare` under the repository lock, releasing it between retries."""
 
     def attempt() -> T:
-        with hold_flock(repo_root, fcntl.LOCK_EX, check_stop), retry.scope(max_attempts=1):
+        with hold_flock(repo_root, check_stop), retry.scope(max_attempts=1):
             return prepare()
 
     with retry.scope(stop_check=check_stop):

@@ -17,15 +17,22 @@ _FLOCK_POLL_SECONDS = 0.05
 
 @contextlib.contextmanager
 def hold_flock(
-    path: Path, operation: int, check_stop: Callable[[], None], *, create: bool = False
-) -> Iterator[None]:
-    """Hold a `LOCK_SH` or `LOCK_EX` flock on `path`, calling `check_stop` while waiting for it.
+    path: Path | str,
+    check_stop: Callable[[], None],
+    *,
+    shared: bool = False,
+    create_at: int | None = None,
+) -> Iterator[int]:
+    """Wait cooperatively for a flock and yield the locked descriptor.
 
-    `create` creates a missing lock file and refuses a symlink.
+    With `create_at`, open or create the lock file relative to that directory descriptor.
     """
-    # Without O_NONBLOCK, opening a FIFO could hang before the first stop check.
-    flags = os.O_RDONLY | os.O_NONBLOCK | (os.O_CREAT | os.O_NOFOLLOW if create else 0)
-    fd = os.open(path, flags, 0o644)
+    # Never follow a lock symlink or block opening a FIFO before the first stop check.
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+    if create_at is not None:
+        flags |= os.O_CREAT
+    fd = os.open(path, flags, 0o644, dir_fd=create_at)
+    operation = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
     try:
         while True:
             check_stop()
@@ -34,7 +41,7 @@ def hold_flock(
                 break
             except BlockingIOError:
                 time.sleep(_FLOCK_POLL_SECONDS)
-        yield
+        yield fd
     finally:
         os.close(fd)  # Closing the descriptor releases the flock.
 

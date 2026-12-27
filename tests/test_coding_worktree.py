@@ -6,14 +6,12 @@ import fcntl
 import os
 import subprocess
 import threading
-import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import pytest
@@ -23,22 +21,8 @@ from castle_steward_coding import CodeInput, CodeState, TaskAssessment, git_ops,
 from castle_steward_coding.git_ops import GitError
 from castle_steward_coding.models import CodeRevision
 from castle_steward_coding.roles import CODER
-from castle_steward_coding.setup import step_prepare_worktree, step_resolve_code_setup
-from castle_steward_coding.state import CodeAndShipState
-from castle_steward_engine import (
-    END,
-    AgentLayerError,
-    AgentLayerInspect,
-    Engine,
-    Graph,
-    JobStateError,
-    ReadinessOption,
-    Workflow,
-    events,
-    fsutil,
-    retry,
-    waits,
-)
+from castle_steward_engine import JobStateError, ReadinessOption, events, retry, waits
+from castle_steward_engine.errors import AgentLayerError
 from castle_steward_engine.testing import FakeTurnContext, fake_options
 from tests.coding_fakes import (
     AGENTS_WITH_SKILLS,
@@ -50,11 +34,9 @@ from tests.coding_fakes import (
     fake_al,
     gh_pr_state,
     install_fake_gh,
-    manual_setup_payload,
     run_error,
 )
 from tests.conftest import commit as _commit
-from tests.conftest import fake_inspect
 from tests.conftest import git as _git
 from tests.conftest import init_repo as _init_repo
 from tests.conftest import init_repo_with_origin as _init_repo_with_origin
@@ -464,63 +446,44 @@ def test_parallel_setup_coordinates_inspect_with_sync(
     repo, _ = _init_repo_with_origin(tmp_path)
     lock = repo / ".agent-layer/sync.lock"
     lock.parent.mkdir()
-    waiting = threading.Event()
-
-    def use_lock(operation: int) -> None:
-        """Lock like `al`, but fail instead of waiting: the engine must prevent any contention."""
-        with lock.open("a") as file:
-            fcntl.flock(file, operation | fcntl.LOCK_NB)
-            time.sleep(0.02)
-
-    def poll(delay: float) -> None:
-        waiting.set()
-        time.sleep(delay)
-
-    def inspect(_path: Path) -> AgentLayerInspect:
-        use_lock(fcntl.LOCK_SH)
-        return fake_inspect()
-
     al = fake_al()
-    monkeypatch.setattr(al, "sync_if_unsynced", lambda _path: use_lock(fcntl.LOCK_EX))
-    monkeypatch.setattr(al, "inspect_config", inspect)
-    graph: Graph[CodeAndShipState] = Graph()
-    graph.step("resolve", step_resolve_code_setup).step("prepare", step_prepare_worktree)
-    graph.entry("resolve").edge("resolve", "prepare").edge("prepare", END)
-    workflows = {"setup": Workflow("setup", CodeInput, CodeAndShipState, graph)}
-    raw = base_input(repo, manual_setup=manual_setup_payload())
-    with (
-        Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=workflows) as eng,
-        ThreadPoolExecutor(max_workers=8) as pool,
-    ):
-        jobs = [eng.start("setup", raw).job_id for _ in range(8)]
-        assert {status.phase for status in pool.map(eng.run, jobs)} == {"completed"}
 
-        monkeypatch.setattr(fsutil, "time", SimpleNamespace(sleep=poll))
+    def locked[T](mode: int, call: Callable[[Path], T], path: Path) -> T:
+        with lock.open("a") as file:
+            if mode == fcntl.LOCK_SH:
+                # A writer must already be excluded when inspect starts.
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(file, mode | fcntl.LOCK_NB)
+            return call(path)
+
+    monkeypatch.setattr(al, "sync_if_unsynced", partial(locked, fcntl.LOCK_EX, al.sync_if_unsynced))
+    monkeypatch.setattr(al, "inspect_config", partial(locked, fcntl.LOCK_SH, al.inspect_config))
+    raw = base_input(repo, config={"require_human_code_review": True})
+    with coding_engine(tmp_path, al) as eng, ThreadPoolExecutor(max_workers=8) as pool:
+        jobs = [eng.start("code-and-ship", raw).job_id for _ in range(8)]
+        assert {r.phase for r in pool.map(eng.run, jobs)} == {"waiting"}
+        assert len(al.synced_workdirs) == len(jobs)
+
         failing = Mock(side_effect=AgentLayerError("bad config"))
         monkeypatch.setattr(al, "inspect_config", failing)
-        jid = eng.start("setup", raw).job_id
-        with lock.open() as writer:
+        jid = eng.start("code", raw).job_id
+        with lock.open() as writer, patch("castle_steward_engine.fsutil.time") as clock:
             fcntl.flock(writer, fcntl.LOCK_EX)
-            run = pool.submit(eng.run, jid)
-            assert waiting.wait(timeout=10)
-            eng.pause(jid)
-            assert run.result(timeout=10).phase == "paused" and not failing.called
+            clock.sleep.side_effect = lambda _: eng.pause(jid)
+            assert eng.run(jid).phase == "paused"
         lock.unlink()
         lock.symlink_to(tmp_path / "outside")
-        eng.resume(jid)
-        with pytest.raises(OSError, match="symbolic links"):
-            eng.run(jid)
+        run_error(eng, "code", raw, OSError, "symbolic links")
         assert not (tmp_path / "outside").exists() and not failing.called
         lock.unlink()
-        os.mkfifo(lock)  # Must not block.
-        with pytest.raises(AgentLayerError, match="bad config"):
-            eng.run(jid)
+        os.mkfifo(lock)
+        run_error(eng, "code", raw, AgentLayerError, "bad config")
         failing.assert_called_once()
         lock.unlink()
         linked = lock.parent.rename(tmp_path / "linked")
         lock.parent.symlink_to(linked)
-        with pytest.raises(AgentLayerError, match="bad config"):
-            eng.run(jid)
+        run_error(eng, "code", raw, AgentLayerError, "bad config")
         assert not (linked / "sync.lock").exists()
 
 
