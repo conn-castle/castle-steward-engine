@@ -59,6 +59,30 @@ _PR_THREADS_QUERY = """query($owner: String!, $repo: String!, $pr: Int!, $endCur
 }"""
 
 
+# `gh` returns no check IDs, and a different run can otherwise look the same.
+_CHECK_ROLLUP_QUERY = """query(
+  $owner: String!, $repo: String!, $head: GitObjectID!, $endCursor: String
+) {
+  repository(owner: $owner, name: $repo) {
+    commit: object(oid: $head) {
+      ... on Commit {
+        statusCheckRollup {
+          contexts(first: 100, after: $endCursor) {
+            pageInfo { hasNextPage endCursor }
+            nodes {
+              ... on CheckRun {
+                id name status conclusion detailsUrl startedAt completedAt
+              }
+              ... on StatusContext { id context state targetUrl startedAt: createdAt }
+            }
+          }
+        }
+      }
+    }
+  }
+}"""
+
+
 def _coerce_positive_int(raw: Any) -> int:
     """Validate a positive int or ASCII-digit BigInt string (e.g. GraphQL fullDatabaseId)."""
     if type(raw) is int and raw > 0:
@@ -93,6 +117,11 @@ class RollupItem(_WireModel):
     targetUrl: str | None = None  # StatusContext
     startedAt: str | None = None  # When a StatusContext was reported
     completedAt: str | None = None  # CheckRun
+    id: str | None = None  # Only `fetch_check_rollup` provides it
+
+
+class IdentifiedRollupItem(RollupItem):
+    id: NonBlankStr
 
 
 class RequiredCheck(_WireModel):
@@ -180,8 +209,21 @@ class GraphQlPullRequest(_WireModel):
     reviewThreads: ReviewThreadConnection | None = None
 
 
+class CheckContextConnection(_WireModel):
+    nodes: tuple[IdentifiedRollupItem, ...]
+
+
+class CheckRollup(_WireModel):
+    contexts: CheckContextConnection
+
+
+class GraphQlCommit(_WireModel):
+    statusCheckRollup: CheckRollup | None = None
+
+
 class GraphQlRepository(_WireModel):
     pullRequest: GraphQlPullRequest | None = None
+    commit: GraphQlCommit | None = None
 
 
 class GraphQlData(_WireModel):
@@ -408,7 +450,7 @@ def update_pr_branch_once(checkout: Path, pr_number: int, *, expected_head_sha: 
     )
 
 
-def fetch_review_thread_pages(checkout: Path, pr_number: int) -> tuple[GraphQlPage, ...]:
+def _fetch_graphql_pages(checkout: Path, query: str, *variables: str) -> tuple[GraphQlPage, ...]:
     proc = _run_gh(
         checkout,
         "api",
@@ -419,12 +461,31 @@ def fetch_review_thread_pages(checkout: Path, pr_number: int) -> tuple[GraphQlPa
         "owner={owner}",
         "-F",
         "repo={repo}",
-        "-F",
-        f"pr={pr_number}",
+        *variables,
         "-f",
-        f"query={_PR_THREADS_QUERY}",
+        f"query={query}",
     )
-    return _parse_json(proc.stdout, _GRAPHQL_PAGES_ADAPTER.validate_json, "gh api graphql")
+    pages = _parse_json(proc.stdout, _GRAPHQL_PAGES_ADAPTER.validate_json, "gh api graphql")
+    for page in pages:
+        if page.errors:
+            raise GitHubError(f"GraphQL errors from gh api graphql: {page.errors!r}")
+    return pages
+
+
+def fetch_review_thread_pages(checkout: Path, pr_number: int) -> tuple[GraphQlPage, ...]:
+    return _fetch_graphql_pages(checkout, _PR_THREADS_QUERY, "-F", f"pr={pr_number}")
+
+
+def fetch_check_rollup(checkout: Path, head_sha: str) -> tuple[RollupItem, ...]:
+    """Fetch every check run and commit status on `head_sha` with its GitHub ID."""
+    items: list[RollupItem] = []
+    for page in _fetch_graphql_pages(checkout, _CHECK_ROLLUP_QUERY, "-f", f"head={head_sha}"):
+        commit = page.data.repository.commit if page.data and page.data.repository else None
+        if commit is None:
+            raise GitHubError(f"GitHub returned no check details for commit {head_sha}")
+        if commit.statusCheckRollup:
+            items.extend(commit.statusCheckRollup.contexts.nodes)
+    return tuple(items)
 
 
 def fetch_pr_reviews(checkout: Path, pr_number: int) -> list[RestReview]:

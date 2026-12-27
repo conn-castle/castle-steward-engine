@@ -316,6 +316,10 @@ def test_github_wire_validation_and_unstable_checks(
         res = pr_readiness(repo, sha, 23)
         assert not res.ready and not res.pending and any(substr in r for r in res.reasons)
         assert (res.failed_checks_only, res.eligible) == (bypassable, False)
+    unidentified = [{**checks[1], "id": ""}]
+    gh.write(gh_pr_state(23, sha, mergeStateStatus="UNSTABLE", checks=unidentified))
+    with pytest.raises(GitHubError, match="Invalid JSON"):
+        pr_readiness(repo, sha, 23)
 
 
 _INTERNAL = "Something went wrong while executing your query."

@@ -85,6 +85,7 @@ def _pr_view(sf: Path, st: dict[str, Any], args: list[str]) -> None:
         checks = st.get("checks", [])
     if v in st.get("flip_dirty_on_views", []):
         mstatus = "DIRTY"
+    st["viewed_checks"] = checks
     save(sf, st)
     print(json.dumps(_pr_json(st, args, mergeStateStatus=mstatus, statusCheckRollup=checks)))
 
@@ -106,9 +107,13 @@ def _pr_merge(sf: Path, st: dict[str, Any], args: list[str]) -> None:
     print("merged")
 
 
-def _api_slurp(st: dict[str, Any], ep: str) -> None:
+def _api_slurp(st: dict[str, Any], ep: str, rest: list[str]) -> None:
     num = str(st["number"])
-    if ep == "graphql":
+    if ep == "graphql" and f"head={st['headRefOid']}" in rest:
+        nodes = [{"id": f"run-{i}", **check} for i, check in enumerate(st["viewed_checks"])]
+        commit = {"statusCheckRollup": {"contexts": {"nodes": nodes}}}
+        print(json.dumps([{"data": {"repository": {"commit": commit}}}]))
+    elif ep == "graphql":
         pages = st.get("graphql_pages") or [
             {
                 "data": {
@@ -197,7 +202,7 @@ def _api(sf: Path, st: dict[str, Any], args: list[str]) -> None:
             _fail("compare unavailable")
         print(json.dumps(st["compare"]))
     elif "--paginate" in args and "--slurp" in args:
-        _api_slurp(st, ep)
+        _api_slurp(st, ep, rest)
     elif ep == f"repos/{{owner}}/{{repo}}/pulls/{st['number']}":
         print(
             json.dumps(

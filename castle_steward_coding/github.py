@@ -8,7 +8,6 @@ from __future__ import annotations
 import hashlib
 import logging
 import time
-from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Annotated, Literal
@@ -96,7 +95,8 @@ class PrCheck(BaseModel):
     detail: str = ""
     required: StrictBool = True
     url: str = ""
-    failed_at: str = ""  # Tells a new failure from an approved one, even if the URL is reused
+    id: str = ""  # GitHub's run or status ID, set whenever a bypass is possible
+    failed_at: str = ""  # An app can fail the same run again
 
 
 class PrReadiness(BaseModel):
@@ -127,8 +127,7 @@ class PrReadiness(BaseModel):
         """A bypass covers only the approved failures, even if the PR becomes eligible."""
         if not bypass:
             return self.eligible
-        # Each approval covers one run, so count runs that GitHub reports identically.
-        approved = Counter(self.failed_checks) <= Counter(bypass)
+        approved = set(self.failed_checks) <= set(bypass)
         return approved and (self.ready or self.failed_checks_only)
 
     @property
@@ -542,6 +541,7 @@ def _classify_check(item: github_client.RollupItem) -> tuple[PrCheck, str]:
             status=kind,
             detail=_human_check_detail(raw),
             url=item.detailsUrl or item.targetUrl or "",
+            id=item.id or "",
             failed_at=(item.completedAt or item.startedAt or "") if kind == "failed" else "",
         )
         return check, reason
@@ -766,8 +766,11 @@ def _eval_pr_readiness(
         and (pr.headRefOid or "") == head
     ):
         required_checks = github_client.fetch_required_checks(checkout, pr.number)
-        if required_checks is not None:
-            readiness = _eval_readiness(pr, head, required_checks=required_checks)
+        if merge_state == "UNSTABLE":
+            # A bypass approves specific runs, so reread the checks with their IDs.
+            rollup = github_client.fetch_check_rollup(checkout, head)
+            pr = pr.model_copy(update={"statusCheckRollup": rollup})
+        readiness = _eval_readiness(pr, head, required_checks=required_checks)
     return readiness
 
 
@@ -992,8 +995,6 @@ def _parse_review_threads(
     """Extract open inline review threads from paginated GraphQL `reviewThreads` responses."""
     out: list[PrComment] = []
     for page in pages:
-        if page.errors:
-            raise GitHubError(f"GraphQL errors from gh api graphql: {page.errors!r}")
         pr = page.data.repository.pullRequest if page.data and page.data.repository else None
         if pr is None or pr.reviewThreads is None:
             raise GitHubError(
