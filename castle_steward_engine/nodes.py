@@ -85,6 +85,7 @@ from castle_steward_engine.workflow import (
 
 logger = logging.getLogger(__name__)
 _STEP_KEY = TypeAdapter(NonBlankStr)
+_AGENT_LAYER_LOCK_SECONDS = 30.0  # Agent Layer's writers wait this long for `sync.lock`.
 _SIGN_IN_STATUSES = ("credentials_unavailable", "login_expired")
 
 
@@ -206,17 +207,21 @@ class _JobInfo(JobInfo):
 
     @contextlib.contextmanager
     def _agent_layer_lock(self, workdir: Path, *, inspect: bool = False) -> Iterator[None]:
-        """Queue syncs here so jobs can stop before `al sync` starts its 30-second wait."""
+        """Queue syncs here so jobs can stop before `al sync` starts its own wait."""
         config = primary_checkout(workdir) / ".agent-layer"
         with contextlib.ExitStack() as locks:
-            # Let Agent Layer diagnose a missing or symlinked config directory.
-            if config.is_dir(follow_symlinks=False):
-                fd = locks.enter_context(hold_flock(config, self.check_stop, shared=inspect))
+            # If locking fails, run `al` anyway: it uses the same files and reports any problem.
+            with contextlib.suppress(OSError):
+                locks.enter_context(hold_flock(config, self.check_stop, shared=inspect))
                 if inspect:
                     # `al inspect` never waits. Exclude other writers such as `al dispatch`.
-                    locks.enter_context(
-                        hold_flock("sync.lock", self.check_stop, shared=True, create_at=fd)
+                    lock = hold_flock(
+                        config / "sync.lock",
+                        self.check_stop,
+                        shared=True,
+                        timeout=_AGENT_LAYER_LOCK_SECONDS,
                     )
+                    locks.enter_context(lock)
             yield
 
     def agent_layer_inspect(self, workdir: Path) -> AgentLayerInspect:

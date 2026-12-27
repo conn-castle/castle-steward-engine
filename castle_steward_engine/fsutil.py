@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import math
 import os
 import tempfile
 import time
@@ -17,22 +18,19 @@ _FLOCK_POLL_SECONDS = 0.05
 
 @contextlib.contextmanager
 def hold_flock(
-    path: Path | str,
+    path: Path,
     check_stop: Callable[[], None],
     *,
     shared: bool = False,
-    create_at: int | None = None,
-) -> Iterator[int]:
-    """Wait cooperatively for a flock and yield the locked descriptor.
+    timeout: float = math.inf,
+) -> Iterator[None]:
+    """Hold a flock on an existing `path`, calling `check_stop` while waiting for it.
 
-    With `create_at`, open or create the lock file relative to that directory descriptor.
+    Raise `BlockingIOError` if another process still holds it after `timeout` seconds.
     """
-    # Never follow a lock symlink or block opening a FIFO before the first stop check.
-    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
-    if create_at is not None:
-        flags |= os.O_CREAT
-    fd = os.open(path, flags, 0o644, dir_fd=create_at)
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)  # Opening a FIFO must not block.
     operation = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+    deadline = time.monotonic() + timeout
     try:
         while True:
             check_stop()
@@ -40,8 +38,10 @@ def hold_flock(
                 fcntl.flock(fd, operation | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise
                 time.sleep(_FLOCK_POLL_SECONDS)
-        yield fd
+        yield
     finally:
         os.close(fd)  # Closing the descriptor releases the flock.
 

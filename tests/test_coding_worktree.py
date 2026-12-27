@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import itertools
 import os
 import subprocess
 import threading
@@ -446,6 +447,7 @@ def test_parallel_setup_coordinates_inspect_with_sync(
     repo, _ = _init_repo_with_origin(tmp_path)
     lock = repo / ".agent-layer/sync.lock"
     lock.parent.mkdir()
+    lock.touch()
     al = fake_al()
 
     def locked[T](mode: int, call: Callable[[Path], T], path: Path) -> T:
@@ -470,21 +472,18 @@ def test_parallel_setup_coordinates_inspect_with_sync(
         jid = eng.start("code", raw).job_id
         with lock.open() as writer, patch("castle_steward_engine.fsutil.time") as clock:
             fcntl.flock(writer, fcntl.LOCK_EX)
+            clock.monotonic.return_value = 0.0
             clock.sleep.side_effect = lambda _: eng.pause(jid)
-            assert eng.run(jid).phase == "paused"
-        lock.unlink()
-        lock.symlink_to(tmp_path / "outside")
-        run_error(eng, "code", raw, OSError, "symbolic links")
-        assert not (tmp_path / "outside").exists() and not failing.called
-        lock.unlink()
-        os.mkfifo(lock)
+            assert eng.run(jid).phase == "paused" and not failing.called
+            # Agent Layer reports a writer that never finishes, or a lock that cannot be opened.
+            clock.sleep.side_effect = None
+            clock.monotonic.side_effect = itertools.count(step=10)
+            run_error(eng, "code", raw, AgentLayerError, "bad config")
+        lock.chmod(0)
         run_error(eng, "code", raw, AgentLayerError, "bad config")
-        failing.assert_called_once()
         lock.unlink()
-        linked = lock.parent.rename(tmp_path / "linked")
-        lock.parent.symlink_to(linked)
         run_error(eng, "code", raw, AgentLayerError, "bad config")
-        assert not (linked / "sync.lock").exists()
+        assert failing.call_count == 3 and not lock.exists()
 
 
 def test_worktree_safety_guards_and_cleanup(
