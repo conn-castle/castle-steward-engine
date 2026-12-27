@@ -57,6 +57,7 @@ from castle_steward_engine.testing import (
     FakeTurnOutcome,
     fake_options,
 )
+from tests._fake_gh_cli import gh_tcomment
 from tests.coding_fakes import (
     AGENTS_WITH_SKILLS,
     AGENTS_WITHOUT_SKILLS,
@@ -71,10 +72,12 @@ from tests.coding_fakes import (
     fake_al,
     fresh_orchestrators,
     gh_pr_state,
+    gh_thread,
     install_fake_gh,
     job_warnings,
     manual_setup_payload,
     node_summaries,
+    pr_resp,
     quota_snap,
     reply_choice,
     respond_all,
@@ -1255,6 +1258,26 @@ def test_task_check_override(tmp_path: Path, choice: str, expect_impl: bool) -> 
         stats = CodingWorkflowStats.model_validate(done.workflow_stats)
         assert stats.stop_reason == (None if expect_impl else f"stopped by task check: {summary}")
         assert any(c.expects_check == "commit" for c in al.calls) is expect_impl
+
+
+def test_cleanup_pending_ci_preserves_approval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    raw = base_input(_init_worktree(tmp_path), config={"readiness_timeout_seconds": 0})
+    thread = gh_thread(gh_tcomment(101, "fix guard"))
+    gh = install_fake_gh(tmp_path / "gh", monkeypatch, gh_pr_state(7, review_threads=[thread]))
+
+    def resolve(ctx: FakeTurnContext) -> dict[str, Any]:
+        _commit(ctx.workdir, "guard.py", "x = 1\n", "fix guard")
+        gh.update(pending_views=100)
+        return {"responses": [pr_resp("thread-101")]}
+
+    al = fake_al(
+        gh=gh, gates=[("request_human_approval", "Review risk.")], submit_pr_resolution=resolve
+    )
+    with coding_job(tmp_path, "cleanup-task", raw, al) as (eng, jid):
+        w = expect_wait(eng.run(jid), "ask_pr_decision", escalation=True)
+        assert "Review risk." in (w.wait.context or "")
 
 
 @pytest.mark.parametrize(
