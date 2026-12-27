@@ -6,10 +6,12 @@ import fcntl
 import os
 import subprocess
 import threading
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 from uuid import uuid4
@@ -21,7 +23,22 @@ from castle_steward_coding import CodeInput, CodeState, TaskAssessment, git_ops,
 from castle_steward_coding.git_ops import GitError
 from castle_steward_coding.models import CodeRevision
 from castle_steward_coding.roles import CODER
-from castle_steward_engine import JobStateError, ReadinessOption, events, retry, waits
+from castle_steward_coding.setup import step_prepare_worktree, step_resolve_code_setup
+from castle_steward_coding.state import CodeAndShipState
+from castle_steward_engine import (
+    END,
+    AgentLayerError,
+    AgentLayerInspect,
+    Engine,
+    Graph,
+    JobStateError,
+    ReadinessOption,
+    Workflow,
+    events,
+    fsutil,
+    retry,
+    waits,
+)
 from castle_steward_engine.testing import FakeTurnContext, fake_options
 from tests.coding_fakes import (
     AGENTS_WITH_SKILLS,
@@ -33,9 +50,11 @@ from tests.coding_fakes import (
     fake_al,
     gh_pr_state,
     install_fake_gh,
+    manual_setup_payload,
     run_error,
 )
 from tests.conftest import commit as _commit
+from tests.conftest import fake_inspect
 from tests.conftest import git as _git
 from tests.conftest import init_repo as _init_repo
 from tests.conftest import init_repo_with_origin as _init_repo_with_origin
@@ -437,6 +456,59 @@ def test_concurrent_jobs_share_repo_root_and_lock_effective_worktrees(tmp_path: 
         assert wt1.is_dir() and eng.inspect(
             eng.start("code", base_input(wt1)).job_id
         ).target_path == str(wt1)
+
+
+def test_parallel_setup_coordinates_inspect_with_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, _ = _init_repo_with_origin(tmp_path)
+    lock = repo / ".agent-layer/sync.lock"
+    lock.parent.mkdir()
+    waiting = threading.Event()
+
+    def use_lock(operation: int) -> None:
+        """Lock like `al`: sync waits for its turn, but inspect fails if a writer is active."""
+        with lock.open("a") as file:
+            fcntl.flock(file, operation)
+            time.sleep(0.02)
+
+    def poll(delay: float) -> None:
+        waiting.set()
+        time.sleep(delay)
+
+    def inspect(_path: Path) -> AgentLayerInspect:
+        use_lock(fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return fake_inspect()
+
+    al = fake_al()
+    monkeypatch.setattr(al, "sync_if_unsynced", lambda _path: use_lock(fcntl.LOCK_EX))
+    monkeypatch.setattr(al, "inspect_config", inspect)
+    graph: Graph[CodeAndShipState] = Graph()
+    graph.step("resolve", step_resolve_code_setup).step("prepare", step_prepare_worktree)
+    graph.entry("resolve").edge("resolve", "prepare").edge("prepare", END)
+    workflows = {"setup": Workflow("setup", CodeInput, CodeAndShipState, graph)}
+    raw = base_input(repo, manual_setup=manual_setup_payload())
+    with (
+        Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=workflows) as eng,
+        ThreadPoolExecutor(max_workers=8) as pool,
+    ):
+        jobs = [eng.start("setup", raw).job_id for _ in range(8)]
+        assert {status.phase for status in pool.map(eng.run, jobs)} == {"completed"}
+
+        monkeypatch.setattr(fsutil, "time", SimpleNamespace(sleep=poll))
+        failing = Mock(side_effect=AgentLayerError("bad config"))
+        monkeypatch.setattr(al, "inspect_config", failing)
+        jid = eng.start("setup", raw).job_id
+        with lock.open() as writer:
+            fcntl.flock(writer, fcntl.LOCK_EX)
+            run = pool.submit(eng.run, jid)
+            assert waiting.wait(timeout=10)
+            eng.pause(jid)
+            assert run.result(timeout=10).phase == "paused" and not failing.called
+        eng.resume(jid)
+        with pytest.raises(AgentLayerError, match="bad config"):
+            eng.run(jid)
+        failing.assert_called_once()
 
 
 def test_worktree_safety_guards_and_cleanup(

@@ -85,7 +85,7 @@ if TYPE_CHECKING:
         UnknownWaitError,
         WaitDetachedError,
     )
-    from castle_steward_engine.fsutil import atomic_write_text
+    from castle_steward_engine.fsutil import atomic_write_text, hold_flock
     from castle_steward_engine.job_dir import JobDir
     from castle_steward_engine.review_git import merge_review_base
     from castle_steward_engine.serve import ServeSettings
@@ -142,6 +142,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "WaitDetachedError": ("castle_steward_engine.errors", "WaitDetachedError"),
     "merge_review_base": ("castle_steward_engine.review_git", "merge_review_base"),
     "atomic_write_text": ("castle_steward_engine.fsutil", "atomic_write_text"),
+    "hold_flock": ("castle_steward_engine.fsutil", "hold_flock"),
 }
 
 __all__ = [
@@ -221,6 +222,7 @@ __all__ = [
     "events",
     "fill_agent_shortfall",
     "filter_for_skills",
+    "hold_flock",
     "is_usable",
     "load_workflow",
     "load_workflows",

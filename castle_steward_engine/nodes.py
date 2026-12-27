@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -29,7 +30,7 @@ from castle_steward_engine.events import (
     TurnOutcome,
     WaitOpenedEvent,
 )
-from castle_steward_engine.fsutil import atomic_write_text
+from castle_steward_engine.fsutil import atomic_write_text, hold_flock
 from castle_steward_engine.mcp_server import (
     INVALID_OUTCOME_FILENAME,
     MISSING_OUTCOME_FILENAME,
@@ -204,7 +205,17 @@ class _JobInfo(JobInfo):
     _node: str = field(repr=False, compare=False)
 
     def agent_layer_inspect(self, workdir: Path) -> AgentLayerInspect:
-        return self._runtime.context.agent_layer.inspect_config(workdir)
+        """Inspect while blocking Agent Layer writers.
+
+        `al inspect` fails at once if a writer, such as `al sync` or `al dispatch start` in any
+        worktree, holds the primary checkout's lock. Writers wait for a shared lock instead.
+        """
+        inspect = self._runtime.context.agent_layer.inspect_config
+        lock = primary_checkout(workdir) / ".agent-layer/sync.lock"
+        if not lock.parent.is_dir():
+            return inspect(workdir)  # Nothing to lock. Agent Layer reports the missing setup.
+        with hold_flock(lock, fcntl.LOCK_SH, self.check_stop, create=True):
+            return inspect(workdir)
 
     def dispatch_options(self, workdir: Path | None = None) -> DispatchOptions:
         return self._runtime.context.agent_layer.options(workdir)
