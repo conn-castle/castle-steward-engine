@@ -636,7 +636,7 @@ def test_ask_pr_decision_plain_english_summary_and_title(
         update={
             "pending": False,
             "checks": (PrCheck(name="policy", status="pending"),),
-            "reasons": ("check 'policy' is PENDING",),
+            "reasons": ("check 'policy' is PENDING", "PR #42 mergeability pending"),
         }
     )
     m_res = MergeResult(
@@ -649,6 +649,7 @@ def test_ask_pr_decision_plain_english_summary_and_title(
     assert blocked.context and "CI check `policy` is still pending." in blocked.context
     assert "Still pending" in blocked.context and "merge the PR there yourself" in blocked.context
     assert blocked.context.count("policy") == 1 and "Other blocker" in blocked.context
+    assert "PR #42 mergeability pending" in blocked.context
 
     c = make_comment(
         1,

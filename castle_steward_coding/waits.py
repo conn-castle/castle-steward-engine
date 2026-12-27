@@ -528,13 +528,17 @@ def _blocked_bullets(
         verb = "is" if len(pending_names) == 1 else "are"
         bullets.append(f"{noun} {_format_check_names(pending_names)} {verb} still pending.")
     bullets.extend(readiness.blockers)
-    # These bullets already explain the snapshot, so don't repeat its raw reasons below.
-    covered = readiness.reasons if bullets else ()
     open_req = state.open_required_pr_comments()
     if open_req:
         verb = "needs" if len(open_req) == 1 else "need"
         bullets.append(f"{md.plural(len(open_req), 'open review comment')} still {verb} a reply.")
     if cause.kind == "readiness_changed":
+        # `detail` is GitHub's check state in lowercase words. Undo that to match the raw reason.
+        covered = {
+            github.pending_check_reason(c.name, (c.detail or c.status).upper().replace(" ", "_"))
+            for c in readiness.checks
+            if c.status == "pending" and c.required
+        }
         for detail in cause.details:
             if detail not in bullets and detail not in covered:
                 bullets.append(detail)
@@ -586,8 +590,7 @@ def _blocked_pr_decision(
         parts.append(f"**Why you can't merge from here yet**\n{md.bullets(steps)}")
         parts.append(
             "Resolve this on GitHub, or merge the PR there yourself if GitHub allows it. "
-            f"Then choose **{_RECHECK.label}**. "
-            "If nothing has changed, rechecking brings you back to this card."
+            f"Then choose **{_RECHECK.label}**."
         )
     return _PrDecisionSpec(
         badge=waits.WaitBadge(label="Blocked", tone="blocked"),
