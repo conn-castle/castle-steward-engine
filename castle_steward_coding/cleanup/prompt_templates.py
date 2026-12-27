@@ -22,7 +22,7 @@ Call `submit_interface_audit`, then confirm with `check_done` before ending your
 #   unmerged    = (CleanupOutcome(...),)  # earlier tasks that were stopped or abandoned
 PLAN_WAVE = """
 {% if phase == 'interfaces' %}
-Read the interface audit at `{{ report_path }}` and decide which improvements and bug fixes should be done in this batch.
+Read the interface audit at `{{ report_path }}` and plan this batch strictly from the findings recorded in that report. Do not hunt for new bugs or issues outside the audit.
 {% elif phase == 'condense' %}
 Find anything in this repository that is unused or can be made significantly smaller without losing value or changing behavior. Verify something is truly unused before proposing to remove it.
 {% endif %}
@@ -40,7 +40,7 @@ All tasks in this batch run in parallel, so do your best to avoid ones that depe
 Only submit tasks that are clearly worth doing. If there are none, submit an empty `items` list.
 {% if merged %}
 
-Already merged in this {% if phase == 'interfaces' %}audit{% else %}phase{% endif %} (treat as done unless current code still shows a remaining gap; verify findings against the current repository before proposing them):
+Already merged in this {% if phase == 'interfaces' %}audit (treat these as done unless a recorded audit finding is still unresolved; confirm any finding still exists in current code before proposing it){% else %}phase (treat these as done){% endif %}:
 {% for outcome in merged %}
 - {% if outcome.item.audit_rows %}[{{ outcome.item.audit_rows | join(', ') }}] {% endif %}{{ outcome.item.title }}{% if outcome.pr_number %} (PR #{{ outcome.pr_number }}){% endif +%}
 {% endfor %}
