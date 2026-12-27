@@ -1431,13 +1431,12 @@ def test_fresh_snapshot_before_ask_pr_decision(
     )
     with coding_engine(tmp_path, al) as eng:
         paused = eng.run(eng.start("ship", inputs).job_id)
-    expect_wait(paused, "ask_pr_decision", escalation=case == "retry_limit")
+    card = expect_wait(paused, "ask_pr_decision", escalation=case == "retry_limit").wait
     assert gates == 2
     if case == "retry_limit":
         pr = ShipState.model_validate(paused.state).pr
         assert pr and pr.current.readiness and pr.current.readiness.pending
         assert pr.current.merge and len(pr.current.merge.reasons) == 2
-        card = expect_wait(paused, "ask_pr_decision", escalation=True).wait
         assert isinstance(card, waits.QuestionsWait) and card.context
         assert [o.id for o in card.questions[0].options] == ["fix", "wait", "stop"]
         assert "Still pending" in card.context and card.context.count("late") == 1
@@ -1554,7 +1553,11 @@ def test_confirm_blocked_merge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, 
         if case in ("clears", "pending"):
             assert result.phase == "completed" and gh.read()["state"] == "MERGED"
         else:
-            expect_wait(result, "ask_pr_decision", escalation=case != "manual")
+            card = expect_wait(result, "ask_pr_decision", escalation=case != "manual").wait
+            context = card.context or ""
+            assert ("Merge blocked" in context) == (case == "dirty")
+            assert ("Failed checks" in context) == (case != "manual")
+            assert ("**Recheck PR status**" in context) == (case != "manual")
             assert ShipState.model_validate(result.state).require_readiness().eligible is (
                 case == "manual"
             )

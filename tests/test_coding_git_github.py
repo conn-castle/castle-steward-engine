@@ -19,7 +19,6 @@ from castle_steward_coding.github import (
     MergeMethodPreference,
     MergeOutcome,
     MergeResult,
-    PrCheck,
     PrComment,
     PrReadiness,
     fetch_pr_comments,
@@ -268,12 +267,14 @@ def test_github_wire_validation_and_unstable_checks(
     assert _git(repo, "branch", "--list", "feat/task") != ""
 
     checks = [_CI_OK, {"name": "opt-fail", "status": "COMPLETED", "conclusion": "FAILURE"}]
-    req_pass = [{"name": "ci", "state": "SUCCESS", "bucket": "pass"}]
+    link = "https://example.test/ci"
+    req_pass = [{"name": "ci", "state": "SUCCESS", "bucket": "pass", "link": link}]
     gh.write(
         gh_pr_state(21, sha, mergeStateStatus="UNSTABLE", checks=checks, required_checks=req_pass)
     )
     ok = pr_readiness(repo, sha, 21)
     assert (ok.ready, ok.pending, ok.reasons) == (True, False, ())
+    assert ok.checks[0].url == link
     merged = _merge(repo, 21, sha, merge_method="squash")
     assert isinstance(merged, MergeResult) and merged.status == "merged"
 
@@ -296,7 +297,6 @@ def test_github_wire_validation_and_unstable_checks(
         repo, head=sha, pr_number=22, poll_seconds=0.01, timeout_seconds=1
     ).ready
 
-    req_fail = {"name": "ci", "state": "FAILURE", "bucket": "fail"}
     for substr, extra in (
         ("mergeStateStatus is UNSTABLE", {}),
         (
@@ -306,7 +306,7 @@ def test_github_wire_validation_and_unstable_checks(
         ("mergeStateStatus is UNSTABLE", {"required_checks": []}),
         (
             "check 'ci' concluded FAILURE",
-            {"required_checks": [{**req_fail, "link": "https://example.test/ci"}]},
+            {"required_checks": [{"name": "ci", "state": "FAILURE", "bucket": "fail"}]},
         ),
         ("state is CLOSED", {"state": "CLOSED", "mergeStateStatus": "UNKNOWN"}),
     ):
@@ -315,9 +315,6 @@ def test_github_wire_validation_and_unstable_checks(
         )
         res = pr_readiness(repo, sha, 23)
         assert not res.ready and not res.pending and any(substr in r for r in res.reasons)
-        if substr.startswith("check 'ci'"):
-            assert res.checks[0].url == "https://example.test/ci"
-            assert res.check_results[0] == PrCheck(name="ci", status="failed", detail="failed")
 
 
 _INTERNAL = "Something went wrong while executing your query."
@@ -595,7 +592,8 @@ def test_idle_pending_status_window(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         assert sum(delays) == 120
     delays.clear()
     other = [{"context": "other", "state": "PENDING"}]
-    gh.write(state(pending_views=1, pending_merge_state="BLOCKED", pending_checks=other))
+    linked = [_CI_OK, {**parked[1], "targetUrl": "https://example.test/ready"}]
+    gh.write(state(checks_by_view={"1": other, "2": linked}))
     changed = wait(poll_seconds=30)
     assert not changed.pending and not changed.ready and sum(delays) == 90
 

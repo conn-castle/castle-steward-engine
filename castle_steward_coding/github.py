@@ -523,8 +523,7 @@ def _classify_check(item: github_client.RollupItem) -> tuple[PrCheck, str]:
     url = item.detailsUrl or item.targetUrl or ""
 
     def result(kind: _CheckStatus, raw: str, reason: str = "") -> tuple[PrCheck, str]:
-        detail = _human_check_detail(raw)
-        return PrCheck(name=name, status=kind, detail=detail, url=url), reason
+        return PrCheck(name=name, status=kind, detail=_human_check_detail(raw), url=url), reason
 
     if status in _PENDING_STATUSES or state in ("PENDING", "EXPECTED"):
         raw = status or state
@@ -555,22 +554,21 @@ def _collect_required_check_reasons(
         bucket = check.bucket.strip().lower()
         name = check.name.strip() or "check"
         seen_names.add(name)
+        status: _CheckStatus
         if bucket in ("pass", "skipping"):
+            status = "passed"
             detail = "skipped" if bucket == "skipping" else "passed"
-            checks.append(PrCheck(name=name, status="passed", detail=detail, url=check.link))
-            continue
-        if bucket == "pending":
+        elif bucket == "pending":
             raw = check.state or "PENDING"
-            detail = _human_check_detail(raw)
-            checks.append(PrCheck(name=name, status="pending", detail=detail, url=check.link))
+            status, detail = "pending", _human_check_detail(raw)
             msg = pending_check_reason(name, raw)
             if msg not in pending_reasons:
                 pending_reasons.append(msg)
         else:
             raw = check.state or bucket.upper()
-            detail = _human_check_detail(raw)
-            checks.append(PrCheck(name=name, status="failed", detail=detail, url=check.link))
+            status, detail = "failed", _human_check_detail(raw)
             failures.append(f"check {check.name!r} concluded {raw}")
+        checks.append(PrCheck(name=name, status=status, detail=detail, url=check.link))
     for item in pr.statusCheckRollup or ():
         parsed, reason = _classify_check(item)
         if parsed.status == "pending" and reason not in pending_reasons:

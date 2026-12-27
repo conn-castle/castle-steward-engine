@@ -141,24 +141,18 @@ def _check_stats(readiness: github.PrReadiness) -> tuple[waits.WaitStat, ...]:
     )
 
 
-def _check_label(name: str, url: str) -> str:
-    link = md.http_link(url, name)
-    if link is None:
-        return f"`{name}`"
-    # An unescaped parenthesis can end the Markdown link early.
-    target = re.sub(r"([()\\])", r"\\\1", str(link.url))
-    return f"[`{name}`]({target})"
-
-
 def _checks_detail(readiness: github.PrReadiness) -> waits.DetailSection | None:
     if readiness.checks:
         order = {"failed": 0, "pending": 1, "passed": 2}
         ordered = sorted(readiness.checks, key=lambda c: (not c.required, order[c.status]))
-        lines = [
-            f"- {_check_label(c.name, c.url)} — {c.detail or c.status}"
-            + ("" if c.required else " (optional)")
-            for c in ordered
-        ]
+        lines = []
+        for c in ordered:
+            label = f"`{c.name}`"
+            if link := md.http_link(c.url, c.name):
+                target = re.sub(r"([()\\])", r"\\\1", str(link.url))
+                label = f"[{label}]({target})"
+            optional = "" if c.required else " (optional)"
+            lines.append(f"- {label} — {c.detail or c.status}{optional}")
         return _detail_section("Checks", lines, count=len(ordered))
     if readiness.reasons:
         return _detail_section("Readiness details", [f"- {r}" for r in readiness.reasons])
@@ -568,23 +562,6 @@ class _PrDecisionSpec:
     options: tuple[waits.Option, ...]
 
 
-def _merge_unavailable_note(readiness: github.PrReadiness) -> str:
-    """Explain why the card offers no merge option, and what to do before rechecking."""
-    steps: list[str] = []
-    if readiness.blockers:
-        steps.append("**Merge blocked:** clear the merge blockers listed above.")
-    if readiness.pending or any(c.status == "pending" for c in readiness.checks):
-        steps.append("**Still pending:** wait for GitHub to finish its checks and merge status.")
-    if any(c.status == "failed" and c.required for c in readiness.checks):
-        steps.append("**Failed checks:** fix or rerun them until they pass.")
-    return (
-        f"**Why you can't merge from here yet**\n{md.bullets(steps)}\n\n"
-        "Resolve this on GitHub, or merge the PR there yourself if GitHub allows it. "
-        f"Then choose **{_RECHECK.label}**. "
-        "If nothing has changed, rechecking brings you back to this card."
-    )
-
-
 def _blocked_pr_decision(
     state: ShipStateBase,
     verdict_reason: str,
@@ -597,7 +574,21 @@ def _blocked_pr_decision(
         bullets.append(prompts.format_repair_cause(cause))
     parts = _pause_reason_parts(bullets, verdict_reason)
     if not readiness.eligible:
-        parts.append(_merge_unavailable_note(readiness))
+        steps = []
+        if readiness.blockers:
+            steps.append("**Merge blocked:** clear the merge blockers listed above.")
+        if readiness.pending or any(c.status == "pending" for c in readiness.checks):
+            steps.append(
+                "**Still pending:** wait for GitHub to finish its checks and merge status."
+            )
+        if any(c.status == "failed" and c.required for c in readiness.checks):
+            steps.append("**Failed checks:** fix or rerun them until they pass.")
+        parts.append(f"**Why you can't merge from here yet**\n{md.bullets(steps)}")
+        parts.append(
+            "Resolve this on GitHub, or merge the PR there yourself if GitHub allows it. "
+            f"Then choose **{_RECHECK.label}**. "
+            "If nothing has changed, rechecking brings you back to this card."
+        )
     return _PrDecisionSpec(
         badge=waits.WaitBadge(label="Blocked", tone="blocked"),
         prompt="How should the Engine proceed?",

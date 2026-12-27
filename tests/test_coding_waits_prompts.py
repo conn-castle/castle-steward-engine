@@ -612,9 +612,20 @@ def test_ask_pr_decision_plain_english_summary_and_title(
     base_sec = next(d for d in wb.details if d.label == "Base commits (3)")
     assert "Second base commit" in base_sec.body and "(no commit message)" in base_sec.body
 
-    fail_chk = [{"name": "ci", "status": "COMPLETED", "conclusion": "FAILURE"}]
+    url = "https://example.test/ci"
+    fail_chk = [
+        {"name": "ci", "status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": url},
+        {"context": "lint", "state": "SUCCESS", "targetUrl": "https://example.test/lint?b=fix)1"},
+        {"context": "bare", "state": "SUCCESS"},
+    ]
     gh.write(gh_pr_state(42, head, mergeStateStatus="BLOCKED", checks=fail_chk))
-    assert any("mergeStateStatus is BLOCKED" in b for b in pr_readiness(repo, head, 42).blockers)
+    failed = pr_readiness(repo, head, 42)
+    assert any("mergeStateStatus is BLOCKED" in b for b in failed.blockers)
+    card = _ask(repo, pr.update_current(readiness=failed))
+    body = next(d.body for d in card.details if d.label == "Checks (3)")
+    assert f"[`ci`]({url})" in body and "- `bare` — passed" in body
+    assert r"[`lint`](https://example.test/lint?b=fix\)1)" in body
+
     run_chk = [{"name": "ci", "status": "IN_PROGRESS", "conclusion": None}]
     gh.write(gh_pr_state(42, head, mergeStateStatus="UNSTABLE", checks=run_chk))
     pending_r = pr_readiness(repo, head, 42)
@@ -636,6 +647,7 @@ def test_ask_pr_decision_plain_english_summary_and_title(
     )
     blocked = _ask(repo, pr.update_current(readiness=parked, merge=m_res))
     assert blocked.context and "CI check `policy` is still pending." in blocked.context
+    assert "Still pending" in blocked.context and "merge the PR there yourself" in blocked.context
     assert blocked.context.count("policy") == 1 and "Other blocker" in blocked.context
 
     c = make_comment(
@@ -654,37 +666,6 @@ def test_ask_pr_decision_plain_english_summary_and_title(
 
     history = [_approval(sha, readiness.target) for sha in ("0" * 40, head)]
     assert _ask(repo, pr, pr_decisions=history).questions[0].prompt == "Approve merging this PR?"
-
-
-@pytest.mark.parametrize(
-    ("merge_state", "check", "label"),
-    [
-        ("DIRTY", {"status": "COMPLETED", "conclusion": "SUCCESS"}, "Merge blocked"),
-        ("BLOCKED", {"status": "IN_PROGRESS"}, "Still pending"),
-        ("UNSTABLE", {"status": "COMPLETED", "conclusion": "FAILURE"}, "Failed checks"),
-    ],
-)
-def test_blocked_card_explains_missing_merge_and_links_checks(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, merge_state: str, check: Any, label: str
-) -> None:
-    repo = _init_repo(tmp_path)
-    head = _git(repo, "rev-parse", "HEAD")
-    checks = [
-        {"name": "ci", **check, "detailsUrl": "https://example.test/ci"},
-        {"context": "lint", "state": "SUCCESS", "targetUrl": "https://example.test/lint?b=fix)1"},
-        {"context": "bare", "state": "SUCCESS"},
-    ]
-    live = gh_pr_state(42, head, mergeStateStatus=merge_state, checks=checks)
-    install_fake_gh(tmp_path / "gh", monkeypatch, live)
-    pr = PullRequest.ship(None, number=42, head_sha=head)
-    card = _ask(repo, pr.update_current(readiness=pr_readiness(repo, head, 42)))
-    context = card.context or ""
-    labels = ("Merge blocked", "Still pending", "Failed checks")
-    assert [name for name in labels if f"**{name}:**" in context] == [label]
-    assert "merge the PR there yourself" in context and "**Recheck PR status**" in context
-    body = next(d.body for d in card.details if d.label == "Checks (3)")
-    assert "[`ci`](https://example.test/ci)" in body and "- `bare` — passed" in body
-    assert r"[`lint`](https://example.test/lint?b=fix\)1)" in body
 
 
 def test_pr_decision_after_base_merge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

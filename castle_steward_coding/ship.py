@@ -208,28 +208,28 @@ def _step_confirm_pr_ready(state: ShipStateBase, job: JobInfo) -> ShipStateUpdat
     )
     # Polling clears the pending flag for settled idle statuses. Don't restart
     # that wait when the same checks and reasons are still present.
+    live_checks, gated_checks = live.check_results, gated.check_results
     pending_changed = live.pending and (
-        live.check_results != gated.check_results or live.reasons != gated.reasons
+        live_checks != gated_checks or live.reasons != gated.reasons
     )
     newly_blocked = (
         live.head_sha != gated.head_sha
         or pending_changed
         or not set(live.blockers).issubset(gated.blockers)
         or any(
-            check.required and check.status == "failed" and check not in gated.check_results
-            for check in live.check_results
+            check.required and check.status == "failed" and check not in gated_checks
+            for check in live_checks
         )
     )
+    if live.head_sha == gated.head_sha:
+        pr = pr.update_current(readiness=live)
     if newly_blocked or new_feedback:
         reasons = (
             *(live.reasons if not live.eligible else ()),
             *(("PR feedback changed since merge gate",) if new_feedback else ()),
         )
-        if live.head_sha == gated.head_sha:
-            # If retries run out, the human must see the live status, not the gate's snapshot.
-            pr = pr.update_current(readiness=live)
         return _merge_blocked(state, pr, reasons, comments=comments)
-    return {"pr": pr.update_current(readiness=live), "pr_comments": comments}
+    return {"pr": pr, "pr_comments": comments}
 
 
 def _step_refresh_pr_comments(state: ShipStateBase, job: JobInfo) -> ShipStateUpdate:
