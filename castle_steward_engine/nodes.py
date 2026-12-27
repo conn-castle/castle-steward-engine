@@ -215,7 +215,8 @@ class _JobInfo(JobInfo):
         """
         config_dir = primary_checkout(workdir) / ".agent-layer"
         with contextlib.ExitStack() as locks:
-            if config_dir.is_dir():  # Otherwise Agent Layer reports the missing setup.
+            # Agent Layer reports a missing directory and refuses a symlinked one.
+            if config_dir.is_dir(follow_symlinks=False):
                 locks.enter_context(hold_flock(config_dir, operation, self.check_stop))
                 if operation == fcntl.LOCK_SH:
                     lock = config_dir / "sync.lock"

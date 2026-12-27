@@ -516,6 +516,12 @@ def test_parallel_setup_coordinates_inspect_with_sync(
         with pytest.raises(AgentLayerError, match="bad config"):
             eng.run(jid)
         failing.assert_called_once()
+        lock.unlink()
+        linked = lock.parent.rename(tmp_path / "linked")
+        lock.parent.symlink_to(linked)
+        with pytest.raises(AgentLayerError, match="bad config"):
+            eng.run(jid)
+        assert not (linked / "sync.lock").exists()
 
 
 def test_worktree_safety_guards_and_cleanup(
