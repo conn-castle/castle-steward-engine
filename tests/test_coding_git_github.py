@@ -557,8 +557,9 @@ def test_admin_merge_skips_only_what_was_shown(
         live = merge()
         assert isinstance(live, PrReadiness) and live.can_admin_merge is offered, change
         assert "merge_attempts" not in gh.read()
-    gh.write(state)
-    assert isinstance(merge(), MergeResult) and gh.read()["admin_merge"]
+    for change, bypassed in (({}, True), ({"mergeStateStatus": "CLEAN", "checks": []}, False)):
+        gh.write({**state, **change})
+        assert isinstance(merge(), MergeResult) and gh.read()["admin_merge"] is bypassed
 
 
 def test_check_registration_window(

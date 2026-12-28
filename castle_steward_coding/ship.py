@@ -257,11 +257,18 @@ def _step_merge_exact_head(state: ShipStateBase, job: JobInfo) -> ShipStateUpdat
 
 
 def _step_admin_merge(state: ShipStateBase, job: JobInfo) -> ShipStateUpdate:
-    """Bypass branch protection. Only the human's Admin merge choice leads to this step."""
-    pr = state.require_pr()
+    """Bypass branch protection after checking that the human confirmed this exact snapshot."""
+    pr, readiness, last = state.require_pr(), state.require_readiness(), state.pr_decisions[-1]
+    comment_keys = github.feedback_keys(state.pr_comments)
+    current = (len(pr.attempts), readiness.head_sha, readiness.target, comment_keys)
+    confirmed = (last.attempt, last.head_sha, last.target, last.comment_keys)
+    if last.action is not models.PrDecisionAction.ADMIN_MERGE or confirmed != current:
+        raise RuntimeError(
+            f"No human confirmed an admin merge for the current state of PR #{pr.number}"
+        )
     try:
         with retry.scope(timeout=60 + _MERGE_IN_PROGRESS_SECONDS):
-            outcome = _merge_past_lock(state, job, state.require_readiness(), admin=True)
+            outcome = _merge_past_lock(state, job, readiness, admin=True)
     except github.MergeRejected as exc:
         return _merge_blocked(state, pr, (str(exc),), recheck=True)
     if isinstance(outcome, github.MergeResult):

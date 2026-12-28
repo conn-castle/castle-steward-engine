@@ -1572,6 +1572,31 @@ def test_admin_merge_covers_only_what_the_human_confirmed(
         assert gh.read()["state"] == "OPEN"
 
 
+def test_unattended_merge_ignores_an_earlier_admin_confirmation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, _, gh, inputs = ship_fixture(
+        tmp_path,
+        monkeypatch,
+        89,
+        config={"allow_unattended_merge": True},
+        checks=_CI_FAIL,
+        mergeable="MERGEABLE",
+        viewerPermission="ADMIN",
+    )
+    with coding_job(tmp_path, "ship", inputs, fake_al(gh=gh, gates=["merge"] * 2)) as (eng, jid):
+        card = expect_wait(eng.run(jid), "ask_pr_decision")
+        # A conflict stops the admin merge. The automatic recheck then finds the PR ready.
+        gh.update(checks=_CI_OK, flip_dirty_on_views=[gh.read()["views"] + 1])
+        reply_choice(eng, jid, card, "admin_merge")
+        done = eng.run(jid)
+    state = ShipState.model_validate(done.state)
+    assert done.phase == "completed" and gh.read()["admin_merge"] is False
+    assert [d.action for d in state.pr_decisions] == ["admin_merge"]
+    with pytest.raises(RuntimeError, match="No human confirmed"):
+        coding_ship._step_admin_merge(state, Mock())
+
+
 @pytest.mark.parametrize(
     "case", ["persistent", "changed", "dirty", "moved", "pending", "clears", "manual"]
 )

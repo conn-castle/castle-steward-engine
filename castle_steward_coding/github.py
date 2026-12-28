@@ -1202,7 +1202,11 @@ def merge_pr_exact_head(
         if isinstance(live, MergeResult) or not expected.allows_merge(live, admin=admin):
             return live
         detail = github_client.merge_pr_once(
-            checkout, pr, method=resolved_method, head_sha=head, admin=admin
+            checkout,
+            pr,
+            method=resolved_method,
+            head_sha=head,
+            admin=admin and not live.ready,  # A ready PR has nothing to bypass.
         )
         if detail is not None:
             error = MergeInProgressError if _MERGE_IN_PROGRESS_MESSAGE in detail else MergeRejected
