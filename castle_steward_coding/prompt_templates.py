@@ -224,6 +224,7 @@ Call `submit_gate_decision`, then confirm with `check_done` before ending your t
 #   blockers           = "- PR #42 has merge conflicts"
 #   failing_checks     = "- `ci` — failed"
 #   gate_feedback      = "The version is hard to read on mobile."
+#   can_reply_to_gate  = True
 #   pr_comments        = "- [thread-1] (required) alice, a.py:1:\n  Fix guard"  # empty string when no comments are open
 #   human_instructions = "Fix the timeout in test_deploy_cli instead of skipping the test."  # optional, None when unset
 RESOLVE_PR_FEEDBACK = """
@@ -308,7 +309,7 @@ Replies are posted automatically. Do not post them on GitHub yourself.
 
 # Finish
 
-Call `submit_pr_resolution` with your replies{% if gate_feedback %} (and `gate_response` if you disagree or defer){% endif %} or an empty list if there are none. Then call `check_done`.
+Call `submit_pr_resolution` with your replies{% if can_reply_to_gate %} (and `gate_response` if you disagree or defer){% endif %} or an empty list if there are none. Then call `check_done`.
 """
 
 # Placeholders:
@@ -469,7 +470,7 @@ PR_COMMENTS = """
 #   pr_number, attempt, pr_head_sha = PR number, current attempt number, and exact head SHA
 #   readiness = PrReadiness or None
 #   pr_decisions = sequence of PrDecisionRecord
-#   human_questions = sequence of (node, question prompt, formatted answer) triples
+#   human_questions = sequence of (node, question prompt, optional context, formatted answer) tuples
 #   prior_verdicts = sequence of (original attempt number, PrAttempt with a verdict) pairs
 #   reviews_from_prior_revision = False
 #   human_triage = HumanFollowUpTriage or None
@@ -508,8 +509,11 @@ Human instructions outrank earlier verdicts and reviews.
 {% if human_questions %}
 
 ## Human Instructions (from Agent Questions)
-{% for node, prompt, answer in human_questions %}
+{% for node, prompt, context, answer in human_questions %}
 - [{{ node }}] {{ prompt }}
+{% if context is not none %}
+{{ indent_body('Context: ' ~ context, '  ') }}
+{% endif %}
 {{ indent_body('Answer: ' ~ answer, '  ') }}
 {% endfor %}
 {% endif %}
@@ -519,7 +523,7 @@ Human instructions outrank earlier verdicts and reviews.
 {% for index, prior in prior_verdicts %}
 - Attempt {{ index }} (head {{ prior.head_sha }}): {{ prior.verdict.decision }} — {{ prior.verdict.reason }}
 {% if prior.gate_response is not none %}
-  Author reply: {{ prior.gate_response }}
+{{ indent_body('Author reply: ' ~ prior.gate_response, '  ') }}
 {% endif %}
 {% endfor %}
 {% endif %}

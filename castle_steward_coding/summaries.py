@@ -85,13 +85,16 @@ def _dispositions(
     label: str,
     rows: Sequence[tuple[str, tools.FindingResponse | tools.PrCommentResponse]],
     changes: str | None,
+    *,
+    body: str | None = None,
 ) -> NodeSummary | None:
     if not rows:
-        return _summary(changes) if changes else None
+        return _summary(changes, body=body) if (changes or body) else None
     given = [response.disposition for _, response in rows]
     return _summary(
         *(f"{given.count(d)} {d}" for d in ("fixed", "deferred", "disagreed")),
         changes,
+        body=body,
         details=_section(
             label,
             [
@@ -342,7 +345,7 @@ def resolve_pr_feedback(
         c = comments[response.comment_id]
         ident = f"[{c.id}]({c.url})" if c.url else f"`{c.id}`"
         rows.append((f"{ident} @{c.author}" + (f" `{c.location}`" if c.location else ""), response))
-    return _dispositions("PR comment dispositions", rows, changes)
+    return _dispositions("PR comment dispositions", rows, changes, body=result.gate_response)
 
 
 def merge_exact_head(_state: ShipStateBase, update: dict[str, Any]) -> NodeSummary:

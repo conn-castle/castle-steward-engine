@@ -514,7 +514,6 @@ def _resolve_pr_feedback_turn(state: ShipStateBase) -> Turn:
     checkout = state.workdir
     worktree.require_safe_worktree(checkout, state.base_branch)
     shown = state.open_pr_comments()
-    verdict = state.effective_verdict()
     return Turn(
         session="coder",
         prompt=prompts.resolve_pr_feedback_prompt(state),
@@ -524,9 +523,7 @@ def _resolve_pr_feedback_turn(state: ShipStateBase) -> Turn:
             "baseline": state.require_pr().current.live_head,
             "required_comment_ids": [c.id for c in shown if c.required],
             "known_comment_ids": [c.id for c in shown],
-            "has_gate_feedback": bool(
-                not state.approval_pending() and verdict and verdict.decision != "merge"
-            ),
+            "has_gate_feedback": state.can_reply_to_gate(),
         },
         agent=state.coder_agent(),
         workdir=checkout,

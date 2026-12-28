@@ -316,14 +316,23 @@ def test_merge_prompts_isolate_retry_instructions(tmp_path: Path) -> None:
         }
     )
     assert ctx2 in merge_gate_prompt(st2)
-    q = waits.Question(prompt="Alias?", options=(waits.Option(id="d", label="Drop"),))
+    q = waits.Question(
+        prompt="Alias?", context="Old CLI flag", options=(waits.Option(id="d", label="Drop"),)
+    )
     r = waits.QuestionsReply(answers=(waits.Answer(choice="d", text="old"),))
     aq = (AnsweredQuestion(node="implement", wait=waits.QuestionsWait(questions=(q,)), reply=r),)
     st_n = st2.model_copy(update={"pr_decisions": []})
     c2 = render_merge_gate_context(st_n, pr2, human_questions=aq)
     assert "opus_high" in c2 and "code polish" in c2 and "outrank" not in c2
     assert "## Human Instructions (from Agent Questions)\n- [implement] Alias?" in c2
-    assert "  Answer: Drop\n  Note: old" in c2 and "  Author reply: already covered" in c2
+    assert "  Context: Old CLI flag\n  Answer: Drop\n  Note: old" in c2
+    assert "  Author reply: already covered" in c2
+    att_appr = PrAttempt(
+        head_sha="h4",
+        verdict=MergeGateDecision(decision="request_human_approval", reason="review"),
+    )
+    st_appr = st_n.model_copy(update={"pr": PullRequest(number=5, attempts=(att_appr,))})
+    assert "gate_response" not in resolve_pr_feedback_prompt(st_appr)
 
 
 def test_input_model_and_mcp_submission_constraints(tmp_path: Path) -> None:
@@ -518,9 +527,12 @@ def test_review_and_pr_resolution_submission_validation(tmp_path: Path) -> None:
         )
     with pytest.raises(ValidationError, match="at most 500 characters"):
         PrResolutionSubmission.model_validate({"gate_response": "x" * 501}, context=g_ctx)
-    g_sub = PrResolutionSubmission.model_validate({"gate_response": "x" * 500}, context=g_ctx)
+    g_sub = PrResolutionSubmission.model_validate(
+        {"responses": [pr_resp("thread-1")], "gate_response": "x" * 500},
+        context={**pr_ctx, "has_gate_feedback": True},
+    )
     g_sum = summaries.resolve_pr_feedback(ship_st, g_sub)
-    assert g_sum and g_sum.body == "x" * 500
+    assert g_sum and g_sum.body == "x" * 500 and g_sum.details
     (wt / "app.py").write_text("dirty\n", encoding="utf-8")
     with pytest.raises(ValidationError, match="uncommitted changes"):
         PrResolutionSubmission.model_validate(fixed, context=pr_ctx)

@@ -123,7 +123,7 @@ def render_merge_gate_context(
         readiness=readiness,
         pr_decisions=[d for d in state.pr_decisions if d.action is not PrDecisionAction.WAIT],
         human_questions=[
-            (item.node, q.prompt, waits.format_answer(q, a))
+            (item.node, q.prompt, q.context, waits.format_answer(q, a))
             for item in human_questions
             for q, a in zip(item.wait.questions, item.reply.answers, strict=True)
         ],
@@ -257,7 +257,12 @@ def resolve_pr_feedback_prompt(state: ShipStateBase) -> str:
             for check in (readiness.checks if readiness else ())
             if check.required and check.status == "failed"
         ),
-        gate_feedback=verdict.reason if verdict and verdict.decision != "merge" else None,
+        gate_feedback=(
+            None
+            if comments_only
+            else (verdict.reason if verdict and verdict.decision != "merge" else None)
+        ),
+        can_reply_to_gate=state.can_reply_to_gate(),
         pr_comments=_render_pr_comments(state.open_pr_comments()),
     )
 
