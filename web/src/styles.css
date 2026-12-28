@@ -674,6 +674,8 @@ button.primary:disabled, button.secondary:disabled { opacity: 0.45; cursor: not-
     section.detail-pane:has(.detail-scroll) { overflow: visible; }
     .detail-scroll { flex: none; min-height: 0; overflow: visible; }
     .thread { flex: none; min-height: 0; overflow: visible; }
+    /* Keep the scrollbar's space while an overlay locks scrolling, so the page behind it cannot reflow. */
+    html:has(.show-detail .detail-scroll) { scrollbar-gutter: stable; }
     html[data-scroll-locked="1"]:has(.show-detail .detail-scroll),
     html[data-scroll-locked="1"]:has(.show-detail .detail-scroll) body { height: 100%; overflow: hidden; overscroll-behavior: none; }
     html[data-scroll-locked="1"] #root:has(.show-detail .detail-scroll) { height: 100dvh; overflow: hidden; }
