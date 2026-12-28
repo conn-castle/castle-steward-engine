@@ -15,6 +15,7 @@
     "nodes": [
       "address_human_review",
       "address_review",
+      "admin_merge",
       "ask_pr_decision",
       "assign_agents",
       "check_readiness",
@@ -44,7 +45,7 @@
       "triage_human_follow_up",
       "verify_merge"
     ],
-    "state_schema_sha256": "dc01420f6cb46edb"
+    "state_schema_sha256": "b09a506d85a950a1"
   },
   "code": {
     "input_schema_sha256": "fe714826d7e65ce1",
@@ -76,6 +77,7 @@
     "nodes": [
       "address_human_review",
       "address_review",
+      "admin_merge",
       "ask_ci_wait",
       "ask_pr_decision",
       "assign_agents",
@@ -108,11 +110,12 @@
       "triage_human_follow_up",
       "verify_merge"
     ],
-    "state_schema_sha256": "dc01420f6cb46edb"
+    "state_schema_sha256": "b09a506d85a950a1"
   },
   "ship": {
     "input_schema_sha256": "de6c4f2cc48c2557",
     "nodes": [
+      "admin_merge",
       "ask_ci_wait",
       "ask_pr_decision",
       "check_readiness",
@@ -129,7 +132,7 @@
       "ship_pr",
       "verify_merge"
     ],
-    "state_schema_sha256": "05464b0c45d4419f"
+    "state_schema_sha256": "5eb6d16338b1ec5f"
   },
   "single-agent-code": {
     "input_schema_sha256": "cc3eb9821e8eaf0f",

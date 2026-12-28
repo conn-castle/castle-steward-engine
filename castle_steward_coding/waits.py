@@ -592,6 +592,27 @@ class _PrDecisionSpec:
     options: tuple[waits.Option, ...]
 
 
+def _admin_merge_option(
+    readiness: github.PrReadiness, open_req: Sequence[github.PrComment]
+) -> waits.Option:
+    skipped = list(readiness.reasons)
+    if readiness.merge_state == "BEHIND":
+        skipped.append(f"Branch is behind `{readiness.base_branch}`")
+    if open_req:
+        skipped.append(f"{md.plural(len(open_req), 'open review comment')} without a reply")
+    return waits.Option(
+        id=models.PrDecisionAction.ADMIN_MERGE,
+        label="Admin merge (bypass branch protection)",
+        note=waits.NotePolicy.NONE,
+        confirm=(
+            f"Merge PR #{readiness.pr_number} at `{git_ops.short_sha(readiness.head_sha)}` as a "
+            f"repository admin. **This bypasses all branch protection on "
+            f"`{readiness.base_branch}`, including any merge queue and rules GitHub doesn't name. "
+            f"Known blockers:**\n\n{md.bullets(skipped)}"
+        ),
+    )
+
+
 def _blocked_pr_decision(
     state: ShipStateBase,
     verdict_reason: str,
@@ -603,6 +624,7 @@ def _blocked_pr_decision(
     if not bullets and not verdict_reason:
         bullets.append(prompts.format_repair_cause(cause))
     parts = _pause_reason_parts(bullets, verdict_reason)
+    admin = (_admin_merge_option(readiness, open_req),) if readiness.can_admin_merge else ()
     if not readiness.eligible:
         steps = []
         if readiness.blockers:
@@ -613,7 +635,7 @@ def _blocked_pr_decision(
             )
         if any(c.status == "failed" and c.required for c in readiness.checks):
             steps.append("**Failed checks:** fix or rerun them until they pass.")
-        parts.append(f"**Why you can't merge from here yet**\n{md.bullets(steps)}")
+        parts.append(f"**Why a normal merge is blocked**\n{md.bullets(steps)}")
         parts.append(
             "Resolve this on GitHub, or merge the PR there yourself if GitHub allows it. "
             f"Then choose **{_RECHECK.label}**."
@@ -625,7 +647,7 @@ def _blocked_pr_decision(
             *_check_stats(readiness), _stat(len(open_req), "open comment", "blocked", plural=True)
         ),
         context="\n\n".join(parts),
-        options=(_MERGE, _FIX, _STOP) if readiness.eligible else (_FIX, _RECHECK, _STOP),
+        options=(_MERGE, _FIX, _STOP) if readiness.eligible else (_FIX, _RECHECK, *admin, _STOP),
     )
 
 

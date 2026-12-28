@@ -50,7 +50,7 @@ _CI_OK = {"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}
 def _merge(repo: Path, pr_number: int, sha: str, **kw: Any) -> MergeOutcome:
     return merge_pr_exact_head(
         repo,
-        expected=pr_readiness(repo, sha, pr_number),
+        expected=kw.pop("expected", None) or pr_readiness(repo, sha, pr_number),
         expected_comment_keys=kw.pop("expected_comment_keys", frozenset()),
         excluded_reply_ids=kw.pop("excluded_reply_ids", {}),
         **kw,
@@ -528,6 +528,46 @@ def test_merge_idempotent_already_merged_and_auto_detects_methods(
         )
 
 
+def test_admin_merge_skips_only_what_was_shown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_repo(tmp_path)
+    sha = _git(repo, "rev-parse", "HEAD")
+    failed = {**_CI_OK, "conclusion": "FAILURE", "workflowName": "CI", "startedAt": "1"}
+    state = gh_pr_state(7, sha, mergeable="MERGEABLE", mergeStateStatus="BLOCKED")
+    state |= {"viewerPermission": "ADMIN", "checks": [failed]}
+    gh = install_fake_gh(tmp_path / "gh", monkeypatch, state)
+    merge = partial(_merge, repo, 7, sha, expected=pr_readiness(repo, sha, 7), admin=True)
+    review = {"reviewDecision": "CHANGES_REQUESTED", "checks": [_CI_OK]}
+    changes: tuple[tuple[dict[str, Any], bool], ...] = (
+        ({"mergeable": "CONFLICTING"}, False),
+        ({"mergeStateStatus": "UNKNOWN"}, False),
+        ({"isDraft": True}, False),
+        ({"headRefOid": "def"}, False),
+        ({"mergeStateStatus": "UNSTABLE", **review}, True),
+        ({"checks": [failed, failed]}, True),
+        ({"checks": [{**failed, "workflowName": "Nightly"}]}, True),
+        ({"checks": [{**failed, "startedAt": "2"}]}, True),
+    )
+    for change, offered in changes:
+        gh.write({**state, **change})
+        live = merge()
+        assert isinstance(live, PrReadiness) and live.can_admin_merge is offered, change
+    gh.write({**state, "viewerPermission": None})
+    assert not pr_readiness(repo, sha, 7).can_admin_merge
+    gh.write({**state, "mergeStateStatus": "CLEAN", "checks": []})
+    assert isinstance(merge(), MergeResult) and not gh.read()["admin_merge"]
+    gh.write(state)
+
+    # A comment posted while the merge method is looked up stops the merge.
+    def lookup(*_: object) -> str:
+        gh.update(review_threads=[gh_thread(gh_tcomment(901, "late"))])
+        return "squash"
+
+    monkeypatch.setattr(github, "_resolve_merge_method", lookup)
+    assert isinstance(merge(), tuple) and "merge_attempts" not in gh.read()
+
+
 def test_check_registration_window(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -579,7 +619,8 @@ def test_idle_pending_status_window(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     delays = fake_polling_clock(monkeypatch)
     repo, head = tmp_path, "sha"
     parked = [_CI_OK, {"context": "ready-for-merge", "state": "PENDING"}]
-    state = partial(gh_pr_state, 61, head, mergeStateStatus="BLOCKED", checks=parked)
+    admin = {"mergeable": "MERGEABLE", "viewerPermission": "ADMIN"}
+    state = partial(gh_pr_state, 61, head, mergeStateStatus="BLOCKED", checks=parked, **admin)
     gh = install_fake_gh(tmp_path / "gh", monkeypatch, state())
     wait = partial(wait_for_readiness, repo, head=head, pr_number=61, timeout_seconds=120)
     for extra in (
@@ -589,7 +630,8 @@ def test_idle_pending_status_window(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         delays.clear()
         gh.write(state(checks=[*parked, extra]))
         assert wait(poll_seconds=90).pending
-        assert sum(delays) == 120
+        # Admin permission is looked up once, not on every poll.
+        assert sum(delays) == 120 and gh.read()["repo_views"] == 1
     delays.clear()
     other = [{"context": "other", "state": "PENDING"}]
     linked = [_CI_OK, {**parked[1], "targetUrl": "https://example.test/ready"}]

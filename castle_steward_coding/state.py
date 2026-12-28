@@ -504,8 +504,9 @@ class ShipStateBase(WorkflowState):
             return current
         # A Fix on this attempt still needs the reason shown to the human.
         start = 0
+        unsettled = (PrDecisionAction.WAIT, PrDecisionAction.ADMIN_MERGE)
         for decision in reversed(self.pr_decisions):
-            if decision.attempt < len(pr.attempts) and decision.action is not PrDecisionAction.WAIT:
+            if decision.attempt < len(pr.attempts) and decision.action not in unsettled:
                 start = decision.attempt
                 break
         for attempt in reversed(pr.attempts[start:]):

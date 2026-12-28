@@ -3,6 +3,7 @@ import { openWaitReview, safeHref } from "../api";
 import { findWaitAgentLabel, formatAge, formatSessionLabel, waitBadge, waitStepLabel } from "../format";
 import type {
   Answer,
+  ChoiceOption,
   JobStatus,
   PendingWait,
   Question,
@@ -21,7 +22,7 @@ function getAnswerDraft(draft: WaitDraft, index: number): QuestionDraft {
 function evaluateQuestion(
   q: Question,
   ans: QuestionDraft,
-): { valid: boolean; error: string | null; answer: Answer | null } {
+): { valid: boolean; error: string | null; answer: Answer | null; confirmation?: ChoiceOption } {
   const options = q.options ?? [];
   if (options.length === 0) {
     const text = ans.text.trim();
@@ -44,6 +45,7 @@ function evaluateQuestion(
     return {
       valid: true,
       error: null,
+      confirmation: opt.confirm ? opt : undefined,
       answer: policy !== "none" && note ? { choice: opt.id, text: note } : { choice: opt.id },
     };
   }
@@ -63,6 +65,7 @@ export function WaitDock({
   onUpdateDraft,
   onSetDockError,
   onSubmitReply,
+  onConfirmReply,
   onViewArtifact,
 }: {
   device: DeviceInfo;
@@ -76,6 +79,7 @@ export function WaitDock({
   onSelectWait: (waitId: string) => void;
   onUpdateDraft: (waitId: string, patch: Partial<WaitDraft>) => void;
   onSetDockError: (msg: string) => void;
+  onConfirmReply: (options: ChoiceOption[], submit: () => void) => void;
   onSubmitReply: (waitId: string, value: ReplyRequest["value"]) => Promise<void>;
   onViewArtifact: (name: string, label: string) => void;
 }) {
@@ -213,7 +217,10 @@ export function WaitDock({
       return;
     }
     const answers = evaluations.map((item) => item.answer!) as [Answer, ...Answer[]];
-    void onSubmitReply(active.wait_id, { type: "questions", answers });
+    const submit = () => void onSubmitReply(active.wait_id, { type: "questions", answers });
+    const warnings = evaluations.flatMap((item) => item.confirmation ?? []);
+    if (warnings.length) onConfirmReply(warnings, submit);
+    else submit();
   };
 
   const handleOpenReview = (alternate: boolean) => {

@@ -85,10 +85,12 @@ class CommitRef(_WireModel):
 
 class RollupItem(_WireModel):
     name: str | None = None
+    workflowName: str | None = None
     context: str | None = None
     status: str | None = None
     conclusion: str | None = None
     state: str | None = None
+    startedAt: str | None = None
     detailsUrl: str | None = None  # CheckRun page
     targetUrl: str | None = None  # StatusContext page
 
@@ -97,6 +99,8 @@ class RequiredCheck(_WireModel):
     name: str
     state: str
     bucket: str
+    workflow: str = ""
+    startedAt: str = ""
     link: str = ""
 
 
@@ -224,6 +228,7 @@ class RepoMergeMethods(_WireModel):
     squashMergeAllowed: StrictBool
     mergeCommitAllowed: StrictBool
     rebaseMergeAllowed: StrictBool
+    viewerPermission: str | None = None
 
 
 class CompareCommitInner(_WireModel):
@@ -487,7 +492,9 @@ def view_repo_merge_methods(checkout: Path) -> RepoMergeMethods:
     )
 
 
-def merge_pr_once(checkout: Path, pr_number: int, *, method: str, head_sha: str) -> str | None:
+def merge_pr_once(
+    checkout: Path, pr_number: int, *, method: str, head_sha: str, admin: bool = False
+) -> str | None:
     """Attempt one exact-head merge and return any non-transient rejection detail."""
     proc = run_once(
         checkout,
@@ -498,6 +505,7 @@ def merge_pr_once(checkout: Path, pr_number: int, *, method: str, head_sha: str)
         f"--{method}",
         "--match-head-commit",
         head_sha,
+        *(("--admin",) if admin else ()),
         check=False,
     )
     if proc.returncode:

@@ -40,6 +40,7 @@ function renderDock(
         onUpdateDraft={(_id, patch) => setDraft((prev) => ({ ...prev, ...patch }))}
         onSetDockError={onSetDockError}
         onSubmitReply={onSubmitReply}
+        onConfirmReply={vi.fn()}
         onViewArtifact={onViewArtifact}
       />
     );

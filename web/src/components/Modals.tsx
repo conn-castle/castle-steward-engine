@@ -53,7 +53,7 @@ export function ModalHost({
     const prev = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const dialog = dialogRef.current;
     if (dialog) {
-      if (modalKind === "abandon" && cancelBtnRef.current) {
+      if (cancelBtnRef.current) {
         cancelBtnRef.current.focus();
       } else if (modalKind === "manage_devices" && deviceNameRef.current) {
         deviceNameRef.current.focus();
@@ -177,6 +177,18 @@ export function ModalHost({
           </>
         )}
 
+        {modal.kind === "confirm_reply" && (
+          <>
+            <h3 id={titleId}>Confirm your reply</h3>
+            {modal.options.map((option, i) => (
+              <div key={i} className="modal-confirm">
+                <strong>{option.label}</strong>
+                <Markdown text={option.confirm!} />
+              </div>
+            ))}
+          </>
+        )}
+
         {modal.kind === "abandon" && (
           <>
             <h3 id={titleId}>Abandon job?</h3>
@@ -188,20 +200,25 @@ export function ModalHost({
             <div className="dock-error" role="alert">
               {modalError}
             </div>
-            <div className="modal-foot">
-              <button ref={cancelBtnRef} type="button" className="secondary" onClick={onClose}>
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="primary danger-fill"
-                disabled={submittingModal}
-                onClick={() => void onConfirmAbandon(modal.deviceId, modal.job.job_id)}
-              >
-                Abandon Job
-              </button>
-            </div>
           </>
+        )}
+
+        {(modal.kind === "abandon" || modal.kind === "confirm_reply") && (
+          <div className="modal-foot">
+            <button ref={cancelBtnRef} type="button" className="secondary" onClick={onClose}>
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="primary danger-fill"
+              disabled={submittingModal}
+              onClick={modal.kind === "confirm_reply"
+                ? modal.submit
+                : () => void onConfirmAbandon(modal.deviceId, modal.job.job_id)}
+            >
+              {modal.kind === "confirm_reply" ? "Confirm" : "Abandon Job"}
+            </button>
+          </div>
         )}
 
         {modal.kind === "manage_devices" && (

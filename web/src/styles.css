@@ -576,6 +576,8 @@ button.primary:disabled, button.secondary:disabled { opacity: 0.45; cursor: not-
 .modal > .drain-banner { margin-bottom: 10px; }
 .modal h3 { margin: 0 0 10px; font-size: 15px; }
 .modal p { margin: 0 0 10px; font-size: 13px; color: var(--text-2); line-height: 1.45; overflow-wrap: anywhere; }
+.modal-confirm { font-size: 13px; line-height: 1.45; overflow-wrap: anywhere; }
+.modal-confirm + .modal-confirm { margin-top: 14px; }
 .file-modal-path { margin: -4px 0 10px; font-family: var(--mono); font-size: 11px; color: var(--text-3); word-break: break-all; }
 .file-modal-body { margin: 0; padding: 12px 14px; background: var(--list); border: 1px solid var(--line-soft); border-radius: var(--radius-ctl); font-family: var(--mono); font-size: 12px; line-height: 1.5; color: var(--text); max-height: 62vh; overflow-y: auto; }
 .file-modal-body:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
@@ -672,6 +674,8 @@ button.primary:disabled, button.secondary:disabled { opacity: 0.45; cursor: not-
     section.detail-pane:has(.detail-scroll) { overflow: visible; }
     .detail-scroll { flex: none; min-height: 0; overflow: visible; }
     .thread { flex: none; min-height: 0; overflow: visible; }
+    /* Keep the scrollbar's space while an overlay locks scrolling, so the page behind it cannot reflow. */
+    html:has(.show-detail .detail-scroll) { scrollbar-gutter: stable; }
     html[data-scroll-locked="1"]:has(.show-detail .detail-scroll),
     html[data-scroll-locked="1"]:has(.show-detail .detail-scroll) body { height: 100%; overflow: hidden; overscroll-behavior: none; }
     html[data-scroll-locked="1"] #root:has(.show-detail .detail-scroll) { height: 100dvh; overflow: hidden; }

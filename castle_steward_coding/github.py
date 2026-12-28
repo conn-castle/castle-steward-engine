@@ -46,6 +46,10 @@ class BranchUpdateRejected(GitHubError):
     """GitHub refused an update and the branch still needs it."""
 
 
+class MergeRejected(GitHubError):
+    """GitHub refused to merge a PR that still met the requested conditions."""
+
+
 class MergeInProgressError(GitHubError):
     """GitHub refused a merge because it is still processing an earlier one."""
 
@@ -95,6 +99,7 @@ class PrCheck(BaseModel):
     detail: str = ""
     required: StrictBool = True
     url: str = ""  # GitHub check run or commit status page
+    started_at: str = ""  # Tells reruns apart, since some apps reuse the URL
 
 
 class PrReadiness(BaseModel):
@@ -114,15 +119,26 @@ class PrReadiness(BaseModel):
     reasons: tuple[str, ...] = ()
     checks: tuple[PrCheck, ...] = ()
     blockers: tuple[str, ...] = ()
+    merge_state: str = ""
+    can_admin_merge: bool = False  # Blocked, but the viewer may override it as an admin
 
     @property
     def eligible(self) -> bool:
         return self.ready or self.needs_update
 
+    def allows_merge(self, live: PrReadiness, *, admin: bool) -> bool:
+        """An admin merge may bypass only the blockers and check runs this snapshot shows."""
+        unchanged = (live.merge_state, live.reasons, live.checks) == (
+            self.merge_state,
+            self.reasons,
+            self.checks,
+        )
+        return live.ready or (admin and live.can_admin_merge and unchanged)
+
     @property
     def check_results(self) -> tuple[PrCheck, ...]:
-        """Checks without URLs, for comparing snapshots: a new link is not a new result."""
-        return tuple(c.model_copy(update={"url": ""}) for c in self.checks)
+        """Checks without run details, for comparing snapshots: a rerun is not a new result."""
+        return tuple(c.model_copy(update={"url": "", "started_at": ""}) for c in self.checks)
 
     @property
     def target(self) -> str:
@@ -515,15 +531,24 @@ def pending_check_reason(name: str, state: str) -> str:
     return f"check {name!r} is {state}"
 
 
+def _check_name(workflow: str | None, name: str | None) -> str:
+    """Include the workflow, as GitHub does, because workflows can reuse a check name."""
+    name = (name or "").strip() or "check"
+    return f"{workflow} / {name}" if workflow else name
+
+
 def _classify_check(item: github_client.RollupItem) -> tuple[PrCheck, str]:
     """Normalize a CheckRun or StatusContext and explain any non-passing result."""
-    name = (item.name or item.context or "check").strip() or "check"
+    name = _check_name(item.workflowName, item.name or item.context)
     status = (item.status or "").upper()
     state = (item.state or "").upper()
     url = item.detailsUrl or item.targetUrl or ""
 
     def result(kind: _CheckStatus, raw: str, reason: str = "") -> tuple[PrCheck, str]:
-        return PrCheck(name=name, status=kind, detail=_human_check_detail(raw), url=url), reason
+        detail, started_at = _human_check_detail(raw), item.startedAt or ""
+        return PrCheck(
+            name=name, status=kind, detail=detail, url=url, started_at=started_at
+        ), reason
 
     if status in _PENDING_STATUSES or state in ("PENDING", "EXPECTED"):
         raw = status or state
@@ -552,7 +577,7 @@ def _collect_required_check_reasons(
     seen_names: set[str] = set()
     for check in required_checks:
         bucket = check.bucket.strip().lower()
-        name = check.name.strip() or "check"
+        name = _check_name(check.workflow, check.name)
         seen_names.add(name)
         status: _CheckStatus
         if bucket in ("pass", "skipping"):
@@ -567,8 +592,16 @@ def _collect_required_check_reasons(
         else:
             raw = check.state or bucket.upper()
             status, detail = "failed", _human_check_detail(raw)
-            failures.append(f"check {check.name!r} concluded {raw}")
-        checks.append(PrCheck(name=name, status=status, detail=detail, url=check.link))
+            failures.append(f"check {name!r} concluded {raw}")
+        checks.append(
+            PrCheck(
+                name=name,
+                status=status,
+                detail=detail,
+                url=check.link,
+                started_at=check.startedAt,
+            )
+        )
     for item in pr.statusCheckRollup or ():
         parsed, reason = _classify_check(item)
         if parsed.status == "pending" and reason not in pending_reasons:
@@ -678,6 +711,7 @@ def _eval_readiness(
         reasons=reasons,
         checks=tuple(checks),
         blockers=tuple(blockers),
+        merge_state=merge_state,
     )
 
 
@@ -734,7 +768,25 @@ def _eval_pr_readiness(
         required_checks = github_client.fetch_required_checks(checkout, pr.number)
         if required_checks is not None:
             readiness = _eval_readiness(pr, head, required_checks=required_checks)
-    return readiness
+    overridable = (
+        not readiness.eligible
+        and (pr.state, pr.isDraft, pr.headRefOid) == ("OPEN", False, head)
+        and pr.mergeable == "MERGEABLE"
+        and merge_state in ("BLOCKED", "BEHIND", "CLEAN", "HAS_HOOKS", "UNSTABLE")
+    )
+    return readiness.model_copy(update={"can_admin_merge": overridable})
+
+
+def _require_admin(checkout: Path, readiness: PrReadiness) -> PrReadiness:
+    """Clear `can_admin_merge` unless the viewer is an admin. Call once, after polling."""
+    if not readiness.can_admin_merge:
+        return readiness
+    try:
+        permission = github_client.view_repo_merge_methods(checkout).viewerPermission
+    except GitHubError as exc:
+        logger.warning("Could not check admin permission for %s: %s", readiness.url, exc)
+        permission = None
+    return readiness.model_copy(update={"can_admin_merge": permission == "ADMIN"})
 
 
 def _is_idle_pending_status(pr: github_client.PrView, readiness: PrReadiness) -> bool:
@@ -827,9 +879,10 @@ def pr_readiness(
     registering: bool = False,
 ) -> PrReadiness:
     """Inspect PR state, head SHA, mergeability, and checks via GitHub."""
-    return _poll_readiness(
+    readiness, _, _ = _poll_readiness(
         checkout, head, pr_number=pr_number, expected_base=expected_base, registering=registering
-    )[0]
+    )
+    return _require_admin(checkout, readiness)
 
 
 def wait_for_readiness(
@@ -908,8 +961,9 @@ def wait_for_readiness(
                 now=time.monotonic(),
             )
             if settled:
-                return readiness.model_copy(update={"pending": False})
-        return readiness
+                readiness = readiness.model_copy(update={"pending": False})
+                break
+    return _require_admin(checkout, readiness)
 
 
 def _actor_login(actor: github_client.Actor | None) -> str:
@@ -1134,6 +1188,7 @@ def merge_pr_exact_head(
     merge_method: MergeMethodPreference = "auto",
     expected_comment_keys: frozenset[tuple[str, str]],
     excluded_reply_ids: Mapping[PrCommentKind, Collection[int]],
+    admin: bool = False,
 ) -> MergeOutcome:
     """Return the merge, the blocking readiness snapshot, or changed feedback."""
     pr, head = expected.pr_number, expected.head_sha
@@ -1143,26 +1198,33 @@ def merge_pr_exact_head(
         if isinstance(live, MergeResult):
             return live
         # A merge and an automatic branch update both require unchanged feedback.
-        if live.eligible:
+        if live.eligible or expected.allows_merge(live, admin=admin):
             comments = fetch_pr_comments(checkout, pr, excluded_reply_ids=excluded_reply_ids)
             if not expected_comment_keys.issuperset(feedback_keys(comments)):
                 return comments
-        return None if live.ready else live
+        return None if expected.allows_merge(live, admin=admin) else live
 
+    # Look this up first, so new feedback cannot arrive unseen during the lookup.
+    resolved_method = _resolve_merge_method(checkout, merge_method)
     if (result := check_inputs()) is not None:
         return result
-    resolved_method = _resolve_merge_method(checkout, merge_method)
 
     def merge() -> MergeOutcome:
         _require_local_head(checkout, expected)
-        # The head guard alone cannot detect a retarget during feedback or method lookup.
+        # The head guard alone cannot detect a retarget during the feedback lookup.
         live = merge_readiness(checkout, expected)
-        if isinstance(live, MergeResult) or not live.ready:
+        if isinstance(live, MergeResult) or not expected.allows_merge(live, admin=admin):
             return live
-        detail = github_client.merge_pr_once(checkout, pr, method=resolved_method, head_sha=head)
+        detail = github_client.merge_pr_once(
+            checkout,
+            pr,
+            method=resolved_method,
+            head_sha=head,
+            admin=admin and not live.ready,  # A ready PR has nothing to bypass.
+        )
         if detail is not None:
-            failure = MergeInProgressError if _MERGE_IN_PROGRESS_MESSAGE in detail else GitHubError
-            rejection = failure(f"gh pr merge #{pr} failed in {checkout}: {detail}")
+            error = MergeInProgressError if _MERGE_IN_PROGRESS_MESSAGE in detail else MergeRejected
+            rejection = error(f"gh pr merge #{pr} failed in {checkout}: {detail}")
             # A concurrent change can explain the rejection. An unsuccessful lookup
             # leaves the rejection in effect, even if the lookup failed transiently.
             try:

@@ -1513,14 +1513,76 @@ def test_human_approval_verdict_on_blocked_pr_reaches_human(
             assert ShipState.model_validate(eng.run(jid).state).pr_fix_rounds == 1
 
 
-@pytest.mark.parametrize("case", ["persistent", "changed", "dirty", "pending", "clears", "manual"])
+def _admin_warning(wait: Any) -> str:
+    return next((o.confirm for o in wait.questions[0].options if o.id == "admin_merge"), "")
+
+
+@pytest.mark.parametrize("case", ["merged", "ready_later", "retargeted", "comment", "rejected"])
+def test_admin_merge_covers_only_what_the_human_confirmed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    _, head, gh, inputs = ship_fixture(
+        tmp_path,
+        monkeypatch,
+        88,
+        config={"max_readiness_retries": 0, "max_auto_resolutions": 0},
+        checks=_CI_OK,
+        mergeable="MERGEABLE",
+        mergeStateStatus="BLOCKED",
+        reviewDecision="REVIEW_REQUIRED",
+        viewerPermission="ADMIN",
+    )
+    approved = {"mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED"}
+    gate = "request_human_approval" if case in ("comment", "rejected") else "merge"
+    al = fake_al(gh=gh, gates=[gate, "merge", "merge"])
+    with coding_job(tmp_path, "ship", inputs, al) as (eng, jid):
+        card = expect_wait(eng.run(jid), "ask_pr_decision")
+        shown = ("PR #88", head[:12], "Review approval required")
+        assert all(text in _admin_warning(card.wait) for text in shown)
+        if case == "ready_later":  # A conflict stops the admin merge before the PR becomes ready.
+            gh.update(**approved, flip_dirty_on_views=[gh.read()["views"] + 1])
+        elif case == "retargeted":
+            gh.update(baseRefName="release")
+        elif case == "comment":
+            gh.update(review_threads=[gh_thread(gh_tcomment(903, "hold on"))])
+        elif case == "rejected":
+            gh.update(merge_failure=["Repository rule violations found", {}])
+        reply_choice(eng, jid, card, "admin_merge")
+        if case == "retargeted":
+            with pytest.raises(github.BranchChangedError):
+                eng.run(jid)
+            return
+        done = eng.run(jid)
+        if gate == "merge":
+            assert done.phase == "completed" and gh.read()["admin_merge"] is (case == "merged")
+            if case == "ready_later":
+                with pytest.raises(RuntimeError, match="No human confirmed"):
+                    coding_ship._step_admin_merge(ShipState.model_validate(done.state), Mock())
+            return
+        card = expect_wait(done, "ask_pr_decision")
+        assert ("rule violations" in str(card.wait)) is (case == "rejected")
+        assert ("1 open review comment" in _admin_warning(card.wait)) is (case == "comment")
+        # The failed admin merge must not count as the approval the gate asked for.
+        gh.update(**approved, review_threads=[])
+        reply_choice(eng, jid, card, "wait")
+        expect_wait(eng.run(jid), "ask_pr_decision", escalation=False)
+
+
+@pytest.mark.parametrize(
+    "case", ["persistent", "changed", "dirty", "moved", "pending", "clears", "manual"]
+)
 def test_confirm_blocked_merge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
     _, _, gh, inputs = ship_fixture(
         tmp_path,
         monkeypatch,
         77,
         checks=_CI_FAIL,
-        config={"allow_unattended_merge": case != "manual"},
+        mergeable="MERGEABLE",
+        viewerPermission="ADMIN",
+        config={
+            "allow_unattended_merge": case != "manual",
+            "max_readiness_retries": 0 if case == "moved" else 3,
+        },
     )
 
     def gate(ctx: FakeTurnContext) -> dict[str, Any]:
@@ -1528,6 +1590,8 @@ def test_confirm_blocked_merge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, 
             gh.update(checks=[{**_CI_FAIL[0], "name": "other"}])
         elif case == "dirty":
             gh.update(mergeStateStatus="DIRTY")
+        elif case == "moved":
+            gh.update(headRefOid="b" * 40)
         elif case == "pending":
             view = gh.read()["views"] + 1
             gh.update(
@@ -1550,6 +1614,7 @@ def test_confirm_blocked_merge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, 
         else:
             card = expect_wait(result, "ask_pr_decision", escalation=case != "manual").wait
             context = card.context or ""
+            assert bool(_admin_warning(card)) == (case in ("persistent", "changed"))
             assert ("Merge blocked" in context) == (case == "dirty")
             assert ("Failed checks" in context) == (case != "manual")
             assert ("**Recheck PR status**" in context) == (case != "manual")

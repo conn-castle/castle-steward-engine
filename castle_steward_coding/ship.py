@@ -228,6 +228,8 @@ def _step_confirm_pr_ready(state: ShipStateBase, job: JobInfo) -> ShipStateUpdat
     )
     if live.head_sha == gated.head_sha:
         pr = pr.update_current(readiness=live)
+    else:  # The card must not offer to merge a commit that is no longer the head.
+        pr = pr.update_current(readiness=gated.model_copy(update={"can_admin_merge": False}))
     if newly_blocked or new_feedback:
         reasons = (
             *(live.reasons if not live.eligible else ()),
@@ -259,8 +261,29 @@ def _step_merge_exact_head(state: ShipStateBase, job: JobInfo) -> ShipStateUpdat
         return _merge_in_turn(state, job, deadline)
 
 
+def _step_admin_merge(state: ShipStateBase, job: JobInfo) -> ShipStateUpdate:
+    """Bypass branch protection after checking that the human confirmed this exact snapshot."""
+    pr, readiness, last = state.require_pr(), state.require_readiness(), state.pr_decisions[-1]
+    comment_keys = github.feedback_keys(state.pr_comments)
+    current = (len(pr.attempts), readiness.head_sha, readiness.target, comment_keys)
+    confirmed = (last.attempt, last.head_sha, last.target, last.comment_keys)
+    if last.action is not models.PrDecisionAction.ADMIN_MERGE or confirmed != current:
+        raise RuntimeError(
+            f"No human confirmed an admin merge for the current state of PR #{pr.number}"
+        )
+    try:
+        with retry.scope(timeout=60 + _MERGE_IN_PROGRESS_SECONDS):
+            outcome = _merge_past_lock(state, job, readiness, admin=True)
+    except github.MergeRejected as exc:
+        return _merge_blocked(state, pr, (str(exc),), recheck=True)
+    if isinstance(outcome, github.MergeResult):
+        return {"pr": pr.update_current(merge=outcome)}
+    reason = "Not merged: the PR changed, or GitHub was still processing an earlier merge."
+    return _merge_blocked(state, pr, (reason,))
+
+
 def _merge_past_lock(
-    state: ShipStateBase, job: JobInfo, readiness: github.PrReadiness
+    state: ShipStateBase, job: JobInfo, readiness: github.PrReadiness, *, admin: bool = False
 ) -> github.MergeOutcome | None:
     """Merge the exact head. Return None if GitHub's merge lock outlasts the wait."""
     # Every call rechecks the PR and its feedback before merging.
@@ -271,6 +294,7 @@ def _merge_past_lock(
         merge_method=state.require_config().merge_method,
         expected_comment_keys=frozenset(github.feedback_keys(state.pr_comments)),
         excluded_reply_ids=state.excluded_reply_ids(),
+        admin=admin,
     )
     with suppress(github.MergeInProgressError):
         return merge()
@@ -470,6 +494,8 @@ def _route_pr_decision(state: ShipStateBase) -> str:
     action = state.pr_decisions[-1].action
     if action in (models.PrDecisionAction.MERGE, models.PrDecisionAction.WAIT):
         return "check"
+    if action is models.PrDecisionAction.ADMIN_MERGE:
+        return "admin_merge"
     if action is models.PrDecisionAction.FIX:
         return "fix"
     return "stop"
@@ -486,6 +512,12 @@ def _route_merge_result(state: ShipStateBase) -> str:
     if state.retries.readiness_checks <= cfg.max_readiness_retries:
         return "readiness_changed"
     return "ask"
+
+
+def _route_admin_merge(state: ShipStateBase) -> str:
+    merge = state.require_pr().current.merge
+    assert merge is not None
+    return merge.status
 
 
 def route_ship_entry(state: ShipStateBase) -> str:
@@ -678,7 +710,22 @@ def add_ship_stage[S: ShipStateBase](g: Graph[S], *, confirm_ci_wait: bool = Tru
         g.wait(ci_wait, ask=coding_waits.ask_ci_wait, then=coding_waits.on_pr_decision)
         g.branch(ci_wait, _route_pr_decision, choices)
     g.wait("ask_pr_decision", ask=ask_pr_decision, then=coding_waits.on_pr_decision)
-    g.branch("ask_pr_decision", _route_pr_decision, choices)
+    g.branch("ask_pr_decision", _route_pr_decision, {**choices, "admin_merge": "admin_merge"})
+    g.step(
+        "admin_merge",
+        _step_admin_merge,
+        serialize_by=lambda state: state.require_readiness().target,
+        summary=summaries.merge_exact_head,
+    )
+    g.branch(
+        "admin_merge",
+        _route_admin_merge,
+        {
+            "merged": "verify_merge",
+            "readiness_changed": "check_readiness",
+            "recheck_required": "ask_pr_decision",
+        },
+    )
     g.step(
         "merge_exact_head",
         _step_merge_exact_head,
