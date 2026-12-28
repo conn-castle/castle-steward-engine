@@ -278,6 +278,16 @@ class CodeStateBase(WorkflowState, _CodeReviewChannels):
             return last.revision, last.head_sha
         return None
 
+    def review_round_blocking_counts(self) -> tuple[int, ...]:
+        """Return blocking finding counts per reviewed commit in the current revision."""
+        counts: dict[str, int] = {}
+        for review in self.valid_code_reviews:
+            if review.revision == self.revision:
+                counts[review.head_sha] = counts.get(review.head_sha, 0) + len(
+                    review.blocking_findings
+                )
+        return tuple(counts.values())
+
     def blocking_code_reviews(self, *, exclude_head: str | None = None) -> list[CodeReview]:
         head = self.latest_code_review_head(exclude_head=exclude_head)
         return (
@@ -317,7 +327,12 @@ class CodeStateBase(WorkflowState, _CodeReviewChannels):
 
     def fixed_findings(self) -> tuple[FindingStatus, ...]:
         """Return code review findings whose latest coder disposition is `fixed`."""
-        return self._findings_by_dispositions(("fixed",))
+        reopened = (
+            {f.id for r in self.blocking_code_reviews() for f in r.blocking_findings}
+            if self.head == self.latest_code_review_head()
+            else set()
+        )
+        return tuple(f for f in self._findings_by_dispositions(("fixed",)) if f.id not in reopened)
 
     def deferred_findings(self) -> tuple[FindingStatus, ...]:
         """Return code review findings whose latest coder disposition is `deferred`."""

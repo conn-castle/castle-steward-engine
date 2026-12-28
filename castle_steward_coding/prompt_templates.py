@@ -148,10 +148,14 @@ Do not raise these findings again. They are recorded for the merge gate and huma
 #   head               = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
 #   reviews            = "- opus_high [CHANGES REQUESTED] (head f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5): Unvalidated flag\n  * [opus_high-f6e5d4c-1] Reject mutually exclusive flags"
 #   human_instructions = "Keep the existing CLI default."  # optional, None when unset
+#   repeat_round       = False
 ADDRESS_REVIEW = """
 Evaluate the blocking code review findings below against the task and current codebase, and fix every valid in-scope problem.
 
 - Fix findings that identify a material in-scope correctness, security, safety, reliability, maintainability, verification, or contract-completion defect.
+{% if repeat_round %}
+- This is a follow-up review round. If a finding came back or an earlier fix introduced a new issue, step back and fix the underlying root cause or simplify the design.
+{% endif %}
 - You may defer worthwhile new features, pre-existing issues, or unrelated refactors, but never defer a defect introduced by your changes.
 - You may disagree with unsupported, harmful, or out-of-scope findings, or changes whose complexity outweighs their benefit. Do not expand scope into unrelated subsystems or new contracts to satisfy a finding — decline it with a reason instead.
 - Declined findings (`deferred` or `disagreed`) are final for this review loop and surfaced to the merge gate and human reviewer.

@@ -210,7 +210,32 @@ def test_code_prompts_omit_checkout_and_reject_undefined(
     assert all(
         t in ar for t in ("muse-0123456-1", "check bounds", "fix edge", "`request_human_input`")
     )
-    assert "code polish" not in ar and "`ask`" not in ar
+    assert "code polish" not in ar and "`ask`" not in ar and "follow-up review round" not in ar
+    rev1 = CodeReview(
+        revision=0,
+        head_sha="b" * 40,
+        reviewer="muse",
+        approved=False,
+        summary="reopened on draining edge",
+        blocking_findings=(Finding(id="muse-0123456-1", text="check bounds"),),
+    )
+    r2_state = state.model_copy(
+        update={
+            "revisions": (CodeRevision(base_sha="aaa", head_sha="b" * 40, review_rounds=2),),
+            "code_reviews": [rev0, rev1],
+            "finding_responses": [
+                FindingResponse(finding_id="muse-0123456-1", disposition="fixed", reason="patched")
+            ],
+        }
+    )
+    assert "follow-up review round" in address_review_prompt(r2_state)
+    assert r2_state.fixed_findings() == ()
+    stuck = coding_waits.ask_code_review_stuck(r2_state)
+    assert stuck.context and "Blocking findings by round: 1 → 1." in stuck.context
+    assert "**Latest reviewer feedback**" in stuck.context
+    assert "`muse`: reopened on draining edge" in stuck.context
+    assert "reopened (previously marked fixed: patched)" in stuck.details[0].body
+    assert "— fixed:" not in stuck.details[0].body
     assert "`request_human_input`" in impl_p and "`ask`" not in impl_p
     rc = review_code_prompt(item)
     assert rc.endswith(

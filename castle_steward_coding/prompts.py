@@ -203,6 +203,7 @@ def address_review_prompt(state: CodeStateBase) -> str:
         head=state.head,
         reviews=_render_code_reviews(reviews),
         human_instructions=state.address_review_instructions(),
+        repeat_round=len(state.review_round_blocking_counts()) >= 2,
     )
 
 
