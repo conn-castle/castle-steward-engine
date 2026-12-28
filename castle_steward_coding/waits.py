@@ -56,7 +56,7 @@ _MERGE = _option(models.PrDecisionAction.MERGE, "Approve & merge PR")
 _STOP = _option(models.PrDecisionAction.STOP, "Stop workflow")
 _RECHECK = _option(models.PrDecisionAction.WAIT, "Recheck PR status")
 _FIX = _option(
-    models.PrDecisionAction.FIX, "Send back to the coding agent (1 turn)", waits.NotePolicy.OPTIONAL
+    models.PrDecisionAction.FIX, "Send back to the coding agent", waits.NotePolicy.OPTIONAL
 )
 _FIX_REQUIRED = _FIX.model_copy(update={"note": waits.NotePolicy.REQUIRED})
 
@@ -801,6 +801,10 @@ def on_pr_decision(state: ShipStateBase, reply: waits.QuestionsReply) -> ShipSta
             )
         ]
     }
-    if action is not models.PrDecisionAction.STOP:
+    if action is models.PrDecisionAction.FIX:
+        update["retries"] = models.validated_replace(
+            state.retries, auto_resolutions=0, readiness_checks=0
+        )
+    elif action is not models.PrDecisionAction.STOP:
         update["retries"] = models.validated_replace(state.retries, readiness_checks=0)
     return update

@@ -219,6 +219,9 @@ def test_code_prompts_omit_checkout_and_reject_undefined(
     )
     assert "approved" not in rc and str(tmp_path) not in rc
     assert "aaa" in ship_init and "--base" not in ship_init
+    assert "gh pr edit" in ship_pr_prompt(
+        state.model_copy(update={"pr": PullRequest.ship(None, number=7, head_sha="aaa")})
+    )
     hcr = HumanCodeReview(
         head_sha="aaa", reply=waits.CodeReviewReply(approved=False, summary="Why?")
     )
@@ -981,11 +984,16 @@ def test_wait_builders_use_fetched_git_data_and_human_fix_keeps_auto_budget(tmp_
     assert decision.context and "Main commit" in decision.context
     assert "Full diff: 2 files (+10/-3)" in decision.meta
 
-    assert state.can_auto_resolve()
+    exhausted = state.model_copy(
+        update={"retries": state.retries.model_copy(update={"auto_resolutions": 2})}
+    )
+    assert not exhausted.can_auto_resolve()
     fix = waits.QuestionsReply(answers=(waits.Answer(choice="fix", text="tighten"),))
-    update = coding_waits.on_pr_decision(state, fix)
-    assert update["retries"].auto_resolutions == 0
-    assert not state.model_copy(update={"pr_decisions": update["pr_decisions"]}).can_auto_resolve()
+    update = coding_waits.on_pr_decision(exhausted, fix)
+    assert (
+        update["retries"].auto_resolutions == 0
+        and exhausted.model_copy(update=update).can_auto_resolve()
+    )
 
     for bad_url in (None, "", "ftp://example.test", "https://", "http://bad host"):
         assert markdown.http_link(bad_url, "PR #1") is None
