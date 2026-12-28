@@ -41,7 +41,6 @@ class AgentProfiles(BaseModel):
     opus_xhigh: AgentSpec = AgentSpec(agent="claude", model="opus", reasoning_effort="xhigh")
     fable_high: AgentSpec = AgentSpec(agent="claude", model="fable", reasoning_effort="high")
     neon_high: AgentSpec = AgentSpec(agent="antigravity", model="gemini-4-neon-high")
-    neon_xhigh: AgentSpec = AgentSpec(agent="antigravity", model="gemini-4-neon-xhigh")
     muse: AgentSpec = AgentSpec(agent="muse", model="muse-wonder-1.0", reasoning_effort="high")
 
     def entry(self, name: str) -> ProfileEntry:
@@ -61,15 +60,17 @@ class RoutingPolicy(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _load_saved_policy(cls, value: object) -> object:
-        """Remove once jobs saved before per-choice pace limits have drained."""
+        """Discard retired pace limits and profiles from saved policies."""
         if not isinstance(value, dict):
             return value
         policy = value.copy()
         for key in ("medium_codex_max_ratio", "high_fable_max_ratio", "high_opus_max_ratio"):
             policy.pop(key, None)
         profiles = policy.get("profiles")
-        if isinstance(profiles, dict) and "hydrogen_xhigh" in profiles:
-            policy["profiles"] = {k: v for k, v in profiles.items() if k != "hydrogen_xhigh"}
+        if isinstance(profiles, dict):
+            policy["profiles"] = {
+                k: v for k, v in profiles.items() if k not in ("hydrogen_xhigh", "neon_xhigh")
+            }
         return policy
 
 
@@ -77,7 +78,7 @@ _STANDARD_CODERS = (("astra_medium", 1.2), ("opus_high", 1.0), ("neon_high", 1.0
 _CODER_RULES: dict[Difficulty, tuple[tuple[str, float], ...]] = {
     "low": _STANDARD_CODERS,
     "medium": _STANDARD_CODERS,
-    "high": (("opus_xhigh", 1.0), ("neon_xhigh", 1.0), ("astra_high", 1.2)),
+    "high": (("opus_xhigh", 1.0), ("astra_high", 1.2), ("neon_high", 1.0)),
 }
 _TOP_TIER_REVIEWERS: tuple[str, ...] = ("astra_medium", "opus_high", "neon_high")
 _SECONDARY_REVIEWERS: tuple[str, ...] = ("muse",)
