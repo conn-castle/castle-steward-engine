@@ -27,14 +27,10 @@ from castle_steward_engine import (
     Workflow,
 )
 
-AUDIT_SKILLS = ("interface-audit",)
-
-
 CLEANUP_TASK_WORKFLOW = replace(
     workflows.CODE_AND_SHIP_WORKFLOW,
     name="cleanup-task",
     graph=workflows.build_code_and_ship_graph(stop_on_stall=True),
-    wait_gatekeeper=code.WAIT_GATEKEEPER,
 )
 
 
@@ -53,10 +49,10 @@ def _step_start_wave(state: CleanupState, job: JobInfo) -> CleanupStateUpdate:
     job.sync_worktree_if_unsynced(workdir)
     # The fetched base can have different skills than the caller's checkout.
     available = setup.checked_available_agents(
-        workdir, job, config, *AUDIT_SKILLS, uses_codex=setup._uses_codex(state, config)
+        workdir, job, config, uses_codex=setup._uses_codex(state, config)
     )
     planner = setup._resolve_orchestrator(
-        state, config, available, job.agent_quota(workdir), *AUDIT_SKILLS
+        state, config, available, job.agent_quota(workdir), configurable_skills=False
     )
     update: CleanupStateUpdate = {
         "setup": models.RunSetup(config=config, orchestrator=planner),
@@ -112,7 +108,7 @@ def _build_graph() -> Graph[CleanupState]:
             session=f"auditor:w{len(s.waves) + 1}",
             agent=s.require_setup().orchestrator,
             workdir=s.workdir,
-            allowed_skills=AUDIT_SKILLS,
+            allowed_skills=(),
             context={
                 "report_path": str(s.report_path),
                 "previous_report_path": str(s.previous_report_path)

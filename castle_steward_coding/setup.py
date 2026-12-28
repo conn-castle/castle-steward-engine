@@ -78,14 +78,12 @@ def _require_ignored_mirror(checkout: Path, config: CodingConfig, job: JobInfo) 
 
 
 def _require_agent_layer_setup(
-    checkout: Path, report: AgentLayerInspect, allowed_skills: RoleSkills, *extra_skills: str
+    checkout: Path, report: AgentLayerInspect, allowed_skills: RoleSkills
 ) -> None:
     problems: list[str] = []
     if report.user_config.status != "active":
         problems.append("enable Agent Layer User Config")
-    skills = {REQUIRED_SKILL, *extra_skills}.union(
-        *(allowed or () for _, allowed in allowed_skills.items())
-    )
+    skills = {REQUIRED_SKILL}.union(*(allowed or () for _, allowed in allowed_skills.items()))
     required = [("user instruction", n, report.instructions) for n in REQUIRED_USER_INSTRUCTIONS]
     required += [("skill", n, report.skills) for n in sorted(skills)]
     for kind, name, entries in required:
@@ -108,11 +106,9 @@ def _require_agent_layer_setup(
 
 
 def checked_available_agents(
-    checkout: Path, job: JobInfo, config: CodingConfig, *extra_skills: str, uses_codex: bool
+    checkout: Path, job: JobInfo, config: CodingConfig, *, uses_codex: bool
 ) -> dict[str, AvailableAgent]:
-    _require_agent_layer_setup(
-        checkout, job.agent_layer_inspect(checkout), config.allowed_skills, *extra_skills
-    )
+    _require_agent_layer_setup(checkout, job.agent_layer_inspect(checkout), config.allowed_skills)
     return _checked_dispatch(checkout, job, uses_codex=uses_codex)
 
 
@@ -176,9 +172,10 @@ def _resolve_orchestrator(
     config: CodingConfig,
     available: dict[str, AvailableAgent],
     quota: QuotaSnapshot,
-    *extra_skills: str,
+    *,
+    configurable_skills: bool = True,
 ) -> AgentSpec:
-    allowed_skills = extra_skills or config.allowed_skills.orchestrator
+    allowed_skills = config.allowed_skills.orchestrator if configurable_skills else ()
     explicit_orchestrator = _explicit_orchestrator(state, config)
     if explicit_orchestrator is not None:
         orchestrator = resolve_agent(explicit_orchestrator, available)
@@ -187,7 +184,7 @@ def _resolve_orchestrator(
             orchestrator,
             allowed_skills,
             available,
-            configurable=not extra_skills,
+            configurable=configurable_skills,
         )
     else:
         _, orchestrator = routing.select_orchestrator(

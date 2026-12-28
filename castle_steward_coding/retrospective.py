@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from pathlib import Path
 from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
-from castle_steward_coding import models, prompts
+from castle_steward_coding import bundled_skills, models, prompts
 from castle_steward_coding.state import ShipStateBase, ShipStateUpdate, WorkflowState
 from castle_steward_engine import (
     AgentLayerError,
@@ -25,8 +24,6 @@ from castle_steward_engine import (
 )
 
 KIND = "pr_retrospective"
-_PACKAGE_DIR = Path(__file__).resolve().parent
-_SKILL_REL = Path("pr-retrospective/SKILL.md")
 
 # Fixed cross-family raters used on every merged PR for longitudinal comparability,
 # independent of who coded/reviewed or per-job routing overrides.
@@ -104,27 +101,10 @@ ROLE = Role(
 )
 
 
-def _read_skill_text() -> str:
-    for root in (_PACKAGE_DIR.parent / ".agent-layer/skills-imported", _PACKAGE_DIR / "_skills"):
-        if (candidate := root / _SKILL_REL).is_file():
-            return candidate.read_text(encoding="utf-8")
-    raise FileNotFoundError(f"Bundled skill not found: {_SKILL_REL}")
-
-
-def _parse_skill(markdown: str) -> tuple[int, str]:
-    lines = markdown.splitlines()
-    if not lines or lines[0].strip() != "---":
-        raise ValueError("Bundled pr-retrospective skill is missing YAML frontmatter")
-    try:
-        end = next(i for i in range(1, len(lines)) if lines[i].strip() == "---")
-    except StopIteration as exc:
-        raise ValueError(
-            "Bundled pr-retrospective skill has unterminated YAML frontmatter"
-        ) from exc
-
+def _rubric_version(frontmatter: list[str]) -> int:
     in_metadata = False
     raw_version: str | None = None
-    for line in lines[1:end]:
+    for line in frontmatter:
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         if not line[0].isspace():
@@ -140,16 +120,15 @@ def _parse_skill(markdown: str) -> tuple[int, str]:
         raise ValueError(
             "Bundled pr-retrospective skill must define positive integer metadata.rubric_version"
         )
-    body = "\n".join(lines[end + 1 :]).strip()
-    if not body:
-        raise ValueError("Bundled pr-retrospective skill body is empty")
-    return int(raw_version), body
+    return int(raw_version)
 
 
 @lru_cache(maxsize=1)
 def load_skill() -> tuple[int, str]:
     """Return `(rubric_version, rubric_body)` parsed from `pr-retrospective/SKILL.md`."""
-    return _parse_skill(_read_skill_text())
+    directory = bundled_skills.skill_directory("pr-retrospective")
+    frontmatter, body = bundled_skills.load_skill(directory)
+    return _rubric_version(frontmatter), body
 
 
 def prepare(state: ShipStateBase, job: JobInfo) -> ShipStateUpdate:

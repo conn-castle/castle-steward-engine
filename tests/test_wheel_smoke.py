@@ -229,13 +229,20 @@ def test_packaged_wheel_install_script_cli_and_cross_version_auto_update(tmp_pat
             "-c",
             (
                 "from castle_steward_coding import retrospective as r; "
-                "ver, body = r.load_skill(); assert ver == 1; print(body)"
+                "from castle_steward_coding.cleanup.prompts import audit_interfaces_prompt; "
+                "from castle_steward_coding.cleanup.state import CleanupState; "
+                "ver, body = r.load_skill(); assert ver == 1; print(body); "
+                "state = CleanupState(input=dict(checkout='/'), report_path='/new', "
+                "previous_report_path='/old'); print(audit_interfaces_prompt(state))"
             ),
         ],
         env=env,
         cwd=work,
     )
     assert rubric.startswith("# pr-retrospective") and not rubric.startswith("---")
+
+    assert "# interface-audit" in rubric and "# Interface Audit Report Structure" in rubric
+    assert "# Interface Audit Update Workflow" in rubric
 
     # Install locally built extra wheel on N, delete source, and verify bad wheels fail safely.
     w_v1 = _build_extra_wheel(extras / "v1", env=env, tag="v1")
