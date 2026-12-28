@@ -99,6 +99,7 @@ class PrCheck(BaseModel):
     detail: str = ""
     required: StrictBool = True
     url: str = ""  # GitHub check run or commit status page
+    started_at: str = ""  # Tells reruns apart, since some apps reuse the URL
 
 
 class PrReadiness(BaseModel):
@@ -136,8 +137,8 @@ class PrReadiness(BaseModel):
 
     @property
     def check_results(self) -> tuple[PrCheck, ...]:
-        """Checks without URLs, for comparing snapshots: a new link is not a new result."""
-        return tuple(c.model_copy(update={"url": ""}) for c in self.checks)
+        """Checks without run details, for comparing snapshots: a rerun is not a new result."""
+        return tuple(c.model_copy(update={"url": "", "started_at": ""}) for c in self.checks)
 
     @property
     def target(self) -> str:
@@ -544,7 +545,10 @@ def _classify_check(item: github_client.RollupItem) -> tuple[PrCheck, str]:
     url = item.detailsUrl or item.targetUrl or ""
 
     def result(kind: _CheckStatus, raw: str, reason: str = "") -> tuple[PrCheck, str]:
-        return PrCheck(name=name, status=kind, detail=_human_check_detail(raw), url=url), reason
+        detail, started_at = _human_check_detail(raw), item.startedAt or ""
+        return PrCheck(
+            name=name, status=kind, detail=detail, url=url, started_at=started_at
+        ), reason
 
     if status in _PENDING_STATUSES or state in ("PENDING", "EXPECTED"):
         raw = status or state
@@ -589,7 +593,15 @@ def _collect_required_check_reasons(
             raw = check.state or bucket.upper()
             status, detail = "failed", _human_check_detail(raw)
             failures.append(f"check {name!r} concluded {raw}")
-        checks.append(PrCheck(name=name, status=status, detail=detail, url=check.link))
+        checks.append(
+            PrCheck(
+                name=name,
+                status=status,
+                detail=detail,
+                url=check.link,
+                started_at=check.startedAt,
+            )
+        )
     for item in pr.statusCheckRollup or ():
         parsed, reason = _classify_check(item)
         if parsed.status == "pending" and reason not in pending_reasons:

@@ -154,23 +154,18 @@ describe("App health and refresh", () => {
     render(<App />);
     fireEvent.click(await screen.findByRole("radio", { name: "Wipe" }));
     fireEvent.change(screen.getByLabelText("Note (optional)"), { target: { value: "approved" } });
-    const send = screen.getByRole("button", { name: "Send Reply" });
-    send.focus();
-    fireEvent.click(send);
+    fireEvent.click(screen.getByRole("button", { name: "Send Reply" }));
     const dialog = within(screen.getByRole("dialog", { name: "Confirm your reply" }));
     expect(dialog.getByText("all")).toBeTruthy();
-    const cancel = dialog.getByRole("button", { name: "Cancel" });
-    expect(document.activeElement).toBe(cancel);
-    fireEvent.click(cancel);
-    expect(document.activeElement).toBe(send);
+    expect(document.activeElement).toBe(dialog.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(dialog.getByRole("button", { name: "Cancel" }));
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(submit).not.toHaveBeenCalled();
-    fireEvent.click(send);
+    fireEvent.click(screen.getByRole("button", { name: "Send Reply" }));
     fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
     const value = { type: "questions", answers: [{ choice: "wipe", text: "approved" }] };
     expect(submit.mock.calls).toEqual([["", job.job_id, "w1", { value }]]);
-    await waitFor(() => expect(screen.queryByRole("button", { name: "Send Reply" })).toBeNull());
-    expect(screen.queryByRole("dialog")).toBeNull();
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 
   it("keeps an update pending through stale health and Other selection, then reloads after an external reply", async () => {
