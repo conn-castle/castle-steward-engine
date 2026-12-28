@@ -103,6 +103,15 @@ def _format_finding_detail(item: models.FindingStatus) -> str:
     return md.bullets([f"**`{item.id}`** {item.text}{suffix}"])
 
 
+def _format_stuck_finding(item: models.FindingStatus) -> str:
+    if item.disposition is None:
+        return _format_finding_detail(item)
+    note = f": {item.reason}" if item.reason else ""
+    return md.bullets(
+        [f"**`{item.id}`** {item.text} — reopened (previously marked {item.disposition}{note})"]
+    )
+
+
 def _detail_section(
     label: str, lines: Sequence[str], *, count: int | None = None
 ) -> waits.DetailSection | None:
@@ -283,7 +292,8 @@ def ask_code_review_stuck(state: CodeStateBase) -> waits.QuestionsWait:
     base_short, head_short = git_ops.short_sha(rev.base_sha), git_ops.short_sha(rev.head_sha)
     blocking = state.blocking_findings()
     latest_reviews = state.code_reviews_for(state.revision, rev.head_sha)
-    unapproved = [r.reviewer for r in latest_reviews if not r.approved]
+    blocking_reviews = [r for r in latest_reviews if not r.approved]
+    unapproved = [r.reviewer for r in blocking_reviews]
     approved = [r.reviewer for r in latest_reviews if r.approved]
     reviewer_parts: list[str] = []
     if unapproved:
@@ -292,15 +302,31 @@ def ask_code_review_stuck(state: CodeStateBase) -> waits.QuestionsWait:
         reviewer_parts.append(", ".join(f"`{r}`" for r in approved) + " approved")
     reviewer_note = f" ({'; '.join(reviewer_parts)})" if reviewer_parts else ""
     remain_verb = "remains" if len(blocking) == 1 else "remain"
+    round_counts = state.review_round_blocking_counts()
+    trend_label = (
+        "Blocking findings across all rounds"
+        if len(round_counts) > rev.review_rounds
+        else "Blocking findings by round"
+    )
+    trend = (
+        f" {trend_label}: {' → '.join(map(str, round_counts))}." if len(round_counts) > 1 else ""
+    )
     summary = (
         f"Local review reached its {max_rounds}-round limit. "
-        f"**{md.plural(len(blocking), 'blocking finding')} {remain_verb}**{reviewer_note}."
+        f"**{md.plural(len(blocking), 'blocking finding')} {remain_verb}**{reviewer_note}.{trend}"
         if blocking
         else (
             f"Local review reached its {max_rounds}-round limit "
-            f"without full approval{reviewer_note}."
+            f"without full approval{reviewer_note}.{trend}"
         )
     )
+    feedback = (
+        "**Latest reviewer feedback**\n"
+        + md.bullets([f"`{r.reviewer}`: {r.summary}" for r in blocking_reviews])
+        if blocking_reviews
+        else None
+    )
+    context = "\n\n".join(filter(None, (summary, feedback)))
     action = models.ReviewEscalationAction
     return waits.QuestionsWait(
         questions=_question(
@@ -314,7 +340,7 @@ def ask_code_review_stuck(state: CodeStateBase) -> waits.QuestionsWait:
             ),
             _option(action.ABORT, "Abort workflow"),
         ),
-        context=summary,
+        context=context,
         badge=waits.WaitBadge(label="Blocked", tone="blocked"),
         stats=_present(
             _stat(len(blocking), "blocking", "blocked"),
@@ -322,7 +348,7 @@ def ask_code_review_stuck(state: CodeStateBase) -> waits.QuestionsWait:
         ),
         meta=(f"{base_short}..{head_short}",),
         details=_present(
-            _detail_section("Blocking findings", list(map(_format_finding_detail, blocking)))
+            _detail_section("Blocking findings", list(map(_format_stuck_finding, blocking)))
         ),
         is_escalation=True,
         version=f"rev{state.revision}#{len(state.review_escalations) + 1}@{rev.head_sha}",
