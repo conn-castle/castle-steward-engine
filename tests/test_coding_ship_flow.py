@@ -1514,7 +1514,7 @@ def test_human_approval_verdict_on_blocked_pr_reaches_human(
             assert ShipState.model_validate(eng.run(jid).state).pr_fix_rounds == 1
 
 
-@pytest.mark.parametrize("case", ["merged", "new_comment", "new_failure", "rejected"])
+@pytest.mark.parametrize("case", ["merged", "new_comment", "new_failure", "conflict", "rejected"])
 def test_admin_merge_covers_only_what_the_human_confirmed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
@@ -1522,7 +1522,9 @@ def test_admin_merge_covers_only_what_the_human_confirmed(
         tmp_path,
         monkeypatch,
         88,
+        config={"max_readiness_retries": 0},
         checks=_CI_OK,
+        mergeable="MERGEABLE",
         mergeStateStatus="BLOCKED",
         reviewDecision="REVIEW_REQUIRED",
         viewerPermission="ADMIN",
@@ -1538,6 +1540,8 @@ def test_admin_merge_covers_only_what_the_human_confirmed(
             gh.update(issue_comments=[gh_comment(903, "hold on")])
         elif case == "new_failure":
             gh.update(checks=_CI_FAIL)
+        elif case == "conflict":
+            gh.update(mergeStateStatus="DIRTY")
         elif case == "rejected":
             gh.update(merge_failure=["Repository rule violations found", {}])
         reply_choice(eng, jid, card, "admin_merge")
@@ -1549,6 +1553,9 @@ def test_admin_merge_covers_only_what_the_human_confirmed(
         card = expect_wait(done, "ask_pr_decision")
         assert ("rule violations" in str(card.wait)) is (case == "rejected")
         assert ("Check `ci` failed" in str(card.wait)) is (case == "new_failure")
+        assert isinstance(card.wait, waits.QuestionsWait)
+        offered = {o.id for o in card.wait.questions[0].options}
+        assert ("admin_merge" in offered) is (case != "conflict")
 
         # The old confirmation must not approve the PR once it can merge normally.
         gh.update(mergeStateStatus="CLEAN", reviewDecision="APPROVED", checks=_CI_OK)

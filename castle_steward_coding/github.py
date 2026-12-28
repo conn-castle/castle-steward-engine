@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import time
+from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Annotated, Literal
@@ -98,7 +99,12 @@ class PrCheck(BaseModel):
     status: _CheckStatus
     detail: str = ""
     required: StrictBool = True
+    workflow: str = ""  # GitHub Actions workflow; other workflows can reuse the check name
     url: str = ""  # GitHub check run or commit status page
+
+    @property
+    def unmet(self) -> bool:
+        return self.required and self.status != "passed"
 
 
 class PrReadiness(BaseModel):
@@ -118,8 +124,8 @@ class PrReadiness(BaseModel):
     reasons: tuple[str, ...] = ()
     checks: tuple[PrCheck, ...] = ()
     blockers: tuple[str, ...] = ()
-    # Unmet requirements an admin merge would skip. None if an admin cannot merge this PR either:
-    # it is closed, a draft, conflicting, or at another commit.
+    # Requirements besides `unmet_checks` that an admin merge would skip. None unless GitHub
+    # confirms an open, non-draft PR at the expected commit without merge conflicts.
     admin_bypass: tuple[str, ...] | None = None
     viewer_is_admin: bool = False  # Set by `with_admin_permission`; False when unknown
 
@@ -128,15 +134,35 @@ class PrReadiness(BaseModel):
         return self.ready or self.needs_update
 
     @property
+    def unmet_checks(self) -> tuple[PrCheck, ...]:
+        return tuple(c for c in self.checks if c.unmet)
+
+    @property
+    def admin_can_override(self) -> bool:
+        """True when an admin merge would skip something this snapshot can name."""
+        return (
+            not self.eligible
+            and self.admin_bypass is not None
+            and bool(self.admin_bypass or self.unmet_checks)
+        )
+
+    @property
     def can_admin_merge(self) -> bool:
-        return self.viewer_is_admin and bool(self.admin_bypass) and not self.eligible
+        return self.viewer_is_admin and self.admin_can_override
 
     def allows_merge_of(self, live: PrReadiness, *, admin: bool) -> bool:
-        """An admin merge may skip only the requirements this snapshot listed."""
-        if not admin:
+        """An admin merge may skip only the requirements and check runs this snapshot listed."""
+        if live.ready or not admin:
             return live.ready
-        return live.admin_bypass is not None and set(live.admin_bypass).issubset(
-            self.admin_bypass or ()
+        # Count runs by page: checks can share a name, and a rerun is a new result.
+        shown, now = (
+            Counter((c.workflow, c.name, c.status, c.url) for c in r.unmet_checks)
+            for r in (self, live)
+        )
+        return (
+            live.admin_bypass is not None
+            and set(live.admin_bypass).issubset(self.admin_bypass or ())
+            and now <= shown
         )
 
     @property
@@ -540,10 +566,11 @@ def _classify_check(item: github_client.RollupItem) -> tuple[PrCheck, str]:
     name = (item.name or item.context or "check").strip() or "check"
     status = (item.status or "").upper()
     state = (item.state or "").upper()
-    url = item.detailsUrl or item.targetUrl or ""
+    workflow, url = item.workflowName or "", item.detailsUrl or item.targetUrl or ""
 
     def result(kind: _CheckStatus, raw: str, reason: str = "") -> tuple[PrCheck, str]:
-        return PrCheck(name=name, status=kind, detail=_human_check_detail(raw), url=url), reason
+        detail = _human_check_detail(raw)
+        return PrCheck(name=name, status=kind, detail=detail, workflow=workflow, url=url), reason
 
     if status in _PENDING_STATUSES or state in ("PENDING", "EXPECTED"):
         raw = status or state
@@ -588,7 +615,11 @@ def _collect_required_check_reasons(
             raw = check.state or bucket.upper()
             status, detail = "failed", _human_check_detail(raw)
             failures.append(f"check {check.name!r} concluded {raw}")
-        checks.append(PrCheck(name=name, status=status, detail=detail, url=check.link))
+        checks.append(
+            PrCheck(
+                name=name, status=status, detail=detail, workflow=check.workflow, url=check.link
+            )
+        )
     for item in pr.statusCheckRollup or ():
         parsed, reason = _classify_check(item)
         if parsed.status == "pending" and reason not in pending_reasons:
@@ -637,19 +668,25 @@ def _collect_check_and_merge_blockers(
 
 
 def _admin_bypass(
-    review_blockers: Sequence[str], checks: Sequence[PrCheck], merge_state: str, base: str
-) -> tuple[str, ...]:
-    """Name every unmet requirement GitHub reports, so a human approves exactly what is skipped."""
-    unmet = list(review_blockers)
-    for status, problem in (("failed", "failed"), ("pending", "has not finished")):
-        unmet += [
-            f"Check `{c.name}` {problem}" for c in checks if c.required and c.status == status
-        ]
-    if merge_state == "BLOCKED":
-        unmet.append("Branch protection (GitHub reports `BLOCKED` without naming every rule)")
-    elif merge_state == "BEHIND":
-        unmet.append(f"Up-to-date branch: the PR is behind `{base}`")
-    return tuple(dict.fromkeys(unmet))
+    pr: github_client.PrView,
+    merge_state: str,
+    review_blockers: tuple[str, ...],
+    checks: Sequence[PrCheck],
+) -> tuple[str, ...] | None:
+    """Name the non-check requirements an admin merge skips, or None if it must not run."""
+    if pr.mergeable != "MERGEABLE":
+        return None
+    match merge_state:
+        case "CLEAN" | "HAS_HOOKS":
+            return review_blockers
+        case "UNSTABLE" if any(c.unmet for c in checks):
+            return review_blockers
+        case "BLOCKED":
+            rule = "Branch protection (GitHub reports `BLOCKED` without naming every rule)"
+            return (*review_blockers, rule)
+        case "BEHIND":
+            return (*review_blockers, f"Up-to-date branch: the PR is behind `{pr.baseRefName}`")
+    return None  # Conflicts, or a state GitHub is still computing or does not explain.
 
 
 def _eval_readiness(
@@ -679,9 +716,6 @@ def _eval_readiness(
     elif pr.reviewDecision == "REVIEW_REQUIRED":
         blockers.append("Review approval required")
     review_blockers = tuple(blockers)
-    admin_mergeable = not (
-        terminal_pr_issue or pr.mergeable == "CONFLICTING" or merge_state == "DIRTY"
-    )
     if pr.mergeable == "CONFLICTING":
         blockers.append("Merge conflicts must be resolved")
     elif pr.mergeable == "UNKNOWN":
@@ -719,9 +753,7 @@ def _eval_readiness(
         checks=tuple(checks),
         blockers=tuple(blockers),
         admin_bypass=(
-            _admin_bypass(review_blockers, checks, merge_state, pr.baseRefName)
-            if admin_mergeable
-            else None
+            None if terminal_pr_issue else _admin_bypass(pr, merge_state, review_blockers, checks)
         ),
     )
 
@@ -865,7 +897,7 @@ def _poll_readiness(
 
 def with_admin_permission(checkout: Path, readiness: PrReadiness) -> PrReadiness:
     """Record whether the viewer is an admin, asking GitHub only when it affects the options."""
-    if readiness.eligible or not readiness.admin_bypass:
+    if not readiness.admin_can_override:
         return readiness
     is_admin = github_client.viewer_is_admin(checkout)
     return readiness.model_copy(update={"viewer_is_admin": is_admin})

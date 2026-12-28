@@ -528,34 +528,62 @@ def test_merge_idempotent_already_merged_and_auto_detects_methods(
         )
 
 
-def test_admin_merge_needs_admin_a_protection_block_and_the_same_head(
+def test_admin_merge_needs_a_known_block_and_skips_only_what_was_shown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo = _init_repo(tmp_path)
     sha = _git(repo, "rev-parse", "HEAD")
     gh = install_fake_gh(tmp_path / "gh", monkeypatch, {})
-    cases: tuple[tuple[dict[str, Any], bool], ...] = (
-        ({"viewerPermission": "WRITE"}, False),
-        ({"viewerPermission": None}, False),  # The lookup fails.
-        ({"isDraft": True}, False),
-        ({"state": "CLOSED"}, False),
-        ({"mergeable": "CONFLICTING"}, False),
-        ({"mergeStateStatus": "DIRTY"}, False),
-        ({"mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED"}, False),
-        ({}, True),
-    )
-    for changes, offered in cases:
-        blocked = {"mergeStateStatus": "BLOCKED", "reviewDecision": "REVIEW_REQUIRED"}
-        gh.write(gh_pr_state(7, sha, **{"viewerPermission": "ADMIN", **blocked, **changes}))
-        shown = github.with_admin_permission(repo, pr_readiness(repo, sha, 7))
-        assert shown.can_admin_merge is offered, changes
 
-    gh.update(headRefOid="def")
-    result = merge_pr_exact_head(
-        repo, expected=shown, expected_comment_keys=frozenset(), excluded_reply_ids={}, admin=True
+    def tests(*results: str) -> dict[str, Any]:
+        """Two workflows that each report a check named `test`."""
+        runs = [
+            {"name": "test", "workflowName": wf, "detailsUrl": f"https://example.test/{wf}"}
+            for wf in ("CI", "Nightly")
+        ]
+        pairs = zip(runs, results, strict=True)
+        return {"checks": [{**r, "status": "COMPLETED", "conclusion": c} for r, c in pairs]}
+
+    blocked = {
+        "viewerPermission": "ADMIN",
+        "mergeable": "MERGEABLE",
+        "mergeStateStatus": "BLOCKED",
+        "reviewDecision": "REVIEW_REQUIRED",
+        **tests("FAILURE", "SUCCESS"),
+    }
+
+    def snapshot(**changes: Any) -> PrReadiness:
+        gh.write(gh_pr_state(7, sha, **{**blocked, **changes}))
+        return github.with_admin_permission(repo, pr_readiness(repo, sha, 7))
+
+    unusable: tuple[dict[str, Any], ...] = (
+        {"mergeable": "CONFLICTING"},
+        {"mergeable": "UNKNOWN"},
+        {"mergeStateStatus": "DIRTY"},
+        {"mergeStateStatus": "UNKNOWN"},
+        {"mergeStateStatus": "UNSTABLE", **tests("SUCCESS", "SUCCESS")},
+        {"isDraft": True},
+        {"state": "CLOSED"},
     )
-    assert isinstance(result, PrReadiness) and result.head_sha == "def"
-    assert "merge_attempts" not in gh.read()
+    for hidden in (*unusable, {"viewerPermission": "WRITE"}, {"viewerPermission": None}):
+        assert not snapshot(**hidden).can_admin_merge, hidden
+
+    shown = snapshot()
+    assert shown.can_admin_merge
+    merge = partial(
+        merge_pr_exact_head,
+        repo,
+        expected=shown,
+        expected_comment_keys=frozenset(),
+        excluded_reply_ids={},
+        admin=True,
+    )
+    drift = ({"headRefOid": "def"}, tests("FAILURE", "FAILURE"), tests("SUCCESS", "FAILURE"))
+    for changes in (*unusable, *drift):
+        gh.write(gh_pr_state(7, sha, **{**blocked, **changes}))
+        assert isinstance(merge(), PrReadiness) and "merge_attempts" not in gh.read(), changes
+    gh.write(gh_pr_state(7, sha, **blocked))
+    assert isinstance(merge(), MergeResult) and gh.read()["admin_merge"]
 
 
 def test_check_registration_window(

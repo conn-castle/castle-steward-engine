@@ -89,6 +89,7 @@ class RollupItem(_WireModel):
     status: str | None = None
     conclusion: str | None = None
     state: str | None = None
+    workflowName: str | None = None
     detailsUrl: str | None = None  # CheckRun page
     targetUrl: str | None = None  # StatusContext page
 
@@ -97,6 +98,7 @@ class RequiredCheck(_WireModel):
     name: str
     state: str
     bucket: str
+    workflow: str = ""
     link: str = ""
 
 

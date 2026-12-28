@@ -225,6 +225,9 @@ def _step_confirm_pr_ready(state: ShipStateBase, job: JobInfo) -> ShipStateUpdat
     )
     if live.head_sha == gated.head_sha:
         pr = pr.update_current(readiness=live)
+    else:
+        # This snapshot is outdated, so its card must not offer an admin merge.
+        pr = pr.update_current(readiness=models.validated_replace(gated, admin_bypass=None))
     if newly_blocked or new_feedback:
         reasons = (
             *(live.reasons if not live.eligible else ()),
@@ -510,7 +513,9 @@ def _route_merge_result(state: ShipStateBase) -> str:
         # Only `ask_pr_decision` can show why an admin merge failed and offer it again.
         ci_wait = state.require_readiness().pending and not state.admin_merge_confirmed()
         return "wait_ci" if ci_wait else "ask"
-    if state.retries.readiness_checks <= cfg.max_readiness_retries:
+    # Refresh a changed PR before offering an admin merge again, even with no retries left.
+    retry_allowed = state.retries.readiness_checks <= cfg.max_readiness_retries
+    if retry_allowed or state.admin_merge_confirmed():
         return "readiness_changed"
     return "ask"
 

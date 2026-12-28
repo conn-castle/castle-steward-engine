@@ -144,18 +144,24 @@ def _check_stats(readiness: github.PrReadiness) -> tuple[waits.WaitStat, ...]:
     )
 
 
+def _check_label(check: github.PrCheck) -> str:
+    """Link the check and name its workflow, so checks that share a name stay distinct."""
+    name = f"{check.workflow} / {check.name}" if check.workflow else check.name
+    link = md.http_link(check.url, name)
+    if link is None:
+        return f"`{name}`"
+    target = re.sub(r"([()\\])", r"\\\1", str(link.url))
+    return f"[`{name}`]({target})"
+
+
 def _checks_detail(readiness: github.PrReadiness) -> waits.DetailSection | None:
     if readiness.checks:
         order = {"failed": 0, "pending": 1, "passed": 2}
         ordered = sorted(readiness.checks, key=lambda c: (not c.required, order[c.status]))
         lines = []
         for c in ordered:
-            label = f"`{c.name}`"
-            if link := md.http_link(c.url, c.name):
-                target = re.sub(r"([()\\])", r"\\\1", str(link.url))
-                label = f"[{label}]({target})"
             optional = "" if c.required else " (optional)"
-            lines.append(f"- {label} — {c.detail or c.status}{optional}")
+            lines.append(f"- {_check_label(c)} — {c.detail or c.status}{optional}")
         return _detail_section("Checks", lines, count=len(ordered))
     if readiness.reasons:
         return _detail_section("Readiness details", [f"- {r}" for r in readiness.reasons])
@@ -572,7 +578,9 @@ class _PrDecisionSpec:
 def _admin_merge_option(
     readiness: github.PrReadiness, open_req: Sequence[github.PrComment]
 ) -> waits.Option:
-    skipped = list(readiness.admin_bypass or ())
+    problems = {"failed": "failed", "pending": "has not finished"}
+    skipped = [f"Check {_check_label(c)} {problems[c.status]}" for c in readiness.unmet_checks]
+    skipped += readiness.admin_bypass or ()
     if open_req:
         skipped.append(f"{md.plural(len(open_req), 'open review comment')} without a reply")
     confirm = (
