@@ -213,9 +213,7 @@ def _address_human_review_turn(state: CodeState) -> Turn:
     )
 
 
-def gatekeeper_turn(
-    state: WorkflowState, wait: Wait, caller: AgentSpec, job: JobInfo, *, cleanup: bool = False
-) -> Turn:
+def gatekeeper_turn(state: WorkflowState, wait: Wait, caller: AgentSpec, job: JobInfo) -> Turn:
     """Build a fresh-context gatekeeper turn for an agent-authored wait."""
     workdir = state.workdir
     available = job.available_agents(workdir)
@@ -227,7 +225,7 @@ def gatekeeper_turn(
     )
     return Turn(
         session="gatekeeper",
-        prompt=prompts.gatekeeper_prompt(state, wait, cleanup=cleanup),
+        prompt=prompts.gatekeeper_prompt(state, wait),
         agent=spec,
         workdir=workdir,
         allowed_skills=(),

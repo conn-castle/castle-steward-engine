@@ -1207,7 +1207,11 @@ def test_coding_wait_gatekeeper_reviews_questions_and_html_waits(
             reason = CodingWorkflowStats.model_validate(done.workflow_stats).stop_reason
             assert reason and "PR #15 (https://example.test/pr/15) left open" in reason
     first, second = (c.prompt for c in reviews)
-    assert ("opportunistic cleanup" in first) is cleanup
+    assert "opportunistic cleanup" not in first
+    assert (
+        "If the task and available evidence already support a clear choice, "
+        "send it back for the agent to decide independently."
+    ) in first
     assert "Pick a layout?" in first and "Task:\n" in first
     assert "Do not edit, create, or delete any files in the repository." in first
     assert "Do not inspect repository files" not in first
