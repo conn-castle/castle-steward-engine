@@ -580,7 +580,9 @@ def _admin_merge_option(
         note=waits.NotePolicy.NONE,
         confirm=(
             f"Merge PR #{readiness.pr_number} at `{git_ops.short_sha(readiness.head_sha)}` as a "
-            f"repository admin. **This bypasses:**\n\n{md.bullets(skipped)}"
+            f"repository admin. **This bypasses all branch protection on "
+            f"`{readiness.base_branch}`, including any merge queue and rules GitHub doesn't name. "
+            f"Known blockers:**\n\n{md.bullets(skipped)}"
         ),
     )
 

@@ -726,13 +726,6 @@ def _suites_ahead_of_rollup(
     ) or sum(max(0, s.latest_check_runs_count) for s in suites) > len(view.statusCheckRollup or ())
 
 
-def _admin_can_bypass(readiness: PrReadiness) -> bool:
-    """Reject conflicts and merge states GitHub does not know or explain."""
-    if readiness.merge_state == "UNSTABLE":
-        return any(c.required and c.status != "passed" for c in readiness.checks)
-    return readiness.merge_state in ("BLOCKED", "BEHIND", "CLEAN", "HAS_HOOKS")
-
-
 def _eval_pr_readiness(
     checkout: Path,
     pr: github_client.PrView,
@@ -763,19 +756,25 @@ def _eval_pr_readiness(
         required_checks = github_client.fetch_required_checks(checkout, pr.number)
         if required_checks is not None:
             readiness = _eval_readiness(pr, head, required_checks=required_checks)
-    if (
+    overridable = (
         not readiness.eligible
         and (pr.state, pr.isDraft, pr.headRefOid) == ("OPEN", False, head)
         and pr.mergeable == "MERGEABLE"
-        and _admin_can_bypass(readiness)
-    ):
-        try:
-            permission = github_client.view_repo_merge_methods(checkout).viewerPermission
-        except GitHubError as exc:
-            logger.warning("Could not check admin permission for PR #%s: %s", pr.number, exc)
-        else:
-            readiness = readiness.model_copy(update={"can_admin_merge": permission == "ADMIN"})
-    return readiness
+        and merge_state in ("BLOCKED", "BEHIND", "CLEAN", "HAS_HOOKS", "UNSTABLE")
+    )
+    return readiness.model_copy(update={"can_admin_merge": overridable})
+
+
+def _require_admin(checkout: Path, readiness: PrReadiness) -> PrReadiness:
+    """Clear `can_admin_merge` unless the viewer is an admin. Call once, after polling."""
+    if not readiness.can_admin_merge:
+        return readiness
+    try:
+        permission = github_client.view_repo_merge_methods(checkout).viewerPermission
+    except GitHubError as exc:
+        logger.warning("Could not check admin permission for %s: %s", readiness.url, exc)
+        permission = None
+    return readiness.model_copy(update={"can_admin_merge": permission == "ADMIN"})
 
 
 def _is_idle_pending_status(pr: github_client.PrView, readiness: PrReadiness) -> bool:
@@ -868,9 +867,10 @@ def pr_readiness(
     registering: bool = False,
 ) -> PrReadiness:
     """Inspect PR state, head SHA, mergeability, and checks via GitHub."""
-    return _poll_readiness(
+    readiness, _, _ = _poll_readiness(
         checkout, head, pr_number=pr_number, expected_base=expected_base, registering=registering
-    )[0]
+    )
+    return _require_admin(checkout, readiness)
 
 
 def wait_for_readiness(
@@ -949,8 +949,9 @@ def wait_for_readiness(
                 now=time.monotonic(),
             )
             if settled:
-                return readiness.model_copy(update={"pending": False})
-        return readiness
+                readiness = readiness.model_copy(update={"pending": False})
+                break
+    return _require_admin(checkout, readiness)
 
 
 def _actor_login(actor: github_client.Actor | None) -> str:
@@ -1191,13 +1192,14 @@ def merge_pr_exact_head(
                 return comments
         return None if expected.allows_merge(live, admin=admin) else live
 
+    # Look this up first, so new feedback cannot arrive unseen during the lookup.
+    resolved_method = _resolve_merge_method(checkout, merge_method)
     if (result := check_inputs()) is not None:
         return result
-    resolved_method = _resolve_merge_method(checkout, merge_method)
 
     def merge() -> MergeOutcome:
         _require_local_head(checkout, expected)
-        # The head guard alone cannot detect a retarget during feedback or method lookup.
+        # The head guard alone cannot detect a retarget during the feedback lookup.
         live = merge_readiness(checkout, expected)
         if isinstance(live, MergeResult) or not expected.allows_merge(live, admin=admin):
             return live

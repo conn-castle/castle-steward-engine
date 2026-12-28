@@ -543,10 +543,16 @@ def test_admin_merge_skips_only_what_was_shown(
         ({"mergeable": "CONFLICTING"}, False),
         ({"mergeable": "UNKNOWN"}, False),
         ({"mergeStateStatus": "UNKNOWN"}, False),
-        ({"mergeStateStatus": "UNSTABLE", "checks": [_CI_OK]}, False),
+        (
+            {
+                "mergeStateStatus": "UNSTABLE",
+                "reviewDecision": "CHANGES_REQUESTED",
+                "checks": [_CI_OK],
+            },
+            True,
+        ),
         ({"isDraft": True}, False),
         ({"headRefOid": "def"}, False),
-        ({"viewerPermission": None}, False),
         ({"mergeStateStatus": "BEHIND"}, True),
         ({"checks": [failed, failed]}, True),
         ({"checks": [{**failed, "workflowName": "Nightly"}, _CI_OK]}, True),
@@ -557,9 +563,21 @@ def test_admin_merge_skips_only_what_was_shown(
         live = merge()
         assert isinstance(live, PrReadiness) and live.can_admin_merge is offered, change
         assert "merge_attempts" not in gh.read()
+    gh.write({**state, "viewerPermission": None})
+    assert not pr_readiness(repo, sha, 7).can_admin_merge
     for change, bypassed in (({}, True), ({"mergeStateStatus": "CLEAN", "checks": []}, False)):
         gh.write({**state, **change})
         assert isinstance(merge(), MergeResult) and gh.read()["admin_merge"] is bypassed
+
+    lookup = github_client.view_repo_merge_methods
+
+    def open_thread(checkout: Path) -> github_client.RepoMergeMethods:
+        gh.update(review_threads=[gh_thread(gh_tcomment(901, "late"))])
+        return lookup(checkout)
+
+    gh.write(state)
+    monkeypatch.setattr(github_client, "view_repo_merge_methods", open_thread)
+    assert isinstance(merge(), tuple) and "merge_attempts" not in gh.read()
 
 
 def test_check_registration_window(
@@ -613,7 +631,8 @@ def test_idle_pending_status_window(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     delays = fake_polling_clock(monkeypatch)
     repo, head = tmp_path, "sha"
     parked = [_CI_OK, {"context": "ready-for-merge", "state": "PENDING"}]
-    state = partial(gh_pr_state, 61, head, mergeStateStatus="BLOCKED", checks=parked)
+    admin = {"mergeable": "MERGEABLE", "viewerPermission": "ADMIN"}
+    state = partial(gh_pr_state, 61, head, mergeStateStatus="BLOCKED", checks=parked, **admin)
     gh = install_fake_gh(tmp_path / "gh", monkeypatch, state())
     wait = partial(wait_for_readiness, repo, head=head, pr_number=61, timeout_seconds=120)
     for extra in (
@@ -622,8 +641,10 @@ def test_idle_pending_status_window(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     ):
         delays.clear()
         gh.write(state(checks=[*parked, extra]))
-        assert wait(poll_seconds=90).pending
-        assert sum(delays) == 120
+        parked_pr = wait(poll_seconds=90)
+        assert parked_pr.pending and parked_pr.can_admin_merge
+        # Admin permission is looked up once, not on every poll.
+        assert sum(delays) == 120 and gh.read()["repo_views"] == 1
     delays.clear()
     other = [{"context": "other", "state": "PENDING"}]
     linked = [_CI_OK, {**parked[1], "targetUrl": "https://example.test/ready"}]
