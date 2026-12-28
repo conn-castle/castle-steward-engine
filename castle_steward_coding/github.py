@@ -8,7 +8,6 @@ from __future__ import annotations
 import hashlib
 import logging
 import time
-from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Annotated, Literal
@@ -45,10 +44,6 @@ _MERGE_IN_PROGRESS_MESSAGE = "Merge already in progress"
 
 class BranchUpdateRejected(GitHubError):
     """GitHub refused an update and the branch still needs it."""
-
-
-class MergeRejected(GitHubError):
-    """GitHub refused to merge a PR that still met the requested conditions."""
 
 
 class MergeInProgressError(GitHubError):
@@ -99,12 +94,7 @@ class PrCheck(BaseModel):
     status: _CheckStatus
     detail: str = ""
     required: StrictBool = True
-    workflow: str = ""  # GitHub Actions workflow; other workflows can reuse the check name
     url: str = ""  # GitHub check run or commit status page
-
-    @property
-    def unmet(self) -> bool:
-        return self.required and self.status != "passed"
 
 
 class PrReadiness(BaseModel):
@@ -124,45 +114,21 @@ class PrReadiness(BaseModel):
     reasons: tuple[str, ...] = ()
     checks: tuple[PrCheck, ...] = ()
     blockers: tuple[str, ...] = ()
-    # Requirements besides `unmet_checks` that an admin merge would skip. None unless GitHub
-    # confirms an open, non-draft PR at the expected commit without merge conflicts.
-    admin_bypass: tuple[str, ...] | None = None
-    viewer_is_admin: bool = False  # Set by `with_admin_permission`; False when unknown
+    merge_state: str = ""
+    can_admin_merge: bool = False  # Blocked, but the viewer may override it as an admin
 
     @property
     def eligible(self) -> bool:
         return self.ready or self.needs_update
 
-    @property
-    def unmet_checks(self) -> tuple[PrCheck, ...]:
-        return tuple(c for c in self.checks if c.unmet)
-
-    @property
-    def can_admin_merge(self) -> bool:
-        return self.viewer_is_admin and self.admin_bypass is not None and not self.eligible
-
-    def with_admin_permission(self, checkout: Path) -> PrReadiness:
-        """Look up permission only for a blocked snapshot, after polling finishes."""
-        if self.eligible or self.admin_bypass is None:
-            return self
-        return self.model_copy(update={"viewer_is_admin": github_client.viewer_is_admin(checkout)})
-
-    def allows_merge_of(self, live: PrReadiness, *, admin: bool) -> bool:
-        """An admin merge may skip only the requirements and check runs this snapshot listed."""
-        if admin and not self.can_admin_merge:
-            return False
-        if not admin or live.ready:
-            return live.ready
-        # Count runs by page: checks can share a name, and a rerun is a new result.
-        shown, now = (
-            Counter((c.workflow, c.name, c.status, c.url) for c in r.unmet_checks)
-            for r in (self, live)
+    def allows_merge(self, live: PrReadiness, *, admin: bool) -> bool:
+        """An admin merge may bypass only the blockers and check runs this snapshot shows."""
+        unchanged = (live.merge_state, live.reasons, live.checks) == (
+            self.merge_state,
+            self.reasons,
+            self.checks,
         )
-        return (
-            live.admin_bypass is not None
-            and set(live.admin_bypass).issubset(self.admin_bypass or ())
-            and now <= shown
-        )
+        return live.ready or (admin and live.can_admin_merge and unchanged)
 
     @property
     def check_results(self) -> tuple[PrCheck, ...]:
@@ -565,11 +531,10 @@ def _classify_check(item: github_client.RollupItem) -> tuple[PrCheck, str]:
     name = (item.name or item.context or "check").strip() or "check"
     status = (item.status or "").upper()
     state = (item.state or "").upper()
-    workflow, url = item.workflowName or "", item.detailsUrl or item.targetUrl or ""
+    url = item.detailsUrl or item.targetUrl or ""
 
     def result(kind: _CheckStatus, raw: str, reason: str = "") -> tuple[PrCheck, str]:
-        detail = _human_check_detail(raw)
-        return PrCheck(name=name, status=kind, detail=detail, workflow=workflow, url=url), reason
+        return PrCheck(name=name, status=kind, detail=_human_check_detail(raw), url=url), reason
 
     if status in _PENDING_STATUSES or state in ("PENDING", "EXPECTED"):
         raw = status or state
@@ -614,11 +579,7 @@ def _collect_required_check_reasons(
             raw = check.state or bucket.upper()
             status, detail = "failed", _human_check_detail(raw)
             failures.append(f"check {check.name!r} concluded {raw}")
-        checks.append(
-            PrCheck(
-                name=name, status=status, detail=detail, workflow=check.workflow, url=check.link
-            )
-        )
+        checks.append(PrCheck(name=name, status=status, detail=detail, url=check.link))
     for item in pr.statusCheckRollup or ():
         parsed, reason = _classify_check(item)
         if parsed.status == "pending" and reason not in pending_reasons:
@@ -666,28 +627,6 @@ def _collect_check_and_merge_blockers(
             blockers.append(msg)
 
 
-def _admin_bypass(
-    pr: github_client.PrView,
-    merge_state: str,
-    review_blockers: tuple[str, ...],
-    checks: Sequence[PrCheck],
-) -> tuple[str, ...] | None:
-    """Name the non-check requirements an admin merge skips, or None if it must not run."""
-    if pr.mergeable != "MERGEABLE":
-        return None
-    match merge_state:
-        case "CLEAN" | "HAS_HOOKS" if review_blockers:
-            return review_blockers
-        case "CLEAN" | "HAS_HOOKS" | "UNSTABLE" if any(c.unmet for c in checks):
-            return review_blockers
-        case "BLOCKED":
-            rule = "Branch protection (GitHub reports `BLOCKED` without naming every rule)"
-            return (*review_blockers, rule)
-        case "BEHIND":
-            return (*review_blockers, f"Up-to-date branch: the PR is behind `{pr.baseRefName}`")
-    return None  # Conflicts, or a state GitHub is still computing or does not explain.
-
-
 def _eval_readiness(
     pr: github_client.PrView,
     head: str,
@@ -714,7 +653,6 @@ def _eval_readiness(
         blockers.append("Changes requested by reviewers")
     elif pr.reviewDecision == "REVIEW_REQUIRED":
         blockers.append("Review approval required")
-    review_blockers = tuple(blockers)
     if pr.mergeable == "CONFLICTING":
         blockers.append("Merge conflicts must be resolved")
     elif pr.mergeable == "UNKNOWN":
@@ -751,9 +689,7 @@ def _eval_readiness(
         reasons=reasons,
         checks=tuple(checks),
         blockers=tuple(blockers),
-        admin_bypass=(
-            None if terminal_pr_issue else _admin_bypass(pr, merge_state, review_blockers, checks)
-        ),
+        merge_state=merge_state,
     )
 
 
@@ -778,6 +714,13 @@ def _suites_ahead_of_rollup(
     return any(
         (s.status or "").lower() != "completed" and s.latest_check_runs_count > 0 for s in suites
     ) or sum(max(0, s.latest_check_runs_count) for s in suites) > len(view.statusCheckRollup or ())
+
+
+def _admin_can_bypass(readiness: PrReadiness) -> bool:
+    """Reject conflicts and merge states GitHub does not know or explain."""
+    if readiness.merge_state == "UNSTABLE":
+        return any(c.required and c.status != "passed" for c in readiness.checks)
+    return readiness.merge_state in ("BLOCKED", "BEHIND", "CLEAN", "HAS_HOOKS")
 
 
 def _eval_pr_readiness(
@@ -810,6 +753,18 @@ def _eval_pr_readiness(
         required_checks = github_client.fetch_required_checks(checkout, pr.number)
         if required_checks is not None:
             readiness = _eval_readiness(pr, head, required_checks=required_checks)
+    if (
+        not readiness.eligible
+        and (pr.state, pr.isDraft, pr.headRefOid) == ("OPEN", False, head)
+        and pr.mergeable == "MERGEABLE"
+        and _admin_can_bypass(readiness)
+    ):
+        try:
+            permission = github_client.view_repo_merge_methods(checkout).viewerPermission
+        except GitHubError as exc:
+            logger.warning("Could not check admin permission for PR #%s: %s", pr.number, exc)
+        else:
+            readiness = readiness.model_copy(update={"can_admin_merge": permission == "ADMIN"})
     return readiness
 
 
@@ -905,7 +860,7 @@ def pr_readiness(
     """Inspect PR state, head SHA, mergeability, and checks via GitHub."""
     return _poll_readiness(
         checkout, head, pr_number=pr_number, expected_base=expected_base, registering=registering
-    )[0].with_admin_permission(checkout)
+    )[0]
 
 
 def wait_for_readiness(
@@ -984,9 +939,8 @@ def wait_for_readiness(
                 now=time.monotonic(),
             )
             if settled:
-                readiness = readiness.model_copy(update={"pending": False})
-                break
-    return readiness.with_admin_permission(checkout)
+                return readiness.model_copy(update={"pending": False})
+        return readiness
 
 
 def _actor_login(actor: github_client.Actor | None) -> str:
@@ -1213,10 +1167,7 @@ def merge_pr_exact_head(
     excluded_reply_ids: Mapping[PrCommentKind, Collection[int]],
     admin: bool = False,
 ) -> MergeOutcome:
-    """Return the merge, the blocking readiness snapshot, or changed feedback.
-
-    `admin` skips only the unmet requirements that `expected` lists.
-    """
+    """Return the merge, the blocking readiness snapshot, or changed feedback."""
     pr, head = expected.pr_number, expected.head_sha
 
     def check_inputs() -> MergeOutcome | None:
@@ -1224,12 +1175,11 @@ def merge_pr_exact_head(
         if isinstance(live, MergeResult):
             return live
         # A merge and an automatic branch update both require unchanged feedback.
-        allowed = expected.allows_merge_of(live, admin=admin)
-        if live.eligible or allowed:
+        if live.eligible or expected.allows_merge(live, admin=admin):
             comments = fetch_pr_comments(checkout, pr, excluded_reply_ids=excluded_reply_ids)
             if not expected_comment_keys.issuperset(feedback_keys(comments)):
                 return comments
-        return None if allowed else live
+        return None if expected.allows_merge(live, admin=admin) else live
 
     if (result := check_inputs()) is not None:
         return result
@@ -1239,14 +1189,13 @@ def merge_pr_exact_head(
         _require_local_head(checkout, expected)
         # The head guard alone cannot detect a retarget during feedback or method lookup.
         live = merge_readiness(checkout, expected)
-        if isinstance(live, MergeResult) or not expected.allows_merge_of(live, admin=admin):
+        if isinstance(live, MergeResult) or not expected.allows_merge(live, admin=admin):
             return live
         detail = github_client.merge_pr_once(
             checkout, pr, method=resolved_method, head_sha=head, admin=admin
         )
         if detail is not None:
-            locked = _MERGE_IN_PROGRESS_MESSAGE in detail
-            failure = MergeInProgressError if locked else MergeRejected
+            failure = MergeInProgressError if _MERGE_IN_PROGRESS_MESSAGE in detail else GitHubError
             rejection = failure(f"gh pr merge #{pr} failed in {checkout}: {detail}")
             # A concurrent change can explain the rejection. An unsuccessful lookup
             # leaves the rejection in effect, even if the lookup failed transiently.

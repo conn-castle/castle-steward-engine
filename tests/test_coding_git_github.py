@@ -529,43 +529,34 @@ def test_merge_idempotent_already_merged_and_auto_detects_methods(
         )
 
 
-def test_admin_merge_needs_a_known_block_and_skips_only_what_was_shown(
+def test_admin_merge_skips_only_what_was_shown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo = _init_repo(tmp_path)
     sha = _git(repo, "rev-parse", "HEAD")
-    failed = {**_CI_OK, "conclusion": "FAILURE", "workflowName": "CI", "detailsUrl": "https://ci/1"}
-    nightly = {**_CI_OK, "workflowName": "Nightly"}
-    blocked = gh_pr_state(7, sha, mergeable="MERGEABLE", mergeStateStatus="BLOCKED")
-    blocked.update(
-        viewerPermission="ADMIN", reviewDecision="REVIEW_REQUIRED", checks=[failed, nightly]
+    failed = {**_CI_OK, "conclusion": "FAILURE", "detailsUrl": "https://ci/1"}
+    state = gh_pr_state(7, sha, mergeable="MERGEABLE", mergeStateStatus="BLOCKED")
+    state |= {"viewerPermission": "ADMIN", "checks": [failed, _CI_OK]}
+    gh = install_fake_gh(tmp_path / "gh", monkeypatch, state)
+    merge = partial(_merge, repo, 7, sha, expected=pr_readiness(repo, sha, 7), admin=True)
+    changes: tuple[tuple[dict[str, Any], bool], ...] = (
+        ({"mergeable": "CONFLICTING"}, False),
+        ({"mergeable": "UNKNOWN"}, False),
+        ({"mergeStateStatus": "UNKNOWN"}, False),
+        ({"mergeStateStatus": "UNSTABLE", "checks": [_CI_OK]}, False),
+        ({"isDraft": True}, False),
+        ({"headRefOid": "def"}, False),
+        ({"viewerPermission": None}, False),
+        ({"mergeStateStatus": "BEHIND"}, True),
+        ({"checks": [failed, failed]}, True),
+        ({"checks": [{**failed, "detailsUrl": "https://ci/2"}, _CI_OK]}, True),
     )
-    gh = install_fake_gh(tmp_path / "gh", monkeypatch, blocked)
-    shown = pr_readiness(repo, sha, 7)
-    assert shown.can_admin_merge
-    merge = partial(_merge, repo, 7, sha, expected=shown, admin=True)
-    unusable = (
-        {"mergeable": "CONFLICTING"},
-        {"mergeable": "UNKNOWN"},
-        {"mergeStateStatus": "DIRTY"},
-        {"mergeStateStatus": "UNKNOWN"},
-        {"mergeStateStatus": "UNSTABLE", "checks": [_CI_OK, nightly]},
-        {"isDraft": True},
-        {"state": "CLOSED"},
-    )
-    for hidden in (*unusable, {"viewerPermission": "WRITE"}, {"viewerPermission": None}):
-        gh.write({**blocked, **hidden})
-        assert not pr_readiness(repo, sha, 7).can_admin_merge, hidden
-    for change in (
-        *unusable,
-        {"headRefOid": "def"},
-        {"checks": [failed, failed]},
-        {"checks": [_CI_OK, {**failed, "workflowName": "Nightly"}]},
-        {"checks": [{**failed, "detailsUrl": "https://ci/2"}, nightly]},
-    ):
-        gh.write({**blocked, **change})
-        assert isinstance(merge(), PrReadiness) and "merge_attempts" not in gh.read(), change
-    gh.write(blocked)
+    for change, offered in changes:
+        gh.write({**state, **change})
+        live = merge()
+        assert isinstance(live, PrReadiness) and live.can_admin_merge is offered, change
+        assert "merge_attempts" not in gh.read()
+    gh.write(state)
     assert isinstance(merge(), MergeResult) and gh.read()["admin_merge"]
 
 

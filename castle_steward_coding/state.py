@@ -491,7 +491,6 @@ class ShipStateBase(WorkflowState):
             return current
         # A Fix on this attempt still needs the reason shown to the human.
         start = 0
-        # An admin merge covers one attempt, so it cannot settle the request for later ones.
         unsettled = (PrDecisionAction.WAIT, PrDecisionAction.ADMIN_MERGE)
         for decision in reversed(self.pr_decisions):
             if decision.attempt < len(pr.attempts) and decision.action not in unsettled:
@@ -596,17 +595,6 @@ class ShipStateBase(WorkflowState):
             and self.pr.current.readiness.eligible
             and self.has_merge_approval_for_current_head()
         )
-
-    def admin_merge_confirmed(self) -> bool:
-        """True only for the attempt and commit the human just confirmed. It never carries over."""
-        if not self.pr_decisions:
-            return False
-        last, readiness = self.pr_decisions[-1], self.require_readiness()
-        return last.action is PrDecisionAction.ADMIN_MERGE and (
-            last.attempt,
-            last.head_sha,
-            last.target,
-        ) == (len(self.require_pr().attempts), readiness.head_sha, readiness.target)
 
     def pending_fix(self) -> PrDecisionRecord | None:
         if (

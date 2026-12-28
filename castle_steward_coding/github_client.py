@@ -89,7 +89,6 @@ class RollupItem(_WireModel):
     status: str | None = None
     conclusion: str | None = None
     state: str | None = None
-    workflowName: str | None = None
     detailsUrl: str | None = None  # CheckRun page
     targetUrl: str | None = None  # StatusContext page
 
@@ -98,7 +97,6 @@ class RequiredCheck(_WireModel):
     name: str
     state: str
     bucket: str
-    workflow: str = ""
     link: str = ""
 
 
@@ -226,9 +224,6 @@ class RepoMergeMethods(_WireModel):
     squashMergeAllowed: StrictBool
     mergeCommitAllowed: StrictBool
     rebaseMergeAllowed: StrictBool
-
-
-class RepoPermission(_WireModel):
     viewerPermission: str | None = None
 
 
@@ -493,17 +488,6 @@ def view_repo_merge_methods(checkout: Path) -> RepoMergeMethods:
     )
 
 
-def viewer_is_admin(checkout: Path) -> bool:
-    """Deny overrides if GitHub cannot confirm admin permission."""
-    try:
-        proc = _run_gh(checkout, "repo", "view", "--json", "viewerPermission")
-        repo = _parse_json(proc.stdout, RepoPermission.model_validate_json, "gh repo view")
-        return repo.viewerPermission == "ADMIN"
-    except GitHubError as exc:
-        logger.warning("Could not check repository admin permission: %s", exc)
-        return False
-
-
 def merge_pr_once(
     checkout: Path, pr_number: int, *, method: str, head_sha: str, admin: bool = False
 ) -> str | None:
@@ -514,10 +498,10 @@ def merge_pr_once(
         "pr",
         "merge",
         str(pr_number),
-        *(("--admin",) if admin else ()),
         f"--{method}",
         "--match-head-commit",
         head_sha,
+        *(("--admin",) if admin else ()),
         check=False,
     )
     if proc.returncode:

@@ -231,10 +231,6 @@ def main() -> None:
             st.get("no_pr") or st.get("state") != "OPEN" or (head and head != st.get("headRefName"))
         )
         print("[]" if empty else json.dumps([_pr_json(st, args)]))
-    elif args == ["repo", "view", "--json", "viewerPermission"]:
-        if (permission := st.get("viewerPermission", "WRITE")) is None:
-            _fail("HTTP 403: forbidden")
-        print(json.dumps({"viewerPermission": permission}))
     elif cmd == ["repo", "view"]:
         st["repo_views"] = st.get("repo_views", 0) + 1
         save(sf, st)
@@ -244,6 +240,7 @@ def main() -> None:
                     k: st.get(k, True)
                     for k in ("squashMergeAllowed", "mergeCommitAllowed", "rebaseMergeAllowed")
                 }
+                | {"viewerPermission": st.get("viewerPermission", "WRITE")}
             )
         )
     elif cmd == ["pr", "merge"]:

@@ -1543,24 +1543,20 @@ def test_admin_merge_covers_only_what_the_human_confirmed(
         card = expect_wait(eng.run(jid), "ask_pr_decision")
         assert isinstance(card.wait, waits.QuestionsWait)
         confirm = next(o.confirm for o in card.wait.questions[0].options if o.id == "admin_merge")
-        assert confirm and all(
-            t in confirm for t in ("PR #88", head[:12], "Review approval required")
-        )
-        assert "`ci`" not in confirm
+        shown = ("PR #88", head[:12], "Review approval required")
+        assert confirm and all(text in confirm for text in shown) and "'ci'" not in confirm
         gh.update(**change)
         reply_choice(eng, jid, card, "admin_merge")
         done = eng.run(jid)
         if not change:
             assert done.phase == "completed" and gh.read()["admin_merge"]
             return
-        rejected = "merge_failure" in change
-        assert gh.read().get("merge_attempts", 0) == int(rejected)
         card = expect_wait(done, "ask_pr_decision")
         assert isinstance(card.wait, waits.QuestionsWait)
-        assert ("rule violations" in (card.wait.context or "")) is rejected
+        assert ("rule violations" in (card.wait.context or "")) is ("merge_failure" in change)
         options = {o.id: o.confirm for o in card.wait.questions[0].options}
         assert ("admin_merge" in options) is ("mergeStateStatus" not in change)
-        assert ("Check `ci` failed" in (options.get("admin_merge") or "")) is ("checks" in change)
+        assert ("check 'ci'" in (options.get("admin_merge") or "")) is ("checks" in change)
 
         # The old confirmation must not approve the PR once it can merge normally.
         gh.update(mergeStateStatus="CLEAN", reviewDecision="APPROVED", checks=_CI_OK)

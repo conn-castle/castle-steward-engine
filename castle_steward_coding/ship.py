@@ -223,9 +223,6 @@ def _step_confirm_pr_ready(state: ShipStateBase, job: JobInfo) -> ShipStateUpdat
     )
     if live.head_sha == gated.head_sha:
         pr = pr.update_current(readiness=live)
-    else:
-        # This snapshot is outdated, so its card must not offer an admin merge.
-        pr = pr.update_current(readiness=models.validated_replace(gated, admin_bypass=None))
     if newly_blocked or new_feedback:
         reasons = (
             *(live.reasons if not live.eligible else ()),
@@ -254,16 +251,25 @@ def _step_merge_exact_head(state: ShipStateBase, job: JobInfo) -> ShipStateUpdat
     deadline = time.monotonic() + cfg.readiness_timeout_seconds - elapsed
     limit = max(deadline, time.monotonic()) + 60 + _MERGE_IN_PROGRESS_SECONDS
     with retry.scope(deadline=limit):
-        try:
-            return _merge_in_turn(state, job, deadline)
-        except github.MergeRejected as exc:
-            if not state.admin_merge_confirmed():
-                raise
-            return _merge_blocked(state, state.require_pr(), (str(exc),), recheck=True)
+        return _merge_in_turn(state, job, deadline)
+
+
+def _step_admin_merge(state: ShipStateBase, job: JobInfo) -> ShipStateUpdate:
+    """Bypass branch protection. Only the human's Admin merge choice leads to this step."""
+    pr = state.require_pr()
+    try:
+        with retry.scope(timeout=60 + _MERGE_IN_PROGRESS_SECONDS):
+            outcome = _merge_past_lock(state, job, state.require_readiness(), admin=True)
+    except github.GitHubError as exc:
+        return _merge_blocked(state, pr, (str(exc),), recheck=True)
+    if isinstance(outcome, github.MergeResult):
+        return {"pr": pr.update_current(merge=outcome)}
+    reason = "Not merged: the PR changed, or GitHub was still processing an earlier merge."
+    return _merge_blocked(state, pr, (reason,))
 
 
 def _merge_past_lock(
-    state: ShipStateBase, job: JobInfo, readiness: github.PrReadiness, *, admin: bool
+    state: ShipStateBase, job: JobInfo, readiness: github.PrReadiness, *, admin: bool = False
 ) -> github.MergeOutcome | None:
     """Merge the exact head. Return None if GitHub's merge lock outlasts the wait."""
     # Every call rechecks the PR and its feedback before merging.
@@ -297,12 +303,11 @@ def _merge_in_turn(state: ShipStateBase, job: JobInfo, deadline: float) -> ShipS
     pr = state.require_pr()
     cfg = state.require_config()
     readiness = state.require_readiness()
-    admin = state.admin_merge_confirmed()
     # Zero disables CI polling, but still permits one update and an immediate check.
     remaining = 1 + cfg.max_readiness_retries if cfg.readiness_timeout_seconds else 1
     while True:
         job.check_stop()
-        outcome = _merge_past_lock(state, job, readiness, admin=admin)
+        outcome = _merge_past_lock(state, job, readiness)
         if outcome is None:
             reason = f"Could not confirm that GitHub finished an earlier merge of PR #{pr.number}."
             return _merge_blocked(state, pr, (reason,), recheck=True)
@@ -313,10 +318,6 @@ def _merge_in_turn(state: ShipStateBase, job: JobInfo, deadline: float) -> ShipS
                 state, pr, ("PR feedback changed since readiness check",), comments=outcome
             )
 
-        if admin:
-            # A new snapshot requires a new decision, even for an automatic base update.
-            changed = "The PR changed after you confirmed the admin merge"
-            return _merge_blocked(state, pr, (changed, *outcome.reasons))
         moved = outcome.head_sha != pr.current.head_sha
         if not (moved or outcome.needs_update or outcome.pending):
             return _merge_blocked(state, pr, outcome.reasons)
@@ -492,14 +493,17 @@ def _route_merge_result(state: ShipStateBase) -> str:
     assert merge is not None
     if merge.status == "merged":
         return "merged"
-    if state.admin_merge_confirmed():
-        # Show rejections immediately, but refresh changed snapshots even with no retries.
-        return "ask" if merge.status == "recheck_required" else "readiness_changed"
     if merge.status == "recheck_required":
         return "wait_ci" if state.require_readiness().pending else "ask"
     if state.retries.readiness_checks <= cfg.max_readiness_retries:
         return "readiness_changed"
     return "ask"
+
+
+def _route_admin_merge(state: ShipStateBase) -> str:
+    merge = state.require_pr().current.merge
+    assert merge is not None
+    return merge.status
 
 
 def route_ship_entry(state: ShipStateBase) -> str:
@@ -688,7 +692,22 @@ def add_ship_stage[S: ShipStateBase](g: Graph[S], *, confirm_ci_wait: bool = Tru
         g.wait(ci_wait, ask=coding_waits.ask_ci_wait, then=coding_waits.on_pr_decision)
         g.branch(ci_wait, _route_pr_decision, choices)
     g.wait("ask_pr_decision", ask=ask_pr_decision, then=coding_waits.on_pr_decision)
-    g.branch("ask_pr_decision", _route_pr_decision, {**choices, "admin_merge": "merge_exact_head"})
+    g.branch("ask_pr_decision", _route_pr_decision, {**choices, "admin_merge": "admin_merge"})
+    g.step(
+        "admin_merge",
+        _step_admin_merge,
+        serialize_by=lambda state: state.require_readiness().target,
+        summary=summaries.merge_exact_head,
+    )
+    g.branch(
+        "admin_merge",
+        _route_admin_merge,
+        {
+            "merged": "verify_merge",
+            "readiness_changed": "check_readiness",
+            "recheck_required": "ask_pr_decision",
+        },
+    )
     g.step(
         "merge_exact_head",
         _step_merge_exact_head,

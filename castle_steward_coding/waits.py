@@ -58,9 +58,6 @@ _RECHECK = _option(models.PrDecisionAction.WAIT, "Recheck PR status")
 _FIX = _option(
     models.PrDecisionAction.FIX, "Send back to the coding agent (1 turn)", waits.NotePolicy.OPTIONAL
 )
-_ADMIN_MERGE = _option(
-    models.PrDecisionAction.ADMIN_MERGE, "Admin merge (bypass branch protection)"
-)
 _FIX_REQUIRED = _FIX.model_copy(update={"note": waits.NotePolicy.REQUIRED})
 
 
@@ -144,24 +141,18 @@ def _check_stats(readiness: github.PrReadiness) -> tuple[waits.WaitStat, ...]:
     )
 
 
-def _check_label(check: github.PrCheck) -> str:
-    """Link the check and name its workflow, so checks that share a name stay distinct."""
-    name = f"{check.workflow} / {check.name}" if check.workflow else check.name
-    link = md.http_link(check.url, name)
-    if link is None:
-        return f"`{name}`"
-    target = re.sub(r"([()\\])", r"\\\1", str(link.url))
-    return f"[`{name}`]({target})"
-
-
 def _checks_detail(readiness: github.PrReadiness) -> waits.DetailSection | None:
     if readiness.checks:
         order = {"failed": 0, "pending": 1, "passed": 2}
         ordered = sorted(readiness.checks, key=lambda c: (not c.required, order[c.status]))
         lines = []
         for c in ordered:
+            label = f"`{c.name}`"
+            if link := md.http_link(c.url, c.name):
+                target = re.sub(r"([()\\])", r"\\\1", str(link.url))
+                label = f"[{label}]({target})"
             optional = "" if c.required else " (optional)"
-            lines.append(f"- {_check_label(c)} — {c.detail or c.status}{optional}")
+            lines.append(f"- {label} — {c.detail or c.status}{optional}")
         return _detail_section("Checks", lines, count=len(ordered))
     if readiness.reasons:
         return _detail_section("Readiness details", [f"- {r}" for r in readiness.reasons])
@@ -575,20 +566,19 @@ class _PrDecisionSpec:
     options: tuple[waits.Option, ...]
 
 
-def _admin_merge_option(
-    readiness: github.PrReadiness, open_req: Sequence[github.PrComment]
-) -> waits.Option:
-    problems = {"failed": "failed", "pending": "has not finished"}
-    skipped = [f"Check {_check_label(c)} {problems[c.status]}" for c in readiness.unmet_checks]
-    skipped += readiness.admin_bypass or ()
-    if open_req:
-        skipped.append(f"{md.plural(len(open_req), 'open review comment')} without a reply")
-    confirm = (
-        f"Merge PR #{readiness.pr_number} at `{git_ops.short_sha(readiness.head_sha)}` with your "
-        f"GitHub admin permission. **This bypasses:**\n\n{md.bullets(skipped)}\n\n"
-        "The Engine will not merge if a new commit, comment, or blocker appears first."
+def _admin_merge_option(readiness: github.PrReadiness) -> waits.Option:
+    skipped = list(readiness.reasons)
+    if readiness.merge_state == "BEHIND":
+        skipped.append(f"Branch is behind `{readiness.base_branch}`")
+    return waits.Option(
+        id=models.PrDecisionAction.ADMIN_MERGE,
+        label="Admin merge (bypass branch protection)",
+        note=waits.NotePolicy.NONE,
+        confirm=(
+            f"Merge PR #{readiness.pr_number} at `{git_ops.short_sha(readiness.head_sha)}` as a "
+            f"repository admin. **This bypasses:**\n\n{md.bullets(skipped)}"
+        ),
     )
-    return _ADMIN_MERGE.model_copy(update={"confirm": confirm})
 
 
 def _blocked_pr_decision(
@@ -602,7 +592,7 @@ def _blocked_pr_decision(
     if not bullets and not verdict_reason:
         bullets.append(prompts.format_repair_cause(cause))
     parts = _pause_reason_parts(bullets, verdict_reason)
-    options: tuple[waits.Option, ...] = (_MERGE, _FIX, _STOP)
+    admin = (_admin_merge_option(readiness),) if readiness.can_admin_merge else ()
     if not readiness.eligible:
         steps = []
         if readiness.blockers:
@@ -613,20 +603,11 @@ def _blocked_pr_decision(
             )
         if any(c.status == "failed" and c.required for c in readiness.checks):
             steps.append("**Failed checks:** fix or rerun them until they pass.")
-        options = (_FIX, _RECHECK, _STOP)
-        if readiness.can_admin_merge:
-            options = (_FIX, _RECHECK, _admin_merge_option(readiness, open_req), _STOP)
-            parts.append(f"**Why a normal merge is blocked**\n{md.bullets(steps)}")
-            parts.append(
-                f"Resolve this on GitHub, then choose **{_RECHECK.label}**. As a repository "
-                f"admin, you can instead choose **{_ADMIN_MERGE.label}**."
-            )
-        else:
-            parts.append(f"**Why you can't merge from here yet**\n{md.bullets(steps)}")
-            parts.append(
-                "Resolve this on GitHub, or merge the PR there yourself if GitHub allows it. "
-                f"Then choose **{_RECHECK.label}**."
-            )
+        parts.append(f"**Why a normal merge is blocked**\n{md.bullets(steps)}")
+        parts.append(
+            "Resolve this on GitHub, or merge the PR there yourself if GitHub allows it. "
+            f"Then choose **{_RECHECK.label}**."
+        )
     return _PrDecisionSpec(
         badge=waits.WaitBadge(label="Blocked", tone="blocked"),
         prompt="How should the Engine proceed?",
@@ -634,7 +615,7 @@ def _blocked_pr_decision(
             *_check_stats(readiness), _stat(len(open_req), "open comment", "blocked", plural=True)
         ),
         context="\n\n".join(parts),
-        options=options,
+        options=(_MERGE, _FIX, _STOP) if readiness.eligible else (_FIX, _RECHECK, *admin, _STOP),
     )
 
 

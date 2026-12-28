@@ -210,7 +210,6 @@ def test_coding_import_boundaries() -> None:
         "git_ops": {"short_sha"},
         "github": {
             "DiffStats",
-            "PrCheck",
             "PrComment",
             "PrReadiness",
             "feedback_keys",
