@@ -664,7 +664,7 @@ def test_agent_layer_preflight(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("skill_in_base", "error"),
     [
-        (False, "cleanup-.* interface-audit: missing"),
+        (False, "cleanup-.* lint: missing"),
         (True, "or choose a different orchestrator"),
     ],
 )
@@ -674,12 +674,15 @@ def test_cleanup_checks_agent_layer_in_its_worktree(
     repo, _ = _init_repo_with_origin(tmp_path)
 
     def inspect(path: Path) -> AgentLayerInspect:
-        return fake_inspect(*(["interface-audit"] if (path != repo) is skill_in_base else []))
+        return fake_inspect(*(["lint"] if path == repo or skill_in_base else []))
 
     al = FakeAgentLayer(WORKFLOWS, Mock(), inspect=inspect, available_agents=AGENTS_WITHOUT_SKILLS)
-    inputs = {"checkout": repo, "config": {"orchestrator": OPUS_HIGH}}
+    config = {
+        "orchestrator": OPUS_HIGH,
+        "allowed_skills": {"orchestrator": None, "coder": ["lint"]},
+    }
     with coding_engine(tmp_path, al) as eng:
-        run_error(eng, "cleanup", inputs, ValueError, error)
+        run_error(eng, "cleanup", {"checkout": repo, "config": config}, ValueError, error)
 
 
 @pytest.mark.parametrize("ship", [False, True])
@@ -1381,6 +1384,9 @@ def test_cleanup_phases(
             assert "cleanup tasks" in ctx.prompt
             payload = {"approved": True}
         elif tool == "submit_interface_audit":
+            assert "# interface-audit" in ctx.prompt and "name: interface-audit" not in ctx.prompt
+            assert "# Interface Audit Report Structure" in ctx.prompt
+            assert ("# Interface Audit Update Workflow" in ctx.prompt) is bool(reports)
             assert "`has_findings_to_fix`" in ctx.prompt
             report = Path(str(ctx.active_turn.context["report_path"]))
             payload["has_findings_to_fix"] = next(audit_results)
@@ -1427,7 +1433,7 @@ def test_cleanup_phases(
         sup.engine.run(job_id)
         return Mock(**{"poll.return_value": 0})
 
-    al = fake_al(agent, project_skills=("interface-audit",))
+    al = fake_al(agent)
     sup = Supervisor(
         tmp_path / "st",
         max_runners=1,
@@ -1469,7 +1475,7 @@ def test_cleanup_phases(
             assert all(c.agent == AgentSpec.model_validate(chosen) for c in planners)
         skills = {c.role: c.allowed_skills for c in al.calls if not c.is_continue}
         assert skills["cleanup_planner"] == ()
-        assert skills["interface_auditor"] == ("interface-audit",)
+        assert skills["interface_auditor"] == ()
         assert sum(c.is_continue for c in al.calls) == 1  # Only after the human reply
         merged = [o.item.title for o in outcomes if o.pr_merged]
         if any(p.endswith("!") for p in plans):

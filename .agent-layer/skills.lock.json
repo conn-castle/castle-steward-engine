@@ -14,6 +14,18 @@
       "tree_hash": "sha256:508845528c74b42332b47e6986d4f2235d38e635f96ce9d381d327129c9b702a"
     },
     {
+      "name": "interface-audit",
+      "repository": "https://github.com/nicholasjconn/skills.git",
+      "selector": "skills/development/interface-audit",
+      "selected_path": "skills/development/interface-audit",
+      "configured_ref": "",
+      "resolved_ref": "main",
+      "ref_kind": "branch",
+      "tracking": "tracked",
+      "commit": "4a54ab6dc88815c40cbab91468285a210c374fde",
+      "tree_hash": "sha256:73e6d6b4e70d279d850d6e782eb1233014880c8a41069fce795bfb88fad5b766"
+    },
+    {
       "name": "pr-retrospective",
       "repository": "https://github.com/nicholasjconn/skills.git",
       "selector": "skills/development/pr-retrospective",

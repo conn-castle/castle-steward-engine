@@ -1029,7 +1029,7 @@ def test_pr_retrospective_skill_validation(tmp_path: Path) -> None:
     version, body = coding_retrospective.load_skill()
     assert version == 1 and body.startswith("# pr-retrospective") and not body.startswith("---")
     with pytest.raises(ValueError, match="rubric_version"):
-        coding_retrospective._parse_skill("---\nname: x\n---\n# body\n")
+        coding_retrospective._rubric_version(["name: x"])
     schema = coding_retrospective.PrRetrospectiveSubmission.model_json_schema()
     assert "higher is better" in schema["description"].lower()
     axes = (
