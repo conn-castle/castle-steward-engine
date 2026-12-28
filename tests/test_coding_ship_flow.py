@@ -1518,8 +1518,9 @@ def test_human_approval_verdict_on_blocked_pr_reaches_human(
     "change",
     [
         {},
-        {"issue_comments": [gh_comment(903, "hold on")]},
+        {"review_threads": [gh_thread(gh_tcomment(903, "hold on"))]},
         {"checks": _CI_FAIL},
+        {"baseRefName": "release"},
         {"mergeStateStatus": "DIRTY"},
         {"merge_failure": ["Repository rule violations found", {}]},
     ],
@@ -1531,7 +1532,7 @@ def test_admin_merge_covers_only_what_the_human_confirmed(
         tmp_path,
         monkeypatch,
         88,
-        config={"max_readiness_retries": 0},
+        config={"max_readiness_retries": 0, "max_auto_resolutions": 0},
         checks=_CI_OK,
         mergeable="MERGEABLE",
         mergeStateStatus="BLOCKED",
@@ -1547,6 +1548,10 @@ def test_admin_merge_covers_only_what_the_human_confirmed(
         assert confirm and all(text in confirm for text in shown) and "'ci'" not in confirm
         gh.update(**change)
         reply_choice(eng, jid, card, "admin_merge")
+        if "baseRefName" in change:
+            with pytest.raises(github.BranchChangedError):
+                eng.run(jid)
+            return
         done = eng.run(jid)
         if not change:
             assert done.phase == "completed" and gh.read()["admin_merge"]
@@ -1556,23 +1561,32 @@ def test_admin_merge_covers_only_what_the_human_confirmed(
         assert ("rule violations" in (card.wait.context or "")) is ("merge_failure" in change)
         options = {o.id: o.confirm for o in card.wait.questions[0].options}
         assert ("admin_merge" in options) is ("mergeStateStatus" not in change)
-        assert ("check 'ci'" in (options.get("admin_merge") or "")) is ("checks" in change)
+        confirm = options.get("admin_merge") or ""
+        assert ("check 'ci'" in confirm) is ("checks" in change)
+        assert ("1 open review comment" in confirm) is ("review_threads" in change)
 
         # The old confirmation must not approve the PR once it can merge normally.
         gh.update(mergeStateStatus="CLEAN", reviewDecision="APPROVED", checks=_CI_OK)
         reply_choice(eng, jid, card, "wait")
-        expect_wait(eng.run(jid), "ask_pr_decision", escalation=False)
+        expect_wait(eng.run(jid), "ask_pr_decision", escalation="review_threads" in change)
         assert gh.read()["state"] == "OPEN"
 
 
-@pytest.mark.parametrize("case", ["persistent", "changed", "dirty", "pending", "clears", "manual"])
+@pytest.mark.parametrize(
+    "case", ["persistent", "changed", "dirty", "moved", "pending", "clears", "manual"]
+)
 def test_confirm_blocked_merge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
     _, _, gh, inputs = ship_fixture(
         tmp_path,
         monkeypatch,
         77,
         checks=_CI_FAIL,
-        config={"allow_unattended_merge": case != "manual"},
+        mergeable="MERGEABLE",
+        viewerPermission="ADMIN",
+        config={
+            "allow_unattended_merge": case != "manual",
+            "max_readiness_retries": 0 if case == "moved" else 3,
+        },
     )
 
     def gate(ctx: FakeTurnContext) -> dict[str, Any]:
@@ -1580,6 +1594,8 @@ def test_confirm_blocked_merge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, 
             gh.update(checks=[{**_CI_FAIL[0], "name": "other"}])
         elif case == "dirty":
             gh.update(mergeStateStatus="DIRTY")
+        elif case == "moved":
+            gh.update(headRefOid="b" * 40)
         elif case == "pending":
             view = gh.read()["views"] + 1
             gh.update(
@@ -1602,6 +1618,9 @@ def test_confirm_blocked_merge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, 
         else:
             card = expect_wait(result, "ask_pr_decision", escalation=case != "manual").wait
             context = card.context or ""
+            assert isinstance(card, waits.QuestionsWait)
+            offered = any(o.id == "admin_merge" for o in card.questions[0].options)
+            assert offered == (case in ("persistent", "changed"))
             assert ("Merge blocked" in context) == (case == "dirty")
             assert ("Failed checks" in context) == (case != "manual")
             assert ("**Recheck PR status**" in context) == (case != "manual")

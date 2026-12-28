@@ -46,6 +46,10 @@ class BranchUpdateRejected(GitHubError):
     """GitHub refused an update and the branch still needs it."""
 
 
+class MergeRejected(GitHubError):
+    """GitHub refused to merge a PR that still met the requested conditions."""
+
+
 class MergeInProgressError(GitHubError):
     """GitHub refused a merge because it is still processing an earlier one."""
 
@@ -526,9 +530,15 @@ def pending_check_reason(name: str, state: str) -> str:
     return f"check {name!r} is {state}"
 
 
+def _check_name(workflow: str | None, name: str | None) -> str:
+    """Include the workflow, as GitHub does, because workflows can reuse a check name."""
+    name = (name or "").strip() or "check"
+    return f"{workflow} / {name}" if workflow else name
+
+
 def _classify_check(item: github_client.RollupItem) -> tuple[PrCheck, str]:
     """Normalize a CheckRun or StatusContext and explain any non-passing result."""
-    name = (item.name or item.context or "check").strip() or "check"
+    name = _check_name(item.workflowName, item.name or item.context)
     status = (item.status or "").upper()
     state = (item.state or "").upper()
     url = item.detailsUrl or item.targetUrl or ""
@@ -563,7 +573,7 @@ def _collect_required_check_reasons(
     seen_names: set[str] = set()
     for check in required_checks:
         bucket = check.bucket.strip().lower()
-        name = check.name.strip() or "check"
+        name = _check_name(check.workflow, check.name)
         seen_names.add(name)
         status: _CheckStatus
         if bucket in ("pass", "skipping"):
@@ -578,7 +588,7 @@ def _collect_required_check_reasons(
         else:
             raw = check.state or bucket.upper()
             status, detail = "failed", _human_check_detail(raw)
-            failures.append(f"check {check.name!r} concluded {raw}")
+            failures.append(f"check {name!r} concluded {raw}")
         checks.append(PrCheck(name=name, status=status, detail=detail, url=check.link))
     for item in pr.statusCheckRollup or ():
         parsed, reason = _classify_check(item)
@@ -1195,8 +1205,8 @@ def merge_pr_exact_head(
             checkout, pr, method=resolved_method, head_sha=head, admin=admin
         )
         if detail is not None:
-            failure = MergeInProgressError if _MERGE_IN_PROGRESS_MESSAGE in detail else GitHubError
-            rejection = failure(f"gh pr merge #{pr} failed in {checkout}: {detail}")
+            error = MergeInProgressError if _MERGE_IN_PROGRESS_MESSAGE in detail else MergeRejected
+            rejection = error(f"gh pr merge #{pr} failed in {checkout}: {detail}")
             # A concurrent change can explain the rejection. An unsuccessful lookup
             # leaves the rejection in effect, even if the lookup failed transiently.
             try:

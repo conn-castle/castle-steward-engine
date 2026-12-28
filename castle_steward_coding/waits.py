@@ -566,10 +566,14 @@ class _PrDecisionSpec:
     options: tuple[waits.Option, ...]
 
 
-def _admin_merge_option(readiness: github.PrReadiness) -> waits.Option:
+def _admin_merge_option(
+    readiness: github.PrReadiness, open_req: Sequence[github.PrComment]
+) -> waits.Option:
     skipped = list(readiness.reasons)
     if readiness.merge_state == "BEHIND":
         skipped.append(f"Branch is behind `{readiness.base_branch}`")
+    if open_req:
+        skipped.append(f"{md.plural(len(open_req), 'open review comment')} without a reply")
     return waits.Option(
         id=models.PrDecisionAction.ADMIN_MERGE,
         label="Admin merge (bypass branch protection)",
@@ -592,7 +596,7 @@ def _blocked_pr_decision(
     if not bullets and not verdict_reason:
         bullets.append(prompts.format_repair_cause(cause))
     parts = _pause_reason_parts(bullets, verdict_reason)
-    admin = (_admin_merge_option(readiness),) if readiness.can_admin_merge else ()
+    admin = (_admin_merge_option(readiness, open_req),) if readiness.can_admin_merge else ()
     if not readiness.eligible:
         steps = []
         if readiness.blockers:

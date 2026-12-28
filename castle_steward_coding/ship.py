@@ -223,6 +223,8 @@ def _step_confirm_pr_ready(state: ShipStateBase, job: JobInfo) -> ShipStateUpdat
     )
     if live.head_sha == gated.head_sha:
         pr = pr.update_current(readiness=live)
+    else:  # The card must not offer to merge a commit that is no longer the head.
+        pr = pr.update_current(readiness=gated.model_copy(update={"can_admin_merge": False}))
     if newly_blocked or new_feedback:
         reasons = (
             *(live.reasons if not live.eligible else ()),
@@ -260,7 +262,7 @@ def _step_admin_merge(state: ShipStateBase, job: JobInfo) -> ShipStateUpdate:
     try:
         with retry.scope(timeout=60 + _MERGE_IN_PROGRESS_SECONDS):
             outcome = _merge_past_lock(state, job, state.require_readiness(), admin=True)
-    except github.GitHubError as exc:
+    except github.MergeRejected as exc:
         return _merge_blocked(state, pr, (str(exc),), recheck=True)
     if isinstance(outcome, github.MergeResult):
         return {"pr": pr.update_current(merge=outcome)}

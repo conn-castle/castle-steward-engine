@@ -534,7 +534,7 @@ def test_admin_merge_skips_only_what_was_shown(
 ) -> None:
     repo = _init_repo(tmp_path)
     sha = _git(repo, "rev-parse", "HEAD")
-    failed = {**_CI_OK, "conclusion": "FAILURE", "detailsUrl": "https://ci/1"}
+    failed = {**_CI_OK, "conclusion": "FAILURE", "workflowName": "CI", "detailsUrl": "https://ci/1"}
     state = gh_pr_state(7, sha, mergeable="MERGEABLE", mergeStateStatus="BLOCKED")
     state |= {"viewerPermission": "ADMIN", "checks": [failed, _CI_OK]}
     gh = install_fake_gh(tmp_path / "gh", monkeypatch, state)
@@ -549,6 +549,7 @@ def test_admin_merge_skips_only_what_was_shown(
         ({"viewerPermission": None}, False),
         ({"mergeStateStatus": "BEHIND"}, True),
         ({"checks": [failed, failed]}, True),
+        ({"checks": [{**failed, "workflowName": "Nightly"}, _CI_OK]}, True),
         ({"checks": [{**failed, "detailsUrl": "https://ci/2"}, _CI_OK]}, True),
     )
     for change, offered in changes:

@@ -85,6 +85,7 @@ class CommitRef(_WireModel):
 
 class RollupItem(_WireModel):
     name: str | None = None
+    workflowName: str | None = None
     context: str | None = None
     status: str | None = None
     conclusion: str | None = None
@@ -97,6 +98,7 @@ class RequiredCheck(_WireModel):
     name: str
     state: str
     bucket: str
+    workflow: str = ""
     link: str = ""
 
 
