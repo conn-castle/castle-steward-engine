@@ -507,6 +507,12 @@ class ShipStateBase(WorkflowState):
             verdict and verdict.decision == "request_human_approval" and not self.pending_fix()
         )
 
+    def can_reply_to_gate(self) -> bool:
+        if self.pr is None or self.approval_pending():
+            return False
+        verdict = self.pr.current.verdict
+        return bool(verdict and verdict.decision != "merge")
+
     def unposted_pr_replies(self) -> tuple[PrCommentStatus, ...]:
         posted = {p.target_key for p in self.posted_pr_replies}
         return tuple(

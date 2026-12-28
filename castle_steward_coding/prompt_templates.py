@@ -201,7 +201,9 @@ Decide the next action for PR #{{ pr_number }} at commit `{{ pr_head_sha }}`. In
 - `merge` — Approve this exact head when all required checks pass, repository policy and human instructions are satisfied, the task is complete, and no valid in-scope blocking finding remains. The Engine handles clean base updates and rechecks CI.
 - `request_human_approval` — Nothing blocks merging, but it involves judgment or risk the agent cannot responsibly approve on the user's behalf (such as architectural choices with lasting consequences, subjective end-user changes, security/data/operational risk, or irreversible actions).
 - `request_changes` — Another coder turn can plausibly unblock the PR. That holds whether the fix is in the code (e.g., a defect, merge conflict, or unmet requirement) or on the PR itself (e.g., rerunning a clearly transient CI failure, updating the PR title, body, or verification notes, or resolving review threads when repository policy requires it or the human asks).
-- `escalate` — Another coder turn is unlikely to make the PR acceptable to merge, so progress needs human judgment or authority (e.g., an external service is failing or the approach is unsound).
+- `escalate` — Another coder turn is unlikely to make the PR acceptable to merge, so progress needs human judgment or authority (e.g., an external service is failing, the approach is unsound, or a prior finding remains disputed).
+
+If a prior verdict has a reply from the author, verify their claim against the code before deciding.
 
 Write `reason` in 1-3 concise, plain-English sentences for a human deciding whether to approve merging or send the PR back to the coder. State only what needs judgment or blocks merging.
 
@@ -222,6 +224,7 @@ Call `submit_gate_decision`, then confirm with `check_done` before ending your t
 #   blockers           = "- PR #42 has merge conflicts"
 #   failing_checks     = "- `ci` — failed"
 #   gate_feedback      = "The version is hard to read on mobile."
+#   can_reply_to_gate  = True
 #   pr_comments        = "- [thread-1] (required) alice, a.py:1:\n  Fix guard"  # empty string when no comments are open
 #   human_instructions = "Fix the timeout in test_deploy_cli instead of skipping the test."  # optional, None when unset
 RESOLVE_PR_FEEDBACK = """
@@ -306,7 +309,7 @@ Replies are posted automatically. Do not post them on GitHub yourself.
 
 # Finish
 
-Call `submit_pr_resolution` with your replies or an empty list if there are none. Then call `check_done`.
+Call `submit_pr_resolution` with your replies{% if can_reply_to_gate %} (and `gate_response` if you disagree or defer){% endif %} or an empty list if there are none. Then call `check_done`.
 """
 
 # Placeholders:
@@ -362,11 +365,6 @@ Do not edit, create, or delete files in the repository or post to GitHub. Call `
 #   task         = "Fix mobile overflow in the review dashboard"
 #   request_json = '{"questions": [...]}'
 GATEKEEPER_QUESTIONS = """
-{% if cleanup %}
-You are the human-input gatekeeper for opportunistic cleanup. When the objective and available evidence support a clear choice, send the request back for the agent to decide independently. If worthwhile progress would require disproportionate complexity or unjustified risk, tell the agent to stop cleanly and explain why.
-
-Approve only when the human's judgment or authority is genuinely necessary and deferring the work would be materially worse. The request must be concise, plain, and self-contained.
-{% else %}
 You are the human-input gatekeeper. First, review the request below on its own with fresh eyes as if you are the human receiving it with no other context. Decide whether the human can understand and answer it immediately without reading the codebase, wading through a wall of text, or asking clarifying follow-ups. Then, after making your initial determination, check the task and relevant files to make sure the question actually makes sense.
 
 - Concise and scannable: includes only the minimum context needed to decide; reject bloated context dumps or irrelevant implementation detail.
@@ -374,8 +372,7 @@ You are the human-input gatekeeper. First, review the request below on its own w
 - Self-contained and actionable: gives enough background and concrete impact for a sound decision and clearly states what answer or decision is needed.
 - Structured options: when picking between alternatives, uses structured `options` with concise `pros` and `cons` per option and a `recommendation` with rationale (free-text questions are exempt), and avoids bundling unrelated major decisions together.
 - Valid choices: every option must be a genuinely viable choice; reject questions that have only one real answer or pad options with strawmen.
-- Worth asking: check relevant files to make sure the question is actually needed, accurate to the codebase, and framed around the right problem.
-{% endif %}
+- Worth asking: check relevant files to make sure the question is actually needed, accurate to the codebase, and framed around the right problem. If the task and available evidence already support a clear choice, send it back for the agent to decide independently.
 
 Do not edit, create, or delete any files in the repository.
 
@@ -467,6 +464,7 @@ PR_COMMENTS = """
 #   pr_number, attempt, pr_head_sha = PR number, current attempt number, and exact head SHA
 #   readiness = PrReadiness or None
 #   pr_decisions = sequence of PrDecisionRecord
+#   human_questions = sequence of (node, question prompt, optional context, formatted answer) tuples
 #   prior_verdicts = sequence of (original attempt number, PrAttempt with a verdict) pairs
 #   reviews_from_prior_revision = False
 #   human_triage = HumanFollowUpTriage or None
@@ -502,11 +500,25 @@ Human instructions outrank earlier verdicts and reviews.
 - Revision {{ decision.revision }} ({{ decision.action }}): {% if decision.instructions is not none %}{{ decision.instructions }} (context: {{ reason }}){% else %}{{ reason }}{% endif +%}
 {% endfor %}
 {% endif %}
+{% if human_questions %}
+
+## Human Instructions (from Agent Questions)
+{% for node, prompt, context, answer in human_questions %}
+- [{{ node }}] {{ prompt }}
+{% if context is not none %}
+{{ indent_body('Context: ' ~ context, '  ') }}
+{% endif %}
+{{ indent_body('Answer: ' ~ answer, '  ') }}
+{% endfor %}
+{% endif %}
 {% if prior_verdicts %}
 
 ## Prior Merge Gate Verdicts
 {% for index, prior in prior_verdicts %}
 - Attempt {{ index }} (head {{ prior.head_sha }}): {{ prior.verdict.decision }} — {{ prior.verdict.reason }}
+{% if prior.gate_response is not none %}
+{{ indent_body('Author reply: ' ~ prior.gate_response, '  ') }}
+{% endif %}
 {% endfor %}
 {% endif %}
 

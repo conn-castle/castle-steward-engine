@@ -32,7 +32,7 @@ from castle_steward_coding.state import (
     WorkflowState,
 )
 from castle_steward_coding.tools import FindingResponse
-from castle_steward_engine import Wait, waits
+from castle_steward_engine import AnsweredQuestion, Wait, waits
 
 _ENV = Environment(
     undefined=StrictUndefined,
@@ -106,6 +106,7 @@ def render_merge_gate_context(
     pr: PullRequest,
     *,
     pr_comments: Sequence[PrComment] | None = None,
+    human_questions: Sequence[AnsweredQuestion] = (),
 ) -> str:
     """Render the per-attempt Markdown context artifact read by `merge_gate`."""
     readiness = pr.current.readiness
@@ -121,6 +122,11 @@ def render_merge_gate_context(
         pr_head_sha=readiness.head_sha if readiness else pr.current.head_sha,
         readiness=readiness,
         pr_decisions=[d for d in state.pr_decisions if d.action is not PrDecisionAction.WAIT],
+        human_questions=[
+            (item.node, q.prompt, q.context, waits.format_answer(q, a))
+            for item in human_questions
+            for q, a in zip(item.wait.questions, item.reply.answers, strict=True)
+        ],
         repair_cause=format_repair_cause,
         prior_verdicts=[
             (index, prior)
@@ -251,7 +257,12 @@ def resolve_pr_feedback_prompt(state: ShipStateBase) -> str:
             for check in (readiness.checks if readiness else ())
             if check.required and check.status == "failed"
         ),
-        gate_feedback=verdict.reason if verdict and verdict.decision != "merge" else None,
+        gate_feedback=(
+            None
+            if comments_only
+            else (verdict.reason if verdict and verdict.decision != "merge" else None)
+        ),
+        can_reply_to_gate=state.can_reply_to_gate(),
         pr_comments=_render_pr_comments(state.open_pr_comments()),
     )
 
@@ -289,12 +300,11 @@ def pr_retrospective_prompt(item: PrRetrospectiveItem, rubric: str) -> str:
     )
 
 
-def gatekeeper_prompt(state: WorkflowState, wait: Wait, *, cleanup: bool) -> str:
+def gatekeeper_prompt(state: WorkflowState, wait: Wait) -> str:
     request_json = wait.model_dump_json(indent=2, exclude_none=True, exclude_defaults=True)
     if isinstance(wait, waits.QuestionsWait):
         return _render(
             tpl.GATEKEEPER_QUESTIONS,
-            cleanup=cleanup,
             task=task_summary(state),
             request_json=request_json,
         )

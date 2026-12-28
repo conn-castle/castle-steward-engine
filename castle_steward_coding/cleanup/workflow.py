@@ -5,7 +5,6 @@ from __future__ import annotations
 import shutil
 from collections.abc import Sequence
 from dataclasses import replace
-from functools import partial
 
 from castle_steward_coding import code, models, setup, workflows, worktree
 from castle_steward_coding.cleanup import prompts, summaries
@@ -25,17 +24,13 @@ from castle_steward_engine import (
     JobInfo,
     JobLabel,
     Turn,
-    WaitGatekeeper,
     Workflow,
 )
 
-# Only child tasks use opportunistic question review. Audit and planning keep the standard gate.
-CLEANUP_WAIT_GATEKEEPER = WaitGatekeeper(ask=partial(code.gatekeeper_turn, cleanup=True))
 CLEANUP_TASK_WORKFLOW = replace(
     workflows.CODE_AND_SHIP_WORKFLOW,
     name="cleanup-task",
     graph=workflows.build_code_and_ship_graph(stop_on_stall=True),
-    wait_gatekeeper=CLEANUP_WAIT_GATEKEEPER,
 )
 
 

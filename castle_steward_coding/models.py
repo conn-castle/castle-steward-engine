@@ -337,6 +337,7 @@ class PrAttempt(BaseModel):
     repair_readiness: PrReadiness | None = None  # Live snapshot after the gate or human decision
     context_ref: _NonEmptyStr | None = None  # Workspace-relative mirror path for merge-gate context
     verdict: MergeGateDecision | None = None  # merge_gate decision for this shipment
+    gate_response: NonBlankStr | None = None  # Author reply to merge_gate feedback
     merge: MergeResult | None = None  # merge_exact_head / verify_merge / cleanup outcome
 
     @property

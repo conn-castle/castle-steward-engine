@@ -591,6 +591,15 @@ type WaitReply = Annotated[
 ]
 
 
+def format_answer(question: Question, answer: Answer) -> str:
+    """Format one human answer against its question options."""
+    if answer.choice is not None:
+        label = next((o.label for o in question.options if o.id == answer.choice), answer.choice)
+        return f"{label}\nNote: {answer.text}" if answer.text is not None else label
+    assert answer.text is not None
+    return f"Other: {answer.text}" if question.options else answer.text
+
+
 def is_wait(value: Any) -> TypeIs[Wait]:
     """Return True iff `value` is an exact instance of a supported `Wait` variant."""
     return type(value) in _WAIT_TYPES
@@ -655,6 +664,7 @@ __all__ = [
     "WaitStatTone",
     "WaitTone",
     "WorkingTreeDiff",
+    "format_answer",
     "is_code_diff",
     "parse_wait",
 ]
