@@ -332,6 +332,8 @@ def resolve_pr_feedback(
 ) -> NodeSummary | None:
     changes = _changes(state, state.require_pr().current.live_head, show_head=not result.responses)
     if not result.responses:
+        if result.gate_response is not None:
+            return _summary("replied to merge gate", changes, body=result.gate_response)
         return _summary(changes or "no comment replies")
 
     comments = {c.id: c for c in state.pr_comments}

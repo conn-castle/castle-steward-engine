@@ -2053,3 +2053,27 @@ def test_wait_gatekeeper_revises_bypasses_code_review_and_isolates_counters(
         with pytest.raises(EngineError, match=r"Wait gatekeeper failed.*provider outage"):
             eng.run(jid)
         assert eng.inspect(jid).phase == "failed"
+
+
+def test_answered_agent_questions(tmp_path: Path) -> None:
+    seen: list[Any] = []
+    wf = _make_workflow(lambda i: seen.append(i.answered_agent_questions()), tmp_path)
+    page = {"type": "link", "url": "https://x.io", "label": "UI"}
+
+    def handler(ctx: FakeTurnContext) -> None:
+        tool = ctx.active_turn.expects_tool or ""
+        if tool == "submit_choice" and not ctx.is_continue and len(seen) == 1:
+            ctx.call_tool("request_human_input", {"questions": [{"prompt": "Keep?"}]})
+        elif tool == "submit_work" and not ctx.is_continue and len(seen) == 1:
+            ctx.call_tool("request_human_html_review", {"question": "UI?", "page": page})
+        elif tool == "submit_choice":
+            ctx.call_tool(tool, {"go": True, "note": "ok"})
+        else:
+            ctx.call_tool(tool, {"value": "v"} if tool == "submit_work" else {"summary": "ok"})
+
+    yes = {"answers": [{"choice": "yes"}]}
+    with _job(tmp_path / "st", wf, handler, {"items": ["a"], "loops": 2}) as (eng, jid, _):
+        for reply in ({"answers": [{"text": "x"}]}, {"approved": True}, yes, yes):
+            eng.reply(jid, eng.run(jid).pending_waits[0].wait_id, reply)
+        assert eng.run(jid).phase == "completed"
+    assert not seen[0] and [(a.node, a.reply.answers[0].text) for a in seen[1]] == [("decide", "x")]

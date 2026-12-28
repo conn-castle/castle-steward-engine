@@ -1557,3 +1557,29 @@ def test_confirm_blocked_merge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, 
             assert ShipState.model_validate(result.state).require_readiness().eligible is (
                 case == "manual"
             )
+
+
+def test_merge_context_questions_and_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, _, gh, inputs = ship_fixture(tmp_path, monkeypatch, 81)
+    docs: list[str] = []
+
+    def resolve(ctx: FakeTurnContext) -> dict[str, Any] | None:
+        if not ctx.is_continue:
+            q = {"questions": [{"prompt": "Q?"}]}
+            assert not ctx.call_tool("request_human_input", q).is_error
+            return None
+        return {"responses": [], "gate_response": "checked"}
+
+    al = fake_al(
+        gh=gh,
+        gates=(("request_changes", "Guard"), "merge"),
+        gate_docs=docs,
+        submit_pr_resolution=resolve,
+        submit_wait_review={"approved": True},
+    )
+    with coding_job(tmp_path, "ship", inputs, al) as (eng, jid):
+        wid = expect_wait(eng.run(jid), "resolve_pr_feedback").wait_id
+        eng.reply(jid, wid, {"answers": [{"text": "fail fast"}]})
+        assert eng.run(jid).phase == "completed" and gh.read()["state"] == "MERGED"
+    assert "## Human Instructions (from Agent Questions)\n- [resolve_pr_feedback] Q?" in docs[1]
+    assert "Answer: fail fast" in docs[1] and "  Author reply: checked" in docs[1]

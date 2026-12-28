@@ -32,7 +32,7 @@ from castle_steward_coding.state import (
     WorkflowState,
 )
 from castle_steward_coding.tools import FindingResponse
-from castle_steward_engine import Wait, waits
+from castle_steward_engine import AnsweredQuestion, Wait, waits
 
 _ENV = Environment(
     undefined=StrictUndefined,
@@ -106,6 +106,7 @@ def render_merge_gate_context(
     pr: PullRequest,
     *,
     pr_comments: Sequence[PrComment] | None = None,
+    human_questions: Sequence[AnsweredQuestion] = (),
 ) -> str:
     """Render the per-attempt Markdown context artifact read by `merge_gate`."""
     readiness = pr.current.readiness
@@ -121,6 +122,11 @@ def render_merge_gate_context(
         pr_head_sha=readiness.head_sha if readiness else pr.current.head_sha,
         readiness=readiness,
         pr_decisions=[d for d in state.pr_decisions if d.action is not PrDecisionAction.WAIT],
+        human_questions=[
+            (item.node, q.prompt, waits.format_answer(q, a))
+            for item in human_questions
+            for q, a in zip(item.wait.questions, item.reply.answers, strict=True)
+        ],
         repair_cause=format_repair_cause,
         prior_verdicts=[
             (index, prior)

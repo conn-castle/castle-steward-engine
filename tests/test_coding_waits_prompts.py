@@ -71,7 +71,7 @@ from castle_steward_coding.tools import (
     ReviewResponseSubmission,
 )
 from castle_steward_coding.workflows import coding_diff
-from castle_steward_engine import AgentSpec, Supervisor, waits
+from castle_steward_engine import AgentSpec, AnsweredQuestion, Supervisor, waits
 from castle_steward_engine.mcp_server import SessionToolHost
 from castle_steward_engine.review_bridge import ReviewBridge
 from tests.coding_fakes import (
@@ -244,6 +244,7 @@ def test_merge_prompts_isolate_retry_instructions(tmp_path: Path) -> None:
         readiness=r_fail,
         context_ref=ctx1,
         verdict=MergeGateDecision(decision="request_changes", reason="fix bug"),
+        gate_response="already covered",
         merge=MergeResult(
             status="readiness_changed", pr_number=5, head_sha=full_sha, reasons=("DIRTY",)
         ),
@@ -315,8 +316,14 @@ def test_merge_prompts_isolate_retry_instructions(tmp_path: Path) -> None:
         }
     )
     assert ctx2 in merge_gate_prompt(st2)
-    c2 = render_merge_gate_context(st2, pr2)
-    assert all(t in c2 for t in ("opus_high", "code polish", "request_changes", "fix bug"))
+    q = waits.Question(prompt="Alias?", options=(waits.Option(id="d", label="Drop"),))
+    r = waits.QuestionsReply(answers=(waits.Answer(choice="d", text="old"),))
+    aq = (AnsweredQuestion(node="implement", wait=waits.QuestionsWait(questions=(q,)), reply=r),)
+    st_n = st2.model_copy(update={"pr_decisions": []})
+    c2 = render_merge_gate_context(st_n, pr2, human_questions=aq)
+    assert "opus_high" in c2 and "code polish" in c2 and "outrank" not in c2
+    assert "## Human Instructions (from Agent Questions)\n- [implement] Alias?" in c2
+    assert "  Answer: Drop\n  Note: old" in c2 and "  Author reply: already covered" in c2
 
 
 def test_input_model_and_mcp_submission_constraints(tmp_path: Path) -> None:
@@ -504,6 +511,16 @@ def test_review_and_pr_resolution_submission_validation(tmp_path: Path) -> None:
     summary = summaries.resolve_pr_feedback(ship_st, sub)
     assert summary and summary.summary == "1 fixed · 0 deferred · 0 disagreed · diff unavailable"
     assert summary.details and "@alice **fixed**" in summary.details.body
+    g_ctx = {**pr_ctx, "required_comment_ids": [], "has_gate_feedback": True}
+    with pytest.raises(ValidationError, match="only allowed"):
+        PrResolutionSubmission.model_validate(
+            {"gate_response": "x"}, context={**g_ctx, "has_gate_feedback": False}
+        )
+    with pytest.raises(ValidationError, match="at most 500 characters"):
+        PrResolutionSubmission.model_validate({"gate_response": "x" * 501}, context=g_ctx)
+    g_sub = PrResolutionSubmission.model_validate({"gate_response": "x" * 500}, context=g_ctx)
+    g_sum = summaries.resolve_pr_feedback(ship_st, g_sub)
+    assert g_sum and g_sum.body == "x" * 500
     (wt / "app.py").write_text("dirty\n", encoding="utf-8")
     with pytest.raises(ValidationError, match="uncommitted changes"):
         PrResolutionSubmission.model_validate(fixed, context=pr_ctx)

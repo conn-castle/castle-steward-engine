@@ -94,6 +94,7 @@ class _ReviewResponseContext(LineageContext):
 class _PrResolutionContext(LineageContext):
     required_comment_ids: list[StrictStr]
     known_comment_ids: list[StrictStr]
+    has_gate_feedback: StrictBool = False
 
 
 def _validate_ctx[M: BaseModel](info: ValidationInfo, model_cls: type[M]) -> M:
@@ -264,6 +265,14 @@ class PrResolutionSubmission(BaseModel):
         default=(),
         description="Responses for listed PR comments (required IDs must be answered).",
     )
+    gate_response: NonBlankStr | None = Field(
+        default=None,
+        max_length=500,
+        description=(
+            "Short reply if you disagreed with or deferred the merge-check feedback "
+            "(max 500 chars; omit if fixed or no feedback was given)."
+        ),
+    )
 
     @model_validator(mode="after")
     def _check_resolution(self, info: ValidationInfo) -> PrResolutionSubmission:
@@ -274,6 +283,8 @@ class PrResolutionSubmission(BaseModel):
             known=ctx.known_comment_ids,
             label="PR comment",
         )
+        if self.gate_response is not None and not ctx.has_gate_feedback:
+            raise ValueError("gate_response is only allowed when merge-check feedback was given")
         ctx.verify_commit(require_new_commit=False)
         return self
 
