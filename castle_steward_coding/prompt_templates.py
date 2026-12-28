@@ -183,7 +183,7 @@ Call `check_done` before ending your turn.
 #   head      = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
 #   pr_number = 42
 SHIP_PR_UPDATE = """
-Push commit `{{ head }}` to existing PR #{{ pr_number }}. Do not open a new pull request; ensure PR #{{ pr_number }} is open and non-draft.
+Push commit `{{ head }}` to existing PR #{{ pr_number }}. Do not open a new pull request; ensure PR #{{ pr_number }} is open and non-draft. If the new commits change or remove behavior described in the PR title or body, update the PR title and description (`gh pr edit`) so they accurately reflect `{{ head }}`.
 
 Push `{{ head }}` as-is with a clean working tree. Do not edit, create, or delete any files in the repository or change `HEAD`. Do not post GitHub PR comments.
 

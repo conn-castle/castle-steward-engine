@@ -362,18 +362,17 @@ def test_pr_feedback_direct_ship_and_bounded_fix_decision(
         w1 = expect_wait(st, "ask_pr_decision")
         assert len(cast(dict[str, Any], st.state)["revisions"]) == 2
         reply_choice(eng, jid, w1, "fix", "add boundary guard")
-        w2 = expect_wait(eng.run(jid), "ask_pr_decision")
-        assert len(docs) == 3
-        reply_choice(eng, jid, w2, "fix")
         st3 = eng.run(jid)
         data = cast(dict[str, Any], st3.state)
+        assert len(docs) == 4
         assert st3.phase == "completed" and len(data["revisions"]) == 4
         assert data["revisions"][0]["base_sha"] == initial_baseline
         assert (
             data["pr"]["attempts"][-1]["merge"]["status"] == "merged"
             and len(data["pr"]["attempts"]) == 4
         )
-        assert [d["action"] for d in data["pr_decisions"]] == ["fix", "fix"]
+        assert [d["action"] for d in data["pr_decisions"]] == ["fix"]
+        assert data["retries"]["auto_resolutions"] == 1
         assert (
             sorted({r["revision"] for r in data["code_reviews"]}) == [0]
             and len(data["code_reviews"]) == 2
@@ -851,7 +850,7 @@ def test_reply_only_escalation_expires_fix_note_and_skips_ship(
 
     al = fake_al(
         gh=gh_esc,
-        gates=("escalate", "request_changes", "merge"),
+        gates=("escalate", "escalate", "merge"),
         submit_pr_resolution=_on_reply_esc_resolve,
     )
     with coding_job(tmp_path, "ship", ship_esc, al) as (eng, jid):
@@ -969,7 +968,7 @@ def test_pending_timeout_and_new_comment_voids_certification(
         assert isinstance(wp.wait, waits.QuestionsWait) and not gate_ctxs
         assert [o.id for o in wp.wait.questions[0].options] == ["wait", "fix", "stop"]
         assert wp.wait.questions[0].options[0].label == "Recheck PR status"
-        assert wp.wait.questions[0].options[1].label == "Send back to the coding agent (1 turn)"
+        assert wp.wait.questions[0].options[1].label == "Send back to the coding agent"
         assert wp.wait.context and "merge gate" in wp.wait.context
         gh.update(pending_views=0)
         reply_choice(eng, jid, wp, "wait")
