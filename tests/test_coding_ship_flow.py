@@ -54,6 +54,7 @@ from castle_steward_engine.testing import FakeAgentLayer, FakeTurnContext, FakeT
 from tests._fake_gh_cli import gh_comment, gh_tcomment
 from tests.coding_fakes import (
     AGENTS_WITH_SKILLS,
+    AGENTS_WITHOUT_SKILLS,
     ASSESS_LOW,
     RETRO_PAYLOAD,
     FakeGh,
@@ -508,21 +509,16 @@ def test_ship_resumes_after_opening_pr(tmp_path: Path, monkeypatch: pytest.Monke
         tmp_path,
         monkeypatch,
         33,
-        config={"allow_unattended_merge": False},
+        config={"allow_unattended_merge": False, "allowed_skills": {"reviewer": None}},
         no_pr=True,
         checks=_CI_OK,
     )
 
     p = AgentProfiles()
-    no_simp = QuotaSnapshot(
-        # Keep Neon xhigh on pace as coder so Opus and Muse can both review.
-        by_agent={p.neon_xhigh.agent: QuotaReading(pace_ratio=0.5)},
-        by_model={
-            s.agent: {str(s.model): QuotaReading(blocked=True)}
-            for s in (p.fable_high, p.astra_high, p.neon_high)
-        },
-    )
-    al = fake_al(gh=gh, quota=no_simp)
+    # Only Claude can run scoped coder skills, and its simplifier is blocked.
+    available = AGENTS_WITHOUT_SKILLS | {"claude": AGENTS_WITH_SKILLS["claude"]}
+    quota = QuotaSnapshot(by_model={"claude": {"fable": QuotaReading(blocked=True)}})
+    al = fake_al(gh=gh, quota=quota, available_agents=available)
     inputs.update(difficulty="high", orchestrator=p.opus_high.model_dump())
     with coding_job(tmp_path, "ship", inputs, al) as (eng, jid):
         pw = expect_wait(eng.run(jid), "ask_pr_decision", escalation=False)

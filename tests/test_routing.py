@@ -7,6 +7,7 @@ import random
 import pytest
 from pydantic import ValidationError
 
+from castle_steward_coding import ShipInput, ShipState
 from castle_steward_coding.routing import (
     AgentProfiles,
     Assignment,
@@ -99,17 +100,17 @@ def test_standard_coder_limits_and_fallbacks(difficulty: Difficulty) -> None:
 
 def test_high_difficulty_coder_limits_and_fallbacks() -> None:
     policy = RoutingPolicy()
-    for opus, neon, astra, expected in (
+    for opus, astra, neon, expected in (
         (1.0, 0.3, 0.2, "opus_xhigh"),
-        (1.01, 1.0, 0.2, "neon_xhigh"),
-        (1.01, 1.01, 1.2, "astra_high"),
-        (1.01, 1.2, 1.21, "opus_xhigh"),
-        (1.3, 1.1, 1.21, "neon_xhigh"),
-        (None, 1.0, 0.3, "neon_xhigh"),
-        (None, None, 1.21, "astra_high"),
+        (1.01, 1.2, 0.2, "astra_high"),
+        (1.01, 1.21, 1.0, "neon_high"),
+        (1.01, 1.21, 1.2, "opus_xhigh"),
+        (1.3, 1.21, 1.1, "neon_high"),
+        (None, 0.3, 1.0, "astra_high"),
+        (None, 1.21, None, "astra_high"),
     ):
         quota = _quota(
-            {"claude": (False, opus), "antigravity": (False, neon), "codex": (False, astra)}
+            {"claude": (False, opus), "codex": (False, astra), "antigravity": (False, neon)}
         )
         assert select_coder(
             difficulty="high", policy=policy, available=_available(), quota=quota
@@ -122,10 +123,9 @@ def test_coder_fallback_skips_unusable_agents(difficulty: Difficulty) -> None:
     available = _available(no_mcp=("codex",))
     for pace in (1.4, None):
         quota = _quota({"claude": (True, 1.1), "antigravity": (False, pace)})
-        expected = "neon_xhigh" if difficulty == "high" else "neon_high"
         assert select_coder(
             difficulty=difficulty, policy=policy, available=available, quota=quota
-        ) == policy.profiles.entry(expected)
+        ) == policy.profiles.entry("neon_high")
     with pytest.raises(ValueError, match="No usable coder"):
         select_coder(
             difficulty=difficulty,
@@ -139,14 +139,11 @@ def test_high_difficulty_model_blocks_preserve_available_reviewers() -> None:
     for quota, coder, reviewers in (
         (
             _quota(models={"claude": {"opus": (True, 0.1)}}, agents={"antigravity": (False, 0.8)}),
-            "neon_xhigh",
+            "neon_high",
             ["astra_medium", "muse"],
         ),
         (
-            _quota(
-                {"claude": (True, None)},
-                models={"antigravity": {"gemini-4-neon-xhigh": (True, None)}},
-            ),
+            _quota({"claude": (True, None), "codex": (False, 0.8), "antigravity": (False, 0.5)}),
             "astra_high",
             ["neon_high", "muse"],
         ),
@@ -314,9 +311,11 @@ def test_routing_policy_validation() -> None:
                 gate: 0.4,
                 "medium_codex_max_ratio": 1.2,
                 "profiles": {
-                    "hydrogen_xhigh": {"agent": "antigravity", "model": "gemini-4-hydrogen-xhigh"}
+                    "hydrogen_xhigh": {"agent": "antigravity", "model": "gemini-4-hydrogen-xhigh"},
+                    "neon_xhigh": {"agent": "antigravity", "model": "gemini-4-neon-xhigh"},
                 },
-            }
+            },
+            context={"stored": True},
         )
         assert saved.model_dump() == RoutingPolicy().model_dump()
     with pytest.raises(ValidationError):
@@ -327,18 +326,30 @@ def test_routing_policy_validation() -> None:
         AgentProfiles().entry("unknown_profile")
 
 
+def test_retired_profile_only_loads_from_saved_jobs() -> None:
+    config = {"routing": {"profiles": {"neon_xhigh": {"agent": "antigravity"}}}}
+    request = {"checkout": "/repo", "difficulty": "high", "config": config}
+    with pytest.raises(ValidationError, match="neon_xhigh"):
+        ShipInput.model_validate(request)
+    setup = {"config": config, "orchestrator": {"agent": "claude"}}
+    saved = ShipState.model_validate({"input": request, "setup": setup})
+    assert saved.require_setup().config.routing == RoutingPolicy()
+
+
 def test_automatic_assignment_skips_unpriced_models() -> None:
     available = _available()
-    available["antigravity"] = priced_agent(
-        agent="antigravity",
-        pricing=AgentPricing(kind="estimated_api_equivalent", models=("gemini-4-neon-high",)),
+    available["claude"] = priced_agent(
+        agent="claude",
+        pricing=AgentPricing(kind="estimated_api_equivalent", models=("fable", "opus")),
     )
-    policy = RoutingPolicy()
+    policy = RoutingPolicy(
+        profiles=AgentProfiles(opus_xhigh=AgentSpec(agent="claude", model="unpriced"))
+    )
     team = assign_agents(
         difficulty="high",
         policy=policy,
         available=available,
-        quota=_quota({"antigravity": (False, 0.2), "codex": (False, 0.3)}),
+        quota=_quota({"claude": (False, 0.2), "codex": (False, 0.3)}),
     )
     assert team.coder_profile == "astra_high"
     assert "neon_high" in {r.profile for r in team.reviewers}
@@ -448,14 +459,14 @@ def test_simplifier_selection_cross_family_and_usage_rate() -> None:
         quota=_quota({"claude": (False, 0.3), "codex": (False, 0.8)}),
     ) == ("fable_high", p.fable_high)
     assert select_simplifier(
-        coder=p.neon_xhigh,
+        coder=p.neon_high,
         policy=policy,
         available=elig,
         quota=_quota({"claude": (False, 0.7), "codex": (False, 0.2)}),
     ) == ("astra_high", p.astra_high)
 
     # neon_high is the last resort, even when it has the lowest usage or matches the coder's family.
-    for coder in (p.opus_high, p.astra_medium, p.neon_xhigh):
+    for coder in (p.opus_high, p.astra_medium, p.neon_high):
         for expected, blocked in (
             ("astra_high", ["claude"]),
             ("fable_high", ["codex"]),
@@ -570,7 +581,7 @@ def test_orchestrator_and_gatekeeper_routing_use_only_astra_high_and_neon_high()
     # Gatekeeper prefers cross-family of (astra_high, neon_high), falls back, and fails loudly.
     avail = {name: priced_agent(agent=name, session_skills=True) for name in avail}
     codex_caller = policy.profiles.astra_high
-    neon_caller = policy.profiles.neon_xhigh
+    neon_caller = policy.profiles.neon_high
     claude_caller = policy.profiles.fable_high
     assert (
         select_gatekeeper(caller=codex_caller, policy=policy, available=avail, quota=_quota())[0]

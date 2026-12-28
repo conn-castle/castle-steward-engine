@@ -170,6 +170,11 @@ class RunSetup(BaseModel):
     config: CodingConfig
     orchestrator: AgentSpec  # Resolved agent for coordinate, human follow-up triage, and merge_gate
 
+    @field_validator("config", mode="before")
+    @classmethod
+    def _load_config(cls, value: object) -> CodingConfig:
+        return CodingConfig.model_validate(value, context={"stored": True})
+
 
 class Finding(BaseModel):
     """Code review finding with a stable, deterministic identifier."""
