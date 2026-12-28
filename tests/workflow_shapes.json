@@ -44,7 +44,7 @@
       "triage_human_follow_up",
       "verify_merge"
     ],
-    "state_schema_sha256": "8e9c47889c0c8a0b"
+    "state_schema_sha256": "5097aecb4dd77d65"
   },
   "code": {
     "input_schema_sha256": "fe714826d7e65ce1",
@@ -108,7 +108,7 @@
       "triage_human_follow_up",
       "verify_merge"
     ],
-    "state_schema_sha256": "8e9c47889c0c8a0b"
+    "state_schema_sha256": "5097aecb4dd77d65"
   },
   "ship": {
     "input_schema_sha256": "de6c4f2cc48c2557",
@@ -129,7 +129,7 @@
       "ship_pr",
       "verify_merge"
     ],
-    "state_schema_sha256": "49cd0d95cb64b1e9"
+    "state_schema_sha256": "15f82800f868fb06"
   },
   "single-agent-code": {
     "input_schema_sha256": "cc3eb9821e8eaf0f",

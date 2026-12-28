@@ -10,6 +10,7 @@ import type {
 } from "../types";
 import type { RunEvent, DeviceInfo, QuestionDraft, WaitDraft } from "../view-types";
 import { BreakableText, Markdown } from "./Markdown";
+import { Modal } from "./Modals";
 import { ExtLinkIcon, hasDecisionDetails, OptionContent, RefItem, RefList, WaitPill } from "./Shared";
 
 const EMPTY_QUESTION_DRAFT: QuestionDraft = { mode: null, choice: "", text: "" };
@@ -87,12 +88,15 @@ export function WaitDock({
     Record<string, { primary?: string; alternate?: string }>
   >({});
   const [headerClipped, setHeaderClipped] = useState(false);
+  const [confirmingWaitKey, setConfirmingWaitKey] = useState<string | null>(null);
+  const cancelConfirmRef = useRef<HTMLButtonElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const subjectTextRef = useRef<HTMLSpanElement>(null);
   const metaRef = useRef<HTMLDivElement>(null);
   const activeWaitKeyRef = useRef<string>("");
   const summaryInputId = useId();
   const questionsFormId = useId();
+  const confirmTitleId = useId();
   const activeForMeasure = waits.length > 0 ? waits.find((w) => w.wait_id === selectedWaitId) || waits[0] : null;
   const waitIdentity = activeForMeasure
     ? `${device.id}:${job.job_id}:${activeForMeasure.wait_id}`
@@ -203,6 +207,20 @@ export function WaitDock({
     onUpdateDraft(active.wait_id, { answers: next });
   };
 
+  const confirmations =
+    w.type === "questions"
+      ? w.questions.flatMap((q, idx) => {
+          const choice = evaluations[idx].answer?.choice;
+          return (q.options ?? []).filter((o) => o.id === choice && o.confirm);
+        })
+      : [];
+
+  const submitAnswers = () => {
+    setConfirmingWaitKey(null);
+    const answers = evaluations.map((item) => item.answer!) as [Answer, ...Answer[]];
+    void onSubmitReply(active.wait_id, { type: "questions", answers });
+  };
+
   const handleSubmitQuestions = (e: React.FormEvent) => {
     e.preventDefault();
     if (w.type !== "questions") return;
@@ -212,8 +230,8 @@ export function WaitDock({
       onSetDockError(w.questions.length > 1 ? `Question ${invalidIdx + 1}: ${msg}` : msg);
       return;
     }
-    const answers = evaluations.map((item) => item.answer!) as [Answer, ...Answer[]];
-    void onSubmitReply(active.wait_id, { type: "questions", answers });
+    if (confirmations.length > 0) setConfirmingWaitKey(waitKey);
+    else submitAnswers();
   };
 
   const handleOpenReview = (alternate: boolean) => {
@@ -622,6 +640,40 @@ export function WaitDock({
           {dockError}
         </div>
       </div>
+
+      {confirmingWaitKey === waitKey && confirmations.length > 0 && (
+        <Modal
+          titleId={confirmTitleId}
+          initialFocus={cancelConfirmRef}
+          onClose={() => setConfirmingWaitKey(null)}
+        >
+          <h3 id={confirmTitleId}>Confirm your reply</h3>
+          {confirmations.map((o, idx) => (
+            <div key={idx} className="modal-confirm">
+              <strong>{o.label}</strong>
+              <Markdown text={o.confirm!} />
+            </div>
+          ))}
+          <div className="modal-foot">
+            <button
+              ref={cancelConfirmRef}
+              type="button"
+              className="secondary"
+              onClick={() => setConfirmingWaitKey(null)}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="primary danger-fill"
+              disabled={submittingWait}
+              onClick={submitAnswers}
+            >
+              Confirm
+            </button>
+          </div>
+        </Modal>
+      )}
     </section>
   );
 }

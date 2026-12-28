@@ -226,6 +226,10 @@ class RepoMergeMethods(_WireModel):
     rebaseMergeAllowed: StrictBool
 
 
+class RepoPermission(_WireModel):
+    viewerPermission: str | None = None
+
+
 class CompareCommitInner(_WireModel):
     message: str | None = None
 
@@ -256,7 +260,6 @@ class CheckSuitesPage(_WireModel):
 
 _PR_VIEW_FIELDS = ",".join(PrView.model_fields)
 _REQUIRED_CHECK_FIELDS = ",".join(RequiredCheck.model_fields)
-_REPO_MERGE_FIELDS = ",".join(RepoMergeMethods.model_fields)
 _PR_LIST_ADAPTER = TypeAdapter(tuple[PrView, ...])
 _REQUIRED_CHECKS_ADAPTER = TypeAdapter(tuple[RequiredCheck, ...])
 _GRAPHQL_PAGES_ADAPTER = TypeAdapter(tuple[GraphQlPage, ...])
@@ -478,16 +481,31 @@ def post_comment_once(
     ).id
 
 
-def view_repo_merge_methods(checkout: Path) -> RepoMergeMethods:
-    args = ("repo", "view", "--json", _REPO_MERGE_FIELDS)
+def _view_repo[M: _WireModel](checkout: Path, model: type[M]) -> M:
+    args = ("repo", "view", "--json", ",".join(model.model_fields))
     return _parse_json(
         _run_gh(checkout, *args).stdout,
-        RepoMergeMethods.model_validate_json,
+        model.model_validate_json,
         f"gh {' '.join(args)} in {checkout}",
     )
 
 
-def merge_pr_once(checkout: Path, pr_number: int, *, method: str, head_sha: str) -> str | None:
+def view_repo_merge_methods(checkout: Path) -> RepoMergeMethods:
+    return _view_repo(checkout, RepoMergeMethods)
+
+
+def viewer_is_admin(checkout: Path) -> bool:
+    """Return whether the `gh` user administers the repository; warn and deny if unavailable."""
+    try:
+        return _view_repo(checkout, RepoPermission).viewerPermission == "ADMIN"
+    except GitHubError as exc:
+        logger.warning("Could not check repository admin permission: %s", exc)
+        return False
+
+
+def merge_pr_once(
+    checkout: Path, pr_number: int, *, method: str, head_sha: str, admin: bool = False
+) -> str | None:
     """Attempt one exact-head merge and return any non-transient rejection detail."""
     proc = run_once(
         checkout,
@@ -495,6 +513,7 @@ def merge_pr_once(checkout: Path, pr_number: int, *, method: str, head_sha: str)
         "pr",
         "merge",
         str(pr_number),
+        *(("--admin",) if admin else ()),
         f"--{method}",
         "--match-head-commit",
         head_sha,

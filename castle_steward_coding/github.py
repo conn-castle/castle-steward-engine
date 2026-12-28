@@ -46,6 +46,10 @@ class BranchUpdateRejected(GitHubError):
     """GitHub refused an update and the branch still needs it."""
 
 
+class MergeRejected(GitHubError):
+    """GitHub refused to merge a PR that still met the requested conditions."""
+
+
 class MergeInProgressError(GitHubError):
     """GitHub refused a merge because it is still processing an earlier one."""
 
@@ -114,10 +118,26 @@ class PrReadiness(BaseModel):
     reasons: tuple[str, ...] = ()
     checks: tuple[PrCheck, ...] = ()
     blockers: tuple[str, ...] = ()
+    # Unmet requirements an admin merge would skip. None if an admin cannot merge this PR either:
+    # it is closed, a draft, conflicting, or at another commit.
+    admin_bypass: tuple[str, ...] | None = None
+    viewer_is_admin: bool = False  # Set by `with_admin_permission`; False when unknown
 
     @property
     def eligible(self) -> bool:
         return self.ready or self.needs_update
+
+    @property
+    def can_admin_merge(self) -> bool:
+        return self.viewer_is_admin and bool(self.admin_bypass) and not self.eligible
+
+    def allows_merge_of(self, live: PrReadiness, *, admin: bool) -> bool:
+        """An admin merge may skip only the requirements this snapshot listed."""
+        if not admin:
+            return live.ready
+        return live.admin_bypass is not None and set(live.admin_bypass).issubset(
+            self.admin_bypass or ()
+        )
 
     @property
     def check_results(self) -> tuple[PrCheck, ...]:
@@ -616,6 +636,22 @@ def _collect_check_and_merge_blockers(
             blockers.append(msg)
 
 
+def _admin_bypass(
+    review_blockers: Sequence[str], checks: Sequence[PrCheck], merge_state: str, base: str
+) -> tuple[str, ...]:
+    """Name every unmet requirement GitHub reports, so a human approves exactly what is skipped."""
+    unmet = list(review_blockers)
+    for status, problem in (("failed", "failed"), ("pending", "has not finished")):
+        unmet += [
+            f"Check `{c.name}` {problem}" for c in checks if c.required and c.status == status
+        ]
+    if merge_state == "BLOCKED":
+        unmet.append("Branch protection (GitHub reports `BLOCKED` without naming every rule)")
+    elif merge_state == "BEHIND":
+        unmet.append(f"Up-to-date branch: the PR is behind `{base}`")
+    return tuple(dict.fromkeys(unmet))
+
+
 def _eval_readiness(
     pr: github_client.PrView,
     head: str,
@@ -642,6 +678,10 @@ def _eval_readiness(
         blockers.append("Changes requested by reviewers")
     elif pr.reviewDecision == "REVIEW_REQUIRED":
         blockers.append("Review approval required")
+    review_blockers = tuple(blockers)
+    admin_mergeable = not (
+        terminal_pr_issue or pr.mergeable == "CONFLICTING" or merge_state == "DIRTY"
+    )
     if pr.mergeable == "CONFLICTING":
         blockers.append("Merge conflicts must be resolved")
     elif pr.mergeable == "UNKNOWN":
@@ -678,6 +718,11 @@ def _eval_readiness(
         reasons=reasons,
         checks=tuple(checks),
         blockers=tuple(blockers),
+        admin_bypass=(
+            _admin_bypass(review_blockers, checks, merge_state, pr.baseRefName)
+            if admin_mergeable
+            else None
+        ),
     )
 
 
@@ -816,6 +861,14 @@ def _poll_readiness(
         _is_idle_pending_status(view, readiness) and not silent_apps,
         bool(silent_apps),
     )
+
+
+def with_admin_permission(checkout: Path, readiness: PrReadiness) -> PrReadiness:
+    """Record whether the viewer is an admin, asking GitHub only when it affects the options."""
+    if readiness.eligible or not readiness.admin_bypass:
+        return readiness
+    is_admin = github_client.viewer_is_admin(checkout)
+    return readiness.model_copy(update={"viewer_is_admin": is_admin})
 
 
 def pr_readiness(
@@ -1134,8 +1187,12 @@ def merge_pr_exact_head(
     merge_method: MergeMethodPreference = "auto",
     expected_comment_keys: frozenset[tuple[str, str]],
     excluded_reply_ids: Mapping[PrCommentKind, Collection[int]],
+    admin: bool = False,
 ) -> MergeOutcome:
-    """Return the merge, the blocking readiness snapshot, or changed feedback."""
+    """Return the merge, the blocking readiness snapshot, or changed feedback.
+
+    `admin` skips only the unmet requirements that `expected` lists.
+    """
     pr, head = expected.pr_number, expected.head_sha
 
     def check_inputs() -> MergeOutcome | None:
@@ -1143,11 +1200,12 @@ def merge_pr_exact_head(
         if isinstance(live, MergeResult):
             return live
         # A merge and an automatic branch update both require unchanged feedback.
-        if live.eligible:
+        allowed = expected.allows_merge_of(live, admin=admin)
+        if live.eligible or allowed:
             comments = fetch_pr_comments(checkout, pr, excluded_reply_ids=excluded_reply_ids)
             if not expected_comment_keys.issuperset(feedback_keys(comments)):
                 return comments
-        return None if live.ready else live
+        return None if allowed else live
 
     if (result := check_inputs()) is not None:
         return result
@@ -1157,11 +1215,14 @@ def merge_pr_exact_head(
         _require_local_head(checkout, expected)
         # The head guard alone cannot detect a retarget during feedback or method lookup.
         live = merge_readiness(checkout, expected)
-        if isinstance(live, MergeResult) or not live.ready:
+        if isinstance(live, MergeResult) or not expected.allows_merge_of(live, admin=admin):
             return live
-        detail = github_client.merge_pr_once(checkout, pr, method=resolved_method, head_sha=head)
+        detail = github_client.merge_pr_once(
+            checkout, pr, method=resolved_method, head_sha=head, admin=admin
+        )
         if detail is not None:
-            failure = MergeInProgressError if _MERGE_IN_PROGRESS_MESSAGE in detail else GitHubError
+            locked = _MERGE_IN_PROGRESS_MESSAGE in detail
+            failure = MergeInProgressError if locked else MergeRejected
             rejection = failure(f"gh pr merge #{pr} failed in {checkout}: {detail}")
             # A concurrent change can explain the rejection. An unsuccessful lookup
             # leaves the rejection in effect, even if the lookup failed transiently.

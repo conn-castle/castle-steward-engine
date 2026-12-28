@@ -1,6 +1,8 @@
-import { type ReactNode, useEffect, useId, useRef, useState } from "react";
+import { type ReactNode, type RefObject, useEffect, useId, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { fetchDiscoverPeers } from "../api";
 import { jobTitle, shortId } from "../format";
+import { useScrollLock } from "../hooks/useResponsiveShell";
 import type { DiscoveredPeer } from "../types";
 import type { DeviceInfo, ModalState } from "../view-types";
 import { Markdown } from "./Markdown";
@@ -12,60 +14,32 @@ function isMarkdownFilename(name: string): boolean {
   return /\.(md|markdown)$/i.test(name.trim());
 }
 
-export function ModalHost({
-  modal,
-  devices,
-  modalError,
-  submittingModal,
-  updateBanner,
+/** Page overlay that traps focus, closes on Escape or a backdrop click, and restores focus. */
+export function Modal({
+  titleId,
+  wide = false,
+  initialFocus,
   onClose,
-  onEditDevice,
-  onAddDevice,
-  onRemoveDevice,
-  onConfirmAbandon,
+  children,
 }: {
-  modal: ModalState | null;
-  devices: DeviceInfo[];
-  modalError: string;
-  submittingModal: boolean;
-  updateBanner: ReactNode;
+  titleId: string;
+  wide?: boolean;
+  initialFocus?: RefObject<HTMLElement | null>;
   onClose: () => void;
-  onEditDevice: (name: string, url: string) => void;
-  onAddDevice: (name: string, url: string) => Promise<void>;
-  onRemoveDevice: (deviceId: string) => Promise<void>;
-  onConfirmAbandon: (deviceId: string, jobId: string) => Promise<void>;
+  children: ReactNode;
 }) {
-  const [peers, setPeers] = useState<DiscoveredPeer[] | null>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
-  const cancelBtnRef = useRef<HTMLButtonElement>(null);
-  const deviceNameRef = useRef<HTMLInputElement>(null);
-  const artifactBodyRef = useRef<HTMLDivElement | null>(null);
-  const titleId = useId();
-  const deviceNameId = useId();
-  const deviceUrlId = useId();
-
-  const isManageDevices = modal?.kind === "manage_devices";
-  const modalKind = modal?.kind || null;
-  const deviceIdsKey = devices.map((d) => d.id).join(",");
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  useScrollLock(true);
 
   useEffect(() => {
-    if (!modalKind) return;
     const prev = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const dialog = dialogRef.current;
-    if (dialog) {
-      if (modalKind === "abandon" && cancelBtnRef.current) {
-        cancelBtnRef.current.focus();
-      } else if (modalKind === "manage_devices" && deviceNameRef.current) {
-        deviceNameRef.current.focus();
-      } else if (modalKind === "view_artifact" && artifactBodyRef.current) {
-        artifactBodyRef.current.focus();
-      } else {
-        const focusables = dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR);
-        if (focusables.length > 0) focusables[0].focus();
-        else dialog.focus();
-      }
-    }
+    const firstFocusable = dialog?.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
+    (initialFocus?.current ?? firstFocusable ?? dialog)?.focus();
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onCloseRef.current();
       if (e.key !== "Tab" || !dialogRef.current) return;
       const focusables = Array.from(
         dialogRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
@@ -111,7 +85,63 @@ export function ModalHost({
         }
       }
     };
-  }, [modalKind]);
+  }, []);
+
+  return createPortal(
+    <div
+      className="modal-bg open"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div
+        ref={dialogRef}
+        className={`modal ${wide ? "wide" : ""}`}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        tabIndex={-1}
+      >
+        {children}
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+export function ModalHost({
+  modal,
+  devices,
+  modalError,
+  submittingModal,
+  updateBanner,
+  onClose,
+  onEditDevice,
+  onAddDevice,
+  onRemoveDevice,
+  onConfirmAbandon,
+}: {
+  modal: ModalState | null;
+  devices: DeviceInfo[];
+  modalError: string;
+  submittingModal: boolean;
+  updateBanner: ReactNode;
+  onClose: () => void;
+  onEditDevice: (name: string, url: string) => void;
+  onAddDevice: (name: string, url: string) => Promise<void>;
+  onRemoveDevice: (deviceId: string) => Promise<void>;
+  onConfirmAbandon: (deviceId: string, jobId: string) => Promise<void>;
+}) {
+  const [peers, setPeers] = useState<DiscoveredPeer[] | null>(null);
+  const cancelBtnRef = useRef<HTMLButtonElement>(null);
+  const deviceNameRef = useRef<HTMLInputElement>(null);
+  const artifactBodyRef = useRef<HTMLDivElement | null>(null);
+  const titleId = useId();
+  const deviceNameId = useId();
+  const deviceUrlId = useId();
+
+  const isManageDevices = modal?.kind === "manage_devices";
+  const deviceIdsKey = devices.map((d) => d.id).join(",");
 
   useEffect(() => {
     if (!isManageDevices) {
@@ -132,207 +162,203 @@ export function ModalHost({
   }, [isManageDevices, deviceIdsKey]);
 
   if (!modal) return null;
-  const isWide = modal.kind === "view_artifact";
+  const initialFocus = {
+    abandon: cancelBtnRef,
+    manage_devices: deviceNameRef,
+    view_artifact: artifactBodyRef,
+  }[modal.kind];
 
   return (
-    <div
-      className="modal-bg open"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
+    <Modal
+      key={modal.kind}
+      titleId={titleId}
+      wide={modal.kind === "view_artifact"}
+      initialFocus={initialFocus}
+      onClose={onClose}
     >
-      <div
-        ref={dialogRef}
-        className={`modal ${isWide ? "wide" : ""}`}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={titleId}
-        tabIndex={-1}
-      >
-        {updateBanner}
-        {modal.kind === "view_artifact" && (
-          <>
-            <h3 id={titleId}>{modal.label || modal.name}</h3>
-            <div className="file-modal-path">{modal.name}</div>
-            <div
-              ref={artifactBodyRef}
-              className={`file-modal-body ${!modal.loading && isMarkdownFilename(modal.name) ? "file-modal-markdown" : ""}`.trim()}
-              role="region"
-              aria-label="Artifact content"
-              tabIndex={0}
-            >
-              {modal.loading ? (
-                <pre className="file-modal-pre">Loading...</pre>
-              ) : isMarkdownFilename(modal.name) ? (
-                <Markdown text={modal.content} />
-              ) : (
-                <pre className="file-modal-pre">{modal.content}</pre>
-              )}
-            </div>
-            <div className="modal-foot">
-              <button type="button" className="secondary" onClick={onClose}>
-                Close
-              </button>
-            </div>
-          </>
-        )}
+      {updateBanner}
+      {modal.kind === "view_artifact" && (
+        <>
+          <h3 id={titleId}>{modal.label || modal.name}</h3>
+          <div className="file-modal-path">{modal.name}</div>
+          <div
+            ref={artifactBodyRef}
+            className={`file-modal-body ${!modal.loading && isMarkdownFilename(modal.name) ? "file-modal-markdown" : ""}`.trim()}
+            role="region"
+            aria-label="Artifact content"
+            tabIndex={0}
+          >
+            {modal.loading ? (
+              <pre className="file-modal-pre">Loading...</pre>
+            ) : isMarkdownFilename(modal.name) ? (
+              <Markdown text={modal.content} />
+            ) : (
+              <pre className="file-modal-pre">{modal.content}</pre>
+            )}
+          </div>
+          <div className="modal-foot">
+            <button type="button" className="secondary" onClick={onClose}>
+              Close
+            </button>
+          </div>
+        </>
+      )}
 
-        {modal.kind === "abandon" && (
-          <>
-            <h3 id={titleId}>Abandon job?</h3>
-            <p>
-              This requests terminal abandonment for <strong>{jobTitle(modal.job)}</strong> (
-              {shortId(modal.job.job_id)}). Active turns will be cancelled and the job cannot be
-              resumed.
-            </p>
+      {modal.kind === "abandon" && (
+        <>
+          <h3 id={titleId}>Abandon job?</h3>
+          <p>
+            This requests terminal abandonment for <strong>{jobTitle(modal.job)}</strong> (
+            {shortId(modal.job.job_id)}). Active turns will be cancelled and the job cannot be
+            resumed.
+          </p>
+          <div className="dock-error" role="alert">
+            {modalError}
+          </div>
+          <div className="modal-foot">
+            <button ref={cancelBtnRef} type="button" className="secondary" onClick={onClose}>
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="primary danger-fill"
+              disabled={submittingModal}
+              onClick={() => void onConfirmAbandon(modal.deviceId, modal.job.job_id)}
+            >
+              Abandon Job
+            </button>
+          </div>
+        </>
+      )}
+
+      {modal.kind === "manage_devices" && (
+        <>
+          <h3 id={titleId}>Manage Devices</h3>
+          <p>
+            Stream jobs directly from multiple <code>stew-engine serve</code> hosts over Tailscale
+            HTTPS.
+          </p>
+          <div className="rail-section-title" style={{ padding: "0 0 6px" }}>
+            Connected Devices
+          </div>
+          <div className="manage-dev-list">
+            {devices.map((dev) => {
+              const dotClass =
+                dev.status === "live"
+                  ? "live"
+                  : dev.status === "offline"
+                    ? "offline"
+                    : "reconnecting";
+              return (
+                <div key={dev.id} className="manage-dev-row">
+                  <div className="manage-dev-info">
+                    <span className="manage-dev-name">
+                      <span className={`dev-dot ${dotClass}`} />
+                      {dev.name}
+                    </span>
+                    <span className="manage-dev-url">
+                      {dev.isLocal ? window.location.origin : dev.baseUrl} · {dev.status}
+                    </span>
+                  </div>
+                  {dev.isLocal ? (
+                    <span className="manage-dev-badge">This host</span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="text-btn danger"
+                      aria-label={`Remove ${dev.name}`}
+                      disabled={submittingModal}
+                      onClick={() => void onRemoveDevice(dev.id)}
+                    >
+                      Remove
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+          <div className="discover-list">
+            {peers === null ? (
+              <span className="sys-note">Checking Tailscale peers...</span>
+            ) : peers.length > 0 ? (
+              <>
+                <div className="rail-section-title" style={{ padding: "0 0 4px" }}>
+                  Tailscale Peers (1-tap add)
+                </div>
+                {peers.map((p) => (
+                  <button
+                    key={p.url}
+                    type="button"
+                    className="discover-btn"
+                    disabled={submittingModal}
+                    onClick={() => void onAddDevice(p.name, p.url)}
+                  >
+                    <span className="nav-label">
+                      <span className={`dev-dot ${p.online ? "live" : "offline"}`} />
+                      <strong>{p.name}</strong>
+                    </span>
+                    <span className="discover-url">{p.url}</span>
+                  </button>
+                ))}
+              </>
+            ) : null}
+          </div>
+          <div className="rail-section-title" style={{ padding: "0 0 6px" }}>
+            Add Device
+          </div>
+          <form
+            className="wait-form-col"
+            onSubmit={(e) => {
+              e.preventDefault();
+              const name = modal.name.trim();
+              const url = modal.url.trim();
+              if (!name || !url) return;
+              void onAddDevice(name, url);
+            }}
+          >
+            <div className="field-group">
+              <label className="field-label" htmlFor={deviceNameId}>
+                Display name
+              </label>
+              <input
+                ref={deviceNameRef}
+                id={deviceNameId}
+                type="text"
+                placeholder="Display name (e.g. MacBook)"
+                autoComplete="off"
+                required
+                value={modal.name}
+                onChange={(e) => onEditDevice(e.target.value, modal.url)}
+              />
+            </div>
+            <div className="field-group">
+              <label className="field-label" htmlFor={deviceUrlId}>
+                Origin URL
+              </label>
+              <input
+                id={deviceUrlId}
+                type="text"
+                placeholder="Origin URL (e.g. https://laptop.example.ts.net)"
+                autoComplete="off"
+                required
+                value={modal.url}
+                onChange={(e) => onEditDevice(modal.name, e.target.value)}
+              />
+            </div>
             <div className="dock-error" role="alert">
               {modalError}
             </div>
             <div className="modal-foot">
-              <button ref={cancelBtnRef} type="button" className="secondary" onClick={onClose}>
-                Cancel
+              <button type="button" className="secondary" onClick={onClose}>
+                Done
               </button>
-              <button
-                type="button"
-                className="primary danger-fill"
-                disabled={submittingModal}
-                onClick={() => void onConfirmAbandon(modal.deviceId, modal.job.job_id)}
-              >
-                Abandon Job
+              <button type="submit" className="primary" disabled={submittingModal}>
+                Add Device
               </button>
             </div>
-          </>
-        )}
-
-        {modal.kind === "manage_devices" && (
-          <>
-            <h3 id={titleId}>Manage Devices</h3>
-            <p>
-              Stream jobs directly from multiple <code>stew-engine serve</code> hosts over Tailscale
-              HTTPS.
-            </p>
-            <div className="rail-section-title" style={{ padding: "0 0 6px" }}>
-              Connected Devices
-            </div>
-            <div className="manage-dev-list">
-              {devices.map((dev) => {
-                const dotClass =
-                  dev.status === "live"
-                    ? "live"
-                    : dev.status === "offline"
-                      ? "offline"
-                      : "reconnecting";
-                return (
-                  <div key={dev.id} className="manage-dev-row">
-                    <div className="manage-dev-info">
-                      <span className="manage-dev-name">
-                        <span className={`dev-dot ${dotClass}`} />
-                        {dev.name}
-                      </span>
-                      <span className="manage-dev-url">
-                        {dev.isLocal ? window.location.origin : dev.baseUrl} · {dev.status}
-                      </span>
-                    </div>
-                    {dev.isLocal ? (
-                      <span className="manage-dev-badge">This host</span>
-                    ) : (
-                      <button
-                        type="button"
-                        className="text-btn danger"
-                        aria-label={`Remove ${dev.name}`}
-                        disabled={submittingModal}
-                        onClick={() => void onRemoveDevice(dev.id)}
-                      >
-                        Remove
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-            <div className="discover-list">
-              {peers === null ? (
-                <span className="sys-note">Checking Tailscale peers...</span>
-              ) : peers.length > 0 ? (
-                <>
-                  <div className="rail-section-title" style={{ padding: "0 0 4px" }}>
-                    Tailscale Peers (1-tap add)
-                  </div>
-                  {peers.map((p) => (
-                    <button
-                      key={p.url}
-                      type="button"
-                      className="discover-btn"
-                      disabled={submittingModal}
-                      onClick={() => void onAddDevice(p.name, p.url)}
-                    >
-                      <span className="nav-label">
-                        <span className={`dev-dot ${p.online ? "live" : "offline"}`} />
-                        <strong>{p.name}</strong>
-                      </span>
-                      <span className="discover-url">{p.url}</span>
-                    </button>
-                  ))}
-                </>
-              ) : null}
-            </div>
-            <div className="rail-section-title" style={{ padding: "0 0 6px" }}>
-              Add Device
-            </div>
-            <form
-              className="wait-form-col"
-              onSubmit={(e) => {
-                e.preventDefault();
-                const name = modal.name.trim();
-                const url = modal.url.trim();
-                if (!name || !url) return;
-                void onAddDevice(name, url);
-              }}
-            >
-              <div className="field-group">
-                <label className="field-label" htmlFor={deviceNameId}>
-                  Display name
-                </label>
-                <input
-                  ref={deviceNameRef}
-                  id={deviceNameId}
-                  type="text"
-                  placeholder="Display name (e.g. MacBook)"
-                  autoComplete="off"
-                  required
-                  value={modal.name}
-                  onChange={(e) => onEditDevice(e.target.value, modal.url)}
-                />
-              </div>
-              <div className="field-group">
-                <label className="field-label" htmlFor={deviceUrlId}>
-                  Origin URL
-                </label>
-                <input
-                  id={deviceUrlId}
-                  type="text"
-                  placeholder="Origin URL (e.g. https://laptop.example.ts.net)"
-                  autoComplete="off"
-                  required
-                  value={modal.url}
-                  onChange={(e) => onEditDevice(modal.name, e.target.value)}
-                />
-              </div>
-              <div className="dock-error" role="alert">
-                {modalError}
-              </div>
-              <div className="modal-foot">
-                <button type="button" className="secondary" onClick={onClose}>
-                  Done
-                </button>
-                <button type="submit" className="primary" disabled={submittingModal}>
-                  Add Device
-                </button>
-              </div>
-            </form>
-          </>
-        )}
-      </div>
-    </div>
+          </form>
+        </>
+      )}
+    </Modal>
   );
 }

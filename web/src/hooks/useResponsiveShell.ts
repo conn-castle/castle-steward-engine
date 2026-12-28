@@ -12,15 +12,25 @@ function queryNarrowViewport(): boolean {
     : window.innerWidth <= 1180;
 }
 
-export function useResponsiveShell({
-  modalOpen,
-  onEscape,
-  onVisible,
-}: {
-  modalOpen: boolean;
-  onEscape: () => void;
-  onVisible: () => void;
-}) {
+/** Lock page scrolling behind an overlay. The outermost overlay owns the lock. */
+export function useScrollLock(active: boolean) {
+  useLayoutEffect(() => {
+    const docEl = document.documentElement;
+    if (!active || docEl.dataset.scrollLocked) return;
+    const scrollY = window.scrollY || docEl.scrollTop;
+    docEl.dataset.scrollLocked = "1";
+    docEl.style.setProperty("--locked-scroll-y", `${scrollY}px`);
+    return () => {
+      delete docEl.dataset.scrollLocked;
+      docEl.style.removeProperty("--locked-scroll-y");
+      if (scrollY > 0 && document.querySelector(".shell.show-detail .detail-scroll")) {
+        window.scrollTo(0, scrollY);
+      }
+    };
+  }, [active]);
+}
+
+export function useResponsiveShell({ onVisible }: { onVisible: () => void }) {
   const [family, setFamily] = useState<ThemeFamily>(() =>
     readPreference("stew.family") === "classic" ? "classic" : "swiss",
   );
@@ -38,8 +48,8 @@ export function useResponsiveShell({
   const menuBtnRef = useRef<HTMLButtonElement>(null);
   const shellRef = useRef<HTMLDivElement>(null);
   const wasRailOpenRef = useRef(false);
-  const callbacksRef = useRef({ onEscape, onVisible });
-  callbacksRef.current = { onEscape, onVisible };
+  const onVisibleRef = useRef(onVisible);
+  onVisibleRef.current = onVisible;
 
   useLayoutEffect(() => {
     document.documentElement.dataset.family = family;
@@ -71,21 +81,7 @@ export function useResponsiveShell({
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
-  const overlayOpen = modalOpen || (railOpen && isNarrowViewport);
-  useLayoutEffect(() => {
-    if (!overlayOpen) return;
-    const docEl = document.documentElement;
-    const scrollY = window.scrollY || docEl.scrollTop;
-    docEl.dataset.scrollLocked = "1";
-    docEl.style.setProperty("--locked-scroll-y", `${scrollY}px`);
-    return () => {
-      delete docEl.dataset.scrollLocked;
-      docEl.style.removeProperty("--locked-scroll-y");
-      if (scrollY > 0 && document.querySelector(".shell.show-detail .detail-scroll")) {
-        window.scrollTo(0, scrollY);
-      }
-    };
-  }, [overlayOpen]);
+  useScrollLock(railOpen && isNarrowViewport);
 
   useEffect(() => {
     const shell = shellRef.current;
@@ -123,10 +119,7 @@ export function useResponsiveShell({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setRailOpen(false);
-        callbacksRef.current.onEscape();
-      }
+      if (e.key === "Escape") setRailOpen(false);
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
@@ -136,7 +129,7 @@ export function useResponsiveShell({
     const onVisibilityChange = () => {
       if (document.visibilityState !== "visible") return;
       refreshAges();
-      callbacksRef.current.onVisible();
+      onVisibleRef.current();
     };
     const timer = window.setInterval(() => {
       if (!document.hidden) refreshAges();

@@ -61,6 +61,7 @@ class PrDecisionAction(StrEnum):
     """Unified human decision for a pull request (merge, wait, fix once, or stop)."""
 
     MERGE = "merge"
+    ADMIN_MERGE = "admin_merge"  # Skip branch protection for the exact snapshot shown
     WAIT = "wait"
     FIX = "fix"
     STOP = "stop"

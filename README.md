@@ -60,6 +60,8 @@ no null, so to load every skill for a role, set it to `null` in one of the JSON 
 - **During a merge:** keep the checkout clean and on the PR branch. Do not rebase it or retarget the
   PR. Merges are queued per engine database, so other hosts and manual merges can still move the
   base branch. Require up-to-date branches on GitHub if CI must pass against the latest base.
+- **Blocked PRs:** a repository admin can choose **Admin merge** on the PR decision card. It runs
+  `gh pr merge --admin` for the confirmed commit only. A GitHub ruleset can still refuse it.
 - **Upgrading:** versioned installs keep open jobs on the version that started them. Editable
   checkouts do not, so finish open jobs first. Shared `STEW_ENGINE_CODING_ROUTING` overrides must
   match the new version's profile names.

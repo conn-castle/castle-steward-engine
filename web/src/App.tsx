@@ -63,11 +63,7 @@ export function App() {
   };
 
   const devicesState = useDevices();
-  const shell = useResponsiveShell({
-    modalOpen: modal !== null,
-    onEscape: () => setModalState(null),
-    onVisible: devicesState.checkLocalHealth,
-  });
+  const shell = useResponsiveShell({ onVisible: devicesState.checkLocalHealth });
   const jobState = useJobSelection({
     devices: devicesState,
     shell,

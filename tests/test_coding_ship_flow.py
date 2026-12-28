@@ -1514,6 +1514,49 @@ def test_human_approval_verdict_on_blocked_pr_reaches_human(
             assert ShipState.model_validate(eng.run(jid).state).pr_fix_rounds == 1
 
 
+@pytest.mark.parametrize("case", ["merged", "new_comment", "new_failure", "rejected"])
+def test_admin_merge_covers_only_what_the_human_confirmed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    _, head, gh, inputs = ship_fixture(
+        tmp_path,
+        monkeypatch,
+        88,
+        checks=_CI_OK,
+        mergeStateStatus="BLOCKED",
+        reviewDecision="REVIEW_REQUIRED",
+        viewerPermission="ADMIN",
+    )
+    al = fake_al(gh=gh, gates=(("request_human_approval", "Touches auth."), "merge", "merge"))
+    with coding_job(tmp_path, "ship", inputs, al) as (eng, jid):
+        card = expect_wait(eng.run(jid), "ask_pr_decision")
+        assert isinstance(card.wait, waits.QuestionsWait)
+        confirm = {o.id: o.confirm for o in card.wait.questions[0].options}["admin_merge"] or ""
+        assert all(text in confirm for text in ("PR #88", head[:12], "Review approval required"))
+        assert "`ci`" not in confirm
+        if case == "new_comment":
+            gh.update(issue_comments=[gh_comment(903, "hold on")])
+        elif case == "new_failure":
+            gh.update(checks=_CI_FAIL)
+        elif case == "rejected":
+            gh.update(merge_failure=["Repository rule violations found", {}])
+        reply_choice(eng, jid, card, "admin_merge")
+        done = eng.run(jid)
+        if case == "merged":
+            assert done.phase == "completed" and gh.read()["admin_merge"]
+            return
+        assert gh.read().get("merge_attempts", 0) == int(case == "rejected")
+        card = expect_wait(done, "ask_pr_decision")
+        assert ("rule violations" in str(card.wait)) is (case == "rejected")
+        assert ("Check `ci` failed" in str(card.wait)) is (case == "new_failure")
+
+        # The old confirmation must not approve the PR once it can merge normally.
+        gh.update(mergeStateStatus="CLEAN", reviewDecision="APPROVED", checks=_CI_OK)
+        reply_choice(eng, jid, card, "wait")
+        expect_wait(eng.run(jid), "ask_pr_decision", escalation=False)
+        assert gh.read()["state"] == "OPEN"
+
+
 @pytest.mark.parametrize("case", ["persistent", "changed", "dirty", "pending", "clears", "manual"])
 def test_confirm_blocked_merge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
     _, _, gh, inputs = ship_fixture(

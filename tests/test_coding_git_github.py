@@ -528,6 +528,36 @@ def test_merge_idempotent_already_merged_and_auto_detects_methods(
         )
 
 
+def test_admin_merge_needs_admin_a_protection_block_and_the_same_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_repo(tmp_path)
+    sha = _git(repo, "rev-parse", "HEAD")
+    gh = install_fake_gh(tmp_path / "gh", monkeypatch, {})
+    cases: tuple[tuple[dict[str, Any], bool], ...] = (
+        ({"viewerPermission": "WRITE"}, False),
+        ({"viewerPermission": None}, False),  # The lookup fails.
+        ({"isDraft": True}, False),
+        ({"state": "CLOSED"}, False),
+        ({"mergeable": "CONFLICTING"}, False),
+        ({"mergeStateStatus": "DIRTY"}, False),
+        ({"mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED"}, False),
+        ({}, True),
+    )
+    for changes, offered in cases:
+        blocked = {"mergeStateStatus": "BLOCKED", "reviewDecision": "REVIEW_REQUIRED"}
+        gh.write(gh_pr_state(7, sha, **{"viewerPermission": "ADMIN", **blocked, **changes}))
+        shown = github.with_admin_permission(repo, pr_readiness(repo, sha, 7))
+        assert shown.can_admin_merge is offered, changes
+
+    gh.update(headRefOid="def")
+    result = merge_pr_exact_head(
+        repo, expected=shown, expected_comment_keys=frozenset(), excluded_reply_ids={}, admin=True
+    )
+    assert isinstance(result, PrReadiness) and result.head_sha == "def"
+    assert "merge_attempts" not in gh.read()
+
+
 def test_check_registration_window(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

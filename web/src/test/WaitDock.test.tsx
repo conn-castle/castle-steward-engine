@@ -130,6 +130,32 @@ describe("WaitDock", () => {
     expect(onSubmitReply).toHaveBeenCalledWith("w1", { type: "questions", answers });
   });
 
+  it("sends an option with a confirm message only after the human confirms it", () => {
+    const wait: QuestionsWait = { type: "questions", questions: [{
+      prompt: "Proceed?",
+      options: [{ id: "keep", label: "Keep" }, { id: "wipe", label: "Wipe data", confirm: "Deletes **all** rows" }],
+    }] };
+    const { onSubmitReply } = renderDock({ wait_id: "w", node: "ask", wait });
+    fireEvent.click(screen.getByLabelText("Wipe data"));
+    fireEvent.change(screen.getByLabelText("Note (optional)"), { target: { value: "approved" } });
+    const send = screen.getByRole("button", { name: "Send Reply" });
+    send.focus();
+    fireEvent.click(send);
+    const dialog = within(screen.getByRole("dialog", { name: "Confirm your reply" }));
+    expect(dialog.getByText("all")).toBeTruthy();
+    expect(document.activeElement).toBe(dialog.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(dialog.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(send);
+    expect(onSubmitReply).not.toHaveBeenCalled();
+
+    fireEvent.click(send);
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    const answers = [{ choice: "wipe", text: "approved" }];
+    expect(onSubmitReply.mock.calls).toEqual([["w", { type: "questions", answers }]]);
+  });
+
   it("renders D1 tone badge, status metrics, left-icon subject link, and inline details", () => {
     const longMeta = "feat/very-long-branch-name-that-truncates-cleanly → main";
     const waitWithLongBranch: QuestionsWait = {
