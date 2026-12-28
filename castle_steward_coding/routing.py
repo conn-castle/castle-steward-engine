@@ -6,7 +6,7 @@ import random
 from collections.abc import Collection, Mapping, Sequence
 from typing import Literal, cast
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
 
 from castle_steward_engine import (
     ON_BUDGET_PACE_RATIO,
@@ -59,9 +59,9 @@ class RoutingPolicy(BaseModel):
 
     @model_validator(mode="before")
     @classmethod
-    def _load_saved_policy(cls, value: object) -> object:
+    def _load_saved_policy(cls, value: object, info: ValidationInfo) -> object:
         """Discard retired pace limits and profiles from saved policies."""
-        if not isinstance(value, dict):
+        if info.context != {"stored": True} or not isinstance(value, dict):
             return value
         policy = value.copy()
         for key in ("medium_codex_max_ratio", "high_fable_max_ratio", "high_opus_max_ratio"):

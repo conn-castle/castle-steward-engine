@@ -119,6 +119,9 @@ class TaskAssessment(BaseModel):
 
     @model_validator(mode="after")
     def _check_branch(self, info: ValidationInfo) -> Self:
+        # Stored manual assessments get their base branch check from CodeInput.
+        if info.context == {"stored": True}:
+            return self
         require_distinct_branch(
             self.branch_name, _validate_ctx(info, _BaseBranchContext).base_branch
         )

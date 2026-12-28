@@ -7,6 +7,7 @@ import random
 import pytest
 from pydantic import ValidationError
 
+from castle_steward_coding import ShipInput, ShipState
 from castle_steward_coding.routing import (
     AgentProfiles,
     Assignment,
@@ -313,7 +314,8 @@ def test_routing_policy_validation() -> None:
                     "hydrogen_xhigh": {"agent": "antigravity", "model": "gemini-4-hydrogen-xhigh"},
                     "neon_xhigh": {"agent": "antigravity", "model": "gemini-4-neon-xhigh"},
                 },
-            }
+            },
+            context={"stored": True},
         )
         assert saved.model_dump() == RoutingPolicy().model_dump()
     with pytest.raises(ValidationError):
@@ -324,18 +326,30 @@ def test_routing_policy_validation() -> None:
         AgentProfiles().entry("unknown_profile")
 
 
+def test_retired_profile_only_loads_from_saved_jobs() -> None:
+    config = {"routing": {"profiles": {"neon_xhigh": {"agent": "antigravity"}}}}
+    request = {"checkout": "/repo", "difficulty": "high", "config": config}
+    with pytest.raises(ValidationError, match="neon_xhigh"):
+        ShipInput.model_validate(request)
+    setup = {"config": config, "orchestrator": {"agent": "claude"}}
+    saved = ShipState.model_validate({"input": request, "setup": setup})
+    assert saved.require_setup().config.routing == RoutingPolicy()
+
+
 def test_automatic_assignment_skips_unpriced_models() -> None:
     available = _available()
-    available["antigravity"] = priced_agent(
-        agent="antigravity",
-        pricing=AgentPricing(kind="estimated_api_equivalent", models=("gemini-4-neon-high",)),
+    available["claude"] = priced_agent(
+        agent="claude",
+        pricing=AgentPricing(kind="estimated_api_equivalent", models=("fable", "opus")),
     )
-    policy = RoutingPolicy()
+    policy = RoutingPolicy(
+        profiles=AgentProfiles(opus_xhigh=AgentSpec(agent="claude", model="unpriced"))
+    )
     team = assign_agents(
         difficulty="high",
         policy=policy,
         available=available,
-        quota=_quota({"antigravity": (False, 0.2), "codex": (False, 0.3)}),
+        quota=_quota({"claude": (False, 0.2), "codex": (False, 0.3)}),
     )
     assert team.coder_profile == "astra_high"
     assert "neon_high" in {r.profile for r in team.reviewers}

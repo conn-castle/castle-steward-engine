@@ -672,7 +672,10 @@ class Engine:
         self, job: JobRecord, workflow: Workflow, snapshot: StateSnapshot
     ) -> tuple[bool, Any]:
         if snapshot.created_at is None:
-            return True, workflow.initial_state(json.loads(job.input_json))
+            saved_input = workflow.input.model_validate(
+                json.loads(job.input_json), context={"stored": True}
+            )
+            return True, workflow.initial_state(saved_input)
         if snapshot.interrupts:
             answered = self.store.get_replies(
                 job.job_id, [pending_interrupt.id for pending_interrupt in snapshot.interrupts]
@@ -927,7 +930,7 @@ class Engine:
         for job in owned_jobs:
             try:
                 workflow = self._get_workflow(job.workflow)
-                workflow.input.model_validate_json(job.input_json)
+                workflow.input.model_validate_json(job.input_json, context={"stored": True})
                 graph = self._get_graph(workflow)
                 config = cast(Any, self._thread_config(job.job_id))
                 missing_nodes: set[str] = set()

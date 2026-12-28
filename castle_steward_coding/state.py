@@ -5,9 +5,9 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Any, TypedDict, cast
 
-from pydantic import BaseModel, Field, StrictInt
+from pydantic import BaseModel, Field, StrictInt, field_validator
 
 from castle_steward_coding import git_ops
 from castle_steward_coding.config import CodingConfig
@@ -142,6 +142,13 @@ class WorkflowState(BaseModel, ABC):
     # Whole-job diff (first base_sha..head), replaced with PR stats after verified merge
     final_diff: DiffStats | None = None
     commit_count: StrictInt | None = Field(default=None, ge=0)
+
+    @field_validator("input", mode="before")
+    @classmethod
+    def _load_input(cls, value: object) -> _CheckoutInput:
+        # Checkpoints also contain the original request, including any routing overrides.
+        input_type = cast(type[_CheckoutInput], cls.model_fields["input"].annotation)
+        return input_type.model_validate(value, context={"stored": True})
 
     @property
     @abstractmethod
