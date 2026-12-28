@@ -7,7 +7,8 @@ _PACKAGE_DIR = Path(__file__).resolve().parent
 
 def skill_directory(name: str) -> Path:
     for root in (_PACKAGE_DIR.parent / ".agent-layer/skills-imported", _PACKAGE_DIR / "_skills"):
-        if (directory := root / name).is_dir():
+        directory = root / name
+        if (directory / "SKILL.md").is_file():
             return directory
     raise FileNotFoundError(f"Bundled skill not found: {name}")
 

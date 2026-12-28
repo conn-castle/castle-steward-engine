@@ -13,7 +13,10 @@ def audit_interfaces_prompt(state: CleanupState) -> str:
     directory = bundled_skills.skill_directory("interface-audit")
     sections = [bundled_skills.load_skill(directory)[1]]
     for name in ["report-structure.md", *(["update-workflow.md"] if update else [])]:
-        text = (directory / "references" / name).read_text(encoding="utf-8").strip()
+        path = directory / "references" / name
+        text = path.read_text(encoding="utf-8").strip()
+        if not text:
+            raise ValueError(f"Bundled reference {path} is empty")
         sections.append(f"references/{name}\n\n{text}")
     return _render(
         tpl.AUDIT_INTERFACES,

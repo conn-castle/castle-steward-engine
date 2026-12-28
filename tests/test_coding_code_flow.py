@@ -1391,6 +1391,7 @@ def test_cleanup_phases(
             report = Path(str(ctx.active_turn.context["report_path"]))
             payload["has_findings_to_fix"] = next(audit_results)
             assert (f"--update {report}`" in ctx.prompt) is bool(reports)
+            assert (f"replace this wave's copy at `{report}`" in ctx.prompt) is bool(reports)
             if reports:
                 assert report.read_text() == reports[-1].read_text()
                 assert "Update the audit report" in ctx.call_tool(tool, payload).text
