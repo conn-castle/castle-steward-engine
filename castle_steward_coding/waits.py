@@ -303,10 +303,13 @@ def ask_code_review_stuck(state: CodeStateBase) -> waits.QuestionsWait:
     reviewer_note = f" ({'; '.join(reviewer_parts)})" if reviewer_parts else ""
     remain_verb = "remains" if len(blocking) == 1 else "remain"
     round_counts = state.review_round_blocking_counts()
+    trend_label = (
+        "Blocking findings across all rounds"
+        if len(round_counts) > rev.review_rounds
+        else "Blocking findings by round"
+    )
     trend = (
-        f" Blocking findings by round: {' → '.join(map(str, round_counts))}."
-        if len(round_counts) > 1
-        else ""
+        f" {trend_label}: {' → '.join(map(str, round_counts))}." if len(round_counts) > 1 else ""
     )
     summary = (
         f"Local review reached its {max_rounds}-round limit. "

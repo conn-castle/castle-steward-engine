@@ -327,12 +327,10 @@ class CodeStateBase(WorkflowState, _CodeReviewChannels):
 
     def fixed_findings(self) -> tuple[FindingStatus, ...]:
         """Return code review findings whose latest coder disposition is `fixed`."""
-        reopened = (
-            {f.id for r in self.blocking_code_reviews() for f in r.blocking_findings}
-            if self.head == self.latest_code_review_head()
-            else set()
-        )
-        return tuple(f for f in self._findings_by_dispositions(("fixed",)) if f.id not in reopened)
+        excluded = {f.id for f in self.unresolved_findings()}
+        if self.head == self.latest_code_review_head():
+            excluded.update(f.id for r in self.blocking_code_reviews() for f in r.blocking_findings)
+        return tuple(f for f in self._findings_by_dispositions(("fixed",)) if f.id not in excluded)
 
     def deferred_findings(self) -> tuple[FindingStatus, ...]:
         """Return code review findings whose latest coder disposition is `deferred`."""
