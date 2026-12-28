@@ -63,7 +63,11 @@ export function App() {
   };
 
   const devicesState = useDevices();
-  const shell = useResponsiveShell({ onVisible: devicesState.checkLocalHealth });
+  const shell = useResponsiveShell({
+    modalOpen: modal !== null,
+    onEscape: () => setModalState(null),
+    onVisible: devicesState.checkLocalHealth,
+  });
   const jobState = useJobSelection({
     devices: devicesState,
     shell,
@@ -230,6 +234,10 @@ export function App() {
       : null;
   const activeDraft = activeDraftKey ? drafts[activeDraftKey] || EMPTY_DRAFT : EMPTY_DRAFT;
 
+  // A refresh can replace the wait while its confirmation is open.
+  const waitKey = `${activeDraftKey}:${activeWait?.wait.version ?? ""}`;
+  if (modal?.kind === "confirm_reply" && modal.waitKey !== waitKey) setModal(null);
+
   const waitDock =
     selectedDevice && selection.job && replyableWaits.length > 0 ? (
       <WaitDock
@@ -245,6 +253,13 @@ export function App() {
         onUpdateDraft={jobState.updateDraft}
         onSetDockError={jobState.setDockError}
         onSubmitReply={jobState.handleSubmitWaitReply}
+        onConfirmReply={(options, submit) => setModalState({
+          kind: "confirm_reply", options, waitKey,
+          submit: () => {
+            setModalState(null);
+            submit();
+          },
+        })}
         onViewArtifact={(name, label) => void handleViewArtifact(name, label)}
       />
     ) : null;

@@ -101,12 +101,8 @@ def _pr_merge(sf: Path, st: dict[str, Any], args: list[str]) -> None:
         _fail("merge method flag required", 2)
     if args[args.index("--match-head-commit") + 1] != st["headRefOid"]:
         _fail("head sha mismatch")
-    st.update(
-        state="MERGED",
-        merge_method=methods[0],
-        merges=st.get("merges", 0) + 1,
-        admin_merge="--admin" in args,
-    )
+    st["admin_merge"] = "--admin" in args
+    st.update(state="MERGED", merge_method=methods[0], merges=st.get("merges", 0) + 1)
     save(sf, st)
     print("merged")
 
@@ -235,16 +231,21 @@ def main() -> None:
             st.get("no_pr") or st.get("state") != "OPEN" or (head and head != st.get("headRefName"))
         )
         print("[]" if empty else json.dumps([_pr_json(st, args)]))
+    elif args == ["repo", "view", "--json", "viewerPermission"]:
+        if (permission := st.get("viewerPermission", "WRITE")) is None:
+            _fail("HTTP 403: forbidden")
+        print(json.dumps({"viewerPermission": permission}))
     elif cmd == ["repo", "view"]:
-        fields = args[args.index("--json") + 1].split(",")
-        if fields == ["viewerPermission"]:
-            if not (permission := st.get("viewerPermission", "WRITE")):
-                _fail("HTTP 403: forbidden")
-            print(json.dumps({"viewerPermission": permission}))
-            return
         st["repo_views"] = st.get("repo_views", 0) + 1
         save(sf, st)
-        print(json.dumps({k: st.get(k, True) for k in fields}))
+        print(
+            json.dumps(
+                {
+                    k: st.get(k, True)
+                    for k in ("squashMergeAllowed", "mergeCommitAllowed", "rebaseMergeAllowed")
+                }
+            )
+        )
     elif cmd == ["pr", "merge"]:
         _pr_merge(sf, st, args)
     elif cmd == ["pr", "checks"]:

@@ -50,7 +50,7 @@ _CI_OK = {"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}
 def _merge(repo: Path, pr_number: int, sha: str, **kw: Any) -> MergeOutcome:
     return merge_pr_exact_head(
         repo,
-        expected=pr_readiness(repo, sha, pr_number),
+        expected=kw.pop("expected", None) or pr_readiness(repo, sha, pr_number),
         expected_comment_keys=kw.pop("expected_comment_keys", frozenset()),
         excluded_reply_ids=kw.pop("excluded_reply_ids", {}),
         **kw,
@@ -524,6 +524,7 @@ def test_merge_idempotent_already_merged_and_auto_detects_methods(
             isinstance(res, MergeResult)
             and res.status == "merged"
             and saved["merge_method"] == "--merge"
+            and not saved["admin_merge"]
             and saved.get("repo_views", 0) == views
         )
 
@@ -533,56 +534,38 @@ def test_admin_merge_needs_a_known_block_and_skips_only_what_was_shown(
 ) -> None:
     repo = _init_repo(tmp_path)
     sha = _git(repo, "rev-parse", "HEAD")
-    gh = install_fake_gh(tmp_path / "gh", monkeypatch, {})
-
-    def tests(*results: str) -> dict[str, Any]:
-        """Two workflows that each report a check named `test`."""
-        runs = [
-            {"name": "test", "workflowName": wf, "detailsUrl": f"https://example.test/{wf}"}
-            for wf in ("CI", "Nightly")
-        ]
-        pairs = zip(runs, results, strict=True)
-        return {"checks": [{**r, "status": "COMPLETED", "conclusion": c} for r, c in pairs]}
-
-    blocked = {
-        "viewerPermission": "ADMIN",
-        "mergeable": "MERGEABLE",
-        "mergeStateStatus": "BLOCKED",
-        "reviewDecision": "REVIEW_REQUIRED",
-        **tests("FAILURE", "SUCCESS"),
-    }
-
-    def snapshot(**changes: Any) -> PrReadiness:
-        gh.write(gh_pr_state(7, sha, **{**blocked, **changes}))
-        return github.with_admin_permission(repo, pr_readiness(repo, sha, 7))
-
-    unusable: tuple[dict[str, Any], ...] = (
+    failed = {**_CI_OK, "conclusion": "FAILURE", "workflowName": "CI", "detailsUrl": "https://ci/1"}
+    nightly = {**_CI_OK, "workflowName": "Nightly"}
+    blocked = gh_pr_state(7, sha, mergeable="MERGEABLE", mergeStateStatus="BLOCKED")
+    blocked.update(
+        viewerPermission="ADMIN", reviewDecision="REVIEW_REQUIRED", checks=[failed, nightly]
+    )
+    gh = install_fake_gh(tmp_path / "gh", monkeypatch, blocked)
+    shown = pr_readiness(repo, sha, 7)
+    assert shown.can_admin_merge
+    merge = partial(_merge, repo, 7, sha, expected=shown, admin=True)
+    unusable = (
         {"mergeable": "CONFLICTING"},
         {"mergeable": "UNKNOWN"},
         {"mergeStateStatus": "DIRTY"},
         {"mergeStateStatus": "UNKNOWN"},
-        {"mergeStateStatus": "UNSTABLE", **tests("SUCCESS", "SUCCESS")},
+        {"mergeStateStatus": "UNSTABLE", "checks": [_CI_OK, nightly]},
         {"isDraft": True},
         {"state": "CLOSED"},
     )
     for hidden in (*unusable, {"viewerPermission": "WRITE"}, {"viewerPermission": None}):
-        assert not snapshot(**hidden).can_admin_merge, hidden
-
-    shown = snapshot()
-    assert shown.can_admin_merge
-    merge = partial(
-        merge_pr_exact_head,
-        repo,
-        expected=shown,
-        expected_comment_keys=frozenset(),
-        excluded_reply_ids={},
-        admin=True,
-    )
-    drift = ({"headRefOid": "def"}, tests("FAILURE", "FAILURE"), tests("SUCCESS", "FAILURE"))
-    for changes in (*unusable, *drift):
-        gh.write(gh_pr_state(7, sha, **{**blocked, **changes}))
-        assert isinstance(merge(), PrReadiness) and "merge_attempts" not in gh.read(), changes
-    gh.write(gh_pr_state(7, sha, **blocked))
+        gh.write({**blocked, **hidden})
+        assert not pr_readiness(repo, sha, 7).can_admin_merge, hidden
+    for change in (
+        *unusable,
+        {"headRefOid": "def"},
+        {"checks": [failed, failed]},
+        {"checks": [_CI_OK, {**failed, "workflowName": "Nightly"}]},
+        {"checks": [{**failed, "detailsUrl": "https://ci/2"}, nightly]},
+    ):
+        gh.write({**blocked, **change})
+        assert isinstance(merge(), PrReadiness) and "merge_attempts" not in gh.read(), change
+    gh.write(blocked)
     assert isinstance(merge(), MergeResult) and gh.read()["admin_merge"]
 
 

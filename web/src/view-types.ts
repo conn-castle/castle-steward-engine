@@ -1,4 +1,4 @@
-import type { JobStatus, JobSummary, OpenWait, WaitBadge, RunEvent as CurrentEvent, WorkflowDescription } from "./types";
+import type { ChoiceOption, JobStatus, JobSummary, OpenWait, WaitBadge, RunEvent as CurrentEvent, WorkflowDescription } from "./types";
 
 // Replayed turns can predate the turn index. An absent index does not establish a new round.
 type StoredEvent<T> = T extends { turn_index: number }
@@ -64,6 +64,7 @@ export interface ViewFilterState {
 
 export type ModalState =
   | { kind: "manage_devices"; name: string; url: string }
+  | { kind: "confirm_reply"; options: ChoiceOption[]; submit: () => void; waitKey: string }
   | { kind: "abandon"; deviceId: string; job: JobStatus }
   | { kind: "view_artifact"; name: string; label: string; content: string; loading: boolean };
 

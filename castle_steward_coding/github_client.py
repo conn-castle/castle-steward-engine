@@ -262,6 +262,7 @@ class CheckSuitesPage(_WireModel):
 
 _PR_VIEW_FIELDS = ",".join(PrView.model_fields)
 _REQUIRED_CHECK_FIELDS = ",".join(RequiredCheck.model_fields)
+_REPO_MERGE_FIELDS = ",".join(RepoMergeMethods.model_fields)
 _PR_LIST_ADAPTER = TypeAdapter(tuple[PrView, ...])
 _REQUIRED_CHECKS_ADAPTER = TypeAdapter(tuple[RequiredCheck, ...])
 _GRAPHQL_PAGES_ADAPTER = TypeAdapter(tuple[GraphQlPage, ...])
@@ -483,23 +484,21 @@ def post_comment_once(
     ).id
 
 
-def _view_repo[M: _WireModel](checkout: Path, model: type[M]) -> M:
-    args = ("repo", "view", "--json", ",".join(model.model_fields))
+def view_repo_merge_methods(checkout: Path) -> RepoMergeMethods:
+    args = ("repo", "view", "--json", _REPO_MERGE_FIELDS)
     return _parse_json(
         _run_gh(checkout, *args).stdout,
-        model.model_validate_json,
+        RepoMergeMethods.model_validate_json,
         f"gh {' '.join(args)} in {checkout}",
     )
 
 
-def view_repo_merge_methods(checkout: Path) -> RepoMergeMethods:
-    return _view_repo(checkout, RepoMergeMethods)
-
-
 def viewer_is_admin(checkout: Path) -> bool:
-    """Return whether the `gh` user administers the repository; warn and deny if unavailable."""
+    """Deny overrides if GitHub cannot confirm admin permission."""
     try:
-        return _view_repo(checkout, RepoPermission).viewerPermission == "ADMIN"
+        proc = _run_gh(checkout, "repo", "view", "--json", "viewerPermission")
+        repo = _parse_json(proc.stdout, RepoPermission.model_validate_json, "gh repo view")
+        return repo.viewerPermission == "ADMIN"
     except GitHubError as exc:
         logger.warning("Could not check repository admin permission: %s", exc)
         return False

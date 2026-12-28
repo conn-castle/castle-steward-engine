@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import * as api from "../api";
 import { App } from "../App";
 import type { HealthResponse } from "../types";
 import { makeWaitJob, textWait, workflowDefaults } from "./fixtures";
@@ -142,6 +143,34 @@ describe("App health and refresh", () => {
     expect(reload).toHaveBeenCalledTimes(2);
     fireEvent.click(screen.getByRole("button", { name: "Send Reply" }));
     await waitFor(() => expect(reload).toHaveBeenCalledTimes(3));
+  });
+
+  it("preserves a draft on cancel and only submits the reply after confirmation", async () => {
+    const options = [{ id: "wipe", label: "Wipe", confirm: "Deletes **all** rows" }];
+    const submit = vi.spyOn(api, "replyToWait");
+    const { job } = setupHealthRefresh({
+      waitRequest: { type: "questions", questions: [{ prompt: "Proceed?", options }] },
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByRole("radio", { name: "Wipe" }));
+    fireEvent.change(screen.getByLabelText("Note (optional)"), { target: { value: "approved" } });
+    const send = screen.getByRole("button", { name: "Send Reply" });
+    send.focus();
+    fireEvent.click(send);
+    const dialog = within(screen.getByRole("dialog", { name: "Confirm your reply" }));
+    expect(dialog.getByText("all")).toBeTruthy();
+    const cancel = dialog.getByRole("button", { name: "Cancel" });
+    expect(document.activeElement).toBe(cancel);
+    fireEvent.click(cancel);
+    expect(document.activeElement).toBe(send);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(submit).not.toHaveBeenCalled();
+    fireEvent.click(send);
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    const value = { type: "questions", answers: [{ choice: "wipe", text: "approved" }] };
+    expect(submit.mock.calls).toEqual([["", job.job_id, "w1", { value }]]);
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Send Reply" })).toBeNull());
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 
   it("keeps an update pending through stale health and Other selection, then reloads after an external reply", async () => {

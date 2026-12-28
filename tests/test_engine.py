@@ -907,6 +907,7 @@ def test_invalid_review_fields(
     "fields,msg",
     [
         ({"allow_other": "false"}, "bool"),
+        ({"options": [{"id": "a", "label": "A", "confirm": " "}]}, "confirm"),
         ({"allow_other": False}, "at least one option"),
         ({"options": [{"id": "a", "label": "A"}, {"id": "a", "label": "B"}]}, "id"),
         (

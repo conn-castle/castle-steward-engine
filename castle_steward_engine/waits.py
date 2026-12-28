@@ -193,11 +193,7 @@ class Option(BaseModel):
         description="Whether the human can attach a free-text note when choosing this option.",
     )
     confirm: NonBlankStr | None = Field(
-        default=None,
-        description=(
-            "Markdown warning the human must confirm before this option is sent. Use only for "
-            "consequential, hard-to-undo choices."
-        ),
+        default=None, description="Markdown warning the human must confirm before submitting."
     )
 
 

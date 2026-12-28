@@ -138,21 +138,20 @@ class PrReadiness(BaseModel):
         return tuple(c for c in self.checks if c.unmet)
 
     @property
-    def admin_can_override(self) -> bool:
-        """True when an admin merge would skip something this snapshot can name."""
-        return (
-            not self.eligible
-            and self.admin_bypass is not None
-            and bool(self.admin_bypass or self.unmet_checks)
-        )
-
-    @property
     def can_admin_merge(self) -> bool:
-        return self.viewer_is_admin and self.admin_can_override
+        return self.viewer_is_admin and self.admin_bypass is not None and not self.eligible
+
+    def with_admin_permission(self, checkout: Path) -> PrReadiness:
+        """Look up permission only for a blocked snapshot, after polling finishes."""
+        if self.eligible or self.admin_bypass is None:
+            return self
+        return self.model_copy(update={"viewer_is_admin": github_client.viewer_is_admin(checkout)})
 
     def allows_merge_of(self, live: PrReadiness, *, admin: bool) -> bool:
         """An admin merge may skip only the requirements and check runs this snapshot listed."""
-        if live.ready or not admin:
+        if admin and not self.can_admin_merge:
+            return False
+        if not admin or live.ready:
             return live.ready
         # Count runs by page: checks can share a name, and a rerun is a new result.
         shown, now = (
@@ -677,9 +676,9 @@ def _admin_bypass(
     if pr.mergeable != "MERGEABLE":
         return None
     match merge_state:
-        case "CLEAN" | "HAS_HOOKS":
+        case "CLEAN" | "HAS_HOOKS" if review_blockers:
             return review_blockers
-        case "UNSTABLE" if any(c.unmet for c in checks):
+        case "CLEAN" | "HAS_HOOKS" | "UNSTABLE" if any(c.unmet for c in checks):
             return review_blockers
         case "BLOCKED":
             rule = "Branch protection (GitHub reports `BLOCKED` without naming every rule)"
@@ -895,14 +894,6 @@ def _poll_readiness(
     )
 
 
-def with_admin_permission(checkout: Path, readiness: PrReadiness) -> PrReadiness:
-    """Record whether the viewer is an admin, asking GitHub only when it affects the options."""
-    if not readiness.admin_can_override:
-        return readiness
-    is_admin = github_client.viewer_is_admin(checkout)
-    return readiness.model_copy(update={"viewer_is_admin": is_admin})
-
-
 def pr_readiness(
     checkout: Path,
     head: str,
@@ -914,7 +905,7 @@ def pr_readiness(
     """Inspect PR state, head SHA, mergeability, and checks via GitHub."""
     return _poll_readiness(
         checkout, head, pr_number=pr_number, expected_base=expected_base, registering=registering
-    )[0]
+    )[0].with_admin_permission(checkout)
 
 
 def wait_for_readiness(
@@ -993,8 +984,9 @@ def wait_for_readiness(
                 now=time.monotonic(),
             )
             if settled:
-                return readiness.model_copy(update={"pending": False})
-        return readiness
+                readiness = readiness.model_copy(update={"pending": False})
+                break
+    return readiness.with_admin_permission(checkout)
 
 
 def _actor_login(actor: github_client.Actor | None) -> str:

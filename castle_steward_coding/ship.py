@@ -158,8 +158,7 @@ def _refresh_pr(
             if for_repair:
                 pr = pr.update_current(repair_readiness=observed)
             else:
-                readiness = github.with_admin_permission(state.workdir, observed)
-                pr = pr.update_current(head_sha=head, readiness=readiness)
+                pr = pr.update_current(head_sha=head, readiness=observed)
             return models.validated_replace(pr, updates=updates)
         prior = observed
     raise github.GitHubError(f"PR #{pr.number} kept moving while checking readiness")
@@ -203,7 +202,6 @@ def _step_confirm_pr_ready(state: ShipStateBase, job: JobInfo) -> ShipStateUpdat
         gated.require_same_pr(live)
         if live.merged:
             return _merge_blocked(state, pr, live.reasons, recheck=True)
-        live = github.with_admin_permission(state.workdir, live)
         comments = _fetch_pr_comments(state)
     new_feedback = not frozenset(github.feedback_keys(state.pr_comments)).issuperset(
         github.feedback_keys(comments)
@@ -256,13 +254,16 @@ def _step_merge_exact_head(state: ShipStateBase, job: JobInfo) -> ShipStateUpdat
     deadline = time.monotonic() + cfg.readiness_timeout_seconds - elapsed
     limit = max(deadline, time.monotonic()) + 60 + _MERGE_IN_PROGRESS_SECONDS
     with retry.scope(deadline=limit):
-        if state.admin_merge_confirmed():
-            return _merge_as_admin(state, job)
-        return _merge_in_turn(state, job, deadline)
+        try:
+            return _merge_in_turn(state, job, deadline)
+        except github.MergeRejected as exc:
+            if not state.admin_merge_confirmed():
+                raise
+            return _merge_blocked(state, state.require_pr(), (str(exc),), recheck=True)
 
 
 def _merge_past_lock(
-    state: ShipStateBase, job: JobInfo, readiness: github.PrReadiness, *, admin: bool = False
+    state: ShipStateBase, job: JobInfo, readiness: github.PrReadiness, *, admin: bool
 ) -> github.MergeOutcome | None:
     """Merge the exact head. Return None if GitHub's merge lock outlasts the wait."""
     # Every call rechecks the PR and its feedback before merging.
@@ -291,49 +292,31 @@ def _merge_past_lock(
     return None
 
 
-def _merge_finished(
-    state: ShipStateBase,
-    pr: models.PullRequest,
-    outcome: github.MergeResult | tuple[github.PrComment, ...] | None,
-) -> ShipStateUpdate:
-    """Record a merge, changed feedback, or a merge lock that outlasted the wait."""
-    if outcome is None:
-        reason = f"Could not confirm that GitHub finished an earlier merge of PR #{pr.number}."
-        return _merge_blocked(state, pr, (reason,), recheck=True)
-    if isinstance(outcome, github.MergeResult):
-        return {"pr": pr.update_current(merge=outcome)}
-    return _merge_blocked(
-        state, pr, ("PR feedback changed since readiness check",), comments=outcome
-    )
-
-
-def _merge_as_admin(state: ShipStateBase, job: JobInfo) -> ShipStateUpdate:
-    """Merge only the snapshot the human confirmed, without updating the branch or polling CI."""
-    pr = state.require_pr()
-    job.check_stop()
-    try:
-        outcome = _merge_past_lock(state, job, state.require_readiness(), admin=True)
-    except github.MergeRejected as exc:
-        # Some rulesets bind admins too. Show the human why GitHub refused.
-        return _merge_blocked(state, pr, (str(exc),), recheck=True)
-    if isinstance(outcome, github.PrReadiness):
-        changed = "The PR changed after you confirmed the admin merge"
-        return _merge_blocked(state, pr, (changed, *outcome.reasons))
-    return _merge_finished(state, pr, outcome)
-
-
 def _merge_in_turn(state: ShipStateBase, job: JobInfo, deadline: float) -> ShipStateUpdate:
     """Keep the turn for routine updates and CI. Return other blockers to the workflow."""
     pr = state.require_pr()
     cfg = state.require_config()
     readiness = state.require_readiness()
+    admin = state.admin_merge_confirmed()
     # Zero disables CI polling, but still permits one update and an immediate check.
     remaining = 1 + cfg.max_readiness_retries if cfg.readiness_timeout_seconds else 1
     while True:
         job.check_stop()
-        outcome = _merge_past_lock(state, job, readiness)
-        if not isinstance(outcome, github.PrReadiness):
-            return _merge_finished(state, pr, outcome)
+        outcome = _merge_past_lock(state, job, readiness, admin=admin)
+        if outcome is None:
+            reason = f"Could not confirm that GitHub finished an earlier merge of PR #{pr.number}."
+            return _merge_blocked(state, pr, (reason,), recheck=True)
+        if isinstance(outcome, github.MergeResult):
+            return {"pr": pr.update_current(merge=outcome)}
+        if isinstance(outcome, tuple):
+            return _merge_blocked(
+                state, pr, ("PR feedback changed since readiness check",), comments=outcome
+            )
+
+        if admin:
+            # A new snapshot requires a new decision, even for an automatic base update.
+            changed = "The PR changed after you confirmed the admin merge"
+            return _merge_blocked(state, pr, (changed, *outcome.reasons))
         moved = outcome.head_sha != pr.current.head_sha
         if not (moved or outcome.needs_update or outcome.pending):
             return _merge_blocked(state, pr, outcome.reasons)
@@ -509,13 +492,12 @@ def _route_merge_result(state: ShipStateBase) -> str:
     assert merge is not None
     if merge.status == "merged":
         return "merged"
+    if state.admin_merge_confirmed():
+        # Show rejections immediately, but refresh changed snapshots even with no retries.
+        return "ask" if merge.status == "recheck_required" else "readiness_changed"
     if merge.status == "recheck_required":
-        # Only `ask_pr_decision` can show why an admin merge failed and offer it again.
-        ci_wait = state.require_readiness().pending and not state.admin_merge_confirmed()
-        return "wait_ci" if ci_wait else "ask"
-    # Refresh a changed PR before offering an admin merge again, even with no retries left.
-    retry_allowed = state.retries.readiness_checks <= cfg.max_readiness_retries
-    if retry_allowed or state.admin_merge_confirmed():
+        return "wait_ci" if state.require_readiness().pending else "ask"
+    if state.retries.readiness_checks <= cfg.max_readiness_retries:
         return "readiness_changed"
     return "ask"
 

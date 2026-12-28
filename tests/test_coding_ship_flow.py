@@ -1514,9 +1514,18 @@ def test_human_approval_verdict_on_blocked_pr_reaches_human(
             assert ShipState.model_validate(eng.run(jid).state).pr_fix_rounds == 1
 
 
-@pytest.mark.parametrize("case", ["merged", "new_comment", "new_failure", "conflict", "rejected"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        {},
+        {"issue_comments": [gh_comment(903, "hold on")]},
+        {"checks": _CI_FAIL},
+        {"mergeStateStatus": "DIRTY"},
+        {"merge_failure": ["Repository rule violations found", {}]},
+    ],
+)
 def test_admin_merge_covers_only_what_the_human_confirmed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: dict[str, Any]
 ) -> None:
     _, head, gh, inputs = ship_fixture(
         tmp_path,
@@ -1529,33 +1538,29 @@ def test_admin_merge_covers_only_what_the_human_confirmed(
         reviewDecision="REVIEW_REQUIRED",
         viewerPermission="ADMIN",
     )
-    al = fake_al(gh=gh, gates=(("request_human_approval", "Touches auth."), "merge", "merge"))
+    al = fake_al(gh=gh, gates=["request_human_approval", "merge", "merge"])
     with coding_job(tmp_path, "ship", inputs, al) as (eng, jid):
         card = expect_wait(eng.run(jid), "ask_pr_decision")
         assert isinstance(card.wait, waits.QuestionsWait)
-        confirm = {o.id: o.confirm for o in card.wait.questions[0].options}["admin_merge"] or ""
-        assert all(text in confirm for text in ("PR #88", head[:12], "Review approval required"))
+        confirm = next(o.confirm for o in card.wait.questions[0].options if o.id == "admin_merge")
+        assert confirm and all(
+            t in confirm for t in ("PR #88", head[:12], "Review approval required")
+        )
         assert "`ci`" not in confirm
-        if case == "new_comment":
-            gh.update(issue_comments=[gh_comment(903, "hold on")])
-        elif case == "new_failure":
-            gh.update(checks=_CI_FAIL)
-        elif case == "conflict":
-            gh.update(mergeStateStatus="DIRTY")
-        elif case == "rejected":
-            gh.update(merge_failure=["Repository rule violations found", {}])
+        gh.update(**change)
         reply_choice(eng, jid, card, "admin_merge")
         done = eng.run(jid)
-        if case == "merged":
+        if not change:
             assert done.phase == "completed" and gh.read()["admin_merge"]
             return
-        assert gh.read().get("merge_attempts", 0) == int(case == "rejected")
+        rejected = "merge_failure" in change
+        assert gh.read().get("merge_attempts", 0) == int(rejected)
         card = expect_wait(done, "ask_pr_decision")
-        assert ("rule violations" in str(card.wait)) is (case == "rejected")
-        assert ("Check `ci` failed" in str(card.wait)) is (case == "new_failure")
         assert isinstance(card.wait, waits.QuestionsWait)
-        offered = {o.id for o in card.wait.questions[0].options}
-        assert ("admin_merge" in offered) is (case != "conflict")
+        assert ("rule violations" in (card.wait.context or "")) is rejected
+        options = {o.id: o.confirm for o in card.wait.questions[0].options}
+        assert ("admin_merge" in options) is ("mergeStateStatus" not in change)
+        assert ("Check `ci` failed" in (options.get("admin_merge") or "")) is ("checks" in change)
 
         # The old confirmation must not approve the PR once it can merge normally.
         gh.update(mergeStateStatus="CLEAN", reviewDecision="APPROVED", checks=_CI_OK)
