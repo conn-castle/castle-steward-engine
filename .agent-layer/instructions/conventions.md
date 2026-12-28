@@ -6,6 +6,7 @@
 - Define application data with Pydantic models.
 - Reject unknown input fields. Keep identifiers immutable.
 - Never maintain legacy code.
+- Import skills required by built-in Engine workflows into `castle-steward-engine`, bundle them under `_skills/`, and inject their instructions directly with `allowed_skills=()`. Never load them from the target repository.
 - Store multi-step history as append-only event records and derive current views from it.
 - Rely on session continuation; pass continued sessions only their current target and genuinely new inputs, keeping independent reviewers isolated.
 - Never symlink `.venv` across linked Git worktrees; run `uv sync --frozen` for an isolated worktree `.venv`.

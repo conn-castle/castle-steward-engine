@@ -24,12 +24,12 @@ wheel: ui-build            ## build a standalone wheel with bundled UI, review t
 	@set -eu; tools=castle_steward_engine/_review_tools; skills=castle_steward_coding/_skills; \
 	cleanup() { rm -rf build castle_steward_engine/_install_meta "$$tools" "$$skills"; }; \
 	trap cleanup EXIT; cleanup; \
-	mkdir -p castle_steward_engine/_install_meta "$$skills/pr-retrospective"; \
+	mkdir -p castle_steward_engine/_install_meta "$$skills"; \
 	for skill in request-human-code-review request-human-html-review; do \
 		mkdir -p "$$tools/$$skill"; \
 		cp -R ".agent-layer/skills-imported/$$skill/scripts" "$$tools/$$skill/"; \
 	done; \
-	cp ".agent-layer/skills-imported/pr-retrospective/SKILL.md" "$$skills/pr-retrospective/SKILL.md"; \
+	cp -R .agent-layer/skills-imported/pr-retrospective .agent-layer/skills-imported/interface-audit "$$skills/"; \
 	find "$$tools" -name __pycache__ -prune -exec rm -rf {} +; \
 	uv export --frozen --no-dev --no-emit-project -o castle_steward_engine/_install_meta/requirements.txt; \
 	printf '%s\n' '$(PYTHON_VERSION)' > castle_steward_engine/_install_meta/python-version.txt; \

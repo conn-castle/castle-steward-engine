@@ -5,10 +5,16 @@ picks. A session continues only within its own step (e.g., after a human reply).
 """
 
 # Placeholders:
+#   instructions = Bundled skill body and references for this audit
 #   report_path = "/jobs/1f0c/artifacts/interface-audit-w1.md"
 #   update      = False  # True once an earlier audit's report has been copied to report_path
 AUDIT_INTERFACES = """
-Use the `interface-audit` skill{% if update %} with `--update {{ report_path }}`{% endif %} to audit this repository, and save the report to `{{ report_path }}`. Do not edit, create, or delete any other files or mutate Git state.
+{{ instructions }}
+
+Use the `interface-audit` instructions and references above{% if update %} with `--update {{ report_path }}`{% endif %} to audit this repository, and save the report to `{{ report_path }}` instead of the default location and filename. Do not edit, create, or delete any other files or mutate Git state.
+{% if update %}
+The previous wave's original report is preserved separately. If the update guide calls for a fresh audit, leave that original unchanged and replace this wave's copy at `{{ report_path }}` with the fresh report.
+{% endif %}
 
 Set `has_findings_to_fix` to `true` only if the report has material interface improvements clearly worth dedicated pull requests; otherwise set it to `false`.
 
