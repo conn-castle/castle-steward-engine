@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -60,6 +61,7 @@ from castle_steward_engine.waits import (
     QuestionsWait,
     Wait,
     WaitReply,
+    format_answer,
     is_wait,
     parse_wait,
     validate_wait_reply,
@@ -69,6 +71,7 @@ from castle_steward_engine.workflow import (
     WAIT_GATEKEEPER_ROLE,
     AgentLayerInspect,
     AgentNode,
+    AnsweredQuestion,
     ChildResult,
     DispatchOptions,
     GraphNode,
@@ -282,6 +285,19 @@ class _JobInfo(JobInfo):
                 agents.add(ev.agent.agent)
         return frozenset(agents)
 
+    def answered_agent_questions(self) -> tuple[AnsweredQuestion, ...]:
+        answered: list[AnsweredQuestion] = []
+        for row in self._runtime.context.store.list_waits(self.job_id):
+            if row.session_name is None or row.reply_json is None:
+                continue
+            wait = parse_wait(row.wait_json)
+            if not isinstance(wait, QuestionsWait):
+                continue
+            reply = validate_wait_reply(wait, json.loads(row.reply_json), tolerant=True)
+            assert isinstance(reply, QuestionsReply)
+            answered.append(AnsweredQuestion(node=row.node, wait=wait, reply=reply))
+        return tuple(answered)
+
 
 def _missing_outcome_nudge(expects_tool: str | None) -> str:
     missing = (
@@ -309,14 +325,7 @@ def _invalid_outcome_nudge(expects_tool: str | None, detail: str) -> str:
 
 
 def _format_questions_reply(wait: QuestionsWait, reply: QuestionsReply) -> str:
-    parts: list[str] = []
-    for question, answer in zip(wait.questions, reply.answers, strict=True):
-        if answer.choice is not None:
-            label = next(opt.label for opt in question.options if opt.id == answer.choice)
-            parts.append(f"{label}\nNote: {answer.text}" if answer.text is not None else label)
-        else:
-            assert answer.text is not None
-            parts.append(f"Other: {answer.text}" if question.options else answer.text)
+    parts = [format_answer(q, a) for q, a in zip(wait.questions, reply.answers, strict=True)]
     if len(parts) == 1:
         return f"Human reply to your question:\n\n{parts[0]}"
     numbered = "\n\n".join(f"{idx}. {part}" for idx, part in enumerate(parts, 1))

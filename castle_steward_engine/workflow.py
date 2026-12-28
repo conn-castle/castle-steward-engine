@@ -370,6 +370,16 @@ class QuotaSnapshot(BaseModel):
         )
 
 
+class AnsweredQuestion(BaseModel):
+    """Answered `request_human_input` wait from an earlier agent turn."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    node: NonBlankStr
+    wait: QuestionsWait
+    reply: QuestionsReply
+
+
 @dataclass(frozen=True)
 class JobInfo(ABC):
     """Read-only job metadata and host capabilities passed to step nodes."""
@@ -416,6 +426,9 @@ class JobInfo(ABC):
 
     @abstractmethod
     def failed_agents_since_resume(self, node: str) -> frozenset[str]: ...
+
+    @abstractmethod
+    def answered_agent_questions(self) -> tuple[AnsweredQuestion, ...]: ...
 
 
 @dataclass(frozen=True)

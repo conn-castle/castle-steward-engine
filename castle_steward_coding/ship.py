@@ -180,7 +180,12 @@ def _step_check_readiness(state: ShipStateBase, job: JobInfo) -> ShipStateUpdate
         cfg.artifact_mirror_dir,
         job,
         _MERGE_CONTEXT_ARTIFACT_TEMPLATE.format(attempt=len(updated_pr.attempts)),
-        prompts.render_merge_gate_context(state, updated_pr, pr_comments=comments),
+        prompts.render_merge_gate_context(
+            state,
+            updated_pr,
+            pr_comments=comments,
+            human_questions=job.answered_agent_questions(),
+        ),
     )
     return {
         "pr": updated_pr.update_current(context_ref=context_ref),
@@ -518,6 +523,7 @@ def _resolve_pr_feedback_turn(state: ShipStateBase) -> Turn:
             "baseline": state.require_pr().current.live_head,
             "required_comment_ids": [c.id for c in shown if c.required],
             "known_comment_ids": [c.id for c in shown],
+            "has_gate_feedback": state.can_reply_to_gate(),
         },
         agent=state.coder_agent(),
         workdir=checkout,
@@ -543,7 +549,10 @@ def _on_pr_resolution(state: ShipStateBase, resp: tools.PrResolutionSubmission) 
         )
     if statuses:
         update["pr_comment_responses"] = statuses
-    baseline = state.require_pr().current.live_head
+    pr = state.require_pr()
+    if resp.gate_response is not None:
+        update["pr"] = pr.update_current(gate_response=resp.gate_response)
+    baseline = pr.current.live_head
     if head != baseline:
         update["revisions"] = (
             *state.revisions,
