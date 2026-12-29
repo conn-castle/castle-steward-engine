@@ -1120,7 +1120,8 @@ def test_best_effort_retrospective(
     assert [i.rater for i in update["pr_retrospective_targets"]] == ["neon_medium"]
     assert job.warn.call_args.args[0] == "pr_retrospective_skipped"
     assert (
-        "astra_medium" in job.warn.call_args.args[1] and "al upgrade" in job.warn.call_args.args[1]
+        "astra_medium" in job.warn.call_args.args[1]
+        and "pricing coverage" in job.warn.call_args.args[1]
     )
 
 

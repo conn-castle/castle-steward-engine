@@ -399,7 +399,17 @@ class AgentLayer:
             ) from exc
 
     def options(self, workdir: Path | None = None) -> DispatchOptions:
-        proc = self._run(["dispatch", "options", "--no-live-models"], workdir=workdir)
+        try:
+            proc = self._run(["dispatch", "options", "--no-live-models"], workdir=workdir)
+        except AgentLayerError as exc:
+            if exc.returncode is None:
+                raise
+            raise AgentLayerError(
+                f"{exc} If this repository pins Agent Layer below v1.14.3, run `al upgrade`.",
+                returncode=exc.returncode,
+                stdout=exc.stdout,
+                stderr=exc.stderr,
+            ) from exc
         try:
             return DispatchOptions.model_validate_json(proc.stdout, strict=True, extra="ignore")
         except ValidationError as exc:
