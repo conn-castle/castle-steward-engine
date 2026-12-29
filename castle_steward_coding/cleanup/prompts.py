@@ -26,11 +26,20 @@ def audit_interfaces_prompt(state: CleanupState) -> str:
     )
 
 
-def plan_wave_prompt(state: CleanupState) -> str:
+def plan_phase_prompt(state: CleanupState) -> str:
     return _render(
-        tpl.PLAN_WAVE,
+        tpl.PLAN_PHASE,
         phase=state.phase,
         report_path=state.report_path,
-        merged=state.merged_for(state.active_report),
-        unmerged=[o for wave in state.waves for o in wave.outcomes if not o.pr_merged],
+        unmerged=state.unmerged_outcomes(),
+    )
+
+
+def update_waves_prompt(state: CleanupState) -> str:
+    return _render(
+        tpl.UPDATE_WAVES,
+        outcomes=state.last_outcomes(),
+        previous_base_sha=state.previous_base_sha,
+        base_sha=state.base_sha,
+        remaining_waves=state.pending_waves,
     )

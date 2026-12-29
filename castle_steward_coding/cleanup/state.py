@@ -9,15 +9,17 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field
 
-from castle_steward_coding.cleanup.tools import CleanupItem, CleanupPlan
+from castle_steward_coding.cleanup.tools import CleanupItem, WaveItemUpdate
 from castle_steward_coding.models import _STATE_MODEL_CONFIG, _ConfigInput
 from castle_steward_coding.state import WorkflowState, WorkflowStateUpdate
 from castle_steward_coding.tools import BaseBranch
 from castle_steward_engine import AppendList, ChildResult, NonBlankStr
 
+MAX_CLEANUP_CYCLES = 2
+
 
 class CleanupPhase(StrEnum):
-    """Cleanup phases in the order they run."""
+    """Cleanup phases in the order they run within each cycle."""
 
     INTERFACES = "interfaces"
     CONDENSE = "condense"
@@ -62,17 +64,13 @@ class CleanupOutcome(BaseModel):
 
 
 class CleanupWave(BaseModel):
-    """One finished wave. It has no outcomes if there was nothing worth doing."""
+    """One finished wave of parallel cleanup tasks."""
 
     model_config = _STATE_MODEL_CONFIG
 
-    report_path: Path | None  # None for condense waves
+    cycle: int
+    phase: CleanupPhase
     outcomes: tuple[CleanupOutcome, ...] = ()
-    final_wave: bool = False
-
-    @property
-    def phase(self) -> CleanupPhase:
-        return CleanupPhase.INTERFACES if self.report_path else CleanupPhase.CONDENSE
 
     @property
     def merged(self) -> tuple[CleanupOutcome, ...]:
@@ -83,22 +81,28 @@ class CleanupStateUpdate(WorkflowStateUpdate, total=False):
     """Typed partial patch for `cleanup` workflow state."""
 
     worktree: Path
+    previous_base_sha: str | None
     base_sha: str
     previous_report_path: Path | None
     report_path: Path
-    plan: CleanupPlan | None
+    cycle: int
+    phase: CleanupPhase | None
+    pending_waves: tuple[tuple[CleanupItem, ...], ...]
     waves: list[CleanupWave]
 
 
 class CleanupState(WorkflowState):
-    """Durable checkpoint state for `cleanup`. Each wave replaces `setup` to pick a new planner."""
+    """Durable checkpoint state for `cleanup`. Runs up to two `interfaces -> condense` cycles."""
 
     input: CleanupInput
     worktree: Path | None = None  # Detached worktree the audit and planning agents read
+    previous_base_sha: NonBlankStr | None = None  # Base commit before the previous wave merged
     base_sha: NonBlankStr | None = None  # Base commit of the current wave
-    previous_report_path: Path | None = None  # Report the latest interface audit started from
+    previous_report_path: Path | None = None  # Report the latest interface audit updated from
     report_path: Path | None = None  # Latest interface audit report
-    plan: CleanupPlan | None = None  # Pending jobs for this wave
+    cycle: int = 1  # Active cleanup cycle (1..MAX_CLEANUP_CYCLES)
+    phase: CleanupPhase | None = CleanupPhase.INTERFACES  # Active phase, or None when done
+    pending_waves: tuple[tuple[CleanupItem, ...], ...] = ()  # Remaining waves in the active phase
     waves: AppendList[CleanupWave] = Field(default_factory=list)
 
     @property
@@ -113,51 +117,74 @@ class CleanupState(WorkflowState):
     def task_text(self) -> str:
         return f"Plan `{self.phase}` cleanup tasks for this repository."
 
-    @property
-    def phase(self) -> CleanupPhase | None:
-        """The first phase that is not finished, or None when all are."""
-        if not self.waves:
-            return CleanupPhase.INTERFACES
-        last = self.waves[-1]
-        if last.phase is CleanupPhase.INTERFACES:
-            # An exhausted audit needs confirmation only if it led to merges.
-            if self.merged_for(last.report_path):
-                return CleanupPhase.INTERFACES
-            return CleanupPhase.CONDENSE
-        count = sum(w.phase is CleanupPhase.CONDENSE for w in self.waves)
-        if last.merged and not last.final_wave and count < self.require_config().max_condense_waves:
-            return CleanupPhase.CONDENSE
-        return None
+    def current_wave(self) -> tuple[CleanupItem, ...]:
+        if not self.pending_waves:
+            raise RuntimeError("No cleanup wave to run")
+        return self.pending_waves[0]
 
-    @property
-    def needs_audit(self) -> bool:
-        return self.phase is CleanupPhase.INTERFACES and (
-            not self.waves or not self.waves[-1].merged or self.waves[-1].final_wave
+    def remaining_ids(self) -> tuple[str, ...]:
+        return tuple(item.id for wave in self.pending_waves for item in wave)
+
+    def last_outcomes(self) -> tuple[CleanupOutcome, ...]:
+        if not self.waves:
+            raise RuntimeError("No finished cleanup wave to inspect")
+        return self.waves[-1].outcomes
+
+    def unmerged_outcomes(self) -> list[CleanupOutcome]:
+        return [o for wave in self.waves for o in wave.outcomes if not o.pr_merged]
+
+    def _cycle_has_merges(self, *, phase: CleanupPhase | None = None) -> bool:
+        return any(
+            w.cycle == self.cycle and (phase is None or w.phase is phase) and w.merged
+            for w in self.waves
         )
 
-    @property
-    def active_report(self) -> Path | None:
-        return self.report_path if self.phase is CleanupPhase.INTERFACES else None
-
-    def merged_for(self, report_path: Path | None) -> list[CleanupOutcome]:
-        return [o for w in self.waves if w.report_path == report_path for o in w.merged]
-
-    def require_plan(self) -> CleanupPlan:
-        if self.plan is None:
-            raise RuntimeError("No cleanup plan to run")
-        return self.plan
-
-    def finish_wave(
-        self, outcomes: tuple[CleanupOutcome, ...] = (), *, final_wave: bool = False
+    def set_pending_waves(
+        self,
+        waves: tuple[tuple[CleanupItem, ...], ...],
+        *,
+        extra_merged: bool = False,
     ) -> CleanupStateUpdate:
+        if waves:
+            return {"pending_waves": waves}
         assert self.phase is not None
+        if self.phase is CleanupPhase.INTERFACES:
+            # Always run condense in cycle 1; in cycle 2, skip it if interfaces merged nothing.
+            if (
+                self.cycle == 1
+                or extra_merged
+                or self._cycle_has_merges(phase=CleanupPhase.INTERFACES)
+            ):
+                return {"phase": CleanupPhase.CONDENSE, "pending_waves": ()}
+            return {"phase": None, "pending_waves": ()}
+        if self.cycle < MAX_CLEANUP_CYCLES and (extra_merged or self._cycle_has_merges()):
+            return {
+                "cycle": self.cycle + 1,
+                "phase": CleanupPhase.INTERFACES,
+                "pending_waves": (),
+            }
+        return {"phase": None, "pending_waves": ()}
+
+    def apply_wave_update(
+        self, waves: tuple[tuple[WaveItemUpdate, ...], ...]
+    ) -> CleanupStateUpdate:
+        by_id = {item.id: item for wave in self.pending_waves for item in wave}
+        resolved: list[tuple[CleanupItem, ...]] = []
+        for wave in waves:
+            items: list[CleanupItem] = []
+            for entry in wave:
+                item = by_id[entry.id]
+                patch = entry.model_dump(include={"title", "task"}, exclude_none=True)
+                if patch:
+                    item = item.model_copy(update=patch)
+                items.append(item)
+            resolved.append(tuple(items))
+        return self.set_pending_waves(tuple(resolved))
+
+    def finish_wave(self, outcomes: tuple[CleanupOutcome, ...]) -> CleanupStateUpdate:
+        assert self.phase is not None
+        wave = CleanupWave(cycle=self.cycle, phase=self.phase, outcomes=outcomes)
         return {
-            "waves": [
-                CleanupWave(
-                    report_path=self.active_report,
-                    outcomes=outcomes,
-                    final_wave=final_wave,
-                )
-            ],
-            "plan": None,
+            **self.set_pending_waves(self.pending_waves[1:], extra_merged=bool(wave.merged)),
+            "waves": [wave],
         }

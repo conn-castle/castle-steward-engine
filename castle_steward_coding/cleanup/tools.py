@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Self
 
@@ -9,7 +10,6 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
-    StrictBool,
     ValidationInfo,
     model_validator,
 )
@@ -33,9 +33,6 @@ class InterfaceAudit(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    has_findings_to_fix: StrictBool = Field(
-        description="True if the report has material interface improvements worth fixing."
-    )
     summary: NonBlankStr = Field(description="Short summary of the audit (1-2 sentences).")
 
     @model_validator(mode="after")
@@ -58,27 +55,93 @@ class CleanupItem(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    id: NonBlankStr = Field(description="Short unique ID for this task within this plan.")
     title: NonBlankStr = Field(description="Short name for the change.")
     task: NonBlankStr = Field(description="What is wrong and what the result should be.")
-    audit_rows: tuple[NonBlankStr, ...] = Field(
-        default=(),
-        description="Row IDs from the interface audit that this task addresses, when applicable.",
+
+
+class WaveItemUpdate(BaseModel):
+    """Reference a remaining task, optionally updating its title or description."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    id: NonBlankStr = Field(description="ID of a remaining planned task.")
+    title: NonBlankStr | None = Field(
+        default=None,
+        description="Updated short name, or omit to keep the existing title.",
+    )
+    task: NonBlankStr | None = Field(
+        default=None,
+        description="Updated task description, or omit to keep the existing task.",
     )
 
 
+def _validate_wave_ids(
+    wave_ids: Iterable[tuple[str, ...]],
+    *,
+    allowed_ids: frozenset[str] | None = None,
+) -> None:
+    seen: set[str] = set()
+    for index, ids in enumerate(wave_ids, 1):
+        if not ids:
+            raise ValueError(f"Wave {index} must contain at least one task")
+        for task_id in ids:
+            if task_id in seen:
+                raise ValueError(f"Duplicate task id {task_id!r}")
+            if allowed_ids is not None and task_id not in allowed_ids:
+                raise ValueError(
+                    f"Unknown task id {task_id!r}: only remaining planned task IDs may be used "
+                    f"({sorted(allowed_ids)})"
+                )
+            seen.add(task_id)
+
+
 class CleanupPlan(BaseModel):
-    """Submit cleanup tasks for coding agents, or no items if nothing is worth doing."""
+    """Submit ordered waves of parallel cleanup tasks, or no waves if nothing is worth doing."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     summary: NonBlankStr = Field(description="Short summary of the plan (1-2 sentences).")
-    items: tuple[CleanupItem, ...] = Field(
-        description="Tasks to run at the same time (may be empty)."
+    waves: tuple[tuple[CleanupItem, ...], ...] = Field(
+        description="Ordered waves of parallel tasks (may be empty)."
     )
-    final_wave: StrictBool = Field(
-        description="True if this is the final wave for the current audit or phase."
+
+    @model_validator(mode="after")
+    def _validate_plan(self) -> Self:
+        _validate_wave_ids(tuple(item.id for item in wave) for wave in self.waves)
+        return self
+
+
+class _UpdateWavesContext(BaseModel):
+    model_config = STRICT_CONTEXT_CONFIG
+
+    remaining_ids: list[NonBlankStr]
+
+
+class WaveUpdate(BaseModel):
+    """Keep, reorder, edit, or drop remaining planned waves without adding new tasks."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    summary: NonBlankStr = Field(description="Short summary of what changed (1-2 sentences).")
+    waves: tuple[tuple[WaveItemUpdate, ...], ...] = Field(
+        description=(
+            "Remaining waves referencing only IDs already in the remaining plan (may be empty)."
+        )
     )
+
+    @model_validator(mode="after")
+    def _validate_subset(self, info: ValidationInfo) -> Self:
+        ctx = _validate_ctx(info, _UpdateWavesContext)
+        _validate_wave_ids(
+            (tuple(item.id for item in wave) for wave in self.waves),
+            allowed_ids=frozenset(ctx.remaining_ids),
+        )
+        return self
 
 
 AUDITOR = Role("interface_auditor", {"submit_interface_audit": InterfaceAudit}, can_ask_human=False)
-PLANNER = Role("cleanup_planner", {"submit_cleanup_plan": CleanupPlan})
+PLANNER = Role(
+    "cleanup_planner",
+    {"submit_cleanup_plan": CleanupPlan, "submit_wave_update": WaveUpdate},
+)
