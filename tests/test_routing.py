@@ -416,7 +416,7 @@ def test_assignment_candidates_and_skill_filter_with_unfiltered_available() -> N
     assert [r.profile for r in unavail.assignment.reviewers] == ["neon_high", "opus_high"]
 
     assert "allowed_skills" not in str(exc.value)
-    with pytest.raises(ValueError, match="al upgrade"):
+    with pytest.raises(ValueError, match="lacks session_mcp support"):
         resolve_agent(
             AgentSpec(agent="codex"),
             {"codex": AvailableAgent(agent="codex", session_mcp=False)},

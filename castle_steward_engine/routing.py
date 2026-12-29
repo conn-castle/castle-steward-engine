@@ -32,14 +32,8 @@ def resolve_agent(spec: AgentSpec, available: Mapping[str, AvailableAgent]) -> A
     if avail is None or not avail.session_mcp:
         eligible = sorted(k for k, v in available.items() if v.session_mcp)
         names = ", ".join(eligible) or "(none)"
-        hint = (
-            " — if this repository pins an older Agent Layer (< 1.6.0), run `al upgrade`"
-            if not eligible and available
-            else ""
-        )
         raise ValueError(
-            f"Agent {spec.agent!r} is unavailable or lacks session_mcp support "
-            f"(eligible: {names}){hint}"
+            f"Agent {spec.agent!r} is unavailable or lacks session_mcp support (eligible: {names})"
         )
     resolved_model = spec.model if spec.model is not None else avail.default_model
     if resolved_model is None:
@@ -48,8 +42,7 @@ def resolve_agent(spec: AgentSpec, available: Mapping[str, AvailableAgent]) -> A
         )
     if avail.pricing is None:
         raise ValueError(
-            f"`al dispatch options` did not report pricing coverage for {avail.agent!r}. "
-            "Run `al upgrade` (requires Agent Layer >= 1.9.5, >= 1.9.6 for Muse)."
+            f"`al dispatch options` did not report pricing coverage for {avail.agent!r}."
         )
     if not avail.covers_model_pricing(resolved_model):
         reason = (avail.pricing.reason or "").strip()

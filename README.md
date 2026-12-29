@@ -28,7 +28,7 @@ stew-engine run <job_id>
 `stew-engine serve` runs jobs in the background and hosts the dashboard. `deploy/` has systemd and
 launchd service templates.
 
-Each target repository needs Agent Layer v1.10.0 or newer with:
+Each target repository needs Agent Layer v1.14.3 or newer with:
 
 - User Config active, including `rules.md` and `rules-personal.md` at user scope. Project
   instructions with the same names shadow the user copies and fail the check.

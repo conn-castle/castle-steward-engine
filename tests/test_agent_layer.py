@@ -115,9 +115,10 @@ def test_dispatch_options(tmp_path: Path, dispatch: Dispatch) -> None:
         dict(**available, agent="muse", pricing=dict(kind="unavailable", reason="  No rates  ")),
         dict(**available, agent="minimal"),
     ]
-    dispatch((0, {"agents": agents}))
+    calls = dispatch((0, {"agents": agents}))
     al = AgentLayer("al")
     opts = al.options(tmp_path).available_agents()
+    assert calls == [["al", "-q", "dispatch", "options", "--no-live-models"]]
     assert opts["codex"].session_mcp is True and opts["legacy"].session_mcp is False
     assert [opts[k].session_skills for k in ("codex", "legacy", "minimal")] == [True, False, False]
     assert [opts[k].reasoning_effort_supported for k in ("codex", "legacy", "minimal")] == [
@@ -131,10 +132,15 @@ def test_dispatch_options(tmp_path: Path, dispatch: Dispatch) -> None:
     assert opts["codex"].covers_model_pricing("openai/gpt-x")
     assert not opts["codex"].covers_model_pricing("openai/openai/gpt-x")
     assert not opts["codex"].covers_model_pricing("gpt-X")
-    with pytest.raises(ValueError, match=r"al dispatch options.*minimal.*al upgrade"):
+    with pytest.raises(ValueError, match=r"al dispatch options.*pricing coverage.*minimal"):
         resolve_agent(AgentSpec(agent="minimal", model="x"), opts)
     with pytest.raises(ValueError, match=r"muse/x.*unavailable: No rates.*choose a priced model"):
         resolve_agent(AgentSpec(agent="muse", model="x"), opts)
+
+    dispatch((1, ""), stderr="unknown flag: --no-live-models")
+    with pytest.raises(AgentLayerError, match=r"unknown flag.*v1\.14\.3.*al upgrade") as exc:
+        al.options(tmp_path)
+    assert exc.value.returncode == 1 and exc.value.stderr == "unknown flag: --no-live-models"
 
 
 def test_dispatch_start_and_continue(tmp_path: Path, dispatch: Dispatch) -> None:
