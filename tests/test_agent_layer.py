@@ -115,9 +115,10 @@ def test_dispatch_options(tmp_path: Path, dispatch: Dispatch) -> None:
         dict(**available, agent="muse", pricing=dict(kind="unavailable", reason="  No rates  ")),
         dict(**available, agent="minimal"),
     ]
-    dispatch((0, {"agents": agents}))
+    calls = dispatch((0, {"agents": agents}))
     al = AgentLayer("al")
     opts = al.options(tmp_path).available_agents()
+    assert calls == [["al", "-q", "dispatch", "options", "--no-live-models"]]
     assert opts["codex"].session_mcp is True and opts["legacy"].session_mcp is False
     assert [opts[k].session_skills for k in ("codex", "legacy", "minimal")] == [True, False, False]
     assert [opts[k].reasoning_effort_supported for k in ("codex", "legacy", "minimal")] == [

@@ -399,7 +399,7 @@ class AgentLayer:
             ) from exc
 
     def options(self, workdir: Path | None = None) -> DispatchOptions:
-        proc = self._run(["dispatch", "options"], workdir=workdir)
+        proc = self._run(["dispatch", "options", "--no-live-models"], workdir=workdir)
         try:
             return DispatchOptions.model_validate_json(proc.stdout, strict=True, extra="ignore")
         except ValidationError as exc:
