@@ -23,8 +23,13 @@ from castle_steward_coding import (
 )
 from castle_steward_coding import retrospective as coding_retrospective
 from castle_steward_coding import setup as coding_setup
-from castle_steward_coding.cleanup.prompts import plan_wave_prompt
-from castle_steward_coding.cleanup.state import CleanupOutcome, CleanupState, CleanupWave
+from castle_steward_coding.cleanup.prompts import update_waves_prompt
+from castle_steward_coding.cleanup.state import (
+    CleanupOutcome,
+    CleanupPhase,
+    CleanupState,
+    CleanupWave,
+)
 from castle_steward_coding.cleanup.summaries import merged_prs
 from castle_steward_coding.cleanup.tools import CleanupItem
 from castle_steward_coding.github import DiffStats, MergeResult
@@ -1317,10 +1322,17 @@ def test_cleanup_task_stops(
     assert stats.stop_reason and reason in stats.stop_reason
     assert stats.pr_number == (7 if case == "ci" else None)
     result = ChildResult(job_id=jid, phase="completed", workflow_stats=done.workflow_stats)
-    outcome = CleanupOutcome.from_result(CleanupItem(title="Trim", task="Trim it"), result)
-    wave = CleanupWave(report_path=tmp_path / "audit.md", outcomes=(outcome,))
-    parent = CleanupState.model_validate({"input": {"checkout": repo}, "waves": [wave]})
-    assert stats.stop_reason in plan_wave_prompt(parent)
+    outcome = CleanupOutcome.from_result(CleanupItem(id="1", title="Trim", task="Trim it"), result)
+    wave = CleanupWave(cycle=1, phase=CleanupPhase.INTERFACES, outcomes=(outcome,))
+    parent = CleanupState.model_validate(
+        {
+            "input": {"checkout": repo},
+            "base_sha": "abc1234",
+            "pending_waves": [[{"id": "2", "title": "Next", "task": "Next task"}]],
+            "waves": [wave],
+        }
+    )
+    assert stats.stop_reason in update_waves_prompt(parent)
     if case == "ci":
         assert (merged_prs([outcome]).body or "").count("PR #7") == 1
 
@@ -1328,43 +1340,40 @@ def test_cleanup_task_stops(
 OPUS_HIGH = {"agent": "claude", "model": "opus", "reasoning_effort": "high"}
 
 
-# In a plan, "m" is an item whose job merges a PR, "b" one whose job stops at the task check,
-# and a trailing "!" marks `final_wave=True`.
-# Expected waves are the phase initial and the number of merged PRs.
+# In a plan, "|" separates waves, "m" merges a PR, "b" stops at task check.
+# Updates list remaining waves of IDs ("|" separates waves, "*" edits title/task, "" drops all).
+# Expected waves are the phase initial and merged PR count across all cycles.
 @pytest.mark.parametrize(
-    ("config", "audits", "plans", "expected"),
+    ("config", "plans", "updates", "expected_audits", "expected"),
     [
-        ({"simplify_min_lines": 7}, [True, False], ["mb", "m", "", "m", ""], "i1 i1 i0 i0 c1 c0"),
-        ({}, [True, False], ["m!", "m!"], "i1 i0 c1"),
-        ({}, [True, True], ["m", "b", "", ""], "i1 i0 i0 c0"),
-        ({}, [False], [""], "i0 c0"),
-        ({}, [False], ["m", "m", "m"], "i0 c1 c1 c1"),
         (
-            {"max_condense_waves": 2, "orchestrator": OPUS_HIGH},
-            [False],
-            ["m", "m"],
-            "i0 c1 c1",
+            {"simplify_min_lines": 7},
+            ["mb|m|m", "m|m", "m", "m"],
+            ["4*|3", "3", ""],
+            2,
+            "i1 i1 i1 c1 i1 c1",
         ),
-        ({}, [True], ["b", "b"], "i0 c0"),
+        ({"orchestrator": OPUS_HIGH}, ["m", "m", ""], [], 2, "i1 c1"),
+        ({}, ["", ""], [], 1, ""),
+        ({}, ["", "m", "b"], [], 2, "c1 i0"),
+        ({}, ["b|m", "", ""], ["2"], 2, "i0 i1"),
     ],
-    ids=[
-        "full",
-        "final-wave",
-        "stalled-update",
-        "clean",
-        "default-cap",
-        "custom-cap",
-        "nothing-merged",
-    ],
+    ids=["two-cycles-full", "cycle2-clean", "clean", "cycle2-stalled", "wave1-stalled"],
 )
 def test_cleanup_phases(
-    tmp_path: Path, config: dict[str, Any], audits: list[bool], plans: list[str], expected: str
+    tmp_path: Path,
+    config: dict[str, Any],
+    plans: list[str],
+    updates: list[str],
+    expected_audits: int,
+    expected: str,
 ) -> None:
     repo, _ = _init_repo_with_origin(tmp_path)
     inputs = {"checkout": repo, "base_branch": "main", "config": config}
-    audit_results, items = iter(audits), enumerate(plans, 1)
+    plan_iter, update_iter = iter(enumerate(plans, 1)), iter(updates)
     reports: list[Path] = []
     prompts: list[str] = []
+    update_prompts: list[str] = []
 
     def child(state: CodeAndShipState, _job: JobInfo) -> dict[str, Any]:
         assert state.input.model_dump(exclude={"task"}, exclude_none=True) == inputs
@@ -1391,11 +1400,8 @@ def test_cleanup_phases(
             assert "# interface-audit" in ctx.prompt and "name: interface-audit" not in ctx.prompt
             assert "# Interface Audit Report Structure" in ctx.prompt
             assert ("# Interface Audit Update Workflow" in ctx.prompt) is bool(reports)
-            assert "`has_findings_to_fix`" in ctx.prompt
             report = Path(str(ctx.active_turn.context["report_path"]))
-            payload["has_findings_to_fix"] = next(audit_results)
             assert (f"--update {report}`" in ctx.prompt) is bool(reports)
-            assert (f"replace this wave's copy at `{report}`" in ctx.prompt) is bool(reports)
             if reports:
                 assert report.read_text() == reports[-1].read_text()
                 assert "Update the audit report" in ctx.call_tool(tool, payload).text
@@ -1407,26 +1413,55 @@ def test_cleanup_phases(
             scratch.write_text("left by an agent")
             assert "uncommitted changes" in ctx.call_tool(tool, payload).text
             scratch.unlink()
-        elif not any(c.role == "wait_gatekeeper" for c in al.calls):
+        elif tool == "submit_cleanup_plan" and not any(
+            c.role == "wait_gatekeeper" for c in al.calls
+        ):
             prompts.append(ctx.prompt)
             ctx.call_tool("request_human_input", {"questions": [{"prompt": "Drop the shim?"}]})
             return
-        else:
+        elif tool == "submit_cleanup_plan":
             if not ctx.is_continue:
                 prompts.append(ctx.prompt)
-            index, raw_plan = next(items)
-            final_wave = raw_plan.endswith("!")
-            plan = raw_plan.removesuffix("!")
-            rows = {}
-            if "`audit_rows`" in prompts[-1]:
+            phase_num, raw_plan = next(plan_iter)
+            if "Read the interface audit" in prompts[-1]:
                 assert f"Read the interface audit at `{reports[-1]}`" in prompts[-1]
-                rows = {"audit_rows": ["C3", "B2"]}
-            payload["items"] = [
-                {"title": f"{kind}{index}", "task": "Simplify", **rows} for kind in plan
-            ]
-            payload["final_wave"] = final_wave or not plan
+            waves_payload: list[list[dict[str, Any]]] = []
+            seq = 0
+            for raw_wave in raw_plan.split("|") if raw_plan else []:
+                wave_items: list[dict[str, Any]] = []
+                for kind in raw_wave:
+                    seq += 1
+                    wave_items.append(
+                        {"id": str(seq), "title": f"{kind}{phase_num}_{seq}", "task": "Simplify"}
+                    )
+                waves_payload.append(wave_items)
+            payload["waves"] = waves_payload
             for name in ("README.md", "scratch"):  # The next wave must not see these
                 (ctx.workdir / name).write_text("left by an agent")
+        else:
+            assert tool == "submit_wave_update" and ctx.is_continue
+            update_prompts.append(ctx.prompt)
+            # Rejects unknown, duplicate, and empty-wave submissions.
+            raw_ids = ctx.active_turn.context["remaining_ids"]
+            assert isinstance(raw_ids, list) and raw_ids
+            first_id = str(raw_ids[0])
+            for bad_waves, err in (
+                ([[{"id": "999"}]], "Unknown task id"),
+                ([[{"id": first_id}, {"id": first_id}]], "Duplicate task id"),
+                ([[]], "must contain at least one task"),
+            ):
+                bad = ctx.call_tool(tool, {"summary": "Bad", "waves": bad_waves})
+                assert bad.is_error and err in bad.text
+            keep = next(update_iter)
+            payload["waves"] = [
+                [
+                    {"id": tok[:-1], "title": "m1_4_updated", "task": "Trim remaining part only"}
+                    if tok.endswith("*")
+                    else {"id": tok}
+                    for tok in raw_wave.split(",")
+                ]
+                for raw_wave in (keep.split("|") if keep else [])
+            ]
         result = ctx.call_tool(tool, payload)
         assert not result.is_error, result.text
 
@@ -1449,45 +1484,49 @@ def test_cleanup_phases(
     )
     try:
         status = sup.create_job("cleanup", inputs)
-        jid, wait = status.job_id, expect_wait(status, "plan_wave")
+        jid, wait = status.job_id, expect_wait(status, "plan_phase")
         sup.reply(jid, wait.wait_id, {"answers": [{"text": "Yes"}]})
-        for _ in range(12):
+        for _ in range(24):
             sup.poll_once()
         assert sup.inspect(jid).phase == "completed", sup.inspect(jid).last_error
-        assert len(reports) == len(audits) and len(prompts) == len(plans)
-        if plans[0] == "mb":
-            assert "Already merged in this audit" in prompts[2]
-            assert "[C3, B2] m1 (PR #7)" in prompts[2] and "m2 (PR #7)" in prompts[2]
-            assert "[C3, B2] b1 — stopped by task check: b1 is too broad" in prompts[-1]
-            assert "Already merged in this phase" in prompts[-1]
-            assert "m4 (PR #7)" in prompts[-1] and "m1" not in prompts[-1]
-        if audits == [True, True]:
-            assert "Already merged" not in prompts[2] and "b2 is too broad" in prompts[2]
+        assert len(reports) == expected_audits and len(prompts) == len(plans)
+        assert len(update_prompts) == len(updates)
+        if plans[0] == "mb|m|m":
+            assert "[1] m1_1 — merged (PR #7)" in update_prompts[0]
+            assert "[2] b1_2 — stopped by task check: b1_2 is too broad" in update_prompts[0]
+            assert "Inspect what changed in" in update_prompts[0]
+            assert "Wave 1:" in update_prompts[0] and "Wave 2:" in update_prompts[0]
+            assert "Wave 1:" in update_prompts[1]
+            # Condense and cycle-2 interfaces both see earlier stopped/abandoned tasks.
+            assert "- b1_2 — stopped by task check: b1_2 is too broad" in prompts[1]
+            assert "- b1_2 — stopped by task check: b1_2 is too broad" in prompts[2]
+        if plans[0] == "b|m":
+            assert "No changes landed on the base branch" in update_prompts[0]
         waves = CleanupState.model_validate(sup.engine.read_checkpoint_state(jid)).waves
         assert " ".join(f"{w.phase[0]}{len(w.merged)}" for w in waves) == expected
+        if plans[0] == "mb|m|m":
+            # Reordered item 4 got its edited title/task; item 3 stayed exact.
+            assert waves[1].outcomes[0].item.id == "4"
+            assert waves[1].outcomes[0].item.title == "m1_4_updated"
+            assert waves[1].outcomes[0].item.task == "Trim remaining part only"
+            assert waves[2].outcomes[0].item.id == "3"
+            assert waves[2].outcomes[0].item.task == "Simplify"
         outcomes = [o for w in waves for o in w.outcomes]
         stopped = [o for o in outcomes if not o.pr_merged]
         for o in stopped:
             assert o.stop_reason == f"stopped by task check: {o.item.title} is too broad"
-        assert len(stopped) == "".join(plans).count("b") and {o.job_id for o in outcomes} == {
+        assert {o.job_id for o in outcomes} == {
             j.job_id for j in sup.list_jobs() if j.parent_job_id == jid
         }
-        assert all(
-            o.stop_reason in prompts[-1] for w in waves[:-1] for o in w.outcomes if o.stop_reason
-        )
         if chosen := config.get("orchestrator"):
             planners = [c for c in al.calls if c.role != "wait_gatekeeper"]
             assert all(c.agent == AgentSpec.model_validate(chosen) for c in planners)
         skills = {c.role: c.allowed_skills for c in al.calls if not c.is_continue}
         assert skills["cleanup_planner"] == ()
         assert skills["interface_auditor"] == ()
-        assert sum(c.is_continue for c in al.calls) == 1  # Only after the human reply
+        # One continue for the human reply plus one per `update_waves` turn.
+        assert sum(c.is_continue for c in al.calls) == 1 + len(updates)
         merged = [o.item.title for o in outcomes if o.pr_merged]
-        if any(p.endswith("!") for p in plans):
-            plan_summaries = [s.summary for s in node_summaries(sup.engine, jid)["plan_wave"]]
-            assert sum("final wave" in (s or "") for s in plan_summaries) == sum(
-                p.endswith("!") for p in plans
-            )
         finish = node_summaries(sup.engine, jid)["finish"][0]
         assert (finish.body or "").count("PR #7") == len(merged)
         assert all(title in (finish.body or "") for title in merged)
@@ -1497,7 +1536,7 @@ def test_cleanup_phases(
 
 
 def test_cleanup_requires_stats_from_completed_jobs() -> None:
-    item = CleanupItem(title="Trim", task="Trim it")
+    item = CleanupItem(id="1", title="Trim", task="Trim it")
     jid = uuid4()
     abandoned = CleanupOutcome.from_result(item, ChildResult(job_id=jid, phase="abandoned"))
     assert abandoned.phase == "abandoned" and not abandoned.pr_merged

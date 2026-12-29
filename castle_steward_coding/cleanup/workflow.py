@@ -15,7 +15,13 @@ from castle_steward_coding.cleanup.state import (
     CleanupState,
     CleanupStateUpdate,
 )
-from castle_steward_coding.cleanup.tools import AUDITOR, PLANNER, CleanupPlan, InterfaceAudit
+from castle_steward_coding.cleanup.tools import (
+    AUDITOR,
+    PLANNER,
+    CleanupPlan,
+    InterfaceAudit,
+    WaveUpdate,
+)
 from castle_steward_engine import (
     END,
     ChildJob,
@@ -47,24 +53,26 @@ def _step_start_wave(state: CleanupState, job: JobInfo) -> CleanupStateUpdate:
         _, config, _ = setup._resolve_config(state, job)
     workdir, base_sha = worktree.refresh_detached_worktree(checkout, job, state.base_branch)
     job.sync_worktree_if_unsynced(workdir)
-    # The fetched base can have different skills than the caller's checkout.
-    available = setup.checked_available_agents(
-        workdir, job, config, uses_codex=setup._uses_codex(state, config)
-    )
-    planner = setup._resolve_orchestrator(
-        state, config, available, job.agent_quota(workdir), configurable_skills=False
-    )
     update: CleanupStateUpdate = {
-        "setup": models.RunSetup(config=config, orchestrator=planner),
         "worktree": workdir,
+        "previous_base_sha": state.base_sha if state.pending_waves else None,
         "base_sha": base_sha,
     }
-    if state.needs_audit:
-        report = job.artifacts_dir / f"interface-audit-w{len(state.waves) + 1}.md"
-        if state.report_path is not None:
-            shutil.copyfile(state.report_path, report)
-        update["previous_report_path"] = state.report_path
-        update["report_path"] = report
+    # Keep the pinned orchestrator across `update_waves`; pick fresh when starting a phase.
+    if not state.pending_waves:
+        available = setup.checked_available_agents(
+            workdir, job, config, uses_codex=setup._uses_codex(state, config)
+        )
+        planner = setup._resolve_orchestrator(
+            state, config, available, job.agent_quota(workdir), configurable_skills=False
+        )
+        update["setup"] = models.RunSetup(config=config, orchestrator=planner)
+        if state.phase is CleanupPhase.INTERFACES:
+            report = job.artifacts_dir / f"interface-audit-c{state.cycle}.md"
+            if state.report_path is not None:
+                shutil.copyfile(state.report_path, report)
+            update["previous_report_path"] = state.report_path
+            update["report_path"] = report
     return update
 
 
@@ -76,14 +84,14 @@ def _child_jobs(state: CleanupState) -> list[ChildJob]:
             # The dashboard shows the task's first line as the job title.
             input={**inputs, "task": f"{item.title}\n\n{item.task}"},
         )
-        for item in state.require_plan().items
+        for item in state.current_wave()
     ]
 
 
 def _outcomes(state: CleanupState, results: Sequence[ChildResult]) -> tuple[CleanupOutcome, ...]:
     return tuple(
         CleanupOutcome.from_result(item, result)
-        for item, result in zip(state.require_plan().items, results, strict=True)
+        for item, result in zip(state.current_wave(), results, strict=True)
     )
 
 
@@ -93,8 +101,18 @@ def _step_finish(state: CleanupState, job: JobInfo) -> CleanupStateUpdate:
     return {}
 
 
+def _route_after_start(state: CleanupState) -> str:
+    if state.pending_waves:
+        return "update"
+    return "audit" if state.phase is CleanupPhase.INTERFACES else "plan"
+
+
 def _route_next(state: CleanupState) -> str:
     return "next" if state.phase else "finish"
+
+
+def _route_after_plan(state: CleanupState) -> str:
+    return "run" if state.pending_waves else _route_next(state)
 
 
 def _build_graph() -> Graph[CleanupState]:
@@ -105,7 +123,7 @@ def _build_graph() -> Graph[CleanupState]:
         role=AUDITOR,
         expects=InterfaceAudit,
         ask=lambda s: Turn(
-            session=f"auditor:w{len(s.waves) + 1}",
+            session=f"auditor:c{s.cycle}",
             agent=s.require_setup().orchestrator,
             workdir=s.workdir,
             allowed_skills=(),
@@ -119,29 +137,42 @@ def _build_graph() -> Graph[CleanupState]:
             },
             prompt=prompts.audit_interfaces_prompt(s),
         ),
-        then=lambda s, audit: {} if audit.has_findings_to_fix else s.finish_wave(),
+        then=lambda _s, _audit: {},
         summary=summaries.audit_interfaces,
     )
     g.agent(
-        "plan_wave",
+        "plan_phase",
         role=PLANNER,
         expects=CleanupPlan,
         ask=lambda s: Turn(
-            session=f"planner:w{len(s.waves) + 1}",
+            session=f"planner:c{s.cycle}:{s.phase}",
             agent=s.require_setup().orchestrator,
             workdir=s.workdir,
             allowed_skills=(),
-            prompt=prompts.plan_wave_prompt(s),
+            prompt=prompts.plan_phase_prompt(s),
         ),
-        then=lambda s, plan: {"plan": plan} if plan.items else s.finish_wave(),
-        summary=summaries.plan_wave,
+        then=lambda s, plan: s.set_pending_waves(plan.waves),
+        summary=summaries.plan_phase,
+    )
+    g.agent(
+        "update_waves",
+        role=PLANNER,
+        expects=WaveUpdate,
+        ask=lambda s: Turn(
+            session=f"planner:c{s.cycle}:{s.phase}",
+            agent=s.require_setup().orchestrator,
+            workdir=s.workdir,
+            allowed_skills=(),
+            context={"remaining_ids": list(s.remaining_ids())},
+            prompt=prompts.update_waves_prompt(s),
+        ),
+        then=lambda s, update: s.apply_wave_update(update.waves),
+        summary=summaries.update_waves,
     )
     g.jobs(
         "run_wave",
         ask=_child_jobs,
-        then=lambda s, results: s.finish_wave(
-            _outcomes(s, results), final_wave=s.require_plan().final_wave
-        ),
+        then=lambda s, results: s.finish_wave(_outcomes(s, results)),
         summary=lambda s, results: summaries.merged_prs(_outcomes(s, results)),
     )
     g.step(
@@ -152,20 +183,13 @@ def _build_graph() -> Graph[CleanupState]:
     g.entry("start_wave")
     g.branch(
         "start_wave",
-        lambda s: "audit" if s.needs_audit else "plan",
-        {"audit": "audit_interfaces", "plan": "plan_wave"},
+        _route_after_start,
+        {"audit": "audit_interfaces", "plan": "plan_phase", "update": "update_waves"},
     )
-    g.branch(
-        "audit_interfaces",
-        lambda s: "plan" if s.phase is CleanupPhase.INTERFACES else "next",
-        {"plan": "plan_wave", "next": "start_wave"},
-    )
+    g.edge("audit_interfaces", "plan_phase")
     next_steps = {"next": "start_wave", "finish": "finish"}
-    g.branch(
-        "plan_wave",
-        lambda s: "run" if s.plan else _route_next(s),
-        {"run": "run_wave", **next_steps},
-    )
+    g.branch("plan_phase", _route_after_plan, {"run": "run_wave", **next_steps})
+    g.branch("update_waves", _route_after_plan, {"run": "run_wave", **next_steps})
     g.branch("run_wave", _route_next, next_steps)
     g.edge("finish", END)
     return g
