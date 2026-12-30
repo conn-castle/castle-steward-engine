@@ -403,26 +403,24 @@ def test_extra_wheel_updates(
         engine.publish("1.1.0", *_wheel_with_sha(tmp_path, "1.1.0"))
         assert active.tick() and current() == f"1.1.0+extra+{third}"
 
-        # Each feed can update while the other is down.
+        # The extra wheel can update while the Engine feed is down.
         fourth = publish("d")
         engine.fail_next["/releases/latest"] = 404
         assert updater().tick() and current() == f"1.1.0+extra+{fourth}"
-        engine.publish("1.2.0", *_wheel_with_sha(tmp_path, "1.2.0"))
-        extra.fail_next["/releases/latest"] = 404
-        assert updater().tick() and current() == f"1.2.0+extra+{fourth}"
-        assert "Extra-wheel release check failed (HTTP 404)" in caplog.text
 
-        # A failed poll preserves a drain. A failed replacement clears it.
+        # A failed poll preserves a drain, and a new Engine still updates with the running extra.
+        # A failed replacement clears the drain.
         epoch += 1
         add_job(sup.store)
         active = updater()
-        draining = f"1.2.0+extra+{publish('e')}"
+        draining = f"1.1.0+extra+{publish('e')}"
         assert not active.tick() and sup.draining_for == draining
         extra.fail_next["/releases/latest"] = 404
         assert not active.tick() and sup.draining_for == draining
-        engine.publish("1.3.0", *_wheel_with_sha(tmp_path, "1.3.0"))
+        engine.publish("1.2.0", *_wheel_with_sha(tmp_path, "1.2.0"))
         extra.fail_next["/releases/latest"] = 404
-        assert not active.tick() and sup.draining_for == f"1.3.0+extra+{fourth}"
+        assert not active.tick() and sup.draining_for == f"1.2.0+extra+{fourth}"
+        assert "Extra-wheel release check failed (HTTP 404)" in caplog.text
         publish("f")
         failure = OSError("disk full")
         with pytest.raises(OSError, match="disk full"):

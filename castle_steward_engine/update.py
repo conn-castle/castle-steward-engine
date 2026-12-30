@@ -216,8 +216,9 @@ class Updater:
         self._engine_feed = _ReleaseFeed(validate_release_url(release_url))
         self._extra_feed = None
         if extra_wheel_release_url is not None:
-            url = validate_release_url(extra_wheel_release_url, label="extra_wheel_release_url")
-            self._extra_feed = _ReleaseFeed(url, extra_wheel_release_token_file)
+            self._extra_feed = _ReleaseFeed(
+                validate_release_url(extra_wheel_release_url), extra_wheel_release_token_file
+            )
         self._install_root = install_root.resolve()
         self._running_version = running_version
         self._supervisor = supervisor

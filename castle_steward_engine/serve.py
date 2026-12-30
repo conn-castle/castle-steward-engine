@@ -16,12 +16,12 @@ from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager, suppress
 from functools import partial
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
 import uvicorn
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sse_starlette.sse import EventSourceResponse
 from starlette.applications import Starlette
@@ -60,7 +60,6 @@ from castle_steward_engine.errors import (
     StaleWaitError,
     StartRejectedError,
     UnknownWaitError,
-    UpdaterInactiveError,
     WorkflowNotFoundError,
 )
 from castle_steward_engine.review_bridge import ReviewBridge
@@ -87,6 +86,15 @@ _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _UI_DIR = Path(__file__).resolve().parent / "ui"
 
 
+def _check_token_file(path: Path) -> Path:
+    read_release_token(path)  # Fail at startup; each request reads the current token.
+    return path
+
+
+_ReleaseUrl = Annotated[str, AfterValidator(validate_release_url)]
+_TokenFile = Annotated[Path, AfterValidator(_check_token_file)]
+
+
 class ServeSettings(BaseSettings):
     """Environment-backed daemon settings (`STEW_ENGINE_SERVE_*`), read only in the CLI layer."""
 
@@ -104,33 +112,14 @@ class ServeSettings(BaseSettings):
     allowed_origins: tuple[str, ...] = ()
     allowed_origin_regex: str | None = None
     auto_update: bool = True
-    release_url: str = DEFAULT_RELEASE_URL
+    release_url: _ReleaseUrl = DEFAULT_RELEASE_URL
     update_interval_seconds: float = Field(default=DEFAULT_UPDATE_INTERVAL_SECONDS, gt=0)
-    extra_wheel_release_url: str | None = Field(
+    extra_wheel_release_url: _ReleaseUrl | None = Field(
         default=None, validation_alias="STEW_ENGINE_EXTRA_WHEEL_RELEASE_URL"
     )
-    extra_wheel_release_token_file: Path | None = Field(
+    extra_wheel_release_token_file: _TokenFile | None = Field(
         default=None, validation_alias="STEW_ENGINE_EXTRA_WHEEL_RELEASE_TOKEN_FILE"
     )
-
-    @field_validator("release_url")
-    @classmethod
-    def _validate_release_url(cls, value: str) -> str:
-        return validate_release_url(value)
-
-    @field_validator("extra_wheel_release_url")
-    @classmethod
-    def _validate_extra_url(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        return validate_release_url(value, label="extra_wheel_release_url")
-
-    @field_validator("extra_wheel_release_token_file")
-    @classmethod
-    def _validate_token_file(cls, value: Path | None) -> Path | None:
-        if value is not None:
-            read_release_token(value)  # Fail at startup; each request reads the current token.
-        return value
 
 
 class _Response(BaseModel):
@@ -530,8 +519,9 @@ class _ApiHandlers:
 
     async def post_update_check(self, _request: Request) -> Response:
         if self._updater is None:
-            raise UpdaterInactiveError(
-                "Auto-update is not active; it needs a versioned install with auto_update enabled"
+            raise HTTPException(
+                status_code=503,
+                detail="Auto-update needs a versioned install with auto_update enabled",
             )
         delay = self._updater.check_now()
         return _json(UpdateCheckResponse(delay_seconds=delay), status_code=202)
@@ -872,7 +862,6 @@ def create_app(
             StaleWaitError: _json_error_handler(409),
             ReviewLaunchError: _json_error_handler(502),
             ReviewUnavailableError: _json_error_handler(503),
-            UpdaterInactiveError: _json_error_handler(503),
         },
     )
 

@@ -131,10 +131,6 @@ class EngineDrainingError(EngineError):
     """Raised when job submission is rejected because the daemon is draining for an upgrade."""
 
 
-class UpdaterInactiveError(EngineError):
-    """Raised when an update check is requested but this daemon does not auto-update."""
-
-
 class DuplicateDeviceError(EngineError):
     """Raised when adding a remote device whose normalized URL is already registered."""
 

@@ -28,15 +28,12 @@ def is_loopback_url(url: str) -> bool:
     return is_loopback_host(urlsplit(url).hostname or "")
 
 
-def validate_release_url(url: str, *, label: str = "release_url") -> str:
+def validate_release_url(url: str, *, label: str = "release URL") -> str:
     """Require `https://` for remote hosts; allow `http://` only on loopback."""
     with suppress(ValueError):  # Parsing a malformed host or port raises.
         parts = urlsplit(url)
-        if (
-            parts.hostname
-            and parts.port != 0
-            and (parts.scheme == "https" or (parts.scheme == "http" and is_loopback_url(url)))
-        ):
+        secure = parts.scheme == "https" or (parts.scheme == "http" and is_loopback_url(url))
+        if secure and parts.hostname and parts.port != 0:
             return url
     raise EngineError(f"Invalid {label} (https required outside loopback): {url!r}")
 
