@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import shutil
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import partial
@@ -15,13 +15,15 @@ from uuid import UUID, uuid4
 from langgraph.errors import GraphDrained
 from pydantic import BaseModel
 
-from castle_steward_engine.agent_layer import (
+from castle_steward_engine.agent_layer.client import (
     AgentLayerClient,
     DispatchResult,
-    QuotaWarnings,
     is_reservation_expired,
-    primary_checkout,
     resolve_turn_usage,
+)
+from castle_steward_engine.agent_layer.workspace import (
+    QuotaWarnings,
+    primary_checkout,
     sign_in_guidance,
 )
 from castle_steward_engine.db import utc_now
@@ -97,11 +99,9 @@ class RunContext:
     new_job: Callable[[UUID, str, BaseModel | dict[str, Any]], JobRecord]
     quota_warnings: QuotaWarnings = field(default_factory=QuotaWarnings, repr=False, compare=False)
 
-    def job_warnings(self) -> list[JobWarningEvent]:
-        return [
-            JobWarningEvent.model_validate_json(row.payload_json)
-            for row in self.store.list_job_events(self.job_id, types=("job_warning",))
-        ]
+    def job_warnings(self) -> Iterator[JobWarningEvent]:
+        for row in self.store.list_job_events(self.job_id, types=("job_warning",)):
+            yield JobWarningEvent.model_validate_json(row.payload_json)
 
     def emit(self, event_cls: type[Any], **fields: Any) -> None:
         self.store.append_event(self.job_id, event_cls, **fields)

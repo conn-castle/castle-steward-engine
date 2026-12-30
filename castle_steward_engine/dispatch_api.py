@@ -26,14 +26,14 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route, get_route_path
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from castle_steward_engine.agent_layer import (
-    AGENT_LAYER_DIR,
+from castle_steward_engine.agent_layer.client import (
     AgentLayerClient,
     DispatchOutput,
     DispatchResult,
     OutputArtifact,
     WaitCondition,
 )
+from castle_steward_engine.agent_layer.workspace import AGENT_LAYER_DIR
 from castle_steward_engine.errors import (
     AgentLayerError,
     NoProviderConversationError,

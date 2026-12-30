@@ -26,8 +26,9 @@ from castle_steward_engine import JobStateError
 from castle_steward_engine.errors import AgentLayerError
 from castle_steward_engine.sdk import events, retry, waits
 from castle_steward_engine.sdk.providers import ReadinessOption
-from castle_steward_engine.testing import FakeTurnContext
+from castle_steward_engine.testing import FakeTurnContext, fake_options
 from tests.coding_fakes import (
+    AGENTS_WITH_SKILLS,
     ASSESS_LOW,
     base_input,
     coding_engine,
@@ -235,8 +236,7 @@ def test_worktree_creation_from_dirty_main_and_merge_cleanup(
             monkeypatch.context() as patch,
             pytest.raises(ValueError, match="worktree home") as exc,
         ):
-            untrusted = {"linked_worktree_trust": {"codex": trust}}
-            patch.setattr(al, "discovery", al.discovery.model_copy(update=untrusted))
+            patch.setattr(al, "discovery", fake_options(AGENTS_WITH_SKILLS, codex_trust=trust))
             eng.run(jid)
         assert str(expected_wt) in str(exc.value) and len(seen_workdirs) == 1
         paused = eng.run(jid)

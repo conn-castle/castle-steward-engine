@@ -15,7 +15,8 @@ from langgraph.runtime import Runtime
 from langgraph.types import Interrupt, interrupt
 from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 
-from castle_steward_engine.agent_layer import AgentLayerClient, agent_layer_lock
+from castle_steward_engine.agent_layer import AgentLayerClient
+from castle_steward_engine.agent_layer.workspace import agent_layer_lock
 from castle_steward_engine.errors import (
     EngineError,
     ErrorKind,
@@ -178,7 +179,7 @@ class _JobInfo(JobInfo):
         context = self._runtime.context
         snapshot = context.agent_layer.quota(workdir)
         context.quota_warnings.emit(
-            snapshot, self, workdir or context.default_workdir, history=context.job_warnings
+            snapshot, self, workdir or context.default_workdir, context.job_warnings()
         )
         return snapshot
 

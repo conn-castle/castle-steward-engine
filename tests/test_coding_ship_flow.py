@@ -52,6 +52,7 @@ from castle_steward_engine.testing import (
     FakeAgentLayer,
     FakeTurnContext,
     FakeTurnOutcome,
+    fake_options,
 )
 from tests._fake_gh_cli import gh_comment, gh_tcomment
 from tests.coding_fakes import (
@@ -585,8 +586,7 @@ def test_ship_open_pr_syncs_before_inspection_and_mirror_writes(
         write_artifact(path, text, mode=mode)
 
     with coding_engine(tmp_path, al) as eng:
-        discovery, codex = al.discovery, AGENTS_WITH_SKILLS["codex"]
-        al.discovery = discovery.model_copy(update={"agents": {"codex": codex}})
+        discovery, al.discovery = al.discovery, fake_options({"codex": AGENTS_WITH_SKILLS["codex"]})
         start_error(eng, "ship", inputs, "requires at least 2 agents")
         al.discovery = discovery
         jid = eng.start("ship", inputs).job_id

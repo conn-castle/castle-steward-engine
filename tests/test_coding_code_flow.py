@@ -42,7 +42,6 @@ from castle_steward_engine.sdk.events import NodeSummary
 from castle_steward_engine.sdk.graph import END, Graph
 from castle_steward_engine.sdk.job import ChildResult, JobInfo
 from castle_steward_engine.sdk.providers import (
-    AgentDiscovery,
     AgentLayerInspect,
     AgentSpec,
     AvailableAgent,
@@ -56,6 +55,7 @@ from castle_steward_engine.testing import (
     FakeAgentLayer,
     FakeTurnContext,
     FakeTurnOutcome,
+    fake_options,
 )
 from tests._fake_gh_cli import gh_tcomment
 from tests.coding_fakes import (
@@ -120,11 +120,8 @@ def test_setup_filters_session_mcp_pricing_approvals_and_unignored_mirror(tmp_pa
             ("yolo", True, "trust missing.*trust checkout"),
             ("yolo", False, "trust missing.*trust checkout"),
         ):
-            al.discovery = AgentDiscovery(
-                approvals_mode=mode,
-                agents={"codex": AGENTS_WITH_SKILLS["codex"]} if avail else {},
-                linked_worktree_trust={"codex": trust},
-            )
+            agents = {"codex": AGENTS_WITH_SKILLS["codex"]} if avail else {}
+            al.discovery = fake_options(agents, approvals_mode=mode, codex_trust=trust)
             assert str(repo) in start_error(eng, "code", base_input(repo), error)
             with pytest.raises(ValueError, match=error):  # Setup repeats the check.
                 eng.run(admitted)
@@ -683,7 +680,7 @@ def test_cleanup_checks_agent_layer_at_start_and_in_its_worktree(tmp_path: Path)
     raw = {"checkout": repo, "config": config}
     with coding_engine(tmp_path, al) as eng:
         start_error(eng, "cleanup", raw, "or choose a different orchestrator")
-        al.discovery = AgentDiscovery(approvals_mode="yolo", agents=AGENTS_WITH_SKILLS)
+        al.discovery = fake_options(AGENTS_WITH_SKILLS)
         run_error(eng, "cleanup", raw, ValueError, "cleanup-.* lint: missing")
 
 
@@ -696,10 +693,8 @@ def test_resolve_setup_requires_a_routable_team(tmp_path: Path, ship: bool) -> N
     job = Mock(spec=JobInfo)
     job.agent_layer_inspect.return_value = fake_inspect()
     agents = {n: a for n, a in AGENTS_WITH_SKILLS.items() if n != "muse"}
-    job.agent_discovery.return_value = AgentDiscovery(
-        approvals_mode="yolo",
-        agents=agents,
-        linked_worktree_trust={"codex": ReadinessOption(ready=True)},
+    job.agent_discovery.return_value = fake_options(
+        agents, approvals_mode="yolo", codex_trust=ReadinessOption(ready=True)
     )
     blocked = QuotaReading(blocked=True, status="unavailable", reason="missing_credentials")
     job.agent_quota.return_value = QuotaSnapshot(by_agent={"antigravity": blocked})
@@ -723,7 +718,7 @@ def test_resolve_setup_requires_a_routable_team(tmp_path: Path, ship: bool) -> N
     assert resolve(st_m, job)["assignment"].reviewers[1].agent.model == carbon["model"]
 
     agents["claude"] = AGENTS_WITHOUT_SKILLS["claude"]
-    job.agent_discovery.return_value = AgentDiscovery(approvals_mode="yolo", agents=agents)
+    job.agent_discovery.return_value = fake_options(agents)
     job.agent_quota.return_value = quota_snap(claude=(False, 0.1))
     st_s = state_type.model_validate(
         {"input": base_input(repo, config={"allowed_skills": {"coder": None}})}

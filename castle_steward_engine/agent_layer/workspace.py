@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 AGENT_LAYER_DIR: Final = ".agent-layer"
 _LOCK_SECONDS = 30.0  # Agent Layer's writers wait this long for `sync.lock`.
-_SIGN_IN_STATUSES = ("credentials_unavailable", "login_expired")
+SIGN_IN_STATUSES = ("credentials_unavailable", "login_expired")
 
 
 def primary_checkout(workdir: Path) -> Path:
@@ -113,16 +113,15 @@ class QuotaWarnings:
         snapshot: QuotaSnapshot,
         job: JobInfo,
         workdir: Path | None,
-        *,
-        history: Callable[[], Iterable[JobWarningEvent]],
+        history: Iterable[JobWarningEvent],
     ) -> None:
         """Warn about changed readings, reading `history` only on the first call."""
-        needs_sign_in = any(r.status in _SIGN_IN_STATUSES for r in snapshot.by_agent.values())
+        needs_sign_in = any(r.status in SIGN_IN_STATUSES for r in snapshot.by_agent.values())
         # Run Git before taking the lock so parallel nodes do not wait on it.
         sign_in_dir = primary_checkout(workdir) if workdir and needs_sign_in else workdir
         with self._lock:
             if self._states is None:
-                self._states = _seed_states(history())
+                self._states = _seed_states(history)
             for agent, reading in sorted(snapshot.by_agent.items()):
                 state: QuotaWarningState
                 if reading.status is not None and reading.status != "ok":
@@ -131,39 +130,33 @@ class QuotaWarnings:
                     state = ("blocked",) if reading.blocked else ("ok",)
                 if self._states.get(agent) == state:
                     continue
-                _warn_quota_state(job, agent, state, workdir=workdir, sign_in_dir=sign_in_dir)
+
+                if state[0] == "unavailable":
+                    _, status, reason = state
+                    reason_suffix = f" ({reason})" if reason else ""
+                    hint = (
+                        f" — {sign_in_guidance(agent, sign_in_dir)}"
+                        if status in SIGN_IN_STATUSES
+                        else ""
+                    )
+                    job.warn(
+                        code="quota_unavailable",
+                        message=f"{agent} quota {status}{reason_suffix}{hint}",
+                        provider=agent,
+                        details={
+                            "status": status,
+                            **({"reason": reason} if reason else {}),
+                            **({"workdir": str(workdir)} if workdir is not None else {}),
+                        },
+                    )
+                elif state[0] == "blocked":
+                    job.warn(
+                        code="quota_blocked",
+                        message=(
+                            f"{agent} subscription quota reports blocked "
+                            "(model-specific overrides may still be eligible)"
+                        ),
+                        provider=agent,
+                        details={"blocked": True},
+                    )
                 self._states[agent] = state
-
-
-def _warn_quota_state(
-    job: JobInfo,
-    agent: str,
-    state: QuotaWarningState,
-    *,
-    workdir: Path | None,
-    sign_in_dir: Path | None,
-) -> None:
-    if state[0] == "unavailable":
-        _, status, reason = state
-        reason_suffix = f" ({reason})" if reason else ""
-        hint = f" — {sign_in_guidance(agent, sign_in_dir)}" if status in _SIGN_IN_STATUSES else ""
-        job.warn(
-            code="quota_unavailable",
-            message=f"{agent} quota {status}{reason_suffix}{hint}",
-            provider=agent,
-            details={
-                "status": status,
-                **({"reason": reason} if reason else {}),
-                **({"workdir": str(workdir)} if workdir is not None else {}),
-            },
-        )
-    elif state[0] == "blocked":
-        job.warn(
-            code="quota_blocked",
-            message=(
-                f"{agent} subscription quota reports blocked "
-                "(model-specific overrides may still be eligible)"
-            ),
-            provider=agent,
-            details={"blocked": True},
-        )

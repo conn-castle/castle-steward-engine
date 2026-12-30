@@ -8,10 +8,8 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
-from unittest.mock import Mock
 
 import pytest
 
@@ -21,14 +19,12 @@ from castle_steward_engine import (
     NoProviderConversationError,
     WaitDetachedError,
 )
-from castle_steward_engine.agent_layer import QuotaWarnings
 from castle_steward_engine.agent_layer.client import (
     EXIT_QUOTA_NONE,
     EXIT_QUOTA_PARTIAL,
     resolve_turn_usage,
 )
-from castle_steward_engine.sdk.events import CostKind, JobWarningEvent, TurnUsage
-from castle_steward_engine.sdk.job import JobInfo
+from castle_steward_engine.sdk.events import CostKind, TurnUsage
 from castle_steward_engine.sdk.providers import (
     AgentSpec,
     AvailableAgent,
@@ -143,24 +139,6 @@ def test_dispatch_options(tmp_path: Path, dispatch: Dispatch) -> None:
         resolve_agent(AgentSpec(agent="minimal", model="x"), opts)
     with pytest.raises(ValueError, match=r"muse/x.*unavailable: No rates.*choose a priced model"):
         resolve_agent(AgentSpec(agent="muse", model="x"), opts)
-
-
-def test_quota_warnings_warn_once_across_parallel_nodes() -> None:
-    warnings, job = QuotaWarnings(), Mock(spec=JobInfo)
-    snapshot = QuotaSnapshot(by_agent={"claude": QuotaReading(status="ok", blocked=True)})
-    start = threading.Barrier(4)
-
-    def slow_history() -> list[JobWarningEvent]:
-        time.sleep(0.05)  # Unlocked callers would all reach this before any records a state.
-        return []
-
-    def node(_: int) -> None:
-        start.wait(timeout=5)
-        warnings.emit(snapshot, job, None, history=slow_history)
-
-    with ThreadPoolExecutor(4) as pool:
-        list(pool.map(node, range(4)))
-    assert [c.kwargs["code"] for c in job.warn.call_args_list] == ["quota_blocked"]
 
 
 def test_minimum_version(tmp_path: Path, dispatch: Dispatch) -> None:

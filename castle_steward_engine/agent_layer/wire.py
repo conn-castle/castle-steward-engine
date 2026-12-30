@@ -6,6 +6,7 @@ from datetime import datetime
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
+from castle_steward_engine.agent_layer.workspace import SIGN_IN_STATUSES
 from castle_steward_engine.sdk.providers import (
     AgentDiscovery,
     AgentPricing,
@@ -35,14 +36,6 @@ class CapabilityOption(_DispatchModel):
     reason: str | None = None
 
 
-def _normalized_pricing(agent: str, pricing: AgentPricing | None) -> AgentPricing | None:
-    """List every model name `agent` accepts: Codex also takes an `openai/` prefix."""
-    if agent != "codex" or pricing is None:
-        return pricing
-    prefixed = tuple(f"openai/{model}" for model in pricing.models)
-    return pricing.model_copy(update={"models": (*pricing.models, *prefixed)})
-
-
 class DispatchAgentOption(_DispatchModel):
     agent: NonBlankStr
     available: bool = False
@@ -61,26 +54,30 @@ class DispatchOptions(_DispatchModel):
 
     def to_discovery(self) -> AgentDiscovery:
         """Project the CLI payload onto the workflow-facing discovery model."""
+        agents: dict[str, AvailableAgent] = {}
+        trust: dict[str, ReadinessOption] = {}
+        for entry in self.agents:
+            if entry.linked_worktree_trust is not None:
+                trust[entry.agent] = entry.linked_worktree_trust
+            if not entry.available:
+                continue
+            pricing = entry.pricing
+            if entry.agent == "codex" and pricing and pricing.models:
+                # Codex strips exactly one openai/ prefix before looking up a rate.
+                bare = (m for m in pricing.models if not m.startswith("openai/"))
+                prefixed = (f"openai/{m}" for m in pricing.models)
+                pricing = pricing.model_copy(update={"models": (*bare, *prefixed)})
+            agents[entry.agent] = AvailableAgent(
+                agent=entry.agent,
+                pricing=pricing,
+                default_model=entry.model.configured.strip() or None,
+                default_reasoning_effort=entry.reasoning_effort.configured.strip() or None,
+                reasoning_effort_supported=entry.reasoning_effort.supported,
+                session_mcp=entry.session_mcp_servers.supported,
+                session_skills=entry.session_skills.supported,
+            )
         return AgentDiscovery(
-            approvals_mode=self.approvals_mode,
-            agents={
-                entry.agent: AvailableAgent(
-                    agent=entry.agent,
-                    pricing=_normalized_pricing(entry.agent, entry.pricing),
-                    default_model=entry.model.configured.strip() or None,
-                    default_reasoning_effort=entry.reasoning_effort.configured.strip() or None,
-                    reasoning_effort_supported=entry.reasoning_effort.supported,
-                    session_mcp=entry.session_mcp_servers.supported,
-                    session_skills=entry.session_skills.supported,
-                )
-                for entry in self.agents
-                if entry.available
-            },
-            linked_worktree_trust={
-                entry.agent: entry.linked_worktree_trust
-                for entry in self.agents
-                if entry.linked_worktree_trust is not None
-            },
+            approvals_mode=self.approvals_mode, agents=agents, linked_worktree_trust=trust
         )
 
 
@@ -194,11 +191,7 @@ def parse_quota_snapshot(stdout: str) -> QuotaSnapshot:
             by_agent[res.agent] = QuotaReading(
                 status=res.status,
                 reason=reason,
-                blocked=(
-                    res.blocked is True
-                    or reauth_required
-                    or res.status in ("credentials_unavailable", "login_expired")
-                ),
+                blocked=(res.blocked is True or reauth_required or res.status in SIGN_IN_STATUSES),
                 observed_at=obs,
             )
             continue

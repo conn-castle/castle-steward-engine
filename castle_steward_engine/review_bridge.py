@@ -21,7 +21,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
 
-from castle_steward_engine.agent_layer import AGENT_LAYER_DIR
+from castle_steward_engine.agent_layer.workspace import AGENT_LAYER_DIR
 from castle_steward_engine.errors import (
     ReviewLaunchError,
     ReviewRequestError,
