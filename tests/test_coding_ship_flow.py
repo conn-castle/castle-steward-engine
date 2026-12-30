@@ -1669,3 +1669,101 @@ def test_merge_context_questions_and_gate(tmp_path: Path, monkeypatch: pytest.Mo
         assert eng.run(jid).phase == "completed" and gh.read()["state"] == "MERGED"
     assert "## Human Instructions (from Agent Questions)\n- [resolve_pr_feedback] Q?" in docs[1]
     assert "Answer: fail fast" in docs[1] and "  Author reply: checked" in docs[1]
+
+
+def test_post_merge_triage_auto_spawn_and_human_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Config-driven score trigger -> clean-head check + auto-spawn on merged PR's base branch.
+    auto_dir = tmp_path / "auto"
+    auto_dir.mkdir()
+    repo, _, gh, inputs = ship_fixture(
+        auto_dir,
+        monkeypatch,
+        91,
+        config={"allow_unattended_merge": True, "triage_score_threshold": 6},
+    )
+    gh.update(baseRefName="release/v2")
+    triage_agents: list[AgentSpec] = []
+
+    def rate_low(ctx: FakeTurnContext) -> dict[str, Any]:
+        return {**RETRO_PAYLOAD, "correctness": 6 if ctx.agent.agent == "codex" else 8}
+
+    def auto_triage(ctx: FakeTurnContext) -> dict[str, Any]:
+        triage_agents.append(ctx.agent)
+        assert "astra_medium: correctness=6" in ctx.prompt
+        stray = repo / "stray.txt"
+        stray.write_text("dirty", encoding="utf-8")
+        payload = {
+            "summary": "Missing null guard on merged path.",
+            "follow_up_jobs": [{"title": "Guard nil input", "task": "Add null check in app.py."}],
+        }
+        assert ctx.call_tool("submit_post_merge_triage", payload).is_error
+        stray.unlink()
+        return payload
+
+    al = fake_al(gh=gh, submit_pr_retrospective=rate_low, submit_post_merge_triage=auto_triage)
+    with coding_job(auto_dir, "ship", inputs, al) as (eng, jid):
+        done = eng.run(jid)
+        assert done.phase == "completed" and "cleanup" in node_summaries(eng, jid)
+        ship_state = ShipState.model_validate(done.state)
+        assert ship_state.assignment is not None
+        assert triage_agents[0].agent != ship_state.assignment.coder.agent
+        children = [j for j in eng.list_jobs() if j.parent_job_id == jid]
+        assert len(children) == 1 and children[0].workflow == "code-and-ship"
+        assert children[0].phase == "queued" and children[0].title == "Guard nil input"
+        child_input = cast(dict[str, Any], eng.inspect(children[0].job_id).input)
+        assert Path(child_input["checkout"]).resolve() == (auto_dir / "repo-main").resolve()
+        assert child_input["base_branch"] == "release/v2"
+        assert {k: v for k, v in child_input["config"].items() if v is not None} == inputs["config"]
+        assert child_input["manual_setup"] is None and "PR #91" in child_input["task"]
+
+    # 2. Mega-diff triggers with raters skipped -> pinned orchestrator, retry, gatekeeper, wait.
+    human_dir = tmp_path / "human"
+    human_dir.mkdir()
+    _, _, gh2, inputs2 = ship_fixture(human_dir, monkeypatch, 92)
+    pinned = AgentSpec(agent="claude", model="opus", reasoning_effort="high")
+    inputs2["orchestrator"] = pinned.model_dump()
+    gh2.update(changed_files=55, additions=2000, deletions=600)
+    triage_calls, gatekeeper_calls = 0, 0
+
+    def human_triage(ctx: FakeTurnContext) -> FakeTurnOutcome | dict[str, Any] | None:
+        nonlocal triage_calls
+        triage_calls += 1
+        assert ctx.agent == pinned
+        if triage_calls == 1:
+            return FakeTurnOutcome(state="failed", error="transient 503")
+        if triage_calls == 2:
+            assert "mega-diff (2,600 lines across 55 files)" in ctx.prompt
+            q = {"context": "Tradeoff in PR #92.", "questions": [{"prompt": "How to proceed?"}]}
+            assert not ctx.call_tool("request_human_input", q).is_error
+            return None
+        assert "File an issue and skip coding." in ctx.prompt
+        return {"summary": "Filed GitHub issue per human instructions.", "follow_up_jobs": []}
+
+    def gatekeep(_ctx: FakeTurnContext) -> dict[str, Any]:
+        nonlocal gatekeeper_calls
+        gatekeeper_calls += 1
+        return {"approved": True}
+
+    blocked = QuotaSnapshot(
+        by_model={
+            "codex": {"gpt-6.3-astra": QuotaReading(blocked=True)},
+            "antigravity": {"gemini-4-neon-medium": QuotaReading(blocked=True)},
+        }
+    )
+    al2 = fake_al(
+        gh=gh2,
+        quota=blocked,
+        submit_post_merge_triage=human_triage,
+        submit_wait_review=gatekeep,
+    )
+    with coding_job(human_dir, "ship", inputs2, al2) as (eng, jid):
+        with pytest.raises(Exception, match="transient 503"):
+            eng.run(jid)
+        eng.resume(jid)
+        wid = expect_wait(eng.run(jid), "post_merge_triage").wait_id
+        assert gatekeeper_calls == 1
+        eng.reply(jid, wid, {"answers": [{"text": "File an issue and skip coding."}]})
+        assert eng.run(jid).phase == "completed" and "cleanup" in node_summaries(eng, jid)
+        assert not [j for j in eng.list_jobs() if j.parent_job_id == jid]

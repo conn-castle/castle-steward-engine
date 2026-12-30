@@ -86,6 +86,11 @@ _SECONDARY_REVIEWER_MAX_RATIO = ON_BUDGET_PACE_RATIO
 _SIMPLIFIER_PAIR: tuple[str, str] = ("fable_high", "astra_high")
 _SIMPLIFIER_FALLBACK = "neon_high"  # Only when neither of `_SIMPLIFIER_PAIR` is usable
 _ORCHESTRATOR_PAIR: tuple[str, str] = ("astra_high", "neon_high")
+_POST_MERGE_TRIAGE_RULES: tuple[tuple[str, float], ...] = (
+    ("astra_high", 1.2),
+    ("neon_high", 1.0),
+    ("fable_high", 1.0),
+)
 GATEKEEPER_PAIR: tuple[str, str] = ("astra_high", "neon_high")
 
 
@@ -296,6 +301,52 @@ def select_orchestrator(
         names = ", ".join(_ORCHESTRATOR_PAIR)
         raise ValueError(f"No usable orchestrator available in ({names})")
     return pick[0], resolve_agent(pick[1], scoped)
+
+
+def select_post_merge_triage(
+    *,
+    coder: AgentSpec | None,
+    policy: RoutingPolicy,
+    available: Mapping[str, AvailableAgent],
+    quota: QuotaSnapshot,
+    require_skills: bool = False,
+    rng: random.Random | None = None,
+) -> ProfileEntry:
+    """Select a post-merge triage agent preferring cross-family from `coder`.
+
+    Within each tier (cross-family first, then same-family fallback), picks the first usable
+    profile within its ordered pace limit (`astra_high <= 1.2`, `neon_high <= 1.0`,
+    `fable_high <= 1.0`), else falls back to `lowest_ratio` across the tier.
+    """
+    scoped = filter_for_skills("orchestrator", available, required=require_skills)
+    eligible: list[tuple[str, AgentSpec, float]] = []
+    for name, limit in _POST_MERGE_TRIAGE_RULES:
+        spec = policy.profiles.entry(name)[1]
+        if spec.agent not in scoped or not _has_pricing(spec, scoped):
+            continue
+        resolved = resolve_agent(spec, scoped)
+        if is_usable(resolved, scoped, quota):
+            eligible.append((name, resolved, limit))
+
+    if coder is None:
+        tiers: tuple[list[tuple[str, AgentSpec, float]], ...] = (eligible,)
+    else:
+        tiers = (
+            [item for item in eligible if item[1].agent != coder.agent],
+            [item for item in eligible if item[1].agent == coder.agent],
+        )
+
+    for tier in tiers:
+        for name, spec, limit in tier:
+            ratio = quota.for_spec(spec).pace_ratio
+            if ratio is not None and ratio <= limit:
+                return name, spec
+        if pick := lowest_ratio(
+            [(name, spec) for name, spec, _ in tier], available=scoped, quota=quota, rng=rng
+        ):
+            return pick
+    names = ", ".join(name for name, _ in _POST_MERGE_TRIAGE_RULES)
+    raise ValueError(f"No usable post-merge triage agent available in ({names})")
 
 
 def select_gatekeeper(

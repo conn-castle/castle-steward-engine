@@ -1270,6 +1270,65 @@ def test_jobs_node_replays_atomic_waves_and_releases_the_runner(
         sup.stop()
 
 
+def test_start_jobs_does_not_block_parent_and_replays_idempotently(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    batch_items: list[list[str]] = [["x", "y"], ["x", "y"], ["x", "z"]]
+    calls = 0
+
+    def spawn(_state: DemoState, job: JobInfo) -> dict[str, int]:
+        nonlocal calls
+        names = batch_items[min(calls, len(batch_items) - 1)]
+        calls += 1
+        ids = job.start_jobs([ChildJob(workflow="demo", input=_DemoInput(name=n)) for n in names])
+        return {"iteration": len(ids)}
+
+    batch: Graph[DemoState] = Graph()
+    batch.step("spawn", spawn).entry("spawn").edge("spawn", END)
+    demo: Graph[_DemoState] = Graph()
+    demo.step("work", lambda s, _j: {"answer": s.input.name}).entry("work").edge("work", END)
+    workflows = {
+        "batch": Workflow("batch", DemoInput, DemoState, batch),
+        "demo": Workflow(
+            "demo",
+            _DemoInput,
+            _DemoState,
+            demo,
+            label=lambda i: JobLabel(group="grp", title=i.name),
+        ),
+    }
+    sup = _sup(tmp_path, workflows=workflows, installed_version="1.0.0")
+    try:
+        orig_create = sup.store.create_jobs
+        fail_next = True
+
+        def crash_once(jobs: Sequence[Any]) -> None:
+            nonlocal fail_next
+            orig_create(jobs)
+            if fail_next:
+                fail_next = False
+                raise SimulatedCrash
+
+        parent = sup.engine.start("batch", {"items": ["x", "y"]}).job_id
+        with monkeypatch.context() as patch, pytest.raises(SimulatedCrash):
+            patch.setattr(sup.store, "create_jobs", crash_once)
+            sup.engine.run(parent)
+        assert not sup.store.has_open_child_jobs(parent)
+        # Inconsistent replay fails loudly; exact replay completes without duplicating children.
+        calls = 2
+        sup.engine.resume(parent)
+        with pytest.raises(EngineError, match="Inconsistent start_jobs replay"):
+            sup.engine.run(parent)
+        calls = 1
+        sup.engine.resume(parent)
+        assert sup.engine.run(parent).phase == Phase.COMPLETED
+        children = [j for j in sup.list_jobs() if j.parent_job_id == parent]
+        assert {c.title for c in children} == {"x", "y"}
+        assert all(c.phase == Phase.QUEUED for c in children)
+    finally:
+        sup.stop()
+
+
 _DISPATCH_URL = "http://127.0.0.1/api/dispatch/"
 
 

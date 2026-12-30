@@ -26,6 +26,7 @@ from castle_steward_coding.models import (
     FindingStatus,
     HumanCodeReview,
     PostedPrReply,
+    PostMergeTriage,
     PrCommentStatus,
     PrDecisionAction,
     PrDecisionRecord,
@@ -100,6 +101,8 @@ class ShipStateUpdate(WorkflowStateUpdate, total=False):
     pr_fix_rounds: int
     pr_retrospective_targets: tuple[PrRetrospectiveItem, ...]
     pr_retrospectives: list[PrRetrospectiveRating]
+    post_merge_triage_agent: AgentSpec | None
+    post_merge_triage: PostMergeTriage | None
 
 
 # --- Durable workflow state models & queries ---
@@ -459,6 +462,8 @@ class ShipStateBase(WorkflowState):
     pr_fix_rounds: StrictInt = Field(default=0, ge=0)  # Completed resolve_pr_feedback turns
     pr_retrospective_targets: tuple[PrRetrospectiveItem, ...] = ()
     pr_retrospectives: AppendList[PrRetrospectiveRating] = Field(default_factory=list)
+    post_merge_triage_agent: AgentSpec | None = None
+    post_merge_triage: PostMergeTriage | None = None
 
     @property
     def initial_pr_number(self) -> int | None:

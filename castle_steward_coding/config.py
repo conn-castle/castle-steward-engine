@@ -32,6 +32,15 @@ _VALIDATOR_METADATA = (AfterValidator, BeforeValidator, PlainValidator, WrapVali
 
 AllowedSkills = Annotated[tuple[StrictStr, ...] | None, AfterValidator(validate_allowed_skills)]
 RoleName = Literal["orchestrator", "coder", "reviewer"]
+RetrospectiveAxis = Literal[
+    "value",
+    "correctness",
+    "risk_control",
+    "reversibility",
+    "code_health",
+    "verification",
+    "strategy",
+]
 
 
 class RoleSkills(BaseModel):
@@ -81,6 +90,14 @@ class CodingConfig(BaseModel):
     max_follow_up_review_rounds: int = Field(default=2, ge=1)
     max_auto_resolutions: int = Field(default=3, ge=0)
     max_readiness_retries: int = Field(default=3, ge=0)
+    triage_score_axes: tuple[RetrospectiveAxis, ...] = (
+        "correctness",
+        "risk_control",
+        "verification",
+    )
+    triage_score_threshold: int = Field(default=5, ge=0, le=10)
+    triage_mega_diff_lines: int = Field(default=2500, ge=1)
+    triage_mega_diff_files: int = Field(default=50, ge=1)
     merge_method: MergeMethodPreference = "auto"
     readiness_poll_seconds: float = Field(default=5.0, ge=0.0)
     readiness_timeout_seconds: float = Field(default=3600.0, ge=0.0)

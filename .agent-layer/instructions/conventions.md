@@ -16,7 +16,7 @@
 Default to these established patterns (if you deviate, say why):
 
 - **Persistence:** `SQLModel` tables + Alembic migrations in `store.py` (single `engine.db`); keep control-plane reads and scheduling in SQLite and treat LangGraph checkpoints as private to workflow execution.
-- **Config / env vars:** `pydantic-settings` `BaseSettings`, constructed only in `cli.py` (`EngineSettings`, `ServeSettings`).
+- **Config / settings:** Put operator-tunable thresholds and limits in typed settings/config rather than module constants: engine/server env settings in `EngineSettings` / `ServeSettings` (constructed only in `cli.py`), and coding workflow policy in `CodingConfig` / `CodingSettings` (`castle_steward_coding/config.py`, snapshotted in checkpoints). Fixed internal policy nobody needs to tune stays in code.
 - **Domain & wire schemas:** frozen Pydantic `BaseModel` with `extra="forbid"` on external boundaries (`status.py`, `waits.py`, `events.py`, `serve.py`); stored DB JSON readers may ignore additive unknown fields for cross-version compatibility.
 - **State machines & enums:** `StrEnum` (`status.py`, `events.py`, `waits.py`).
 - **Errors:** all engine exceptions in `errors.py`, subclassing `EngineError`.

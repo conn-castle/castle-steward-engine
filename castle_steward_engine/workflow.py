@@ -434,6 +434,9 @@ class JobInfo(StartInfo):
     def failed_agents_since_resume(self, node: str) -> frozenset[str]: ...
 
     @abstractmethod
+    def start_jobs(self, jobs: Sequence[ChildJob]) -> tuple[UUID, ...]: ...
+
+    @abstractmethod
     def answered_agent_questions(self) -> tuple[AnsweredQuestion, ...]: ...
 
 

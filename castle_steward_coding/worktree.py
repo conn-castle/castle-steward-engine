@@ -54,7 +54,7 @@ def repository_name(checkout: Path) -> str | None:
     """Return the main checkout name when Git can identify it."""
     if not _is_linked_worktree(checkout):
         return checkout.name
-    primary = _primary_repo_root(checkout)
+    primary = primary_repo_root(checkout)
     # With --separate-git-dir Git lists the metadata directory, not the checkout.
     return primary.name if (primary / ".git").exists() else None
 
@@ -281,7 +281,7 @@ def _worktree_entries(checkout: Path) -> Iterator[tuple[Path, set[str]]]:
         )
 
 
-def _primary_repo_root(checkout: Path) -> Path:
+def primary_repo_root(checkout: Path) -> Path:
     """Return the repository's main worktree, which Git always lists first."""
     return next(_worktree_entries(checkout))[0]
 
@@ -390,7 +390,7 @@ def create_linked_worktree(
     if base_branch is not None:
         validate_base_branch(base_branch)
     require_distinct_branch(branch_name, base_branch)
-    repo_root = _primary_repo_root(checkout)
+    repo_root = primary_repo_root(checkout)
     candidates = [
         (branch, repo_root / _WORKTREES_REL_DIR / branch.replace("/", "-"))
         for branch in (branch_name, f"{branch_name}-{job_id.hex[:8]}")
@@ -447,7 +447,7 @@ def refresh_detached_worktree(
     checkout: Path, job: JobInfo, base_branch: str | None
 ) -> tuple[Path, str]:
     """Create or reset this job's read-only worktree at the freshly fetched base."""
-    repo_root = _primary_repo_root(checkout)
+    repo_root = primary_repo_root(checkout)
     path = repo_root / _WORKTREES_REL_DIR / f"cleanup-{job.job_id}"
 
     def refresh() -> None:
@@ -468,7 +468,7 @@ def refresh_detached_worktree(
 def remove_detached_worktree(checkout: Path, job: JobInfo, path: Path) -> None:
     """Remove a worktree from `refresh_detached_worktree`, if it still exists."""
     if os.path.lexists(path):
-        repo_root = _primary_repo_root(checkout)
+        repo_root = primary_repo_root(checkout)
         _require_own_detached_worktree(path, repo_root, job)
         run_git(repo_root, "worktree", "remove", "--force", str(path))
 
@@ -517,7 +517,7 @@ def cleanup_merged_branch(
         if created_from is None:
             run_git(repo, "checkout", "--detach", "HEAD")
         else:
-            worktree, repo = repo, _primary_repo_root(repo)
+            worktree, repo = repo, primary_repo_root(repo)
             run_git(repo, "worktree", "remove", str(worktree))
     elif branch is not None and created_from is not None:
         raise GitError(

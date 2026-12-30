@@ -19,6 +19,7 @@ from castle_steward_coding.routing import (
     select_coder,
     select_gatekeeper,
     select_orchestrator,
+    select_post_merge_triage,
     select_reviewers,
     select_simplifier,
 )
@@ -634,3 +635,53 @@ def test_gatekeeper_excludes_unpriced_or_unscoped_models(missing: str) -> None:
     del available["codex"]
     with pytest.raises(ValueError, match=missing):
         select_gatekeeper(caller=caller, policy=policy, available=available, quota=_quota())
+
+
+@pytest.mark.parametrize(
+    ("coder_profile", "quotas", "expected"),
+    [
+        ("opus_high", {"codex": (False, 1.15), "antigravity": (False, 0.2)}, "astra_high"),
+        ("opus_high", {"codex": (False, 1.25), "antigravity": (False, 0.9)}, "neon_high"),
+        ("astra_medium", {"antigravity": (False, 1.1), "claude": (False, 0.8)}, "fable_high"),
+        ("neon_high", {"codex": (False, 1.5), "claude": (False, 1.2)}, "fable_high"),
+        ("astra_medium", {"antigravity": (True, None), "claude": (True, None)}, "astra_high"),
+    ],
+)
+def test_select_post_merge_triage(
+    coder_profile: str, quotas: dict[str, tuple[bool, float | None]], expected: str
+) -> None:
+    policy = RoutingPolicy()
+    pick, _ = select_post_merge_triage(
+        coder=policy.profiles.entry(coder_profile)[1],
+        policy=policy,
+        available=_available(),
+        quota=_quota(quotas),
+    )
+    assert pick == expected
+
+
+def test_select_post_merge_triage_unverified_and_unavailable() -> None:
+    policy = RoutingPolicy()
+    # Credential-store-unavailable Astra yields to verified Neon via lowest_ratio.
+    unverified = QuotaSnapshot(
+        by_agent={
+            "codex": QuotaReading(status="unsupported", reason="credential_store_unavailable"),
+            "antigravity": QuotaReading(pace_ratio=1.09),
+        }
+    )
+    assert (
+        select_post_merge_triage(
+            coder=policy.profiles.opus_high,
+            policy=policy,
+            available=_available(),
+            quota=unverified,
+        )[0]
+        == "neon_high"
+    )
+    with pytest.raises(ValueError, match="No usable post-merge triage agent"):
+        select_post_merge_triage(
+            coder=policy.profiles.astra_medium,
+            policy=policy,
+            available=_available("codex", "antigravity", "claude"),
+            quota=_quota(),
+        )

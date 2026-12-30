@@ -190,6 +190,7 @@ def test_coding_import_boundaries() -> None:
         "ship",
         "single_agent",
         "summaries",
+        "triage",
         "waits",
         "workflows",
     }
