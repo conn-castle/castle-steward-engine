@@ -6,6 +6,7 @@ import hashlib
 import http.client
 import json
 import logging
+import os
 import re
 import stat
 import tempfile
@@ -77,14 +78,19 @@ _TOKEN_REFRESH_MARGIN = timedelta(minutes=5)
 def _read_app_private_key(path: Path) -> RSAPrivateKey:
     """Load an RSA private key from a regular file that only its owner can access."""
     label = f"GitHub App private key file {path}"
-    path = path.expanduser()
+
+    def open_nonblocking(name: str, flags: int) -> int:
+        return os.open(name, flags | os.O_NONBLOCK)  # Opening a FIFO would otherwise hang.
+
     try:
-        mode = path.stat().st_mode
-        if not stat.S_ISREG(mode):
-            raise EngineError(f"{label} is not a regular file")
-        if mode & 0o077:
-            raise EngineError(f"{label} is accessible by group or others. Run chmod 600.")
-        pem = path.read_bytes()
+        # Check the open file, because the path can be replaced during key rotation.
+        with open(path.expanduser(), "rb", opener=open_nonblocking) as handle:
+            mode = os.fstat(handle.fileno()).st_mode
+            if not stat.S_ISREG(mode):
+                raise EngineError(f"{label} is not a regular file")
+            if mode & 0o077:
+                raise EngineError(f"{label} is accessible by group or others. Run chmod 600.")
+            pem = handle.read()
     except OSError as exc:
         raise EngineError(f"{label} is not readable: {exc.strerror}") from exc
     try:

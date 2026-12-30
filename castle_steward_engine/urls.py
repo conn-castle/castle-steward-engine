@@ -48,7 +48,7 @@ def release_origin(url: str) -> tuple[str, str | None, int]:
 def github_repository(url: str) -> tuple[str, str, str]:
     """Return the API origin, owner and name from a GitHub `/repos/{owner}/{repo}/...` API URL."""
     parts = urlsplit(url)
-    match = re.fullmatch(r"/repos/([A-Za-z0-9_-]+)/([A-Za-z0-9._-]+)/.+", parts.path)
+    match = re.fullmatch(r"/repos/([A-Za-z0-9_-]+)/(?!\.\.?/)([A-Za-z0-9._-]+)/.+", parts.path)
     if match is None:
         raise EngineError(f"Expected a GitHub API URL with /repos/{{owner}}/{{repo}}/, got {url!r}")
     return f"{parts.scheme}://{parts.netloc}", match[1], match[2]

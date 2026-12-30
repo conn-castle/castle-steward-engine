@@ -625,8 +625,11 @@ def test_bind_host_guard_and_settings_precedence(monkeypatch: pytest.MonkeyPatch
 
 
 def test_extra_wheel_release_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    url = "https://env.example/repos/acme/plugin/releases/latest"
-    key_file, corrupt, shared = (tmp_path / name for name in ("app.pem", "corrupt", "shared"))
+    url = "https://env.example/repos/acme/plugin.v2/releases/latest"
+    key_file, corrupt, shared, fifo = (
+        tmp_path / name for name in ("app.pem", "corrupt", "shared", "fifo")
+    )
+    os.mkfifo(fifo, 0o600)
     write_app_key(key_file)
     corrupt.write_bytes(key_file.read_bytes()[:400])
     corrupt.chmod(0o600)
@@ -637,8 +640,11 @@ def test_extra_wheel_release_settings(tmp_path: Path, monkeypatch: pytest.Monkey
         (url, None, key_file, "Set both"),
         (None, "123", key_file, "requires an extra-wheel release URL"),
         ("https://env.example/releases/latest", "123", key_file, "/repos/{owner}/{repo}/"),
+        (url.replace("plugin.v2", "."), "123", key_file, "/repos/{owner}/{repo}/"),
+        (url.replace("plugin.v2", ".."), "123", key_file, "/repos/{owner}/{repo}/"),
         (url, "123", tmp_path / "missing", "No such file"),
-        (url, "123", tmp_path, "not a regular file"),
+        (url, "123", tmp_path, "Is a directory"),
+        (url, "123", fifo, "not a regular file"),
         (url, "123", shared, "chmod 600"),
         (url, "123", corrupt, "not a valid unencrypted PEM"),
     ):
