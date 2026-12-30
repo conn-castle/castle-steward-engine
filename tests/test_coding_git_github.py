@@ -541,12 +541,12 @@ def test_admin_merge_skips_only_what_was_shown(
     merge = partial(_merge, repo, 7, sha, expected=shown, admin=True)
     review = {"reviewDecision": "CHANGES_REQUESTED", "checks": [_CI_OK]}
     changes: tuple[tuple[dict[str, Any], bool, str], ...] = (
-        ({"mergeable": "CONFLICTING"}, False, "also reports: Merge conflicts"),
-        ({"mergeable": "UNKNOWN"}, False, "still working out whether the PR can merge"),
+        ({"mergeable": "CONFLICTING"}, False, "listed blocker: Merge conflicts"),
+        ({"mergeable": "UNKNOWN"}, False, "mergeability pending"),
         ({"mergeStateStatus": "UNKNOWN"}, False, "from BLOCKED to UNKNOWN"),
         ({"isDraft": True}, False, "still a draft"),
         ({"headRefOid": "def"}, False, "head commit is now `def`"),
-        ({"mergeStateStatus": "UNSTABLE", **review}, True, "also reports: Changes requested"),
+        ({"mergeStateStatus": "UNSTABLE", **review}, True, "listed blocker: Changes requested"),
         ({"checks": [failed, failed]}, True, "(failed → failed, failed)"),
         ({"checks": [{**failed, "workflowName": "Nightly"}]}, True, "(not reported → failed)"),
         ({"checks": [{**failed, "startedAt": "2"}]}, True, "(new run, still failed)"),
@@ -556,7 +556,14 @@ def test_admin_merge_skips_only_what_was_shown(
         live = merge()
         assert isinstance(live, PrReadiness) and live.can_admin_merge is offered, change
         described = " ".join(shown.changes_in(live))
-        assert text in described and "no longer reports" not in described
+        assert text in described and "No longer listed" not in described
+    # The confirmed snapshot can wait for an app that the merge attempt doesn't look up.
+    gh.write({**state, "check_suites": [gh_suite("Preview App")]})
+    waiting = pr_readiness(repo, sha, 7, registering=True)
+    live = _merge(repo, 7, sha, expected=waiting, admin=True)
+    assert isinstance(live, PrReadiness) and waiting.changes_in(live) == (
+        "No longer listed as a blocker: Waiting for check runs from Preview App",
+    )
     gh.write({**state, "viewerPermission": None})
     assert not pr_readiness(repo, sha, 7).can_admin_merge
     gh.write({**state, "mergeStateStatus": "CLEAN", "checks": []})

@@ -149,18 +149,23 @@ class PrReadiness(BaseModel):
                 f"{event} `{git_ops.short_sha(live.head_sha)}` "
                 f"(you confirmed `{git_ops.short_sha(self.head_sha)}`).",
             )
-        # A pending snapshot omits its merge state from `blockers`, so compare that field directly.
+        checks = _check_changes(self.checks, live.checks)
+        # Merge state and changed checks get clearer lines below than their raw reasons.
         states = {_merge_state_reason(r.pr_number, r.merge_state) for r in (self, live)}
-        old, new = (dict.fromkeys(b for b in r.blockers if b not in states) for r in (self, live))
-        changes = [f"GitHub now also reports: {b}" for b in new if b not in old]
-        changes += [f"GitHub no longer reports: {b}" for b in old if b not in new]
-        if _mergeability_pending_reason(live.pr_number) in live.reasons:
-            changes.append("GitHub is still working out whether the PR can merge.")
+        covered = tuple(f"{kind} {name!r} " for name in checks for kind in ("check", "status"))
+        old, new = (
+            dict.fromkeys(x for x in r.reasons if x not in states and not x.startswith(covered))
+            for r in (self, live)
+        )
+        changes = [f"Newly listed blocker: {reason}" for reason in new if reason not in old]
+        changes += [
+            f"No longer listed as a blocker: {reason}" for reason in old if reason not in new
+        ]
         if live.merge_state != self.merge_state:
             before, after = (r.merge_state or "MISSING" for r in (self, live))
             changes.append(f"GitHub's merge state went from {before} to {after}.")
-        if checks := _check_changes(self.checks, live.checks):
-            changes.append(f"Checks changed: {', '.join(checks)}")
+        if checks:
+            changes.append(f"Checks changed: {', '.join(checks.values())}")
         return tuple(changes) or (
             "GitHub's status differed, but not in a way the Engine can name.",
         )
@@ -190,13 +195,9 @@ def _merge_state_reason(pr_number: int, merge_state: str) -> str:
     return f"PR #{pr_number} mergeStateStatus is {merge_state or 'MISSING'}"
 
 
-def _mergeability_pending_reason(pr_number: int) -> str:
-    return f"PR #{pr_number} mergeability pending"
-
-
-def _check_changes(before: Sequence[PrCheck], after: Sequence[PrCheck]) -> list[str]:
-    """Describe each check whose result or run differs. Several checks can share a name."""
-    changes = []
+def _check_changes(before: Sequence[PrCheck], after: Sequence[PrCheck]) -> dict[str, str]:
+    """Describe, by name, checks whose result or run differs. Several can share a name."""
+    changes: dict[str, str] = {}
     for name in dict.fromkeys(c.name for c in (*before, *after)):
         old, new = ([c for c in checks if c.name == name] for checks in (before, after))
         was, now = (
@@ -204,9 +205,9 @@ def _check_changes(before: Sequence[PrCheck], after: Sequence[PrCheck]) -> list[
             for group in (old, new)
         )
         if was != now:
-            changes.append(f"`{name}` ({was or 'not reported'} → {now or 'not reported'})")
+            changes[name] = f"`{name}` ({was or 'not reported'} → {now or 'not reported'})"
         elif old != new:
-            changes.append(f"`{name}` (new run, still {now})")
+            changes[name] = f"`{name}` (new run, still {now})"
     return changes
 
 
@@ -732,7 +733,7 @@ def _eval_readiness(
     if pr.mergeable == "CONFLICTING":
         blockers.append("Merge conflicts must be resolved")
     elif pr.mergeable == "UNKNOWN":
-        pending_reasons.append(_mergeability_pending_reason(pr.number))
+        pending_reasons.append(f"PR #{pr.number} mergeability pending")
 
     failures = blockers.copy()
     if required_checks is not None:

@@ -1593,7 +1593,11 @@ def test_admin_merge_covers_only_what_the_human_confirmed(
 @pytest.mark.parametrize(
     ("change", "gate", "reasons"),
     [
-        ({"reviewDecision": ""}, "merge", ["GitHub no longer reports: Review approval required"]),
+        (
+            {"reviewDecision": ""},
+            "merge",
+            ["No longer listed as a blocker: Review approval required"],
+        ),
         ({"checks": _CI_FAIL}, "merge", ["Checks changed: `ci` (passed → failed)"]),
         (
             {"review_threads": [gh_thread(gh_tcomment(903, "hold on"))]},
