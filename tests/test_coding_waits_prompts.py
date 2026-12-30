@@ -72,9 +72,12 @@ from castle_steward_coding.tools import (
     ReviewResponseSubmission,
 )
 from castle_steward_coding.workflows import coding_diff
-from castle_steward_engine import AgentSpec, AnsweredQuestion, Supervisor, waits
+from castle_steward_engine import Supervisor
 from castle_steward_engine.mcp_server import SessionToolHost
 from castle_steward_engine.review_bridge import ReviewBridge
+from castle_steward_engine.sdk import waits
+from castle_steward_engine.sdk.job import AnsweredQuestion
+from castle_steward_engine.sdk.providers import AgentSpec
 from tests.coding_fakes import (
     gh_pr_state,
     install_fake_gh,

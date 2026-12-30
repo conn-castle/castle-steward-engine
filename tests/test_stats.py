@@ -11,8 +11,8 @@ from uuid import uuid4
 import pytest
 
 from castle_steward_coding import git_ops, github
-from castle_steward_engine import JobSummary, Phase, RunEvent
-from castle_steward_engine.events import parse_run_event
+from castle_steward_engine import JobSummary, Phase
+from castle_steward_engine.sdk.events import RunEvent, parse_run_event
 from castle_steward_engine.stats import derive_job_stats
 from castle_steward_engine.status import DesiredState
 from castle_steward_engine.store import Store

@@ -42,12 +42,13 @@ from castle_steward_engine.install import (
     stored_extra_wheel,
     wheel_fingerprint,
 )
-from castle_steward_engine.retry import (
+from castle_steward_engine.review_bridge import ReviewBridge
+from castle_steward_engine.sdk.retry import (
     is_transient_http,
     is_transient_network_error,
     retry_external,
 )
-from castle_steward_engine.review_bridge import ReviewBridge
+from castle_steward_engine.sdk.waits import is_safe_artifact_name
 from castle_steward_engine.supervisor import Supervisor
 from castle_steward_engine.urls import github_repository, release_origin, validate_release_url
 from castle_steward_engine.version import (
@@ -56,7 +57,6 @@ from castle_steward_engine.version import (
     validate_version,
     version_python,
 )
-from castle_steward_engine.waits import is_safe_artifact_name
 
 logger = logging.getLogger(__name__)
 

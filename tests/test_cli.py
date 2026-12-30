@@ -12,9 +12,11 @@ from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from pydantic import BaseModel
 
-from castle_steward_engine import END, Engine, EngineSettings, Graph, Workflow
+from castle_steward_engine import Engine, EngineSettings
 from castle_steward_engine.cli import main
 from castle_steward_engine.mcp_server import SessionDir
+from castle_steward_engine.sdk.graph import END, Graph
+from castle_steward_engine.sdk.workflow import Workflow
 from tests.coding_fakes import fake_al
 from tests.conftest import git as _git
 from tests.conftest import init_repo as _init_repo
@@ -339,8 +341,9 @@ def test_cli_resume_allow_fresh_retry_recovers_pre_upgrade_exit_87_job(
 ) -> None:
     import sys
 
-    from castle_steward_engine import NoProviderConversationError, Turn, TurnFailedError
+    from castle_steward_engine import NoProviderConversationError, TurnFailedError
     from castle_steward_engine.agent_layer import DispatchResult
+    from castle_steward_engine.sdk.roles import Turn
     from castle_steward_engine.testing import FakeAgentLayer, FakeTurnContext, FakeTurnOutcome
     from tests.conftest import LEAD, SPEC, DemoInput, DemoState, StepChoice
 

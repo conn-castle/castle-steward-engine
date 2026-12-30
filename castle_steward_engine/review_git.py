@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 
 from castle_steward_engine.errors import ReviewLaunchError
-from castle_steward_engine.waits import CommitDiff
+from castle_steward_engine.sdk.waits import CommitDiff
 
 
 def _git(repo: Path, *args: str, allow_one: bool = False) -> subprocess.CompletedProcess[bytes]:

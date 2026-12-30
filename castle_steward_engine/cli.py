@@ -28,8 +28,8 @@ from uuid import UUID
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from castle_steward_engine.agent_layer import DEFAULT_AGENT_LAYER_EXECUTABLE
+from castle_steward_engine.sdk.workflow import load_workflows
 from castle_steward_engine.status import CheckResult, Phase
-from castle_steward_engine.workflow import load_workflows
 
 if TYPE_CHECKING:
     from castle_steward_engine.engine import Engine

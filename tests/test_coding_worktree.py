@@ -22,8 +22,10 @@ from castle_steward_coding import CodeInput, CodeState, TaskAssessment, git_ops,
 from castle_steward_coding.git_ops import GitError
 from castle_steward_coding.models import CodeRevision
 from castle_steward_coding.roles import CODER
-from castle_steward_engine import JobStateError, ReadinessOption, events, retry, waits
+from castle_steward_engine import JobStateError
 from castle_steward_engine.errors import AgentLayerError
+from castle_steward_engine.sdk import events, retry, waits
+from castle_steward_engine.sdk.providers import ReadinessOption
 from castle_steward_engine.testing import FakeTurnContext, fake_options
 from tests.coding_fakes import (
     AGENTS_WITH_SKILLS,

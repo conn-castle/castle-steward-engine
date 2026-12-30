@@ -15,7 +15,7 @@ from collections.abc import Callable, Iterator
 from contextvars import ContextVar
 
 from castle_steward_engine.errors import TransientExternalError
-from castle_steward_engine.workflow import JobInfo
+from castle_steward_engine.sdk.job import JobInfo
 
 DEFAULT_ATTEMPTS = 17
 _current_job: ContextVar[JobInfo | None] = ContextVar("external_retry_job", default=None)

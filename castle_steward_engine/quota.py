@@ -6,8 +6,8 @@ from datetime import datetime
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
-from castle_steward_engine.waits import NonBlankStr
-from castle_steward_engine.workflow import QuotaReading, QuotaSnapshot
+from castle_steward_engine.sdk.providers import QuotaReading, QuotaSnapshot
+from castle_steward_engine.sdk.waits import NonBlankStr
 
 
 class _WireModel(BaseModel):

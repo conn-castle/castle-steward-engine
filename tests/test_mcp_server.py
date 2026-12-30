@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from castle_steward_engine.mcp_server import SessionDir, SessionMeta, SessionToolHost
-from castle_steward_engine.workflow import ASK_TOOL_MODELS, Role
+from castle_steward_engine.sdk.roles import ASK_TOOL_MODELS, Role
 
 
 def test_ask_tool_schemas_include_field_guidance(tmp_path: Path) -> None:

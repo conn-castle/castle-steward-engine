@@ -19,8 +19,8 @@ from pydantic import (
 )
 
 from castle_steward_engine.errors import ErrorKind, TurnTerminalStatus
-from castle_steward_engine.waits import NonBlankStr, Wait, WaitReply
-from castle_steward_engine.workflow import AgentSpec, NodeSummary
+from castle_steward_engine.sdk.providers import AgentSpec
+from castle_steward_engine.sdk.waits import DetailSection, NonBlankStr, Wait, WaitLinks, WaitReply
 
 # Historical records are replayed as stored and can omit fields with defaults.
 _EVENT_MODEL_CONFIG = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
@@ -49,6 +49,17 @@ class TurnUsage(BaseModel):
         if (self.cost_usd is None) != (self.cost_kind is None):
             raise ValueError("cost_usd and cost_kind must either both be set or both be None")
         return self
+
+
+class NodeSummary(BaseModel):
+    """What a node did, recorded on its completion event. Text fields are Markdown."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    summary: NonBlankStr | None = None  # Short inline headline
+    body: NonBlankStr | None = None  # Prose shown below the headline
+    details: DetailSection | None = None
+    links: WaitLinks = ()
 
 
 class TurnOutcome(StrEnum):
@@ -205,6 +216,7 @@ __all__ = [
     "JobEvent",
     "JobFailedEvent",
     "JobWarningEvent",
+    "NodeSummary",
     "ReplyRecordedEvent",
     "RunEvent",
     "StepEvent",
