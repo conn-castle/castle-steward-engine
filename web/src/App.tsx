@@ -4,10 +4,10 @@ import { JobDetailPane } from "./components/JobDetailPane";
 import { JobList } from "./components/JobList";
 import { ModalHost } from "./components/Modals";
 import { Rail } from "./components/Rail";
-import { MenuIcon, SidebarToggleIcon } from "./components/Shared";
+import { BellIcon, MenuIcon, SidebarToggleIcon } from "./components/Shared";
 import { StatsPane } from "./components/StatsPane";
 import { WaitDock } from "./components/WaitDock";
-import { errorText, getReplyableWaits, TERMINAL } from "./format";
+import { errorText, getReplyableWaits, NEEDS_ATTENTION, TERMINAL } from "./format";
 import { useAutoReload } from "./hooks/useAutoReload";
 import {
   buildOldestWaitMap,
@@ -17,6 +17,7 @@ import {
   getActiveDevices,
   useDevices,
 } from "./hooks/useDevices";
+import { type NotificationStatus, useJobNotifications } from "./hooks/useJobNotifications";
 import { useJobSelection } from "./hooks/useJobSelection";
 import { useResponsiveShell } from "./hooks/useResponsiveShell";
 import {
@@ -38,6 +39,13 @@ const INITIAL_VIEW: ViewFilterState = {
   groupTab: "active",
   sortBy: "updated",
   deviceFilter: null,
+};
+
+const NOTIFICATION_TITLES: Record<NotificationStatus, string> = {
+  on: "Notifications on for waiting and failed jobs",
+  off: "Turn on notifications for waiting and failed jobs",
+  denied: "Notifications are blocked in this browser's site settings",
+  unsupported: "This browser does not support notifications",
 };
 
 export function App() {
@@ -205,6 +213,28 @@ export function App() {
     void jobState.selectJob(deviceId, jobId, { openMobileDetail: true, historyMode: "push" });
   };
 
+  const notifications = useJobNotifications({
+    devices: devicesState,
+    onOpenJob: (deviceId, jobId) => {
+      const dev = devicesState.getDevices().find((d) => d.id === deviceId);
+      if (!dev) return;
+      jobState.markBootFallbackDone();
+      setModalState(null);
+      // The job may have moved on since the notification was shown.
+      const phase = dev.jobs.find((j) => j.job_id === jobId)?.phase;
+      updateView({
+        scope:
+          !phase || NEEDS_ATTENTION.has(phase)
+            ? "attention"
+            : TERMINAL.has(phase)
+              ? "history"
+              : "active",
+        deviceFilter: viewRef.current.deviceFilter === deviceId ? deviceId : null,
+      });
+      handleSelectJob(deviceId, jobId);
+    },
+  });
+
   const livePill = computeLivePill(devices, bootError);
   const drainingDevices = activeDevices.filter((d) => d.drainingFor);
   const updateBanner = updateVersion && (
@@ -287,6 +317,17 @@ export function App() {
           <span className="top-brand">Steward Engine</span>
         </div>
         <div className="top-right">
+          <button
+            type="button"
+            className={`notify-btn ${notifications.status}`}
+            title={NOTIFICATION_TITLES[notifications.status]}
+            aria-label="Job notifications"
+            aria-pressed={notifications.status === "on"}
+            disabled={notifications.status === "denied" || notifications.status === "unsupported"}
+            onClick={() => void notifications.toggle()}
+          >
+            <BellIcon status={notifications.status} />
+          </button>
           <button
             type="button"
             className={`live-pill ${livePill.className}`.trim()}

@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { App } from "../App";
 import type { JobStatus, RunEvent } from "../types";
 import { makeJob, textWait, workflowDefaults } from "./fixtures";
@@ -223,5 +223,96 @@ describe("App live updates", () => {
     act(() => window.dispatchEvent(new HashChangeEvent("hashchange")));
     await screen.findByRole("heading", { name: "Archived Job" });
     expect(screen.getByRole("button", { name: /History/i }).querySelector(".nav-count")?.textContent).toBe("1");
+  });
+
+  describe("notifications", () => {
+    class FakeNotification {
+      static permission = "granted";
+      static requestPermission = vi.fn();
+      static shown: FakeNotification[] = [];
+      onclick?: () => void;
+      close = vi.fn();
+      constructor(readonly title: string, readonly options: NotificationOptions) {
+        FakeNotification.shown.push(this);
+      }
+    }
+    const install = (permission: string, answer = permission) => {
+      FakeNotification.permission = permission;
+      FakeNotification.shown = [];
+      FakeNotification.requestPermission = vi.fn(async () => (FakeNotification.permission = answer));
+      vi.stubGlobal("Notification", FakeNotification);
+    };
+    const toggle = () => screen.getByRole<HTMLButtonElement>("button", { name: "Job notifications" });
+
+    it.each([["granted", "true", false], ["denied", "false", true]])(
+      "asks only on click and remembers a %s answer", async (answer, pressed, disabled) => {
+        install("default", answer);
+        mockDashboard();
+        const { unmount } = render(<App />);
+        expect(toggle().getAttribute("aria-pressed")).toBe("false");
+        expect(FakeNotification.requestPermission).not.toHaveBeenCalled();
+        await act(async () => fireEvent.click(toggle()));
+        expect(toggle().disabled).toBe(disabled);
+        unmount();
+        render(<App />);
+        expect(toggle().getAttribute("aria-pressed")).toBe(pressed);
+        expect(toggle().disabled).toBe(disabled);
+        expect(FakeNotification.requestPermission).toHaveBeenCalledTimes(1);
+      });
+
+    it("disables the toggle in unsupported browsers", () => {
+      mockDashboard();
+      render(<App />);
+      expect(toggle().disabled).toBe(true);
+      expect(toggle().title).toMatch(/does not support/);
+    });
+
+    it("alerts once per live transition while unfocused and opens the job on click", async () => {
+      install("granted");
+      localStorage.setItem("stew.notifications", "1");
+      const url = "https://peer.example.ts.net";
+      const local = makeJob("66666666-6666-4666-8666-666666666661", "Local job", { phase: "waiting" });
+      const remote = makeJob("66666666-6666-4666-8666-666666666662", null, { phase: "failed" });
+      const { instances } = mockDashboard({
+        devices: [{ device_id: "rem", name: "Peer", url }],
+        jobs: [local],
+        respond: (u) => (u === `${url}/api/jobs/${remote.job_id}` ? jsonResponse(remote) : undefined),
+      });
+      const hasFocus = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+      const focus = vi.spyOn(window, "focus").mockImplementation(() => {});
+      const emit = async (device: number, job: JobStatus, ...events: [number, string][]) => {
+        act(() => {
+          for (const [seq, type] of events) {
+            instances[device].emit(type, JSON.stringify({ seq, type, job_id: job.job_id, ts: job.updated_at }));
+          }
+        });
+        await act(() => new Promise((done) => setTimeout(done, 300)));
+        return FakeNotification.shown.map((n) => [n.title, n.options.body]);
+      };
+
+      render(<App />);
+      await screen.findByRole("heading", { name: "Local job" });
+      act(() => { instances[0].emit("ready"); instances[0].emit("reset"); });
+      expect(await emit(0, local, [1, "job_completed"])).toEqual([]);
+      hasFocus.mockReturnValue(true);
+      expect(await emit(0, local, [2, "job_waiting"])).toEqual([]);
+      hasFocus.mockReturnValue(false);
+      // A duplicate, then a replayed burst whose first transition is already over.
+      const waiting = ["Waiting: Local job", "repo · Local"];
+      expect(await emit(0, local, [2, "job_waiting"])).toEqual([]);
+      expect(await emit(0, local, [3, "job_failed"], [4, "job_started"], [5, "job_waiting"])).toEqual([waiting]);
+      expect(await emit(1, remote, [1, "job_failed"], [1, "job_failed"]))
+        .toEqual([waiting, ["Failed: Code · 66666666", "repo · Peer"]]);
+
+      fireEvent.click(screen.getByRole("button", { name: /^History/ }));
+      fireEvent.click(screen.getByTitle(/This host .* click to filter/));
+      const [, alert] = FakeNotification.shown;
+      await act(async () => alert.onclick!());
+      expect(focus).toHaveBeenCalled();
+      expect(alert.close).toHaveBeenCalled();
+      expect(location.hash).toBe(`#device=rem&job=${remote.job_id}`);
+      const list = within(screen.getByRole("region", { name: "Job list" }));
+      expect(list.getByRole("link", { name: /failed/ }).classList).toContain("selected");
+    });
   });
 });

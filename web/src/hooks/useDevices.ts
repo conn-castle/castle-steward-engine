@@ -166,8 +166,11 @@ export function computeLivePill(
 }
 
 
+type JobEventHandler = (deviceId: string, ev: RunEvent) => void;
+
 function createDeviceController(
   listener: { current: DeviceSyncListener | null },
+  jobEvent: { current: JobEventHandler | null },
   setDevices: (next: DeviceInfo[]) => void,
   setBootError: (err: string | null) => void,
   setLocalHealth: (next: { version: string; seq: number } | null) => void,
@@ -441,6 +444,7 @@ function createDeviceController(
       onEvent: (ev) => {
         if (!isCurrent()) return;
         listener.current?.onEvent(deviceId, ev);
+        jobEvent.current?.(deviceId, ev);
         const current = devices.find((d) => d.id === deviceId);
         const known = current?.jobs.some((j) => j.job_id === ev.job_id) ?? false;
         if (!known && current?.jobsTruncated) scheduleRefresh(deviceId, {});
@@ -504,11 +508,14 @@ export function useDevices() {
   const [bootError, setBootError] = useState<string | null>(null);
   const [localHealth, setLocalHealth] = useState<{ version: string; seq: number } | null>(null);
   const listenerRef = useRef<DeviceSyncListener | null>(null);
+  const jobEventRef = useRef<JobEventHandler | null>(null);
   const ctrlRef = useRef<ReturnType<typeof createDeviceController> | null>(null);
-  ctrlRef.current ??= createDeviceController(listenerRef, setDevices, setBootError, setLocalHealth);
+  ctrlRef.current ??= createDeviceController(
+    listenerRef, jobEventRef, setDevices, setBootError, setLocalHealth,
+  );
   const { start, ...actions } = ctrlRef.current;
 
   useEffect(start, [start]);
 
-  return { devices, bootError, localHealth, listenerRef, ...actions };
+  return { devices, bootError, localHealth, listenerRef, jobEventRef, ...actions };
 }

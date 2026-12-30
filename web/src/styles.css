@@ -105,6 +105,12 @@ button { font: inherit; }
 .top-left { height: 100%; min-width: 0; }
 [data-family="swiss"] .top-left { gap: 10px; }
 .top-brand { font-family: var(--mono); font-size: 12px; font-weight: 700; text-transform: var(--caps); letter-spacing: var(--track); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.notify-btn { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; width: 26px; height: 26px; padding: 0; border: 1px solid var(--control-border); border-radius: var(--radius-ctl); background: var(--canvas); color: var(--text-2); cursor: pointer; }
+.notify-btn:hover:enabled { background: var(--hover); color: var(--text); }
+.notify-btn.on, .notify-btn.on:hover { color: var(--accent-ink); border-color: currentColor; }
+.notify-btn:disabled { cursor: not-allowed; }
+.notify-btn.denied { color: var(--danger); }
+.notify-btn.unsupported { color: var(--text-3); }
 .live-pill { font-family: var(--mono); font-size: 11px; color: var(--text-2); display: inline-flex; align-items: center; gap: 6px; text-transform: var(--caps); border: 1px solid var(--control-border); background: var(--canvas); border-radius: var(--radius-ctl); padding: 4px 10px; min-height: 26px; cursor: pointer; white-space: nowrap; }
 .live-pill:hover { background: var(--hover); color: var(--text); }
 .live-caret { font-size: 9px; opacity: 0.7; }
@@ -646,6 +652,7 @@ button.primary:disabled, button.secondary:disabled { opacity: 0.45; cursor: not-
   .top-bar .theme-controls { display: none; }
   .rail-theme-section { display: block; }
   .top-brand { font-size: 11px; }
+  .notify-btn { width: 32px; height: 32px; }
   .live-pill { min-height: 32px; padding: 5px 10px; font-size: 11px; }
   .nav-toggle-btn { width: 38px; height: 38px; margin-left: -4px; }
   [data-family="swiss"] .nav-toggle-btn { width: 48px; height: 100%; margin-left: 0; }
