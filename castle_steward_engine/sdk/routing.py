@@ -7,8 +7,13 @@ from collections.abc import Mapping, Sequence
 
 from pydantic import BaseModel, ConfigDict
 
-from castle_steward_engine.waits import NonBlankStr
-from castle_steward_engine.workflow import AgentSpec, AvailableAgent, QuotaReading, QuotaSnapshot
+from castle_steward_engine.sdk.providers import (
+    AgentSpec,
+    AvailableAgent,
+    QuotaReading,
+    QuotaSnapshot,
+)
+from castle_steward_engine.sdk.waits import NonBlankStr
 
 
 class Candidate(BaseModel):

@@ -27,9 +27,7 @@ from castle_steward_engine.errors import (
     ReviewUnavailableError,
 )
 from castle_steward_engine.review_git import ensure_review_base
-from castle_steward_engine.supervisor import Supervisor
-from castle_steward_engine.urls import is_loopback_url
-from castle_steward_engine.waits import (
+from castle_steward_engine.sdk.waits import (
     CodeDiff,
     CodeReviewReply,
     CodeReviewWait,
@@ -43,6 +41,8 @@ from castle_steward_engine.waits import (
     WaitReply,
     WorkingTreeDiff,
 )
+from castle_steward_engine.supervisor import Supervisor
+from castle_steward_engine.urls import is_loopback_url
 
 logger = logging.getLogger(__name__)
 

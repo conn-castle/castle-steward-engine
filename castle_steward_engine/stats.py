@@ -9,7 +9,7 @@ from typing import Final
 
 from pydantic import Field, JsonValue
 
-from castle_steward_engine.events import (
+from castle_steward_engine.sdk.events import (
     AgentWaitOpenedEvent,
     JobEvent,
     JobFailedEvent,

@@ -6,7 +6,8 @@ from pydantic import TypeAdapter
 from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
 from pydantic_core import core_schema
 
-from castle_steward_engine.events import RunEvent
+from castle_steward_engine.sdk.events import RunEvent
+from castle_steward_engine.sdk.waits import WaitReply
 from castle_steward_engine.serve import (
     AddDeviceRequest,
     DeleteDeviceResponse,
@@ -24,7 +25,6 @@ from castle_steward_engine.serve import (
     WorkflowsResponse,
 )
 from castle_steward_engine.status import JobStatus
-from castle_steward_engine.waits import WaitReply
 
 
 class WebSchema(GenerateJsonSchema):

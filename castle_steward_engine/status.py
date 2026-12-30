@@ -7,7 +7,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
-from castle_steward_engine.waits import CodeDiff, NonBlankStr, Wait
+from castle_steward_engine.sdk.waits import CodeDiff, NonBlankStr, Wait
 
 
 class DesiredState(StrEnum):

@@ -38,12 +38,8 @@ from castle_steward_engine.errors import (
     NoProviderConversationError,
     WaitDetachedError,
 )
-from castle_steward_engine.waits import NonBlankStr
-from castle_steward_engine.workflow import (
-    AgentSpec,
-    SandboxMode,
-    validate_allowed_skills,
-)
+from castle_steward_engine.sdk.providers import AgentSpec, SandboxMode, validate_allowed_skills
+from castle_steward_engine.sdk.waits import NonBlankStr
 
 _PREFIX = "/api/dispatch"
 # Isolate blocking long-poll waits from Starlette's default threadpool and cap concurrency.

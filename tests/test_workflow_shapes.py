@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from castle_steward_engine import load_workflows
+from castle_steward_engine.sdk.workflow import load_workflows
 
 SNAPSHOT_PATH = Path(__file__).with_name("workflow_shapes.json")
 

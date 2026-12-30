@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import inspect
 import subprocess
 import sys
 from importlib import import_module
@@ -10,10 +11,27 @@ from pathlib import Path
 
 import pytest
 
+from castle_steward_engine import errors, sdk
+
 ROOT = Path(__file__).resolve().parent.parent
 ENGINE_DIR = ROOT / "castle_steward_engine"
 CODING_DIR = ROOT / "castle_steward_coding"
 STDLIB = sys.stdlib_module_names | {"__future__"}
+SDK_DIR = ENGINE_DIR / "sdk"
+# Each SDK module may import only the modules listed before it.
+SDK_LAYERS = (
+    "waits.py",
+    "providers.py",
+    "events.py",
+    "job.py",
+    "retry.py",
+    "routing.py",
+    "roles.py",
+    "graph.py",
+    "workflow.py",
+    "__init__.py",
+)
+CODING_HOST_HELPERS = {"atomic_write_text", "hold_flock", "merge_review_base"}
 
 
 def _imports(path: Path) -> list[tuple[int, str]]:
@@ -21,7 +39,10 @@ def _imports(path: Path) -> list[tuple[int, str]]:
     found: list[tuple[int, str]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            found.extend((0, alias.name) for alias in node.names)
+            for alias in node.names:
+                found.append((0, alias.name))
+                if alias.asname is None:  # `import a.b` binds `a`
+                    found.append((0, alias.name.partition(".")[0]))
         elif isinstance(node, ast.ImportFrom):
             found.append((node.level, node.module or ""))
     return found
@@ -35,10 +56,6 @@ def test_engine_never_imports_coding_or_workflows() -> None:
 
 
 def test_all_engine_exceptions_live_in_errors_module() -> None:
-    import inspect
-
-    from castle_steward_engine import errors
-
     for path in sorted(ENGINE_DIR.rglob("*.py")):
         if path.name in ("errors.py", "testing.py"):
             continue
@@ -53,36 +70,28 @@ def test_all_engine_exceptions_live_in_errors_module() -> None:
             assert issubclass(obj, errors.EngineError), f"{name} must inherit from EngineError"
 
 
-def test_workflow_sdk_only_imports_stdlib_and_pydantic() -> None:
-    forbidden = {"langgraph", "mcp", "sqlite3", "sqlalchemy", "sqlmodel", "alembic", "subprocess"}
-    for filename, allowed_mods in (
-        ("errors.py", set[str]()),
-        (
-            "retry.py",
-            {"castle_steward_engine.errors", "castle_steward_engine.workflow"},
-        ),
-        (
-            "routing.py",
-            {"castle_steward_engine.waits", "castle_steward_engine.workflow"},
-        ),
-        ("waits.py", set[str]()),
-        ("workflow.py", {"castle_steward_engine.errors", "castle_steward_engine.waits"}),
-        (
-            "events.py",
-            {
-                "castle_steward_engine.errors",
-                "castle_steward_engine.waits",
-                "castle_steward_engine.workflow",
-            },
-        ),
-    ):
-        sdk_path = ENGINE_DIR / filename
-        for level, mod in _imports(sdk_path):
-            assert level == 0, f"{filename} must not use relative imports (level={level}, {mod!r})"
-            top = mod.split(".")[0]
-            assert top not in forbidden, f"{filename} must not import {mod}"
-            assert top in STDLIB or top == "pydantic" or mod in allowed_mods, (
-                f"{filename} unexpected import: {mod}"
+def test_sdk_imports_only_stdlib_pydantic_and_earlier_layers() -> None:
+    discovered = {path.relative_to(SDK_DIR).as_posix() for path in SDK_DIR.rglob("*.py")}
+    assert discovered == set(SDK_LAYERS), "every SDK module needs a position in SDK_LAYERS"
+    allowed: set[str] = set()
+    for path in (ENGINE_DIR / "errors.py", *(SDK_DIR / name for name in SDK_LAYERS)):
+        for level, mod in _imports(path):
+            assert level == 0, f"{path} must not use relative imports (level={level}, {mod!r})"
+            top = mod.partition(".")[0]
+            assert mod in allowed or (
+                top in STDLIB | {"pydantic"} and top not in {"sqlite3", "subprocess"}
+            ), f"{path} must not import {mod}"
+        allowed.add(".".join(path.relative_to(ROOT).with_suffix("").parts))
+
+
+def test_engine_modules_import_owning_modules_not_public_facades() -> None:
+    for path in ENGINE_DIR.rglob("*.py"):
+        if path in {ENGINE_DIR / "__init__.py", ENGINE_DIR / "testing.py"}:
+            continue
+        for level, mod in _imports(path):
+            assert level == 0, f"{path} must not use relative imports (level={level}, {mod!r})"
+            assert mod not in {"castle_steward_engine", "castle_steward_engine.sdk"}, (
+                f"{path} must import from the owning module, not {mod}"
             )
 
 
@@ -158,8 +167,15 @@ def test_daemon_callers_route_through_supervisor_and_engine() -> None:
 
 
 def test_coding_import_boundaries() -> None:
-    import castle_steward_engine
-
+    engine_names = {
+        *sdk.__all__,
+        *(
+            name
+            for name, obj in vars(errors).items()
+            if inspect.isclass(obj) and issubclass(obj, Exception)
+        ),
+        *CODING_HOST_HELPERS,
+    }
     coding_files = sorted(CODING_DIR.rglob("*.py"))
     for module in (
         "config",
@@ -234,9 +250,8 @@ def test_coding_import_boundaries() -> None:
                 top, _, sub = mod.partition(".")
                 if top == "castle_steward_engine":
                     assert not sub, f"{path} must import only top-level {top}, not {mod}"
-                    if isinstance(node, ast.ImportFrom):
-                        assert not alias.name.startswith("_"), (path, alias.name)
-                        assert alias.name in castle_steward_engine.__all__, (path, alias.name)
+                    assert isinstance(node, ast.ImportFrom), f"{path} must import names from {top}"
+                    assert alias.name in engine_names, (path, alias.name)
                     engine_aliases.add(alias.asname or alias.name)
                 else:
                     assert top in STDLIB or top in allowed, f"{path} unexpected import: {mod}"
@@ -330,7 +345,8 @@ def test_lazy_top_level_and_mcp_never_load_langgraph_sqlite_or_testing() -> None
         "'castle_steward_engine.serve', 'castle_steward_engine.supervisor', "
         "'castle_steward_engine.testing') "
         "if m in sys.modules]; "
-        "assert not bad, f'unexpectedly imported: {bad}'"
+        "assert not bad, f'unexpectedly imported: {bad}'; "
+        "assert all(hasattr(castle_steward_engine, n) for n in castle_steward_engine.__all__)"
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
@@ -354,7 +370,7 @@ def test_serve_settings_only_constructed_in_cli() -> None:
 
 def test_registered_workflow_models_are_pydantic_complete_at_import() -> None:
     from castle_steward_coding import state as coding_state
-    from castle_steward_engine import load_workflows
+    from castle_steward_engine.sdk.workflow import load_workflows
 
     for name, wf in sorted(load_workflows().items()):
         assert wf.input.__pydantic_complete__, f"{name}.input has unresolved forward refs"

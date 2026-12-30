@@ -5,6 +5,9 @@ PEP 562 `__getattr__` lazy loading so stdio MCP server startup (`stew-engine mcp
 LangGraph or SQLite when loading workflow definitions.
 """
 
+# `__all__` is derived, so ruff cannot see that the typed imports below are re-exports.
+# ruff: noqa: F401
+
 from __future__ import annotations
 
 import importlib
@@ -14,57 +17,8 @@ from typing import TYPE_CHECKING, Any
 # Opt into LangGraph's built-in strict msgpack auto-allowlist before langgraph is imported.
 os.environ.setdefault("LANGGRAPH_STRICT_MSGPACK", "true")
 
-from castle_steward_engine import events, retry, waits
-from castle_steward_engine.errors import TransientExternalError, WorkflowNotFoundError
-from castle_steward_engine.events import CostKind, RunEvent, TurnUsage
-from castle_steward_engine.routing import (
-    ON_BUDGET_PACE_RATIO,
-    Candidate,
-    agent_label,
-    fill_agent_shortfall,
-    filter_for_skills,
-    is_usable,
-    lowest_ratio,
-    resolve_agent,
-)
-from castle_steward_engine.waits import NonBlankStr, Wait
-from castle_steward_engine.workflow import (
-    END,
-    AgentLayerEntry,
-    AgentLayerInspect,
-    AgentLayerUserConfig,
-    AgentPricing,
-    AgentSpec,
-    AnsweredQuestion,
-    AppendList,
-    AvailableAgent,
-    BranchDescription,
-    ChildJob,
-    ChildResult,
-    DetailSection,
-    DispatchAgentOption,
-    DispatchOptions,
-    Evaluation,
-    FanOutDescription,
-    Graph,
-    JobInfo,
-    JobLabel,
-    NodeDescription,
-    NodeSummary,
-    QuotaReading,
-    QuotaSnapshot,
-    ReadinessOption,
-    Role,
-    SandboxMode,
-    StartInfo,
-    Turn,
-    WaitGatekeeper,
-    Workflow,
-    WorkflowDescription,
-    load_workflow,
-    load_workflows,
-    validate_allowed_skills,
-)
+from castle_steward_engine import sdk
+from castle_steward_engine.sdk import *  # noqa: F403
 
 if TYPE_CHECKING:
     from castle_steward_engine.agent_layer import AgentLayer
@@ -84,9 +38,11 @@ if TYPE_CHECKING:
         StaleWaitError,
         StartRejectedError,
         SupervisorBusyError,
+        TransientExternalError,
         TurnFailedError,
         UnknownWaitError,
         WaitDetachedError,
+        WorkflowNotFoundError,
     )
     from castle_steward_engine.fsutil import atomic_write_text, hold_flock
     from castle_steward_engine.job_dir import JobDir
@@ -141,105 +97,17 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "StartResult": ("castle_steward_engine.status", "StartResult"),
     "Supervisor": ("castle_steward_engine.supervisor", "Supervisor"),
     "SupervisorBusyError": ("castle_steward_engine.errors", "SupervisorBusyError"),
+    "TransientExternalError": ("castle_steward_engine.errors", "TransientExternalError"),
     "TurnFailedError": ("castle_steward_engine.errors", "TurnFailedError"),
     "UnknownWaitError": ("castle_steward_engine.errors", "UnknownWaitError"),
     "WaitDetachedError": ("castle_steward_engine.errors", "WaitDetachedError"),
+    "WorkflowNotFoundError": ("castle_steward_engine.errors", "WorkflowNotFoundError"),
     "merge_review_base": ("castle_steward_engine.review_git", "merge_review_base"),
     "atomic_write_text": ("castle_steward_engine.fsutil", "atomic_write_text"),
     "hold_flock": ("castle_steward_engine.fsutil", "hold_flock"),
 }
 
-__all__ = [
-    "END",
-    "ON_BUDGET_PACE_RATIO",
-    "ActiveTurnInfo",
-    "AgentLayer",
-    "AgentLayerEntry",
-    "AgentLayerError",
-    "AgentLayerInspect",
-    "AgentLayerUserConfig",
-    "AgentPricing",
-    "AgentSpec",
-    "AnsweredQuestion",
-    "AppendList",
-    "AvailableAgent",
-    "BranchDescription",
-    "Candidate",
-    "CheckResult",
-    "ChildJob",
-    "ChildResult",
-    "CompatibilityIssue",
-    "CostKind",
-    "DetailSection",
-    "DispatchAgentOption",
-    "DispatchOptions",
-    "DuplicateDeviceError",
-    "Engine",
-    "EngineDrainingError",
-    "EngineError",
-    "EngineSettings",
-    "Evaluation",
-    "FanOutDescription",
-    "Graph",
-    "IncompleteWorkError",
-    "JobBusyError",
-    "JobDir",
-    "JobInfo",
-    "JobLabel",
-    "JobNotFoundError",
-    "JobStateError",
-    "JobStats",
-    "JobStatus",
-    "JobSummary",
-    "NoProviderConversationError",
-    "NodeDescription",
-    "NodeSummary",
-    "NonBlankStr",
-    "OpenWait",
-    "PendingWait",
-    "Phase",
-    "QuotaReading",
-    "QuotaSnapshot",
-    "ReadinessOption",
-    "Role",
-    "RunEvent",
-    "RunResult",
-    "SandboxMode",
-    "SchemaVersionError",
-    "ServeSettings",
-    "StaleWaitError",
-    "StartInfo",
-    "StartRejectedError",
-    "StartResult",
-    "Supervisor",
-    "SupervisorBusyError",
-    "TransientExternalError",
-    "Turn",
-    "TurnFailedError",
-    "TurnUsage",
-    "UnknownWaitError",
-    "Wait",
-    "WaitDetachedError",
-    "WaitGatekeeper",
-    "Workflow",
-    "WorkflowDescription",
-    "WorkflowNotFoundError",
-    "agent_label",
-    "atomic_write_text",
-    "events",
-    "fill_agent_shortfall",
-    "filter_for_skills",
-    "hold_flock",
-    "is_usable",
-    "load_workflow",
-    "load_workflows",
-    "lowest_ratio",
-    "merge_review_base",
-    "resolve_agent",
-    "retry",
-    "validate_allowed_skills",
-    "waits",
-]
+__all__ = [*sdk.__all__, *_LAZY_EXPORTS]
 
 
 def __getattr__(name: str) -> Any:

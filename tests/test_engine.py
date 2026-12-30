@@ -29,38 +29,27 @@ from pydantic import (
 )
 
 from castle_steward_engine import (
-    END,
     AgentLayerError,
-    AgentSpec,
-    CostKind,
-    DetailSection,
     Engine,
     EngineError,
-    Evaluation,
-    Graph,
     IncompleteWorkError,
     JobBusyError,
-    JobInfo,
     JobNotFoundError,
     JobStateError,
-    NodeSummary,
-    QuotaReading,
-    QuotaSnapshot,
-    Role,
-    SandboxMode,
     StaleWaitError,
-    Turn,
     TurnFailedError,
-    TurnUsage,
     UnknownWaitError,
-    WaitGatekeeper,
-    Workflow,
-    events,
-    retry,
-    waits,
 )
 from castle_steward_engine.cli import main as cli_main
 from castle_steward_engine.mcp_server import SessionDir
+from castle_steward_engine.sdk import events, retry, waits
+from castle_steward_engine.sdk.events import CostKind, NodeSummary, TurnUsage
+from castle_steward_engine.sdk.graph import END, Graph
+from castle_steward_engine.sdk.job import Evaluation, JobInfo
+from castle_steward_engine.sdk.providers import AgentSpec, QuotaReading, QuotaSnapshot, SandboxMode
+from castle_steward_engine.sdk.roles import Role, Turn, WaitGatekeeper
+from castle_steward_engine.sdk.waits import DetailSection
+from castle_steward_engine.sdk.workflow import Workflow
 from castle_steward_engine.store import JobRecord
 from castle_steward_engine.testing import (
     FakeAgentLayer,
@@ -1484,13 +1473,9 @@ def test_quota_warnings_follow_provider_state_across_steps_and_resume(tmp_path: 
 @pytest.mark.usefixtures("isolate_git_env")
 @pytest.mark.parametrize("checkout", ["none", "primary", "linked"])
 def test_structured_warnings_and_turn_errors(tmp_path: Path, checkout: str) -> None:
-    from castle_steward_engine.events import (
-        ErrorKind,
-        JobFailedEvent,
-        JobWarningEvent,
-        TurnCompletedEvent,
-    )
-    from castle_steward_engine.workflow import QuotaReading, QuotaSnapshot
+    from castle_steward_engine.errors import ErrorKind
+    from castle_steward_engine.sdk.events import JobFailedEvent, JobWarningEvent, TurnCompletedEvent
+    from castle_steward_engine.sdk.providers import QuotaReading, QuotaSnapshot
 
     workdir = sign_in_dir = tmp_path
     if checkout != "none":

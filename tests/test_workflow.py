@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import pytest
 
-from castle_steward_engine import END, Graph, Role, SandboxMode, Turn
+from castle_steward_engine.sdk.graph import END, Graph
+from castle_steward_engine.sdk.providers import SandboxMode
+from castle_steward_engine.sdk.roles import Role, Turn
 from tests.conftest import WORKER, DemoState, StepChoice, WorkItem, WorkResult
 
 

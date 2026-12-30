@@ -21,17 +21,17 @@ from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption,
 from pydantic import BaseModel, ConfigDict, Field
 
 import castle_steward_engine  # noqa: F401 — set LANGGRAPH_STRICT_MSGPACK before langgraph loads
-from castle_steward_engine import (
+from castle_steward_engine.db import utc_now
+from castle_steward_engine.sdk.graph import AppendList
+from castle_steward_engine.sdk.providers import (
     AgentLayerEntry,
     AgentLayerInspect,
     AgentLayerUserConfig,
     AgentPricing,
     AgentSpec,
-    AppendList,
     AvailableAgent,
-    Role,
 )
-from castle_steward_engine.db import utc_now
+from castle_steward_engine.sdk.roles import Role
 from castle_steward_engine.store import JobRecord, Store
 
 priced_agent = partial(

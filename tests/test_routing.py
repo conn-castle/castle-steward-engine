@@ -23,13 +23,15 @@ from castle_steward_coding.routing import (
     select_reviewers,
     select_simplifier,
 )
-from castle_steward_engine import (
+from castle_steward_engine.sdk.providers import (
     AgentPricing,
     AgentSpec,
     AvailableAgent,
-    Candidate,
     QuotaReading,
     QuotaSnapshot,
+)
+from castle_steward_engine.sdk.routing import (
+    Candidate,
     fill_agent_shortfall,
     filter_for_skills,
     lowest_ratio,
