@@ -112,13 +112,14 @@ def split_env_id(env_id: str) -> tuple[str, str | None]:
     return (engine_ver, fp) if sep and engine_ver and fp else (env_id, None)
 
 
-def _format_env_id(engine_ver: str, fp: str | None) -> str:
+def format_env_id(engine_ver: str, fp: str | None) -> str:
+    """Join an Engine version and optional extra-wheel fingerprint into an environment ID."""
     return f"{engine_ver}{_ENV_SEP}{fp}" if fp else engine_ver
 
 
-def env_id_for_release(engine_ver: str, running_version: str) -> str:
-    """Return the target environment ID for `engine_ver` matching `running_version`'s extra."""
-    return _format_env_id(engine_ver, split_env_id(running_version)[1])
+def wheel_fingerprint(sha256: str) -> str:
+    """Shorten an extra wheel's SHA-256 hex digest to its environment ID fingerprint."""
+    return sha256[:12]
 
 
 def _read_extra_wheel(path: Path) -> ExtraWheel:
@@ -129,7 +130,7 @@ def _read_extra_wheel(path: Path) -> ExtraWheel:
         data = resolved.read_bytes()
     except OSError as exc:
         raise EngineError(f"Failed to read extra wheel {path}: {exc}") from exc
-    return ExtraWheel(resolved.name, data, hashlib.sha256(data).hexdigest()[:12])
+    return ExtraWheel(resolved.name, data, wheel_fingerprint(hashlib.sha256(data).hexdigest()))
 
 
 def _cached_wheel(wheel_dir: Path) -> Path | None:
@@ -137,6 +138,15 @@ def _cached_wheel(wheel_dir: Path) -> Path | None:
     if len(wheels) > 1:
         raise EngineError(f"Expected at most one wheel in {wheel_dir}, found {len(wheels)}")
     return wheels[0] if wheels and wheels[0].is_file() else None
+
+
+def stored_engine_wheel(install_dir: Path, version: str | None) -> Path:
+    """Return the cached Engine wheel for `versions/<version>`."""
+    if version is not None:
+        wheel = _cached_wheel(version_dir(install_dir, version) / _ENGINE_WHEEL_DIR)
+        if wheel is not None:
+            return wheel
+    raise EngineError("No cached engine wheel found; pass --wheel <path>")
 
 
 def stored_extra_wheel(install_dir: Path, version: str) -> ExtraWheel | None:
@@ -217,7 +227,7 @@ def install_wheel(
     resolved_dir = install_dir.resolve()
     resolved_wheel = wheel_path.expanduser().resolve()
     version, python_version, requirements_bytes = _inspect_wheel(resolved_wheel)
-    env_id = _format_env_id(version, extra_wheel.fingerprint if extra_wheel is not None else None)
+    env_id = format_env_id(version, extra_wheel.fingerprint if extra_wheel is not None else None)
     target_dir = version_dir(resolved_dir, env_id)
     if version_python(resolved_dir, env_id).is_file():
         # Re-supplied wheels restore the cache used by later updates.
@@ -391,13 +401,7 @@ def install_and_activate(
     with _install_lock(resolved_dir):
         current = read_link_version(resolved_dir, "current")
         if wheel_path is None:
-            wheel_path = (
-                _cached_wheel(version_dir(resolved_dir, current) / _ENGINE_WHEEL_DIR)
-                if current is not None
-                else None
-            )
-            if wheel_path is None:
-                raise EngineError("No cached engine wheel found; pass --wheel <path>")
+            wheel_path = stored_engine_wheel(resolved_dir, current)
         if clear_extra_wheel:
             loaded_extra: ExtraWheel | None = None
         elif extra_wheel is not None:

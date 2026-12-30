@@ -215,6 +215,17 @@ def _build_parser() -> argparse.ArgumentParser:
             "(e.g. '^https://[a-z0-9-]+\\.your-tailnet\\.ts\\.net$')"
         ),
     )
+    serve_parser.add_argument(
+        "--extra-wheel-release-url",
+        help="GitHub Releases API URL for extra-wheel updates "
+        "(or STEW_ENGINE_EXTRA_WHEEL_RELEASE_URL)",
+    )
+    serve_parser.add_argument(
+        "--extra-wheel-release-token-file",
+        type=Path,
+        help="Owner-only file with a read-only GitHub token "
+        "(or STEW_ENGINE_EXTRA_WHEEL_RELEASE_TOKEN_FILE)",
+    )
 
     mcp_parser = subparsers.add_parser("mcp", help="Run the per-session stdio MCP server")
     mcp_parser.add_argument(
@@ -396,6 +407,8 @@ def _serve_overrides(args: argparse.Namespace) -> dict[str, Any]:
         ("poll_interval", "poll_interval_seconds"),
         ("device_name", "device_name"),
         ("allowed_origin_regex", "allowed_origin_regex"),
+        ("extra_wheel_release_url", "extra_wheel_release_url"),
+        ("extra_wheel_release_token_file", "extra_wheel_release_token_file"),
     )
     overrides: dict[str, Any] = {
         dest: val for src, dest in mapping if (val := getattr(args, src)) is not None

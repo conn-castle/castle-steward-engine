@@ -169,6 +169,10 @@ def test_http_api_security(tmp_path: Path, sup: Supervisor) -> None:
         assert client.get("/api/health", headers={"host": "evil.example"}).status_code == 400
         plain = client.post("/api/jobs", content="{}", headers={"content-type": "text/plain"})
         assert plain.status_code == 415
+        assert client.post("/api/updates/check").status_code == 415
+        assert client.post("/api/updates/check", json={"force": True}).status_code == 422
+        inactive = client.post("/api/updates/check", json={})
+        assert inactive.status_code == 503 and "auto_update" in inactive.json()["message"]
         assert client.get("/api/jobs?bogus=1").status_code == 422
         assert client.post("/api/jobs", json={"workflow": "demo", "input": {}}).status_code == 422
 
@@ -620,6 +624,33 @@ def test_bind_host_guard_and_settings_precedence(monkeypatch: pytest.MonkeyPatch
     assert ServeSettings(port=9002).port == 9002 and ServeSettings(port=9002).max_runners == 4
 
 
+def test_extra_wheel_release_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    token = tmp_path / "token"
+    monkeypatch.setenv("STEW_ENGINE_EXTRA_WHEEL_RELEASE_URL", "https://env.example/latest")
+    monkeypatch.setenv("STEW_ENGINE_EXTRA_WHEEL_RELEASE_TOKEN_FILE", str(token))
+    with pytest.raises(EngineError, match="No such file"):
+        ServeSettings()
+    for content, mode, error in (
+        ("s3cret", 0o640, "chmod 600"),
+        ("\n", 0o600, "is empty"),
+        ("s3cret\nother", 0o600, "exactly one token"),
+    ):
+        token.write_text(content)
+        token.chmod(mode)
+        with pytest.raises(EngineError, match=error) as exc:
+            ServeSettings()
+        assert "s3cret" not in str(exc.value)
+    token.write_text("s3cret\n")
+    settings = ServeSettings()
+    assert settings.extra_wheel_release_url == "https://env.example/latest"
+    assert settings.extra_wheel_release_token_file == token
+    override = ServeSettings(extra_wheel_release_url="https://cli.example/latest")
+    assert override.extra_wheel_release_url == "https://cli.example/latest"
+    for bad in ("http://remote.example/latest", "https://remote.example:port/latest"):
+        with pytest.raises(EngineError, match="Invalid release URL"):
+            ServeSettings(extra_wheel_release_url=bad)
+
+
 def _script(path: Path, body: str) -> Path:
     path.write_text(body)
     path.chmod(0o755)
@@ -797,9 +828,9 @@ def test_serve_and_create_app_require_built_ui(
         create_app(sup, settings=ServeSettings())
 
 
-def test_device_urls() -> None:
+def test_device_and_release_urls() -> None:
     from castle_steward_engine.errors import InvalidDeviceError
-    from castle_steward_engine.urls import normalize_device_url
+    from castle_steward_engine.urls import normalize_device_url, release_origin
 
     # URL normalization: lowercase host, strip default ports, reject invalid hosts/backslashes.
     assert (
@@ -811,6 +842,8 @@ def test_device_urls() -> None:
     for bad in ("https://exa<mple.com", r"https://host\evil", "https://x.ts.net/sub", "*"):
         with pytest.raises(InvalidDeviceError):
             normalize_device_url(bad)
+
+    assert release_origin("https://API.example:443/a") == release_origin("https://api.example/b")
 
 
 _HUB = "https://hub.example.ts.net"

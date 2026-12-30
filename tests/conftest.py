@@ -9,6 +9,7 @@ import subprocess
 import threading
 import zipfile
 from collections.abc import Iterator
+from email.message import Message
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -207,7 +208,7 @@ def make_test_wheel(dest: Path, ver: str, *, meta: bool = True) -> Path:
 
 
 class LocalReleaseServer:
-    """Minimal loopback GitHub Releases `/releases/latest` + `/wheels/*` server with ETag 304."""
+    """Minimal loopback GitHub Releases server: metadata with ETag 304, browser and API assets."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -216,6 +217,7 @@ class LocalReleaseServer:
         self.wheels: dict[str, bytes] = {}
         self.fail_next: dict[str, int | tuple[int, dict[str, str]]] = {}
         self.not_modified_count = 0
+        self.requests: list[tuple[str, Message]] = []
         outer = self
 
         class _H(http.server.BaseHTTPRequestHandler):
@@ -225,7 +227,8 @@ class LocalReleaseServer:
             def do_GET(self) -> None:
                 with outer._lock:
                     etag, payload = outer.etag, outer.payload
-                    whl = outer.wheels.get(self.path.removeprefix("/wheels/"))
+                    whl = outer.wheels.get(self.path.rpartition("/")[2])
+                    outer.requests.append((self.path, self.headers))
                     failure = outer.fail_next.pop(self.path, None)
                 if failure is not None:
                     status, headers = (failure, {}) if isinstance(failure, int) else failure
@@ -249,7 +252,7 @@ class LocalReleaseServer:
                     self.end_headers()
                     self.wfile.write(body)
                     return
-                if self.path.startswith("/wheels/") and whl is not None:
+                if self.path.startswith(("/wheels/", "/assets/")) and whl is not None:
                     self.send_response(200)
                     self.send_header("Content-Length", str(len(whl)))
                     self.end_headers()
@@ -271,6 +274,7 @@ class LocalReleaseServer:
                 "assets": [
                     {
                         "name": whl.name,
+                        "url": f"{self.base_url}/assets/{whl.name}",
                         "browser_download_url": f"{self.base_url}/wheels/{whl.name}",
                         "digest": f"sha256:{sha256}",
                     }

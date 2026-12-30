@@ -6,6 +6,7 @@ import hashlib
 import json
 import threading
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -145,9 +146,10 @@ def test_updater_guardrails_reject_cache_review_wake_and_pruner(
             w12, sha12 = _wheel_with_sha(whl_dir, "1.2.0")
             srv.publish("1.2.0", w12, "0" * 64, etag='"v1.2.0-bad"')
             srv.fail_next[f"/wheels/{w12.name}"] = (429, {"Retry-After": "60"})
-            with pytest.raises(EngineError, match="SHA-256 mismatch"):
-                updater.tick()
-            assert sleeps == [5, 60]
+            for error in ("HTTP 429", "SHA-256 mismatch"):
+                with pytest.raises(EngineError, match=error):
+                    updater.tick()
+            assert sleeps == [5]
             assert not (root / "versions/1.2.0").exists()
 
             srv.publish("0.6.0", *_wheel_with_sha(whl_dir, "0.6.0"))
@@ -260,7 +262,7 @@ def test_breaking_epoch_drain_409_force_active_runner_and_cutover(
                 on_restart=restarted.set,
             )
             with TestClient(
-                create_app(sup, settings=ServeSettings(), review_bridge=bridge),
+                create_app(sup, settings=ServeSettings(), review_bridge=bridge, updater=updater),
                 base_url="http://127.0.0.1",
             ) as client:
                 j1 = client.post(
@@ -272,6 +274,17 @@ def test_breaking_epoch_drain_409_force_active_runner_and_cutover(
                     while sup.draining_for != "2.0.0" and time.monotonic() < deadline:
                         time.sleep(0.02)
                     assert client.get("/api/health").json()["draining_for"] == "2.0.0"
+
+                    # A manual poll bypasses the minute-long interval but respects Retry-After.
+                    srv.fail_next["/releases/latest"] = (429, {"Retry-After": "60"})
+                    accepted = client.post("/api/updates/check", json={})
+                    assert accepted.status_code == 202
+                    assert accepted.json() == {"status": "scheduled", "delay_seconds": 0.0}
+                    deadline = time.monotonic() + 5.0
+                    while not (delay := updater.check_now()) and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    assert 50 < delay <= 60
+
                     assert (
                         client.post(
                             "/api/jobs", json={"workflow": "demo", "input": {"items": ["b"]}}
@@ -296,6 +309,7 @@ def test_breaking_epoch_drain_409_force_active_runner_and_cutover(
                     rc = 0
                     sup.poll_once()
                     assert restarted.wait(timeout=5.0)
+                    assert srv.not_modified_count == 0  # No poll ran during the backoff.
                     assert inst.read_link_version(root, "current") == "2.0.0"
                     with pytest.raises(EngineDrainingError, match="shutting down"):
                         sup.create_job("demo", {"items": ["late"]}, force=True)
@@ -303,3 +317,142 @@ def test_breaking_epoch_drain_409_force_active_runner_and_cutover(
                     updater.stop()
     finally:
         srv.close()
+
+
+def test_extra_wheel_updates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    root, token, plugin = tmp_path / "install", tmp_path / "token", tmp_path / "plugin.whl"
+    token.write_text("s3cret")
+    token.chmod(0o600)
+    failure: Exception | None = None
+    epoch = SCHEMA_EPOCH
+
+    def fake_uv(step: str, cmd: list[str], **_kw: Any) -> str:
+        if step == "Virtual environment creation":
+            python = Path(cmd[-1]) / "bin/python"
+            python.parent.mkdir(parents=True)
+            python.touch()
+        if step == "Engine version check":
+            [wheel] = (Path(cmd[0]).parents[2] / "engine-wheel").iterdir()
+            version = inst._inspect_wheel(wheel)[0]
+            return json.dumps(dict(version=version, schema_epoch=epoch, extra_wheel_pinning=True))
+        if step == "Workflow discovery" and failure:
+            raise failure
+        return ""
+
+    def publish(content: str) -> str:
+        plugin.write_text(content)
+        sha = hashlib.sha256(plugin.read_bytes()).hexdigest()
+        extra.publish(f"tag/{content}", plugin, sha)
+        return sha[:12]
+
+    def updater() -> Updater:
+        return Updater(
+            install_root=root,
+            running_version=current(),
+            supervisor=sup,
+            review_bridge=ReviewBridge(sup),
+            on_restart=lambda: None,
+            release_url=f"{engine.base_url}/releases/latest",
+            extra_wheel_release_url=f"{extra.base_url}/releases/latest",
+            extra_wheel_release_token_file=token,
+        )
+
+    def current() -> str:
+        return (root / "current").readlink().name
+
+    monkeypatch.setattr(inst, "_run_cmd", fake_uv)
+    with (
+        closing(LocalReleaseServer()) as engine,
+        closing(LocalReleaseServer()) as extra,
+        _sup(tmp_path, root) as sup,
+    ):
+        plugin.write_text("a")
+        wheel, sha = _wheel_with_sha(tmp_path, "1.0.0")
+        running, _ = inst.install_and_activate(root, wheel_path=wheel, extra_wheel=plugin)
+        engine.publish("1.0.0", wheel, sha)
+
+        # Only the extra wheel changes. Redirect its API download to the other server.
+        second = publish("b")
+        engine.wheels[plugin.name] = plugin.read_bytes()
+        cdn = f"/wheels/{plugin.name}"
+        extra.fail_next["/assets/plugin.whl"] = (302, {"Location": engine.base_url + cdn})
+        assert updater().tick() and current() == f"1.0.0+extra+{second}"
+        (_, metadata), (asset_path, api) = extra.requests
+        assert asset_path == "/assets/plugin.whl"
+        assert metadata["Authorization"] == api["Authorization"] == "Bearer s3cret"
+        assert api["Accept"] == "application/octet-stream"
+        assert [path for path, _ in engine.requests] == ["/releases/latest", cdn]
+        assert "Accept" not in engine.requests[-1][1]
+
+        # Rollback and smoke failure each block only the exact pair, even across a failed poll.
+        inst.rollback_version(root)
+        active = updater()
+        assert not active.tick()
+        third = publish("c")
+        failure = EngineError("plugin import failed")
+        with pytest.raises(EngineError, match="plugin import failed"):
+            active.tick()
+        failure = None
+        extra.fail_next["/releases/latest"] = 404
+        assert not active.tick() and not active.tick() and current() == running
+        assert extra.not_modified_count
+
+        # A new Engine can retry the rejected extra. Both update in the same cycle.
+        engine.publish("1.1.0", *_wheel_with_sha(tmp_path, "1.1.0"))
+        assert active.tick() and current() == f"1.1.0+extra+{third}"
+
+        # After rolling both back, one failed poll must not bring the other half back.
+        inst.rollback_version(root)
+        for feed in (engine, extra):
+            feed.fail_next["/releases/latest"] = 404
+            assert not updater().tick() and current() == running
+        inst.rollback_version(root)
+
+        # The extra wheel can update while the Engine feed is down.
+        fourth = publish("d")
+        engine.fail_next["/releases/latest"] = 404
+        assert updater().tick() and current() == f"1.1.0+extra+{fourth}"
+
+        # Rate limits on both feeds keep the drain and the longer backoff, without sleeping.
+        epoch += 1
+        add_job(sup.store)
+        active = updater()
+        draining = f"1.1.0+extra+{publish('e')}"
+        assert not active.tick() and sup.draining_for == draining
+        engine.fail_next["/releases/latest"] = (429, {"Retry-After": "60"})
+        extra.fail_next["/releases/latest"] = (429, {"Retry-After": "5"})
+        assert not active.tick() and sup.draining_for == draining
+        assert active.check_now() > 50
+
+        # A new Engine updates with the running extra wheel while the extra feed is down.
+        active = updater()
+        engine.publish("1.2.0", *_wheel_with_sha(tmp_path, "1.2.0"))
+        extra.fail_next["/releases/latest"] = 404
+        assert not active.tick() and sup.draining_for == f"1.2.0+extra+{fourth}"
+        assert "Extra-wheel release check failed (HTTP 404)" in caplog.text
+
+        # The token stays on its feed's origin. The failed download ends the outdated drain.
+        publish("f")
+        extra.payload["assets"][0]["url"] = f"{engine.base_url}/assets/plugin.whl"
+        with pytest.raises(EngineError, match="Refusing to send the release token"):
+            active.tick()
+        assert all("Authorization" not in headers for _, headers in engine.requests)
+        assert not sup.draining_for
+
+        # A failed install waits for a new release or a manual check.
+        draining = f"1.2.0+extra+{publish('g')}"
+        failure = OSError("disk full")
+        with pytest.raises(OSError, match="disk full"):
+            active.tick()
+        failure = None
+        assert not active.tick() and not sup.draining_for
+        active.check_now()
+        active.start()
+        deadline = time.monotonic() + 5
+        while sup.draining_for != draining and time.monotonic() < deadline:
+            time.sleep(0.02)
+        active.stop()
+        assert sup.draining_for == draining
+        assert "s3cret" not in caplog.text

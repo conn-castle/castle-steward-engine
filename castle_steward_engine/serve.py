@@ -16,12 +16,12 @@ from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager, suppress
 from functools import partial
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
 import uvicorn
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sse_starlette.sse import EventSourceResponse
 from starlette.applications import Starlette
@@ -71,6 +71,7 @@ from castle_steward_engine.update import (
     DEFAULT_UPDATE_INTERVAL_SECONDS,
     UPDATE_RESTART_EXIT_CODE,
     Updater,
+    read_release_token,
 )
 from castle_steward_engine.urls import is_loopback_host, normalize_device_url, validate_release_url
 from castle_steward_engine.waits import NonBlankStr, is_safe_artifact_name
@@ -85,10 +86,21 @@ _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _UI_DIR = Path(__file__).resolve().parent / "ui"
 
 
+def _check_token_file(path: Path) -> Path:
+    read_release_token(path)  # Fail at startup; each request reads the current token.
+    return path
+
+
+_ReleaseUrl = Annotated[str, AfterValidator(validate_release_url)]
+_TokenFile = Annotated[Path, AfterValidator(_check_token_file)]
+
+
 class ServeSettings(BaseSettings):
     """Environment-backed daemon settings (`STEW_ENGINE_SERVE_*`), read only in the CLI layer."""
 
-    model_config = SettingsConfigDict(env_prefix="STEW_ENGINE_SERVE_", extra="forbid", frozen=True)
+    model_config = SettingsConfigDict(
+        env_prefix="STEW_ENGINE_SERVE_", extra="forbid", frozen=True, populate_by_name=True
+    )
 
     host: str = "127.0.0.1"
     port: int = Field(default=8420, ge=0, le=65535)
@@ -100,13 +112,14 @@ class ServeSettings(BaseSettings):
     allowed_origins: tuple[str, ...] = ()
     allowed_origin_regex: str | None = None
     auto_update: bool = True
-    release_url: str = DEFAULT_RELEASE_URL
+    release_url: _ReleaseUrl = DEFAULT_RELEASE_URL
     update_interval_seconds: float = Field(default=DEFAULT_UPDATE_INTERVAL_SECONDS, gt=0)
-
-    @field_validator("release_url")
-    @classmethod
-    def _validate_release_url(cls, value: str) -> str:
-        return validate_release_url(value)
+    extra_wheel_release_url: _ReleaseUrl | None = Field(
+        default=None, validation_alias="STEW_ENGINE_EXTRA_WHEEL_RELEASE_URL"
+    )
+    extra_wheel_release_token_file: _TokenFile | None = Field(
+        default=None, validation_alias="STEW_ENGINE_EXTRA_WHEEL_RELEASE_TOKEN_FILE"
+    )
 
 
 class _Response(BaseModel):
@@ -191,6 +204,11 @@ class LauncherResponse(_Response):
     url: str
 
 
+class UpdateCheckResponse(_Response):
+    status: Literal["scheduled"] = "scheduled"
+    delay_seconds: float
+
+
 class ErrorResponse(_Response):
     error: str
     message: str
@@ -218,6 +236,10 @@ class OpenReviewRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     alternate: bool = False
+
+
+class UpdateCheckRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
 
 class _JobsQuery(BaseModel):
@@ -476,10 +498,17 @@ class _ApiHandlers:
     """HTTP and wake-only SSE handlers routed through `Supervisor`."""
 
     def __init__(
-        self, supervisor: Supervisor, bridge: ReviewBridge, *, batch_size: int, device_name: str
+        self,
+        supervisor: Supervisor,
+        bridge: ReviewBridge,
+        updater: Updater | None,
+        *,
+        batch_size: int,
+        device_name: str,
     ) -> None:
         self._supervisor = supervisor
         self._bridge = bridge
+        self._updater = updater
         self._batch_size = batch_size
         self._device_name = device_name
 
@@ -491,6 +520,16 @@ class _ApiHandlers:
             draining_for=self._supervisor.draining_for,
         )
         return _json(payload)
+
+    async def post_update_check(self, request: Request) -> Response:
+        await _validate_body(UpdateCheckRequest, request, allow_empty=True)
+        if self._updater is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Auto-update needs a versioned install with auto_update enabled",
+            )
+        delay = self._updater.check_now()
+        return _json(UpdateCheckResponse(delay_seconds=delay), status_code=202)
 
     async def get_devices(self, _request: Request) -> Response:
         rows = await run_in_threadpool(self._supervisor.list_devices)
@@ -721,6 +760,7 @@ def create_app(
     settings: ServeSettings,
     review_bridge: ReviewBridge | None = None,
     dispatch_client: AgentLayerClient | None = None,
+    updater: Updater | None = None,
     sse_replay_batch_size: int = _SSE_REPLAY_BATCH_SIZE,
 ) -> Starlette:
     """Construct the Starlette ASGI app backed by a running `Supervisor`."""
@@ -733,10 +773,11 @@ def create_app(
     )
     device_name = (settings.device_name or "").strip() or socket.gethostname().split(".", 1)[0]
     handlers = _ApiHandlers(
-        supervisor, bridge, batch_size=sse_replay_batch_size, device_name=device_name
+        supervisor, bridge, updater, batch_size=sse_replay_batch_size, device_name=device_name
     )
     routes = [
         Route("/api/health", handlers.get_health, methods=["GET"]),
+        Route("/api/updates/check", handlers.post_update_check, methods=["POST"]),
         *dispatch_routes(al_dispatch),
         Route("/api/devices", handlers.get_devices, methods=["GET"]),
         Route("/api/devices", handlers.post_devices, methods=["POST"]),
@@ -869,21 +910,6 @@ def serve(
         install_root=install_root,
     ) as supervisor:
         bridge = ReviewBridge(supervisor)
-        dispatch_client = AgentLayer(agent_layer_executable or DEFAULT_AGENT_LAYER_EXECUTABLE)
-        app = create_app(
-            supervisor,
-            settings=settings,
-            review_bridge=bridge,
-            dispatch_client=dispatch_client,
-        )
-        config = uvicorn.Config(
-            app,
-            host=settings.host,
-            port=settings.port,
-            timeout_graceful_shutdown=_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS,
-            log_level="warning",
-        )
-        server = _GracefulServer(config)
 
         def _request_restart() -> None:
             restart_requested.set()
@@ -897,9 +923,21 @@ def serve(
                 supervisor=supervisor,
                 review_bridge=bridge,
                 release_url=settings.release_url,
+                extra_wheel_release_url=settings.extra_wheel_release_url,
+                extra_wheel_release_token_file=settings.extra_wheel_release_token_file,
                 interval_seconds=settings.update_interval_seconds,
                 on_restart=_request_restart,
             )
+        app = create_app(supervisor, settings=settings, review_bridge=bridge, updater=updater)
+        config = uvicorn.Config(
+            app,
+            host=settings.host,
+            port=settings.port,
+            timeout_graceful_shutdown=_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS,
+            log_level="warning",
+        )
+        server = _GracefulServer(config)
+        if updater is not None:
             updater.start()
         try:
             server.run()
