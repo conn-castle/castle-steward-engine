@@ -179,7 +179,7 @@ CODE_AND_SHIP_WORKFLOW = Workflow(
     stats=stats.coding_stats,
     evaluations=retrospective.coding_evaluations,
     wait_gatekeeper=code.WAIT_GATEKEEPER,
-    validate_start=setup.validate_code_start,
+    validate_start=setup.step_resolve_code_setup,
 )
 CODE_WORKFLOW = Workflow(
     name="code",
@@ -190,7 +190,7 @@ CODE_WORKFLOW = Workflow(
     diff=coding_diff,
     stats=stats.coding_stats,
     wait_gatekeeper=code.WAIT_GATEKEEPER,
-    validate_start=setup.validate_code_start,
+    validate_start=setup.step_resolve_code_setup,
 )
 SHIP_WORKFLOW = Workflow(
     name="ship",
@@ -202,5 +202,5 @@ SHIP_WORKFLOW = Workflow(
     stats=stats.coding_stats,
     evaluations=retrospective.coding_evaluations,
     wait_gatekeeper=code.WAIT_GATEKEEPER,
-    validate_start=setup.validate_ship_start,
+    validate_start=setup.step_resolve_ship_setup,
 )

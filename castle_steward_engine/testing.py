@@ -158,7 +158,7 @@ class _SessionInfo:
 def fake_options(
     agents: dict[str, AvailableAgent],
     *,
-    approvals_mode: str | None = None,
+    approvals_mode: str | None = "yolo",
     codex_trust: ReadinessOption | None = None,
 ) -> DispatchOptions:
     """Build discovery data from routing fixtures."""

@@ -14,7 +14,6 @@ import time
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
-from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import Any, cast
@@ -51,7 +50,8 @@ from castle_steward_engine.events import StepEvent
 from castle_steward_engine.serve import build_allowed_hosts, create_app, validate_bind_host
 from castle_steward_engine.status import CheckpointSummary, DesiredState
 from castle_steward_engine.testing import SimulatedCrash
-from tests.conftest import DemoInput, DemoState, add_job, fake_inspect, init_repo
+from tests.coding_fakes import fake_al
+from tests.conftest import DemoInput, DemoState, add_job, init_repo
 
 
 class _DemoInput(BaseModel):
@@ -350,33 +350,28 @@ def test_stats_filters_and_evaluations(sup: Supervisor) -> None:
         assert client.get("/api/stats?since=yesterday").status_code == 422
 
 
-def test_job_detail_exposes_persisted_target_path_before_first_checkpoint(tmp_path: Path) -> None:
-    checkout = tmp_path / "worktree"
-    checkout.mkdir()
+@pytest.mark.usefixtures("isolate_git_env")
+def test_code_start_rejects_missing_checkout_and_persists_valid_target(tmp_path: Path) -> None:
+    checkout = init_repo(tmp_path)
     with Supervisor(
         tmp_path / "st",
         max_runners=1,
         poll_interval_seconds=60.0,
-        workflows={"code": replace(CODE_WORKFLOW, validate_start=None)},
+        workflows={"code": CODE_WORKFLOW},
+        agent_layer=fake_al(),
     ) as sup:
-        job_id = sup.engine.start("code", {"task": "Check header", "checkout": checkout}).job_id
+        raw = {"task": "Check header", "checkout": str(tmp_path / "missing")}
         with _client(sup, ServeSettings(poll_interval_seconds=60)) as client:
+            response = client.post("/api/jobs", json={"workflow": "code", "input": raw})
+            assert response.status_code == 422 and response.json()["error"] == "StartRejectedError"
+            assert "Checkout directory does not exist" in response.json()["message"]
+            assert sup.list_jobs() == [] and sup.latest_event_id() == 0
+
+            job_id = sup.engine.start("code", {**raw, "checkout": checkout}).job_id
             queued = client.get(f"/api/jobs/{job_id}")
             assert queued.status_code == 200
             assert queued.json()["phase"] == "queued"
             assert queued.json()["target_path"] == str(checkout.resolve())
-
-
-def test_http_rejects_an_unrunnable_start_without_recording_a_job(tmp_path: Path) -> None:
-    job = {"workflow": "code", "input": {"task": "x", "checkout": str(tmp_path / "missing")}}
-    with (
-        _sup(tmp_path / "st", workflows={"code": CODE_WORKFLOW}) as sup,
-        _client(sup) as client,
-    ):
-        response = client.post("/api/jobs", json=job)
-        assert response.status_code == 422 and response.json()["error"] == "StartRejectedError"
-        assert "Checkout directory does not exist" in response.json()["message"]
-        assert sup.list_jobs() == [] and sup.latest_event_id() == 0
 
 
 def test_supervisor_max_runners_crash_recording_and_startup_reconcile(
@@ -619,6 +614,7 @@ def test_live_sse_wake_real_spawned_runner_and_sigterm_survival(tmp_path: Path) 
     # real detached `stew-engine run` child stays live holding the job lock across SIGTERM.
     stub_pid_file = tmp_path / "stub-al.pid"
     stub_env_file = tmp_path / "stub-al.env"
+    al = fake_al()
     stub_al = _script(
         tmp_path / "fake-al",
         f"#!{sys.executable}\n"
@@ -627,14 +623,11 @@ def test_live_sse_wake_real_spawned_runner_and_sigterm_survival(tmp_path: Path) 
         "if '--version' in args:\n"
         "    print('v1.14.3')\n"
         "    sys.exit(0)\n"
-        "if '--json' in args:\n"
-        f"    print({fake_inspect().model_dump_json()!r})\n"
+        "if 'inspect' in args:\n"
+        f"    print({al.inspect_config(repo).model_dump_json()!r})\n"
         "    sys.exit(0)\n"
         "if 'options' in args:\n"
-        "    print(json.dumps({'agents': [{'agent': name, 'available': True, "
-        "'pricing': {'kind': 'provider_reported', 'provider_reported': True}, "
-        "'session_mcp_servers': {'supported': True}, 'session_skills': {'supported': True}} "
-        "for name in ('antigravity', 'claude', 'codex')]}))\n"
+        f"    print({al.options(repo).model_dump_json()!r})\n"
         "    sys.exit(0)\n"
         "if 'quota' in args:\n"
         "    print(json.dumps({'schema_version': 1, 'results': []}))\n"

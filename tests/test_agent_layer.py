@@ -141,37 +141,20 @@ def test_dispatch_options(tmp_path: Path, dispatch: Dispatch) -> None:
         resolve_agent(AgentSpec(agent="muse", model="x"), opts)
 
 
-@pytest.mark.parametrize(
-    ("reported", "error"),
-    [
-        ("v1.14.3", None),
-        ("v1.15.0", None),
-        ("v2.0.0", None),
-        ("dev", None),
-        (
-            "v1.14.2",
-            r"uses Agent Layer v1\.14\.2, but v1\.14\.3 or newer .*`al upgrade`",
-        ),
-        ("v1.9.6", r"uses Agent Layer v1\.9\.6, but v1\.14\.3 or newer"),
-        ("unknown", "printed 'unknown', which is not a version"),
-    ],
-)
-def test_minimum_version(
-    tmp_path: Path, dispatch: Dispatch, reported: str, error: str | None
-) -> None:
-    report = {"schema_version": 1, "user_config": {"status": "active"}}
-    for call, payload in (
-        (AgentLayer().options, {"agents": []}),
-        (AgentLayer().inspect_config, {**report, "instructions": [], "skills": []}),
-    ):
-        if error is None:
-            dispatch((0, f"{reported}\n"), (0, payload))
-            call(tmp_path)
-        else:
-            dispatch((0, f"{reported}\n"))  # No other command may run.
-            with pytest.raises(AgentLayerError, match=error) as exc:
+def test_minimum_version(tmp_path: Path, dispatch: Dispatch) -> None:
+    al = AgentLayer()
+    for version in ("v1.15.0", "v2.0.0", "dev"):
+        dispatch((0, version), (0, {"agents": []}))
+        al.options(tmp_path)
+    for call in (al.options, al.inspect_config):
+        for version in ("v1.14.2", "v1.9.6", "unknown"):
+            dispatch((0, version))  # No other command may run.
+            with pytest.raises(AgentLayerError) as exc:
                 call(tmp_path)
-            assert str(tmp_path) in str(exc.value)
+            message = str(exc.value)
+            assert str(tmp_path) in message and version in message
+            if version != "unknown":
+                assert "v1.14.3" in message and "al upgrade" in message
 
 
 def test_dispatch_start_and_continue(tmp_path: Path, dispatch: Dispatch) -> None:

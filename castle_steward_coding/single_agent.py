@@ -13,7 +13,7 @@ from collections.abc import Mapping
 from pydantic import Field, model_validator
 
 from castle_steward_coding import git_ops, models, setup, stats, workflows
-from castle_steward_coding.config import CodingConfig, CodingSettings
+from castle_steward_coding.config import CodingSettings
 from castle_steward_coding.models import _TaskInput
 from castle_steward_coding.routing import AssignedReviewer, _AssignmentBase
 from castle_steward_coding.state import CodeBaseStateUpdate, CodeStateBase, WorkflowStateUpdate
@@ -85,28 +85,16 @@ def assign_single_agent(
     )
 
 
-def _resolve_single_agent(
-    state: SingleAgentCodeState, job: StartInfo
-) -> tuple[CodingConfig, AgentSpec, dict[str, AvailableAgent]]:
+def _step_resolve_single_setup(state: SingleAgentCodeState, job: StartInfo) -> CodeBaseStateUpdate:
     config = CodingSettings().to_config()
     checkout = git_ops.verify_checkout_root(state.input.checkout)
     available = setup.checked_available_agents(
         checkout, job, config, uses_codex=state.input.agent.agent == "codex"
     )
     resolved = resolve_agent(state.input.agent, available)
+    _check_single_agent(resolved, available=available, quota=setup._setup_quota(job, checkout))
     for role_name, skills in config.allowed_skills.items():
         setup.require_session_skills(role_name, resolved, skills, available)
-    return config, resolved, available
-
-
-def _validate_start(state: SingleAgentCodeState, info: StartInfo) -> None:
-    _resolve_single_agent(state, info)
-
-
-def _step_resolve_single_setup(state: SingleAgentCodeState, job: JobInfo) -> CodeBaseStateUpdate:
-    config, resolved, available = _resolve_single_agent(state, job)
-    quota = job.agent_quota(state.input.checkout)
-    _check_single_agent(resolved, available=available, quota=quota)
     return {"setup": models.RunSetup(config=config, orchestrator=resolved)}
 
 
@@ -132,5 +120,5 @@ SINGLE_AGENT_CODE_WORKFLOW = Workflow(
     label=workflows.coding_label,
     diff=workflows.coding_diff,
     stats=stats.coding_stats,
-    validate_start=_validate_start,
+    validate_start=_step_resolve_single_setup,
 )

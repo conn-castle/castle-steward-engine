@@ -28,11 +28,13 @@ class _TinyState(BaseModel):
     input: _TinyInput
 
 
-def _fake_agent_layer(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.fixture
+def cli_checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolate_git_env: None) -> None:
+    _git(tmp_path, "init", "-b", "main")
     monkeypatch.setattr("castle_steward_engine.agent_layer.AgentLayer", lambda _exe: fake_al())
 
 
-@pytest.mark.usefixtures("isolate_git_env")
+@pytest.mark.usefixtures("cli_checkout")
 def test_cli_workflows_settings_start_inspect_pause_resume_and_abandon(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -55,16 +57,13 @@ def test_cli_workflows_settings_start_inspect_pause_resume_and_abandon(
     settings = EngineSettings()
     assert settings.state_dir == env_state and settings.agent_layer_executable == "custom-al"
 
-    _fake_agent_layer(monkeypatch)
-    repo = _init_repo(tmp_path)
     missing = json.dumps({"task": "demo task", "checkout": str(tmp_path / "missing")})
     assert main(["start", "code-and-ship", "--input", missing]) == 1
     rejected = json.loads(capsys.readouterr().err)
     assert rejected["error"] == "StartRejectedError" and "does not exist" in rejected["message"]
-    assert main(["jobs"]) == 0
-    assert json.loads(capsys.readouterr().out) == []
+    assert main(["jobs"]) == 0 and json.loads(capsys.readouterr().out) == []
 
-    inp = json.dumps({"task": "demo task\nsecond line", "checkout": str(repo)})
+    inp = json.dumps({"task": "demo task\nsecond line", "checkout": str(tmp_path)})
     explicit_id = str(uuid4())
     # Uses STEW_ENGINE_STATE_DIR when --state-dir is omitted
     assert main(["start", "code-and-ship", "--job-id", explicit_id, "--input", inp]) == 0
@@ -72,7 +71,7 @@ def test_cli_workflows_settings_start_inspect_pause_resume_and_abandon(
     assert started == {
         "job_id": explicit_id,
         "workflow": "code-and-ship",
-        "group": repo.name,
+        "group": tmp_path.name,
         "title": "demo task",
     }
     assert (env_state / "engine.db").is_file()
@@ -108,7 +107,7 @@ def test_cli_workflows_settings_start_inspect_pause_resume_and_abandon(
     assert json.loads(capsys.readouterr().out) == []
     assert main(["--state-dir", str(empty_state), "check"]) == 0
     assert json.loads(capsys.readouterr().out) == {"ok": True, "checked": 0, "issues": []}
-    assert main(["jobs", "--phase", "abandoned", "--group", repo.name]) == 0
+    assert main(["jobs", "--phase", "abandoned", "--group", tmp_path.name]) == 0
     listed = json.loads(capsys.readouterr().out)
     assert [row["job_id"] for row in listed] == [explicit_id]
 
@@ -291,12 +290,10 @@ def test_cli_start_refuses_to_migrate_existing_behind_db(
         )
 
 
-@pytest.mark.usefixtures("isolate_git_env")
+@pytest.mark.usefixtures("cli_checkout")
 def test_cli_start_accepts_readme_manual_setup_example_and_rejects_partial_plan(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    _fake_agent_layer(monkeypatch)
-    repo = _init_repo(tmp_path)
     manual_setup: dict[str, object] = {
         "assessment": {
             "difficulty": "medium",
@@ -315,7 +312,7 @@ def test_cli_start_accepts_readme_manual_setup_example_and_rejects_partial_plan(
     def _start(manual: dict[str, object]) -> int:
         payload = {
             "task": "Add --dry-run flag to deploy CLI",
-            "checkout": str(repo),
+            "checkout": str(tmp_path),
             "manual_setup": manual,
         }
         args = ["start", "code-and-ship", "--input", json.dumps(payload)]

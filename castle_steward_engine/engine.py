@@ -401,30 +401,20 @@ class Engine:
         *,
         job_id: UUID | None = None,
     ) -> StartResult:
-        """Validate input, record a queued job in SQLite, and emit `job_created`.
-
-        Raise `StartRejectedError` without recording a job if the workflow's `validate_start` fails.
-        """
-        job = self._new_job(job_id or uuid4(), workflow, raw_input)
-        self._validate_start(job.job_id, self._get_workflow(workflow), raw_input)
+        """Validate input and run local preflight before recording the job and `job_created`."""
+        job = self._new_job(job_id or uuid4(), workflow, raw_input, validate_start=True)
         self.store.create_jobs([job])
         return StartResult(
             job_id=job.job_id, workflow=job.workflow, group=job.group_name, title=job.title
         )
 
-    def _validate_start(
-        self, job_id: UUID, workflow: Workflow, raw_input: BaseModel | dict[str, Any]
-    ) -> None:
-        if workflow.validate_start is None:
-            return
-        state = workflow.initial_state(raw_input)
-        try:
-            workflow.validate_start(state, AdmissionInfo(job_id, self.agent_layer))
-        except (ValueError, OSError, EngineError) as exc:
-            raise StartRejectedError(f"Cannot start {workflow.name}: {exc}") from exc
-
     def _new_job(
-        self, job_id: UUID, workflow: str, raw_input: BaseModel | dict[str, Any]
+        self,
+        job_id: UUID,
+        workflow: str,
+        raw_input: BaseModel | dict[str, Any],
+        *,
+        validate_start: bool = False,
     ) -> JobRecord:
         """Validate input and build a queued job row pinned to this engine version."""
         workflow_def = self._get_workflow(workflow)
@@ -433,6 +423,12 @@ class Engine:
             if isinstance(raw_input, workflow_def.input)
             else workflow_def.input.model_validate(raw_input)
         )
+        if validate_start and workflow_def.validate_start is not None:
+            state = workflow_def.initial_state(validated)
+            try:
+                workflow_def.validate_start(state, AdmissionInfo(job_id, self.agent_layer))
+            except (ValueError, OSError, EngineError) as exc:
+                raise StartRejectedError(f"Cannot start {workflow}: {exc}") from exc
         label = workflow_def.resolve_label(validated)
         now = utc_now()
         return JobRecord(

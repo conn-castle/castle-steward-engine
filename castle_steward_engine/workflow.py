@@ -859,9 +859,8 @@ class Graph[S: BaseModel]:
 class Workflow:
     """Registered workflow definition.
 
-    `validate_start(initial_state, info)` rejects a start by raising `ValueError`, `OSError` or
-    `EngineError`. It runs on every `Engine.start()`, so keep it fast and local. Child jobs of a
-    `jobs` node skip it and report the same problems from their own nodes.
+    `validate_start` runs fast local checks for direct starts only. Raise `ValueError`,
+    `OSError` or `EngineError` to reject. Setup steps can be reused here, ignoring their updates.
     """
 
     name: str
@@ -873,7 +872,7 @@ class Workflow:
     stats: Callable[[Any], BaseModel] | None = None
     evaluations: Callable[[Any], Sequence[Evaluation]] | None = None
     wait_gatekeeper: WaitGatekeeper | None = None
-    validate_start: Callable[[Any, StartInfo], None] | None = None
+    validate_start: Callable[[Any, StartInfo], object] | None = None
 
     def __post_init__(self) -> None:
         if not self.name or not self.name.strip():

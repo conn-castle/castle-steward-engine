@@ -25,8 +25,6 @@ from castle_steward_coding.cleanup.tools import (
 from castle_steward_coding.config import CodingConfig
 from castle_steward_engine import (
     END,
-    AgentSpec,
-    AvailableAgent,
     ChildJob,
     ChildResult,
     Graph,
@@ -45,39 +43,23 @@ CLEANUP_TASK_WORKFLOW = replace(
 )
 
 
-def _resolve_config(
-    state: CleanupState, job: StartInfo
-) -> tuple[CodingConfig, dict[str, AvailableAgent]]:
+def _validate_start(state: CleanupState, job: StartInfo) -> CodingConfig:
     checkout = git_ops.verify_checkout_root(state.input.checkout)
     if not worktree.should_create_worktree(checkout, state.base_branch):
         raise ValueError(
             f"Parallel cleanup jobs cannot share feature worktree {checkout}. "
             "Pass the primary checkout instead."
         )
-    _, config, available = setup._resolve_config(state, job)
-    return config, available
-
-
-def _resolve_planner(
-    state: CleanupState,
-    config: CodingConfig,
-    available: dict[str, AvailableAgent],
-    quota: QuotaSnapshot,
-) -> AgentSpec:
-    return setup._resolve_orchestrator(state, config, available, quota, configurable_skills=False)
-
-
-def _validate_start(state: CleanupState, info: StartInfo) -> None:
-    config, available = _resolve_config(state, info)
-    _resolve_planner(state, config, available, setup.ADMISSION_QUOTA)
+    config, available = setup._resolve_config(state, job)
+    setup._resolve_orchestrator(
+        state, config, available, QuotaSnapshot(), configurable_skills=False
+    )
+    return config
 
 
 def _step_start_wave(state: CleanupState, job: JobInfo) -> CleanupStateUpdate:
     checkout = state.input.checkout
-    if state.setup:
-        config = state.setup.config
-    else:
-        config, _ = _resolve_config(state, job)
+    config = state.setup.config if state.setup else _validate_start(state, job)
     workdir, base_sha = worktree.refresh_detached_worktree(checkout, job, state.base_branch)
     job.sync_worktree_if_unsynced(workdir)
     update: CleanupStateUpdate = {
@@ -90,7 +72,9 @@ def _step_start_wave(state: CleanupState, job: JobInfo) -> CleanupStateUpdate:
         available = setup.checked_available_agents(
             workdir, job, config, uses_codex=setup._uses_codex(state, config)
         )
-        planner = _resolve_planner(state, config, available, job.agent_quota(workdir))
+        planner = setup._resolve_orchestrator(
+            state, config, available, job.agent_quota(workdir), configurable_skills=False
+        )
         update["setup"] = models.RunSetup(config=config, orchestrator=planner)
         if state.phase is CleanupPhase.INTERFACES:
             report = job.artifacts_dir / f"interface-audit-c{state.cycle}.md"

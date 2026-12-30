@@ -121,6 +121,7 @@ def test_setup_filters_session_mcp_pricing_approvals_and_unignored_mirror(tmp_pa
         admitted = eng.start("code", base_input(repo)).job_id
         for mode, avail, error in (
             ("all", True, approval_err),
+            (None, True, "approvals.mode.*missing.*yolo"),
             ("yolo", True, "trust missing.*trust checkout"),
             ("yolo", False, "trust missing.*trust checkout"),
         ):
@@ -694,7 +695,7 @@ def test_resolve_setup_requires_a_routable_team(tmp_path: Path, ship: bool) -> N
     resolve = coding_setup.step_resolve_code_setup
     state_type = CodeAndShipState if ship else CodeState
     state = state_type(input=CodeInput(task="Add feature", checkout=repo))
-    job = Mock()
+    job = Mock(spec=JobInfo)
     job.agent_layer_inspect.return_value = fake_inspect()
     agents = {n: a for n, a in AGENTS_WITH_SKILLS.items() if n != "muse"}
     job.dispatch_options.return_value = fake_options(
