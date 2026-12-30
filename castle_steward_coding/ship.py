@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import shutil
 import time
 from contextlib import suppress
@@ -30,6 +31,7 @@ from castle_steward_coding.state import (
 )
 from castle_steward_engine import (
     END,
+    EngineError,
     Graph,
     JobInfo,
     Turn,
@@ -38,6 +40,8 @@ from castle_steward_engine import (
     retry,
     waits,
 )
+
+logger = logging.getLogger(__name__)
 
 _READ_ONLY_FILE_MODE = 0o444
 PROBE_ARTIFACT_NAME = "probe.md"
@@ -597,19 +601,39 @@ def _on_pr_resolution(state: ShipStateBase, resp: tools.PrResolutionSubmission) 
 def _pr_review_delta(
     state: ShipStateBase, pr_base: str | None, head: str
 ) -> tuple[waits.CommitDiff | None, bool]:
-    """Compare against the last human review, or where a standalone `ship` job started.
-
-    The baseline includes the same upstream changes as the PR, so only branch work shows.
-    """
-    if isinstance(state, CodeAndShipState):
-        label = "Since Last Review"
-        base = state.human_code_reviews[-1].head_sha if state.human_code_reviews else None
-    else:
-        label = "Since Ship Start"
-        base = state.revisions[0].base_sha if state.revisions else None
-    if base is None or base == head:
-        return None, False
+    """Compare against the last human review, or where a standalone `ship` job started."""
     repo = state.workdir
+    if isinstance(state, CodeAndShipState):
+        if not state.human_code_reviews:
+            return None, False
+        reviewed = state.human_code_reviews[-1].head_sha
+        return _branch_delta(repo, reviewed, pr_base, head, "Since Last Review")
+    if not state.revisions:
+        return None, False
+    start = state.revisions[0].base_sha
+    # Verified updates can each merge cleanly yet conflict when `_branch_delta` combines them.
+    if state.require_pr().covers_commit(start):
+        return None, False
+    try:
+        if pr_base is None and git_ops.has_merges(repo, start, head):
+            logger.warning(
+                "Skipping ship delta %s..%s: merges present but no PR base exists locally",
+                start[:12],
+                head[:12],
+            )
+            return None, False
+        return _branch_delta(repo, start, pr_base, head, "Since Ship Start")
+    except EngineError as exc:
+        logger.warning("Could not compute ship delta %s..%s: %s", start[:12], head[:12], exc)
+        return None, False
+
+
+def _branch_delta(
+    repo: Path, base: str, pr_base: str | None, head: str, label: str
+) -> tuple[waits.CommitDiff | None, bool]:
+    """Compare against `base` with the same upstream changes as the PR."""
+    if base == head:
+        return None, False
     parents = None
     conflicts = False
     if pr_base:
