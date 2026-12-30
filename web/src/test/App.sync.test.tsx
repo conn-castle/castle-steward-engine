@@ -241,6 +241,9 @@ describe("App live updates", () => {
     expect(toggle().ariaPressed).toBe(String(answer === "granted"));
     expect(toggle().disabled).toBe(answer === "denied");
     expect(api.requestPermission).toHaveBeenCalledTimes(1);
+    localStorage.clear();
+    act(() => window.dispatchEvent(new StorageEvent("storage")));
+    expect(toggle().ariaPressed).toBe("false");
   });
 
   it("disables notifications in unsupported browsers", () => {
@@ -258,13 +261,14 @@ describe("App live updates", () => {
     const local = { ...makeWaitJob(), title: "Local job" };
     const remote = makeJob(local.job_id, null, { phase: "failed" });
     const url = "https://peer.example.ts.net";
-    const { instances } = mockDashboard({
+    const { instances, hold } = mockDashboard({
       jobs: [local], devices: [{ device_id: "rem", name: "Peer", url }],
       respond: (u) => u === `${url}/api/jobs/${remote.job_id}` ? jsonResponse(remote) : undefined,
     });
     const emit = async (device: number, seq: number, ...types: string[]) => {
       for (const type of types) {
-        const event = { seq: seq++, type, job_id: local.job_id, ts: local.updated_at };
+        const reply = { type: "questions", answers: [] };
+        const event = { seq: seq++, type, job_id: local.job_id, ts: local.updated_at, reply };
         act(() => instances[device].emit(type, JSON.stringify(event)));
       }
       await settle();
@@ -279,14 +283,22 @@ describe("App live updates", () => {
     await emit(0, 2, "job_waiting");
     hasFocus.mockReturnValue(false);
     await emit(0, 2, "job_waiting");
+    await emit(0, 3, "job_waiting", "reply_recorded");
     expect(Notify).not.toHaveBeenCalled();
 
-    await emit(0, 3, "job_failed", "job_started", "job_waiting");
+    // Another job's stalled refresh must not hold back the alert.
+    hold("GET /api/jobs/other");
+    act(() => instances[0].emit("job_started", JSON.stringify({ seq: 1, type: "job_started", job_id: "other" })));
+    await emit(0, 5, "job_failed", "job_started", "job_waiting");
     await emit(1, 5, "job_failed");
     await emit(1, 5, "job_failed");
+    // A reset drops pending alerts and accepts restarted sequence numbers.
+    await emit(0, 8, "job_waiting", "reset");
+    await emit(0, 1, "job_failed");
     expect(Notify.mock.calls).toEqual([
       ["Waiting: Local job", expect.objectContaining({ body: "repo · Local" })],
       ["Failed: Code · 11111111", expect.objectContaining({ body: "repo · Peer" })],
+      ["Failed: Local job", expect.objectContaining({ body: "repo · Local" })],
     ]);
 
     fireEvent.click(screen.getByRole("button", { name: /^History/ }));

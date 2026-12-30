@@ -43,7 +43,6 @@ interface DeviceRuntime {
   fullPending: boolean;
   dirtyJobIds: Set<string>;
   transitionSeq: Map<string, number>;
-  alerts: Map<string, RunEvent>;
   eventsReloadPending: boolean;
   // Request numbers of the last applied responses, so stale ones cannot overwrite newer data.
   fullSeq: number;
@@ -205,7 +204,6 @@ function createDeviceController(
         fullPending: false,
         dirtyJobIds: new Set(),
         transitionSeq: new Map(),
-        alerts: new Map(),
         eventsReloadPending: false,
         fullSeq: 0,
         jobSeq: new Map(),
@@ -321,17 +319,17 @@ function createDeviceController(
     }));
   };
 
-  // Reuse the refreshed job details unless the device list was truncated.
+  // Job status can still read "running" here because events precede the job lock's release,
+  // so only a newer event marks an alert as stale.
   const sendAlert = async (deviceId: string, rt: DeviceRuntime, ev: RunEvent) => {
+    const isLatest = () =>
+      runtimes.get(deviceId) === rt && rt.transitionSeq.get(ev.job_id) === ev.seq;
     const dev = devices.find((d) => d.id === deviceId);
-    if (!dev || !notify.current) return;
-    let job = dev.jobs.find((j) => j.job_id === ev.job_id);
-    if (!job && dev.jobsTruncated) {
-      job = await fetchJobDetail(dev.baseUrl, ev.job_id).catch(() => undefined);
-    }
-    if (runtimes.get(deviceId) === rt && rt.transitionSeq.get(ev.job_id) === ev.seq) {
-      notify.current?.(dev, ev, job);
-    }
+    if (!dev || !notify.current || !isLatest()) return;
+    const job =
+      dev.jobs.find((j) => j.job_id === ev.job_id) ??
+      (await fetchJobDetail(dev.baseUrl, ev.job_id, AbortSignal.timeout(5000)).catch(() => undefined));
+    if (isLatest()) notify.current?.(dev, ev, job);
   };
 
   const syncDevice = async (deviceId: string, reloadEvents: boolean, label = "Refresh") => {
@@ -368,13 +366,8 @@ function createDeviceController(
       if (disposed || !dev) return;
       const reload = rt.eventsReloadPending;
       rt.eventsReloadPending = false;
-      // Only the last transition in a replayed burst should produce an alert.
-      const alerts = rt.alerts;
-      rt.alerts = new Map();
-      const sendAlerts = () => alerts.forEach((ev) => void sendAlert(deviceId, rt, ev));
       if (rt.fullPending) {
         await syncDevice(deviceId, reload);
-        sendAlerts();
         return;
       }
       const jobIds = [...rt.dirtyJobIds];
@@ -384,7 +377,6 @@ function createDeviceController(
         jobIds.map((id) => refreshJob(deviceId, id, { insert: true })),
       );
       if (disposed) return;
-      sendAlerts();
       const failedJobs = new Map<string, { message: string; notFound: boolean }>();
       for (let i = 0; i < jobIds.length; i++) {
         const res = results[i];
@@ -461,17 +453,22 @@ function createDeviceController(
           rt.refreshTimer = null;
         }
         rt.eventsReloadPending = false;
-        rt.alerts.clear();
+        // Sequence numbers can restart, and any alert still pending is from the old stream.
+        rt.transitionSeq.clear();
         void syncDevice(deviceId, true, "Stream resync");
       },
       onEvent: (ev) => {
         if (!isCurrent()) return;
         listener.current?.onEvent(deviceId, ev);
         const { type, job_id, seq } = ev;
-        if (type.startsWith("job_") && type !== "job_warning" && seq > (rt.transitionSeq.get(job_id) ?? 0)) {
+        const isTransition =
+          type === "reply_recorded" || (type.startsWith("job_") && type !== "job_warning");
+        if (isTransition && seq > (rt.transitionSeq.get(job_id) ?? 0)) {
           rt.transitionSeq.set(job_id, seq);
-          if (notify.current && (type === "job_waiting" || type === "job_failed")) rt.alerts.set(job_id, ev);
-          else rt.alerts.delete(job_id);
+          // Wait briefly so only the last transition in a replayed burst produces an alert.
+          if (type === "job_waiting" || type === "job_failed") {
+            window.setTimeout(() => void sendAlert(deviceId, rt, ev), 120);
+          }
         }
         const current = devices.find((d) => d.id === deviceId);
         const known = current?.jobs.some((j) => j.job_id === ev.job_id) ?? false;

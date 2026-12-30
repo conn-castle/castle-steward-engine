@@ -4,21 +4,20 @@ import { readPreference, savePreference } from "../view-types";
 import type { useDevices } from "./useDevices";
 
 const PREFERENCE = "stew.notifications";
+const readEnabled = () => ({ enabled: readPreference(PREFERENCE) === "1" });
 
 export function useJobNotifications(
   devices: ReturnType<typeof useDevices>,
   openJob: (deviceId: string, jobId: string) => void,
 ) {
   const [supported, setSupported] = useState(() => typeof Notification !== "undefined");
-  const [{ enabled }, setPreference] = useState(() => ({ enabled: readPreference(PREFERENCE) === "1" }));
+  const [{ enabled }, setPreference] = useState(readEnabled);
   const permission = supported ? Notification.permission : "unsupported";
   const on = enabled && permission === "granted";
   const disabled = permission === "unsupported" || permission === "denied";
 
   useEffect(() => {
-    const sync = (e: StorageEvent) => {
-      if (e.key === PREFERENCE) setPreference({ enabled: e.newValue === "1" });
-    };
+    const sync = () => setPreference(readEnabled());
     window.addEventListener("storage", sync);
     return () => window.removeEventListener("storage", sync);
   }, []);
