@@ -275,15 +275,12 @@ def _step_admin_merge(state: ShipStateBase, job: JobInfo) -> ShipStateUpdate:
         raise RuntimeError(
             f"No human confirmed an admin merge for the current state of PR #{pr.number}"
         )
-    retry_note = (
-        f"Your confirmation for `{git_ops.short_sha(readiness.head_sha)}` won't be reused. "
-        "To retry, choose **Admin merge** if offered."
-    )
+    spent = f"Your confirmation for `{git_ops.short_sha(readiness.head_sha)}` won't be reused."
     try:
         with retry.scope(timeout=60 + _MERGE_IN_PROGRESS_SECONDS):
             outcome = _merge_past_lock(state, job, readiness, admin=True)
     except github.MergeRejected as exc:
-        return _merge_blocked(state, pr, (str(exc), retry_note), recheck=True)
+        return _merge_blocked(state, pr, (str(exc), spent), recheck=True)
     if isinstance(outcome, github.MergeResult):
         return {"pr": pr.update_current(merge=outcome)}
     if outcome is None:
@@ -291,7 +288,7 @@ def _step_admin_merge(state: ShipStateBase, job: JobInfo) -> ShipStateUpdate:
             f"GitHub was processing an earlier merge of PR #{pr.number}. "
             "The Engine could not confirm whether it finished."
         )
-        return _merge_blocked(state, pr, (reason, retry_note))
+        return _merge_blocked(state, pr, (reason, spent))
     if isinstance(outcome, tuple):
         new = {cid for cid, _ in set(github.feedback_keys(outcome)) - set(comment_keys)}
         change = f"New or updated feedback: {', '.join(sorted(new))}"
@@ -306,7 +303,7 @@ def _step_admin_merge(state: ShipStateBase, job: JobInfo) -> ShipStateUpdate:
     else:
         change = "Its checks or merge status changed."
     reason = f"PR #{pr.number} no longer matched your admin merge confirmation. {change}"
-    return _merge_blocked(state, pr, (reason, retry_note))
+    return _merge_blocked(state, pr, (reason, spent))
 
 
 def _merge_past_lock(

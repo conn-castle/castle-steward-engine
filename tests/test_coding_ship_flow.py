@@ -1634,6 +1634,7 @@ def test_admin_merge_covers_only_what_the_human_confirmed(
         for text in texts:
             assert text and text.count(evidence) == text.count("won't be reused") == 1
             assert str(repo) not in text
+        assert ["To retry" in (text or "") for text in texts[:2]] == [False, True]
         if gate == "merge":
             assert claim in str(node_summaries(eng, jid)["merge_gate"][-1])
             reply_choice(eng, jid, card, "merge" if ready else "admin_merge")

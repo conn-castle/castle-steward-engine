@@ -560,15 +560,22 @@ class ShipStateBase(WorkflowState):
         merge = self.require_pr().attempts[last.attempt - 1].merge
         return merge.reasons if merge else ()
 
+    def blocked_since_failed_admin_merge(self) -> bool:
+        """Whether the commit of the failed admin confirmation is still current and blocked."""
+        last = self.latest_non_wait_pr_decision()
+        readiness = self.require_readiness()
+        return bool(
+            last
+            and self.failed_admin_merge()
+            and readiness.head_sha == last.head_sha
+            and not readiness.eligible
+        )
+
     def gate_reason(self, verdict: MergeGateDecision | None) -> str:
         """The gate's reason, which must not appear to renew a failed admin confirmation."""
-        last = self.latest_non_wait_pr_decision()
-        if verdict is None or last is None or not self.failed_admin_merge():
+        if verdict is None or not self.failed_admin_merge():
             return verdict.reason if verdict else ""
-        still_blocked = not self.require_readiness().eligible and self.require_pr().covers_commit(
-            last.head_sha
-        )
-        if verdict.decision == "merge" and still_blocked:
+        if verdict.decision == "merge" and self.blocked_since_failed_admin_merge():
             return ""
         return f"**Merge gate assessment:** {verdict.reason}"
 

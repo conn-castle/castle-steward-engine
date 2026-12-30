@@ -774,7 +774,10 @@ def ask_pr_decision(state: ShipStateBase, git: GitSummary) -> waits.QuestionsWai
     )
     prior_approval = state.prior_merge_approval(readiness)
     verdict = state.effective_verdict()
-    notice, reason = md.bullets(state.failed_admin_merge()), state.gate_reason(verdict)
+    reason = state.gate_reason(verdict)
+    notice = md.bullets(state.failed_admin_merge())
+    if state.blocked_since_failed_admin_merge():
+        notice += "\n\nTo retry, choose **Admin merge** if offered."
     if cause is not None:
         spec = _blocked_pr_decision(state, reason, readiness, cause, open_req)
     else:
