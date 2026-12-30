@@ -28,6 +28,7 @@ from castle_steward_engine.errors import (
     JobStateError,
     NoProviderConversationError,
     StaleWaitError,
+    StartRejectedError,
     TurnFailedError,
     UnknownWaitError,
     WaitDetachedError,
@@ -42,6 +43,7 @@ from castle_steward_engine.events import (
     parse_run_event,
 )
 from castle_steward_engine.graph_builder import build_state_graph
+from castle_steward_engine.nodes import AdmissionInfo
 from castle_steward_engine.stats import ACTIVITY_EVENT_TYPES, JobStats, derive_job_stats
 from castle_steward_engine.status import (
     ActiveTurnInfo,
@@ -399,12 +401,32 @@ class Engine:
         *,
         job_id: UUID | None = None,
     ) -> StartResult:
-        """Validate input, record a queued job in SQLite, and emit `job_created`."""
-        job = self._new_job(job_id or uuid4(), workflow, raw_input)
+        """Validate input and run local preflight before recording the job and `job_created`."""
+        job = self.prepare_start(workflow, raw_input, job_id=job_id)
         self.store.create_jobs([job])
         return StartResult(
             job_id=job.job_id, workflow=job.workflow, group=job.group_name, title=job.title
         )
+
+    def prepare_start(
+        self,
+        workflow: str,
+        raw_input: BaseModel | dict[str, Any],
+        *,
+        job_id: UUID | None = None,
+    ) -> JobRecord:
+        """Run every `start` check and return the job without recording it."""
+        job = self._new_job(job_id or uuid4(), workflow, raw_input)
+        workflow_def = self._get_workflow(workflow)
+        if workflow_def.validate_start is not None:
+            state = workflow_def.initial_state(
+                workflow_def.input.model_validate_json(job.input_json)
+            )
+            try:
+                workflow_def.validate_start(state, AdmissionInfo(job.job_id, self.agent_layer))
+            except (ValueError, OSError, EngineError) as exc:
+                raise StartRejectedError(f"Cannot start {workflow}: {exc}") from exc
+        return job
 
     def _new_job(
         self, job_id: UUID, workflow: str, raw_input: BaseModel | dict[str, Any]

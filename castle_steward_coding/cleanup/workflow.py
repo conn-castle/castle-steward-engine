@@ -6,7 +6,7 @@ import shutil
 from collections.abc import Sequence
 from dataclasses import replace
 
-from castle_steward_coding import code, models, setup, workflows, worktree
+from castle_steward_coding import code, git_ops, models, setup, workflows, worktree
 from castle_steward_coding.cleanup import prompts, summaries
 from castle_steward_coding.cleanup.state import (
     CleanupInput,
@@ -22,6 +22,7 @@ from castle_steward_coding.cleanup.tools import (
     InterfaceAudit,
     WaveUpdate,
 )
+from castle_steward_coding.config import CodingConfig
 from castle_steward_engine import (
     END,
     ChildJob,
@@ -29,6 +30,8 @@ from castle_steward_engine import (
     Graph,
     JobInfo,
     JobLabel,
+    QuotaSnapshot,
+    StartInfo,
     Turn,
     Workflow,
 )
@@ -40,17 +43,23 @@ CLEANUP_TASK_WORKFLOW = replace(
 )
 
 
+def _validate_start(state: CleanupState, job: StartInfo) -> CodingConfig:
+    checkout = git_ops.verify_checkout_root(state.input.checkout)
+    if not worktree.should_create_worktree(checkout, state.base_branch):
+        raise ValueError(
+            f"Parallel cleanup jobs cannot share feature worktree {checkout}. "
+            "Pass the primary checkout instead."
+        )
+    config, available = setup._resolve_config(state, job)
+    setup._resolve_orchestrator(
+        state, config, available, QuotaSnapshot(), configurable_skills=False
+    )
+    return config
+
+
 def _step_start_wave(state: CleanupState, job: JobInfo) -> CleanupStateUpdate:
     checkout = state.input.checkout
-    if state.setup:
-        config = state.setup.config
-    else:
-        if not worktree.should_create_worktree(checkout, state.base_branch):
-            raise ValueError(
-                f"Parallel cleanup jobs cannot share feature worktree {checkout}. "
-                "Pass the primary checkout instead."
-            )
-        _, config, _ = setup._resolve_config(state, job)
+    config = state.setup.config if state.setup else _validate_start(state, job)
     workdir, base_sha = worktree.refresh_detached_worktree(checkout, job, state.base_branch)
     job.sync_worktree_if_unsynced(workdir)
     update: CleanupStateUpdate = {
@@ -207,4 +216,5 @@ CLEANUP_WORKFLOW = Workflow(
     graph=_build_graph(),
     label=_cleanup_label,
     wait_gatekeeper=code.WAIT_GATEKEEPER,
+    validate_start=_validate_start,
 )

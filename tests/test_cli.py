@@ -15,6 +15,7 @@ from pydantic import BaseModel
 from castle_steward_engine import END, Engine, EngineSettings, Graph, Workflow
 from castle_steward_engine.cli import main
 from castle_steward_engine.mcp_server import SessionDir
+from tests.coding_fakes import fake_al
 from tests.conftest import git as _git
 from tests.conftest import init_repo as _init_repo
 
@@ -27,6 +28,13 @@ class _TinyState(BaseModel):
     input: _TinyInput
 
 
+@pytest.fixture
+def cli_checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolate_git_env: None) -> None:
+    _git(tmp_path, "init", "-b", "main")
+    monkeypatch.setattr("castle_steward_engine.agent_layer.AgentLayer", lambda _exe: fake_al())
+
+
+@pytest.mark.usefixtures("cli_checkout")
 def test_cli_workflows_settings_start_inspect_pause_resume_and_abandon(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -48,6 +56,12 @@ def test_cli_workflows_settings_start_inspect_pause_resume_and_abandon(
     monkeypatch.setenv("STEW_ENGINE_CODING_MAX_AUTO_RESOLUTIONS", "0")
     settings = EngineSettings()
     assert settings.state_dir == env_state and settings.agent_layer_executable == "custom-al"
+
+    missing = json.dumps({"task": "demo task", "checkout": str(tmp_path / "missing")})
+    assert main(["start", "code-and-ship", "--input", missing]) == 1
+    rejected = json.loads(capsys.readouterr().err)
+    assert rejected["error"] == "StartRejectedError" and "does not exist" in rejected["message"]
+    assert main(["jobs"]) == 0 and json.loads(capsys.readouterr().out) == []
 
     inp = json.dumps({"task": "demo task\nsecond line", "checkout": str(tmp_path)})
     explicit_id = str(uuid4())
@@ -276,6 +290,7 @@ def test_cli_start_refuses_to_migrate_existing_behind_db(
         )
 
 
+@pytest.mark.usefixtures("cli_checkout")
 def test_cli_start_accepts_readme_manual_setup_example_and_rejects_partial_plan(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

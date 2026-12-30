@@ -23,6 +23,7 @@ from castle_steward_engine import (
     JobInfo,
     QuotaReading,
     QuotaSnapshot,
+    StartInfo,
     Workflow,
     agent_label,
     resolve_agent,
@@ -84,14 +85,14 @@ def assign_single_agent(
     )
 
 
-def _step_resolve_single_setup(state: SingleAgentCodeState, job: JobInfo) -> CodeBaseStateUpdate:
+def _step_resolve_single_setup(state: SingleAgentCodeState, job: StartInfo) -> CodeBaseStateUpdate:
     config = CodingSettings().to_config()
     checkout = git_ops.verify_checkout_root(state.input.checkout)
     available = setup.checked_available_agents(
         checkout, job, config, uses_codex=state.input.agent.agent == "codex"
     )
     resolved = resolve_agent(state.input.agent, available)
-    _check_single_agent(resolved, available=available, quota=job.agent_quota(checkout))
+    _check_single_agent(resolved, available=available, quota=setup._setup_quota(job, checkout))
     for role_name, skills in config.allowed_skills.items():
         setup.require_session_skills(role_name, resolved, skills, available)
     return {"setup": models.RunSetup(config=config, orchestrator=resolved)}
@@ -119,4 +120,5 @@ SINGLE_AGENT_CODE_WORKFLOW = Workflow(
     label=workflows.coding_label,
     diff=workflows.coding_diff,
     stats=stats.coding_stats,
+    validate_start=_step_resolve_single_setup,
 )

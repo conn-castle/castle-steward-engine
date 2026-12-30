@@ -14,6 +14,7 @@ import time
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import Any, cast
@@ -31,6 +32,7 @@ from castle_steward_engine import (
     AgentSpec,
     ChildJob,
     ChildResult,
+    EngineDrainingError,
     EngineError,
     Evaluation,
     Graph,
@@ -41,6 +43,7 @@ from castle_steward_engine import (
     NodeSummary,
     Phase,
     ServeSettings,
+    StartInfo,
     Supervisor,
     SupervisorBusyError,
     Workflow,
@@ -50,6 +53,7 @@ from castle_steward_engine.events import StepEvent
 from castle_steward_engine.serve import build_allowed_hosts, create_app, validate_bind_host
 from castle_steward_engine.status import CheckpointSummary, DesiredState
 from castle_steward_engine.testing import SimulatedCrash
+from tests.coding_fakes import fake_al
 from tests.conftest import DemoInput, DemoState, add_job, init_repo
 
 
@@ -349,21 +353,48 @@ def test_stats_filters_and_evaluations(sup: Supervisor) -> None:
         assert client.get("/api/stats?since=yesterday").status_code == 422
 
 
-def test_job_detail_exposes_persisted_target_path_before_first_checkpoint(tmp_path: Path) -> None:
-    checkout = tmp_path / "worktree"
-    checkout.mkdir()
+@pytest.mark.usefixtures("isolate_git_env")
+def test_code_start_rejects_missing_checkout_and_persists_valid_target(tmp_path: Path) -> None:
+    checkout = init_repo(tmp_path)
     with Supervisor(
         tmp_path / "st",
         max_runners=1,
         poll_interval_seconds=60.0,
         workflows={"code": CODE_WORKFLOW},
+        agent_layer=fake_al(),
     ) as sup:
-        job_id = sup.engine.start("code", {"task": "Check header", "checkout": checkout}).job_id
+        raw = {"task": "Check header", "checkout": str(tmp_path / "missing")}
         with _client(sup, ServeSettings(poll_interval_seconds=60)) as client:
+            response = client.post("/api/jobs", json={"workflow": "code", "input": raw})
+            assert response.status_code == 422 and response.json()["error"] == "StartRejectedError"
+            assert "Checkout directory does not exist" in response.json()["message"]
+            assert sup.list_jobs() == [] and sup.latest_event_id() == 0
+
+            job_id = sup.engine.start("code", {**raw, "checkout": checkout}).job_id
             queued = client.get(f"/api/jobs/{job_id}")
             assert queued.status_code == 200
             assert queued.json()["phase"] == "queued"
             assert queued.json()["target_path"] == str(checkout.resolve())
+
+
+def test_slow_start_check_does_not_block_drain(tmp_path: Path) -> None:
+    entered, release = threading.Event(), threading.Event()
+
+    def check(_state: _DemoState, _info: StartInfo) -> None:
+        entered.set()
+        assert release.wait(timeout=5)
+
+    workflows = {"demo": replace(_wait_workflow(), validate_start=check)}
+    with _sup(tmp_path, workflows=workflows) as sup, ThreadPoolExecutor() as pool:
+        slow = pool.submit(sup.create_job, "demo", {"name": "slow"})
+        try:
+            assert entered.wait(timeout=5)
+            pool.submit(sup.drain, "9.9.9").result(timeout=5)
+        finally:
+            release.set()
+        with pytest.raises(EngineDrainingError):
+            slow.result(timeout=5)
+        assert sup.list_jobs() == []
 
 
 def test_supervisor_max_runners_crash_recording_and_startup_reconcile(
@@ -606,16 +637,20 @@ def test_live_sse_wake_real_spawned_runner_and_sigterm_survival(tmp_path: Path) 
     # real detached `stew-engine run` child stays live holding the job lock across SIGTERM.
     stub_pid_file = tmp_path / "stub-al.pid"
     stub_env_file = tmp_path / "stub-al.env"
+    al = fake_al()
     stub_al = _script(
         tmp_path / "fake-al",
         f"#!{sys.executable}\n"
         "import json, os, sys, time\n"
         "args = sys.argv[1:]\n"
+        "if '--version' in args:\n"
+        "    print('v1.14.3')\n"
+        "    sys.exit(0)\n"
+        "if 'inspect' in args:\n"
+        f"    print({al.inspect_config(repo).model_dump_json()!r})\n"
+        "    sys.exit(0)\n"
         "if 'options' in args:\n"
-        "    print(json.dumps({'agents': [{'agent': name, 'available': True, "
-        "'pricing': {'kind': 'provider_reported', 'provider_reported': True}, "
-        "'session_mcp_servers': {'supported': True}, 'session_skills': {'supported': True}} "
-        "for name in ('antigravity', 'claude', 'codex')]}))\n"
+        f"    print({al.options(repo).model_dump_json()!r})\n"
         "    sys.exit(0)\n"
         "if 'quota' in args:\n"
         "    print(json.dumps({'schema_version': 1, 'results': []}))\n"
@@ -1102,6 +1137,7 @@ def test_jobs_node_replays_atomic_waves_and_releases_the_runner(
     asked: list[str] = []
     received: list[ChildResult] = []
     spawned: list[UUID] = []
+    checked: list[str] = []
     broken = {"a", "c"}
 
     def ask(state: DemoState) -> list[ChildJob]:
@@ -1144,7 +1180,15 @@ def test_jobs_node_replays_atomic_waves_and_releases_the_runner(
 
     workflows = {
         "batch": Workflow("batch", DemoInput, DemoState, batch),
-        "demo": Workflow("demo", _DemoInput, _DemoState, demo, label=label, stats=lambda s: s),
+        "demo": Workflow(
+            "demo",
+            _DemoInput,
+            _DemoState,
+            demo,
+            label=label,
+            stats=lambda s: s,
+            validate_start=lambda s, _info: checked.append(s.input.name),
+        ),
     }
     sup = _sup(tmp_path, workflows=workflows, spawner=spawn, installed_version="1.0.0")
     engine = sup.engine
@@ -1221,6 +1265,7 @@ def test_jobs_node_replays_atomic_waves_and_releases_the_runner(
         assert sup.abandon(other).phase == Phase.ABANDONED
         sup.poll_once()
         assert [j.phase for j in sup.list_jobs() if j.parent_job_id == other] == [Phase.COMPLETED]
+        assert checked == ["b"]  # Only the direct start is checked, never a child job.
     finally:
         sup.stop()
 
@@ -1330,6 +1375,9 @@ def dispatch_stub(tmp_path: Path) -> Path:
 import json, stat, sys, time
 from pathlib import Path
 
+if sys.argv[2:] == ["--version"]:
+    print("v1.14.3")
+    sys.exit()
 _, quiet, group, command, *args = sys.argv
 assert (quiet, group) == ("-q", "dispatch")
 result = dict(handle="h", invocation_id="i", state="running")

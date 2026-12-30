@@ -47,10 +47,16 @@ from castle_steward_engine import (
     NodeSummary,
     QuotaReading,
     QuotaSnapshot,
+    StartRejectedError,
     retry,
     waits,
 )
-from castle_steward_engine.testing import FakeAgentLayer, FakeTurnContext, FakeTurnOutcome
+from castle_steward_engine.testing import (
+    FakeAgentLayer,
+    FakeTurnContext,
+    FakeTurnOutcome,
+    fake_options,
+)
 from tests._fake_gh_cli import gh_comment, gh_tcomment
 from tests.coding_fakes import (
     AGENTS_WITH_SKILLS,
@@ -80,6 +86,7 @@ from tests.coding_fakes import (
     reviewer_sessions,
     run_error,
     ship_fixture,
+    start_error,
 )
 from tests.conftest import commit as _commit
 from tests.conftest import fake_inspect
@@ -558,8 +565,17 @@ def test_ship_unpushed_branch_keeps_coder_session(
 def test_ship_open_pr_syncs_before_inspection_and_mirror_writes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repo, _, gh, inputs = ship_fixture(tmp_path, monkeypatch, 77, checks=_CI_OK)
+    repo, _, gh, inputs = ship_fixture(
+        tmp_path, monkeypatch, 77, checks=_CI_OK, config={"artifact_mirror_dir": "mirror"}
+    )
     al = fake_al(gh=gh)
+    sync = al.sync_if_unsynced
+
+    def _sync_adds_ignore_rule(path: Path) -> None:
+        (tmp_path / "repo-main/.git/info/exclude").write_text("/mirror/\n")
+        sync(path)
+
+    monkeypatch.setattr(al, "sync_if_unsynced", _sync_adds_ignore_rule)
     write_artifact, mirrored = coding_ship.atomic_write_text, []
 
     def _inspect_synced(path: Path) -> Any:
@@ -572,10 +588,15 @@ def test_ship_open_pr_syncs_before_inspection_and_mirror_writes(
             mirrored.append(path)
         write_artifact(path, text, mode=mode)
 
-    monkeypatch.setattr(al, "inspect_config", _inspect_synced)
-    monkeypatch.setattr(coding_ship, "atomic_write_text", _write_after_sync)
     with coding_engine(tmp_path, al) as eng:
-        done = eng.run(eng.start("ship", inputs).job_id)
+        discovery, al.discovery = al.discovery, fake_options({"codex": AGENTS_WITH_SKILLS["codex"]})
+        start_error(eng, "ship", inputs, "requires at least 2 agents")
+        al.discovery = discovery
+        jid = eng.start("ship", inputs).job_id
+        assert not al.synced_workdirs  # Starting a job leaves the worktree untouched.
+        monkeypatch.setattr(al, "inspect_config", _inspect_synced)
+        monkeypatch.setattr(coding_ship, "atomic_write_text", _write_after_sync)
+        done = eng.run(jid)
         data = cast(dict[str, Any], done.state)
         assert done.phase == "completed" and mirrored and "coordination" not in data
         assert (
@@ -594,7 +615,7 @@ def test_ship_open_pr_syncs_before_inspection_and_mirror_writes(
         (99, {"state": "MERGED"}, ValueError, "already merged"),
         (None, {"on_view": {"state": "MERGED", "url": "fork"}}, github.BranchChangedError, "fork"),
         (99, {"headRefName": "other"}, ValueError, "branch"),
-        (None, None, ValueError, "detached HEAD"),
+        (None, None, StartRejectedError, "detached HEAD"),
     ],
     ids=["auth", "closed", "merged", "wrong-repo", "wrong-branch", "detached"],
 )

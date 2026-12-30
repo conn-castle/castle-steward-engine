@@ -16,6 +16,7 @@ from langgraph.runtime import Runtime
 from langgraph.types import Interrupt, interrupt
 from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 
+from castle_steward_engine.agent_layer import AgentLayerClient
 from castle_steward_engine.errors import (
     EngineError,
     ErrorKind,
@@ -79,6 +80,7 @@ from castle_steward_engine.workflow import (
     JobsNode,
     NodeSummary,
     QuotaSnapshot,
+    StartInfo,
     StepNode,
     Turn,
     WaitGatekeeper,
@@ -203,32 +205,49 @@ def _job_info(runtime: Runtime[RunContext], node: str) -> _JobInfo:
     return _JobInfo(context.job_id, context.artifacts_dir, runtime, node)
 
 
+@contextlib.contextmanager
+def _agent_layer_lock(
+    workdir: Path, check_stop: Callable[[], None], *, inspect: bool = False
+) -> Iterator[None]:
+    """Queue syncs here so jobs can stop before `al sync` starts its own wait."""
+    config = primary_checkout(workdir) / ".agent-layer"
+    with contextlib.ExitStack() as locks:
+        # If locking fails, run `al` anyway: it uses the same files and reports any problem.
+        with contextlib.suppress(OSError):
+            locks.enter_context(hold_flock(config, check_stop, shared=inspect))
+            if inspect:
+                # `al inspect` never waits. Exclude other writers such as `al dispatch`.
+                lock = hold_flock(
+                    config / "sync.lock",
+                    check_stop,
+                    shared=True,
+                    timeout=_AGENT_LAYER_LOCK_SECONDS,
+                )
+                locks.enter_context(lock)
+        yield
+
+
+@dataclass(frozen=True)
+class AdmissionInfo(StartInfo):
+    """`StartInfo` for `Engine.start()`, where no job exists yet to pause or stop."""
+
+    _agent_layer: AgentLayerClient = field(repr=False, compare=False)
+
+    def agent_layer_inspect(self, workdir: Path) -> AgentLayerInspect:
+        with _agent_layer_lock(workdir, lambda: None, inspect=True):
+            return self._agent_layer.inspect_config(workdir)
+
+    def dispatch_options(self, workdir: Path | None = None) -> DispatchOptions:
+        return self._agent_layer.options(workdir)
+
+
 @dataclass(frozen=True)
 class _JobInfo(JobInfo):
     _runtime: Runtime[RunContext] = field(repr=False, compare=False)
     _node: str = field(repr=False, compare=False)
 
-    @contextlib.contextmanager
-    def _agent_layer_lock(self, workdir: Path, *, inspect: bool = False) -> Iterator[None]:
-        """Queue syncs here so jobs can stop before `al sync` starts its own wait."""
-        config = primary_checkout(workdir) / ".agent-layer"
-        with contextlib.ExitStack() as locks:
-            # If locking fails, run `al` anyway: it uses the same files and reports any problem.
-            with contextlib.suppress(OSError):
-                locks.enter_context(hold_flock(config, self.check_stop, shared=inspect))
-                if inspect:
-                    # `al inspect` never waits. Exclude other writers such as `al dispatch`.
-                    lock = hold_flock(
-                        config / "sync.lock",
-                        self.check_stop,
-                        shared=True,
-                        timeout=_AGENT_LAYER_LOCK_SECONDS,
-                    )
-                    locks.enter_context(lock)
-            yield
-
     def agent_layer_inspect(self, workdir: Path) -> AgentLayerInspect:
-        with self._agent_layer_lock(workdir, inspect=True):
+        with _agent_layer_lock(workdir, self.check_stop, inspect=True):
             return self._runtime.context.agent_layer.inspect_config(workdir)
 
     def dispatch_options(self, workdir: Path | None = None) -> DispatchOptions:
@@ -266,7 +285,7 @@ class _JobInfo(JobInfo):
         return self._runtime.context.store.claimed_target_path(self.job_id)
 
     def sync_worktree_if_unsynced(self, workdir: Path) -> None:
-        with self._agent_layer_lock(workdir):
+        with _agent_layer_lock(workdir, self.check_stop):
             self._runtime.context.agent_layer.sync_if_unsynced(workdir)
 
     def failed_agents_since_resume(self, node: str) -> frozenset[str]:

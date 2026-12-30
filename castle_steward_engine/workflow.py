@@ -381,13 +381,10 @@ class AnsweredQuestion(BaseModel):
 
 
 @dataclass(frozen=True)
-class JobInfo(ABC):
-    """Read-only job metadata and host capabilities passed to step nodes."""
+class StartInfo(ABC):
+    """Job ID and fast local Agent Layer checks available before the job is recorded."""
 
     job_id: UUID
-    artifacts_dir: Path
-    # Original start time of the serialized step, including on replay.
-    step_started_at: datetime | None = field(default=None, kw_only=True)
 
     @abstractmethod
     def agent_layer_inspect(self, workdir: Path) -> AgentLayerInspect: ...
@@ -398,6 +395,15 @@ class JobInfo(ABC):
     def available_agents(self, workdir: Path | None = None) -> dict[str, AvailableAgent]:
         """Return available agents reported by Agent Layer for `workdir`."""
         return self.dispatch_options(workdir).available_agents()
+
+
+@dataclass(frozen=True)
+class JobInfo(StartInfo):
+    """Read-only job metadata and host capabilities passed to step nodes."""
+
+    artifacts_dir: Path
+    # Original start time of the serialized step, including on replay.
+    step_started_at: datetime | None = field(default=None, kw_only=True)
 
     @abstractmethod
     def agent_quota(self, workdir: Path | None = None) -> QuotaSnapshot: ...
@@ -851,7 +857,11 @@ class Graph[S: BaseModel]:
 
 @dataclass(frozen=True)
 class Workflow:
-    """Registered workflow definition."""
+    """Registered workflow definition.
+
+    `validate_start` runs fast local checks for direct starts only. Raise `ValueError`,
+    `OSError` or `EngineError` to reject. Setup steps can be reused here, ignoring their updates.
+    """
 
     name: str
     input: type[BaseModel]
@@ -862,6 +872,7 @@ class Workflow:
     stats: Callable[[Any], BaseModel] | None = None
     evaluations: Callable[[Any], Sequence[Evaluation]] | None = None
     wait_gatekeeper: WaitGatekeeper | None = None
+    validate_start: Callable[[Any, StartInfo], object] | None = None
 
     def __post_init__(self) -> None:
         if not self.name or not self.name.strip():
