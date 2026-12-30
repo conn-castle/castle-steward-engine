@@ -1,7 +1,6 @@
 import { Fragment } from "react";
 import { type CodingWorkflowStats, safeHref } from "../api";
 import { relativeDisplayPath } from "../format";
-import type { NotificationStatus } from "../hooks/useJobNotifications";
 import type { ChoiceOption, Question, JobStatus, CodeDiff, HtmlTarget, WaitBadge, WaitLink } from "../types";
 
 export function PrLink({ coding }: { coding: CodingWorkflowStats }) {
@@ -97,25 +96,13 @@ export function StatsIcon() {
   );
 }
 
-export function BellIcon({ status }: { status: NotificationStatus }) {
+export function BellIcon({ on, disabled }: { on: boolean; disabled: boolean }) {
   return (
-    <svg
-      width={14}
-      height={14}
-      viewBox="0 0 16 16"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.5}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path
-        d="M8 2a4 4 0 0 0-4 4v3l-1.5 2.5h11L12 9V6a4 4 0 0 0-4-4z"
-        fill={status === "on" ? "currentColor" : "none"}
-      />
+    <svg width={14} height={14} viewBox="0 0 16 16" fill="none" stroke="currentColor"
+      strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M8 2a4 4 0 0 0-4 4v3l-1.5 2.5h11L12 9V6a4 4 0 0 0-4-4z" fill={on ? "currentColor" : "none"} />
       <path d="M6.5 14h3" />
-      {(status === "denied" || status === "unsupported") && <path d="M2 2l12 12" />}
+      {disabled && <path d="M2 2l12 12" />}
     </svg>
   );
 }

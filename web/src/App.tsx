@@ -17,7 +17,7 @@ import {
   getActiveDevices,
   useDevices,
 } from "./hooks/useDevices";
-import { type NotificationStatus, useJobNotifications } from "./hooks/useJobNotifications";
+import { useJobNotifications } from "./hooks/useJobNotifications";
 import { useJobSelection } from "./hooks/useJobSelection";
 import { useResponsiveShell } from "./hooks/useResponsiveShell";
 import {
@@ -41,7 +41,7 @@ const INITIAL_VIEW: ViewFilterState = {
   deviceFilter: null,
 };
 
-const NOTIFICATION_TITLES: Record<NotificationStatus, string> = {
+const NOTIFICATION_TITLES = {
   on: "Notifications on for waiting and failed jobs",
   off: "Turn on notifications for waiting and failed jobs",
   denied: "Notifications are blocked in this browser's site settings",
@@ -213,26 +213,16 @@ export function App() {
     void jobState.selectJob(deviceId, jobId, { openMobileDetail: true, historyMode: "push" });
   };
 
-  const notifications = useJobNotifications({
-    devices: devicesState,
-    onOpenJob: (deviceId, jobId) => {
-      const dev = devicesState.getDevices().find((d) => d.id === deviceId);
-      if (!dev) return;
-      jobState.markBootFallbackDone();
-      setModalState(null);
-      // The job may have moved on since the notification was shown.
-      const phase = dev.jobs.find((j) => j.job_id === jobId)?.phase;
-      updateView({
-        scope:
-          !phase || NEEDS_ATTENTION.has(phase)
-            ? "attention"
-            : TERMINAL.has(phase)
-              ? "history"
-              : "active",
-        deviceFilter: viewRef.current.deviceFilter === deviceId ? deviceId : null,
-      });
-      handleSelectJob(deviceId, jobId);
-    },
+  const notifications = useJobNotifications(devicesState, (deviceId, jobId) => {
+    const dev = devicesState.getDevices().find((d) => d.id === deviceId);
+    if (!dev) return;
+    jobState.markBootFallbackDone();
+    setModalState(null);
+    // The job may have moved on since the notification was shown.
+    const phase = dev.jobs.find((j) => j.job_id === jobId)?.phase;
+    const scope = !phase || NEEDS_ATTENTION.has(phase) ? "attention" : TERMINAL.has(phase) ? "history" : "active";
+    updateView({ scope, deviceFilter: viewRef.current.deviceFilter === deviceId ? deviceId : null });
+    handleSelectJob(deviceId, jobId);
   });
 
   const livePill = computeLivePill(devices, bootError);
@@ -322,11 +312,11 @@ export function App() {
             className={`notify-btn ${notifications.status}`}
             title={NOTIFICATION_TITLES[notifications.status]}
             aria-label="Job notifications"
-            aria-pressed={notifications.status === "on"}
-            disabled={notifications.status === "denied" || notifications.status === "unsupported"}
-            onClick={() => void notifications.toggle()}
+            aria-pressed={notifications.on}
+            disabled={notifications.disabled}
+            onClick={notifications.toggle}
           >
-            <BellIcon status={notifications.status} />
+            <BellIcon on={notifications.on} disabled={notifications.disabled} />
           </button>
           <button
             type="button"

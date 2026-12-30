@@ -12,7 +12,7 @@ import {
   subscribeDeviceEvents,
 } from "../api";
 import { errorText, getReplyableWaits, NEEDS_ATTENTION, NON_REPLYABLE, TERMINAL, waitBadge } from "../format";
-import type { DeviceSummary, JobStatus } from "../types";
+import type { DeviceSummary, JobStatus, JobSummary } from "../types";
 import type { RunEvent, DeviceInfo, DeviceStatus, GroupTab, JobWithDevice, OldestWaitMap, SortBy } from "../view-types";
 
 export interface DeviceSyncListener {
@@ -42,6 +42,8 @@ interface DeviceRuntime {
   // Work for the next debounced refresh. A failed full refresh stays pending.
   fullPending: boolean;
   dirtyJobIds: Set<string>;
+  transitionSeq: Map<string, number>;
+  alerts: Map<string, RunEvent>;
   eventsReloadPending: boolean;
   // Request numbers of the last applied responses, so stale ones cannot overwrite newer data.
   fullSeq: number;
@@ -165,12 +167,11 @@ export function computeLivePill(
   return { className, prefix: "Devices · ", status: `${liveCount}/${devices.length} live` };
 }
 
-
-type JobEventHandler = (deviceId: string, ev: RunEvent) => void;
+type Notify = (device: DeviceInfo, event: RunEvent, job?: JobSummary) => void;
 
 function createDeviceController(
   listener: { current: DeviceSyncListener | null },
-  jobEvent: { current: JobEventHandler | null },
+  notify: { current: Notify | null },
   setDevices: (next: DeviceInfo[]) => void,
   setBootError: (err: string | null) => void,
   setLocalHealth: (next: { version: string; seq: number } | null) => void,
@@ -203,6 +204,8 @@ function createDeviceController(
         reconnectTimer: null,
         fullPending: false,
         dirtyJobIds: new Set(),
+        transitionSeq: new Map(),
+        alerts: new Map(),
         eventsReloadPending: false,
         fullSeq: 0,
         jobSeq: new Map(),
@@ -318,6 +321,19 @@ function createDeviceController(
     }));
   };
 
+  // Reuse the refreshed job details unless the device list was truncated.
+  const sendAlert = async (deviceId: string, rt: DeviceRuntime, ev: RunEvent) => {
+    const dev = devices.find((d) => d.id === deviceId);
+    if (!dev || !notify.current) return;
+    let job = dev.jobs.find((j) => j.job_id === ev.job_id);
+    if (!job && dev.jobsTruncated) {
+      job = await fetchJobDetail(dev.baseUrl, ev.job_id).catch(() => undefined);
+    }
+    if (runtimes.get(deviceId) === rt && rt.transitionSeq.get(ev.job_id) === ev.seq) {
+      notify.current?.(dev, ev, job);
+    }
+  };
+
   const syncDevice = async (deviceId: string, reloadEvents: boolean, label = "Refresh") => {
     const rt = getRuntime(deviceId);
     rt.fullPending = false;
@@ -352,8 +368,13 @@ function createDeviceController(
       if (disposed || !dev) return;
       const reload = rt.eventsReloadPending;
       rt.eventsReloadPending = false;
+      // Only the last transition in a replayed burst should produce an alert.
+      const alerts = rt.alerts;
+      rt.alerts = new Map();
+      const sendAlerts = () => alerts.forEach((ev) => void sendAlert(deviceId, rt, ev));
       if (rt.fullPending) {
         await syncDevice(deviceId, reload);
+        sendAlerts();
         return;
       }
       const jobIds = [...rt.dirtyJobIds];
@@ -363,6 +384,7 @@ function createDeviceController(
         jobIds.map((id) => refreshJob(deviceId, id, { insert: true })),
       );
       if (disposed) return;
+      sendAlerts();
       const failedJobs = new Map<string, { message: string; notFound: boolean }>();
       for (let i = 0; i < jobIds.length; i++) {
         const res = results[i];
@@ -439,12 +461,18 @@ function createDeviceController(
           rt.refreshTimer = null;
         }
         rt.eventsReloadPending = false;
+        rt.alerts.clear();
         void syncDevice(deviceId, true, "Stream resync");
       },
       onEvent: (ev) => {
         if (!isCurrent()) return;
         listener.current?.onEvent(deviceId, ev);
-        jobEvent.current?.(deviceId, ev);
+        const { type, job_id, seq } = ev;
+        if (type.startsWith("job_") && type !== "job_warning" && seq > (rt.transitionSeq.get(job_id) ?? 0)) {
+          rt.transitionSeq.set(job_id, seq);
+          if (notify.current && (type === "job_waiting" || type === "job_failed")) rt.alerts.set(job_id, ev);
+          else rt.alerts.delete(job_id);
+        }
         const current = devices.find((d) => d.id === deviceId);
         const known = current?.jobs.some((j) => j.job_id === ev.job_id) ?? false;
         if (!known && current?.jobsTruncated) scheduleRefresh(deviceId, {});
@@ -508,14 +536,14 @@ export function useDevices() {
   const [bootError, setBootError] = useState<string | null>(null);
   const [localHealth, setLocalHealth] = useState<{ version: string; seq: number } | null>(null);
   const listenerRef = useRef<DeviceSyncListener | null>(null);
-  const jobEventRef = useRef<JobEventHandler | null>(null);
+  const notifyRef = useRef<Notify | null>(null);
   const ctrlRef = useRef<ReturnType<typeof createDeviceController> | null>(null);
   ctrlRef.current ??= createDeviceController(
-    listenerRef, jobEventRef, setDevices, setBootError, setLocalHealth,
+    listenerRef, notifyRef, setDevices, setBootError, setLocalHealth,
   );
   const { start, ...actions } = ctrlRef.current;
 
   useEffect(start, [start]);
 
-  return { devices, bootError, localHealth, listenerRef, jobEventRef, ...actions };
+  return { devices, bootError, localHealth, listenerRef, notifyRef, ...actions };
 }
