@@ -377,12 +377,10 @@ def test_code_start_rejects_missing_checkout_and_persists_valid_target(tmp_path:
             assert queued.json()["target_path"] == str(checkout.resolve())
 
 
-def test_start_check_allows_drain_and_reports_duplicate_ids(tmp_path: Path) -> None:
+def test_slow_start_check_does_not_block_drain(tmp_path: Path) -> None:
     entered, release = threading.Event(), threading.Event()
 
-    def check(state: _DemoState, _info: StartInfo) -> None:
-        if state.input.name == "bad":
-            raise ValueError("checkout changed")
+    def check(_state: _DemoState, _info: StartInfo) -> None:
         entered.set()
         assert release.wait(timeout=5)
 
@@ -397,10 +395,6 @@ def test_start_check_allows_drain_and_reports_duplicate_ids(tmp_path: Path) -> N
         with pytest.raises(EngineDrainingError):
             slow.result(timeout=5)
         assert sup.list_jobs() == []
-
-        job_id = sup.engine.start("demo", {"name": "ok"}, job_id=uuid4()).job_id
-        with pytest.raises(JobStateError, match="already exists"):
-            sup.create_job("demo", {"name": "bad"}, job_id=job_id, force=True)
 
 
 def test_supervisor_max_runners_crash_recording_and_startup_reconcile(

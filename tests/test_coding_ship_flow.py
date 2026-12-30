@@ -589,6 +589,9 @@ def test_ship_open_pr_syncs_before_inspection_and_mirror_writes(
         write_artifact(path, text, mode=mode)
 
     with coding_engine(tmp_path, al) as eng:
+        discovery, al.discovery = al.discovery, fake_options({"codex": AGENTS_WITH_SKILLS["codex"]})
+        start_error(eng, "ship", inputs, "requires at least 2 agents")
+        al.discovery = discovery
         jid = eng.start("ship", inputs).job_id
         assert not al.synced_workdirs  # Starting a job leaves the worktree untouched.
         monkeypatch.setattr(al, "inspect_config", _inspect_synced)
@@ -602,26 +605,6 @@ def test_ship_open_pr_syncs_before_inspection_and_mirror_writes(
         assert [c.role for c in al.calls] == ["orchestrator", "retrospective", "retrospective"]
         state = ShipState.model_validate(data)
         assert state.task_text is None and task_summary(state) == prompt_templates.SHIP_DEFAULT_TASK
-
-
-def test_ship_start_accepts_a_team_that_depends_on_quota(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Only Codex and Muse can review here, so the team works only if Claude codes.
-    _, _, gh, inputs = ship_fixture(
-        tmp_path, monkeypatch, 78, checks=_CI_OK, config={"allowed_skills": {"coder": None}}
-    )
-    agents = {n: AGENTS_WITH_SKILLS[n] for n in ("codex", "muse")}
-    agents["claude"] = AGENTS_WITHOUT_SKILLS["claude"]
-    quota = quota_snap(codex=(False, 2.0), claude=(False, 0.1))
-    al = fake_al(gh=gh, available_agents=agents, quota=quota)
-    with coding_engine(tmp_path, al) as eng:
-        discovery = al.discovery
-        al.discovery = fake_options({n: a for n, a in agents.items() if n != "muse"})
-        start_error(eng, "ship", inputs, "at least 2 distinct cross-family reviewers")
-        al.discovery = discovery
-        state = ShipState.model_validate(eng.run(eng.start("ship", inputs).job_id).state)
-        assert state.assignment is not None and state.assignment.coder.agent == "claude"
 
 
 @pytest.mark.parametrize(

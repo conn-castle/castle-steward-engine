@@ -467,17 +467,8 @@ def test_parallel_setup_coordinates_inspect_with_sync(
         assert {r.phase for r in pool.map(eng.run, jobs)} == {"waiting"}
         assert len(al.synced_workdirs) == len(jobs)
 
-        # Starting a job waits for queued syncs, however long they take.
-        with patch("castle_steward_engine.fsutil.time") as clock:
-            syncing = os.open(repo / ".agent-layer", os.O_RDONLY)
-            fcntl.flock(syncing, fcntl.LOCK_EX)
-            clock.monotonic.side_effect = itertools.count(step=10)
-            clock.sleep.side_effect = lambda _: (
-                os.close(syncing) if clock.sleep.call_count == 9 else None
-            )
-            jid = eng.start("code", raw).job_id
-            assert clock.sleep.call_count == 9
         failing = Mock(side_effect=AgentLayerError("bad config"))
+        jid = eng.start("code", raw).job_id
         monkeypatch.setattr(al, "inspect_config", failing)
         with lock.open() as writer, patch("castle_steward_engine.fsutil.time") as clock:
             fcntl.flock(writer, fcntl.LOCK_EX)

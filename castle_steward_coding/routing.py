@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import itertools
 import random
 from collections.abc import Collection, Mapping, Sequence
 from typing import Literal, cast
@@ -15,7 +14,6 @@ from castle_steward_engine import (
     AvailableAgent,
     Candidate,
     NonBlankStr,
-    QuotaReading,
     QuotaSnapshot,
     agent_label,
     fill_agent_shortfall,
@@ -454,65 +452,38 @@ def assign_agents(
     )
 
 
-def _quota_favoring_each_coder(
-    available: Mapping[str, AvailableAgent],
-) -> tuple[QuotaSnapshot, ...]:
-    """Return one unblocked quota snapshot per agent that makes `select_coder` prefer it."""
-    return tuple(
-        QuotaSnapshot(
-            by_agent={
-                name: QuotaReading(pace_ratio=0.0 if name == coder else 2.0) for name in available
-            }
-        )
-        for coder in available
-    )
-
-
 def require_coding_team(
     *,
     policy: RoutingPolicy,
     available: Mapping[str, AvailableAgent],
-    quota: QuotaSnapshot | None,
+    quota: QuotaSnapshot,
     require_coder_skills: bool,
     require_reviewer_skills: bool,
-    difficulties: Collection[Difficulty] = tuple(_CODER_RULES),
-    needs_simplifier: bool = True,
 ) -> None:
-    """Reject only setups that fail at every one of `difficulties`.
-
-    Quota decides which agent codes. If `quota` is None, accept a team led by any of them.
-    """
-    quotas = (quota,) if quota is not None else _quota_favoring_each_coder(available)
+    """Before coordination, reject only setups that fail at every difficulty."""
     failures: dict[str, list[Difficulty]] = {}
-    for difficulty, snapshot in itertools.product(difficulties, quotas):
+    for difficulty in _CODER_RULES:
         try:
             assign_agents(
                 difficulty=difficulty,
                 policy=policy,
                 available=available,
-                quota=snapshot,
+                quota=quota,
                 rng=random.Random(0),
                 require_coder_skills=require_coder_skills,
                 require_reviewer_skills=require_reviewer_skills,
-                needs_simplifier=needs_simplifier,
             )
         except ValueError as exc:
-            levels = failures.setdefault(str(exc), [])
-            if difficulty not in levels:
-                levels.append(difficulty)
+            failures.setdefault(str(exc), []).append(difficulty)
         else:
             return
 
     reasons = "; ".join(f"{', '.join(levels)}: {reason}" for reason, levels in failures.items())
     summary = _team_availability(
-        policy,
-        available,
-        quota or QuotaSnapshot(),
-        require_skills=require_coder_skills or require_reviewer_skills,
+        policy, available, quota, require_skills=require_coder_skills or require_reviewer_skills
     )
-    simplifier = "a usable simplifier, " if needs_simplifier else ""
     raise ValueError(
-        f"Need a usable coder, {simplifier}and at least 2 distinct cross-family reviewers. "
+        "Need a usable coder, a usable simplifier, and at least 2 distinct cross-family reviewers. "
         f"Check routing and provider availability: {summary}. {reasons}"
     )
 
