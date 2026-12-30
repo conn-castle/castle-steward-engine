@@ -16,20 +16,12 @@ from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager, suppress
 from functools import partial
 from pathlib import Path
-from typing import Annotated, Any, Literal, Self
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
 import uvicorn
-from pydantic import (
-    AfterValidator,
-    AwareDatetime,
-    BaseModel,
-    ConfigDict,
-    Field,
-    ValidationError,
-    model_validator,
-)
+from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sse_starlette.sse import EventSourceResponse
 from starlette.applications import Starlette
@@ -80,6 +72,7 @@ from castle_steward_engine.update import (
     UPDATE_RESTART_EXIT_CODE,
     GitHubAppAuth,
     Updater,
+    read_app_private_key,
 )
 from castle_steward_engine.urls import is_loopback_host, normalize_device_url, validate_release_url
 from castle_steward_engine.waits import NonBlankStr, is_safe_artifact_name
@@ -125,15 +118,15 @@ class ServeSettings(BaseSettings):
         default=None, validation_alias="STEW_ENGINE_EXTRA_WHEEL_GITHUB_APP_PRIVATE_KEY_FILE"
     )
 
-    @model_validator(mode="after")
-    def _check_github_app(self) -> Self:
+    def model_post_init(self, context: Any) -> None:
         """Fail at startup instead of at the first update check."""
-        GitHubAppAuth.from_config(
+        app = GitHubAppAuth.from_config(
             self.extra_wheel_release_url,
             self.extra_wheel_github_app_id,
             self.extra_wheel_github_app_private_key_file,
         )
-        return self
+        if app is not None:
+            read_app_private_key(app.private_key_file)
 
 
 class _Response(BaseModel):

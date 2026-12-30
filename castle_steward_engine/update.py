@@ -22,7 +22,6 @@ from datetime import UTC, datetime, timedelta
 from email.message import Message
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any
 
 import jwt
 from cryptography.exceptions import UnsupportedAlgorithm
@@ -72,10 +71,9 @@ DEFAULT_RELEASE_URL = (
 )
 DEFAULT_UPDATE_INTERVAL_SECONDS = 900.0
 _SHA256_RE = re.compile(r"sha256:([0-9a-fA-F]{64})")
-_TOKEN_REFRESH_MARGIN = timedelta(minutes=5)
 
 
-def _read_app_private_key(path: Path) -> RSAPrivateKey:
+def read_app_private_key(path: Path) -> RSAPrivateKey:
     """Load an RSA private key from a regular file that only its owner can access."""
     label = f"GitHub App private key file {path}"
 
@@ -90,11 +88,9 @@ def _read_app_private_key(path: Path) -> RSAPrivateKey:
                 raise EngineError(f"{label} is not a regular file")
             if mode & 0o077:
                 raise EngineError(f"{label} is accessible by group or others. Run chmod 600.")
-            pem = handle.read()
+            key = load_pem_private_key(handle.read(), password=None)
     except OSError as exc:
         raise EngineError(f"{label} is not readable: {exc.strerror}") from exc
-    try:
-        key = load_pem_private_key(pem, password=None)
     except (ValueError, TypeError, UnsupportedAlgorithm) as exc:
         raise EngineError(f"{label} is not a valid unencrypted PEM private key") from exc
     if not isinstance(key, RSAPrivateKey):
@@ -208,7 +204,7 @@ class _InstallationToken(BaseModel):
 
 @dataclass
 class GitHubAppAuth:
-    """Mints and caches a read-only GitHub App installation token for one repository."""
+    """GitHub App credentials and cached installation token for one repository."""
 
     app_id: str
     private_key_file: Path
@@ -229,52 +225,7 @@ class GitHubAppAuth:
             raise EngineError("Set both the GitHub App ID and its private key file, or neither")
         if release_url is None:
             raise EngineError("GitHub App authentication requires an extra-wheel release URL")
-        _read_app_private_key(private_key_file)  # Each new token rereads it, so it can be rotated.
         return cls(app_id, private_key_file, *github_repository(release_url))
-
-    def authorization(self, read: Callable[[urllib.request.Request, str], bytes]) -> str:
-        """Return the Authorization header, using `read` to replace a missing or expiring token."""
-        if self.token is None or self.token.expires_at - datetime.now(UTC) < _TOKEN_REFRESH_MARGIN:
-            self.token = self._mint(read)
-        return f"Bearer {self.token.token}"
-
-    def _mint(self, read: Callable[[urllib.request.Request, str], bytes]) -> _InstallationToken:
-        now = int(time.time())
-        app_jwt = jwt.encode(
-            {"iss": self.app_id, "iat": now - 60, "exp": now + 300},
-            _read_app_private_key(self.private_key_file),
-            algorithm="RS256",
-        )
-
-        def call[T: BaseModel](
-            model: type[T], label: str, path: str, body: dict[str, Any] | None = None
-        ) -> T:
-            req = urllib.request.Request(
-                self.api_origin + path, data=None if body is None else json.dumps(body).encode()
-            )
-            req.add_header("User-Agent", f"castle-steward-engine/{engine_version()}")
-            req.add_header("Accept", "application/vnd.github+json")
-            req.add_header("Authorization", f"Bearer {app_jwt}")
-            if body is not None:
-                req.add_header("Content-Type", "application/json")
-            try:
-                return model.model_validate_json(read(req, label))
-            except ValidationError as exc:
-                raise EngineError(f"{label} returned invalid JSON: {exc}") from exc
-
-        # Reinstalling the App changes the ID, so keep it only after it yields a token.
-        installation_id, self.installation_id = self.installation_id, None
-        if installation_id is None:
-            path = f"/repos/{self.owner}/{self.repo}/installation"
-            installation_id = call(_Installation, "GitHub App installation lookup", path).id
-        token = call(
-            _InstallationToken,
-            "GitHub App token request",
-            f"/app/installations/{installation_id}/access_tokens",
-            {"repositories": [self.repo], "permissions": {"contents": "read"}},
-        )
-        self.installation_id = installation_id
-        return token
 
 
 @dataclass
@@ -288,7 +239,6 @@ class _ReleaseFeed:
 
     def request(self, asset_url: str | None = None) -> urllib.request.Request:
         req = urllib.request.Request(asset_url or self.url)
-        req.add_header("User-Agent", f"castle-steward-engine/{engine_version()}")
         if asset_url is None:
             req.add_header("Accept", "application/vnd.github+json")
             if self.etag is not None:
@@ -380,6 +330,8 @@ class Updater:
     def _read_url(
         self, req: urllib.request.Request, *, label: str, timeout: float
     ) -> tuple[bytes, str | None] | None:
+        req.add_header("User-Agent", f"castle-steward-engine/{engine_version()}")
+
         def read() -> tuple[bytes, str | None] | None:
             try:
                 with _URL_OPENER.open(req, timeout=timeout) as resp:
@@ -413,25 +365,59 @@ class Updater:
         # The regular poll handles longer outages and pending cutovers between polls.
         return retry_external(label, read, check_stop=self._check_stop, attempts=4)
 
+    def _installation_token(self, app: GitHubAppAuth) -> str:
+        """Reuse the token until five minutes before expiry. Reread the key on renewal."""
+        if app.token and app.token.expires_at > datetime.now(UTC) + timedelta(minutes=5):
+            return app.token.token
+
+        now = int(time.time())
+        app_jwt = jwt.encode(
+            {"iss": app.app_id, "iat": now - 60, "exp": now + 300},
+            read_app_private_key(app.private_key_file),
+            algorithm="RS256",
+        )
+
+        def call[T: BaseModel](
+            model: type[T], label: str, path: str, body: bytes | None = None
+        ) -> T:
+            req = urllib.request.Request(app.api_origin + path, data=body)
+            req.add_header("Authorization", f"Bearer {app_jwt}")
+            req.add_header("Accept", "application/vnd.github+json")
+            if body is not None:
+                req.add_header("Content-Type", "application/json")
+            response = self._read_url(req, label=label, timeout=30.0)
+            assert response is not None  # App requests have no conditional headers.
+            try:
+                return model.model_validate_json(response[0])
+            except ValidationError as exc:
+                raise EngineError(f"{label} returned invalid JSON: {exc}") from exc
+
+        # Reinstalling the App changes the ID, so keep it only after it yields a token.
+        installation_id, app.installation_id = app.installation_id, None
+        if installation_id is None:
+            path = f"/repos/{app.owner}/{app.repo}/installation"
+            installation_id = call(_Installation, "GitHub App installation lookup", path).id
+        scope = {"repositories": [app.repo], "permissions": {"contents": "read"}}
+        app.token = call(
+            _InstallationToken,
+            "GitHub App token request",
+            f"/app/installations/{installation_id}/access_tokens",
+            json.dumps(scope).encode(),
+        )
+        app.installation_id = installation_id
+        return app.token.token
+
     def _read_feed(
         self, feed: _ReleaseFeed, asset_url: str | None = None, *, label: str, timeout: float
     ) -> tuple[bytes, str | None] | None:
-        """Read a feed's metadata or asset, replacing a rejected installation token once."""
-        req, auth = feed.request(asset_url), feed.auth
-        if auth is None:
-            return self._read_url(req, label=label, timeout=timeout)
-
-        def read_api(api_req: urllib.request.Request, api_label: str) -> bytes:
-            response = self._read_url(api_req, label=api_label, timeout=30.0)
-            assert response is not None  # An App request has no conditional headers.
-            return response[0]
-
-        req.add_header("Authorization", auth.authorization(read_api))
-        try:
-            return self._read_url(req, label=label, timeout=timeout)
-        except ReleaseUnauthorizedError:
-            auth.token = None
-        req.add_header("Authorization", auth.authorization(read_api))
+        req = feed.request(asset_url)
+        if feed.auth is not None:
+            req.add_header("Authorization", f"Bearer {self._installation_token(feed.auth)}")
+            try:
+                return self._read_url(req, label=label, timeout=timeout)
+            except ReleaseUnauthorizedError:
+                feed.auth.token = None
+                req.add_header("Authorization", f"Bearer {self._installation_token(feed.auth)}")
         return self._read_url(req, label=label, timeout=timeout)
 
     def _fetch_release(self, feed: _ReleaseFeed) -> ReleaseInfo | None:

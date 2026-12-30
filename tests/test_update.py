@@ -333,7 +333,6 @@ def test_extra_wheel_updates(
 ) -> None:
     root, key_file, plugin = tmp_path / "install", tmp_path / "app.pem", tmp_path / "plugin.whl"
     public_key = write_app_key(key_file)
-    latest = "/repos/acme/plugin/releases/latest"
     failure: Exception | None = None
     epoch = SCHEMA_EPOCH
 
@@ -364,7 +363,7 @@ def test_extra_wheel_updates(
             review_bridge=ReviewBridge(sup),
             on_restart=lambda: None,
             release_url=f"{engine.base_url}/releases/latest",
-            extra_wheel_release_url=f"{extra.base_url}{latest}",
+            extra_wheel_release_url=extra.base_url + extra.latest,
             extra_wheel_github_app_id="Iv1.app",
             extra_wheel_github_app_private_key_file=key_file,
         )
@@ -383,32 +382,28 @@ def test_extra_wheel_updates(
         running, _ = inst.install_and_activate(root, wheel_path=wheel, extra_wheel=plugin)
         engine.publish("1.0.0", wheel, sha)
 
-        # Only the extra wheel changes. Redirect its API download to the other server. The first
-        # token is about to expire, so the download needs a new one but not a second lookup.
-        extra.token_lifetime = timedelta(minutes=4)
+        # Only the extra wheel changes. Redirect its API download to the other server.
+        extra.token_lifetime = timedelta(minutes=4)  # Force renewal before the download.
         second = publish("b")
         engine.wheels[plugin.name] = plugin.read_bytes()
         cdn = f"/wheels/{plugin.name}"
         extra.fail_next["/assets/plugin.whl"] = (302, {"Location": engine.base_url + cdn})
         assert updater().tick() and current() == f"1.0.0+extra+{second}"
         grant = "/app/installations/7/access_tokens"
-        assert [path for path, _ in extra.requests] == [
-            "/repos/acme/plugin/installation",
-            grant,
-            latest,
-            grant,
-            "/assets/plugin.whl",
-        ]
-        lookup, first_grant, metadata, second_grant, api = (
-            headers["Authorization"].removeprefix("Bearer ") for _, headers in extra.requests
-        )
-        assert (metadata, api) == ("ghs_1", "ghs_2")
-        for app_jwt in (lookup, first_grant, second_grant):
+        lookup = "/repos/acme/plugin/installation"
+        paths = [path for path, _ in extra.requests]
+        assert paths == [lookup, grant, extra.latest, grant, "/assets/plugin.whl"]
+        installation, first, metadata, second_token, api = [h for _, h in extra.requests]
+        for headers in (installation, first, second_token):
+            scheme, app_jwt = headers["Authorization"].split()
+            assert scheme == "Bearer"
             claims = jwt.decode(app_jwt, public_key, algorithms=["RS256"], issuer="Iv1.app")
             assert claims["exp"] - claims["iat"] == 360
         scope = {"repositories": ["plugin"], "permissions": {"contents": "read"}}
         assert extra.token_requests == [scope, scope]
-        assert extra.requests[-1][1]["Accept"] == "application/octet-stream"
+        assert metadata["Authorization"] == "Bearer ghs_1"
+        assert api["Authorization"] == "Bearer ghs_2"
+        assert api["Accept"] == "application/octet-stream"
         extra.token_lifetime = timedelta(hours=1)
         assert [path for path, _ in engine.requests] == ["/releases/latest", cdn]
         assert "Accept" not in engine.requests[-1][1]
@@ -422,16 +417,16 @@ def test_extra_wheel_updates(
         with pytest.raises(EngineError, match="plugin import failed"):
             active.tick()
         failure = None
-        extra.fail_next[latest] = 404
+        extra.fail_next[extra.latest] = 404
         assert not active.tick() and not active.tick() and current() == running
         assert extra.not_modified_count
 
         # That updater reused one token throughout. A rejected token is replaced.
         assert len(extra.token_requests) == 3
-        extra.fail_next[latest] = 401
+        extra.fail_next[extra.latest] = 401
         assert not active.tick() and len(extra.token_requests) == 4
         path, headers = extra.requests[-1]
-        assert (path, headers["Authorization"]) == (latest, "Bearer ghs_4")
+        assert (path, headers["Authorization"]) == (extra.latest, "Bearer ghs_4")
 
         # A new Engine can retry the rejected extra. Both update in the same cycle.
         engine.publish("1.1.0", *_wheel_with_sha(tmp_path, "1.1.0"))
@@ -439,7 +434,7 @@ def test_extra_wheel_updates(
 
         # After rolling both back, one failed poll must not bring the other half back.
         inst.rollback_version(root)
-        for feed, path in ((engine, "/releases/latest"), (extra, latest)):
+        for feed, path in ((engine, "/releases/latest"), (extra, extra.latest)):
             feed.fail_next[path] = 404
             assert not updater().tick() and current() == running
         inst.rollback_version(root)
@@ -456,14 +451,14 @@ def test_extra_wheel_updates(
         draining = f"1.1.0+extra+{publish('e')}"
         assert not active.tick() and sup.draining_for == draining
         engine.fail_next["/releases/latest"] = (429, {"Retry-After": "60"})
-        extra.fail_next[latest] = (429, {"Retry-After": "5"})
+        extra.fail_next[extra.latest] = (429, {"Retry-After": "5"})
         assert not active.tick() and sup.draining_for == draining
         assert active.check_now() > 50
 
         # A new Engine updates with the running extra wheel while the extra feed is down.
         active = updater()
         engine.publish("1.2.0", *_wheel_with_sha(tmp_path, "1.2.0"))
-        extra.fail_next[latest] = 404
+        extra.fail_next[extra.latest] = 404
         assert not active.tick() and sup.draining_for == f"1.2.0+extra+{fourth}"
         assert "Extra-wheel release check failed (HTTP 404)" in caplog.text
 
@@ -494,4 +489,4 @@ def test_extra_wheel_updates(
         extra.token_prefix = "ghs_\n"
         updater().tick()
         assert "GitHub App token request returned invalid JSON" in caplog.text
-        assert "ghs_" not in caplog.text and lookup not in caplog.text
+        assert "ghs_" not in caplog.text and app_jwt not in caplog.text

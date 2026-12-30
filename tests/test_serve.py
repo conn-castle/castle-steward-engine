@@ -626,38 +626,35 @@ def test_bind_host_guard_and_settings_precedence(monkeypatch: pytest.MonkeyPatch
 
 def test_extra_wheel_release_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     url = "https://env.example/repos/acme/plugin.v2/releases/latest"
-    key_file, corrupt, shared, fifo = (
-        tmp_path / name for name in ("app.pem", "corrupt", "shared", "fifo")
-    )
+    key_file, fifo = tmp_path / "app.pem", tmp_path / "fifo"
     os.mkfifo(fifo, 0o600)
-    write_app_key(key_file)
-    corrupt.write_bytes(key_file.read_bytes()[:400])
-    corrupt.chmod(0o600)
-    shared.write_bytes(key_file.read_bytes())
-    shared.chmod(0o640)
-    for release_url, app_id, private_key_file, error in (
-        (url, "123", None, "Set both"),
-        (url, None, key_file, "Set both"),
-        (None, "123", key_file, "requires an extra-wheel release URL"),
-        ("https://env.example/releases/latest", "123", key_file, "/repos/{owner}/{repo}/"),
-        (url.replace("plugin.v2", "."), "123", key_file, "/repos/{owner}/{repo}/"),
-        (url.replace("plugin.v2", ".."), "123", key_file, "/repos/{owner}/{repo}/"),
-        (url, "123", tmp_path / "missing", "No such file"),
-        (url, "123", tmp_path, "Is a directory"),
-        (url, "123", fifo, "not a regular file"),
-        (url, "123", shared, "chmod 600"),
-        (url, "123", corrupt, "not a valid unencrypted PEM"),
-    ):
-        with pytest.raises(EngineError, match=error):
-            ServeSettings(
-                extra_wheel_release_url=release_url,
-                extra_wheel_github_app_id=app_id,
-                extra_wheel_github_app_private_key_file=private_key_file,
-            )
-
     monkeypatch.setenv("STEW_ENGINE_EXTRA_WHEEL_RELEASE_URL", url)
     monkeypatch.setenv("STEW_ENGINE_EXTRA_WHEEL_GITHUB_APP_ID", "123")
     monkeypatch.setenv("STEW_ENGINE_EXTRA_WHEEL_GITHUB_APP_PRIVATE_KEY_FILE", str(key_file))
+    with pytest.raises(EngineError, match="No such file"):
+        ServeSettings()
+    for content, mode, error in (
+        ("s3cret", 0o640, "chmod 600"),
+        ("s3cret", 0o600, "not a valid unencrypted PEM"),
+    ):
+        key_file.write_text(content)
+        key_file.chmod(mode)
+        with pytest.raises(EngineError, match=error) as exc:
+            ServeSettings()
+        assert "s3cret" not in str(exc.value)
+    write_app_key(key_file)
+    for overrides, error in (
+        ({"extra_wheel_github_app_id": None}, "Set both"),
+        ({"extra_wheel_github_app_private_key_file": None}, "Set both"),
+        ({"extra_wheel_github_app_private_key_file": tmp_path}, "Is a directory"),
+        ({"extra_wheel_github_app_private_key_file": fifo}, "not a regular file"),
+        ({"extra_wheel_release_url": None}, "requires an extra-wheel release URL"),
+    ):
+        with pytest.raises(EngineError, match=error):
+            ServeSettings(**overrides)
+    for bad in ("latest", "repos/acme/./latest", "repos/acme/../latest"):
+        with pytest.raises(EngineError, match="Expected a GitHub API URL"):
+            ServeSettings(extra_wheel_release_url=f"https://env.example/{bad}")
     settings = ServeSettings()
     assert settings.extra_wheel_release_url == url
     assert settings.extra_wheel_github_app_id == "123"

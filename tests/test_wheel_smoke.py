@@ -283,9 +283,7 @@ def test_packaged_wheel_install_script_cli_and_cross_version_auto_update(tmp_pat
     serve_env = {
         **env,
         "STEW_ENGINE_SERVE_RELEASE_URL": f"{rel_srv.base_url}/releases/latest",
-        "STEW_ENGINE_EXTRA_WHEEL_RELEASE_URL": (
-            f"{extra_srv.base_url}/repos/acme/plugin/releases/latest"
-        ),
+        "STEW_ENGINE_EXTRA_WHEEL_RELEASE_URL": extra_srv.base_url + extra_srv.latest,
         "STEW_ENGINE_EXTRA_WHEEL_GITHUB_APP_ID": "123",
         "STEW_ENGINE_EXTRA_WHEEL_GITHUB_APP_PRIVATE_KEY_FILE": str(app_key),
         "STEW_ENGINE_SERVE_UPDATE_INTERVAL_SECONDS": "0.2",
