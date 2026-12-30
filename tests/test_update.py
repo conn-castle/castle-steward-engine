@@ -94,11 +94,11 @@ def test_updater_guardrails_reject_cache_review_wake_and_pruner(
 
     root, whl_dir = tmp_path / "install", tmp_path / "wheels"
     whl_dir.mkdir()
-    for ver in ("0.7.0", "0.8.0", "1.0.0", "1.1.0+extra+bbbbbbbbbbbb"):
+    for ver in ("0.7.0", "0.8.0", "1.0.0", "1.1.0"):
         _seed(root, ver)
     (root / "versions/.staging-leftover").mkdir()
-    inst.activate_version(root, "1.1.0+extra+bbbbbbbbbbbb")
-    inst.activate_version(root, "1.0.0")  # rolled back: current=1.0.0, previous=1.1.0+extra+...
+    inst.activate_version(root, "1.1.0")
+    inst.activate_version(root, "1.0.0")  # rolled back: current=1.0.0, previous=1.1.0
 
     install_calls, epochs = 0, {"1.2.0": SCHEMA_EPOCH, "0.6.0": SCHEMA_EPOCH - 1}
 
@@ -138,7 +138,7 @@ def test_updater_guardrails_reject_cache_review_wake_and_pruner(
             assert inst.read_link_version(root, "current") == "1.0.0"
             assert {p.name for p in (root / "versions").iterdir()} == {
                 "1.0.0",
-                "1.1.0+extra+bbbbbbbbbbbb",
+                "1.1.0",
                 "0.8.0",
             }
 
@@ -303,3 +303,108 @@ def test_breaking_epoch_drain_409_force_active_runner_and_cutover(
                     updater.stop()
     finally:
         srv.close()
+
+
+def test_extra_wheel_feed_updates_with_engine_and_respects_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    broken = False
+
+    def _fake_uv(step: str, cmd: list[str], **_kw: Any) -> str:
+        if step == "Virtual environment creation":
+            python = Path(cmd[-1]) / "bin/python"
+            python.parent.mkdir(parents=True)
+            python.touch()
+        elif step == "Engine version check":
+            [wheel] = (Path(cmd[0]).parents[2] / "engine-wheel").iterdir()
+            ver = wheel.name.split("-")[1]
+            info = {"version": ver, "schema_epoch": SCHEMA_EPOCH, "extra_wheel_pinning": True}
+            return json.dumps(info)
+        elif step == "Workflow discovery" and broken:
+            raise EngineError("plugin import failed")
+        return ""
+
+    monkeypatch.setattr(inst, "_run_cmd", _fake_uv)
+    root, token = tmp_path / "install", tmp_path / "token"
+    token.write_text("s3cret\n")
+    token.chmod(0o600)
+    plugin = tmp_path / "plugin-1.0-py3-none-any.whl"
+    engine, extra = LocalReleaseServer(), LocalReleaseServer()
+
+    def _publish_extra(content: str) -> str:
+        plugin.write_text(content)
+        sha = hashlib.sha256(plugin.read_bytes()).hexdigest()
+        extra.publish(f"plugin/{content}", plugin, sha)
+        return sha[:12]
+
+    fp_a = _publish_extra("a")
+    running = inst.ensure_installed(
+        root,
+        wheel_path=make_test_wheel(tmp_path, "1.0.0"),
+        extra_wheel=inst._read_extra_wheel(plugin),
+    )
+    inst.activate_version(root, running)
+    try:
+        with _sup(tmp_path, root) as sup:
+
+            def _updater() -> Updater:
+                return Updater(
+                    install_root=root,
+                    running_version=inst.read_link_version(root, "current") or "",
+                    supervisor=sup,
+                    review_bridge=ReviewBridge(sup),
+                    release_url=f"{engine.base_url}/releases/latest",
+                    extra_wheel_release_url=f"{extra.base_url}/releases/latest",
+                    extra_wheel_release_token_file=token,
+                    on_restart=lambda: None,
+                )
+
+            # Extra-only: reuse the cached Engine wheel; drop credentials when leaving the origin.
+            engine.publish("1.0.0", *_wheel_with_sha(tmp_path, "1.0.0"))
+            fp_b = _publish_extra("b")
+            engine.wheels[plugin.name] = plugin.read_bytes()
+            cdn = {"Location": f"{engine.base_url}/wheels/{plugin.name}"}
+            extra.fail_next[f"/assets/{plugin.name}"] = (302, cdn)
+            assert _updater().tick() is True
+            assert inst.read_link_version(root, "current") == f"1.0.0+extra+{fp_b}"
+            (_, api), (_, cdn_request) = extra.requests[-1], engine.requests[-1]
+            assert (api["Authorization"], api["Accept"]) == (
+                "Bearer s3cret",
+                "application/octet-stream",
+            )
+            assert cdn_request["Authorization"] is None and cdn_request["Accept"] is None
+            assert [path for path, _ in engine.requests] == [
+                "/releases/latest",
+                f"/wheels/{plugin.name}",
+            ]
+
+            # A rollback skips only that exact pair. A failed pair is tried once.
+            inst.rollback_version(root)
+            updater = _updater()
+            assert updater.tick() is False
+            fp_c, broken = _publish_extra("c"), True
+            with pytest.raises(EngineError, match="plugin import failed"):
+                updater.tick()
+            broken = False
+            assert updater.tick() is False
+            assert inst.read_link_version(root, "current") == f"1.0.0+extra+{fp_a}"
+
+            # A new Engine release changes the pair, so both sides now update together.
+            engine.publish("1.1.0", *_wheel_with_sha(tmp_path, "1.1.0"))
+            assert updater.tick() is True
+            assert inst.read_link_version(root, "current") == f"1.1.0+extra+{fp_c}"
+
+            # Either feed can fail without blocking the other or dropping the active extra wheel.
+            engine.publish("1.2.0", *_wheel_with_sha(tmp_path, "1.2.0"))
+            extra.fail_next["/releases/latest"] = 404
+            assert _updater().tick() is True
+            assert inst.read_link_version(root, "current") == f"1.2.0+extra+{fp_c}"
+            assert "Extra-wheel release check failed (HTTP 404)" in caplog.text
+            fp_d = _publish_extra("d")
+            engine.fail_next["/releases/latest"] = 404
+            assert _updater().tick() is True
+            assert inst.read_link_version(root, "current") == f"1.2.0+extra+{fp_d}"
+            assert "s3cret" not in caplog.text
+    finally:
+        engine.close()
+        extra.close()

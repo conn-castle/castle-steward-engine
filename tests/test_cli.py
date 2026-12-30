@@ -258,12 +258,18 @@ def test_serve_cross_device_cli_overrides() -> None:
             "https://laptop.example.ts.net",
             "--allow-origin-regex",
             r"^https://[a-z0-9-]+\.example\.ts\.net$",
+            "--extra-wheel-release-url",
+            "https://api.example/releases/latest",
+            "--extra-wheel-release-token-file",
+            "/private/token",
         ]
     )
     assert _serve_overrides(parsed) == {
         "device_name": "workstation",
         "allowed_origins": ("https://laptop.example.ts.net",),
         "allowed_origin_regex": r"^https://[a-z0-9-]+\.example\.ts\.net$",
+        "extra_wheel_release_url": "https://api.example/releases/latest",
+        "extra_wheel_release_token_file": Path("/private/token"),
     }
 
 

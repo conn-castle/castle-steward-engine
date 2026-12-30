@@ -274,11 +274,12 @@ def test_packaged_wheel_install_script_cli_and_cross_version_auto_update(tmp_pat
         sock.bind(("127.0.0.1", 0))
         port = int(sock.getsockname()[1])
     base = f"http://127.0.0.1:{port}"
-    rel_srv = LocalReleaseServer()
+    rel_srv, extra_srv = LocalReleaseServer(), LocalReleaseServer()
     rel_srv.publish(ver_n, whl_n, sha_n)
     serve_env = {
         **env,
         "STEW_ENGINE_SERVE_RELEASE_URL": f"{rel_srv.base_url}/releases/latest",
+        "STEW_ENGINE_EXTRA_WHEEL_RELEASE_URL": f"{extra_srv.base_url}/releases/latest",
         "STEW_ENGINE_SERVE_UPDATE_INTERVAL_SECONDS": "0.2",
         "STEW_ENGINE_SERVE_POLL_INTERVAL_SECONDS": "0.05",
     }
@@ -319,15 +320,18 @@ def test_packaged_wheel_install_script_cli_and_cross_version_auto_update(tmp_pat
             time.sleep(0.05)
         assert rel_srv.not_modified_count >= 1
 
-        # Same-version extra wheel with changed content: old wait stays on v1, new job uses v2.
+        # Same-version extra wheel release with changed content updates only the extra wheel:
+        # old wait stays on v1, new job uses v2.
         w_v2 = _build_extra_wheel(extras / "v2", env=env, tag="v2")
         assert w_v2.name == w_v1.name
-        fp_v2 = hashlib.sha256(w_v2.read_bytes()).hexdigest()[:12]
-        env_v2 = _cli("update", "--extra-wheel", str(w_v2))["version"]
-        assert env_v2 == f"{ver_n}+extra+{fp_v2}" and env_v2 != env_v1
+        sha_v2 = hashlib.sha256(w_v2.read_bytes()).hexdigest()
+        fp_v2 = sha_v2[:12]
+        env_v2 = f"{ver_n}+extra+{fp_v2}"
+        assert env_v2 != env_v1
+        extra_srv.publish("plugin/2", w_v2, sha_v2)
         w_v2.unlink()
-        proc.send_signal(signal.SIGTERM)
-        assert proc.wait(timeout=15.0) == 0, log_v1.read_text(errors="replace")
+        assert proc.wait(timeout=60.0) == 75, log_v1.read_text(errors="replace")
+        assert (install_root / "current").readlink() == Path(f"versions/{env_v2}")
 
         log_v2 = tmp_path / "serve-v2.log"
         proc = _start_serve(log_v2)
@@ -403,6 +407,7 @@ def test_packaged_wheel_install_script_cli_and_cross_version_auto_update(tmp_pat
         assert "smoke-wait" not in {w["name"] for w in _cli("workflows")}
     finally:
         rel_srv.close()
+        extra_srv.close()
         if proc is not None and proc.poll() is None:
             proc.kill()
             proc.wait()

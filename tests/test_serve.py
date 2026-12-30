@@ -47,14 +47,24 @@ from castle_steward_engine import (
     Supervisor,
     SupervisorBusyError,
     Workflow,
+    retry,
     waits,
 )
 from castle_steward_engine.events import StepEvent
+from castle_steward_engine.review_bridge import ReviewBridge
 from castle_steward_engine.serve import build_allowed_hosts, create_app, validate_bind_host
 from castle_steward_engine.status import CheckpointSummary, DesiredState
 from castle_steward_engine.testing import SimulatedCrash
+from castle_steward_engine.update import Updater
 from tests.coding_fakes import fake_al
-from tests.conftest import DemoInput, DemoState, add_job, init_repo
+from tests.conftest import (
+    DemoInput,
+    DemoState,
+    LocalReleaseServer,
+    add_job,
+    init_repo,
+    make_test_wheel,
+)
 
 
 class _DemoInput(BaseModel):
@@ -618,6 +628,78 @@ def test_bind_host_guard_and_settings_precedence(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setenv("STEW_ENGINE_SERVE_MAX_RUNNERS", "4")
     assert ServeSettings().port == 9001
     assert ServeSettings(port=9002).port == 9002 and ServeSettings(port=9002).max_runners == 4
+
+
+def test_extra_wheel_release_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    token = tmp_path / "token"
+    monkeypatch.setenv("STEW_ENGINE_EXTRA_WHEEL_RELEASE_URL", "https://env.example/latest")
+    monkeypatch.setenv("STEW_ENGINE_EXTRA_WHEEL_RELEASE_TOKEN_FILE", str(token))
+    with pytest.raises(EngineError, match="No such file"):
+        ServeSettings()
+    for content, mode, error in (
+        ("s3cret", 0o640, "chmod 600"),
+        ("\n", 0o600, "is empty"),
+        ("s3cret\nother", 0o600, "exactly one token"),
+    ):
+        token.write_text(content)
+        token.chmod(mode)
+        with pytest.raises(EngineError, match=error) as exc:
+            ServeSettings()
+        assert "s3cret" not in str(exc.value)
+    token.write_text("s3cret\n")
+    settings = ServeSettings()
+    assert settings.extra_wheel_release_url == "https://env.example/latest"
+    assert settings.extra_wheel_release_token_file == token
+    override = ServeSettings(extra_wheel_release_url="https://cli.example/latest")
+    assert override.extra_wheel_release_url == "https://cli.example/latest"
+    with pytest.raises(EngineError, match="extra_wheel_release_url"):
+        ServeSettings(extra_wheel_release_url="http://remote.example/latest")
+
+
+def test_update_check_polls_now_unless_rate_limited(
+    tmp_path: Path, sup: Supervisor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _client(sup) as client:
+        inactive = client.post("/api/updates/check", json={})
+        assert inactive.status_code == 503 and inactive.json()["error"] == "UpdaterInactiveError"
+
+    monkeypatch.setattr(retry, "interruptible_sleep", lambda _delay, _stop: None)
+    srv, bridge = LocalReleaseServer(), ReviewBridge(sup)
+    srv.publish(sup.running_version, make_test_wheel(tmp_path, "1.0.0"), "0" * 64)
+    updater = Updater(
+        install_root=tmp_path / "install",
+        running_version=sup.running_version,
+        supervisor=sup,
+        review_bridge=bridge,
+        release_url=f"{srv.base_url}/releases/latest",
+        interval_seconds=3600,
+        on_restart=lambda: None,
+    )
+
+    def _wait_requests(count: int) -> None:
+        deadline = time.monotonic() + 5.0
+        while len(srv.requests) < count and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert len(srv.requests) == count
+
+    app = create_app(sup, settings=ServeSettings(), review_bridge=bridge, updater=updater)
+    with TestClient(app, base_url="http://127.0.0.1:8420") as client:
+        updater.start()
+        try:
+            _wait_requests(1)
+            # This check hits a rate limit and its (unslept) retry succeeds.
+            srv.fail_next["/releases/latest"] = (429, {"Retry-After": "60"})
+            accepted = client.post("/api/updates/check", json={})
+            assert accepted.status_code == 202
+            assert accepted.json() == {"status": "scheduled", "delay_seconds": 0.0}
+            _wait_requests(3)
+            limited = client.post("/api/updates/check", json={}).json()
+            assert 50 < limited["delay_seconds"] <= 60
+            time.sleep(0.1)
+            _wait_requests(3)
+        finally:
+            updater.stop()
+            srv.close()
 
 
 def _script(path: Path, body: str) -> Path:

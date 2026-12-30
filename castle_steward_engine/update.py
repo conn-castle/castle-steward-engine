@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import http.client
 import logging
+import os
 import re
+import stat
 import tempfile
 import threading
 import time
@@ -14,22 +16,27 @@ import urllib.request
 from collections.abc import Callable
 from concurrent.futures import CancelledError
 from contextlib import suppress
+from dataclasses import dataclass
 from email.message import Message
 from email.utils import parsedate_to_datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from castle_steward_engine.errors import EngineError, TransientExternalError
 from castle_steward_engine.install import (
+    ExtraWheel,
     activate_version,
     ensure_installed,
-    env_id_for_release,
+    format_env_id,
     installed_schema_epoch,
     prune_versions,
     read_link_version,
     split_env_id,
+    stored_engine_wheel,
     stored_extra_wheel,
+    wheel_fingerprint,
 )
 from castle_steward_engine.retry import (
     is_transient_http,
@@ -55,6 +62,26 @@ DEFAULT_RELEASE_URL = (
 )
 DEFAULT_UPDATE_INTERVAL_SECONDS = 900.0
 _SHA256_RE = re.compile(r"sha256:([0-9a-fA-F]{64})")
+_TOKEN_RE = re.compile(r"[!-~]+")
+
+
+def read_release_token(path: Path) -> str:
+    """Read a bearer token from a file that only its owner can access."""
+    label = f"Release token file {path}"
+    try:
+        with path.expanduser().open(encoding="ascii", errors="replace") as handle:
+            mode = stat.S_IMODE(os.fstat(handle.fileno()).st_mode)
+            if mode & 0o077:
+                raise EngineError(
+                    f"{label} is accessible by group or others (mode {mode:04o}); run chmod 600"
+                )
+            token = handle.read().strip()
+    except OSError as exc:
+        raise EngineError(f"{label} is not readable: {exc.strerror}") from exc
+    # http.client echoes malformed header values in its errors, so reject them here.
+    if not _TOKEN_RE.fullmatch(token):
+        raise EngineError(f"{label} is empty or does not contain exactly one token")
+    return token
 
 
 def _rate_limit_delay(headers: Message) -> float:
@@ -80,7 +107,11 @@ class _ValidatingRedirectHandler(urllib.request.HTTPRedirectHandler):
         newurl: str,
     ) -> urllib.request.Request | None:
         validate_release_url(newurl, label="redirect URL")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)  # type: ignore[arg-type]
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)  # type: ignore[arg-type]
+        if redirected is not None and urlsplit(newurl)[:2] != urlsplit(req.full_url)[:2]:
+            redirected.remove_header("Authorization")
+            redirected.remove_header("Accept")
+        return redirected
 
 
 _URL_OPENER = urllib.request.build_opener(_ValidatingRedirectHandler)
@@ -89,6 +120,7 @@ _URL_OPENER = urllib.request.build_opener(_ValidatingRedirectHandler)
 class _ReleaseAsset(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True)
     name: str
+    url: str | None = None
     browser_download_url: str
     digest: str | None = None
 
@@ -97,13 +129,19 @@ class ReleaseInfo(BaseModel):
     """Validated target release extracted from a GitHub Releases API payload."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
-    version: str
+    version: str  # The tag without its `v` prefix; extra wheels may use any tag.
     asset_name: str
     wheel_url: str
     sha256: str
 
+    @property
+    def fingerprint(self) -> str:
+        return wheel_fingerprint(self.sha256)
+
     @classmethod
-    def from_github_json(cls, raw_json: bytes) -> ReleaseInfo:
+    def from_github_json(
+        cls, raw_json: bytes, *, extra_wheel: bool = False, authenticated: bool = False
+    ) -> ReleaseInfo:
         class _Payload(BaseModel):
             model_config = ConfigDict(extra="ignore", frozen=True)
             tag_name: str
@@ -114,7 +152,8 @@ class ReleaseInfo(BaseModel):
         except ValidationError as exc:
             raise EngineError(f"Invalid release metadata JSON: {exc}") from exc
         version = payload.tag_name.strip().removeprefix("v")
-        validate_version(version)
+        if not extra_wheel:
+            validate_version(version)
         wheels = [asset for asset in payload.assets if asset.name.endswith(".whl")]
         if len(wheels) != 1:
             raise EngineError(
@@ -123,7 +162,11 @@ class ReleaseInfo(BaseModel):
         asset = wheels[0]
         if not is_safe_artifact_name(asset.name):
             raise EngineError(f"Unsafe wheel asset filename: {asset.name!r}")
-        wheel_url = validate_release_url(asset.browser_download_url, label="wheel download URL")
+        # Private repositories serve assets to bearer tokens only through the API asset URL.
+        wheel_url = validate_release_url(
+            (asset.url or "") if authenticated else asset.browser_download_url,
+            label="wheel download URL",
+        )
         match = _SHA256_RE.fullmatch((asset.digest or "").strip())
         if match is None:
             raise EngineError(f"Release asset {asset.name!r} is missing a valid sha256 digest")
@@ -133,6 +176,28 @@ class ReleaseInfo(BaseModel):
             wheel_url=wheel_url,
             sha256=match.group(1).lower(),
         )
+
+
+@dataclass
+class _ReleaseFeed:
+    """A polled GitHub release endpoint and its last known release."""
+
+    label: str
+    url: str
+    extra_wheel: bool = False
+    token_file: Path | None = None
+    etag: str | None = None
+    latest: ReleaseInfo | None = None
+
+    def request(self, url: str, *, accept: str | None = None) -> urllib.request.Request:
+        req = urllib.request.Request(
+            url, headers={"User-Agent": f"castle-steward-engine/{engine_version()}"}
+        )
+        if accept is not None:
+            req.add_header("Accept", accept)
+        if self.token_file is not None:
+            req.add_header("Authorization", f"Bearer {read_release_token(self.token_file)}")
+        return req
 
 
 class Updater:
@@ -146,12 +211,24 @@ class Updater:
         supervisor: Supervisor,
         review_bridge: ReviewBridge,
         release_url: str = DEFAULT_RELEASE_URL,
+        extra_wheel_release_url: str | None = None,
+        extra_wheel_release_token_file: Path | None = None,
         interval_seconds: float = DEFAULT_UPDATE_INTERVAL_SECONDS,
         on_restart: Callable[[], None],
     ) -> None:
         if interval_seconds <= 0:
             raise ValueError("interval_seconds must be > 0")
-        self._release_url = validate_release_url(release_url)
+        self._engine_feed = _ReleaseFeed("Release", validate_release_url(release_url))
+        self._extra_feed = (
+            _ReleaseFeed(
+                "Extra-wheel release",
+                validate_release_url(extra_wheel_release_url, label="extra_wheel_release_url"),
+                extra_wheel=True,
+                token_file=extra_wheel_release_token_file,
+            )
+            if extra_wheel_release_url is not None
+            else None
+        )
         self._install_root = install_root.resolve()
         self._running_version = running_version
         self._supervisor = supervisor
@@ -159,8 +236,6 @@ class Updater:
         self._interval_seconds = interval_seconds
         self._on_restart = on_restart
 
-        self._etag: str | None = None
-        self._cached_release: ReleaseInfo | None = None
         self._pending_target: str | None = None
         self._pending_epoch: int | None = None
         self._rejected_version: str | None = None
@@ -168,6 +243,7 @@ class Updater:
         self._stop_event = threading.Event()
         self._rate_limited_until = 0.0
         self._wake_event = threading.Event()
+        self._check_requested = threading.Event()
         self._thread: threading.Thread | None = None
         self._unsub: Callable[[], None] | None = None
 
@@ -187,6 +263,12 @@ class Updater:
         thread, self._thread = self._thread, None
         if thread is not None:
             thread.join(timeout=5.0)
+
+    def check_now(self) -> float:
+        """Wake the updater to poll now; return seconds until any rate-limit backoff allows it."""
+        self._check_requested.set()
+        self._wake_event.set()
+        return max(0.0, self._rate_limited_until - time.monotonic())
 
     def _check_stop(self) -> None:
         if self._stop_event.is_set():
@@ -226,27 +308,36 @@ class Updater:
         # The regular poll handles longer outages and pending cutovers between polls.
         return retry_external(label, read, check_stop=self._check_stop, attempts=4)
 
-    def _fetch_release(self) -> ReleaseInfo | None:
-        headers = {
-            "Accept": "application/vnd.github+json",
-            "User-Agent": f"castle-steward-engine/{engine_version()}",
-        }
-        if self._etag is not None:
-            headers["If-None-Match"] = self._etag
-        req = urllib.request.Request(self._release_url, headers=headers)
-        response = self._read_url(req, label="Release check", timeout=30.0)
+    def _poll_feed(self, feed: _ReleaseFeed) -> None:
+        req = feed.request(feed.url, accept="application/vnd.github+json")
+        if feed.etag is not None:
+            req.add_header("If-None-Match", feed.etag)
+        response = self._read_url(req, label=f"{feed.label} check", timeout=30.0)
         if response is None:
-            return self._cached_release
+            return
         data, etag = response
-        release = ReleaseInfo.from_github_json(data)
-        self._etag, self._cached_release = etag, release
-        return release
+        feed.latest = ReleaseInfo.from_github_json(
+            data, extra_wheel=feed.extra_wheel, authenticated=feed.token_file is not None
+        )
+        feed.etag = etag
 
-    def _download_and_install(self, release: ReleaseInfo, target: str) -> None:
-        extra_wheel = stored_extra_wheel(self._install_root, self._running_version)
-        req = urllib.request.Request(
+    def _poll_feeds(self) -> None:
+        if self._extra_feed is None:
+            self._poll_feed(self._engine_feed)
+            return
+        # A failing feed keeps its last known release so the other can still update.
+        for feed in (self._engine_feed, self._extra_feed):
+            try:
+                self._poll_feed(feed)
+            except EngineError:
+                logger.exception(
+                    "%s check failed; continuing with the last known version", feed.label
+                )
+
+    def _download_wheel(self, feed: _ReleaseFeed, release: ReleaseInfo) -> bytes:
+        req = feed.request(
             release.wheel_url,
-            headers={"User-Agent": f"castle-steward-engine/{engine_version()}"},
+            accept="application/octet-stream" if feed.token_file is not None else None,
         )
         response = self._read_url(req, label="Wheel download", timeout=300.0)
         assert response is not None  # A wheel request has no conditional headers.
@@ -259,23 +350,45 @@ class Updater:
                 f"Wheel SHA-256 mismatch for {release.asset_name}: "
                 f"expected {release.sha256}, got {actual}"
             )
+        return data
+
+    def _download_and_install(self, target: str) -> None:
+        """Install `target`, downloading only the wheels that differ from the running version."""
+        running_engine, running_fp = split_env_id(self._running_version)
+        engine_feed, extra_feed = self._engine_feed, self._extra_feed
         with tempfile.TemporaryDirectory(prefix="stew-engine-update-") as tmp_dir:
-            wheel_path = Path(tmp_dir) / release.asset_name
-            wheel_path.write_bytes(data)
-            installed = ensure_installed(
-                self._install_root, wheel_path=wheel_path, extra_wheel=extra_wheel
-            )
-            if installed != target:
-                self._rejected_version = target
-                raise EngineError(
-                    f"Wheel {release.asset_name} installed {installed!r}, expected {target!r}"
+            if (engine := engine_feed.latest) and engine.version != running_engine:
+                wheel_path = Path(tmp_dir) / engine.asset_name
+                wheel_path.write_bytes(self._download_wheel(engine_feed, engine))
+            else:
+                wheel_path = stored_engine_wheel(self._install_root, self._running_version)
+            if extra_feed and (extra := extra_feed.latest) and extra.fingerprint != running_fp:
+                data = self._download_wheel(extra_feed, extra)
+                extra_wheel: ExtraWheel | None = ExtraWheel(
+                    extra.asset_name, data, extra.fingerprint
                 )
+            else:
+                extra_wheel = stored_extra_wheel(self._install_root, self._running_version)
+            try:
+                installed = ensure_installed(
+                    self._install_root, wheel_path=wheel_path, extra_wheel=extra_wheel
+                )
+                if installed != target:
+                    raise EngineError(
+                        f"Wheel {wheel_path.name} installed {installed!r}, expected {target!r}"
+                    )
+            except EngineError:
+                # Do not reinstall a failing combination on every poll; wait for a new release.
+                self._rejected_version = target
+                raise
 
     def _is_skipped_target(self, target: str) -> bool:
-        if target in (self._running_version, self._rejected_version):
-            return True
-        previous = read_link_version(self._install_root, "previous")
-        return previous is not None and split_env_id(target)[0] == split_env_id(previous)[0]
+        # `previous` is the version that was replaced or rolled back from.
+        return target in (
+            self._running_version,
+            self._rejected_version,
+            read_link_version(self._install_root, "previous"),
+        )
 
     def _current_changed(self, target: str) -> bool:
         current = read_link_version(self._install_root, "current")
@@ -291,8 +404,17 @@ class Updater:
         )
         return True
 
-    def _stage_release(self, release: ReleaseInfo) -> None:
-        target = env_id_for_release(release.version, self._running_version)
+    def _latest_target(self) -> str:
+        """Combine the latest known releases, keeping the running version of anything unknown."""
+        engine_ver, fp = split_env_id(self._running_version)
+        if (engine := self._engine_feed.latest) is not None:
+            engine_ver = engine.version
+        if self._extra_feed is not None and (extra := self._extra_feed.latest) is not None:
+            fp = extra.fingerprint
+        return format_env_id(engine_ver, fp)
+
+    def _stage_latest(self) -> None:
+        target = self._latest_target()
         if self._current_changed(target):
             return
         if self._rejected_version is not None and target != self._rejected_version:
@@ -302,7 +424,7 @@ class Updater:
             self._supervisor.clear_drain()
             return
         if not version_python(self._install_root, target).is_file():
-            self._download_and_install(release, target)
+            self._download_and_install(target)
         target_epoch = installed_schema_epoch(self._install_root, target)
         if target_epoch < SCHEMA_EPOCH:
             logger.error(
@@ -379,16 +501,15 @@ class Updater:
         return True
 
     def tick(self) -> bool:
-        """Fetch latest release, stage/drain/cutover as needed, and prune unused versions."""
+        """Fetch latest releases, stage/drain/cutover as needed, and prune unused versions."""
         if self._restart_signaled:
             return True
         cancelled = False
         try:
-            release = self._fetch_release()
+            self._poll_feeds()
             self._check_stop()
-            if release is not None:
-                self._stage_release(release)
-                self._try_cutover()
+            self._stage_latest()
+            self._try_cutover()
         except CancelledError:
             if not self._stop_event.is_set():
                 raise
@@ -402,7 +523,11 @@ class Updater:
         next_poll_at = 0.0
         while not self._stop_event.is_set():
             self._wake_event.clear()
+            if self._check_requested.is_set():
+                next_poll_at = self._rate_limited_until
             should_poll = time.monotonic() >= next_poll_at
+            if should_poll:
+                self._check_requested.clear()
             try:
                 if should_poll:
                     self.tick()
