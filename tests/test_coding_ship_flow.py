@@ -1541,7 +1541,7 @@ def _admin_warning(wait: Any) -> str:
 
 @pytest.mark.parametrize(
     "case",
-    ["merged", "ready_later", "retargeted", "comment", "rejected", "review", "lock"],
+    ["merged", "ready_later", "retargeted", "comment", "rejected", "review", "rerun", "lock"],
 )
 def test_admin_merge_covers_only_what_the_human_confirmed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
@@ -1566,6 +1566,7 @@ def test_admin_merge_covers_only_what_the_human_confirmed(
         "comment": "New or updated feedback: thread-903",
         "rejected": "GitHub refused to merge PR #88: Repository rule violations found",
         "review": "No longer reported: Review approval required",
+        "rerun": "Checks changed or reran: ci",
         "lock": "could not confirm whether it finished",
     }.get(case, "")
     with coding_job(tmp_path, "ship", inputs, al) as (eng, jid):
@@ -1580,6 +1581,8 @@ def test_admin_merge_covers_only_what_the_human_confirmed(
             gh.update(review_threads=[gh_thread(gh_tcomment(903, "hold on"))])
         elif case == "review":
             gh.update(reviewDecision="")
+        elif case == "rerun":
+            gh.update(checks=[{**_CI_OK[0], "startedAt": "2"}])
         elif case == "lock":
             monkeypatch.setattr(coding_ship, "_MERGE_IN_PROGRESS_SECONDS", 0)
             gh.update(merge_failure=[_MERGE_LOCK, {}])

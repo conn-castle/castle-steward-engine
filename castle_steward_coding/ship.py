@@ -298,6 +298,8 @@ def _step_admin_merge(state: ShipStateBase, job: JobInfo) -> ShipStateUpdate:
         change = f"Newly reported: {'; '.join(added)}"
     elif removed := [r for r in readiness.reasons if r not in outcome.reasons]:
         change = f"No longer reported: {'; '.join(removed)}"
+    elif checks := {c.name for c in set(outcome.checks) ^ set(readiness.checks)}:
+        change = f"Checks changed or reran: {', '.join(sorted(checks))}"
     else:
         change = "Its checks or merge status changed."
     reason = f"PR #{pr.number} no longer matched your admin merge confirmation. {change}"
