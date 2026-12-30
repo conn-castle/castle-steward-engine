@@ -202,11 +202,16 @@ def require_clean_head(
 
 
 def verify_review_checkout(
-    checkout: Path, head: str, expected_branch: str | None, base_branch: str | None = None
+    checkout: Path,
+    head: str,
+    expected_branch: str | None,
+    base_branch: str | None = None,
+    *,
+    allow_python_caches: bool = True,
 ) -> tuple[bool, list[str]]:
     """Verify review left the checkout intact. Return whether we reattached HEAD, and the
     Python cache files we removed."""
-    caches = require_clean_head(checkout, head, allow_python_caches=True)
+    caches = require_clean_head(checkout, head, allow_python_caches=allow_python_caches)
     reattached = _restore_review_branch(checkout, head, expected_branch, base_branch)
     _remove_python_caches(checkout, caches)
     if reattached or caches:
@@ -284,6 +289,18 @@ def _worktree_entries(checkout: Path) -> Iterator[tuple[Path, set[str]]]:
 def primary_repo_root(checkout: Path) -> Path:
     """Return the repository's main worktree, which Git always lists first."""
     return next(_worktree_entries(checkout))[0]
+
+
+def follow_up_checkout(checkout: Path) -> Path:
+    """Prefer the main checkout. Git may list a bare or separate Git directory first."""
+    if not _is_linked_worktree(checkout):
+        return verify_checkout_root(checkout)
+    for path, fields in _worktree_entries(checkout):
+        if "prunable" in fields or not (path / ".git").exists():
+            continue
+        if not _is_linked_worktree(path) or _is_default_branch(path, current_branch(path)):
+            return verify_checkout_root(path)
+    raise ValueError(f"No main or default-branch checkout for follow-up jobs in {checkout}")
 
 
 def _can_reuse_claimed_worktree(checkout: Path, branch: str, repo_root: Path) -> bool:

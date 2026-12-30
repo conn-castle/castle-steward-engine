@@ -26,6 +26,7 @@ class _TriageContext(BaseModel):
 
     worktree: NonBlankStr
     expected_head: NonBlankStr
+    expected_branch: NonBlankStr
 
 
 class PostMergeTriageSubmission(models.PostMergeTriage):
@@ -34,7 +35,9 @@ class PostMergeTriageSubmission(models.PostMergeTriage):
     @model_validator(mode="after")
     def _require_clean_worktree(self, info: ValidationInfo) -> Self:
         ctx = tools._validate_ctx(info, _TriageContext)
-        worktree.require_clean_head(Path(ctx.worktree), ctx.expected_head)
+        worktree.verify_review_checkout(
+            Path(ctx.worktree), ctx.expected_head, ctx.expected_branch, allow_python_caches=False
+        )
         return self
 
 
@@ -102,7 +105,11 @@ def make_turn(state: ShipStateBase) -> Turn:
     return Turn(
         session="post_merge_triage",
         prompt=prompts.post_merge_triage_prompt(state, triage_triggers(state)),
-        context={"worktree": str(checkout), "expected_head": merge.head_sha},
+        context={
+            "worktree": str(checkout),
+            "expected_head": merge.head_sha,
+            "expected_branch": state.require_readiness().head_branch,
+        },
         agent=agent,
         workdir=checkout,
         allowed_skills=state.require_config().allowed_skills.orchestrator,
@@ -119,13 +126,13 @@ def on_submission(_state: ShipStateBase, submission: PostMergeTriageSubmission) 
 
 
 def step_spawn_jobs(state: ShipStateBase, job: JobInfo) -> ShipStateUpdate:
-    """Launch fire-and-forget follow-up `code-and-ship` jobs on the primary checkout."""
+    """Launch independent follow-up jobs in fresh worktrees."""
     record = state.post_merge_triage
     if record is None or not record.follow_up_jobs:
         return {}
     pr = state.require_pr()
     readiness = state.require_readiness()
-    checkout = worktree.primary_repo_root(state.input.checkout)
+    checkout = worktree.follow_up_checkout(state.input.checkout)
     pr_ref = f"PR #{pr.number} ({pr.url})" if pr.url else f"PR #{pr.number}"
     base_input: dict[str, Any] = {
         "checkout": checkout,

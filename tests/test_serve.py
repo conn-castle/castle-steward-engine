@@ -1273,13 +1273,9 @@ def test_jobs_node_replays_atomic_waves_and_releases_the_runner(
 def test_start_jobs_does_not_block_parent_and_replays_idempotently(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    batch_items: list[list[str]] = [["x", "y"], ["x", "y"], ["x", "z"]]
-    calls = 0
+    names = ["x", "y"]
 
     def spawn(_state: DemoState, job: JobInfo) -> dict[str, int]:
-        nonlocal calls
-        names = batch_items[min(calls, len(batch_items) - 1)]
-        calls += 1
         ids = job.start_jobs([ChildJob(workflow="demo", input=_DemoInput(name=n)) for n in names])
         return {"iteration": len(ids)}
 
@@ -1315,11 +1311,12 @@ def test_start_jobs_does_not_block_parent_and_replays_idempotently(
             sup.engine.run(parent)
         assert not sup.store.has_open_child_jobs(parent)
         # Inconsistent replay fails loudly; exact replay completes without duplicating children.
-        calls = 2
-        sup.engine.resume(parent)
-        with pytest.raises(EngineError, match="Inconsistent start_jobs replay"):
-            sup.engine.run(parent)
-        calls = 1
+        for changed in (["x", "z"], ["x"], []):
+            names = changed
+            sup.engine.resume(parent)
+            with pytest.raises(EngineError, match="Inconsistent start_jobs replay"):
+                sup.engine.run(parent)
+        names = ["x", "y"]
         sup.engine.resume(parent)
         assert sup.engine.run(parent).phase == Phase.COMPLETED
         children = [j for j in sup.list_jobs() if j.parent_job_id == parent]

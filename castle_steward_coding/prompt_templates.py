@@ -371,7 +371,9 @@ Do not edit, create, or delete files in the repository or post to GitHub. Call `
 POST_MERGE_TRIAGE = """
 Review merged PR #{{ pr_number }} (triggered by {{ triggers | join('; ') }}). Inspect `gh pr diff {{ pr_number }}` and surrounding code — this checkout is at PR head `{{ head_sha }}`. Which real problems remain, and under what circumstances would they fail?
 
-Treat the retrospective ratings below as leads and verify each concern against the code. Only act on issues worth the cost of a follow-up PR (for example, skip false alarms, cosmetic nits, or speculative improvements).
+{% if merge_commit_sha %}Verify proposed fixes against merge commit `{{ merge_commit_sha }}` without switching the checkout, since the PR head may lack base-branch changes.
+
+{% endif %}Treat the retrospective ratings below as leads and verify each concern against the code. Only act on issues worth the cost of a follow-up PR (for example, skip false alarms, cosmetic nits, or speculative improvements).
 
 - **No actionable issues:** submit an empty `follow_up_jobs` list.
 - **Clear defects:** submit self-contained `follow_up_jobs` — one per independent fix, combining fixes that touch the same code. Each runs in parallel as its own PR with no prior context.

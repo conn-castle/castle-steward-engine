@@ -322,7 +322,7 @@ def select_post_merge_triage(
     eligible: list[tuple[str, AgentSpec, float]] = []
     for name, limit in _POST_MERGE_TRIAGE_RULES:
         spec = policy.profiles.entry(name)[1]
-        if spec.agent not in scoped or not _has_pricing(spec, scoped):
+        if not _has_pricing(spec, scoped) or not scoped[spec.agent].session_mcp:
             continue
         resolved = resolve_agent(spec, scoped)
         if is_usable(resolved, scoped, quota):

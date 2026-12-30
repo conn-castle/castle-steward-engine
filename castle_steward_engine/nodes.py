@@ -306,15 +306,15 @@ class _JobInfo(JobInfo):
         return frozenset(agents)
 
     def start_jobs(self, jobs: Sequence[ChildJob]) -> tuple[UUID, ...]:
-        """Atomically and idempotently create fire-and-forget child jobs without blocking."""
-        if not jobs:
-            return ()
+        """Start one atomic batch per step. Replays must supply the same ordered jobs."""
         context = self._runtime.context
         assert self._runtime.execution_info is not None
         task_id = self._runtime.execution_info.task_id
         records = _build_child_records(context, task_id, jobs, blocking=False)
         ids = tuple(record.job_id for record in records)
-        existing = context.store.get_jobs_by_ids(ids)
+        # Committed batches are contiguous. Probe one past the end for shorter replays.
+        next_id = uuid5(context.job_id, f"{task_id}:{len(records)}")
+        existing = context.store.get_jobs_by_ids((*ids, next_id))
         if existing:
             if len(existing) != len(records) or any(
                 (prev := existing[rec.job_id]).workflow != rec.workflow
@@ -325,7 +325,8 @@ class _JobInfo(JobInfo):
                     f"Inconsistent start_jobs replay for node {self._node!r} task {task_id!r}"
                 )
             return ids
-        context.store.create_jobs(records)
+        if records:
+            context.store.create_jobs(records)
         return ids
 
     def answered_agent_questions(self) -> tuple[AnsweredQuestion, ...]:

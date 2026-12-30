@@ -662,6 +662,15 @@ def test_select_post_merge_triage(
 
 def test_select_post_merge_triage_unverified_and_unavailable() -> None:
     policy = RoutingPolicy()
+    assert (
+        select_post_merge_triage(
+            coder=None,
+            policy=policy,
+            available=_available(no_mcp=("codex",)),
+            quota=_quota({"antigravity": (False, 0.5)}),
+        )[0]
+        == "neon_high"
+    )
     # Credential-store-unavailable Astra yields to verified Neon via lowest_ratio.
     unverified = QuotaSnapshot(
         by_agent={
