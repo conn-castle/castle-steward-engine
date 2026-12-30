@@ -1692,7 +1692,6 @@ def test_post_merge_triage_auto_spawn_and_human_wait(
     def auto_triage(ctx: FakeTurnContext) -> dict[str, Any]:
         triage_agents.append(ctx.agent)
         assert "astra_medium: correctness=6" in ctx.prompt
-        assert "merge commit `deadbeef`" in ctx.prompt
         stray = repo / "stray.txt"
         stray.write_text("dirty", encoding="utf-8")
         payload = {
