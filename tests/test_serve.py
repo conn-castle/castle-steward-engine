@@ -14,6 +14,7 @@ import time
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import Any, cast
@@ -31,6 +32,7 @@ from castle_steward_engine import (
     AgentSpec,
     ChildJob,
     ChildResult,
+    EngineDrainingError,
     EngineError,
     Evaluation,
     Graph,
@@ -41,6 +43,7 @@ from castle_steward_engine import (
     NodeSummary,
     Phase,
     ServeSettings,
+    StartInfo,
     Supervisor,
     SupervisorBusyError,
     Workflow,
@@ -372,6 +375,32 @@ def test_code_start_rejects_missing_checkout_and_persists_valid_target(tmp_path:
             assert queued.status_code == 200
             assert queued.json()["phase"] == "queued"
             assert queued.json()["target_path"] == str(checkout.resolve())
+
+
+def test_start_check_allows_drain_and_reports_duplicate_ids(tmp_path: Path) -> None:
+    entered, release = threading.Event(), threading.Event()
+
+    def check(state: _DemoState, _info: StartInfo) -> None:
+        if state.input.name == "bad":
+            raise ValueError("checkout changed")
+        entered.set()
+        assert release.wait(timeout=5)
+
+    workflows = {"demo": replace(_wait_workflow(), validate_start=check)}
+    with _sup(tmp_path, workflows=workflows) as sup, ThreadPoolExecutor() as pool:
+        slow = pool.submit(sup.create_job, "demo", {"name": "slow"})
+        try:
+            assert entered.wait(timeout=5)
+            pool.submit(sup.drain, "9.9.9").result(timeout=5)
+        finally:
+            release.set()
+        with pytest.raises(EngineDrainingError):
+            slow.result(timeout=5)
+        assert sup.list_jobs() == []
+
+        job_id = sup.engine.start("demo", {"name": "ok"}, job_id=uuid4()).job_id
+        with pytest.raises(JobStateError, match="already exists"):
+            sup.create_job("demo", {"name": "bad"}, job_id=job_id, force=True)
 
 
 def test_supervisor_max_runners_crash_recording_and_startup_reconcile(
@@ -1114,6 +1143,7 @@ def test_jobs_node_replays_atomic_waves_and_releases_the_runner(
     asked: list[str] = []
     received: list[ChildResult] = []
     spawned: list[UUID] = []
+    checked: list[str] = []
     broken = {"a", "c"}
 
     def ask(state: DemoState) -> list[ChildJob]:
@@ -1156,7 +1186,15 @@ def test_jobs_node_replays_atomic_waves_and_releases_the_runner(
 
     workflows = {
         "batch": Workflow("batch", DemoInput, DemoState, batch),
-        "demo": Workflow("demo", _DemoInput, _DemoState, demo, label=label, stats=lambda s: s),
+        "demo": Workflow(
+            "demo",
+            _DemoInput,
+            _DemoState,
+            demo,
+            label=label,
+            stats=lambda s: s,
+            validate_start=lambda s, _info: checked.append(s.input.name),
+        ),
     }
     sup = _sup(tmp_path, workflows=workflows, spawner=spawn, installed_version="1.0.0")
     engine = sup.engine
@@ -1233,6 +1271,7 @@ def test_jobs_node_replays_atomic_waves_and_releases_the_runner(
         assert sup.abandon(other).phase == Phase.ABANDONED
         sup.poll_once()
         assert [j.phase for j in sup.list_jobs() if j.parent_job_id == other] == [Phase.COMPLETED]
+        assert checked == ["b"]  # Only the direct start is checked, never a child job.
     finally:
         sup.stop()
 

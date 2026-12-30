@@ -35,7 +35,9 @@ Each target repository needs Agent Layer v1.14.3 or newer with:
 - The `playwright` skill active.
 - `mode = "yolo"` under `[approvals]` in `.agent-layer/config.toml`, followed by `al sync`.
 
-Starting a job checks these first and records no job if one is missing.
+Starting a job checks these first and records no job if one is missing. `stew-engine start` checks
+with your shell's environment, so give it the same `PATH`, `STEW_ENGINE_AGENT_LAYER_EXECUTABLE` and
+`STEW_ENGINE_CODING_*` values as the service.
 
 Dashboard reviews also need `node` on the service `PATH` for HTML reviews, and the `tailscale` CLI
 when the dashboard is opened from another device.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import threading
@@ -402,11 +403,26 @@ class Engine:
         job_id: UUID | None = None,
     ) -> StartResult:
         """Validate input and run local preflight before recording the job and `job_created`."""
-        job = self._new_job(job_id or uuid4(), workflow, raw_input, validate_start=True)
+        job = self.prepare_start(workflow, raw_input, job_id=job_id)
         self.store.create_jobs([job])
         return StartResult(
             job_id=job.job_id, workflow=job.workflow, group=job.group_name, title=job.title
         )
+
+    def prepare_start(
+        self,
+        workflow: str,
+        raw_input: BaseModel | dict[str, Any],
+        *,
+        job_id: UUID | None = None,
+    ) -> JobRecord:
+        """Run every `start` check and return the job without recording it."""
+        if job_id is not None:
+            # Report a retried submission as a duplicate even if the checkout has since changed.
+            with contextlib.suppress(JobNotFoundError):
+                self.store.get_job(job_id)
+                raise JobStateError(f"Job {job_id} already exists")
+        return self._new_job(job_id or uuid4(), workflow, raw_input, validate_start=True)
 
     def _new_job(
         self,

@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
-import math
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -208,18 +207,14 @@ def _job_info(runtime: Runtime[RunContext], node: str) -> _JobInfo:
 
 @contextlib.contextmanager
 def _agent_layer_lock(
-    workdir: Path,
-    check_stop: Callable[[], None],
-    *,
-    inspect: bool = False,
-    timeout: float = math.inf,
+    workdir: Path, check_stop: Callable[[], None], *, inspect: bool = False
 ) -> Iterator[None]:
     """Queue syncs here so jobs can stop before `al sync` starts its own wait."""
     config = primary_checkout(workdir) / ".agent-layer"
     with contextlib.ExitStack() as locks:
         # If locking fails, run `al` anyway: it uses the same files and reports any problem.
         with contextlib.suppress(OSError):
-            locks.enter_context(hold_flock(config, check_stop, shared=inspect, timeout=timeout))
+            locks.enter_context(hold_flock(config, check_stop, shared=inspect))
             if inspect:
                 # `al inspect` never waits. Exclude other writers such as `al dispatch`.
                 lock = hold_flock(
@@ -239,9 +234,7 @@ class AdmissionInfo(StartInfo):
     _agent_layer: AgentLayerClient = field(repr=False, compare=False)
 
     def agent_layer_inspect(self, workdir: Path) -> AgentLayerInspect:
-        with _agent_layer_lock(
-            workdir, lambda: None, inspect=True, timeout=_AGENT_LAYER_LOCK_SECONDS
-        ):
+        with _agent_layer_lock(workdir, lambda: None, inspect=True):
             return self._agent_layer.inspect_config(workdir)
 
     def dispatch_options(self, workdir: Path | None = None) -> DispatchOptions:

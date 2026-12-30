@@ -51,7 +51,12 @@ from castle_steward_engine import (
     retry,
     waits,
 )
-from castle_steward_engine.testing import FakeAgentLayer, FakeTurnContext, FakeTurnOutcome
+from castle_steward_engine.testing import (
+    FakeAgentLayer,
+    FakeTurnContext,
+    FakeTurnOutcome,
+    fake_options,
+)
 from tests._fake_gh_cli import gh_comment, gh_tcomment
 from tests.coding_fakes import (
     AGENTS_WITH_SKILLS,
@@ -81,6 +86,7 @@ from tests.coding_fakes import (
     reviewer_sessions,
     run_error,
     ship_fixture,
+    start_error,
 )
 from tests.conftest import commit as _commit
 from tests.conftest import fake_inspect
@@ -559,8 +565,17 @@ def test_ship_unpushed_branch_keeps_coder_session(
 def test_ship_open_pr_syncs_before_inspection_and_mirror_writes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repo, _, gh, inputs = ship_fixture(tmp_path, monkeypatch, 77, checks=_CI_OK)
+    repo, _, gh, inputs = ship_fixture(
+        tmp_path, monkeypatch, 77, checks=_CI_OK, config={"artifact_mirror_dir": "mirror"}
+    )
     al = fake_al(gh=gh)
+    sync = al.sync_if_unsynced
+
+    def _sync_adds_ignore_rule(path: Path) -> None:
+        (tmp_path / "repo-main/.git/info/exclude").write_text("/mirror/\n")
+        sync(path)
+
+    monkeypatch.setattr(al, "sync_if_unsynced", _sync_adds_ignore_rule)
     write_artifact, mirrored = coding_ship.atomic_write_text, []
 
     def _inspect_synced(path: Path) -> Any:
@@ -587,6 +602,26 @@ def test_ship_open_pr_syncs_before_inspection_and_mirror_writes(
         assert [c.role for c in al.calls] == ["orchestrator", "retrospective", "retrospective"]
         state = ShipState.model_validate(data)
         assert state.task_text is None and task_summary(state) == prompt_templates.SHIP_DEFAULT_TASK
+
+
+def test_ship_start_accepts_a_team_that_depends_on_quota(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Only Codex and Muse can review here, so the team works only if Claude codes.
+    _, _, gh, inputs = ship_fixture(
+        tmp_path, monkeypatch, 78, checks=_CI_OK, config={"allowed_skills": {"coder": None}}
+    )
+    agents = {n: AGENTS_WITH_SKILLS[n] for n in ("codex", "muse")}
+    agents["claude"] = AGENTS_WITHOUT_SKILLS["claude"]
+    quota = quota_snap(codex=(False, 2.0), claude=(False, 0.1))
+    al = fake_al(gh=gh, available_agents=agents, quota=quota)
+    with coding_engine(tmp_path, al) as eng:
+        discovery = al.discovery
+        al.discovery = fake_options({n: a for n, a in agents.items() if n != "muse"})
+        start_error(eng, "ship", inputs, "at least 2 distinct cross-family reviewers")
+        al.discovery = discovery
+        state = ShipState.model_validate(eng.run(eng.start("ship", inputs).job_id).state)
+        assert state.assignment is not None and state.assignment.coder.agent == "claude"
 
 
 @pytest.mark.parametrize(

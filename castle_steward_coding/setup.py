@@ -257,7 +257,7 @@ def step_resolve_code_setup(state: CodeState, job: StartInfo) -> CodeBaseStateUp
         routing.require_coding_team(
             policy=config.routing,
             available=available,
-            quota=quota,
+            quota=quota if isinstance(job, JobInfo) else None,
             require_coder_skills=config.allowed_skills.coder is not None,
             require_reviewer_skills=config.allowed_skills.reviewer is not None,
         )
@@ -277,16 +277,25 @@ def step_resolve_ship_setup(state: ShipState, job: StartInfo) -> ShipStateUpdate
         job.claim_target_path(checkout)
         job.sync_worktree_if_unsynced(checkout)
     config, available = _resolve_config(state, job)
+    if not isinstance(job, JobInfo):
+        _resolve_orchestrator(state, config, available, QuotaSnapshot())
+        routing.require_coding_team(
+            policy=config.routing,
+            available=available,
+            quota=None,
+            require_coder_skills=config.allowed_skills.coder is not None,
+            require_reviewer_skills=config.allowed_skills.reviewer is not None,
+            difficulties=(state.input.difficulty,),
+            needs_simplifier=False,
+        )
+        return {}
+    # The sync above can add the ignore rules, so this cannot be checked before the job runs.
     _require_ignored_mirror(checkout, config, job)
     head = git_ops.head_sha(checkout)
-    probed = None
-    if isinstance(job, JobInfo):
-        probed = github.probe_ship_pr(
-            checkout, expected_head=head, expected_pr=state.input.pr_number
-        )
-        if probed is not None:
-            head = probed.head
-    quota = _setup_quota(job, checkout)
+    probed = github.probe_ship_pr(checkout, expected_head=head, expected_pr=state.input.pr_number)
+    if probed is not None:
+        head = probed.head
+    quota = job.agent_quota(checkout)
     orchestrator = _resolve_orchestrator(state, config, available, quota)
     assignment = routing.assign_agents(
         difficulty=state.input.difficulty,

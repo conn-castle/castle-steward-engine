@@ -600,6 +600,8 @@ class Supervisor:
         force: bool = False,
     ) -> JobStatus:
         """Record a new job in `engine.db`, notify SSE, and spawn a detached runner."""
+        # Start checks can be slow, so run them before taking the lock that upgrades also need.
+        job = self.engine.prepare_start(workflow, dict(raw_input), job_id=job_id)
         with self._admission_lock:
             if self._admission_closed:
                 suffix = f" to v{self._draining_for}" if self._draining_for else ""
@@ -612,8 +614,8 @@ class Supervisor:
                     "accepting new jobs. Wait for open jobs to finish, or pass force=true to "
                     "submit on the current version."
                 )
-            started = self.engine.start(workflow, dict(raw_input), job_id=job_id)
-        return self._spawn_and_inspect(started.job_id)
+            self.store.create_jobs([job])
+        return self._spawn_and_inspect(job.job_id)
 
     def reply(
         self,
