@@ -1475,7 +1475,6 @@ def test_quota_warnings_follow_provider_state_across_steps_and_resume(tmp_path: 
 def test_structured_warnings_and_turn_errors(tmp_path: Path, checkout: str) -> None:
     from castle_steward_engine.errors import ErrorKind
     from castle_steward_engine.sdk.events import JobFailedEvent, JobWarningEvent, TurnCompletedEvent
-    from castle_steward_engine.sdk.providers import QuotaReading, QuotaSnapshot
 
     workdir = sign_in_dir = tmp_path
     if checkout != "none":
