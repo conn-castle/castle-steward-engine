@@ -120,8 +120,7 @@ def _refresh_pr(
 ) -> models.PullRequest:
     """Follow verified base updates and record readiness for the resulting commit."""
     cfg = state.require_config()
-    snapshots = (a.repair_readiness or a.readiness for a in reversed(pr.attempts))
-    prior = observed or next(filter(None, snapshots), None)
+    prior = next((a.readiness for a in reversed(pr.attempts) if a.readiness), None)
     seen_heads = {a.head_sha for a in pr.attempts if a.readiness is not None}
     head = pr.current.head_sha
     updates = pr.updates
@@ -141,7 +140,6 @@ def _refresh_pr(
                     pr.number,
                     expected_base=state.base_branch,
                     registering=head not in seen_heads,
-                    earlier=prior,
                 )
         else:
             observed = github.wait_for_readiness(
@@ -153,7 +151,6 @@ def _refresh_pr(
                 timeout_seconds=max(0, deadline - time.monotonic()),
                 check_stop=job.check_stop,
                 wait_for_registration=head not in seen_heads,
-                earlier=prior,
             )
         if (observed.pr_number, observed.url) != (pr.number, pr.url):
             raise github.BranchChangedError(
@@ -161,6 +158,7 @@ def _refresh_pr(
             )
         if prior:
             prior.require_same_pr(observed)
+            observed = observed.keep_review_requirement(prior)
         if observed.head_sha == head:
             if for_repair:
                 pr = pr.update_current(repair_readiness=observed)
@@ -209,13 +207,10 @@ def _step_confirm_pr_ready(state: ShipStateBase, job: JobInfo) -> ShipStateUpdat
     gated = state.require_readiness()
     with retry.scope(stop_check=job.check_stop):
         live = github.pr_readiness(
-            state.workdir,
-            gated.head_sha,
-            pr.number,
-            expected_base=state.base_branch,
-            earlier=gated,
+            state.workdir, gated.head_sha, pr.number, expected_base=state.base_branch
         )
         gated.require_same_pr(live)
+        live = live.keep_review_requirement(gated)
         if live.merged:
             return _merge_blocked(state, pr, live.reasons, recheck=True)
         comments = _fetch_pr_comments(state)
@@ -282,29 +277,19 @@ def _step_admin_merge(state: ShipStateBase, job: JobInfo) -> ShipStateUpdate:
         raise RuntimeError(
             f"No human confirmed an admin merge for the current state of PR #{pr.number}"
         )
-    admin = github.AdminMerge(latest=readiness)
     try:
         with retry.scope(timeout=60 + _MERGE_IN_PROGRESS_SECONDS):
-            outcome = _merge_past_lock(state, job, readiness, admin=admin)
+            outcome = _merge_past_lock(state, job, readiness, admin=True)
     except github.MergeRejected as exc:
-        reason, recheck = str(exc), True
-    else:
-        if isinstance(outcome, github.MergeResult):
-            return {"pr": pr.update_current(merge=outcome)}
-        reason = "Not merged: the PR changed, or GitHub was still processing an earlier merge."
-        recheck = False
-    # Even feedback or a rejection can coincide with an approval.
-    if admin.latest.head_sha == readiness.head_sha:
-        pr = pr.update_current(readiness=admin.latest)
-    return _merge_blocked(state, pr, (reason,), recheck=recheck)
+        return _merge_blocked(state, pr, (str(exc),), recheck=True)
+    if isinstance(outcome, github.MergeResult):
+        return {"pr": pr.update_current(merge=outcome)}
+    reason = "Not merged: the PR changed, or GitHub was still processing an earlier merge."
+    return _merge_blocked(state, pr, (reason,))
 
 
 def _merge_past_lock(
-    state: ShipStateBase,
-    job: JobInfo,
-    readiness: github.PrReadiness,
-    *,
-    admin: github.AdminMerge | None = None,
+    state: ShipStateBase, job: JobInfo, readiness: github.PrReadiness, *, admin: bool = False
 ) -> github.MergeOutcome | None:
     """Merge the exact head. Return None if GitHub's merge lock outlasts the wait."""
     # Every call rechecks the PR and its feedback before merging.

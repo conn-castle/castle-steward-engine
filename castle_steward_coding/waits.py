@@ -595,7 +595,7 @@ class _PrDecisionSpec:
 def _admin_merge_option(
     readiness: github.PrReadiness, open_req: Sequence[github.PrComment]
 ) -> waits.Option:
-    skipped = list(readiness.known_reasons)
+    skipped = list(readiness.reasons)
     if readiness.merge_state == "BEHIND":
         skipped.append(f"Branch is behind `{readiness.base_branch}`")
     if open_req:

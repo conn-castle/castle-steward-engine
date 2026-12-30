@@ -536,17 +536,13 @@ def test_admin_merge_skips_only_what_was_shown(
     failed = {**_CI_OK, "conclusion": "FAILURE", "workflowName": "CI", "startedAt": "1"}
     state = gh_pr_state(7, sha, mergeable="MERGEABLE", mergeStateStatus="BLOCKED")
     state |= {"viewerPermission": "ADMIN", "checks": [failed]}
-    required = {**state, "reviewDecision": "REVIEW_REQUIRED"}
-    gh = install_fake_gh(tmp_path / "gh", monkeypatch, required)
+    gh = install_fake_gh(
+        tmp_path / "gh", monkeypatch, {**state, "reviewDecision": "REVIEW_REQUIRED"}
+    )
     earlier = pr_readiness(repo, sha, 7)
     gh.write(state)
-    shown = pr_readiness(repo, sha, 7, earlier=earlier)
-    assert shown.known_reasons == earlier.reasons
-
-    def merge(admin: github.AdminMerge | None = None) -> MergeOutcome:
-        return _merge(repo, 7, sha, expected=shown, admin=admin or github.AdminMerge(latest=shown))
-
-    ready = {"mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED", "checks": []}
+    shown = pr_readiness(repo, sha, 7).keep_review_requirement(earlier)
+    merge = partial(_merge, repo, 7, sha, expected=shown, admin=True)
     review = {"reviewDecision": "CHANGES_REQUESTED", "checks": [_CI_OK]}
     changes: tuple[tuple[dict[str, Any], bool], ...] = (
         ({"mergeable": "CONFLICTING"}, False),
@@ -556,7 +552,6 @@ def test_admin_merge_skips_only_what_was_shown(
         ({"mergeStateStatus": "UNSTABLE", **review}, True),
         ({"reviewDecision": "CHANGES_REQUESTED"}, True),
         ({"reviewDecision": "APPROVED"}, True),
-        ({**ready, "on_view": {"on_view": required}}, True),  # Withdrawn during feedback lookup.
         ({"checks": [failed, failed]}, True),
         ({"checks": [{**failed, "workflowName": "Nightly"}]}, True),
         ({"checks": [{**failed, "startedAt": "2"}]}, True),
@@ -567,15 +562,8 @@ def test_admin_merge_skips_only_what_was_shown(
         assert isinstance(live, PrReadiness) and live.can_admin_merge is offered, change
     gh.write({**state, "viewerPermission": None})
     assert not pr_readiness(repo, sha, 7).can_admin_merge
-    # A ready PR merges normally. A later block needs a fresh confirmation.
-    gh.write({**state, **ready})
+    gh.write({**state, "mergeStateStatus": "CLEAN", "checks": []})
     assert isinstance(merge(), MergeResult) and not gh.read()["admin_merge"]
-    gh.write({**state, **ready, "merge_failure": [github._MERGE_IN_PROGRESS_MESSAGE, {}]})
-    admin = github.AdminMerge(latest=shown)
-    with pytest.raises(github.MergeInProgressError):
-        merge(admin)
-    gh.write(required)
-    assert isinstance(merge(admin), PrReadiness) and "merge_attempts" not in gh.read()
     gh.write(state)
 
     # A comment posted while the merge method is looked up stops the merge.
@@ -620,22 +608,6 @@ def test_check_registration_window(
     assert "Preview App" in caplog.text and "HTTP 403" in caplog.text
     gh.write(gh_pr_state(1, "sha", **silent))
     assert pr_readiness(tmp_path, "sha", 1, registering=True).pending
-
-    # A decision seen only during polling can establish or clear a requirement.
-    required = {"reviewDecision": "REVIEW_REQUIRED"}
-    gh.write(gh_pr_state(1, "sha", **blocked, **required))
-    prior = pr_readiness(tmp_path, "sha", 1)
-    settled = {"on_view": {**blocked, "reviewDecision": None}}
-    for earlier, first, kept in (
-        (None, required, True),
-        (prior, {"mergeStateStatus": "UNKNOWN"}, True),
-        (prior, {"reviewDecision": "APPROVED"}, False),
-        (prior, {"mergeStateStatus": "UNSTABLE"}, False),
-    ):
-        gh.write(gh_pr_state(1, "sha", **first, checks=[run], on_view=settled))
-        final = wait(poll_seconds=1, earlier=earlier)
-        assert not final.pending and final.reasons == ("PR #1 mergeStateStatus is BLOCKED",)
-        assert ("Review approval required" in final.known_reasons) is kept, first
 
 
 def test_retarget_stops_base_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
