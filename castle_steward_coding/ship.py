@@ -120,7 +120,8 @@ def _refresh_pr(
 ) -> models.PullRequest:
     """Follow verified base updates and record readiness for the resulting commit."""
     cfg = state.require_config()
-    prior = next((a.readiness for a in reversed(pr.attempts) if a.readiness), None)
+    snapshots = (a.repair_readiness or a.readiness for a in reversed(pr.attempts))
+    prior = next(filter(None, snapshots), None)
     seen_heads = {a.head_sha for a in pr.attempts if a.readiness is not None}
     head = pr.current.head_sha
     updates = pr.updates
