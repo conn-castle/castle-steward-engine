@@ -275,7 +275,10 @@ def _step_admin_merge(state: ShipStateBase, job: JobInfo) -> ShipStateUpdate:
         raise RuntimeError(
             f"No human confirmed an admin merge for the current state of PR #{pr.number}"
         )
-    retry_note = "Your confirmation won't be reused. To retry, choose **Admin merge** if offered."
+    retry_note = (
+        f"Your confirmation for `{git_ops.short_sha(readiness.head_sha)}` won't be reused. "
+        "To retry, choose **Admin merge** if offered."
+    )
     try:
         with retry.scope(timeout=60 + _MERGE_IN_PROGRESS_SECONDS):
             outcome = _merge_past_lock(state, job, readiness, admin=True)

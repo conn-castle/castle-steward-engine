@@ -1541,7 +1541,10 @@ def _admin_warning(wait: Any) -> str:
 
 @pytest.mark.parametrize(
     "case",
-    ["merged", "ready_later", "retargeted", "comment", "rejected", "review", "rerun", "lock"],
+    [
+        *("merged", "ready_later", "retargeted", "moved", "comment", "rejected"),
+        *("review", "failed", "rerun", "lock"),
+    ],
 )
 def test_admin_merge_covers_only_what_the_human_confirmed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
@@ -1550,7 +1553,11 @@ def test_admin_merge_covers_only_what_the_human_confirmed(
         tmp_path,
         monkeypatch,
         88,
-        config={"max_readiness_retries": 0, "max_auto_resolutions": 0},
+        config={
+            "max_readiness_retries": 0,
+            "max_auto_resolutions": 0,
+            "allow_unattended_merge": case != "failed",
+        },
         checks=_CI_OK,
         mergeable="MERGEABLE",
         mergeStateStatus="BLOCKED",
@@ -1560,12 +1567,13 @@ def test_admin_merge_covers_only_what_the_human_confirmed(
     approved = {"mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED"}
     gate = "request_human_approval" if case in ("comment", "rejected") else "merge"
     claim = "The prior admin approval authorizes bypassing the block."
-    final = "escalate" if gate == "merge" else "merge"
+    final = "escalate" if gate == "merge" and case != "failed" else "merge"
     al = fake_al(gh=gh, gates=[gate, ("merge", claim), (final, claim)])
     evidence = {
         "comment": "New or updated feedback: thread-903",
-        "rejected": "GitHub refused to merge PR #88: Repository rule violations found",
+        "rejected": "Could not merge PR #88: Repository rule violations found",
         "review": "No longer reported: Review approval required",
+        "failed": "Newly reported: check 'ci' concluded FAILURE",
         "rerun": "Checks changed or reran: ci",
         "lock": "could not confirm whether it finished",
     }.get(case, "")
@@ -1581,6 +1589,10 @@ def test_admin_merge_covers_only_what_the_human_confirmed(
             gh.update(review_threads=[gh_thread(gh_tcomment(903, "hold on"))])
         elif case == "review":
             gh.update(reviewDecision="")
+        elif case == "moved":
+            gh.update(headRefOid="b" * 40)
+        elif case == "failed":
+            gh.update(checks=_CI_FAIL)
         elif case == "rerun":
             gh.update(checks=[{**_CI_OK[0], "startedAt": "2"}])
         elif case == "lock":
@@ -1589,9 +1601,11 @@ def test_admin_merge_covers_only_what_the_human_confirmed(
         elif case == "rejected":
             gh.update(merge_failure=["Repository rule violations found", {}])
         reply_choice(eng, jid, card, "admin_merge")
-        if case == "retargeted":
+        if case in ("retargeted", "moved"):
             with pytest.raises(github.BranchChangedError):
                 eng.run(jid)
+            history = str(node_summaries(eng, jid).get("admin_merge"))
+            assert ("head commit is now `bbbbbbb" in history) is (case == "moved")
             return
         done = eng.run(jid)
         if case in ("merged", "ready_later"):
@@ -1611,17 +1625,19 @@ def test_admin_merge_covers_only_what_the_human_confirmed(
             reply_choice(eng, jid, card, "wait")
             card = expect_wait(eng.run(jid), "ask_ci_wait")
             texts.append(card.wait.context)
-            gh.update(checks=_CI_OK)
+            ready = case == "failed"  # The gate's approval matters again on a mergeable PR.
+            gh.update(checks=_CI_OK, **(approved if ready else {}))
             reply_choice(eng, jid, card, "wait")
-            card = expect_wait(eng.run(jid), "ask_pr_decision", escalation=True)
+            card = expect_wait(eng.run(jid), "ask_pr_decision", escalation=not ready)
             texts.append(card.wait.context)
             assert f"**Merge gate assessment:** {claim}" in str(card.wait)
         for text in texts:
             assert text and text.count(evidence) == text.count("won't be reused") == 1
             assert str(repo) not in text
         if gate == "merge":
-            reply_choice(eng, jid, card, "admin_merge")
-            assert eng.run(jid).phase == "completed" and gh.read()["admin_merge"]
+            assert claim in str(node_summaries(eng, jid)["merge_gate"][-1])
+            reply_choice(eng, jid, card, "merge" if ready else "admin_merge")
+            assert eng.run(jid).phase == "completed" and gh.read()["admin_merge"] is not ready
             return
         assert ("1 open review comment" in _admin_warning(card.wait)) is (case == "comment")
         # The failed admin merge must not count as the approval the gate asked for.

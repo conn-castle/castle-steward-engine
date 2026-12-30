@@ -562,9 +562,15 @@ class ShipStateBase(WorkflowState):
 
     def gate_reason(self, verdict: MergeGateDecision | None) -> str:
         """The gate's reason, which must not appear to renew a failed admin confirmation."""
-        if verdict is None or not self.failed_admin_merge():
+        last = self.latest_non_wait_pr_decision()
+        if verdict is None or last is None or not self.failed_admin_merge():
             return verdict.reason if verdict else ""
-        return "" if verdict.decision == "merge" else f"**Merge gate assessment:** {verdict.reason}"
+        still_blocked = not self.require_readiness().eligible and self.require_pr().covers_commit(
+            last.head_sha
+        )
+        if verdict.decision == "merge" and still_blocked:
+            return ""
+        return f"**Merge gate assessment:** {verdict.reason}"
 
     def prior_merge_approval(self, readiness: PrReadiness) -> PrDecisionRecord | None:
         """Return the latest MERGE approval on this target only if newer coder commits landed."""
