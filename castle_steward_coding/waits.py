@@ -54,7 +54,6 @@ def _question(prompt: str, *options: waits.Option) -> tuple[waits.Question]:
 
 _MERGE = _option(models.PrDecisionAction.MERGE, "Approve & merge PR")
 _STOP = _option(models.PrDecisionAction.STOP, "Stop workflow")
-_ADMIN_MERGE_LABEL = "Admin merge (bypass branch protection)"
 _RECHECK = _option(models.PrDecisionAction.WAIT, "Recheck PR status")
 _FIX = _option(
     models.PrDecisionAction.FIX, "Send back to the coding agent", waits.NotePolicy.OPTIONAL
@@ -471,14 +470,6 @@ def on_human_code_review(state: CodeState, reply: waits.CodeReviewReply) -> Code
     }
 
 
-def _failed_admin_merge(state: ShipStateBase, next_step: str) -> str | None:
-    merge = state.failed_admin_merge()
-    if merge is None:
-        return None
-    explanation = md.failed_admin_merge(merge.reasons, next_step)
-    return f"**Why the Engine could not complete your admin merge**\n\n{explanation}"
-
-
 def ask_ci_wait(state: ShipStateBase) -> waits.QuestionsWait:
     """Pause when readiness polling stops while PR checks are still pending."""
     pr = state.require_pr()
@@ -510,8 +501,7 @@ def ask_ci_wait(state: ShipStateBase) -> waits.QuestionsWait:
             tally = f" ({passed} passed, {failed} failed)"
     stopped = f"**Why it paused:** {status} {when_stopped}{tally}."
 
-    failed_admin = _failed_admin_merge(state, "Another admin merge needs a new confirmation.")
-    context_parts = [failed_admin, stopped] if failed_admin else [stopped]
+    context_parts = [md.admin_merge_notice(state.failed_admin_merge()), stopped]
     if readiness.blockers:
         context_parts.append(f"**Also blocking merge**\n{md.bullets(readiness.blockers)}")
     next_step = (
@@ -528,7 +518,7 @@ def ask_ci_wait(state: ShipStateBase) -> waits.QuestionsWait:
     )
     return waits.QuestionsWait(
         questions=_question("Should the Engine keep waiting for CI?", recheck, _FIX, _STOP),
-        context="\n\n".join(context_parts),
+        context="\n\n".join(filter(None, context_parts)),
         links=_pr_links(attempt),
         badge=waits.WaitBadge(
             label="CI Timeout" if timeout_s > 0 else "CI Pending",
@@ -615,7 +605,7 @@ def _admin_merge_option(
         skipped.append(f"{md.plural(len(open_req), 'open review comment')} without a reply")
     return waits.Option(
         id=models.PrDecisionAction.ADMIN_MERGE,
-        label=_ADMIN_MERGE_LABEL,
+        label="Admin merge (bypass branch protection)",
         note=waits.NotePolicy.NONE,
         confirm=(
             f"Merge PR #{readiness.pr_number} at `{git_ops.short_sha(readiness.head_sha)}` as a "
@@ -787,19 +777,9 @@ def ask_pr_decision(state: ShipStateBase, git: GitSummary) -> waits.QuestionsWai
     )
     prior_approval = state.prior_merge_approval(readiness)
     verdict = state.effective_verdict()
-    reason = verdict.reason.strip() if verdict else ""
-    if readiness.eligible:
-        next_step = f"To merge normally, choose **{_MERGE.label}**."
-    elif readiness.can_admin_merge:
-        next_step = f"To try again, choose **{_ADMIN_MERGE_LABEL}** and confirm the current status."
-    else:
-        next_step = "The Engine can't offer another admin merge for the PR's current status."
-    failed_admin = _failed_admin_merge(state, next_step)
-    if failed_admin and verdict:
-        # The gate may believe the confirmation still applies. Its approval isn't why a blocked
-        # PR paused, and anything else it says must read as its own view.
-        approved_blocked = cause is not None and verdict.decision == "merge"
-        reason = "" if approved_blocked else f"**Merge gate assessment:** {reason}"
+    failed_admin = state.failed_admin_merge()
+    notice = md.admin_merge_notice(failed_admin)
+    reason = md.gate_reason(verdict, failed_admin)
     if cause is not None:
         spec = _blocked_pr_decision(state, reason, readiness, cause, open_req)
     else:
@@ -824,7 +804,7 @@ def ask_pr_decision(state: ShipStateBase, git: GitSummary) -> waits.QuestionsWai
         questions=_question(spec.prompt, *spec.options),
         diff=full or delta,
         alternate_diff=delta if full else None,
-        context="\n\n".join(filter(None, (failed_admin, spec.context, behind_text, conflict_note))),
+        context="\n\n".join(filter(None, (notice, spec.context, behind_text, conflict_note))),
         links=_pr_links(attempt),
         badge=spec.badge,
         subject=_pr_subject(readiness),

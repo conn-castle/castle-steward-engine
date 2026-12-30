@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
 from pathlib import Path
 
 from pydantic import AnyHttpUrl, ValidationError
 
+from castle_steward_coding.github import MergeResult
+from castle_steward_coding.tools import MergeGateDecision
 from castle_steward_engine import waits
 
 
@@ -19,11 +21,20 @@ def bullets(items: Iterable[str]) -> str:
     return "\n".join("- " + "\n  ".join(item.splitlines()) for item in items)
 
 
-def failed_admin_merge(reasons: Sequence[str], next_step: str) -> str:
-    """Explain why an admin merge failed, what became of the confirmation, and what comes next."""
-    cause, *details = reasons
-    confirmation = f"Your confirmation covered only that attempt and won't be reused. {next_step}"
-    return "\n\n".join(filter(None, (cause, bullets(details), confirmation)))
+def gate_reason(verdict: MergeGateDecision | None, failed_admin: MergeResult | None) -> str:
+    """A gate recommendation cannot renew the human's admin confirmation."""
+    if not verdict or (failed_admin and verdict.decision == "merge"):
+        return ""
+    return f"**Merge gate assessment:** {verdict.reason}" if failed_admin else verdict.reason
+
+
+def admin_merge_notice(merge: MergeResult | None) -> str:
+    if not merge:
+        return ""
+    return (
+        f"{bullets(merge.reasons)}\n\nYour admin confirmation won't be reused. "
+        "To retry, review the current PR and confirm **Admin merge** again if offered."
+    )
 
 
 def http_link(url: str | None, label: str) -> waits.Link | None:

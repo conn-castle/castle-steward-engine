@@ -49,10 +49,6 @@ class BranchUpdateRejected(GitHubError):
 class MergeRejected(GitHubError):
     """GitHub refused to merge a PR that still met the requested conditions."""
 
-    def __init__(self, message: str, *, detail: str) -> None:
-        super().__init__(message)
-        self.detail = detail  # GitHub's reason, without the local command or checkout path
-
 
 class MergeInProgressError(GitHubError):
     """GitHub refused a merge because it is still processing an earlier one."""
@@ -140,35 +136,48 @@ class PrReadiness(BaseModel):
         return live.ready or (admin and live.can_admin_merge and unchanged)
 
     def changes_in(self, live: PrReadiness) -> tuple[str, ...]:
-        """Describe for a human how `live` differs from this snapshot."""
+        """Explain a stopped admin merge using the two snapshots from the attempt."""
         if live.head_sha != self.head_sha:
-            event = (
-                "It was merged at a different commit" if live.merged else "Its head commit is now"
-            )
+            event = "Merged at" if live.merged else "The head commit is now"
             return (
                 f"{event} `{git_ops.short_sha(live.head_sha)}` "
                 f"(you confirmed `{git_ops.short_sha(self.head_sha)}`).",
             )
-        checks = _check_changes(self.checks, live.checks)
-        # Merge state and changed checks get clearer lines below than their raw reasons.
-        states = {_merge_state_reason(r.pr_number, r.merge_state) for r in (self, live)}
-        covered = tuple(f"{kind} {name!r} " for name in checks for kind in ("check", "status"))
-        old, new = (
-            dict.fromkeys(x for x in r.reasons if x not in states and not x.startswith(covered))
-            for r in (self, live)
-        )
-        changes = [f"Newly listed blocker: {reason}" for reason in new if reason not in old]
-        changes += [
-            f"No longer listed as a blocker: {reason}" for reason in old if reason not in new
-        ]
-        if live.merge_state != self.merge_state:
+
+        changes = []
+        if self.merge_state != live.merge_state:
             before, after = (r.merge_state or "MISSING" for r in (self, live))
             changes.append(f"GitHub's merge state went from {before} to {after}.")
+
+        # Several runs can share a name. Show their results without URLs or timestamps.
+        checks = []
+        for name in dict.fromkeys(c.name for c in (*self.checks, *live.checks)):
+            old, new = ([c for c in r.checks if c.name == name] for r in (self, live))
+            if old == new:
+                continue
+            was, now = (
+                ", ".join(
+                    (c.detail or c.status) + ("" if c.required else " (optional)") for c in group
+                )
+                or "not reported"
+                for group in (old, new)
+            )
+            change = f"{was} → {now}" if was != now else f"new run, still {now}"
+            checks.append(f"`{name}` ({change})")
         if checks:
-            changes.append(f"Checks changed: {', '.join(checks.values())}")
-        return tuple(changes) or (
-            "GitHub's status differed, but not in a way the Engine can name.",
+            changes.append(f"Checks changed: {', '.join(checks)}")
+
+        # Avoid repeating check failures. Pending reasons can change even with identical runs.
+        old_reasons, new_reasons = (
+            set(r.blockers if checks else r.reasons)
+            - {_merge_state_reason(r.pr_number, r.merge_state)}
+            for r in (self, live)
         )
+        changes.extend(f"Newly listed blocker: {r}" for r in sorted(new_reasons - old_reasons))
+        changes.extend(
+            f"No longer listed as a blocker: {r}" for r in sorted(old_reasons - new_reasons)
+        )
+        return tuple(changes) or ("GitHub no longer reported the same merge conditions.",)
 
     @property
     def check_results(self) -> tuple[PrCheck, ...]:
@@ -189,26 +198,6 @@ class PrReadiness(BaseModel):
             raise BranchChangedError(
                 f"PR #{self.pr_number} repository or branches changed; review the new target"
             )
-
-
-def _merge_state_reason(pr_number: int, merge_state: str) -> str:
-    return f"PR #{pr_number} mergeStateStatus is {merge_state or 'MISSING'}"
-
-
-def _check_changes(before: Sequence[PrCheck], after: Sequence[PrCheck]) -> dict[str, str]:
-    """Describe, by name, checks whose result or run differs. Several can share a name."""
-    changes: dict[str, str] = {}
-    for name in dict.fromkeys(c.name for c in (*before, *after)):
-        old, new = ([c for c in checks if c.name == name] for checks in (before, after))
-        was, now = (
-            ", ".join((c.detail or c.status) + ("" if c.required else " (optional)") for c in group)
-            for group in (old, new)
-        )
-        if was != now:
-            changes[name] = f"`{name}` ({was or 'not reported'} → {now or 'not reported'})"
-        elif old != new:
-            changes[name] = f"`{name}` (new run, still {now})"
-    return changes
 
 
 class BaseUpdate(BaseModel):
@@ -664,6 +653,10 @@ def _collect_required_check_reasons(
         if parsed.name not in seen_names:
             checks.append(parsed.model_copy(update={"required": False}))
             seen_names.add(parsed.name)
+
+
+def _merge_state_reason(pr_number: int, merge_state: str) -> str:
+    return f"PR #{pr_number} mergeStateStatus is {merge_state or 'MISSING'}"
 
 
 def _collect_check_and_merge_blockers(
@@ -1278,11 +1271,10 @@ def merge_pr_exact_head(
             admin=admin and not live.ready,  # A ready PR has nothing to bypass.
         )
         if detail is not None:
-            message = f"gh pr merge #{pr} failed in {checkout}: {detail}"
-            rejection = (
-                MergeInProgressError(message)
-                if _MERGE_IN_PROGRESS_MESSAGE in detail
-                else MergeRejected(message, detail=detail)
+            error = MergeInProgressError if _MERGE_IN_PROGRESS_MESSAGE in detail else MergeRejected
+            # Admin refusals are shown to the human. Keep local diagnostics out of the card.
+            rejection = error(
+                detail if admin else f"gh pr merge #{pr} failed in {checkout}: {detail}"
             )
             # A concurrent change can explain the rejection. An unsuccessful lookup
             # leaves the rejection in effect, even if the lookup failed transiently.

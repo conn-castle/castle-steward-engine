@@ -325,7 +325,7 @@ def merge_gate(state: ShipStateBase, result: tools.MergeGateDecision) -> NodeSum
     context = md.merge_gate_context(state.require_pr().current.context_ref)
     return _summary(
         f"**{result.decision.replace('_', ' ')}**",
-        body=result.reason,
+        body=md.gate_reason(result, state.failed_admin_merge()) or None,
         links=(context,) if context else (),
     )
 
@@ -348,8 +348,16 @@ def resolve_pr_feedback(
     return _dispositions("PR comment dispositions", rows, changes, body=result.gate_response)
 
 
-def merge_exact_head(_state: ShipStateBase, update: dict[str, Any]) -> NodeSummary:
+def merge_exact_head(
+    _state: ShipStateBase, update: dict[str, Any], *, admin: bool = False
+) -> NodeSummary:
     merge: github.MergeResult = update["pr"].current.merge
+    if admin and merge.status != "merged":
+        return _summary(
+            "**Could not complete the admin merge**",
+            _sha(merge.head_sha),
+            body=md.admin_merge_notice(merge),
+        )
     status = {
         "merged": "Merged",
         "readiness_changed": "Readiness changed",
@@ -358,22 +366,6 @@ def merge_exact_head(_state: ShipStateBase, update: dict[str, Any]) -> NodeSumma
     merged_at = merge.merge_commit_sha
     sha = f"`merge {merged_at[:7]}`" if merged_at else _sha(merge.head_sha)
     return _summary(f"**{status}**", sha, **_reasons("Merge details", merge.reasons))
-
-
-def admin_merge(state: ShipStateBase, update: dict[str, Any]) -> NodeSummary:
-    merge: github.MergeResult = update["pr"].current.merge
-    if merge.status == "merged":
-        return merge_exact_head(state, update)
-    next_step = (
-        "The Engine needs a new decision from you."
-        if merge.status == "recheck_required"
-        else "The Engine is rechecking the PR and will ask again if it needs you."
-    )
-    return _summary(
-        "**Could not complete the admin merge**",
-        _sha(merge.head_sha),
-        body=md.failed_admin_merge(merge.reasons, next_step),
-    )
 
 
 def verify_merge(_state: ShipStateBase, update: dict[str, Any]) -> NodeSummary:
