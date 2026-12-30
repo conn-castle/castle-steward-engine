@@ -1549,7 +1549,8 @@ def _admin_warning(wait: Any) -> str:
         "rejected",
         "restated",
         "newly_required",
-        "interrupted",
+        "withdrawn",
+        "rejected_ready",
     ],
 )
 def test_admin_merge_covers_only_what_the_human_confirmed(
@@ -1568,17 +1569,19 @@ def test_admin_merge_covers_only_what_the_human_confirmed(
     )
     approved = {"mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED"}
     gate = "merge" if case in ("merged", "ready_later", "retargeted") else "request_human_approval"
-    al = fake_al(gh=gh, gates=[gate, "merge", "merge", "merge"])
+    al = fake_al(gh=gh, gates=[gate, *["merge"] * 4])
     with coding_job(tmp_path, "ship", inputs, al) as (eng, jid):
         card = expect_wait(eng.run(jid), "ask_pr_decision")
-        if case in ("restated", "newly_required", "interrupted"):
+        if case in ("restated", "newly_required", "withdrawn"):
             # The next snapshot shows only BLOCKED.
             gh.update(reviewDecision=None, review_threads=[gh_thread(gh_tcomment(903, "nit"))])
             reply_choice(eng, jid, card, "wait")
             card = expect_wait(eng.run(jid), "ask_pr_decision")
             gh.update(review_threads=[])
-            if case == "interrupted":  # A conflict during the merge replaces the requirement.
-                gh.update(flip_dirty_on_views=[gh.read()["views"] + 1])
+            if case == "withdrawn":  # Approved as new feedback arrives, then only BLOCKED again.
+                blocked = {"mergeStateStatus": "BLOCKED", "reviewDecision": None}
+                gh.update(review_threads=[gh_thread(gh_tcomment(904, "hold on"))])
+                gh.update(on_view={**approved, "on_view": blocked})
             else:
                 gh.update(reviewDecision="REVIEW_REQUIRED")
         warning = _admin_warning(card.wait)
@@ -1592,6 +1595,8 @@ def test_admin_merge_covers_only_what_the_human_confirmed(
             gh.update(review_threads=[gh_thread(gh_tcomment(903, "hold on"))])
         elif case == "rejected":
             gh.update(merge_failure=["Repository rule violations found", {}])
+        elif case == "rejected_ready":
+            gh.update(merge_failure=["Repository rule violations found", approved])
         reply_choice(eng, jid, card, "admin_merge")
         if case == "retargeted":
             with pytest.raises(github.BranchChangedError):
@@ -1605,10 +1610,20 @@ def test_admin_merge_covers_only_what_the_human_confirmed(
                     coding_ship._step_admin_merge(ShipState.model_validate(done.state), Mock())
             return
         card = expect_wait(done, "ask_pr_decision")
+        if case == "rejected_ready":  # The card shows the latest status, with nothing to bypass.
+            assert "rule violations" in str(card.wait) and not _admin_warning(card.wait)
+            return
         assert ("rule violations" in str(card.wait)) is (case == "rejected")
         assert ("merge_attempts" in gh.read()) is (case == "rejected")
-        assert ("Review approval required" in _admin_warning(card.wait)) is (case != "interrupted")
-        assert ("1 open review comment" in _admin_warning(card.wait)) is (case == "comment")
+        assert ("Review approval required" in _admin_warning(card.wait)) is (case != "withdrawn")
+        assert ("1 open review comment" in _admin_warning(card.wait)) is (
+            case in ("comment", "withdrawn")
+        )
+        if case == "withdrawn":  # The requirement is new to this second confirmation.
+            gh.update(reviewDecision="REVIEW_REQUIRED")
+            reply_choice(eng, jid, card, "admin_merge")
+            card = expect_wait(eng.run(jid), "ask_pr_decision")
+            assert "merge_attempts" not in gh.read()
         # The failed admin merge must not count as the approval the gate asked for.
         gh.update(**approved, review_threads=[])
         reply_choice(eng, jid, card, "wait")

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import subprocess
-from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,13 +15,13 @@ import pytest
 from castle_steward_coding import git_ops, github, github_client, worktree
 from castle_steward_coding.git_ops import GitError, is_ignored, run_git, verify_commit_lineage
 from castle_steward_coding.github import (
+    ExactHeadMerge,
     GitHubError,
     MergeMethodPreference,
     MergeOutcome,
     MergeResult,
     PrComment,
     PrReadiness,
-    exact_head_merge,
     fetch_pr_comments,
     post_pr_comment_reply,
     pr_readiness,
@@ -48,9 +47,9 @@ pytestmark = pytest.mark.usefixtures("isolate_git_env")
 _CI_OK = {"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}
 
 
-def _prepare(repo: Path, pr_number: int, sha: str, **kw: Any) -> Callable[[], MergeOutcome]:
-    return exact_head_merge(
-        repo,
+def _prepare(repo: Path, pr_number: int, sha: str, **kw: Any) -> ExactHeadMerge:
+    return ExactHeadMerge(
+        checkout=repo,
         expected=kw.pop("expected", None) or pr_readiness(repo, sha, pr_number),
         expected_comment_keys=kw.pop("expected_comment_keys", frozenset()),
         excluded_reply_ids=kw.pop("excluded_reply_ids", {}),
@@ -59,7 +58,7 @@ def _prepare(repo: Path, pr_number: int, sha: str, **kw: Any) -> Callable[[], Me
 
 
 def _merge(repo: Path, pr_number: int, sha: str, **kw: Any) -> MergeOutcome:
-    return _prepare(repo, pr_number, sha, **kw)()
+    return _prepare(repo, pr_number, sha, **kw).attempt()
 
 
 @pytest.mark.parametrize(
@@ -575,11 +574,11 @@ def test_admin_merge_skips_only_what_was_shown(
     ready = {**state, "mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED", "checks": []}
     withdrawn = {**state, "reviewDecision": "REVIEW_REQUIRED"}
     gh.write({**ready, "merge_failure": [github._MERGE_IN_PROGRESS_MESSAGE, {}]})
-    attempt = _prepare(repo, 7, sha, expected=remembered, admin=True)
+    waiting = _prepare(repo, 7, sha, expected=remembered, admin=True)
     with pytest.raises(github.MergeInProgressError):
-        attempt()
+        waiting.attempt()
     gh.write(withdrawn)
-    assert isinstance(attempt(), PrReadiness) and "merge_attempts" not in gh.read()
+    assert isinstance(waiting.attempt(), PrReadiness) and "merge_attempts" not in gh.read()
     gh.write(ready)
 
     def withdraw(*_: object, **__: object) -> tuple[PrComment, ...]:

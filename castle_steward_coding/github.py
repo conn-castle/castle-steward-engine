@@ -9,6 +9,8 @@ import hashlib
 import logging
 import time
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
@@ -1221,84 +1223,82 @@ def _require_local_head(checkout: Path, expected: PrReadiness) -> None:
         raise GitHubError(f"Local branch no longer matches PR #{expected.pr_number} at {head}")
 
 
-def _explain_rejection(
-    rejection: GitHubError, check_inputs: Callable[[], MergeOutcome | None]
-) -> MergeOutcome:
-    """Return a concurrent change that explains `rejection`, or raise it.
+@dataclass(slots=True, kw_only=True)
+class ExactHeadMerge:
+    """A merge of one confirmed snapshot that can be attempted repeatedly.
 
-    An unsuccessful lookup leaves the rejection in effect, even if it failed transiently.
+    `seen` is the latest snapshot read, however an attempt ends.
     """
-    try:
-        with retry.scope(max_attempts=1):
-            result = check_inputs()
-    except GitHubError as exc:
-        raise rejection from exc
-    if result is None:
-        raise rejection
-    return result
 
+    checkout: Path
+    expected: PrReadiness
+    expected_comment_keys: frozenset[tuple[str, str]]
+    excluded_reply_ids: Mapping[PrCommentKind, Collection[int]]
+    merge_method: MergeMethodPreference = "auto"
+    admin: bool = False
+    seen: PrReadiness = field(init=False)
 
-def exact_head_merge(
-    checkout: Path,
-    *,
-    expected: PrReadiness,
-    merge_method: MergeMethodPreference = "auto",
-    expected_comment_keys: frozenset[tuple[str, str]],
-    excluded_reply_ids: Mapping[PrCommentKind, Collection[int]],
-    admin: bool = False,
-) -> Callable[[], MergeOutcome]:
-    """Prepare a merge that can be attempted repeatedly.
+    def __post_init__(self) -> None:
+        self.seen = self.expected
 
-    Each attempt returns the merge, the blocking readiness snapshot, or changed feedback.
-    """
-    pr, head = expected.pr_number, expected.head_sha
-    seen = expected
+    def attempt(self) -> MergeOutcome:
+        """Return the merge, the blocking readiness snapshot, or changed feedback."""
+        # Look this up first, so new feedback cannot arrive unseen during the lookup.
+        method = _resolve_merge_method(self.checkout, self.merge_method)
+        if (result := self._check_inputs()) is not None:
+            return result
+        return retry.retry_external(
+            f"merge PR #{self.expected.pr_number}",
+            partial(self._merge, method),
+            reconcile=self._check_inputs,
+        )
 
-    def observe() -> MergeResult | PrReadiness:
-        nonlocal seen, admin
-        live = merge_readiness(checkout, expected)
+    def _observe(self) -> MergeResult | PrReadiness:
+        live = merge_readiness(self.checkout, self.expected)
         if isinstance(live, PrReadiness):
-            live = seen = live.keep_review_requirement(seen)
+            live = self.seen = live.keep_review_requirement(self.seen)
             # A ready PR has nothing to bypass, and any later block is new to the human.
-            admin = admin and not live.ready
+            self.admin = self.admin and not live.ready
         return live
 
-    def check_inputs() -> MergeOutcome | None:
-        live = observe()
+    def _check_inputs(self) -> MergeOutcome | None:
+        live = self._observe()
         if isinstance(live, MergeResult):
             return live
+        allowed = self.expected.allows_merge(live, admin=self.admin)
         # A merge and an automatic branch update both require unchanged feedback.
-        if live.eligible or expected.allows_merge(live, admin=admin):
-            comments = fetch_pr_comments(checkout, pr, excluded_reply_ids=excluded_reply_ids)
-            if not expected_comment_keys.issuperset(feedback_keys(comments)):
+        if live.eligible or allowed:
+            comments = fetch_pr_comments(
+                self.checkout, live.pr_number, excluded_reply_ids=self.excluded_reply_ids
+            )
+            if not self.expected_comment_keys.issuperset(feedback_keys(comments)):
                 return comments
-        return None if expected.allows_merge(live, admin=admin) else live
+        return None if allowed else live
 
-    # Look this up first, so new feedback cannot arrive unseen during the lookup.
-    resolved_method = _resolve_merge_method(checkout, merge_method)
-
-    def merge() -> MergeOutcome:
-        _require_local_head(checkout, expected)
+    def _merge(self, method: MergeMethod) -> MergeOutcome:
+        checkout, pr, head = self.checkout, self.expected.pr_number, self.expected.head_sha
+        _require_local_head(checkout, self.expected)
         # The head guard alone cannot detect a retarget during the feedback lookup.
-        live = observe()
-        if isinstance(live, MergeResult) or not expected.allows_merge(live, admin=admin):
+        live = self._observe()
+        if isinstance(live, MergeResult) or not self.expected.allows_merge(live, admin=self.admin):
             return live
         detail = github_client.merge_pr_once(
-            checkout, pr, method=resolved_method, head_sha=head, admin=admin
+            checkout, pr, method=method, head_sha=head, admin=self.admin
         )
         if detail is not None:
             error = MergeInProgressError if _MERGE_IN_PROGRESS_MESSAGE in detail else MergeRejected
             rejection = error(f"gh pr merge #{pr} failed in {checkout}: {detail}")
-            return _explain_rejection(rejection, check_inputs)
+            # A concurrent change can explain the rejection. An unsuccessful lookup
+            # leaves the rejection in effect, even if the lookup failed transiently.
+            try:
+                with retry.scope(max_attempts=1):
+                    result = self._check_inputs()
+            except GitHubError as exc:
+                raise rejection from exc
+            if result is not None:
+                return result
+            raise rejection
         return MergeResult(status="merged", pr_number=pr, head_sha=head)
-
-    def attempt() -> MergeOutcome:
-        # Changed feedback is never empty, so every outcome is truthy.
-        return check_inputs() or retry.retry_external(
-            f"merge PR #{pr}", merge, reconcile=check_inputs
-        )
-
-    return attempt
 
 
 def verify_pr_merged(checkout: Path, pr: int, head: str) -> tuple[MergeResult, DiffStats, int]:
