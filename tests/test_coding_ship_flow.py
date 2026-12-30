@@ -1541,7 +1541,16 @@ def _admin_warning(wait: Any) -> str:
 
 @pytest.mark.parametrize(
     "case",
-    ["merged", "ready_later", "retargeted", "comment", "rejected", "restated", "newly_required"],
+    [
+        "merged",
+        "ready_later",
+        "retargeted",
+        "comment",
+        "rejected",
+        "restated",
+        "newly_required",
+        "interrupted",
+    ],
 )
 def test_admin_merge_covers_only_what_the_human_confirmed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
@@ -1562,11 +1571,16 @@ def test_admin_merge_covers_only_what_the_human_confirmed(
     al = fake_al(gh=gh, gates=[gate, "merge", "merge", "merge"])
     with coding_job(tmp_path, "ship", inputs, al) as (eng, jid):
         card = expect_wait(eng.run(jid), "ask_pr_decision")
-        if case in ("restated", "newly_required"):  # The next snapshot shows only BLOCKED.
+        if case in ("restated", "newly_required", "interrupted"):
+            # The next snapshot shows only BLOCKED.
             gh.update(reviewDecision=None, review_threads=[gh_thread(gh_tcomment(903, "nit"))])
             reply_choice(eng, jid, card, "wait")
             card = expect_wait(eng.run(jid), "ask_pr_decision")
-            gh.update(reviewDecision="REVIEW_REQUIRED", review_threads=[])
+            gh.update(review_threads=[])
+            if case == "interrupted":  # A conflict during the merge replaces the requirement.
+                gh.update(flip_dirty_on_views=[gh.read()["views"] + 1])
+            else:
+                gh.update(reviewDecision="REVIEW_REQUIRED")
         warning = _admin_warning(card.wait)
         assert "PR #88" in warning and head[:12] in warning
         assert ("Review approval required" in warning) is (case != "newly_required")
@@ -1593,6 +1607,7 @@ def test_admin_merge_covers_only_what_the_human_confirmed(
         card = expect_wait(done, "ask_pr_decision")
         assert ("rule violations" in str(card.wait)) is (case == "rejected")
         assert ("merge_attempts" in gh.read()) is (case == "rejected")
+        assert ("Review approval required" in _admin_warning(card.wait)) is (case != "interrupted")
         assert ("1 open review comment" in _admin_warning(card.wait)) is (case == "comment")
         # The failed admin merge must not count as the approval the gate asked for.
         gh.update(**approved, review_threads=[])

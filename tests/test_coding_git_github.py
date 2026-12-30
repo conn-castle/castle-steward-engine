@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,8 +22,8 @@ from castle_steward_coding.github import (
     MergeResult,
     PrComment,
     PrReadiness,
+    exact_head_merge,
     fetch_pr_comments,
-    merge_pr_exact_head,
     post_pr_comment_reply,
     pr_readiness,
     verify_shipped_pr,
@@ -47,14 +48,18 @@ pytestmark = pytest.mark.usefixtures("isolate_git_env")
 _CI_OK = {"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}
 
 
-def _merge(repo: Path, pr_number: int, sha: str, **kw: Any) -> MergeOutcome:
-    return merge_pr_exact_head(
+def _prepare(repo: Path, pr_number: int, sha: str, **kw: Any) -> Callable[[], MergeOutcome]:
+    return exact_head_merge(
         repo,
         expected=kw.pop("expected", None) or pr_readiness(repo, sha, pr_number),
         expected_comment_keys=kw.pop("expected_comment_keys", frozenset()),
         excluded_reply_ids=kw.pop("excluded_reply_ids", {}),
         **kw,
     )
+
+
+def _merge(repo: Path, pr_number: int, sha: str, **kw: Any) -> MergeOutcome:
+    return _prepare(repo, pr_number, sha, **kw)()
 
 
 @pytest.mark.parametrize(
@@ -544,10 +549,6 @@ def test_admin_merge_skips_only_what_was_shown(
     assert remembered.known_reasons == earlier.reasons
     assert remembered.allows_merge(earlier, admin=True)
     assert not shown.allows_merge(earlier, admin=True)
-    for replaced in ({"reviewDecision": "APPROVED"}, {"mergeStateStatus": "UNSTABLE"}):
-        gh.write({**state, **replaced})
-        later = pr_readiness(repo, sha, 7)
-        assert later.keep_review_requirement(earlier) == later
     merge = partial(_merge, repo, 7, sha, expected=remembered, admin=True)
     review = {"reviewDecision": "CHANGES_REQUESTED", "checks": [_CI_OK]}
     changes: tuple[tuple[dict[str, Any], bool], ...] = (
@@ -569,6 +570,25 @@ def test_admin_merge_skips_only_what_was_shown(
     assert not pr_readiness(repo, sha, 7).can_admin_merge
     gh.write({**state, "mergeStateStatus": "CLEAN", "checks": []})
     assert isinstance(merge(), MergeResult) and not gh.read()["admin_merge"]
+
+    # Once the PR is seen ready, a withdrawn approval is new, even during a merge-lock wait.
+    ready = {**state, "mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED", "checks": []}
+    withdrawn = {**state, "reviewDecision": "REVIEW_REQUIRED"}
+    gh.write({**ready, "merge_failure": [github._MERGE_IN_PROGRESS_MESSAGE, {}]})
+    attempt = _prepare(repo, 7, sha, expected=remembered, admin=True)
+    with pytest.raises(github.MergeInProgressError):
+        attempt()
+    gh.write(withdrawn)
+    assert isinstance(attempt(), PrReadiness) and "merge_attempts" not in gh.read()
+    gh.write(ready)
+
+    def withdraw(*_: object, **__: object) -> tuple[PrComment, ...]:
+        gh.write(withdrawn)
+        return ()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(github, "fetch_pr_comments", withdraw)
+        assert isinstance(merge(), PrReadiness) and "merge_attempts" not in gh.read()
     gh.write(state)
 
     # A comment posted while the merge method is looked up stops the merge.
@@ -578,6 +598,27 @@ def test_admin_merge_skips_only_what_was_shown(
 
     monkeypatch.setattr(github, "_resolve_merge_method", lookup)
     assert isinstance(merge(), tuple) and "merge_attempts" not in gh.read()
+
+
+def test_polling_carries_a_review_requirement_until_it_is_replaced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    required = {"reviewDecision": "REVIEW_REQUIRED"}
+    settled = gh_pr_state(1, "sha", mergeStateStatus="BLOCKED", checks=[_CI_OK])
+    gh = install_fake_gh(tmp_path / "gh", monkeypatch, {**settled, **required})
+    prior = pr_readiness(tmp_path, "sha", 1)
+    monkeypatch.setattr(retry, "interruptible_sleep", lambda *_: gh.write(settled))
+    wait = partial(wait_for_readiness, tmp_path, head="sha", poll_seconds=1, timeout_seconds=60)
+    for earlier, first_poll, kept in (
+        (None, required, True),
+        (prior, {"mergeStateStatus": "UNKNOWN"}, True),
+        (prior, {"reviewDecision": "APPROVED"}, False),
+        (prior, {"mergeStateStatus": "UNSTABLE"}, False),
+    ):
+        gh.write({**settled, **first_poll, "checks": [{"name": "ci", "status": "IN_PROGRESS"}]})
+        final = wait(earlier=earlier)
+        assert not final.pending and final.reasons == ("PR #1 mergeStateStatus is BLOCKED",)
+        assert ("Review approval required" in final.known_reasons) is kept, first_poll
 
 
 def test_check_registration_window(
