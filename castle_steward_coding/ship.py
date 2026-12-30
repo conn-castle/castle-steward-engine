@@ -597,11 +597,17 @@ def _on_pr_resolution(state: ShipStateBase, resp: tools.PrResolutionSubmission) 
 def _pr_review_delta(
     state: ShipStateBase, pr_base: str | None, head: str
 ) -> tuple[waits.CommitDiff | None, bool]:
-    """Compare against the reviewed code with the same upstream changes as the PR."""
-    if not isinstance(state, CodeAndShipState) or not state.human_code_reviews:
-        return None, False
-    base = state.human_code_reviews[-1].head_sha
-    if base == head:
+    """Compare against the last human review, or where a standalone `ship` job started.
+
+    The baseline includes the same upstream changes as the PR, so only branch work shows.
+    """
+    if isinstance(state, CodeAndShipState):
+        label = "Since Last Review"
+        base = state.human_code_reviews[-1].head_sha if state.human_code_reviews else None
+    else:
+        label = "Since Ship Start"
+        base = state.revisions[0].base_sha if state.revisions else None
+    if base is None or base == head:
         return None, False
     repo = state.workdir
     parents = None
@@ -617,7 +623,7 @@ def _pr_review_delta(
     if before == after:
         return None, False
     return waits.CommitDiff(
-        repo=repo, base=base, head=head, base_parents=parents, label="Since Last Review"
+        repo=repo, base=base, head=head, base_parents=parents, label=label
     ), conflicts
 
 

@@ -797,28 +797,34 @@ def test_pr_decision_after_base_merge(tmp_path: Path, monkeypatch: pytest.Monkey
         (merged, approved_sha, new_head, ["pr2.txt"]),
         (merged, earlier, auto_merge_sha, ["pr1.txt"]),
         (merged, earlier, new_head, ["pr1.txt", "pr2.txt"]),
+        (merged, new_head, new_head, []),
     ):
         review = HumanCodeReview(head_sha=reviewed, reply=waits.CodeReviewReply(approved=True))
+        shipped = shipped.update_current(
+            head_sha=head, readiness=snap.model_copy(update={"head_sha": head})
+        )
         card = ship.ask_pr_decision(
             CodeAndShipState(
                 input=CodeInput(checkout=repo, task="Fix"),
                 revisions=(CodeRevision(base_sha=earlier, head_sha=approved_sha),),
                 human_code_reviews=(review,),
-                pr=shipped.update_current(
-                    head_sha=head, readiness=snap.model_copy(update={"head_sha": head})
-                ),
+                pr=shipped,
             )
         )
         assert card.diff == waits.CommitDiff(
             repo=repo, base=m2, head=head, merge_base=True, review_base=earlier, label="Full Diff"
         )
-        inc = card.alternate_diff
-        if expected:
-            assert inc and inc.head == head
-            assert _git(repo, "diff", "--name-only", inc.base, inc.head).splitlines() == expected
-            assert "conflict markers" not in (card.context or "")
-        else:
-            assert inc is None
+        started = (CodeRevision(base_sha=reviewed, head_sha=reviewed),)
+        ship_card = _ask(repo, shipped, revisions=started)
+        assert ship_card.diff and ship_card.diff.label == "Full Diff"
+        for wait, label in ((card, "Since Last Review"), (ship_card, "Since Ship Start")):
+            inc = wait.alternate_diff
+            if expected:
+                assert inc and (inc.head, inc.label) == (head, label)
+                names = _git(repo, "diff", "--name-only", inc.base, inc.head).splitlines()
+                assert names == expected and "conflict markers" not in (wait.context or "")
+            else:
+                assert inc is None
     delta = _ask(repo, merged, pr_decisions=prior)
     assert delta.context and "1 new commit landed since approval." in delta.context
     assert "changed" not in delta.context
@@ -852,6 +858,10 @@ def test_pr_decision_after_base_merge(tmp_path: Path, monkeypatch: pytest.Monkey
         repo=repo, base=auto_merge_sha, head=new_head, label="Since Last Review"
     )
     assert card.meta == ("feat/delta-test → missing", new_head[:12])
+    ship_card = _ask(repo, job.require_pr(), revisions=job.revisions)
+    assert ship_card.diff == card.diff.model_copy(update={"label": "Since Ship Start"})
+    assert ship_card.alternate_diff is None
+    assert _ask(repo, job.require_pr()).diff is None
 
 
 def test_review_delta_reopens_resolved_conflict_after_gc(tmp_path: Path) -> None:
@@ -873,7 +883,11 @@ def test_review_delta_reopens_resolved_conflict_after_gc(tmp_path: Path) -> None
         )
     )
     inc = card.alternate_diff
-    assert inc and inc.head == head and "conflict markers" in (card.context or "")
+    assert inc and inc.head == head
+    assert "Since Last Review may show conflict markers" in (card.context or "")
+    ship_card = _ask(repo, pr, revisions=(CodeRevision(base_sha=reviewed, head_sha=reviewed),))
+    assert ship_card.alternate_diff == inc.model_copy(update={"label": "Since Ship Start"})
+    assert "Since Ship Start may show conflict markers" in (ship_card.context or "")
     assert "<<<<<<<" in _git(repo, "show", f"{inc.base}:README.md")
     _git(repo, "prune", "--expire=now")
     assert git_ops.local_commit(repo, inc.base) is None
