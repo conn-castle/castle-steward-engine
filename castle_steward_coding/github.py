@@ -40,6 +40,7 @@ _IDLE_PENDING_STATUS_SECONDS = 60.0
 # Approved exception to the no-text-matching convention: GitHub reports its merge lock only in
 # this message, with no HTTP status or distinct error code.
 _MERGE_IN_PROGRESS_MESSAGE = "Merge already in progress"
+_REVIEW_REQUIRED = "Review approval required"
 
 
 class BranchUpdateRejected(GitHubError):
@@ -120,11 +121,24 @@ class PrReadiness(BaseModel):
     checks: tuple[PrCheck, ...] = ()
     blockers: tuple[str, ...] = ()
     merge_state: str = ""
+    review_decision: str = ""
     can_admin_merge: bool = False  # Blocked, but the viewer may override it as an admin
 
     @property
     def eligible(self) -> bool:
         return self.ready or self.needs_update
+
+    def keep_review_requirement(self, earlier: PrReadiness) -> PrReadiness:
+        """List a requirement GitHub reported in `earlier` but omits here without clearing it."""
+        if (
+            _REVIEW_REQUIRED not in earlier.blockers
+            or (self.head_sha, self.target) != (earlier.head_sha, earlier.target)
+            or self.merge_state not in ("BLOCKED", "UNKNOWN")
+            or self.review_decision
+        ):
+            return self
+        reasons, blockers = ((_REVIEW_REQUIRED, *r) for r in (self.reasons, self.blockers))
+        return self.model_copy(update={"reasons": reasons, "blockers": blockers})
 
     def allows_merge(self, live: PrReadiness, *, admin: bool) -> bool:
         """An admin merge may bypass only the blockers and check runs this snapshot shows."""
@@ -674,7 +688,7 @@ def _eval_readiness(
     if pr.reviewDecision == "CHANGES_REQUESTED":
         blockers.append("Changes requested by reviewers")
     elif pr.reviewDecision == "REVIEW_REQUIRED":
-        blockers.append("Review approval required")
+        blockers.append(_REVIEW_REQUIRED)
     if pr.mergeable == "CONFLICTING":
         blockers.append("Merge conflicts must be resolved")
     elif pr.mergeable == "UNKNOWN":
@@ -712,6 +726,7 @@ def _eval_readiness(
         checks=tuple(checks),
         blockers=tuple(blockers),
         merge_state=merge_state,
+        review_decision=pr.reviewDecision or "",
     )
 
 
@@ -1146,7 +1161,7 @@ def merge_readiness(checkout: Path, expected: PrReadiness) -> MergeResult | PrRe
     """Recognize a merge that already succeeded, including after a lost response."""
     pr, head = expected.pr_number, expected.head_sha
     view = github_client.view_pr(checkout, pr)
-    live = _eval_pr_readiness(checkout, view, head)
+    live = _eval_pr_readiness(checkout, view, head).keep_review_requirement(expected)
     expected.require_same_pr(live)
     if live.merged and live.head_sha == head:
         return MergeResult(

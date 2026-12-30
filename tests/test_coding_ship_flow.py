@@ -1588,7 +1588,7 @@ def test_admin_merge_covers_only_what_the_human_confirmed(
         elif case == "comment":
             gh.update(review_threads=[gh_thread(gh_tcomment(903, "hold on"))])
         elif case == "review":
-            gh.update(reviewDecision="")
+            gh.update(reviewDecision="APPROVED")
         elif case == "moved":
             gh.update(headRefOid="b" * 40)
         elif case == "failed":
@@ -1645,6 +1645,43 @@ def test_admin_merge_covers_only_what_the_human_confirmed(
         gh.update(**approved, review_threads=[])
         reply_choice(eng, jid, card, "wait")
         expect_wait(eng.run(jid), "ask_pr_decision", escalation=False)
+
+
+@pytest.mark.parametrize("case", ["restated", "new", "replaced"])
+def test_admin_merge_covers_a_restated_review_requirement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    _, _, gh, inputs = ship_fixture(
+        tmp_path,
+        monkeypatch,
+        88,
+        config={"max_readiness_retries": 0, "max_auto_resolutions": 0},
+        checks=_CI_OK,
+        mergeable="MERGEABLE",
+        mergeStateStatus="BLOCKED",
+        reviewDecision="CHANGES_REQUESTED" if case == "new" else "REVIEW_REQUIRED",
+        viewerPermission="ADMIN",
+    )
+    gates = ["request_human_approval", "merge", "merge"]
+    al = fake_al(gh=gh, gates=gates, submit_pr_resolution={"responses": []})
+    with coding_job(tmp_path, "ship", inputs, al) as (eng, jid):
+        card = expect_wait(eng.run(jid), "ask_pr_decision")
+        if case == "replaced":  # Sending the PR back saves an approval before the next snapshot.
+            gh.update(on_view={"reviewDecision": "APPROVED", "on_view": {"reviewDecision": None}})
+        else:
+            gh.update(reviewDecision=None, review_threads=[gh_thread(gh_tcomment(903, "nit"))])
+        reply_choice(eng, jid, card, "fix" if case == "replaced" else "wait")
+        card = expect_wait(eng.run(jid), "ask_pr_decision")
+        assert ("Review approval required" in _admin_warning(card.wait)) is (case == "restated")
+        gh.update(reviewDecision="REVIEW_REQUIRED", review_threads=[])
+        reply_choice(eng, jid, card, "admin_merge")
+        done = eng.run(jid)
+        if case == "restated":
+            assert done.phase == "completed" and gh.read()["admin_merge"]
+        else:
+            context = expect_wait(done, "ask_pr_decision").wait.context or ""
+            assert "Newly reported: Review approval required" in context
+            assert "merge_attempts" not in gh.read()
 
 
 @pytest.mark.parametrize(

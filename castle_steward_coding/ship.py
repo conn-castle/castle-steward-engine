@@ -121,7 +121,8 @@ def _refresh_pr(
 ) -> models.PullRequest:
     """Follow verified base updates and record readiness for the resulting commit."""
     cfg = state.require_config()
-    prior = next((a.readiness for a in reversed(pr.attempts) if a.readiness), None)
+    snapshots = (a.repair_readiness or a.readiness for a in reversed(pr.attempts))
+    prior = next(filter(None, snapshots), None)
     seen_heads = {a.head_sha for a in pr.attempts if a.readiness is not None}
     head = pr.current.head_sha
     updates = pr.updates
@@ -159,6 +160,7 @@ def _refresh_pr(
             )
         if prior:
             prior.require_same_pr(observed)
+            observed = observed.keep_review_requirement(prior)
         if observed.head_sha == head:
             if for_repair:
                 pr = pr.update_current(repair_readiness=observed)
@@ -210,6 +212,7 @@ def _step_confirm_pr_ready(state: ShipStateBase, job: JobInfo) -> ShipStateUpdat
             state.workdir, gated.head_sha, pr.number, expected_base=state.base_branch
         )
         gated.require_same_pr(live)
+        live = live.keep_review_requirement(gated)
         if live.merged:
             return _merge_blocked(state, pr, live.reasons, recheck=True)
         comments = _fetch_pr_comments(state)
