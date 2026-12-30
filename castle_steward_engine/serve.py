@@ -58,6 +58,7 @@ from castle_steward_engine.errors import (
     ReviewRequestError,
     ReviewUnavailableError,
     StaleWaitError,
+    StartRejectedError,
     UnknownWaitError,
     WorkflowNotFoundError,
 )
@@ -813,6 +814,7 @@ def create_app(
         exception_handlers={
             HTTPException: _http_exception_handler,
             InvalidDeviceError: _json_error_handler(422),
+            StartRejectedError: _json_error_handler(422),
             ReviewRequestError: _json_error_handler(400),
             JobNotFoundError: _json_error_handler(404),
             WorkflowNotFoundError: _json_error_handler(404),

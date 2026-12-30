@@ -35,6 +35,8 @@ Each target repository needs Agent Layer v1.14.3 or newer with:
 - The `playwright` skill active.
 - `mode = "yolo"` under `[approvals]` in `.agent-layer/config.toml`, followed by `al sync`.
 
+Starting a job checks these first and records no job if one is missing.
+
 Dashboard reviews also need `node` on the service `PATH` for HTML reviews, and the `tailscale` CLI
 when the dashboard is opened from another device.
 

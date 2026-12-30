@@ -27,6 +27,7 @@ from castle_steward_engine import (
     load_workflow,
 )
 from castle_steward_engine.testing import FakeAgentLayer, FakeTurnContext, fake_options
+from tests.coding_fakes import start_error
 from tests.conftest import commit as _commit
 from tests.conftest import fake_inspect, priced_agent
 from tests.conftest import init_repo as _init_repo
@@ -128,11 +129,8 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
         raise AgentLayerError("al inspect failed")
 
     failed = FakeAgentLayer(workflows, handler, inspect=fail_inspect)
-    with (
-        Engine(state_dir=tmp_path / "inspect", agent_layer=failed, workflows=workflows) as eng,
-        pytest.raises(AgentLayerError, match="al inspect failed"),
-    ):
-        eng.run(eng.start("single-agent-code", job_in).job_id)
+    with Engine(state_dir=tmp_path / "inspect", agent_layer=failed, workflows=workflows) as eng:
+        start_error(eng, "single-agent-code", job_in, "al inspect failed")
     assert not failed.calls
 
     monkeypatch.setenv("STEW_ENGINE_CODING_ALLOWED_SKILLS", '{"orchestrator":null,"coder":["s1"]}')
@@ -140,11 +138,8 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
     al_no = FakeAgentLayer(
         workflows, handler, inspect=fake_inspect("s1"), available_agents=codex_no_sk
     )
-    with (
-        Engine(state_dir=tmp_path / "no-sk", agent_layer=al_no, workflows=workflows) as eng,
-        pytest.raises(ValueError, match=r"session_skills.*agent-layer"),
-    ):
-        eng.run(eng.start("single-agent-code", job_in).job_id)
+    with Engine(state_dir=tmp_path / "no-sk", agent_layer=al_no, workflows=workflows) as eng:
+        start_error(eng, "single-agent-code", job_in, r"session_skills.*agent-layer")
     assert al_no.calls == []
     al_sk = FakeAgentLayer(
         workflows, handler, inspect=fake_inspect("s1"), available_agents=_CODEX_ONLY

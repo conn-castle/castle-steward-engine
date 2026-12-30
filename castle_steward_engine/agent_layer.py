@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import signal
 import subprocess
 import threading
@@ -37,6 +38,9 @@ from castle_steward_engine.workflow import (
 
 DEFAULT_AGENT_LAYER_EXECUTABLE = "al"
 DEFAULT_DISPATCH_MAX_DEPTH = 2
+# First version whose `al dispatch options` accepts `--no-live-models`.
+MIN_AGENT_LAYER_VERSION: Final[tuple[int, int, int]] = (1, 14, 3)
+_DEV_VERSION = "dev"  # Printed by source builds, which have no version number to compare.
 EXIT_RESERVATION_EXPIRED = 81
 EXIT_RESERVATION_ALREADY_STARTED = 82
 EXIT_RESERVATION_CANCELLED = 83
@@ -380,8 +384,28 @@ class AgentLayer:
     def sync_if_unsynced(self, workdir: Path) -> None:
         self._run(["sync", "--if-unsynced"], workdir=workdir)
 
+    def _require_min_version(self, workdir: Path | None) -> None:
+        """Check the version `al` runs in `workdir`, which the repository can pin."""
+        checkout = workdir or Path.cwd()
+        reported = self._run(["--version"], workdir=workdir).stdout.strip()
+        if reported == _DEV_VERSION:
+            return
+        match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", reported)
+        if match is None:
+            raise AgentLayerError(
+                f"`{self._executable} --version` in {checkout} printed {reported!r}, "
+                "which is not a version number."
+            )
+        if tuple(map(int, match.groups())) < MIN_AGENT_LAYER_VERSION:
+            required = ".".join(map(str, MIN_AGENT_LAYER_VERSION))
+            raise AgentLayerError(
+                f"{checkout} uses Agent Layer v{reported.removeprefix('v')}, but v{required} or "
+                "newer is required. Run `al upgrade` in the repository's main checkout."
+            )
+
     def inspect_config(self, workdir: Path) -> AgentLayerInspect:
-        hint = f"Check Agent Layer configuration in {workdir} and upgrade Agent Layer if needed."
+        self._require_min_version(workdir)
+        hint = f"Check Agent Layer configuration in {workdir}."
         try:
             proc = self._run(["inspect", "--json"], workdir=workdir)
         except AgentLayerError as exc:
@@ -399,17 +423,8 @@ class AgentLayer:
             ) from exc
 
     def options(self, workdir: Path | None = None) -> DispatchOptions:
-        try:
-            proc = self._run(["dispatch", "options", "--no-live-models"], workdir=workdir)
-        except AgentLayerError as exc:
-            if exc.returncode is None:
-                raise
-            raise AgentLayerError(
-                f"{exc} If this repository pins Agent Layer below v1.14.3, run `al upgrade`.",
-                returncode=exc.returncode,
-                stdout=exc.stdout,
-                stderr=exc.stderr,
-            ) from exc
+        self._require_min_version(workdir)
+        proc = self._run(["dispatch", "options", "--no-live-models"], workdir=workdir)
         try:
             return DispatchOptions.model_validate_json(proc.stdout, strict=True, extra="ignore")
         except ValidationError as exc:

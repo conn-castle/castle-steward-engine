@@ -61,7 +61,7 @@ def dispatch(monkeypatch: pytest.MonkeyPatch) -> Iterator[Dispatch]:
         return calls
 
     def respond(cmd: list[str], *, wait: bool) -> subprocess.CompletedProcess[str]:
-        assert (cmd[3] == "wait") is wait, cmd
+        assert (cmd[3:4] == ["wait"]) is wait, cmd
         calls.append(cmd)
         rc, payload = pending.pop(0)
         stdout = payload if isinstance(payload, str) else json.dumps(payload)
@@ -115,10 +115,13 @@ def test_dispatch_options(tmp_path: Path, dispatch: Dispatch) -> None:
         dict(**available, agent="muse", pricing=dict(kind="unavailable", reason="  No rates  ")),
         dict(**available, agent="minimal"),
     ]
-    calls = dispatch((0, {"agents": agents}))
+    calls = dispatch((0, "v1.14.3\n"), (0, {"agents": agents}))
     al = AgentLayer("al")
     opts = al.options(tmp_path).available_agents()
-    assert calls == [["al", "-q", "dispatch", "options", "--no-live-models"]]
+    assert calls == [
+        ["al", "-q", "--version"],
+        ["al", "-q", "dispatch", "options", "--no-live-models"],
+    ]
     assert opts["codex"].session_mcp is True and opts["legacy"].session_mcp is False
     assert [opts[k].session_skills for k in ("codex", "legacy", "minimal")] == [True, False, False]
     assert [opts[k].reasoning_effort_supported for k in ("codex", "legacy", "minimal")] == [
@@ -137,10 +140,38 @@ def test_dispatch_options(tmp_path: Path, dispatch: Dispatch) -> None:
     with pytest.raises(ValueError, match=r"muse/x.*unavailable: No rates.*choose a priced model"):
         resolve_agent(AgentSpec(agent="muse", model="x"), opts)
 
-    dispatch((1, ""), stderr="unknown flag: --no-live-models")
-    with pytest.raises(AgentLayerError, match=r"unknown flag.*v1\.14\.3.*al upgrade") as exc:
-        al.options(tmp_path)
-    assert exc.value.returncode == 1 and exc.value.stderr == "unknown flag: --no-live-models"
+
+@pytest.mark.parametrize(
+    ("reported", "error"),
+    [
+        ("v1.14.3", None),
+        ("v1.15.0", None),
+        ("v2.0.0", None),
+        ("dev", None),
+        (
+            "v1.14.2",
+            r"uses Agent Layer v1\.14\.2, but v1\.14\.3 or newer .*`al upgrade`",
+        ),
+        ("v1.9.6", r"uses Agent Layer v1\.9\.6, but v1\.14\.3 or newer"),
+        ("unknown", "printed 'unknown', which is not a version"),
+    ],
+)
+def test_minimum_version(
+    tmp_path: Path, dispatch: Dispatch, reported: str, error: str | None
+) -> None:
+    report = {"schema_version": 1, "user_config": {"status": "active"}}
+    for call, payload in (
+        (AgentLayer().options, {"agents": []}),
+        (AgentLayer().inspect_config, {**report, "instructions": [], "skills": []}),
+    ):
+        if error is None:
+            dispatch((0, f"{reported}\n"), (0, payload))
+            call(tmp_path)
+        else:
+            dispatch((0, f"{reported}\n"))  # No other command may run.
+            with pytest.raises(AgentLayerError, match=error) as exc:
+                call(tmp_path)
+            assert str(tmp_path) in str(exc.value)
 
 
 def test_dispatch_start_and_continue(tmp_path: Path, dispatch: Dispatch) -> None:
@@ -295,7 +326,10 @@ def test_inspect_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
     }
 
     def fake_run(cmd: list[str], *, cwd: str, **_kw: Any) -> subprocess.CompletedProcess[str]:
-        assert cmd == ["al", "-q", "inspect", "--json"] and cwd == str(tmp_path)
+        assert cwd == str(tmp_path)
+        if cmd == ["al", "-q", "--version"]:
+            return subprocess.CompletedProcess(cmd, 0, "v1.14.3\n", "")
+        assert cmd == ["al", "-q", "inspect", "--json"]
         return subprocess.CompletedProcess(cmd, rc, stdout, "unknown command")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
@@ -312,7 +346,7 @@ def test_inspect_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
     with pytest.raises(AgentLayerError, match="Invalid al inspect"):
         al.inspect_config(tmp_path)
     rc = 1
-    with pytest.raises(AgentLayerError, match=r"unknown command.*upgrade"):
+    with pytest.raises(AgentLayerError, match=r"unknown command.*Check Agent Layer configuration"):
         al.inspect_config(tmp_path)
 
 

@@ -47,6 +47,7 @@ from castle_steward_engine import (
     NodeSummary,
     QuotaReading,
     QuotaSnapshot,
+    StartRejectedError,
     retry,
     waits,
 )
@@ -572,10 +573,12 @@ def test_ship_open_pr_syncs_before_inspection_and_mirror_writes(
             mirrored.append(path)
         write_artifact(path, text, mode=mode)
 
-    monkeypatch.setattr(al, "inspect_config", _inspect_synced)
-    monkeypatch.setattr(coding_ship, "atomic_write_text", _write_after_sync)
     with coding_engine(tmp_path, al) as eng:
-        done = eng.run(eng.start("ship", inputs).job_id)
+        jid = eng.start("ship", inputs).job_id
+        assert not al.synced_workdirs  # Starting a job leaves the worktree untouched.
+        monkeypatch.setattr(al, "inspect_config", _inspect_synced)
+        monkeypatch.setattr(coding_ship, "atomic_write_text", _write_after_sync)
+        done = eng.run(jid)
         data = cast(dict[str, Any], done.state)
         assert done.phase == "completed" and mirrored and "coordination" not in data
         assert (
@@ -594,7 +597,7 @@ def test_ship_open_pr_syncs_before_inspection_and_mirror_writes(
         (99, {"state": "MERGED"}, ValueError, "already merged"),
         (None, {"on_view": {"state": "MERGED", "url": "fork"}}, github.BranchChangedError, "fork"),
         (99, {"headRefName": "other"}, ValueError, "branch"),
-        (None, None, ValueError, "detached HEAD"),
+        (None, None, StartRejectedError, "detached HEAD"),
     ],
     ids=["auth", "closed", "merged", "wrong-repo", "wrong-branch", "detached"],
 )

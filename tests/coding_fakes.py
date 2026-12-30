@@ -26,6 +26,7 @@ from castle_steward_engine import (
     PendingWait,
     QuotaReading,
     QuotaSnapshot,
+    StartRejectedError,
     events,
     load_workflows,
     retry,
@@ -166,6 +167,15 @@ def run_error(
     with pytest.raises(exc, match=match) as info:
         eng.run(eng.start(workflow, raw).job_id)
     return info.value
+
+
+def start_error(eng: Engine, workflow: str, raw: dict[str, Any], match: str) -> str:
+    """Require `start` to reject the job without recording it."""
+    before = eng.list_jobs()
+    with pytest.raises(StartRejectedError, match=match) as info:
+        eng.start(workflow, raw)
+    assert eng.list_jobs() == before
+    return str(info.value)
 
 
 def expect_wait(

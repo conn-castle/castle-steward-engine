@@ -14,6 +14,7 @@ import time
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import Any, cast
@@ -50,7 +51,7 @@ from castle_steward_engine.events import StepEvent
 from castle_steward_engine.serve import build_allowed_hosts, create_app, validate_bind_host
 from castle_steward_engine.status import CheckpointSummary, DesiredState
 from castle_steward_engine.testing import SimulatedCrash
-from tests.conftest import DemoInput, DemoState, add_job, init_repo
+from tests.conftest import DemoInput, DemoState, add_job, fake_inspect, init_repo
 
 
 class _DemoInput(BaseModel):
@@ -356,7 +357,7 @@ def test_job_detail_exposes_persisted_target_path_before_first_checkpoint(tmp_pa
         tmp_path / "st",
         max_runners=1,
         poll_interval_seconds=60.0,
-        workflows={"code": CODE_WORKFLOW},
+        workflows={"code": replace(CODE_WORKFLOW, validate_start=None)},
     ) as sup:
         job_id = sup.engine.start("code", {"task": "Check header", "checkout": checkout}).job_id
         with _client(sup, ServeSettings(poll_interval_seconds=60)) as client:
@@ -364,6 +365,18 @@ def test_job_detail_exposes_persisted_target_path_before_first_checkpoint(tmp_pa
             assert queued.status_code == 200
             assert queued.json()["phase"] == "queued"
             assert queued.json()["target_path"] == str(checkout.resolve())
+
+
+def test_http_rejects_an_unrunnable_start_without_recording_a_job(tmp_path: Path) -> None:
+    job = {"workflow": "code", "input": {"task": "x", "checkout": str(tmp_path / "missing")}}
+    with (
+        _sup(tmp_path / "st", workflows={"code": CODE_WORKFLOW}) as sup,
+        _client(sup) as client,
+    ):
+        response = client.post("/api/jobs", json=job)
+        assert response.status_code == 422 and response.json()["error"] == "StartRejectedError"
+        assert "Checkout directory does not exist" in response.json()["message"]
+        assert sup.list_jobs() == [] and sup.latest_event_id() == 0
 
 
 def test_supervisor_max_runners_crash_recording_and_startup_reconcile(
@@ -611,6 +624,12 @@ def test_live_sse_wake_real_spawned_runner_and_sigterm_survival(tmp_path: Path) 
         f"#!{sys.executable}\n"
         "import json, os, sys, time\n"
         "args = sys.argv[1:]\n"
+        "if '--version' in args:\n"
+        "    print('v1.14.3')\n"
+        "    sys.exit(0)\n"
+        "if '--json' in args:\n"
+        f"    print({fake_inspect().model_dump_json()!r})\n"
+        "    sys.exit(0)\n"
         "if 'options' in args:\n"
         "    print(json.dumps({'agents': [{'agent': name, 'available': True, "
         "'pricing': {'kind': 'provider_reported', 'provider_reported': True}, "
@@ -1330,6 +1349,9 @@ def dispatch_stub(tmp_path: Path) -> Path:
 import json, stat, sys, time
 from pathlib import Path
 
+if sys.argv[2:] == ["--version"]:
+    print("v1.14.3")
+    sys.exit()
 _, quiet, group, command, *args = sys.argv
 assert (quiet, group) == ("-q", "dispatch")
 result = dict(handle="h", invocation_id="i", state="running")

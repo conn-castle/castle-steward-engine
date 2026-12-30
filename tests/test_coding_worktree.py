@@ -35,7 +35,7 @@ from tests.coding_fakes import (
     fake_al,
     gh_pr_state,
     install_fake_gh,
-    run_error,
+    start_error,
 )
 from tests.conftest import commit as _commit
 from tests.conftest import git as _git
@@ -467,9 +467,9 @@ def test_parallel_setup_coordinates_inspect_with_sync(
         assert {r.phase for r in pool.map(eng.run, jobs)} == {"waiting"}
         assert len(al.synced_workdirs) == len(jobs)
 
+        jid = eng.start("code", raw).job_id
         failing = Mock(side_effect=AgentLayerError("bad config"))
         monkeypatch.setattr(al, "inspect_config", failing)
-        jid = eng.start("code", raw).job_id
         with lock.open() as writer, patch("castle_steward_engine.fsutil.time") as clock:
             fcntl.flock(writer, fcntl.LOCK_EX)
             clock.monotonic.return_value = 0.0
@@ -478,11 +478,11 @@ def test_parallel_setup_coordinates_inspect_with_sync(
             # Agent Layer reports a writer that never finishes, or a lock that cannot be opened.
             clock.sleep.side_effect = None
             clock.monotonic.side_effect = itertools.count(step=10)
-            run_error(eng, "code", raw, AgentLayerError, "bad config")
+            start_error(eng, "code", raw, "bad config")
         lock.chmod(0)
-        run_error(eng, "code", raw, AgentLayerError, "bad config")
+        start_error(eng, "code", raw, "bad config")
         lock.unlink()
-        run_error(eng, "code", raw, AgentLayerError, "bad config")
+        start_error(eng, "code", raw, "bad config")
         assert failing.call_count == 3 and not lock.exists()
 
 
@@ -501,20 +501,10 @@ def test_worktree_safety_guards_and_cleanup(
     _git(wt, "tag", "main")
 
     with coding_engine(tmp_path / "st-bad", al_none) as eng:
-        run_error(
-            eng,
-            "ship",
-            {"checkout": primary, "difficulty": "low"},
-            ValueError,
-            "primary repository checkout",
-        )
-        run_error(
-            eng,
-            "code",
-            base_input(wt, base_branch="dev"),
-            ValueError,
-            "base_branch requires a new worktree",
-        )
+        primary_in = {"checkout": primary, "difficulty": "low"}
+        start_error(eng, "ship", primary_in, "primary repository checkout")
+        based = base_input(wt, base_branch="dev")
+        start_error(eng, "code", based, "base_branch requires a new worktree")
         with pytest.raises(ValidationError, match="base_branch"):
             CODER.checks["pr"]({"checkout": str(wt), "expected_head": head, "base_branch": " dev"})
         with pytest.raises(ValueError, match="base_branch 'feat/late'"):
@@ -522,11 +512,9 @@ def test_worktree_safety_guards_and_cleanup(
                 {"checkout": str(wt), "expected_head": head, "base_branch": "feat/late"}
             )
         _git(wt, "checkout", "main")
-        run_error(
-            eng, "ship", {"checkout": wt, "difficulty": "low"}, ValueError, "default branch 'main'"
-        )
+        start_error(eng, "ship", {"checkout": wt, "difficulty": "low"}, "default branch 'main'")
         _git(wt, "checkout", "--detach", "HEAD")
-        run_error(eng, "code", base_input(wt), ValueError, "detached HEAD")
+        start_error(eng, "code", base_input(wt), "detached HEAD")
     assert al_none.calls == []
 
     sha = _git(primary, "rev-parse", "HEAD")

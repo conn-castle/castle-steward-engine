@@ -88,6 +88,7 @@ from tests.coding_fakes import (
     respond_all,
     reviewer_sessions,
     run_error,
+    start_error,
 )
 from tests.conftest import commit as _commit
 from tests.conftest import fake_inspect, priced_agent
@@ -108,15 +109,16 @@ def test_setup_filters_session_mcp_pricing_approvals_and_unignored_mirror(tmp_pa
     )
     with coding_engine(tmp_path, al) as eng:
         raw_legacy = base_input(repo, orchestrator=AgentSpec(agent="legacy"))
-        run_error(eng, "code-and-ship", raw_legacy, ValueError, "session_mcp")
+        start_error(eng, "code-and-ship", raw_legacy, "session_mcp")
         unpriced = AgentSpec(agent="muse", model="muse-wonder-full-1.0")
         manual = manual_setup_payload()
         manual["reviewers"][1]["model"] = unpriced.model
         for raw in (base_input(repo, orchestrator=unpriced), base_input(repo, manual_setup=manual)):
-            run_error(eng, "code", raw, ValueError, r"muse/muse-wonder-full-1\.0.*estimated")
+            start_error(eng, "code", raw, r"muse/muse-wonder-full-1\.0.*estimated")
 
         approval_err = r'approvals.mode = "all".*mode = "yolo".*approvals.*config.toml.*al sync'
         trust = ReadinessOption(ready=False, reason="trust missing", fix="trust checkout")
+        admitted = eng.start("code", base_input(repo)).job_id
         for mode, avail, error in (
             ("all", True, approval_err),
             ("yolo", True, "trust missing.*trust checkout"),
@@ -124,7 +126,9 @@ def test_setup_filters_session_mcp_pricing_approvals_and_unignored_mirror(tmp_pa
         ):
             opt = DispatchAgentOption(agent="codex", available=avail, linked_worktree_trust=trust)
             al.discovery = DispatchOptions(approvals_mode=mode, agents=(opt,))
-            assert str(repo) in str(run_error(eng, "code", base_input(repo), ValueError, error))
+            assert str(repo) in start_error(eng, "code", base_input(repo), error)
+            with pytest.raises(ValueError, match=error):  # Setup repeats the check.
+                eng.run(admitted)
     assert not al.calls and not (repo / ".agent-layer/worktrees").exists()
 
     unignored = _init_worktree(tmp_path, "unignored", gitignore_path=None)
@@ -138,7 +142,7 @@ def test_setup_filters_session_mcp_pricing_approvals_and_unignored_mirror(tmp_pa
         },
     )
     with coding_engine(tmp_path / "st-un", al_un) as eng:
-        run_error(eng, "code-and-ship", base_input(unignored), ValueError, r"not gitignored")
+        start_error(eng, "code-and-ship", base_input(unignored), "not gitignored")
     assert not (unignored / ".agent-layer").exists() and not al_un.calls
     assert _git(unignored, "status", "--porcelain") == ""
 
@@ -659,35 +663,29 @@ def test_agent_layer_preflight(tmp_path: Path) -> None:
     for i, (changes, pattern) in enumerate(cases):
         al = FakeAgentLayer(WORKFLOWS, Mock(), inspect=base.model_copy(update=changes))
         with coding_engine(tmp_path / str(i), al) as eng:
-            run_error(eng, "code", job, ValueError, pattern)
+            start_error(eng, "code", job, pattern)
         assert not al.calls
 
     with coding_engine(tmp_path, FakeAgentLayer(WORKFLOWS, Mock())) as eng:  # Cannot inspect
-        run_error(eng, "cleanup", {"checkout": repo}, ValueError, "cannot share")
+        start_error(eng, "cleanup", {"checkout": repo}, "cannot share")
 
 
-@pytest.mark.parametrize(
-    ("skill_in_base", "error"),
-    [
-        (False, "cleanup-.* lint: missing"),
-        (True, "or choose a different orchestrator"),
-    ],
-)
-def test_cleanup_checks_agent_layer_in_its_worktree(
-    tmp_path: Path, skill_in_base: bool, error: str
-) -> None:
+def test_cleanup_checks_agent_layer_at_start_and_in_its_worktree(tmp_path: Path) -> None:
     repo, _ = _init_repo_with_origin(tmp_path)
 
     def inspect(path: Path) -> AgentLayerInspect:
-        return fake_inspect(*(["lint"] if path == repo or skill_in_base else []))
+        return fake_inspect(*(["lint"] if path == repo else []))
 
     al = FakeAgentLayer(WORKFLOWS, Mock(), inspect=inspect, available_agents=AGENTS_WITHOUT_SKILLS)
     config = {
         "orchestrator": OPUS_HIGH,
         "allowed_skills": {"orchestrator": None, "coder": ["lint"]},
     }
+    raw = {"checkout": repo, "config": config}
     with coding_engine(tmp_path, al) as eng:
-        run_error(eng, "cleanup", {"checkout": repo, "config": config}, ValueError, error)
+        start_error(eng, "cleanup", raw, "or choose a different orchestrator")
+        al.discovery = fake_options(AGENTS_WITH_SKILLS)
+        run_error(eng, "cleanup", raw, ValueError, "cleanup-.* lint: missing")
 
 
 @pytest.mark.parametrize("ship", [False, True])
@@ -772,13 +770,8 @@ def test_role_skills_validation_routing_and_fail_fast(tmp_path: Path) -> None:
     for name, agents, allowed_skills, pattern in fail_cases:
         al_f = fake_al(project_skills=("s1",), available_agents=agents)
         with coding_engine(tmp_path / f"f-{name}", al_f) as eng:
-            run_error(
-                eng,
-                "code",
-                base_input(repo, config={"allowed_skills": allowed_skills}),
-                ValueError,
-                pattern,
-            )
+            raw = base_input(repo, config={"allowed_skills": allowed_skills})
+            start_error(eng, "code", raw, pattern)
         assert not al_f.calls
 
     null_repo = _init_worktree(tmp_path, "skills-null", gitignore_path=None)
@@ -1106,11 +1099,9 @@ def test_manual_team_branch_changes_and_reviewer_retry(
 
     al_code = fake_al(heads=heads, submit_code_review=_on_review, quota=_code_quota)
     with coding_engine(tmp_path, al_code) as eng:
-        mismatched = eng.start("code", base_input(wt, manual_setup=manual_setup_payload())).job_id
-        with pytest.raises(ValueError, match="conflicts with linked worktree branch 'feat/task'"):
-            eng.run(mismatched)
+        mismatched = base_input(wt, manual_setup=manual_setup_payload())
+        start_error(eng, "code", mismatched, "conflicts with linked worktree branch 'feat/task'")
         assert not al_code.calls and quota_calls == 0
-        eng.abandon(mismatched)
 
         assessment = {**manual_setup_payload()["assessment"], "branch_name": "feat/task"}
         raw2 = base_input(

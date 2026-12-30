@@ -34,11 +34,14 @@ from castle_steward_engine import (
     AvailableAgent,
     JobInfo,
     QuotaSnapshot,
+    StartInfo,
     resolve_agent,
 )
 
 REQUIRED_USER_INSTRUCTIONS = ("rules.md", "rules-personal.md")
 REQUIRED_SKILL = "playwright"
+# Checking quota needs the network, so a start is admitted as if no agent were quota-blocked.
+ADMISSION_QUOTA = QuotaSnapshot()
 
 
 def require_session_skills(
@@ -67,7 +70,7 @@ def require_session_skills(
         )
 
 
-def _require_ignored_mirror(checkout: Path, config: CodingConfig, job: JobInfo) -> None:
+def _require_ignored_mirror(checkout: Path, config: CodingConfig, job: StartInfo) -> None:
     ship.require_ignored_artifact_path(
         checkout,
         config.artifact_mirror_dir,
@@ -106,14 +109,14 @@ def _require_agent_layer_setup(
 
 
 def checked_available_agents(
-    checkout: Path, job: JobInfo, config: CodingConfig, *, uses_codex: bool
+    checkout: Path, job: StartInfo, config: CodingConfig, *, uses_codex: bool
 ) -> dict[str, AvailableAgent]:
     _require_agent_layer_setup(checkout, job.agent_layer_inspect(checkout), config.allowed_skills)
     return _checked_dispatch(checkout, job, uses_codex=uses_codex)
 
 
 def _checked_dispatch(
-    checkout: Path, job: JobInfo, *, uses_codex: bool
+    checkout: Path, job: StartInfo, *, uses_codex: bool
 ) -> dict[str, AvailableAgent]:
     options = job.dispatch_options(checkout)
     if options.approvals_mode not in (None, "yolo"):
@@ -149,7 +152,7 @@ def _uses_codex(state: WorkflowState, config: CodingConfig) -> bool:
 
 
 def _resolve_config(
-    state: WorkflowState, job: JobInfo
+    state: WorkflowState, job: StartInfo
 ) -> tuple[Path, CodingConfig, dict[str, AvailableAgent]]:
     assert isinstance(state.input, models._ConfigInput)
     checkout = git_ops.verify_checkout_root(state.input.checkout)
@@ -157,10 +160,6 @@ def _resolve_config(
     config = (
         state.input.config.apply_to(base_config) if state.input.config is not None else base_config
     )
-    if isinstance(state, ShipState):
-        worktree.require_safe_worktree(checkout)
-        job.claim_target_path(checkout)
-        job.sync_worktree_if_unsynced(checkout)
     available = checked_available_agents(
         checkout, job, config, uses_codex=_uses_codex(state, config)
     )
@@ -238,7 +237,9 @@ def _require_matching_branch(checkout: Path, expected_branch: str) -> None:
         )
 
 
-def step_resolve_code_setup(state: CodeState, job: JobInfo) -> CodeBaseStateUpdate:
+def _resolve_code_config(
+    state: CodeState, job: StartInfo
+) -> tuple[Path, CodingConfig, dict[str, AvailableAgent]]:
     manual = state.input.manual_setup
     checkout, config, available = _resolve_config(state, job)
     reused = not worktree.should_create_worktree(checkout, state.base_branch)
@@ -247,8 +248,17 @@ def step_resolve_code_setup(state: CodeState, job: JobInfo) -> CodeBaseStateUpda
             _require_matching_branch(checkout, manual.assessment.branch_name)
         if isinstance(state, CodeAndShipState):
             _require_ignored_mirror(checkout, config, job)
+    return checkout, config, available
+
+
+def _resolve_code_agents(
+    state: CodeState,
+    config: CodingConfig,
+    available: dict[str, AvailableAgent],
+    quota: QuotaSnapshot,
+) -> CodeBaseStateUpdate:
+    manual = state.input.manual_setup
     if manual is None:
-        quota = job.agent_quota(checkout)
         orchestrator = _resolve_orchestrator(state, config, available, quota)
         routing.require_coding_team(
             policy=config.routing,
@@ -259,24 +269,44 @@ def step_resolve_code_setup(state: CodeState, job: JobInfo) -> CodeBaseStateUpda
         )
         return {"setup": models.RunSetup(config=config, orchestrator=orchestrator)}
 
-    assignment = _manual_assignment(
-        manual, config.allowed_skills, available, job.agent_quota(checkout)
-    )
     return {
         "setup": models.RunSetup(config=config, orchestrator=manual.orchestrator),
         "coordination": manual.assessment,
-        "assignment": assignment,
+        "assignment": _manual_assignment(manual, config.allowed_skills, available, quota),
     }
 
 
-def step_resolve_ship_setup(state: ShipState, job: JobInfo) -> ShipStateUpdate:
+def validate_code_start(state: CodeState, info: StartInfo) -> None:
+    _, config, available = _resolve_code_config(state, info)
+    _resolve_code_agents(state, config, available, ADMISSION_QUOTA)
+
+
+def step_resolve_code_setup(state: CodeState, job: JobInfo) -> CodeBaseStateUpdate:
+    checkout, config, available = _resolve_code_config(state, job)
+    return _resolve_code_agents(state, config, available, job.agent_quota(checkout))
+
+
+def _require_ship_worktree(state: ShipState) -> Path:
+    checkout = git_ops.verify_checkout_root(state.input.checkout)
+    worktree.require_safe_worktree(checkout)
+    return checkout
+
+
+def _resolve_ship_config(
+    state: ShipState, job: StartInfo
+) -> tuple[Path, CodingConfig, dict[str, AvailableAgent]]:
+    _require_ship_worktree(state)
     checkout, config, available = _resolve_config(state, job)
     _require_ignored_mirror(checkout, config, job)
-    head = git_ops.head_sha(checkout)
-    probed = github.probe_ship_pr(checkout, expected_head=head, expected_pr=state.input.pr_number)
-    if probed is not None:
-        head = probed.head
-    quota = job.agent_quota(checkout)
+    return checkout, config, available
+
+
+def _resolve_ship_agents(
+    state: ShipState,
+    config: CodingConfig,
+    available: dict[str, AvailableAgent],
+    quota: QuotaSnapshot,
+) -> ShipStateUpdate:
     orchestrator = _resolve_orchestrator(state, config, available, quota)
     assignment = routing.assign_agents(
         difficulty=state.input.difficulty,
@@ -287,11 +317,28 @@ def step_resolve_ship_setup(state: ShipState, job: JobInfo) -> ShipStateUpdate:
         require_reviewer_skills=config.allowed_skills.reviewer is not None,
         needs_simplifier=False,
     )
-    update: ShipStateUpdate = {
+    return {
         "setup": models.RunSetup(config=config, orchestrator=orchestrator),
         "assignment": assignment,
-        "revisions": (models.CodeRevision(base_sha=head, head_sha=head),),
     }
+
+
+def validate_ship_start(state: ShipState, info: StartInfo) -> None:
+    _, config, available = _resolve_ship_config(state, info)
+    _resolve_ship_agents(state, config, available, ADMISSION_QUOTA)
+
+
+def step_resolve_ship_setup(state: ShipState, job: JobInfo) -> ShipStateUpdate:
+    checkout = _require_ship_worktree(state)
+    job.claim_target_path(checkout)
+    job.sync_worktree_if_unsynced(checkout)
+    _, config, available = _resolve_ship_config(state, job)
+    head = git_ops.head_sha(checkout)
+    probed = github.probe_ship_pr(checkout, expected_head=head, expected_pr=state.input.pr_number)
+    if probed is not None:
+        head = probed.head
+    update = _resolve_ship_agents(state, config, available, job.agent_quota(checkout))
+    update["revisions"] = (models.CodeRevision(base_sha=head, head_sha=head),)
     if probed is not None:
         update["pr"] = models.PullRequest(
             number=probed.number,

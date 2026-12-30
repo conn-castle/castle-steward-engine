@@ -9,7 +9,7 @@ import subprocess
 from pathlib import Path
 from typing import Literal
 
-from castle_steward_engine import TransientExternalError, retry
+from castle_steward_engine import EngineError, TransientExternalError, retry
 
 COMMAND_TIMEOUT_SECONDS = 60.0
 _REPO_LOCAL_GIT_ENV = frozenset(
@@ -47,7 +47,7 @@ _NETWORK_ERROR = re.compile(
 )
 
 
-class GitError(RuntimeError):
+class GitError(EngineError):
     """Raised when a `git` CLI operation fails unexpectedly."""
 
 

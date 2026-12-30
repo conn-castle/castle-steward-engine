@@ -6,7 +6,7 @@ import shutil
 from collections.abc import Sequence
 from dataclasses import replace
 
-from castle_steward_coding import code, models, setup, workflows, worktree
+from castle_steward_coding import code, git_ops, models, setup, workflows, worktree
 from castle_steward_coding.cleanup import prompts, summaries
 from castle_steward_coding.cleanup.state import (
     CleanupInput,
@@ -22,13 +22,18 @@ from castle_steward_coding.cleanup.tools import (
     InterfaceAudit,
     WaveUpdate,
 )
+from castle_steward_coding.config import CodingConfig
 from castle_steward_engine import (
     END,
+    AgentSpec,
+    AvailableAgent,
     ChildJob,
     ChildResult,
     Graph,
     JobInfo,
     JobLabel,
+    QuotaSnapshot,
+    StartInfo,
     Turn,
     Workflow,
 )
@@ -40,17 +45,39 @@ CLEANUP_TASK_WORKFLOW = replace(
 )
 
 
+def _resolve_config(
+    state: CleanupState, job: StartInfo
+) -> tuple[CodingConfig, dict[str, AvailableAgent]]:
+    checkout = git_ops.verify_checkout_root(state.input.checkout)
+    if not worktree.should_create_worktree(checkout, state.base_branch):
+        raise ValueError(
+            f"Parallel cleanup jobs cannot share feature worktree {checkout}. "
+            "Pass the primary checkout instead."
+        )
+    _, config, available = setup._resolve_config(state, job)
+    return config, available
+
+
+def _resolve_planner(
+    state: CleanupState,
+    config: CodingConfig,
+    available: dict[str, AvailableAgent],
+    quota: QuotaSnapshot,
+) -> AgentSpec:
+    return setup._resolve_orchestrator(state, config, available, quota, configurable_skills=False)
+
+
+def _validate_start(state: CleanupState, info: StartInfo) -> None:
+    config, available = _resolve_config(state, info)
+    _resolve_planner(state, config, available, setup.ADMISSION_QUOTA)
+
+
 def _step_start_wave(state: CleanupState, job: JobInfo) -> CleanupStateUpdate:
     checkout = state.input.checkout
     if state.setup:
         config = state.setup.config
     else:
-        if not worktree.should_create_worktree(checkout, state.base_branch):
-            raise ValueError(
-                f"Parallel cleanup jobs cannot share feature worktree {checkout}. "
-                "Pass the primary checkout instead."
-            )
-        _, config, _ = setup._resolve_config(state, job)
+        config, _ = _resolve_config(state, job)
     workdir, base_sha = worktree.refresh_detached_worktree(checkout, job, state.base_branch)
     job.sync_worktree_if_unsynced(workdir)
     update: CleanupStateUpdate = {
@@ -63,9 +90,7 @@ def _step_start_wave(state: CleanupState, job: JobInfo) -> CleanupStateUpdate:
         available = setup.checked_available_agents(
             workdir, job, config, uses_codex=setup._uses_codex(state, config)
         )
-        planner = setup._resolve_orchestrator(
-            state, config, available, job.agent_quota(workdir), configurable_skills=False
-        )
+        planner = _resolve_planner(state, config, available, job.agent_quota(workdir))
         update["setup"] = models.RunSetup(config=config, orchestrator=planner)
         if state.phase is CleanupPhase.INTERFACES:
             report = job.artifacts_dir / f"interface-audit-c{state.cycle}.md"
@@ -207,4 +232,5 @@ CLEANUP_WORKFLOW = Workflow(
     graph=_build_graph(),
     label=_cleanup_label,
     wait_gatekeeper=code.WAIT_GATEKEEPER,
+    validate_start=_validate_start,
 )

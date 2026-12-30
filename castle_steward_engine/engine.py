@@ -28,6 +28,7 @@ from castle_steward_engine.errors import (
     JobStateError,
     NoProviderConversationError,
     StaleWaitError,
+    StartRejectedError,
     TurnFailedError,
     UnknownWaitError,
     WaitDetachedError,
@@ -42,6 +43,7 @@ from castle_steward_engine.events import (
     parse_run_event,
 )
 from castle_steward_engine.graph_builder import build_state_graph
+from castle_steward_engine.nodes import AdmissionInfo
 from castle_steward_engine.stats import ACTIVITY_EVENT_TYPES, JobStats, derive_job_stats
 from castle_steward_engine.status import (
     ActiveTurnInfo,
@@ -399,12 +401,27 @@ class Engine:
         *,
         job_id: UUID | None = None,
     ) -> StartResult:
-        """Validate input, record a queued job in SQLite, and emit `job_created`."""
+        """Validate input, record a queued job in SQLite, and emit `job_created`.
+
+        Raise `StartRejectedError` without recording a job if the workflow's `validate_start` fails.
+        """
         job = self._new_job(job_id or uuid4(), workflow, raw_input)
+        self._validate_start(job.job_id, self._get_workflow(workflow), raw_input)
         self.store.create_jobs([job])
         return StartResult(
             job_id=job.job_id, workflow=job.workflow, group=job.group_name, title=job.title
         )
+
+    def _validate_start(
+        self, job_id: UUID, workflow: Workflow, raw_input: BaseModel | dict[str, Any]
+    ) -> None:
+        if workflow.validate_start is None:
+            return
+        state = workflow.initial_state(raw_input)
+        try:
+            workflow.validate_start(state, AdmissionInfo(job_id, self.agent_layer))
+        except (ValueError, OSError, EngineError) as exc:
+            raise StartRejectedError(f"Cannot start {workflow.name}: {exc}") from exc
 
     def _new_job(
         self, job_id: UUID, workflow: str, raw_input: BaseModel | dict[str, Any]

@@ -71,6 +71,10 @@ class JobStateError(EngineError):
     """Raised when an operation is invalid for the job's current lifecycle state."""
 
 
+class StartRejectedError(EngineError):
+    """Raised when a workflow's `validate_start` check fails, before any job is recorded."""
+
+
 class SchemaVersionError(EngineError):
     """Raised when an engine DB has an unknown or newer Alembic schema revision."""
 
