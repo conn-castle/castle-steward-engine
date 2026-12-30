@@ -238,6 +238,10 @@ class OpenReviewRequest(BaseModel):
     alternate: bool = False
 
 
+class UpdateCheckRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
 class _JobsQuery(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -517,7 +521,8 @@ class _ApiHandlers:
         )
         return _json(payload)
 
-    async def post_update_check(self, _request: Request) -> Response:
+    async def post_update_check(self, request: Request) -> Response:
+        await _validate_body(UpdateCheckRequest, request, allow_empty=True)
         if self._updater is None:
             raise HTTPException(
                 status_code=503,

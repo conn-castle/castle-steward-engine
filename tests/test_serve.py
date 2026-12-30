@@ -170,6 +170,7 @@ def test_http_api_security(tmp_path: Path, sup: Supervisor) -> None:
         plain = client.post("/api/jobs", content="{}", headers={"content-type": "text/plain"})
         assert plain.status_code == 415
         assert client.post("/api/updates/check").status_code == 415
+        assert client.post("/api/updates/check", json={"force": True}).status_code == 422
         inactive = client.post("/api/updates/check", json={})
         assert inactive.status_code == 503 and "auto_update" in inactive.json()["message"]
         assert client.get("/api/jobs?bogus=1").status_code == 422

@@ -286,10 +286,10 @@ class Updater:
                     )
                     message = f"{label} failed (HTTP {exc.code}): {exc.reason}"
                     if rate_limited:
-                        delay = _rate_limit_delay(headers)
-                        self._rate_limited_until = time.monotonic() + delay
-                        raise TransientExternalError(message, retry_after=delay) from exc
-                    if is_transient_http(exc.code):
+                        # The next poll waits this out, so the thread stays free for cutovers.
+                        until = time.monotonic() + _rate_limit_delay(headers)
+                        self._rate_limited_until = max(self._rate_limited_until, until)
+                    elif is_transient_http(exc.code):
                         raise TransientExternalError(message) from exc
                     raise EngineError(message) from exc
             except (OSError, EOFError, http.client.HTTPException) as exc:
@@ -359,12 +359,10 @@ class Updater:
                     )
             except Exception:
                 # Do not reinstall a failing combination on every poll; wait for a new release.
-                self._clear_pending(reject=target)
+                self._rejected.add(target)
                 raise
 
-    def _clear_pending(self, *, reject: str | None = None) -> None:
-        if reject is not None:
-            self._rejected.add(reject)
+    def _clear_pending(self) -> None:
         self._pending_target = self._pending_epoch = None
         self._supervisor.clear_drain()
 
@@ -391,17 +389,24 @@ class Updater:
             ver, fp = split_env_id(env_id)
             return format_env_id(engine.version if engine else ver, extra.version if extra else fp)
 
-        # Keep a staged pair through a failed poll. Pair a new release with the running wheel.
-        target = self._pending_target
-        if target is None or target_for(target) != target:
-            target = target_for(self._running_version)
+        # A failed poll leaves one side unknown. If the known side matches the staged or previous
+        # pair, nothing new was released. Otherwise pair the new release with the running wheel.
+        target = target_for(self._running_version)
+        for pair in (self._pending_target, read_link_version(self._install_root, "previous")):
+            if pair is not None and target_for(pair) == pair:
+                target = pair
+                break
         if self._current_changed(target):
             return
         if self._is_skipped_target(target):
             self._clear_pending()
             return
         if not version_python(self._install_root, target).is_file():
-            self._download_and_install(target, engine, extra)
+            try:
+                self._download_and_install(target, engine, extra)
+            except Exception:
+                self._clear_pending()  # An older staged pair is out of date either way.
+                raise
         target_epoch = installed_schema_epoch(self._install_root, target)
         if target_epoch < SCHEMA_EPOCH:
             logger.error(
@@ -410,7 +415,8 @@ class Updater:
                 target_epoch,
                 SCHEMA_EPOCH,
             )
-            self._clear_pending(reject=target)
+            self._rejected.add(target)
+            self._clear_pending()
             return
         self._pending_target, self._pending_epoch = target, target_epoch
         if target_epoch == SCHEMA_EPOCH:
@@ -500,6 +506,7 @@ class Updater:
             self._wake_event.clear()
             if self._check_requested.is_set():
                 self._check_requested.clear()
+                self._rejected.clear()  # A manual check retries failed installs.
                 next_poll_at = self._rate_limited_until
             should_poll = time.monotonic() >= next_poll_at
             try:
