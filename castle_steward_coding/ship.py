@@ -6,6 +6,7 @@ import logging
 import shutil
 import time
 from contextlib import suppress
+from functools import partial
 from pathlib import Path
 from uuid import UUID
 
@@ -281,44 +282,46 @@ def _step_admin_merge(state: ShipStateBase, job: JobInfo) -> ShipStateUpdate:
         raise RuntimeError(
             f"No human confirmed an admin merge for the current state of PR #{pr.number}"
         )
-    merge = _exact_head_merge(state, readiness, admin=True)
-    outcome: github.MergeOutcome | None = None
-    reason = "Not merged: the PR changed, or GitHub was still processing an earlier merge."
-    rejected = False
+    admin = github.AdminMerge(latest=readiness)
     try:
         with retry.scope(timeout=60 + _MERGE_IN_PROGRESS_SECONDS):
-            outcome = _merge_past_lock(job, merge)
+            outcome = _merge_past_lock(state, job, readiness, admin=admin)
     except github.MergeRejected as exc:
-        reason, rejected = str(exc), True
-    if isinstance(outcome, github.MergeResult):
-        return {"pr": pr.update_current(merge=outcome)}
-    # The next card or check must start from the latest snapshot, not the confirmed one.
-    if merge.seen.head_sha == readiness.head_sha:
-        pr = pr.update_current(readiness=merge.seen)
-    return _merge_blocked(state, pr, (reason,), recheck=rejected)
+        reason, recheck = str(exc), True
+    else:
+        if isinstance(outcome, github.MergeResult):
+            return {"pr": pr.update_current(merge=outcome)}
+        reason = "Not merged: the PR changed, or GitHub was still processing an earlier merge."
+        recheck = False
+    # Even feedback or a rejection can coincide with an approval.
+    if admin.latest.head_sha == readiness.head_sha:
+        pr = pr.update_current(readiness=admin.latest)
+    return _merge_blocked(state, pr, (reason,), recheck=recheck)
 
 
-def _exact_head_merge(
-    state: ShipStateBase, readiness: github.PrReadiness, *, admin: bool = False
-) -> github.ExactHeadMerge:
-    return github.ExactHeadMerge(
-        checkout=state.workdir,
+def _merge_past_lock(
+    state: ShipStateBase,
+    job: JobInfo,
+    readiness: github.PrReadiness,
+    *,
+    admin: github.AdminMerge | None = None,
+) -> github.MergeOutcome | None:
+    """Merge the exact head. Return None if GitHub's merge lock outlasts the wait."""
+    # Every call rechecks the PR and its feedback before merging.
+    merge = partial(
+        github.merge_pr_exact_head,
+        state.workdir,
         expected=readiness,
         merge_method=state.require_config().merge_method,
         expected_comment_keys=frozenset(github.feedback_keys(state.pr_comments)),
         excluded_reply_ids=state.excluded_reply_ids(),
         admin=admin,
     )
-
-
-def _merge_past_lock(job: JobInfo, merge: github.ExactHeadMerge) -> github.MergeOutcome | None:
-    """Merge the exact head. Return None if GitHub's merge lock outlasts the wait."""
-    # Every attempt rechecks the PR and its feedback before merging.
     with suppress(github.MergeInProgressError):
-        return merge.attempt()
+        return merge()
     job.warn(
         "merge_in_progress",
-        f"GitHub is already processing a merge for PR #{merge.expected.pr_number}. "
+        f"GitHub is already processing a merge for PR #{readiness.pr_number}. "
         f"Retrying for up to {_MERGE_IN_PROGRESS_SECONDS:g}s.",
     )
     # The scope also bounds API retries, so an outage cannot extend the wait.
@@ -326,7 +329,7 @@ def _merge_past_lock(job: JobInfo, merge: github.ExactHeadMerge) -> github.Merge
         while retry.remaining_seconds() > _MERGE_IN_PROGRESS_POLL_SECONDS:
             retry.interruptible_sleep(_MERGE_IN_PROGRESS_POLL_SECONDS, job.check_stop)
             with suppress(github.MergeInProgressError, retry.TransientExternalError):
-                return merge.attempt()
+                return merge()
     return None
 
 
@@ -339,7 +342,7 @@ def _merge_in_turn(state: ShipStateBase, job: JobInfo, deadline: float) -> ShipS
     remaining = 1 + cfg.max_readiness_retries if cfg.readiness_timeout_seconds else 1
     while True:
         job.check_stop()
-        outcome = _merge_past_lock(job, _exact_head_merge(state, readiness))
+        outcome = _merge_past_lock(state, job, readiness)
         if outcome is None:
             reason = f"Could not confirm that GitHub finished an earlier merge of PR #{pr.number}."
             return _merge_blocked(state, pr, (reason,), recheck=True)

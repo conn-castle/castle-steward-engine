@@ -9,8 +9,6 @@ import hashlib
 import logging
 import time
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
-from functools import partial
 from pathlib import Path
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
@@ -123,47 +121,32 @@ class PrReadiness(BaseModel):
     checks: tuple[PrCheck, ...] = ()
     blockers: tuple[str, ...] = ()
     merge_state: str = ""
-    review_decision: str = ""  # GitHub's value, or one kept by `keep_review_requirement`
+    review_requirement: Literal["reported", "remembered"] | None = None
     can_admin_merge: bool = False  # Blocked, but the viewer may override it as an admin
 
     @property
     def eligible(self) -> bool:
         return self.ready or self.needs_update
 
-    def keep_review_requirement(self, earlier: PrReadiness | None) -> PrReadiness:
-        """Remember a review requirement that GitHub reported in `earlier` but omits here.
-
-        Apply this to every observation in order. Another commit, target, review decision or
-        merge state means the requirement may no longer apply. UNKNOWN tells us nothing.
-        """
-        if (
-            earlier is not None
-            and earlier.review_decision == "REVIEW_REQUIRED"
-            and (self.head_sha, self.target) == (earlier.head_sha, earlier.target)
-            and self.merge_state in ("BLOCKED", "UNKNOWN")
-            and not self.review_decision
-        ):
-            return self.model_copy(update={"review_decision": earlier.review_decision})
-        return self
-
     @property
     def known_reasons(self) -> tuple[str, ...]:
-        """`reasons`, plus any remembered review requirement in its usual first position."""
-        if self.review_decision == "REVIEW_REQUIRED" and _REVIEW_REQUIRED not in self.reasons:
+        """Include a previously reported requirement only in the admin confirmation."""
+        if self.review_requirement == "remembered":
             return (_REVIEW_REQUIRED, *self.reasons)
         return self.reasons
 
-    def allows_merge(self, live: PrReadiness, *, admin: bool) -> bool:
-        """An admin merge may bypass only the blockers and check runs this snapshot shows."""
-        if self.known_reasons == self.reasons:
-            same_reasons = live.reasons == self.reasons
-        else:  # GitHub may repeat a remembered requirement or keep omitting it.
-            same_reasons = live.known_reasons == self.known_reasons
-        unchanged = same_reasons and (live.merge_state, live.checks) == (
+    def allows_merge(self, live: PrReadiness, *, admin: AdminMerge | None) -> bool:
+        """Only a remembered requirement can be either omitted or restated by GitHub."""
+        if live.ready:
+            return True
+        if not (admin and admin.active and live.can_admin_merge):
+            return False
+        reasons = live.known_reasons if self.review_requirement == "remembered" else live.reasons
+        return (live.merge_state, reasons, live.checks) == (
             self.merge_state,
+            self.known_reasons,
             self.checks,
         )
-        return live.ready or (admin and live.can_admin_merge and unchanged)
 
     @property
     def check_results(self) -> tuple[PrCheck, ...]:
@@ -742,7 +725,6 @@ def _eval_readiness(
         checks=tuple(checks),
         blockers=tuple(blockers),
         merge_state=merge_state,
-        review_decision=pr.reviewDecision or "",
     )
 
 
@@ -776,6 +758,7 @@ def _eval_pr_readiness(
     *,
     registering: bool = False,
     silent_apps: Sequence[str] = (),
+    earlier: PrReadiness | None = None,
 ) -> PrReadiness:
     """Evaluate PR readiness, allowing `UNSTABLE` when every required check passes."""
     readiness = _eval_readiness(pr, head, registering=registering, silent_apps=silent_apps)
@@ -805,7 +788,23 @@ def _eval_pr_readiness(
         and pr.mergeable == "MERGEABLE"
         and merge_state in ("BLOCKED", "BEHIND", "CLEAN", "HAS_HOOKS", "UNSTABLE")
     )
-    return readiness.model_copy(update={"can_admin_merge": overridable})
+    # A missing decision can conceal an existing requirement on a blocked PR.
+    # UNKNOWN during polling neither establishes nor clears it.
+    requirement = None
+    if pr.reviewDecision == "REVIEW_REQUIRED":
+        requirement = "reported"
+    elif (
+        earlier
+        and earlier.review_requirement
+        and not pr.reviewDecision
+        and merge_state in ("BLOCKED", "UNKNOWN")
+        and readiness.head_sha == earlier.head_sha
+    ):
+        earlier.require_same_pr(readiness)
+        requirement = "remembered"
+    return readiness.model_copy(
+        update={"can_admin_merge": overridable, "review_requirement": requirement}
+    )
 
 
 def _require_admin(checkout: Path, readiness: PrReadiness) -> PrReadiness:
@@ -887,14 +886,19 @@ def _poll_readiness(
         )
         silent_apps = ()
     readiness = _eval_pr_readiness(
-        checkout, view, head, registering=registering, silent_apps=silent_apps
-    ).keep_review_requirement(earlier)
+        checkout, view, head, registering=registering, silent_apps=silent_apps, earlier=earlier
+    )
     if registering and live and not readiness.pending and _suites_ahead_of_rollup(suites, view):
         view = github_client.view_pr(checkout, pr_number)
         require_pr_base(view.number, view.baseRefName, expected_base)
         readiness = _eval_pr_readiness(
-            checkout, view, head, registering=registering, silent_apps=silent_apps
-        ).keep_review_requirement(readiness)
+            checkout,
+            view,
+            head,
+            registering=registering,
+            silent_apps=silent_apps,
+            earlier=readiness,
+        )
     return (
         readiness,
         _is_idle_pending_status(view, readiness) and not silent_apps,
@@ -915,7 +919,7 @@ def pr_readiness(
     readiness, _, _ = _poll_readiness(
         checkout,
         head,
-        pr_number=pr_number,
+        pr_number,
         expected_base=expected_base,
         registering=registering,
         earlier=earlier,
@@ -1184,12 +1188,27 @@ def post_pr_comment_reply(
 type MergeOutcome = MergeResult | PrReadiness | tuple[PrComment, ...]
 
 
-def merge_readiness(checkout: Path, expected: PrReadiness) -> MergeResult | PrReadiness:
+class AdminMerge(BaseModel):
+    """One confirmation across retries, including GitHub's merge lock."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    latest: PrReadiness
+    active: bool = True
+
+
+def merge_readiness(
+    checkout: Path, expected: PrReadiness, *, admin: AdminMerge | None = None
+) -> MergeResult | PrReadiness:
     """Recognize a merge that already succeeded, including after a lost response."""
     pr, head = expected.pr_number, expected.head_sha
     view = github_client.view_pr(checkout, pr)
-    live = _eval_pr_readiness(checkout, view, head)
+    live = _eval_pr_readiness(checkout, view, head, earlier=admin.latest if admin else expected)
     expected.require_same_pr(live)
+    if admin:
+        admin.latest = live
+        if live.ready:  # Any subsequent block needs a fresh confirmation.
+            admin.active = False
     if live.merged and live.head_sha == head:
         return MergeResult(
             status="merged", pr_number=pr, head_sha=head, merge_commit_sha=view.merge_commit_sha
@@ -1223,67 +1242,47 @@ def _require_local_head(checkout: Path, expected: PrReadiness) -> None:
         raise GitHubError(f"Local branch no longer matches PR #{expected.pr_number} at {head}")
 
 
-@dataclass(slots=True, kw_only=True)
-class ExactHeadMerge:
-    """A merge of one confirmed snapshot that can be attempted repeatedly.
+def merge_pr_exact_head(
+    checkout: Path,
+    *,
+    expected: PrReadiness,
+    merge_method: MergeMethodPreference = "auto",
+    expected_comment_keys: frozenset[tuple[str, str]],
+    excluded_reply_ids: Mapping[PrCommentKind, Collection[int]],
+    admin: AdminMerge | None = None,
+) -> MergeOutcome:
+    """Return the merge, the blocking readiness snapshot, or changed feedback."""
+    pr, head = expected.pr_number, expected.head_sha
 
-    `seen` is the latest snapshot read, however an attempt ends.
-    """
-
-    checkout: Path
-    expected: PrReadiness
-    expected_comment_keys: frozenset[tuple[str, str]]
-    excluded_reply_ids: Mapping[PrCommentKind, Collection[int]]
-    merge_method: MergeMethodPreference = "auto"
-    admin: bool = False
-    seen: PrReadiness = field(init=False)
-
-    def __post_init__(self) -> None:
-        self.seen = self.expected
-
-    def attempt(self) -> MergeOutcome:
-        """Return the merge, the blocking readiness snapshot, or changed feedback."""
-        # Look this up first, so new feedback cannot arrive unseen during the lookup.
-        method = _resolve_merge_method(self.checkout, self.merge_method)
-        if (result := self._check_inputs()) is not None:
-            return result
-        return retry.retry_external(
-            f"merge PR #{self.expected.pr_number}",
-            partial(self._merge, method),
-            reconcile=self._check_inputs,
-        )
-
-    def _observe(self) -> MergeResult | PrReadiness:
-        live = merge_readiness(self.checkout, self.expected)
-        if isinstance(live, PrReadiness):
-            live = self.seen = live.keep_review_requirement(self.seen)
-            # A ready PR has nothing to bypass, and any later block is new to the human.
-            self.admin = self.admin and not live.ready
-        return live
-
-    def _check_inputs(self) -> MergeOutcome | None:
-        live = self._observe()
+    def check_inputs() -> MergeOutcome | None:
+        live = merge_readiness(checkout, expected, admin=admin)
         if isinstance(live, MergeResult):
             return live
-        allowed = self.expected.allows_merge(live, admin=self.admin)
         # A merge and an automatic branch update both require unchanged feedback.
+        allowed = expected.allows_merge(live, admin=admin)
         if live.eligible or allowed:
-            comments = fetch_pr_comments(
-                self.checkout, live.pr_number, excluded_reply_ids=self.excluded_reply_ids
-            )
-            if not self.expected_comment_keys.issuperset(feedback_keys(comments)):
+            comments = fetch_pr_comments(checkout, pr, excluded_reply_ids=excluded_reply_ids)
+            if not expected_comment_keys.issuperset(feedback_keys(comments)):
                 return comments
         return None if allowed else live
 
-    def _merge(self, method: MergeMethod) -> MergeOutcome:
-        checkout, pr, head = self.checkout, self.expected.pr_number, self.expected.head_sha
-        _require_local_head(checkout, self.expected)
+    # Look this up first, so new feedback cannot arrive unseen during the lookup.
+    resolved_method = _resolve_merge_method(checkout, merge_method)
+    if (result := check_inputs()) is not None:
+        return result
+
+    def merge() -> MergeOutcome:
+        _require_local_head(checkout, expected)
         # The head guard alone cannot detect a retarget during the feedback lookup.
-        live = self._observe()
-        if isinstance(live, MergeResult) or not self.expected.allows_merge(live, admin=self.admin):
+        live = merge_readiness(checkout, expected, admin=admin)
+        if isinstance(live, MergeResult) or not expected.allows_merge(live, admin=admin):
             return live
         detail = github_client.merge_pr_once(
-            checkout, pr, method=method, head_sha=head, admin=self.admin
+            checkout,
+            pr,
+            method=resolved_method,
+            head_sha=head,
+            admin=admin is not None and admin.active,
         )
         if detail is not None:
             error = MergeInProgressError if _MERGE_IN_PROGRESS_MESSAGE in detail else MergeRejected
@@ -1292,13 +1291,15 @@ class ExactHeadMerge:
             # leaves the rejection in effect, even if the lookup failed transiently.
             try:
                 with retry.scope(max_attempts=1):
-                    result = self._check_inputs()
+                    result = check_inputs()
             except GitHubError as exc:
                 raise rejection from exc
             if result is not None:
                 return result
             raise rejection
         return MergeResult(status="merged", pr_number=pr, head_sha=head)
+
+    return retry.retry_external(f"merge PR #{pr}", merge, reconcile=check_inputs)
 
 
 def verify_pr_merged(checkout: Path, pr: int, head: str) -> tuple[MergeResult, DiffStats, int]:
