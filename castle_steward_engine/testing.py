@@ -173,7 +173,7 @@ def fake_options(
 
 
 def _dispatch_options(discovery: AgentDiscovery) -> DispatchOptions:
-    """Only stateless dispatch callers need the CLI representation."""
+    """Render fixture discovery as the CLI payload that the real client parses."""
     trust = discovery.linked_worktree_trust
     return DispatchOptions(
         approvals_mode=discovery.approvals_mode,
@@ -274,7 +274,7 @@ class FakeAgentLayer:
         return self._inspect(workdir) if callable(self._inspect) else self._inspect
 
     def discover(self, workdir: Path | None = None) -> AgentDiscovery:
-        return self.discovery
+        return self.options(workdir).to_discovery()
 
     def options(self, workdir: Path | None = None) -> DispatchOptions:
         return _dispatch_options(self.discovery)
