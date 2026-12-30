@@ -558,3 +558,13 @@ def test_worktree_safety_guards_and_cleanup(
     missing = main_wt / ".agent-layer/worktrees/feat-late"
     assert worktree.cleanup_merged_branch(missing, 91, created_from=main_wt) == "feat/late"
     assert _git(main_wt, "branch", "--list", "feat/late") == ""
+
+
+def test_follow_up_checkout_with_bare_primary(tmp_path: Path) -> None:
+    _, bare = _init_repo_with_origin(tmp_path)
+    feature, main = tmp_path / "feature", tmp_path / "main"
+    _git(bare, "worktree", "add", "-b", "feat/task", str(feature))
+    with pytest.raises(ValueError, match="No main or default-branch checkout"):
+        worktree.follow_up_checkout(feature)
+    _git(bare, "worktree", "add", str(main), "main")
+    assert worktree.follow_up_checkout(feature) == main

@@ -501,6 +501,29 @@ class PrRetrospectiveItem(BaseModel):
     allowed_skills: AllowedSkills = None
 
 
+class TriageFollowUpJob(BaseModel):
+    """One follow-up `code-and-ship` job proposed by post-merge triage."""
+
+    model_config = _STATE_MODEL_CONFIG
+
+    title: NonBlankStr = Field(description="Short title for the follow-up coding job.")
+    task: NonBlankStr = Field(
+        description="Self-contained description of the defect, relevant files, and expected fix."
+    )
+
+
+class PostMergeTriage(BaseModel):
+    """Completed post-merge triage summary and any follow-up jobs to launch."""
+
+    model_config = _STATE_MODEL_CONFIG
+
+    summary: NonBlankStr = Field(description="Concise summary of findings and actions taken.")
+    follow_up_jobs: tuple[TriageFollowUpJob, ...] = Field(
+        default=(),
+        description="Follow-up code-and-ship jobs to launch (empty when none are needed).",
+    )
+
+
 class CodeReviewItem(BaseModel):
     """Per-reviewer fan-out item passed into `review_code`."""
 

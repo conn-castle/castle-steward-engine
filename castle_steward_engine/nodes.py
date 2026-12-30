@@ -9,7 +9,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Annotated, Any, cast
-from uuid import uuid5
+from uuid import UUID, uuid5
 
 from langgraph.errors import GraphDrained, GraphInterrupt
 from langgraph.runtime import Runtime
@@ -73,6 +73,7 @@ from castle_steward_engine.workflow import (
     AgentLayerInspect,
     AgentNode,
     AnsweredQuestion,
+    ChildJob,
     ChildResult,
     DispatchOptions,
     GraphNode,
@@ -303,6 +304,30 @@ class _JobInfo(JobInfo):
             if ev.node == node and ev.outcome in (TurnOutcome.FAILED, TurnOutcome.CANCELLED):
                 agents.add(ev.agent.agent)
         return frozenset(agents)
+
+    def start_jobs(self, jobs: Sequence[ChildJob]) -> tuple[UUID, ...]:
+        """Start one atomic batch per step. Replays must supply the same ordered jobs."""
+        context = self._runtime.context
+        assert self._runtime.execution_info is not None
+        task_id = self._runtime.execution_info.task_id
+        records = _build_child_records(context, task_id, jobs, blocking=False)
+        ids = tuple(record.job_id for record in records)
+        # Committed batches are contiguous. Probe one past the end for shorter replays.
+        next_id = uuid5(context.job_id, f"{task_id}:{len(records)}")
+        existing = context.store.get_jobs_by_ids((*ids, next_id))
+        if existing:
+            if len(existing) != len(records) or any(
+                (prev := existing[rec.job_id]).workflow != rec.workflow
+                or prev.input_json != rec.input_json
+                for rec in records
+            ):
+                raise EngineError(
+                    f"Inconsistent start_jobs replay for node {self._node!r} task {task_id!r}"
+                )
+            return ids
+        if records:
+            context.store.create_jobs(records)
+        return ids
 
     def answered_agent_questions(self) -> tuple[AnsweredQuestion, ...]:
         answered: list[AnsweredQuestion] = []
@@ -873,6 +898,24 @@ def _child_result(child: JobRecord) -> ChildResult:
     )
 
 
+def _build_child_records(
+    context: RunContext,
+    task_id: str,
+    specs: Sequence[ChildJob],
+    *,
+    blocking: bool,
+) -> list[JobRecord]:
+    records: list[JobRecord] = []
+    for index, spec in enumerate(specs):
+        job_id = uuid5(context.job_id, f"{task_id}:{index}")
+        child = context.new_job(job_id, spec.workflow, spec.input)
+        child.parent_job_id = context.job_id
+        child.parent_task_id = task_id if blocking else None
+        child.child_index = index if blocking else None
+        records.append(child)
+    return records
+
+
 def make_jobs_runner(
     node: JobsNode, validators: dict[str, TypeAdapter[Any]]
 ) -> Callable[[Any, Runtime[RunContext]], dict[str, Any]]:
@@ -884,13 +927,7 @@ def make_jobs_runner(
         children = context.store.list_child_jobs(context.job_id, task_id)
         if not children:
             try:
-                for index, spec in enumerate(node.ask(state)):
-                    job_id = uuid5(context.job_id, f"{task_id}:{index}")
-                    child = context.new_job(job_id, spec.workflow, spec.input)
-                    child.parent_job_id = context.job_id
-                    child.parent_task_id = task_id
-                    child.child_index = index
-                    children.append(child)
+                children = _build_child_records(context, task_id, node.ask(state), blocking=True)
                 if children:
                     context.store.create_jobs(children)
             except Exception as exc:

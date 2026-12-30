@@ -140,7 +140,7 @@ class JobRecord(StoreBase, table=True):
     ended_at: str | None = None
     engine_version: str | None = None
     checkpoint_summary_json: str | None = None
-    # Set together on jobs created by a `jobs` node: its job, its task, and the position in `ask`.
+    # Set on child jobs: `parent_task_id` is set only by blocking `jobs` nodes.
     parent_job_id: UUID | None = None
     parent_task_id: str | None = None
     child_index: int | None = None
@@ -614,9 +614,18 @@ class Store:
         with self._read_session() as session:
             return list(session.exec(stmt))
 
+    def get_jobs_by_ids(self, job_ids: Sequence[UUID]) -> dict[UUID, JobRecord]:
+        if not job_ids:
+            return {}
+        stmt = select(JobRecord).where(col(JobRecord.job_id).in_(job_ids))
+        with self._read_session() as session:
+            return {row.job_id: row for row in session.exec(stmt)}
+
     def has_open_child_jobs(self, job_id: UUID) -> bool:
         children = select(JobRecord.job_id).where(
-            JobRecord.parent_job_id == job_id, col(JobRecord.ended_at).is_(None)
+            JobRecord.parent_job_id == job_id,
+            col(JobRecord.parent_task_id).is_not(None),
+            col(JobRecord.ended_at).is_(None),
         )
         with self._read_session() as session:
             return session.exec(select(children.exists())).one()

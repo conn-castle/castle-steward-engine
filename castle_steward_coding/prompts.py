@@ -304,6 +304,41 @@ def pr_retrospective_prompt(item: PrRetrospectiveItem, rubric: str) -> str:
     )
 
 
+def post_merge_triage_prompt(state: ShipStateBase, triggers: Sequence[str]) -> str:
+    pr = state.require_pr()
+    readiness = state.require_readiness()
+    merge = pr.current.merge
+    assert merge is not None
+    diff = state.final_diff
+    diff_summary = (
+        f"{md.plural(diff.files, 'file')} (+{diff.added}/-{diff.deleted}, {diff.total} total)"
+        if diff is not None
+        else None
+    )
+    retrospectives = [
+        {
+            "rater": rating.rater,
+            "scores_text": ", ".join(f"{axis}={score}" for axis, score in rating.scores.items()),
+            "summary": rating.summary,
+        }
+        for rating in state.pr_retrospectives
+    ]
+    return _render(
+        tpl.POST_MERGE_TRIAGE,
+        pr_number=pr.number,
+        pr_url=pr.url,
+        pr_title=readiness.title.strip() or None,
+        base_branch=readiness.base_branch,
+        head_sha=merge.head_sha,
+        merge_commit_sha=merge.merge_commit_sha,
+        diff_summary=diff_summary,
+        commit_count=state.commit_count,
+        task=state.task_text,
+        triggers=triggers,
+        retrospectives=retrospectives,
+    )
+
+
 def gatekeeper_prompt(state: WorkflowState, wait: Wait) -> str:
     request_json = wait.model_dump_json(indent=2, exclude_none=True, exclude_defaults=True)
     if isinstance(wait, waits.QuestionsWait):
