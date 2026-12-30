@@ -89,3 +89,8 @@ targets. The dashboard needs Node 22+ and `pnpm`.
   ```bash
   .venv/bin/alembic -x sqlalchemy.url=sqlite:///path/to/engine.db revision --autogenerate -m "<msg>"
   ```
+
+## License
+
+Castle Steward Engine is source-available under the [PolyForm Noncommercial License 1.0.0](LICENSE).
+Free for non-commercial use; commercial use requires a separate license from Conn Castle Studios.

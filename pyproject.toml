@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,6 +7,8 @@ name = "castle-steward-engine"
 dynamic = ["version"]
 description = "Durable workflow engine driven through the Agent Layer CLI."
 readme = "README.md"
+license = "PolyForm-Noncommercial-1.0.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.14,<3.16"
 dependencies = [
     "alembic>=1.16",
