@@ -1,8 +1,8 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { App } from "../App";
 import type { JobStatus, RunEvent } from "../types";
-import { makeJob, textWait, workflowDefaults } from "./fixtures";
+import { makeJob, makeWaitJob, textWait, workflowDefaults } from "./fixtures";
 import { jsonResponse, mockDashboard } from "./dashboard";
 
 describe("App live updates", () => {
@@ -223,5 +223,92 @@ describe("App live updates", () => {
     act(() => window.dispatchEvent(new HashChangeEvent("hashchange")));
     await screen.findByRole("heading", { name: "Archived Job" });
     expect(screen.getByRole("button", { name: /History/i }).querySelector(".nav-count")?.textContent).toBe("1");
+  });
+
+  const toggle = () => screen.getByRole<HTMLButtonElement>("button", { name: "Job notifications" });
+
+  it.each(["granted", "denied"])("requests permission on click and remembers %s", async (answer) => {
+    mockDashboard();
+    const api = { permission: "default", requestPermission: vi.fn(async () => (api.permission = answer)) };
+    vi.stubGlobal("Notification", api);
+    const { unmount } = render(<App />);
+    expect(toggle().ariaPressed).toBe("false");
+    expect(api.requestPermission).not.toHaveBeenCalled();
+    await act(async () => fireEvent.click(toggle()));
+    expect(toggle().disabled).toBe(answer === "denied");
+    unmount();
+    render(<App />);
+    expect(toggle().ariaPressed).toBe(String(answer === "granted"));
+    expect(toggle().disabled).toBe(answer === "denied");
+    expect(api.requestPermission).toHaveBeenCalledTimes(1);
+    localStorage.clear();
+    act(() => window.dispatchEvent(new StorageEvent("storage")));
+    expect(toggle().ariaPressed).toBe("false");
+  });
+
+  it("disables notifications in unsupported browsers", () => {
+    mockDashboard();
+    render(<App />);
+    expect(toggle().disabled).toBe(true);
+    expect(toggle().title).toMatch(/does not support/);
+  });
+
+  it("alerts once per live transition while unfocused and opens the job on click", async () => {
+    const Notify = vi.fn(class { onclick?: () => void; close = vi.fn(); });
+    vi.stubGlobal("Notification", Object.assign(Notify, { permission: "granted" }));
+    const hasFocus = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    const focus = vi.spyOn(window, "focus").mockImplementation(() => {});
+    const local = { ...makeWaitJob(), title: "Local job" };
+    const remote = makeJob(local.job_id, null, { phase: "failed" });
+    const url = "https://peer.example.ts.net";
+    const { instances, hold } = mockDashboard({
+      jobs: [local], devices: [{ device_id: "rem", name: "Peer", url }],
+      respond: (u) => u === `${url}/api/jobs/${remote.job_id}` ? jsonResponse(remote) : undefined,
+    });
+    const emit = async (device: number, seq: number, ...types: string[]) => {
+      for (const type of types) {
+        const reply = { type: "questions", answers: [] };
+        const event = { seq: seq++, type, job_id: local.job_id, ts: local.updated_at, reply };
+        act(() => instances[device].emit(type, JSON.stringify(event)));
+      }
+      await settle();
+    };
+
+    render(<App />);
+    fireEvent.click(toggle());
+    await screen.findByRole("heading", { name: "Local job" });
+    act(() => { instances[0].emit("ready"); instances[0].emit("reset"); });
+    await emit(0, 1, "job_completed");
+    hasFocus.mockReturnValue(true);
+    await emit(0, 2, "job_waiting");
+    hasFocus.mockReturnValue(false);
+    await emit(0, 2, "job_waiting");
+    await emit(0, 3, "job_waiting", "reply_recorded");
+    expect(Notify).not.toHaveBeenCalled();
+
+    // Another job's stalled refresh must not hold back the alert.
+    hold("GET /api/jobs/other");
+    act(() => instances[0].emit("job_started", JSON.stringify({ seq: 1, type: "job_started", job_id: "other" })));
+    await emit(0, 5, "job_failed", "job_started", "job_waiting");
+    await emit(1, 5, "job_failed");
+    await emit(1, 5, "job_failed");
+    // A reset drops pending alerts and accepts restarted sequence numbers.
+    await emit(0, 8, "job_waiting", "reset");
+    await emit(0, 1, "job_failed");
+    expect(Notify.mock.calls).toEqual([
+      ["Waiting: Local job", expect.objectContaining({ body: "repo · Local" })],
+      ["Failed: Code · 11111111", expect.objectContaining({ body: "repo · Peer" })],
+      ["Failed: Local job", expect.objectContaining({ body: "repo · Local" })],
+    ]);
+
+    fireEvent.click(screen.getByRole("button", { name: /^History/ }));
+    fireEvent.click(screen.getByTitle(/This host .* click to filter/));
+    const alert = Notify.mock.instances[1];
+    await act(async () => alert.onclick!());
+    expect(focus).toHaveBeenCalled();
+    expect(alert.close).toHaveBeenCalled();
+    expect(location.hash).toBe(`#device=rem&job=${remote.job_id}`);
+    const list = within(screen.getByRole("region", { name: "Job list" }));
+    expect(list.getByRole("link", { name: /failed/ }).classList).toContain("selected");
   });
 });

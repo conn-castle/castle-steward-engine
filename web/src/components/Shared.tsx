@@ -96,6 +96,17 @@ export function StatsIcon() {
   );
 }
 
+export function BellIcon({ on, disabled }: { on: boolean; disabled: boolean }) {
+  return (
+    <svg width={14} height={14} viewBox="0 0 16 16" fill="none" stroke="currentColor"
+      strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M8 2a4 4 0 0 0-4 4v3l-1.5 2.5h11L12 9V6a4 4 0 0 0-4-4z" fill={on ? "currentColor" : "none"} />
+      <path d="M6.5 14h3" />
+      {disabled && <path d="M2 2l12 12" />}
+    </svg>
+  );
+}
+
 export function SidebarToggleIcon({ open }: { open: boolean }) {
   return (
     <svg
