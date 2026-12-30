@@ -216,6 +216,7 @@ __all__ = [
     "JobEvent",
     "JobFailedEvent",
     "JobWarningEvent",
+    "NodeSummary",
     "ReplyRecordedEvent",
     "RunEvent",
     "StepEvent",
