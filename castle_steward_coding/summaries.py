@@ -325,7 +325,7 @@ def merge_gate(state: ShipStateBase, result: tools.MergeGateDecision) -> NodeSum
     context = md.merge_gate_context(state.require_pr().current.context_ref)
     return _summary(
         f"**{result.decision.replace('_', ' ')}**",
-        body=result.reason,
+        body=state.gate_reason(result) or None,
         links=(context,) if context else (),
     )
 
@@ -358,6 +358,13 @@ def merge_exact_head(_state: ShipStateBase, update: dict[str, Any]) -> NodeSumma
     merged_at = merge.merge_commit_sha
     sha = f"`merge {merged_at[:7]}`" if merged_at else _sha(merge.head_sha)
     return _summary(f"**{status}**", sha, **_reasons("Merge details", merge.reasons))
+
+
+def admin_merge(state: ShipStateBase, update: dict[str, Any]) -> NodeSummary:
+    merge: github.MergeResult = update["pr"].current.merge
+    if merge.status == "merged":
+        return merge_exact_head(state, update)
+    return _summary("**Could not complete the admin merge**", body=md.bullets(merge.reasons))
 
 
 def verify_merge(_state: ShipStateBase, update: dict[str, Any]) -> NodeSummary:

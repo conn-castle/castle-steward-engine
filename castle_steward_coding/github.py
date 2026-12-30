@@ -1224,7 +1224,7 @@ def merge_pr_exact_head(
         )
         if detail is not None:
             error = MergeInProgressError if _MERGE_IN_PROGRESS_MESSAGE in detail else MergeRejected
-            rejection = error(f"gh pr merge #{pr} failed in {checkout}: {detail}")
+            rejection = error(f"Could not merge PR #{pr}: {detail}")
             # A concurrent change can explain the rejection. An unsuccessful lookup
             # leaves the rejection in effect, even if the lookup failed transiently.
             try:

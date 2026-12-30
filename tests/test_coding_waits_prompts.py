@@ -664,6 +664,33 @@ def _approval(sha: str, target: str) -> PrDecisionRecord:
     )
 
 
+@pytest.mark.parametrize(
+    ("head", "ready", "retry"),
+    [("a" * 40, False, True), ("a" * 40, True, False), ("b" * 40, False, False)],
+    ids=["blocked", "ready", "new_commit"],
+)
+def test_failed_admin_merge_offers_retry_only_while_its_commit_is_blocked(
+    tmp_path: Path, head: str, ready: bool, retry: bool
+) -> None:
+    old = "a" * 40
+    failure = MergeResult(
+        status="readiness_changed", pr_number=42, head_sha=old, reasons=("Old failure",)
+    )
+    failed = PullRequest.ship(None, number=42, head_sha=old).update_current(merge=failure)
+    readiness = make_readiness(42, head, ready=ready, reasons=() if ready else ("Blocked",))
+    pr = PullRequest.ship(failed, number=42, head_sha=head).update_current(
+        readiness=readiness, verdict=MergeGateDecision(decision="merge", reason="Gate view")
+    )
+    decision = _approval(old, readiness.target).model_copy(
+        update={"action": PrDecisionAction.ADMIN_MERGE, "attempt": 1}
+    )
+    inputs = ShipInput(checkout=tmp_path, difficulty="low", pr_number=42)
+    state = ShipState(input=inputs, pr=pr, pr_decisions=[decision])
+    context = coding_waits.ask_pr_decision(state, coding_waits.GitSummary()).context or ""
+    assert "Old failure" in context and ("To retry" in context) is retry
+    assert ("**Merge gate assessment:** Gate view" in context) is not retry
+
+
 def test_ask_pr_decision_plain_english_summary_and_title(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

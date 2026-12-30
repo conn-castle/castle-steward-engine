@@ -275,15 +275,35 @@ def _step_admin_merge(state: ShipStateBase, job: JobInfo) -> ShipStateUpdate:
         raise RuntimeError(
             f"No human confirmed an admin merge for the current state of PR #{pr.number}"
         )
+    spent = f"Your confirmation for `{git_ops.short_sha(readiness.head_sha)}` won't be reused."
     try:
         with retry.scope(timeout=60 + _MERGE_IN_PROGRESS_SECONDS):
             outcome = _merge_past_lock(state, job, readiness, admin=True)
     except github.MergeRejected as exc:
-        return _merge_blocked(state, pr, (str(exc),), recheck=True)
+        return _merge_blocked(state, pr, (str(exc), spent), recheck=True)
     if isinstance(outcome, github.MergeResult):
         return {"pr": pr.update_current(merge=outcome)}
-    reason = "Not merged: the PR changed, or GitHub was still processing an earlier merge."
-    return _merge_blocked(state, pr, (reason,))
+    if outcome is None:
+        reason = (
+            f"GitHub was processing an earlier merge of PR #{pr.number}. "
+            "The Engine could not confirm whether it finished."
+        )
+        return _merge_blocked(state, pr, (reason, spent))
+    if isinstance(outcome, tuple):
+        new = {cid for cid, _ in set(github.feedback_keys(outcome)) - set(comment_keys)}
+        change = f"New or updated feedback: {', '.join(sorted(new))}"
+    elif outcome.head_sha != readiness.head_sha:
+        change = f"Its head commit is now `{git_ops.short_sha(outcome.head_sha)}`."
+    elif added := [r for r in outcome.reasons if r not in readiness.reasons]:
+        change = f"Newly reported: {'; '.join(added)}"
+    elif removed := [r for r in readiness.reasons if r not in outcome.reasons]:
+        change = f"No longer reported: {'; '.join(removed)}"
+    elif checks := {c.name for c in set(outcome.checks) ^ set(readiness.checks)}:
+        change = f"Checks changed or reran: {', '.join(sorted(checks))}"
+    else:
+        change = "Its checks or merge status changed."
+    reason = f"PR #{pr.number} no longer matched your admin merge confirmation. {change}"
+    return _merge_blocked(state, pr, (reason, spent))
 
 
 def _merge_past_lock(
@@ -745,7 +765,7 @@ def add_ship_stage[S: ShipStateBase](g: Graph[S], *, confirm_ci_wait: bool = Tru
         "admin_merge",
         _step_admin_merge,
         serialize_by=lambda state: state.require_readiness().target,
-        summary=summaries.merge_exact_head,
+        summary=summaries.admin_merge,
     )
     g.branch(
         "admin_merge",
