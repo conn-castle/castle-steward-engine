@@ -130,6 +130,7 @@ name = "castle-steward-engine"
 source = { editable = "." }
 dependencies = [
     { name = "alembic" },
+    { name = "cryptography" },
     { name = "jinja2" },
     { name = "langgraph" },
     { name = "langgraph-checkpoint-sqlite" },
@@ -137,6 +138,7 @@ dependencies = [
     { name = "pydantic" },
     { name = "pydantic-settings" },
     { name = "pygments" },
+    { name = "pyjwt" },
     { name = "sqlalchemy" },
     { name = "sqlmodel" },
     { name = "sse-starlette" },
@@ -156,6 +158,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "alembic", specifier = ">=1.16" },
+    { name = "cryptography", specifier = ">=45" },
     { name = "jinja2", specifier = ">=3.1" },
     { name = "langgraph", specifier = ">=1.2.24" },
     { name = "langgraph-checkpoint-sqlite", specifier = ">=2" },
@@ -163,6 +166,7 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2.12" },
     { name = "pydantic-settings", specifier = ">=2.0" },
     { name = "pygments", specifier = ">=2.18" },
+    { name = "pyjwt", specifier = ">=2.10" },
     { name = "sqlalchemy", specifier = ">=2.1" },
     { name = "sqlmodel", specifier = ">=0.0.50" },
     { name = "sse-starlette", specifier = ">=3.0" },

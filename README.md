@@ -73,10 +73,12 @@ no null, so to load every skill for a role, set it to `null` in one of the JSON 
   restart them repeatedly.
 - **Extra wheel updates:** the daemon keeps a manually installed extra wheel unless
   `STEW_ENGINE_EXTRA_WHEEL_RELEASE_URL` names a GitHub `releases/latest` API URL to update it from.
-  For a private repository, also set `STEW_ENGINE_EXTRA_WHEEL_RELEASE_TOKEN_FILE` to a mode `0600`
-  file holding a read-only token. An Engine and extra-wheel pair that fails to install is skipped
-  until either one has a new release or the daemon restarts. To check now and retry a failed
-  install, send `POST /api/updates/check` with `Content-Type: application/json`.
+  For a private repository, install a GitHub App on it with read-only **Contents** permission. Set
+  `STEW_ENGINE_EXTRA_WHEEL_GITHUB_APP_ID` to the App ID or client ID, and
+  `STEW_ENGINE_EXTRA_WHEEL_GITHUB_APP_PRIVATE_KEY_FILE` to a mode `0600` file holding its private
+  key in PEM format. An Engine and extra-wheel pair that fails to install is skipped until either
+  one has a new release or the daemon restarts. To check now and retry a failed install, send
+  `POST /api/updates/check` with `Content-Type: application/json`.
 - **Testing a local wheel:** set `STEW_ENGINE_SERVE_AUTO_UPDATE=false`, or the daemon may replace it.
 - **Pausing or abandoning a job:** this cancels the job's own agents, but not other agents they
   consulted.

@@ -70,8 +70,9 @@ from castle_steward_engine.update import (
     DEFAULT_RELEASE_URL,
     DEFAULT_UPDATE_INTERVAL_SECONDS,
     UPDATE_RESTART_EXIT_CODE,
+    GitHubAppAuth,
     Updater,
-    read_release_token,
+    read_app_private_key,
 )
 from castle_steward_engine.urls import is_loopback_host, normalize_device_url, validate_release_url
 from castle_steward_engine.waits import NonBlankStr, is_safe_artifact_name
@@ -85,14 +86,7 @@ _GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS = 1
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _UI_DIR = Path(__file__).resolve().parent / "ui"
 
-
-def _check_token_file(path: Path) -> Path:
-    read_release_token(path)  # Fail at startup; each request reads the current token.
-    return path
-
-
 _ReleaseUrl = Annotated[str, AfterValidator(validate_release_url)]
-_TokenFile = Annotated[Path, AfterValidator(_check_token_file)]
 
 
 class ServeSettings(BaseSettings):
@@ -117,9 +111,22 @@ class ServeSettings(BaseSettings):
     extra_wheel_release_url: _ReleaseUrl | None = Field(
         default=None, validation_alias="STEW_ENGINE_EXTRA_WHEEL_RELEASE_URL"
     )
-    extra_wheel_release_token_file: _TokenFile | None = Field(
-        default=None, validation_alias="STEW_ENGINE_EXTRA_WHEEL_RELEASE_TOKEN_FILE"
+    extra_wheel_github_app_id: NonBlankStr | None = Field(
+        default=None, validation_alias="STEW_ENGINE_EXTRA_WHEEL_GITHUB_APP_ID"
     )
+    extra_wheel_github_app_private_key_file: Path | None = Field(
+        default=None, validation_alias="STEW_ENGINE_EXTRA_WHEEL_GITHUB_APP_PRIVATE_KEY_FILE"
+    )
+
+    def model_post_init(self, context: Any) -> None:
+        """Fail at startup instead of at the first update check."""
+        app = GitHubAppAuth.from_config(
+            self.extra_wheel_release_url,
+            self.extra_wheel_github_app_id,
+            self.extra_wheel_github_app_private_key_file,
+        )
+        if app is not None:
+            read_app_private_key(app.private_key_file)
 
 
 class _Response(BaseModel):
@@ -924,7 +931,10 @@ def serve(
                 review_bridge=bridge,
                 release_url=settings.release_url,
                 extra_wheel_release_url=settings.extra_wheel_release_url,
-                extra_wheel_release_token_file=settings.extra_wheel_release_token_file,
+                extra_wheel_github_app_id=settings.extra_wheel_github_app_id,
+                extra_wheel_github_app_private_key_file=(
+                    settings.extra_wheel_github_app_private_key_file
+                ),
                 interval_seconds=settings.update_interval_seconds,
                 on_restart=_request_restart,
             )

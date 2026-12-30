@@ -16,6 +16,8 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
 from pydantic import BaseModel, ConfigDict, Field
 
 import castle_steward_engine  # noqa: F401 — set LANGGRAPH_STRICT_MSGPACK before langgraph loads
@@ -207,8 +209,18 @@ def make_test_wheel(dest: Path, ver: str, *, meta: bool = True) -> Path:
     return path
 
 
+def write_app_key(path: Path) -> rsa.RSAPublicKey:
+    """Write an owner-only GitHub App private key and return its public key."""
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    path.touch(mode=0o600)
+    path.write_bytes(key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()))
+    return key.public_key()
+
+
 class LocalReleaseServer:
-    """Minimal loopback GitHub Releases server: metadata with ETag 304, browser and API assets."""
+    """Loopback GitHub API: App tokens, releases with ETag 304, browser and API assets."""
+
+    latest = "/repos/acme/plugin/releases/latest"
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -218,11 +230,28 @@ class LocalReleaseServer:
         self.fail_next: dict[str, int | tuple[int, dict[str, str]]] = {}
         self.not_modified_count = 0
         self.requests: list[tuple[str, Message]] = []
+        self.token_requests: list[dict[str, Any]] = []
+        self.token_prefix = "ghs_"
         outer = self
 
         class _H(http.server.BaseHTTPRequestHandler):
             def log_message(self, _fmt: str, *_args: object) -> None:
                 return
+
+            def _send_json(self, payload: object) -> None:
+                body = json.dumps(payload).encode()
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self) -> None:
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                outer.requests.append((self.path, self.headers))
+                outer.token_requests.append(body)
+                token = f"{outer.token_prefix}{len(outer.token_requests)}"
+                self.send_response(201)
+                self._send_json({"token": token})
 
             def do_GET(self) -> None:
                 with outer._lock:
@@ -237,20 +266,20 @@ class LocalReleaseServer:
                         self.send_header(key, value)
                     self.end_headers()
                     return
-                if self.path == "/releases/latest":
+                if self.path == "/repos/acme/plugin/installation":
+                    self.send_response(200)
+                    self._send_json({"id": 7})
+                    return
+                if self.path in ("/releases/latest", outer.latest):
                     if self.headers.get("If-None-Match") == etag:
                         with outer._lock:
                             outer.not_modified_count += 1
                         self.send_response(304)
                         self.end_headers()
                         return
-                    body = json.dumps(payload).encode()
                     self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
                     self.send_header("ETag", etag)
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
+                    self._send_json(payload)
                     return
                 if self.path.startswith(("/wheels/", "/assets/")) and whl is not None:
                     self.send_response(200)

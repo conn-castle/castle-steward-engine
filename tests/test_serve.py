@@ -54,7 +54,7 @@ from castle_steward_engine.serve import build_allowed_hosts, create_app, validat
 from castle_steward_engine.status import CheckpointSummary, DesiredState
 from castle_steward_engine.testing import SimulatedCrash
 from tests.coding_fakes import fake_al
-from tests.conftest import DemoInput, DemoState, add_job, init_repo
+from tests.conftest import DemoInput, DemoState, add_job, init_repo, write_app_key
 
 
 class _DemoInput(BaseModel):
@@ -625,27 +625,42 @@ def test_bind_host_guard_and_settings_precedence(monkeypatch: pytest.MonkeyPatch
 
 
 def test_extra_wheel_release_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    token = tmp_path / "token"
-    monkeypatch.setenv("STEW_ENGINE_EXTRA_WHEEL_RELEASE_URL", "https://env.example/latest")
-    monkeypatch.setenv("STEW_ENGINE_EXTRA_WHEEL_RELEASE_TOKEN_FILE", str(token))
+    url = "https://env.example/repos/acme/plugin.v2/releases/latest"
+    key_file, fifo = tmp_path / "app.pem", tmp_path / "fifo"
+    os.mkfifo(fifo, 0o600)
+    monkeypatch.setenv("STEW_ENGINE_EXTRA_WHEEL_RELEASE_URL", url)
+    monkeypatch.setenv("STEW_ENGINE_EXTRA_WHEEL_GITHUB_APP_ID", "123")
+    monkeypatch.setenv("STEW_ENGINE_EXTRA_WHEEL_GITHUB_APP_PRIVATE_KEY_FILE", str(key_file))
     with pytest.raises(EngineError, match="No such file"):
         ServeSettings()
     for content, mode, error in (
         ("s3cret", 0o640, "chmod 600"),
-        ("\n", 0o600, "is empty"),
-        ("s3cret\nother", 0o600, "exactly one token"),
+        ("s3cret", 0o600, "not a valid unencrypted PEM"),
     ):
-        token.write_text(content)
-        token.chmod(mode)
+        key_file.write_text(content)
+        key_file.chmod(mode)
         with pytest.raises(EngineError, match=error) as exc:
             ServeSettings()
         assert "s3cret" not in str(exc.value)
-    token.write_text("s3cret\n")
+    write_app_key(key_file)
+    for overrides, error in (
+        ({"extra_wheel_github_app_id": None}, "Set both"),
+        ({"extra_wheel_github_app_private_key_file": None}, "Set both"),
+        ({"extra_wheel_github_app_private_key_file": tmp_path}, "Is a directory"),
+        ({"extra_wheel_github_app_private_key_file": fifo}, "not a regular file"),
+        ({"extra_wheel_release_url": None}, "requires an extra-wheel release URL"),
+    ):
+        with pytest.raises(EngineError, match=error):
+            ServeSettings(**overrides)
+    for bad in ("latest", "repos/acme/./latest", "repos/acme/../latest"):
+        with pytest.raises(EngineError, match="Expected a GitHub API URL"):
+            ServeSettings(extra_wheel_release_url=f"https://env.example/{bad}")
     settings = ServeSettings()
-    assert settings.extra_wheel_release_url == "https://env.example/latest"
-    assert settings.extra_wheel_release_token_file == token
-    override = ServeSettings(extra_wheel_release_url="https://cli.example/latest")
-    assert override.extra_wheel_release_url == "https://cli.example/latest"
+    assert settings.extra_wheel_release_url == url
+    assert settings.extra_wheel_github_app_id == "123"
+    assert settings.extra_wheel_github_app_private_key_file == key_file
+    override = url.replace("env", "cli")
+    assert ServeSettings(extra_wheel_release_url=override).extra_wheel_release_url == override
     for bad in ("http://remote.example/latest", "https://remote.example:port/latest"):
         with pytest.raises(EngineError, match="Invalid release URL"):
             ServeSettings(extra_wheel_release_url=bad)

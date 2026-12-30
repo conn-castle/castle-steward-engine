@@ -260,8 +260,10 @@ def test_serve_cross_device_cli_overrides() -> None:
             r"^https://[a-z0-9-]+\.example\.ts\.net$",
             "--extra-wheel-release-url",
             "https://api.example/releases/latest",
-            "--extra-wheel-release-token-file",
-            "/private/token",
+            "--extra-wheel-github-app-id",
+            "123",
+            "--extra-wheel-github-app-private-key-file",
+            "/private/app.pem",
         ]
     )
     assert _serve_overrides(parsed) == {
@@ -269,7 +271,8 @@ def test_serve_cross_device_cli_overrides() -> None:
         "allowed_origins": ("https://laptop.example.ts.net",),
         "allowed_origin_regex": r"^https://[a-z0-9-]+\.example\.ts\.net$",
         "extra_wheel_release_url": "https://api.example/releases/latest",
-        "extra_wheel_release_token_file": Path("/private/token"),
+        "extra_wheel_github_app_id": "123",
+        "extra_wheel_github_app_private_key_file": Path("/private/app.pem"),
     }
 
 
