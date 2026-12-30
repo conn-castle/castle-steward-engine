@@ -17,7 +17,7 @@ Call `submit_interface_audit`, then confirm with `check_done` before ending your
 """
 
 # Shared by both planners. unmerged contains earlier stopped or abandoned tasks.
-_plan_waves = """
+PLAN_WAVES = """
 Submit an ordered list of `waves`. Each task becomes a separate pull request. Put independent tasks in the same wave and separate dependencies or likely merge conflicts into a later wave (some file overlap is fine). Give each task enough context for a separate coding agent to understand the problem and desired outcome, while letting it choose how to implement it. You cannot add tasks later. Submit an empty `waves` list if nothing justifies a pull request. Do not edit, create, or delete any files or mutate Git state.
 {% if unmerged %}
 
@@ -30,20 +30,21 @@ Earlier tasks that were stopped or abandoned (never resubmit an abandoned task o
 Call `submit_cleanup_plan`, then confirm with `check_done` before ending your turn.
 """
 
-# report_path = "/jobs/1f0c/artifacts/interface-audit-c1.md"
-PLAN_INTERFACES = (
-    """
+# Placeholders:
+#   report_path = "/jobs/1f0c/artifacts/interface-audit-c1.md"
+#   instructions = rendered PLAN_WAVES text
+PLAN_INTERFACES = """
 Read the interface audit at `{{ report_path }}` and plan the worthwhile cleanup tasks strictly from the findings recorded in that report. Do not hunt for new bugs or issues outside the audit. Include the audit report path and affected row IDs in each task. Avoid product behavior changes when possible; if one is needed, obtain human approval before including it.
-"""
-    + _plan_waves
-)
 
-PLAN_CONDENSE = (
-    """
-Find anything in this repository that is unused or can be made significantly smaller without losing value or changing behavior, and plan the worthwhile cleanup tasks. Verify something is truly unused before proposing to remove it.
+{{ instructions }}
 """
-    + _plan_waves
-)
+
+# instructions = rendered PLAN_WAVES text
+PLAN_CONDENSE = """
+Find anything in this repository that is unused or can be made significantly smaller without losing value or changing behavior, and plan the worthwhile cleanup tasks. Verify something is truly unused before proposing to remove it.
+
+{{ instructions }}
+"""
 
 # Placeholders:
 #   outcomes          = (CleanupOutcome(...),)  # results of the wave that just finished
