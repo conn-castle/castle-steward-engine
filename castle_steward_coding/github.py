@@ -129,11 +129,11 @@ class PrReadiness(BaseModel):
         return self.ready or self.needs_update
 
     def keep_review_requirement(self, earlier: PrReadiness) -> PrReadiness:
-        """List a requirement GitHub reported in `earlier` but omits while still BLOCKED."""
+        """List a requirement GitHub reported in `earlier` but omits here without clearing it."""
         if (
             _REVIEW_REQUIRED not in earlier.blockers
             or (self.head_sha, self.target) != (earlier.head_sha, earlier.target)
-            or self.merge_state != "BLOCKED"
+            or self.merge_state not in ("BLOCKED", "UNKNOWN")
             or self.review_decision
         ):
             return self

@@ -539,9 +539,10 @@ def test_admin_merge_skips_only_what_was_shown(
     gh = install_fake_gh(
         tmp_path / "gh", monkeypatch, {**state, "reviewDecision": "REVIEW_REQUIRED"}
     )
-    earlier = pr_readiness(repo, sha, 7)
-    gh.write(state)
-    shown = pr_readiness(repo, sha, 7).keep_review_requirement(earlier)
+    shown = pr_readiness(repo, sha, 7)
+    for merge_state in ("UNKNOWN", "BLOCKED"):  # Neither clears the review requirement.
+        gh.write({**state, "mergeStateStatus": merge_state})
+        shown = pr_readiness(repo, sha, 7).keep_review_requirement(shown)
     merge = partial(_merge, repo, 7, sha, expected=shown, admin=True)
     review = {"reviewDecision": "CHANGES_REQUESTED", "checks": [_CI_OK]}
     changes: tuple[tuple[dict[str, Any], bool], ...] = (
