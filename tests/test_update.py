@@ -7,7 +7,6 @@ import json
 import threading
 import time
 from contextlib import closing
-from datetime import timedelta
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -383,7 +382,6 @@ def test_extra_wheel_updates(
         engine.publish("1.0.0", wheel, sha)
 
         # Only the extra wheel changes. Redirect its API download to the other server.
-        extra.token_lifetime = timedelta(minutes=4)  # Force renewal before the download.
         second = publish("b")
         engine.wheels[plugin.name] = plugin.read_bytes()
         cdn = f"/wheels/{plugin.name}"
@@ -392,9 +390,9 @@ def test_extra_wheel_updates(
         grant = "/app/installations/7/access_tokens"
         lookup = "/repos/acme/plugin/installation"
         paths = [path for path, _ in extra.requests]
-        assert paths == [lookup, grant, extra.latest, grant, "/assets/plugin.whl"]
-        installation, first, metadata, second_token, api = [h for _, h in extra.requests]
-        for headers in (installation, first, second_token):
+        assert paths == [lookup, grant, extra.latest, lookup, grant, "/assets/plugin.whl"]
+        lookup_1, grant_1, metadata, lookup_2, grant_2, api = [h for _, h in extra.requests]
+        for headers in (lookup_1, grant_1, lookup_2, grant_2):
             scheme, app_jwt = headers["Authorization"].split()
             assert scheme == "Bearer"
             claims = jwt.decode(app_jwt, public_key, algorithms=["RS256"], issuer="Iv1.app")
@@ -404,7 +402,6 @@ def test_extra_wheel_updates(
         assert metadata["Authorization"] == "Bearer ghs_1"
         assert api["Authorization"] == "Bearer ghs_2"
         assert api["Accept"] == "application/octet-stream"
-        extra.token_lifetime = timedelta(hours=1)
         assert [path for path, _ in engine.requests] == ["/releases/latest", cdn]
         assert "Accept" not in engine.requests[-1][1]
 
@@ -420,13 +417,6 @@ def test_extra_wheel_updates(
         extra.fail_next[extra.latest] = 404
         assert not active.tick() and not active.tick() and current() == running
         assert extra.not_modified_count
-
-        # That updater reused one token throughout. A rejected token is replaced.
-        assert len(extra.token_requests) == 3
-        extra.fail_next[extra.latest] = 401
-        assert not active.tick() and len(extra.token_requests) == 4
-        path, headers = extra.requests[-1]
-        assert (path, headers["Authorization"]) == (extra.latest, "Bearer ghs_4")
 
         # A new Engine can retry the rejected extra. Both update in the same cycle.
         engine.publish("1.1.0", *_wheel_with_sha(tmp_path, "1.1.0"))

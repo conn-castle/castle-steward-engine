@@ -9,7 +9,6 @@ import subprocess
 import threading
 import zipfile
 from collections.abc import Iterator
-from datetime import UTC, datetime, timedelta
 from email.message import Message
 from functools import partial
 from pathlib import Path
@@ -232,7 +231,6 @@ class LocalReleaseServer:
         self.not_modified_count = 0
         self.requests: list[tuple[str, Message]] = []
         self.token_requests: list[dict[str, Any]] = []
-        self.token_lifetime = timedelta(hours=1)
         self.token_prefix = "ghs_"
         outer = self
 
@@ -251,10 +249,9 @@ class LocalReleaseServer:
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 outer.requests.append((self.path, self.headers))
                 outer.token_requests.append(body)
-                expires_at = (datetime.now(UTC) + outer.token_lifetime).isoformat()
                 token = f"{outer.token_prefix}{len(outer.token_requests)}"
                 self.send_response(201)
-                self._send_json({"token": token, "expires_at": expires_at})
+                self._send_json({"token": token})
 
             def do_GET(self) -> None:
                 with outer._lock:

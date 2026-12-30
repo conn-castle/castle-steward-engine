@@ -18,7 +18,6 @@ from collections.abc import Callable
 from concurrent.futures import CancelledError
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
 from email.message import Message
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -27,13 +26,9 @@ import jwt
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from castle_steward_engine.errors import (
-    EngineError,
-    ReleaseUnauthorizedError,
-    TransientExternalError,
-)
+from castle_steward_engine.errors import EngineError, TransientExternalError
 from castle_steward_engine.install import (
     ExtraWheel,
     activate_version,
@@ -199,20 +194,17 @@ class _InstallationToken(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True, hide_input_in_errors=True)
     # http.client echoes malformed header values in its errors, so reject them here.
     token: str = Field(pattern=r"^[!-~]+$", repr=False)
-    expires_at: AwareDatetime
 
 
-@dataclass
+@dataclass(frozen=True)
 class GitHubAppAuth:
-    """GitHub App credentials and cached installation token for one repository."""
+    """GitHub App credentials for one repository."""
 
     app_id: str
     private_key_file: Path
     api_origin: str
     owner: str
     repo: str
-    installation_id: int | None = None
-    token: _InstallationToken | None = None
 
     @classmethod
     def from_config(
@@ -355,8 +347,6 @@ class Updater:
                         self._rate_limited_until = max(self._rate_limited_until, until)
                     elif is_transient_http(exc.code):
                         raise TransientExternalError(message) from exc
-                    elif exc.code == 401:
-                        raise ReleaseUnauthorizedError(message) from exc
                     raise EngineError(message) from exc
             except (OSError, EOFError, http.client.HTTPException) as exc:
                 error = TransientExternalError if is_transient_network_error(exc) else EngineError
@@ -366,10 +356,7 @@ class Updater:
         return retry_external(label, read, check_stop=self._check_stop, attempts=4)
 
     def _installation_token(self, app: GitHubAppAuth) -> str:
-        """Reuse the token until five minutes before expiry. Reread the key on renewal."""
-        if app.token and app.token.expires_at > datetime.now(UTC) + timedelta(minutes=5):
-            return app.token.token
-
+        """Mint a short-lived token that can only read the release repository."""
         now = int(time.time())
         app_jwt = jwt.encode(
             {"iss": app.app_id, "iat": now - 60, "exp": now + 300},
@@ -392,20 +379,15 @@ class Updater:
             except ValidationError as exc:
                 raise EngineError(f"{label} returned invalid JSON: {exc}") from exc
 
-        # Reinstalling the App changes the ID, so keep it only after it yields a token.
-        installation_id, app.installation_id = app.installation_id, None
-        if installation_id is None:
-            path = f"/repos/{app.owner}/{app.repo}/installation"
-            installation_id = call(_Installation, "GitHub App installation lookup", path).id
+        path = f"/repos/{app.owner}/{app.repo}/installation"
+        installation_id = call(_Installation, "GitHub App installation lookup", path).id
         scope = {"repositories": [app.repo], "permissions": {"contents": "read"}}
-        app.token = call(
+        return call(
             _InstallationToken,
             "GitHub App token request",
             f"/app/installations/{installation_id}/access_tokens",
             json.dumps(scope).encode(),
-        )
-        app.installation_id = installation_id
-        return app.token.token
+        ).token
 
     def _read_feed(
         self, feed: _ReleaseFeed, asset_url: str | None = None, *, label: str, timeout: float
@@ -413,11 +395,6 @@ class Updater:
         req = feed.request(asset_url)
         if feed.auth is not None:
             req.add_header("Authorization", f"Bearer {self._installation_token(feed.auth)}")
-            try:
-                return self._read_url(req, label=label, timeout=timeout)
-            except ReleaseUnauthorizedError:
-                feed.auth.token = None
-                req.add_header("Authorization", f"Bearer {self._installation_token(feed.auth)}")
         return self._read_url(req, label=label, timeout=timeout)
 
     def _fetch_release(self, feed: _ReleaseFeed) -> ReleaseInfo | None:

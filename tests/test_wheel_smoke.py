@@ -337,8 +337,8 @@ def test_packaged_wheel_install_script_cli_and_cross_version_auto_update(tmp_pat
         w_v2.unlink()
         assert proc.wait(timeout=60.0) == 75, log_v1.read_text(errors="replace")
         assert (install_root / "current").readlink() == Path(f"versions/{env_v2}")
-        sent = [(path, headers["Authorization"]) for path, headers in extra_srv.requests]
-        assert (f"/assets/{w_v2.name}", "Bearer ghs_1") in sent
+        download = dict(extra_srv.requests)[f"/assets/{w_v2.name}"]
+        assert download["Authorization"].startswith("Bearer ghs_")
 
         log_v2 = tmp_path / "serve-v2.log"
         proc = _start_serve(log_v2)

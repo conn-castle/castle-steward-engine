@@ -30,10 +30,6 @@ class TransientExternalError(EngineError):
         self.retry_after = retry_after
 
 
-class ReleaseUnauthorizedError(EngineError):
-    """Raised when a release server rejects a request's credentials (HTTP 401)."""
-
-
 class TurnFailedError(EngineError):
     """Raised when an agent turn terminates with status other than 'completed'."""
 
