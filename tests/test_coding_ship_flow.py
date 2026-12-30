@@ -1541,7 +1541,7 @@ def _admin_warning(wait: Any) -> str:
 
 @pytest.mark.parametrize(
     "case",
-    ["merged", "ready_later", "retargeted", "comment", "rejected", "review", "check", "lock"],
+    ["merged", "ready_later", "retargeted", "comment", "rejected", "review", "lock"],
 )
 def test_admin_merge_covers_only_what_the_human_confirmed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
@@ -1562,30 +1562,28 @@ def test_admin_merge_covers_only_what_the_human_confirmed(
     claim = "The prior admin approval authorizes bypassing the block."
     final = "escalate" if gate == "merge" else "merge"
     al = fake_al(gh=gh, gates=[gate, ("merge", claim), (final, claim)])
+    evidence = {
+        "comment": "New or updated feedback: thread-903",
+        "rejected": "GitHub refused to merge PR #88: Repository rule violations found",
+        "review": "No longer reported: Review approval required",
+        "lock": "could not confirm whether it finished",
+    }.get(case, "")
     with coding_job(tmp_path, "ship", inputs, al) as (eng, jid):
         card = expect_wait(eng.run(jid), "ask_pr_decision")
         shown = ("PR #88", head[:12], "Review approval required")
         assert all(text in _admin_warning(card.wait) for text in shown)
-        evidence = ""
         if case == "ready_later":  # A conflict stops the admin merge before the PR becomes ready.
             gh.update(**approved, flip_dirty_on_views=[gh.read()["views"] + 1])
         elif case == "retargeted":
             gh.update(baseRefName="release")
         elif case == "comment":
             gh.update(review_threads=[gh_thread(gh_tcomment(903, "hold on"))])
-            evidence = "feedback: [thread-903](https://example.test/c/903) from alice"
         elif case == "review":
             gh.update(reviewDecision="")
-            evidence = "No longer listed as a blocker: Review approval required"
-        elif case == "check":
-            gh.update(checks=_CI_FAIL)
-            evidence = "Checks changed: `ci` (passed → failed)"
         elif case == "lock":
             monkeypatch.setattr(coding_ship, "_MERGE_IN_PROGRESS_SECONDS", 0)
             gh.update(merge_failure=[_MERGE_LOCK, {}])
-            evidence = "whether that merge finished"
         elif case == "rejected":
-            evidence = "GitHub refused the admin merge."
             gh.update(merge_failure=["Repository rule violations found", {}])
         reply_choice(eng, jid, card, "admin_merge")
         if case == "retargeted":
@@ -1602,34 +1600,31 @@ def test_admin_merge_covers_only_what_the_human_confirmed(
         card = expect_wait(done, "ask_pr_decision", escalation=True)
         assert claim not in str(card.wait)
 
-        def check_explanation(text: str | None) -> None:
-            assert text and text.count(evidence) == text.count("won't be reused") == 1
-            assert str(repo) not in text
-
-        summaries = node_summaries(eng, jid)
-        check_explanation(summaries["admin_merge"][0].body)
-        check_explanation(card.wait.context)
+        steps = node_summaries(eng, jid)
+        texts = [steps["admin_merge"][0].body, card.wait.context]
         if gate == "merge":
-            assert claim not in (summaries["merge_gate"][-1].body or "")
+            assert claim not in str(steps["merge_gate"])
             gh.update(checks=[{"name": "ci", "status": "IN_PROGRESS"}])
             reply_choice(eng, jid, card, "wait")
-            ci = expect_wait(eng.run(jid), "ask_ci_wait")
+            card = expect_wait(eng.run(jid), "ask_ci_wait")
+            texts.append(card.wait.context)
             gh.update(checks=_CI_OK)
-            reply_choice(eng, jid, ci, "wait")
-            rechecked = expect_wait(eng.run(jid), "ask_pr_decision", escalation=True)
-            assert f"**Merge gate assessment:** {claim}" in str(rechecked.wait)
-            check_explanation(ci.wait.context)
-            check_explanation(rechecked.wait.context)
-            reply_choice(eng, jid, rechecked, "admin_merge")
+            reply_choice(eng, jid, card, "wait")
+            card = expect_wait(eng.run(jid), "ask_pr_decision", escalation=True)
+            texts.append(card.wait.context)
+            assert f"**Merge gate assessment:** {claim}" in str(card.wait)
+        for text in texts:
+            assert text and text.count(evidence) == text.count("won't be reused") == 1
+            assert str(repo) not in text
+        if gate == "merge":
+            reply_choice(eng, jid, card, "admin_merge")
             assert eng.run(jid).phase == "completed" and gh.read()["admin_merge"]
             return
-        assert ("rule violations" in str(card.wait)) is (case == "rejected")
         assert ("1 open review comment" in _admin_warning(card.wait)) is (case == "comment")
         # The failed admin merge must not count as the approval the gate asked for.
         gh.update(**approved, review_threads=[])
         reply_choice(eng, jid, card, "wait")
-        ready = expect_wait(eng.run(jid), "ask_pr_decision", escalation=False)
-        check_explanation(ready.wait.context)
+        expect_wait(eng.run(jid), "ask_pr_decision", escalation=False)
 
 
 @pytest.mark.parametrize(

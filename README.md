@@ -66,7 +66,6 @@ no null, so to load every skill for a role, set it to `null` in one of the JSON 
   base branch. Require up-to-date branches on GitHub if CI must pass against the latest base.
 - **Blocked PRs:** a repository admin can choose **Admin merge** on the PR decision card. It runs
   `gh pr merge --admin` for the confirmed commit only. A GitHub ruleset can still refuse it.
-  If it doesn't go through, the job history and the next card say why.
 - **Upgrading:** versioned installs keep open jobs on the version that started them. Editable
   checkouts do not, so finish open jobs first. Shared `STEW_ENGINE_CODING_ROUTING` overrides must
   match the new version's profile names.

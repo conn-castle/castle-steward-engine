@@ -501,7 +501,7 @@ def ask_ci_wait(state: ShipStateBase) -> waits.QuestionsWait:
             tally = f" ({passed} passed, {failed} failed)"
     stopped = f"**Why it paused:** {status} {when_stopped}{tally}."
 
-    context_parts = [md.admin_merge_notice(state.failed_admin_merge()), stopped]
+    context_parts = [md.bullets(state.failed_admin_merge()), stopped]
     if readiness.blockers:
         context_parts.append(f"**Also blocking merge**\n{md.bullets(readiness.blockers)}")
     next_step = (
@@ -558,10 +558,7 @@ def _blocked_bullets(
     if open_req:
         verb = "needs" if len(open_req) == 1 else "need"
         bullets.append(f"{md.plural(len(open_req), 'open review comment')} still {verb} a reply.")
-    # The card already explains a failed admin merge.
-    if cause.kind == "readiness_changed" and (
-        state.require_pr().current.merge != state.failed_admin_merge()
-    ):
+    if cause.kind == "readiness_changed":
         # `detail` is GitHub's check state in lowercase words. Undo that to match the raw reason.
         covered = {
             github.pending_check_reason(c.name, (c.detail or c.status).upper().replace(" ", "_"))
@@ -569,7 +566,7 @@ def _blocked_bullets(
             if c.status == "pending" and c.required
         }
         for detail in cause.details:
-            if detail not in bullets and detail not in covered:
+            if detail not in (*bullets, *covered, *state.failed_admin_merge()):
                 bullets.append(detail)
     return bullets
 
@@ -777,9 +774,7 @@ def ask_pr_decision(state: ShipStateBase, git: GitSummary) -> waits.QuestionsWai
     )
     prior_approval = state.prior_merge_approval(readiness)
     verdict = state.effective_verdict()
-    failed_admin = state.failed_admin_merge()
-    notice = md.admin_merge_notice(failed_admin)
-    reason = md.gate_reason(verdict, failed_admin)
+    notice, reason = md.bullets(state.failed_admin_merge()), state.gate_reason(verdict)
     if cause is not None:
         spec = _blocked_pr_decision(state, reason, readiness, cause, open_req)
     else:

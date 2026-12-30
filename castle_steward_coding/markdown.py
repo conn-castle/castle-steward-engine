@@ -7,8 +7,6 @@ from pathlib import Path
 
 from pydantic import AnyHttpUrl, ValidationError
 
-from castle_steward_coding.github import MergeResult
-from castle_steward_coding.tools import MergeGateDecision
 from castle_steward_engine import waits
 
 
@@ -19,22 +17,6 @@ def plural(count: int, noun: str) -> str:
 def bullets(items: Iterable[str]) -> str:
     """Format a Markdown bullet list, indenting continuation lines under their bullet."""
     return "\n".join("- " + "\n  ".join(item.splitlines()) for item in items)
-
-
-def gate_reason(verdict: MergeGateDecision | None, failed_admin: MergeResult | None) -> str:
-    """A gate recommendation cannot renew the human's admin confirmation."""
-    if not verdict or (failed_admin and verdict.decision == "merge"):
-        return ""
-    return f"**Merge gate assessment:** {verdict.reason}" if failed_admin else verdict.reason
-
-
-def admin_merge_notice(merge: MergeResult | None) -> str:
-    if not merge:
-        return ""
-    return (
-        f"{bullets(merge.reasons)}\n\nYour admin confirmation won't be reused. "
-        "To retry, review the current PR and confirm **Admin merge** again if offered."
-    )
 
 
 def http_link(url: str | None, label: str) -> waits.Link | None:

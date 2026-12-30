@@ -13,7 +13,6 @@ from castle_steward_coding import git_ops
 from castle_steward_coding.config import CodingConfig
 from castle_steward_coding.github import (
     DiffStats,
-    MergeResult,
     PrComment,
     PrCommentKind,
     PrReadiness,
@@ -553,13 +552,19 @@ class ShipStateBase(WorkflowState):
             None,
         )
 
-    def failed_admin_merge(self) -> MergeResult | None:
-        """Return why the latest admin merge failed, until a newer human choice replaces it."""
+    def failed_admin_merge(self) -> tuple[str, ...]:
+        """Why the latest admin merge failed, until a newer human choice replaces it."""
         last = self.latest_non_wait_pr_decision()
         if last is None or last.action is not PrDecisionAction.ADMIN_MERGE:
-            return None
+            return ()
         merge = self.require_pr().attempts[last.attempt - 1].merge
-        return merge if merge and merge.status != "merged" else None
+        return merge.reasons if merge else ()
+
+    def gate_reason(self, verdict: MergeGateDecision | None) -> str:
+        """The gate's reason, which must not appear to renew a failed admin confirmation."""
+        if verdict is None or not self.failed_admin_merge():
+            return verdict.reason if verdict else ""
+        return "" if verdict.decision == "merge" else f"**Merge gate assessment:** {verdict.reason}"
 
     def prior_merge_approval(self, readiness: PrReadiness) -> PrDecisionRecord | None:
         """Return the latest MERGE approval on this target only if newer coder commits landed."""

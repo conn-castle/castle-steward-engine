@@ -135,50 +135,6 @@ class PrReadiness(BaseModel):
         )
         return live.ready or (admin and live.can_admin_merge and unchanged)
 
-    def changes_in(self, live: PrReadiness) -> tuple[str, ...]:
-        """Explain a stopped admin merge using the two snapshots from the attempt."""
-        if live.head_sha != self.head_sha:
-            event = "Merged at" if live.merged else "The head commit is now"
-            return (
-                f"{event} `{git_ops.short_sha(live.head_sha)}` "
-                f"(you confirmed `{git_ops.short_sha(self.head_sha)}`).",
-            )
-
-        changes = []
-        if self.merge_state != live.merge_state:
-            before, after = (r.merge_state or "MISSING" for r in (self, live))
-            changes.append(f"GitHub's merge state went from {before} to {after}.")
-
-        # Several runs can share a name. Show their results without URLs or timestamps.
-        checks = []
-        for name in dict.fromkeys(c.name for c in (*self.checks, *live.checks)):
-            old, new = ([c for c in r.checks if c.name == name] for r in (self, live))
-            if old == new:
-                continue
-            was, now = (
-                ", ".join(
-                    (c.detail or c.status) + ("" if c.required else " (optional)") for c in group
-                )
-                or "not reported"
-                for group in (old, new)
-            )
-            change = f"{was} → {now}" if was != now else f"new run, still {now}"
-            checks.append(f"`{name}` ({change})")
-        if checks:
-            changes.append(f"Checks changed: {', '.join(checks)}")
-
-        # Avoid repeating check failures. Pending reasons can change even with identical runs.
-        old_reasons, new_reasons = (
-            set(r.blockers if checks else r.reasons)
-            - {_merge_state_reason(r.pr_number, r.merge_state)}
-            for r in (self, live)
-        )
-        changes.extend(f"Newly listed blocker: {r}" for r in sorted(new_reasons - old_reasons))
-        changes.extend(
-            f"No longer listed as a blocker: {r}" for r in sorted(old_reasons - new_reasons)
-        )
-        return tuple(changes) or ("GitHub no longer reported the same merge conditions.",)
-
     @property
     def check_results(self) -> tuple[PrCheck, ...]:
         """Checks without run details, for comparing snapshots: a rerun is not a new result."""
@@ -655,10 +611,6 @@ def _collect_required_check_reasons(
             seen_names.add(parsed.name)
 
 
-def _merge_state_reason(pr_number: int, merge_state: str) -> str:
-    return f"PR #{pr_number} mergeStateStatus is {merge_state or 'MISSING'}"
-
-
 def _collect_check_and_merge_blockers(
     pr: github_client.PrView,
     merge_state: str,
@@ -687,9 +639,9 @@ def _collect_check_and_merge_blockers(
         # Pending or registering checks already explain UNSTABLE/BLOCKED/UNKNOWN.
         return
     elif merge_state == "UNKNOWN":
-        pending_reasons.append(_merge_state_reason(pr.number, merge_state))
+        pending_reasons.append(f"PR #{pr.number} mergeStateStatus is {merge_state}")
     elif merge_state not in ("CLEAN", "HAS_HOOKS", "BEHIND"):
-        msg = _merge_state_reason(pr.number, merge_state)
+        msg = f"PR #{pr.number} mergeStateStatus is {merge_state or 'MISSING'}"
         failures.append(msg)
         # Keep real branch-protection/merge blockers (like BLOCKED or DIRTY) visible,
         # while omitting redundant UNSTABLE when a failed check already explains it.
@@ -1272,10 +1224,7 @@ def merge_pr_exact_head(
         )
         if detail is not None:
             error = MergeInProgressError if _MERGE_IN_PROGRESS_MESSAGE in detail else MergeRejected
-            # Admin refusals are shown to the human. Keep local diagnostics out of the card.
-            rejection = error(
-                detail if admin else f"gh pr merge #{pr} failed in {checkout}: {detail}"
-            )
+            rejection = error(f"GitHub refused to merge PR #{pr}: {detail}")
             # A concurrent change can explain the rejection. An unsuccessful lookup
             # leaves the rejection in effect, even if the lookup failed transiently.
             try:
