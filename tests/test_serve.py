@@ -652,8 +652,9 @@ def test_extra_wheel_release_settings(tmp_path: Path, monkeypatch: pytest.Monkey
     assert settings.extra_wheel_release_token_file == token
     override = ServeSettings(extra_wheel_release_url="https://cli.example/latest")
     assert override.extra_wheel_release_url == "https://cli.example/latest"
-    with pytest.raises(EngineError, match="extra_wheel_release_url"):
-        ServeSettings(extra_wheel_release_url="http://remote.example/latest")
+    for bad in ("http://remote.example/latest", "https://remote.example:port/latest"):
+        with pytest.raises(EngineError, match="extra_wheel_release_url"):
+            ServeSettings(extra_wheel_release_url=bad)
 
 
 def test_update_check_polls_now_unless_rate_limited(
@@ -893,6 +894,22 @@ def test_device_urls() -> None:
     for bad in ("https://exa<mple.com", r"https://host\evil", "https://x.ts.net/sub", "*"):
         with pytest.raises(InvalidDeviceError):
             normalize_device_url(bad)
+
+
+@pytest.mark.parametrize(
+    ("other", "same"),
+    [
+        ("https://API.github.com:443/asset", True),
+        ("https://api.github.com:8443/asset", False),
+        ("http://api.github.com/asset", False),
+        ("https://api.github.com.evil.example/asset", False),
+        (r"https://api.github.com\@evil.example/asset", False),
+    ],
+)
+def test_release_origin_comparison(other: str, same: bool) -> None:
+    from castle_steward_engine.urls import is_same_origin
+
+    assert is_same_origin(other, "https://api.github.com/repos/o/r/releases/latest") is same
 
 
 _HUB = "https://hub.example.ts.net"

@@ -407,13 +407,18 @@ def test_extra_wheel_feed_updates_with_engine_and_respects_failures(
             assert _updater().tick() is True
             assert inst.read_link_version(root, "current") == f"1.2.0+extra+{fp_d}"
 
-            # A failed poll keeps a draining pair; a replacement that fails to stage ends its drain.
+            # A failed poll keeps a draining pair, but a new Engine pairs with the running extra
+            # wheel. A replacement that fails to stage ends the drain.
             epoch += 1
             add_job(sup.store)
             updater, draining = _updater(), f"1.2.0+extra+{_publish_extra('e')}"
             assert updater.tick() is False and sup.draining_for == draining
             extra.fail_next["/releases/latest"] = 404
             assert updater.tick() is False and sup.draining_for == draining
+            engine.publish("1.3.0", *_wheel_with_sha(tmp_path, "1.3.0"))
+            extra.fail_next["/releases/latest"] = 404
+            assert updater.tick() is False
+            assert sup.draining_for == f"1.3.0+extra+{fp_d}"
             _publish_extra("f")
             failure = OSError("disk full")
             with pytest.raises(OSError, match="disk full"):

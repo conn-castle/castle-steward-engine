@@ -20,7 +20,6 @@ from dataclasses import dataclass
 from email.message import Message
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -45,7 +44,7 @@ from castle_steward_engine.retry import (
 )
 from castle_steward_engine.review_bridge import ReviewBridge
 from castle_steward_engine.supervisor import Supervisor
-from castle_steward_engine.urls import validate_release_url
+from castle_steward_engine.urls import is_same_origin, validate_release_url
 from castle_steward_engine.version import (
     SCHEMA_EPOCH,
     engine_version,
@@ -96,10 +95,6 @@ def _rate_limit_delay(headers: Message) -> float:
     return 60.0
 
 
-def _same_origin(url: str, other: str) -> bool:
-    return urlsplit(url)[:2] == urlsplit(other)[:2]
-
-
 class _ValidatingRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(
         self,
@@ -112,7 +107,7 @@ class _ValidatingRedirectHandler(urllib.request.HTTPRedirectHandler):
     ) -> urllib.request.Request | None:
         validate_release_url(newurl, label="redirect URL")
         redirected = super().redirect_request(req, fp, code, msg, headers, newurl)  # type: ignore[arg-type]
-        if redirected is not None and not _same_origin(newurl, req.full_url):
+        if redirected is not None and not is_same_origin(newurl, req.full_url):
             redirected.remove_header("Authorization")
             redirected.remove_header("Accept")
         return redirected
@@ -201,7 +196,7 @@ class _ReleaseFeed:
             req.add_header("Accept", accept)
         if self.token_file is not None:
             # Release metadata names the asset URL, so it must not choose who gets the token.
-            if not _same_origin(url, self.url):
+            if not is_same_origin(url, self.url):
                 raise EngineError(
                     f"Refusing to send the release token to {url!r}: "
                     f"its origin differs from {self.url!r}"
@@ -365,23 +360,23 @@ class Updater:
         return data
 
     def _download_and_install(
-        self, target: str, base: str, engine: ReleaseInfo | None, extra: ReleaseInfo | None
+        self, target: str, engine: ReleaseInfo | None, extra: ReleaseInfo | None
     ) -> None:
-        """Install `target`, downloading only the wheels that differ from installed `base`."""
-        base_engine, base_fp = split_env_id(base)
+        """Install `target`, downloading only the wheels that differ from the running version."""
+        running_engine, running_fp = split_env_id(self._running_version)
         with tempfile.TemporaryDirectory(prefix="stew-engine-update-") as tmp_dir:
-            if engine is not None and engine.version != base_engine:
+            if engine is not None and engine.version != running_engine:
                 wheel_path = Path(tmp_dir) / engine.asset_name
                 wheel_path.write_bytes(self._download_wheel(self._engine_feed, engine))
             else:
-                wheel_path = stored_engine_wheel(self._install_root, base)
-            if self._extra_feed and extra is not None and extra.fingerprint != base_fp:
+                wheel_path = stored_engine_wheel(self._install_root, self._running_version)
+            if self._extra_feed and extra is not None and extra.fingerprint != running_fp:
                 data = self._download_wheel(self._extra_feed, extra)
                 extra_wheel: ExtraWheel | None = ExtraWheel(
                     extra.asset_name, data, extra.fingerprint
                 )
             else:
-                extra_wheel = stored_extra_wheel(self._install_root, base)
+                extra_wheel = stored_extra_wheel(self._install_root, self._running_version)
             try:
                 installed = ensure_installed(
                     self._install_root, wheel_path=wheel_path, extra_wheel=extra_wheel
@@ -425,20 +420,25 @@ class Updater:
         return True
 
     def _stage_releases(self, engine: ReleaseInfo | None, extra: ReleaseInfo | None) -> None:
-        # An unknown release keeps the wheel that is already staged for cutover or running.
-        base = self._pending_target or self._running_version
-        base_engine, base_fp = split_env_id(base)
-        target = format_env_id(
-            engine.version if engine is not None else base_engine,
-            extra.fingerprint if extra is not None else base_fp,
-        )
+        def with_releases(env_id: str) -> str:
+            engine_ver, fp = split_env_id(env_id)
+            return format_env_id(
+                engine.version if engine is not None else engine_ver,
+                extra.fingerprint if extra is not None else fp,
+            )
+
+        # A failed poll alone does not cancel a staged pair. Pair any new release with what runs
+        # now, never with a wheel that is only staged.
+        target = self._pending_target
+        if target is None or with_releases(target) != target:
+            target = with_releases(self._running_version)
         if self._current_changed(target):
             return
         if self._is_skipped_target(target):
             self._clear_pending()
             return
         if not version_python(self._install_root, target).is_file():
-            self._download_and_install(target, base, engine, extra)
+            self._download_and_install(target, engine, extra)
         target_epoch = installed_schema_epoch(self._install_root, target)
         if target_epoch < SCHEMA_EPOCH:
             logger.error(

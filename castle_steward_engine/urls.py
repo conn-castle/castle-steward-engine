@@ -30,12 +30,27 @@ def is_loopback_url(url: str) -> bool:
 
 def validate_release_url(url: str, *, label: str = "release_url") -> str:
     """Require `https://` for remote hosts; allow `http://` only on loopback."""
-    parts = urlsplit(url)
-    if parts.hostname and (
-        parts.scheme == "https" or (parts.scheme == "http" and is_loopback_url(url))
-    ):
-        return url
+    with suppress(ValueError):  # Parsing a malformed host or port raises.
+        parts = urlsplit(url)
+        if (
+            parts.hostname
+            and parts.port != 0
+            and (parts.scheme == "https" or (parts.scheme == "http" and is_loopback_url(url)))
+        ):
+            return url
     raise EngineError(f"Invalid {label} (https required outside loopback): {url!r}")
+
+
+def is_same_origin(url: str, other: str) -> bool:
+    """Compare the scheme, hostname, and effective port of two validated release URLs."""
+    # Parse like urllib, which sends the requests; other parsers can disagree on the host.
+    parts, others = urlsplit(url), urlsplit(other)
+    ports = {"http": 80, "https": 443}
+    return (parts.scheme, parts.hostname, parts.port or ports[parts.scheme]) == (
+        others.scheme,
+        others.hostname,
+        others.port or ports[others.scheme],
+    )
 
 
 def normalize_device_url(raw: str) -> str:
