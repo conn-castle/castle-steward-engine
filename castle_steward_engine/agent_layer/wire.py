@@ -1,4 +1,4 @@
-"""Validate Agent Layer quota readings and calculate agent and model pace."""
+"""Agent Layer CLI wire schemas and their projections onto SDK models."""
 
 from __future__ import annotations
 
@@ -6,8 +6,82 @@ from datetime import datetime
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
-from castle_steward_engine.sdk.providers import QuotaReading, QuotaSnapshot
+from castle_steward_engine.sdk.providers import (
+    AgentDiscovery,
+    AgentPricing,
+    AvailableAgent,
+    QuotaReading,
+    QuotaSnapshot,
+    ReadinessOption,
+)
 from castle_steward_engine.sdk.waits import NonBlankStr
+
+
+class _DispatchModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class FieldOption(_DispatchModel):
+    supported: bool | None = None
+    configured: str = ""
+    suggestions: tuple[str, ...] | None = None
+    allow_custom: bool = False
+    source: str | None = None
+    discovery_error: str | None = None
+
+
+class CapabilityOption(_DispatchModel):
+    supported: bool = False
+    reason: str | None = None
+
+
+def _normalized_pricing(agent: str, pricing: AgentPricing | None) -> AgentPricing | None:
+    """List every model name `agent` accepts: Codex also takes an `openai/` prefix."""
+    if agent != "codex" or pricing is None:
+        return pricing
+    prefixed = tuple(f"openai/{model}" for model in pricing.models)
+    return pricing.model_copy(update={"models": (*pricing.models, *prefixed)})
+
+
+class DispatchAgentOption(_DispatchModel):
+    agent: NonBlankStr
+    available: bool = False
+    unavailable_reason: str | None = None
+    linked_worktree_trust: ReadinessOption | None = None
+    pricing: AgentPricing | None = None
+    model: FieldOption = Field(default_factory=FieldOption)
+    reasoning_effort: FieldOption = Field(default_factory=FieldOption)
+    session_mcp_servers: CapabilityOption = Field(default_factory=CapabilityOption)
+    session_skills: CapabilityOption = Field(default_factory=CapabilityOption)
+
+
+class DispatchOptions(_DispatchModel):
+    approvals_mode: str | None = None
+    agents: tuple[DispatchAgentOption, ...] = ()
+
+    def to_discovery(self) -> AgentDiscovery:
+        """Project the CLI payload onto the workflow-facing discovery model."""
+        return AgentDiscovery(
+            approvals_mode=self.approvals_mode,
+            agents={
+                entry.agent: AvailableAgent(
+                    agent=entry.agent,
+                    pricing=_normalized_pricing(entry.agent, entry.pricing),
+                    default_model=entry.model.configured.strip() or None,
+                    default_reasoning_effort=entry.reasoning_effort.configured.strip() or None,
+                    reasoning_effort_supported=entry.reasoning_effort.supported,
+                    session_mcp=entry.session_mcp_servers.supported,
+                    session_skills=entry.session_skills.supported,
+                )
+                for entry in self.agents
+                if entry.available
+            },
+            linked_worktree_trust={
+                entry.agent: entry.linked_worktree_trust
+                for entry in self.agents
+                if entry.linked_worktree_trust is not None
+            },
+        )
 
 
 class _WireModel(BaseModel):

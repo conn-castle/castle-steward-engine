@@ -142,6 +142,47 @@ def test_checkpointer_internals_stay_in_checkpoints_module() -> None:
                 )
 
 
+def test_agent_layer_details_stay_in_agent_layer_package() -> None:
+    package = ENGINE_DIR / "agent_layer"
+    for path in sorted(ENGINE_DIR.rglob("*.py")):
+        if path.is_relative_to(package) or path == ENGINE_DIR / "testing.py":
+            continue
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), filename=str(path))):
+            where = f"{path}:{getattr(node, 'lineno', 0)}"
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                assert ".agent-layer" not in node.value, where
+            names = (
+                getattr(node, "id", None),
+                getattr(node, "attr", None),
+                node.name if isinstance(node, ast.alias) else None,
+            )
+            assert not [n for n in names if n and n.startswith("EXIT_")], where
+
+
+def test_agent_layer_never_imports_storage_or_workflow_runtime() -> None:
+    paths = sorted((ENGINE_DIR / "agent_layer").rglob("*.py"))
+    assert paths
+    forbidden_top = {"langgraph", "sqlite3", "sqlalchemy", "sqlmodel", "alembic"}
+    forbidden_mods = {
+        f"castle_steward_engine.{name}"
+        for name in (
+            "store",
+            "db",
+            "nodes",
+            "turns",
+            "engine",
+            "graph_builder",
+            "mcp_server",
+            "sdk.graph",
+            "sdk.workflow",
+        )
+    }
+    for path in paths:
+        for _level, mod in _imports(path):
+            assert mod.split(".")[0] not in forbidden_top, f"{path} imports {mod}"
+            assert mod not in forbidden_mods, f"{path} imports {mod}"
+
+
 def test_daemon_callers_route_through_supervisor_and_engine() -> None:
     for filename in ("serve.py", "review_bridge.py", "cli.py", "update.py"):
         path = ENGINE_DIR / filename

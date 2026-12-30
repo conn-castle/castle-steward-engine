@@ -22,7 +22,8 @@ from castle_steward_engine import (
     NoProviderConversationError,
     TurnFailedError,
 )
-from castle_steward_engine.agent_layer import EXIT_RESERVATION_EXPIRED, DispatchResult
+from castle_steward_engine.agent_layer import DispatchResult
+from castle_steward_engine.agent_layer.client import EXIT_RESERVATION_EXPIRED
 from castle_steward_engine.errors import ErrorKind
 from castle_steward_engine.mcp_server import SessionDir
 from castle_steward_engine.sdk import events, waits

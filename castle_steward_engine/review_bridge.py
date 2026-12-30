@@ -21,6 +21,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
 
+from castle_steward_engine.agent_layer import AGENT_LAYER_DIR
 from castle_steward_engine.errors import (
     ReviewLaunchError,
     ReviewRequestError,
@@ -49,7 +50,7 @@ logger = logging.getLogger(__name__)
 _START_TIMEOUT = 65.0
 # Source checkouts use the canonical imports in place; release wheels bundle a copy.
 _PACKAGE_DIR = Path(__file__).resolve().parent
-_SOURCE_TOOLS_DIR = _PACKAGE_DIR.parent / ".agent-layer/skills-imported"
+_SOURCE_TOOLS_DIR = _PACKAGE_DIR.parent / AGENT_LAYER_DIR / "skills-imported"
 _BUNDLED_TOOLS_DIR = _PACKAGE_DIR / "_review_tools"
 _CODE_SCRIPT = "request-human-code-review/scripts/code_review.py"
 _HTML_SCRIPT = "request-human-html-review/scripts/html_review.mjs"

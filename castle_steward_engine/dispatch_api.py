@@ -27,6 +27,7 @@ from starlette.routing import Route, get_route_path
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from castle_steward_engine.agent_layer import (
+    AGENT_LAYER_DIR,
     AgentLayerClient,
     DispatchOutput,
     DispatchResult,
@@ -80,8 +81,8 @@ class _WorkdirRequest(BaseModel):
             resolved = path.resolve(strict=True)
         except OSError as exc:
             raise ValueError(f"Cannot resolve workdir: {path}") from exc
-        if not (resolved / ".agent-layer").is_dir(follow_symlinks=False):
-            raise ValueError("workdir must contain a real .agent-layer/ directory")
+        if not (resolved / AGENT_LAYER_DIR).is_dir(follow_symlinks=False):
+            raise ValueError(f"workdir must contain a real {AGENT_LAYER_DIR}/ directory")
         return resolved
 
 

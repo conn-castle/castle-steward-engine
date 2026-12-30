@@ -83,8 +83,6 @@ class AvailableAgent(BaseModel):
             return False
         if self.pricing.provider_reported:
             return True
-        if self.agent == "codex":
-            model = model.removeprefix("openai/")
         return self.pricing.kind == "estimated_api_equivalent" and model in self.pricing.models
 
 
@@ -117,63 +115,25 @@ class AgentLayerInspect(BaseModel):
     skills: tuple[AgentLayerEntry, ...]
 
 
-class _DispatchModel(BaseModel):
+class ReadinessOption(BaseModel):
+    """Whether an agent is ready, with the reason and fix when it is not."""
+
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-
-class FieldOption(_DispatchModel):
-    supported: bool | None = None
-    configured: str = ""
-    suggestions: tuple[str, ...] | None = None
-    allow_custom: bool = False
-    source: str | None = None
-    discovery_error: str | None = None
-
-
-class CapabilityOption(_DispatchModel):
-    supported: bool = False
-    reason: str | None = None
-
-
-class ReadinessOption(_DispatchModel):
     ready: bool
     reason: str | None = None
     fix: str | None = None
 
 
-class DispatchAgentOption(_DispatchModel):
-    agent: NonBlankStr
-    available: bool = False
-    unavailable_reason: str | None = None
-    linked_worktree_trust: ReadinessOption | None = None
-    pricing: AgentPricing | None = None
-    model: FieldOption = Field(default_factory=FieldOption)
-    reasoning_effort: FieldOption = Field(default_factory=FieldOption)
-    session_mcp_servers: CapabilityOption = Field(default_factory=CapabilityOption)
-    session_skills: CapabilityOption = Field(default_factory=CapabilityOption)
+class AgentDiscovery(BaseModel):
+    """Agents available for routing and the readiness Agent Layer reported for a checkout."""
 
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
-class DispatchOptions(_DispatchModel):
     approvals_mode: str | None = None
-    agents: tuple[DispatchAgentOption, ...] = ()
-
-    def available_agents(self) -> dict[str, AvailableAgent]:
-        """Project discovery results onto the providers available for routing."""
-        result: dict[str, AvailableAgent] = {}
-        for entry in self.agents:
-            if not entry.available:
-                continue
-            agent = AvailableAgent(
-                agent=entry.agent,
-                pricing=entry.pricing,
-                default_model=entry.model.configured.strip() or None,
-                default_reasoning_effort=entry.reasoning_effort.configured.strip() or None,
-                reasoning_effort_supported=entry.reasoning_effort.supported,
-                session_mcp=entry.session_mcp_servers.supported,
-                session_skills=entry.session_skills.supported,
-            )
-            result[agent.agent] = agent
-        return result
+    agents: dict[str, AvailableAgent] = Field(default_factory=dict)
+    # Keyed by agent, including agents that are unavailable.
+    linked_worktree_trust: dict[str, ReadinessOption] = Field(default_factory=dict)
 
 
 class QuotaReading(BaseModel):

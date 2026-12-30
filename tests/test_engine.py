@@ -40,6 +40,7 @@ from castle_steward_engine import (
     TurnFailedError,
     UnknownWaitError,
 )
+from castle_steward_engine.agent_layer import primary_checkout
 from castle_steward_engine.cli import main as cli_main
 from castle_steward_engine.mcp_server import SessionDir
 from castle_steward_engine.sdk import events, retry, waits
@@ -57,7 +58,6 @@ from castle_steward_engine.testing import (
     FakeTurnOutcome,
     SimulatedCrash,
 )
-from castle_steward_engine.turns import primary_checkout
 from tests.conftest import (
     LEAD,
     SPEC,

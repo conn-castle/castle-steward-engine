@@ -19,12 +19,20 @@ from pathlib import Path
 from typing import Any
 
 from castle_steward_engine.agent_layer import (
-    _COMMAND_TIMEOUT_SECONDS,
-    TERMINAL_DISPATCH_STATES,
     DispatchOutput,
     DispatchResult,
     OutputArtifact,
     WaitCondition,
+)
+from castle_steward_engine.agent_layer.client import (
+    _COMMAND_TIMEOUT_SECONDS,
+    TERMINAL_DISPATCH_STATES,
+)
+from castle_steward_engine.agent_layer.wire import (
+    CapabilityOption,
+    DispatchAgentOption,
+    DispatchOptions,
+    FieldOption,
 )
 from castle_steward_engine.errors import (
     AgentLayerError,
@@ -39,16 +47,12 @@ from castle_steward_engine.mcp_server import (
 )
 from castle_steward_engine.sdk.events import TurnUsage
 from castle_steward_engine.sdk.providers import (
+    AgentDiscovery,
     AgentLayerInspect,
     AgentPricing,
     AgentSpec,
     AvailableAgent,
-    CapabilityOption,
-    DispatchAgentOption,
-    DispatchOptions,
-    FieldOption,
     QuotaSnapshot,
-    ReadinessOption,
     SandboxMode,
 )
 from castle_steward_engine.sdk.workflow import Workflow
@@ -155,34 +159,6 @@ class _SessionInfo:
     provider_acceptance_unknown: bool = False
 
 
-def fake_options(
-    agents: dict[str, AvailableAgent],
-    *,
-    approvals_mode: str | None = "yolo",
-    codex_trust: ReadinessOption | None = None,
-) -> DispatchOptions:
-    """Build discovery data from routing fixtures."""
-    return DispatchOptions(
-        approvals_mode=approvals_mode,
-        agents=tuple(
-            DispatchAgentOption(
-                agent=a.agent,
-                available=True,
-                pricing=a.pricing,
-                linked_worktree_trust=codex_trust if a.agent == "codex" else None,
-                model=FieldOption(configured=a.default_model or ""),
-                reasoning_effort=FieldOption(
-                    configured=a.default_reasoning_effort or "",
-                    supported=a.reasoning_effort_supported,
-                ),
-                session_mcp_servers=CapabilityOption(supported=a.session_mcp),
-                session_skills=CapabilityOption(supported=a.session_skills),
-            )
-            for a in agents.values()
-        ),
-    )
-
-
 class FakeAgentLayer:
     """Thread-safe fake AgentLayer executing turns through real MCP validation and files."""
 
@@ -202,8 +178,9 @@ class FakeAgentLayer:
     ) -> None:
         self._workflows = workflows
         self._handler = handler
-        self.discovery = fake_options(
-            available_agents
+        self.discovery = AgentDiscovery(
+            approvals_mode="yolo",
+            agents=available_agents
             if available_agents is not None
             else {
                 name: AvailableAgent(
@@ -214,7 +191,7 @@ class FakeAgentLayer:
                     session_skills=True,
                 )
                 for name, model in (("codex", "gpt-test"), ("claude", "opus-test"))
-            }
+            },
         )
         self._inspect = inspect
         self._quota = quota
@@ -255,8 +232,36 @@ class FakeAgentLayer:
             raise AssertionError("Configure an inspection report with inspect=")
         return self._inspect(workdir) if callable(self._inspect) else self._inspect
 
-    def options(self, workdir: Path | None = None) -> DispatchOptions:
+    def discover(self, workdir: Path | None = None) -> AgentDiscovery:
         return self.discovery
+
+    def options(self, workdir: Path | None = None) -> DispatchOptions:
+        """Render `discovery` as the CLI payload served by the stateless dispatch API."""
+        trust = self.discovery.linked_worktree_trust
+        return DispatchOptions(
+            approvals_mode=self.discovery.approvals_mode,
+            agents=tuple(
+                DispatchAgentOption(
+                    agent=a.agent,
+                    available=True,
+                    pricing=a.pricing,
+                    linked_worktree_trust=trust.get(a.agent),
+                    model=FieldOption(configured=a.default_model or ""),
+                    reasoning_effort=FieldOption(
+                        configured=a.default_reasoning_effort or "",
+                        supported=a.reasoning_effort_supported,
+                    ),
+                    session_mcp_servers=CapabilityOption(supported=a.session_mcp),
+                    session_skills=CapabilityOption(supported=a.session_skills),
+                )
+                for a in self.discovery.agents.values()
+            )
+            + tuple(
+                DispatchAgentOption(agent=name, linked_worktree_trust=readiness)
+                for name, readiness in trust.items()
+                if name not in self.discovery.agents
+            ),
+        )
 
     def quota(self, workdir: Path | None = None) -> QuotaSnapshot:
         if self._quota is None:
