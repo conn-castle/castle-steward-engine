@@ -4,7 +4,8 @@
     "nodes": [
       "audit_interfaces",
       "finish",
-      "plan_phase",
+      "plan_condense",
+      "plan_interfaces",
       "run_wave",
       "start_wave",
       "update_waves"
