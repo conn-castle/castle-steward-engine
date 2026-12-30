@@ -19,7 +19,7 @@ from urllib.parse import urljoin, urlsplit
 import pytest
 
 from castle_steward_engine.install import _inspect_wheel
-from tests.conftest import LocalReleaseServer
+from tests.conftest import LocalReleaseServer, write_app_key
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -278,10 +278,16 @@ def test_packaged_wheel_install_script_cli_and_cross_version_auto_update(tmp_pat
     rel_srv.publish(ver_n, whl_n, sha_n)
     cached = install_root / "current" / "extra-wheel" / w_v1.name
     extra_srv.publish("plugin/1", cached, hashlib.sha256(cached.read_bytes()).hexdigest())
+    app_key = tmp_path / "app.pem"
+    write_app_key(app_key)
     serve_env = {
         **env,
         "STEW_ENGINE_SERVE_RELEASE_URL": f"{rel_srv.base_url}/releases/latest",
-        "STEW_ENGINE_EXTRA_WHEEL_RELEASE_URL": f"{extra_srv.base_url}/releases/latest",
+        "STEW_ENGINE_EXTRA_WHEEL_RELEASE_URL": (
+            f"{extra_srv.base_url}/repos/acme/plugin/releases/latest"
+        ),
+        "STEW_ENGINE_EXTRA_WHEEL_GITHUB_APP_ID": "123",
+        "STEW_ENGINE_EXTRA_WHEEL_GITHUB_APP_PRIVATE_KEY_FILE": str(app_key),
         "STEW_ENGINE_SERVE_UPDATE_INTERVAL_SECONDS": "0.2",
         "STEW_ENGINE_SERVE_POLL_INTERVAL_SECONDS": "0.05",
     }
@@ -333,6 +339,8 @@ def test_packaged_wheel_install_script_cli_and_cross_version_auto_update(tmp_pat
         w_v2.unlink()
         assert proc.wait(timeout=60.0) == 75, log_v1.read_text(errors="replace")
         assert (install_root / "current").readlink() == Path(f"versions/{env_v2}")
+        sent = [(path, headers["Authorization"]) for path, headers in extra_srv.requests]
+        assert (f"/assets/{w_v2.name}", "Bearer ghs_1") in sent
 
         log_v2 = tmp_path / "serve-v2.log"
         proc = _start_serve(log_v2)

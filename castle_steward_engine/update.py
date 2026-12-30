@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import http.client
+import json
 import logging
-import os
 import re
+import stat
 import tempfile
 import threading
 import time
@@ -16,13 +17,23 @@ from collections.abc import Callable
 from concurrent.futures import CancelledError
 from contextlib import suppress
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from email.message import Message
 from email.utils import parsedate_to_datetime
 from pathlib import Path
+from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+import jwt
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
+from cryptography.hazmat.primitives.serialization import load_pem_private_key
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
 
-from castle_steward_engine.errors import EngineError, TransientExternalError
+from castle_steward_engine.errors import (
+    EngineError,
+    ReleaseUnauthorizedError,
+    TransientExternalError,
+)
 from castle_steward_engine.install import (
     ExtraWheel,
     activate_version,
@@ -43,7 +54,7 @@ from castle_steward_engine.retry import (
 )
 from castle_steward_engine.review_bridge import ReviewBridge
 from castle_steward_engine.supervisor import Supervisor
-from castle_steward_engine.urls import release_origin, validate_release_url
+from castle_steward_engine.urls import github_repository, release_origin, validate_release_url
 from castle_steward_engine.version import (
     SCHEMA_EPOCH,
     engine_version,
@@ -60,22 +71,29 @@ DEFAULT_RELEASE_URL = (
 )
 DEFAULT_UPDATE_INTERVAL_SECONDS = 900.0
 _SHA256_RE = re.compile(r"sha256:([0-9a-fA-F]{64})")
+_TOKEN_REFRESH_MARGIN = timedelta(minutes=5)
 
 
-def read_release_token(path: Path) -> str:
-    """Read a bearer token from a file that only its owner can access."""
-    label = f"Release token file {path}"
+def _read_app_private_key(path: Path) -> RSAPrivateKey:
+    """Load an RSA private key from a regular file that only its owner can access."""
+    label = f"GitHub App private key file {path}"
+    path = path.expanduser()
     try:
-        with path.expanduser().open(encoding="ascii", errors="replace") as handle:
-            if os.fstat(handle.fileno()).st_mode & 0o077:
-                raise EngineError(f"{label} is accessible by group or others. Run chmod 600.")
-            token = handle.read().strip()
+        mode = path.stat().st_mode
+        if not stat.S_ISREG(mode):
+            raise EngineError(f"{label} is not a regular file")
+        if mode & 0o077:
+            raise EngineError(f"{label} is accessible by group or others. Run chmod 600.")
+        pem = path.read_bytes()
     except OSError as exc:
         raise EngineError(f"{label} is not readable: {exc.strerror}") from exc
-    # http.client echoes malformed header values in its errors, so reject them here.
-    if not re.fullmatch(r"[!-~]+", token):
-        raise EngineError(f"{label} is empty or does not contain exactly one token")
-    return token
+    try:
+        key = load_pem_private_key(pem, password=None)
+    except (ValueError, TypeError, UnsupportedAlgorithm) as exc:
+        raise EngineError(f"{label} is not a valid unencrypted PEM private key") from exc
+    if not isinstance(key, RSAPrivateKey):
+        raise EngineError(f"{label} does not contain an RSA key")
+    return key
 
 
 def _rate_limit_delay(headers: Message) -> float:
@@ -169,12 +187,96 @@ class ReleaseInfo(BaseModel):
         )
 
 
+class _Installation(BaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True)
+    id: int
+
+
+class _InstallationToken(BaseModel):
+    # Validation errors are logged, so they must not quote the token.
+    model_config = ConfigDict(extra="ignore", frozen=True, hide_input_in_errors=True)
+    # http.client echoes malformed header values in its errors, so reject them here.
+    token: str = Field(pattern=r"^[!-~]+$", repr=False)
+    expires_at: AwareDatetime
+
+
+@dataclass
+class GitHubAppAuth:
+    """Mints and caches a read-only GitHub App installation token for one repository."""
+
+    app_id: str
+    private_key_file: Path
+    api_origin: str
+    owner: str
+    repo: str
+    installation_id: int | None = None
+    token: _InstallationToken | None = None
+
+    @classmethod
+    def from_config(
+        cls, release_url: str | None, app_id: str | None, private_key_file: Path | None
+    ) -> GitHubAppAuth | None:
+        """Validate the App settings for a release feed; return None when neither is set."""
+        if app_id is None and private_key_file is None:
+            return None
+        if app_id is None or private_key_file is None:
+            raise EngineError("Set both the GitHub App ID and its private key file, or neither")
+        if release_url is None:
+            raise EngineError("GitHub App authentication requires an extra-wheel release URL")
+        _read_app_private_key(private_key_file)  # Each new token rereads it, so it can be rotated.
+        return cls(app_id, private_key_file, *github_repository(release_url))
+
+    def authorization(self, read: Callable[[urllib.request.Request, str], bytes]) -> str:
+        """Return the Authorization header, using `read` to replace a missing or expiring token."""
+        if self.token is None or self.token.expires_at - datetime.now(UTC) < _TOKEN_REFRESH_MARGIN:
+            self.token = self._mint(read)
+        return f"Bearer {self.token.token}"
+
+    def _mint(self, read: Callable[[urllib.request.Request, str], bytes]) -> _InstallationToken:
+        now = int(time.time())
+        app_jwt = jwt.encode(
+            {"iss": self.app_id, "iat": now - 60, "exp": now + 300},
+            _read_app_private_key(self.private_key_file),
+            algorithm="RS256",
+        )
+
+        def call[T: BaseModel](
+            model: type[T], label: str, path: str, body: dict[str, Any] | None = None
+        ) -> T:
+            req = urllib.request.Request(
+                self.api_origin + path, data=None if body is None else json.dumps(body).encode()
+            )
+            req.add_header("User-Agent", f"castle-steward-engine/{engine_version()}")
+            req.add_header("Accept", "application/vnd.github+json")
+            req.add_header("Authorization", f"Bearer {app_jwt}")
+            if body is not None:
+                req.add_header("Content-Type", "application/json")
+            try:
+                return model.model_validate_json(read(req, label))
+            except ValidationError as exc:
+                raise EngineError(f"{label} returned invalid JSON: {exc}") from exc
+
+        # Reinstalling the App changes the ID, so keep it only after it yields a token.
+        installation_id, self.installation_id = self.installation_id, None
+        if installation_id is None:
+            path = f"/repos/{self.owner}/{self.repo}/installation"
+            installation_id = call(_Installation, "GitHub App installation lookup", path).id
+        token = call(
+            _InstallationToken,
+            "GitHub App token request",
+            f"/app/installations/{installation_id}/access_tokens",
+            {"repositories": [self.repo], "permissions": {"contents": "read"}},
+        )
+        self.installation_id = installation_id
+        return token
+
+
 @dataclass
 class _ReleaseFeed:
     """A polled GitHub release endpoint and the release cached for its ETag."""
 
     url: str
-    token_file: Path | None = None
+    auth: GitHubAppAuth | None = None
     etag: str | None = None
     cached: ReleaseInfo | None = None
 
@@ -185,13 +287,11 @@ class _ReleaseFeed:
             req.add_header("Accept", "application/vnd.github+json")
             if self.etag is not None:
                 req.add_header("If-None-Match", self.etag)
-        elif self.token_file is not None:
+        elif self.auth is not None:
             # An asset URL supplied by release metadata must not choose who gets the token.
             if release_origin(asset_url) != release_origin(self.url):
                 raise EngineError(f"Refusing to send the release token outside {self.url!r}")
             req.add_header("Accept", "application/octet-stream")
-        if self.token_file is not None:
-            req.add_header("Authorization", f"Bearer {read_release_token(self.token_file)}")
         return req
 
 
@@ -207,7 +307,8 @@ class Updater:
         review_bridge: ReviewBridge,
         release_url: str = DEFAULT_RELEASE_URL,
         extra_wheel_release_url: str | None = None,
-        extra_wheel_release_token_file: Path | None = None,
+        extra_wheel_github_app_id: str | None = None,
+        extra_wheel_github_app_private_key_file: Path | None = None,
         interval_seconds: float = DEFAULT_UPDATE_INTERVAL_SECONDS,
         on_restart: Callable[[], None],
     ) -> None:
@@ -215,9 +316,14 @@ class Updater:
             raise ValueError("interval_seconds must be > 0")
         self._engine_feed = _ReleaseFeed(validate_release_url(release_url))
         self._extra_feed = None
+        extra_auth = GitHubAppAuth.from_config(
+            extra_wheel_release_url,
+            extra_wheel_github_app_id,
+            extra_wheel_github_app_private_key_file,
+        )
         if extra_wheel_release_url is not None:
             self._extra_feed = _ReleaseFeed(
-                validate_release_url(extra_wheel_release_url), extra_wheel_release_token_file
+                validate_release_url(extra_wheel_release_url), extra_auth
             )
         self._install_root = install_root.resolve()
         self._running_version = running_version
@@ -291,6 +397,8 @@ class Updater:
                         self._rate_limited_until = max(self._rate_limited_until, until)
                     elif is_transient_http(exc.code):
                         raise TransientExternalError(message) from exc
+                    elif exc.code == 401:
+                        raise ReleaseUnauthorizedError(message) from exc
                     raise EngineError(message) from exc
             except (OSError, EOFError, http.client.HTTPException) as exc:
                 error = TransientExternalError if is_transient_network_error(exc) else EngineError
@@ -299,15 +407,36 @@ class Updater:
         # The regular poll handles longer outages and pending cutovers between polls.
         return retry_external(label, read, check_stop=self._check_stop, attempts=4)
 
+    def _read_feed(
+        self, feed: _ReleaseFeed, asset_url: str | None = None, *, label: str, timeout: float
+    ) -> tuple[bytes, str | None] | None:
+        """Read a feed's metadata or asset, replacing a rejected installation token once."""
+        req, auth = feed.request(asset_url), feed.auth
+        if auth is None:
+            return self._read_url(req, label=label, timeout=timeout)
+
+        def read_api(api_req: urllib.request.Request, api_label: str) -> bytes:
+            response = self._read_url(api_req, label=api_label, timeout=30.0)
+            assert response is not None  # An App request has no conditional headers.
+            return response[0]
+
+        req.add_header("Authorization", auth.authorization(read_api))
+        try:
+            return self._read_url(req, label=label, timeout=timeout)
+        except ReleaseUnauthorizedError:
+            auth.token = None
+        req.add_header("Authorization", auth.authorization(read_api))
+        return self._read_url(req, label=label, timeout=timeout)
+
     def _fetch_release(self, feed: _ReleaseFeed) -> ReleaseInfo | None:
         extra = feed is self._extra_feed
         label = "Extra-wheel release check" if extra else "Release check"
         try:
-            response = self._read_url(feed.request(), label=label, timeout=30.0)
+            response = self._read_feed(feed, label=label, timeout=30.0)
             if response is not None:
                 data, etag = response
                 feed.cached = ReleaseInfo.from_github_json(
-                    data, extra_wheel=extra, authenticated=feed.token_file is not None
+                    data, extra_wheel=extra, authenticated=feed.auth is not None
                 )
                 feed.etag = etag
             return feed.cached
@@ -318,8 +447,7 @@ class Updater:
             return None
 
     def _download_wheel(self, feed: _ReleaseFeed, release: ReleaseInfo) -> bytes:
-        req = feed.request(release.wheel_url)
-        response = self._read_url(req, label="Wheel download", timeout=300.0)
+        response = self._read_feed(feed, release.wheel_url, label="Wheel download", timeout=300.0)
         assert response is not None  # A wheel request has no conditional headers.
         data, _etag = response
         self._check_stop()

@@ -54,7 +54,7 @@ from castle_steward_engine.serve import build_allowed_hosts, create_app, validat
 from castle_steward_engine.status import CheckpointSummary, DesiredState
 from castle_steward_engine.testing import SimulatedCrash
 from tests.coding_fakes import fake_al
-from tests.conftest import DemoInput, DemoState, add_job, init_repo
+from tests.conftest import DemoInput, DemoState, add_job, init_repo, write_app_key
 
 
 class _DemoInput(BaseModel):
@@ -625,27 +625,39 @@ def test_bind_host_guard_and_settings_precedence(monkeypatch: pytest.MonkeyPatch
 
 
 def test_extra_wheel_release_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    token = tmp_path / "token"
-    monkeypatch.setenv("STEW_ENGINE_EXTRA_WHEEL_RELEASE_URL", "https://env.example/latest")
-    monkeypatch.setenv("STEW_ENGINE_EXTRA_WHEEL_RELEASE_TOKEN_FILE", str(token))
-    with pytest.raises(EngineError, match="No such file"):
-        ServeSettings()
-    for content, mode, error in (
-        ("s3cret", 0o640, "chmod 600"),
-        ("\n", 0o600, "is empty"),
-        ("s3cret\nother", 0o600, "exactly one token"),
+    url = "https://env.example/repos/acme/plugin/releases/latest"
+    key_file, corrupt, shared = (tmp_path / name for name in ("app.pem", "corrupt", "shared"))
+    write_app_key(key_file)
+    corrupt.write_bytes(key_file.read_bytes()[:400])
+    corrupt.chmod(0o600)
+    shared.write_bytes(key_file.read_bytes())
+    shared.chmod(0o640)
+    for release_url, app_id, private_key_file, error in (
+        (url, "123", None, "Set both"),
+        (url, None, key_file, "Set both"),
+        (None, "123", key_file, "requires an extra-wheel release URL"),
+        ("https://env.example/releases/latest", "123", key_file, "/repos/{owner}/{repo}/"),
+        (url, "123", tmp_path / "missing", "No such file"),
+        (url, "123", tmp_path, "not a regular file"),
+        (url, "123", shared, "chmod 600"),
+        (url, "123", corrupt, "not a valid unencrypted PEM"),
     ):
-        token.write_text(content)
-        token.chmod(mode)
-        with pytest.raises(EngineError, match=error) as exc:
-            ServeSettings()
-        assert "s3cret" not in str(exc.value)
-    token.write_text("s3cret\n")
+        with pytest.raises(EngineError, match=error):
+            ServeSettings(
+                extra_wheel_release_url=release_url,
+                extra_wheel_github_app_id=app_id,
+                extra_wheel_github_app_private_key_file=private_key_file,
+            )
+
+    monkeypatch.setenv("STEW_ENGINE_EXTRA_WHEEL_RELEASE_URL", url)
+    monkeypatch.setenv("STEW_ENGINE_EXTRA_WHEEL_GITHUB_APP_ID", "123")
+    monkeypatch.setenv("STEW_ENGINE_EXTRA_WHEEL_GITHUB_APP_PRIVATE_KEY_FILE", str(key_file))
     settings = ServeSettings()
-    assert settings.extra_wheel_release_url == "https://env.example/latest"
-    assert settings.extra_wheel_release_token_file == token
-    override = ServeSettings(extra_wheel_release_url="https://cli.example/latest")
-    assert override.extra_wheel_release_url == "https://cli.example/latest"
+    assert settings.extra_wheel_release_url == url
+    assert settings.extra_wheel_github_app_id == "123"
+    assert settings.extra_wheel_github_app_private_key_file == key_file
+    override = url.replace("env", "cli")
+    assert ServeSettings(extra_wheel_release_url=override).extra_wheel_release_url == override
     for bad in ("http://remote.example/latest", "https://remote.example:port/latest"):
         with pytest.raises(EngineError, match="Invalid release URL"):
             ServeSettings(extra_wheel_release_url=bad)

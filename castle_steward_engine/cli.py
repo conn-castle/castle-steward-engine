@@ -221,10 +221,15 @@ def _build_parser() -> argparse.ArgumentParser:
         "(or STEW_ENGINE_EXTRA_WHEEL_RELEASE_URL)",
     )
     serve_parser.add_argument(
-        "--extra-wheel-release-token-file",
+        "--extra-wheel-github-app-id",
+        help="GitHub App ID or client ID for a private extra-wheel repository "
+        "(or STEW_ENGINE_EXTRA_WHEEL_GITHUB_APP_ID)",
+    )
+    serve_parser.add_argument(
+        "--extra-wheel-github-app-private-key-file",
         type=Path,
-        help="Owner-only file with a read-only GitHub token "
-        "(or STEW_ENGINE_EXTRA_WHEEL_RELEASE_TOKEN_FILE)",
+        help="Owner-only file with the GitHub App's RSA private key in PEM format "
+        "(or STEW_ENGINE_EXTRA_WHEEL_GITHUB_APP_PRIVATE_KEY_FILE)",
     )
 
     mcp_parser = subparsers.add_parser("mcp", help="Run the per-session stdio MCP server")
@@ -408,7 +413,8 @@ def _serve_overrides(args: argparse.Namespace) -> dict[str, Any]:
         ("device_name", "device_name"),
         ("allowed_origin_regex", "allowed_origin_regex"),
         ("extra_wheel_release_url", "extra_wheel_release_url"),
-        ("extra_wheel_release_token_file", "extra_wheel_release_token_file"),
+        ("extra_wheel_github_app_id", "extra_wheel_github_app_id"),
+        ("extra_wheel_github_app_private_key_file", "extra_wheel_github_app_private_key_file"),
     )
     overrides: dict[str, Any] = {
         dest: val for src, dest in mapping if (val := getattr(args, src)) is not None

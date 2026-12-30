@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import re
 from contextlib import suppress
 from urllib.parse import urlsplit
 
@@ -42,6 +43,15 @@ def release_origin(url: str) -> tuple[str, str | None, int]:
     """Return the scheme, host and effective port as parsed by urllib for release requests."""
     parts = urlsplit(url)
     return parts.scheme, parts.hostname, parts.port or (443 if parts.scheme == "https" else 80)
+
+
+def github_repository(url: str) -> tuple[str, str, str]:
+    """Return the API origin, owner and name from a GitHub `/repos/{owner}/{repo}/...` API URL."""
+    parts = urlsplit(url)
+    match = re.fullmatch(r"/repos/([A-Za-z0-9_-]+)/([A-Za-z0-9._-]+)/.+", parts.path)
+    if match is None:
+        raise EngineError(f"Expected a GitHub API URL with /repos/{{owner}}/{{repo}}/, got {url!r}")
+    return f"{parts.scheme}://{parts.netloc}", match[1], match[2]
 
 
 def normalize_device_url(raw: str) -> str:
