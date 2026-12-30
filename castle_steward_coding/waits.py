@@ -501,7 +501,7 @@ def ask_ci_wait(state: ShipStateBase) -> waits.QuestionsWait:
             tally = f" ({passed} passed, {failed} failed)"
     stopped = f"**Why it paused:** {status} {when_stopped}{tally}."
 
-    context_parts = [stopped]
+    context_parts = [md.bullets(state.failed_admin_merge()), stopped]
     if readiness.blockers:
         context_parts.append(f"**Also blocking merge**\n{md.bullets(readiness.blockers)}")
     next_step = (
@@ -518,7 +518,7 @@ def ask_ci_wait(state: ShipStateBase) -> waits.QuestionsWait:
     )
     return waits.QuestionsWait(
         questions=_question("Should the Engine keep waiting for CI?", recheck, _FIX, _STOP),
-        context="\n\n".join(context_parts),
+        context="\n\n".join(filter(None, context_parts)),
         links=_pr_links(attempt),
         badge=waits.WaitBadge(
             label="CI Timeout" if timeout_s > 0 else "CI Pending",
@@ -566,7 +566,7 @@ def _blocked_bullets(
             if c.status == "pending" and c.required
         }
         for detail in cause.details:
-            if detail not in bullets and detail not in covered:
+            if detail not in (*bullets, *covered, *state.failed_admin_merge()):
                 bullets.append(detail)
     return bullets
 
@@ -774,17 +774,19 @@ def ask_pr_decision(state: ShipStateBase, git: GitSummary) -> waits.QuestionsWai
     )
     prior_approval = state.prior_merge_approval(readiness)
     verdict = state.effective_verdict()
+    reason = state.gate_reason(verdict)
+    notice = md.bullets(state.failed_admin_merge())
+    if state.blocked_since_failed_admin_merge():
+        notice += "\n\nTo retry, choose **Admin merge** if offered."
     if cause is not None:
-        spec = _blocked_pr_decision(
-            state, verdict.reason.strip() if verdict else "", readiness, cause, open_req
-        )
+        spec = _blocked_pr_decision(state, reason, readiness, cause, open_req)
     else:
         assert verdict is not None
         if verdict.decision == "request_human_approval":
             spec = _judgment_pr_decision(
                 state,
                 readiness,
-                verdict.reason,
+                reason,
                 git,
                 prior_approval=prior_approval,
                 disagreed_comments=disagreed_comments,
@@ -793,14 +795,14 @@ def ask_pr_decision(state: ShipStateBase, git: GitSummary) -> waits.QuestionsWai
                 deferred_findings=deferred_findings,
             )
         else:
-            spec = _ready_pr_decision(readiness, verdict.reason, git, prior_approval)
+            spec = _ready_pr_decision(readiness, reason, git, prior_approval)
     behind_text, behind_detail = _behind_base_info(readiness, git)
 
     return waits.QuestionsWait(
         questions=_question(spec.prompt, *spec.options),
         diff=full or delta,
         alternate_diff=delta if full else None,
-        context="\n\n".join(filter(None, (spec.context, behind_text, conflict_note))),
+        context="\n\n".join(filter(None, (notice, spec.context, behind_text, conflict_note))),
         links=_pr_links(attempt),
         badge=spec.badge,
         subject=_pr_subject(readiness),

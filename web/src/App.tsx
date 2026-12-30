@@ -7,7 +7,7 @@ import { Rail } from "./components/Rail";
 import { BellIcon, MenuIcon, SidebarToggleIcon } from "./components/Shared";
 import { StatsPane } from "./components/StatsPane";
 import { WaitDock } from "./components/WaitDock";
-import { errorText, getReplyableWaits, NEEDS_ATTENTION, TERMINAL } from "./format";
+import { errorText, getReplyableWaits, TERMINAL } from "./format";
 import { useAutoReload } from "./hooks/useAutoReload";
 import {
   buildOldestWaitMap,
@@ -214,14 +214,14 @@ export function App() {
   };
 
   const notifications = useJobNotifications(devicesState, (deviceId, jobId) => {
-    const dev = devicesState.getDevices().find((d) => d.id === deviceId);
-    if (!dev) return;
+    if (!devicesState.getDevices().some((d) => d.id === deviceId)) return;
     jobState.markBootFallbackDone();
     setModalState(null);
-    // The job may have moved on since the notification was shown.
-    const phase = dev.jobs.find((j) => j.job_id === jobId)?.phase;
-    const scope = !phase || NEEDS_ATTENTION.has(phase) ? "attention" : TERMINAL.has(phase) ? "history" : "active";
-    updateView({ scope, deviceFilter: viewRef.current.deviceFilter === deviceId ? deviceId : null });
+    // The cached job phase can lag behind the event that triggered the notification.
+    updateView({
+      scope: "attention",
+      deviceFilter: viewRef.current.deviceFilter === deviceId ? deviceId : null,
+    });
     handleSelectJob(deviceId, jobId);
   });
 
