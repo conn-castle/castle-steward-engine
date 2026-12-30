@@ -49,6 +49,10 @@ class BranchUpdateRejected(GitHubError):
 class MergeRejected(GitHubError):
     """GitHub refused to merge a PR that still met the requested conditions."""
 
+    def __init__(self, message: str, *, detail: str) -> None:
+        super().__init__(message)
+        self.detail = detail  # GitHub's reason, without the local command or checkout path
+
 
 class MergeInProgressError(GitHubError):
     """GitHub refused a merge because it is still processing an earlier one."""
@@ -135,6 +139,32 @@ class PrReadiness(BaseModel):
         )
         return live.ready or (admin and live.can_admin_merge and unchanged)
 
+    def changes_in(self, live: PrReadiness) -> tuple[str, ...]:
+        """Describe for a human how `live` differs from this snapshot."""
+        if live.head_sha != self.head_sha:
+            event = (
+                "It was merged at a different commit" if live.merged else "Its head commit is now"
+            )
+            return (
+                f"{event} `{git_ops.short_sha(live.head_sha)}` "
+                f"(you confirmed `{git_ops.short_sha(self.head_sha)}`).",
+            )
+        # A pending snapshot omits its merge state from `blockers`, so compare that field directly.
+        states = {_merge_state_reason(r.pr_number, r.merge_state) for r in (self, live)}
+        old, new = (dict.fromkeys(b for b in r.blockers if b not in states) for r in (self, live))
+        changes = [f"GitHub now also reports: {b}" for b in new if b not in old]
+        changes += [f"GitHub no longer reports: {b}" for b in old if b not in new]
+        if _mergeability_pending_reason(live.pr_number) in live.reasons:
+            changes.append("GitHub is still working out whether the PR can merge.")
+        if live.merge_state != self.merge_state:
+            before, after = (r.merge_state or "MISSING" for r in (self, live))
+            changes.append(f"GitHub's merge state went from {before} to {after}.")
+        if checks := _check_changes(self.checks, live.checks):
+            changes.append(f"Checks changed: {', '.join(checks)}")
+        return tuple(changes) or (
+            "GitHub's status differed, but not in a way the Engine can name.",
+        )
+
     @property
     def check_results(self) -> tuple[PrCheck, ...]:
         """Checks without run details, for comparing snapshots: a rerun is not a new result."""
@@ -154,6 +184,30 @@ class PrReadiness(BaseModel):
             raise BranchChangedError(
                 f"PR #{self.pr_number} repository or branches changed; review the new target"
             )
+
+
+def _merge_state_reason(pr_number: int, merge_state: str) -> str:
+    return f"PR #{pr_number} mergeStateStatus is {merge_state or 'MISSING'}"
+
+
+def _mergeability_pending_reason(pr_number: int) -> str:
+    return f"PR #{pr_number} mergeability pending"
+
+
+def _check_changes(before: Sequence[PrCheck], after: Sequence[PrCheck]) -> list[str]:
+    """Describe each check whose result or run differs. Several checks can share a name."""
+    changes = []
+    for name in dict.fromkeys(c.name for c in (*before, *after)):
+        old, new = ([c for c in checks if c.name == name] for checks in (before, after))
+        was, now = (
+            ", ".join((c.detail or c.status) + ("" if c.required else " (optional)") for c in group)
+            for group in (old, new)
+        )
+        if was != now:
+            changes.append(f"`{name}` ({was or 'not reported'} → {now or 'not reported'})")
+        elif old != new:
+            changes.append(f"`{name}` (new run, still {now})")
+    return changes
 
 
 class BaseUpdate(BaseModel):
@@ -639,9 +693,9 @@ def _collect_check_and_merge_blockers(
         # Pending or registering checks already explain UNSTABLE/BLOCKED/UNKNOWN.
         return
     elif merge_state == "UNKNOWN":
-        pending_reasons.append(f"PR #{pr.number} mergeStateStatus is {merge_state}")
+        pending_reasons.append(_merge_state_reason(pr.number, merge_state))
     elif merge_state not in ("CLEAN", "HAS_HOOKS", "BEHIND"):
-        msg = f"PR #{pr.number} mergeStateStatus is {merge_state or 'MISSING'}"
+        msg = _merge_state_reason(pr.number, merge_state)
         failures.append(msg)
         # Keep real branch-protection/merge blockers (like BLOCKED or DIRTY) visible,
         # while omitting redundant UNSTABLE when a failed check already explains it.
@@ -678,7 +732,7 @@ def _eval_readiness(
     if pr.mergeable == "CONFLICTING":
         blockers.append("Merge conflicts must be resolved")
     elif pr.mergeable == "UNKNOWN":
-        pending_reasons.append(f"PR #{pr.number} mergeability pending")
+        pending_reasons.append(_mergeability_pending_reason(pr.number))
 
     failures = blockers.copy()
     if required_checks is not None:
@@ -1223,8 +1277,12 @@ def merge_pr_exact_head(
             admin=admin and not live.ready,  # A ready PR has nothing to bypass.
         )
         if detail is not None:
-            error = MergeInProgressError if _MERGE_IN_PROGRESS_MESSAGE in detail else MergeRejected
-            rejection = error(f"gh pr merge #{pr} failed in {checkout}: {detail}")
+            message = f"gh pr merge #{pr} failed in {checkout}: {detail}"
+            rejection = (
+                MergeInProgressError(message)
+                if _MERGE_IN_PROGRESS_MESSAGE in detail
+                else MergeRejected(message, detail=detail)
+            )
             # A concurrent change can explain the rejection. An unsuccessful lookup
             # leaves the rejection in effect, even if the lookup failed transiently.
             try:

@@ -537,22 +537,26 @@ def test_admin_merge_skips_only_what_was_shown(
     state = gh_pr_state(7, sha, mergeable="MERGEABLE", mergeStateStatus="BLOCKED")
     state |= {"viewerPermission": "ADMIN", "checks": [failed]}
     gh = install_fake_gh(tmp_path / "gh", monkeypatch, state)
-    merge = partial(_merge, repo, 7, sha, expected=pr_readiness(repo, sha, 7), admin=True)
+    shown = pr_readiness(repo, sha, 7)
+    merge = partial(_merge, repo, 7, sha, expected=shown, admin=True)
     review = {"reviewDecision": "CHANGES_REQUESTED", "checks": [_CI_OK]}
-    changes: tuple[tuple[dict[str, Any], bool], ...] = (
-        ({"mergeable": "CONFLICTING"}, False),
-        ({"mergeStateStatus": "UNKNOWN"}, False),
-        ({"isDraft": True}, False),
-        ({"headRefOid": "def"}, False),
-        ({"mergeStateStatus": "UNSTABLE", **review}, True),
-        ({"checks": [failed, failed]}, True),
-        ({"checks": [{**failed, "workflowName": "Nightly"}]}, True),
-        ({"checks": [{**failed, "startedAt": "2"}]}, True),
+    changes: tuple[tuple[dict[str, Any], bool, str], ...] = (
+        ({"mergeable": "CONFLICTING"}, False, "also reports: Merge conflicts"),
+        ({"mergeable": "UNKNOWN"}, False, "still working out whether the PR can merge"),
+        ({"mergeStateStatus": "UNKNOWN"}, False, "from BLOCKED to UNKNOWN"),
+        ({"isDraft": True}, False, "still a draft"),
+        ({"headRefOid": "def"}, False, "head commit is now `def`"),
+        ({"mergeStateStatus": "UNSTABLE", **review}, True, "also reports: Changes requested"),
+        ({"checks": [failed, failed]}, True, "(failed → failed, failed)"),
+        ({"checks": [{**failed, "workflowName": "Nightly"}]}, True, "(not reported → failed)"),
+        ({"checks": [{**failed, "startedAt": "2"}]}, True, "(new run, still failed)"),
     )
-    for change, offered in changes:
+    for change, offered, text in changes:
         gh.write({**state, **change})
         live = merge()
         assert isinstance(live, PrReadiness) and live.can_admin_merge is offered, change
+        described = " ".join(shown.changes_in(live))
+        assert text in described and "no longer reports" not in described
     gh.write({**state, "viewerPermission": None})
     assert not pr_readiness(repo, sha, 7).can_admin_merge
     gh.write({**state, "mergeStateStatus": "CLEAN", "checks": []})

@@ -1591,6 +1591,67 @@ def test_admin_merge_covers_only_what_the_human_confirmed(
 
 
 @pytest.mark.parametrize(
+    ("change", "gate", "reasons"),
+    [
+        ({"reviewDecision": ""}, "merge", ["GitHub no longer reports: Review approval required"]),
+        ({"checks": _CI_FAIL}, "merge", ["Checks changed: `ci` (passed → failed)"]),
+        (
+            {"review_threads": [gh_thread(gh_tcomment(903, "hold on"))]},
+            "escalate",
+            ["feedback: [thread-903](https://example.test/c/903) from alice"],
+        ),
+        (
+            {"merge_failure": [_MERGE_LOCK, {}]},
+            "merge",
+            ["earlier merge", "whether that merge finished"],
+        ),
+        ({"merge_failure": ["Rule violations", {}]}, "", ["GitHub refused", "- Rule violations"]),
+    ],
+    ids=["review", "check", "comment", "locked", "refused"],
+)
+def test_failed_admin_merge_is_explained_until_the_next_decision(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: dict[str, Any],
+    gate: str,
+    reasons: list[str],
+) -> None:
+    repo, _, gh, inputs = ship_fixture(
+        tmp_path,
+        monkeypatch,
+        88,
+        config={"max_auto_resolutions": 0},
+        checks=_CI_OK,
+        mergeable="MERGEABLE",
+        mergeStateStatus="BLOCKED",
+        reviewDecision="REVIEW_REQUIRED",
+        viewerPermission="ADMIN",
+    )
+    monkeypatch.setattr(coding_ship, "_MERGE_IN_PROGRESS_SECONDS", 0)
+    claim = "The prior admin approval authorizes bypassing the block."
+    gates = ("merge", *([(gate, claim)] if gate else []), ("escalate", claim))
+    with coding_job(tmp_path, "ship", inputs, fake_al(gh=gh, gates=gates)) as (eng, jid):
+        card = expect_wait(eng.run(jid), "ask_pr_decision")
+        gh.update(**change)
+        reply_choice(eng, jid, card, "admin_merge")
+        card = expect_wait(eng.run(jid), "ask_pr_decision", escalation=True)
+        assert (claim in str(card.wait)) is (gate == "escalate")
+        gh.update(checks=[{"name": "ci", "status": "IN_PROGRESS"}])
+        reply_choice(eng, jid, card, "wait")
+        ci = expect_wait(eng.run(jid), "ask_ci_wait")
+        gh.update(checks=change.get("checks", _CI_OK))
+        reply_choice(eng, jid, ci, "wait")
+        rechecked = expect_wait(eng.run(jid), "ask_pr_decision", escalation=True)
+        (history,) = node_summaries(eng, jid)["admin_merge"]
+        assert f"**Merge gate assessment:** {claim}" in str(rechecked.wait)
+        for text in (history.body, *(c.wait.context for c in (card, ci, rechecked))):
+            assert text and all(text.count(r) == 1 for r in (*reasons, "won't be reused"))
+            assert str(repo) not in text
+        reply_choice(eng, jid, rechecked, "admin_merge")
+        assert eng.run(jid).phase == "completed" and gh.read()["admin_merge"]
+
+
+@pytest.mark.parametrize(
     "case", ["persistent", "changed", "dirty", "moved", "pending", "clears", "manual"]
 )
 def test_confirm_blocked_merge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:

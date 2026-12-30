@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 
 from pydantic import AnyHttpUrl, ValidationError
@@ -17,6 +17,13 @@ def plural(count: int, noun: str) -> str:
 def bullets(items: Iterable[str]) -> str:
     """Format a Markdown bullet list, indenting continuation lines under their bullet."""
     return "\n".join("- " + "\n  ".join(item.splitlines()) for item in items)
+
+
+def failed_admin_merge(reasons: Sequence[str], next_step: str) -> str:
+    """Explain why an admin merge failed, what became of the confirmation, and what comes next."""
+    cause, *details = reasons
+    confirmation = f"Your confirmation covered only that attempt and won't be reused. {next_step}"
+    return "\n\n".join(filter(None, (cause, bullets(details), confirmation)))
 
 
 def http_link(url: str | None, label: str) -> waits.Link | None:

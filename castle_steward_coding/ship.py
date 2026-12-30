@@ -279,11 +279,27 @@ def _step_admin_merge(state: ShipStateBase, job: JobInfo) -> ShipStateUpdate:
         with retry.scope(timeout=60 + _MERGE_IN_PROGRESS_SECONDS):
             outcome = _merge_past_lock(state, job, readiness, admin=True)
     except github.MergeRejected as exc:
-        return _merge_blocked(state, pr, (str(exc),), recheck=True)
+        return _merge_blocked(state, pr, ("GitHub refused the merge.", exc.detail), recheck=True)
     if isinstance(outcome, github.MergeResult):
         return {"pr": pr.update_current(merge=outcome)}
-    reason = "Not merged: the PR changed, or GitHub was still processing an earlier merge."
-    return _merge_blocked(state, pr, (reason,))
+    if outcome is None:
+        reasons: tuple[str, ...] = (
+            f"GitHub said it was already processing an earlier merge of PR #{pr.number}.",
+            "The Engine stopped waiting before it could confirm whether that merge finished.",
+        )
+        return _merge_blocked(state, pr, reasons)
+    if isinstance(outcome, tuple):
+        feedback = (
+            f"{f'[{c.id}]({c.url})' if c.url else c.id} from {c.author}"
+            for c in outcome
+            if not set(comment_keys).issuperset(github.feedback_keys((c,)))
+        )
+        changes: tuple[str, ...] = (f"New, updated or reopened feedback: {', '.join(feedback)}",)
+    else:
+        changes = readiness.changes_in(outcome)
+    return _merge_blocked(
+        state, pr, (f"PR #{pr.number} no longer matched what you confirmed.", *changes)
+    )
 
 
 def _merge_past_lock(
@@ -745,7 +761,7 @@ def add_ship_stage[S: ShipStateBase](g: Graph[S], *, confirm_ci_wait: bool = Tru
         "admin_merge",
         _step_admin_merge,
         serialize_by=lambda state: state.require_readiness().target,
-        summary=summaries.merge_exact_head,
+        summary=summaries.admin_merge,
     )
     g.branch(
         "admin_merge",

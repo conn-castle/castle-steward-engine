@@ -360,6 +360,22 @@ def merge_exact_head(_state: ShipStateBase, update: dict[str, Any]) -> NodeSumma
     return _summary(f"**{status}**", sha, **_reasons("Merge details", merge.reasons))
 
 
+def admin_merge(state: ShipStateBase, update: dict[str, Any]) -> NodeSummary:
+    merge: github.MergeResult = update["pr"].current.merge
+    if merge.status == "merged":
+        return merge_exact_head(state, update)
+    next_step = (
+        "The Engine needs a new decision from you."
+        if merge.status == "recheck_required"
+        else "The Engine is rechecking the PR and will ask again if it needs you."
+    )
+    return _summary(
+        "**Could not complete the admin merge**",
+        _sha(merge.head_sha),
+        body=md.failed_admin_merge(merge.reasons, next_step),
+    )
+
+
 def verify_merge(_state: ShipStateBase, update: dict[str, Any]) -> NodeSummary:
     pr: models.PullRequest = update["pr"]
     commits = md.plural(update["commit_count"], "commit")
