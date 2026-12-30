@@ -1415,8 +1415,10 @@ def test_cleanup_phases(
             if not ctx.is_continue:
                 prompts.append(ctx.prompt)
             phase_num, raw_plan = next(plan_iter)
-            if "Read the interface audit" in prompts[-1]:
+            if phase_num % 2:
                 assert f"Read the interface audit at `{reports[-1]}`" in prompts[-1]
+            else:
+                assert "Find anything in this repository that is unused" in prompts[-1]
             waves_payload: list[list[dict[str, Any]]] = []
             seq = 0
             for raw_wave in raw_plan.split("|") if raw_plan else []:
@@ -1476,7 +1478,7 @@ def test_cleanup_phases(
     )
     try:
         status = sup.create_job("cleanup", inputs)
-        jid, wait = status.job_id, expect_wait(status, "plan_phase")
+        jid, wait = status.job_id, expect_wait(status, "plan_interfaces")
         sup.reply(jid, wait.wait_id, {"answers": [{"text": "Yes"}]})
         for _ in range(24):
             sup.poll_once()

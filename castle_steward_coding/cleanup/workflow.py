@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import shutil
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 
 from castle_steward_coding import code, git_ops, models, setup, workflows, worktree
@@ -113,7 +113,7 @@ def _step_finish(state: CleanupState, job: JobInfo) -> CleanupStateUpdate:
 def _route_after_start(state: CleanupState) -> str:
     if state.pending_waves:
         return "update"
-    return "audit" if state.phase is CleanupPhase.INTERFACES else "plan"
+    return "audit" if state.phase is CleanupPhase.INTERFACES else "condense"
 
 
 def _route_next(state: CleanupState) -> str:
@@ -149,20 +149,25 @@ def _build_graph() -> Graph[CleanupState]:
         then=lambda _s, _audit: {},
         summary=summaries.audit_interfaces,
     )
-    g.agent(
-        "plan_phase",
-        role=PLANNER,
-        expects=CleanupPlan,
-        ask=lambda s: Turn(
-            session=f"planner:c{s.cycle}:{s.phase}",
-            agent=s.require_setup().orchestrator,
-            workdir=s.workdir,
-            allowed_skills=(),
-            prompt=prompts.plan_phase_prompt(s),
-        ),
-        then=lambda s, plan: s.set_pending_waves(plan.waves),
-        summary=summaries.plan_phase,
-    )
+
+    def add_planner(name: str, prompt: Callable[[CleanupState], str]) -> None:
+        g.agent(
+            name,
+            role=PLANNER,
+            expects=CleanupPlan,
+            ask=lambda s: Turn(
+                session=f"planner:c{s.cycle}:{s.phase}",
+                agent=s.require_setup().orchestrator,
+                workdir=s.workdir,
+                allowed_skills=(),
+                prompt=prompt(s),
+            ),
+            then=lambda s, plan: s.set_pending_waves(plan.waves),
+            summary=summaries.plan_waves,
+        )
+
+    add_planner("plan_interfaces", prompts.plan_interfaces_prompt)
+    add_planner("plan_condense", prompts.plan_condense_prompt)
     g.agent(
         "update_waves",
         role=PLANNER,
@@ -193,12 +198,12 @@ def _build_graph() -> Graph[CleanupState]:
     g.branch(
         "start_wave",
         _route_after_start,
-        {"audit": "audit_interfaces", "plan": "plan_phase", "update": "update_waves"},
+        {"audit": "audit_interfaces", "condense": "plan_condense", "update": "update_waves"},
     )
-    g.edge("audit_interfaces", "plan_phase")
+    g.edge("audit_interfaces", "plan_interfaces")
     next_steps = {"next": "start_wave", "finish": "finish"}
-    g.branch("plan_phase", _route_after_plan, {"run": "run_wave", **next_steps})
-    g.branch("update_waves", _route_after_plan, {"run": "run_wave", **next_steps})
+    for node in ("plan_interfaces", "plan_condense", "update_waves"):
+        g.branch(node, _route_after_plan, {"run": "run_wave", **next_steps})
     g.branch("run_wave", _route_next, next_steps)
     g.edge("finish", END)
     return g

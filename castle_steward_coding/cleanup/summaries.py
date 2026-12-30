@@ -42,7 +42,7 @@ def _waves_headline(waves: Sequence[Sequence[Any]], *, noun: str) -> str:
     return f"{md.plural(total, noun)} in {md.plural(len(waves), 'wave')}"
 
 
-def plan_phase(state: CleanupState, plan: CleanupPlan) -> NodeSummary:
+def plan_waves(state: CleanupState, plan: CleanupPlan) -> NodeSummary:
     first_wave = len(state.waves) + 1
     details = [
         f"Wave {index} · [{item.id}] **{item.title}** — {item.task}"

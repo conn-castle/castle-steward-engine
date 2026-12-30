@@ -26,13 +26,16 @@ def audit_interfaces_prompt(state: CleanupState) -> str:
     )
 
 
-def plan_phase_prompt(state: CleanupState) -> str:
+def plan_interfaces_prompt(state: CleanupState) -> str:
     return _render(
-        tpl.PLAN_PHASE,
-        phase=state.phase,
+        tpl.PLAN_INTERFACES,
         report_path=state.report_path,
         unmerged=state.unmerged_outcomes(),
     )
+
+
+def plan_condense_prompt(state: CleanupState) -> str:
+    return _render(tpl.PLAN_CONDENSE, unmerged=state.unmerged_outcomes())
 
 
 def update_waves_prompt(state: CleanupState) -> str:
