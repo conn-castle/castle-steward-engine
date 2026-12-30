@@ -7,7 +7,6 @@ import http.client
 import logging
 import os
 import re
-import stat
 import tempfile
 import threading
 import time
@@ -44,7 +43,7 @@ from castle_steward_engine.retry import (
 )
 from castle_steward_engine.review_bridge import ReviewBridge
 from castle_steward_engine.supervisor import Supervisor
-from castle_steward_engine.urls import is_same_origin, validate_release_url
+from castle_steward_engine.urls import release_origin, validate_release_url
 from castle_steward_engine.version import (
     SCHEMA_EPOCH,
     engine_version,
@@ -61,7 +60,6 @@ DEFAULT_RELEASE_URL = (
 )
 DEFAULT_UPDATE_INTERVAL_SECONDS = 900.0
 _SHA256_RE = re.compile(r"sha256:([0-9a-fA-F]{64})")
-_TOKEN_RE = re.compile(r"[!-~]+")
 
 
 def read_release_token(path: Path) -> str:
@@ -69,16 +67,13 @@ def read_release_token(path: Path) -> str:
     label = f"Release token file {path}"
     try:
         with path.expanduser().open(encoding="ascii", errors="replace") as handle:
-            mode = stat.S_IMODE(os.fstat(handle.fileno()).st_mode)
-            if mode & 0o077:
-                raise EngineError(
-                    f"{label} is accessible by group or others (mode {mode:04o}); run chmod 600"
-                )
+            if os.fstat(handle.fileno()).st_mode & 0o077:
+                raise EngineError(f"{label} is accessible by group or others. Run chmod 600.")
             token = handle.read().strip()
     except OSError as exc:
         raise EngineError(f"{label} is not readable: {exc.strerror}") from exc
     # http.client echoes malformed header values in its errors, so reject them here.
-    if not _TOKEN_RE.fullmatch(token):
+    if not re.fullmatch(r"[!-~]+", token):
         raise EngineError(f"{label} is empty or does not contain exactly one token")
     return token
 
@@ -107,7 +102,7 @@ class _ValidatingRedirectHandler(urllib.request.HTTPRedirectHandler):
     ) -> urllib.request.Request | None:
         validate_release_url(newurl, label="redirect URL")
         redirected = super().redirect_request(req, fp, code, msg, headers, newurl)  # type: ignore[arg-type]
-        if redirected is not None and not is_same_origin(newurl, req.full_url):
+        if redirected is not None and release_origin(newurl) != release_origin(req.full_url):
             redirected.remove_header("Authorization")
             redirected.remove_header("Accept")
         return redirected
@@ -119,8 +114,8 @@ _URL_OPENER = urllib.request.build_opener(_ValidatingRedirectHandler)
 class _ReleaseAsset(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True)
     name: str
-    url: str | None = None
-    browser_download_url: str
+    url: str = ""
+    browser_download_url: str = ""
     digest: str | None = None
 
 
@@ -128,14 +123,10 @@ class ReleaseInfo(BaseModel):
     """Validated target release extracted from a GitHub Releases API payload."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
-    version: str  # The tag without its `v` prefix; extra wheels may use any tag.
+    version: str  # Engine version or extra-wheel content fingerprint.
     asset_name: str
     wheel_url: str
     sha256: str
-
-    @property
-    def fingerprint(self) -> str:
-        return wheel_fingerprint(self.sha256)
 
     @classmethod
     def from_github_json(
@@ -163,17 +154,18 @@ class ReleaseInfo(BaseModel):
             raise EngineError(f"Unsafe wheel asset filename: {asset.name!r}")
         # Private repositories serve assets to bearer tokens only through the API asset URL.
         wheel_url = validate_release_url(
-            (asset.url or "") if authenticated else asset.browser_download_url,
+            asset.url if authenticated else asset.browser_download_url,
             label="wheel download URL",
         )
         match = _SHA256_RE.fullmatch((asset.digest or "").strip())
         if match is None:
             raise EngineError(f"Release asset {asset.name!r} is missing a valid sha256 digest")
+        sha256 = match.group(1).lower()
         return cls(
-            version=version,
+            version=wheel_fingerprint(sha256) if extra_wheel else version,
             asset_name=asset.name,
             wheel_url=wheel_url,
-            sha256=match.group(1).lower(),
+            sha256=sha256,
         )
 
 
@@ -181,26 +173,24 @@ class ReleaseInfo(BaseModel):
 class _ReleaseFeed:
     """A polled GitHub release endpoint and the release cached for its ETag."""
 
-    label: str
     url: str
-    extra_wheel: bool = False
     token_file: Path | None = None
     etag: str | None = None
     cached: ReleaseInfo | None = None
 
-    def request(self, url: str, *, accept: str | None = None) -> urllib.request.Request:
-        req = urllib.request.Request(
-            url, headers={"User-Agent": f"castle-steward-engine/{engine_version()}"}
-        )
-        if accept is not None:
-            req.add_header("Accept", accept)
+    def request(self, asset_url: str | None = None) -> urllib.request.Request:
+        req = urllib.request.Request(asset_url or self.url)
+        req.add_header("User-Agent", f"castle-steward-engine/{engine_version()}")
+        if asset_url is None:
+            req.add_header("Accept", "application/vnd.github+json")
+            if self.etag is not None:
+                req.add_header("If-None-Match", self.etag)
+        elif self.token_file is not None:
+            # An asset URL supplied by release metadata must not choose who gets the token.
+            if release_origin(asset_url) != release_origin(self.url):
+                raise EngineError(f"Refusing to send the release token outside {self.url!r}")
+            req.add_header("Accept", "application/octet-stream")
         if self.token_file is not None:
-            # Release metadata names the asset URL, so it must not choose who gets the token.
-            if not is_same_origin(url, self.url):
-                raise EngineError(
-                    f"Refusing to send the release token to {url!r}: "
-                    f"its origin differs from {self.url!r}"
-                )
             req.add_header("Authorization", f"Bearer {read_release_token(self.token_file)}")
         return req
 
@@ -223,17 +213,11 @@ class Updater:
     ) -> None:
         if interval_seconds <= 0:
             raise ValueError("interval_seconds must be > 0")
-        self._engine_feed = _ReleaseFeed("Release", validate_release_url(release_url))
-        self._extra_feed = (
-            _ReleaseFeed(
-                "Extra-wheel release",
-                validate_release_url(extra_wheel_release_url, label="extra_wheel_release_url"),
-                extra_wheel=True,
-                token_file=extra_wheel_release_token_file,
-            )
-            if extra_wheel_release_url is not None
-            else None
-        )
+        self._engine_feed = _ReleaseFeed(validate_release_url(release_url))
+        self._extra_feed = None
+        if extra_wheel_release_url is not None:
+            url = validate_release_url(extra_wheel_release_url, label="extra_wheel_release_url")
+            self._extra_feed = _ReleaseFeed(url, extra_wheel_release_token_file)
         self._install_root = install_root.resolve()
         self._running_version = running_version
         self._supervisor = supervisor
@@ -271,9 +255,10 @@ class Updater:
 
     def check_now(self) -> float:
         """Wake the updater to poll now; return seconds until any rate-limit backoff allows it."""
+        delay = max(0.0, self._rate_limited_until - time.monotonic())
         self._check_requested.set()
         self._wake_event.set()
-        return max(0.0, self._rate_limited_until - time.monotonic())
+        return delay
 
     def _check_stop(self) -> None:
         if self._stop_event.is_set():
@@ -313,39 +298,26 @@ class Updater:
         # The regular poll handles longer outages and pending cutovers between polls.
         return retry_external(label, read, check_stop=self._check_stop, attempts=4)
 
-    def _poll_feed(self, feed: _ReleaseFeed) -> ReleaseInfo | None:
-        req = feed.request(feed.url, accept="application/vnd.github+json")
-        if feed.etag is not None:
-            req.add_header("If-None-Match", feed.etag)
-        response = self._read_url(req, label=f"{feed.label} check", timeout=30.0)
-        if response is None:
+    def _fetch_release(self, feed: _ReleaseFeed) -> ReleaseInfo | None:
+        extra = feed is self._extra_feed
+        label = "Extra-wheel release check" if extra else "Release check"
+        try:
+            response = self._read_url(feed.request(), label=label, timeout=30.0)
+            if response is not None:
+                data, etag = response
+                feed.cached = ReleaseInfo.from_github_json(
+                    data, extra_wheel=extra, authenticated=feed.token_file is not None
+                )
+                feed.etag = etag
             return feed.cached
-        data, etag = response
-        feed.cached = ReleaseInfo.from_github_json(
-            data, extra_wheel=feed.extra_wheel, authenticated=feed.token_file is not None
-        )
-        feed.etag = etag
-        return feed.cached
-
-    def _poll_feeds(self) -> tuple[ReleaseInfo | None, ReleaseInfo | None]:
-        """Return the current Engine and extra-wheel releases, or None where unknown."""
-        if self._extra_feed is None:
-            return self._poll_feed(self._engine_feed), None
-        releases: list[ReleaseInfo | None] = []
-        for feed in (self._engine_feed, self._extra_feed):
-            try:
-                releases.append(self._poll_feed(feed))
-            except EngineError:
-                # One failing feed must not stop the other from updating.
-                logger.exception("%s check failed; keeping the active version", feed.label)
-                releases.append(None)
-        return releases[0], releases[1]
+        except EngineError:
+            if self._extra_feed is None:
+                raise
+            logger.exception("%s failed, keeping the active version", label)
+            return None
 
     def _download_wheel(self, feed: _ReleaseFeed, release: ReleaseInfo) -> bytes:
-        req = feed.request(
-            release.wheel_url,
-            accept="application/octet-stream" if feed.token_file is not None else None,
-        )
+        req = feed.request(release.wheel_url)
         response = self._read_url(req, label="Wheel download", timeout=300.0)
         assert response is not None  # A wheel request has no conditional headers.
         data, _etag = response
@@ -363,18 +335,17 @@ class Updater:
         self, target: str, engine: ReleaseInfo | None, extra: ReleaseInfo | None
     ) -> None:
         """Install `target`, downloading only the wheels that differ from the running version."""
-        running_engine, running_fp = split_env_id(self._running_version)
+        version, fp = split_env_id(self._running_version)
         with tempfile.TemporaryDirectory(prefix="stew-engine-update-") as tmp_dir:
-            if engine is not None and engine.version != running_engine:
+            if engine and engine.version != version:
                 wheel_path = Path(tmp_dir) / engine.asset_name
                 wheel_path.write_bytes(self._download_wheel(self._engine_feed, engine))
             else:
                 wheel_path = stored_engine_wheel(self._install_root, self._running_version)
-            if self._extra_feed and extra is not None and extra.fingerprint != running_fp:
+            if extra and extra.version != fp:
+                assert self._extra_feed is not None
                 data = self._download_wheel(self._extra_feed, extra)
-                extra_wheel: ExtraWheel | None = ExtraWheel(
-                    extra.asset_name, data, extra.fingerprint
-                )
+                extra_wheel: ExtraWheel | None = ExtraWheel(extra.asset_name, data, extra.version)
             else:
                 extra_wheel = stored_extra_wheel(self._install_root, self._running_version)
             try:
@@ -387,24 +358,19 @@ class Updater:
                     )
             except Exception:
                 # Do not reinstall a failing combination on every poll; wait for a new release.
-                self._reject(target)
+                self._clear_pending(reject=target)
                 raise
 
-    def _clear_pending(self) -> None:
+    def _clear_pending(self, *, reject: str | None = None) -> None:
+        if reject is not None:
+            self._rejected.add(reject)
         self._pending_target = self._pending_epoch = None
         self._supervisor.clear_drain()
 
-    def _reject(self, target: str) -> None:
-        """Never retry `target`, and drop any older staged version it was replacing."""
-        self._rejected.add(target)
-        self._clear_pending()
-
     def _is_skipped_target(self, target: str) -> bool:
-        # `previous` is the version that was replaced or rolled back from.
-        return target in self._rejected or target in (
-            self._running_version,
-            read_link_version(self._install_root, "previous"),
-        )
+        if target == self._running_version or target in self._rejected:
+            return True
+        return target == read_link_version(self._install_root, "previous")
 
     def _current_changed(self, target: str) -> bool:
         current = read_link_version(self._install_root, "current")
@@ -419,19 +385,15 @@ class Updater:
         )
         return True
 
-    def _stage_releases(self, engine: ReleaseInfo | None, extra: ReleaseInfo | None) -> None:
-        def with_releases(env_id: str) -> str:
-            engine_ver, fp = split_env_id(env_id)
-            return format_env_id(
-                engine.version if engine is not None else engine_ver,
-                extra.fingerprint if extra is not None else fp,
-            )
+    def _stage_release(self, engine: ReleaseInfo | None, extra: ReleaseInfo | None) -> None:
+        def target_for(env_id: str) -> str:
+            ver, fp = split_env_id(env_id)
+            return format_env_id(engine.version if engine else ver, extra.version if extra else fp)
 
-        # A failed poll alone does not cancel a staged pair. Pair any new release with what runs
-        # now, never with a wheel that is only staged.
+        # Keep a staged pair through a failed poll. Pair a new release with the running wheel.
         target = self._pending_target
-        if target is None or with_releases(target) != target:
-            target = with_releases(self._running_version)
+        if target is None or target_for(target) != target:
+            target = target_for(self._running_version)
         if self._current_changed(target):
             return
         if self._is_skipped_target(target):
@@ -447,7 +409,7 @@ class Updater:
                 target_epoch,
                 SCHEMA_EPOCH,
             )
-            self._reject(target)
+            self._clear_pending(reject=target)
             return
         self._pending_target, self._pending_epoch = target, target_epoch
         if target_epoch == SCHEMA_EPOCH:
@@ -517,9 +479,10 @@ class Updater:
             return True
         cancelled = False
         try:
-            engine, extra = self._poll_feeds()
+            engine = self._fetch_release(self._engine_feed)
+            extra = self._fetch_release(self._extra_feed) if self._extra_feed else None
             self._check_stop()
-            self._stage_releases(engine, extra)
+            self._stage_release(engine, extra)
             self._try_cutover()
         except CancelledError:
             if not self._stop_event.is_set():
@@ -535,10 +498,9 @@ class Updater:
         while not self._stop_event.is_set():
             self._wake_event.clear()
             if self._check_requested.is_set():
+                self._check_requested.clear()
                 next_poll_at = self._rate_limited_until
             should_poll = time.monotonic() >= next_poll_at
-            if should_poll:
-                self._check_requested.clear()
             try:
                 if should_poll:
                     self.tick()

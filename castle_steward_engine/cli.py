@@ -217,15 +217,13 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     serve_parser.add_argument(
         "--extra-wheel-release-url",
-        default=None,
-        help="GitHub Releases API URL used to auto-update the extra wheel "
+        help="GitHub Releases API URL for extra-wheel updates "
         "(or STEW_ENGINE_EXTRA_WHEEL_RELEASE_URL)",
     )
     serve_parser.add_argument(
         "--extra-wheel-release-token-file",
         type=Path,
-        default=None,
-        help="Owner-only file with a read-only GitHub token for a private extra-wheel release URL "
+        help="Owner-only file with a read-only GitHub token "
         "(or STEW_ENGINE_EXTRA_WHEEL_RELEASE_TOKEN_FILE)",
     )
 

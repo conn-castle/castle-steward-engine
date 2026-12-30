@@ -47,24 +47,14 @@ from castle_steward_engine import (
     Supervisor,
     SupervisorBusyError,
     Workflow,
-    retry,
     waits,
 )
 from castle_steward_engine.events import StepEvent
-from castle_steward_engine.review_bridge import ReviewBridge
 from castle_steward_engine.serve import build_allowed_hosts, create_app, validate_bind_host
 from castle_steward_engine.status import CheckpointSummary, DesiredState
 from castle_steward_engine.testing import SimulatedCrash
-from castle_steward_engine.update import Updater
 from tests.coding_fakes import fake_al
-from tests.conftest import (
-    DemoInput,
-    DemoState,
-    LocalReleaseServer,
-    add_job,
-    init_repo,
-    make_test_wheel,
-)
+from tests.conftest import DemoInput, DemoState, add_job, init_repo
 
 
 class _DemoInput(BaseModel):
@@ -179,6 +169,9 @@ def test_http_api_security(tmp_path: Path, sup: Supervisor) -> None:
         assert client.get("/api/health", headers={"host": "evil.example"}).status_code == 400
         plain = client.post("/api/jobs", content="{}", headers={"content-type": "text/plain"})
         assert plain.status_code == 415
+        assert client.post("/api/updates/check").status_code == 415
+        inactive = client.post("/api/updates/check", json={})
+        assert inactive.status_code == 503 and inactive.json()["error"] == "UpdaterInactiveError"
         assert client.get("/api/jobs?bogus=1").status_code == 422
         assert client.post("/api/jobs", json={"workflow": "demo", "input": {}}).status_code == 422
 
@@ -657,52 +650,6 @@ def test_extra_wheel_release_settings(tmp_path: Path, monkeypatch: pytest.Monkey
             ServeSettings(extra_wheel_release_url=bad)
 
 
-def test_update_check_polls_now_unless_rate_limited(
-    tmp_path: Path, sup: Supervisor, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    with _client(sup) as client:
-        inactive = client.post("/api/updates/check", json={})
-        assert inactive.status_code == 503 and inactive.json()["error"] == "UpdaterInactiveError"
-
-    monkeypatch.setattr(retry, "interruptible_sleep", lambda _delay, _stop: None)
-    srv, bridge = LocalReleaseServer(), ReviewBridge(sup)
-    srv.publish(sup.running_version, make_test_wheel(tmp_path, "1.0.0"), "0" * 64)
-    updater = Updater(
-        install_root=tmp_path / "install",
-        running_version=sup.running_version,
-        supervisor=sup,
-        review_bridge=bridge,
-        release_url=f"{srv.base_url}/releases/latest",
-        interval_seconds=3600,
-        on_restart=lambda: None,
-    )
-
-    def _wait_requests(count: int) -> None:
-        deadline = time.monotonic() + 5.0
-        while len(srv.requests) < count and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert len(srv.requests) == count
-
-    app = create_app(sup, settings=ServeSettings(), review_bridge=bridge, updater=updater)
-    with TestClient(app, base_url="http://127.0.0.1:8420") as client:
-        updater.start()
-        try:
-            _wait_requests(1)
-            # This check hits a rate limit and its (unslept) retry succeeds.
-            srv.fail_next["/releases/latest"] = (429, {"Retry-After": "60"})
-            accepted = client.post("/api/updates/check", json={})
-            assert accepted.status_code == 202
-            assert accepted.json() == {"status": "scheduled", "delay_seconds": 0.0}
-            _wait_requests(3)
-            limited = client.post("/api/updates/check", json={}).json()
-            assert 50 < limited["delay_seconds"] <= 60
-            time.sleep(0.1)
-            _wait_requests(3)
-        finally:
-            updater.stop()
-            srv.close()
-
-
 def _script(path: Path, body: str) -> Path:
     path.write_text(body)
     path.chmod(0o755)
@@ -880,9 +827,9 @@ def test_serve_and_create_app_require_built_ui(
         create_app(sup, settings=ServeSettings())
 
 
-def test_device_urls() -> None:
+def test_device_and_release_urls() -> None:
     from castle_steward_engine.errors import InvalidDeviceError
-    from castle_steward_engine.urls import normalize_device_url
+    from castle_steward_engine.urls import normalize_device_url, release_origin
 
     # URL normalization: lowercase host, strip default ports, reject invalid hosts/backslashes.
     assert (
@@ -895,21 +842,11 @@ def test_device_urls() -> None:
         with pytest.raises(InvalidDeviceError):
             normalize_device_url(bad)
 
-
-@pytest.mark.parametrize(
-    ("other", "same"),
-    [
-        ("https://API.github.com:443/asset", True),
-        ("https://api.github.com:8443/asset", False),
-        ("http://api.github.com/asset", False),
-        ("https://api.github.com.evil.example/asset", False),
-        (r"https://api.github.com\@evil.example/asset", False),
-    ],
-)
-def test_release_origin_comparison(other: str, same: bool) -> None:
-    from castle_steward_engine.urls import is_same_origin
-
-    assert is_same_origin(other, "https://api.github.com/repos/o/r/releases/latest") is same
+    origin = release_origin("https://api.example/releases/latest")
+    assert release_origin("https://API.example:443/asset") == origin
+    assert release_origin("http://api.example") != origin
+    for host in ("api.example:8443", "api.example.evil", r"api.example\@evil.example"):
+        assert release_origin(f"https://{host}") != origin
 
 
 _HUB = "https://hub.example.ts.net"

@@ -276,6 +276,8 @@ def test_packaged_wheel_install_script_cli_and_cross_version_auto_update(tmp_pat
     base = f"http://127.0.0.1:{port}"
     rel_srv, extra_srv = LocalReleaseServer(), LocalReleaseServer()
     rel_srv.publish(ver_n, whl_n, sha_n)
+    cached = install_root / "current" / "extra-wheel" / w_v1.name
+    extra_srv.publish("plugin/1", cached, hashlib.sha256(cached.read_bytes()).hexdigest())
     serve_env = {
         **env,
         "STEW_ENGINE_SERVE_RELEASE_URL": f"{rel_srv.base_url}/releases/latest",
@@ -320,8 +322,7 @@ def test_packaged_wheel_install_script_cli_and_cross_version_auto_update(tmp_pat
             time.sleep(0.05)
         assert rel_srv.not_modified_count >= 1
 
-        # Same-version extra wheel release with changed content updates only the extra wheel:
-        # old wait stays on v1, new job uses v2.
+        # Same-version extra wheel with changed content: old wait stays on v1, new job uses v2.
         w_v2 = _build_extra_wheel(extras / "v2", env=env, tag="v2")
         assert w_v2.name == w_v1.name
         sha_v2 = hashlib.sha256(w_v2.read_bytes()).hexdigest()

@@ -41,16 +41,10 @@ def validate_release_url(url: str, *, label: str = "release_url") -> str:
     raise EngineError(f"Invalid {label} (https required outside loopback): {url!r}")
 
 
-def is_same_origin(url: str, other: str) -> bool:
-    """Compare the scheme, hostname, and effective port of two validated release URLs."""
-    # Parse like urllib, which sends the requests; other parsers can disagree on the host.
-    parts, others = urlsplit(url), urlsplit(other)
-    ports = {"http": 80, "https": 443}
-    return (parts.scheme, parts.hostname, parts.port or ports[parts.scheme]) == (
-        others.scheme,
-        others.hostname,
-        others.port or ports[others.scheme],
-    )
+def release_origin(url: str) -> tuple[str, str | None, int]:
+    """Return the scheme, host and effective port as parsed by urllib for release requests."""
+    parts = urlsplit(url)
+    return parts.scheme, parts.hostname, parts.port or (443 if parts.scheme == "https" else 80)
 
 
 def normalize_device_url(raw: str) -> str:

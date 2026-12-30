@@ -142,14 +142,11 @@ def _cached_wheel(wheel_dir: Path) -> Path | None:
 
 def stored_engine_wheel(install_dir: Path, version: str | None) -> Path:
     """Return the cached Engine wheel for `versions/<version>`."""
-    wheel = (
-        _cached_wheel(version_dir(install_dir.resolve(), version) / _ENGINE_WHEEL_DIR)
-        if version is not None
-        else None
-    )
-    if wheel is None:
-        raise EngineError("No cached engine wheel found; pass --wheel <path>")
-    return wheel
+    if version is not None:
+        wheel = _cached_wheel(version_dir(install_dir, version) / _ENGINE_WHEEL_DIR)
+        if wheel is not None:
+            return wheel
+    raise EngineError("No cached engine wheel found; pass --wheel <path>")
 
 
 def stored_extra_wheel(install_dir: Path, version: str) -> ExtraWheel | None:

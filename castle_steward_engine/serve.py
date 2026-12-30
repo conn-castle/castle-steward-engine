@@ -21,15 +21,7 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 import uvicorn
-from pydantic import (
-    AwareDatetime,
-    BaseModel,
-    ConfigDict,
-    Field,
-    ValidationError,
-    ValidationInfo,
-    field_validator,
-)
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sse_starlette.sse import EventSourceResponse
 from starlette.applications import Starlette
@@ -121,12 +113,17 @@ class ServeSettings(BaseSettings):
         default=None, validation_alias="STEW_ENGINE_EXTRA_WHEEL_RELEASE_TOKEN_FILE"
     )
 
-    @field_validator("release_url", "extra_wheel_release_url")
+    @field_validator("release_url")
     @classmethod
-    def _validate_release_url(cls, value: str | None, info: ValidationInfo) -> str | None:
+    def _validate_release_url(cls, value: str) -> str:
+        return validate_release_url(value)
+
+    @field_validator("extra_wheel_release_url")
+    @classmethod
+    def _validate_extra_url(cls, value: str | None) -> str | None:
         if value is None:
             return None
-        return validate_release_url(value, label=info.field_name or "release_url")
+        return validate_release_url(value, label="extra_wheel_release_url")
 
     @field_validator("extra_wheel_release_token_file")
     @classmethod
@@ -219,8 +216,6 @@ class LauncherResponse(_Response):
 
 
 class UpdateCheckResponse(_Response):
-    """An accepted update check; `delay_seconds` is any rate-limit backoff before it runs."""
-
     status: Literal["scheduled"] = "scheduled"
     delay_seconds: float
 
@@ -921,7 +916,6 @@ def serve(
         install_root=install_root,
     ) as supervisor:
         bridge = ReviewBridge(supervisor)
-        dispatch_client = AgentLayer(agent_layer_executable or DEFAULT_AGENT_LAYER_EXECUTABLE)
 
         def _request_restart() -> None:
             restart_requested.set()
@@ -940,13 +934,7 @@ def serve(
                 interval_seconds=settings.update_interval_seconds,
                 on_restart=_request_restart,
             )
-        app = create_app(
-            supervisor,
-            settings=settings,
-            review_bridge=bridge,
-            dispatch_client=dispatch_client,
-            updater=updater,
-        )
+        app = create_app(supervisor, settings=settings, review_bridge=bridge, updater=updater)
         config = uvicorn.Config(
             app,
             host=settings.host,
