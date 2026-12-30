@@ -253,11 +253,16 @@ describe("App live updates", () => {
     expect(toggle().title).toMatch(/does not support/);
   });
 
-  it("alerts once per live transition while unfocused and opens the job on click", async () => {
+  const stubAlerts = () => {
     const Notify = vi.fn(class { onclick?: () => void; close = vi.fn(); });
     vi.stubGlobal("Notification", Object.assign(Notify, { permission: "granted" }));
     const hasFocus = vi.spyOn(document, "hasFocus").mockReturnValue(false);
     const focus = vi.spyOn(window, "focus").mockImplementation(() => {});
+    return { Notify, hasFocus, focus };
+  };
+
+  it("alerts once per live transition while unfocused and opens the job on click", async () => {
+    const { Notify, hasFocus, focus } = stubAlerts();
     const local = { ...makeWaitJob(), title: "Local job" };
     const remote = makeJob(local.job_id, null, { phase: "failed" });
     const url = "https://peer.example.ts.net";
@@ -310,5 +315,26 @@ describe("App live updates", () => {
     expect(location.hash).toBe(`#device=rem&job=${remote.job_id}`);
     const list = within(screen.getByRole("region", { name: "Job list" }));
     expect(list.getByRole("link", { name: /failed/ }).classList).toContain("selected");
+  });
+
+  it("shows Needs Attention when a clicked alert's job is still cached as running", async () => {
+    const { Notify } = stubAlerts();
+    const other = makeJob("66666666-6666-4666-8666-666666666661", "Other job", { updated_at: "2026-01-02T00:00:00Z" });
+    const job = makeJob("66666666-6666-4666-8666-666666666662", "Alerted job");
+    const { instances } = mockDashboard({ jobs: [other, job] });
+    render(<App />);
+    fireEvent.click(toggle());
+    await screen.findByRole("heading", { name: "Other job" });
+    const scope = (name: RegExp) => screen.getByRole("button", { name }).classList;
+    expect(scope(/^All Active Jobs/)).toContain("active");
+
+    const event = { seq: 1, type: "job_waiting", job_id: job.job_id, ts: job.updated_at };
+    act(() => instances[0].emit("job_waiting", JSON.stringify(event)));
+    await waitFor(() => expect(Notify).toHaveBeenCalledTimes(1));
+    await act(async () => Notify.mock.instances[0].onclick!());
+    expect(scope(/^Needs Attention/)).toContain("active");
+    expect(scope(/^All Active Jobs/)).not.toContain("active");
+    expect(location.hash).toContain(`job=${job.job_id}`);
+    expect(screen.getByRole("heading", { name: "Alerted job" })).toBeTruthy();
   });
 });
