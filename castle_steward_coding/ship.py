@@ -18,6 +18,7 @@ from castle_steward_coding import (
     retrospective,
     summaries,
     tools,
+    triage,
     worktree,
 )
 from castle_steward_coding import waits as coding_waits
@@ -793,6 +794,16 @@ def add_ship_stage[S: ShipStateBase](g: Graph[S], *, confirm_ci_wait: bool = Tru
         best_effort=True,
         summary=retrospective.summarize,
     )
+    g.step("prepare_post_merge_triage", triage.prepare, summary=triage.summarize_prepare)
+    g.agent(
+        "post_merge_triage",
+        role=triage.ROLE,
+        expects=triage.PostMergeTriageSubmission,
+        ask=triage.make_turn,
+        then=triage.on_submission,
+        summary=triage.summarize_triage,
+    )
+    g.step("spawn_triage_jobs", triage.step_spawn_jobs, summary=triage.summarize_spawned)
     g.step("cleanup", _step_cleanup, summary=summaries.cleanup)
 
     g.edge("ship_pr", "post_pr_replies")
@@ -858,7 +869,14 @@ def add_ship_stage[S: ShipStateBase](g: Graph[S], *, confirm_ci_wait: bool = Tru
         "pr_retrospective",
         models.PrRetrospectiveItem,
         lambda s: s.pr_retrospective_targets,
-        on_empty="cleanup",
+        on_empty="prepare_post_merge_triage",
     )
-    g.edge("pr_retrospective", "cleanup")
+    g.edge("pr_retrospective", "prepare_post_merge_triage")
+    g.branch(
+        "prepare_post_merge_triage",
+        triage.route_prepare,
+        {"triage": "post_merge_triage", "skip": "cleanup"},
+    )
+    g.edge("post_merge_triage", "spawn_triage_jobs")
+    g.edge("spawn_triage_jobs", "cleanup")
     g.edge("cleanup", END)

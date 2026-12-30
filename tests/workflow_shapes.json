@@ -1,6 +1,6 @@
 {
   "cleanup": {
-    "input_schema_sha256": "84460a8a5c6a9f2b",
+    "input_schema_sha256": "d9641a7d9db8c6a3",
     "nodes": [
       "audit_interfaces",
       "finish",
@@ -10,10 +10,10 @@
       "start_wave",
       "update_waves"
     ],
-    "state_schema_sha256": "d18dc4591de8b2b0"
+    "state_schema_sha256": "68c92b1e4f3ca2de"
   },
   "cleanup-task": {
-    "input_schema_sha256": "454879bfee805441",
+    "input_schema_sha256": "3c9aeb19aaef2e9d",
     "nodes": [
       "address_human_review",
       "address_review",
@@ -32,8 +32,10 @@
       "implement",
       "merge_exact_head",
       "merge_gate",
+      "post_merge_triage",
       "post_pr_replies",
       "pr_retrospective",
+      "prepare_post_merge_triage",
       "prepare_pr_retrospective",
       "prepare_worktree",
       "record_baseline",
@@ -44,13 +46,14 @@
       "ship_pr",
       "simplify_gate",
       "simplify_pass",
+      "spawn_triage_jobs",
       "triage_human_follow_up",
       "verify_merge"
     ],
-    "state_schema_sha256": "b934cc4d266be8c1"
+    "state_schema_sha256": "4924bda865642adc"
   },
   "code": {
-    "input_schema_sha256": "454879bfee805441",
+    "input_schema_sha256": "3c9aeb19aaef2e9d",
     "nodes": [
       "address_human_review",
       "address_review",
@@ -72,10 +75,10 @@
       "simplify_pass",
       "triage_human_follow_up"
     ],
-    "state_schema_sha256": "0d8c22c3492e2e01"
+    "state_schema_sha256": "efa71426bc3398af"
   },
   "code-and-ship": {
-    "input_schema_sha256": "454879bfee805441",
+    "input_schema_sha256": "3c9aeb19aaef2e9d",
     "nodes": [
       "address_human_review",
       "address_review",
@@ -97,8 +100,10 @@
       "implement",
       "merge_exact_head",
       "merge_gate",
+      "post_merge_triage",
       "post_pr_replies",
       "pr_retrospective",
+      "prepare_post_merge_triage",
       "prepare_pr_retrospective",
       "prepare_worktree",
       "record_baseline",
@@ -109,13 +114,14 @@
       "ship_pr",
       "simplify_gate",
       "simplify_pass",
+      "spawn_triage_jobs",
       "triage_human_follow_up",
       "verify_merge"
     ],
-    "state_schema_sha256": "b934cc4d266be8c1"
+    "state_schema_sha256": "4924bda865642adc"
   },
   "ship": {
-    "input_schema_sha256": "6f35c8debf8fec3a",
+    "input_schema_sha256": "568cba7c183e20ab",
     "nodes": [
       "admin_merge",
       "ask_ci_wait",
@@ -125,16 +131,19 @@
       "confirm_pr_ready",
       "merge_exact_head",
       "merge_gate",
+      "post_merge_triage",
       "post_pr_replies",
       "pr_retrospective",
+      "prepare_post_merge_triage",
       "prepare_pr_retrospective",
       "refresh_pr_comments",
       "resolve_pr_feedback",
       "resolve_ship_setup",
       "ship_pr",
+      "spawn_triage_jobs",
       "verify_merge"
     ],
-    "state_schema_sha256": "775874fe8c5ebce4"
+    "state_schema_sha256": "566ae90791642e84"
   },
   "single-agent-code": {
     "input_schema_sha256": "cc3eb9821e8eaf0f",
@@ -149,6 +158,6 @@
       "resolve_setup",
       "review_code"
     ],
-    "state_schema_sha256": "f0d1a5386df9016b"
+    "state_schema_sha256": "bd407e22ef5cadde"
   }
 }

@@ -366,6 +366,43 @@ Do not edit, create, or delete files in the repository or post to GitHub. Call `
 """
 
 # Placeholders:
+#   pr_number, pr_url, pr_title, base_branch, head_sha, merge_commit_sha
+#   diff_summary, commit_count, task, triggers, retrospectives
+POST_MERGE_TRIAGE = """
+Review merged PR #{{ pr_number }} (triggered by {{ triggers | join('; ') }}). Inspect `gh pr diff {{ pr_number }}` and surrounding code — this checkout is at PR head `{{ head_sha }}`. Which real problems remain, and under what circumstances would they fail?
+
+Treat the retrospective ratings below as leads and verify each concern against the code. Only act on issues worth the cost of a follow-up PR (for example, skip false alarms, cosmetic nits, or speculative improvements).
+
+- **No actionable issues:** submit an empty `follow_up_jobs` list.
+- **Clear defects:** submit self-contained `follow_up_jobs` — one per independent fix, combining fixes that touch the same code. Each runs in parallel as its own PR with no prior context.
+- **Needs human judgment:** use `request_human_input` with all findings (including clear fixes alongside open decisions), call `check_done`, and wait for the reply.
+
+Do not modify repository files or Git state; leave `HEAD` at `{{ head_sha }}` and the working tree clean, and do not take external actions (such as creating GitHub issues) without human direction. When finished, call `submit_post_merge_triage`, then confirm with `check_done`.
+
+# Context
+
+- PR: #{{ pr_number }}{% if pr_title %} — {{ pr_title }}{% endif %}{% if pr_url %} ({{ pr_url }}){% endif +%}
+- Base: `{{ base_branch }}` · Head: `{{ head_sha }}`{% if merge_commit_sha %} · Merge: `{{ merge_commit_sha }}`{% endif +%}
+{% if diff_summary %}
+- Diff: {{ diff_summary }}{% if commit_count is not none %} ({{ commit_count }} commit(s)){% endif +%}
+{% endif %}
+{% if task %}
+
+## Original task
+
+{{ task }}
+{% endif %}
+{% if retrospectives %}
+
+## Retrospective ratings (1-10, higher is better)
+
+{% for rating in retrospectives %}
+- **{{ rating.rater }}** ({{ rating.scores_text }}): {{ rating.summary }}
+{% endfor %}
+{% endif %}
+"""
+
+# Placeholders:
 #   task         = "Fix mobile overflow in the review dashboard"
 #   request_json = '{"questions": [...]}'
 GATEKEEPER_QUESTIONS = """
