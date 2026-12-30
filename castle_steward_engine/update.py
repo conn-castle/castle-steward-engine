@@ -96,6 +96,10 @@ def _rate_limit_delay(headers: Message) -> float:
     return 60.0
 
 
+def _same_origin(url: str, other: str) -> bool:
+    return urlsplit(url)[:2] == urlsplit(other)[:2]
+
+
 class _ValidatingRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(
         self,
@@ -108,7 +112,7 @@ class _ValidatingRedirectHandler(urllib.request.HTTPRedirectHandler):
     ) -> urllib.request.Request | None:
         validate_release_url(newurl, label="redirect URL")
         redirected = super().redirect_request(req, fp, code, msg, headers, newurl)  # type: ignore[arg-type]
-        if redirected is not None and urlsplit(newurl)[:2] != urlsplit(req.full_url)[:2]:
+        if redirected is not None and not _same_origin(newurl, req.full_url):
             redirected.remove_header("Authorization")
             redirected.remove_header("Accept")
         return redirected
@@ -180,14 +184,14 @@ class ReleaseInfo(BaseModel):
 
 @dataclass
 class _ReleaseFeed:
-    """A polled GitHub release endpoint and its last known release."""
+    """A polled GitHub release endpoint and the release cached for its ETag."""
 
     label: str
     url: str
     extra_wheel: bool = False
     token_file: Path | None = None
     etag: str | None = None
-    latest: ReleaseInfo | None = None
+    cached: ReleaseInfo | None = None
 
     def request(self, url: str, *, accept: str | None = None) -> urllib.request.Request:
         req = urllib.request.Request(
@@ -196,6 +200,12 @@ class _ReleaseFeed:
         if accept is not None:
             req.add_header("Accept", accept)
         if self.token_file is not None:
+            # Release metadata names the asset URL, so it must not choose who gets the token.
+            if not _same_origin(url, self.url):
+                raise EngineError(
+                    f"Refusing to send the release token to {url!r}: "
+                    f"its origin differs from {self.url!r}"
+                )
             req.add_header("Authorization", f"Bearer {read_release_token(self.token_file)}")
         return req
 
@@ -238,7 +248,7 @@ class Updater:
 
         self._pending_target: str | None = None
         self._pending_epoch: int | None = None
-        self._rejected_version: str | None = None
+        self._rejected: set[str] = set()
         self._restart_signaled = False
         self._stop_event = threading.Event()
         self._rate_limited_until = 0.0
@@ -308,31 +318,33 @@ class Updater:
         # The regular poll handles longer outages and pending cutovers between polls.
         return retry_external(label, read, check_stop=self._check_stop, attempts=4)
 
-    def _poll_feed(self, feed: _ReleaseFeed) -> None:
+    def _poll_feed(self, feed: _ReleaseFeed) -> ReleaseInfo | None:
         req = feed.request(feed.url, accept="application/vnd.github+json")
         if feed.etag is not None:
             req.add_header("If-None-Match", feed.etag)
         response = self._read_url(req, label=f"{feed.label} check", timeout=30.0)
         if response is None:
-            return
+            return feed.cached
         data, etag = response
-        feed.latest = ReleaseInfo.from_github_json(
+        feed.cached = ReleaseInfo.from_github_json(
             data, extra_wheel=feed.extra_wheel, authenticated=feed.token_file is not None
         )
         feed.etag = etag
+        return feed.cached
 
-    def _poll_feeds(self) -> None:
+    def _poll_feeds(self) -> tuple[ReleaseInfo | None, ReleaseInfo | None]:
+        """Return the current Engine and extra-wheel releases, or None where unknown."""
         if self._extra_feed is None:
-            self._poll_feed(self._engine_feed)
-            return
-        # A failing feed keeps its last known release so the other can still update.
+            return self._poll_feed(self._engine_feed), None
+        releases: list[ReleaseInfo | None] = []
         for feed in (self._engine_feed, self._extra_feed):
             try:
-                self._poll_feed(feed)
+                releases.append(self._poll_feed(feed))
             except EngineError:
-                logger.exception(
-                    "%s check failed; continuing with the last known version", feed.label
-                )
+                # One failing feed must not stop the other from updating.
+                logger.exception("%s check failed; keeping the active version", feed.label)
+                releases.append(None)
+        return releases[0], releases[1]
 
     def _download_wheel(self, feed: _ReleaseFeed, release: ReleaseInfo) -> bytes:
         req = feed.request(
@@ -352,23 +364,24 @@ class Updater:
             )
         return data
 
-    def _download_and_install(self, target: str) -> None:
-        """Install `target`, downloading only the wheels that differ from the running version."""
-        running_engine, running_fp = split_env_id(self._running_version)
-        engine_feed, extra_feed = self._engine_feed, self._extra_feed
+    def _download_and_install(
+        self, target: str, base: str, engine: ReleaseInfo | None, extra: ReleaseInfo | None
+    ) -> None:
+        """Install `target`, downloading only the wheels that differ from installed `base`."""
+        base_engine, base_fp = split_env_id(base)
         with tempfile.TemporaryDirectory(prefix="stew-engine-update-") as tmp_dir:
-            if (engine := engine_feed.latest) and engine.version != running_engine:
+            if engine is not None and engine.version != base_engine:
                 wheel_path = Path(tmp_dir) / engine.asset_name
-                wheel_path.write_bytes(self._download_wheel(engine_feed, engine))
+                wheel_path.write_bytes(self._download_wheel(self._engine_feed, engine))
             else:
-                wheel_path = stored_engine_wheel(self._install_root, self._running_version)
-            if extra_feed and (extra := extra_feed.latest) and extra.fingerprint != running_fp:
-                data = self._download_wheel(extra_feed, extra)
+                wheel_path = stored_engine_wheel(self._install_root, base)
+            if self._extra_feed and extra is not None and extra.fingerprint != base_fp:
+                data = self._download_wheel(self._extra_feed, extra)
                 extra_wheel: ExtraWheel | None = ExtraWheel(
                     extra.asset_name, data, extra.fingerprint
                 )
             else:
-                extra_wheel = stored_extra_wheel(self._install_root, self._running_version)
+                extra_wheel = stored_extra_wheel(self._install_root, base)
             try:
                 installed = ensure_installed(
                     self._install_root, wheel_path=wheel_path, extra_wheel=extra_wheel
@@ -377,16 +390,24 @@ class Updater:
                     raise EngineError(
                         f"Wheel {wheel_path.name} installed {installed!r}, expected {target!r}"
                     )
-            except EngineError:
+            except Exception:
                 # Do not reinstall a failing combination on every poll; wait for a new release.
-                self._rejected_version = target
+                self._reject(target)
                 raise
+
+    def _clear_pending(self) -> None:
+        self._pending_target = self._pending_epoch = None
+        self._supervisor.clear_drain()
+
+    def _reject(self, target: str) -> None:
+        """Never retry `target`, and drop any older staged version it was replacing."""
+        self._rejected.add(target)
+        self._clear_pending()
 
     def _is_skipped_target(self, target: str) -> bool:
         # `previous` is the version that was replaced or rolled back from.
-        return target in (
+        return target in self._rejected or target in (
             self._running_version,
-            self._rejected_version,
             read_link_version(self._install_root, "previous"),
         )
 
@@ -394,8 +415,7 @@ class Updater:
         current = read_link_version(self._install_root, "current")
         if current == self._running_version:
             return False
-        self._pending_target = self._pending_epoch = None
-        self._supervisor.clear_drain()
+        self._clear_pending()
         logger.info(
             "Deferring auto-upgrade to %s: active version is %s (running %s)",
             target,
@@ -404,27 +424,21 @@ class Updater:
         )
         return True
 
-    def _latest_target(self) -> str:
-        """Combine the latest known releases, keeping the running version of anything unknown."""
-        engine_ver, fp = split_env_id(self._running_version)
-        if (engine := self._engine_feed.latest) is not None:
-            engine_ver = engine.version
-        if self._extra_feed is not None and (extra := self._extra_feed.latest) is not None:
-            fp = extra.fingerprint
-        return format_env_id(engine_ver, fp)
-
-    def _stage_latest(self) -> None:
-        target = self._latest_target()
+    def _stage_releases(self, engine: ReleaseInfo | None, extra: ReleaseInfo | None) -> None:
+        # An unknown release keeps the wheel that is already staged for cutover or running.
+        base = self._pending_target or self._running_version
+        base_engine, base_fp = split_env_id(base)
+        target = format_env_id(
+            engine.version if engine is not None else base_engine,
+            extra.fingerprint if extra is not None else base_fp,
+        )
         if self._current_changed(target):
             return
-        if self._rejected_version is not None and target != self._rejected_version:
-            self._rejected_version = None
         if self._is_skipped_target(target):
-            self._pending_target = self._pending_epoch = None
-            self._supervisor.clear_drain()
+            self._clear_pending()
             return
         if not version_python(self._install_root, target).is_file():
-            self._download_and_install(target)
+            self._download_and_install(target, base, engine, extra)
         target_epoch = installed_schema_epoch(self._install_root, target)
         if target_epoch < SCHEMA_EPOCH:
             logger.error(
@@ -433,9 +447,7 @@ class Updater:
                 target_epoch,
                 SCHEMA_EPOCH,
             )
-            self._rejected_version = target
-            self._pending_target = self._pending_epoch = None
-            self._supervisor.clear_drain()
+            self._reject(target)
             return
         self._pending_target, self._pending_epoch = target, target_epoch
         if target_epoch == SCHEMA_EPOCH:
@@ -463,8 +475,7 @@ class Updater:
         if self._current_changed(target):
             return False
         if self._is_skipped_target(target):
-            self._pending_target = self._pending_epoch = None
-            self._supervisor.clear_drain()
+            self._clear_pending()
             return False
         self._review_bridge.prune_stale_sessions()
         if self._stop_event.is_set():
@@ -506,9 +517,9 @@ class Updater:
             return True
         cancelled = False
         try:
-            self._poll_feeds()
+            engine, extra = self._poll_feeds()
             self._check_stop()
-            self._stage_latest()
+            self._stage_releases(engine, extra)
             self._try_cutover()
         except CancelledError:
             if not self._stop_event.is_set():

@@ -308,7 +308,8 @@ def test_breaking_epoch_drain_409_force_active_runner_and_cutover(
 def test_extra_wheel_feed_updates_with_engine_and_respects_failures(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    broken = False
+    failure: Exception | None = None
+    epoch = SCHEMA_EPOCH
 
     def _fake_uv(step: str, cmd: list[str], **_kw: Any) -> str:
         if step == "Virtual environment creation":
@@ -318,10 +319,10 @@ def test_extra_wheel_feed_updates_with_engine_and_respects_failures(
         elif step == "Engine version check":
             [wheel] = (Path(cmd[0]).parents[2] / "engine-wheel").iterdir()
             ver = wheel.name.split("-")[1]
-            info = {"version": ver, "schema_epoch": SCHEMA_EPOCH, "extra_wheel_pinning": True}
+            info = {"version": ver, "schema_epoch": epoch, "extra_wheel_pinning": True}
             return json.dumps(info)
-        elif step == "Workflow discovery" and broken:
-            raise EngineError("plugin import failed")
+        elif step == "Workflow discovery" and failure is not None:
+            raise failure
         return ""
 
     monkeypatch.setattr(inst, "_run_cmd", _fake_uv)
@@ -378,32 +379,55 @@ def test_extra_wheel_feed_updates_with_engine_and_respects_failures(
                 f"/wheels/{plugin.name}",
             ]
 
-            # A rollback skips only that exact pair. A failed pair is tried once.
+            # A rollback skips only that exact pair. A failed pair is tried once, even if a poll
+            # fails in between.
             inst.rollback_version(root)
             updater = _updater()
             assert updater.tick() is False
-            fp_c, broken = _publish_extra("c"), True
+            fp_c, failure = _publish_extra("c"), EngineError("plugin import failed")
             with pytest.raises(EngineError, match="plugin import failed"):
                 updater.tick()
-            broken = False
-            assert updater.tick() is False
+            failure = None
+            extra.fail_next["/releases/latest"] = 404
+            assert updater.tick() is False and updater.tick() is False
             assert inst.read_link_version(root, "current") == f"1.0.0+extra+{fp_a}"
 
-            # A new Engine release changes the pair, so both sides now update together.
+            # A failing feed keeps the running wheel, not the last release it advertised.
             engine.publish("1.1.0", *_wheel_with_sha(tmp_path, "1.1.0"))
-            assert updater.tick() is True
-            assert inst.read_link_version(root, "current") == f"1.1.0+extra+{fp_c}"
-
-            # Either feed can fail without blocking the other or dropping the active extra wheel.
-            engine.publish("1.2.0", *_wheel_with_sha(tmp_path, "1.2.0"))
             extra.fail_next["/releases/latest"] = 404
+            assert updater.tick() is True
+            assert inst.read_link_version(root, "current") == f"1.1.0+extra+{fp_a}"
+            assert "Extra-wheel release check failed (HTTP 404)" in caplog.text
+            # The rejected extra wheel is retried with a new Engine; both update together.
+            engine.publish("1.2.0", *_wheel_with_sha(tmp_path, "1.2.0"))
             assert _updater().tick() is True
             assert inst.read_link_version(root, "current") == f"1.2.0+extra+{fp_c}"
-            assert "Extra-wheel release check failed (HTTP 404)" in caplog.text
             fp_d = _publish_extra("d")
             engine.fail_next["/releases/latest"] = 404
             assert _updater().tick() is True
             assert inst.read_link_version(root, "current") == f"1.2.0+extra+{fp_d}"
+
+            # A failed poll keeps a draining pair; a replacement that fails to stage ends its drain.
+            epoch += 1
+            add_job(sup.store)
+            updater, draining = _updater(), f"1.2.0+extra+{_publish_extra('e')}"
+            assert updater.tick() is False and sup.draining_for == draining
+            extra.fail_next["/releases/latest"] = 404
+            assert updater.tick() is False and sup.draining_for == draining
+            _publish_extra("f")
+            failure = OSError("disk full")
+            with pytest.raises(OSError, match="disk full"):
+                updater.tick()
+            failure = None
+            assert not sup.draining_for
+            assert updater.tick() is False and not sup.draining_for
+
+            # Release metadata cannot direct the token to another origin.
+            _publish_extra("g")
+            extra.payload["assets"][0]["url"] = f"{engine.base_url}/assets/{plugin.name}"
+            with pytest.raises(EngineError, match="Refusing to send the release token"):
+                _updater().tick()
+            assert all("Authorization" not in headers for _, headers in engine.requests)
             assert "s3cret" not in caplog.text
     finally:
         engine.close()
