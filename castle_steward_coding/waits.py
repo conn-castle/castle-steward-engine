@@ -767,8 +767,9 @@ def ask_pr_decision(state: ShipStateBase, git: GitSummary) -> waits.QuestionsWai
 
     delta = git.review_delta
     conflict_note = (
-        "Since Last Review may show conflict markers on the removed side of conflicted files."
-        if git.review_conflicts
+        f"{delta.label or 'The diff'} may show conflict markers "
+        "on the removed side of conflicted files."
+        if delta and git.review_conflicts
         else None
     )
     prior_approval = state.prior_merge_approval(readiness)
