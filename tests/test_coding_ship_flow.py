@@ -1539,7 +1539,10 @@ def _admin_warning(wait: Any) -> str:
     return next((o.confirm for o in wait.questions[0].options if o.id == "admin_merge"), "")
 
 
-@pytest.mark.parametrize("case", ["merged", "ready_later", "retargeted", "comment", "rejected"])
+@pytest.mark.parametrize(
+    "case",
+    ["merged", "ready_later", "retargeted", "comment", "rejected", "restated", "newly_required"],
+)
 def test_admin_merge_covers_only_what_the_human_confirmed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
@@ -1551,16 +1554,22 @@ def test_admin_merge_covers_only_what_the_human_confirmed(
         checks=_CI_OK,
         mergeable="MERGEABLE",
         mergeStateStatus="BLOCKED",
-        reviewDecision="REVIEW_REQUIRED",
+        reviewDecision="CHANGES_REQUESTED" if case == "newly_required" else "REVIEW_REQUIRED",
         viewerPermission="ADMIN",
     )
     approved = {"mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED"}
-    gate = "request_human_approval" if case in ("comment", "rejected") else "merge"
-    al = fake_al(gh=gh, gates=[gate, "merge", "merge"])
+    gate = "merge" if case in ("merged", "ready_later", "retargeted") else "request_human_approval"
+    al = fake_al(gh=gh, gates=[gate, "merge", "merge", "merge"])
     with coding_job(tmp_path, "ship", inputs, al) as (eng, jid):
         card = expect_wait(eng.run(jid), "ask_pr_decision")
-        shown = ("PR #88", head[:12], "Review approval required")
-        assert all(text in _admin_warning(card.wait) for text in shown)
+        if case in ("restated", "newly_required"):  # The next snapshot shows only BLOCKED.
+            gh.update(reviewDecision=None, review_threads=[gh_thread(gh_tcomment(903, "nit"))])
+            reply_choice(eng, jid, card, "wait")
+            card = expect_wait(eng.run(jid), "ask_pr_decision")
+            gh.update(reviewDecision="REVIEW_REQUIRED", review_threads=[])
+        warning = _admin_warning(card.wait)
+        assert "PR #88" in warning and head[:12] in warning
+        assert ("Review approval required" in warning) is (case != "newly_required")
         if case == "ready_later":  # A conflict stops the admin merge before the PR becomes ready.
             gh.update(**approved, flip_dirty_on_views=[gh.read()["views"] + 1])
         elif case == "retargeted":
@@ -1575,14 +1584,15 @@ def test_admin_merge_covers_only_what_the_human_confirmed(
                 eng.run(jid)
             return
         done = eng.run(jid)
-        if gate == "merge":
-            assert done.phase == "completed" and gh.read()["admin_merge"] is (case == "merged")
+        if gate == "merge" or case == "restated":
+            assert done.phase == "completed" and gh.read()["admin_merge"] is (case != "ready_later")
             if case == "ready_later":
                 with pytest.raises(RuntimeError, match="No human confirmed"):
                     coding_ship._step_admin_merge(ShipState.model_validate(done.state), Mock())
             return
         card = expect_wait(done, "ask_pr_decision")
         assert ("rule violations" in str(card.wait)) is (case == "rejected")
+        assert ("merge_attempts" in gh.read()) is (case == "rejected")
         assert ("1 open review comment" in _admin_warning(card.wait)) is (case == "comment")
         # The failed admin merge must not count as the approval the gate asked for.
         gh.update(**approved, review_threads=[])

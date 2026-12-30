@@ -40,6 +40,7 @@ _IDLE_PENDING_STATUS_SECONDS = 60.0
 # Approved exception to the no-text-matching convention: GitHub reports its merge lock only in
 # this message, with no HTTP status or distinct error code.
 _MERGE_IN_PROGRESS_MESSAGE = "Merge already in progress"
+_REVIEW_REQUIRED = "Review approval required"
 
 
 class BranchUpdateRejected(GitHubError):
@@ -120,18 +121,36 @@ class PrReadiness(BaseModel):
     checks: tuple[PrCheck, ...] = ()
     blockers: tuple[str, ...] = ()
     merge_state: str = ""
+    review_decision: str = ""  # GitHub's value, or one kept by `keep_review_requirement`
     can_admin_merge: bool = False  # Blocked, but the viewer may override it as an admin
 
     @property
     def eligible(self) -> bool:
         return self.ready or self.needs_update
 
+    def keep_review_requirement(self, earlier: PrReadiness) -> PrReadiness:
+        """Remember a review requirement that GitHub reported in `earlier` but omits here.
+
+        It must be for the same commit and target. Another review decision, or a merge state
+        other than BLOCKED, means the requirement may no longer apply.
+        """
+        same = (self.head_sha, self.target) == (earlier.head_sha, earlier.target)
+        omitted = self.merge_state == "BLOCKED" and not self.review_decision
+        if same and omitted and earlier.review_decision == "REVIEW_REQUIRED":
+            return self.model_copy(update={"review_decision": earlier.review_decision})
+        return self
+
+    @property
+    def known_reasons(self) -> tuple[str, ...]:
+        """`reasons`, plus any remembered review requirement in its usual first position."""
+        if self.review_decision == "REVIEW_REQUIRED" and _REVIEW_REQUIRED not in self.reasons:
+            return (_REVIEW_REQUIRED, *self.reasons)
+        return self.reasons
+
     def allows_merge(self, live: PrReadiness, *, admin: bool) -> bool:
         """An admin merge may bypass only the blockers and check runs this snapshot shows."""
-        unchanged = (live.merge_state, live.reasons, live.checks) == (
-            self.merge_state,
-            self.reasons,
-            self.checks,
+        unchanged = (live.merge_state, live.checks) == (self.merge_state, self.checks) and (
+            live.reasons in (self.reasons, self.known_reasons)
         )
         return live.ready or (admin and live.can_admin_merge and unchanged)
 
@@ -674,7 +693,7 @@ def _eval_readiness(
     if pr.reviewDecision == "CHANGES_REQUESTED":
         blockers.append("Changes requested by reviewers")
     elif pr.reviewDecision == "REVIEW_REQUIRED":
-        blockers.append("Review approval required")
+        blockers.append(_REVIEW_REQUIRED)
     if pr.mergeable == "CONFLICTING":
         blockers.append("Merge conflicts must be resolved")
     elif pr.mergeable == "UNKNOWN":
@@ -712,6 +731,7 @@ def _eval_readiness(
         checks=tuple(checks),
         blockers=tuple(blockers),
         merge_state=merge_state,
+        review_decision=pr.reviewDecision or "",
     )
 
 

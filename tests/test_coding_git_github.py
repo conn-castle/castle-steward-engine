@@ -537,7 +537,18 @@ def test_admin_merge_skips_only_what_was_shown(
     state = gh_pr_state(7, sha, mergeable="MERGEABLE", mergeStateStatus="BLOCKED")
     state |= {"viewerPermission": "ADMIN", "checks": [failed]}
     gh = install_fake_gh(tmp_path / "gh", monkeypatch, state)
-    merge = partial(_merge, repo, 7, sha, expected=pr_readiness(repo, sha, 7), admin=True)
+    shown = pr_readiness(repo, sha, 7)
+    gh.update(reviewDecision="REVIEW_REQUIRED")
+    earlier = pr_readiness(repo, sha, 7)
+    remembered = shown.keep_review_requirement(earlier)
+    assert remembered.known_reasons == earlier.reasons
+    assert remembered.allows_merge(earlier, admin=True)
+    assert not shown.allows_merge(earlier, admin=True)
+    for replaced in ({"reviewDecision": "APPROVED"}, {"mergeStateStatus": "UNSTABLE"}):
+        gh.write({**state, **replaced})
+        later = pr_readiness(repo, sha, 7)
+        assert later.keep_review_requirement(earlier) == later
+    merge = partial(_merge, repo, 7, sha, expected=remembered, admin=True)
     review = {"reviewDecision": "CHANGES_REQUESTED", "checks": [_CI_OK]}
     changes: tuple[tuple[dict[str, Any], bool], ...] = (
         ({"mergeable": "CONFLICTING"}, False),
@@ -545,6 +556,7 @@ def test_admin_merge_skips_only_what_was_shown(
         ({"isDraft": True}, False),
         ({"headRefOid": "def"}, False),
         ({"mergeStateStatus": "UNSTABLE", **review}, True),
+        ({"reviewDecision": "CHANGES_REQUESTED"}, True),
         ({"checks": [failed, failed]}, True),
         ({"checks": [{**failed, "workflowName": "Nightly"}]}, True),
         ({"checks": [{**failed, "startedAt": "2"}]}, True),
