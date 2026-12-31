@@ -681,7 +681,7 @@ class _ApiHandlers:
         try:
             updated = await run_in_threadpool(getattr(self._supervisor, action), job_id)
         except AgentLayerError as exc:
-            raise HTTPException(502, detail=str(exc)) from exc
+            return _json(ErrorResponse(error=type(exc).__name__, message=str(exc)), status_code=502)
         return _json(updated)
 
     async def get_waits(self, request: Request) -> Response:

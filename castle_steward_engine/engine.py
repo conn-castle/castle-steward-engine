@@ -550,7 +550,14 @@ class Engine:
     ) -> JobStatus:
         reserved_fresh = None
         job = self.store.get_job(job_id)
-        if allow_fresh_retry or (auto_fresh_retry and job.last_error is not None):
+        # Never overwrite a pause that lands while Agent Layer is being probed below.
+        resumable_from = tuple(
+            state
+            for state in (DesiredState.ACTIVE, DesiredState.PAUSED)
+            if state == job.desired_state
+        )
+        is_failed = job.last_error is not None and job.ended_at is None and bool(resumable_from)
+        if allow_fresh_retry or (auto_fresh_retry and is_failed):
             summary = _decode_checkpoint_summary(job)
             reserved_fresh = reserve_fresh_retry_turn(
                 self.store,
@@ -564,7 +571,7 @@ class Engine:
             transition = self.store.transition_desired_state(
                 job_id,
                 DesiredState.ACTIVE,
-                allowed_from=(DesiredState.ACTIVE, DesiredState.PAUSED),
+                allowed_from=resumable_from,
                 clear_last_error=True,
                 fresh_retry_turn=reserved_fresh[1] if reserved_fresh is not None else None,
             )
@@ -593,7 +600,7 @@ class Engine:
         """Reactivate a paused or failed job and clear its error.
 
         `allow_fresh_retry` requires a fresh first turn. `auto_fresh_retry` prefers normal
-        continuation and only replaces a lost conversation on a failed job.
+        continuation, replacing only a failed job's conversation with unknown provider acceptance.
         """
         if session_name is not None and not allow_fresh_retry:
             raise JobStateError("--session requires allow_fresh_retry=True")
