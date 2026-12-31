@@ -812,7 +812,7 @@ def test_pr_feedback_replies_and_deferrals(tmp_path: Path, monkeypatch: pytest.M
         ]
         th = "[thread-101](https://example.test/c/101) @alice `app.py:1`"
         rv = "[review-201](https://example.test/r/201) @bob"
-        assert [s.model_dump(exclude={"body", "links"}) for s in d["resolve_pr_feedback"]] == [
+        assert [s.model_dump(include={"summary", "details"}) for s in d["resolve_pr_feedback"]] == [
             {
                 "summary": "0 fixed · 1 deferred · 1 disagreed",
                 "details": {

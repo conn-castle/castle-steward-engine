@@ -4,6 +4,7 @@ import remarkGfm from "remark-gfm";
 import { safeHref } from "../api";
 
 const REMARK_PLUGINS = [remarkGfm];
+const INLINE_ELEMENTS = ["code", "del", "em", "strong"];
 
 export function BreakableText({ text }: { text: string }) {
   const tokens = text.split(/(\s+)/);
@@ -43,11 +44,23 @@ function wrapBreakableChildren(children: ReactNode): ReactNode {
   return children;
 }
 
-export function Markdown({ text, className = "" }: { text: string; className?: string }) {
+/** `inline` keeps only text formatting, without links or blocks, for use inside controls. */
+export function Markdown({
+  text,
+  className = "",
+  inline = false,
+}: {
+  text: string;
+  className?: string;
+  inline?: boolean;
+}) {
+  const Wrapper = inline ? "span" : "div";
   return (
-    <div className={`md-content ${className}`.trim()}>
+    <Wrapper className={`md-content ${className}`.trim()}>
       <ReactMarkdown
         remarkPlugins={REMARK_PLUGINS}
+        allowedElements={inline ? INLINE_ELEMENTS : undefined}
+        unwrapDisallowed={inline}
         components={{
           a({ href, title, children }) {
             const safe = safeHref(href);
@@ -75,6 +88,6 @@ export function Markdown({ text, className = "" }: { text: string; className?: s
       >
         {text}
       </ReactMarkdown>
-    </div>
+    </Wrapper>
   );
 }

@@ -1819,10 +1819,12 @@ def test_node_summary_recorded_on_completion_events_and_failures_warn(tmp_path: 
     def crash(_state: DemoState, _result: StepChoice) -> dict[str, Any]:
         raise RuntimeError("then blew up")
 
+    item = events.SummaryItem(id="1", title="T", body="B")
     full = NodeSummary(
         summary="**ok** · `hi`",
         body="Because.",
         details=DetailSection(label="Items (1)", body="- one"),
+        groups=(events.SummaryGroup(label="G", items=(item,)),),
         links=(waits.Link(url=AnyHttpUrl("https://example.test/pr/1"), label="PR #1"),),
     )
     g: Graph[DemoState] = Graph()

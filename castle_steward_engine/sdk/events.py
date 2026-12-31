@@ -51,6 +51,21 @@ class TurnUsage(BaseModel):
         return self
 
 
+class SummaryItem(BaseModel):
+    model_config = _EVENT_MODEL_CONFIG
+
+    id: NonBlankStr
+    title: NonBlankStr  # Inline Markdown
+    body: NonBlankStr  # Markdown shown on expansion
+
+
+class SummaryGroup(BaseModel):
+    model_config = _EVENT_MODEL_CONFIG
+
+    label: NonBlankStr
+    items: tuple[SummaryItem, ...]
+
+
 class NodeSummary(BaseModel):
     """What a node did, recorded on its completion event. Text fields are Markdown."""
 
@@ -59,6 +74,7 @@ class NodeSummary(BaseModel):
     summary: NonBlankStr | None = None  # Short inline headline
     body: NonBlankStr | None = None  # Prose shown below the headline
     details: DetailSection | None = None
+    groups: tuple[SummaryGroup, ...] = ()
     links: WaitLinks = ()
 
 
@@ -220,6 +236,8 @@ __all__ = [
     "ReplyRecordedEvent",
     "RunEvent",
     "StepEvent",
+    "SummaryGroup",
+    "SummaryItem",
     "TurnCompletedEvent",
     "TurnOutcome",
     "TurnStartedEvent",

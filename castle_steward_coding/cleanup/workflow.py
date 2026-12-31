@@ -183,7 +183,7 @@ def _build_graph() -> Graph[CleanupState]:
             prompt=prompts.update_waves_prompt(s),
         ),
         then=lambda s, update: s.apply_wave_update(update.waves),
-        summary=summaries.update_waves,
+        summary=summaries.plan_waves,
     )
     g.jobs(
         "run_wave",

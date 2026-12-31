@@ -8,8 +8,8 @@ from typing import Any
 from castle_steward_coding import markdown as md
 from castle_steward_coding.cleanup.state import CleanupOutcome, CleanupState
 from castle_steward_coding.cleanup.tools import CleanupPlan, InterfaceAudit, WaveUpdate
-from castle_steward_coding.summaries import _agent, _section, _sha, _summary
-from castle_steward_engine import NodeSummary, waits
+from castle_steward_coding.summaries import _agent, _sha, _summary
+from castle_steward_engine import NodeSummary, events, waits
 
 
 def start_wave(state: CleanupState, update: dict[str, Any]) -> NodeSummary:
@@ -42,33 +42,23 @@ def _waves_headline(waves: Sequence[Sequence[Any]], *, noun: str) -> str:
     return f"{md.plural(total, noun)} in {md.plural(len(waves), 'wave')}"
 
 
-def plan_waves(state: CleanupState, plan: CleanupPlan) -> NodeSummary:
-    first_wave = len(state.waves) + 1
-    details = [
-        f"Wave {index} · [{item.id}] **{item.title}** — {item.task}"
-        for index, wave in enumerate(plan.waves, first_wave)
-        for item in wave
-    ]
+def plan_waves(state: CleanupState, plan: CleanupPlan | WaveUpdate) -> NodeSummary:
+    if isinstance(plan, WaveUpdate):
+        waves = state.apply_wave_update(plan.waves)["pending_waves"]
+        noun = "remaining job"
+    else:
+        waves = plan.waves
+        noun = "job"
     return _summary(
-        _waves_headline(plan.waves, noun="job"),
+        _waves_headline(waves, noun=noun),
         body=plan.summary,
-        details=_section("Jobs", details),
-    )
-
-
-def update_waves(state: CleanupState, update: WaveUpdate) -> NodeSummary:
-    by_id = {item.id: item for wave in state.pending_waves for item in wave}
-    first_wave = len(state.waves) + 1
-    details = [
-        f"Wave {index} · [{entry.id}] **{entry.title or by_id[entry.id].title}**"
-        + (f" — {entry.task}" if entry.task else "")
-        for index, wave in enumerate(update.waves, first_wave)
-        for entry in wave
-    ]
-    return _summary(
-        _waves_headline(update.waves, noun="remaining job"),
-        body=update.summary,
-        details=_section("Remaining jobs", details),
+        groups=tuple(
+            events.SummaryGroup(
+                label=f"Wave {index} · {md.plural(len(wave), 'job')}",
+                items=tuple(events.SummaryItem(id=i.id, title=i.title, body=i.task) for i in wave),
+            )
+            for index, wave in enumerate(waves, len(state.waves) + 1)
+        ),
     )
 
 

@@ -168,6 +168,9 @@ describe("TimelineThread", () => {
         links: [{ type: "artifact", name: "merge-context-a1.md", label: "Merge gate context" }],
       } satisfies NodeSummary,
     });
+    step("plan_condense", {
+      groups: [{ label: "Wave 1 · 1 job", items: [{ id: "a1", title: "Trim `store` per [#7](https://example.com/7)", body: "Delete **dead** code." }] }],
+    });
     step("cleanup");
     for (const id of ["thread-8", "thread-9"]) step("post_pr_replies", { summary: `\`${id}\`` });
     push({
@@ -228,6 +231,19 @@ describe("TimelineThread", () => {
     expect(within(section).getByRole("link", { name: "thread-1" }).getAttribute("href")).toBe("https://github.com/o/r/pull/7#r1");
     expect(section.querySelectorAll("a")).toHaveLength(1);
     expect(section.textContent).toContain("review-2 @bob disagreed — No");
+    const plan = within(row("Plan condense"));
+    expect(plan.getByRole("heading", { name: "Wave 1 · 1 job" })).toBeTruthy();
+    const id = plan.getByText("a1");
+    const item = id.closest("details")!;
+    const title = id.closest("summary")!;
+    expect(title.textContent).toContain("Trim store per #7");
+    expect(title.querySelector("code")?.textContent).toBe("store");
+    // Links would open a tab instead of expanding the job; blocks are invalid in a summary.
+    expect(title.querySelector("a, p, div")).toBeNull();
+    expect(item.open).toBe(false);
+    fireEvent.click(id);
+    expect(item.open).toBe(true);
+    expect(item.querySelector(".tl-details-body strong")?.textContent).toBe("dead");
     // A step without a summary renders as a bare row.
     expect(row("Cleanup").querySelector(".md-content, .tl-node-body")).toBeNull();
     // Consecutive steps group under a button of spans and reveal their summaries when expanded.
