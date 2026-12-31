@@ -1490,6 +1490,7 @@ def test_cleanup_phases(
             assert "- b1_2 — stopped by task check: b1_2 is too broad" in prompts[2]
         if plans[0] == "b|m":
             assert "No changes landed on the base branch" in update_prompts[0]
+        recorded = node_summaries(sup.engine, jid)
         waves = CleanupState.model_validate(sup.engine.read_checkpoint_state(jid)).waves
         assert " ".join(f"{w.phase[0]}{len(w.merged)}" for w in waves) == expected
         if plans[0] == "mb|m|m":
@@ -1499,19 +1500,17 @@ def test_cleanup_phases(
             assert waves[1].outcomes[0].item.task == "Trim remaining part only"
             assert waves[2].outcomes[0].item.id == "3"
             assert waves[2].outcomes[0].item.task == "Simplify"
-            # The timeline shows each wave's jobs with their full, up-to-date descriptions.
-            recorded = node_summaries(sup.engine, jid)
-            planned, updated = (
-                [(g.label, [(i.id, i.title, i.body) for i in g.items]) for g in summary.groups]
-                for node in ("plan_interfaces", "update_waves")
-                for summary in [next(s for s in recorded[node] if s.groups)]
-            )
-            assert planned == [
+
+            def groups(node: str):
+                waves = next(s.groups for s in recorded[node] if s.groups)
+                return [(w.label, [(i.id, i.title, i.body) for i in w.items]) for w in waves]
+
+            assert groups("plan_interfaces") == [
                 ("Wave 1 · 2 jobs", [("1", "m1_1", "Simplify"), ("2", "b1_2", "Simplify")]),
                 ("Wave 2 · 1 job", [("3", "m1_3", "Simplify")]),
                 ("Wave 3 · 1 job", [("4", "m1_4", "Simplify")]),
             ]
-            assert updated == [
+            assert groups("update_waves") == [
                 ("Wave 2 · 1 job", [("4", "m1_4_updated", "Trim remaining part only")]),
                 ("Wave 3 · 1 job", [("3", "m1_3", "Simplify")]),
             ]
@@ -1531,7 +1530,7 @@ def test_cleanup_phases(
         # One continue for the human reply plus one per `update_waves` turn.
         assert sum(c.is_continue for c in al.calls) == 1 + len(updates)
         merged = [o.item.title for o in outcomes if o.pr_merged]
-        finish = node_summaries(sup.engine, jid)["finish"][0]
+        finish = recorded["finish"][0]
         assert (finish.body or "").count("PR #7") == len(merged)
         assert all(title in (finish.body or "") for title in merged)
         assert len(_git(repo, "worktree", "list").splitlines()) == 1

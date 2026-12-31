@@ -370,11 +370,11 @@ section.detail-pane { display: flex; flex-direction: column; min-height: 0; min-
 .tl-details-body { margin-top: 5px; padding: 6px 9px; border-radius: var(--radius-ctl); background: var(--canvas); border: 1px solid var(--line-soft); color: var(--text); }
 .tl-details-body.md-content li + li { margin-top: 0.45em; }
 .tl-summary-group { margin-top: 4px; border: 1px solid var(--line-soft); border-radius: var(--radius-ctl); overflow: hidden; }
-.tl-summary-group-label { margin: 0; padding: 4px 9px; background: var(--line-soft); color: var(--text); font: 700 11px var(--mono); }
+.tl-summary-group > h4 { margin: 0; padding: 4px 9px; background: var(--line-soft); color: var(--text); font: 700 11px var(--mono); }
 .tl-summary-group > .tl-details { border-top: 1px solid var(--line-soft); }
-.tl-summary-item { display: flex; gap: 7px; padding: 5px 9px; }
-.tl-summary-item:hover { background: var(--hover); }
-.tl-summary-item .tl-inline-md { flex: 1; font-family: var(--font); font-size: 12px; color: var(--text); }
+.tl-summary-group summary { display: flex; gap: 7px; padding: 5px 9px; }
+.tl-summary-group summary:hover { background: var(--hover); }
+.tl-summary-group .tl-inline-md { flex: 1; font-family: var(--font); font-size: 12px; color: var(--text); }
 .tl-summary-group .tl-details-body { margin: 0 9px 8px 25px; }
 .tl-err { margin-left: 24px; padding: 6px 9px; border-radius: var(--radius-ctl); background: var(--danger-bg); border: 1px solid color-mix(in srgb, var(--danger) 38%, transparent); color: var(--danger); font-family: var(--mono); font-size: 11px; word-break: break-word; }
 .tl-err.warn { background: var(--wait-bg); border-color: color-mix(in srgb, var(--wait) 38%, transparent); color: var(--wait-ink); }
@@ -669,7 +669,7 @@ button.primary:disabled, button.secondary:disabled { opacity: 0.45; cursor: not-
   .wait-tab { min-height: 32px; padding: 5px 10px; }
   .wait-links button.ref-link, .wait-links a { min-height: 36px; }
   .wait-details > summary { line-height: 32px; }
-  .child-jobs > summary, .child-jobs a, .tl-summary-item { min-height: 32px; }
+  .child-jobs > summary, .child-jobs a, .tl-summary-group summary { min-height: 32px; }
   .opt-row { gap: 0; }
   .opt-label { min-height: 38px; padding: 6px 4px; align-items: flex-start; }
   .opt-label input[type="radio"] { margin-top: 2px; }

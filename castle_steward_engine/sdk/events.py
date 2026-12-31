@@ -52,19 +52,15 @@ class TurnUsage(BaseModel):
 
 
 class SummaryItem(BaseModel):
-    """One entry in a `SummaryGroup`. The title and body are Markdown."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = _EVENT_MODEL_CONFIG
 
     id: NonBlankStr
-    title: NonBlankStr
-    body: NonBlankStr  # Full description, collapsed until the reader expands the item
+    title: NonBlankStr  # Inline Markdown
+    body: NonBlankStr  # Markdown shown on expansion
 
 
 class SummaryGroup(BaseModel):
-    """Labeled list of items, such as one wave of planned jobs."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = _EVENT_MODEL_CONFIG
 
     label: NonBlankStr
     items: tuple[SummaryItem, ...]

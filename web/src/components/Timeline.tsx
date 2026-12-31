@@ -1,5 +1,5 @@
 import type { RunEvent } from "../view-types";
-import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { safeHref } from "../api";
 import {
   buildTimelineItems,
@@ -205,7 +205,18 @@ function ReviewReplyComments({
   );
 }
 
-/** Renders what a node recorded on its completion event: headline and links, then a body and item groups. */
+function TimelineDetails({ body, children }: { body: string; children: ReactNode }) {
+  return (
+    <details className="tl-details">
+      <summary className="tl-details-summary">
+        <span className="tl-group-caret" aria-hidden="true" />
+        {children}
+      </summary>
+      <Markdown text={body} className="tl-details-body" />
+    </details>
+  );
+}
+
 function NodeSummaryView({
   summary,
   job,
@@ -224,27 +235,15 @@ function NodeSummaryView({
       {(body || details || groups.length > 0) && (
         <div className="tl-node-body">
           {body && <Markdown text={body} className="tl-node-text" />}
-          {details && (
-            <details className="tl-details">
-              <summary className="tl-details-summary">
-                <span className="tl-group-caret" aria-hidden="true" />
-                <span>{details.label}</span>
-              </summary>
-              <Markdown text={details.body} className="tl-details-body" />
-            </details>
-          )}
+          {details && <TimelineDetails body={details.body}>{details.label}</TimelineDetails>}
           {groups.map((group, index) => (
             <section key={index} className="tl-summary-group">
-              <h4 className="tl-summary-group-label">{group.label}</h4>
+              <h4>{group.label}</h4>
               {group.items.map((item) => (
-                <details key={item.id} className="tl-details">
-                  <summary className="tl-details-summary tl-summary-item">
-                    <span className="tl-group-caret" aria-hidden="true" />
-                    <Markdown text={item.title} className="tl-inline-md" />
-                    <span className="tl-chip">{item.id}</span>
-                  </summary>
-                  <Markdown text={item.body} className="tl-details-body" />
-                </details>
+                <TimelineDetails key={item.id} body={item.body}>
+                  <Markdown text={item.title} className="tl-inline-md" />
+                  <span className="tl-chip">{item.id}</span>
+                </TimelineDetails>
               ))}
             </section>
           ))}
@@ -616,13 +615,7 @@ function TimelineRow({
             {details.length > 0 && (
               <div className="bubble-details">
                 {details.map((sec, idx) => (
-                  <details key={idx} className="tl-details">
-                    <summary className="tl-details-summary">
-                      <span className="tl-group-caret" aria-hidden="true" />
-                      <span>{sec.label}</span>
-                    </summary>
-                    <Markdown text={sec.body} className="tl-details-body" />
-                  </details>
+                  <TimelineDetails key={idx} body={sec.body}>{sec.label}</TimelineDetails>
                 ))}
               </div>
             )}

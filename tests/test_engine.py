@@ -45,13 +45,7 @@ from castle_steward_engine.agent_layer.workspace import primary_checkout
 from castle_steward_engine.cli import main as cli_main
 from castle_steward_engine.mcp_server import SessionDir
 from castle_steward_engine.sdk import events, retry, waits
-from castle_steward_engine.sdk.events import (
-    CostKind,
-    NodeSummary,
-    SummaryGroup,
-    SummaryItem,
-    TurnUsage,
-)
+from castle_steward_engine.sdk.events import CostKind, NodeSummary, TurnUsage
 from castle_steward_engine.sdk.graph import END, Graph
 from castle_steward_engine.sdk.job import Evaluation, JobInfo
 from castle_steward_engine.sdk.providers import AgentSpec, QuotaReading, QuotaSnapshot, SandboxMode
@@ -1825,11 +1819,12 @@ def test_node_summary_recorded_on_completion_events_and_failures_warn(tmp_path: 
     def crash(_state: DemoState, _result: StepChoice) -> dict[str, Any]:
         raise RuntimeError("then blew up")
 
+    item = events.SummaryItem(id="1", title="T", body="B")
     full = NodeSummary(
         summary="**ok** · `hi`",
         body="Because.",
         details=DetailSection(label="Items (1)", body="- one"),
-        groups=(SummaryGroup(label="G", items=(SummaryItem(id="1", title="T", body="B"),)),),
+        groups=(events.SummaryGroup(label="G", items=(item,)),),
         links=(waits.Link(url=AnyHttpUrl("https://example.test/pr/1"), label="PR #1"),),
     )
     g: Graph[DemoState] = Graph()

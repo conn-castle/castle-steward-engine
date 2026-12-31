@@ -7,9 +7,9 @@ from typing import Any
 
 from castle_steward_coding import markdown as md
 from castle_steward_coding.cleanup.state import CleanupOutcome, CleanupState
-from castle_steward_coding.cleanup.tools import CleanupItem, CleanupPlan, InterfaceAudit, WaveUpdate
+from castle_steward_coding.cleanup.tools import CleanupPlan, InterfaceAudit, WaveUpdate
 from castle_steward_coding.summaries import _agent, _sha, _summary
-from castle_steward_engine import NodeSummary, SummaryGroup, SummaryItem, waits
+from castle_steward_engine import NodeSummary, events, waits
 
 
 def start_wave(state: CleanupState, update: dict[str, Any]) -> NodeSummary:
@@ -35,30 +35,31 @@ def audit_interfaces(state: CleanupState, audit: InterfaceAudit) -> NodeSummary:
     )
 
 
-def _waves(
-    state: CleanupState, waves: Sequence[Sequence[CleanupItem]], *, noun: str, body: str
-) -> NodeSummary:
-    total = md.plural(sum(map(len, waves)), noun)
+def _waves_headline(waves: Sequence[Sequence[Any]], *, noun: str) -> str:
+    total = sum(len(wave) for wave in waves)
+    if not total:
+        return md.plural(0, noun)
+    return f"{md.plural(total, noun)} in {md.plural(len(waves), 'wave')}"
+
+
+def plan_waves(state: CleanupState, plan: CleanupPlan | WaveUpdate) -> NodeSummary:
+    if isinstance(plan, WaveUpdate):
+        waves = state.apply_wave_update(plan.waves)["pending_waves"]
+        noun = "remaining job"
+    else:
+        waves = plan.waves
+        noun = "job"
     return _summary(
-        f"{total} in {md.plural(len(waves), 'wave')}" if waves else total,
-        body=body,
+        _waves_headline(waves, noun=noun),
+        body=plan.summary,
         groups=tuple(
-            SummaryGroup(
+            events.SummaryGroup(
                 label=f"Wave {index} · {md.plural(len(wave), 'job')}",
-                items=tuple(SummaryItem(id=i.id, title=i.title, body=i.task) for i in wave),
+                items=tuple(events.SummaryItem(id=i.id, title=i.title, body=i.task) for i in wave),
             )
             for index, wave in enumerate(waves, len(state.waves) + 1)
         ),
     )
-
-
-def plan_waves(state: CleanupState, plan: CleanupPlan) -> NodeSummary:
-    return _waves(state, plan.waves, noun="job", body=plan.summary)
-
-
-def update_waves(state: CleanupState, update: WaveUpdate) -> NodeSummary:
-    waves = state.resolve_wave_update(update.waves)
-    return _waves(state, waves, noun="remaining job", body=update.summary)
 
 
 def _outcome(outcome: CleanupOutcome) -> str:
