@@ -533,29 +533,6 @@ export function WaitDock({
       </div>
 
       <div className="wait-dock-footer">
-        {w.type === "questions" && (
-          <form className="wait-form-col" onSubmit={handleSubmitQuestions}>
-            <div className="compose-row">
-              <button
-                type="submit"
-                className="primary"
-                disabled={submittingWait || firstInvalidIdx !== -1}
-                title={firstInvalidReason ?? undefined}
-              >
-                {w.questions.length > 1 ? "Submit Answers" : "Send Reply"}
-              </button>
-              {w.questions.length > 1 && (
-                <span className="wait-progress">
-                  {validCount} of {w.questions.length} answered
-                </span>
-              )}
-              {firstInvalidReason && (
-                <span className="wait-hint">{firstInvalidReason}</span>
-              )}
-            </div>
-          </form>
-        )}
-
         {(w.type !== "questions" || w.diff) && (
           <div className="compose-row review-actions">
             <button
@@ -623,6 +600,29 @@ export function WaitDock({
               </span>
             )}
           </div>
+        )}
+
+        {w.type === "questions" && (
+          <form className="wait-form-col" onSubmit={handleSubmitQuestions}>
+            <div className="compose-row">
+              <button
+                type="submit"
+                className="primary"
+                disabled={submittingWait || firstInvalidIdx !== -1}
+                title={firstInvalidReason ?? undefined}
+              >
+                {w.questions.length > 1 ? "Submit Answers" : "Send Reply"}
+              </button>
+              {w.questions.length > 1 && (
+                <span className="wait-progress">
+                  {validCount} of {w.questions.length} answered
+                </span>
+              )}
+              {firstInvalidReason && (
+                <span className="wait-hint">{firstInvalidReason}</span>
+              )}
+            </div>
+          </form>
         )}
 
         <div className="dock-error" role="alert">

@@ -310,6 +310,9 @@ describe("WaitDock", () => {
     fireEvent.click(screen.getByText("Fixed (2)"));
     expect(screen.getByText("Bounds check and retry comment")).toBeTruthy();
     expect(screen.queryByText("Quick Approve")).toBeNull();
+    expect(screen.getAllByRole("button").map((b) => b.textContent)).toEqual([
+      "View Full Diff", "View Since Last Review", "Send Reply",
+    ]);
     for (const name of ["View Full Diff", "View Since Last Review"]) {
       fireEvent.click(screen.getByRole("button", { name }));
       await waitFor(() => expect(screen.getByRole("button", { name }).getAttribute("aria-pressed")).toBe("true"));
