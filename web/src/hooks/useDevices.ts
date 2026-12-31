@@ -11,15 +11,7 @@ import {
   removeDevice as apiRemoveDevice,
   subscribeDeviceEvents,
 } from "../api";
-import {
-  errorText,
-  getReplyableWaits,
-  NEEDS_ATTENTION,
-  needsAttention,
-  NON_REPLYABLE,
-  TERMINAL,
-  waitBadge,
-} from "../format";
+import { errorText, getReplyableWaits, NEEDS_ATTENTION, NON_REPLYABLE, TERMINAL, waitBadge } from "../format";
 import type { DeviceSummary, JobStatus, JobSummary } from "../types";
 import type { RunEvent, DeviceInfo, DeviceStatus, GroupTab, JobWithDevice, OldestWaitMap, SortBy } from "../view-types";
 
@@ -51,6 +43,7 @@ interface DeviceRuntime {
   fullPending: boolean;
   dirtyJobIds: Set<string>;
   transitionSeq: Map<string, number>;
+  pendingAlerts: Map<string, RunEvent>;
   eventsReloadPending: boolean;
   // Request numbers of the last applied responses, so stale ones cannot overwrite newer data.
   fullSeq: number;
@@ -174,20 +167,21 @@ export function computeLivePill(
   return { className, prefix: "Devices · ", status: `${liveCount}/${devices.length} live` };
 }
 
-// Older transitions come from a reconnect or wake-from-sleep replay and do not alert.
-export const FRESH_ALERT_MS = 60_000;
-
-interface JobAlerts {
-  /** Null while notifications are off. `isCurrent` turns false once the event is superseded or old. */
-  show:
-    | ((device: DeviceInfo, event: RunEvent, job: JobSummary | undefined, isCurrent: () => boolean) => void)
-    | null;
+interface Notify {
+  show?: (device: DeviceInfo, event: RunEvent, job: JobSummary | undefined, isCurrent: () => boolean) => void;
   dismiss(deviceId: string, jobId: string): void;
 }
 
+export const FRESH_ALERT_MS = 60_000;
+const isFresh = (ev: RunEvent) => Date.now() - Date.parse(ev.ts) < FRESH_ALERT_MS;
+
+// The job lock can still be held when the wait or failure is published.
+const needsAttention = (job: JobSummary, hasWait: boolean) =>
+  NEEDS_ATTENTION.has(job.phase) || (job.phase === "running" && (job.last_error != null || hasWait));
+
 function createDeviceController(
   listener: { current: DeviceSyncListener | null },
-  alerts: { current: JobAlerts | null },
+  notify: { current: Notify | null },
   setDevices: (next: DeviceInfo[]) => void,
   setBootError: (err: string | null) => void,
   setLocalHealth: (next: { version: string; seq: number } | null) => void,
@@ -221,6 +215,7 @@ function createDeviceController(
         fullPending: false,
         dirtyJobIds: new Set(),
         transitionSeq: new Map(),
+        pendingAlerts: new Map(),
         eventsReloadPending: false,
         fullSeq: 0,
         jobSeq: new Map(),
@@ -243,7 +238,7 @@ function createDeviceController(
   const reserveSeq = () => ++nextSeq;
 
   const removeJob = (deviceId: string, jobId: string) => {
-    alerts.current?.dismiss(deviceId, jobId);
+    notify.current?.dismiss(deviceId, jobId);
     updateDevice(deviceId, (d) =>
       d.jobs.some((j) => j.job_id === jobId) || d.openWaits.some((w) => w.job_id === jobId)
         ? {
@@ -270,10 +265,34 @@ function createDeviceController(
 
   const refreshJob = async (deviceId: string, jobId: string, { insert = false } = {}) => {
     const dev = devices.find((d) => d.id === deviceId);
-    if (!dev) return;
+    const rt = runtimes.get(deviceId);
+    if (!dev || !rt) return;
     const seq = ++nextSeq;
-    const job = await fetchJobDetail(dev.baseUrl, jobId);
+    const alert = insert && rt.pendingAlerts.get(jobId);
+    const show = (job?: JobStatus) => {
+      if (!alert) return;
+      const isCurrent = () => {
+        if (!isFresh(alert) || runtimes.get(deviceId) !== rt || rt.transitionSeq.get(jobId) !== alert.seq) return false;
+        // A later refresh may have resolved the job while we waited for the request or tab lock.
+        if (Math.max(rt.fullSeq, rt.jobSeq.get(jobId) ?? 0) > seq) {
+          const latest = devices.find((d) => d.id === deviceId)!;
+          const row = latest.jobs.find((j) => j.job_id === jobId);
+          return !!row && needsAttention(row, latest.openWaits.some((w) => w.job_id === jobId));
+        }
+        return !job || needsAttention(job, getReplyableWaits(job).length > 0);
+      };
+      notify.current?.show?.(dev, alert, job ?? dev.jobs.find((j) => j.job_id === jobId), isCurrent);
+    };
+    let job;
+    try {
+      job = await fetchJobDetail(dev.baseUrl, jobId, alert ? AbortSignal.timeout(5000) : undefined);
+    } catch (err) {
+      // A transient error leaves the live event as the latest evidence.
+      if ((err as ApiError).status !== 404) show();
+      throw err;
+    }
     if (!disposed) applyJob(deviceId, job, { seq, insert });
+    show(job);
   };
 
   const ensureWorkflows = async (dev: DeviceInfo) => {
@@ -320,8 +339,7 @@ function createDeviceController(
     ]);
     if (disposed || runtimes.get(deviceId) !== rt || seq < rt.fullSeq) return;
     rt.fullSeq = seq;
-    // Rows from job responses requested after this snapshot are newer than it. Responses for
-    // unlisted jobs stored no row to keep.
+    // Rows from job responses requested after this snapshot are newer than it.
     const listed = new Set(devices.find((d) => d.id === deviceId)?.jobs.map((j) => j.job_id));
     const newer = (jobId: string) => listed.has(jobId) && (rt.jobSeq.get(jobId) ?? 0) > seq;
     updateDevice(deviceId, (d) => ({
@@ -337,44 +355,13 @@ function createDeviceController(
       ],
       loaded: true,
     }));
-    // A new or reset stream can skip the events that would have dismissed an alert.
+    // A reset may have skipped the transition that resolved a notification.
     const waiting = new Set(openWaits.map((w) => w.job_id));
     for (const job of jobs) {
       if (!newer(job.job_id) && !needsAttention(job, waiting.has(job.job_id))) {
-        alerts.current?.dismiss(deviceId, job.job_id);
+        notify.current?.dismiss(deviceId, job.job_id);
       }
     }
-  };
-
-  const sendAlert = async (deviceId: string, rt: DeviceRuntime, ev: RunEvent) => {
-    const { job_id } = ev;
-    const isCurrent = () =>
-      runtimes.get(deviceId) === rt &&
-      rt.transitionSeq.get(job_id) === ev.seq &&
-      Date.now() - Date.parse(ev.ts) < FRESH_ALERT_MS;
-    const baseUrl = devices.find((d) => d.id === deviceId)?.baseUrl;
-    if (baseUrl === undefined || !alerts.current?.show || !isCurrent()) return;
-    const seq = ++nextSeq;
-    let fetched: JobStatus | undefined;
-    try {
-      fetched = await fetchJobDetail(baseUrl, job_id, AbortSignal.timeout(5000));
-    } catch (err) {
-      if ((err as ApiError).status === 404) return;
-      // Otherwise the event is still the latest evidence that the job needs attention.
-    }
-    if (!isCurrent()) return;
-    if (fetched) applyJob(deviceId, fetched, { seq, insert: true });
-    const dev = devices.find((d) => d.id === deviceId);
-    if (!dev) return;
-    // Prefer the stored row: a refresh requested during the fetch may have superseded it.
-    const stored = dev.jobs.find((j) => j.job_id === job_id);
-    const hasOpenWait = stored
-      ? dev.openWaits.some((w) => w.job_id === job_id)
-      : getReplyableWaits(fetched ?? null).length > 0;
-    const job = stored ?? fetched;
-    const loadedSinceEvent = Math.max(rt.fullSeq, rt.jobSeq.get(job_id) ?? 0) >= seq;
-    if (job && loadedSinceEvent && !needsAttention(job, hasOpenWait)) return;
-    alerts.current?.show?.(dev, ev, job, isCurrent);
   };
 
   const syncDevice = async (deviceId: string, reloadEvents: boolean, label = "Refresh") => {
@@ -411,16 +398,19 @@ function createDeviceController(
       if (disposed || !dev) return;
       const reload = rt.eventsReloadPending;
       rt.eventsReloadPending = false;
+      // Alerts need job detail even when a full (possibly truncated) refresh is pending.
+      const jobIds = [...(rt.fullPending ? rt.pendingAlerts.keys() : rt.dirtyJobIds)];
+      const loads = Promise.allSettled(
+        jobIds.map((id) => refreshJob(deviceId, id, { insert: true })),
+      );
+      rt.pendingAlerts.clear();
       if (rt.fullPending) {
         await syncDevice(deviceId, reload);
         return;
       }
-      const jobIds = [...rt.dirtyJobIds];
       rt.dirtyJobIds.clear();
       if (!rt.workflowsLoaded) void ensureWorkflows(dev);
-      const results = await Promise.allSettled(
-        jobIds.map((id) => refreshJob(deviceId, id, { insert: true })),
-      );
+      const results = await loads;
       if (disposed) return;
       const failedJobs = new Map<string, { message: string; notFound: boolean }>();
       for (let i = 0; i < jobIds.length; i++) {
@@ -500,6 +490,7 @@ function createDeviceController(
         rt.eventsReloadPending = false;
         // Sequence numbers can restart, and any alert still pending is from the old stream.
         rt.transitionSeq.clear();
+        rt.pendingAlerts.clear();
         void syncDevice(deviceId, true, "Stream resync");
       },
       onEvent: (ev) => {
@@ -510,11 +501,11 @@ function createDeviceController(
           type === "reply_recorded" || (type.startsWith("job_") && type !== "job_warning");
         if (isTransition && seq > (rt.transitionSeq.get(job_id) ?? 0)) {
           rt.transitionSeq.set(job_id, seq);
-          if (type !== "job_waiting" && type !== "job_failed") {
-            alerts.current?.dismiss(deviceId, job_id);
+          if (type === "job_waiting" || type === "job_failed") {
+            if (notify.current?.show && isFresh(ev)) rt.pendingAlerts.set(job_id, ev);
           } else {
-            // Wait briefly so only the last transition in a burst produces an alert.
-            window.setTimeout(() => void sendAlert(deviceId, rt, ev), 120);
+            rt.pendingAlerts.delete(job_id);
+            notify.current?.dismiss(deviceId, job_id);
           }
         }
         const current = devices.find((d) => d.id === deviceId);
@@ -580,14 +571,14 @@ export function useDevices() {
   const [bootError, setBootError] = useState<string | null>(null);
   const [localHealth, setLocalHealth] = useState<{ version: string; seq: number } | null>(null);
   const listenerRef = useRef<DeviceSyncListener | null>(null);
-  const alertsRef = useRef<JobAlerts | null>(null);
+  const notifyRef = useRef<Notify | null>(null);
   const ctrlRef = useRef<ReturnType<typeof createDeviceController> | null>(null);
   ctrlRef.current ??= createDeviceController(
-    listenerRef, alertsRef, setDevices, setBootError, setLocalHealth,
+    listenerRef, notifyRef, setDevices, setBootError, setLocalHealth,
   );
   const { start, ...actions } = ctrlRef.current;
 
   useEffect(start, [start]);
 
-  return { devices, bootError, localHealth, listenerRef, alertsRef, ...actions };
+  return { devices, bootError, localHealth, listenerRef, notifyRef, ...actions };
 }

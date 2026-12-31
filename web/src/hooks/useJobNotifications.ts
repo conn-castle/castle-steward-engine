@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { distinctJobTitle, shortId } from "../format";
 import type { JobSummary } from "../types";
 import { type DeviceInfo, readPreference, type RunEvent, savePreference } from "../view-types";
@@ -7,30 +7,19 @@ import { FRESH_ALERT_MS, type useDevices } from "./useDevices";
 const PREFERENCE = "stew.notifications";
 const readEnabled = () => ({ enabled: readPreference(PREFERENCE) === "1" });
 
-// Names shared by every dashboard tab on this origin.
-const SEEN_CHANNEL = "stew.notifications.seen";
 const FOCUS_LOCK = "stew.notifications.focused";
-
 const isFocused = () => document.visibilityState === "visible" && document.hasFocus();
 
-/** Let one tab show an alert, or none while any tab is focused. Without Web Locks, every tab may. */
-async function claimAlert(key: string): Promise<boolean> {
-  if (!navigator.locks) return true;
-  try {
+// Only one tab may alert for a transition, and only while no tab is focused.
+function claimAlert(key: string, show: () => void) {
+  if (!navigator.locks) return show();
+  navigator.locks.request(key, { ifAvailable: true }, async (lock) => {
+    if (!lock) return;
     const { held } = await navigator.locks.query();
-    if (held?.some((lock) => lock.name === FOCUS_LOCK)) return false;
-    return await new Promise<boolean>((resolve, reject) => {
-      navigator.locks
-        .request(`stew.notifications.alert:${key}`, { ifAvailable: true }, (lock) => {
-          resolve(lock !== null);
-          // Hold the claim for as long as another tab could still consider the event fresh.
-          return lock && new Promise((done) => setTimeout(done, FRESH_ALERT_MS));
-        })
-        .catch(reject);
-    });
-  } catch {
-    return true;
-  }
+    if (!held?.some((entry) => entry.name === FOCUS_LOCK)) show();
+    // Keep the claim until even a delayed sibling would discard the event as stale.
+    await new Promise((done) => setTimeout(done, FRESH_ALERT_MS));
+  }).catch(show);
 }
 
 export function useJobNotifications(
@@ -42,7 +31,7 @@ export function useJobNotifications(
   const permission = supported ? Notification.permission : "unsupported";
   const on = enabled && permission === "granted";
   const disabled = permission === "unsupported" || permission === "denied";
-  const shownRef = useRef(new Map<string, Notification>());
+  const [shown] = useState(() => new Map<string, Notification>());
 
   useEffect(() => {
     const sync = () => setPreference(readEnabled());
@@ -51,11 +40,11 @@ export function useJobNotifications(
   }, []);
 
   useEffect(() => {
-    const channel = typeof BroadcastChannel === "undefined" ? null : new BroadcastChannel(SEEN_CHANNEL);
+    const channel = typeof BroadcastChannel === "undefined" ? null : new BroadcastChannel("stew.notifications.seen");
     let releaseFocus: (() => void) | null = null;
     const closeAll = () => {
-      for (const notification of shownRef.current.values()) notification.close();
-      shownRef.current.clear();
+      for (const notification of shown.values()) notification.close();
+      shown.clear();
     };
     const blur = () => {
       releaseFocus?.();
@@ -82,7 +71,7 @@ export function useJobNotifications(
       blur();
       channel?.close();
     };
-  }, []);
+  }, [shown]);
 
   const toggle = async () => {
     const result = permission === "default" ? await Notification.requestPermission() : permission;
@@ -92,15 +81,8 @@ export function useJobNotifications(
     setPreference({ enabled });
   };
 
-  const show = async (
-    dev: DeviceInfo,
-    { type, job_id, ts }: RunEvent,
-    job: JobSummary | undefined,
-    isCurrent: () => boolean,
-  ) => {
+  const show = (dev: DeviceInfo, { type, job_id }: RunEvent, job?: JobSummary) => {
     const tag = `${dev.id}:${job_id}`;
-    const canShow = () => !isFocused() && isCurrent();
-    if (!canShow() || !(await claimAlert(`${tag}:${ts}`)) || !canShow()) return;
     const heading = type === "job_waiting" ? "Waiting" : "Failed";
     const title = job ? distinctJobTitle(job) : `Job ${shortId(job_id)}`;
     let notification: Notification;
@@ -115,7 +97,7 @@ export function useJobNotifications(
       return;
     }
     // The shared tag already replaced any earlier notification for this job.
-    shownRef.current.set(tag, notification);
+    shown.set(tag, notification);
     notification.onclick = () => {
       window.focus();
       openJob(dev.id, job_id);
@@ -123,12 +105,18 @@ export function useJobNotifications(
     };
   };
 
-  devices.alertsRef.current = {
-    show: on ? show : null,
+  devices.notifyRef.current = {
+    show: on ? (dev, ev, job, isCurrent) => {
+      const canShow = () => !isFocused() && isCurrent();
+      if (!canShow()) return;
+      claimAlert(`stew.notifications.alert:${dev.id}:${ev.job_id}:${ev.seq}:${ev.ts}`, () => {
+        if (canShow()) show(dev, ev, job);
+      });
+    } : undefined,
     dismiss: (deviceId, jobId) => {
       const tag = `${deviceId}:${jobId}`;
-      shownRef.current.get(tag)?.close();
-      shownRef.current.delete(tag);
+      shown.get(tag)?.close();
+      shown.delete(tag);
     },
   };
 
