@@ -28,7 +28,7 @@ from pydantic import (
     model_validator,
 )
 
-from castle_steward_coding.history import answered_agent_waits, failed_agents_since_resume
+from castle_steward_coding.history import answered_waits, failed_agents_since_resume
 from castle_steward_engine import (
     AgentLayerError,
     Engine,
@@ -2093,9 +2093,9 @@ def test_failed_agents_since_resume(tmp_path: Path) -> None:
         assert not failed_agents_since_resume(job, "work")
 
 
-def test_answered_agent_waits(tmp_path: Path) -> None:
+def test_answered_waits(tmp_path: Path) -> None:
     seen: list[Any] = []
-    wf = _make_workflow(lambda i: seen.append(answered_agent_waits(i)), tmp_path)
+    wf = _make_workflow(lambda i: seen.append(answered_waits(i)), tmp_path)
     page = {"type": "link", "url": "https://x.io", "label": "UI"}
 
     def handler(ctx: FakeTurnContext) -> None:
@@ -2139,8 +2139,8 @@ def test_answered_agent_waits(tmp_path: Path) -> None:
         for a in seen[1]
     ]
     assert got == [
-        ("decide", "Keep?", first.wait_id),
-        ("work", "second", "second"),
         ("work", "again", "again"),
+        ("work", "second", "second"),
+        ("decide", "Keep?", first.wait_id),
         ("work", "UI?", True),
     ]

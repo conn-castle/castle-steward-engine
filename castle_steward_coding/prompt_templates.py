@@ -57,9 +57,7 @@ Commit your changes locally on top of `{{ head }}` (do not push, amend, rebase, 
 #   baseline        = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
 #   head            = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5"
 #   task            = "Add --dry-run flag to the deploy CLI"
-#   human_waits     = "- [implement] Keep cache?\n  Answer: Drop"  # optional, None when unset
-#   retry_notes     = ["Preserve support for repeated flags."]  # empty if none
-#   final_decisions = "Keep the existing CLI default."  # optional, None when unset
+#   human_decisions = "- [implement] Keep cache?\n  Answer: Drop"  # optional, None when unset
 SIMPLIFY = """
 Your task is to simplify `git diff {{ baseline }}..{{ head }}`. You are responsible for the size and cleanliness of the final output. If you make changes, run the relevant checks, commit locally on top of `{{ head }}` (do not push, amend, rebase, or rewind), leave the working tree clean, and call `check_done`.
 
@@ -73,23 +71,14 @@ Start from the old code. What's the smallest change that gives us the desired be
 
 # Original task
 
-{{ task }}{% if human_waits or retry_notes or final_decisions +%}
+{{ task }}{% if human_decisions +%}
 
 # Human decisions to preserve
 
-These decisions supersede conflicting parts of the original task and are already reflected in the diff.{% if human_waits +%}
+These decisions supersede conflicting parts of the original task and are already reflected in the diff.
+Later decisions take precedence over earlier ones.
 
-## Answered questions and reviews
-
-{{ human_waits }}{% endif %}{% if retry_notes +%}
-
-## Retry notes{% if retry_notes | length > 1 %} (later notes take precedence){% endif +%}
-
-{{ retry_notes | join('\\n') }}{% endif %}{% if final_decisions +%}
-
-## Final decisions{% if retry_notes %} (override conflicting retry notes){% endif +%}
-
-{{ final_decisions }}{% endif %}{% endif %}
+{{ human_decisions }}{% endif %}
 """
 
 # Placeholders:
@@ -99,7 +88,6 @@ These decisions supersede conflicting parts of the original task and are already
 #   human_decisions    = "- [implement] Keep cache?\n  Answer: Drop"  # optional, None when unset
 #   prior_findings     = (FindingStatus(id="muse-a1b2c3d-1", reviewer="muse", text="Check bounds", disposition="fixed"),)
 #   declined_findings  = (FindingStatus(id="muse-a1b2c3d-2", reviewer="muse", text="Rename option", disposition="deferred", reason="Follow-up"),)
-#   human_instructions = "Ignore legacy formatting."  # optional, None when unset
 # Renderer callable: finding_line = format_finding_status
 REVIEW_CODE = """
 Review the changes in `git diff {{ baseline }}..{{ reviewed_head }}` against the task and context below. Inspect surrounding code and callers as needed.
@@ -126,15 +114,9 @@ Call `submit_code_review`, then confirm with `check_done`.
 
 ## Human decisions
 
-Later human decisions supersede conflicting parts of the original task.
+Later human decisions supersede conflicting parts of the original task and earlier decisions.
 
 {{ human_decisions }}
-{% endif %}
-{% if human_instructions %}
-
-## Human instructions
-
-{{ human_instructions }}
 {% endif %}
 {% if prior_findings %}
 
@@ -557,7 +539,7 @@ Human instructions outrank earlier verdicts and reviews.
 {% endif %}
 {% if human_waits %}
 
-## Human Instructions (from Agent Questions)
+## Answered questions and reviews
 {{ human_waits }}
 {% endif %}
 {% if prior_verdicts %}

@@ -17,7 +17,7 @@ from castle_steward_coding import (
     worktree,
 )
 from castle_steward_coding import waits as coding_waits
-from castle_steward_coding.history import answered_agent_waits, failed_agents_since_resume
+from castle_steward_coding.history import answered_waits, failed_agents_since_resume
 from castle_steward_coding.roles import CODER, ORCHESTRATOR
 from castle_steward_coding.state import (
     CodeBaseStateUpdate,
@@ -151,9 +151,8 @@ def _step_simplify_gate(state: CodeStateBase, job: JobInfo) -> CodeBaseStateUpda
     }
     if _should_simplify(state, diff):
         update.update(_refresh_simplifier(state, job))
-        human_waits = prompts.format_human_waits(answered_agent_waits(job))
-        if human_waits != state.human_waits:
-            update["human_waits"] = human_waits
+        decisions = prompts.format_human_waits(answered_waits(job, review.STUCK_REVIEW_NODE))
+        update["human_decisions"] = {"simplifier": decisions} if decisions else {}
     return update
 
 

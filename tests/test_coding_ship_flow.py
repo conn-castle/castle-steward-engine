@@ -1758,7 +1758,7 @@ def test_merge_context_questions_and_gate(tmp_path: Path, monkeypatch: pytest.Mo
         wid = expect_wait(eng.run(jid), "resolve_pr_feedback").wait_id
         eng.reply(jid, wid, {"answers": [{"text": "fail fast"}]})
         assert eng.run(jid).phase == "completed" and gh.read()["state"] == "MERGED"
-    assert "## Human Instructions (from Agent Questions)\n- [resolve_pr_feedback] Q?" in docs[1]
+    assert "## Answered questions and reviews\n- [resolve_pr_feedback] Q?" in docs[1]
     assert "Answer: fail fast" in docs[1] and "  Author reply: checked" in docs[1]
 
 

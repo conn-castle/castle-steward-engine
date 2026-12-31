@@ -79,7 +79,7 @@ class CodeBaseStateUpdate(WorkflowStateUpdate, total=False):
     review_failures: list[ReviewerFailure]
     finding_responses: list[FindingResponse]
     review_escalations: list[ReviewEscalationRecord]
-    human_waits: NonBlankStr | None
+    human_decisions: dict[str, NonBlankStr]
 
 
 class CodeStateUpdate(CodeBaseStateUpdate, total=False):
@@ -219,7 +219,7 @@ class CodeStateBase(WorkflowState, _CodeReviewChannels):
     input: _TaskInput
     coordination: TaskAssessment | None = None  # Difficulty, rationale, and branch name
     task_check: TaskCheck | None = None  # Pre-implementation check (high difficulty only)
-    human_waits: NonBlankStr | None = None  # Rendered answered agent waits snapshot
+    human_decisions: dict[str, NonBlankStr] = Field(default_factory=dict)  # By target session
 
     @property
     def task_text(self) -> str:
@@ -372,27 +372,6 @@ class CodeStateBase(WorkflowState, _CodeReviewChannels):
         ):
             return last
         return None
-
-    def review_code_instructions(self) -> str | None:
-        head = self.latest_code_review_head(exclude_head=self.head)
-        notes = [
-            e.instructions
-            for e in self.review_escalations
-            if e.action is ReviewEscalationAction.RETRY
-            and e.revision == self.revision
-            and e.head_sha == head
-            and e.instructions
-        ]
-        return "\n".join(notes) if head and notes else None
-
-    def simplify_retry_notes(self) -> list[str]:
-        return [
-            e.instructions
-            for e in self.review_escalations
-            if e.revision == self.revision
-            and e.action is ReviewEscalationAction.RETRY
-            and e.instructions is not None
-        ]
 
     def unresolved_findings(self) -> tuple[FindingStatus, ...]:
         """Return findings from blocking reviews that the human chose to proceed past."""

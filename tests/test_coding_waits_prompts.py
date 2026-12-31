@@ -56,8 +56,6 @@ from castle_steward_coding.prompts import (
     address_human_review_prompt,
     address_review_prompt,
     coordinate_prompt,
-    format_human_decisions,
-    format_human_waits,
     implement_prompt,
     merge_gate_prompt,
     render_merge_gate_context,
@@ -279,34 +277,6 @@ def test_code_prompts_omit_checkout_and_reject_undefined(
         f"# Context\n\n## Original task\n\n{item.task}\n"
     )
     assert "approved" not in rc and str(tmp_path) not in rc
-    plain_ok = HumanCodeReview(head_sha=full_sha, reply=waits.CodeReviewReply(approved=True))
-    assert not format_human_decisions(state.model_copy(update={"human_code_reviews": (plain_ok,)}))
-    page = waits.File(path=tmp_path / "p.html")
-    hw = format_human_waits(
-        (
-            AnsweredWait(
-                node="implement",
-                wait=waits.HtmlReviewWait(question="Layout", context="Hero", page=page),
-                reply=waits.HtmlReviewReply(approved=False, summary="Drop subtitle."),
-            ),
-            AnsweredWait(
-                node="implement",
-                wait=waits.HtmlReviewWait(question="Confirm", page=page),
-                reply=waits.HtmlReviewReply(approved=True),
-            ),
-        )
-    )
-    hcr_dec = HumanCodeReview(
-        head_sha=full_sha, reply=waits.CodeReviewReply(approved=False, summary="Drop caching.")
-    )
-    dec_st = state.model_copy(update={"human_waits": hw, "human_code_reviews": (plain_ok, hcr_dec)})
-    rc_dec = review_code_prompt(
-        item.model_copy(update={"human_decisions": format_human_decisions(dec_st)})
-    )
-    simp_dec = simplify_prompt(dec_st)
-    for text in ("supersede conflicting", "Drop subtitle.", '"approved": true'):
-        assert text in rc_dec and text in simp_dec
-    assert "Drop caching." in rc_dec and "already reflected in the diff" in simp_dec
     assert "aaa" in ship_init and "--base" not in ship_init
     assert "gh pr edit" in ship_pr_prompt(
         state.model_copy(update={"pr": PullRequest.ship(None, number=7, head_sha="aaa")})
@@ -412,12 +382,22 @@ def test_merge_prompts_isolate_retry_instructions(tmp_path: Path) -> None:
         prompt="Alias?", context="Old CLI flag", options=(waits.Option(id="d", label="Drop"),)
     )
     r = waits.QuestionsReply(answers=(waits.Answer(choice="d", text="old"),))
-    aq = (AnsweredWait(node="implement", wait=waits.QuestionsWait(questions=(q,)), reply=r),)
+    diff = waits.CommitDiff(repo=tmp_path, base="old-base", head="approved-head")
+    aq = (
+        AnsweredWait(seq=1, node="implement", wait=waits.QuestionsWait(questions=(q,)), reply=r),
+        AnsweredWait(
+            seq=2,
+            node="implement",
+            wait=waits.CodeReviewWait(question="Look OK?", diff=diff),
+            reply=waits.CodeReviewReply(approved=True),
+        ),
+    )
     st_n = st2.model_copy(update={"pr_decisions": []})
     c2 = render_merge_gate_context(st_n, pr2, human_waits=aq)
     assert "opus_high" in c2 and "code polish" in c2 and "outrank" not in c2
-    assert "## Human Instructions (from Agent Questions)\n- [implement] Alias?" in c2
+    assert "## Answered questions and reviews\n- [implement] Alias?" in c2
     assert "  Context: Old CLI flag\n  Answer: Drop\n  Note: old" in c2
+    assert all(t in c2 for t in ("old-base", "approved-head", "Approval covers only"))
     assert "  Author reply: already covered" in c2
     att_appr = PrAttempt(
         head_sha="h4",

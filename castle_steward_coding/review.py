@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from castle_steward_coding import git_ops, models, prompts, routing, summaries, tools, worktree
 from castle_steward_coding import waits as coding_waits
-from castle_steward_coding.history import answered_agent_waits, failed_agents_since_resume
+from castle_steward_coding.history import (
+    STUCK_REVIEW_NODE,
+    failed_agents_since_resume,
+    reviewer_waits,
+)
 from castle_steward_coding.roles import CODER, REVIEWER
 from castle_steward_coding.state import (
     CodeBaseStateUpdate,
@@ -13,8 +17,6 @@ from castle_steward_coding.state import (
     replace_latest_revision,
 )
 from castle_steward_engine import END, Graph, JobInfo, Turn, TurnFailedError
-
-STUCK_REVIEW_NODE = "escalate_code_review_stuck"
 
 
 def _reconcile_reviewers(state: CodeStateBase, job: JobInfo) -> WorkflowStateUpdate:
@@ -94,9 +96,15 @@ def _step_dispatch_code_review(
         update.update(replace_latest_revision(state, review_branch=branch))
     if allow_reviewer_fallback:
         update.update(_reconcile_reviewers(state, job))
-    human_waits = prompts.format_human_waits(answered_agent_waits(job))
-    if human_waits != state.human_waits:
-        update["human_waits"] = human_waits
+    assignment = update.get("assignment") or state.require_assignment()
+    sessions = (state.reviewer_session(r.profile) for r in assignment.reviewers)
+    decisions = {
+        session: text
+        for session, items in reviewer_waits(job, state, sessions).items()
+        if (text := prompts.format_human_waits(items))
+    }
+    if decisions != state.human_decisions:
+        update["human_decisions"] = decisions
     return update
 
 
@@ -157,8 +165,6 @@ def _code_review_items(state: CodeStateBase) -> list[models.CodeReviewItem]:
     blocking = state.blocking_findings(exclude_head=rev.head_sha)
     open_blocking = tuple(f for f in blocking if f.disposition not in ("deferred", "disagreed"))
     declined = state.declined_findings(revision=state.revision)
-    human_decisions = prompts.format_human_decisions(state)
-    human_instructions = state.review_code_instructions()
     reviewer_skills = state.require_config().allowed_skills.reviewer
     targets = state.missing_reviewers_for(state.revision, rev.head_sha)
     active_profiles = {r.profile for r in assignment.reviewers}
@@ -177,15 +183,14 @@ def _code_review_items(state: CodeStateBase) -> list[models.CodeReviewItem]:
     return [
         models.CodeReviewItem(
             reviewer=r.profile,
-            session=state.reviewer_session(r.profile),
+            session=(session := state.reviewer_session(r.profile)),
             agent=r.agent,
             checkout=state.workdir,
             task=prompts.task_summary(state),
             revision=state.revision,
             baseline=rev.base_sha,
             reviewed_head=rev.head_sha,
-            human_decisions=human_decisions,
-            human_instructions=human_instructions,
+            human_decisions=state.human_decisions.get(session),
             prior_findings=tuple(f for f in open_blocking if f.reviewer == r.profile)
             + (orphaned if r.profile == orphan_owner else ()),
             declined_findings=declined,
