@@ -35,7 +35,7 @@ function renderDock(
         selectedWaitId={selectedWaitId}
         draft={draft}
         submittingWait={false}
-        dockError=""
+        dockError="Submit failed"
         onSelectWait={setSelectedWaitId}
         onUpdateDraft={(_id, patch) => setDraft((prev) => ({ ...prev, ...patch }))}
         onSetDockError={onSetDockError}
@@ -311,7 +311,7 @@ describe("WaitDock", () => {
     expect(screen.getByText("Bounds check and retry comment")).toBeTruthy();
     expect(screen.queryByText("Quick Approve")).toBeNull();
     expect(screen.getByRole("button", { name: "Send Reply" }).parentElement?.textContent).toBe(
-      "Send ReplyView Full DiffView Since Last ReviewReply text cannot be empty.",
+      "Send ReplyView Full DiffView Since Last ReviewReply text cannot be empty.Submit failed",
     );
     for (const name of ["View Full Diff", "View Since Last Review"]) {
       fireEvent.click(screen.getByRole("button", { name }));
