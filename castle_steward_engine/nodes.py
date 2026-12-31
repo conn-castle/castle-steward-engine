@@ -791,15 +791,19 @@ def make_jobs_runner(
         context = runtime.context
         services = _NodeServices(runtime, node.name)
         blocking = isinstance(node, JobsNode)
-        try:
-            children = services.create_children(node.ask(state), blocking=blocking)
-        except Exception as exc:
-            # Attribute the failure to this node; a successful batch starts it below.
+        assert runtime.execution_info is not None
+        # Only blocking children record their task. A wake reuses them without repeating `ask`.
+        children = context.store.list_child_jobs(context.job_id, runtime.execution_info.task_id)
+        if not children:
             try:
-                context.emit(StepEvent, type="step_started", node=node.name)
-            except Exception as emit_exc:
-                exc.add_note(f"Failed to append StepEvent: {emit_exc}")
-            raise
+                children = services.create_children(node.ask(state), blocking=blocking)
+            except Exception as exc:
+                # Attribute the failure to this node; a successful batch starts it below.
+                try:
+                    context.emit(StepEvent, type="step_started", node=node.name)
+                except Exception as emit_exc:
+                    exc.add_note(f"Failed to append StepEvent: {emit_exc}")
+                raise
         if blocking and any(child.ended_at is None for child in children):
             raise GraphDrained(DrainReason.QUEUED)
         context.emit(StepEvent, type="step_started", node=node.name)

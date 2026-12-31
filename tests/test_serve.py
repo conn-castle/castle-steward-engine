@@ -1174,6 +1174,7 @@ def test_stopping_runner_does_not_mask_wakeup_on_another_key(tmp_path: Path) -> 
 def test_jobs_node_replays_atomic_waves_and_releases_the_runner(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    asked: list[str] = []
     received: list[ChildResult] = []
     spawned: list[UUID] = []
     checked: list[str] = []
@@ -1181,6 +1182,7 @@ def test_jobs_node_replays_atomic_waves_and_releases_the_runner(
 
     def ask(state: DemoState) -> list[ChildJob]:
         wave = state.input.items[state.iteration]
+        asked.append(wave)
         return [ChildJob(workflow="demo", input=_DemoInput(name=name)) for name in wave]
 
     def then(state: DemoState, results: Sequence[ChildResult]) -> dict[str, int]:
@@ -1288,7 +1290,7 @@ def test_jobs_node_replays_atomic_waves_and_releases_the_runner(
         assert spawned[2:] == [a, parent, c] and sup.inspect(c).phase == Phase.FAILED
         sup.abandon(c)
         sup.poll_once()
-        assert sup.inspect(parent).phase == Phase.COMPLETED
+        assert sup.inspect(parent).phase == Phase.COMPLETED and asked == ["ab"] * 3 + ["", "c"]
         assert [
             (r.job_id, r.phase, r.workflow_stats and r.workflow_stats["answer"]) for r in received
         ] == [(a, "completed", "A"), (b, "completed", "B"), (c, "abandoned", "")]
@@ -1308,9 +1310,8 @@ def test_jobs_node_replays_atomic_waves_and_releases_the_runner(
         sup.stop()
 
 
-@pytest.mark.parametrize("blocking", [False, True])
-def test_child_batches_reject_inconsistent_replays_and_only_jobs_nodes_block(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blocking: bool
+def test_spawn_node_does_not_block_parent_and_rejects_inconsistent_replays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     names = ["x", "y"]
 
@@ -1318,16 +1319,12 @@ def test_child_batches_reject_inconsistent_replays_and_only_jobs_nodes_block(
         return [ChildJob(workflow="demo", input=_DemoInput(name=n)) for n in names]
 
     batch: Graph[DemoState] = Graph()
-    if blocking:
-        batch.jobs("spawn", ask=ask, then=lambda _s, _r: {})
-    else:
-        batch.spawn(
-            "spawn",
-            ask=ask,
-            then=lambda _s, ids: {"results": [str(job_id) for job_id in ids]},
-            summary=lambda _s, ids: NodeSummary(summary=f"{len(ids)} spawned"),
-        )
-    batch.entry("spawn").edge("spawn", END)
+    batch.spawn(
+        "spawn",
+        ask=ask,
+        then=lambda _s, ids: {"results": [str(job_id) for job_id in ids]},
+        summary=lambda _s, ids: NodeSummary(summary=f"{len(ids)} spawned"),
+    ).entry("spawn").edge("spawn", END)
     workflows = {
         "batch": Workflow("batch", DemoInput, DemoState, batch),
         "demo": _wait_workflow(),
@@ -1344,7 +1341,7 @@ def test_child_batches_reject_inconsistent_replays_and_only_jobs_nodes_block(
         with monkeypatch.context() as patch, pytest.raises(SimulatedCrash):
             patch.setattr(sup.store, "create_jobs", crash_once)
             sup.engine.run(parent)
-        assert sup.store.has_open_child_jobs(parent) is blocking
+        assert not sup.store.has_open_child_jobs(parent)
         # Inconsistent replay fails loudly; exact replay completes without duplicating children.
         for changed in (["x", "z"], ["x"], ["x", "y", "z"], []):
             names = changed
@@ -1359,9 +1356,6 @@ def test_child_batches_reject_inconsistent_replays_and_only_jobs_nodes_block(
         assert [c.title for c in children] == names
         assert all(c.phase == Phase.QUEUED for c in children)
         assert [n.kind for n in workflows["batch"].describe().nodes] == ["jobs"]
-        if blocking:
-            assert done.phase == Phase.QUEUED
-            return
         assert done.phase == Phase.COMPLETED and done.state is not None
         assert done.state["results"] == [str(c.job_id) for c in children]
         steps = [e for e in sup.engine.events(parent) if isinstance(e, StepEvent)]
