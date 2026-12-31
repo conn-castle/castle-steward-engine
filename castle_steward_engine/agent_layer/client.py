@@ -9,7 +9,8 @@ import signal
 import subprocess
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, Literal, Protocol
 
@@ -21,6 +22,7 @@ from pydantic import (
 )
 
 from castle_steward_engine.agent_layer.wire import DispatchOptions, parse_quota_snapshot
+from castle_steward_engine.agent_layer.workspace import agent_layer_lock
 from castle_steward_engine.errors import (
     AgentLayerError,
     NoProviderConversationError,
@@ -31,6 +33,7 @@ from castle_steward_engine.sdk.providers import (
     AgentDiscovery,
     AgentLayerInspect,
     AgentSpec,
+    AvailableAgent,
     QuotaSnapshot,
     SandboxMode,
 )
@@ -179,6 +182,40 @@ class AgentLayerClient(Protocol):
     def detach(self) -> None: ...
 
     def is_detaching(self) -> bool: ...
+
+
+@dataclass(frozen=True)
+class StartAgentLayerAdapter:
+    """`StartAgentLayerAccess` over a client. By default there is no job to stop."""
+
+    _client: AgentLayerClient
+    check_stop: Callable[[], None] = lambda: None
+
+    def inspect(self, workdir: Path) -> AgentLayerInspect:
+        with agent_layer_lock(workdir, self.check_stop, inspect=True):
+            return self._client.inspect_config(workdir)
+
+    def discover(self, workdir: Path | None = None) -> AgentDiscovery:
+        return self._client.discover(workdir)
+
+    def available_agents(self, workdir: Path | None = None) -> dict[str, AvailableAgent]:
+        return self.discover(workdir).agents
+
+
+@dataclass(frozen=True)
+class AgentLayerAdapter(StartAgentLayerAdapter):
+    """`AgentLayerAccess` for a running job."""
+
+    on_quota: Callable[[QuotaSnapshot, Path | None], None] = field(kw_only=True)
+
+    def quota(self, workdir: Path | None = None) -> QuotaSnapshot:
+        snapshot = self._client.quota(workdir)
+        self.on_quota(snapshot, workdir)
+        return snapshot
+
+    def sync(self, workdir: Path) -> None:
+        with agent_layer_lock(workdir, self.check_stop):
+            self._client.sync_if_unsynced(workdir)
 
 
 _USAGE_KEYS = (

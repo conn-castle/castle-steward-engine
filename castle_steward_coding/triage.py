@@ -83,8 +83,8 @@ def prepare(state: ShipStateBase, job: JobInfo) -> ShipStateUpdate:
         _, agent = routing.select_post_merge_triage(
             coder=state.assignment.coder if state.assignment else None,
             policy=cfg.routing,
-            available=job.available_agents(state.workdir),
-            quota=job.agent_quota(state.workdir),
+            available=job.agent_layer.available_agents(state.workdir),
+            quota=job.agent_layer.quota(state.workdir),
             require_skills=cfg.allowed_skills.orchestrator is not None,
         )
     return {"post_merge_triage_agent": agent}

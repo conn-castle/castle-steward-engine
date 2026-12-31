@@ -33,6 +33,7 @@ from castle_steward_coding.state import (
 from castle_steward_engine import (
     END,
     EngineError,
+    ExecutionControl,
     Graph,
     JobInfo,
     Turn,
@@ -112,7 +113,7 @@ def _fetch_pr_comments(state: ShipStateBase) -> tuple[github.PrComment, ...]:
 
 def _refresh_pr(
     state: ShipStateBase,
-    job: JobInfo,
+    job: ExecutionControl,
     pr: models.PullRequest,
     *,
     deadline: float,
@@ -311,7 +312,11 @@ def _step_admin_merge(state: ShipStateBase, job: JobInfo) -> ShipStateUpdate:
 
 
 def _merge_past_lock(
-    state: ShipStateBase, job: JobInfo, readiness: github.PrReadiness, *, admin: bool = False
+    state: ShipStateBase,
+    job: ExecutionControl,
+    readiness: github.PrReadiness,
+    *,
+    admin: bool = False,
 ) -> github.MergeOutcome | None:
     """Merge the exact head. Return None if GitHub's merge lock outlasts the wait."""
     # Every call rechecks the PR and its feedback before merging.
@@ -340,7 +345,7 @@ def _merge_past_lock(
     return None
 
 
-def _merge_in_turn(state: ShipStateBase, job: JobInfo, deadline: float) -> ShipStateUpdate:
+def _merge_in_turn(state: ShipStateBase, job: ExecutionControl, deadline: float) -> ShipStateUpdate:
     """Keep the turn for routine updates and CI. Return other blockers to the workflow."""
     pr = state.require_pr()
     cfg = state.require_config()

@@ -50,7 +50,7 @@ def _validate_start(state: CleanupState, job: StartInfo) -> CodingConfig:
             f"Parallel cleanup jobs cannot share feature worktree {checkout}. "
             "Pass the primary checkout instead."
         )
-    config, available = setup._resolve_config(state, job)
+    config, available = setup._resolve_config(state, job.agent_layer)
     setup._resolve_orchestrator(
         state, config, available, QuotaSnapshot(), configurable_skills=False
     )
@@ -60,8 +60,10 @@ def _validate_start(state: CleanupState, job: StartInfo) -> CodingConfig:
 def _step_start_wave(state: CleanupState, job: JobInfo) -> CleanupStateUpdate:
     checkout = state.input.checkout
     config = state.setup.config if state.setup else _validate_start(state, job)
-    workdir, base_sha = worktree.refresh_detached_worktree(checkout, job, state.base_branch)
-    job.sync_worktree_if_unsynced(workdir)
+    workdir, base_sha = worktree.refresh_detached_worktree(
+        checkout, state.base_branch, job_id=job.job_id, target=job.target, check_stop=job.check_stop
+    )
+    job.agent_layer.sync(workdir)
     update: CleanupStateUpdate = {
         "worktree": workdir,
         "previous_base_sha": state.base_sha if state.pending_waves else None,
@@ -70,10 +72,10 @@ def _step_start_wave(state: CleanupState, job: JobInfo) -> CleanupStateUpdate:
     # Keep the pinned orchestrator across `update_waves`; pick fresh when starting a phase.
     if not state.pending_waves:
         available = setup.checked_available_agents(
-            workdir, job, config, uses_codex=setup._uses_codex(state, config)
+            workdir, job.agent_layer, config, uses_codex=setup._uses_codex(state, config)
         )
         planner = setup._resolve_orchestrator(
-            state, config, available, job.agent_quota(workdir), configurable_skills=False
+            state, config, available, job.agent_layer.quota(workdir), configurable_skills=False
         )
         update["setup"] = models.RunSetup(config=config, orchestrator=planner)
         if state.phase is CleanupPhase.INTERFACES:
@@ -106,7 +108,7 @@ def _outcomes(state: CleanupState, results: Sequence[ChildResult]) -> tuple[Clea
 
 def _step_finish(state: CleanupState, job: JobInfo) -> CleanupStateUpdate:
     assert state.worktree is not None
-    worktree.remove_detached_worktree(state.input.checkout, job, state.worktree)
+    worktree.remove_detached_worktree(state.input.checkout, state.worktree, job.target)
     return {}
 
 

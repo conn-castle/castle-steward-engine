@@ -6,6 +6,8 @@ import ast
 import inspect
 import subprocess
 import sys
+import typing
+from dataclasses import fields
 from importlib import import_module
 from pathlib import Path
 
@@ -42,6 +44,8 @@ def test_engine_import_boundaries() -> None:
         for level, mod in _imports(path):
             assert level <= 1, f"{path} has escaping relative import level={level}"
             assert not mod.startswith("castle_steward_coding"), f"{path} imports {mod}"
+            if path == ENGINE_DIR / "engine.py":
+                assert mod != "castle_steward_engine.nodes"
             if path.is_relative_to(ENGINE_DIR) and path not in exempt:
                 assert level == 0, f"{path} must not use relative imports"
                 assert mod.removesuffix(".__init__") not in facades, (path, mod)
@@ -77,6 +81,7 @@ def test_sdk_imports_only_stdlib_pydantic_and_earlier_layers() -> None:
         sdk_dir / "__init__.py",
     ]
     assert set(sdk_dir.rglob("*.py")) == set(layers)
+    assert "JobInfo" not in (sdk_dir / "retry.py").read_text(encoding="utf-8")
 
     external = (STDLIB | {"pydantic"}) - {"sqlite3", "subprocess"}
     earlier: set[str] = set()
@@ -85,6 +90,32 @@ def test_sdk_imports_only_stdlib_pydantic_and_earlier_layers() -> None:
             assert level == 0, f"{path} must not use relative imports (level={level}, {mod!r})"
             assert mod in earlier or mod.partition(".")[0] in external, (path, mod)
         earlier.add(".".join(path.relative_to(ROOT).with_suffix("").parts))
+
+
+@pytest.mark.parametrize(
+    ("cls", "expected"),
+    [
+        (sdk.ExecutionControl, "check_stop warn"),
+        (sdk.StartAgentLayerAccess, "available_agents discover inspect"),
+        (sdk.ProviderAccess, "available_agents discover quota"),
+        (sdk.AgentLayerAccess, "available_agents discover inspect quota sync"),
+        (sdk.TargetClaim, "claim claimed"),
+        (sdk.StartInfo, "agent_layer job_id"),
+        (
+            sdk.JobInfo,
+            "agent_layer answered_agent_questions artifacts_dir check_stop "
+            "failed_agents_since_resume job_id start_jobs step_started_at target warn",
+        ),
+    ],
+)
+def test_host_capability_surface_is_pinned(cls: type, expected: str) -> None:
+    """Changing what workflows can reach must be a deliberate edit here."""
+    members = (
+        typing.get_protocol_members(cls)
+        if typing.is_protocol(cls)
+        else {*dir(cls), *(f.name for f in fields(cls))}
+    )
+    assert {name for name in members if not name.startswith("_")} == set(expected.split())
 
 
 def test_mcp_server_never_imports_sqlite_or_langgraph() -> None:

@@ -89,7 +89,7 @@ def _step_resolve_single_setup(state: SingleAgentCodeState, job: StartInfo) -> C
     config = CodingSettings().to_config()
     checkout = git_ops.verify_checkout_root(state.input.checkout)
     available = setup.checked_available_agents(
-        checkout, job, config, uses_codex=state.input.agent.agent == "codex"
+        checkout, job.agent_layer, config, uses_codex=state.input.agent.agent == "codex"
     )
     resolved = resolve_agent(state.input.agent, available)
     _check_single_agent(resolved, available=available, quota=setup._setup_quota(job, checkout))
@@ -102,8 +102,8 @@ def _step_assign_single_agent(state: SingleAgentCodeState, job: JobInfo) -> Work
     return {
         "assignment": assign_single_agent(
             state.require_setup().orchestrator,
-            available=job.available_agents(state.input.checkout),
-            quota=job.agent_quota(state.input.checkout),
+            available=job.agent_layer.available_agents(state.input.checkout),
+            quota=job.agent_layer.quota(state.input.checkout),
             resolve_defaults=False,
         )
     }

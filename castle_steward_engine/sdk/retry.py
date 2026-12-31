@@ -15,10 +15,12 @@ from collections.abc import Callable, Iterator
 from contextvars import ContextVar
 
 from castle_steward_engine.errors import TransientExternalError
-from castle_steward_engine.sdk.job import JobInfo
+from castle_steward_engine.sdk.job import ExecutionControl
 
 DEFAULT_ATTEMPTS = 17
-_current_job: ContextVar[JobInfo | None] = ContextVar("external_retry_job", default=None)
+_current_control: ContextVar[ExecutionControl | None] = ContextVar(
+    "external_retry_control", default=None
+)
 _stop_check: ContextVar[Callable[[], None] | None] = ContextVar("external_retry_stop", default=None)
 _attempt_limit: ContextVar[int] = ContextVar(
     "external_retry_attempt_limit", default=DEFAULT_ATTEMPTS
@@ -123,12 +125,14 @@ def interruptible_sleep(delay: float, check_stop: Callable[[], None] | None = No
         time.sleep(min(remaining, 0.2))
 
 
-def _report_retry(job: JobInfo | None, operation: str, attempt: int, wait: float) -> None:
+def _report_retry(
+    control: ExecutionControl | None, operation: str, attempt: int, wait: float
+) -> None:
     message = f"Temporary failure in {operation}. Retrying in {wait:g}s."
-    if job is None:
+    if control is None:
         logger.warning("%s", message)
     else:
-        job.warn(
+        control.warn(
             "external_retry",
             message,
             details={"operation": operation, "attempt": attempt, "delay_seconds": wait},
@@ -146,8 +150,10 @@ def retry_external[T](
     max_delay: float = 600.0,
 ) -> T:
     """Retry transient failures, optionally checking a write's outcome before replay."""
-    job = _current_job.get()
-    check_stop = check_stop or _stop_check.get() or (job.check_stop if job is not None else None)
+    control = _current_control.get()
+    check_stop = (
+        check_stop or _stop_check.get() or (control.check_stop if control is not None else None)
+    )
     attempts = min(attempts, _attempt_limit.get())
     delay = min(initial_delay, max_delay)
     pending_reconciliation = False
@@ -175,7 +181,7 @@ def retry_external[T](
                 raise
             pending_reconciliation = reconcile is not None
             wait = min(max(delay, exc.retry_after), remaining)
-            _report_retry(job, operation, attempt + 1, wait)
+            _report_retry(control, operation, attempt + 1, wait)
             interruptible_sleep(wait, check_stop)
             if time.monotonic() >= current_deadline():
                 raise

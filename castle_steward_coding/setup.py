@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from pathlib import Path
+from uuid import UUID
 
 from castle_steward_coding import (
     git_ops,
@@ -34,6 +35,7 @@ from castle_steward_engine import (
     AvailableAgent,
     JobInfo,
     QuotaSnapshot,
+    StartAgentLayerAccess,
     StartInfo,
     resolve_agent,
 )
@@ -68,13 +70,11 @@ def require_session_skills(
         )
 
 
-def _require_ignored_mirror(checkout: Path, config: CodingConfig, job: StartInfo) -> None:
+def _require_ignored_mirror(checkout: Path, config: CodingConfig, job_id: UUID) -> None:
     ship.require_ignored_artifact_path(
         checkout,
         config.artifact_mirror_dir,
-        ship.artifact_mirror_rel_path(
-            config.artifact_mirror_dir, job.job_id, ship.PROBE_ARTIFACT_NAME
-        ),
+        ship.artifact_mirror_rel_path(config.artifact_mirror_dir, job_id, ship.PROBE_ARTIFACT_NAME),
     )
 
 
@@ -107,16 +107,16 @@ def _require_agent_layer_setup(
 
 
 def checked_available_agents(
-    checkout: Path, job: StartInfo, config: CodingConfig, *, uses_codex: bool
+    checkout: Path, agent_layer: StartAgentLayerAccess, config: CodingConfig, *, uses_codex: bool
 ) -> dict[str, AvailableAgent]:
-    _require_agent_layer_setup(checkout, job.agent_layer_inspect(checkout), config.allowed_skills)
-    return _checked_dispatch(checkout, job, uses_codex=uses_codex)
+    _require_agent_layer_setup(checkout, agent_layer.inspect(checkout), config.allowed_skills)
+    return _checked_dispatch(checkout, agent_layer, uses_codex=uses_codex)
 
 
 def _checked_dispatch(
-    checkout: Path, job: StartInfo, *, uses_codex: bool
+    checkout: Path, agent_layer: StartAgentLayerAccess, *, uses_codex: bool
 ) -> dict[str, AvailableAgent]:
-    discovery = job.agent_discovery(checkout)
+    discovery = agent_layer.discover(checkout)
     mode = discovery.approvals_mode
     if mode != "yolo":
         raise ValueError(
@@ -152,11 +152,11 @@ def _uses_codex(state: WorkflowState, config: CodingConfig) -> bool:
 
 def _setup_quota(job: StartInfo, checkout: Path) -> QuotaSnapshot:
     # Admission checks routing without contacting quota providers.
-    return job.agent_quota(checkout) if isinstance(job, JobInfo) else QuotaSnapshot()
+    return job.agent_layer.quota(checkout) if isinstance(job, JobInfo) else QuotaSnapshot()
 
 
 def _resolve_config(
-    state: WorkflowState, job: StartInfo
+    state: WorkflowState, agent_layer: StartAgentLayerAccess
 ) -> tuple[CodingConfig, dict[str, AvailableAgent]]:
     assert isinstance(state.input, models._ConfigInput)
     checkout = state.input.checkout
@@ -165,7 +165,7 @@ def _resolve_config(
         state.input.config.apply_to(base_config) if state.input.config is not None else base_config
     )
     available = checked_available_agents(
-        checkout, job, config, uses_codex=_uses_codex(state, config)
+        checkout, agent_layer, config, uses_codex=_uses_codex(state, config)
     )
     return config, available
 
@@ -244,13 +244,13 @@ def _require_matching_branch(checkout: Path, expected_branch: str) -> None:
 def step_resolve_code_setup(state: CodeState, job: StartInfo) -> CodeBaseStateUpdate:
     manual = state.input.manual_setup
     checkout = git_ops.verify_checkout_root(state.input.checkout)
-    config, available = _resolve_config(state, job)
+    config, available = _resolve_config(state, job.agent_layer)
     reused = not worktree.should_create_worktree(checkout, state.base_branch)
     if reused:
         if manual is not None:
             _require_matching_branch(checkout, manual.assessment.branch_name)
         if isinstance(state, CodeAndShipState):
-            _require_ignored_mirror(checkout, config, job)
+            _require_ignored_mirror(checkout, config, job.job_id)
     quota = _setup_quota(job, checkout)
     if manual is None:
         orchestrator = _resolve_orchestrator(state, config, available, quota)
@@ -274,9 +274,9 @@ def step_resolve_ship_setup(state: ShipState, job: StartInfo) -> ShipStateUpdate
     checkout = state.input.checkout
     worktree.require_safe_worktree(checkout)
     if isinstance(job, JobInfo):
-        job.claim_target_path(checkout)
-        job.sync_worktree_if_unsynced(checkout)
-    config, available = _resolve_config(state, job)
+        job.target.claim(checkout)
+        job.agent_layer.sync(checkout)
+    config, available = _resolve_config(state, job.agent_layer)
     quota = _setup_quota(job, checkout)
     orchestrator = _resolve_orchestrator(state, config, available, quota)
     assignment = routing.assign_agents(
@@ -291,7 +291,7 @@ def step_resolve_ship_setup(state: ShipState, job: StartInfo) -> ShipStateUpdate
     if not isinstance(job, JobInfo):
         return {}
     # The sync above can add the ignore rules, so this cannot be checked before the job runs.
-    _require_ignored_mirror(checkout, config, job)
+    _require_ignored_mirror(checkout, config, job.job_id)
     head = git_ops.head_sha(checkout)
     probed = github.probe_ship_pr(checkout, expected_head=head, expected_pr=state.input.pr_number)
     if probed is not None:
@@ -322,21 +322,20 @@ def step_prepare_worktree(state: CodeStateBase, job: JobInfo) -> CodeStateUpdate
             branch_name=state.coordination.branch_name,
             base_branch=state.base_branch,
             job_id=job.job_id,
-            claim_path=job.claim_target_path,
-            claimed_path=job.claimed_target_path,
+            target=job.target,
             check_stop=job.check_stop,
         )
         if isinstance(state, CodeAndShipState):
-            job.sync_worktree_if_unsynced(checkout)
-            _require_ignored_mirror(checkout, cfg, job)
-        _require_agent_layer_setup(checkout, job.agent_layer_inspect(checkout), cfg.allowed_skills)
+            job.agent_layer.sync(checkout)
+            _require_ignored_mirror(checkout, cfg, job.job_id)
+        _require_agent_layer_setup(checkout, job.agent_layer.inspect(checkout), cfg.allowed_skills)
         # Automatic jobs check discovery in assign_agents. Manual jobs skip that step.
         if state.is_manual_setup():
-            _checked_dispatch(checkout, job, uses_codex=_uses_codex(state, cfg))
+            _checked_dispatch(checkout, job.agent_layer, uses_codex=_uses_codex(state, cfg))
     else:
         if state.is_manual_setup():
             _require_matching_branch(checkout, state.coordination.branch_name)
-        job.claim_target_path(checkout)
+        job.target.claim(checkout)
     return {"worktree": checkout, "worktree_created": created}
 
 
@@ -345,8 +344,8 @@ def step_assign_agents(state: CodeState, job: JobInfo) -> WorkflowStateUpdate:
     coord = state.coordination
     assert coord is not None
     checkout = state.workdir
-    available = _checked_dispatch(checkout, job, uses_codex=_uses_codex(state, cfg))
-    quota = job.agent_quota(checkout)
+    available = _checked_dispatch(checkout, job.agent_layer, uses_codex=_uses_codex(state, cfg))
+    quota = job.agent_layer.quota(checkout)
     assignment = routing.assign_agents(
         difficulty=coord.difficulty,
         policy=cfg.routing,

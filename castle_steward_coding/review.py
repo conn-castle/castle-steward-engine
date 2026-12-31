@@ -23,7 +23,7 @@ def _reconcile_reviewers(state: CodeStateBase, job: JobInfo) -> WorkflowStateUpd
     assert isinstance(assignment, routing.Assignment)
     rev = state.require_revision()
     checkout = state.workdir
-    quota = job.agent_quota(checkout)
+    quota = job.agent_layer.quota(checkout)
     completed = state.completed_reviewer_profiles(state.revision, rev.head_sha)
     burned = job.failed_agents_since_resume("review_code")
     cfg = state.require_config()
@@ -31,7 +31,7 @@ def _reconcile_reviewers(state: CodeStateBase, job: JobInfo) -> WorkflowStateUpd
         reassigned = routing.reassign_reviewers(
             assignment,
             policy=cfg.routing,
-            available=job.available_agents(checkout),
+            available=job.agent_layer.available_agents(checkout),
             quota=quota,
             burned_agents=burned,
             completed_profiles=completed,

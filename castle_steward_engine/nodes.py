@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Annotated, Any, cast
 from uuid import UUID, uuid5
@@ -15,8 +15,7 @@ from langgraph.runtime import Runtime
 from langgraph.types import Interrupt, interrupt
 from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 
-from castle_steward_engine.agent_layer import AgentLayerClient
-from castle_steward_engine.agent_layer.workspace import agent_layer_lock
+from castle_steward_engine.agent_layer import AgentLayerAdapter
 from castle_steward_engine.errors import (
     EngineError,
     ErrorKind,
@@ -47,10 +46,9 @@ from castle_steward_engine.sdk.job import (
     ChildJob,
     ChildResult,
     JobInfo,
-    StartInfo,
 )
-from castle_steward_engine.sdk.providers import AgentDiscovery, AgentLayerInspect, QuotaSnapshot
-from castle_steward_engine.sdk.retry import _current_job
+from castle_steward_engine.sdk.providers import QuotaSnapshot
+from castle_steward_engine.sdk.retry import _current_control
 from castle_steward_engine.sdk.roles import (
     CHECK_DONE_TOOL_NAME,
     WAIT_GATEKEEPER_ROLE,
@@ -144,44 +142,51 @@ def _raise_if_draining(runtime: Runtime[RunContext]) -> None:
         raise GraphDrained(runtime.drain_reason or DrainReason.PAUSE_REQUESTED)
 
 
-def _job_info(runtime: Runtime[RunContext], node: str) -> _JobInfo:
+def _job_info(runtime: Runtime[RunContext], node: str) -> JobInfo:
     context = runtime.context
-    return _JobInfo(context.job_id, context.artifacts_dir, runtime, node)
+    services = _NodeServices(runtime, node)
+    return JobInfo(
+        job_id=context.job_id,
+        agent_layer=services.agent_layer(),
+        artifacts_dir=context.artifacts_dir,
+        target=_StoreTargetClaim(context),
+        _control=services,
+        failed_agents_since_resume=services.failed_agents_since_resume,
+        answered_agent_questions=services.answered_agent_questions,
+        start_jobs=services.start_jobs,
+    )
 
 
 @dataclass(frozen=True)
-class AdmissionInfo(StartInfo):
-    """`StartInfo` for `Engine.start()`, where no job exists yet to pause or stop."""
+class _StoreTargetClaim:
+    """`TargetClaim` recorded on the job's row."""
 
-    _agent_layer: AgentLayerClient = field(repr=False, compare=False)
+    _context: RunContext
 
-    def agent_layer_inspect(self, workdir: Path) -> AgentLayerInspect:
-        with agent_layer_lock(workdir, lambda: None, inspect=True):
-            return self._agent_layer.inspect_config(workdir)
+    def claim(self, path: Path) -> None:
+        self._context.store.claim_target_path(self._context.job_id, path)
 
-    def agent_discovery(self, workdir: Path | None = None) -> AgentDiscovery:
-        return self._agent_layer.discover(workdir)
+    def claimed(self) -> Path | None:
+        return self._context.store.claimed_target_path(self._context.job_id)
 
 
 @dataclass(frozen=True)
-class _JobInfo(JobInfo):
-    _runtime: Runtime[RunContext] = field(repr=False, compare=False)
-    _node: str = field(repr=False, compare=False)
+class _NodeServices:
+    """Execution control and job callbacks bound to one running node."""
 
-    def agent_layer_inspect(self, workdir: Path) -> AgentLayerInspect:
-        with agent_layer_lock(workdir, self.check_stop, inspect=True):
-            return self._runtime.context.agent_layer.inspect_config(workdir)
+    _runtime: Runtime[RunContext]
+    _node: str
 
-    def agent_discovery(self, workdir: Path | None = None) -> AgentDiscovery:
-        return self._runtime.context.agent_layer.discover(workdir)
+    def agent_layer(self) -> AgentLayerAdapter:
+        return AgentLayerAdapter(
+            self._runtime.context.agent_layer, self.check_stop, on_quota=self._warn_quota
+        )
 
-    def agent_quota(self, workdir: Path | None = None) -> QuotaSnapshot:
+    def _warn_quota(self, snapshot: QuotaSnapshot, workdir: Path | None) -> None:
         context = self._runtime.context
-        snapshot = context.agent_layer.quota(workdir)
         context.quota_warnings.emit(
             snapshot, self, workdir or context.default_workdir, context.job_warnings()
         )
-        return snapshot
 
     def check_stop(self) -> None:
         _raise_if_draining(self._runtime)
@@ -202,16 +207,6 @@ class _JobInfo(JobInfo):
             provider=provider,
             details=details,
         )
-
-    def claim_target_path(self, path: Path) -> None:
-        self._runtime.context.store.claim_target_path(self.job_id, path)
-
-    def claimed_target_path(self) -> Path | None:
-        return self._runtime.context.store.claimed_target_path(self.job_id)
-
-    def sync_worktree_if_unsynced(self, workdir: Path) -> None:
-        with agent_layer_lock(workdir, self.check_stop):
-            self._runtime.context.agent_layer.sync_if_unsynced(workdir)
 
     def failed_agents_since_resume(self, node: str) -> frozenset[str]:
         context = self._runtime.context
@@ -254,8 +249,9 @@ class _JobInfo(JobInfo):
         return ids
 
     def answered_agent_questions(self) -> tuple[AnsweredQuestion, ...]:
+        context = self._runtime.context
         answered: list[AnsweredQuestion] = []
-        for row in self._runtime.context.store.list_waits(self.job_id):
+        for row in context.store.list_waits(context.job_id):
             if row.session_name is None or row.reply_json is None:
                 continue
             wait = parse_wait(row.wait_json)
@@ -509,10 +505,10 @@ def _run_wait_gatekeeper(
 ) -> WaitGateVerdict:
     """Run one fresh-context gatekeeper check through the standard agent-turn loop."""
 
+    providers = _NodeServices(runtime, node_name).agent_layer()
+
     def _ask(current_state: Any) -> Turn:
-        raw = gatekeeper.ask(
-            current_state, wait, caller_session.agent, _job_info(runtime, node_name)
-        )
+        raw = gatekeeper.ask(current_state, wait, caller_session.agent, providers)
         return replace(
             raw,
             session=f"gatekeeper:{caller_turn_key}",
@@ -627,7 +623,7 @@ def _run_agent_turns(
                 continue
 
         try:
-            with _current_job.set(_job_info(runtime, node.name)):
+            with _current_control.set(_NodeServices(runtime, node.name)):
                 kind, payload = SessionDir.read_outcome(
                     turn_dir, expects=node.expects, context=initial_turn.context, check_fn=check_fn
                 )
@@ -779,7 +775,7 @@ def make_step_runner(
             job = replace(job, step_started_at=started_at)
             _raise_if_draining(runtime)
         context.emit(StepEvent, type="step_started", node=node.name)
-        with _current_job.set(job):
+        with _current_control.set(job):
             update = _validate_state_update(node.name, validators, node.fn(state, job))
         summary = _node_summary(context, node.name, node.summary, state, update)
         context.emit(StepEvent, type="step_completed", node=node.name, summary=summary)

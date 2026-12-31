@@ -1129,11 +1129,11 @@ def test_best_effort_retrospective(
         neon,
     ]
     job = Mock()
-    job.available_agents.return_value = {
+    job.agent_layer.available_agents.return_value = {
         **AGENTS_WITH_SKILLS,
         "codex": AvailableAgent(agent="codex", session_mcp=True),
     }
-    job.agent_quota.return_value = QuotaSnapshot()
+    job.agent_layer.quota.return_value = QuotaSnapshot()
     update = coding_retrospective.prepare(ShipState.model_validate(done.state), job)
     assert [i.rater for i in update["pr_retrospective_targets"]] == ["neon_medium"]
     assert job.warn.call_args.args[0] == "pr_retrospective_skipped"

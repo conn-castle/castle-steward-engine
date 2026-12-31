@@ -13,7 +13,7 @@ from typing import Final, Literal
 
 from castle_steward_engine.fsutil import hold_flock
 from castle_steward_engine.sdk.events import JobWarningEvent
-from castle_steward_engine.sdk.job import JobInfo
+from castle_steward_engine.sdk.job import ExecutionControl
 from castle_steward_engine.sdk.providers import QuotaSnapshot
 
 logger = logging.getLogger(__name__)
@@ -111,7 +111,7 @@ class QuotaWarnings:
     def emit(
         self,
         snapshot: QuotaSnapshot,
-        job: JobInfo,
+        job: ExecutionControl,
         workdir: Path | None,
         history: Iterable[JobWarningEvent],
     ) -> None:
