@@ -239,9 +239,9 @@ function NodeSummaryView({
           {groups.map((group, index) => (
             <section key={index} className="tl-summary-group">
               <h4>{group.label}</h4>
-              {group.items.map((item) => (
-                <TimelineDetails key={item.id} body={item.body}>
-                  <Markdown text={item.title} className="tl-inline-md" />
+              {group.items.map((item, itemIndex) => (
+                <TimelineDetails key={itemIndex} body={item.body}>
+                  <Markdown inline text={item.title} className="tl-inline-md" />
                   <span className="tl-chip">{item.id}</span>
                 </TimelineDetails>
               ))}
