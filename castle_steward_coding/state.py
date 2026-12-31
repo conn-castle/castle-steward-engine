@@ -54,7 +54,7 @@ from castle_steward_coding.tools import (
     TaskAssessment,
     TaskCheck,
 )
-from castle_steward_engine import AgentSpec, AppendList
+from castle_steward_engine import AgentSpec, AppendList, NonBlankStr
 
 # --- Typed state update dictionaries ---
 
@@ -79,6 +79,7 @@ class CodeBaseStateUpdate(WorkflowStateUpdate, total=False):
     review_failures: list[ReviewerFailure]
     finding_responses: list[FindingResponse]
     review_escalations: list[ReviewEscalationRecord]
+    human_waits: NonBlankStr | None
 
 
 class CodeStateUpdate(CodeBaseStateUpdate, total=False):
@@ -218,6 +219,7 @@ class CodeStateBase(WorkflowState, _CodeReviewChannels):
     input: _TaskInput
     coordination: TaskAssessment | None = None  # Difficulty, rationale, and branch name
     task_check: TaskCheck | None = None  # Pre-implementation check (high difficulty only)
+    human_waits: NonBlankStr | None = None  # Rendered answered agent waits snapshot
 
     @property
     def task_text(self) -> str:

@@ -12,8 +12,9 @@ from jinja2 import Environment, StrictUndefined, Template
 
 from castle_steward_coding import markdown as md
 from castle_steward_coding import prompt_templates as tpl
+from castle_steward_coding.git_ops import short_sha
 from castle_steward_coding.github import PrComment
-from castle_steward_coding.history import AnsweredQuestion
+from castle_steward_coding.history import AnsweredWait
 from castle_steward_coding.models import (
     CodeReview,
     CodeReviewItem,
@@ -85,6 +86,41 @@ def _render_pr_comments(items: Sequence[PrComment]) -> str:
     return _render(tpl.PR_COMMENTS, comments=items, indent_body=indent).removesuffix("\n")
 
 
+def format_human_waits(items: Sequence[AnsweredWait]) -> str | None:
+    blocks: list[str] = []
+    for item in items:
+        if isinstance(item.wait, waits.QuestionsWait) and isinstance(
+            item.reply, waits.QuestionsReply
+        ):
+            for q, a in zip(item.wait.questions, item.reply.answers, strict=True):
+                ctx = "\n\n".join(filter(None, (item.wait.context, q.context)))
+                lines = [f"- [{item.node}] {q.prompt}"]
+                if ctx:
+                    lines.append(indent(f"Context: {ctx}", "  "))
+                lines.append(indent(f"Answer: {waits.format_answer(q, a)}", "  "))
+                blocks.append("\n".join(lines))
+        else:
+            assert isinstance(item.wait, (waits.HtmlReviewWait, waits.CodeReviewWait))
+            lines = [f"- [{item.node}] {item.wait.question}"]
+            if item.wait.context:
+                lines.append(indent(f"Context: {item.wait.context}", "  "))
+            lines.append(indent(item.reply.model_dump_json(indent=2, exclude_none=True), "  "))
+            blocks.append("\n".join(lines))
+    return "\n".join(blocks) or None
+
+
+def format_human_decisions(state: CodeStateBase) -> str | None:
+    parts = [state.human_waits] if state.human_waits else []
+    if isinstance(state, CodeState):
+        parts.extend(
+            f"- Human code review of `{short_sha(r.head_sha)}`:\n"
+            + indent(r.reply.model_dump_json(indent=2, exclude_none=True), "  ")
+            for r in state.human_code_reviews
+            if r.reply.summary is not None or r.reply.comments
+        )
+    return "\n".join(parts) or None
+
+
 def _human_review_follow_up(state: ShipStateBase) -> tuple[HumanCodeReview, CodeRevision] | None:
     if not isinstance(state, CodeAndShipState) or not state.human_code_reviews:
         return None
@@ -107,7 +143,7 @@ def render_merge_gate_context(
     pr: PullRequest,
     *,
     pr_comments: Sequence[PrComment] | None = None,
-    human_questions: Sequence[AnsweredQuestion] = (),
+    human_waits: Sequence[AnsweredWait] = (),
 ) -> str:
     """Render the per-attempt Markdown context artifact read by `merge_gate`."""
     readiness = pr.current.readiness
@@ -123,11 +159,7 @@ def render_merge_gate_context(
         pr_head_sha=readiness.head_sha if readiness else pr.current.head_sha,
         readiness=readiness,
         pr_decisions=[d for d in state.pr_decisions if d.action is not PrDecisionAction.WAIT],
-        human_questions=[
-            (item.node, q.prompt, q.context, waits.format_answer(q, a))
-            for item in human_questions
-            for q, a in zip(item.wait.questions, item.reply.answers, strict=True)
-        ],
+        human_waits=format_human_waits(human_waits),
         repair_cause=format_repair_cause,
         prior_verdicts=[
             (index, prior)
@@ -178,6 +210,7 @@ def simplify_prompt(state: CodeStateBase) -> str:
         baseline=state.diff_base,
         head=state.head,
         task=state.task_text,
+        human_waits=state.human_waits,
         retry_notes=state.simplify_retry_notes(),
         final_decisions=final.instructions if final is not None else None,
     )
@@ -189,6 +222,7 @@ def review_code_prompt(item: CodeReviewItem) -> str:
         baseline=item.baseline,
         reviewed_head=item.reviewed_head,
         task=item.task,
+        human_decisions=item.human_decisions,
         prior_findings=item.prior_findings,
         declined_findings=item.declined_findings,
         human_instructions=item.human_instructions,

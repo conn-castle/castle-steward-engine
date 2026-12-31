@@ -540,8 +540,12 @@ def test_human_code_review_comments_follow_up(
         ]
         assert all(t in triage_prompt for t in (delta, "Renamed variable", "rename var"))
         if recheck:
-            for _, second in reviewer_sessions(al):
-                assert delta in second.prompt
+            for first, second in reviewer_sessions(al):
+                assert "## Human decisions" not in first.prompt and delta in second.prompt
+                assert all(
+                    t in second.prompt
+                    for t in ("## Human decisions", "supersede conflicting", "rename var")
+                )
         d = node_summaries(eng, jid)
         expected_ahr = NodeSummary(
             summary=f"`{heads[1][:7]}` · `1 file, +1 / -1`", body="Renamed variable"
@@ -1179,7 +1183,8 @@ def test_coding_wait_gatekeeper_reviews_questions_and_html_waits(
             assert not ctx.call_tool(tool, payload).is_error
 
     al = fake_al(gh=gh, commit=ask, submit_wait_review={"approved": True})
-    with coding_job(tmp_path, workflow, base_input(repo), al) as (eng, jid):
+    job_input = base_input(repo, config=None if cleanup else {"simplify_min_lines": 0})
+    with coding_job(tmp_path, workflow, job_input, al) as (eng, jid):
         replies: list[dict[str, Any]] = [{"answers": [{"text": "Compact"}]}, {"approved": True}]
         for i, reply in enumerate(replies, 1):
             paused = eng.run(jid)
@@ -1213,6 +1218,16 @@ def test_coding_wait_gatekeeper_reviews_questions_and_html_waits(
         f'"{f}"' not in first for f in ("links", "stats", "meta", "details", "is_escalation")
     )
     assert all(s in second for s in (str(preview), "Check mobile layout", '"page"', '"path"'))
+    waits_tokens = ("Pick a layout?", "Answer: Compact", "Check mobile layout", '"approved": true')
+    rev_prompts = [c.prompt for c in al.calls if c.expects_tool == "submit_code_review"]
+    assert rev_prompts and all(all(t in p for t in waits_tokens) for p in rev_prompts)
+    if not cleanup:
+        (simp,) = [
+            c.prompt
+            for c in al.calls
+            if c.expects_check == "commit" and c.prompt.startswith("Your task is to simplify")
+        ]
+        assert all(t in simp for t in (*waits_tokens, "supersede conflicting"))
 
 
 def test_task_check_requires_stop_summary() -> None:

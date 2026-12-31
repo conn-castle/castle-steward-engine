@@ -7,14 +7,14 @@ from pydantic import BaseModel, ConfigDict
 from castle_steward_engine import JobInfo, NonBlankStr, events, waits
 
 
-class AnsweredQuestion(BaseModel):
-    """Answered `request_human_input` wait from an earlier agent turn."""
+class AnsweredWait(BaseModel):
+    """Answered agent-authored human wait from an earlier turn."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     node: NonBlankStr
-    wait: waits.QuestionsWait
-    reply: waits.QuestionsReply
+    wait: waits.Wait
+    reply: waits.WaitReply
 
 
 def failed_agents_since_resume(job: JobInfo, node: str) -> frozenset[str]:
@@ -32,8 +32,8 @@ def failed_agents_since_resume(job: JobInfo, node: str) -> frozenset[str]:
     return frozenset(agents)
 
 
-def answered_agent_questions(job: JobInfo) -> tuple[AnsweredQuestion, ...]:
-    """Return questions agents asked and the human answered, in the order they were opened."""
+def answered_agent_waits(job: JobInfo) -> tuple[AnsweredWait, ...]:
+    """Return agent-authored waits the human answered, in the order they were opened."""
     opened: dict[str, events.AgentWaitOpenedEvent] = {}
     replies: dict[str, waits.WaitReply] = {}
     for event in job.events("agent_wait_opened", "reply_recorded"):
@@ -43,8 +43,7 @@ def answered_agent_questions(job: JobInfo) -> tuple[AnsweredQuestion, ...]:
         elif isinstance(event, events.ReplyRecordedEvent):
             replies[event.wait_id] = event.reply
     return tuple(
-        AnsweredQuestion(node=event.node, wait=event.wait, reply=reply)
+        AnsweredWait(node=event.node, wait=event.wait, reply=reply)
         for wait_id, event in opened.items()
-        if isinstance(event.wait, waits.QuestionsWait)
-        and isinstance(reply := replies.get(wait_id), waits.QuestionsReply)
+        if (reply := replies.get(wait_id)) is not None and event.wait.type == reply.type
     )

@@ -17,7 +17,7 @@ from castle_steward_coding import (
     worktree,
 )
 from castle_steward_coding import waits as coding_waits
-from castle_steward_coding.history import failed_agents_since_resume
+from castle_steward_coding.history import answered_agent_waits, failed_agents_since_resume
 from castle_steward_coding.roles import CODER, ORCHESTRATOR
 from castle_steward_coding.state import (
     CodeBaseStateUpdate,
@@ -139,16 +139,21 @@ def _should_simplify(state: CodeStateBase, diff: github.DiffStats | None) -> boo
     )
 
 
-def _step_simplify_gate(state: CodeStateBase, job: JobInfo) -> WorkflowStateUpdate:
+def _step_simplify_gate(state: CodeStateBase, job: JobInfo) -> CodeBaseStateUpdate:
     if state.revision != 0:
         return {}
     rev = state.require_revision()
     diff = github.DiffStats.from_counts(
         git_ops.diff_counts(state.workdir, rev.base_sha, rev.head_sha)
     )
-    update = replace_latest_revision(state, pre_simplify_sha=rev.head_sha, pre_simplify_diff=diff)
+    update: CodeBaseStateUpdate = {
+        **replace_latest_revision(state, pre_simplify_sha=rev.head_sha, pre_simplify_diff=diff)
+    }
     if _should_simplify(state, diff):
         update.update(_refresh_simplifier(state, job))
+        human_waits = prompts.format_human_waits(answered_agent_waits(job))
+        if human_waits != state.human_waits:
+            update["human_waits"] = human_waits
     return update
 
 
