@@ -26,29 +26,19 @@ def _child_result(child: JobRecord) -> ChildResult:
     )
 
 
-def _build_child_records(
-    context: RunContext,
-    task_id: str,
-    specs: Sequence[ChildJob],
-    *,
-    blocking: bool,
+def _create_children(
+    context: RunContext, node_name: str, task_id: str, jobs: Sequence[ChildJob], *, blocking: bool
 ) -> list[JobRecord]:
+    """Create one atomic batch per task. Replays must supply the same ordered jobs."""
     records: list[JobRecord] = []
-    for index, spec in enumerate(specs):
+    for index, spec in enumerate(jobs):
         job_id = uuid5(context.job_id, f"{task_id}:{index}")
         child = context.new_job(job_id, spec.workflow, spec.input)
         child.parent_job_id = context.job_id
         child.parent_task_id = task_id if blocking else None
         child.child_index = index if blocking else None
         records.append(child)
-    return records
 
-
-def _create_children(
-    context: RunContext, node_name: str, task_id: str, jobs: Sequence[ChildJob], *, blocking: bool
-) -> list[JobRecord]:
-    """Create one atomic batch per task. Replays must supply the same ordered jobs."""
-    records = _build_child_records(context, task_id, jobs, blocking=blocking)
     ids = tuple(record.job_id for record in records)
     # Committed batches are contiguous. Probe one past the end for shorter replays.
     next_id = uuid5(context.job_id, f"{task_id}:{len(records)}")

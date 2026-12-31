@@ -18,6 +18,7 @@ from castle_steward_engine import errors, sdk
 
 ROOT = Path(__file__).resolve().parent.parent
 ENGINE_DIR = ROOT / "castle_steward_engine"
+RUNTIME_DIR = ENGINE_DIR / "runtime"
 CODING_DIR = ROOT / "castle_steward_coding"
 STDLIB = sys.stdlib_module_names | {"__future__"}
 STORAGE_AND_GRAPH = {"sqlite3", "sqlalchemy", "sqlmodel", "alembic", "langgraph"}
@@ -49,6 +50,8 @@ def test_engine_import_boundaries() -> None:
                     "castle_steward_engine.runtime.agent_runner",
                     "castle_steward_engine.runtime.children",
                 }
+            elif path.is_relative_to(ENGINE_DIR) and not path.is_relative_to(RUNTIME_DIR):
+                assert mod.partition(".")[0] != "langgraph", (path, mod)
             if path.is_relative_to(ENGINE_DIR) and path not in exempt:
                 assert level == 0, f"{path} must not use relative imports"
                 assert mod.removesuffix(".__init__") not in facades, (path, mod)
@@ -127,8 +130,6 @@ def test_mcp_server_never_imports_sqlite_or_langgraph() -> None:
 
 
 def test_runtime_imports_follow_layer_order() -> None:
-    runtime_dir = ENGINE_DIR / "runtime"
-    package = "castle_steward_engine.runtime"
     layers = [
         "__init__",
         "session_files",
@@ -139,29 +140,19 @@ def test_runtime_imports_follow_layer_order() -> None:
         "children",
         "compile",
     ]
-    assert set(runtime_dir.rglob("*.py")) == {runtime_dir / f"{name}.py" for name in layers}
-    forbidden = {
-        "session_files": {"mcp", *STORAGE_AND_GRAPH},
-        "context": {"langgraph"},
-    }
+    assert set(RUNTIME_DIR.rglob("*.py")) == {RUNTIME_DIR / f"{name}.py" for name in layers}
     earlier: set[str] = set()
     for name in layers:
-        for _level, mod in _imports(runtime_dir / f"{name}.py"):
-            assert mod.partition(".")[0] not in forbidden.get(name, set()), (name, mod)
+        for _level, mod in _imports(RUNTIME_DIR / f"{name}.py"):
             assert mod != "castle_steward_engine.mcp_server", name
+            if mod.startswith("castle_steward_engine.runtime"):
+                assert mod in earlier, (name, mod)
             if name == "session_files":
+                assert mod.partition(".")[0] not in {"mcp", *STORAGE_AND_GRAPH}, mod
                 assert mod not in {"castle_steward_engine.store", "castle_steward_engine.db"}
-            if mod.startswith(package):
-                assert mod in earlier, f"runtime/{name}.py must not import {mod}"
-        earlier.add(f"{package}.{name}")
-
-
-def test_langgraph_stays_in_runtime_and_engine() -> None:
-    for path in sorted(ENGINE_DIR.rglob("*.py")):
-        if path.is_relative_to(ENGINE_DIR / "runtime") or path == ENGINE_DIR / "engine.py":
-            continue
-        for _level, mod in _imports(path):
-            assert mod.partition(".")[0] != "langgraph", f"{path} imports {mod}"
+            if name == "context":
+                assert mod.partition(".")[0] != "langgraph", mod
+        earlier.add(f"castle_steward_engine.runtime.{name}")
 
 
 def test_store_never_imports_sqlite3() -> None:
@@ -175,8 +166,8 @@ def test_store_never_imports_sqlite3() -> None:
 
 
 def test_checkpointer_internals_stay_in_checkpoints_module() -> None:
-    checkpoints_path = ENGINE_DIR / "runtime" / "checkpoints.py"
-    compile_path = ENGINE_DIR / "runtime" / "compile.py"
+    checkpoints_path = RUNTIME_DIR / "checkpoints.py"
+    compile_path = RUNTIME_DIR / "compile.py"
     internal_tokens = ("branch:to:", "__pregel", "counters_since_delta_snapshot")
     saver_attrs = {"checkpointer", "get_tuple", "put_writes", "delete_thread"}
     for path in sorted(ENGINE_DIR.rglob("*.py")):

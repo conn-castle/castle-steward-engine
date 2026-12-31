@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Protocol
 
 from pydantic import BaseModel, ValidationError
 
@@ -41,7 +40,6 @@ from castle_steward_engine.sdk.roles import (
     WAIT_GATEKEEPER_ROLE,
     Role,
     Turn,
-    WaitGatekeeper,
     WaitGateVerdict,
 )
 from castle_steward_engine.sdk.waits import (
@@ -51,24 +49,10 @@ from castle_steward_engine.sdk.waits import (
     WaitReply,
     format_answer,
     parse_wait,
-    validate_wait_reply,
 )
 from castle_steward_engine.store import SessionRecord
 
-
-class InterruptWait(Protocol):
-    """Pause the running node on a human wait and return the raw reply once it resumes."""
-
-    def __call__(
-        self,
-        services: NodeServices,
-        wait: Wait,
-        *,
-        task_id: str,
-        ordinal: int,
-        turn_key: str | None = None,
-        session: SessionRecord | None = None,
-    ) -> Any: ...
+type InterruptWait = Callable[[Wait, str, int, str, SessionRecord], WaitReply]
 
 
 def _missing_outcome_nudge(expects_tool: str | None) -> str:
@@ -138,37 +122,6 @@ def _resolve_initial_turn(services: NodeServices, ask: Callable[[], Turn], task_
     return replace(raw_turn, workdir=raw_workdir.resolve())
 
 
-def _interrupt_agent_wait(
-    services: NodeServices,
-    interrupt_wait: InterruptWait,
-    wait_spec: Wait,
-    *,
-    session_name: str,
-    session: SessionRecord | None = None,
-    task_id: str,
-    turn_key: str,
-    ordinal: int,
-) -> str:
-    resolved_session = (
-        session
-        if session is not None
-        else require_session(
-            services.context.store, services.context.job_id, session_name, turn_key
-        )
-    )
-    raw_reply = interrupt_wait(
-        services,
-        wait_spec,
-        task_id=task_id,
-        ordinal=ordinal,
-        session=resolved_session,
-        turn_key=turn_key,
-    )
-    return _format_wait_reply_prompt(
-        wait_spec, validate_wait_reply(wait_spec, raw_reply, tolerant=True)
-    )
-
-
 def _has_non_question_outcome(turn_dir: Path) -> bool:
     return any(
         (turn_dir / marker).exists()
@@ -178,50 +131,58 @@ def _has_non_question_outcome(turn_dir: Path) -> bool:
 
 def _handle_incomplete_outcome(
     services: NodeServices,
-    *,
     turn_key: str,
+    turn_dir: Path,
     executed_turn: ExecutedTurn | None,
+    expects_tool: str | None,
+    *,
     nudged: bool,
-    outcome: TurnOutcome,
-    event_error: str,
-    warning_message: str,
-    failure_message: str,
-    nudge_prompt: str,
-    cause: Exception | None = None,
+    cause: ValueError | None = None,
 ) -> str:
-    """Emit nudge warning and return retry prompt on first miss, or fail turn after nudge."""
+    """Record an invalid or missing submission, nudging once before failing the turn."""
     context = services.context
-    if not nudged:
-        emit_turn_completed(
-            context,
-            services.node,
-            executed_turn,
-            status=TurnTerminalStatus.COMPLETED,
-            outcome=outcome,
-            error=event_error,
-            error_kind=ErrorKind.INCOMPLETE,
+    node = services.node
+    target = expects_tool or CHECK_DONE_TOOL_NAME
+    if cause is not None:
+        outcome = TurnOutcome.INVALID
+        detail = (
+            format_validation_error(cause) if isinstance(cause, ValidationError) else str(cause)
         )
-        if executed_turn is not None:
-            services.warn(
-                "turn_nudge",
-                warning_message,
-                provider=executed_turn.session.agent.agent,
-                details={"outcome": outcome.value},
-            )
-        return nudge_prompt
-    mark_turn_failed(context, turn_key)
+        atomic_write_text(turn_dir / INVALID_OUTCOME_FILENAME, detail)
+        (turn_dir / SUBMISSION_FILENAME).unlink(missing_ok=True)
+        warning = f"Agent submission on {node} was invalid; nudging to retry ({detail})"
+        failure = f"Node {node!r} ended with invalid state after {target} nudge: {detail}"
+        prompt = _invalid_outcome_nudge(expects_tool, detail)
+    else:
+        outcome = TurnOutcome.MISSING
+        if not nudged:
+            atomic_write_text(turn_dir / MISSING_OUTCOME_FILENAME, "")
+        detail = f"Turn ended without calling {target}"
+        warning = f"Agent finished {node} without calling {target}; nudging to complete"
+        failure = f"Node {node!r} ended without calling {target} after nudge."
+        prompt = _missing_outcome_nudge(expects_tool)
+
+    if nudged:
+        mark_turn_failed(context, turn_key)
     emit_turn_completed(
         context,
-        services.node,
+        node,
         executed_turn,
-        status=TurnTerminalStatus.FAILED,
+        status=TurnTerminalStatus.FAILED if nudged else TurnTerminalStatus.COMPLETED,
         outcome=outcome,
-        error=failure_message,
+        error=failure if nudged else detail,
         error_kind=ErrorKind.INCOMPLETE,
     )
-    if cause is not None:
-        raise IncompleteWorkError(failure_message) from cause
-    raise IncompleteWorkError(failure_message)
+    if nudged:
+        raise IncompleteWorkError(failure) from cause
+    if executed_turn is not None:
+        services.warn(
+            "turn_nudge",
+            warning,
+            provider=executed_turn.session.agent.agent,
+            details={"outcome": outcome.value},
+        )
+    return prompt
 
 
 def _format_gatekeeper_findings(findings: Sequence[str]) -> str:
@@ -239,7 +200,7 @@ def _format_gatekeeper_feedback(verdict: WaitGateVerdict) -> str:
     )
 
 
-def _gatekeeper_summary(verdict: WaitGateVerdict) -> NodeSummary:
+def _gatekeeper_summary(_state: object, verdict: WaitGateVerdict) -> NodeSummary:
     if verdict.approved:
         return NodeSummary(summary="Gatekeeper approved")
     return NodeSummary(
@@ -250,14 +211,23 @@ def _gatekeeper_summary(verdict: WaitGateVerdict) -> NodeSummary:
 
 def _run_wait_gatekeeper(
     services: NodeServices,
-    gatekeeper: WaitGatekeeper,
-    state: Any,
+    state: object,
     wait: Wait,
     caller_session: SessionRecord,
     caller_turn_key: str,
     interrupt_wait: InterruptWait,
-) -> WaitGateVerdict:
-    """Run one fresh-context gatekeeper check as its own agent conversation."""
+    gate_rejections: int,
+) -> WaitGateVerdict | None:
+    """Review a new human request in a fresh conversation when required."""
+    gatekeeper = services.context.workflow.wait_gatekeeper
+    if gatekeeper is None or not wait.review_before_human:
+        return None
+    if gate_rejections >= gatekeeper.max_revisions:
+        services.warn(
+            "wait_gatekeeper_bypassed",
+            f"Opening {wait.type} without review after {gate_rejections} rejected drafts.",
+        )
+        return None
 
     def _ask() -> Turn:
         raw = gatekeeper.ask(state, wait, caller_session.agent, services.agent_layer())
@@ -276,53 +246,11 @@ def _run_wait_gatekeeper(
             state=state,
             task_id=f"{caller_turn_key}:gatekeeper",
             interrupt_wait=interrupt_wait,
-            summary=lambda _s, verdict: _gatekeeper_summary(verdict),
+            summary=_gatekeeper_summary,
         )
     except (TurnFailedError, IncompleteWorkError) as exc:
         # Caller recovery policies apply only to the caller's own turns.
         raise EngineError(f"Wait gatekeeper failed for {services.node!r}: {exc}") from exc
-
-
-def _review_or_open_agent_wait(
-    services: NodeServices,
-    interrupt_wait: InterruptWait,
-    state: Any,
-    wait: Wait,
-    *,
-    caller_session: SessionRecord,
-    task_id: str,
-    turn_key: str,
-    wait_ordinal: int,
-    gate_rejections: int,
-) -> tuple[bool, str]:
-    """Gatekeep `wait` when required; return `(opened_to_human, next_prompt)`."""
-    gatekeeper = services.context.workflow.wait_gatekeeper
-    if (
-        gatekeeper is not None
-        and wait.review_before_human
-        and gate_rejections < gatekeeper.max_revisions
-    ):
-        verdict = _run_wait_gatekeeper(
-            services, gatekeeper, state, wait, caller_session, turn_key, interrupt_wait
-        )
-        if not verdict.approved:
-            return False, _format_gatekeeper_feedback(verdict)
-    elif gatekeeper is not None and wait.review_before_human:
-        services.warn(
-            "wait_gatekeeper_bypassed",
-            f"Opening {wait.type} without review after {gate_rejections} rejected drafts.",
-        )
-    reply_prompt = _interrupt_agent_wait(
-        services,
-        interrupt_wait,
-        wait,
-        session_name=caller_session.session_name,
-        session=caller_session,
-        task_id=task_id,
-        turn_key=turn_key,
-        ordinal=wait_ordinal,
-    )
-    return True, reply_prompt
 
 
 def run_agent_conversation[R: BaseModel](
@@ -331,11 +259,11 @@ def run_agent_conversation[R: BaseModel](
     role: Role,
     expects: type[R],
     ask: Callable[[], Turn],
-    state: Any,
+    state: object,
     task_id: str,
     interrupt_wait: InterruptWait,
     check: str | None = None,
-    summary: Callable[[Any, R], NodeSummary | None] | None = None,
+    summary: Callable[[object, R], NodeSummary | None] | None = None,
 ) -> R:
     """Run turns until the agent's result validates, nudging once and opening human waits."""
     context = services.context
@@ -343,9 +271,8 @@ def run_agent_conversation[R: BaseModel](
 
     initial_turn = _resolve_initial_turn(services, ask, task_id)
     expects_tool = role.tool_name(expects) if check is None else None
-    contract = TurnContract(node_name, role.name, expects_tool, check)
+    contract = TurnContract(node_name, role, expects_tool, check)
     check_fn = role.check_fn(check) if check is not None else None
-    target = expects_tool or CHECK_DONE_TOOL_NAME
 
     round_index = 0
     wait_ordinal = 0
@@ -364,59 +291,60 @@ def run_agent_conversation[R: BaseModel](
             turn_index=round_index,
             prompt=prompt,
         )
+        round_index += 1
 
+        existing = None
         if executed_turn is None and not _has_non_question_outcome(turn_dir):
             existing = context.store.get_wait_by_task(context.job_id, task_id, wait_ordinal)
-            if existing is not None:
-                # Earlier drafts were rejected. Only the recorded turn consumes the reply.
-                # Waits predating gatekeeping have no turn key and no rejected drafts.
-                if existing.turn_key is not None and existing.turn_key != turn_key:
-                    round_index += 1
-                    continue
-                prompt = _interrupt_agent_wait(
+        if existing is not None:
+            # Earlier drafts were rejected. Only the recorded turn consumes the reply.
+            # Waits predating gatekeeping have no turn key and no rejected drafts.
+            if existing.turn_key is not None and existing.turn_key != turn_key:
+                continue
+            wait = parse_wait(existing.wait_json)
+        else:
+            try:
+                with _current_control.set(services):
+                    outcome = SessionDir.read_outcome(
+                        turn_dir, expects=expects, context=initial_turn.context, check_fn=check_fn
+                    )
+            except ValueError as exc:
+                prompt = _handle_incomplete_outcome(
                     services,
-                    interrupt_wait,
-                    parse_wait(existing.wait_json),
-                    session_name=initial_turn.session,
-                    task_id=task_id,
-                    turn_key=turn_key,
-                    ordinal=wait_ordinal,
+                    turn_key,
+                    turn_dir,
+                    executed_turn,
+                    expects_tool,
+                    nudged=nudged,
+                    cause=exc,
                 )
-                gate_rejections = 0
-                wait_ordinal += 1
-                round_index += 1
+                nudged = True
                 continue
 
-        try:
-            with _current_control.set(services):
-                outcome = SessionDir.read_outcome(
-                    turn_dir, expects=expects, context=initial_turn.context, check_fn=check_fn
+            if outcome[0] == "submission":
+                # Record the cost before returning in case the caller crashes.
+                emit_turn_completed(
+                    context,
+                    node_name,
+                    executed_turn,
+                    status=TurnTerminalStatus.COMPLETED,
+                    outcome=TurnOutcome.SUBMISSION,
+                    summary=(
+                        node_summary(context, node_name, summary, state, outcome[1])
+                        if executed_turn is not None
+                        else None
+                    ),
                 )
-        except (ValueError, ValidationError) as exc:
-            detail = format_validation_error(exc) if isinstance(exc, ValidationError) else str(exc)
-            atomic_write_text(turn_dir / INVALID_OUTCOME_FILENAME, detail)
-            (turn_dir / SUBMISSION_FILENAME).unlink(missing_ok=True)
-            prompt = _handle_incomplete_outcome(
-                services,
-                turn_key=turn_key,
-                executed_turn=executed_turn,
-                nudged=nudged,
-                outcome=TurnOutcome.INVALID,
-                event_error=detail,
-                warning_message=(
-                    f"Agent submission on {node_name} was invalid; nudging to retry ({detail})"
-                ),
-                failure_message=(
-                    f"Node {node_name!r} ended with invalid state after {target} nudge: {detail}"
-                ),
-                nudge_prompt=_invalid_outcome_nudge(expects_tool, detail),
-                cause=exc,
-            )
-            nudged = True
-            round_index += 1
-            continue
+                return outcome[1]
 
-        if outcome[0] == "question":
+            if outcome[0] == "missing":
+                prompt = _handle_incomplete_outcome(
+                    services, turn_key, turn_dir, executed_turn, expects_tool, nudged=nudged
+                )
+                nudged = True
+                continue
+
+            wait = outcome[1]
             emit_turn_completed(
                 context,
                 node_name,
@@ -424,59 +352,21 @@ def run_agent_conversation[R: BaseModel](
                 status=TurnTerminalStatus.COMPLETED,
                 outcome=TurnOutcome.QUESTION,
             )
-            caller_session = (
-                executed_turn.session
-                if executed_turn is not None
-                else require_session(context.store, context.job_id, initial_turn.session, turn_key)
-            )
-            opened, prompt = _review_or_open_agent_wait(
-                services,
-                interrupt_wait,
-                state,
-                outcome[1],
-                caller_session=caller_session,
-                task_id=task_id,
-                turn_key=turn_key,
-                wait_ordinal=wait_ordinal,
-                gate_rejections=gate_rejections,
-            )
-            if opened:
-                gate_rejections = 0
-                wait_ordinal += 1
-            else:
-                gate_rejections += 1
-            round_index += 1
-            continue
-        if outcome[0] == "submission":
-            # Emitted before returning so a crash in the caller never loses the turn's cost record.
-            emit_turn_completed(
-                context,
-                node_name,
-                executed_turn,
-                status=TurnTerminalStatus.COMPLETED,
-                outcome=TurnOutcome.SUBMISSION,
-                summary=(
-                    node_summary(context, node_name, summary, state, outcome[1])
-                    if executed_turn is not None
-                    else None
-                ),
-            )
-            return outcome[1]
 
-        if not nudged:
-            atomic_write_text(turn_dir / MISSING_OUTCOME_FILENAME, "")
-        prompt = _handle_incomplete_outcome(
-            services,
-            turn_key=turn_key,
-            executed_turn=executed_turn,
-            nudged=nudged,
-            outcome=TurnOutcome.MISSING,
-            event_error=f"Turn ended without calling {target}",
-            warning_message=(
-                f"Agent finished {node_name} without calling {target}; nudging to complete"
-            ),
-            failure_message=f"Node {node_name!r} ended without calling {target} after nudge.",
-            nudge_prompt=_missing_outcome_nudge(expects_tool),
+        session = (
+            executed_turn.session
+            if executed_turn is not None
+            else require_session(context.store, context.job_id, initial_turn.session, turn_key)
         )
-        nudged = True
-        round_index += 1
+        if existing is None:
+            verdict = _run_wait_gatekeeper(
+                services, state, wait, session, turn_key, interrupt_wait, gate_rejections
+            )
+            if verdict is not None and not verdict.approved:
+                prompt = _format_gatekeeper_feedback(verdict)
+                gate_rejections += 1
+                continue
+        reply = interrupt_wait(wait, task_id, wait_ordinal, turn_key, session)
+        prompt = _format_wait_reply_prompt(wait, reply)
+        gate_rejections = 0
+        wait_ordinal += 1

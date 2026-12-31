@@ -51,7 +51,7 @@ from castle_steward_engine.sdk.events import (
     TurnUsage,
 )
 from castle_steward_engine.sdk.providers import SandboxMode
-from castle_steward_engine.sdk.roles import Turn
+from castle_steward_engine.sdk.roles import Role, Turn
 from castle_steward_engine.status import (
     DesiredState,
     DrainReason,
@@ -89,8 +89,8 @@ class ExecutedTurn:
 class TurnContract:
     """Node, role, and expected outcome shared by every turn of one agent conversation."""
 
-    node: str
-    role: str
+    name: str
+    role: Role
     expects_tool: str | None
     expects_check: str | None
 
@@ -118,7 +118,7 @@ def require_session(store: Store, job_id: UUID, session_name: str, turn_key: str
     return session
 
 
-def _check_session_match(session: SessionRecord, contract: TurnContract, turn: Turn) -> None:
+def _check_session_match(session: SessionRecord, node: TurnContract, turn: Turn) -> None:
     if turn.agent is not None and turn.agent != session.agent:
         raise EngineError(
             f"Session {session.session_name!r} uses {session.agent}, cannot switch to {turn.agent}"
@@ -135,10 +135,10 @@ def _check_session_match(session: SessionRecord, contract: TurnContract, turn: T
             f"Session {session.session_name!r} uses sandbox {session.sandbox}, "
             f"cannot switch to {turn.sandbox}"
         )
-    if session.role_name != contract.role:
+    if session.role_name != node.role.name:
         raise EngineError(
             f"Session {session.session_name!r} has role {session.role_name!r}, "
-            f"cannot run node {contract.node!r} with role {contract.role!r}"
+            f"cannot run node {node.name!r} with role {node.role.name!r}"
         )
 
 
@@ -524,7 +524,7 @@ def reserve_fresh_retry_turn(
 
 def _prepare_reserved_turn(
     context: RunContext,
-    contract: TurnContract,
+    node: TurnContract,
     turn: Turn,
     *,
     session_dir: SessionDir,
@@ -548,7 +548,7 @@ def _prepare_reserved_turn(
         turn_key=turn_key,
         attempt=attempt,
         turn_index=turn_index,
-        node=contract.node,
+        node=node.name,
         session_name=turn.session,
         al_handle=al_handle,
         al_invocation_id=al_invocation_id,
@@ -560,7 +560,7 @@ def _prepare_reserved_turn(
 
 def _reserve_new_session(
     context: RunContext,
-    contract: TurnContract,
+    node: TurnContract,
     turn: Turn,
     *,
     turn_key: str,
@@ -569,11 +569,11 @@ def _reserve_new_session(
 ) -> tuple[SessionRecord, TurnRecord]:
     if turn.agent is None:
         raise EngineError(
-            f"New session {turn.session!r} on node {contract.node!r} requires an AgentSpec"
+            f"New session {turn.session!r} on node {node.name!r} requires an AgentSpec"
         )
     if turn.agent.model is None:
         raise EngineError(
-            f"New session {turn.session!r} on node {contract.node!r} requires AgentSpec.model"
+            f"New session {turn.session!r} on node {node.name!r} requires AgentSpec.model"
         )
     assert turn.workdir is not None
     store = context.store
@@ -581,13 +581,13 @@ def _reserve_new_session(
     session_dir = SessionDir(store.session_dir(session_id))
     reservation = context.agent_layer.reserve_start(turn.workdir)
     try:
-        session_dir.init(workflow=context.workflow.name, role=contract.role)
+        session_dir.init(workflow=context.workflow.name, role=node.role.name)
         now = utc_now()
         session = SessionRecord(
             job_id=context.job_id,
             session_name=turn.session,
             session_id=session_id,
-            role_name=contract.role,
+            role_name=node.role.name,
             al_handle=reservation.handle,
             agent_json=SessionRecord.encode_agent(turn.agent, turn.sandbox),
             workdir=str(turn.workdir),
@@ -596,7 +596,7 @@ def _reserve_new_session(
         )
         turn_record = _prepare_reserved_turn(
             context,
-            contract,
+            node,
             turn,
             session_dir=session_dir,
             turn_key=turn_key,
@@ -623,7 +623,7 @@ def _reserve_new_session(
 
 def _reserve_existing_session(
     context: RunContext,
-    contract: TurnContract,
+    node: TurnContract,
     turn: Turn,
     session: SessionRecord,
     *,
@@ -632,7 +632,7 @@ def _reserve_existing_session(
     prompt: str,
     latest_turn: TurnRecord | None,
 ) -> tuple[SessionRecord, TurnRecord]:
-    _check_session_match(session, contract, turn)
+    _check_session_match(session, node, turn)
     store = context.store
     agent_layer = context.agent_layer
     if latest_turn is None:
@@ -659,7 +659,7 @@ def _reserve_existing_session(
         session_dir = SessionDir(store.session_dir(session.session_id))
         turn_record = _prepare_reserved_turn(
             context,
-            contract,
+            node,
             turn,
             session_dir=session_dir,
             turn_key=turn_key,
@@ -689,7 +689,7 @@ def _reserve_existing_session(
 
 def _reserve_turn(
     context: RunContext,
-    contract: TurnContract,
+    node: TurnContract,
     turn: Turn,
     *,
     turn_key: str,
@@ -702,11 +702,11 @@ def _reserve_turn(
         if latest_turn is not None:
             raise EngineError(f"Missing session row {turn.session!r} for turn {turn_key}")
         return _reserve_new_session(
-            context, contract, turn, turn_key=turn_key, turn_index=turn_index, prompt=prompt
+            context, node, turn, turn_key=turn_key, turn_index=turn_index, prompt=prompt
         )
     return _reserve_existing_session(
         context,
-        contract,
+        node,
         turn,
         existing_session,
         turn_key=turn_key,
@@ -847,7 +847,7 @@ def _cancel_and_drain(
 
 def _launch_turn_invocation(
     context: RunContext,
-    contract: TurnContract,
+    node: TurnContract,
     turn: Turn,
     session: SessionRecord,
     turn_record: TurnRecord,
@@ -858,8 +858,8 @@ def _launch_turn_invocation(
     session_dir.activate_turn(
         turn_key=turn_record.turn_key,
         attempt=turn_record.attempt,
-        expects_tool=contract.expects_tool,
-        expects_check=contract.expects_check,
+        expects_tool=node.expects_tool,
+        expects_check=node.expects_check,
         context=turn.context,
         turn_dir=turn_record.prompt_file.parent,
     )
@@ -877,7 +877,7 @@ def _launch_turn_invocation(
                 agent=session.agent,
                 prompt_file=turn_record.prompt_file,
                 mcp_config=mcp_config,
-                role=contract.role,
+                role=node.role.name,
                 allowed_skills=session.allowed_skills,
             )
             return start(sandbox=sandbox) if sandbox != SandboxMode.HOST else start()
@@ -916,7 +916,7 @@ def _cancel_if_inactive(
 
 def execute_turn(
     context: RunContext,
-    contract: TurnContract,
+    node: TurnContract,
     turn: Turn,
     *,
     turn_key: str,
@@ -942,7 +942,7 @@ def execute_turn(
     if latest_turn is not None and latest_turn.status == TurnStatus.RUNNING:
         session = require_session(store, job_id, turn.session, turn_key)
         _cancel_if_inactive(context, session, latest_turn)
-        turn_dir, usage = _wait_and_finalize(context, session, contract.node, latest_turn)
+        turn_dir, usage = _wait_and_finalize(context, session, node.name, latest_turn)
         return turn_dir, ExecutedTurn(session, latest_turn, usage)
 
     newly_reserved = False
@@ -952,7 +952,7 @@ def execute_turn(
     elif latest_turn is None or latest_turn.status in (TurnStatus.FAILED, TurnStatus.CANCELLED):
         session, turn_record = _reserve_turn(
             context,
-            contract,
+            node,
             turn,
             turn_key=turn_key,
             turn_index=turn_index,
@@ -963,12 +963,10 @@ def execute_turn(
     else:
         raise EngineError(f"Unexpected turn status {str(latest_turn.status)!r} for {turn_key}")
 
-    _claim_before_launch(
-        context, session, contract.node, turn_record, newly_reserved=newly_reserved
-    )
+    _claim_before_launch(context, session, node.name, turn_record, newly_reserved=newly_reserved)
 
     try:
-        invocation = _launch_turn_invocation(context, contract, turn, session, turn_record)
+        invocation = _launch_turn_invocation(context, node, turn, session, turn_record)
     except AgentLayerError as exc:
         if newly_reserved or not is_reservation_expired(exc):
             raise
@@ -979,7 +977,7 @@ def execute_turn(
         ):
             emit_turn_completed(
                 context,
-                contract.node,
+                node.name,
                 ExecutedTurn(session, turn_record),
                 status=TurnTerminalStatus.CANCELLED,
                 outcome=TurnOutcome.CANCELLED,
@@ -987,15 +985,15 @@ def execute_turn(
         expired_turn = store.get_latest_turn(job_id, turn_key)
         session, turn_record = _reserve_turn(
             context,
-            contract,
+            node,
             turn,
             turn_key=turn_key,
             turn_index=turn_index,
             prompt=prompt,
             latest_turn=expired_turn,
         )
-        _claim_before_launch(context, session, contract.node, turn_record, newly_reserved=True)
-        invocation = _launch_turn_invocation(context, contract, turn, session, turn_record)
+        _claim_before_launch(context, session, node.name, turn_record, newly_reserved=True)
+        invocation = _launch_turn_invocation(context, node, turn, session, turn_record)
     running = store.mark_turn_running(
         job_id,
         turn_record.turn_key,
@@ -1012,12 +1010,12 @@ def execute_turn(
                 running.desired_state,
                 invocation_id=invocation.invocation_id,
             )
-        turn_dir, usage = _wait_and_finalize(context, session, contract.node, running.turn)
+        turn_dir, usage = _wait_and_finalize(context, session, node.name, running.turn)
         return turn_dir, ExecutedTurn(session, running.turn, usage)
 
     context.emit(
         TurnStartedEvent,
-        node=contract.node,
+        node=node.name,
         session_name=running.turn.session_name,
         turn_key=running.turn.turn_key,
         turn_index=running.turn.turn_index,
@@ -1025,7 +1023,7 @@ def execute_turn(
         agent=session.agent,
     )
     _cancel_if_inactive(context, session, running.turn, desired_state=running.desired_state)
-    turn_dir, usage = _wait_and_finalize(context, session, contract.node, running.turn)
+    turn_dir, usage = _wait_and_finalize(context, session, node.name, running.turn)
     return turn_dir, ExecutedTurn(session, running.turn, usage)
 
 

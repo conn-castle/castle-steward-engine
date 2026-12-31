@@ -441,8 +441,6 @@ def test_cli_resume_allow_fresh_retry_recovers_pre_upgrade_exit_87_job(
     assert (reserved["status"], reserved["attempt"]) == ("reserved", 2)
 
     # active_turn.json stays on attempt 1 until the runner adopts the RESERVED turn.
-    from castle_steward_engine.runtime.session_files import SessionDir
-
     session_dir = SessionDir(state_dir / "sessions" / old_session.session_id)
     assert session_dir.read_active_turn().attempt == 1
 

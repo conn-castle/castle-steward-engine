@@ -27,8 +27,6 @@ from castle_steward_engine.sdk.graph import (
     BranchEdge,
     FanOutEdge,
     GraphNode,
-    JobsNode,
-    SpawnNode,
     StepNode,
     WaitNode,
 )
@@ -36,6 +34,7 @@ from castle_steward_engine.sdk.retry import _current_control
 from castle_steward_engine.sdk.waits import (
     NonBlankStr,
     Wait,
+    WaitReply,
     is_wait,
     parse_wait,
     validate_wait_reply,
@@ -52,28 +51,18 @@ def _raise_if_draining(runtime: Runtime[RunContext]) -> None:
         raise GraphDrained(runtime.drain_reason or DrainReason.PAUSE_REQUESTED)
 
 
-def _node_services(runtime: Runtime[RunContext], node_name: str) -> NodeServices:
-    return NodeServices(runtime.context, node_name, partial(_raise_if_draining, runtime))
-
-
-def _task_id(runtime: Runtime[RunContext]) -> str:
-    assert runtime.execution_info is not None
-    return runtime.execution_info.task_id
-
-
 def _interrupt_wait(
     services: NodeServices,
     wait: Wait,
-    *,
     task_id: str,
     ordinal: int,
     turn_key: str | None = None,
     session: SessionRecord | None = None,
-) -> Any:
-    """Pause for a human reply, recording `wait` the first time, and return the raw reply."""
+) -> WaitReply:
+    """Record the wait on first interrupt and validate the reply on resume."""
     context = services.context
     try:
-        return interrupt({"node": services.node, "ordinal": ordinal})
+        raw_reply = interrupt({"node": services.node, "ordinal": ordinal})
     except GraphInterrupt as exc:
         interrupts: Sequence[Interrupt] = exc.args[0]
         if interrupts:
@@ -88,6 +77,7 @@ def _interrupt_wait(
                 agent_session=session,
             )
         raise
+    return validate_wait_reply(wait, raw_reply, tolerant=True)
 
 
 def build_field_validators(state_cls: type[BaseModel]) -> dict[str, TypeAdapter[Any]]:
@@ -118,122 +108,104 @@ def _validate_state_update(
     return validated
 
 
-def make_step_runner(
-    node: StepNode, validators: dict[str, TypeAdapter[Any]]
-) -> Callable[[Any, Runtime[RunContext]], dict[str, Any]]:
-    def _run(state: Any, runtime: Runtime[RunContext]) -> dict[str, Any]:
-        services = _node_services(runtime, node.name)
+def _run_step(
+    services: NodeServices,
+    node: StepNode,
+    state: Any,
+    task_id: str,
+    validators: dict[str, TypeAdapter[Any]],
+) -> dict[str, Any]:
+    context = services.context
+    job = services.job_info()
+    if node.serialize_by is not None:
+        started_at = context.store.start_queue_turn(
+            context.job_id,
+            task_id,
+            _STEP_KEY.validate_python(node.serialize_by(state), strict=True),
+        )
+        if started_at is None:
+            raise GraphDrained(DrainReason.QUEUED)
+        job = replace(job, step_started_at=started_at)
         services.check_stop()
-        context = services.context
-        job = services.job_info()
-        if node.serialize_by is not None:
-            started_at = context.store.start_queue_turn(
-                context.job_id,
-                _task_id(runtime),
-                _STEP_KEY.validate_python(node.serialize_by(state), strict=True),
+    context.emit(StepEvent, type="step_started", node=node.name)
+    with _current_control.set(job):
+        return _validate_state_update(node.name, validators, node.fn(state, job))
+
+
+def _run_wait(
+    services: NodeServices, node: WaitNode, state: Any, task_id: str
+) -> Mapping[str, Any]:
+    context = services.context
+    existing = context.store.get_wait_by_task(context.job_id, task_id, 0)
+    wait = parse_wait(existing.wait_json) if existing is not None else node.ask(state)
+    if not is_wait(wait):
+        raise EngineError(
+            f"Wait node {node.name!r} ask() must return a Wait variant, got {type(wait).__name__}"
+        )
+    return node.then(state, _interrupt_wait(services, wait, task_id, ordinal=0))
+
+
+def _run_agent(
+    services: NodeServices, node: AgentNode, state: Any, task_id: str
+) -> Mapping[str, Any]:
+    try:
+        result = run_agent_conversation(
+            services,
+            role=node.role,
+            expects=node.expects,
+            check=node.check,
+            ask=partial(node.ask, state),
+            state=state,
+            task_id=task_id,
+            interrupt_wait=partial(_interrupt_wait, services),
+            summary=node.summary,
+        )
+        return node.then(state, result)
+    except (TurnFailedError, IncompleteWorkError) as exc:
+        if node.best_effort:
+            services.warn(
+                "best_effort_failed",
+                f"Best-effort node {node.name!r} failed: {exc}",
+                provider=exc.provider if isinstance(exc, TurnFailedError) else None,
             )
-            if started_at is None:
-                raise GraphDrained(DrainReason.QUEUED)
-            job = replace(job, step_started_at=started_at)
-            services.check_stop()
-        context.emit(StepEvent, type="step_started", node=node.name)
-        with _current_control.set(job):
-            update = _validate_state_update(node.name, validators, node.fn(state, job))
-        summary = node_summary(context, node.name, node.summary, state, update)
-        context.emit(StepEvent, type="step_completed", node=node.name, summary=summary)
-        return update
-
-    return _run
-
-
-def make_wait_runner(
-    node: WaitNode, validators: dict[str, TypeAdapter[Any]]
-) -> Callable[[Any, Runtime[RunContext]], dict[str, Any]]:
-    def _run(state: Any, runtime: Runtime[RunContext]) -> dict[str, Any]:
-        services = _node_services(runtime, node.name)
-        services.check_stop()
-        task_id = _task_id(runtime)
-        existing = services.context.store.get_wait_by_task(services.context.job_id, task_id, 0)
-        if existing is not None:
-            wait = parse_wait(existing.wait_json)
-        else:
-            wait = node.ask(state)
-            if not is_wait(wait):
-                raise EngineError(
-                    f"Wait node {node.name!r} ask() must return a Wait variant, "
-                    f"got {type(wait).__name__}"
-                )
-        raw_reply = _interrupt_wait(services, wait, task_id=task_id, ordinal=0)
-        reply = validate_wait_reply(wait, raw_reply, tolerant=True)
-        return _validate_state_update(node.name, validators, node.then(state, reply))
-
-    return _run
-
-
-def make_jobs_runner(
-    node: JobsNode | SpawnNode, validators: dict[str, TypeAdapter[Any]]
-) -> Callable[[Any, Runtime[RunContext]], dict[str, Any]]:
-    def _run(state: Any, runtime: Runtime[RunContext]) -> dict[str, Any]:
-        _raise_if_draining(runtime)
-        context = runtime.context
-        results = run_child_batch(context, node, state, _task_id(runtime))
-        raw_update = node.then(state, results) if node.then is not None else {}
-        update = _validate_state_update(node.name, validators, raw_update)
-        summary = node_summary(context, node.name, node.summary, state, results)
-        context.emit(StepEvent, type="step_completed", node=node.name, summary=summary)
-        return update
-
-    return _run
-
-
-def make_agent_runner(
-    node: AgentNode, validators: dict[str, TypeAdapter[Any]]
-) -> Callable[[Any, Runtime[RunContext]], dict[str, Any]]:
-    def _run(state: Any, runtime: Runtime[RunContext]) -> dict[str, Any]:
-        services = _node_services(runtime, node.name)
-        services.check_stop()
-        update: Mapping[str, Any]
-        try:
-            result = run_agent_conversation(
-                services,
-                role=node.role,
-                expects=node.expects,
-                check=node.check,
-                ask=partial(node.ask, state),
-                state=state,
-                task_id=_task_id(runtime),
-                interrupt_wait=_interrupt_wait,
-                summary=node.summary,
-            )
-            update = node.then(state, result)
-        except (TurnFailedError, IncompleteWorkError) as exc:
-            if node.best_effort:
-                services.warn(
-                    "best_effort_failed",
-                    f"Best-effort node {node.name!r} failed: {exc}",
-                    provider=exc.provider if isinstance(exc, TurnFailedError) else None,
-                )
-                update = {}
-            elif isinstance(exc, TurnFailedError) and node.on_failed is not None:
-                update = node.on_failed(state, exc)
-            else:
-                raise
-        return _validate_state_update(node.name, validators, update)
-
-    return _run
+            return {}
+        if isinstance(exc, TurnFailedError) and node.on_failed is not None:
+            return node.on_failed(state, exc)
+        raise
 
 
 def make_node_runner(
     node: GraphNode, validators: dict[str, TypeAdapter[Any]]
 ) -> Callable[[Any, Runtime[RunContext]], dict[str, Any]]:
     """Build the LangGraph callable for any kind of workflow node."""
-    if isinstance(node, StepNode):
-        return make_step_runner(node, validators)
-    if isinstance(node, WaitNode):
-        return make_wait_runner(node, validators)
-    if isinstance(node, (JobsNode, SpawnNode)):
-        return make_jobs_runner(node, validators)
-    return make_agent_runner(node, validators)
+
+    def _run(state: Any, runtime: Runtime[RunContext]) -> dict[str, Any]:
+        context = runtime.context
+        services = NodeServices(context, node.name, partial(_raise_if_draining, runtime))
+        services.check_stop()
+        assert runtime.execution_info is not None
+        task_id = runtime.execution_info.task_id
+        if isinstance(node, AgentNode):
+            return _validate_state_update(
+                node.name, validators, _run_agent(services, node, state, task_id)
+            )
+        if isinstance(node, WaitNode):
+            return _validate_state_update(
+                node.name, validators, _run_wait(services, node, state, task_id)
+            )
+
+        if isinstance(node, StepNode):
+            update = _run_step(services, node, state, task_id, validators)
+            summary = node_summary(context, node.name, node.summary, state, update)
+        else:
+            results = run_child_batch(context, node, state, task_id)
+            raw_update = node.then(state, results) if node.then is not None else {}
+            update = _validate_state_update(node.name, validators, raw_update)
+            summary = node_summary(context, node.name, node.summary, state, results)
+        context.emit(StepEvent, type="step_completed", node=node.name, summary=summary)
+        return update
+
+    return _run
 
 
 def _make_branch_router(branch: BranchEdge) -> Callable[[Any], str]:
