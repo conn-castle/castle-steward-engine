@@ -165,9 +165,10 @@ class CleanupState(WorkflowState):
             }
         return {"phase": None, "pending_waves": ()}
 
-    def apply_wave_update(
+    def resolve_wave_update(
         self, waves: tuple[tuple[WaveItemUpdate, ...], ...]
-    ) -> CleanupStateUpdate:
+    ) -> tuple[tuple[CleanupItem, ...], ...]:
+        """Return the updated waves with each entry's edits applied to its planned item."""
         by_id = {item.id: item for wave in self.pending_waves for item in wave}
         resolved: list[tuple[CleanupItem, ...]] = []
         for wave in waves:
@@ -179,7 +180,7 @@ class CleanupState(WorkflowState):
                     item = item.model_copy(update=patch)
                 items.append(item)
             resolved.append(tuple(items))
-        return self.set_pending_waves(tuple(resolved))
+        return tuple(resolved)
 
     def finish_wave(self, outcomes: tuple[CleanupOutcome, ...]) -> CleanupStateUpdate:
         assert self.phase is not None

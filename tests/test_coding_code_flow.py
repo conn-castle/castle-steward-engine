@@ -1499,6 +1499,22 @@ def test_cleanup_phases(
             assert waves[1].outcomes[0].item.task == "Trim remaining part only"
             assert waves[2].outcomes[0].item.id == "3"
             assert waves[2].outcomes[0].item.task == "Simplify"
+            # The timeline shows each wave's jobs with their full, up-to-date descriptions.
+            recorded = node_summaries(sup.engine, jid)
+            planned, updated = (
+                [(g.label, [(i.id, i.title, i.body) for i in g.items]) for g in summary.groups]
+                for node in ("plan_interfaces", "update_waves")
+                for summary in [next(s for s in recorded[node] if s.groups)]
+            )
+            assert planned == [
+                ("Wave 1 · 2 jobs", [("1", "m1_1", "Simplify"), ("2", "b1_2", "Simplify")]),
+                ("Wave 2 · 1 job", [("3", "m1_3", "Simplify")]),
+                ("Wave 3 · 1 job", [("4", "m1_4", "Simplify")]),
+            ]
+            assert updated == [
+                ("Wave 2 · 1 job", [("4", "m1_4_updated", "Trim remaining part only")]),
+                ("Wave 3 · 1 job", [("3", "m1_3", "Simplify")]),
+            ]
         outcomes = [o for w in waves for o in w.outcomes]
         stopped = [o for o in outcomes if not o.pr_merged]
         for o in stopped:

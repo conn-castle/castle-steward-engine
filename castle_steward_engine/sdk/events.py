@@ -51,6 +51,25 @@ class TurnUsage(BaseModel):
         return self
 
 
+class SummaryItem(BaseModel):
+    """One entry in a `SummaryGroup`. The title and body are Markdown."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    id: NonBlankStr
+    title: NonBlankStr
+    body: NonBlankStr  # Full description, collapsed until the reader expands the item
+
+
+class SummaryGroup(BaseModel):
+    """Labeled list of items, such as one wave of planned jobs."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    label: NonBlankStr
+    items: tuple[SummaryItem, ...]
+
+
 class NodeSummary(BaseModel):
     """What a node did, recorded on its completion event. Text fields are Markdown."""
 
@@ -59,6 +78,7 @@ class NodeSummary(BaseModel):
     summary: NonBlankStr | None = None  # Short inline headline
     body: NonBlankStr | None = None  # Prose shown below the headline
     details: DetailSection | None = None
+    groups: tuple[SummaryGroup, ...] = ()
     links: WaitLinks = ()
 
 
@@ -220,6 +240,8 @@ __all__ = [
     "ReplyRecordedEvent",
     "RunEvent",
     "StepEvent",
+    "SummaryGroup",
+    "SummaryItem",
     "TurnCompletedEvent",
     "TurnOutcome",
     "TurnStartedEvent",

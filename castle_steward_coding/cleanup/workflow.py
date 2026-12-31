@@ -182,7 +182,7 @@ def _build_graph() -> Graph[CleanupState]:
             context={"remaining_ids": list(s.remaining_ids())},
             prompt=prompts.update_waves_prompt(s),
         ),
-        then=lambda s, update: s.apply_wave_update(update.waves),
+        then=lambda s, update: s.set_pending_waves(s.resolve_wave_update(update.waves)),
         summary=summaries.update_waves,
     )
     g.jobs(
