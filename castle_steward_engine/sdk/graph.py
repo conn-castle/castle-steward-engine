@@ -249,7 +249,8 @@ class Graph[S: BaseModel]:
     ) -> Self:
         """Run independent jobs once per visit and pass results to `then` in `ask` order.
 
-        Failed children block until resumed or abandoned. The `step_completed` event records
+        Failed children block until resumed or abandoned. `ask` repeats when the parent wakes and
+        must return the same jobs in the same order. The `step_completed` event records
         `summary(state, results)`.
         """
         self._register_node(JobsNode(name=name, ask=ask, then=then, summary=summary))

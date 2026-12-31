@@ -744,11 +744,9 @@ def _child_result(child: JobRecord) -> ChildResult:
 def _create_children(
     context: RunContext, node: JobsNode | SpawnNode, state: Any, task_id: str
 ) -> list[JobRecord]:
-    """Create one atomic batch of children per task, or return the batch already created."""
+    """Create one atomic batch of children per task. A replay must ask for the same batch."""
     blocking = isinstance(node, JobsNode)
-    if blocking and (children := context.store.list_child_jobs(context.job_id, task_id)):
-        return children
-    children = []
+    children: list[JobRecord] = []
     for index, spec in enumerate(node.ask(state)):
         child = context.new_job(
             uuid5(context.job_id, f"{task_id}:{index}"), spec.workflow, spec.input
@@ -761,18 +759,19 @@ def _create_children(
     # Committed batches are contiguous. Probe one past the end for shorter replays.
     next_id = uuid5(context.job_id, f"{task_id}:{len(children)}")
     existing = context.store.get_jobs_by_ids((*(child.job_id for child in children), next_id))
-    if existing:
-        if len(existing) != len(children) or any(
-            (prev := existing[child.job_id]).workflow != child.workflow
-            or prev.input_json != child.input_json
-            for child in children
-        ):
-            raise EngineError(
-                f"Inconsistent child jobs on replay for node {node.name!r} task {task_id!r}"
-            )
-    elif children:
-        context.store.create_jobs(children)
-    return children
+    if not existing:
+        if children:
+            context.store.create_jobs(children)
+        return children
+    if len(existing) != len(children) or any(
+        (prev := existing[child.job_id]).workflow != child.workflow
+        or prev.input_json != child.input_json
+        for child in children
+    ):
+        raise EngineError(
+            f"Inconsistent child jobs on replay for node {node.name!r} task {task_id!r}"
+        )
+    return [existing[child.job_id] for child in children]
 
 
 def make_jobs_runner(

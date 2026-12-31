@@ -603,16 +603,6 @@ class Store:
                 )
             session.commit()
 
-    def list_child_jobs(self, job_id: UUID, task_id: str) -> list[JobRecord]:
-        """Return one task's children in request order."""
-        stmt = (
-            select(JobRecord)
-            .where(JobRecord.parent_job_id == job_id, JobRecord.parent_task_id == task_id)
-            .order_by(col(JobRecord.child_index))
-        )
-        with self._read_session() as session:
-            return list(session.exec(stmt))
-
     def get_jobs_by_ids(self, job_ids: Sequence[UUID]) -> dict[UUID, JobRecord]:
         if not job_ids:
             return {}

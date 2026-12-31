@@ -1176,7 +1176,6 @@ def test_stopping_runner_does_not_mask_wakeup_on_another_key(tmp_path: Path) -> 
 def test_jobs_node_replays_atomic_waves_and_releases_the_runner(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    asked: list[str] = []
     received: list[ChildResult] = []
     spawned: list[UUID] = []
     checked: list[str] = []
@@ -1184,7 +1183,6 @@ def test_jobs_node_replays_atomic_waves_and_releases_the_runner(
 
     def ask(state: DemoState) -> list[ChildJob]:
         wave = state.input.items[state.iteration]
-        asked.append(wave)
         return [ChildJob(workflow="demo", input=_DemoInput(name=name)) for name in wave]
 
     def then(state: DemoState, results: Sequence[ChildResult]) -> dict[str, int]:
@@ -1292,7 +1290,7 @@ def test_jobs_node_replays_atomic_waves_and_releases_the_runner(
         assert spawned[2:] == [a, parent, c] and sup.inspect(c).phase == Phase.FAILED
         sup.abandon(c)
         sup.poll_once()
-        assert sup.inspect(parent).phase == Phase.COMPLETED and asked == ["ab"] * 3 + ["", "c"]
+        assert sup.inspect(parent).phase == Phase.COMPLETED
         assert [
             (r.job_id, r.phase, r.workflow_stats and r.workflow_stats["answer"]) for r in received
         ] == [(a, "completed", "A"), (b, "completed", "B"), (c, "abandoned", "")]
@@ -1312,18 +1310,26 @@ def test_jobs_node_replays_atomic_waves_and_releases_the_runner(
         sup.stop()
 
 
-def test_spawn_node_does_not_block_parent_and_replays_idempotently(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("blocking", [False, True])
+def test_child_batches_reject_inconsistent_replays_and_only_jobs_nodes_block(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blocking: bool
 ) -> None:
     names = ["x", "y"]
 
+    def ask(_state: DemoState) -> list[ChildJob]:
+        return [ChildJob(workflow="demo", input=_DemoInput(name=n)) for n in names]
+
     batch: Graph[DemoState] = Graph()
-    batch.spawn(
-        "spawn",
-        ask=lambda _s: [ChildJob(workflow="demo", input=_DemoInput(name=n)) for n in names],
-        then=lambda _s, ids: {"results": [str(job_id) for job_id in ids]},
-        summary=lambda _s, ids: NodeSummary(summary=f"{len(ids)} spawned"),
-    ).entry("spawn").edge("spawn", END)
+    if blocking:
+        batch.jobs("spawn", ask=ask, then=lambda _s, _r: {})
+    else:
+        batch.spawn(
+            "spawn",
+            ask=ask,
+            then=lambda _s, ids: {"results": [str(job_id) for job_id in ids]},
+            summary=lambda _s, ids: NodeSummary(summary=f"{len(ids)} spawned"),
+        )
+    batch.entry("spawn").edge("spawn", END)
     demo: Graph[_DemoState] = Graph()
     demo.step("work", lambda s, _j: {"answer": s.input.name}).entry("work").edge("work", END)
     workflows = {
@@ -1352,7 +1358,7 @@ def test_spawn_node_does_not_block_parent_and_replays_idempotently(
         with monkeypatch.context() as patch, pytest.raises(SimulatedCrash):
             patch.setattr(sup.store, "create_jobs", crash_once)
             sup.engine.run(parent)
-        assert not sup.store.has_open_child_jobs(parent)
+        assert sup.store.has_open_child_jobs(parent) is blocking
         # Inconsistent replay fails loudly; exact replay completes without duplicating children.
         for changed in (["x", "z"], ["x"], ["x", "y", "z"], []):
             names = changed
@@ -1362,15 +1368,19 @@ def test_spawn_node_does_not_block_parent_and_replays_idempotently(
         names = ["x", "y"]
         sup.engine.resume(parent)
         done = sup.engine.run(parent)
-        assert done.phase == Phase.COMPLETED and done.state is not None
         children = [j for j in sup.list_jobs() if j.parent_job_id == parent]
+        assert sorted(c.title or "" for c in children) == names
+        assert all(c.phase == Phase.QUEUED for c in children)
+        assert [n.kind for n in workflows["batch"].describe().nodes] == ["jobs"]
+        if blocking:
+            assert done.phase == Phase.QUEUED
+            return
+        assert done.phase == Phase.COMPLETED and done.state is not None
         assert {c.title: str(c.job_id) for c in children} == dict(
             zip(names, cast(list[str], done.state["results"]), strict=True)
         )
-        assert len(children) == 2 and all(c.phase == Phase.QUEUED for c in children)
         steps = [e for e in sup.engine.events(parent) if isinstance(e, StepEvent)]
         assert steps[-1].summary == NodeSummary(summary="2 spawned")
-        assert [n.kind for n in workflows["batch"].describe().nodes] == ["jobs"]
     finally:
         sup.stop()
 
