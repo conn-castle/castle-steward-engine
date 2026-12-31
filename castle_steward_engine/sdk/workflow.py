@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from importlib.metadata import EntryPoint, entry_points
-from typing import Any, Final, assert_never
+from typing import Any, Final
 
 from pydantic import BaseModel, JsonValue
 
@@ -137,19 +137,7 @@ class Workflow:
         """Return static graph topology and input JSON schema for this workflow."""
         graph = self.graph
         assert isinstance(graph, GraphPlan)
-        edges: list[tuple[str, str]] = []
-        branches: list[BranchDescription] = []
-        fan_outs: list[FanOutDescription] = []
-        for src, route in graph.routes.items():
-            match route:
-                case DirectRoute(dst=dst):
-                    edges.append((src, dst))
-                case BranchRoute(targets=targets):
-                    branches.append(BranchDescription(src=src, targets=dict(targets)))
-                case FanOutRoute(dst=dst, on_empty=on_empty):
-                    fan_outs.append(FanOutDescription(src=src, dst=dst, on_empty=on_empty))
-                case _:
-                    assert_never(route)
+        routes = graph.routes.items()
         return WorkflowDescription(
             name=self.name,
             entry_node=graph.entry_node,
@@ -161,9 +149,17 @@ class Workflow:
                 )
                 for node in graph.nodes.values()
             ],
-            edges=edges,
-            branches=branches,
-            fan_outs=fan_outs,
+            edges=[(src, route.dst) for src, route in routes if isinstance(route, DirectRoute)],
+            branches=[
+                BranchDescription(src=src, targets=dict(route.targets))
+                for src, route in routes
+                if isinstance(route, BranchRoute)
+            ],
+            fan_outs=[
+                FanOutDescription(src=src, dst=route.dst, on_empty=route.on_empty)
+                for src, route in routes
+                if isinstance(route, FanOutRoute)
+            ],
             input_schema=self.input.model_json_schema(),
         )
 

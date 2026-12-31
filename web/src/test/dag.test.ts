@@ -58,15 +58,12 @@ describe("DAG layout", () => {
     ["__end__", ["prep->work:fanout"]],
     [null, ["prep->work:fanout"]],
   ])("draws the fan-out fallback edge for on_empty=%s", (on_empty, expected) => {
-    const wf: WorkflowDescription = {
-      ...workflowDefaults(),
-      name: "fan",
-      entry_node: "prep",
+    const layout = computeDagLayout({
+      ...workflowDefaults(), name: "fan", entry_node: "prep", edges: [],
       nodes: ["prep", "work", "after"].map((name) => ({ name, kind: "step" })),
-      edges: [],
       fan_outs: [{ src: "prep", dst: "work", on_empty }],
-    };
-    expect(computeDagLayout(wf, makeJob("j1", null), [], null)!.edges.map((e) => e.key)).toEqual(expected);
+    }, makeJob("j1", null), [], null);
+    expect(layout!.edges.map((e) => e.key)).toEqual(expected);
   });
 
   it("marks failed and cancelled DAG turns accurately even with checkpointed next_nodes", () => {

@@ -6,17 +6,7 @@ import operator
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import (
-    Annotated,
-    Any,
-    ClassVar,
-    Final,
-    Literal,
-    Self,
-    TypeVar,
-    assert_never,
-    overload,
-)
+from typing import Annotated, Any, ClassVar, Final, Literal, Self, TypeVar, overload
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
@@ -93,7 +83,6 @@ class WorkflowDescription(BaseModel):
 @dataclass(frozen=True)
 class StepNode:
     kind: ClassVar[NodeKind] = "step"
-
     name: str
     fn: Callable[[Any, JobInfo], Mapping[str, Any]]
     summary: Callable[[Any, dict[str, Any]], NodeSummary | None] | None = None
@@ -103,7 +92,6 @@ class StepNode:
 @dataclass(frozen=True)
 class AgentNode:
     kind: ClassVar[NodeKind] = "agent"
-
     name: str
     role: Role
     expects: type[BaseModel]
@@ -118,7 +106,6 @@ class AgentNode:
 @dataclass(frozen=True)
 class WaitNode:
     kind: ClassVar[NodeKind] = "wait"
-
     name: str
     ask: Callable[[Any], Wait]
     then: Callable[[Any, Any], Mapping[str, Any]]
@@ -127,7 +114,6 @@ class WaitNode:
 @dataclass(frozen=True)
 class JobsNode:
     kind: ClassVar[NodeKind] = "jobs"
-
     name: str
     ask: Callable[[Any], Sequence[ChildJob]]
     then: Callable[[Any, Sequence[ChildResult]], Mapping[str, Any]]
@@ -137,7 +123,6 @@ class JobsNode:
 @dataclass(frozen=True)
 class SpawnNode:
     kind: ClassVar[NodeKind] = "jobs"
-
     name: str
     ask: Callable[[Any], Sequence[ChildJob]]
     then: Callable[[Any, Sequence[UUID]], Mapping[str, Any]] | None = None
@@ -150,22 +135,22 @@ GraphNode = StepNode | AgentNode | WaitNode | JobsNode | SpawnNode
 @dataclass(frozen=True)
 class DirectRoute:
     kind: ClassVar[str] = "edge"
-
     dst: str
 
 
 @dataclass(frozen=True)
 class BranchRoute:
     kind: ClassVar[str] = "branch"
-
     route: Callable[[Any], str]
     targets: Mapping[str, str]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "targets", MappingProxyType(dict(self.targets)))
 
 
 @dataclass(frozen=True)
 class FanOutRoute:
     kind: ClassVar[str] = "fan_out"
-
     dst: str
     item_type: type[BaseModel]
     items: Callable[[Any], Sequence[Any]]
@@ -173,109 +158,6 @@ class FanOutRoute:
 
 
 Route = DirectRoute | BranchRoute | FanOutRoute
-
-
-@dataclass(frozen=True)
-class GraphPlan:
-    """Validated, read-only graph with one outgoing route per source node.
-
-    Create it with `Graph.freeze()`, which performs the validation.
-    """
-
-    entry_node: str
-    nodes: Mapping[str, GraphNode]
-    routes: Mapping[str, Route]
-
-
-def _validate_roles(nodes: Mapping[str, GraphNode]) -> None:
-    roles: dict[str, Role] = {}
-    for node in nodes.values():
-        if not isinstance(node, AgentNode):
-            continue
-        if roles.setdefault(node.role.name, node.role) != node.role:
-            raise ValueError(f"Inconsistent Role {node.role.name!r} on node {node.name!r}")
-        if node.check is None:
-            if node.expects not in node.role.tools.values():
-                raise ValueError(
-                    f"Node {node.name!r} expects {node.expects.__name__}, "
-                    f"not in role {node.role.name!r}"
-                )
-        else:
-            if node.check not in node.role.checks:
-                raise ValueError(
-                    f"Node {node.name!r} references check {node.check!r}, "
-                    f"not in role {node.role.name!r}"
-                )
-            if not (isinstance(node.expects, type) and issubclass(node.expects, BaseModel)):
-                raise TypeError(
-                    f"Node {node.name!r} expects must be a BaseModel subclass, got {node.expects!r}"
-                )
-
-
-def _state_targets(route: Route) -> tuple[str, ...]:
-    """Return the targets that receive workflow state, not a fan-out item."""
-    match route:
-        case DirectRoute(dst=dst):
-            return (dst,)
-        case BranchRoute(targets=targets):
-            return tuple(targets.values())
-        case FanOutRoute(on_empty=on_empty):
-            return () if on_empty is None else (on_empty,)
-        case _:
-            assert_never(route)
-
-
-def _validate_targets(nodes: Mapping[str, GraphNode], routes: Mapping[str, Route]) -> None:
-    for src, route in routes.items():
-        if isinstance(route, BranchRoute) and not route.targets:
-            raise ValueError(f"Branch on {src!r} has no targets")
-        if isinstance(route, FanOutRoute) and route.dst not in nodes:
-            raise ValueError(f"Fan-out target {route.dst!r} is not a registered node")
-        for dst in _state_targets(route):
-            if dst != END and dst not in nodes:
-                label = "Fan-out on_empty" if isinstance(route, FanOutRoute) else route.kind
-                raise ValueError(f"{label} target {dst!r} is not a registered node or END")
-
-
-def _validate_fan_outs(
-    entry: str, nodes: Mapping[str, GraphNode], routes: Mapping[str, Route]
-) -> None:
-    state_targets = {dst for route in routes.values() for dst in _state_targets(route)}
-    item_types: dict[str, type[BaseModel]] = {}
-    for route in routes.values():
-        if not isinstance(route, FanOutRoute):
-            continue
-        dst, target = route.dst, nodes[route.dst]
-        if isinstance(target, StepNode) and target.serialize_by is not None:
-            raise ValueError(f"Serialized step {dst!r} cannot be a fan-out target")
-        if isinstance(target, (JobsNode, SpawnNode)):
-            raise ValueError(f"Jobs node {dst!r} cannot be a fan-out target")
-        if item_types.setdefault(dst, route.item_type) is not route.item_type:
-            raise ValueError(f"Conflicting fan_out item_type for {dst!r}")
-        if isinstance(routes.get(dst), BranchRoute):
-            raise ValueError(f"Cannot branch directly off fan-out target {dst!r}")
-        if dst == entry:
-            raise ValueError(f"Fan-out target {dst!r} cannot also be the entry node")
-        if dst in state_targets:
-            raise ValueError(f"Fan-out target {dst!r} cannot be targeted by an edge or branch")
-
-
-def _validate_reachability(
-    entry: str, nodes: Mapping[str, GraphNode], routes: Mapping[str, Route]
-) -> None:
-    if dead_ends := sorted(set(nodes) - set(routes)):
-        raise ValueError(f"Nodes have no outgoing route: {', '.join(dead_ends)}")
-    reachable = {END}
-    stack = [entry]
-    while stack:
-        if (curr := stack.pop()) not in reachable:
-            reachable.add(curr)
-            route = routes[curr]
-            stack.extend(_state_targets(route))
-            if isinstance(route, FanOutRoute):
-                stack.append(route.dst)
-    if unreachable := sorted(set(nodes) - reachable):
-        raise ValueError(f"Nodes unreachable from {entry!r}: {', '.join(unreachable)}")
 
 
 class Graph[S: BaseModel]:
@@ -418,8 +300,7 @@ class Graph[S: BaseModel]:
         return self
 
     def branch(self, src: str, route: Callable[[S], str], targets: dict[str, str]) -> Self:
-        frozen_targets = MappingProxyType(dict(targets))
-        self._routes.append((src, BranchRoute(route=route, targets=frozen_targets)))
+        self._routes.append((src, BranchRoute(route=route, targets=targets)))
         return self
 
     def fan_out[ItemT: BaseModel](
@@ -435,28 +316,127 @@ class Graph[S: BaseModel]:
         self._routes.append((src, route))
         return self
 
+    def validate(self) -> None:
+        """Validate entry point, roles, expectations, routing invariants, and reachability."""
+        self.freeze()
+
     def freeze(self) -> GraphPlan:
-        """Validate the graph and return a read-only copy that later builder calls cannot change."""
-        nodes, entry = dict(self.nodes), self.entry_node
-        if not entry or entry not in nodes:
-            raise ValueError(f"Entry node {entry!r} is missing from graph")
-        _validate_roles(nodes)
+        """Validate and snapshot this builder for a workflow."""
+        if self.entry_node is None:
+            raise ValueError("Graph has no entry node")
         routes: dict[str, Route] = {}
         for src, route in self._routes:
-            if src not in nodes:
-                raise ValueError(f"{route.kind} source {src!r} is not a registered node")
             if prev := routes.get(src):
                 raise ValueError(
                     f"Node {src!r} has multiple outgoing routes ({prev.kind} and {route.kind})"
                 )
             routes[src] = route
-        _validate_targets(nodes, routes)
-        _validate_fan_outs(entry, nodes, routes)
-        _validate_reachability(entry, nodes, routes)
-        return GraphPlan(
-            entry_node=entry, nodes=MappingProxyType(nodes), routes=MappingProxyType(routes)
-        )
+        return GraphPlan(self.entry_node, self.nodes, routes)
 
-    def validate(self) -> None:
-        """Validate entry point, roles, expectations, routing invariants, and reachability."""
-        self.freeze()
+
+@dataclass(frozen=True)
+class GraphPlan:
+    """Validated, read-only graph with one outgoing route per source node."""
+
+    entry_node: str
+    nodes: Mapping[str, GraphNode]
+    routes: Mapping[str, Route]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "nodes", MappingProxyType(dict(self.nodes)))
+        object.__setattr__(self, "routes", MappingProxyType(dict(self.routes)))
+        if self.entry_node not in self.nodes:
+            raise ValueError(f"Entry node {self.entry_node!r} is missing from graph")
+        self._validate_roles()
+        adjacency = self._validate_routes()
+        self._validate_reachability(adjacency)
+
+    def _validate_roles(self) -> None:
+        roles: dict[str, Role] = {}
+        for node in self.nodes.values():
+            if not isinstance(node, AgentNode):
+                continue
+            if roles.setdefault(node.role.name, node.role) != node.role:
+                raise ValueError(f"Inconsistent Role {node.role.name!r} on node {node.name!r}")
+            if node.check is None:
+                if node.expects not in node.role.tools.values():
+                    raise ValueError(
+                        f"Node {node.name!r} expects {node.expects.__name__}, "
+                        f"not in role {node.role.name!r}"
+                    )
+            else:
+                if node.check not in node.role.checks:
+                    raise ValueError(
+                        f"Node {node.name!r} references check {node.check!r}, "
+                        f"not in role {node.role.name!r}"
+                    )
+                if not (isinstance(node.expects, type) and issubclass(node.expects, BaseModel)):
+                    raise TypeError(
+                        f"Node {node.name!r} expects must be a BaseModel subclass, "
+                        f"got {node.expects!r}"
+                    )
+
+    def _validate_fan_outs(self) -> set[str]:
+        nodes, entry = self.nodes, self.entry_node
+        fan_out_types: dict[str, type[BaseModel]] = {}
+        for fo in self.routes.values():
+            if not isinstance(fo, FanOutRoute):
+                continue
+            if fo.dst not in nodes:
+                raise ValueError(f"Fan-out target {fo.dst!r} is not a registered node")
+            target = nodes[fo.dst]
+            if isinstance(target, StepNode) and target.serialize_by is not None:
+                raise ValueError(f"Serialized step {fo.dst!r} cannot be a fan-out target")
+            if isinstance(target, (JobsNode, SpawnNode)):
+                raise ValueError(f"Jobs node {fo.dst!r} cannot be a fan-out target")
+            if fan_out_types.setdefault(fo.dst, fo.item_type) is not fo.item_type:
+                raise ValueError(f"Conflicting fan_out item_type for {fo.dst!r}")
+
+        if entry in fan_out_types:
+            raise ValueError(f"Fan-out target {entry!r} cannot also be the entry node")
+        return set(fan_out_types)
+
+    def _validate_routes(self) -> dict[str, set[str]]:
+        nodes = self.nodes
+        adjacency: dict[str, set[str]] = {name: set() for name in nodes}
+        fan_out_targets = self._validate_fan_outs()
+        for src, route in self.routes.items():
+            kind = route.kind
+            if src not in nodes:
+                raise ValueError(f"{kind} source {src!r} is not a registered node")
+            if isinstance(route, BranchRoute):
+                if src in fan_out_targets:
+                    raise ValueError(f"Cannot branch directly off fan-out target {src!r}")
+                targets = tuple(route.targets.values())
+                if not targets:
+                    raise ValueError(f"Branch on {src!r} has no targets")
+            elif isinstance(route, FanOutRoute):
+                adjacency[src].add(route.dst)
+                kind = "Fan-out on_empty"
+                targets = () if route.on_empty is None else (route.on_empty,)
+            else:
+                targets = (route.dst,)
+            for dst in targets:
+                if dst != END:
+                    if dst not in nodes:
+                        raise ValueError(f"{kind} target {dst!r} is not a registered node or END")
+                    if dst in fan_out_targets:
+                        raise ValueError(
+                            f"Fan-out target {dst!r} cannot be targeted by an edge or branch"
+                        )
+                    adjacency[src].add(dst)
+        return adjacency
+
+    def _validate_reachability(self, adjacency: dict[str, set[str]]) -> None:
+        nodes, entry = self.nodes, self.entry_node
+        if dead_ends := sorted(nodes.keys() - self.routes.keys()):
+            raise ValueError(f"Nodes have no outgoing route: {', '.join(dead_ends)}")
+
+        reachable: set[str] = set()
+        stack = [entry]
+        while stack:
+            if (curr := stack.pop()) not in reachable:
+                reachable.add(curr)
+                stack.extend(adjacency[curr])
+        if unreachable := sorted(set(nodes) - reachable):
+            raise ValueError(f"Nodes unreachable from {entry!r}: {', '.join(unreachable)}")

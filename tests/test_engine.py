@@ -1922,13 +1922,14 @@ def test_fan_out_on_empty_routes_to_fallback_and_persists_evaluations(tmp_path: 
     )
     described = wf.describe()
     assert [f.on_empty for f in described.fan_outs] == ["after"]
-    # Changing the builder after registration must not reach the workflow, a copy, or a run.
     g.agent(
         "late", role=WORKER, expects=WorkResult, ask=lambda _s: Turn("w", "p"), then=lambda *_: {}
     )
-    g.entry("late").edge("late", "prep").edge("prep", END)
-    for workflow in (wf, replace(wf)):
-        assert workflow.describe() == described and workflow.roles == {}
+    g.entry("late").edge("late", "prep")
+    copy = replace(wf)
+    assert copy.graph is wf.graph
+    assert copy.describe() == wf.describe() == described
+    assert copy.roles == wf.roles == {}
     with _job(tmp_path / "s1", wf, inputs={"items": []}) as (eng, jid, _):
         st = eng.run(jid)
         assert st.phase == "completed" and st.state is not None
