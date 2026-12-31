@@ -303,14 +303,9 @@ def test_worktree_retry_checks_registration(
 @pytest.mark.parametrize("change", ["branch", "clone", "unclaimed"])
 def test_detached_worktree_keeps_unowned_checkout(tmp_path: Path, change: str) -> None:
     repo, origin = _init_repo_with_origin(tmp_path)
-    target = Mock()
+    target, jid = Mock(), uuid4()
     refresh = partial(
-        worktree.refresh_detached_worktree,
-        repo,
-        None,
-        job_id=uuid4(),
-        target=target,
-        check_stop=lambda: None,
+        worktree.refresh_detached_worktree, repo, None, job_id=jid, target=target, check_stop=Mock()
     )
     path, _ = refresh()
     target.claim.assert_called_once_with(path)
@@ -340,13 +335,8 @@ def test_worktree_collisions_branch_validation_and_lock_release(
 
     repo, origin = _init_repo_with_origin(tmp_path, "col")
 
-    def _noop(*_a: Any) -> None:
-        return None
-
     create_wt = partial(
-        worktree.create_linked_worktree,
-        target=Mock(claim=_noop, claimed=_noop),
-        check_stop=_noop,
+        worktree.create_linked_worktree, target=Mock(claimed=lambda: None), check_stop=Mock()
     )
     for bad in ("-dev", " dev", "dev\n", "a..b", "a.lock", "a//b", "HEAD", "a\0b"):
         with pytest.raises(ValidationError, match="base_branch"):

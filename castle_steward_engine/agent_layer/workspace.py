@@ -111,7 +111,7 @@ class QuotaWarnings:
     def emit(
         self,
         snapshot: QuotaSnapshot,
-        control: ExecutionControl,
+        job: ExecutionControl,
         workdir: Path | None,
         history: Iterable[JobWarningEvent],
     ) -> None:
@@ -139,7 +139,7 @@ class QuotaWarnings:
                         if status in SIGN_IN_STATUSES
                         else ""
                     )
-                    control.warn(
+                    job.warn(
                         code="quota_unavailable",
                         message=f"{agent} quota {status}{reason_suffix}{hint}",
                         provider=agent,
@@ -150,7 +150,7 @@ class QuotaWarnings:
                         },
                     )
                 elif state[0] == "blocked":
-                    control.warn(
+                    job.warn(
                         code="quota_blocked",
                         message=(
                             f"{agent} subscription quota reports blocked "

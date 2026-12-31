@@ -44,6 +44,8 @@ def test_engine_import_boundaries() -> None:
         for level, mod in _imports(path):
             assert level <= 1, f"{path} has escaping relative import level={level}"
             assert not mod.startswith("castle_steward_coding"), f"{path} imports {mod}"
+            if path == ENGINE_DIR / "engine.py":
+                assert mod != "castle_steward_engine.nodes"
             if path.is_relative_to(ENGINE_DIR) and path not in exempt:
                 assert level == 0, f"{path} must not use relative imports"
                 assert mod.removesuffix(".__init__") not in facades, (path, mod)
@@ -79,6 +81,7 @@ def test_sdk_imports_only_stdlib_pydantic_and_earlier_layers() -> None:
         sdk_dir / "__init__.py",
     ]
     assert set(sdk_dir.rglob("*.py")) == set(layers)
+    assert "JobInfo" not in (sdk_dir / "retry.py").read_text(encoding="utf-8")
 
     external = (STDLIB | {"pydantic"}) - {"sqlite3", "subprocess"}
     earlier: set[str] = set()
@@ -87,12 +90,6 @@ def test_sdk_imports_only_stdlib_pydantic_and_earlier_layers() -> None:
             assert level == 0, f"{path} must not use relative imports (level={level}, {mod!r})"
             assert mod in earlier or mod.partition(".")[0] in external, (path, mod)
         earlier.add(".".join(path.relative_to(ROOT).with_suffix("").parts))
-
-
-def test_retry_and_engine_do_not_depend_on_job_runtime() -> None:
-    assert "JobInfo" not in (ENGINE_DIR / "sdk" / "retry.py").read_text(encoding="utf-8")
-    modules = {mod for _level, mod in _imports(ENGINE_DIR / "engine.py")}
-    assert "castle_steward_engine.nodes" not in modules
 
 
 @pytest.mark.parametrize(

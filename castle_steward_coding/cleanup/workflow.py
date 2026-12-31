@@ -61,11 +61,7 @@ def _step_start_wave(state: CleanupState, job: JobInfo) -> CleanupStateUpdate:
     checkout = state.input.checkout
     config = state.setup.config if state.setup else _validate_start(state, job)
     workdir, base_sha = worktree.refresh_detached_worktree(
-        checkout,
-        state.base_branch,
-        job_id=job.job_id,
-        target=job.target,
-        check_stop=job.check_stop,
+        checkout, state.base_branch, job_id=job.job_id, target=job.target, check_stop=job.check_stop
     )
     job.agent_layer.sync(workdir)
     update: CleanupStateUpdate = {
