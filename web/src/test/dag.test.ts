@@ -53,6 +53,22 @@ describe("DAG layout", () => {
     expect(timeline[0].kind === "step-group" && timeline[0].steps).toHaveLength(2);
   });
 
+  it.each([
+    ["after", ["prep->work:fanout", "prep->after:branch"]],
+    ["__end__", ["prep->work:fanout"]],
+    [null, ["prep->work:fanout"]],
+  ])("draws the fan-out fallback edge for on_empty=%s", (on_empty, expected) => {
+    const wf: WorkflowDescription = {
+      ...workflowDefaults(),
+      name: "fan",
+      entry_node: "prep",
+      nodes: ["prep", "work", "after"].map((name) => ({ name, kind: "step" })),
+      edges: [],
+      fan_outs: [{ src: "prep", dst: "work", on_empty }],
+    };
+    expect(computeDagLayout(wf, makeJob("j1", null), [], null)!.edges.map((e) => e.key)).toEqual(expected);
+  });
+
   it("marks failed and cancelled DAG turns accurately even with checkpointed next_nodes", () => {
     const wf: WorkflowDescription = {
       ...workflowDefaults(),

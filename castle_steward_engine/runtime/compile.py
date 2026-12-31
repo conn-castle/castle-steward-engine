@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from functools import partial
-from typing import Annotated, Any, cast
+from typing import Annotated, Any, assert_never, cast
 
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.errors import GraphDrained, GraphInterrupt
@@ -24,9 +24,11 @@ from castle_steward_engine.sdk.events import StepEvent
 from castle_steward_engine.sdk.graph import (
     END,
     AgentNode,
-    BranchEdge,
-    FanOutEdge,
+    BranchRoute,
+    DirectRoute,
+    FanOutRoute,
     GraphNode,
+    GraphPlan,
     StepNode,
     WaitNode,
 )
@@ -208,14 +210,14 @@ def make_node_runner(
     return _run
 
 
-def _make_branch_router(branch: BranchEdge) -> Callable[[Any], str]:
+def _make_branch_router(src: str, branch: BranchRoute) -> Callable[[Any], str]:
     # Engine owns the concrete workflow.state schema; avoid exposing branch.route's annotations.
     def _route(state: Any) -> str:
         route_key = branch.route(state)
         if route_key not in branch.targets:
             valid = ", ".join(sorted(branch.targets))
             raise EngineError(
-                f"Branch on {branch.src!r} returned unknown route key {route_key!r} "
+                f"Branch on {src!r} returned unknown route key {route_key!r} "
                 f"(valid targets: {valid})"
             )
         return route_key
@@ -223,13 +225,13 @@ def _make_branch_router(branch: BranchEdge) -> Callable[[Any], str]:
     return _route
 
 
-def _make_fan_out_router(fan_out: FanOutEdge) -> Callable[[Any], list[Send] | str]:
+def _make_fan_out_router(src: str, fan_out: FanOutRoute) -> Callable[[Any], list[Send] | str]:
     def _route(state: Any) -> list[Send] | str:
         items = list(fan_out.items(state))
         if not items:
             if fan_out.on_empty is not None:
                 return LANGGRAPH_END if fan_out.on_empty == END else fan_out.on_empty
-            raise EngineError(f"Fan-out from {fan_out.src!r} to {fan_out.dst!r} produced no items")
+            raise EngineError(f"Fan-out from {src!r} to {fan_out.dst!r} produced no items")
         return [Send(fan_out.dst, item) for item in items]
 
     return _route
@@ -239,10 +241,15 @@ def build_state_graph(
     workflow: Workflow, checkpointer: SqliteSaver
 ) -> CompiledStateGraph[Any, RunContext, Any, Any]:
     graph = workflow.graph
+    assert isinstance(graph, GraphPlan)
     builder: StateGraph[Any, RunContext, Any, Any] = StateGraph(
         workflow.state, context_schema=RunContext
     )
-    fan_out_inputs = {fan_out.dst: fan_out.item_type for fan_out in graph.fan_outs}
+    fan_out_inputs = {
+        route.dst: route.item_type
+        for route in graph.routes.values()
+        if isinstance(route, FanOutRoute)
+    }
     validators = build_field_validators(workflow.state)
 
     for node in graph.nodes.values():
@@ -253,23 +260,26 @@ def build_state_graph(
         else:
             builder.add_node(node.name, cast(Any, runner))
 
-    assert graph.entry_node is not None
     builder.add_edge(START, graph.entry_node)
 
-    for source_node, target_node in graph.edges:
-        builder.add_edge(source_node, LANGGRAPH_END if target_node == END else target_node)
-
-    for branch in graph.branches:
-        path_map = {
-            key: (LANGGRAPH_END if target == END else target)
-            for key, target in branch.targets.items()
-        }
-        builder.add_conditional_edges(branch.src, _make_branch_router(branch), cast(Any, path_map))
-
-    for fan_out in graph.fan_outs:
-        targets = [fan_out.dst]
-        if fan_out.on_empty is not None:
-            targets.append(LANGGRAPH_END if fan_out.on_empty == END else fan_out.on_empty)
-        builder.add_conditional_edges(fan_out.src, _make_fan_out_router(fan_out), targets)
+    for src, route in graph.routes.items():
+        match route:
+            case DirectRoute(dst=dst):
+                builder.add_edge(src, LANGGRAPH_END if dst == END else dst)
+            case BranchRoute():
+                path_map = {
+                    key: (LANGGRAPH_END if target == END else target)
+                    for key, target in route.targets.items()
+                }
+                builder.add_conditional_edges(
+                    src, _make_branch_router(src, route), cast(Any, path_map)
+                )
+            case FanOutRoute():
+                targets = [route.dst]
+                if route.on_empty is not None:
+                    targets.append(LANGGRAPH_END if route.on_empty == END else route.on_empty)
+                builder.add_conditional_edges(src, _make_fan_out_router(src, route), targets)
+            case _:
+                assert_never(route)
 
     return builder.compile(checkpointer=checkpointer)

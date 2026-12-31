@@ -74,7 +74,10 @@ function collectEdges(workflow: WorkflowDescription): DagEdgeRaw[] {
     edges.push({ src, dst, kind });
   };
   for (const [src, dst] of workflow.edges || []) add(src, dst, "edge");
-  for (const fo of workflow.fan_outs || []) add(fo.src, fo.dst, "fanout");
+  for (const fo of workflow.fan_outs || []) {
+    add(fo.src, fo.dst, "fanout");
+    if (fo.on_empty) add(fo.src, fo.on_empty, "branch");
+  }
   for (const br of workflow.branches || []) {
     for (const dst of Object.values(br.targets || {})) add(br.src, dst, "branch");
   }
