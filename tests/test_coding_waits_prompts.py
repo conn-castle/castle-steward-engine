@@ -35,6 +35,11 @@ from castle_steward_coding import (
 from castle_steward_coding import waits as coding_waits
 from castle_steward_coding.cleanup import CLEANUP_WORKFLOW
 from castle_steward_coding.github import BaseUpdate, MergeResult, PrCheck, pr_readiness
+from castle_steward_coding.history import (
+    AnsweredQuestion,
+    answered_agent_questions,
+    failed_agents_since_resume,
+)
 from castle_steward_coding.models import (
     CodeReview,
     CodeReviewItem,
@@ -72,12 +77,15 @@ from castle_steward_coding.tools import (
     ReviewResponseSubmission,
 )
 from castle_steward_coding.workflows import coding_diff
-from castle_steward_engine import Supervisor
+from castle_steward_engine import Engine, Supervisor
 from castle_steward_engine.mcp_server import SessionToolHost
 from castle_steward_engine.review_bridge import ReviewBridge
-from castle_steward_engine.sdk import waits
-from castle_steward_engine.sdk.job import AnsweredQuestion
+from castle_steward_engine.sdk import events, waits
+from castle_steward_engine.sdk.graph import END, Graph
+from castle_steward_engine.sdk.job import JobInfo
 from castle_steward_engine.sdk.providers import AgentSpec
+from castle_steward_engine.sdk.workflow import Workflow
+from castle_steward_engine.store import SessionRecord
 from tests.coding_fakes import (
     gh_pr_state,
     install_fake_gh,
@@ -86,6 +94,7 @@ from tests.coding_fakes import (
     manual_setup_payload,
     pr_resp,
 )
+from tests.conftest import DemoInput, DemoState
 from tests.conftest import commit as _commit
 from tests.conftest import git as _git
 from tests.conftest import init_repo as _init_repo
@@ -395,6 +404,66 @@ def test_merge_prompts_isolate_retry_instructions(tmp_path: Path) -> None:
     )
     st_appr = st_n.model_copy(update={"pr": PullRequest(number=5, attempts=(att_appr,))})
     assert "gate_response" not in resolve_pr_feedback_prompt(st_appr)
+
+
+def test_history_matches_recorded_waits_and_failed_turns(tmp_path: Path) -> None:
+    seen: list[Any] = []
+
+    def read(_state: DemoState, job: JobInfo) -> dict[str, Any]:
+        seen.extend((answered_agent_questions(job), failed_agents_since_resume(job, "review_code")))
+        seen.extend((job.events(), job.events("job_resumed")))
+        return {}
+
+    graph = Graph[DemoState]().step("read", read).entry("read").edge("read", END)
+    question = waits.QuestionsWait(questions=(waits.Question(prompt="Keep?"),))
+    review = waits.CodeReviewWait(question="OK?", diff=waits.PatchFile(path=tmp_path / "p"))
+    workflows = {"demo": Workflow("demo", DemoInput, DemoState, graph)}
+    with Engine(state_dir=tmp_path, workflows=workflows) as eng:
+        jid, store = eng.start("demo", {}).job_id, eng.store
+        session = SessionRecord.model_construct(session_name="s", agent_json='{"agent": "codex"}')
+        # "again" is withdrawn and reopened last. Replies arrive in a different order.
+        for name in ("again", "first", "unanswered", "review", "wait_node", "second", "again"):
+            store.delete_unanswered_wait(jid, name)
+            store.record_wait(
+                job_id=jid,
+                wait_id=name,
+                node=name,
+                task_id=name,
+                ordinal=0,
+                wait=review if name == "review" else question,
+                agent_session=None if name == "wait_node" else session,
+            )
+        answer = waits.QuestionsReply(answers=(waits.Answer(text="yes"),))
+        for name in ("again", "second", "wait_node", "first"):
+            store.record_reply(jid, name, answer)
+        store.record_reply(jid, "review", waits.CodeReviewReply(approved=True))
+
+        turn = {"session_name": "s", "turn_key": "t:0", "turn_index": 0, "attempt": 1}
+        for node, agent, outcome in (
+            ("review_code", "claude", "failed"),
+            ("", "", "job_resumed"),
+            ("review_code", "codex", "failed"),
+            ("review_code", "muse", "cancelled"),
+            ("review_code", "claude", "submission"),
+            ("implement", "antigravity", "failed"),
+        ):
+            if not node:
+                store.append_event(jid, events.JobEvent, type=outcome)
+                continue
+            status = "completed" if outcome == "submission" else outcome
+            turn |= {"node": node, "agent": {"agent": agent}, "status": status, "outcome": outcome}
+            store.append_event(jid, events.TurnCompletedEvent, **turn)
+
+        assert eng.run(jid).phase == "completed"
+        answered, failed, everything, resumed = seen
+        rows = [r for r in store.list_waits(jid) if r.node in ("first", "second", "again")]
+        assert [r.node for r in rows] == ["first", "second", "again"]
+        assert answered == tuple(
+            AnsweredQuestion(node=row.node, wait=question, reply=answer) for row in rows
+        )
+        assert failed == {"codex", "muse"}
+        assert everything == tuple(eng.events(jid))[: len(everything)]
+        assert [e.type for e in resumed] == ["job_resumed"]
 
 
 def test_input_model_and_mcp_submission_constraints(tmp_path: Path) -> None:

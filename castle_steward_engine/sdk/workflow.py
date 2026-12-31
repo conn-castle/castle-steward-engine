@@ -17,6 +17,7 @@ from castle_steward_engine.sdk.graph import (
     Graph,
     JobsNode,
     NodeDescription,
+    SpawnNode,
     StepNode,
     WaitNode,
     WorkflowDescription,
@@ -138,7 +139,7 @@ class Workflow:
                 nodes.append(NodeDescription(name=node.name, kind="step"))
             elif isinstance(node, WaitNode):
                 nodes.append(NodeDescription(name=node.name, kind="wait"))
-            elif isinstance(node, JobsNode):
+            elif isinstance(node, (JobsNode, SpawnNode)):
                 nodes.append(NodeDescription(name=node.name, kind="jobs"))
             else:
                 nodes.append(NodeDescription(name=node.name, kind="agent", role=node.role.name))

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Self
+from uuid import UUID
 
 from pydantic import BaseModel, ValidationInfo, model_validator
 
@@ -125,11 +127,11 @@ def on_submission(_state: ShipStateBase, submission: PostMergeTriageSubmission) 
     }
 
 
-def step_spawn_jobs(state: ShipStateBase, job: JobInfo) -> ShipStateUpdate:
-    """Launch independent follow-up jobs in fresh worktrees."""
+def ask_follow_up_jobs(state: ShipStateBase) -> list[ChildJob]:
+    """Build independent follow-up jobs that run in fresh worktrees."""
     record = state.post_merge_triage
     if record is None or not record.follow_up_jobs:
-        return {}
+        return []
     pr = state.require_pr()
     readiness = state.require_readiness()
     checkout = worktree.follow_up_checkout(state.input.checkout)
@@ -140,19 +142,16 @@ def step_spawn_jobs(state: ShipStateBase, job: JobInfo) -> ShipStateUpdate:
         "orchestrator": state.input.orchestrator,
         "base_branch": readiness.base_branch,
     }
-    job.start_jobs(
-        [
-            ChildJob(
-                workflow="code-and-ship",
-                input={
-                    **base_input,
-                    "task": f"{item.title}\n\nFollow-up from merged {pr_ref}:\n\n{item.task}",
-                },
-            )
-            for item in record.follow_up_jobs
-        ]
-    )
-    return {}
+    return [
+        ChildJob(
+            workflow="code-and-ship",
+            input={
+                **base_input,
+                "task": f"{item.title}\n\nFollow-up from merged {pr_ref}:\n\n{item.task}",
+            },
+        )
+        for item in record.follow_up_jobs
+    ]
 
 
 def summarize_prepare(state: ShipStateBase, update: dict[str, Any]) -> NodeSummary | None:
@@ -167,7 +166,7 @@ def summarize_triage(_state: ShipStateBase, result: PostMergeTriageSubmission) -
     return NodeSummary(summary=headline, body=result.summary)
 
 
-def summarize_spawned(state: ShipStateBase, _update: dict[str, Any]) -> NodeSummary | None:
+def summarize_spawned(state: ShipStateBase, _job_ids: Sequence[UUID]) -> NodeSummary | None:
     jobs = state.post_merge_triage.follow_up_jobs if state.post_merge_triage else ()
     if not jobs:
         return None

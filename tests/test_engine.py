@@ -28,6 +28,7 @@ from pydantic import (
     model_validator,
 )
 
+from castle_steward_coding.history import answered_agent_questions
 from castle_steward_engine import (
     AgentLayerError,
     Engine,
@@ -1745,11 +1746,12 @@ def test_other_version_job_ownership_gate_summary_and_tolerant_reply(tmp_path: P
             v2.read_checkpoint_state(jid)
         with pytest.raises(ValidationError):
             v2.reply(jid, wait_id, {"answers": [{"text": "ok"}], "extra_field": 1})
-        v2.store.record_reply(
-            jid,
-            wait_id,
-            '{"type":"questions","answers":[{"text":"go","future_a":1}],"future":1}',
-        )
+        v2.reply(jid, wait_id, {"answers": [{"text": "go"}]})
+        with v2.store.db_engine.begin() as conn:
+            conn.exec_driver_sql(
+                "UPDATE waits SET reply_json = ?",
+                ('{"type":"questions","answers":[{"text":"go","future_a":1}],"future":1}',),
+            )
         assert v2.inspect(jid).phase == "queued"
 
     with Engine(state_dir=st_dir, workflows=wfs, create=False, installed_version="1.0.0") as v1:
@@ -2060,7 +2062,7 @@ def test_wait_gatekeeper_revises_bypasses_code_review_and_isolates_counters(
 
 def test_answered_agent_questions(tmp_path: Path) -> None:
     seen: list[Any] = []
-    wf = _make_workflow(lambda i: seen.append(i.answered_agent_questions()), tmp_path)
+    wf = _make_workflow(lambda i: seen.append(answered_agent_questions(i)), tmp_path)
     page = {"type": "link", "url": "https://x.io", "label": "UI"}
 
     def handler(ctx: FakeTurnContext) -> None:

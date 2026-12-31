@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from castle_steward_coding import git_ops, models, prompts, routing, summaries, tools, worktree
 from castle_steward_coding import waits as coding_waits
+from castle_steward_coding.history import failed_agents_since_resume
 from castle_steward_coding.roles import CODER, REVIEWER
 from castle_steward_coding.state import (
     CodeBaseStateUpdate,
@@ -25,7 +26,7 @@ def _reconcile_reviewers(state: CodeStateBase, job: JobInfo) -> WorkflowStateUpd
     checkout = state.workdir
     quota = job.agent_layer.quota(checkout)
     completed = state.completed_reviewer_profiles(state.revision, rev.head_sha)
-    burned = job.failed_agents_since_resume("review_code")
+    burned = failed_agents_since_resume(job, "review_code")
     cfg = state.require_config()
     try:
         reassigned = routing.reassign_reviewers(

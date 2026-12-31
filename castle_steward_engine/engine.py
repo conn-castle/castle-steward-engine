@@ -38,7 +38,6 @@ from castle_steward_engine.graph_builder import build_state_graph
 from castle_steward_engine.sdk.events import (
     JobEvent,
     JobFailedEvent,
-    ReplyRecordedEvent,
     RunEvent,
     WaitWithdrawnEvent,
     parse_run_event,
@@ -502,10 +501,8 @@ class Engine:
                 f"expected {version!r}, current is {wait_spec.version!r}"
             )
         validated = validate_wait_reply(wait_spec, value)
-        updated = self.store.record_reply(job_id, wait_id, validated.model_dump_json())
-        if not updated:
+        if not self.store.record_reply(job_id, wait_id, validated):
             raise UnknownWaitError(f"Wait {wait_id!r} is no longer pending on job {job_id}")
-        self._emit(job_id, ReplyRecordedEvent, wait_id=wait_id, node=wait_row.node, reply=validated)
 
     def pause(self, job_id: UUID) -> JobStatus:
         """Immediately pause `job_id`, cancelling active turns until termination is confirmed."""

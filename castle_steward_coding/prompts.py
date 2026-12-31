@@ -13,6 +13,7 @@ from jinja2 import Environment, StrictUndefined, Template
 from castle_steward_coding import markdown as md
 from castle_steward_coding import prompt_templates as tpl
 from castle_steward_coding.github import PrComment
+from castle_steward_coding.history import AnsweredQuestion
 from castle_steward_coding.models import (
     CodeReview,
     CodeReviewItem,
@@ -32,7 +33,7 @@ from castle_steward_coding.state import (
     WorkflowState,
 )
 from castle_steward_coding.tools import FindingResponse
-from castle_steward_engine import AnsweredQuestion, Wait, waits
+from castle_steward_engine import Wait, waits
 
 _ENV = Environment(
     undefined=StrictUndefined,
