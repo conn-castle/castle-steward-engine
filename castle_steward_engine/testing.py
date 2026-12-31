@@ -37,12 +37,8 @@ from castle_steward_engine.errors import (
     NoProviderConversationError,
     WaitDetachedError,
 )
-from castle_steward_engine.mcp_server import (
-    ActiveTurn,
-    SessionDir,
-    SessionToolHost,
-    ToolCallResult,
-)
+from castle_steward_engine.mcp_server import SessionToolHost, ToolCallResult
+from castle_steward_engine.runtime.session_files import ActiveTurn, SessionDir
 from castle_steward_engine.sdk.events import TurnUsage
 from castle_steward_engine.sdk.providers import (
     AgentDiscovery,

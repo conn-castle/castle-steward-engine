@@ -29,10 +29,10 @@ from castle_steward_engine import (
     Phase,
     SchemaVersionError,
 )
-from castle_steward_engine.checkpoints import open_checkpointer_conn
 from castle_steward_engine.db import all_metadata
 from castle_steward_engine.devices import DeviceStore
 from castle_steward_engine.errors import InvalidDeviceError
+from castle_steward_engine.runtime.checkpoints import open_checkpointer_conn
 from castle_steward_engine.sdk import waits
 from castle_steward_engine.sdk.events import (
     AgentWaitOpenedEvent,
