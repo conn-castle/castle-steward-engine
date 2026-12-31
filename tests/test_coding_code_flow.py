@@ -218,10 +218,9 @@ def test_review_retry_instructions_expire_before_shipping(
 
     def _on_commit(ctx: FakeTurnContext) -> None:
         if not ctx.active_turn.context["require_new_commit"]:
-            assert "## Retry notes\n\nnote-1" in ctx.prompt
-            assert (
-                "## Final decisions (override conflicting retry notes)\n\nship tweak" in ctx.prompt
-            )
+            assert "- Retry note\n  note-1" in ctx.prompt
+            assert "- Final instructions\n  ship tweak" in ctx.prompt
+            assert ctx.prompt.index("note-1") < ctx.prompt.index("ship tweak")
             assert ctx.active_turn.context["baseline"] == heads[3]
         else:
             assert "note-1" not in ctx.prompt
@@ -1179,8 +1178,12 @@ def test_coding_wait_gatekeeper_reviews_questions_and_html_waits(
             assert not ctx.call_tool(tool, payload).is_error
 
     al = fake_al(gh=gh, commit=ask, submit_wait_review={"approved": True})
-    with coding_job(tmp_path, workflow, base_input(repo), al) as (eng, jid):
-        replies: list[dict[str, Any]] = [{"answers": [{"text": "Compact"}]}, {"approved": True}]
+    job_input = base_input(repo, config=None if cleanup else {"simplify_min_lines": 0})
+    with coding_job(tmp_path, workflow, job_input, al) as (eng, jid):
+        replies: list[dict[str, Any]] = [
+            {"answers": [{"text": "Compact"}]},
+            {"approved": True, "summary": "Drop subtitle."},
+        ]
         for i, reply in enumerate(replies, 1):
             paused = eng.run(jid)
             reviews = [c for c in al.calls if c.expects_tool == "submit_wait_review"]
@@ -1213,6 +1216,16 @@ def test_coding_wait_gatekeeper_reviews_questions_and_html_waits(
         f'"{f}"' not in first for f in ("links", "stats", "meta", "details", "is_escalation")
     )
     assert all(s in second for s in (str(preview), "Check mobile layout", '"page"', '"path"'))
+    waits_tokens = ("Answer: Compact", str(preview), "Drop subtitle.", '"approved": true')
+    rev_prompts = [c.prompt for c in al.calls if c.expects_tool == "submit_code_review"]
+    assert rev_prompts and all(all(t in p for t in waits_tokens) for p in rev_prompts)
+    if not cleanup:
+        (simp,) = [
+            c.prompt
+            for c in al.calls
+            if c.expects_check == "commit" and c.prompt.startswith("Your task is to simplify")
+        ]
+        assert all(t in simp for t in (*waits_tokens, "supersede conflicting"))
 
 
 def test_task_check_requires_stop_summary() -> None:

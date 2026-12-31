@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from castle_steward_coding import git_ops, models, prompts, routing, summaries, tools, worktree
 from castle_steward_coding import waits as coding_waits
-from castle_steward_coding.history import failed_agents_since_resume
+from castle_steward_coding.history import (
+    STUCK_REVIEW_NODE,
+    answered_waits,
+    failed_agents_since_resume,
+)
 from castle_steward_coding.roles import CODER, REVIEWER
 from castle_steward_coding.state import (
     CodeBaseStateUpdate,
@@ -12,9 +16,7 @@ from castle_steward_coding.state import (
     WorkflowStateUpdate,
     replace_latest_revision,
 )
-from castle_steward_engine import END, Graph, JobInfo, Turn, TurnFailedError
-
-STUCK_REVIEW_NODE = "escalate_code_review_stuck"
+from castle_steward_engine import END, Graph, JobInfo, Turn, TurnFailedError, waits
 
 
 def _reconcile_reviewers(state: CodeStateBase, job: JobInfo) -> WorkflowStateUpdate:
@@ -83,17 +85,26 @@ def _reconcile_reviewers(state: CodeStateBase, job: JobInfo) -> WorkflowStateUpd
 
 def _step_dispatch_code_review(
     state: CodeStateBase, job: JobInfo, *, safe_worktree: bool, allow_reviewer_fallback: bool
-) -> WorkflowStateUpdate:
-    update: WorkflowStateUpdate = {}
+) -> CodeBaseStateUpdate:
+    update: CodeBaseStateUpdate = {}
     if safe_worktree:
         branch = worktree.require_safe_worktree(state.workdir, state.base_branch)
         rev = state.require_revision()
         if rev.review_branch is not None and branch != rev.review_branch:
             raise ValueError(f"Worktree is on {branch!r}, expected {rev.review_branch!r}.")
         worktree.require_clean_head(state.workdir, rev.head_sha)
-        update = replace_latest_revision(state, review_branch=branch)
+        update.update(replace_latest_revision(state, review_branch=branch))
     if allow_reviewer_fallback:
         update.update(_reconcile_reviewers(state, job))
+    items = [
+        w
+        for w in answered_waits(job, "human_code_review")
+        if w.node != "human_code_review"
+        or (isinstance(w.reply, waits.CodeReviewReply) and (w.reply.summary or w.reply.comments))
+    ]
+    decisions = prompts.format_human_waits(items)
+    if decisions != state.human_decisions:
+        update["human_decisions"] = decisions
     return update
 
 
@@ -180,6 +191,7 @@ def _code_review_items(state: CodeStateBase) -> list[models.CodeReviewItem]:
             revision=state.revision,
             baseline=rev.base_sha,
             reviewed_head=rev.head_sha,
+            human_decisions=state.human_decisions,
             human_instructions=human_instructions,
             prior_findings=tuple(f for f in open_blocking if f.reviewer == r.profile)
             + (orphaned if r.profile == orphan_owner else ()),

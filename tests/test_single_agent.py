@@ -85,6 +85,7 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
                 t, {"difficulty": "medium", "rationale": "moderate", "branch_name": "feat/add"}
             )
         elif t == "submit_code_review":
+            assert "## Human decisions" not in ctx.prompt
             ctx.call_tool(t, {"summary": "lgtm", "blocking_findings": []})
         elif chk == "commit":
             assert ctx.active_turn.context["safe_worktree"] is False

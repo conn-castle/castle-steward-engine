@@ -13,7 +13,11 @@ from jinja2 import Environment, StrictUndefined, Template
 from castle_steward_coding import markdown as md
 from castle_steward_coding import prompt_templates as tpl
 from castle_steward_coding.github import PrComment
-from castle_steward_coding.history import AnsweredQuestion
+from castle_steward_coding.history import (
+    STUCK_REVIEW_NODE,
+    AnsweredQuestion,
+    AnsweredWait,
+)
 from castle_steward_coding.models import (
     CodeReview,
     CodeReviewItem,
@@ -24,6 +28,7 @@ from castle_steward_coding.models import (
     PrRetrospectiveItem,
     PullRequest,
     RepairCause,
+    ReviewEscalationAction,
 )
 from castle_steward_coding.state import (
     CodeAndShipState,
@@ -83,6 +88,41 @@ def _render_code_reviews(
 
 def _render_pr_comments(items: Sequence[PrComment]) -> str:
     return _render(tpl.PR_COMMENTS, comments=items, indent_body=indent).removesuffix("\n")
+
+
+def format_human_waits(items: Sequence[AnsweredWait]) -> str | None:
+    blocks: list[str] = []
+    for item in items:
+        if isinstance(item.wait, waits.QuestionsWait) and isinstance(
+            item.reply, waits.QuestionsReply
+        ):
+            if item.node == STUCK_REVIEW_NODE:
+                answer = item.reply.answers[0]
+                if answer.text:
+                    retry = answer.choice == ReviewEscalationAction.RETRY
+                    label = "Retry note" if retry else "Final instructions"
+                    blocks.append(f"- {label}\n" + indent(answer.text, "  "))
+                continue
+            for q, a in zip(item.wait.questions, item.reply.answers, strict=True):
+                ctx = "\n\n".join(filter(None, (item.wait.context, q.context)))
+                lines = [f"- [{item.node}] {q.prompt}"]
+                if ctx:
+                    lines.append(indent(f"Context: {ctx}", "  "))
+                lines.append(indent(f"Answer: {waits.format_answer(q, a)}", "  "))
+                blocks.append("\n".join(lines))
+        else:
+            assert isinstance(item.wait, (waits.HtmlReviewWait, waits.CodeReviewWait))
+            assert isinstance(item.reply, (waits.HtmlReviewReply, waits.CodeReviewReply))
+            lines = [f"- [{item.node}] {item.wait.question}"]
+            if item.wait.context:
+                lines.append(indent(f"Context: {item.wait.context}", "  "))
+            target = item.wait.model_dump_json(
+                include={"page", "diff", "alternate_diff"}, exclude_none=True
+            )
+            lines.append(f"  Review target: {target}")
+            lines.append(indent(item.reply.model_dump_json(indent=2, exclude_none=True), "  "))
+            blocks.append("\n".join(lines))
+    return "\n".join(blocks) or None
 
 
 def _human_review_follow_up(state: ShipStateBase) -> tuple[HumanCodeReview, CodeRevision] | None:
@@ -172,14 +212,12 @@ def implement_prompt(state: CodeStateBase) -> str:
 
 
 def simplify_prompt(state: CodeStateBase) -> str:
-    final = state.proceed_with_instructions_escalation()
     return _render(
         tpl.SIMPLIFY,
         baseline=state.diff_base,
         head=state.head,
         task=state.task_text,
-        retry_notes=state.simplify_retry_notes(),
-        final_decisions=final.instructions if final is not None else None,
+        human_decisions=state.human_decisions,
     )
 
 
@@ -189,6 +227,7 @@ def review_code_prompt(item: CodeReviewItem) -> str:
         baseline=item.baseline,
         reviewed_head=item.reviewed_head,
         task=item.task,
+        human_decisions=item.human_decisions,
         prior_findings=item.prior_findings,
         declined_findings=item.declined_findings,
         human_instructions=item.human_instructions,

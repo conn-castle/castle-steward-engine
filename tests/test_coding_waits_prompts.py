@@ -35,7 +35,7 @@ from castle_steward_coding import (
 from castle_steward_coding import waits as coding_waits
 from castle_steward_coding.cleanup import CLEANUP_WORKFLOW
 from castle_steward_coding.github import BaseUpdate, MergeResult, PrCheck, pr_readiness
-from castle_steward_coding.history import AnsweredQuestion
+from castle_steward_coding.history import AnsweredQuestion, AnsweredWait
 from castle_steward_coding.models import (
     CodeReview,
     CodeReviewItem,
@@ -56,6 +56,7 @@ from castle_steward_coding.prompts import (
     address_human_review_prompt,
     address_review_prompt,
     coordinate_prompt,
+    format_human_waits,
     implement_prompt,
     merge_gate_prompt,
     render_merge_gate_context,
@@ -277,6 +278,22 @@ def test_code_prompts_omit_checkout_and_reject_undefined(
         f"# Context\n\n## Original task\n\n{item.task}\n"
     )
     assert "approved" not in rc and str(tmp_path) not in rc
+    decisions = format_human_waits(
+        (
+            AnsweredWait(
+                node="implement",
+                wait=waits.HtmlReviewWait(
+                    question="Check layout",
+                    page=waits.Link.model_validate({"url": "https://x.io", "label": "UI"}),
+                ),
+                reply=waits.HtmlReviewReply(approved=True, summary="Drop subtitle."),
+            ),
+        )
+    )
+    rc_dec = review_code_prompt(item.model_copy(update={"human_decisions": decisions}))
+    simp_dec = simplify_prompt(state.model_copy(update={"human_decisions": decisions}))
+    for text in ("supersede conflicting", "Review target:", "https://x.io", "Drop subtitle."):
+        assert text in rc_dec and text in simp_dec
     assert "aaa" in ship_init and "--base" not in ship_init
     assert "gh pr edit" in ship_pr_prompt(
         state.model_copy(update={"pr": PullRequest.ship(None, number=7, head_sha="aaa")})
