@@ -13,7 +13,11 @@ from jinja2 import Environment, StrictUndefined, Template
 from castle_steward_coding import markdown as md
 from castle_steward_coding import prompt_templates as tpl
 from castle_steward_coding.github import PrComment
-from castle_steward_coding.history import STUCK_REVIEW_NODE, AnsweredWait
+from castle_steward_coding.history import (
+    STUCK_REVIEW_NODE,
+    AnsweredQuestion,
+    AnsweredWait,
+)
 from castle_steward_coding.models import (
     CodeReview,
     CodeReviewItem,
@@ -116,8 +120,6 @@ def format_human_waits(items: Sequence[AnsweredWait]) -> str | None:
                 include={"page", "diff", "alternate_diff"}, exclude_none=True
             )
             lines.append(f"  Review target: {target}")
-            if item.reply.approved:
-                lines.append("  Approval covers only the target reviewed at that time.")
             lines.append(indent(item.reply.model_dump_json(indent=2, exclude_none=True), "  "))
             blocks.append("\n".join(lines))
     return "\n".join(blocks) or None
@@ -145,7 +147,7 @@ def render_merge_gate_context(
     pr: PullRequest,
     *,
     pr_comments: Sequence[PrComment] | None = None,
-    human_waits: Sequence[AnsweredWait] = (),
+    human_questions: Sequence[AnsweredQuestion] = (),
 ) -> str:
     """Render the per-attempt Markdown context artifact read by `merge_gate`."""
     readiness = pr.current.readiness
@@ -161,7 +163,11 @@ def render_merge_gate_context(
         pr_head_sha=readiness.head_sha if readiness else pr.current.head_sha,
         readiness=readiness,
         pr_decisions=[d for d in state.pr_decisions if d.action is not PrDecisionAction.WAIT],
-        human_waits=format_human_waits(human_waits),
+        human_questions=[
+            (item.node, q.prompt, q.context, waits.format_answer(q, a))
+            for item in human_questions
+            for q, a in zip(item.wait.questions, item.reply.answers, strict=True)
+        ],
         repair_cause=format_repair_cause,
         prior_verdicts=[
             (index, prior)
@@ -211,7 +217,7 @@ def simplify_prompt(state: CodeStateBase) -> str:
         baseline=state.diff_base,
         head=state.head,
         task=state.task_text,
-        human_decisions=state.human_decisions.get("simplifier"),
+        human_decisions=state.human_decisions,
     )
 
 
@@ -224,6 +230,7 @@ def review_code_prompt(item: CodeReviewItem) -> str:
         human_decisions=item.human_decisions,
         prior_findings=item.prior_findings,
         declined_findings=item.declined_findings,
+        human_instructions=item.human_instructions,
         finding_line=format_finding_status,
     )
 

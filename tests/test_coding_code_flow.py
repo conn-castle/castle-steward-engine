@@ -218,12 +218,9 @@ def test_review_retry_instructions_expire_before_shipping(
 
     def _on_commit(ctx: FakeTurnContext) -> None:
         if not ctx.active_turn.context["require_new_commit"]:
-            assert (
-                ctx.prompt.index("note-1")
-                < ctx.prompt.index("drop alias")
-                < ctx.prompt.index("ship tweak")
-            )
-            assert "already reflected in the diff" in ctx.prompt
+            assert "- Retry note\n  note-1" in ctx.prompt
+            assert "- Final instructions\n  ship tweak" in ctx.prompt
+            assert ctx.prompt.index("note-1") < ctx.prompt.index("ship tweak")
             assert ctx.active_turn.context["baseline"] == heads[3]
         else:
             assert "note-1" not in ctx.prompt
@@ -232,31 +229,17 @@ def test_review_retry_instructions_expire_before_shipping(
 
     def _on_review(ctx: FakeTurnContext) -> dict[str, Any]:
         if len(heads) == 2:
-            assert ctx.prompt.index("note-1") < ctx.prompt.index("drop alias")
+            assert "## Human instructions\n\nnote-1" in ctx.prompt
         else:
-            assert all(s not in ctx.prompt for s in ("note-1", "ship tweak", "drop alias"))
+            assert all(s not in ctx.prompt for s in ("note-1", "ship tweak"))
         finding = "x" if len(heads) <= 3 else "y"
         return {"summary": "r", "blocking_findings": [finding]}
-
-    respond = coding_handler(heads=heads, commit_file="a.py")
-    asked = False
-
-    def address(ctx: FakeTurnContext) -> None:
-        nonlocal asked
-        if asked:
-            respond(ctx)
-            return
-        asked = True
-        q = {"questions": [{"prompt": "Alias?"}]}
-        assert not ctx.call_tool("request_human_input", q).is_error
 
     al = fake_al(
         gh=gh,
         heads=heads,
         commit_file="a.py",
         commit=_on_commit,
-        submit_review_response=address,
-        submit_wait_review={"approved": True},
         submit_code_review=_on_review,
         gate_docs=docs,
         gates=(("request_changes", "g1"), ("request_human_approval", "g2")),
@@ -274,9 +257,6 @@ def test_review_retry_instructions_expire_before_shipping(
             assert w.wait.meta[0].endswith(f"..{heads[-1][:12]}")
             seen_versions.add(w.wait.version)
             reply_choice(eng, jid, w, choice, text, version=w.wait.version)
-            if text == "note-1":
-                q = expect_wait(eng.run(jid), "address_review")
-                eng.reply(jid, q.wait_id, {"answers": [{"text": "drop alias"}]})
 
         aw = expect_wait(eng.run(jid), "ask_pr_decision", escalation=False)
         assert aw.wait.subject and "#88" in (aw.wait.subject.label or "")
@@ -289,9 +269,11 @@ def test_review_retry_instructions_expire_before_shipping(
         assert done.phase == "completed" and gh.read()["state"] == "MERGED"
         assert rev["review_rounds"] == 1 and rev["post_simplify_diff"]
 
-    for i, call in enumerate(c for c in al.calls if c.expects_tool == "submit_review_response"):
-        assert ("note-1" in call.prompt) is (i == 0)
-        assert ("ship tweak" in call.prompt) is (i == 3)
+    for i, call in enumerate(
+        (c for c in al.calls if c.expects_tool == "submit_review_response"), 1
+    ):
+        assert ("note-1" in call.prompt) is (i == 1)
+        assert ("ship tweak" in call.prompt and "note-1" not in call.prompt) is (i == 3)
     (resolution,) = [c.prompt for c in al.calls if c.expects_tool == "submit_pr_resolution"]
     assert "note-1" not in resolution and heads[-2] in resolution
     for i, (doc, sha) in enumerate(zip(docs, heads[-2:], strict=True)):
@@ -507,16 +489,8 @@ def test_human_code_review_comments_follow_up(
     heads: list[str] = []
     ctx_docs: list[str] = []
 
-    asked = False
-
-    def _on_human_resp(ctx: FakeTurnContext) -> dict[str, Any] | None:
-        nonlocal asked
-        if not asked:
-            asked = True
-            assert '"path": "app.py"' in ctx.prompt and "rename var" in ctx.prompt
-            q = {"questions": [{"prompt": "Name?"}]}
-            assert not ctx.call_tool("request_human_input", q).is_error
-            return None
+    def _on_human_resp(ctx: FakeTurnContext) -> dict[str, Any]:
+        assert '"path": "app.py"' in ctx.prompt and "rename var" in ctx.prompt
         (repo / "dirty.txt").write_text("x\n", encoding="utf-8")
         assert ctx.call_tool("submit_human_review_response", {"summary": "dirty"}).is_error
         (repo / "dirty.txt").unlink()
@@ -530,7 +504,6 @@ def test_human_code_review_comments_follow_up(
         commit_file="app.py",
         heads=heads,
         submit_human_review_response=_on_human_resp,
-        submit_wait_review={"approved": True},
         submit_human_follow_up_triage=triage,
         gate_docs=ctx_docs,
         gates=("merge",) if recheck else ("request_changes", "merge"),
@@ -542,8 +515,6 @@ def test_human_code_review_comments_follow_up(
         eng.reply(
             jid, w1.wait_id, {"approved": True, "comments": [comment]}, version=w1.wait.version
         )
-        q = expect_wait(eng.run(jid), "address_human_review")
-        eng.reply(jid, q.wait_id, {"answers": [{"text": "Use count"}]})
         p2 = eng.run(jid)
         if recheck:
             w2 = expect_wait(p2, "human_code_review", waits.CodeReviewWait)
@@ -568,18 +539,13 @@ def test_human_code_review_comments_follow_up(
         ]
         assert all(t in triage_prompt for t in (delta, "Renamed variable", "rename var"))
         if recheck:
-            for first, second in reviewer_sessions(al):
-                assert "## Human decisions" not in first.prompt and delta in second.prompt
-                assert second.prompt.index("rename var") < second.prompt.index("Use count")
-                assert "supersede conflicting" in second.prompt
+            for _, second in reviewer_sessions(al):
+                assert delta in second.prompt
         d = node_summaries(eng, jid)
         expected_ahr = NodeSummary(
             summary=f"`{heads[1][:7]}` · `1 file, +1 / -1`", body="Renamed variable"
         )
-        assert d["address_human_review"] == [
-            NodeSummary(summary="Gatekeeper approved"),
-            expected_ahr,
-        ]
+        assert d["address_human_review"] == [expected_ahr]
         yn = "yes" if recheck else "no"
         expected_triage = f"Needs automated code review: {yn} · Needs human review: {yn}"
         assert d["triage_human_follow_up"][0].summary == expected_triage

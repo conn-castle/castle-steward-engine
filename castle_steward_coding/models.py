@@ -537,7 +537,8 @@ class CodeReviewItem(BaseModel):
     revision: int = Field(ge=0)  # Active code revision index
     baseline: NonBlankStr  # Revision baseline commit SHA (diff start)
     reviewed_head: NonBlankStr  # Commit SHA being reviewed (diff end)
-    human_decisions: NonBlankStr | None = None  # Decisions new to this reviewer session
+    human_decisions: NonBlankStr | None = None  # Prior answered waits & human code reviews
+    human_instructions: NonBlankStr | None = None  # Optional human retry instructions
     prior_findings: tuple[FindingStatus, ...] = ()  # Prior fixed/open blockers (Round 2+)
     declined_findings: tuple[
         FindingStatus, ...

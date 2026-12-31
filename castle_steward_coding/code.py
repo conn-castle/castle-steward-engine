@@ -152,7 +152,8 @@ def _step_simplify_gate(state: CodeStateBase, job: JobInfo) -> CodeBaseStateUpda
     if _should_simplify(state, diff):
         update.update(_refresh_simplifier(state, job))
         decisions = prompts.format_human_waits(answered_waits(job, review.STUCK_REVIEW_NODE))
-        update["human_decisions"] = {"simplifier": decisions} if decisions else {}
+        if decisions != state.human_decisions:
+            update["human_decisions"] = decisions
     return update
 
 

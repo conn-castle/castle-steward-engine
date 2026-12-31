@@ -23,7 +23,7 @@ from castle_steward_coding import (
 )
 from castle_steward_coding import waits as coding_waits
 from castle_steward_coding.git_ops import head_sha, is_ignored
-from castle_steward_coding.history import answered_waits
+from castle_steward_coding.history import answered_agent_questions
 from castle_steward_coding.roles import CODER, ORCHESTRATOR
 from castle_steward_coding.state import (
     CodeAndShipState,
@@ -193,7 +193,7 @@ def _step_check_readiness(state: ShipStateBase, job: JobInfo) -> ShipStateUpdate
             state,
             updated_pr,
             pr_comments=comments,
-            human_waits=answered_waits(job),
+            human_questions=answered_agent_questions(job),
         ),
     )
     return {

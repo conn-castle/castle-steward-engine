@@ -88,6 +88,7 @@ Later decisions take precedence over earlier ones.
 #   human_decisions    = "- [implement] Keep cache?\n  Answer: Drop"  # optional, None when unset
 #   prior_findings     = (FindingStatus(id="muse-a1b2c3d-1", reviewer="muse", text="Check bounds", disposition="fixed"),)
 #   declined_findings  = (FindingStatus(id="muse-a1b2c3d-2", reviewer="muse", text="Rename option", disposition="deferred", reason="Follow-up"),)
+#   human_instructions = "Ignore legacy formatting."  # optional, None when unset
 # Renderer callable: finding_line = format_finding_status
 REVIEW_CODE = """
 Review the changes in `git diff {{ baseline }}..{{ reviewed_head }}` against the task and context below. Inspect surrounding code and callers as needed.
@@ -117,6 +118,12 @@ Call `submit_code_review`, then confirm with `check_done`.
 Later human decisions supersede conflicting parts of the original task and earlier decisions.
 
 {{ human_decisions }}
+{% endif %}
+{% if human_instructions %}
+
+## Human instructions
+
+{{ human_instructions }}
 {% endif %}
 {% if prior_findings %}
 
@@ -501,7 +508,7 @@ PR_COMMENTS = """
 #   pr_number, attempt, pr_head_sha = PR number, current attempt number, and exact head SHA
 #   readiness = PrReadiness or None
 #   pr_decisions = sequence of PrDecisionRecord
-#   human_waits = rendered answered agent waits text or None
+#   human_questions = sequence of (node, question prompt, optional context, formatted answer) tuples
 #   prior_verdicts = sequence of (original attempt number, PrAttempt with a verdict) pairs
 #   reviews_from_prior_revision = False
 #   human_triage = HumanFollowUpTriage or None
@@ -537,10 +544,16 @@ Human instructions outrank earlier verdicts and reviews.
 - Revision {{ decision.revision }} ({{ decision.action }}): {% if decision.instructions is not none %}{{ decision.instructions }} (context: {{ reason }}){% else %}{{ reason }}{% endif +%}
 {% endfor %}
 {% endif %}
-{% if human_waits %}
+{% if human_questions %}
 
-## Answered questions and reviews
-{{ human_waits }}
+## Human Instructions (from Agent Questions)
+{% for node, prompt, context, answer in human_questions %}
+- [{{ node }}] {{ prompt }}
+{% if context is not none %}
+{{ indent_body('Context: ' ~ context, '  ') }}
+{% endif %}
+{{ indent_body('Answer: ' ~ answer, '  ') }}
+{% endfor %}
 {% endif %}
 {% if prior_verdicts %}
 
