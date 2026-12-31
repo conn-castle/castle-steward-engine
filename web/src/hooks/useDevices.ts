@@ -178,9 +178,9 @@ export function computeLivePill(
 export const FRESH_ALERT_MS = 60_000;
 
 interface JobAlerts {
-  /** Null while notifications are off. `isLatest` turns false once a newer transition arrives. */
+  /** Null while notifications are off. `isCurrent` turns false once the event is superseded or old. */
   show:
-    | ((device: DeviceInfo, event: RunEvent, job: JobSummary | undefined, isLatest: () => boolean) => void)
+    | ((device: DeviceInfo, event: RunEvent, job: JobSummary | undefined, isCurrent: () => boolean) => void)
     | null;
   dismiss(deviceId: string, jobId: string): void;
 }
@@ -243,6 +243,7 @@ function createDeviceController(
   const reserveSeq = () => ++nextSeq;
 
   const removeJob = (deviceId: string, jobId: string) => {
+    alerts.current?.dismiss(deviceId, jobId);
     updateDevice(deviceId, (d) =>
       d.jobs.some((j) => j.job_id === jobId) || d.openWaits.some((w) => w.job_id === jobId)
         ? {
@@ -319,8 +320,10 @@ function createDeviceController(
     ]);
     if (disposed || runtimes.get(deviceId) !== rt || seq < rt.fullSeq) return;
     rt.fullSeq = seq;
-    // Rows from job responses requested after this snapshot are newer than it.
-    const newer = (jobId: string) => (rt.jobSeq.get(jobId) ?? 0) > seq;
+    // Rows from job responses requested after this snapshot are newer than it. Responses for
+    // unlisted jobs stored no row to keep.
+    const listed = new Set(devices.find((d) => d.id === deviceId)?.jobs.map((j) => j.job_id));
+    const newer = (jobId: string) => listed.has(jobId) && (rt.jobSeq.get(jobId) ?? 0) > seq;
     updateDevice(deviceId, (d) => ({
       ...d,
       jobs: [
@@ -344,21 +347,34 @@ function createDeviceController(
   };
 
   const sendAlert = async (deviceId: string, rt: DeviceRuntime, ev: RunEvent) => {
-    const isLatest = () =>
-      runtimes.get(deviceId) === rt && rt.transitionSeq.get(ev.job_id) === ev.seq;
-    const dev = devices.find((d) => d.id === deviceId);
-    if (!dev || !alerts.current?.show || !isLatest()) return;
+    const { job_id } = ev;
+    const isCurrent = () =>
+      runtimes.get(deviceId) === rt &&
+      rt.transitionSeq.get(job_id) === ev.seq &&
+      Date.now() - Date.parse(ev.ts) < FRESH_ALERT_MS;
+    const baseUrl = devices.find((d) => d.id === deviceId)?.baseUrl;
+    if (baseUrl === undefined || !alerts.current?.show || !isCurrent()) return;
     const seq = ++nextSeq;
-    const job = await fetchJobDetail(dev.baseUrl, ev.job_id, AbortSignal.timeout(5000)).catch(
-      () => undefined,
-    );
-    if (!isLatest()) return;
-    if (job) {
-      // Applying it keeps an older in-flight refresh from dismissing this alert.
-      applyJob(deviceId, job, { seq });
-      if (!needsAttention(job, getReplyableWaits(job).length > 0)) return;
+    let fetched: JobStatus | undefined;
+    try {
+      fetched = await fetchJobDetail(baseUrl, job_id, AbortSignal.timeout(5000));
+    } catch (err) {
+      if ((err as ApiError).status === 404) return;
+      // Otherwise the event is still the latest evidence that the job needs attention.
     }
-    alerts.current?.show?.(dev, ev, job ?? dev.jobs.find((j) => j.job_id === ev.job_id), isLatest);
+    if (!isCurrent()) return;
+    if (fetched) applyJob(deviceId, fetched, { seq, insert: true });
+    const dev = devices.find((d) => d.id === deviceId);
+    if (!dev) return;
+    // Prefer the stored row: a refresh requested during the fetch may have superseded it.
+    const stored = dev.jobs.find((j) => j.job_id === job_id);
+    const hasOpenWait = stored
+      ? dev.openWaits.some((w) => w.job_id === job_id)
+      : getReplyableWaits(fetched ?? null).length > 0;
+    const job = stored ?? fetched;
+    const loadedSinceEvent = Math.max(rt.fullSeq, rt.jobSeq.get(job_id) ?? 0) >= seq;
+    if (job && loadedSinceEvent && !needsAttention(job, hasOpenWait)) return;
+    alerts.current?.show?.(dev, ev, job, isCurrent);
   };
 
   const syncDevice = async (deviceId: string, reloadEvents: boolean, label = "Refresh") => {
@@ -496,7 +512,7 @@ function createDeviceController(
           rt.transitionSeq.set(job_id, seq);
           if (type !== "job_waiting" && type !== "job_failed") {
             alerts.current?.dismiss(deviceId, job_id);
-          } else if (Date.now() - Date.parse(ev.ts) < FRESH_ALERT_MS) {
+          } else {
             // Wait briefly so only the last transition in a burst produces an alert.
             window.setTimeout(() => void sendAlert(deviceId, rt, ev), 120);
           }

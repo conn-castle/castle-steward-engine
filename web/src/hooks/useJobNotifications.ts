@@ -96,10 +96,11 @@ export function useJobNotifications(
     dev: DeviceInfo,
     { type, job_id, ts }: RunEvent,
     job: JobSummary | undefined,
-    isLatest: () => boolean,
+    isCurrent: () => boolean,
   ) => {
     const tag = `${dev.id}:${job_id}`;
-    if (isFocused() || !(await claimAlert(`${tag}:${ts}`)) || isFocused() || !isLatest()) return;
+    const canShow = () => !isFocused() && isCurrent();
+    if (!canShow() || !(await claimAlert(`${tag}:${ts}`)) || !canShow()) return;
     const heading = type === "job_waiting" ? "Waiting" : "Failed";
     const title = job ? distinctJobTitle(job) : `Job ${shortId(job_id)}`;
     let notification: Notification;

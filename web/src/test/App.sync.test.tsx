@@ -343,23 +343,25 @@ describe("App live updates", () => {
   const startAlerts = async (tabs = 1) => {
     const stubs = stubAlerts();
     const jobs = [makeWaitJob()];
-    const { instances } = mockDashboard({ jobs });
+    const { instances, hold } = mockDashboard({ jobs });
     for (let tab = 0; tab < tabs; tab++) render(<App />);
     fireEvent.click(screen.getAllByRole("button", { name: "Job notifications" })[0]);
     act(() => window.dispatchEvent(new StorageEvent("storage")));
     await settle();
     let seq = 0;
-    const emit = async (type: string, ageMs = 0) => {
+    const emit = async (types: string | string[], ageMs = 0) => {
       const ts = new Date(Date.now() - ageMs).toISOString();
-      const data = JSON.stringify({ seq: ++seq, type, job_id: jobs[0].job_id, ts, reply: {} });
-      act(() => instances.forEach((stream) => stream.emit(type, data)));
+      for (const type of [types].flat()) {
+        const data = JSON.stringify({ seq: ++seq, type, job_id: jobs[0].job_id, ts, reply: {} });
+        act(() => instances.forEach((stream) => stream.emit(type, data)));
+      }
       await settle();
     };
     const setFocus = (focused: boolean) => {
       stubs.hasFocus.mockReturnValue(focused);
       return act(async () => window.dispatchEvent(new Event(focused ? "focus" : "blur")));
     };
-    return { ...stubs, jobs, instances, emit, setFocus };
+    return { ...stubs, jobs, instances, hold, emit, setFocus };
   };
 
   it("reuses one tag per job and closes its alert once resolved or seen", async () => {
@@ -406,6 +408,42 @@ describe("App live updates", () => {
     jobs[0] = { ...jobs[0], pending_waits: [openWait] };
     await emit("job_waiting");
     expect(Notify).toHaveBeenCalledTimes(1);
+  });
+
+  it("rechecks an alert's age and the latest job state after loading the job", async () => {
+    const { Notify, jobs, hold, emit } = await startAlerts();
+    const waiting = jobs[0];
+    const path = `GET /api/jobs/${waiting.job_id}`;
+    // A refresh that started later already shows the job resolved.
+    jobs[0] = { ...waiting, phase: "running" };
+    const releaseSuperseded = hold(path);
+    await emit("job_waiting");
+    await releaseSuperseded(waiting);
+    jobs[0] = waiting;
+    const releaseMissing = hold(path);
+    await emit("job_waiting");
+    await releaseMissing({}, 404);
+    const releaseLate = hold(path);
+    await emit("job_waiting");
+    const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+    await releaseLate(waiting);
+    now.mockRestore();
+    expect(Notify).not.toHaveBeenCalled();
+    // A failed load does not lose a live alert.
+    const releaseError = hold(path);
+    await emit("job_waiting");
+    await releaseError({}, 500);
+    expect(Notify).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps an alerted new job listed when its earlier load finishes last", async () => {
+    const { Notify, jobs, hold, emit } = await startAlerts();
+    jobs[0] = makeJob("77777777-7777-4777-8777-777777777777", "New job", { phase: "waiting" });
+    const releaseFirst = hold(`GET /api/jobs/${jobs[0].job_id}`);
+    await emit(["job_created", "job_waiting"]);
+    await releaseFirst(jobs[0]);
+    expect(Notify).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("link", { name: /New job/ })).toBeTruthy();
   });
 
   it("alerts from one tab, and from none while another tab is focused", async () => {
