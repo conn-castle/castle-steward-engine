@@ -39,7 +39,11 @@ def _imports(path: Path) -> list[tuple[int, str]]:
 
 
 def test_engine_import_boundaries() -> None:
-    facades = {"castle_steward_engine", "castle_steward_engine.sdk"}
+    facades = {
+        "castle_steward_engine",
+        "castle_steward_engine.sdk",
+        "castle_steward_engine.runtime",
+    }
     exempt = {ENGINE_DIR / "__init__.py", ENGINE_DIR / "testing.py"}
     for path in [*ENGINE_DIR.rglob("*.py"), *ROOT.glob("web/scripts/*.py")]:
         for level, mod in _imports(path):
