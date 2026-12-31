@@ -18,6 +18,10 @@ export const PAUSABLE = new Set(["queued", "running", "waiting"]);
 export const RESUMABLE = new Set(["paused", "failed"]);
 export const NON_ABANDONABLE = new Set(["completed", "abandoned", "abandoning"]);
 export const NEEDS_ATTENTION = new Set<Phase>(["waiting", "failed"]);
+/** True once a job is blocked on the user, even if its run has not released the job lock yet. */
+export const needsAttention = (job: Pick<JobSummary, "phase" | "last_error">, hasOpenWait: boolean) =>
+  NEEDS_ATTENTION.has(job.phase) ||
+  (job.phase === "running" && (job.last_error != null || hasOpenWait));
 /** Most urgent first, for scanning a batch of child jobs. */
 export const PHASES_BY_URGENCY: Phase[] = [
   "failed", "waiting", "running", "queued", "pausing", "paused", "abandoning", "abandoned", "completed",

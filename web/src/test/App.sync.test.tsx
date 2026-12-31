@@ -1,3 +1,4 @@
+import { locks } from "node:worker_threads";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { App } from "../App";
@@ -253,6 +254,7 @@ describe("App live updates", () => {
     expect(toggle().title).toMatch(/does not support/);
   });
 
+  const openWait = { wait_id: "w1", node: "ask", opened_at: "2026-01-01T00:00:05Z", wait: textWait("Proceed?") };
   const stubAlerts = () => {
     const Notify = vi.fn(class { onclick?: () => void; close = vi.fn(); });
     vi.stubGlobal("Notification", Object.assign(Notify, { permission: "granted" }));
@@ -273,7 +275,7 @@ describe("App live updates", () => {
     const emit = async (device: number, seq: number, ...types: string[]) => {
       for (const type of types) {
         const reply = { type: "questions", answers: [] };
-        const event = { seq: seq++, type, job_id: local.job_id, ts: local.updated_at, reply };
+        const event = { seq: seq++, type, job_id: local.job_id, ts: new Date().toISOString(), reply };
         act(() => instances[device].emit(type, JSON.stringify(event)));
       }
       await settle();
@@ -320,7 +322,7 @@ describe("App live updates", () => {
   it("shows Needs Attention when a clicked alert's job is still cached as running", async () => {
     const { Notify } = stubAlerts();
     const other = makeJob("66666666-6666-4666-8666-666666666661", "Other job", { updated_at: "2026-01-02T00:00:00Z" });
-    const job = makeJob("66666666-6666-4666-8666-666666666662", "Alerted job");
+    const job = makeJob("66666666-6666-4666-8666-666666666662", "Alerted job", { pending_waits: [openWait] });
     const { instances } = mockDashboard({ jobs: [other, job] });
     render(<App />);
     fireEvent.click(toggle());
@@ -328,7 +330,7 @@ describe("App live updates", () => {
     const scope = (name: RegExp) => screen.getByRole("button", { name }).classList;
     expect(scope(/^All Active Jobs/)).toContain("active");
 
-    const event = { seq: 1, type: "job_waiting", job_id: job.job_id, ts: job.updated_at };
+    const event = { seq: 1, type: "job_waiting", job_id: job.job_id, ts: new Date().toISOString() };
     act(() => instances[0].emit("job_waiting", JSON.stringify(event)));
     await waitFor(() => expect(Notify).toHaveBeenCalledTimes(1));
     await act(async () => Notify.mock.instances[0].onclick!());
@@ -336,5 +338,92 @@ describe("App live updates", () => {
     expect(scope(/^All Active Jobs/)).not.toContain("active");
     expect(location.hash).toContain(`job=${job.job_id}`);
     expect(screen.getByRole("heading", { name: "Alerted job" })).toBeTruthy();
+  });
+
+  const startAlerts = async (tabs = 1) => {
+    const stubs = stubAlerts();
+    const jobs = [makeWaitJob()];
+    const { instances } = mockDashboard({ jobs });
+    for (let tab = 0; tab < tabs; tab++) render(<App />);
+    fireEvent.click(screen.getAllByRole("button", { name: "Job notifications" })[0]);
+    act(() => window.dispatchEvent(new StorageEvent("storage")));
+    await settle();
+    let seq = 0;
+    const emit = async (type: string, ageMs = 0) => {
+      const ts = new Date(Date.now() - ageMs).toISOString();
+      const data = JSON.stringify({ seq: ++seq, type, job_id: jobs[0].job_id, ts, reply: {} });
+      act(() => instances.forEach((stream) => stream.emit(type, data)));
+      await settle();
+    };
+    const setFocus = (focused: boolean) => {
+      stubs.hasFocus.mockReturnValue(focused);
+      return act(async () => window.dispatchEvent(new Event(focused ? "focus" : "blur")));
+    };
+    return { ...stubs, jobs, instances, emit, setFocus };
+  };
+
+  it("reuses one tag per job and closes its alert once resolved or seen", async () => {
+    const { Notify, hasFocus, jobs, instances, emit, setFocus } = await startAlerts();
+    const sibling = new BroadcastChannel("stew.notifications.seen");
+    const resolutions: [string, () => unknown][] = [
+      ...["reply_recorded", "job_started", "job_completed", "job_abandoned", "job_paused"].map(
+        (type): [string, () => unknown] => [type, () => emit(type, 3_600_000)],
+      ),
+      ["focus", () => setFocus(true)],
+      ["visibility", () => {
+        hasFocus.mockReturnValue(true);
+        document.dispatchEvent(new Event("visibilitychange"));
+      }],
+      ["another tab", () => sibling.postMessage(null)],
+      ["resync after missed events", () => {
+        jobs[0] = { ...jobs[0], phase: "running" };
+        act(() => instances[0].emit("reset"));
+      }],
+    ];
+    for (const [name, resolve] of resolutions) {
+      await setFocus(false);
+      Notify.mockClear();
+      await emit("job_waiting");
+      await emit("job_failed");
+      expect(Notify.mock.calls.map((call) => (call as unknown[])[1]), name).toEqual(
+        Array(2).fill(expect.objectContaining({ tag: `local:${jobs[0].job_id}` })),
+      );
+      const alert = Notify.mock.instances[1];
+      expect(alert.close, name).not.toHaveBeenCalled();
+      await resolve();
+      await waitFor(() => expect(alert.close, name).toHaveBeenCalled());
+    }
+    sibling.close();
+  });
+
+  it("ignores stale replays and jobs that no longer need attention", async () => {
+    const { Notify, jobs, emit } = await startAlerts();
+    await emit("job_waiting", 3_600_000);
+    jobs[0] = { ...jobs[0], phase: "running" };
+    await emit("job_waiting");
+    expect(Notify).not.toHaveBeenCalled();
+    // The job lock can outlive the event, so an open wait still counts while "running".
+    jobs[0] = { ...jobs[0], pending_waits: [openWait] };
+    await emit("job_waiting");
+    expect(Notify).toHaveBeenCalledTimes(1);
+  });
+
+  it("alerts from one tab, and from none while another tab is focused", async () => {
+    Object.defineProperty(navigator, "locks", { value: locks, configurable: true });
+    try {
+      const { Notify, hasFocus, emit, setFocus } = await startAlerts(2);
+      await emit("job_waiting");
+      expect(Notify).toHaveBeenCalledTimes(1);
+      // Without a blur event, the tabs keep reporting focus to each other as a focused sibling would.
+      await setFocus(true);
+      hasFocus.mockReturnValue(false);
+      await emit("job_waiting");
+      expect(Notify).toHaveBeenCalledTimes(1);
+      await setFocus(false);
+      await emit("job_waiting");
+      expect(Notify).toHaveBeenCalledTimes(2);
+    } finally {
+      Reflect.deleteProperty(navigator, "locks");
+    }
   });
 });
