@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from castle_steward_engine.sdk.graph import END, Graph
+from castle_steward_engine.sdk.graph import END, Graph, GraphPlan
 from castle_steward_engine.sdk.providers import SandboxMode
 from castle_steward_engine.sdk.roles import Role, Turn
 from tests.conftest import WORKER, DemoState, StepChoice, WorkItem, WorkResult
@@ -108,6 +108,10 @@ def test_role_and_graph_validation() -> None:
     g_fo_entry.step("a", lambda _s, _j: {}).entry("a").fan_out("a", "a", WorkItem, lambda _s: [])
     with pytest.raises(ValueError, match="entry node"):
         g_fo_entry.validate()
+
+    plan = Graph[DemoState]().step("a", lambda _s, _j: {}).entry("a").edge("a", END).freeze()
+    with pytest.raises(ValueError, match="different key 'b'"):
+        GraphPlan("b", {"b": plan.nodes["a"]}, {"b": plan.routes["a"]})
 
     assert Turn(session="w", prompt="p").sandbox is SandboxMode.HOST
     with pytest.raises(ValueError, match="container"):

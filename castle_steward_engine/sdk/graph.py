@@ -345,6 +345,9 @@ class GraphPlan:
     def __post_init__(self) -> None:
         object.__setattr__(self, "nodes", MappingProxyType(dict(self.nodes)))
         object.__setattr__(self, "routes", MappingProxyType(dict(self.routes)))
+        for key, node in self.nodes.items():
+            if key != node.name:
+                raise ValueError(f"Node {node.name!r} is registered under a different key {key!r}")
         if self.entry_node not in self.nodes:
             raise ValueError(f"Entry node {self.entry_node!r} is missing from graph")
         self._validate_roles()

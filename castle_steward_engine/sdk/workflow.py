@@ -55,7 +55,7 @@ class Workflow:
             raise ValueError("Workflow name must be non-empty")
         if "input" not in self.state.model_fields:
             raise ValueError(f"Workflow state {self.state.__name__} must declare an 'input' field")
-        if isinstance(self.graph, Graph):
+        if not isinstance(self.graph, GraphPlan):
             object.__setattr__(self, "graph", self.graph.freeze())
         if self.wait_gatekeeper is not None:
             for node in self.graph.nodes.values():
