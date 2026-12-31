@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import json
 import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Annotated, Any, cast
-from uuid import UUID, uuid5
+from uuid import uuid5
 
 from langgraph.errors import GraphDrained, GraphInterrupt
 from langgraph.runtime import Runtime
@@ -32,21 +31,22 @@ from castle_steward_engine.mcp_server import (
     format_validation_error,
 )
 from castle_steward_engine.sdk.events import (
-    AgentWaitOpenedEvent,
     JobWarningEvent,
     NodeSummary,
+    RunEvent,
     StepEvent,
-    TurnCompletedEvent,
     TurnOutcome,
-    WaitOpenedEvent,
+    parse_run_event,
 )
-from castle_steward_engine.sdk.graph import AgentNode, GraphNode, JobsNode, StepNode, WaitNode
-from castle_steward_engine.sdk.job import (
-    AnsweredQuestion,
-    ChildJob,
-    ChildResult,
-    JobInfo,
+from castle_steward_engine.sdk.graph import (
+    AgentNode,
+    GraphNode,
+    JobsNode,
+    SpawnNode,
+    StepNode,
+    WaitNode,
 )
+from castle_steward_engine.sdk.job import ChildJob, ChildResult, JobInfo
 from castle_steward_engine.sdk.providers import QuotaSnapshot
 from castle_steward_engine.sdk.retry import _current_control
 from castle_steward_engine.sdk.roles import (
@@ -151,9 +151,7 @@ def _job_info(runtime: Runtime[RunContext], node: str) -> JobInfo:
         artifacts_dir=context.artifacts_dir,
         target=_StoreTargetClaim(context),
         _control=services,
-        failed_agents_since_resume=services.failed_agents_since_resume,
-        answered_agent_questions=services.answered_agent_questions,
-        start_jobs=services.start_jobs,
+        events=services.events,
     )
 
 
@@ -208,59 +206,34 @@ class _NodeServices:
             details=details,
         )
 
-    def failed_agents_since_resume(self, node: str) -> frozenset[str]:
+    def events(self, *types: str) -> tuple[RunEvent, ...]:
         context = self._runtime.context
-        agents: set[str] = set()
-        for row in context.store.list_job_events(
-            context.job_id, types=("job_resumed", "turn_completed")
-        ):
-            if row.type == "job_resumed":
-                agents.clear()
-                continue
-            ev = TurnCompletedEvent.model_validate_json(
-                row.payload_json, extra="ignore", context={"stored": True}
-            )
-            if ev.node == node and ev.outcome in (TurnOutcome.FAILED, TurnOutcome.CANCELLED):
-                agents.add(ev.agent.agent)
-        return frozenset(agents)
+        rows = context.store.list_job_events(context.job_id, types=types or None)
+        return tuple(parse_run_event(row.payload_json) for row in rows)
 
-    def start_jobs(self, jobs: Sequence[ChildJob]) -> tuple[UUID, ...]:
-        """Start one atomic batch per step. Replays must supply the same ordered jobs."""
+    def create_children(self, jobs: Sequence[ChildJob], *, blocking: bool) -> list[JobRecord]:
+        """Create one atomic batch per task. Replays must supply the same ordered jobs."""
         context = self._runtime.context
         assert self._runtime.execution_info is not None
         task_id = self._runtime.execution_info.task_id
-        records = _build_child_records(context, task_id, jobs, blocking=False)
+        records = _build_child_records(context, task_id, jobs, blocking=blocking)
         ids = tuple(record.job_id for record in records)
         # Committed batches are contiguous. Probe one past the end for shorter replays.
         next_id = uuid5(context.job_id, f"{task_id}:{len(records)}")
         existing = context.store.get_jobs_by_ids((*ids, next_id))
         if existing:
-            if len(existing) != len(records) or any(
+            if existing.keys() != set(ids) or any(
                 (prev := existing[rec.job_id]).workflow != rec.workflow
                 or prev.input_json != rec.input_json
                 for rec in records
             ):
                 raise EngineError(
-                    f"Inconsistent start_jobs replay for node {self._node!r} task {task_id!r}"
+                    f"Inconsistent child jobs on replay for node {self._node!r} task {task_id!r}"
                 )
-            return ids
+            return [existing[job_id] for job_id in ids]
         if records:
             context.store.create_jobs(records)
-        return ids
-
-    def answered_agent_questions(self) -> tuple[AnsweredQuestion, ...]:
-        context = self._runtime.context
-        answered: list[AnsweredQuestion] = []
-        for row in context.store.list_waits(context.job_id):
-            if row.session_name is None or row.reply_json is None:
-                continue
-            wait = parse_wait(row.wait_json)
-            if not isinstance(wait, QuestionsWait):
-                continue
-            reply = validate_wait_reply(wait, json.loads(row.reply_json), tolerant=True)
-            assert isinstance(reply, QuestionsReply)
-            answered.append(AnsweredQuestion(node=row.node, wait=wait, reply=reply))
-        return tuple(answered)
+        return records
 
 
 def _missing_outcome_nudge(expects_tool: str | None) -> str:
@@ -303,27 +276,6 @@ def _format_wait_reply_prompt(wait: Wait, reply: WaitReply) -> str:
     return f"Human reply to your question:\n\n{body}"
 
 
-def _emit_wait_opened(
-    context: RunContext,
-    *,
-    wait_id: str,
-    node_name: str,
-    wait: Wait,
-    session: SessionRecord | None = None,
-) -> None:
-    if session is None:
-        context.emit(WaitOpenedEvent, wait_id=wait_id, node=node_name, wait=wait)
-        return
-    context.emit(
-        AgentWaitOpenedEvent,
-        wait_id=wait_id,
-        node=node_name,
-        session_name=session.session_name,
-        agent=session.agent,
-        wait=wait,
-    )
-
-
 def _interrupt_wait(
     context: RunContext,
     node_name: str,
@@ -339,21 +291,16 @@ def _interrupt_wait(
     except GraphInterrupt as exc:
         interrupts: Sequence[Interrupt] = exc.args[0]
         if interrupts:
-            wait_id = interrupts[0].id
-            inserted = context.store.record_wait(
+            context.store.record_wait(
                 job_id=context.job_id,
-                wait_id=wait_id,
+                wait_id=interrupts[0].id,
                 node=node_name,
                 task_id=task_id,
                 ordinal=ordinal,
-                wait_json=wait.model_dump_json(),
+                wait=wait,
                 turn_key=turn_key,
-                session_name=session.session_name if session is not None else None,
+                agent_session=session,
             )
-            if inserted:
-                _emit_wait_opened(
-                    context, wait_id=wait_id, node_name=node_name, wait=wait, session=session
-                )
         raise
 
 
@@ -837,31 +784,34 @@ def _build_child_records(
 
 
 def make_jobs_runner(
-    node: JobsNode, validators: dict[str, TypeAdapter[Any]]
+    node: JobsNode | SpawnNode, validators: dict[str, TypeAdapter[Any]]
 ) -> Callable[[Any, Runtime[RunContext]], dict[str, Any]]:
     def _run(state: Any, runtime: Runtime[RunContext]) -> dict[str, Any]:
         _raise_if_draining(runtime)
         context = runtime.context
+        services = _NodeServices(runtime, node.name)
+        blocking = isinstance(node, JobsNode)
         assert runtime.execution_info is not None
-        task_id = runtime.execution_info.task_id
-        children = context.store.list_child_jobs(context.job_id, task_id)
+        # Only blocking children record their task. A wake reuses them without repeating `ask`.
+        children = context.store.list_child_jobs(context.job_id, runtime.execution_info.task_id)
         if not children:
             try:
-                children = _build_child_records(context, task_id, node.ask(state), blocking=True)
-                if children:
-                    context.store.create_jobs(children)
+                children = services.create_children(node.ask(state), blocking=blocking)
             except Exception as exc:
-                # Attribute the failure to this node; a successful spawn starts when it wakes.
+                # Attribute the failure to this node; a successful batch starts it below.
                 try:
                     context.emit(StepEvent, type="step_started", node=node.name)
                 except Exception as emit_exc:
                     exc.add_note(f"Failed to append StepEvent: {emit_exc}")
                 raise
-        if any(child.ended_at is None for child in children):
+        if blocking and any(child.ended_at is None for child in children):
             raise GraphDrained(DrainReason.QUEUED)
         context.emit(StepEvent, type="step_started", node=node.name)
-        results = tuple(_child_result(child) for child in children)
-        update = _validate_state_update(node.name, validators, node.then(state, results))
+        results: tuple[Any, ...] = tuple(
+            _child_result(child) if blocking else child.job_id for child in children
+        )
+        raw_update = node.then(state, results) if node.then is not None else {}
+        update = _validate_state_update(node.name, validators, raw_update)
         summary = _node_summary(context, node.name, node.summary, state, results)
         context.emit(StepEvent, type="step_completed", node=node.name, summary=summary)
         return update
@@ -904,6 +854,6 @@ def make_node_runner(
         return make_step_runner(node, validators)
     if isinstance(node, WaitNode):
         return make_wait_runner(node, validators)
-    if isinstance(node, JobsNode):
+    if isinstance(node, (JobsNode, SpawnNode)):
         return make_jobs_runner(node, validators)
     return make_agent_runner(node, validators)

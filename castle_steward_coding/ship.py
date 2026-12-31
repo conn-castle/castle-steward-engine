@@ -23,6 +23,7 @@ from castle_steward_coding import (
 )
 from castle_steward_coding import waits as coding_waits
 from castle_steward_coding.git_ops import head_sha, is_ignored
+from castle_steward_coding.history import answered_agent_questions
 from castle_steward_coding.roles import CODER, ORCHESTRATOR
 from castle_steward_coding.state import (
     CodeAndShipState,
@@ -192,7 +193,7 @@ def _step_check_readiness(state: ShipStateBase, job: JobInfo) -> ShipStateUpdate
             state,
             updated_pr,
             pr_comments=comments,
-            human_questions=job.answered_agent_questions(),
+            human_questions=answered_agent_questions(job),
         ),
     )
     return {
@@ -811,7 +812,7 @@ def add_ship_stage[S: ShipStateBase](g: Graph[S], *, confirm_ci_wait: bool = Tru
         then=triage.on_submission,
         summary=triage.summarize_triage,
     )
-    g.step("spawn_triage_jobs", triage.step_spawn_jobs, summary=triage.summarize_spawned)
+    g.spawn("spawn_triage_jobs", ask=triage.ask_follow_up_jobs, summary=triage.summarize_spawned)
     g.step("cleanup", _step_cleanup, summary=summaries.cleanup)
 
     g.edge("ship_pr", "post_pr_replies")

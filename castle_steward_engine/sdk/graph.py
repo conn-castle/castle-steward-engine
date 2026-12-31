@@ -6,6 +6,7 @@ import operator
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Annotated, Any, Final, Literal, Self, TypeVar, overload
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
 
@@ -110,7 +111,15 @@ class JobsNode:
     summary: Callable[[Any, Sequence[ChildResult]], NodeSummary | None] | None = None
 
 
-GraphNode = StepNode | AgentNode | WaitNode | JobsNode
+@dataclass(frozen=True)
+class SpawnNode:
+    name: str
+    ask: Callable[[Any], Sequence[ChildJob]]
+    then: Callable[[Any, Sequence[UUID]], Mapping[str, Any]] | None = None
+    summary: Callable[[Any, Sequence[UUID]], NodeSummary | None] | None = None
+
+
+GraphNode = StepNode | AgentNode | WaitNode | JobsNode | SpawnNode
 
 
 @dataclass(frozen=True)
@@ -246,6 +255,22 @@ class Graph[S: BaseModel]:
         self._register_node(JobsNode(name=name, ask=ask, then=then, summary=summary))
         return self
 
+    def spawn(
+        self,
+        name: str,
+        *,
+        ask: Callable[[S], Sequence[ChildJob]],
+        then: Callable[[S, Sequence[UUID]], Mapping[str, Any]] | None = None,
+        summary: Callable[[S, Sequence[UUID]], NodeSummary | None] | None = None,
+    ) -> Self:
+        """Start independent jobs once per visit and continue without waiting for them.
+
+        `then` and `summary` receive the job IDs in `ask` order. A crash can repeat `ask`, which
+        must return the same jobs in the same order.
+        """
+        self._register_node(SpawnNode(name=name, ask=ask, then=then, summary=summary))
+        return self
+
     def entry(self, name: str) -> Self:
         self.entry_node = name
         return self
@@ -323,7 +348,7 @@ class Graph[S: BaseModel]:
             target = nodes[fo.dst]
             if isinstance(target, StepNode) and target.serialize_by is not None:
                 raise ValueError(f"Serialized step {fo.dst!r} cannot be a fan-out target")
-            if isinstance(target, JobsNode):
+            if isinstance(target, (JobsNode, SpawnNode)):
                 raise ValueError(f"Jobs node {fo.dst!r} cannot be a fan-out target")
             if fan_out_types.setdefault(fo.dst, fo.item_type) is not fo.item_type:
                 raise ValueError(f"Conflicting fan_out item_type for {fo.dst!r}")

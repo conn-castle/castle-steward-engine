@@ -51,15 +51,18 @@ from castle_steward_engine.job_dir import (
     default_state_dir,
 )
 from castle_steward_engine.sdk.events import (
+    AgentWaitOpenedEvent,
     EventBase,
     JobCreatedEvent,
     JobFailedEvent,
+    ReplyRecordedEvent,
     TurnUsage,
+    WaitOpenedEvent,
     parse_run_event,
 )
 from castle_steward_engine.sdk.job import Evaluation
 from castle_steward_engine.sdk.providers import AgentSpec, SandboxMode, validate_allowed_skills
-from castle_steward_engine.sdk.waits import parse_wait
+from castle_steward_engine.sdk.waits import Wait, WaitReply, parse_wait
 from castle_steward_engine.status import (
     CheckpointSummary,
     DesiredState,
@@ -1001,15 +1004,23 @@ class Store:
             )
         return result
 
+    @staticmethod
+    def _add_event[E: EventBase](
+        session: Session, job_id: UUID, event_cls: type[E], **fields: Any
+    ) -> E:
+        """Add the job's next validated event to the open write transaction."""
+        latest = session.exec(
+            select(func.max(EventRecord.seq)).where(col(EventRecord.job_id) == job_id)
+        ).one()
+        seq = int(latest or 0) + 1
+        event = event_cls(seq=seq, ts=datetime.now(UTC), job_id=job_id, **fields)
+        session.add(_event_record(event))
+        return event
+
     def append_event[E: EventBase](self, job_id: UUID, event_cls: type[E], **fields: Any) -> E:
         """Atomically allocate the next per-job `seq` and insert a validated event record."""
         with self._write_session() as session:
-            latest = session.exec(
-                select(func.max(EventRecord.seq)).where(col(EventRecord.job_id) == job_id)
-            ).one()
-            seq = int(latest or 0) + 1
-            event = event_cls(seq=seq, ts=datetime.now(UTC), job_id=job_id, **fields)
-            session.add(_event_record(event))
+            event = self._add_event(session, job_id, event_cls, **fields)
             session.commit()
         return event
 
@@ -1217,29 +1228,42 @@ class Store:
         node: str,
         task_id: str,
         ordinal: int,
-        wait_json: str,
+        wait: Wait,
         turn_key: str | None = None,
-        session_name: str | None = None,
-    ) -> bool:
-        """Insert a wait row with `ON CONFLICT DO NOTHING`; return True iff newly inserted."""
-        with self._engine.begin() as conn:
-            stmt = (
+        agent_session: SessionRecord | None = None,
+    ) -> None:
+        """Insert a wait and its opened event in one transaction, unless already recorded."""
+        with self._write_session() as session:
+            inserted = session.exec(
                 sqlite_insert(WaitRecord)
                 .values(
                     job_id=job_id,
                     wait_id=wait_id,
                     node=node,
-                    session_name=session_name,
+                    session_name=agent_session.session_name if agent_session is not None else None,
                     task_id=task_id,
                     ordinal=ordinal,
-                    wait_json=wait_json,
+                    wait_json=wait.model_dump_json(),
                     turn_key=turn_key,
                     opened_at=utc_now(),
                 )
                 .on_conflict_do_nothing()
             )
-            result = conn.execute(stmt)
-            return bool(result.rowcount)
+            if not inserted.rowcount:
+                return
+            fields = {"wait_id": wait_id, "node": node, "wait": wait}
+            if agent_session is None:
+                self._add_event(session, job_id, WaitOpenedEvent, **fields)
+            else:
+                self._add_event(
+                    session,
+                    job_id,
+                    AgentWaitOpenedEvent,
+                    session_name=agent_session.session_name,
+                    agent=agent_session.agent,
+                    **fields,
+                )
+            session.commit()
 
     def get_wait(self, job_id: UUID, wait_id: str) -> WaitRecord | None:
         with self._read_session() as session:
@@ -1278,8 +1302,8 @@ class Store:
                 ).all()
             )
 
-    def record_reply(self, job_id: UUID, wait_id: str, reply_json: str) -> bool:
-        """Atomically answer a replyable wait; return True iff updated."""
+    def record_reply(self, job_id: UUID, wait_id: str, reply: WaitReply) -> bool:
+        """Answer a replyable wait and append its event in one transaction; True iff updated."""
         with self._write_session() as session:
             job = session.get(JobRecord, job_id)
             if job is None:
@@ -1292,10 +1316,17 @@ class Store:
                     col(WaitRecord.wait_id) == wait_id,
                     col(WaitRecord.answered_at).is_(None),
                 )
-                .values(reply_json=reply_json, answered_at=utc_now())
+                .values(reply_json=reply.model_dump_json(), answered_at=utc_now())
+                .returning(col(WaitRecord.node))
+            )
+            node = result.scalar_one_or_none()
+            if node is None:
+                return False
+            self._add_event(
+                session, job_id, ReplyRecordedEvent, wait_id=wait_id, node=node, reply=reply
             )
             session.commit()
-            return bool(result.rowcount)
+            return True
 
     def delete_unanswered_wait(self, job_id: UUID, wait_id: str) -> bool:
         """Delete a stale unanswered wait row; return True iff deleted."""

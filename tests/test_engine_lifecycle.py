@@ -135,7 +135,7 @@ def test_wait_resume_does_not_recall_ask_and_reconciles_stale_waits(tmp_path: Pa
             node="confirm",
             task_id="stale-task",
             ordinal=0,
-            wait_json=stale.model_dump_json(),
+            wait=stale,
         )
         aid = agent_status.pending_waits[0].wait_id
         engine.reply(job_id, aid, {"answers": [{"text": "agent-answer"}]})

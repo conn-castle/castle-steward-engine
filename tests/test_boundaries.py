@@ -103,8 +103,7 @@ def test_sdk_imports_only_stdlib_pydantic_and_earlier_layers() -> None:
         (sdk.StartInfo, "agent_layer job_id"),
         (
             sdk.JobInfo,
-            "agent_layer answered_agent_questions artifacts_dir check_stop "
-            "failed_agents_since_resume job_id start_jobs step_started_at target warn",
+            "agent_layer artifacts_dir check_stop events job_id step_started_at target warn",
         ),
     ],
 )

@@ -148,7 +148,7 @@ def test_http_wait_replies_close_with_the_job_state(sup: Supervisor, phase: Phas
         assert client.post(reply_url, json=payload).status_code == 409
         # The write must also reject a reply if the state changed after preflight.
         with pytest.raises(JobStateError, match="Cannot reply"):
-            sup.store.record_reply(job_id, wait_id, reply.model_dump_json())
+            sup.store.record_reply(job_id, wait_id, reply)
         assert [w.wait_id for w in sup.store.list_unanswered_waits(job_id)] == [wait_id]
 
         if phase == Phase.FAILED:
@@ -180,20 +180,15 @@ def test_http_api_security(tmp_path: Path, sup: Supervisor) -> None:
 def test_corrupt_wait_is_server_error(sup: Supervisor) -> None:
     # Corrupted persisted wait JSON must surface as 500 (server fault), never 422.
     jid = sup.engine.start("demo", {"name": "corrupt"}).job_id
-    sup.store.record_wait(
-        job_id=jid,
-        wait_id="w-bad",
-        node="ask",
-        task_id="t1",
-        ordinal=0,
-        wait_json='{"type": "removed_wait"}',
-    )
+    wait_id = sup.engine.run(jid).pending_waits[0].wait_id
+    with sup.store.db_engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE waits SET wait_json = ?", ('{"type": "removed_wait"}',))
     app = create_app(sup, settings=ServeSettings())
     with TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
         assert client.get("/api/waits").status_code == 500
         assert client.get(f"/api/jobs/{jid}").status_code == 500
         body = {"value": {"answers": [{"text": "x"}]}}
-        assert client.post(f"/api/jobs/{jid}/waits/w-bad/reply", json=body).status_code == 500
+        assert client.post(f"/api/jobs/{jid}/waits/{wait_id}/reply", json=body).status_code == 500
 
 
 def test_http_lifecycle_and_sse_replay(tmp_path: Path) -> None:
@@ -462,9 +457,7 @@ def test_supervisor_max_runners_crash_recording_and_startup_reconcile(
             node="ask",
             task_id="t1",
             ordinal=0,
-            wait_json=waits.QuestionsWait(
-                questions=(waits.Question(prompt="stale?"),)
-            ).model_dump_json(),
+            wait=waits.QuestionsWait(questions=(waits.Question(prompt="stale?"),)),
         )
 
     # Restart finalizes the dead abandoning job and schedules j4 despite its stale wait.
@@ -1006,7 +999,8 @@ def test_supervisor_other_version_spawning_and_isolation(tmp_path: Path) -> None
     ):
         assert set(spawned) == {open_j, other_ver}
 
-        w_json = waits.QuestionsWait(questions=(waits.Question(prompt="Q?"),)).model_dump_json()
+        question = waits.QuestionsWait(questions=(waits.Question(prompt="Q?"),))
+        reply = waits.QuestionsReply(answers=(waits.Answer(text="ok"),))
         for waits_spec, live_ids, has_turn, expected in (
             ([], None, False, True),
             ([("w0", True), ("w1", False)], ["w1"], False, False),
@@ -1018,12 +1012,10 @@ def test_supervisor_other_version_spawning_and_isolation(tmp_path: Path) -> None
             jid = _mk(sup.store)
             for idx, (wid, answered) in enumerate(waits_spec):
                 sup.store.record_wait(
-                    job_id=jid, wait_id=wid, node="ask", task_id="t", ordinal=idx, wait_json=w_json
+                    job_id=jid, wait_id=wid, node="ask", task_id="t", ordinal=idx, wait=question
                 )
                 if answered:
-                    sup.store.record_reply(
-                        jid, wid, '{"type":"questions","answers":[{"text":"ok"}]}'
-                    )
+                    sup.store.record_reply(jid, wid, reply)
             if live_ids is not None:
                 sup.store.save_checkpoint_summary(jid, CheckpointSummary(live_wait_ids=live_ids))
             if has_turn:
@@ -1318,40 +1310,32 @@ def test_jobs_node_replays_atomic_waves_and_releases_the_runner(
         sup.stop()
 
 
-def test_start_jobs_does_not_block_parent_and_replays_idempotently(
+def test_spawn_node_does_not_block_parent_and_rejects_inconsistent_replays(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     names = ["x", "y"]
 
-    def spawn(_state: DemoState, job: JobInfo) -> dict[str, int]:
-        ids = job.start_jobs([ChildJob(workflow="demo", input=_DemoInput(name=n)) for n in names])
-        return {"iteration": len(ids)}
+    def ask(_state: DemoState) -> list[ChildJob]:
+        return [ChildJob(workflow="demo", input=_DemoInput(name=n)) for n in names]
 
     batch: Graph[DemoState] = Graph()
-    batch.step("spawn", spawn).entry("spawn").edge("spawn", END)
-    demo: Graph[_DemoState] = Graph()
-    demo.step("work", lambda s, _j: {"answer": s.input.name}).entry("work").edge("work", END)
+    batch.spawn(
+        "spawn",
+        ask=ask,
+        then=lambda _s, ids: {"results": [str(job_id) for job_id in ids]},
+        summary=lambda _s, ids: NodeSummary(summary=f"{len(ids)} spawned"),
+    ).entry("spawn").edge("spawn", END)
     workflows = {
         "batch": Workflow("batch", DemoInput, DemoState, batch),
-        "demo": Workflow(
-            "demo",
-            _DemoInput,
-            _DemoState,
-            demo,
-            label=lambda i: JobLabel(group="grp", title=i.name),
-        ),
+        "demo": _wait_workflow(),
     }
     sup = _sup(tmp_path, workflows=workflows, installed_version="1.0.0")
     try:
         orig_create = sup.store.create_jobs
-        fail_next = True
 
         def crash_once(jobs: Sequence[Any]) -> None:
-            nonlocal fail_next
             orig_create(jobs)
-            if fail_next:
-                fail_next = False
-                raise SimulatedCrash
+            raise SimulatedCrash
 
         parent = sup.engine.start("batch", {"items": ["x", "y"]}).job_id
         with monkeypatch.context() as patch, pytest.raises(SimulatedCrash):
@@ -1359,17 +1343,23 @@ def test_start_jobs_does_not_block_parent_and_replays_idempotently(
             sup.engine.run(parent)
         assert not sup.store.has_open_child_jobs(parent)
         # Inconsistent replay fails loudly; exact replay completes without duplicating children.
-        for changed in (["x", "z"], ["x"], []):
+        for changed in (["x", "z"], ["x"], ["x", "y", "z"], []):
             names = changed
             sup.engine.resume(parent)
-            with pytest.raises(EngineError, match="Inconsistent start_jobs replay"):
+            with pytest.raises(EngineError, match="Inconsistent child jobs on replay"):
                 sup.engine.run(parent)
         names = ["x", "y"]
         sup.engine.resume(parent)
-        assert sup.engine.run(parent).phase == Phase.COMPLETED
+        done = sup.engine.run(parent)
         children = [j for j in sup.list_jobs() if j.parent_job_id == parent]
-        assert {c.title for c in children} == {"x", "y"}
+        children.sort(key=lambda c: c.title or "")
+        assert [c.title for c in children] == names
         assert all(c.phase == Phase.QUEUED for c in children)
+        assert [n.kind for n in workflows["batch"].describe().nodes] == ["jobs"]
+        assert done.phase == Phase.COMPLETED and done.state is not None
+        assert done.state["results"] == [str(c.job_id) for c in children]
+        steps = [e for e in sup.engine.events(parent) if isinstance(e, StepEvent)]
+        assert steps[-1].summary == NodeSummary(summary="2 spawned")
     finally:
         sup.stop()
 

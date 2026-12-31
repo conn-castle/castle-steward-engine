@@ -35,6 +35,7 @@ from castle_steward_coding import (
 from castle_steward_coding import waits as coding_waits
 from castle_steward_coding.cleanup import CLEANUP_WORKFLOW
 from castle_steward_coding.github import BaseUpdate, MergeResult, PrCheck, pr_readiness
+from castle_steward_coding.history import AnsweredQuestion
 from castle_steward_coding.models import (
     CodeReview,
     CodeReviewItem,
@@ -76,7 +77,6 @@ from castle_steward_engine import Supervisor
 from castle_steward_engine.mcp_server import SessionToolHost
 from castle_steward_engine.review_bridge import ReviewBridge
 from castle_steward_engine.sdk import waits
-from castle_steward_engine.sdk.job import AnsweredQuestion
 from castle_steward_engine.sdk.providers import AgentSpec
 from tests.coding_fakes import (
     gh_pr_state,

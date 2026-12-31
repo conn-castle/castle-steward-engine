@@ -39,11 +39,14 @@ def test_role_and_graph_validation() -> None:
     with pytest.raises(ValueError, match="fan-out target"):
         g_fo.validate()
 
-    g_jobs: Graph[DemoState] = Graph()
-    g_jobs.step("src", lambda _s, _j: {}).jobs("dst", ask=lambda _s: [], then=lambda _s, _r: {})
-    g_jobs.entry("src").fan_out("src", "dst", WorkItem, lambda _s: []).edge("dst", END)
-    with pytest.raises(ValueError, match="Jobs node 'dst' cannot be a fan-out target"):
-        g_jobs.validate()
+    for g_jobs in (
+        Graph[DemoState]().jobs("dst", ask=lambda _s: [], then=lambda _s, _r: {}),
+        Graph[DemoState]().spawn("dst", ask=lambda _s: []),
+    ):
+        g_jobs.step("src", lambda _s, _j: {})
+        g_jobs.entry("src").fan_out("src", "dst", WorkItem, lambda _s: []).edge("dst", END)
+        with pytest.raises(ValueError, match="Jobs node 'dst' cannot be a fan-out target"):
+            g_jobs.validate()
 
     # Multiple outgoing routing declarations from one node are rejected
     for setup in (

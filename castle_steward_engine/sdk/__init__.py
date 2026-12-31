@@ -20,7 +20,6 @@ from castle_steward_engine.sdk.graph import (
 )
 from castle_steward_engine.sdk.job import (
     AgentLayerAccess,
-    AnsweredQuestion,
     ChildJob,
     ChildResult,
     Evaluation,
@@ -70,7 +69,6 @@ __all__ = [
     "AgentLayerUserConfig",
     "AgentPricing",
     "AgentSpec",
-    "AnsweredQuestion",
     "AppendList",
     "AvailableAgent",
     "BranchDescription",

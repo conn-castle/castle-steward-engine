@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -20,6 +20,7 @@ from pydantic import (
     field_validator,
 )
 
+from castle_steward_engine.sdk.events import RunEvent
 from castle_steward_engine.sdk.providers import (
     AgentDiscovery,
     AgentLayerInspect,
@@ -27,7 +28,7 @@ from castle_steward_engine.sdk.providers import (
     AvailableAgent,
     QuotaSnapshot,
 )
-from castle_steward_engine.sdk.waits import NonBlankStr, QuestionsReply, QuestionsWait
+from castle_steward_engine.sdk.waits import NonBlankStr
 
 
 class JobLabel(BaseModel):
@@ -69,7 +70,7 @@ class Evaluation(BaseModel):
 
 
 class ChildJob(BaseModel):
-    """One independent job for a `jobs` node to create."""
+    """One independent job for a `jobs` or `spawn` node to create."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -85,16 +86,6 @@ class ChildResult(BaseModel):
     job_id: UUID
     phase: Literal["completed", "abandoned"]
     workflow_stats: dict[str, JsonValue] | None = None
-
-
-class AnsweredQuestion(BaseModel):
-    """Answered `request_human_input` wait from an earlier agent turn."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    node: NonBlankStr
-    wait: QuestionsWait
-    reply: QuestionsReply
 
 
 class ExecutionControl(Protocol):
@@ -164,12 +155,8 @@ class JobInfo(StartInfo):
     artifacts_dir: Path
     target: TargetClaim = field(repr=False, compare=False)
     _control: ExecutionControl = field(repr=False, compare=False)
-    failed_agents_since_resume: Callable[[str], frozenset[str]] = field(repr=False, compare=False)
-    answered_agent_questions: Callable[[], tuple[AnsweredQuestion, ...]] = field(
-        repr=False, compare=False
-    )
-    # Starts non-blocking children once per step. Replay the same jobs in the same order.
-    start_jobs: Callable[[Sequence[ChildJob]], tuple[UUID, ...]] = field(repr=False, compare=False)
+    # Read recorded events in sequence order, optionally filtered by event type.
+    events: Callable[[*tuple[str, ...]], tuple[RunEvent, ...]] = field(repr=False, compare=False)
     # Original start time of the serialized step, including on replay.
     step_started_at: datetime | None = field(default=None, kw_only=True)
 

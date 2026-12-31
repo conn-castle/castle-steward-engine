@@ -17,6 +17,7 @@ from castle_steward_coding import (
     worktree,
 )
 from castle_steward_coding import waits as coding_waits
+from castle_steward_coding.history import failed_agents_since_resume
 from castle_steward_coding.roles import CODER, ORCHESTRATOR
 from castle_steward_coding.state import (
     CodeBaseStateUpdate,
@@ -109,7 +110,7 @@ def _refresh_simplifier(state: CodeStateBase, job: JobInfo) -> WorkflowStateUpda
             assignment.simplifier, available, quota, needs_skills=needs_skills
         )
         return {}
-    failed = job.failed_agents_since_resume("review_code")
+    failed = failed_agents_since_resume(job, "review_code")
     capable = filter_for_skills("coder", available, required=needs_skills)
     usable = {name: agent for name, agent in capable.items() if name not in failed}
     profile, simplifier = routing.select_simplifier(
