@@ -9,10 +9,12 @@ import time
 from contextlib import closing
 from pathlib import Path
 from typing import Annotated, Any
+from unittest.mock import Mock
 
 import pytest
 from langgraph.channels.delta import DeltaChannel
 from pydantic import create_model
+from starlette.testclient import TestClient
 
 from castle_steward_engine import (
     AgentLayerError,
@@ -20,6 +22,8 @@ from castle_steward_engine import (
     EngineError,
     JobStateError,
     NoProviderConversationError,
+    ServeSettings,
+    Supervisor,
     TurnFailedError,
 )
 from castle_steward_engine.agent_layer.client import EXIT_RESERVATION_EXPIRED, DispatchResult
@@ -30,6 +34,7 @@ from castle_steward_engine.sdk.events import CostKind, TurnUsage
 from castle_steward_engine.sdk.graph import END, Graph
 from castle_steward_engine.sdk.roles import Turn
 from castle_steward_engine.sdk.workflow import Workflow
+from castle_steward_engine.serve import create_app
 from castle_steward_engine.status import TurnStatus
 from castle_steward_engine.store import TurnRecord
 from castle_steward_engine.testing import (
@@ -502,7 +507,7 @@ def test_confirmed_fresh_retry_recovers_exit_87_once_and_keeps_safety_guards(
         assert len(cont_al.cancelled) == 1
         assert engine.store.get_session(job_id, "lead") == lead
         assert engine.inspect(job_id).phase == "failed"
-        engine.resume(job_id)
+        engine.resume(job_id, auto_fresh_retry=True)
         assert engine.run(job_id).phase == "completed"
         assert cont_al.calls[1].is_continue is True
 
@@ -523,8 +528,15 @@ def test_confirmed_fresh_retry_recovers_exit_87_once_and_keeps_safety_guards(
         shared = engine.store.get_session(job_id, "s1")
         with pytest.raises(JobStateError, match="already has earlier turns"):
             engine.resume(job_id, allow_fresh_retry=True)
+        assert shared is not None
+        shared_al._sessions[shared.al_handle].provider_started = False  # Now exits 87.
+        with pytest.raises(JobStateError, match="already has earlier turns"):
+            engine.resume(job_id, auto_fresh_retry=True)
         assert engine.store.get_session(job_id, "s1") == shared
         assert engine.inspect(job_id).phase == "failed"
+        engine.abandon(job_id)
+        with pytest.raises(JobStateError, match="has already ended"):
+            engine.resume(job_id, auto_fresh_retry=True)
 
 
 def test_fresh_retry_in_fan_out_replaces_only_the_recorded_failing_branch(tmp_path: Path) -> None:
@@ -571,6 +583,8 @@ def test_fresh_retry_in_fan_out_replaces_only_the_recorded_failing_branch(tmp_pa
             conn.exec_driver_sql(_FORGET_FAILED_INVOCATION)
         with pytest.raises(JobStateError, match=r"multiple failed.*worker:a, worker:b"):
             engine.resume(job_id, allow_fresh_retry=True)
+        with pytest.raises(JobStateError, match=r"multiple failed.*worker:a, worker:b"):
+            engine.resume(job_id, auto_fresh_retry=True)
         assert handles() == original
 
         # Even if one stopped branch is a later turn, legacy ambiguity still fails closed instead
@@ -616,6 +630,23 @@ def test_fresh_retry_in_fan_out_replaces_only_the_recorded_failing_branch(tmp_pa
         assert done.phase == "completed" and done.state is not None
         assert done.state["results"] in (["a", "b"], ["b", "a"])
 
+        # Auto retry replaces only the exit-87 branch. The runner restarts an ordinary lost first
+        # turn itself, even when its old invocation record is gone.
+        job_id = engine.start("fan", {"items": ["a", "b"]}).job_id
+        with pytest.raises(TurnFailedError):
+            engine.run(job_id)
+        with engine.store._engine.begin() as conn:
+            conn.exec_driver_sql(_FORGET_FAILED_INVOCATION)
+        original = handles()
+        fake_al._sessions[original["worker:a"]].provider_acceptance_unknown = False
+        [pruned] = [c.invocation_id for c in fake_al.calls if c.handle == original["worker:a"]]
+        del fake_al._outcomes[pruned], fake_al._launched[pruned]
+        engine.resume(job_id, auto_fresh_retry=True)
+        retried = handles()
+        assert retried["worker:a"] == original["worker:a"]
+        assert retried["worker:b"] != original["worker:b"]
+        assert engine.run(job_id).phase == "completed"
+
 
 def test_fresh_retry_edge_guards_rollback_and_expired_reservation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -643,10 +674,18 @@ def test_fresh_retry_edge_guards_rollback_and_expired_reservation(
 
     exp_al = _ExpireOnceAL({"single": wf}, fail_first_unknown)
     first_handle = ""
-    with Engine(
-        state_dir=tmp_path / "expire", agent_layer=exp_al, workflows={"single": wf}
-    ) as engine:
+    with Supervisor(
+        tmp_path / "expire",
+        max_runners=1,
+        poll_interval_seconds=60,
+        agent_layer=exp_al,
+        workflows={"single": wf},
+        spawner=lambda _: Mock(poll=lambda: None),
+    ) as sup:
+        engine = sup.engine
         job_id = engine.start("single", {}).job_id
+        client = TestClient(create_app(sup, settings=ServeSettings()), base_url="http://127.0.0.1")
+        url, headers = f"/api/jobs/{job_id}/resume", {"content-type": "application/json"}
         with pytest.raises(TurnFailedError, match="auth expired"):
             engine.run(job_id)
         lead = engine.store.get_session(job_id, "lead")
@@ -669,6 +708,10 @@ def test_fresh_retry_edge_guards_rollback_and_expired_reservation(
         before_res = len(exp_al._reservations)
         with pytest.raises(JobStateError, match="has not confirmed termination"):
             engine.resume(job_id, allow_fresh_retry=True)
+        rejected = client.post(url, headers=headers)
+        assert rejected.status_code == 409
+        assert "has not confirmed termination" in rejected.json()["message"]
+        assert engine.inspect(job_id).phase == "failed"
         assert len(exp_al._reservations) == before_res
         exp_al._outcomes[first_inv] = orig_outcome
 
@@ -694,10 +737,29 @@ def test_fresh_retry_edge_guards_rollback_and_expired_reservation(
         assert SessionDir(engine.store.session_dir(lead.session_id)).read_active_turn().attempt == 1
         monkeypatch.setattr(engine.store, "transition_desired_state", orig_transition)
 
-        # Confirmed retry reserves attempt 2, hits exit 81 on start, finalizes it, re-reserves
-        # attempt 3 automatically, and completes.
-        engine.resume(job_id, allow_fresh_retry=True)
+        # Agent Layer failures keep their error name, and a pause during the probe wins.
+        def broken_probe(*_args: Any) -> Any:
+            raise AgentLayerError("al timed out")
+
+        def pause_during_probe(workdir: Path, handle: str) -> DispatchResult:
+            engine.pause(job_id)
+            return FakeAgentLayer.reserve_continue(exp_al, workdir, handle)
+
+        for probe, status, error, desired in (
+            (broken_probe, 502, "AgentLayerError", "active"),
+            (pause_during_probe, 409, "JobStateError", "paused"),
+        ):
+            with monkeypatch.context() as patch:
+                patch.setattr(exp_al, "reserve_continue", probe)
+                rejected = client.post(url, headers=headers)
+            assert (rejected.status_code, rejected.json()["error"]) == (status, error)
+            assert engine.store.get_job(job_id).desired_state == desired
+            assert engine.inspect(job_id).phase == "failed"
+
+        # Dashboard Retry reserves attempt 2. Even if it expires, attempt 3 completes.
+        assert client.post(url, headers=headers).json()["phase"] == "queued"
         done = engine.run(job_id)
+        assert [call.is_continue for call in exp_al.calls] == [False, False]
         assert done.phase == "completed" and done.state is not None
         assert done.state["note"] == "decide once-ok"
         assert expired_once["done"] is True

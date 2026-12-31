@@ -431,8 +431,8 @@ def test_supervisor_max_runners_crash_recording_and_startup_reconcile(
         # even when a poll runs mid-resume (which requires resume not to hold the supervisor lock).
         engine_resume = sup.engine.resume
 
-        def _resume_then_poll(job_id: UUID) -> Any:
-            status = engine_resume(job_id)
+        def _resume_then_poll(job_id: UUID, **kwargs: Any) -> Any:
+            status = engine_resume(job_id, **kwargs)
             with ThreadPoolExecutor(max_workers=1) as pool:
                 pool.submit(sup.poll_once).result(timeout=5.0)
             return status
@@ -501,7 +501,7 @@ def test_supervisor_resume_concurrent_reply_pause_and_stop(
         queue_failed = threading.Event()
         queue_failures = 0
 
-        def _failing_resume(_job_id: UUID) -> Any:
+        def _failing_resume(_job_id: UUID, **_kwargs: Any) -> Any:
             entered.set()
             assert release.wait(timeout=5.0)
             raise RuntimeError("sqlite busy")
@@ -582,10 +582,10 @@ def test_supervisor_resume_concurrent_reply_pause_and_stop(
     s_entered, s_release = threading.Event(), threading.Event()
     orig_resume2 = sup2.engine.resume
 
-    def _slow_resume(job_id: UUID) -> Any:
+    def _slow_resume(job_id: UUID, **kwargs: Any) -> Any:
         s_entered.set()
         assert s_release.wait(timeout=5.0)
-        return orig_resume2(job_id)
+        return orig_resume2(job_id, **kwargs)
 
     with ThreadPoolExecutor(max_workers=2) as pool2, monkeypatch.context() as mp:
         mp.setattr(sup2.engine, "resume", _slow_resume)
