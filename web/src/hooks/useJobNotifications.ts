@@ -31,7 +31,7 @@ export function useJobNotifications(
   const permission = supported ? Notification.permission : "unsupported";
   const on = enabled && permission === "granted";
   const disabled = permission === "unsupported" || permission === "denied";
-  const [shown] = useState(() => new Map<string, Notification>());
+  const [shown] = useState(() => new Map<string, { deviceId: string; jobId: string; notification: Notification }>());
 
   useEffect(() => {
     const sync = () => setPreference(readEnabled());
@@ -43,7 +43,7 @@ export function useJobNotifications(
     const channel = typeof BroadcastChannel === "undefined" ? null : new BroadcastChannel("stew.notifications.seen");
     let releaseFocus: (() => void) | null = null;
     const closeAll = () => {
-      for (const notification of shown.values()) notification.close();
+      for (const { notification } of shown.values()) notification.close();
       shown.clear();
     };
     const blur = () => {
@@ -85,19 +85,19 @@ export function useJobNotifications(
     const tag = `${dev.id}:${job_id}`;
     const heading = type === "job_waiting" ? "Waiting" : "Failed";
     const title = job ? distinctJobTitle(job) : `Job ${shortId(job_id)}`;
+    const body = job ? `${job.group} · ${dev.name}` : dev.name;
+    // A replaced notification alerts again only with `renotify`, which TypeScript's DOM types omit.
+    const options = { body, tag, renotify: true };
     let notification: Notification;
     try {
-      notification = new Notification(`${heading}: ${title}`, {
-        body: job ? `${job.group} · ${dev.name}` : dev.name,
-        tag,
-      });
+      notification = new Notification(`${heading}: ${title}`, options);
     } catch {
       // Some browsers expose the API but cannot construct page notifications.
       setSupported(false);
       return;
     }
     // The shared tag already replaced any earlier notification for this job.
-    shown.set(tag, notification);
+    shown.set(tag, { deviceId: dev.id, jobId: job_id, notification });
     notification.onclick = () => {
       window.focus();
       openJob(dev.id, job_id);
@@ -113,10 +113,12 @@ export function useJobNotifications(
         if (canShow()) show(dev, ev, job);
       });
     } : undefined,
-    dismiss: (deviceId, jobId) => {
-      const tag = `${deviceId}:${jobId}`;
-      shown.get(tag)?.close();
-      shown.delete(tag);
+    dismiss: (deviceId, matches) => {
+      for (const [tag, alert] of shown) {
+        if (alert.deviceId !== deviceId || !matches(alert.jobId)) continue;
+        alert.notification.close();
+        shown.delete(tag);
+      }
     },
   };
 
