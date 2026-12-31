@@ -18,6 +18,7 @@ from castle_steward_engine import errors, sdk
 
 ROOT = Path(__file__).resolve().parent.parent
 ENGINE_DIR = ROOT / "castle_steward_engine"
+RUNTIME_DIR = ENGINE_DIR / "runtime"
 CODING_DIR = ROOT / "castle_steward_coding"
 STDLIB = sys.stdlib_module_names | {"__future__"}
 STORAGE_AND_GRAPH = {"sqlite3", "sqlalchemy", "sqlmodel", "alembic", "langgraph"}
@@ -38,14 +39,23 @@ def _imports(path: Path) -> list[tuple[int, str]]:
 
 
 def test_engine_import_boundaries() -> None:
-    facades = {"castle_steward_engine", "castle_steward_engine.sdk"}
+    facades = {
+        "castle_steward_engine",
+        "castle_steward_engine.sdk",
+        "castle_steward_engine.runtime",
+    }
     exempt = {ENGINE_DIR / "__init__.py", ENGINE_DIR / "testing.py"}
     for path in [*ENGINE_DIR.rglob("*.py"), *ROOT.glob("web/scripts/*.py")]:
         for level, mod in _imports(path):
             assert level <= 1, f"{path} has escaping relative import level={level}"
             assert not mod.startswith("castle_steward_coding"), f"{path} imports {mod}"
             if path == ENGINE_DIR / "engine.py":
-                assert mod != "castle_steward_engine.nodes"
+                assert mod not in {
+                    "castle_steward_engine.runtime.agent_runner",
+                    "castle_steward_engine.runtime.children",
+                }
+            elif path.is_relative_to(ENGINE_DIR) and not path.is_relative_to(RUNTIME_DIR):
+                assert mod.partition(".")[0] != "langgraph", (path, mod)
             if path.is_relative_to(ENGINE_DIR) and path not in exempt:
                 assert level == 0, f"{path} must not use relative imports"
                 assert mod.removesuffix(".__init__") not in facades, (path, mod)
@@ -123,6 +133,32 @@ def test_mcp_server_never_imports_sqlite_or_langgraph() -> None:
         assert mod.split(".")[0] not in STORAGE_AND_GRAPH, f"mcp_server.py imports {mod}"
 
 
+def test_runtime_imports_follow_layer_order() -> None:
+    layers = [
+        "__init__",
+        "session_files",
+        "checkpoints",
+        "context",
+        "turns",
+        "agent_runner",
+        "children",
+        "compile",
+    ]
+    assert set(RUNTIME_DIR.rglob("*.py")) == {RUNTIME_DIR / f"{name}.py" for name in layers}
+    earlier: set[str] = set()
+    for name in layers:
+        for _level, mod in _imports(RUNTIME_DIR / f"{name}.py"):
+            assert mod != "castle_steward_engine.mcp_server", name
+            if mod.startswith("castle_steward_engine.runtime"):
+                assert mod in earlier, (name, mod)
+            if name == "session_files":
+                assert mod.partition(".")[0] not in {"mcp", *STORAGE_AND_GRAPH}, mod
+                assert mod not in {"castle_steward_engine.store", "castle_steward_engine.db"}
+            if name == "context":
+                assert mod.partition(".")[0] != "langgraph", mod
+        earlier.add(f"castle_steward_engine.runtime.{name}")
+
+
 def test_store_never_imports_sqlite3() -> None:
     for filename in ("db.py", "store.py", "devices.py"):
         for _level, mod in _imports(ENGINE_DIR / filename):
@@ -134,8 +170,8 @@ def test_store_never_imports_sqlite3() -> None:
 
 
 def test_checkpointer_internals_stay_in_checkpoints_module() -> None:
-    checkpoints_path = ENGINE_DIR / "checkpoints.py"
-    graph_builder_path = ENGINE_DIR / "graph_builder.py"
+    checkpoints_path = RUNTIME_DIR / "checkpoints.py"
+    compile_path = RUNTIME_DIR / "compile.py"
     internal_tokens = ("branch:to:", "__pregel", "counters_since_delta_snapshot")
     saver_attrs = {"checkpointer", "get_tuple", "put_writes", "delete_thread"}
     for path in sorted(ENGINE_DIR.rglob("*.py")):
@@ -162,7 +198,7 @@ def test_checkpointer_internals_stay_in_checkpoints_module() -> None:
             assert mod != "sqlite3", f"{path} imports sqlite3"
             assert not mod.startswith("langgraph.channels"), f"{path} imports {mod}"
             if mod.startswith("langgraph.checkpoint"):
-                assert path == graph_builder_path and mod == "langgraph.checkpoint.sqlite", (
+                assert path == compile_path and mod == "langgraph.checkpoint.sqlite", (
                     f"{path} imports {mod}"
                 )
 
@@ -186,10 +222,7 @@ def test_agent_layer_never_imports_storage_or_workflow_runtime() -> None:
     forbidden = {
         "store",
         "db",
-        "nodes",
-        "turns",
         "engine",
-        "graph_builder",
         "mcp_server",
         "sdk.graph",
         "sdk.workflow",
@@ -198,6 +231,7 @@ def test_agent_layer_never_imports_storage_or_workflow_runtime() -> None:
         for _level, mod in _imports(path):
             assert mod.partition(".")[0] not in STORAGE_AND_GRAPH, (path, mod)
             assert mod.removeprefix("castle_steward_engine.") not in forbidden, (path, mod)
+            assert not mod.startswith("castle_steward_engine.runtime"), (path, mod)
 
 
 def test_daemon_callers_route_through_supervisor_and_engine() -> None:

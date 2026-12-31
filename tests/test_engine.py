@@ -43,7 +43,7 @@ from castle_steward_engine import (
 )
 from castle_steward_engine.agent_layer.workspace import primary_checkout
 from castle_steward_engine.cli import main as cli_main
-from castle_steward_engine.mcp_server import SessionDir
+from castle_steward_engine.runtime.session_files import SessionDir
 from castle_steward_engine.sdk import events, retry, waits
 from castle_steward_engine.sdk.events import CostKind, NodeSummary, TurnUsage
 from castle_steward_engine.sdk.graph import END, Graph

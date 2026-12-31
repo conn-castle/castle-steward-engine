@@ -9,7 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from castle_steward_engine.mcp_server import SessionDir, SessionMeta, SessionToolHost
+from castle_steward_engine.mcp_server import SessionToolHost
+from castle_steward_engine.runtime.session_files import SessionDir, SessionMeta
 from castle_steward_engine.sdk.roles import ASK_TOOL_MODELS, Role
 
 

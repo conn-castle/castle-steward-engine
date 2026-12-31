@@ -680,7 +680,7 @@ def test_pre_upgrade_diff_stats_checkpoint_deserializes_under_strict_msgpack() -
     from langgraph.checkpoint.serde.jsonplus import EXT_PYDANTIC_V2, _msgpack_enc
     from langgraph.checkpoint.sqlite import SqliteSaver
 
-    from castle_steward_engine.graph_builder import build_state_graph
+    from castle_steward_engine.runtime.compile import build_state_graph
     from castle_steward_engine.sdk.workflow import load_workflows
 
     old_payload = ormsgpack.packb(

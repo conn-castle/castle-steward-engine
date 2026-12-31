@@ -4,16 +4,15 @@ from __future__ import annotations
 
 import logging
 import shutil
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import NoReturn
 from uuid import UUID, uuid4
 
 from langgraph.errors import GraphDrained
-from pydantic import BaseModel
 
 from castle_steward_engine.agent_layer.client import (
     AgentLayerClient,
@@ -22,7 +21,6 @@ from castle_steward_engine.agent_layer.client import (
     resolve_turn_usage,
 )
 from castle_steward_engine.agent_layer.workspace import (
-    QuotaWarnings,
     primary_checkout,
     sign_in_guidance,
 )
@@ -38,7 +36,8 @@ from castle_steward_engine.errors import (
     TurnTerminalStatus,
     WaitDetachedError,
 )
-from castle_steward_engine.mcp_server import (
+from castle_steward_engine.runtime.context import RunContext
+from castle_steward_engine.runtime.session_files import (
     QUESTION_FILENAME,
     SUBMISSION_FILENAME,
     SessionDir,
@@ -51,10 +50,8 @@ from castle_steward_engine.sdk.events import (
     TurnStartedEvent,
     TurnUsage,
 )
-from castle_steward_engine.sdk.graph import AgentNode
 from castle_steward_engine.sdk.providers import SandboxMode
-from castle_steward_engine.sdk.roles import Turn
-from castle_steward_engine.sdk.workflow import Workflow
+from castle_steward_engine.sdk.roles import Role, Turn
 from castle_steward_engine.status import (
     DesiredState,
     DrainReason,
@@ -89,22 +86,13 @@ class ExecutedTurn:
 
 
 @dataclass(frozen=True)
-class RunContext:
-    store: Store
-    agent_layer: AgentLayerClient
-    default_workdir: Path | None
-    workflow: Workflow
-    job_id: UUID
-    artifacts_dir: Path
-    new_job: Callable[[UUID, str, BaseModel | dict[str, Any]], JobRecord]
-    quota_warnings: QuotaWarnings = field(default_factory=QuotaWarnings, repr=False, compare=False)
+class TurnContract:
+    """Node, role, and expected outcome shared by every turn of one agent conversation."""
 
-    def job_warnings(self) -> Iterator[JobWarningEvent]:
-        for row in self.store.list_job_events(self.job_id, types=("job_warning",)):
-            yield JobWarningEvent.model_validate_json(row.payload_json)
-
-    def emit(self, event_cls: type[Any], **fields: Any) -> None:
-        self.store.append_event(self.job_id, event_cls, **fields)
+    name: str
+    role: Role
+    expects_tool: str | None
+    expects_check: str | None
 
 
 def _terminal_status(state: str) -> TurnTerminalStatus | None:
@@ -130,7 +118,7 @@ def require_session(store: Store, job_id: UUID, session_name: str, turn_key: str
     return session
 
 
-def _check_session_match(session: SessionRecord, node: AgentNode, turn: Turn) -> None:
+def _check_session_match(session: SessionRecord, node: TurnContract, turn: Turn) -> None:
     if turn.agent is not None and turn.agent != session.agent:
         raise EngineError(
             f"Session {session.session_name!r} uses {session.agent}, cannot switch to {turn.agent}"
@@ -152,12 +140,6 @@ def _check_session_match(session: SessionRecord, node: AgentNode, turn: Turn) ->
             f"Session {session.session_name!r} has role {session.role_name!r}, "
             f"cannot run node {node.name!r} with role {node.role.name!r}"
         )
-
-
-def expected_turn_outcome(node: AgentNode) -> tuple[str | None, str | None]:
-    if node.check is not None:
-        return None, node.check
-    return node.role.tool_name(node.expects), None
 
 
 def _emit_turn_event(
@@ -542,7 +524,7 @@ def reserve_fresh_retry_turn(
 
 def _prepare_reserved_turn(
     context: RunContext,
-    node: AgentNode,
+    node: TurnContract,
     turn: Turn,
     *,
     session_dir: SessionDir,
@@ -578,7 +560,7 @@ def _prepare_reserved_turn(
 
 def _reserve_new_session(
     context: RunContext,
-    node: AgentNode,
+    node: TurnContract,
     turn: Turn,
     *,
     turn_key: str,
@@ -641,7 +623,7 @@ def _reserve_new_session(
 
 def _reserve_existing_session(
     context: RunContext,
-    node: AgentNode,
+    node: TurnContract,
     turn: Turn,
     session: SessionRecord,
     *,
@@ -707,7 +689,7 @@ def _reserve_existing_session(
 
 def _reserve_turn(
     context: RunContext,
-    node: AgentNode,
+    node: TurnContract,
     turn: Turn,
     *,
     turn_key: str,
@@ -865,7 +847,7 @@ def _cancel_and_drain(
 
 def _launch_turn_invocation(
     context: RunContext,
-    node: AgentNode,
+    node: TurnContract,
     turn: Turn,
     session: SessionRecord,
     turn_record: TurnRecord,
@@ -873,12 +855,11 @@ def _launch_turn_invocation(
     store = context.store
     agent_layer = context.agent_layer
     session_dir = SessionDir(store.session_dir(session.session_id))
-    expects_tool, expects_check = expected_turn_outcome(node)
     session_dir.activate_turn(
         turn_key=turn_record.turn_key,
         attempt=turn_record.attempt,
-        expects_tool=expects_tool,
-        expects_check=expects_check,
+        expects_tool=node.expects_tool,
+        expects_check=node.expects_check,
         context=turn.context,
         turn_dir=turn_record.prompt_file.parent,
     )
@@ -935,7 +916,7 @@ def _cancel_if_inactive(
 
 def execute_turn(
     context: RunContext,
-    node: AgentNode,
+    node: TurnContract,
     turn: Turn,
     *,
     turn_key: str,
