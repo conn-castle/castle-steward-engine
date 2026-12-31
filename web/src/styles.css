@@ -578,8 +578,9 @@ button.primary:disabled, button.secondary:disabled { opacity: 0.45; cursor: not-
 .compose-row button.secondary[aria-pressed="true"] { border-color: var(--accent); }
 .compose-row button.secondary[aria-pressed="true"]::before { background: var(--accent); }
 .review-both-hint { font-family: var(--mono); font-size: 11px; font-weight: 600; color: var(--wait-ink); }
-.dock-error { color: var(--danger); font-family: var(--mono); font-size: 11px; }
+.dock-error { color: var(--danger); font-family: var(--mono); font-size: 11px; overflow-wrap: anywhere; }
 .dock-error:empty { display: none; }
+.compose-row .dock-error { flex: 1; min-width: 200px; }
 
 /* ========= MODAL ========= */
 .modal-bg { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.55); display: none; align-items: center; justify-content: center; padding: 16px; z-index: 50; overscroll-behavior: contain; }
@@ -705,10 +706,13 @@ button.primary:disabled, button.secondary:disabled { opacity: 0.45; cursor: not-
   .error-banner, .warnings-panel { margin-left: 14px; margin-right: 14px; }
   .wait-dock-footer { position: static; box-shadow: none; padding-top: 10px; padding-bottom: max(14px, env(safe-area-inset-bottom)); }
   .wait-dock-footer .wait-form-col .compose-row button.primary { width: 100%; min-height: 42px; }
-  .wait-dock-footer .compose-row.review-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .wait-dock-footer .compose-row.review-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: stretch; gap: 8px; }
   .wait-dock-footer .compose-row.review-actions button { width: 100%; min-height: 40px; justify-content: center; text-align: center; padding: 6px 8px; font-size: 11px; }
+  .wait-form-col .review-actions > :not(button),
+  .wait-form-col .review-actions button:first-of-type:nth-last-of-type(3),
   .wait-dock-footer .compose-row.review-actions .review-both-hint,
   .wait-dock-footer .compose-row.review-actions .wait-links { grid-column: 1 / -1; }
+  .wait-form-col .review-actions .wait-hint::before { content: none; }
   .wait-question-block { padding: 9px 10px; }
   .msg { max-width: 92%; }
 }
