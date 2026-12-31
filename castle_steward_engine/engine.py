@@ -550,12 +550,7 @@ class Engine:
     ) -> JobStatus:
         reserved_fresh = None
         job = self.store.get_job(job_id)
-        is_failed = (
-            job.last_error is not None
-            and job.ended_at is None
-            and job.desired_state != DesiredState.ABANDONED
-        )
-        if allow_fresh_retry or (auto_fresh_retry and is_failed):
+        if allow_fresh_retry or (auto_fresh_retry and job.last_error is not None):
             summary = _decode_checkpoint_summary(job)
             reserved_fresh = reserve_fresh_retry_turn(
                 self.store,
@@ -595,11 +590,10 @@ class Engine:
         auto_fresh_retry: bool = False,
         session_name: str | None = None,
     ) -> JobStatus:
-        """Mark a paused or failed job active again, clear `last_error`, and emit `job_resumed`.
+        """Reactivate a paused or failed job and clear its error.
 
-        `allow_fresh_retry` demands a fresh retry of a stopped first turn and raises if its
-        session can still be continued. `auto_fresh_retry` does so only for a failed job whose
-        stopped session has no conversation left to continue, and otherwise resumes normally.
+        `allow_fresh_retry` requires a fresh first turn. `auto_fresh_retry` prefers normal
+        continuation and only replaces a lost conversation on a failed job.
         """
         if session_name is not None and not allow_fresh_retry:
             raise JobStateError("--session requires allow_fresh_retry=True")

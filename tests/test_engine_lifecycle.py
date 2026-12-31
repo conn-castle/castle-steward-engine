@@ -627,45 +627,6 @@ def test_fresh_retry_in_fan_out_replaces_only_the_recorded_failing_branch(tmp_pa
         assert done.state["results"] in (["a", "b"], ["b", "a"])
 
 
-def test_http_resume_recovers_exit_87_first_turn(tmp_path: Path) -> None:
-    workflows = {"single": _make_single_agent_workflow(tmp_path)}
-    fake_al = FakeAgentLayer(
-        workflows,
-        lambda ctx: (
-            _unknown_acceptance("auth") if ctx.active_turn.attempt == 1 else _submit_choice(ctx)
-        ),
-    )
-    with Supervisor(
-        tmp_path / "state",
-        max_runners=1,
-        poll_interval_seconds=60,
-        agent_layer=fake_al,
-        workflows=workflows,
-        spawner=lambda _job_id: Mock(poll=lambda: None),
-    ) as sup:
-        client = TestClient(
-            create_app(sup, settings=ServeSettings()), base_url="http://127.0.0.1:8420"
-        )
-        job_id = sup.engine.start("single", {}).job_id
-        with pytest.raises(TurnFailedError):
-            sup.engine.run(job_id)
-        url, headers = f"/api/jobs/{job_id}/resume", {"content-type": "application/json"}
-
-        [(invocation_id, outcome)] = fake_al._outcomes.items()
-        fake_al._outcomes[invocation_id] = outcome.model_copy(
-            update={"termination_confirmed": False}
-        )
-        rejected = client.post(url, headers=headers)
-        assert rejected.status_code == 409
-        assert "has not confirmed termination" in rejected.json()["message"]
-        assert sup.inspect(job_id).phase == "failed"
-
-        fake_al._outcomes[invocation_id] = outcome
-        assert client.post(url, headers=headers).json()["phase"] == "queued"
-        assert sup.engine.run(job_id).phase == "completed"
-        assert [call.is_continue for call in fake_al.calls] == [False, False]
-
-
 def test_fresh_retry_edge_guards_rollback_and_expired_reservation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -692,10 +653,18 @@ def test_fresh_retry_edge_guards_rollback_and_expired_reservation(
 
     exp_al = _ExpireOnceAL({"single": wf}, fail_first_unknown)
     first_handle = ""
-    with Engine(
-        state_dir=tmp_path / "expire", agent_layer=exp_al, workflows={"single": wf}
-    ) as engine:
+    with Supervisor(
+        tmp_path / "expire",
+        max_runners=1,
+        poll_interval_seconds=60,
+        agent_layer=exp_al,
+        workflows={"single": wf},
+        spawner=lambda _: Mock(poll=lambda: None),
+    ) as sup:
+        engine = sup.engine
         job_id = engine.start("single", {}).job_id
+        client = TestClient(create_app(sup, settings=ServeSettings()), base_url="http://127.0.0.1")
+        url, headers = f"/api/jobs/{job_id}/resume", {"content-type": "application/json"}
         with pytest.raises(TurnFailedError, match="auth expired"):
             engine.run(job_id)
         lead = engine.store.get_session(job_id, "lead")
@@ -718,6 +687,10 @@ def test_fresh_retry_edge_guards_rollback_and_expired_reservation(
         before_res = len(exp_al._reservations)
         with pytest.raises(JobStateError, match="has not confirmed termination"):
             engine.resume(job_id, allow_fresh_retry=True)
+        rejected = client.post(url, headers=headers)
+        assert rejected.status_code == 409
+        assert "has not confirmed termination" in rejected.json()["message"]
+        assert engine.inspect(job_id).phase == "failed"
         assert len(exp_al._reservations) == before_res
         exp_al._outcomes[first_inv] = orig_outcome
 
@@ -743,10 +716,10 @@ def test_fresh_retry_edge_guards_rollback_and_expired_reservation(
         assert SessionDir(engine.store.session_dir(lead.session_id)).read_active_turn().attempt == 1
         monkeypatch.setattr(engine.store, "transition_desired_state", orig_transition)
 
-        # Confirmed retry reserves attempt 2, hits exit 81 on start, finalizes it, re-reserves
-        # attempt 3 automatically, and completes.
-        engine.resume(job_id, allow_fresh_retry=True)
+        # Dashboard Retry reserves attempt 2. Even if it expires, attempt 3 completes.
+        assert client.post(url, headers=headers).json()["phase"] == "queued"
         done = engine.run(job_id)
+        assert [call.is_continue for call in exp_al.calls] == [False, False]
         assert done.phase == "completed" and done.state is not None
         assert done.state["note"] == "decide once-ok"
         assert expired_once["done"] is True
