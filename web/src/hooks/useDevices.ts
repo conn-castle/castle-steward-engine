@@ -42,7 +42,8 @@ interface DeviceRuntime {
   // Work for the next debounced refresh. A failed full refresh stays pending.
   fullPending: boolean;
   dirtyJobIds: Set<string>;
-  transitionSeq: Map<string, number>;
+  // Each job's latest transition, and the request number current when it arrived.
+  transitions: Map<string, { event: RunEvent; requestSeq: number }>;
   eventsReloadPending: boolean;
   // Request numbers of the last applied responses, so stale ones cannot overwrite newer data.
   fullSeq: number;
@@ -166,7 +167,19 @@ export function computeLivePill(
   return { className, prefix: "Devices · ", status: `${liveCount}/${devices.length} live` };
 }
 
-type Notify = (device: DeviceInfo, event: RunEvent, job?: JobSummary) => void;
+interface Notify {
+  /** Unset while notifications are off. */
+  show?: (device: DeviceInfo, event: RunEvent, job: JobSummary | undefined, isCurrent: () => boolean) => void;
+  dismiss(deviceId: string, matches: (jobId: string) => boolean): void;
+}
+
+// Older events are replays after a reconnect or sleep, not live transitions.
+export const FRESH_ALERT_MS = 60_000;
+
+// The job lock can still be held just after the job starts waiting or fails.
+const needsAttention = (job: JobSummary, hasWait: boolean) =>
+  NEEDS_ATTENTION.has(job.phase) ||
+  ((job.phase === "running" || job.phase === "pausing") && (job.last_error != null || hasWait));
 
 function createDeviceController(
   listener: { current: DeviceSyncListener | null },
@@ -203,7 +216,7 @@ function createDeviceController(
         reconnectTimer: null,
         fullPending: false,
         dirtyJobIds: new Set(),
-        transitionSeq: new Map(),
+        transitions: new Map(),
         eventsReloadPending: false,
         fullSeq: 0,
         jobSeq: new Map(),
@@ -226,6 +239,8 @@ function createDeviceController(
   const reserveSeq = () => ++nextSeq;
 
   const removeJob = (deviceId: string, jobId: string) => {
+    runtimes.get(deviceId)?.transitions.delete(jobId);
+    notify.current?.dismiss(deviceId, (id) => id === jobId);
     updateDevice(deviceId, (d) =>
       d.jobs.some((j) => j.job_id === jobId) || d.openWaits.some((w) => w.job_id === jobId)
         ? {
@@ -317,19 +332,30 @@ function createDeviceController(
       ],
       loaded: true,
     }));
+    // A new or reset stream can skip the event that resolved a job. This snapshot settles only
+    // transitions that arrived before it was requested, and jobs a truncated list still includes.
+    const waiting = new Set(openWaits.map((w) => w.job_id));
+    const byId = new Map(jobs.map((j) => [j.job_id, j]));
+    notify.current?.dismiss(deviceId, (jobId) => {
+      if ((rt.transitions.get(jobId)?.requestSeq ?? 0) >= seq) return false;
+      const job = byId.get(jobId);
+      return job ? !needsAttention(job, waiting.has(jobId)) : !truncated;
+    });
   };
 
   // Job status can still read "running" here because events precede the job lock's release,
   // so only a newer event marks an alert as stale.
   const sendAlert = async (deviceId: string, rt: DeviceRuntime, ev: RunEvent) => {
-    const isLatest = () =>
-      runtimes.get(deviceId) === rt && rt.transitionSeq.get(ev.job_id) === ev.seq;
+    const isCurrent = () =>
+      runtimes.get(deviceId) === rt &&
+      rt.transitions.get(ev.job_id)?.event === ev &&
+      Date.now() - Date.parse(ev.ts) < FRESH_ALERT_MS;
     const dev = devices.find((d) => d.id === deviceId);
-    if (!dev || !notify.current || !isLatest()) return;
+    if (!dev || !notify.current?.show || !isCurrent()) return;
     const job =
       dev.jobs.find((j) => j.job_id === ev.job_id) ??
       (await fetchJobDetail(dev.baseUrl, ev.job_id, AbortSignal.timeout(5000)).catch(() => undefined));
-    if (isLatest()) notify.current?.(dev, ev, job);
+    notify.current?.show?.(dev, ev, job, isCurrent);
   };
 
   const syncDevice = async (deviceId: string, reloadEvents: boolean, label = "Refresh") => {
@@ -454,7 +480,7 @@ function createDeviceController(
         }
         rt.eventsReloadPending = false;
         // Sequence numbers can restart, and any alert still pending is from the old stream.
-        rt.transitionSeq.clear();
+        rt.transitions.clear();
         void syncDevice(deviceId, true, "Stream resync");
       },
       onEvent: (ev) => {
@@ -463,11 +489,13 @@ function createDeviceController(
         const { type, job_id, seq } = ev;
         const isTransition =
           type === "reply_recorded" || (type.startsWith("job_") && type !== "job_warning");
-        if (isTransition && seq > (rt.transitionSeq.get(job_id) ?? 0)) {
-          rt.transitionSeq.set(job_id, seq);
+        if (isTransition && seq > (rt.transitions.get(job_id)?.event.seq ?? 0)) {
+          rt.transitions.set(job_id, { event: ev, requestSeq: nextSeq });
           // Wait briefly so only the last transition in a replayed burst produces an alert.
           if (type === "job_waiting" || type === "job_failed") {
             window.setTimeout(() => void sendAlert(deviceId, rt, ev), 120);
+          } else {
+            notify.current?.dismiss(deviceId, (id) => id === job_id);
           }
         }
         const current = devices.find((d) => d.id === deviceId);

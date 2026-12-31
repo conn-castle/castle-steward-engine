@@ -1,3 +1,4 @@
+import { locks } from "node:worker_threads";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { App } from "../App";
@@ -261,20 +262,23 @@ describe("App live updates", () => {
     return { Notify, hasFocus, focus };
   };
 
-  it("alerts once per live transition while unfocused and opens the job on click", async () => {
-    const { Notify, hasFocus, focus } = stubAlerts();
-    const local = { ...makeWaitJob(), title: "Local job" };
+  const startAlerts = async () => {
+    const stubs = stubAlerts();
+    const local = { ...makeWaitJob(), title: "Local job", updated_at: new Date().toISOString() };
     const remote = makeJob(local.job_id, null, { phase: "failed" });
     const url = "https://peer.example.ts.net";
+    const jobs = [local];
     const { instances, hold } = mockDashboard({
-      jobs: [local], devices: [{ device_id: "rem", name: "Peer", url }],
+      jobs, devices: [{ device_id: "rem", name: "Peer", url }],
       respond: (u) => u === `${url}/api/jobs/${remote.job_id}` ? jsonResponse(remote) : undefined,
     });
     const emit = async (device: number, seq: number, ...types: string[]) => {
       for (const type of types) {
         const reply = { type: "questions", answers: [] };
         const event = { seq: seq++, type, job_id: local.job_id, ts: local.updated_at, reply };
-        act(() => instances[device].emit(type, JSON.stringify(event)));
+        for (const stream of instances) {
+          if (stream.url === instances[device].url) act(() => stream.emit(type, JSON.stringify(event)));
+        }
       }
       await settle();
     };
@@ -282,6 +286,11 @@ describe("App live updates", () => {
     render(<App />);
     fireEvent.click(toggle());
     await screen.findByRole("heading", { name: "Local job" });
+    return { ...stubs, jobs, local, remote, url, instances, hold, emit };
+  };
+
+  it("alerts once per live transition while unfocused and opens the job on click", async () => {
+    const { Notify, hasFocus, focus, remote, local, instances, hold, emit } = await startAlerts();
     act(() => { instances[0].emit("ready"); instances[0].emit("reset"); });
     await emit(0, 1, "job_completed");
     hasFocus.mockReturnValue(true);
@@ -301,9 +310,9 @@ describe("App live updates", () => {
     await emit(0, 8, "job_waiting", "reset");
     await emit(0, 1, "job_failed");
     expect(Notify.mock.calls).toEqual([
-      ["Waiting: Local job", expect.objectContaining({ body: "repo · Local" })],
-      ["Failed: Code · 11111111", expect.objectContaining({ body: "repo · Peer" })],
-      ["Failed: Local job", expect.objectContaining({ body: "repo · Local" })],
+      ["Waiting: Local job", { body: "repo · Local", tag: `local:${local.job_id}`, renotify: true }],
+      ["Failed: Code · 11111111", { body: "repo · Peer", tag: `rem:${remote.job_id}`, renotify: true }],
+      ["Failed: Local job", { body: "repo · Local", tag: `local:${local.job_id}`, renotify: true }],
     ]);
 
     fireEvent.click(screen.getByRole("button", { name: /^History/ }));
@@ -328,7 +337,7 @@ describe("App live updates", () => {
     const scope = (name: RegExp) => screen.getByRole("button", { name }).classList;
     expect(scope(/^All Active Jobs/)).toContain("active");
 
-    const event = { seq: 1, type: "job_waiting", job_id: job.job_id, ts: job.updated_at };
+    const event = { seq: 1, type: "job_waiting", job_id: job.job_id, ts: new Date().toISOString() };
     act(() => instances[0].emit("job_waiting", JSON.stringify(event)));
     await waitFor(() => expect(Notify).toHaveBeenCalledTimes(1));
     await act(async () => Notify.mock.instances[0].onclick!());
@@ -336,5 +345,88 @@ describe("App live updates", () => {
     expect(scope(/^All Active Jobs/)).not.toContain("active");
     expect(location.hash).toContain(`job=${job.job_id}`);
     expect(screen.getByRole("heading", { name: "Alerted job" })).toBeTruthy();
+  });
+
+  it("closes alerts on resolution, including a replay or reset", async () => {
+    const { Notify, local, emit } = await startAlerts();
+    let seq = 0;
+    for (const type of ["reply_recorded", "job_started", "job_completed", "job_abandoned", "job_paused", "reset"]) {
+      Notify.mockClear();
+      local.updated_at = new Date().toISOString();
+      await emit(0, ++seq, "job_waiting");
+      const { close } = Notify.mock.instances[0];
+      expect(close, type).not.toHaveBeenCalled();
+      if (type === "reset") local.phase = "running";
+      local.updated_at = local.created_at;
+      await emit(0, ++seq, type);
+      expect(close, type).toHaveBeenCalled();
+    }
+  });
+
+  it("ignores stale events, and events that age out or are reset while the job loads", async () => {
+    const { Notify, local, url, hold, emit } = await startAlerts();
+    const path = `GET ${url}/api/jobs/${local.job_id}`;
+    const now = local.updated_at;
+    local.updated_at = local.created_at;
+    await emit(0, 1, "job_waiting");
+    local.updated_at = now;
+    const releaseLate = hold(path);
+    await emit(1, 1, "job_waiting");
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+    await releaseLate(local);
+    clock.mockRestore();
+    expect(Notify).not.toHaveBeenCalled();
+    await emit(1, 0, "reset");
+    const releaseReset = hold(path);
+    await emit(1, 1, "job_waiting");
+    await emit(1, 0, "reset");
+    await emit(1, 1, "job_failed"); // Reuses the sequence number.
+    await releaseReset(local);
+    expect(Notify.mock.calls).toEqual([[expect.stringMatching(/^Failed/), expect.anything()]]);
+  });
+
+  it("closes alerts on a full refresh only when it shows they are resolved", async () => {
+    const { Notify, jobs, local, hold, emit } = await startAlerts();
+    // This refresh reads the job before it starts waiting, but finishes afterwards.
+    local.phase = "running";
+    const releaseRefresh = hold("GET /api/health");
+    await emit(0, 0, "ready");
+    await emit(0, 1, "job_waiting");
+    await releaseRefresh({ status: "ok", latest_event_id: 1, version: "0.1.9", draining_for: null });
+    Object.assign(local, { phase: "pausing", last_error: "boom" }); // Failed, but still holding the job lock.
+    await emit(0, 0, "ready");
+    // A truncated list proves nothing about jobs it omits, which can still alert.
+    jobs.splice(0, 1, ...Array(500).fill(makeJob("other", "Other job")));
+    await emit(0, 0, "ready");
+    expect(Notify.mock.instances[0].close).not.toHaveBeenCalled();
+    await emit(0, 2, "job_failed");
+    expect(Notify).toHaveBeenCalledTimes(2);
+    jobs.length = 0;
+    await emit(0, 0, "ready");
+    expect(Notify.mock.instances[1].close).toHaveBeenCalled();
+  });
+
+  it("alerts from one tab unless another is focused", async () => {
+    vi.stubGlobal("navigator", { locks });
+    const { Notify, hasFocus, emit } = await startAlerts();
+    await emit(0, 1, "job_waiting");
+    hasFocus.mockReturnValue(true);
+    render(<App />); // Opening a focused sibling dismisses the first tab's alert.
+    await waitFor(() => expect(Notify.mock.instances[0].close).toHaveBeenCalled());
+    hasFocus.mockReturnValue(false); // Only the sibling still holds focus.
+    await emit(0, 2, "job_waiting");
+    expect(Notify).toHaveBeenCalledTimes(1);
+    window.dispatchEvent(new Event("blur"));
+    let seq = 2;
+    for (const [target, event] of [[window, "focus"], [document, "visibilitychange"]] as const) {
+      Notify.mockClear();
+      await emit(0, ++seq, "job_waiting");
+      expect(Notify).toHaveBeenCalledTimes(1);
+      hasFocus.mockReturnValue(true);
+      target.dispatchEvent(new Event(event));
+      expect(Notify.mock.instances[0].close).toHaveBeenCalled();
+      hasFocus.mockReturnValue(false);
+      window.dispatchEvent(new Event("blur"));
+    }
   });
 });
