@@ -370,7 +370,7 @@ section.detail-pane { display: flex; flex-direction: column; min-height: 0; min-
 .tl-details-body { margin-top: 5px; padding: 6px 9px; border-radius: var(--radius-ctl); background: var(--canvas); border: 1px solid var(--line-soft); color: var(--text); }
 .tl-details-body.md-content li + li { margin-top: 0.45em; }
 .tl-summary-group { margin-top: 4px; border: 1px solid var(--line-soft); border-radius: var(--radius-ctl); overflow: hidden; }
-.tl-summary-group-label { margin: 0; padding: 4px 9px; background: var(--accent-soft); color: var(--accent-ink); font: 700 11px var(--mono); }
+.tl-summary-group-label { margin: 0; padding: 4px 9px; background: var(--line-soft); color: var(--text); font: 700 11px var(--mono); }
 .tl-summary-group > .tl-details { border-top: 1px solid var(--line-soft); }
 .tl-summary-item { display: flex; gap: 7px; padding: 5px 9px; }
 .tl-summary-item:hover { background: var(--hover); }
