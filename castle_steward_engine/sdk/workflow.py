@@ -13,13 +13,13 @@ from castle_steward_engine.errors import WorkflowNotFoundError
 from castle_steward_engine.sdk.graph import (
     AgentNode,
     BranchDescription,
+    BranchRoute,
+    DirectRoute,
     FanOutDescription,
+    FanOutRoute,
     Graph,
-    JobsNode,
+    GraphPlan,
     NodeDescription,
-    SpawnNode,
-    StepNode,
-    WaitNode,
     WorkflowDescription,
 )
 from castle_steward_engine.sdk.job import Evaluation, JobLabel, StartInfo
@@ -35,12 +35,14 @@ class Workflow:
 
     `validate_start` runs fast local checks for direct starts only. Raise `ValueError`,
     `OSError` or `EngineError` to reject. Setup steps can be reused here, ignoring their updates.
+
+    `graph` accepts a `Graph` builder and always stores its frozen `GraphPlan`.
     """
 
     name: str
     input: type[BaseModel]
     state: type[BaseModel]
-    graph: Graph[Any]
+    graph: Graph[Any] | GraphPlan
     label: Callable[[Any], JobLabel] | None = None
     diff: Callable[[Any], CodeDiff | None] | None = None
     stats: Callable[[Any], BaseModel] | None = None
@@ -53,7 +55,8 @@ class Workflow:
             raise ValueError("Workflow name must be non-empty")
         if "input" not in self.state.model_fields:
             raise ValueError(f"Workflow state {self.state.__name__} must declare an 'input' field")
-        self.graph.validate()
+        if not isinstance(self.graph, GraphPlan):
+            object.__setattr__(self, "graph", self.graph.freeze())
         if self.wait_gatekeeper is not None:
             for node in self.graph.nodes.values():
                 if isinstance(node, AgentNode) and node.role.name == WAIT_GATEKEEPER_ROLE.name:
@@ -132,29 +135,30 @@ class Workflow:
 
     def describe(self) -> WorkflowDescription:
         """Return static graph topology and input JSON schema for this workflow."""
-        assert self.graph.entry_node is not None
-        nodes: list[NodeDescription] = []
-        for node in self.graph.nodes.values():
-            if isinstance(node, StepNode):
-                nodes.append(NodeDescription(name=node.name, kind="step"))
-            elif isinstance(node, WaitNode):
-                nodes.append(NodeDescription(name=node.name, kind="wait"))
-            elif isinstance(node, (JobsNode, SpawnNode)):
-                nodes.append(NodeDescription(name=node.name, kind="jobs"))
-            else:
-                nodes.append(NodeDescription(name=node.name, kind="agent", role=node.role.name))
+        graph = self.graph
+        assert isinstance(graph, GraphPlan)
+        routes = graph.routes.items()
         return WorkflowDescription(
             name=self.name,
-            entry_node=self.graph.entry_node,
-            nodes=nodes,
-            edges=list(self.graph.edges),
+            entry_node=graph.entry_node,
+            nodes=[
+                NodeDescription(
+                    name=node.name,
+                    kind=node.kind,
+                    role=node.role.name if isinstance(node, AgentNode) else None,
+                )
+                for node in graph.nodes.values()
+            ],
+            edges=[(src, route.dst) for src, route in routes if isinstance(route, DirectRoute)],
             branches=[
-                BranchDescription(src=branch.src, targets=dict(branch.targets))
-                for branch in self.graph.branches
+                BranchDescription(src=src, targets=dict(route.targets))
+                for src, route in routes
+                if isinstance(route, BranchRoute)
             ],
             fan_outs=[
-                FanOutDescription(src=fan_out.src, dst=fan_out.dst)
-                for fan_out in self.graph.fan_outs
+                FanOutDescription(src=src, dst=route.dst, on_empty=route.on_empty)
+                for src, route in routes
+                if isinstance(route, FanOutRoute)
             ],
             input_schema=self.input.model_json_schema(),
         )

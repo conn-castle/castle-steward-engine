@@ -49,6 +49,12 @@ def test_cli_workflows_settings_start_inspect_pause_resume_and_abandon(
     assert any(node["kind"] == "agent" and node["role"] for node in code_and_ship["nodes"])
     assert code_and_ship["edges"] and code_and_ship["branches"] and code_and_ship["fan_outs"]
     assert "task" in code_and_ship["input_schema"]["properties"]
+    for name in ("code-and-ship", "ship", "cleanup-task"):
+        assert {
+            "src": "prepare_pr_retrospective",
+            "dst": "pr_retrospective",
+            "on_empty": "prepare_post_merge_triage",
+        } in by_name[name]["fan_outs"]
 
     env_state = tmp_path / "env-state"
     cli_state = tmp_path / "cli-state"
