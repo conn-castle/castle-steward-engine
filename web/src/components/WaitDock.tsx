@@ -365,6 +365,57 @@ export function WaitDock({
   const singleQuestion = w.type === "questions" && w.questions.length === 1 ? w.questions[0] : null;
   const topContext = singleQuestion ? singleQuestionContext : w.context || null;
 
+  const diffButtons = (
+    <>
+      <button
+        type="button"
+        className={`${w.type === "questions" ? "secondary" : "primary"} ext-link`}
+        aria-pressed={primaryHref ? true : undefined}
+        disabled={submittingWait || openingReview}
+        onClick={() => handleOpenReview(false)}
+      >
+        <span>
+          {primaryLabel ? `${reviewVerb} ${primaryLabel}`
+            : w.type === "html_review" ? "Open HTML Review" : "Open Code Review"}
+        </span>
+        <ExtLinkIcon />
+      </button>
+      {alternateDiff && (
+        <button
+          type="button"
+          className="secondary ext-link"
+          aria-pressed={alternateHref ? true : undefined}
+          disabled={submittingWait || openingReview}
+          onClick={() => handleOpenReview(true)}
+        >
+          <span>{reviewVerb} {alternateLabel}</span>
+          <ExtLinkIcon />
+        </button>
+      )}
+    </>
+  );
+  const blockedReviewLinks = blockedEntries.length > 0 && (
+    <span className="wait-links">
+      {blockedEntries.map((item) => (
+        <a
+          key={item.label}
+          className="ext-link"
+          href={item.href}
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          <span>{item.label}</span>
+          <ExtLinkIcon />
+        </a>
+      ))}
+    </span>
+  );
+  const errorMessage = (
+    <div className="dock-error" role="alert">
+      {dockError}
+    </div>
+  );
+
   return (
     <section
       id="wait-dock"
@@ -533,78 +584,9 @@ export function WaitDock({
       </div>
 
       <div className="wait-dock-footer">
-        {(w.type !== "questions" || w.diff) && (
-          <div className="compose-row review-actions">
-            <button
-              type="button"
-              className={`${w.type === "questions" ? "secondary" : "primary"} ext-link`}
-              aria-pressed={primaryHref ? true : undefined}
-              disabled={submittingWait || openingReview}
-              onClick={() => handleOpenReview(false)}
-            >
-              <span>
-                {primaryLabel ? `${reviewVerb} ${primaryLabel}`
-                  : w.type === "html_review" ? "Open HTML Review" : "Open Code Review"}
-              </span>
-              <ExtLinkIcon />
-            </button>
-            {alternateDiff && (
-              <button
-                type="button"
-                className="secondary ext-link"
-                aria-pressed={alternateHref ? true : undefined}
-                disabled={submittingWait || openingReview}
-                onClick={() => handleOpenReview(true)}
-              >
-                <span>{reviewVerb} {alternateLabel}</span>
-                <ExtLinkIcon />
-              </button>
-            )}
-            {w.type !== "questions" && (
-              <>
-                <button
-                  type="button"
-                  className="secondary"
-                  disabled={submittingWait}
-                  onClick={() => handleQuickReview(w.type, true)}
-                >
-                  Quick Approve
-                </button>
-                <button
-                  type="button"
-                  className="secondary"
-                  disabled={submittingWait}
-                  onClick={() => handleQuickReview(w.type, false)}
-                >
-                  Request Changes
-                </button>
-                {bothOpen && (
-                  <span className="review-both-hint">Both open — only the tab you submit is sent</span>
-                )}
-              </>
-            )}
-            {blockedEntries.length > 0 && (
-              <span className="wait-links">
-                {blockedEntries.map((item) => (
-                  <a
-                    key={item.label}
-                    className="ext-link"
-                    href={item.href}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                  >
-                    <span>{item.label}</span>
-                    <ExtLinkIcon />
-                  </a>
-                ))}
-              </span>
-            )}
-          </div>
-        )}
-
-        {w.type === "questions" && (
+        {w.type === "questions" ? (
           <form className="wait-form-col" onSubmit={handleSubmitQuestions}>
-            <div className="compose-row">
+            <div className={`compose-row${w.diff ? " review-actions" : ""}`}>
               <button
                 type="submit"
                 className="primary"
@@ -613,6 +595,7 @@ export function WaitDock({
               >
                 {w.questions.length > 1 ? "Submit Answers" : "Send Reply"}
               </button>
+              {w.diff && diffButtons}
               {w.questions.length > 1 && (
                 <span className="wait-progress">
                   {validCount} of {w.questions.length} answered
@@ -621,13 +604,38 @@ export function WaitDock({
               {firstInvalidReason && (
                 <span className="wait-hint">{firstInvalidReason}</span>
               )}
+              {blockedReviewLinks}
+              {errorMessage}
             </div>
           </form>
+        ) : (
+          <>
+            <div className="compose-row review-actions">
+              {diffButtons}
+              <button
+                type="button"
+                className="secondary"
+                disabled={submittingWait}
+                onClick={() => handleQuickReview(w.type, true)}
+              >
+                Quick Approve
+              </button>
+              <button
+                type="button"
+                className="secondary"
+                disabled={submittingWait}
+                onClick={() => handleQuickReview(w.type, false)}
+              >
+                Request Changes
+              </button>
+              {bothOpen && (
+                <span className="review-both-hint">Both open — only the tab you submit is sent</span>
+              )}
+              {blockedReviewLinks}
+            </div>
+            {errorMessage}
+          </>
         )}
-
-        <div className="dock-error" role="alert">
-          {dockError}
-        </div>
       </div>
     </section>
   );
